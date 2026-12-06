@@ -354,14 +354,13 @@ func (m *Multipart) attach(u *UploadFile) {
 // spill moves the file to an unlinked temporary file: first mem, then pending (bytes already in
 // the scratch window), then the rest of the part. complete says the part has no more bytes.
 func (m *Multipart) spill(u *UploadFile, mem, pending []byte, complete bool, max int64) (*UploadFile, error) {
-	f, err := os.CreateTemp(m.opt.Dir, "bites-upload-*")
+	// Unlinked from the start: nothing is left in the directory by a handler that panics or a
+	// crash, and the descriptor is the only thing to release.
+	f, err := unlinkedTemp(m.opt.Dir)
 	if err != nil {
 		m.ex.closeAfter = true
 		return nil, ErrUploadStore
 	}
-	// Unlinked at once: nothing is left in the directory by a handler that panics or a crash,
-	// and the descriptor is the only thing to release.
-	os.Remove(f.Name())
 	u.f = f
 	fail := func(e error) (*UploadFile, error) {
 		f.Close()

@@ -34,8 +34,8 @@ func TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says(t *testin
 	}{
 		{"no middleware, the route of ADR 0003", "", nil, 2},
 		{"idempotency, a request with no key", "", idempotency.New(idempotency.Options{}), 2},
-		{"idempotency, a key whose answer is kept: the request sent again, which is a replay", key, idempotency.New(idempotency.Options{}), 22},
-		{"idempotency, a key claimed and kept every time (the first request of each key)", key, idempotency.New(idempotency.Options{Store: forgetful{}}), 24},
+		{"idempotency, a key whose answer is kept: the request sent again, which is a replay", key, idempotency.New(idempotency.Options{}), 6},
+		{"idempotency, a key claimed and kept every time (the first request of each key)", key, idempotency.New(idempotency.Options{Store: forgetful{}}), 7},
 	} {
 		c := bites.BudgetRoute(t, tc.mw)
 		got := bites.KeepAlive(t, c, bites.PostWith("/users/42?expand=true&page=3", tc.extra, bites.TypedBody), "HTTP/1.1 200 OK")

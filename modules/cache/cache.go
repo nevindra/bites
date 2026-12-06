@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -95,6 +96,10 @@ type Cache struct {
 	o  Options
 	mu sync.Mutex
 	in map[string]*flight
+	// ran counts the runs of this Cache that have ended, any key: a caller that saw it unchanged
+	// from before its read to the start of its run knows no run of this process filled the key in
+	// between, so the run does not read the Store again. Written under mu.
+	ran atomic.Uint64
 }
 
 // New returns a Cache. It connects nothing. It panics, naming the line that called it, when Store
@@ -341,10 +346,13 @@ func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Durati
 	if fn == nil {
 		return zero, errors.New("cache: Remember was given a nil function: give the function that computes the value")
 	}
-	// The job is made only for a run: a fresh hit costs no closure.
+	// The job is made only for a run: a fresh hit costs no closure. started and ran are taken
+	// before the read: a Forget noted after started may have come after the read, and a run that
+	// ended after ran was loaded may have filled the key since.
+	started, ran := bites.Now(ctx), c.ran.Load()
 	newJob := func() *job {
 		return &job{
-			k: k, key: key, ttl: ttl, ro: ro,
+			k: k, key: key, ttl: ttl, ro: ro, started: started, ran: ran,
 			fn:    func(ctx context.Context) ([]byte, error) { return compute(ctx, fn) },
 			valid: func(b []byte) bool { _, err := unmarshal[T](b); return err == nil },
 		}
@@ -383,9 +391,14 @@ type job struct {
 	ro     rememberOptions
 	fn     func(context.Context) ([]byte, error)
 	valid  func([]byte) bool
-	// started is the app's now when the run began, before it read the Store: a Forget noted after
-	// it happened while the run was in flight.
+	// started is the app's now before the caller read the Store: a Forget noted after it happened
+	// while the run was in flight.
 	started time.Time
+	// ran is Cache.ran before the caller read the Store, and reread is set by start when a run
+	// ended since: only then may the Store hold a value this process stored after the caller's
+	// miss, and the run reads it again before it computes.
+	ran    uint64
+	reread bool
 }
 
 // compute runs fn and encodes its value; a panic is its error.
@@ -441,9 +454,11 @@ type flight struct {
 }
 
 // start returns the run in progress for j's key (and false), or begins one (and true): a goroutine
-// that, on a context no caller can cancel, looks once more at the store (another caller or instance
-// may have filled it while this one was queued), runs fn, stores what it returned and publishes the
-// result. The run is bounded by ComputeTimeout, and with Exclusive by twice that: up to
+// that, on a context no caller can cancel, runs fn, stores what it returned and publishes the
+// result. It looks once more at the store first only when a run of this Cache ended after the
+// caller's read (that run may have filled the key while this caller was between its miss and here);
+// otherwise the caller's miss is as recent as a second read would be, give or take a write of
+// another instance, which a second read could miss just as well, so the miss costs one read. The run is bounded by ComputeTimeout, and with Exclusive by twice that: up to
 // ComputeTimeout for the holder's lock to end, and up to ComputeTimeout for its own run.
 func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 	c.mu.Lock()
@@ -453,6 +468,7 @@ func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 	}
 	f := &flight{done: make(chan struct{})}
 	c.in[j.k] = f
+	j.reread = c.ran.Load() != j.ran
 	c.mu.Unlock()
 	runCtx := context.WithoutCancel(ctx)
 	go func() {
@@ -465,6 +481,7 @@ func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 		f.b, f.err = c.run(runCtx, j)
 		c.mu.Lock()
 		delete(c.in, j.k)
+		c.ran.Add(1)
 		c.mu.Unlock()
 		close(f.done)
 	}()
@@ -472,11 +489,12 @@ func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 }
 
 func (c *Cache) run(ctx context.Context, j *job) ([]byte, error) {
-	j.started = bites.Now(ctx)
-	if b, ok, err := c.stored(ctx, j); err != nil {
-		return nil, err
-	} else if ok {
-		return b, nil
+	if j.reread {
+		if b, ok, err := c.stored(ctx, j); err != nil {
+			return nil, err
+		} else if ok {
+			return b, nil
+		}
 	}
 	if j.ro.exclusive {
 		return c.runExclusive(ctx, j)

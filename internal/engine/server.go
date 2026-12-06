@@ -104,6 +104,9 @@ type Options struct {
 	Logger           *slog.Logger
 	WS               WSConfig       // the WebSocket limits of ADR 0037, ADR 0039 and ADR 0046
 	Compress         CompressConfig // response compression, off by default (ADR 0031, ADR 0061)
+	// DueTick is the least time between two wakes of the watchdog of Exchange.SetDue (1s): a
+	// deadline passing within it of the last wake fires late by at most that much.
+	DueTick time.Duration
 	// NoPark keeps every idle connection on a goroutine, moved after moveAfter, as before parking
 	// (ADR 0005). Parking is used only where it can be: on Linux, for a TCP connection.
 	NoPark bool
@@ -120,6 +123,7 @@ type Server struct {
 	mu        sync.Mutex
 	conns     *conn // intrusive list: two pointers a connection, no map entry
 	nconns    int
+	dueAt     *conn // where the watchdog's walk of conns resumes (due.go); remove moves it on
 	listeners map[net.Listener]struct{}
 	drained   chan struct{}
 	drainOnce sync.Once
@@ -135,6 +139,10 @@ type Server struct {
 	pool    sync.Pool
 	coders  []coder   // o.Compress.Encoders with their Content-Encoding lines (ADR 0061)
 	encBufs sync.Pool // *encBuf, the compressed body of one write
+
+	wd     watchdog  // the deadlines of SetDue (due.go)
+	epoch  time.Time // the clock when the Server was made, which due times count from
+	dueGap uint32    // Options.DueTick in milliseconds: the least time between two wakes of wd
 
 	hsWarnAt     atomic.Int64 // when the last certificate-rejected Warn was written, ns; 0: never
 	hsSuppressed atomic.Int64 // such failures skipped since that Warn
@@ -188,6 +196,9 @@ func New(h Handler, o Options) *Server {
 	if o.Clock == nil {
 		o.Clock = clock.Real()
 	}
+	if o.DueTick <= 0 {
+		o.DueTick = time.Second
+	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
@@ -200,6 +211,9 @@ func New(h Handler, o Options) *Server {
 		sem:       make(chan struct{}, o.MaxConns),
 	}
 	s.pool.New = func() any { return newScratch() }
+	s.wd.fire = s.dueWake
+	s.epoch = o.Clock.Now()
+	s.dueGap = uint32(max((o.DueTick+time.Millisecond-1)/time.Millisecond, 1))
 	s.encBufs.New = func() any { return new(encBuf) }
 	for _, e := range o.Compress.Encoders {
 		cd := e.Coding()
@@ -382,6 +396,9 @@ func (s *Server) remove(c *conn) {
 	if c.next != nil {
 		c.next.prev = c.prev
 	}
+	if s.dueAt == c {
+		s.dueAt = c.next
+	}
 	c.prev, c.next = nil, nil
 	s.nconns--
 	done := s.nconns == 0 && s.shutting.Load()
@@ -503,6 +520,9 @@ func (s *Server) closeWatcher() {
 	}
 	if p := s.poll.Load(); n == 0 && p != nil {
 		p.close()
+	}
+	if n == 0 && s.shutting.Load() {
+		s.dueStop() // no request is left to bound, and none will come
 	}
 }
 

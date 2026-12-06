@@ -493,7 +493,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 		}
 	}
 	a.methods[method] = true
-	a.defaultHandlerTimeout(&cfg, in)
+	a.defaultHandlerTimeout(rt, &cfg, in)
 	tr := &typedRoute[In, Out]{h: h, in: in, out: out, cfg: cfg, wire: wr, stated: stated}
 	tr.validate = validatorOf[In](in)
 	rt.serve = tr.serve

@@ -687,29 +687,121 @@ func TestAValueComputedIsReturnedWhenOnlyTheCacheWriteFailsAndTheFailureIsLogged
 	}
 }
 
-func TestARunWhoseReReadFailsReturnsTheStoresErrorAndComputesNothing(t *testing.T) {
-	// The first read (the caller's) works; the run's own read of the store fails.
-	boom := errors.New("connection reset")
-	c, ctx, _ := newCache(t, cache.Options{Store: &skipFirstRead{Store: cache.NewMemory(cache.MemoryOptions{}), err: boom}})
-	var calls int
-	_, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { calls++; return 1, nil })
-	if !errors.Is(err, boom) || calls != 0 {
-		t.Fatalf("Remember = %v after %d calls; want the store's error and no computation", err, calls)
+// counting is a Store that counts its calls, each one round trip to a shared store.
+type counting struct {
+	cache.Store
+	gets, sets, others atomic.Int32
+}
+
+func (s *counting) Get(ctx context.Context, k string) (cache.Entry, bool, error) {
+	s.gets.Add(1)
+	return s.Store.Get(ctx, k)
+}
+
+func (s *counting) Set(ctx context.Context, k string, v []byte, ttl time.Duration) error {
+	s.sets.Add(1)
+	return s.Store.Set(ctx, k, v, ttl)
+}
+
+func (s *counting) Add(ctx context.Context, k string, v []byte, ttl time.Duration) (bool, error) {
+	s.others.Add(1)
+	return s.Store.Add(ctx, k, v, ttl)
+}
+
+func (s *counting) Delete(ctx context.Context, k string) (bool, error) {
+	s.others.Add(1)
+	return s.Store.Delete(ctx, k)
+}
+
+func (s *counting) DeleteIf(ctx context.Context, k string, v []byte) (bool, error) {
+	s.others.Add(1)
+	return s.Store.DeleteIf(ctx, k, v)
+}
+
+func (s *counting) trips() int { return int(s.gets.Load() + s.sets.Load() + s.others.Load()) }
+
+func TestAMissThatStartsItsOwnRunCostsThreeRoundTripsAndAHitOne(t *testing.T) {
+	st := &counting{Store: cache.NewMemory(cache.MemoryOptions{})}
+	c, ctx, _ := newCache(t, cache.Options{Store: st})
+	fn := func(context.Context) (int, error) { return 7, nil }
+	if v, err := c.Remember(ctx, "k", time.Minute, fn); err != nil || v != 7 {
+		t.Fatalf("Remember = (%d, %v); want (7, nil)", v, err)
+	}
+	// The caller's read, the Set of the value and the read of the Forget note; the run does not
+	// read the value again, since no run ended between the caller's miss and its start.
+	if st.gets.Load() != 2 || st.sets.Load() != 1 || st.trips() != 3 {
+		t.Fatalf("a miss made %d Gets, %d Sets and %d round trips in all; want 2, 1 and 3", st.gets.Load(), st.sets.Load(), st.trips())
+	}
+	before := st.trips()
+	if v, err := c.Remember(ctx, "k", time.Minute, fn); err != nil || v != 7 {
+		t.Fatalf("Remember = (%d, %v); want the hit (7, nil)", v, err)
+	}
+	if n := st.trips() - before; n != 1 {
+		t.Fatalf("a hit made %d round trips; want 1", n)
 	}
 }
 
-// skipFirstRead answers the first Get as a miss and fails every one after it.
-type skipFirstRead struct {
+// staleMiss holds the first Get until release is closed and then answers it as a miss, as a read
+// made before another run filled the key; every Get after it goes to the Store, and from the
+// fourth on fails with err when err is set.
+type staleMiss struct {
 	cache.Store
-	n   atomic.Int32
-	err error
+	n       atomic.Int32
+	reading chan struct{}
+	release chan struct{}
+	err     error
 }
 
-func (s *skipFirstRead) Get(ctx context.Context, k string) (cache.Entry, bool, error) {
-	if s.n.Add(1) == 1 {
+func (s *staleMiss) Get(ctx context.Context, k string) (cache.Entry, bool, error) {
+	n := s.n.Add(1)
+	if n == 1 {
+		close(s.reading)
+		<-s.release
 		return cache.Entry{}, false, nil
 	}
-	return cache.Entry{}, false, s.err
+	if s.err != nil && n >= 4 {
+		return cache.Entry{}, false, s.err
+	}
+	return s.Store.Get(ctx, k)
+}
+
+// missBehindARun has caller A miss (Get 1), then caller B miss (Get 2), run, store, read the Forget
+// note (Get 3) and end, and only then lets A's miss return: A starts its run after a run of the
+// Cache ended since its read, so its run reads again (Get 4).
+func missBehindARun(t *testing.T, st *staleMiss) (aVal int, aErr error, runs int32) {
+	t.Helper()
+	c, ctx, _ := newCache(t, cache.Options{Store: st})
+	var n atomic.Int32
+	fn := func(context.Context) (int, error) { return int(n.Add(1)), nil }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		aVal, aErr = c.Remember(ctx, "k", time.Minute, fn)
+	}()
+	<-st.reading
+	if v, err := c.Remember(ctx, "k", time.Minute, fn); err != nil || v != 1 {
+		t.Fatalf("B's Remember = (%d, %v); want (1, nil)", v, err)
+	}
+	close(st.release)
+	<-done
+	return aVal, aErr, n.Load()
+}
+
+func TestACallerWhoseMissIsOlderThanARunThatEndedReadsTheStoreAgainAndDoesNotRunTheFunction(t *testing.T) {
+	st := &staleMiss{Store: cache.NewMemory(cache.MemoryOptions{}), reading: make(chan struct{}), release: make(chan struct{})}
+	v, err, runs := missBehindARun(t, st)
+	if err != nil || v != 1 || runs != 1 {
+		t.Fatalf("A's Remember = (%d, %v) after %d runs of the function; want B's value (1, nil) and one run", v, err, runs)
+	}
+}
+
+func TestARunWhoseReReadFailsReturnsTheStoresErrorAndComputesNothing(t *testing.T) {
+	boom := errors.New("connection reset")
+	st := &staleMiss{Store: cache.NewMemory(cache.MemoryOptions{}), reading: make(chan struct{}), release: make(chan struct{}), err: boom}
+	_, err, runs := missBehindARun(t, st)
+	if !errors.Is(err, boom) || runs != 1 {
+		t.Fatalf("A's Remember = %v after %d runs of the function; want the store's error and only B's run", err, runs)
+	}
 }
 
 func TestAForgetDuringARunningRememberIsNotUndoneByTheValueItStores(t *testing.T) {

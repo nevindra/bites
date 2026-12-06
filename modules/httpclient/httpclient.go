@@ -49,20 +49,24 @@ import (
 )
 
 const (
-	defaultTimeout     = 30 * time.Second
-	defaultMaxBody     = 10 << 20
-	defaultBaseDelay   = 200 * time.Millisecond
-	defaultMaxDelay    = 10 * time.Second
-	maxAttemptsCeiling = 10
-	defaultIdemHeader  = "Idempotency-Key"
-	drainLimit         = 64 << 10 // what is read from a response being retried, so its connection is reused
+	defaultMaxIdlePerHost = 32
+	defaultTimeout        = 30 * time.Second
+	defaultMaxBody        = 10 << 20
+	defaultBaseDelay      = 200 * time.Millisecond
+	defaultMaxDelay       = 10 * time.Second
+	maxAttemptsCeiling    = 10
+	defaultIdemHeader     = "Idempotency-Key"
+	drainLimit            = 64 << 10 // what is read from a response being retried, so its connection is reused
 )
 
 // Options configure a Client. The zero value is a client with a 30 second timeout for each attempt,
 // a 10 MiB cap on a response body and no retries.
 type Options struct {
-	// Transport makes the requests. Nil means a clone of http.DefaultTransport, so the client has
-	// a connection pool of its own and honours the proxy environment variables. A Transport given
+	// Transport makes the requests. Nil means a clone of http.DefaultTransport with
+	// MaxIdleConnsPerHost raised from 2 to 32, so the client has a connection pool of its own,
+	// keeps up to 32 idle connections to a host (more than 2 concurrent calls to one host reuse
+	// connections instead of each dialling and handshaking again) and honours the proxy
+	// environment variables. A Transport given
 	// is used as it is and is the caller's to close.
 	//
 	// Whether a request was sent is read from net/http's httptrace hooks, which an *http.Transport
@@ -206,7 +210,9 @@ func New(o Options) *Client {
 	if c.rt == nil {
 		c.rt = http.DefaultTransport
 		if t, ok := c.rt.(*http.Transport); ok {
-			c.rt = t.Clone()
+			t = t.Clone()
+			t.MaxIdleConnsPerHost = defaultMaxIdlePerHost
+			c.rt = t
 			c.tracing = true
 		}
 	}

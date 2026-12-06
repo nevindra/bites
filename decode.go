@@ -83,7 +83,12 @@ const (
 // whether the handler should run.
 func (p *inputPlan) decode(a *App, ex *engine.Exchange, ps *router.Params, in unsafe.Pointer, st *reqState, cfg *routeConfig) bool {
 	head := ex.Head()
-	slab := ex.Slab()
+	var slab *wire.Slab
+	if p.needsSlab {
+		slab = ex.Slab()
+	} else {
+		slab = ex.SlabIfUsed() // a zero slab: plain numbers are parsed where they lie, an escape or an error falls back to the heap
+	}
 	errs := &st.errs
 	if s := p.path; s != nil {
 		decodePath(s, ps, in, slab, errs)
@@ -209,6 +214,10 @@ func (r *textRun) offer(idx int, raw []byte) {
 	var s string
 	switch r.sec.kind {
 	case secPath:
+		if r.sec.scalars && len(raw) > 0 && bytes.IndexByte(raw, '%') < 0 {
+			s = unsafe.String(unsafe.SliceData(raw), len(raw)) // parsed by the decoder and not kept (ADR 0008)
+			break
+		}
 		v, err := r.slab.Unescape(raw, false)
 		if err != nil {
 			addError(r.errs, f.loc, msgEscape)
@@ -216,6 +225,10 @@ func (r *textRun) offer(idx int, raw []byte) {
 		}
 		s = v
 	case secQuery:
+		if r.sec.scalars && len(raw) > 0 && bytes.IndexByte(raw, '%') < 0 && bytes.IndexByte(raw, '+') < 0 {
+			s = unsafe.String(unsafe.SliceData(raw), len(raw)) // parsed by the decoder and not kept (ADR 0008)
+			break
+		}
 		v, err := r.slab.Unescape(raw, true)
 		if err != nil {
 			addError(r.errs, f.loc, msgEscape)
@@ -724,38 +737,31 @@ func bodyLocation(loc string) string {
 // isJSONContentType accepts application/json and application/*+json, any case, with parameters
 // ignored. A missing Content-Type is not accepted (ADR 0044).
 func isJSONContentType(head *h1.Request) bool {
-	for i := range head.Headers {
-		h := &head.Headers[i]
-		if !equalFold(h.Name, "content-type") {
-			continue
-		}
-		v := h.Value
-		if i := bytes.IndexByte(v, ';'); i >= 0 {
-			v = v[:i]
-		}
-		v = bytes.TrimSpace(v)
-		if string(v) == "application/json" { // what nearly every client sends
-			return true
-		}
-		var buf [64]byte
-		if len(v) > len(buf) {
-			return false
-		}
-		for j, c := range v {
-			if 'A' <= c && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[j] = c
-		}
-		s := buf[:len(v)]
-		const prefix = "application/"
-		if !bytes.HasPrefix(s, []byte(prefix)) {
-			return false
-		}
-		sub := s[len(prefix):]
-		return string(sub) == "json" || (len(sub) > len("+json") && bytes.HasSuffix(sub, []byte("+json")))
+	v := head.ContentType // the first Content-Type line, found as the head was parsed
+	if i := bytes.IndexByte(v, ';'); i >= 0 {
+		v = v[:i]
 	}
-	return false
+	v = bytes.TrimSpace(v)
+	if string(v) == "application/json" { // what nearly every client sends
+		return true
+	}
+	var buf [64]byte
+	if len(v) > len(buf) {
+		return false
+	}
+	for j, c := range v {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[j] = c
+	}
+	s := buf[:len(v)]
+	const prefix = "application/"
+	if !bytes.HasPrefix(s, []byte(prefix)) {
+		return false
+	}
+	sub := s[len(prefix):]
+	return string(sub) == "json" || (len(sub) > len("+json") && bytes.HasSuffix(sub, []byte("+json")))
 }
 
 // answerError writes the answer for an error a handler returned (ADR 0012, ADR 0049). A located

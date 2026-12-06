@@ -120,6 +120,14 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 
 SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id` had. An empty owner is stored as NULL: the session is kept, and `DeleteOwner` never finds it. An owner is text Postgres can store: one with a NUL byte or invalid UTF-8 is an error from the database, a 500; a User's id is neither.
 
+### `pgsession.Store.Renew`
+
+```go
+func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
+```
+
+Renew keeps `data` for `id` until `expires` under `owner`, as `SaveOwned` does (an empty owner is `Save`'s NULL), only when `old` has a row that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one `INSERT ... SELECT ... WHERE EXISTS` that reads the old row `FOR SHARE`, one round trip. A `Delete` or `DeleteOwner` of `old` that committed first, or that held its lock, is seen and nothing is written; one that starts after it commits finds `id` under the owner. It makes the Store a [`bites.RenewSessionStore`](./security.md#renewsessionstore), so the framework's `Set` from a loaded session is the `Renew` and the `Delete` of the old id, with no `Load` of it after the save.
+
 ### `pgsession.Store.Touch`
 
 ```go
@@ -179,7 +187,7 @@ The binding is a value, not a ctx: a call made on the Store itself runs on the p
 type Bound struct { /* unexported */ }
 ```
 
-Bound is a Store bound to one DB, made by [`Store.On`](#pgsessionstoreon). It has `Load`, `Save`, `SaveOwned`, `Touch`, `Delete` and `DeleteOwner` with the signatures and the behaviour of the Store's, on the bound DB, and implements `bites.OwnerSessionStore`; it has no `Sweep`, `Run`, `Check` or `Migrations`, which are the Store's and always run on the pool. Its zero value is not usable.
+Bound is a Store bound to one DB, made by [`Store.On`](#pgsessionstoreon). It has `Load`, `Save`, `SaveOwned`, `Renew`, `Touch`, `Delete` and `DeleteOwner` with the signatures and the behaviour of the Store's, on the bound DB, and implements `bites.OwnerSessionStore`; it has no `Sweep`, `Run`, `Check` or `Migrations`, which are the Store's and always run on the pool. Its zero value is not usable.
 
 ### `pgsession.Store.Sweep`
 
@@ -196,6 +204,14 @@ func (s *Store) Run(ctx context.Context) error
 ```
 
 Run deletes expired rows every `SweepEvery` until `ctx` ends and returns once a sweep in progress has ended, nil when `ctx` ended: it makes the Store a `bites.Runner`, which `app.Manage` runs on its own goroutine for the life of the app. It is built on [`bites.Every`](./app.md#every) named `pgsession/<table>`, so the first sweep is after one `SweepEvery`, not at start, and it runs on the app's clock (`bitetest.Clock` in a test). A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. A second `Run` on a Store that has run returns the error `pgsession: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once`. Stores on one table sweep the same rows, which is harmless and wasteful: give a table to one Store; Stores on different tables each sweep their own.
+
+### `pgsession.Bound.Renew`
+
+```go
+func (b *Bound) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
+```
+
+Renew is [`Store.Renew`](#pgsessionstorerenew) run on the DB the [`Bound`](#pgsessionbound) was made for by [`Store.On`](#pgsessionstoreon).
 
 ### `pgsession.Bound.Load`, `pgsession.Bound.Save`, `pgsession.Bound.SaveOwned`, `pgsession.Bound.Touch`, `pgsession.Bound.Delete`, `pgsession.Bound.DeleteOwner`
 

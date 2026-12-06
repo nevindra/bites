@@ -7,6 +7,7 @@ method Store.Delete func(ctx context.Context, id string) error
 method Store.DeleteOwner func(ctx context.Context, owner, keep string) (int, error)
 method Store.Load func(ctx context.Context, id string) ([]byte, bool, error)
 method Store.Name func() string
+method Store.Renew func(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 method Store.Save func(ctx context.Context, id string, data []byte, expires time.Time) error
 method Store.SaveOwned func(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 method Store.Touch func(ctx context.Context, id string, expires time.Time) (bool, error)

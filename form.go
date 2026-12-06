@@ -192,18 +192,8 @@ func clipKey(n string) string {
 
 // isFormContentType accepts application/x-www-form-urlencoded, any case, parameters ignored.
 func isFormContentType(head *h1.Request) bool {
-	for i := range head.Headers {
-		h := &head.Headers[i]
-		if !equalFold(h.Name, "content-type") {
-			continue
-		}
-		v := h.Value
-		if i := bytes.IndexByte(v, ';'); i >= 0 {
-			v = v[:i]
-		}
-		return equalFold(bytes.TrimSpace(v), "application/x-www-form-urlencoded")
-	}
-	return false
+	v, _, _ := bytes.Cut(head.ContentType, []byte{';'})
+	return equalFold(bytes.TrimSpace(v), "application/x-www-form-urlencoded")
 }
 
 // isMultipartContentType reports whether the body is declared multipart/form-data, for the 415 of

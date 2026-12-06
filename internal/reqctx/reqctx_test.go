@@ -436,3 +436,121 @@ func TestAttributesAddedToARequestsContextAreKeptInOrderAndOnlyWhenTheAppHasAnOb
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestFinishingAContextNobodyLookedAtLeavesItCancelledForEveryLaterLook(t *testing.T) {
+	w := &fakeWatch{}
+	c := New(context.Background(), w)
+	c.Finish()
+	if c.state.Load() != stFinished || c.w != nil {
+		t.Fatalf("state %d, watch %v: the fast path should have finished it and dropped the watch", c.state.Load(), c.w)
+	}
+	if c.Err() != context.Canceled || c.Cause() != context.Canceled {
+		t.Fatalf("Err %v, Cause %v, want context.Canceled for both", c.Err(), c.Cause())
+	}
+	select {
+	case <-c.Done():
+	default:
+		t.Fatal("Done after Finish is not closed")
+	}
+	ran := make(chan struct{})
+	if c.AfterFunc(func() { close(ran) })() {
+		t.Fatal("stop after Finish reported it prevented the call")
+	}
+	<-ran
+	c.Cancel(errors.New("too late"))
+	if c.Cause() != context.Canceled {
+		t.Fatalf("a Cancel after Finish changed the cause to %v", c.Cause())
+	}
+	if w.arms.Load() != 0 || w.disarms.Load() != 0 {
+		t.Fatalf("arms %d, disarms %d: a finished context must never touch its watch", w.arms.Load(), w.disarms.Load())
+	}
+}
+
+func TestFinishRacedByCancelDoneAndAfterFuncKeepsEveryGuarantee(t *testing.T) {
+	gone := errors.New("gone")
+	for i := range 2000 {
+		w := &fakeWatch{}
+		c := New(context.Background(), w)
+		var ran atomic.Int32
+		var stopped atomic.Bool
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(4)
+		go func() { defer wg.Done(); <-start; c.Finish() }()
+		go func() { defer wg.Done(); <-start; c.Cancel(gone) }()
+		go func() { defer wg.Done(); <-start; <-c.Done() }() // returns only once the context is cancelled
+		go func() {
+			defer wg.Done()
+			<-start
+			stop := c.AfterFunc(func() { ran.Add(1) })
+			if i%2 == 0 {
+				stopped.Store(stop())
+			}
+		}()
+		close(start)
+		wg.Wait()
+		waitFor(t, "the AfterFunc to run unless it was stopped", func() bool { return stopped.Load() || ran.Load() == 1 })
+		if stopped.Load() && ran.Load() != 0 {
+			t.Fatalf("round %d: an AfterFunc whose stop reported true ran", i)
+		}
+		if cause := c.Cause(); cause != gone && cause != context.Canceled {
+			t.Fatalf("round %d: cause %v, want gone or context.Canceled", i, cause)
+		}
+		if c.Err() != context.Canceled {
+			t.Fatalf("round %d: Err %v", i, c.Err())
+		}
+		if a, d := w.arms.Load(), w.disarms.Load(); a != d || a > 1 {
+			t.Fatalf("round %d: arms %d, disarms %d: an armed watch must be disarmed once", i, a, d)
+		}
+		if c.w != nil {
+			t.Fatalf("round %d: Finish kept the watch", i)
+		}
+	}
+}
+
+func TestADeadlineEitherFiresBeforeItsEndOrNeverCancels(t *testing.T) {
+	for i := range 5000 {
+		c := New(context.Background(), nil)
+		c.SetDue(10)
+		var fired atomic.Bool
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; c.Expire(12) }()
+		go func() { defer wg.Done(); <-start; fired.Store(c.EndDue()&DueFired != 0) }()
+		close(start)
+		wg.Wait()
+		deadline := c.Cause() == context.DeadlineExceeded
+		if fired.Load() != deadline {
+			t.Fatalf("round %d: EndDue saw fired %v, the context was cancelled by the deadline %v: they must agree", i, fired.Load(), deadline)
+		}
+		if c.Expire(13) != 0 {
+			t.Fatalf("round %d: a deadline ended with EndDue is still reported due", i)
+		}
+		c.Finish()
+	}
+}
+
+func TestExpireLeavesADeadlineAheadAndFiresOnePastEvenAcrossTheWrap(t *testing.T) {
+	for _, tc := range []struct {
+		due, now uint32
+		fires    bool
+	}{
+		{100, 99, false},
+		{100, 100, true},
+		{100, 5000, true},
+		{DueMask, 3, true},      // the millisecond count wrapped after the deadline was set
+		{2, DueMask - 3, false}, // set just before the wrap, due just after it
+		{1 << 29, 0, false},     // the longest deadline SetDue takes
+	} {
+		c := New(context.Background(), nil)
+		c.SetDue(tc.due)
+		got := c.Expire(tc.now) == 0
+		if got != tc.fires || (c.Cause() == context.DeadlineExceeded) != tc.fires {
+			t.Errorf("due %d at %d: fired %v, cause %v, want fired %v", tc.due, tc.now, got, c.Cause(), tc.fires)
+		}
+		if w := c.EndDue(); tc.fires && w != DueFired|tc.now {
+			t.Errorf("due %d at %d: the word is %#x, want the fired mark and the millisecond", tc.due, tc.now, w)
+		}
+	}
+}

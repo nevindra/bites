@@ -85,7 +85,10 @@ type Store struct {
 // and it is trimmed of the sessions that have expired on every save of that owner. A session that
 // changed owner stays in the old owner's set until DeleteOwner or the trim finds it there: DeleteOwner
 // ends only the sessions whose own owner is the one it was given.
-var save = redis.NewScript(`
+var save = redis.NewScript(saveScript)
+
+// saveScript is the text of save, which renew runs after its check of the old id.
+const saveScript = `
 local ttl = tonumber(ARGV[3])
 if ttl <= 0 then
 	redis.call('DEL', KEYS[1])
@@ -101,7 +104,17 @@ if ARGV[1] ~= '' then
 	end
 end
 return 1
-`)
+`
+
+// renew is save, run only when the old id still holds a live session. KEYS: as save's, then the old
+// id's session (the same prefix, so the same shard). ARGV: as save's. It answers 0 and writes
+// nothing when the old session has nothing or has expired on ARGV[5], and save's answer otherwise.
+var renew = redis.NewScript(`
+local oe = redis.call('HGET', KEYS[3], 'e')
+if not oe or tonumber(oe) <= tonumber(ARGV[5]) then
+	return 0
+end
+` + saveScript)
 
 // touch moves a live session's expiry and keeps its owner and data. KEYS as in save. ARGV: the owner's
 // hash the caller read, expiry in microseconds, TTL in milliseconds, now in microseconds, the session's
@@ -262,6 +275,28 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 		return fmt.Errorf("redissession: save: %w", err)
 	}
 	return nil
+}
+
+// Renew keeps data for id until expires under owner, as SaveOwned does, only when old holds a
+// session that has not expired on bites.Now(ctx), and says whether it did; it leaves old as it was.
+// It is one script, which Redis runs without running another, so the framework's Set from a loaded
+// session needs no Load of the old id after the save: a DeleteOwner or Delete of old before it is
+// seen and nothing is written, and one after it finds id in the owner's set. It is what makes the
+// Store a bites.RenewSessionStore.
+func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	now := bites.Now(ctx)
+	h, oh := hash(id), ""
+	ownerKey := s.idKey(h)
+	if owner != "" {
+		oh = hash(owner)
+		ownerKey = s.ownerKey(oh)
+	}
+	r, err := renew.Run(ctx, s.client, []string{s.idKey(h), ownerKey, s.idKey(hash(old))},
+		oh, expires.UnixMicro(), ttl(expires, now), data, now.UnixMicro(), h).Int()
+	if err != nil {
+		return false, fmt.Errorf("redissession: renew: %w", err)
+	}
+	return r == 1, nil
 }
 
 // Touch moves the expiry of id to expires and changes nothing else, owner and data included, and

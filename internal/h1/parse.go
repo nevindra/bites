@@ -32,6 +32,14 @@ type Request struct {
 	KeepAlive     bool // the connection may serve another request after this one
 	Expect100     bool
 	Asterisk      bool // OPTIONS *
+	// ContentType is the value of the first Content-Type field line, and HasContentType says
+	// there was one (its value may be empty). Both are read as the head is parsed, so a
+	// request with a body does not scan its headers again for it.
+	ContentType    []byte
+	HasContentType bool
+	// ContentEncodings is how many Content-Encoding field lines the head has: zero for the
+	// usual request, which then has none to list.
+	ContentEncodings int
 }
 
 // Error is a request the parser refuses. Status is the answer; Close says
@@ -203,6 +211,14 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 						break
 					}
 				}
+			}
+		case 12:
+			if !req.HasContentType && foldEq(name, "content-type") {
+				req.ContentType, req.HasContentType = val, true
+			}
+		case 16:
+			if foldEq(name, "content-encoding") {
+				req.ContentEncodings++
 			}
 		case 14:
 			if foldEq(name, "content-length") {

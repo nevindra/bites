@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/reqctx"
 )
 
@@ -89,29 +90,49 @@ func newTimeout(d time.Duration) Middleware {
 		}
 		// The deadline passed first. The handler has returned now.
 		ran := d + time.Duration(a.clk.Now().UnixNano()-dl.at.Load())
-		if st := res.Status(); st >= 200 && st < 400 && !res.stream {
-			// A success is kept: the work is done, and a 503 would make the client retry it
-			// (ADR 0032, design review 2026-12-06 item 22).
-			a.log.Warn("bites: a handler returned a success after its Timeout; the answer was kept because the work is done",
-				"method", req.Method(), "path", req.Path(), "timeout", d, "ran", ran, "status", st, "request_id", req.RequestID())
+		if a.lateKept(req.Method(), req.Path(), req.RequestID(), d, ran, res.Status(), res.stream) {
 			return res, nil
 		}
-		if ran > 2*d {
-			a.log.Warn("bites: a handler returned long after its Timeout",
-				"method", req.Method(), "path", req.Path(), "timeout", d, "ran", ran, "request_id", req.RequestID())
-		}
-		return problemResponse(503, "the request did not finish in time"), nil
+		return problemResponse(503, timeoutDetail), nil
 	})}
 }
 
-// defaultHandlerTimeout gives a typed route that states no Timeout the app's Limits.HandlerTimeout,
-// outermost among the route's middleware so it bounds them and the handler (design review
-// 2026-12-06 item 35). A route with a body gets the time of its body on top, which is its own BodyTimeout:
-// the body is read inside the chain, and a slow upload is the body timeout's to cut, not the
-// handler's. The middleware has no Describe: the 503
-// is not listed on every route of the API document, as the drain's and a Concurrency limit's are
-// not.
-func (a *App) defaultHandlerTimeout(cfg *routeConfig, in *inputPlan) {
+// timeoutDetail is the detail of the 503 a deadline answers.
+const timeoutDetail = "the request did not finish in time"
+
+// lateKept applies the rules of a deadline that passed before the handler returned, to what the
+// route answered (status, and whether it is a stream), and logs what it decided. It reports true
+// when the answer is kept: a success, since the work is done and a 503 would make the client retry
+// it (ADR 0032, design review 2026-12-06 item 22). Anything else is to become the 503, and one that
+// ran more than twice its deadline is logged.
+func (a *App) lateKept(method, path, reqID string, d, ran time.Duration, status int, stream bool) bool {
+	if status >= 200 && status < 400 && !stream {
+		a.log.Warn("bites: a handler returned a success after its Timeout; the answer was kept because the work is done",
+			"method", method, "path", path, "timeout", d, "ran", ran, "status", status, "request_id", reqID)
+		return true
+	}
+	if ran > 2*d {
+		a.log.Warn("bites: a handler returned long after its Timeout",
+			"method", method, "path", path, "timeout", d, "ran", ran, "request_id", reqID)
+	}
+	return false
+}
+
+// defaultHandlerTimeout gives a typed route that states no Timeout the app's Limits.HandlerTimeout
+// (design review 2026-12-06 item 35). A route with a body gets the time of its body on top, which
+// is its own BodyTimeout: the body is read inside the route, and a slow upload is the body
+// timeout's to cut, not the handler's. It bounds the route's middleware, its Providers and the
+// handler, as the outermost of the route's middleware would, and has no Describe: the 503 is not
+// listed on every route of the API document, as the drain's and a Concurrency limit's are not.
+//
+// It is held by the engine and not by a timer of each request (internal/engine/due.go, ADR 0003):
+// the request stores the millisecond it is due at in its context, and one watchdog of the engine,
+// armed for the earliest due time in flight, cancels the context of a request past it. A route
+// with no middleware keeps the path of one. The deadline never fires early; it fires on time, or
+// late by at most dueTick when several pass within dueTick of each other. A deadline longer than
+// the engine counts (engine.DueMaxMillis, about six days) is the exact middleware of Timeout
+// instead.
+func (a *App) defaultHandlerTimeout(rt *route, cfg *routeConfig, in *inputPlan) {
 	if cfg.timeoutSet || cfg.noDefaultTimeout {
 		return
 	}
@@ -119,8 +140,35 @@ func (a *App) defaultHandlerTimeout(cfg *routeConfig, in *inputPlan) {
 	if in.body != nil {
 		d += cfg.bodyTimeout
 	}
+	if ms := (d + time.Millisecond - 1) / time.Millisecond; ms <= engine.DueMaxMillis {
+		rt.due, rt.dueD = uint32(ms), d
+		return
+	}
 	m := newTimeout(d).(timeoutMiddleware).f
 	cfg.mw = append([]Middleware{m}, cfg.mw...)
+}
+
+// dueTick is the least time between two wakes of the engine's watchdog: an eighth of
+// Limits.HandlerTimeout, at most one second and at least a millisecond. A burst of deadlines then
+// costs at most one walk of the connections a dueTick, and one of them fires at most an eighth of
+// HandlerTimeout late, a second for the default 30 s.
+func (a *App) dueTick() time.Duration {
+	return min(time.Second, max(a.limits.HandlerTimeout/8, time.Millisecond))
+}
+
+// endDueDirect ends the default deadline of a route served with no middleware, which has written
+// its answer into the engine's buffer: past the deadline, a success is kept and anything else is
+// replaced by the 503 (lateKept).
+func (a *App) endDueDirect(ex *engine.Exchange, rt *route) {
+	late, ago := ex.EndDue()
+	if !late {
+		return
+	}
+	p := ex.Pending()
+	h := ex.Head()
+	if !a.lateKept(internMethod(h.Method, nil), string(h.Path), ex.RequestID(), rt.dueD, rt.dueD+ago, p.Status(), p.Streaming()) {
+		problem(ex, 503, timeoutDetail)
+	}
 }
 
 // timeoutMiddleware is the Middleware of a Timeout option. It declares the 503 it answers when the deadline

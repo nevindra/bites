@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strings"
+
 	"sync/atomic"
 	"testing"
 	"time"
@@ -493,6 +494,50 @@ type Login struct {
 
 func (l Login) SessionOwner() string { return l.UserID }
 
+func TestASetFromALoadedSessionIsThreeCommandsTheLoadTheRenewScriptAndTheDeleteOfTheOldId(t *testing.T) {
+	t.Parallel()
+	st, c, _ := newStore(t)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}, Store: st})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
+		S    bites.Session[Login]
+		User string `path:"user"`
+	}) (bites.NoContent, error) {
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
+	})
+	browser := bitetest.New(t, app).Fresh()
+	browser.Post("/login/ana", nil).Expect(204)
+	browser.Post("/login/ana", nil).Expect(204) // loads every script, so EVALSHA finds it from here on
+	cmds := &commands{}
+	c.AddHook(cmds)
+	browser.Post("/login/ana", nil).Expect(204)
+	if n := cmds.n.Load(); n != 3 {
+		t.Fatalf("a Set from a loaded session sent %d commands; want 3: the load, the renew script and the delete of the old id (4 before: a save, a second load and the delete)", n)
+	}
+}
+
+func TestARenewFromAnIdRevokedBeforeItWritesNothingAndOneAfterItIsFoundByTheRevoke(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	exp := time.Now().Add(time.Hour)
+	if err := st.SaveOwned(ctx, "old-id", "ana", []byte("x"), exp); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := st.Renew(ctx, "old-id", "new-id", "ana", []byte("y"), exp); err != nil || !kept {
+		t.Fatalf("Renew from a live id = (%v, %v); want kept", kept, err)
+	}
+	if n, err := st.DeleteOwner(ctx, "ana", ""); err != nil || n != 2 {
+		t.Fatalf("DeleteOwner after the renew = (%d, %v); want both ids ended", n, err)
+	}
+	if kept, err := st.Renew(ctx, "new-id", "newer-id", "ana", []byte("z"), exp); err != nil || kept {
+		t.Fatalf("Renew from a revoked id = (%v, %v); want nothing kept", kept, err)
+	}
+	if keys := keysOf(t, c, prefix); len(keys) != 0 {
+		t.Fatalf("keys left after the revoke and a late renew: %q", keys)
+	}
+}
+
 func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
@@ -549,13 +594,14 @@ func (c *commands) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.Pro
 	return func(ctx context.Context, cmds []redis.Cmder) error { c.n.Add(int32(len(cmds))); return next(ctx, cmds) }
 }
 
-func TestEachCallIsOneRoundTripExceptATouchWhichIsTwo(t *testing.T) {
+func TestEachCallIsOneRoundTripRenewIncludedExceptATouchWhichIsTwo(t *testing.T) {
 	t.Parallel()
 	st, c, _ := newStore(t)
 	exp := time.Now().Add(time.Hour)
 	st.SaveOwned(ctx, "warm", "ana", []byte("x"), exp) // the first use may send a script whole
 	st.Touch(ctx, "warm", exp)
 	st.DeleteOwner(ctx, "nobody", "")
+	st.Renew(ctx, "warm", "warm2", "ana", []byte("x"), exp)
 	cmds := &commands{}
 	c.AddHook(cmds)
 	for _, tc := range []struct {
@@ -566,6 +612,7 @@ func TestEachCallIsOneRoundTripExceptATouchWhichIsTwo(t *testing.T) {
 		{"SaveOwned", 1, func() error { return st.SaveOwned(ctx, "a", "ana", []byte("x"), exp) }},
 		{"Save", 1, func() error { return st.Save(ctx, "b", []byte("x"), exp) }},
 		{"Load", 1, func() error { _, _, err := st.Load(ctx, "a"); return err }},
+		{"Renew", 1, func() error { _, err := st.Renew(ctx, "a", "a2", "ana", []byte("y"), exp); return err }},
 		{"Touch", 2, func() error { _, err := st.Touch(ctx, "a", exp); return err }},
 		{"Touch of an id with nothing", 1, func() error { _, err := st.Touch(ctx, "nothing", exp); return err }},
 		{"Delete", 1, func() error { return st.Delete(ctx, "b") }},

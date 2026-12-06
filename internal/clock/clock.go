@@ -41,6 +41,15 @@ func (real) Now() time.Time { return time.Now() }
 
 func (real) AfterFunc(d time.Duration, f func()) Timer { return time.AfterFunc(d, f) }
 
+// Since is how long ago t was on c. On the real clock it is time.Since, which reads only the
+// monotonic clock, about half the cost of Now; t must then be a reading of Now, which carries one.
+func Since(c Clock, t time.Time) time.Duration {
+	if _, ok := c.(real); ok {
+		return time.Since(t)
+	}
+	return c.Now().Sub(t)
+}
+
 // Fake is a clock that moves only when Advance is called. It is safe for concurrent use.
 // A timer set for a duration of zero or less is due at the next Advance (even Advance(0)).
 type Fake struct {

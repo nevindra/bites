@@ -72,10 +72,14 @@ func TestADenialByAPolicyCostsNoMoreThanAForbiddenFromTheHandler(t *testing.T) {
 		t.Skip("the race detector changes allocation counts")
 	}
 	deny := func(context.Context, struct{}) error { return Forbidden("no") }
-	handlerDenies := func(context.Context, struct{}) (string, error) { return "", Forbidden("no") }
+	handlerDenies := func(context.Context, struct {
+		Q string `query:"q"` // text, so the handler's route makes the slab a policy's chain makes
+	}) (string, error) {
+		return "", Forbidden("no")
+	}
 	measure := func(reg func(a *App)) float64 {
 		c := memRigWith(t, nil, reg)
-		return keepAlive(t, c, postWith("/x", "", "{}"), "HTTP/1.1 403 Forbidden")
+		return keepAlive(t, c, postWith("/x?q=a", "", "{}"), "HTTP/1.1 403 Forbidden")
 	}
 	byHandler := measure(func(a *App) { a.Public().Post("/x", handlerDenies) })
 	byPolicy := measure(func(a *App) { a.Require(Allow(deny)).Post("/x", handlerDenies) })

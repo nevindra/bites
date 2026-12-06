@@ -512,7 +512,13 @@ func (fa *fileAnswer) contentType() string {
 // file answer own. For a 304 (notModified) only the headers a cache updates its stored copy with
 // are written (RFC 9110 section 15.4.5).
 func writeFileHeaders(r *engine.Response, h Header, notModified bool, needType *bool) {
-	if len(h) == 0 {
+	switch len(h) {
+	case 0:
+		return
+	case 1: // the usual one: nothing to put in order
+		for n, vs := range h {
+			writeFileHeader(r, n, vs, notModified, needType)
+		}
 		return
 	}
 	names := make([]string, 0, len(h))
@@ -521,23 +527,83 @@ func writeFileHeaders(r *engine.Response, h Header, notModified bool, needType *
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		switch strings.ToLower(n) {
-		case "content-length", "transfer-encoding", "connection", "date", "content-range":
-			continue
-		case "cache-control", "content-location", "expires", "vary", "etag", "last-modified":
-		case "content-type":
-			if notModified {
-				continue
-			}
-			*needType = false
-		default:
-			if notModified {
-				continue
-			}
+		writeFileHeader(r, n, h[n], notModified, needType)
+	}
+}
+
+// Which way a File's Header name is written.
+const (
+	hdrWrite   = iota // an ordinary header: written on a 200 and a 206, not on a 304
+	hdrKeep           // a header a cache updates its stored copy with: written on a 304 too
+	hdrOwned          // the engine and the file answer own it: never written from Header
+	hdrContent        // the Content-Type: written on a 200 and a 206, and it replaces the made one
+)
+
+// fileHeaderClass says how the header called n is written, matched without regard to case and
+// without making a lower-case copy of n.
+func fileHeaderClass(n string) int {
+	switch len(n) {
+	case 4:
+		switch {
+		case foldEq(n, "date"):
+			return hdrOwned
+		case foldEq(n, "etag"), foldEq(n, "vary"):
+			return hdrKeep
 		}
-		for _, v := range h[n] {
-			r.Header(n, v)
+	case 7:
+		if foldEq(n, "expires") {
+			return hdrKeep
 		}
+	case 10:
+		if foldEq(n, "connection") {
+			return hdrOwned
+		}
+	case 12:
+		if foldEq(n, "content-type") {
+			return hdrContent
+		}
+	case 13:
+		switch {
+		case foldEq(n, "content-range"):
+			return hdrOwned
+		case foldEq(n, "cache-control"), foldEq(n, "last-modified"):
+			return hdrKeep
+		}
+	case 14:
+		if foldEq(n, "content-length") {
+			return hdrOwned
+		}
+	case 16:
+		if foldEq(n, "content-location") {
+			return hdrKeep
+		}
+	case 17:
+		if foldEq(n, "transfer-encoding") {
+			return hdrOwned
+		}
+	}
+	return hdrWrite
+}
+
+// writeFileHeader writes one header of a File's Header, unless the engine or the file answer own
+// its name, or this is a 304 and the name is not one a cache updates its copy with.
+func writeFileHeader(r *engine.Response, n string, vs []string, notModified bool, needType *bool) {
+	switch fileHeaderClass(n) {
+	case hdrOwned:
+		return
+	case hdrKeep:
+	case hdrContent:
+		if notModified {
+			return
+		}
+		*needType = false
+	default:
+		if notModified {
+			return
+		}
+	}
+	for _, v := range vs {
+		r.Header(n, v)
 	}
 }
 

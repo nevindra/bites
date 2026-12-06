@@ -5,6 +5,7 @@ func NewWith(db sqlite.DB, o Options) *Store
 method Bound.Delete func(ctx context.Context, id string) error
 method Bound.DeleteOwner func(ctx context.Context, owner, keep string) (int, error)
 method Bound.Load func(ctx context.Context, id string) ([]byte, bool, error)
+method Bound.Renew func(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 method Bound.Save func(ctx context.Context, id string, data []byte, expires time.Time) error
 method Bound.SaveOwned func(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 method Bound.Touch func(ctx context.Context, id string, expires time.Time) (bool, error)
@@ -15,6 +16,7 @@ method Store.Load func(ctx context.Context, id string) ([]byte, bool, error)
 method Store.Migrations func() migrate.Set
 method Store.Name func() string
 method Store.On func(db sqlite.DB) *Bound
+method Store.Renew func(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 method Store.Run func(ctx context.Context) error
 method Store.Save func(ctx context.Context, id string, data []byte, expires time.Time) error
 method Store.SaveOwned func(ctx context.Context, id, owner string, data []byte, expires time.Time) error

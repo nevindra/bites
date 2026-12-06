@@ -89,7 +89,7 @@ type Store struct {
 	running atomic.Bool
 }
 
-type queries struct{ load, save, touch, del, delOwner, sweep, schema string }
+type queries struct{ load, save, renew, touch, del, delOwner, sweep, schema string }
 
 // New returns a Store on db with the default table and sweep; it connects nothing and creates
 // nothing. db is the application's pool, the *pg.Pool of pg.Open, or any DB. New panics, naming
@@ -127,8 +127,14 @@ func newStore(fn string, db DB, o Options) *Store {
 	t := `"` + o.Table + `"`
 	s := &Store{db: db, opt: o, table: t}
 	s.q = queries{
-		load:     `SELECT data FROM ` + t + ` WHERE id_hash = $1 AND expires > $2`,
-		save:     `INSERT INTO ` + t + ` (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4) ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
+		load: `SELECT data FROM ` + t + ` WHERE id_hash = $1 AND expires > $2`,
+		save: `INSERT INTO ` + t + ` (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4) ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
+		// $1 to $4 as save, $5 the old id's hash, $6 now. The old row is read FOR SHARE: a DELETE
+		// that holds its lock makes this wait and then see it gone, and a DELETE that starts after
+		// this commits finds the new row under the owner too.
+		renew: `INSERT INTO ` + t + ` (id_hash, owner, data, expires) SELECT $1::bytea, NULLIF($2::text, ''), $3::bytea, $4::timestamptz
+	WHERE EXISTS (SELECT 1 FROM ` + t + ` WHERE id_hash = $5 AND expires > $6 FOR SHARE)
+	ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
 		touch:    `UPDATE ` + t + ` SET expires = $3 WHERE id_hash = $1 AND expires > $2`,
 		del:      `DELETE FROM ` + t + ` WHERE id_hash = $1`,
 		delOwner: `DELETE FROM ` + t + ` WHERE owner = $1 AND id_hash <> $2`,
@@ -211,7 +217,7 @@ type Bound struct {
 	db DB
 }
 
-// On returns the Store bound to db: Load, Save, SaveOwned, Touch, Delete and DeleteOwner of the
+// On returns the Store bound to db: Load, Save, SaveOwned, Renew, Touch, Delete and DeleteOwner of the
 // result run on db instead of on the pool, so a password change sets the hash and ends the other
 // sessions of the owner in one transaction,
 //
@@ -280,6 +286,24 @@ func (s *Store) saveOwned(ctx context.Context, db DB, id, owner string, data []b
 	return nil
 }
 
+// Renew keeps data for id until expires under owner, as SaveOwned does (an empty owner is Save's
+// NULL), only when old has a row that has not expired on bites.Now(ctx), and says whether it did;
+// it leaves old as it was. It is one INSERT ... SELECT ... WHERE EXISTS that reads the old row FOR
+// SHARE, one round trip, so the framework's Set from a loaded session needs no Load of the old id
+// after the save: a DeleteOwner or Delete of old that committed first, or that held old's lock, is
+// seen and nothing is written. It is what makes the Store a bites.RenewSessionStore.
+func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	return s.renew(ctx, s.db, old, id, owner, data, expires)
+}
+
+func (s *Store) renew(ctx context.Context, db DB, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	tag, err := db.Exec(ctx, s.q.renew, hash(id), owner, data, expires, hash(old), bites.Now(ctx))
+	if err != nil {
+		return false, fmt.Errorf("pgsession: renew: %w", s.unmanaged(err))
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // Touch moves the expiry of id to expires and changes nothing else, owner and data included. It is
 // an UPDATE of the live row, never an insert, so a session that was deleted, swept or has expired on
 // the application's clock stays gone and Touch returns false; the framework calls it to slide a
@@ -340,6 +364,11 @@ func (b *Bound) Save(ctx context.Context, id string, data []byte, expires time.T
 // SaveOwned is Store.SaveOwned on the bound DB.
 func (b *Bound) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
 	return b.s.saveOwned(ctx, b.db, id, owner, data, expires)
+}
+
+// Renew is Store.Renew on the bound DB.
+func (b *Bound) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	return b.s.renew(ctx, b.db, old, id, owner, data, expires)
 }
 
 // Touch is Store.Touch on the bound DB.

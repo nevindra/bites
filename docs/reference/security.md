@@ -280,6 +280,30 @@ Refused by `NewSessions` (after the label `NewSessions[T]:`):
 | `SessionOwner` is declared on `*T` | `SessionOwner is declared on *Login but a Session holds a Login, so it would never be found: declare it on the value receiver, func (Login) SessionOwner() string` |
 | `SessionOwner` is not `func() string` | `Login has a SessionOwner method of type func(x.Login) int; it must be func() string, returning the owner of the session` |
 
+### `RenewSessionStore`
+
+```go
+type RenewSessionStore interface {
+	SessionStore
+	Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (kept bool, err error)
+}
+```
+
+RenewSessionStore is a `SessionStore` that saves a session's new id only while its old id still holds a live session, in one atomic step. It is optional: `NewSessions` looks for it and falls back when the `Store` lacks it.
+
+| A `Set` from a session the request loaded | Store calls after the handler |
+|---|---|
+| with a `RenewSessionStore` | `Renew`, then `Delete` of the old id once the answer carries the cookie: **2** |
+| with any other store | `Save` or `SaveOwned`, `Load` of the old id, then `Delete` of it: **3** |
+
+- `Renew` writes `id` as `SaveOwned` does with `owner`, or as `Save` does when `owner` is empty (a `T` with no `SessionOwner`).
+- It writes only when `old` holds a session not expired on `bites.Now(ctx)`. Otherwise it writes nothing and returns `false`, and the `Set` is the same 401 as on any store.
+- A delete of `old` (`RevokeOwner`, a `Clear`, a `Set` elsewhere) is either seen by `Renew`, or comes after it and, for an owned session, finds `id` under the owner too.
+- It leaves `old` as it was: the framework deletes it once the answer carries the new cookie.
+- A `Set` after `RevokeOthers` in the same request, and a `Set` on a new session, call `SaveOwned` or `Save`: there is no old id to look at.
+
+`pgsession`, `redissession` and `sqlitesession` implement it. `bitetest.TestSessionStore` and `TestOwnerSessionStore` hold a store that implements it to it, and skip those subtests, saying so, for one that does not.
+
 Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
 
 ### `Sessions.RevokeOwner`

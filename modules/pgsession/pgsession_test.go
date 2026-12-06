@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -455,6 +456,84 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	}
 	if me(budi) != "budi" {
 		t.Fatal("another owner was signed out")
+	}
+}
+
+// countingDB is a DB that counts the statements sent through it, each a round trip.
+type countingDB struct {
+	pgsession.DB
+	n atomic.Int32
+}
+
+func (d *countingDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	d.n.Add(1)
+	return d.DB.Exec(ctx, sql, args...)
+}
+
+func (d *countingDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	d.n.Add(1)
+	return d.DB.QueryRow(ctx, sql, args...)
+}
+
+func TestASetFromALoadedSessionIsThreeStatementsTheLoadTheRenewAndTheDeleteOfTheOldId(t *testing.T) {
+	t.Parallel()
+	_, pool := newStore(t, pgsession.Options{})
+	db := &countingDB{DB: pool}
+	st := pgsession.New(db)
+	app := bites.New(bites.Options{Logger: quiet})
+	bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
+		S    bites.Session[Login]
+		User string `path:"user"`
+	}) (bites.NoContent, error) {
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
+	})
+	browser := bitetest.New(t, app).Fresh()
+	browser.Post("/login/ana", nil).Expect(204)
+	if n := db.n.Swap(0); n != 1 {
+		t.Fatalf("a sign-in with no session made %d statements; want the one save", n)
+	}
+	browser.Post("/login/ana", nil).Expect(204)
+	if n := db.n.Load(); n != 3 {
+		t.Fatalf("a Set from a loaded session made %d statements; want 3: the load, the renew and the delete of the old id (4 with a save and a second load)", n)
+	}
+	if n := count(t, pool, "bites_sessions"); n != 1 {
+		t.Fatalf("%d rows after the renew; want only the new one", n)
+	}
+}
+
+func TestARenewWaitingOnARevokeThatHoldsTheOldRowSeesItGoneAndWritesNothing(t *testing.T) {
+	t.Parallel()
+	st, pool := newStore(t, pgsession.Options{})
+	if err := st.SaveOwned(ctx, "old-id", "ana", []byte("x"), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if n, err := st.On(tx).DeleteOwner(ctx, "ana", ""); err != nil || n != 1 {
+		t.Fatalf("DeleteOwner = (%d, %v); want 1", n, err)
+	}
+	kept := make(chan bool, 1)
+	go func() {
+		k, err := st.Renew(ctx, "old-id", "new-id", "ana", []byte("y"), time.Now().Add(time.Hour))
+		if err != nil {
+			t.Error(err)
+		}
+		kept <- k
+	}()
+	time.Sleep(100 * time.Millisecond) // the Renew's snapshot still holds the old row, and it waits on its lock
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if <-kept {
+		t.Fatal("a Renew that waited on the revoke of its old id kept the new one")
+	}
+	if n := count(t, pool, "bites_sessions"); n != 0 {
+		t.Fatalf("%d rows after the revoke and the Renew; want none", n)
 	}
 }
 

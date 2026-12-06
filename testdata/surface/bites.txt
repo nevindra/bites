@@ -33,6 +33,7 @@ const SealMaxLen
 const Strict
 embeds HasStatus error
 embeds OwnerSessionStore SessionStore
+embeds RenewSessionStore SessionStore
 field Accepted.Body T
 field Accepted.Cookies []SetCookie
 field Accepted.ETag ETag
@@ -511,6 +512,7 @@ method Readier.Ready func() bool
 method RegistrationError.Error func() string
 method RegistrationErrors.Error func() string
 method RegistrationErrors.Unwrap func() []error
+method RenewSessionStore.Renew func(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (kept bool, err error)
 method Request.AddLogAttrs func(attrs ...slog.Attr)
 method Request.AppendLogAttrs func(dst []slog.Attr) []slog.Attr
 method Request.ClientAddr func() netip.Addr
@@ -687,6 +689,7 @@ type Redirect struct
 type RedirectPermanent struct
 type RegistrationError struct
 type RegistrationErrors []*RegistrationError
+type RenewSessionStore interface
 type Request struct
 type RequestIDOptions struct
 type Response struct

@@ -46,7 +46,7 @@ type jwks struct {
 	maxSize    int64
 	now        func() time.Time
 
-	fetchMu sync.Mutex // one fetch at a time; held across the request
+	fetchMu sync.Mutex // one fetch at a time; held across the request, by a background refresh too
 
 	mu        sync.RWMutex
 	haveSet   bool
@@ -59,7 +59,9 @@ type jwks struct {
 }
 
 // JWKS returns a KeySource that fetches a JSON Web Key Set (RFC 7517) from url. The first lookup
-// fetches; lookups are safe for concurrent use and one fetch serves all that wait for it. A kid
+// fetches; lookups are safe for concurrent use and one fetch serves all that wait for it. A set
+// older than MaxAge that holds the kid is used at once and refreshed once in the background (a
+// failure is logged at Warn and the old set stays), so no lookup waits for the endpoint. A kid
 // the cached set does not hold causes a fetch only when the last attempt is older than
 // MinRefresh, so a client sending random kids causes at most one fetch per MinRefresh. A failed
 // fetch keeps the old set. A lookup whose own fetch failed, or that follows a failed first fetch
@@ -134,8 +136,17 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 	j.mu.RLock()
 	k, ok := pick(j.keys, j.byID, kid)
 	fresh := j.haveSet && now.Sub(j.fetchedAt) < j.maxAge
+	canFetch := !j.attempted || now.Sub(j.attempt) >= j.minRefresh
 	j.mu.RUnlock()
 	if ok && fresh {
+		return k, nil
+	}
+	if ok {
+		// The set is stale but holds the kid: answer with it now and refresh once in the
+		// background, so no lookup waits for the endpoint.
+		if canFetch {
+			j.refreshInBackground(ctx, now)
+		}
 		return k, nil
 	}
 
@@ -146,7 +157,7 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 	k, ok = pick(j.keys, j.byID, kid)
 	haveSet := j.haveSet
 	fresh = haveSet && now.Sub(j.fetchedAt) < j.maxAge
-	canFetch := !j.attempted || now.Sub(j.attempt) >= j.minRefresh
+	canFetch = !j.attempted || now.Sub(j.attempt) >= j.minRefresh
 	lastErr := j.lastErr
 	j.mu.RUnlock()
 	if ok && fresh {
@@ -163,16 +174,52 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 		}
 	}
 
-	keys, err := j.fetch(ctx)
-	j.mu.Lock()
-	j.attempted, j.attempt = true, now
-	if err != nil {
-		j.lastErr = err
-		j.mu.Unlock()
+	if err := j.fetchAndStore(ctx, now); err != nil {
 		if ok {
 			return k, nil
 		}
 		return Key{}, err
+	}
+	j.mu.RLock()
+	k, ok = pick(j.keys, j.byID, kid)
+	j.mu.RUnlock()
+	if !ok {
+		return Key{}, ErrUnknownKey
+	}
+	return k, nil
+}
+
+// refreshTimeout bounds a background refresh whatever the client's own timeout is.
+const refreshTimeout = 10 * time.Second
+
+// refreshInBackground fetches the set once, on a goroutine of its own, unless a fetch is already
+// running. A failure keeps the old set, is remembered as the last error and is logged at Warn
+// with the logger of the request that started it.
+func (j *jwks) refreshInBackground(ctx context.Context, now time.Time) {
+	if !j.fetchMu.TryLock() {
+		return
+	}
+	log := bites.Logger(ctx)
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	go func() {
+		defer j.fetchMu.Unlock()
+		defer cancel()
+		if err := j.fetchAndStore(bg, now); err != nil {
+			log.Warn("jwt: refreshing the key set failed, the cached set is still used", "url", j.url, "error", err)
+		}
+	}()
+}
+
+// fetchAndStore fetches the set and replaces the cached one; the caller holds fetchMu. A failed
+// fetch keeps the old set and is remembered in lastErr.
+func (j *jwks) fetchAndStore(ctx context.Context, now time.Time) error {
+	keys, err := j.fetch(ctx)
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.attempted, j.attempt = true, now
+	if err != nil {
+		j.lastErr = err
+		return err
 	}
 	j.lastErr = nil
 	j.haveSet, j.fetchedAt = true, now
@@ -183,12 +230,7 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 			j.byID[nk.id] = nk
 		}
 	}
-	k, ok = pick(j.keys, j.byID, kid)
-	j.mu.Unlock()
-	if !ok {
-		return Key{}, ErrUnknownKey
-	}
-	return k, nil
+	return nil
 }
 
 func (j *jwks) fetch(ctx context.Context) ([]Key, error) {

@@ -487,3 +487,20 @@ func BenchmarkParseHead(b *testing.B) {
 		}
 	}
 }
+
+func TestTheHeadRecordsItsFirstContentTypeAndCountsItsContentEncodings(t *testing.T) {
+	req, _, err := parse(t, "POST /a HTTP/1.1\r\n"+okHost+"cOnTeNt-TyPe: application/json; charset=utf-8\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\ncontent-encoding: br\r\nContent-Length: 0\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !req.HasContentType || string(req.ContentType) != "application/json; charset=utf-8" {
+		t.Fatalf("content type = %q (has %v), want the first line's value", req.ContentType, req.HasContentType)
+	}
+	if req.ContentEncodings != 2 {
+		t.Fatalf("content encodings = %d, want 2", req.ContentEncodings)
+	}
+	req, _, err = parse(t, "POST /a HTTP/1.1\r\n"+okHost+"Content-Type:\r\n\r\n")
+	if err != nil || !req.HasContentType || len(req.ContentType) != 0 || req.ContentEncodings != 0 {
+		t.Fatalf("an empty Content-Type is present with no value, and no encodings: %+v %v", req, err)
+	}
+}

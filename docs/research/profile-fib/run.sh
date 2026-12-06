@@ -13,7 +13,7 @@ OUT=${OUT:-$HERE/out}   # where the per-run numbers go; another directory keeps 
 mkdir -p "$BIN" "$PROF" "$OUT"
 
 if [[ ${SKIP_BUILD:-0} != 1 ]]; then
-  (cd "$HERE" && for s in nilogo fib; do go build -trimpath -o "$BIN/$s" ./servers/$s || exit 1; done) || exit 1
+  (cd "$HERE" && for s in nilogo fib; do GOWORK=off go build -trimpath -o "$BIN/$s" ./servers/$s || exit 1; done) || exit 1
   (cd "$HERE/../../../bench" && go build -trimpath -ldflags "-s -w" -o "$BIN/client" ./client) || exit 1
 fi
 

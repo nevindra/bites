@@ -527,12 +527,10 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params, misd
 		defer r.release()
 	}
 	r.ex, r.rt = ex, rt
-	start := 0
 	if rt != nil {
 		r.ps.N = ps.N // only the wildcards the match filled, not the whole array
 		copy(r.ps.Names[:ps.N], ps.Names[:ps.N])
 		copy(r.ps.Values[:ps.N], ps.Values[:ps.N])
-		start = len(a.mw) + 1
 	}
 	// The Input reads its header, cookie and plain path and query values out of the copy of the
 	// head (Slab.Alias), so the slab needs room only for what is decoded: at most the target, and
@@ -543,12 +541,15 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params, misd
 	// Room for what the first-party middleware of this chain write into the slab, counted at
 	// Registration (slabRoom): nothing for a chain without RequestID or a limit.Rate, since every
 	// byte a request allocates brings the next collection nearer (ADR 0003).
-	// buildRequest copies the head into the slab, which a route outside the chain does not: the
-	// room that copy takes is added back for a request with a body, so the body that came with the
-	// head, and the text a multipart form or a JSON string copies out of one, cost no allocation of
-	// their own (ADR 0003).
-	if h := ex.Head(); h.ContentLength > 0 || h.Chunked {
+	// buildRequest copies the head into the slab, which a route outside the chain does not, and
+	// takes the room a route outside the chain decodes into: for a request with a body, room is
+	// added back for the text a multipart form or a JSON string with escapes copies out of the
+	// body, so it costs no allocation of its own (ADR 0003). That text is never longer than the
+	// body, so a body shorter than the head adds its own length, not the head's.
+	if h := ex.Head(); h.Chunked {
 		ex.AddSlab(ex.HeadLen())
+	} else if h.ContentLength > 0 {
+		ex.AddSlab(int(min(h.ContentLength, int64(ex.HeadLen()))))
 	}
 	room := a.room
 	if rt != nil {
@@ -570,7 +571,11 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params, misd
 		problem(ex, 421, misdirected)
 		return
 	}
-	r.finish(r.step(ctx, start))
+	if rt != nil {
+		r.finish(r.routeLayers(ctx))
+		return
+	}
+	r.finish(r.step(ctx, 0))
 }
 
 // slabRoom is the room in a request's slab that the middleware among mw declared they write
@@ -633,11 +638,30 @@ func (r *chainRun) dispatch(ctx context.Context) Response {
 	}
 	r.rt = rt
 	r.ex.Context().SetOrigin(rt.originFor(r.req.method))
+	return r.routeLayers(ctx)
+}
+
+// routeLayers runs the matched route's middleware and the route, under the route's default
+// handler deadline when it has one (timeout.go): the deadline bounds them all, as the outermost
+// of the route's middleware would.
+func (r *chainRun) routeLayers(ctx context.Context) Response {
+	rt := r.rt
+	if rt.due != 0 {
+		r.ex.SetDue(rt.due)
+	}
+	var res Response
 	if len(rt.mw) == 0 {
 		rt.serve(r.a, r.ex, &r.ps, ctx, &r.req)
-		return r.capture()
+		res = r.capture()
+	} else {
+		res = r.step(ctx, len(r.a.mw)+1)
 	}
-	return r.step(ctx, len(r.a.mw)+1)
+	if rt.due != 0 {
+		if late, ago := r.ex.EndDue(); late && !r.a.lateKept(r.req.method, r.req.path, r.req.RequestID(), rt.dueD, rt.dueD+ago, res.Status(), res.stream) {
+			return problemResponse(503, timeoutDetail)
+		}
+	}
+	return res
 }
 
 // capture turns what the engine's buffer holds into the Response value.

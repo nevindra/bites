@@ -117,6 +117,14 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 
 SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id` had. It is one script that writes the session and adds it to its owner's set, and the session's key gets a TTL of `expires` minus `bites.Now(ctx)`, rounded up to a millisecond. An `expires` that is not after now keeps nothing and deletes what `id` had. An empty owner is kept as none: the session is kept and `DeleteOwner` never finds it.
 
+### `redissession.Store.Renew`
+
+```go
+func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
+```
+
+Renew keeps `data` for `id` until `expires` under `owner`, as `SaveOwned` does, only when `old` holds a session that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one script, which Redis runs without running another, given the old id's key beside the new one's (both under the Store's prefix, so on one shard): a `Delete` or `DeleteOwner` of `old` before it is seen and nothing is written, and one after it finds `id` in the owner's set. It makes the Store a [`bites.RenewSessionStore`](./security.md#renewsessionstore), so the framework's `Set` from a loaded session is three commands (the load, the script and the `DEL` of the old id) where it was four.
+
 ### `redissession.Store.Touch`
 
 ```go

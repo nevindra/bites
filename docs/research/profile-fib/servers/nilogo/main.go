@@ -17,12 +17,10 @@ import (
 )
 
 type postIn struct {
-	Path  struct{ ID int64 }
-	Query struct {
-		Expand nilogo.Opt[bool]
-		Page   int
-	}
-	Body struct {
+	ID     int64            `path:"id"`
+	Expand nilogo.Opt[bool] `query:"expand"`
+	Page   int              `query:"page"`
+	Body   struct {
 		Name  string
 		Email string
 		Age   int
@@ -30,26 +28,27 @@ type postIn struct {
 }
 
 type getIn struct {
-	Path struct{ ID int64 }
+	ID int64 `path:"id"`
 }
 
 func main() {
 	flag.Parse()
 	common.StartStats()
 	prof.Start()
-	app := nilogo.New(nilogo.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Post("/users/{id}", func(_ context.Context, in postIn) (common.Created, error) {
-		return common.Created{ID: in.Path.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Query.Page}, nil
+	app := nilogo.New(nilogo.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	public := app.Public()
+	public.Post("/users/{id}", func(_ context.Context, in postIn) (common.Created, error) {
+		return common.Created{ID: in.ID, Name: in.Body.Name, Email: in.Body.Email, Age: in.Body.Age, Page: in.Page}, nil
 	})
-	app.Get("/users/{id}", func(_ context.Context, in getIn) (common.User, error) {
-		return common.User{ID: in.Path.ID, Name: "ada", Email: "ada@example.dev", Age: 36}, nil
+	public.Get("/users/{id}", func(_ context.Context, in getIn) (common.User, error) {
+		return common.User{ID: in.ID, Name: "ada", Email: "ada@example.dev", Age: 36}, nil
 	})
 	// GET /block: a handler that waits 10 ms (the block experiment).
-	app.Get("/block", func(_ context.Context, _ struct{}) (common.Blocked, error) {
+	public.Get("/block", func(_ context.Context, _ struct{}) (common.Blocked, error) {
 		time.Sleep(common.BlockDelay)
 		return common.Blocked{OK: true}, nil
 	})
-	if err := app.Listen(*common.Addr); err != nil {
+	if err := app.ListenAndServe(context.Background(), *common.Addr); err != nil {
 		panic(err)
 	}
 }

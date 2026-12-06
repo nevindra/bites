@@ -153,6 +153,24 @@ type OwnerSessionStore interface {
 	DeleteOwner(ctx context.Context, owner, keep string) (int, error)
 }
 
+// RenewSessionStore is a SessionStore that saves a session's new id only while its old id still
+// holds a live session, in one atomic step: a Set from a session the request loaded is then one
+// round trip and the delete of the old id, where a store without it saves the new id, loads the
+// old one to see whether the session ended while the request ran, and deletes the new row when it
+// did. A store need not implement it; the framework looks for it and falls back to that sequence.
+type RenewSessionStore interface {
+	SessionStore
+	// Renew keeps data for id until expires, as SaveOwned does with owner (as Save does when owner
+	// is empty, for a session type that states no owner), only when old holds a session that has
+	// not expired on bites.Now(ctx), and says whether it did. When old has nothing it writes
+	// nothing and returns false: the session ended (Sessions.RevokeOwner, a Clear or a Set
+	// elsewhere) since the request loaded it. The look at old and the write of id are one step for
+	// every instance: a delete of old is either seen, or comes after the write and, for an owned
+	// session, finds id under the owner too. It leaves old as it was: the framework deletes it once
+	// the answer carries the new cookie. An error is the store failing.
+	Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (kept bool, err error)
+}
+
 // Sessions is the sessions of type T an app keeps (ADR 0056). Make one with NewSessions, which
 // registers the Providers a handler reads the session through, and keep it for what a handler is
 // not in: Sessions.RevokeOwner, and bitetest.ActingAs.
@@ -168,6 +186,7 @@ type Sessions[T any] struct {
 	attrs  int       // the length of the Set-Cookie value of an empty session cookie
 	store  SessionStore
 	ostore OwnerSessionStore // store, when T states an owner; nil otherwise
+	rstore RenewSessionStore // store, when it renews in one step; nil otherwise
 	socks  SocketCloser      // SessionOptions.Sockets, closed by RevokeOwner; nil for none
 	owner  func(T) string    // T's SessionOwner, nil when T states none
 	slide  time.Duration     // SessionOptions.RefreshAfter; zero for none
@@ -427,6 +446,7 @@ func NewSessions[T any](app *App, o SessionOptions) *Sessions[T] {
 		refuseMiddleware(fn, "Keys is empty: give at least one Key of 32 random bytes (crypto/rand), kept outside the source")
 	}
 	s := &Sessions[T]{a: app, store: o.Store, label: fn}
+	s.rstore, _ = o.Store.(RenewSessionStore)
 	if o.Store != nil {
 		app.uses(o.Store, fn+": Store", where)
 	}
@@ -674,7 +694,7 @@ func (s *Sessions[T]) refresh(ctx context.Context, req Request, st *sessionState
 	var err error
 	now := s.a.clk.Now()
 	if s.store == nil {
-		c, _, _, err = s.save(ctx, now, "", st.val, false, st.since)
+		c, _, _, _, err = s.save(ctx, now, "", st.val, false, st.since, false)
 	} else {
 		var found bool
 		expires := now.Add(s.maxAge)
@@ -748,7 +768,13 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 	}
 	switch st.op {
 	case opSet:
-		c, id, old, err := s.save(ctx, s.a.clk.Now(), st.id, st.val, true, time.Time{})
+		// The id the request loaded must still hold the session, unless RevokeOthers ended it on
+		// purpose: a RenewSessionStore checks it in the step that saves the new id.
+		check := st.id != "" && !st.revokedOwn
+		c, id, old, checked, err := s.save(ctx, s.a.clk.Now(), st.id, st.val, true, time.Time{}, check)
+		if errors.Is(err, errSessionEnded) {
+			return "", nil, s.ended()
+		}
 		if err != nil {
 			return "", nil, err
 		}
@@ -756,7 +782,7 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 		if err != nil || s.store == nil {
 			return text, nil, err
 		}
-		if old != "" && !st.revokedOwn {
+		if check && !checked {
 			// The new row is in. If the id the request loaded is gone, the session was ended since
 			// (RevokeOwner, a Clear or a Set elsewhere), and saving the Set would bring it back:
 			// look after the insert, so an end that came before it is seen here and one that comes
@@ -771,7 +797,7 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 			if lerr != nil {
 				return "", nil, lerr
 			}
-			return "", nil, &StatusError{Status: 401, Message: s.label + ": the session ended while this request ran (it was signed out or revoked), so the Set was not kept: sign in again"}
+			return "", nil, s.ended()
 		}
 		return text, s.settle(ctx, id, old), nil
 	case opClear:
@@ -787,6 +813,11 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 		return text, nil, err
 	}
 	return "", nil, nil
+}
+
+// ended is the 401 of a Set from a session that ended while the request ran.
+func (s *Sessions[T]) ended() error {
+	return &StatusError{Status: 401, Message: s.label + ": the session ended while this request ran (it was signed out or revoked), so the Set was not kept: sign in again"}
 }
 
 // settle is told, as the answer's head is completed, whether the new cookie of a Set went into it.
@@ -874,14 +905,17 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 
 // save seals v into the session's cookie at now, and with a Store keeps it there under id, or
 // under a new id when id is empty or renew is true. It returns the id kept and, when renew made a
-// new one, the old id, which the caller deletes (Sessions.settle).
-func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, renew bool, since time.Time) (SetCookie, string, string, error) {
+// new one, the old id, which the caller deletes (Sessions.settle). With check, the old id must still
+// hold a live session: a RenewSessionStore saves the new id only then, in one step, and save says
+// so with checked true, or returns errSessionEnded having written nothing; with any other store
+// checked is false and the caller looks itself.
+func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, renew bool, since time.Time, check bool) (c SetCookie, newID, old string, checked bool, err error) {
 	if since.IsZero() {
 		since = now // a Set starts the session's lifetime
 	}
 	data, err := jsonv2.Marshal(v)
 	if err != nil {
-		return SetCookie{}, "", "", fmt.Errorf("bites: the session value cannot be encoded: %w", err)
+		return SetCookie{}, "", "", false, fmt.Errorf("bites: the session value cannot be encoded: %w", err)
 	}
 	expires := now.Add(ss.maxAge)
 	var plain []byte
@@ -901,21 +935,35 @@ func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, 
 			id = base64.RawURLEncoding.EncodeToString(raw)
 		}
 		raw, _ := base64.RawURLEncoding.DecodeString(id)
+		owner := ""
 		if ss.owner != nil {
-			err = ss.ostore.SaveOwned(ctx, id, ss.owner(v), data, expires)
-		} else {
+			owner = ss.owner(v)
+		}
+		switch {
+		case check && old != "" && ss.rstore != nil:
+			var kept bool
+			if kept, err = ss.rstore.Renew(ctx, old, id, owner, data, expires); err == nil && !kept {
+				return SetCookie{}, "", "", false, errSessionEnded
+			}
+			checked = true
+		case ss.owner != nil:
+			err = ss.ostore.SaveOwned(ctx, id, owner, data, expires)
+		default:
 			err = ss.store.Save(ctx, id, data, expires)
 		}
 		if err != nil {
-			return SetCookie{}, "", "", err
+			return SetCookie{}, "", "", false, err
 		}
 		plain = sealPlain(modeStore, now, since, raw)
 		c, err := ss.cookieFor(plain, now)
-		return c, id, old, err
+		return c, id, old, checked, err
 	}
-	c, err := ss.cookieFor(plain, now)
-	return c, "", "", err
+	c, err = ss.cookieFor(plain, now)
+	return c, "", "", false, err
 }
+
+// errSessionEnded is save's answer when a RenewSessionStore found the id the request loaded gone.
+var errSessionEnded = errors.New("bites: the session ended while the request ran")
 
 // cookieFor seals plain into the session cookie, refusing one over what a browser keeps.
 func (ss *Sessions[T]) cookieFor(plain []byte, now time.Time) (SetCookie, error) {
@@ -1056,6 +1104,6 @@ func (s *Sessions[T]) issue(a *App, v any) (SetCookie, error) {
 		return SetCookie{}, fmt.Errorf("bites: the session value is a %T, and these Sessions keep a %T", v, zero)
 	}
 	ctx := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
-	c, _, _, err := s.save(ctx, a.clk.Now(), "", t, false, time.Time{})
+	c, _, _, _, err := s.save(ctx, a.clk.Now(), "", t, false, time.Time{}, false)
 	return c, err
 }

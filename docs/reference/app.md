@@ -1146,7 +1146,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `MaxConns` | 90% of the process's file descriptor limit | not accepted: the engine stops calling accept |
 | `MaxDepth` | 64 levels of JSON nesting | 400 |
 | `HandshakeTimeout` | 10 s, from accept to the end of a TLS handshake | connection closed |
-| `HandlerTimeout` | 30 s, how long a typed route's handler may run when the route states no `Timeout`; a route that reads its own body (`BodyReader`, `Upload`) gets its `BodyTimeout` on top | context cancelled with `context.DeadlineExceeded`; an error or nothing returned after it is a 503, a success is kept and logged |
+| `HandlerTimeout` | 30 s, how long a typed route's handler may run when the route states no `Timeout`; a route that reads its own body (`BodyReader`, `Upload`) gets its `BodyTimeout` on top | context cancelled with `context.DeadlineExceeded`, never early and on time, or at most an eighth of it late when several pass close together; an error or nothing returned after it is a 503, a success is kept and logged |
 | `MaxMessage` | 64 KiB, one WebSocket message reassembled | socket closed with `CloseMessageTooBig` (1009) |
 | `MessageTimeout` | 30 s, to finish a message that did not arrive whole | socket closed with `ClosePolicyViolation` (1008) |
 | `ReassemblyBudget` | 64 MiB, all WebSockets together | the socket that would pass it is closed with `CloseTryAgainLater` (1013) |

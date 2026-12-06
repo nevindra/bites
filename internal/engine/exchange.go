@@ -236,6 +236,11 @@ func (ex *Exchange) Slab() *wire.Slab {
 	return &ex.slab
 }
 
+// SlabIfUsed is the slab without making its buffer: a zero Slab, which allocates on its own for
+// any text that is copied into it. A route whose Input keeps no text decodes with it and saves
+// the buffer's allocation. A later call of Slab still makes the buffer, with what is left to it.
+func (ex *Exchange) SlabIfUsed() *wire.Slab { return &ex.slab }
+
 // AddSlab makes the slab n bytes larger, for a request whose route copies the head into it
 // (ADR 0022). It has an effect only before the first call of Slab; afterwards the copy falls
 // back to allocations of its own, which is correct and costs more.

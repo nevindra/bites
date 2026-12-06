@@ -22,6 +22,7 @@ import (
 
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
+	"github.com/nevindra/bites/internal/router"
 )
 
 // The allocation budget of ADR 0003, one test a row, through the engine path of ADR 0027 (the
@@ -205,7 +206,7 @@ func TestATypedJSONPOSTWithPathQueryAndBodyAndAJSONAnswerAllocatesTwice(t *testi
 	}
 }
 
-func TestATypedGETWithNoBodyAllocatesTwice(t *testing.T) {
+func TestATypedGETWhoseInputHoldsNoTextAllocatesOnce(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
@@ -213,9 +214,26 @@ func TestATypedGETWithNoBodyAllocatesTwice(t *testing.T) {
 		a.Public().Get("/users/{id}", func(_ context.Context, in GetPlain) (budgetOut, error) { return budgetOut{ID: in.ID}, nil })
 	})
 	got := keepAlive(t, c, []byte("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
-	if got != 2 {
-		t.Fatalf("allocs/request = %v, want exactly 2", got)
+	if got != 1 {
+		t.Fatalf("allocs/request = %v, want exactly 1 (ADR 0003: the context; a number is parsed where it lies and the slab is never made)", got)
 	}
+}
+
+func TestATypedGETWithAStringPathParamStillAllocatesTwice(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	c := memRig(t, func(a *App) {
+		a.Public().Get("/users/{name}", func(_ context.Context, in GetNamed) (budgetOut, error) { return budgetOut{}, nil })
+	})
+	got := keepAlive(t, c, []byte("GET /users/ada HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
+	if got != 2 {
+		t.Fatalf("allocs/request = %v, want exactly 2 (the slab holds the string, and the context)", got)
+	}
+}
+
+type GetNamed struct {
+	Name string `path:"name"`
 }
 
 type GetPlain struct {
@@ -561,8 +579,14 @@ func TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest(t *testing.T)
 	// megabyte the collector's frequency follows the bytes a request allocates; that is what the
 	// p99 of a route behind middleware paid for the 80 bytes it reserved for RequestID and a
 	// RateLimiter whether they were there or not (docs/research/middleware-p99/ at 4d6702c).
+	//
+	// The chain's own copy of the head (ADR 0022) takes the slab room a route with no middleware
+	// decodes into, so a request with a body gets room back for the text a JSON string with escapes
+	// copies out of the body, at most the body's length (serveChain). That, rounded to its size
+	// class, is the most a chain may add; a middleware that writes nothing adds nothing on top.
 	target := "/users/42?expand=true&page=3"
 	base := keepAliveBytes(t, memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }), post(target, typedBody))
+	base += float64(len(typedBody))
 	for _, tc := range []struct {
 		name string
 		reg  func(a *App)
@@ -575,9 +599,9 @@ func TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest(t *testing.T)
 		{"an Observer and no middleware", func(a *App) { WithObserver(&noopObserver{})(a); a.Public().Post("/users/{id}", budgetHandler) }},
 	} {
 		got := keepAliveBytes(t, memRig(t, tc.reg), post(target, typedBody))
-		t.Logf("%s: %.0f bytes a request, %.0f with no middleware", tc.name, got, base)
+		t.Logf("%s: %.0f bytes a request, %.0f with no middleware and the body's room", tc.name, got, base)
 		if got > base+8 {
-			t.Errorf("%s: %.0f bytes a request, %.0f without middleware: a middleware that writes nothing in the slab must reserve nothing in it (slabRoom)", tc.name, got, base)
+			t.Errorf("%s: %.0f bytes a request, %.0f without middleware with the body's room: a middleware that writes nothing in the slab must reserve nothing in it (slabRoom)", tc.name, got, base)
 		}
 	}
 }
@@ -878,8 +902,8 @@ func TestAStreamAllocatesTwiceMoreThanARequestAndAnEventAllocatesNothing(t *test
 		per[i] = streamAllocs(c)
 	}
 	t.Logf("allocations per Events[string] request with 0, 1 and 100 events: %v, %v, %v", per[0], per[1], per[2])
-	if per[0] != 4 {
-		t.Errorf("an Events[string] stream of no events allocates %v a request, want 4 (the slab, the context, the writer, the runner with its buffer)", per[0])
+	if per[0] != 3 {
+		t.Errorf("an Events[string] stream of no events allocates %v a request, want 3 (the context, the writer, the runner with its buffer; the Input holds no text, so no slab)", per[0])
 	}
 	if per[1] != per[0] || per[2] != per[0] {
 		t.Errorf("an event allocates: %v, %v, %v for 0, 1 and 100 events; want the same", per[0], per[1], per[2])
@@ -918,8 +942,8 @@ func TestAnEventsStreamOfAStructAllocatesWhatOneOfStringsDoesAndATypedEventAlloc
 		per[i] = streamAllocs(c)
 	}
 	t.Logf("allocations per Events request with 0, 1 and 100 events: %v, %v, %v", per[0], per[1], per[2])
-	if per[0] != 4 {
-		t.Errorf("an Events stream of no events allocates %v a request, want 4 (the slab, the context, the writer, the runner with its buffer)", per[0])
+	if per[0] != 3 {
+		t.Errorf("an Events stream of no events allocates %v a request, want 3 (the context, the writer, the runner with its buffer; the Input holds no text, so no slab)", per[0])
 	}
 	if per[1] != per[0] || per[2] != per[0] {
 		t.Errorf("a typed event allocates: %v, %v, %v for 0, 1 and 100 events; want the same", per[0], per[1], per[2])
@@ -1396,6 +1420,32 @@ func TestAFileAnswerAllocatesWhatTheStatTheOpenAndTheStreamNeed(t *testing.T) {
 	}
 }
 
+func TestAFileWithOneHeaderEntryStaysWithinTheCeilingOfAFileAnswer(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	os.WriteFile(filepath.Join(root.Name(), "f.txt"), []byte("0123456789"), 0o644)
+	c := memRig(t, func(a *App) {
+		a.Public().Get("/one", func(context.Context, struct{}) (File, error) {
+			f := FileRoot(root, "f.txt")
+			f.Header = Header{"X-Kind": {"text"}}
+			return f, nil
+		})
+	})
+	got := keepAlive(t, c, []byte("GET /one HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
+	t.Logf("allocations per request, a File of 10 bytes with one Header entry: %v", got)
+	// The entry's name is not copied into a slice to be sorted (17 before), so the ceiling of a
+	// File without one holds for it too.
+	if got > 16 {
+		t.Errorf("allocs/request = %v, want at most 16", got)
+	}
+}
+
 func TestAConditionalOrRangeFileAnswerCostsNoMoreThanTheWholeFile(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
@@ -1473,7 +1523,7 @@ var gzipList = func() []budgetOut {
 	return l
 }()
 
-func TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompressedOrNot(t *testing.T) {
+func TestATypedJSONAnswerOf4KiBAllocatesOnceWithGzipOffAndWithItOnWhetherCompressedOrNot(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
@@ -1513,8 +1563,8 @@ func TestATypedJSONAnswerOf4KiBAllocatesTwiceWithGzipOffAndWithItOnWhetherCompre
 		req := []byte("GET /list/" + strconv.Itoa(n) + " HTTP/1.1\r\nHost: x\r\n" + tc.header + "\r\n")
 		got := keepAlive(t, c, req, "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations", tc.name, got)
-		if got != 2 {
-			t.Errorf("%s: allocs/request = %v, want exactly 2 (ADR 0003, ADR 0031)", tc.name, got)
+		if got != 1 {
+			t.Errorf("%s: allocs/request = %v, want exactly 1 (ADR 0003, ADR 0031: the Input holds no text, so the context alone)", tc.name, got)
 		}
 		c.Close()
 		app.close()
@@ -1554,7 +1604,7 @@ func readAnswer(t *testing.T, br *bufio.Reader, body []byte) []byte {
 	return body
 }
 
-func TestAJSONAnswerOf300KiBAllocatesTwiceOnceItsRouteHasSeenOne(t *testing.T) {
+func TestAJSONAnswerOf300KiBAllocatesOnceOnceItsRouteHasSeenOne(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
@@ -1581,8 +1631,8 @@ func TestAJSONAnswerOf300KiBAllocatesTwiceOnceItsRouteHasSeenOne(t *testing.T) {
 	}
 	got := testing.AllocsPerRun(200, do)
 	t.Logf("%v allocations a request, %d-byte answer", got, len(body))
-	if got != 2 {
-		t.Errorf("allocs/request = %v, want exactly 2: a large answer reserves its route's last size from the engine's pool of large buffers rather than growing by doubling (ADR 0003)", got)
+	if got != 1 {
+		t.Errorf("allocs/request = %v, want exactly 1: a large answer reserves its route's last size from the engine's pool of large buffers rather than growing by doubling (ADR 0003)", got)
 	}
 }
 
@@ -1936,7 +1986,7 @@ func TestAnObserverToldTheErrorOfAFailedRequestAddsNoAllocationToTheFailure(t *t
 		t.Skip("the race detector changes allocation counts")
 	}
 	failing := func(context.Context, struct {
-		ID int64 `path:"id"`
+		ID string `path:"id"` // text, so the bare route makes the slab the Observer's chain makes
 	}) (budgetOut, error) {
 		return budgetOut{}, errBudget
 	}
@@ -2046,6 +2096,15 @@ func multipartForm(files int, fileBytes int) []byte {
 		"\r\nContent-Length: " + strconv.Itoa(body.Len()) + "\r\n\r\n" + body.String())
 }
 
+// spilledAllocs is the row of a file spilled to disk: 9 where the spill file is made by one
+// O_TMPFILE open (Linux on amd64 and arm64), 13 where it is os.CreateTemp and an unlink.
+var spilledAllocs = func() float64 {
+	if runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") {
+		return 9
+	}
+	return 13
+}()
+
 func TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAndOneForEachSpilled(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
@@ -2075,11 +2134,13 @@ func TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAnd
 		{"one file of 1 KiB", multipartForm(1, 1<<10), 5},
 		{"two files of 1 KiB", multipartForm(2, 1<<10), 8},
 		{"one file of 100 KiB", multipartForm(1, 100<<10), 5},
-		{"one file of 300 KiB, spilled", multipartForm(1, 300<<10), 13},
+		{"one file of 300 KiB, spilled", multipartForm(1, 300<<10), spilledAllocs},
 	} {
 		got := keepAlive(t, c, tc.req, "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
-		// os.CreateTemp draws a random name, and a draw that meets an existing name costs one more.
+		// The spilled row varies by one with what the process has run before it (a warm pool of
+		// the standard library's; off Linux on amd64 and arm64, also os.CreateTemp's random name,
+		// and a draw that meets an existing name).
 		if got != tc.want && !(strings.Contains(tc.name, "spilled") && got == tc.want-1) {
 			t.Errorf("%s: allocs/request = %v, want %v", tc.name, got, tc.want)
 		}
@@ -2258,5 +2319,39 @@ func TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Nam
 		if got != tc.want {
 			t.Errorf("%s: allocs/request = %v, want exactly %v (ADR 0003)", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestARouteWithNoMiddlewareKeepsThePathOfOneUnderTheDefaultHandlerTimeout(t *testing.T) {
+	a := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+	a.Public().Post("/users/{id}", budgetHandler)
+	a.Public().Put("/users/{id}", budgetHandler, Timeout(time.Second))
+	if err := a.Check(); err != nil {
+		t.Fatal(err)
+	}
+	var ps router.Params
+	post, _, _ := a.router.Lookup([]byte("POST"), []byte("/users/42"), &ps)
+	if post.chain || len(post.mw) != 0 {
+		t.Fatalf("a route with no middleware has a chain of %d: the default handler timeout must not put it on the chain's path", len(post.mw))
+	}
+	if want := 60 * time.Second; post.dueD != want || post.due != 60000 {
+		t.Fatalf("the route's default deadline is %v (%d ms), want Limits.HandlerTimeout plus its BodyTimeout, %v", post.dueD, post.due, want)
+	}
+	put, _, _ := a.router.Lookup([]byte("PUT"), []byte("/users/42"), &ps)
+	if put.due != 0 {
+		t.Fatalf("a route that states its Timeout also has the default deadline of %d ms", put.due)
+	}
+}
+
+func TestAJSONStringWithEscapesBehindMiddlewareStillAllocatesTwice(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	// The chain's copy of the head takes the room the string is unescaped into on a route with no
+	// middleware; serveChain gives it back, as long as the body (serveChain).
+	body := `{"name":"Ada \"the\" Lovelaceé","email":"ada@example.com","age":36}`
+	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetHandler, Use(passThrough)) })
+	if got := keepAlive(t, c, post("/users/42?expand=true&page=3", body), "HTTP/1.1 200 OK"); got != 2 {
+		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0003: the slab and the context)", got)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -33,6 +35,20 @@ func BenchmarkHotPaths(b *testing.B) {
 	text := slog.New(slog.NewTextHandler(io.Discard, nil))
 	jsonLog := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	cors := CORS(CORSOptions{Origins: []string{"https://app.example.com"}, Credentials: true, ExposeHeaders: []string{"X-Request-ID"}})
+	dir := b.TempDir()
+	os.WriteFile(filepath.Join(dir, "app-3f2a1b9c.js"), []byte("console.log(1)"), 0o644)
+	os.WriteFile(filepath.Join(dir, "plain.js"), []byte("console.log(2)"), 0o644)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { root.Close() })
+	fileHandler := func(_ context.Context, _ struct{}) (File, error) {
+		f := FileRoot(root, "plain.js")
+		f.Header = Header{"X-Kind": {"script"}}
+		return f, nil
+	}
+	const browser = "Accept-Encoding: gzip, deflate, br, zstd\r\n"
 	const target = "/users/42?expand=true&page=3"
 	const origin = "Origin: https://app.example.com\r\n"
 	for _, v := range []struct {
@@ -41,6 +57,9 @@ func BenchmarkHotPaths(b *testing.B) {
 		reg     func(a *App)
 	}{
 		{"GET", []byte("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"), func(a *App) { a.Public().Get("/users/{id}", getHandler) }},
+		{"File_root", []byte("GET /f HTTP/1.1\r\nHost: x\r\n\r\n"), func(a *App) { a.Public().Get("/f", fileHandler) }},
+		{"Static_root", []byte("GET /r/app-3f2a1b9c.js HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n"), func(a *App) { a.Public().Static("/r", Static{Root: root}) }},
+		{"Static_embed", []byte("GET /e/testdata/static/style.css HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n"), func(a *App) { a.Public().Static("/e", Static{FS: budgetStatic}) }},
 		{"POST", post(target, typedBody), func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }},
 		{"POST_validate", post(target, typedBody), func(a *App) { a.Public().Post("/users/{id}", budgetValidHandler) }},
 		{"POST_form", formPost(target, "name=Ada+Lovelace&email=ada%40example.com&age=36"), func(a *App) { a.Public().Post("/users/{id}", budgetFormHandler) }},

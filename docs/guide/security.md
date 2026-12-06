@@ -776,6 +776,7 @@ bites.NewSessions[Cart](app, bites.SessionOptions{
 - A refresh that fails is logged at Warn and the request goes on.
 - `NewSessions` refuses a value that is negative or not under `MaxAge`. Zero (the default) never refreshes.
 - A `Set` from a session loaded from a store is kept only if its id still exists. A `RevokeOwner` that ran first makes the `Set` a 401, so it cannot bring the session back. Keep the `User` Provider refusing a disabled user on every request anyway.
+- A store that implements [`RenewSessionStore`](../reference/security.md#renewsessionstore) checks the old id in the save itself: a `Set` is then two store calls, not three. `pgsession`, `redissession` and `sqlitesession` implement it.
 
 Set `MaxLifetime` to end a sliding session at a fixed time after sign-in:
 

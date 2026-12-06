@@ -633,6 +633,87 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) bites.SessionSto
 			}
 		}
 	})
+	renewer := func(t *testing.T, s bites.SessionStore) bites.RenewSessionStore {
+		t.Helper()
+		r, ok := s.(bites.RenewSessionStore)
+		if !ok {
+			t.Skip("the store is not a bites.RenewSessionStore, which is optional: the framework saves, loads and deletes instead")
+		}
+		return r
+	}
+	renew := func(t *testing.T, r bites.RenewSessionStore, old, id string, data []byte) bool {
+		t.Helper()
+		kept, err := r.Renew(ctx, old, id, "", data, hour())
+		if err != nil {
+			t.Fatalf("Renew(%q, %q) returned the error %v", old, id, err)
+		}
+		return kept
+	}
+	run("Renew from a live id keeps the new id with its data and leaves the old one", func(t *testing.T, s bites.SessionStore) {
+		r := renewer(t, s)
+		save(t, s, "old-id", []byte("before"), hour())
+		if !renew(t, r, "old-id", "new-id", []byte("after")) {
+			t.Fatal("Renew from a live id said it kept nothing")
+		}
+		if d, ok := load(t, s, "new-id"); !ok || string(d) != "after" {
+			t.Fatalf("the renewed id: Load = %q, %v", d, ok)
+		}
+		if d, ok := load(t, s, "old-id"); !ok || string(d) != "before" {
+			t.Fatalf("the old id after a Renew: Load = %q, %v; the framework deletes it, not Renew", d, ok)
+		}
+	})
+	run("Renew from an id that has nothing, was deleted or has expired writes nothing", func(t *testing.T, s bites.SessionStore) {
+		r := renewer(t, s)
+		save(t, s, "deleted", []byte("x"), hour())
+		if err := s.Delete(ctx, "deleted"); err != nil {
+			t.Fatal(err)
+		}
+		save(t, s, "expiring", []byte("x"), clk.Now().Add(time.Second))
+		clk.Advance(2 * time.Second)
+		for _, old := range []string{"never-saved", "deleted", "expiring"} {
+			if renew(t, r, old, "new-from-"+old, []byte("y")) {
+				t.Fatalf("Renew from %s said it kept the new id", old)
+			}
+			if d, ok := load(t, s, "new-from-"+old); ok {
+				t.Fatalf("Renew from %s wrote the new id: %q", old, d)
+			}
+		}
+	})
+	run("concurrent Renews from one live id and a Delete of it never keep a new id after the Delete", func(t *testing.T, s bites.SessionStore) {
+		r := renewer(t, s)
+		for round := range 20 {
+			old := "old-" + strconv.Itoa(round)
+			save(t, s, old, []byte("x"), hour())
+			var wg sync.WaitGroup
+			kept := make([]bool, 4)
+			for i := range kept {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					k, err := r.Renew(ctx, old, old+"-new-"+strconv.Itoa(i), "", []byte("y"), hour())
+					if err != nil {
+						t.Errorf("Renew returned %v", err)
+					}
+					kept[i] = k
+				}()
+			}
+			if err := s.Delete(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			wg.Wait()
+			// Each Renew ran before the Delete (kept) or after it (wrote nothing), never half.
+			for i, k := range kept {
+				if _, ok := load(t, s, old+"-new-"+strconv.Itoa(i)); ok != k {
+					t.Fatalf("round %d: Renew %d said kept %v, and the new id found is %v", round, i, k, ok)
+				}
+			}
+			for i := range kept {
+				if renew(t, r, old, old+"-late-"+strconv.Itoa(i), []byte("z")) {
+					t.Fatalf("round %d: a Renew after the Delete of its old id kept the new id", round)
+				}
+			}
+		}
+	})
 }
 
 // OwnerSessionSuite is what TestOwnerSessionStore needs beyond the store when the store cannot take
@@ -934,6 +1015,24 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) bites.Owner
 		deleteOwner(t, s, "alice", "")
 		if n := deleteOwner(t, s, "alice", ""); n != 0 {
 			t.Fatalf("a session of alice survived the last DeleteOwner: %d left", n)
+		}
+	})
+	run("Renew records the owner, so a DeleteOwner after it ends the new id, and one before it keeps the Renew from writing", func(t *testing.T, s bites.OwnerSessionStore) {
+		r, ok := s.(bites.RenewSessionStore)
+		if !ok {
+			t.Skip("the store is not a bites.RenewSessionStore, which is optional: the framework saves, loads and deletes instead")
+		}
+		saveOwned(t, s, "old", "alice")
+		if kept, err := r.Renew(ctx, "old", "new", own(t, "alice"), []byte("renewed"), hour()); err != nil || !kept {
+			t.Fatalf("Renew from a live id = (%v, %v); want kept", kept, err)
+		}
+		if n := deleteOwner(t, s, "alice", ""); n != 2 || found(t, s, "new") || found(t, s, "old") {
+			t.Fatalf("DeleteOwner after a Renew ended %d sessions; want the old id and the new one", n)
+		}
+		saveOwned(t, s, "old2", "alice")
+		deleteOwner(t, s, "alice", "")
+		if kept, err := r.Renew(ctx, "old2", "new2", own(t, "alice"), []byte("late"), hour()); err != nil || kept || found(t, s, "new2") {
+			t.Fatalf("Renew after a DeleteOwner of its old id = (%v, %v), new id found %v; want nothing written", kept, err, found(t, s, "new2"))
 		}
 	})
 }

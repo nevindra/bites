@@ -68,6 +68,7 @@ type textField struct {
 	hasDef   bool          // the field has a default tag (ADR 0041)
 	def      string        // the default as a client would send it, decoded again on each request that omits the field
 	defVal   reflect.Value // the default decoded once at Registration, for the API description only
+	scalar   bool          // the value is a number or a bool read by a decoder that keeps none of its text, so it may be parsed where it lies
 	mapField               // a map in a Query: the members of a deepObject (ADR 0042); zero for any other field
 }
 
@@ -82,6 +83,7 @@ type textSection struct {
 	typ     reflect.Type // the struct the fields are read from: the Input, a Form's struct, a Provider's section
 	goPath  string       // GetUser, or GetUser.Form, for messages
 	pathMap []int        // Path: the field for each wildcard of the pattern, in pattern order
+	scalars bool         // every field is a scalar number or bool: a plain value is parsed where it lies, never copied into the slab
 	unknown bool         // Form: a field the type does not have is accepted (AcceptUnknownMembers)
 	strict  bool         // Query: a key the type does not have is a 400 (RejectUnknownQueryKeys)
 	// elsewhere are the query keys the route's Providers read, which a strict Query lets through.
@@ -138,6 +140,7 @@ type inputPlan struct {
 	ifMatch                     []ifMatchField // the IfMatch header fields (ADR 0089); nil when none
 	inT                         reflect.Type   // the Input type
 	spots                       []fieldSpot    // the fields Invalid may point to, when the Input has a Validate
+	needsSlab                   bool           // some text of the request outlives decoding (a string, a list, a header, a body, a Provider): false lets a request skip the slab's allocation
 }
 
 // ifMatchField is where an IfMatch sits in the Input, and its name for a message.
@@ -385,6 +388,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	}
 	p.validates = v
 	p.inT = t
+	p.needsSlab = p.needsText()
 	if v {
 		p.spots = c.spotsOf(p)
 	}
@@ -995,6 +999,7 @@ func (c *compiler) textValue(kind secKind, fpath string, t reflect.Type, off uin
 	}
 	c.noteFormatless(inner, fpath)
 	tf.dec, tf.typ = dec, inner
+	tf.scalar = keepsNoText(inner)
 	return tf, nil
 }
 
@@ -1140,6 +1145,42 @@ func (c *compiler) mapFieldOf(kind secKind, tf textField, t reflect.Type, pk wir
 }
 
 var textUnmarshalerType = reflect.TypeFor[interface{ UnmarshalText([]byte) error }]()
+
+// keepsNoText reports whether t is a number or a bool decoded by the framework's own decoder,
+// which parses its text and keeps none of it: a type with an UnmarshalText of its own, or a
+// framework constraint type, is not.
+func keepsNoText(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
+	default:
+		return false
+	}
+	if implementsText(t) {
+		return false
+	}
+	c, err := wire.ConstraintOf(t)
+	return err == nil && c.Kind == wire.ConNone
+}
+
+// needsText reports whether the plan keeps any text of the request, and marks the path and
+// query sections whose fields are all scalars (see textSection.scalars).
+func (p *inputPlan) needsText() bool {
+	need := p.body != nil || len(p.provs) > 0 || p.header != nil || p.cookie != nil || len(p.ifMatch) > 0
+	for _, s := range []*textSection{p.path, p.query} {
+		if s == nil {
+			continue
+		}
+		s.scalars = s.lists == 0 && s.maps == 0
+		for i := range s.fields {
+			if !s.fields[i].scalar || s.fields[i].list >= 0 || s.fields[i].csv {
+				s.scalars = false
+			}
+		}
+		need = need || !s.scalars
+	}
+	return need
+}
 
 func implementsText(t reflect.Type) bool {
 	return t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(textUnmarshalerType)

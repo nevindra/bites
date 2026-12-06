@@ -137,6 +137,9 @@ func checkDecoders(decoders []Decoder) ([]Decoder, error) {
 // codings is the Content-Encoding of head as a list in the order it was applied, without
 // identity, and whether the header is present at all.
 func codings(head *h1.Request) (list []string, present bool) {
+	if head.ContentEncodings == 0 { // counted as the head was parsed: no header to scan for
+		return nil, false
+	}
 	for i := range head.Headers {
 		h := &head.Headers[i]
 		if !equalFold(h.Name, "content-encoding") {

@@ -185,9 +185,7 @@ func TestAServerFailureAfterAGoodFetchStillVerifiesCachedKids(t *testing.T) {
 	if _, err := src.Key(context.Background(), "a"); err != nil {
 		t.Fatalf("stale set, refetch fails: %v", err)
 	}
-	if srv.hits.Load() != 2 {
-		t.Fatalf("%d fetches, want 2", srv.hits.Load())
-	}
+	waitHits(t, &srv.hits, 2)
 	c.t = c.t.Add(3 * time.Minute)
 	_, err := src.Key(context.Background(), "zz")
 	if err == nil || answers401(err) {

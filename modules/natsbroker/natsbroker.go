@@ -132,6 +132,16 @@ type Broker struct {
 
 	evMu sync.Mutex // serializes the gap calls, so they keep the order of the events
 
+	// flushMu guards the flush rounds. A Publish writes its message and joins the open round under
+	// it; the round's goroutine closes the round to joiners (open = nil) under it before it sends
+	// the PING, so a message is confirmed only by a PING sent after it was written.
+	flushMu  sync.Mutex
+	open     *flushRound // the round that has not sent its PING yet; nil when none
+	flushing bool        // a goroutine is running rounds
+	// beforePing, when set by a test, runs in the round's goroutine after the round closed to
+	// joiners and before its PING is sent.
+	beforePing func()
+
 	running   atomic.Bool
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -293,16 +303,72 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, b.opt.PublishTimeout)
 	defer cancel()
+	// The message is written and the round joined under one lock, so a round that has closed to
+	// joiners (its PING is about to be sent) never holds a message written after it closed.
+	b.flushMu.Lock()
 	if err := nc.Publish(b.subject(name), payload); err != nil {
+		b.flushMu.Unlock()
 		if errors.Is(err, nats.ErrMaxPayload) {
 			return &realtime.PayloadError{Name: name, Size: len(payload), Limit: int(nc.MaxPayload())}
 		}
 		return fmt.Errorf("natsbroker: publish %q: %w: %w", name, down(parent), err)
 	}
-	if err := nc.FlushWithContext(ctx); err != nil {
-		return fmt.Errorf("natsbroker: publish %q: the server did not confirm the message, which may or may not have been routed: %w: %w", name, down(parent), err)
+	r := b.open
+	if r == nil {
+		r = &flushRound{done: make(chan struct{})}
+		b.open = r
+		if !b.flushing {
+			b.flushing = true
+			go b.runRounds(nc)
+		}
 	}
-	return nil
+	b.flushMu.Unlock()
+	select {
+	case <-r.done:
+		if r.err != nil {
+			if b.ctx.Err() != nil {
+				return ErrClosed
+			}
+			return fmt.Errorf("natsbroker: publish %q: the server did not confirm the message, which may or may not have been routed: %w: %w", name, down(parent), r.err)
+		}
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("natsbroker: publish %q: the server did not confirm the message, which may or may not have been routed: %w: %w", name, down(parent), ctx.Err())
+	case <-b.ctx.Done():
+		return ErrClosed
+	}
+}
+
+// flushRound is one PING and its PONG, shared by every Publish that wrote its message before the
+// PING was sent. err is set before done is closed.
+type flushRound struct {
+	done chan struct{}
+	err  error
+}
+
+// runRounds sends the PINGs, one round at a time, until no Publish is waiting for one; it is
+// started by the Publish that finds none running and ends by itself, so the Broker owns no
+// goroutine while it is idle. A round is bounded by PublishTimeout and by Close, not by the
+// context of any one waiter: a waiter that gives up leaves the round to the others.
+func (b *Broker) runRounds(nc *nats.Conn) {
+	for {
+		b.flushMu.Lock()
+		r := b.open
+		b.open = nil
+		if r == nil {
+			b.flushing = false
+			b.flushMu.Unlock()
+			return
+		}
+		b.flushMu.Unlock()
+		if b.beforePing != nil {
+			b.beforePing()
+		}
+		ctx, cancel := context.WithTimeout(b.ctx, b.opt.PublishTimeout)
+		r.err = nc.FlushWithContext(ctx)
+		cancel()
+		close(r.done)
+	}
 }
 
 // down is the sentinel a failed Publish wraps: realtime.ErrBrokerDown, unless the caller's own

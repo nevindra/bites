@@ -47,6 +47,23 @@ type Watch interface {
 	Disarm()
 }
 
+// The values of Ctx.state.
+const (
+	stCanceled = 1 // cancelled, Err is context.Canceled, the cause is in Ctx.cause
+	stDeadline = 2 // cancelled, Err is context.DeadlineExceeded, the cause is in Ctx.cause
+	stFinished = 3 // Finish cancelled a context nobody looked at: Err and Cause are context.Canceled
+	stDone     = 3 // the mask of the three above: nonzero once cancelled
+	stLooked   = 4 // the done channel was made or an AfterFunc registered (look): Finish takes the locks
+	stArmed    = 8 // someone asked for arming (arm), which only follows a look
+)
+
+// DueMask and DueFired encode Ctx.due: a tick in the low 31 bits, and the top bit set once the
+// deadline fired.
+const (
+	DueMask  = 1<<31 - 1
+	DueFired = 1 << 31
+)
+
 var closedchan = func() chan struct{} {
 	c := make(chan struct{})
 	close(c)
@@ -58,8 +75,11 @@ type Ctx struct {
 	parent    context.Context
 	parentRun bool // parent can be cancelled (parent.Done() != nil), fixed at New
 
-	// state is 0 while live, and once cancelled 1 (Err is context.Canceled) or 2 (Err is
-	// context.DeadlineExceeded). cause is written before it is stored and never again.
+	// state holds, in its low two bits, 0 while live and once cancelled stCanceled,
+	// stDeadline (cause says why) or stFinished (Finish's fast path: the cause is
+	// context.Canceled and is not written); stLooked once the done channel was made or an
+	// AfterFunc registered; and stArmed once someone asked for the Watch to be armed. cause is written before the cancelled state is stored, and is read
+	// only once state says stCanceled or stDeadline.
 	state atomic.Uint32
 	cause error
 	done  unsafe.Pointer // the chan struct{} made on first Done, read and written atomically (loadDone, storeDone)
@@ -67,12 +87,17 @@ type Ctx struct {
 	mu  sync.Mutex // guards ext and the transition to cancelled
 	ext *ctxExt    // what AfterFunc and a cancellable parent need, made by the first of them
 
-	// wmu serialises Arm, Disarm and Finish so Disarm never races an Arm in flight.
+	// wmu serialises Arm, Disarm and Finish so Disarm never races an Arm in flight. That someone
+	// asked for arming is the stArmed bit of state.
 	wmu      sync.Mutex
 	w        Watch
-	armedReq atomic.Bool // someone asked for arming
-	armedW   bool        // w.Arm ran (under wmu)
-	finished bool        // under wmu
+	armedW   bool // w.Arm ran (under wmu)
+	finished bool // under wmu
+
+	// due is the engine's watchdog tick the request is due at (SetDue), 0 when it has no
+	// deadline, or DueFired with the tick it fired at. In what was padding, so the Ctx keeps its
+	// size class.
+	due atomic.Uint32
 
 	// trace is the request's W3C trace context as the root package encodes it (trace.go), "" when
 	// it has none. It is the request's own memory (its slab, or a string of its own), never the
@@ -264,10 +289,10 @@ func (c *Ctx) Err() error {
 }
 
 func (c *Ctx) stateErr() error {
-	switch c.state.Load() {
+	switch c.state.Load() & stDone {
 	case 0:
 		return nil
-	case 2:
+	case stDeadline:
 		return context.DeadlineExceeded
 	}
 	return context.Canceled
@@ -276,13 +301,17 @@ func (c *Ctx) stateErr() error {
 // Cause returns why the context was cancelled: ErrClientGone, the parent's cause, the cause given
 // to Cancel, or context.Canceled from Finish. It is nil while the context is live.
 func (c *Ctx) Cause() error {
-	if c.state.Load() != 0 {
-		return c.cause
+	s := c.state.Load()
+	if s&stDone == 0 {
+		if c.Err() == nil {
+			return nil
+		}
+		s = c.state.Load()
 	}
-	if c.Err() != nil {
-		return c.cause
+	if s&stDone == stFinished {
+		return context.Canceled
 	}
-	return nil
+	return c.cause
 }
 
 // Done returns the channel closed on cancellation. It is made on first use (one allocation) and
@@ -294,10 +323,10 @@ func (c *Ctx) Done() <-chan struct{} {
 	c.mu.Lock()
 	d := c.loadDone()
 	if d == nil {
-		if c.state.Load() != 0 {
-			d = closedchan
-		} else {
+		if c.look() {
 			d = make(chan struct{})
+		} else {
+			d = closedchan
 		}
 		c.storeDone(d)
 	}
@@ -310,7 +339,7 @@ func (c *Ctx) Done() <-chan struct{} {
 // does; if c is already cancelled f runs at once. stop reports whether it prevented f from running.
 func (c *Ctx) AfterFunc(f func()) (stop func() bool) {
 	c.mu.Lock()
-	if c.state.Load() != 0 {
+	if !c.look() {
 		c.mu.Unlock()
 		go f()
 		return func() bool { return false }
@@ -328,6 +357,22 @@ func (c *Ctx) AfterFunc(f func()) (stop func() bool) {
 	c.mu.Unlock()
 	c.arm()
 	return func() bool { return c.stopNode(n) }
+}
+
+// look marks c as looked at (stLooked), so Finish takes its slow path, which closes the done
+// channel and runs the AfterFunc callbacks; it reports false when c is cancelled already. c.mu is
+// held, so the only change to state that can race it is Finish's fast path, from 0 to stFinished,
+// and a CAS that loses to it sees the cancellation on the next load.
+func (c *Ctx) look() bool {
+	for {
+		s := c.state.Load()
+		if s&stDone != 0 {
+			return false
+		}
+		if s&stLooked != 0 || c.state.CompareAndSwap(s, s|stLooked) {
+			return true
+		}
+	}
 }
 
 func (c *Ctx) stopNode(n *afterNode) bool {
@@ -359,11 +404,17 @@ func (c *Ctx) arm() {
 	if c.parentRun {
 		c.linkParent()
 	}
-	if c.state.Load() != 0 || c.armedReq.Swap(true) {
-		return
+	for {
+		s := c.state.Load()
+		if s&(stDone|stArmed) != 0 {
+			return
+		}
+		if c.state.CompareAndSwap(s, s|stArmed) {
+			break
+		}
 	}
 	c.wmu.Lock()
-	if !c.finished && c.w != nil && c.state.Load() == 0 {
+	if !c.finished && c.w != nil && c.state.Load()&stDone == 0 {
 		c.w.Arm(c)
 		c.armedW = true
 	}
@@ -372,7 +423,7 @@ func (c *Ctx) arm() {
 
 func (c *Ctx) linkParent() {
 	c.mu.Lock()
-	if c.state.Load() != 0 || (c.ext != nil && c.ext.linked) {
+	if c.state.Load()&stDone != 0 || (c.ext != nil && c.ext.linked) {
 		c.mu.Unlock()
 		return
 	}
@@ -381,7 +432,7 @@ func (c *Ctx) linkParent() {
 	// context.AfterFunc takes the parent's lock, so it runs outside c.mu.
 	stop := context.AfterFunc(c.parent, func() { c.Cancel(context.Cause(c.parent)) })
 	c.mu.Lock()
-	if c.state.Load() != 0 {
+	if c.state.Load()&stDone != 0 {
 		c.mu.Unlock()
 		stop()
 		return
@@ -396,17 +447,30 @@ func (c *Ctx) Cancel(cause error) {
 	if cause == nil {
 		cause = context.Canceled
 	}
+	st := uint32(stCanceled)
+	if cause != context.Canceled && errors.Is(cause, context.DeadlineExceeded) {
+		st = stDeadline
+	}
 	c.mu.Lock()
-	if c.state.Load() != 0 {
+	if c.state.Load()&stDone != 0 {
 		c.mu.Unlock()
 		return
 	}
+	// Written before the state that lets it be read. Under c.mu, state changes only by arm's
+	// stArmed (a CAS that failed for it is tried again) and Finish's fast path from 0 to
+	// stFinished, after which nobody had looked and there is nothing to close or run; the cause
+	// written here is then never read.
 	c.cause = cause
-	st := uint32(1)
-	if cause != context.Canceled && errors.Is(cause, context.DeadlineExceeded) {
-		st = 2
+	for {
+		s := c.state.Load()
+		if s&stDone != 0 {
+			c.mu.Unlock()
+			return
+		}
+		if c.state.CompareAndSwap(s, s|st) {
+			break
+		}
 	}
-	c.state.Store(st)
 	if d := c.loadDone(); d != nil {
 		close(d)
 	}
@@ -440,7 +504,17 @@ func (c *Ctx) Cancel(cause error) {
 // Finish is called by the engine when the handler has returned. It cancels with context.Canceled
 // if not yet cancelled, disarms the Watch if armed, and drops the Watch and the parent link, so a
 // kept Ctx can never touch the connection or a later request (ADR 0008).
+//
+// A context nobody looked at (no done channel, no AfterFunc, so never armed and never linked to
+// its parent) and nobody cancelled, the usual one, is finished by one CAS of state from 0 to
+// stFinished, with no lock: there is nothing to close, run or disarm. Every way of looking sets
+// stLooked under c.mu first (look), and arm runs only after it, so once the CAS succeeds nobody
+// can arm the Watch, and a later Done, AfterFunc or Cancel sees the context cancelled.
 func (c *Ctx) Finish() {
+	if c.state.CompareAndSwap(0, stFinished) {
+		c.w = nil // no arm can be running or come: see above
+		return
+	}
 	c.Cancel(context.Canceled)
 	c.wmu.Lock()
 	c.finished = true
@@ -452,4 +526,30 @@ func (c *Ctx) Finish() {
 	if armed {
 		w.Disarm()
 	}
+}
+
+// SetDue records the time at which the request's deadline passes, as the engine's watchdog counts
+// it (engine due.go): a millisecond within DueMask, nonzero.
+func (c *Ctx) SetDue(t uint32) { c.due.Store(t) }
+
+// EndDue ends the deadline SetDue recorded and returns what the word held: DueFired with the
+// millisecond it fired at when the watchdog cancelled the context first, else the due time or 0.
+func (c *Ctx) EndDue() uint32 { return c.due.Swap(0) }
+
+// Expire is the watchdog's look at c at millisecond now: when c's deadline has passed it marks it
+// fired and cancels c with context.DeadlineExceeded. It returns the due time of a deadline still to
+// pass, 0 when there is none. The mark is a CAS, so it either comes before EndDue, which then sees
+// it, or loses to it and nothing is cancelled.
+func (c *Ctx) Expire(now uint32) (due uint32) {
+	w := c.due.Load()
+	switch {
+	case w == 0 || w&DueFired != 0:
+		return 0
+	case (now-w)&DueMask >= 1<<30: // not yet: a due time ahead reads as a large difference
+		return w
+	}
+	if c.due.CompareAndSwap(w, DueFired|now&DueMask) {
+		c.Cancel(context.DeadlineExceeded)
+	}
+	return 0
 }

@@ -27,7 +27,7 @@ type etagBudgetPut struct {
 	Body    struct{ Title string }
 }
 
-func TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAllocateTwice(t *testing.T) {
+func TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAllocateOnce(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
@@ -50,8 +50,8 @@ func TestAnOKWithAnETagItsMatching304ATagMadeFromTheBodyAndACreatedWithAnETagAll
 	} {
 		got := keepAlive(t, c, []byte(row.req), row.status)
 		t.Logf("allocations per request, %s: %v", row.name, got)
-		if got != 2 {
-			t.Errorf("%s: allocs/request = %v, want exactly 2 (ADR 0003: the slab and the context)", row.name, got)
+		if got != 1 {
+			t.Errorf("%s: allocs/request = %v, want exactly 1 (ADR 0003: the context; the Input holds no text, so no slab)", row.name, got)
 		}
 	}
 }

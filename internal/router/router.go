@@ -245,6 +245,7 @@ func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, 
 	for i, m := range r.methods {
 		if m == string(method) {
 			mi = i
+			break // each method is registered once
 		}
 	}
 	m := matcher[H]{p: p}
@@ -253,6 +254,7 @@ func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, 
 		for i, name := range r.methods {
 			if name == "GET" {
 				passes[1] = i
+				break
 			}
 		}
 	}

@@ -96,6 +96,7 @@ var (
 	declareOnce  sync.Once
 	loadQuery    *sqlite.Query[[]byte]
 	saveStmt     *sqlite.Statement
+	renewStmt    *sqlite.Statement
 	touchStmt    *sqlite.Statement
 	deleteStmt   *sqlite.Statement
 	ownerStmt    *sqlite.Statement
@@ -109,6 +110,9 @@ func declare() {
 	declareOnce.Do(func() {
 		loadQuery = sqlite.NewQuery[[]byte](`SELECT data FROM bites_sessions WHERE id_hash = $1 AND expires > $2`)
 		saveStmt = sqlite.NewStatement(`INSERT INTO bites_sessions (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4)
+	ON CONFLICT (id_hash) DO UPDATE SET owner = excluded.owner, data = excluded.data, expires = excluded.expires`)
+		renewStmt = sqlite.NewStatement(`INSERT INTO bites_sessions (id_hash, owner, data, expires) SELECT $1, NULLIF($2, ''), $3, $4
+	WHERE EXISTS (SELECT 1 FROM bites_sessions WHERE id_hash = $5 AND expires > $6)
 	ON CONFLICT (id_hash) DO UPDATE SET owner = excluded.owner, data = excluded.data, expires = excluded.expires`)
 		touchStmt = sqlite.NewStatement(`UPDATE bites_sessions SET expires = $3 WHERE id_hash = $1 AND expires > $2`)
 		deleteStmt = sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash = $1`)
@@ -237,7 +241,7 @@ type Bound struct {
 	db sqlite.DB
 }
 
-// On returns the Store bound to db: Load, Save, SaveOwned, Touch, Delete and DeleteOwner of the
+// On returns the Store bound to db: Load, Save, SaveOwned, Renew, Touch, Delete and DeleteOwner of the
 // result run on db instead of on the pool, so a password change sets the hash and ends the other
 // sessions of the owner in one transaction,
 //
@@ -321,6 +325,32 @@ func (s *Store) saveOwned(ctx context.Context, db sqlite.DB, id, owner string, d
 	return nil
 }
 
+// Renew keeps data for id until expires under owner, as SaveOwned does (an empty owner is Save's
+// NULL), only when old has a row that has not expired on bites.Now(ctx), and says whether it did;
+// it leaves old as it was. It is one INSERT ... SELECT ... WHERE EXISTS in one write transaction,
+// which holds the database's write lock, so the framework's Set from a loaded session needs no Load
+// of the old id after the save: a DeleteOwner or Delete of old that committed first is seen and
+// nothing is written, and one after it finds id under the owner. It is what makes the Store a
+// bites.RenewSessionStore. expires is stored to the millisecond, truncated.
+func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	return s.renew(ctx, s.db, old, id, owner, data, expires)
+}
+
+func (s *Store) renew(ctx context.Context, db sqlite.DB, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	if data == nil {
+		data = []byte{} // the column is NOT NULL: no data is the empty BLOB, not NULL
+	}
+	var n int64
+	err := write(ctx, db, func(tx sqlite.DB) (err error) {
+		n, err = renewStmt.Exec(ctx, tx, hash(id), owner, data, expires, hash(old), bites.Now(ctx))
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("sqlitesession: renew: %w", unmanaged(err))
+	}
+	return n == 1, nil
+}
+
 // Touch moves the expiry of id to expires and changes nothing else, owner and data included. It is
 // an UPDATE of the live row, never an insert, so a session that was deleted, swept or has expired
 // on the application's clock stays gone and Touch returns false; the framework calls it to slide a
@@ -393,6 +423,11 @@ func (b *Bound) Save(ctx context.Context, id string, data []byte, expires time.T
 // SaveOwned is Store.SaveOwned on the bound DB.
 func (b *Bound) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
 	return b.s.saveOwned(ctx, b.db, id, owner, data, expires)
+}
+
+// Renew is Store.Renew on the bound DB.
+func (b *Bound) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	return b.s.renew(ctx, b.db, old, id, owner, data, expires)
 }
 
 // Touch is Store.Touch on the bound DB.

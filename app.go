@@ -58,10 +58,12 @@ type Limits struct {
 	// states no Timeout of its own: the request's context is cancelled with
 	// context.DeadlineExceeded at the deadline, and a handler that returns an error or nothing
 	// after it is answered 503 (a success it returns is kept, as Timeout keeps it). A route that
-	// needs longer gives Timeout(d); one with a Body of BodyReader or Upload kind (the handler
-	// reads the body itself) gets HandlerTimeout plus its BodyTimeout. A Stream or Events is
+	// needs longer gives Timeout(d); one with a Body of any kind gets HandlerTimeout plus its
+	// BodyTimeout, because the body is read inside the deadline. A Stream or Events is
 	// bounded only until it is returned. A WebSocket and the routes the app registers for
-	// itself are not under it. The start-up log marks it default or custom.
+	// itself are not under it. The start-up log marks it default or custom. The deadline never
+	// fires early and fires on time, so bitetest.Clock.Advance(d) reaches it; when several pass
+	// close together, one fires at most an eighth of HandlerTimeout late (1 s at the default).
 	HandlerTimeout time.Duration
 
 	// MaxMessage is the most bytes of one WebSocket message, reassembled, 64 KiB; over it the
@@ -815,6 +817,11 @@ type route struct {
 
 	maxBody     int64         // the body limit and the time to read it, which bites/idempotency reads the body with (ADR 0090)
 	bodyTimeout time.Duration //
+
+	// due is the default handler deadline in milliseconds (Limits.HandlerTimeout,
+	// timeout.go), 0 for a route that states its own Timeout or has none; dueD is it as a duration.
+	due  uint32
+	dueD time.Duration
 }
 
 // newRoute returns a route of pattern with its origins made.
@@ -837,6 +844,32 @@ var unrouted = func() (o [len(stdMethods)]reqctx.Origin) {
 	}
 	return o
 }()
+
+// methodIndexOf is methodIndex of a method as the parser holds it, with no string made. Keep the
+// two switches the same.
+func methodIndexOf(m []byte) int {
+	switch string(m) {
+	case "GET":
+		return 0
+	case "HEAD":
+		return 1
+	case "POST":
+		return 2
+	case "PUT":
+		return 3
+	case "DELETE":
+		return 4
+	case "CONNECT":
+		return 5
+	case "OPTIONS":
+		return 6
+	case "TRACE":
+		return 7
+	case "PATCH":
+		return 8
+	}
+	return -1
+}
 
 func methodIndex(m string) int {
 	switch m {
@@ -875,6 +908,21 @@ func (rt *route) originFor(method string) *reqctx.Origin {
 		return &rt.origins[i]
 	}
 	return &reqctx.Origin{Method: method, Route: rt.pattern}
+}
+
+// originOf is originFor of a method as the parser holds it: one switch on the bytes, and a string
+// made only for an extension method.
+func (rt *route) originOf(method []byte) *reqctx.Origin {
+	i := methodIndexOf(method)
+	switch {
+	case rt == nil && i >= 0:
+		return &unrouted[i]
+	case rt == nil:
+		return &reqctx.Origin{Method: string(method)}
+	case i >= 0:
+		return &rt.origins[i]
+	}
+	return &reqctx.Origin{Method: string(method), Route: rt.pattern}
 }
 
 // handler adapts the App to the engine without putting an internal type on App's method set.
@@ -924,8 +972,14 @@ func (h handler) Serve(ex *engine.Exchange) {
 			a.beginTrace(ex)
 		}
 		rc := ex.Context()
-		rc.SetRequest(&a.info, rt.originFor(internMethod(head.Method, nil)))
+		rc.SetRequest(&a.info, rt.originOf(head.Method))
+		if rt.due == 0 {
+			rt.serve(a, ex, noescape(&ps), rc, nil)
+			return
+		}
+		ex.SetDue(rt.due)
 		rt.serve(a, ex, noescape(&ps), rc, nil)
+		a.endDueDirect(ex, rt)
 		return
 	}
 	a.serveChain(ex, rt, &ps, "")
@@ -1041,6 +1095,7 @@ func (a *App) start() *engine.Server {
 		Logger:           a.log,
 		Compress:         a.compressConfig(),
 		NoPark:           a.noPark,
+		DueTick:          a.dueTick(),
 		WS: engine.WSConfig{
 			MessageTimeout:    a.limits.MessageTimeout,
 			HeartbeatInterval: a.limits.HeartbeatInterval,

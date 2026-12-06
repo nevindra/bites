@@ -19,7 +19,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
@@ -488,54 +487,77 @@ func (m *middleware) duplicate(req bites.Request, e Entry, fp string) (bites.Res
 	return res, nil
 }
 
+// hashRoom is the stack buffer the hashes are made in: the fields of a usual request fit in it, so
+// the hash is one call on bytes that are already there. A request whose fields do not fit grows
+// the buffer on the heap, as append does, and gives the same hash.
+const hashRoom = 1024
+
 // fingerprint is a hash of what makes two requests the same one: the method, the path and the
 // query as sent, and the body as received. Each part is length-prefixed so that a boundary cannot
 // be moved between them.
 func fingerprint(req bites.Request, body []byte) string {
-	h := sha256.New()
-	field(h, req.Method())
-	field(h, req.Path())
-	field(h, req.RawQuery())
-	var n [binary.MaxVarintLen64]byte
-	h.Write(n[:binary.PutUvarint(n[:], uint64(len(body)))])
-	h.Write(body)
-	var sum [sha256.Size]byte
-	return hex.EncodeToString(h.Sum(sum[:0]))
+	var room [hashRoom]byte
+	b := appendField(room[:0], req.Method())
+	b = appendField(b, req.Path())
+	b = appendField(b, req.RawQuery())
+	b = binary.AppendUvarint(b, uint64(len(body)))
+	if len(b)+len(body) > cap(b) {
+		// A body that does not fit: hashed where it lies, not copied.
+		h := sha256.New()
+		h.Write(b)
+		h.Write(body)
+		var sum [sha256.Size]byte
+		return hexOf(h.Sum(sum[:0]))
+	}
+	sum := sha256.Sum256(append(b, body...))
+	return hexOf(sum[:])
 }
 
 // storeKey is the key the store sees: a hash of the route, the scope and the client's key, so a key
 // is never shared by two routes or two clients, the store never holds a credential or the key
 // itself, and a key has a fixed length whatever the client sent.
 func (m *middleware) storeKey(req bites.Request, route, key string) string {
-	h := sha256.New()
-	field(h, route)
+	var room [hashRoom]byte
+	b := appendField(room[:0], route)
 	if m.scope != nil {
-		field(h, m.scope(req))
+		b = appendField(b, m.scope(req))
 	} else {
-		field(h, req.Header("authorization"))
-		field(h, joinedHeader(req, "cookie"))
+		b = appendField(b, req.Header("authorization"))
+		b = appendJoinedHeader(b, req, "cookie")
 	}
-	field(h, key)
-	var sum [sha256.Size]byte
-	return hex.EncodeToString(h.Sum(sum[:0])[:16])
+	b = appendField(b, key)
+	sum := sha256.Sum256(b)
+	return hexOf(sum[:16])
 }
 
-func field(h hash.Hash, s string) {
-	var n [binary.MaxVarintLen64]byte
-	h.Write(n[:binary.PutUvarint(n[:], uint64(len(s)))])
-	h.Write([]byte(s))
+// hexOf is sum in lower-case hex, the one allocation of a key or a fingerprint.
+func hexOf(sum []byte) string {
+	var out [2 * sha256.Size]byte
+	hex.Encode(out[:], sum)
+	return string(out[:2*len(sum)])
 }
 
-// joinedHeader is every line of a header, joined with a newline, since a Cookie header may be
-// sent as several lines and Request.Header returns the first.
-func joinedHeader(req bites.Request, name string) string {
-	var out string
+// appendField appends s, preceded by its length.
+func appendField(dst []byte, s string) []byte {
+	return append(binary.AppendUvarint(dst, uint64(len(s))), s...)
+}
+
+// appendJoinedHeader appends, as one field, every line of a header, each followed by a newline,
+// since a Cookie header may be sent as several lines and Request.Header returns the first.
+func appendJoinedHeader(dst []byte, req bites.Request, name string) []byte {
+	n := 0
 	for k, v := range req.Headers() {
 		if strings.EqualFold(k, name) {
-			out += v + "\n"
+			n += len(v) + 1
 		}
 	}
-	return out
+	dst = binary.AppendUvarint(dst, uint64(n))
+	for k, v := range req.Headers() {
+		if strings.EqualFold(k, name) {
+			dst = append(append(dst, v...), '\n')
+		}
+	}
+	return dst
 }
 
 // countHeader is how many lines of the head carry the header called name.

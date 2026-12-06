@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -256,5 +257,128 @@ func TestARouteThatStatesATimeoutKeepsItInsteadOfLimitsHandlerTimeout(t *testing
 	close(release)
 	if r := wait(t, ch); r.Status != 200 {
 		t.Fatalf("a route with its own Timeout was answered %d, want 200", r.Status)
+	}
+}
+
+// notYet fails t when ch delivers a response within a moment.
+func notYet(t *testing.T, ch <-chan *bitetest.Response, when string) {
+	t.Helper()
+	select {
+	case r := <-ch:
+		t.Fatalf("answered %s: %d %s", when, r.Status, r.Text())
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+func TestTheDefaultHandlerTimeoutFiresAtItsTimeAndNotAMillisecondBefore(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []bites.RouteOption
+	}{
+		{"a route with no middleware", nil},
+		{"a route behind a middleware", []bites.RouteOption{bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			return next.Call(ctx), nil
+		}))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := bitetest.NewClock()
+			entered := make(chan struct{})
+			var cause atomic.Value
+			srv := startWith(t, func(app *bites.App) {
+				app.Public().Get("/slow", func(ctx context.Context, _ Empty) (User, error) {
+					close(entered)
+					<-ctx.Done()
+					cause.Store(context.Cause(ctx))
+					return User{}, ctx.Err()
+				}, tc.opts...)
+			}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = 5 * time.Second })
+			ch := doAsync(srv, req("GET", "/slow"))
+			<-entered
+			clk.Advance(5*time.Second - time.Millisecond)
+			notYet(t, ch, "a millisecond before Limits.HandlerTimeout")
+			clk.Advance(time.Millisecond)
+			wantProblem(t, wait(t, ch), 503, `{"title":"Service Unavailable","status":503,"detail":"the request did not finish in time"}`)
+			if err, _ := cause.Load().(error); err != context.DeadlineExceeded {
+				t.Fatalf("the handler saw the cause %v, want context.DeadlineExceeded", err)
+			}
+		})
+	}
+}
+
+func TestASuccessReturnedAfterTheDefaultHandlerTimeoutIsKeptAndLogged(t *testing.T) {
+	clk := bitetest.NewClock()
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (User, error) {
+			close(entered)
+			<-release
+			return User{ID: 1, Name: "the work is done"}, nil
+		})
+	}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = 2 * time.Second })
+	ch := doAsync(srv, req("GET", "/slow"))
+	<-entered
+	clk.Advance(3 * time.Second)
+	close(release)
+	r := wait(t, ch)
+	if r.Status != 200 || !strings.Contains(r.Text(), "the work is done") {
+		t.Fatalf("a late success was not kept: %d %s", r.Status, r.Text())
+	}
+	if l := logs.String(); !strings.Contains(l, "returned a success after its Timeout") || !strings.Contains(l, "timeout=2s") || !strings.Contains(l, "ran=3s") || !strings.Contains(l, "path=/slow") {
+		t.Fatalf("the overrun of a kept success was not logged with its route and how long it ran: %s", l)
+	}
+}
+
+func TestDefaultHandlerTimeoutsThatPassCloseTogetherFireAtMostADueTickLate(t *testing.T) {
+	// Limits.HandlerTimeout of 8 s: the watchdog wakes at most once every 8/8 = 1 s, so the second
+	// deadline, due 0.5 s after the first, fires at the next wake, 1 s after the first.
+	clk := bitetest.NewClock()
+	entered := make(chan struct{}, 2)
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return Empty{}, ctx.Err()
+		})
+	}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = 8 * time.Second })
+	first := doAsync(srv, req("GET", "/slow"))
+	<-entered
+	clk.Advance(500 * time.Millisecond)
+	second := doAsync(srv, req("GET", "/slow"))
+	<-entered
+	clk.Advance(7500 * time.Millisecond) // the first is due
+	if r := wait(t, first); r.Status != 503 {
+		t.Fatalf("the first: %d", r.Status)
+	}
+	clk.Advance(500 * time.Millisecond) // the second is due, within a tick of the first's wake
+	notYet(t, second, "before the watchdog's next wake")
+	clk.Advance(500 * time.Millisecond)
+	if r := wait(t, second); r.Status != 503 {
+		t.Fatalf("the second: %d", r.Status)
+	}
+}
+
+func TestTheDefaultHandlerTimeoutReachesEveryRequestInFlightHoweverManyConnectionsThereAre(t *testing.T) {
+	// More connections than the watchdog looks at under one hold of the server's lock (256).
+	const n = 300
+	clk := bitetest.NewClock()
+	var in sync.WaitGroup
+	in.Add(n)
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+			in.Done()
+			<-ctx.Done()
+			return Empty{}, ctx.Err()
+		})
+	}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = time.Second })
+	chs := make([]<-chan *bitetest.Response, n)
+	for i := range chs {
+		chs[i] = doAsync(srv, req("GET", "/slow"))
+	}
+	in.Wait()
+	clk.Advance(time.Second)
+	for i, ch := range chs {
+		if r := wait(t, ch); r.Status != 503 {
+			t.Fatalf("request %d: %d", i, r.Status)
+		}
 	}
 }

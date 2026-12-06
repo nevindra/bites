@@ -224,6 +224,8 @@ Four timeouts bound a connection, and a fifth bounds the handler.
 - `HandlerTimeout` is how long a typed route's handler may run: **30 seconds** by default, for every route that states no [`bites.Timeout(d)`](./first-party-middleware.md#cutting-off-a-slow-handler). A route that needs longer gives its own `Timeout`. A route that reads its own body (`BodyReader`, `Upload`) gets its `BodyTimeout` on top. The 503 is not listed on every route of the API document.
 - `WriteTimeout` is the time one write may take. A [stream](./streaming.md#slow-clients-and-write-deadlines) applies it to every chunk of at most 64 KiB and lifts only the total duration, so a long download is not cut and a client that never reads is.
 
+The handler deadline never fires early and fires on time, so `clk.Advance(d)` reaches it in a test. When several pass close together, one fires at most an eighth of `HandlerTimeout` late: **1 second** at the default.
+
 A test moves these on a `bitetest.Clock` and never waits: see [testing](./testing.md#moving-time).
 
 ## WebSocket limits

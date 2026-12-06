@@ -75,7 +75,8 @@ type Static struct {
 	// between dots or dashes, of 8 to 64 characters that is lower-case hex with a digit and a
 	// letter (webpack's [contenthash]), or letters and digits with an upper-case letter and a
 	// digit (Vite's and esbuild's [hash]): app-3f2a1b9c.js, index-BxR3k9aQ.js,
-	// chunk-ABCD1234.js, main.3f2a1b9c.chunk.css.
+	// chunk-ABCD1234.js, main.3f2a1b9c.chunk.css. It is asked once for each name of a file that
+	// exists, and the answer is kept, so it must depend on the name alone.
 	Immutable func(name string) bool
 }
 
@@ -92,6 +93,9 @@ type staticRoute struct {
 	rt        *route
 
 	seen sync.Map // name -> *seenTwins, for a source that can change
+	// facts is what a name says by itself: its type, whether it holds a hash, whether a twin may
+	// exist. One entry for each file that exists and was asked for, never for a name a client invents.
+	facts sync.Map // name -> *nameFacts
 
 	owned    map[string]bool // first segments under the prefix that another route uses, set when serving starts
 	ownedAny bool            // another route has a wildcard as its first segment there
@@ -363,20 +367,20 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 			return
 		}
 	}
-	fa := fileAnswer{root: st.root, fsys: st.fsys, name: name, etag: m.etag}
+	nf := st.factsOf(name)
+	fa := fileAnswer{root: st.root, fsys: st.fsys, name: name, etag: m.etag, ctype: nf.ctype}
 	switch {
 	case entry:
 		fa.cache = cacheNone
-	case st.immutable(name):
+	case nf.immutable:
 		fa.cache = cacheImmutable
 	default:
 		fa.cache = st.cache
 	}
-	ctype := mime.TypeByExtension(path.Ext(name))
 	if st.embedded != nil {
 		fa.vary = m.twins != 0
 	} else {
-		fa.vary = !engine.Incompressible(ctype)
+		fa.vary = nf.compressible
 	}
 	if fa.vary {
 		if t, tm, ok := st.twin(ex.Head().Headers, name, m); ok {
@@ -385,6 +389,29 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 		}
 	}
 	a.sendFile(ex, &fa, m.size, m.mod)
+}
+
+// nameFacts is what the name of a file that exists says without looking at the file.
+type nameFacts struct {
+	immutable    bool   // the name holds a content hash
+	compressible bool   // the type may have twins
+	ctype        string // the Content-Type of the extension, application/octet-stream when it has none
+}
+
+// factsOf is the facts of name, which must name a file that exists: they are made once and kept,
+// so the type table and the hash rule are not run for each request. name is the request's own
+// text, so the key is a copy.
+func (st *staticRoute) factsOf(name string) *nameFacts {
+	if v, ok := st.facts.Load(name); ok {
+		return v.(*nameFacts)
+	}
+	ct := mime.TypeByExtension(path.Ext(name))
+	nf := &nameFacts{immutable: st.immutable(name), compressible: !engine.Incompressible(ct), ctype: ct}
+	if ct == "" {
+		nf.ctype = "application/octet-stream"
+	}
+	st.facts.Store(strings.Clone(name), nf)
+	return nf
 }
 
 // twin picks the precompressed twin the client weighs highest, among those that exist.

@@ -331,6 +331,16 @@ func (s *Server) panicked(c *call, v any) error {
 // end writes the call's one record: method, code, duration, peer, and the request id, the trace,
 // the policy that refused it and the cause of an Internal when there are.
 func (s *Server) end(ctx context.Context, c *call, err error) {
+	// The level is known before any attribute is built: an Internal is logged at Error, whatever
+	// the Info level says, and a record the logger would drop costs nothing.
+	level := slog.LevelInfo
+	if c.cause != nil {
+		level = slog.LevelError
+	}
+	lg := s.logger()
+	if !lg.Enabled(ctx, level) {
+		return
+	}
 	code := status.Code(err)
 	at := make([]slog.Attr, 0, 9)
 	at = append(at,
@@ -350,12 +360,10 @@ func (s *Server) end(ctx context.Context, c *call, err error) {
 	if c.policy != "" {
 		at = append(at, slog.String("policy", c.policy))
 	}
-	level := slog.LevelInfo
 	if c.cause != nil {
 		at = append(at, slog.String("error", c.cause.Error()))
-		level = slog.LevelError
 	}
-	s.logger().LogAttrs(ctx, level, "grpc", at...)
+	lg.LogAttrs(ctx, level, "grpc", at...)
 }
 
 func (s *Server) logger() *slog.Logger {
