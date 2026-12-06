@@ -2,9 +2,9 @@
 
 **SqliteKeyLimit.tla models the claims of the Workers of every process on a SQLite file taking the jobs of one limit key, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 28153f1 (2026-12-06)
+Last verified against the code: 8b62d2a (2026-12-06)
 
-Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason (not committed yet, so the line names its parent, HEAD at the time). `sqlitejobs.go` gained `qPauseOf`, `qPause` became an upsert run after it, and `qCounts` reads `OldestDue`; `qClaim` and the claims of `runner.claimAll` did not change, so the model is unchanged.
+Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `sqlitejobs.go` gained `qPauseOf`, `qPause` became an upsert run after it, and `qCounts` reads `OldestDue`; `qClaim` and the claims of `runner.claimAll` did not change, so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06: in `sqlitejobs.go` only `qPause` and `qCounts` changed, neither of which the claim reads, so the model is unchanged.
 

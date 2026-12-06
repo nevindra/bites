@@ -2,9 +2,9 @@
 
 **PauseOf.tla models a transaction of the caller's that reads a queue's pause with `Queue.PauseOf` and then resumes or pauses the queue on what it read, beside an operator's `Queue.Pause` through the pool, so that the caller's write never lands on a pause that is no longer the one it read, and an operator's Pause is never undone or relabelled by a decision taken before it ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 28153f1 (2026-12-06)
+Last verified against the code: 8b62d2a (2026-12-06)
 
-Written against the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Queue.Pause` replace the reason of a queue paused already; that change is not committed yet, so the line names its parent, HEAD at the time, and the next commit of the change moves it.
+Written against the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Queue.Pause` replace the reason of a queue paused already (8b62d2a).
 
 Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/admin.go` (Queue.PauseOf, Queue.pauseOf, Queue.Pause, Queue.Resume)
 
