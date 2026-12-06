@@ -1,0 +1,64 @@
+[
+  {
+    "plant": "GuardClaim",
+    "test": {
+      "dir": "specs/sqlitejobs-lease",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`)",
+        "replace": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL`)"
+      },
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "qRetry    = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)",
+        "replace": "qRetry    = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`)"
+      },
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)",
+        "replace": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`)"
+      },
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "qRelease = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)",
+        "replace": "qRelease = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`)"
+      }
+    ]
+  },
+  {
+    "plant": "FenceChecksClaim",
+    "test": {
+      "dir": "specs/sqlitejobs-lease",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING 1`)",
+        "replace": "qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND $2 IS NOT NULL RETURNING 1`)"
+      },
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)",
+        "replace": "qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND $2 IS NOT NULL`)"
+      }
+    ]
+  },
+  {
+    "plant": "CancelOnlyUnfinished",
+    "test": {
+      "dir": "specs/sqlitejobs-lease",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING 1`)",
+        "replace": "qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 RETURNING 1`)"
+      }
+    ]
+  }
+]

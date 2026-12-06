@@ -1,0 +1,316 @@
+package sqlitejobs_test
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/modules/sqlitejobs"
+)
+
+// TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled is the process
+// TestAJobWhoseProcessDiedMidRunIsTakenBackOnceItsLeaseHasRunOut starts and kills; run alone it is
+// skipped.
+func TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled(t *testing.T) {
+	path := os.Getenv("SQLITEJOBS_CRASH_DB")
+	if path == "" {
+		t.Skip("run as the child of TestAJobWhoseProcessDiedMidRunIsTakenBackOnceItsLeaseHasRunOut")
+	}
+	pool := sqlite.Open(path, sqlite.Options{})
+	t.Cleanup(func() { pool.Close() })
+	c := sqlitejobs.NewWith(pool, sqlitejobs.Options{Lease: time.Second, PollEvery: 20 * time.Millisecond})
+	c.Kind("slow", func(_ context.Context, job sqlitejobs.Job[mail]) error {
+		fmt.Printf("CLAIMED %s\n", job.ID)
+		select {}
+	})
+	serve(t, c)
+	select {}
+}
+
+func TestAJobWhoseProcessDiedMidRunIsTakenBackOnceItsLeaseHasRunOut(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{Lease: time.Second})
+	var runs atomic.Int32
+	k := c.Kind("slow", func(_ context.Context, job sqlitejobs.Job[mail]) error {
+		runs.Add(1)
+		if job.Attempt != 2 {
+			t.Errorf("the rerun is attempt %d, want 2: the crashed attempt counts", job.Attempt)
+		}
+		return nil
+	})
+	e := enqueue(t, k, w.pool, mail{To: "a@b"})
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled$", "-test.v")
+	cmd.Env = append(os.Environ(), "SQLITEJOBS_CRASH_DB="+w.path)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	claimed := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(out)
+		for sc.Scan() {
+			if id, ok := strings.CutPrefix(sc.Text(), "CLAIMED "); ok {
+				claimed <- id
+			}
+		}
+	}()
+	select {
+	case id := <-claimed:
+		if id != e.ID.String() {
+			t.Fatalf("the child claimed %s, want %s", id, e.ID)
+		}
+	case <-time.After(15 * time.Second):
+		cmd.Process.Kill()
+		t.Fatal("the child never claimed the job")
+	}
+	if err := cmd.Process.Kill(); err != nil { // SIGKILL: no stop, no release, no heartbeat
+		t.Fatal(err)
+	}
+	cmd.Wait()
+	killed := time.Now()
+
+	r := get(t, c, e.ID)
+	if r.State != sqlitejobs.StateRunning || r.Attempt != 1 {
+		t.Fatalf("the dead process's job is %s, attempt %d", r.State, r.Attempt)
+	}
+	if n := work(t, c); n != 0 || runs.Load() != 0 {
+		t.Fatal("the job ran again while its lease still held")
+	}
+	waitFor(t, "the job to run again after its lease", func() bool { return work(t, c) == 1 })
+	if time.Since(killed) > 5*time.Second {
+		t.Fatalf("the rerun came %v after the kill, with a lease of one second", time.Since(killed))
+	}
+	r = get(t, c, e.ID)
+	if r.State != sqlitejobs.StateCompleted || r.Attempt != 2 || runs.Load() != 1 || !strings.Contains(r.LastError, "the lease ran out during attempt 1") {
+		t.Fatalf("after the rerun the job is %s, attempt %d, %d runs, last error %q", r.State, r.Attempt, runs.Load(), r.LastError)
+	}
+	if !strings.Contains(w.logs.String(), "sqlitejobs: a job's lease ran out") {
+		t.Fatalf("the rescue was not logged:\n%s", w.logs)
+	}
+}
+
+func TestTheHeartbeatKeepsAJobLongerThanItsLeaseFromASecondRun(t *testing.T) {
+	w := newWorld(t)
+	o := sqlitejobs.Options{Lease: time.Second, PollEvery: 20 * time.Millisecond}
+	a, b := w.client(o), w.clientOn(w.open(), o)
+	var runs atomic.Int32
+	started := make(chan struct{}, 2)
+	h := func(ctx context.Context, job sqlitejobs.Job[mail]) error {
+		runs.Add(1)
+		started <- struct{}{}
+		select {
+		case <-time.After(3500 * time.Millisecond): // three and a half leases
+			return nil
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+	ka := a.Kind("long", h)
+	b.Kind("long", h)
+	e := enqueue(t, ka, w.pool, mail{})
+	serve(t, a)
+	<-started
+	serve(t, b) // b polls and rescues every 20ms for the whole run
+	first := get(t, a, e.ID).LeaseUntil
+	time.Sleep(2 * time.Second)
+	if later := get(t, a, e.ID).LeaseUntil; !later.After(first.Add(500 * time.Millisecond)) {
+		t.Fatalf("the lease was not extended: %v then %v", first, later)
+	}
+	waitFor(t, "the long job to complete", func() bool { return get(t, a, e.ID).State == sqlitejobs.StateCompleted })
+	if r := get(t, a, e.ID); runs.Load() != 1 || r.Attempt != 1 {
+		t.Fatalf("the job ran %d times, attempt %d", runs.Load(), r.Attempt)
+	}
+}
+
+func TestTheWorkerStopsCleanlyOnCloseAndPutsBackTheJobStillRunning(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{PollEvery: 20 * time.Millisecond, Lease: time.Minute, StopWait: 300 * time.Millisecond})
+	started := make(chan struct{}, 1)
+	var cause atomic.Value
+	k := c.Kind("hang", func(ctx context.Context, job sqlitejobs.Job[mail]) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		cause.Store(context.Cause(ctx))
+		return ctx.Err()
+	})
+	e := enqueue(t, k, w.pool, mail{})
+	client := serve(t, c)
+	<-started
+	began := time.Now()
+	client.Close()
+	if took := time.Since(began); took < 250*time.Millisecond || took > 5*time.Second {
+		t.Fatalf("Close took %v; want the Worker to wait StopWait (300ms) for the job, cancel it and return within a second more", took)
+	}
+	if got, _ := cause.Load().(error); !errors.Is(got, sqlitejobs.ErrStopping) {
+		t.Fatalf("the job's ctx was cancelled with %v, want ErrStopping", got)
+	}
+	r := get(t, c, e.ID)
+	if r.State != sqlitejobs.StateAvailable || r.Attempt != 0 || !r.LeaseUntil.IsZero() || r.RunAt.After(time.Now()) {
+		t.Fatalf("the job left at shutdown is %s, attempt %d, lease %v, due %v: it must be due now with the attempt not counted", r.State, r.Attempt, r.LeaseUntil, r.RunAt)
+	}
+	if !strings.Contains(w.logs.String(), "sqlitejobs: the job was put back at shutdown") {
+		t.Fatalf("the release was not logged:\n%s", w.logs)
+	}
+	// The next start runs it at once, without waiting for the minute's lease.
+	restarted := w.client(sqlitejobs.Options{})
+	var attempt int
+	restarted.Kind("hang", func(_ context.Context, job sqlitejobs.Job[mail]) error { attempt = job.Attempt; return nil })
+	if n := work(t, restarted); n != 1 || attempt != 1 {
+		t.Fatalf("the next start ran %d jobs, attempt %d", n, attempt)
+	}
+}
+
+func TestTheWorkerWaitsForARunningJobToFinishWhenItStops(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{PollEvery: 20 * time.Millisecond})
+	started := make(chan struct{})
+	k := c.Kind("short", func(context.Context, sqlitejobs.Job[mail]) error {
+		close(started)
+		time.Sleep(300 * time.Millisecond)
+		return nil
+	})
+	e := enqueue(t, k, w.pool, mail{})
+	client := serve(t, c)
+	<-started
+	client.Close()
+	if r := get(t, c, e.ID); r.State != sqlitejobs.StateCompleted {
+		t.Fatalf("after Close the job is %s, want completed: the Worker waits for it", r.State)
+	}
+}
+
+func TestASecondWorkerIsRefusedWhileOneRunsAndRegistrationClosesWhenItStarts(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{})
+	c.Kind("x", func(context.Context, sqlitejobs.Job[mail]) error { return nil })
+	serve(t, c)
+	waitFor(t, "the Worker to start", func() bool { return strings.Contains(w.logs.String(), "sqlitejobs: working") })
+	if err := c.Worker().Run(ctx); err == nil || !strings.Contains(err.Error(), "the Worker is already running") {
+		t.Fatalf("a second Run: %v", err)
+	}
+	mustPanic(t, "late kind", "the Queue's Worker has started", func() {
+		c.Kind("y", func(context.Context, sqlitejobs.Job[mail]) error { return nil })
+	})
+}
+
+func TestAnAttemptPastItsTimeoutIsCancelledAndCountedAsAFailedAttempt(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{})
+	k := c.Kind("slow", func(ctx context.Context, job sqlitejobs.Job[mail]) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}, sqlitejobs.KindOptions{Timeout: 50 * time.Millisecond})
+	e := enqueue(t, k, w.pool, mail{})
+	work(t, c)
+	if r := get(t, c, e.ID); r.State != sqlitejobs.StateAvailable || r.Attempt != 1 || !strings.Contains(r.LastError, "the attempt ran past its timeout of 50ms") {
+		t.Fatalf("the job is %s, attempt %d, %q", r.State, r.Attempt, r.LastError)
+	}
+}
+
+func TestAPanicInAHandlerIsAFailedAttemptLoggedWithItsStack(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{})
+	k := c.Kind("boom", func(context.Context, sqlitejobs.Job[mail]) error { panic("the handler broke") })
+	e := enqueue(t, k, w.pool, mail{})
+	work(t, c)
+	if r := get(t, c, e.ID); r.State != sqlitejobs.StateAvailable || r.LastError != "panic: the handler broke" {
+		t.Fatalf("the job is %s, %q", r.State, r.LastError)
+	}
+	if !strings.Contains(w.logs.String(), "sqlitejobs: panic in a job's handler") || !strings.Contains(w.logs.String(), "stack=") {
+		t.Fatalf("the panic was not logged with its stack:\n%s", w.logs)
+	}
+}
+
+// recorder is an Observer that writes what it saw.
+type recorder struct {
+	name string
+	seen *[]string
+}
+
+type traceKey struct{}
+
+func (r recorder) Start(ctx context.Context, job sqlitejobs.Record) context.Context {
+	*r.seen = append(*r.seen, r.name+" start "+string(job.State))
+	return context.WithValue(ctx, traceKey{}, r.name)
+}
+
+func (r recorder) End(ctx context.Context, job sqlitejobs.Record, out sqlitejobs.Outcome) {
+	*r.seen = append(*r.seen, r.name+" end "+string(out.State)+" "+fmt.Sprint(ctx.Value(traceKey{})))
+}
+
+func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueuedIt(t *testing.T) {
+	w := newWorld(t)
+	var seen []string
+	c := w.client(sqlitejobs.Options{Observers: []sqlitejobs.Observer{recorder{"outer", &seen}, recorder{"inner", &seen}}})
+	var traced bites.Trace
+	k := c.Kind("send", func(ctx context.Context, job sqlitejobs.Job[mail]) error {
+		traced, _ = bites.TraceFrom(ctx)
+		return nil
+	})
+	parent, _ := bites.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	e := enqueue(t, k, w.pool, mail{}, sqlitejobs.EnqueueOptions{})
+	_ = e
+	tctx := bites.ContextWithTrace(ctx, parent)
+	e2, err := k.Enqueue(tctx, w.pool, mail{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work(t, c)
+	if r := get(t, c, e2.ID); r.Trace.ID != parent.ID || r.Trace.Parent != parent.Span {
+		t.Fatalf("the stored trace is %+v, want the request's %+v", r.Trace, parent)
+	}
+	if traced.ID != parent.ID || traced.Parent != parent.Span || traced.Span == parent.Span {
+		t.Fatalf("the handler's trace is %+v: want a span of its own under the request's", traced)
+	}
+	want := "outer start running,inner start running,inner end completed inner,outer end completed outer"
+	if got := strings.Join(seen[:4], ","); got != want {
+		t.Fatalf("the Observers saw %s\nwant %s", got, want)
+	}
+}
+
+func TestAnAttemptsOutcomeWaitsPastTheBusyTimeoutForAWriterThatHoldsTheLock(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{})
+	other := w.open() // another process's connection; the Queue's pool waits one second for a lock
+	k := c.Kind("send", func(context.Context, sqlitejobs.Job[mail]) error {
+		locked := make(chan struct{})
+		go func() {
+			tx, err := other.BeginTx(ctx, nil)
+			close(locked)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			time.Sleep(1500 * time.Millisecond) // past the busy timeout
+			tx.Rollback()
+		}()
+		<-locked // the handler returns while the other writer holds the lock
+		return nil
+	})
+	e := enqueue(t, k, w.pool, mail{})
+	began := time.Now()
+	if n := work(t, c); n != 1 {
+		t.Fatalf("Work ran %d", n)
+	}
+	if took := time.Since(began); took < 1400*time.Millisecond {
+		t.Fatalf("Work took %v: the outcome did not wait for the other writer", took)
+	}
+	if r := get(t, c, e.ID); r.State != sqlitejobs.StateCompleted || r.Attempt != 1 {
+		t.Fatalf("the job is %s, attempt %d: the outcome must wait for the lock, not leave the job to its lease", r.State, r.Attempt)
+	}
+	if strings.Contains(w.logs.String(), "could not be recorded") {
+		t.Fatalf("the outcome was given up:\n%s", w.logs)
+	}
+}

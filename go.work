@@ -30,6 +30,9 @@ use (
 	./modules/redisidempotency
 	./modules/redisratelimit
 	./modules/redissession
+	./modules/sqlite
+	./modules/sqlitejobs
+	./modules/sqlitesession
 	./modules/storage
 	./modules/zstd
 	./specs

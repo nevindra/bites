@@ -1,0 +1,110 @@
+const KindCheck ConstraintKind
+const KindForeignKey ConstraintKind
+const KindNotNull ConstraintKind
+const KindReferenced ConstraintKind
+const KindUnique ConstraintKind
+const MaxKeys
+field ConstraintError.Columns []string
+field ConstraintError.Constraint string
+field ConstraintError.Kind ConstraintKind
+field ConstraintError.Table string
+field Event.Args int
+field Event.Duration time.Duration
+field Event.Err error
+field Event.Rows int64
+field Event.Verb string
+field Event.Where string
+field FeedPage.Items []T
+field FeedPage.Next bites.Opt[Cursor]
+field FeedQuery.After bites.Opt[Cursor]
+field FeedQuery.Limit int
+field OffsetPage.Items []T
+field OffsetPage.Offset int
+field OffsetPage.Total int64
+field Options.BusyTimeout time.Duration
+field Options.Log *slog.Logger
+field Options.MaxConns int
+field Options.Observers []Observer
+field Options.SlowQuery time.Duration
+field PageQuery.Limit int
+field PageQuery.Offset int
+field SortBy.Columns []string
+field SortBy.Unique string
+field TxOptions.ReadOnly bool
+field Violation.Columns []string
+field Violation.Constraint string
+func Asc(columns ...string) Order
+func CheckIndexes(ctx context.Context, db DB) error
+func Desc(columns ...string) Order
+func NewFactory[T any](table *Table[T], build func(n int) T) *Factory[T]
+func NewFeed[T any](sql string, order Order) *Feed[T]
+func NewKeyed[K comparable, T any](sql string, key string) *Keyed[K, T]
+func NewPage[T any](sql string, order Order) *Page[T]
+func NewQuery[T any](sql string) *Query[T]
+func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P]
+func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P]
+func NewStatement(sql string) *Statement
+func NewTable[T any](name string) *Table[T]
+func Observe(db DB, fn Observer) DB
+func Open(path string, o Options) *Pool
+func Seed(ctx context.Context, db DB, seeds ...SeedFunc) error
+func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) (err error)
+method ConstraintError.Error func() string
+method ConstraintError.Unwrap func() []error
+method DB.ExecContext func(ctx context.Context, query string, args ...any) (sql.Result, error)
+method DB.QueryContext func(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+method DB.QueryRowContext func(ctx context.Context, query string, args ...any) *sql.Row
+method Factory.Insert func(ctx context.Context, db DB, overrides ...func(*T)) (T, error)
+method Factory.Make func(overrides ...func(*T)) T
+method Feed.Fetch func(ctx context.Context, db DB, q FeedQuery, args ...any) (FeedPage[T], error)
+method Keyed.Load func(ctx context.Context, db DB, keys []K, args ...any) (map[K][]T, error)
+method Page.Fetch func(ctx context.Context, db DB, q PageQuery, args ...any) (OffsetPage[T], error)
+method Pool.BeginTx func(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+method Pool.Check func(ctx context.Context) error
+method Pool.Close func() error
+method Pool.ExecContext func(ctx context.Context, query string, args ...any) (sql.Result, error)
+method Pool.Migrate func(ctx context.Context, sets ...migrate.Set) error
+method Pool.QueryContext func(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+method Pool.QueryRowContext func(ctx context.Context, query string, args ...any) *sql.Row
+method Pool.Ready func() bool
+method Query.All func(ctx context.Context, db DB, args ...any) ([]T, error)
+method Query.One func(ctx context.Context, db DB, args ...any) (T, error)
+method Sort.Values func() []Sort[P]
+method SortSpec.SortBy func() SortBy
+method SortedFeed.Fetch func(ctx context.Context, db DB, sort Sort[P], q FeedQuery, args ...any) (FeedPage[T], error)
+method SortedPage.Fetch func(ctx context.Context, db DB, sort Sort[P], q PageQuery, args ...any) (OffsetPage[T], error)
+method Statement.Exec func(ctx context.Context, db DB, args ...any) (int64, error)
+method Statement.ExecOne func(ctx context.Context, db DB, args ...any) error
+method Table.Delete func(ctx context.Context, db DB, key ...any) error
+method Table.Insert func(ctx context.Context, db DB, v T) (T, error)
+method Table.Update func(ctx context.Context, db DB, v T) (T, error)
+type ConstraintError struct
+type ConstraintKind string
+type Cursor string
+type DB interface
+type Event struct
+type Factory[T any] struct
+type FeedPage[T any] struct
+type FeedQuery struct
+type Feed[T any] struct
+type Keyed[K comparable, T any] struct
+type Observer func(ctx context.Context, e Event)
+type OffsetPage[T any] struct
+type Options struct
+type Order struct
+type PageQuery struct
+type Page[T any] struct
+type Pool struct
+type Query[T any] struct
+type SeedFunc func(ctx context.Context, tx DB) error
+type SortBy struct
+type SortSpec interface
+type Sort[P SortSpec] string
+type SortedFeed[T any, P SortSpec] struct
+type SortedPage[T any, P SortSpec] struct
+type Statement struct
+type Table[T any] struct
+type TxOptions struct
+type Violation struct
+var ErrContention error
+var ErrNotFound error

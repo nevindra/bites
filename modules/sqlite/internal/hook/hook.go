@@ -1,0 +1,21 @@
+// Package hook is the one door sqlitetest uses to reach what package sqlite does not export
+// (ADR 0122): the check of every declaration and the migration runner, on a DB that may be a
+// transaction. package sqlite sets them when it is imported. It is internal so that no
+// application can reach it: an application's check is its sqlite.Pool's Check and its migrations
+// are the Pool's Migrate, which the app runs at start.
+package hook
+
+import (
+	"context"
+
+	"github.com/nevindra/bites/migrate"
+)
+
+// Decls prepares every declaration linked into the binary against db (a sqlite.DB, as any because
+// this package cannot import sqlite) and returns the error that lists those that do not fit, or
+// nil.
+var Decls func(ctx context.Context, db any) error
+
+// Migrate applies sets on db (a sqlite.DB) as Pool.Migrate does, in savepoints when db is a
+// transaction.
+var Migrate func(ctx context.Context, db any, sets []migrate.Set) error

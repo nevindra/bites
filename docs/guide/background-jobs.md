@@ -276,6 +276,10 @@ With `-auth`, the password reset and the email verification links are jobs. [A n
 
 An [`Observer`](../reference/pgjobs.md#pgjobsobserver) sees each attempt, with the trace of the request that enqueued it in its `ctx`, the way the `otel` module sees a request.
 
+## On SQLite
+
+An application on one SQLite file uses [`sqlitejobs`](../reference/sqlitejobs.md), with the same names: `sqlitejobs.New(db)`, `jobs.Kind`, `Enqueue`, `Cron`, the Worker. A job enqueued in a transaction runs at the next poll, within **1 second**, since SQLite has no notification. See [SQLite](./sqlite.md#sessions-and-jobs).
+
 ## Testing
 
 Give the Queue a `bitetest.Clock` and a schema of its own (`pgtest.Open`). Send the request, read what it enqueued with `pgjobstest.Enqueued`, and run it with `pgjobstest.RunDue`.

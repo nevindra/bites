@@ -41,6 +41,7 @@ go run ./cmd/mutate <rule>      each planted bug brought back into the code: its
 | [0091](../adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md) | the `limit.Concurrency`'s slots, backlog, timers and drain, held by `specs/concurrency-limiter` |
 | [0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md) | one holder inside its lease on a cache lock and a release by token only, held by `specs/cache-lock` |
 | [0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md) | the job queue whose lease, fence, pause and per-key limit are the first three specs |
+| [0122](../adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md) | `sqlitejobs` and `sqlite.Pool.Migrate`, held by `specs/sqlitejobs-lease`, `sqlitejobs-pause`, `sqlitejobs-limit` and `sqlite-migrate-run`; their conformance runs on a file in `t.TempDir()`, and five guards of the `pg` specs have no counterpart, since SQLite's one write lock does the waiting a `pg` statement asks for |
 
 ## Open questions
 

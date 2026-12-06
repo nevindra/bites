@@ -1,0 +1,84 @@
+# The lease of a sqlitejobs job
+
+**SqliteLease.tla models one job of `modules/sqlitejobs` taken by successive runs under a lease, in one process or in two sharing the file, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+
+Last verified against the code: a42491f (2026-12-06)
+
+The code it was read against is not committed yet: `modules/sqlitejobs` is new in the working tree on top of a42491f. Move the line to the commit that adds it.
+
+Sources: `modules/sqlitejobs/sqlitejobs.go`, `modules/sqlitejobs/service.go` (Queue.claim, Queue.record, Queue.rescue, runner.beat), `modules/sqlitejobs/kind.go` (Job.Fence, Job.Complete), `modules/sqlitejobs/admin.go` (Queue.Cancel)
+
+`sqlitejobs.go` is named whole: its statements (`qClaim`, `qComplete`, `qRetry`, `qFail`, `qRelease`, `qFence`, `qCompleteIn`, `qHeartbeat`, `qRescue`, `qCancel`) are package-level declarations, not a function.
+
+## The protocol, read from the code
+
+- **One write lock.** SQLite has no row lock. Every read-write transaction of the pool begins `IMMEDIATE` and holds the database's one write lock from `BEGIN` to its end (`modules/sqlite` `Pool.BeginTx`, `sqlite.Tx`; the DSN's `_txlock=immediate` in `Open`). A write of another connection waits for it, up to the pool's busy timeout, and then reads the newest committed row. A read never waits (WAL).
+- **Claim** (`Queue.claim`): `qDue` reads, outside the lock, whether a job is due; `sqlite.Tx` then runs `qClaim`, which counts the attempt and writes a new claim token and a lease, and commits. Nothing writes between its `BEGIN` and `COMMIT`.
+- **Heartbeat** (`runner.beat`): `qHeartbeat` extends the lease of each running row that still carries its claim, on the Worker's connection, so it waits for any open transaction, the run's own included.
+- **Rescue** (`Queue.rescue`): `qExpired` reads whether a lease ran out, then `qRescue` makes each such running job available, or failed on its last attempt. It waits for the lock; it does not pass over a held row as pgjobs' `SKIP LOCKED` does.
+- **Fence** (`Job.Fence`): `qFence`, a write that changes nothing, `WHERE id AND claim AND state = 'running'`, in the handler's transaction; no row is `ErrLost`, and the transaction stays open, holding the lock, until the handler rolls it back.
+- **Complete** (`Job.Complete`): `qCompleteIn` sets `completed` under the same condition and keeps the claim, so `qComplete` of the record still matches it.
+- **Record** (`Queue.record`): `qComplete` (`WHERE id AND claim`), `qRetry`, `qFail`, `qRelease` (`WHERE id AND claim AND state = 'running'`), each retried while it waits for the lock.
+- **Cancel** (`Queue.Cancel`): `qCancel`, `WHERE id AND state IN ('available', 'running')`, a write, so it waits for a handler's transaction.
+
+## What it models
+
+One job's row (`state`, `attempt`, `claim`, whether its lease has run out), the write lock (`writer`: the run whose transaction holds it) and up to `MaxRuns` runs, each one claim, from either process. Each action names the function it stands for:
+
+| Action | Code |
+|---|---|
+| `Claim` | `Queue.claim`: `qClaim` in its `IMMEDIATE` transaction, one step, while the lock is free |
+| `Heartbeat(r)` | `runner.beat`: `qHeartbeat`, while the lock is free |
+| `Expire` | time passing with no heartbeat: a slow handler, a transaction held past the heartbeat's wait, a dead process |
+| `Rescue` | `Queue.rescue` of either process: `qRescue`, while the lock is free |
+| `BeginTx(r)` | the handler's `pool.BeginTx(ctx, nil)`, `IMMEDIATE`, and its write: takes the lock |
+| `Fence(r)` | `Job.Fence`: `qFence` under the claim |
+| `Complete(r)` | `Job.Complete`: `qCompleteIn` under the claim |
+| `Commit(r)` | the handler's commit: its write lands, the lock is free |
+| `Cancel` | `Queue.Cancel`: `qCancel`, while the lock is free |
+| `RecordDone(r)`, `RecordError(r)`, `RecordSnooze(r)` | `Queue.record` with `qComplete`, `qRetry` or `qFail`, `qRelease`; a lost run rolls its transaction back first |
+| `Crash(r)` | the process dies: its transaction rolls back, freeing the lock, and nothing is recorded |
+
+The properties are pgjobs' (`specs/pgjobs-lease`), unchanged: `NoStaleWrite`, `EndedOnlyByItsRun`, `EffectOnce` (with `Job.Complete`), `AttemptsBounded` and `CompletedStaysCompleted`. `TypeOK` also holds that the lock is held by exactly the run whose transaction is open.
+
+## What changes against pgjobs-lease, and why
+
+- **`FenceLocks` is not a plant here.** In pgjobs the fence's `FOR KEY SHARE` is what keeps the rescue off a fenced row. Here the handler's transaction holds the database's write lock from its `BEGIN IMMEDIATE`, before the fence runs, so turning `qFence` into a plain `SELECT` takes nothing out: the rescue still waits for the transaction. Checked by hand on 2026-12-06, not kept as a test: with `qFence` edited to `SELECT 1 FROM bites_jobs WHERE id = $1 AND claim = $2 AND state = 'running'`, a test in this folder played pgjobs' `FenceLocks` run with the rig's steps (`Claim`, `BeginTx`, `Fence`, `Expire`, then the rescue's `Work` on a goroutine, then `Commit`): the rescue had not returned a second after it started, the row still running under the run's claim, and once the fenced write had committed it took the job back. To repeat it, make that edit and play those steps. In a transaction begun deferred (not the pool's), a `SELECT` fence followed by the handler's write would still be safe by SQLite's documented rule that a transaction whose snapshot is older than the last commit cannot write (`SQLITE_BUSY_SNAPSHOT`); that rule is SQLite's and was not probed here. The guard is the fence's check, which is the plant `FenceChecksClaim`.
+- **`CancelWaits` is not a plant here.** `qCancel` is a write and waits for the handler's transaction by SQLite's one lock; no statement of sqlitejobs can be changed to stop it waiting. What `qCancel` itself guards is its state check, the plant `CancelOnlyUnfinished`.
+- **The lock is the database's.** While a handler's transaction is open no claim, rescue, heartbeat, Cancel, record or other transaction runs, of either process; the model's writes are enabled only while `writer = None`.
+
+## What it leaves out
+
+Several jobs, queues, priorities and the claim's batch (the claim of one job does not depend on another's); `Retry` and the prune; the run's ctx, which `Cancel` and a heartbeat that finds the job gone cancel with `ErrLost` (the run's next `Fence` or `Complete` finds the job gone either way); a transaction that rolls back after `Complete` (the row is as before, the same as a `Crash` without the run's end); the release at shutdown (a `RecordSnooze` with the attempt given back is the same write); the wait for the lock running past the busy timeout (a write that gives up changes nothing: a `Cancel` returns `sqlite.ErrContention`, a record or heartbeat is tried again or left to the lease, as a `Crash`); unique keys and periodic jobs; the back-off and the run time. Time is two values, a lease that holds and one that ran out. A statement is atomic in SQLite, so a crash inside one is not modelled.
+
+## Configurations
+
+| File | Expect | Tier | What it checks |
+|---|---|---|---|
+| `SqliteLease.cfg` | ok | quick | a handler that completes with `Job.Complete`: every property; plants `GuardClaim`, `FenceChecksClaim`, `CancelOnlyUnfinished`; 368 distinct states |
+| `Fenced.cfg` | ok | quick | a handler that fences with `Job.Fence`; plants `GuardClaim`, `FenceChecksClaim`; 1,036 distinct states |
+| `AtLeastOnce.cfg` | violation `EffectOnce` | quick | the race ADR 0095 accepts: a fenced handler whose write committed is run again when its attempt was not recorded in time |
+
+Each is checked in under a second.
+
+## Calibration
+
+- `AtLeastOnce.cfg` fails on the known race: claim, begin, fence, commit, the lease runs out, the rescue takes the job back before the attempt is recorded, a second run writes again.
+- `GuardClaim = FALSE` (the writes that end an attempt check the state but not the claim) fails `EndedOnlyByItsRun`: the lease runs out, the rescue takes the job back, a second run claims it, and the first run's error ends the second run's attempt.
+- `FenceChecksClaim = FALSE` (`Fence` and `Complete` find the row whatever it carries) fails `NoStaleWrite`: the job is cancelled, the handler begins, completes or fences, and its write commits.
+- `CancelOnlyUnfinished = FALSE` (`Cancel` with no state check) fails `CompletedStaysCompleted`: the handler completes the job in its transaction and commits, and a Cancel then makes it cancelled.
+
+Each plant has a mutation of the code in `mutations.json`, and the conformance test fails on each.
+
+## Conformance
+
+`conform_test.go` drives the real queue on a SQLite file in `t.TempDir()` (no server, no variable) through each planted run above and through 24 seeded random orders, records the row after each step (`state`, `attempt`, `claim` as the run's number, `effects`, and `expired` while the job runs, read with `Queue.Get` and the table), and checks the recording with `everystate conform` against the configuration with its plants TRUE. It uses only what sqlitejobs exports: `Queue.Work` on a goroutine per run, a handler held on a channel whose transaction is `pool.BeginTx(ctx, nil)`, `Options.Clock` advanced past the lease, and a second `Queue` with no kinds on a second pool opened on the same file, as the other process, whose `Work` takes back expired leases and claims nothing. `Work` sends no heartbeat, so `Heartbeat` is checked by the model only; no planted run takes one. The seeded orders take a write of another connection only while no handler's transaction is open, as the model does. Where the model's run for a planted bug goes on and the code refuses (a `Fence` or `Complete` that returns `ErrLost`, a `Cancel` that returns `ErrFinished`), the test records what the code did, as an application's handler would: the run rolls back and returns its error, and the Cancel changed nothing.
+
+## How to run it
+
+```sh
+npm ci --prefix specs                                     # once: the pinned model checker
+cd specs && go test -run Configuration .                  # the model, its plants and calibration
+cd specs && go test ./sqlitejobs-lease                    # conformance against a SQLite file
+cd specs && go run ./cmd/mutate sqlitejobs-lease          # each mutation must fail the test
+```

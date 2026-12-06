@@ -1,0 +1,74 @@
+# Processes migrating one SQLite file at once
+
+**SqliteMigrateRun.tla models the processes of an application that start together on one SQLite file and each call `Pool.Migrate` on a `sqlite.Pool` of their own, so that each version is applied once and none fails on another's work ([ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)). It is the SQLite counterpart of [`pgmigrate-run`](../pgmigrate-run/README.md), and the protocol it keeps is SQLite's, not Postgres's.**
+
+Last verified against the code: a42491f (2026-12-06)
+
+The code read is `modules/sqlite` as it stands uncommitted on a42491f; move the line above to the commit that lands it.
+
+Sources: `modules/sqlite/open.go` (Pool.Migrate, dsn), `modules/sqlite/migrate.go` (runMigrations, migrateStep, appliedVersion), `modules/sqlite/tx.go` (Tx), `modules/sqlite/driver.go` (conn.BeginTx)
+
+## The protocol
+
+Each fact with the function it was read at.
+
+- **The connection's options.** Every connection of a pool is opened with `busy_timeout` of `Options.BusyTimeout` (5 s by default), `journal_mode` WAL and `_txlock=immediate` (`dsn`). modernc runs `busy_timeout` first, then `journal_mode` (`modernc.org/sqlite` v1.63.0, `applyQueryParams`), so the change to WAL waits for a lock up to the busy timeout.
+- **Opening a new file.** A new file is in rollback-journal mode, and turning it to WAL takes the file's exclusive lock. A process that opens while another does it waits up to its busy timeout and then gets `SQLITE_BUSY`. `Pool.Migrate` pings the pool first, and a ping whose error translates to `ErrContention` is tried again every 50 ms until the context ends (`Pool.Migrate`). A file that is already WAL opens with no write lock.
+- **A version is one transaction.** `runMigrations` calls `migrateStep` until the set is done; each call is one `sqlite.Tx` (`migrateStep`, `Tx`), whose `BEGIN` on a pool is `IMMEDIATE` (`conn.BeginTx` hands a read-write transaction to modernc, which begins it as `_txlock` says): it takes the database's one write lock at `BEGIN`, waiting up to the busy timeout. A `BEGIN` not had in time is `ErrContention` (`Tx` translates it), and `runMigrations` tries the step again every 50 ms until the context ends (`runMigrations`).
+- **Inside it, in order** (`migrateStep`): `CREATE TABLE IF NOT EXISTS bites_migrations`; the read of the set's recorded versions with their checksums, refusing a gap and a changed checksum (`appliedVersion`); when every version of this code is recorded, a commit and the end (a higher version recorded is logged, not refused); else the next version's SQL, then its row `(set_name, version, checksum)` under the primary key `(set_name, version)` (`qRecord`); `COMMIT`.
+- **What the lock gives.** SQLite has one writer and no row lock. Holding the write lock from `BEGIN`, a transaction reads `bites_migrations` as no one else can change it before it commits, so a second process waits at its `BEGIN` and then reads the version applied. Postgres's wait on another's uncommitted row (the record of `pgmigrate-run`) has no counterpart.
+- **What deferred would do** (the plant `Immediate`). A transaction that began deferred takes no lock at `BEGIN`. Its `CREATE TABLE IF NOT EXISTS` is a write only while the table does not exist: it then waits for the write lock up to the busy timeout and fails with `SQLITE_BUSY`, which `migrateStep` returns as it is ("creating bites_migrations"), not translated, so no retry catches it. Once the table exists, the read takes a WAL snapshot; the version's SQL then needs the write lock, and gets `SQLITE_BUSY` while another holds it, or `SQLITE_BUSY_SNAPSHOT` when another committed since the snapshot. The first is the probe's "deferred upgrade" row ([`docs/research/sqlite-modernc`](../../docs/research/sqlite-modernc/README.md), code 5); the second is SQLite's documented rule for WAL (sqlite.org/rescode.html, `SQLITE_BUSY_SNAPSHOT`), not run here. `migrateStep` translates the version's SQL's error, so either is `ErrContention` and is tried again.
+
+## What it models
+
+The processes `Processes`, a set of `Versions` versions, and `Older`, processes running the release before, whose code holds one version fewer. A process is at `open` until its pool has opened the file: the first on a new file converts it (`OpenConvert`, `ConvertDone`, holding `converter`), the others find it WAL (`OpenWal`) or wait. Then each version is `Begin` (BEGIN and the CREATE), `Read`, `Apply` (the version's SQL and its record, uncommitted) and `Commit`. `writer` is the process holding the write lock, `table` whether `bites_migrations` is committed, `recorded` the highest version committed, and `applied[v]` how many times version v's SQL was committed.
+
+A wait that is tried again is no step: the process stays where it is until the lock is free. `OpenBusy` and `BeginBusy` are the failures a busy wait ends in when no retry catches it, and `GiveUp` is a context that ends while waiting.
+
+| Property | Says | Changed from `pgmigrate-run` |
+|---|---|---|
+| `NoRunFails` | no process fails on what another did | the same promise |
+| `EachVersionOnce` | no version's SQL is committed twice | new: the promise of the rule, stated since the model's deferred path writes from a snapshot; SQLite refuses that write (`SQLITE_BUSY_SNAPSHOT`), so no plant breaks it, and it holds uncalibrated |
+| `DoneMeansApplied` | a process whose `Migrate` returned finds every version of its code recorded | new: with `Older`, a process of the release before must stop at its version, not fail and not apply; no plant breaks it, so it holds uncalibrated |
+
+## What it leaves out
+
+- Several sets: each is applied the same way, one after the other, in one process's `runMigrations`.
+- A version whose own SQL fails: it rolls back alone (`TestAPoolMigratesTheSetsItIsGivenOnceAndRefusesAChangedVersion`).
+- The checksums: every process of one release holds the same SQL, and a changed checksum is a refusal of one process's code, held by the same test.
+- A process that dies: its transaction rolls back and the lock is released, as a `Commit` that never comes and leaves `recorded` as it was.
+- How long a wait takes: a retry is bounded by the caller's context, which `Deadline.cfg` models as `GiveUp`.
+- The savepoint path of `sqlitetest.Migrate` on a test's transaction: one actor.
+
+## Configurations
+
+| File | Expect | Tier | What it checks |
+|---|---|---|---|
+| `SqliteMigrateRun.cfg` | ok | quick | three processes on a new file, two versions, `p3` of the release before; plants `RetryOpen`, `RetryBusy`, `Immediate`; 157 distinct states |
+| `Deadline.cfg` | violation `NoRunFails` | quick | the accepted race: a context that ends while another process holds the lock fails that process's `Migrate` |
+
+## Calibration
+
+- `RetryOpen = FALSE` fails `NoRunFails` in two steps: `p1` turns the new file to WAL, holding its exclusive lock, and `p2`'s open waits past its busy timeout and fails.
+- `RetryBusy = FALSE` fails `NoRunFails`: `p1` begins and holds the write lock, and `p2`'s `BEGIN IMMEDIATE` waits past its busy timeout and fails, as a migration longer than the busy timeout makes it.
+- `Immediate = FALSE` fails `NoRunFails` in the same run, by another path: `p1`'s deferred `CREATE TABLE IF NOT EXISTS` created the table and holds the write lock, and `p2`'s, not seeing the table, waits for the lock and fails untranslated. Once the table exists, a deferred run is caught by the snapshot rule and the retry, and does not fail: checked once by hand with `Init`'s `table` TRUE and `Immediate = FALSE` in `SqliteMigrateRun.cfg` (441 distinct states, no violation; not a configuration, since `table` is no constant). So it is the first start on a new file that `Immediate` guards.
+- `Deadline.cfg` fails `NoRunFails` when a process's context ends while it waits; the design accepts it.
+
+## Conformance
+
+`conform_test.go` drives the real `Pool.Migrate` of three pools on one file in `t.TempDir()`, each pool a process, with no hook in `modules/sqlite`: each pool's `Options.Observers` holds a gate, told of each statement of `Migrate` on the goroutine that ran it, inside the transaction, that blocks until the test lets it go. A process is held after its `CREATE TABLE IF NOT EXISTS` (its `BEGIN` took the write lock: `Begin`), after the read (`Read`) and after the record (`Apply`), and letting the last go is its `Commit`. Each step records what the file holds (the WAL bit of its header, `bites_migrations`, and a table `fx` the versions insert into, one row a commit) and each process's pc as its code told it (the statement its Observer holds, its `Migrate`'s return), and `everystate conform` checks the recording against `SqliteMigrateRun.cfg`.
+
+- **The planted runs** (`TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug`): for each plant, the model's run to the failure, then every process to the end, each version recorded once and applied once. Where the planted model fails a process on a lock another holds, the test starts that process's `Migrate` and asserts that for 300 ms it neither returns nor runs a statement, with a busy timeout of 20 ms, then lets the holder go.
+- **`OpenConvert` is played**: a conversion is inside the driver's open, where no Observer sees it, so the test holds the new file with `BEGIN EXCLUSIVE` on a connection of its own, the lock the conversion takes, and `ConvertDone` ends it and opens the pool, which turns the file to WAL. A process whose open was waiting may convert the file first; the file and the pcs recorded are the same either way.
+- **Seeded random orders** (`TestTheCodeFollowsTheModelInSeededRandomOrders`): ten seeds of sixteen steps the code can take, then every process to the end.
+
+Each plant's mutation in `mutations.json` takes its guard out of the code, and its planted run fails: the retry of an open, the retry of a busy step, and `_txlock=immediate` made `deferred`. Through the pools alone, `TestPoolsThatMigrateTheSameFileAtTheSameTimeApplyEachVersionOnceAndNoneFails` (`modules/sqlite/open_test.go`) is four pools migrating one file at once, a version holding the lock past their busy timeout.
+
+## How to run it
+
+```sh
+cd specs && go test -run Configuration . && go test ./sqlite-migrate-run
+cd specs && go run ./cmd/mutate sqlite-migrate-run
+```
+
+No Postgres and no other service: the files are in `t.TempDir()`.

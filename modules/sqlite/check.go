@@ -1,0 +1,427 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+
+	msqlite "modernc.org/sqlite"
+)
+
+// column is one result column of a statement as SQLite describes it when it prepares it.
+type column struct {
+	name     string
+	declType string // the declared type of the table's column; empty for an expression
+	table    string // the table it comes from; empty for an expression
+	origin   string // the table's column it comes from
+}
+
+// describe prepares sql on db's connection without running it and returns its result columns
+// (none for a statement that answers no rows), or SQLite's refusal as problem.
+func describe(ctx context.Context, db DB, sql string) (cols []column, problem string, err error) {
+	rows, err := db.QueryContext(ctx, describePrefix+sql)
+	if err != nil {
+		var se *msqlite.Error
+		if errors.As(err, &se) {
+			return nil, sqliteMessage(se), nil
+		}
+		return nil, "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c column
+		if err := rows.Scan(&c.name, &c.declType, &c.table, &c.origin); err != nil {
+			return nil, "", err
+		}
+		cols = append(cols, c)
+	}
+	return cols, "", rows.Err()
+}
+
+// checkDB refuses a DB Check cannot describe a statement through: the pool, a connection or a
+// transaction of it, or one of them wrapped by Observe.
+func checkDB(db DB, what string) error {
+	if db == nil {
+		return fmt.Errorf("sqlite: %s: the DB is nil: give the pool", what)
+	}
+	base, _ := unwrap(db)
+	switch base.(type) {
+	case *Pool, *sql.Tx, *sql.Conn:
+		return nil
+	}
+	return fmt.Errorf("sqlite: %s: %T is not a DB of sqlite.Open: give the pool, or the transaction of sqlitetest.Begin", what, base)
+}
+
+// checkDecls prepares every declared query, statement, feed, page and table against the database
+// db reaches, and returns one error listing every one that does not fit, each with the line that
+// declared it, and every table that is not STRICT, or nil when all fit (the words of Pool.Check).
+// Pool.Check and sqlitetest.Check are its two callers. Preparing runs nothing, so db may be the
+// pool or a transaction.
+func checkDecls(ctx context.Context, db DB) error {
+	if err := checkDB(db, "checking the declarations"); err != nil {
+		return err
+	}
+	registry.mu.Lock()
+	list := append([]declared(nil), registry.list...)
+	registry.mu.Unlock()
+	tables := tableCache{}
+	var problems []string
+	broken := 0
+	for _, d := range list {
+		var mine []string
+		for _, s := range d.statements() {
+			ps, err := checkStmt(ctx, db, tables, s)
+			if err != nil {
+				return fmt.Errorf("sqlite: checking %s: %w", d.declaredAt(), err)
+			}
+			for _, p := range ps {
+				mine = append(mine, d.declaredAt()+": "+p)
+			}
+		}
+		if len(mine) > 0 {
+			broken++
+			problems = append(problems, mine...)
+		}
+	}
+	loose, err := looseTables(ctx, db)
+	if err != nil {
+		return fmt.Errorf("sqlite: listing the tables: %w", err)
+	}
+	if len(problems) == 0 && len(loose) == 0 {
+		return nil
+	}
+	var head []string
+	if broken > 0 {
+		head = append(head, fmt.Sprintf("%d of %d declarations do not fit the database", broken, len(list)))
+	}
+	if len(loose) > 0 {
+		if len(loose) == 1 {
+			head = append(head, "1 table is not STRICT")
+		} else {
+			head = append(head, fmt.Sprintf("%d tables are not STRICT", len(loose)))
+		}
+		for _, t := range loose {
+			problems = append(problems, fmt.Sprintf("the table %q is not STRICT, so SQLite stores a value of any type in any of its columns ('abc' in an INTEGER column) and a field reads it wrong or fails at run time: make it STRICT in a migration (CREATE TABLE %s_new (...) STRICT; INSERT INTO %s_new SELECT * FROM %s; DROP TABLE %s; ALTER TABLE %s_new RENAME TO %s), with each column's type INTEGER, REAL, TEXT, BLOB or ANY, a time TEXT", t, t, t, t, t, t, t))
+		}
+	}
+	return fmt.Errorf("sqlite: %s:\n\t%s", strings.Join(head, ", and "), strings.Join(problems, "\n\t"))
+}
+
+// looseTables are the ordinary tables of the main schema that are not STRICT, SQLite's own
+// (sqlite_*) left out, as are virtual tables and their shadow tables.
+func looseTables(ctx context.Context, db DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND "strict" = 0 AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// checkStmt prepares one statement and compares what SQLite describes with its row type. The
+// error is a database sqlite cannot work with; problems are what does not fit.
+func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems []string, err error) {
+	cols, problem, err := describe(ctx, db, s.sql)
+	if err != nil {
+		return nil, err
+	}
+	if problem != "" {
+		return []string{problem}, nil
+	}
+	switch {
+	case s.rt == nil && len(cols) > 0:
+		return []string{fmt.Sprintf("answers rows (%s): a statement that answers rows is declared with sqlite.NewQuery[T], whose One and All read them", columnNames(cols))}, nil
+	case s.rt != nil && len(cols) == 0:
+		return []string{"answers no rows: declare it with sqlite.NewStatement, whose Exec says how many rows it changed"}, nil
+	case s.rt == nil:
+		return nil, nil
+	}
+	cols = cols[:len(cols)-s.extra]
+	if s.rt.scalar {
+		if len(cols) != 1 {
+			return []string{fmt.Sprintf("answers %d columns (%s) and reads them into %s, which holds one: select one column, or declare it with a struct whose fields are the columns", len(cols), columnNames(cols), s.rt.t)}, nil
+		}
+		if p := fitType(ctx, db, tables, cols[0], s.rt.t, s.rt.kind, s.rt.t.String()); p != "" {
+			problems = append(problems, p)
+		}
+		return problems, nil
+	}
+	names := make([]string, len(cols))
+	for i, c := range cols {
+		names[i] = c.name
+	}
+	if msg := matchColumns(s.rt, names); msg != "" {
+		problems = append(problems, strings.Split(msg, "; ")...)
+	}
+	for _, c := range cols {
+		i, ok := s.rt.byCol[c.name]
+		if !ok {
+			continue
+		}
+		f := s.rt.fields[i]
+		t := f.typ
+		if f.opt {
+			t = f.optElem
+		}
+		if p := fitType(ctx, db, tables, c, t, f.kind, f.goName+" ("+f.typ.String()+")"); p != "" {
+			problems = append(problems, p)
+		}
+	}
+	if s.table != nil {
+		ps, err := checkTable(ctx, db, tables, s.table)
+		if err != nil {
+			return nil, err
+		}
+		problems = append(problems, ps...)
+	}
+	return problems, nil
+}
+
+func columnNames(cols []column) string {
+	n := make([]string, len(cols))
+	for i, c := range cols {
+		n[i] = c.name
+	}
+	return strings.Join(n, ", ")
+}
+
+// class is what a value is stored as: SQLite's storage classes, which a STRICT column's type
+// names, and the class of a Go type.
+type class string
+
+const (
+	classInteger class = "INTEGER"
+	classReal    class = "REAL"
+	classText    class = "TEXT"
+	classBlob    class = "BLOB"
+	classAny     class = "" // ANY, an expression, a sql.Scanner: not checked
+	classNone    class = "none"
+)
+
+// columnClass is the class a column's declared type stores: a STRICT table's INT, INTEGER, REAL,
+// TEXT, BLOB and ANY, or the affinity SQLite gives a loose table's type name.
+func columnClass(decl string) class {
+	d := strings.ToUpper(decl)
+	switch {
+	case d == "" || d == "ANY":
+		return classAny
+	case strings.Contains(d, "INT"):
+		return classInteger
+	case strings.Contains(d, "CHAR"), strings.Contains(d, "CLOB"), strings.Contains(d, "TEXT"):
+		return classText
+	case strings.Contains(d, "BLOB"):
+		return classBlob
+	case strings.Contains(d, "REAL"), strings.Contains(d, "FLOA"), strings.Contains(d, "DOUB"):
+		return classReal
+	}
+	return classAny // NUMERIC affinity: an integer or a real
+}
+
+// fieldClass is the class a Go value is read from: classNone for a type no column can be read into.
+func fieldClass(t reflect.Type, kind destKind) class {
+	if reflect.PointerTo(t).Implements(scannerType) {
+		return classAny
+	}
+	switch kind {
+	case destTime, destText:
+		return classText
+	}
+	switch t.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Bool:
+		return classInteger
+	case reflect.Float32, reflect.Float64:
+		return classReal
+	case reflect.String:
+		return classText
+	case reflect.Slice:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return classBlob
+		}
+	}
+	return classNone
+}
+
+// fitType says what is wrong with reading the column c into a value of t, or "": a type no column
+// reads into, or a column of a table whose declared type stores another class. An expression's
+// class is known only when a row is read.
+func fitType(ctx context.Context, db DB, tables tableCache, c column, t reflect.Type, kind destKind, into string) string {
+	fc := fieldClass(t, kind)
+	if fc == classNone {
+		return fmt.Sprintf("the column %q cannot be read into %s, which no column's value reads into: make the field an integer, a float, a string, []byte, time.Time, a type with a text form or a sql.Scanner", c.name, into)
+	}
+	if c.table == "" || fc == classAny {
+		return ""
+	}
+	cc := columnClass(c.declType)
+	switch {
+	case cc == classAny, cc == fc:
+		return ""
+	case fc == classReal && cc == classInteger:
+		return ""
+	case fc == classBlob && cc == classText:
+		return ""
+	}
+	return fmt.Sprintf("the column %q is %s and cannot be read into %s: change the field's type, or cast the column in the SQL", c.name, strings.ToUpper(c.declType), into)
+}
+
+// tableColumn is one column of a table, from PRAGMA table_xinfo.
+type tableColumn struct {
+	name     string
+	declType string
+	notNull  bool
+	hasDef   bool
+	pk       int
+	hidden   int // 2 or 3: a generated column
+}
+
+// tableCache holds the columns of each table one Check has read.
+type tableCache map[string][]tableColumn
+
+func (tc tableCache) columns(ctx context.Context, db DB, table string) ([]tableColumn, error) {
+	if cols, ok := tc[table]; ok {
+		return cols, nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT name, type, "notnull", dflt_value IS NOT NULL, pk, hidden FROM pragma_table_xinfo($1)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cols []tableColumn
+	for rows.Next() {
+		var c tableColumn
+		if err := rows.Scan(&c.name, &c.declType, &c.notNull, &c.hasDef, &c.pk, &c.hidden); err != nil {
+			return nil, err
+		}
+		cols = append(cols, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	tc[table] = cols
+	return cols, nil
+}
+
+// rowidAlias is the column that is the table's rowid (an INTEGER PRIMARY KEY of a rowid table),
+// whose default is the next rowid; "" when there is none.
+func rowidAlias(ctx context.Context, db DB, table string, cols []tableColumn) (string, error) {
+	var pk []tableColumn
+	for _, c := range cols {
+		if c.pk > 0 {
+			pk = append(pk, c)
+		}
+	}
+	if len(pk) != 1 || !strings.EqualFold(pk[0].declType, "INTEGER") {
+		return "", nil
+	}
+	var withoutRowid bool
+	if err := db.QueryRowContext(ctx, `SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = $1`, table).Scan(&withoutRowid); err != nil {
+		return "", err
+	}
+	if withoutRowid {
+		return "", nil
+	}
+	return pk[0].name, nil
+}
+
+// checkTable holds a table's fields to its columns: the NOT NULL columns with no default T lacks,
+// the default tags on columns with no default, and the updated tags on columns with no default or
+// no trigger.
+func checkTable(ctx context.Context, db DB, tables tableCache, t *tableFacts) ([]string, error) {
+	cols, err := tables.columns(ctx, db, t.name)
+	if err != nil {
+		return nil, fmt.Errorf("reading the columns of %s: %w", t.name, err)
+	}
+	alias, err := rowidAlias(ctx, db, t.name, cols)
+	if err != nil {
+		return nil, fmt.Errorf("reading the table %s: %w", t.name, err)
+	}
+	var problems []string
+	for _, c := range cols {
+		hasDefault := c.hasDef || c.name == alias || c.hidden >= 2
+		i, ok := t.rt.byCol[c.name]
+		switch {
+		case !ok && c.notNull && !hasDefault:
+			problems = append(problems, fmt.Sprintf("the column %q of %s is NOT NULL with no default, and %s has no field for it, so Insert cannot write a row: add the field", c.name, t.name, t.rt.t))
+		case ok && t.rt.fields[i].def && !hasDefault:
+			problems = append(problems, fmt.Sprintf("%s is tagged default, and the column %q of %s has no default, so a zero %s would be written as NULL: give the column a DEFAULT in a migration, or drop the tag", t.rt.fields[i].goName, c.name, t.name, t.rt.fields[i].goName))
+		case ok && t.rt.fields[i].upd && c.hidden < 2 && !hasDefault:
+			problems = append(problems, fmt.Sprintf("%s is tagged updated, and the column %q of %s has no default, so Insert, which never writes it, would leave it NULL: give the column DEFAULT (%s) in a migration", t.rt.fields[i].goName, c.name, t.name, nowSQL))
+		case ok && t.rt.fields[i].upd && c.hidden < 2:
+			p, err := checkUpdatedTrigger(ctx, db, t, t.rt.fields[i])
+			if err != nil {
+				return nil, err
+			}
+			if p != "" {
+				problems = append(problems, p)
+			}
+		}
+	}
+	return problems, nil
+}
+
+// checkUpdatedTrigger holds a field tagged updated to a trigger that sets its column on an update
+// Table.Update does not make: an UPDATE trigger of the table, on any column (not UPDATE OF), whose
+// body names the column as a word. The body is not run, so a trigger that names the column and
+// does not set it passes.
+func checkUpdatedTrigger(ctx context.Context, db DB, t *tableFacts, f field) (string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = $1`, t.name)
+	if err != nil {
+		return "", fmt.Errorf("reading the triggers of %s: %w", t.name, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			return "", err
+		}
+		if setsOnUpdate(text, f.column) {
+			return "", nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	match := make([]string, len(t.keys))
+	for i, k := range t.keys {
+		match[i] = k + " = NEW." + k
+	}
+	return fmt.Sprintf("%s is tagged updated, and %s has no UPDATE trigger that sets the column %q, so a declared statement that updates a row would leave it as it was (Table.Update sets it itself): add one in a migration, CREATE TRIGGER %s_%s AFTER UPDATE ON %s FOR EACH ROW WHEN NEW.%s IS OLD.%s BEGIN UPDATE %s SET %s = %s WHERE %s; END;", f.goName, t.name, f.column, t.name, f.column, t.name, f.column, f.column, t.name, f.column, nowSQL, strings.Join(match, " AND ")), nil
+}
+
+// setsOnUpdate reports whether a trigger's SQL fires on every UPDATE of its table and names column
+// in its body.
+func setsOnUpdate(text, column string) bool {
+	norm := strings.Join(strings.Fields(text), " ")
+	begin := strings.Index(strings.ToUpper(norm), " BEGIN ")
+	if begin < 0 {
+		return false
+	}
+	head := " " + strings.ToUpper(norm[:begin]) + " "
+	if !strings.Contains(head, " UPDATE ON ") {
+		return false // not an UPDATE trigger, or UPDATE OF some columns
+	}
+	body := strings.ToLower(norm[begin:])
+	for i := 0; ; {
+		j := strings.Index(body[i:], column)
+		if j < 0 {
+			return false
+		}
+		j += i
+		end := j + len(column)
+		if (j == 0 || !isWordByte(body[j-1])) && (end == len(body) || !isWordByte(body[end])) {
+			return true
+		}
+		i = end
+	}
+}

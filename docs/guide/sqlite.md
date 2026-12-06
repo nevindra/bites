@@ -1,0 +1,135 @@
+# SQLite
+
+**Keep an application's data in one SQLite file with the `sqlite` module: the declarations, transactions, pages and tests of `pg`, for an application on one instance.**
+
+**Reference:** [`sqlite`](../reference/sqlite.md) · **Design:** [Database](../design/database.md)
+
+`github.com/nevindra/bites/modules/sqlite` runs on modernc.org/sqlite, SQLite compiled to Go, so the build needs no C compiler. Every name is the one [Using the database](./database.md) teaches for `pg`. This page shows what differs.
+
+```sh
+go get github.com/nevindra/bites/modules/sqlite
+```
+
+Use it for an application on **one instance**. SQLite is a file on one machine with one writer at a time. An application that grows to several instances moves to [`pg`](./database.md).
+
+## Opening the pool
+
+```go
+db := sqlite.Open("data/app.db", sqlite.Options{}) // the file is made if missing; its folder must exist
+app := bites.New()
+app.Manage(db, migrations) // the pool is the Migrator, as pg's is
+```
+
+`Open` takes a path, never a DSN. It sets what SQLite leaves off:
+
+| setting | value | why |
+|---|---|---|
+| foreign keys | on | SQLite ignores a foreign key by default |
+| journal | WAL | readers go on while one connection writes |
+| busy timeout | **5 seconds** (`Options.BusyTimeout`) | a second writer waits, then is a 503 |
+| connections | **twice the CPUs, at least 4** (`Options.MaxConns`) | reads run in parallel |
+| transactions | `BEGIN IMMEDIATE` | a write transaction waits at its start, never halfway |
+| double-quoted strings | off | a misspelled `"column"` is an error, not a string |
+
+`":memory:"` is refused: each connection would get a database of its own. A test uses `sqlitetest.Open`.
+
+## Tables
+
+```sql
+CREATE TABLE notes (
+	id         INTEGER PRIMARY KEY,
+	title      TEXT NOT NULL,
+	created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+CREATE INDEX notes_created ON notes (created_at, id);
+```
+
+- Every table is `STRICT`. `Check` refuses one that is not, since SQLite would store `'abc'` in an INTEGER column.
+- A time is `TEXT` in UTC to the millisecond: `2026-12-06T03:11:12.123Z`. Default it with the `strftime` above, so the database's times and the app's sort together.
+- A `uuid.UUID` from `bites.NewID`, a `bites.Date` and any type with a text form are stored as text.
+
+## Declaring and running
+
+```go
+type Note struct {
+	ID        int64     `json:"id" db:",default"`
+	Title     string    `json:"title"`
+	CreatedAt time.Time `json:"created_at" db:",default"`
+}
+
+var notes = sqlite.NewTable[Note]("notes")
+var findNote = sqlite.NewQuery[Note](`SELECT id, title, created_at FROM notes WHERE id = $1`)
+var listNotes = sqlite.NewFeed[Note](`SELECT id, title, created_at FROM notes`, sqlite.Desc("created_at", "id"))
+
+func (n *Notes) Get(ctx context.Context, in GetNote) (Note, error) {
+	return findNote.One(ctx, n.db, in.ID) // no row: a 404
+}
+
+func (n *Notes) List(ctx context.Context, in sqlite.FeedQuery) (sqlite.FeedPage[Note], error) {
+	return listNotes.Fetch(ctx, n.db, in)
+}
+```
+
+Placeholders are `$1`, `$2`, as in `pg`. SQLite's other spellings (`?`, `:name`, `@name`) are refused when declared. A call with more or fewer arguments than the SQL's placeholders is an error.
+
+## What differs from pg
+
+| | `pg` | `sqlite` |
+|---|---|---|
+| row lock | `FOR UPDATE` inside `pg.Tx` | refused: `sqlite.Tx` holds the database's write lock from its start |
+| isolation | `TxOptions.Isolation` | none: every transaction is serializable |
+| keys of a `NewKeyed` | `WHERE order_id = ANY($1)` | `WHERE order_id IN (SELECT value FROM json_each($1))` |
+| time | `timestamptz`, microseconds | `TEXT`, UTC, milliseconds |
+| foreign key error | names the constraint | names nothing: SQLite does not say which |
+| a busy database | serialization failure, deadlock: 503 | another writer past the busy timeout: 503 |
+| `Describe`, `ReadSchema` | built | not yet |
+
+A foreign key violation on a `DELETE` is a 409. On an insert or update it is a 422.
+
+## Transactions
+
+```go
+err := sqlite.Tx(ctx, h.db, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	n, err := findNote.One(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	_, err = notes.Update(ctx, tx, n)
+	return err
+})
+```
+
+A `Tx` inside a `Tx` is a savepoint. `TxOptions{ReadOnly: true}` never waits for the writer and refuses a write.
+
+## Sessions and jobs
+
+```go
+db := sqlite.Open("data/app.db", sqlite.Options{})
+store := sqlitesession.New(db) // a session a sign-out revokes
+jobs := sqlitejobs.New(db)     // jobs that survive a restart
+app.Manage(db, migrations, store, jobs, jobs.Worker())
+bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+```
+
+They have the names of [`pgsession`](../reference/pgsession.md) and [`pgjobs`](./background-jobs.md). The differences:
+
+- Their tables are fixed: `bites_sessions` and `bites_jobs`.
+- Linking either package adds its statements to every `Check`, so give the pool its migrations through `app.Manage`.
+- A job enqueued in a transaction runs at the Worker's next poll, within **1 second**. One enqueued on the pool wakes the Worker at once.
+- `Job.Complete` and `Job.Fence` take a `*sql.Tx` begun with `pool.BeginTx(ctx, nil)`.
+
+A rate limit, a cache and an idempotency key on one instance need no table: use the core's in-memory stores.
+
+## Testing
+
+```go
+func TestEveryDeclarationFitsTheDatabase(t *testing.T) {
+	db := sqlitetest.Open(t) // a new file in t.TempDir(): no service, never skipped
+	sqlitetest.Migrate(t, db, migrations)
+	sqlitetest.Check(t, db) // every declaration, every table STRICT, every Feed served by an index
+}
+```
+
+`sqlitetest` has the names of `pgtest`: `Begin`, `Exists`, `Missing`, `Rows`, `Insert`, `Statements`, `CheckSeed`. Its pool waits **1 second** for a lock, not five, so a test that blocks on itself fails fast.
+
+See [Using the database](./database.md) for declarations, pages, sorts, seeds and factories, which work the same.

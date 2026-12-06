@@ -77,7 +77,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [Idempotency keys](./guide/idempotency.md) | [Idempotency](./reference/idempotency.md), [`pgidempotency`](./reference/pgidempotency.md), [`redisidempotency`](./reference/redisidempotency.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
 | [Providers](./guide/providers.md) | [Providers](./reference/providers.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
 | [Policies](./guide/policies.md) | [Policies](./reference/policies.md) | [Security](./design/security.md) |
-| [Security](./guide/security.md) | [Security](./reference/security.md), [`jwt`](./reference/jwt.md), [`password`](./reference/password.md), [`auth`](./reference/auth.md), [`pgsession`](./reference/pgsession.md), [`pgratelimit`](./reference/pgratelimit.md), [`redissession`](./reference/redissession.md), [`redisratelimit`](./reference/redisratelimit.md) | [Security](./design/security.md) |
+| [Security](./guide/security.md) | [Security](./reference/security.md), [`jwt`](./reference/jwt.md), [`password`](./reference/password.md), [`auth`](./reference/auth.md), [`pgsession`](./reference/pgsession.md), [`sqlitesession`](./reference/sqlitesession.md), [`pgratelimit`](./reference/pgratelimit.md), [`redissession`](./reference/redissession.md), [`redisratelimit`](./reference/redisratelimit.md) | [Security](./design/security.md) |
 
 ### Real time
 
@@ -97,12 +97,13 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 |---|---|---|
 | [Limits and timeouts](./guide/limits.md) | [`Limits`, route options](./reference/app.md), [`limit`](./reference/limit.md) | [Limits](./design/limits.md) |
 | [Deploying](./guide/deploying.md) | [`App.Listen`, `App.Shutdown`, options](./reference/app.md) | [The engine](./design/engine.md) |
-| [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md) | [The engine](./design/engine.md) |
+| [Background jobs](./guide/background-jobs.md) | [`pgjobs`](./reference/pgjobs.md), [`sqlitejobs`](./reference/sqlitejobs.md) | [The engine](./design/engine.md) |
 | [Serving gRPC](./guide/grpc.md) | [`grpcbites`](./reference/grpcbites.md), [`App.Guard`](./reference/policies.md#appguard) | [Security](./design/security.md) |
 | [Caching and locks](./guide/caching.md) | [`cache`](./reference/cache.md), [`pgcache`](./reference/pgcache.md), [`rediscache`](./reference/rediscache.md) | [Caching](./design/caching.md) |
 | [Calling other services](./guide/http-client.md) | [`httpclient`](./reference/httpclient.md) | [HTTP client](./design/http-client.md) |
 | [Migrating the database](./guide/migrations.md) | [`migrate`](./reference/migrate.md), [`pgmigrate`](./reference/pgmigrate.md) | [Migrations](./design/migrations.md) |
-| [Using the database](./guide/database.md) | [`pg`](./reference/pg.md) | [Database](./design/database.md) |
+| [Using the database](./guide/database.md) | [`pg`](./reference/pg.md), [`sqlite`](./reference/sqlite.md) | [Database](./design/database.md) |
+| [SQLite](./guide/sqlite.md) | [`sqlite`](./reference/sqlite.md), [`sqlitesession`](./reference/sqlitesession.md), [`sqlitejobs`](./reference/sqlitejobs.md) | [Database](./design/database.md) |
 | [Storing files](./guide/storage.md) | [`storage`](./reference/storage.md) | [File storage](./design/storage.md) |
 | [Configuration](./guide/configuration.md) | [`config`](./reference/config.md) | [Principles](./design/principles.md) |
 | [Observability](./guide/observability.md) | [Observers, metrics, traces, health](./reference/observability.md), [`otel`](./reference/otel.md), [`otelpg`](./reference/otelpg.md) | [Observability](./design/observability.md) |

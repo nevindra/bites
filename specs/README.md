@@ -7,7 +7,11 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`pgjobs-lease`](pgjobs-lease/README.md) | a job claimed under a lease, a handler's writes fenced or completed in its transaction, the end of an attempt guarded by its claim | runs of one job, the rescue, the heartbeat |
 | [`pgjobs-pause`](pgjobs-pause/README.md) | once `Pause` returns no claim of the queue commits a job | claim statements of every instance, a Pause |
 | [`pgjobs-limit`](pgjobs-limit/README.md) | no more jobs of one limit key run than the kind's limit | claim transactions of every instance |
+| [`sqlitejobs-lease`](sqlitejobs-lease/README.md) | `pgjobs-lease`'s rule on SQLite: a job claimed under a lease, a handler's writes fenced or completed in its transaction, the end of an attempt guarded by its claim, a Cancel that never changes a finished job | runs of one job in one or two processes on the file, the rescue, the heartbeat, the database's one write lock |
+| [`sqlitejobs-pause`](sqlitejobs-pause/README.md) | once `Pause` returns no claim of the queue commits a job until `Resume` | the claims of every process on the file, Pause and Resume |
+| [`sqlitejobs-limit`](sqlitejobs-limit/README.md) | no more jobs of one limit key run than the kind's limit, a batch included | the claim transactions of every process on the file |
 | [`pgmigrate-run`](pgmigrate-run/README.md) | instances that start together apply each version once and none fails on another's work | the `pgmigrate.Run` of every instance |
+| [`sqlite-migrate-run`](sqlite-migrate-run/README.md) | processes that start together on one SQLite file apply each version once and none fails on another's work, a new file turned to WAL included | the `sqlite.Pool.Migrate` of every process, the database's one write lock, the file's lock while it becomes WAL |
 | [`idempotency`](idempotency/README.md) | a write sent again with the same key is answered with the first answer and the handler's work is done once | the requests that carry one key, on one instance or on two sharing `pgidempotency` or `redisidempotency`, the store's entry and the token of its claim, time and eviction |
 | [`concurrency-limiter`](concurrency-limiter/README.md) | at most Limit requests run behind a `limit.Concurrency`, no slot is lost to a hand-off, a timer or a context that ends, and every request that arrived runs or ends | requests, the waiters' timers, a context that ends, a release, Shutdown |
 | [`cache-lock`](cache-lock/README.md) | one instance is inside its lease on a cache lock, a Release never removes and an Extend never extends another holder's lock, an Extend never brings back a lock that ended, a lost lock is reported as `ErrLockLost` | the instances sharing a Store, the ttl, the clock |
@@ -22,6 +26,7 @@ go test ./...                                            # folders, configuratio
 BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
 BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-limit pgmigrate-run   # every planted bug fails its test
 go run ./cmd/mutate concurrency-limiter                  # the spec of the core, no Postgres needed
+go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run   # SQLite files in t.TempDir(), no server needed
 BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency   # the middleware, the memory store and both shared stores
 go test -run Configuration . -specs.all                  # the configurations of tier full too
 ```

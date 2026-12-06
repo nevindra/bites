@@ -1,0 +1,16 @@
+[
+  {
+    "plant": "ClaimChecksPause",
+    "test": {
+      "dir": "specs/sqlitejobs-pause",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "\tAND j.kind IN (SELECT value FROM json_each($5)) AND j.id NOT IN (SELECT value FROM json_each($7))\n\tAND (SELECT paused_at FROM bites_jobs_queues WHERE queue = $4) IS NULL\n",
+        "replace": "\tAND j.kind IN (SELECT value FROM json_each($5)) AND j.id NOT IN (SELECT value FROM json_each($7))\n"
+      }
+    ]
+  }
+]

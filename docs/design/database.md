@@ -1,8 +1,8 @@
 # Database
 
-**How a handler reaches Postgres: the pool in the handler's struct, every statement declared at package level and checked against the database before the first request, rows read into structs by name, transactions and constraint violations answered with the status they stand for.**
+**How a handler reaches Postgres or SQLite: the pool in the handler's struct, every statement declared at package level and checked against the database before the first request, rows read into structs by name, transactions and constraint violations answered with the status they stand for.**
 
-**Guide:** [Using the database](../guide/database.md) · **Reference:** [`pg`](../reference/pg.md)
+**Guide:** [Using the database](../guide/database.md) · **Reference:** [`pg`](../reference/pg.md), [`sqlite`](../reference/sqlite.md)
 
 ## Overview
 
@@ -46,6 +46,7 @@ a request
 9. **A statement is reported, never its arguments**: the pool writes a Warn line for a statement slower than 500 ms on the request's logger, with its declaration and no value, at the cost of one allocation a statement; `pg.Observe` and `pgtest.Statements` give a test the count and the list of what ran. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)
 10. **The rows of many keys are one declared statement, never one per key**: `pg.NewKeyed[K, T](sql, key)` reads them with `$1` the keys as an array and returns every key's rows, so a list and what each item holds are two statements; the relation is the declared `WHERE`, not a model, and nothing loads behind the code's back. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)
 11. **What a statement answers is asked of Postgres before it is declared, and a Feed is held to its index after**: `pg.Describe` (the generated `describe` command, `sql_describe` in `bites mcp`) gives the columns, their Go types and a struct, calling NULL unknown where a join or an expression hides it, and `pg.CheckIndexes` (in `pgtest.Check` and the `check` command, not at start) names each Feed no index serves with the `CREATE INDEX` to add. [ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md), [ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)
+12. **SQLite is a module of its own with `pg`'s names, over database/sql**: `modules/sqlite` on modernc (no cgo) has the same declarations, `Tx`, errors, pages and test package, for an application on one instance. `sqlite.Open` turns on what SQLite leaves off (foreign keys, WAL, a 5 s busy timeout), every transaction begins `IMMEDIATE`, placeholders are `$n` and no other spelling, a table must be `STRICT`, time is UTC text to the millisecond, and keys of a `Keyed` are a JSON array read with `json_each($1)`. [ADR 0122](../adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md)
 
 ## Decisions
 
@@ -56,6 +57,7 @@ a request
 | [0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md) | how the tables the statements read are made and changed |
 | [0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md), [0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md) | how an error states its status and its members, which `pg`'s errors use |
 | [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why `pg` is a module with its own `go.mod` |
+| [0122](../adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md) | `modules/sqlite`: `pg`'s shape on SQLite, what `Open` turns on, `$n` only, `STRICT` tables, time as text, and why a module per database and not a layer shared by all |
 | [0109](../adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md) | a key made by `bites.NewID` or `bites.NewULID` is a `uuid` column that is appended to and ordered by creation |
 
 ## Open questions
@@ -63,6 +65,6 @@ a request
 - **A statement built at run time** (a search over many optional columns that is not one `LIKE`) cannot be declared and so cannot be checked; the declared SQL covers optional filters (equal, a bound, one of a list), and a sort the client chooses is a declared list of sorts. A sort by two columns the client chooses, `?sort=status,-created_at`, is not built: each combination would be another declaration.
 - **A Feed ordered in two directions** (newest first, then a name ascending) is not built: the row comparison needs one direction.
 - **A partial update** (only the fields a PATCH sent) is a declared statement today; an `Update` of the fields an `Opt[Null[T]]` body holds waits for an application with many of them.
-- **A database other than Postgres** is a module of its own, when an application needs one.
+- **MySQL** is a module of its own, as SQLite is, when an application needs one; the parts of `pg` and `sqlite` that are the same are extracted into a module both require then, when three show what is shared.
 - **A `NewKeyed` of a composite key** (`(tenant_id, order_id)`) is not built: pgx cannot send an array of a struct, and no application has asked.
 - **`CheckIndexes` reads the catalog, not a plan**: an index that holds the order after a column the `WHERE` does not compare with `=` passes without serving it; reading `EXPLAIN` would need rows and parameters the check does not have.

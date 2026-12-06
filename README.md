@@ -148,7 +148,7 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 - **Resilience**: rate limits, a concurrency limiter with a bounded backlog, timeouts, idempotency keys, conditional requests and ETags
 
 **Data and background work**
-- **Postgres** with SQL written by hand, declared once and checked before the first request, read into structs by name, with transactions, pages, sorts, seeds and factories
+- **Postgres or SQLite** with SQL written by hand, declared once and checked before the first request, read into structs by name, with transactions, pages, sorts, seeds and factories
 - **Migrations** applied once for every instance that starts together
 - **A job queue in Postgres**: enqueued in the transaction that made the change, retried, periodic; and cron schedules with a lock across instances
 - **Cache and locks** over memory, Postgres or Redis; **file storage** on a directory, S3-compatible stores or memory, with temporary URLs
@@ -200,6 +200,7 @@ Coming from Gin, Echo or Fiber, most of what you write has a bites counterpart u
 | [`modules/pgmigrate`](modules/pgmigrate/) | the migrations of the application and of the modules' tables, applied once for all instances |
 | [`modules/auth`](modules/auth/) | the checks of a sign-in in one call: a limit per email, a decoy hash for an unknown email, one 401 for every failure, a stronger hash stored on the way |
 | [`modules/pgjobs`](modules/pgjobs/) | background jobs in Postgres: enqueued in a transaction, retried, periodic |
+| [`modules/sqlite`](modules/sqlite/), [`modules/sqlitesession`](modules/sqlitesession/), [`modules/sqlitejobs`](modules/sqlitejobs/) | SQLite in one file for an application on one instance, with the names of `pg`, its sessions and its jobs |
 | [`modules/cache`](modules/cache/), [`modules/pgcache`](modules/pgcache/), [`modules/rediscache`](modules/rediscache/) | typed values, `Remember` once per key, counters and locks held to a spec, over memory, Postgres or Redis |
 | [`modules/storage`](modules/storage/) | files on a directory, S3-compatible stores (S3, R2, MinIO) or memory, with temporary URLs for download and direct upload |
 | [`modules/pgsession`](modules/pgsession/), [`modules/redissession`](modules/redissession/) | sessions in Postgres or Redis, revocable by owner |

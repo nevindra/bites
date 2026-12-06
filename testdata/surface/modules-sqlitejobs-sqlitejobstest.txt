@@ -1,0 +1,5 @@
+field Entry.Args A
+field Entry.Record sqlitejobs.Record
+func Enqueued[A any](t testing.TB, c *sqlitejobs.Queue, k *sqlitejobs.Kind[A]) []Entry[A]
+func RunDue(t testing.TB, c *sqlitejobs.Queue) int
+type Entry[A any] struct

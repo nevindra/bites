@@ -1,0 +1,30 @@
+[
+  {
+    "plant": "CountsRunning",
+    "test": {
+      "dir": "specs/sqlitejobs-limit",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "WHERE state = 'running' AND limit_key IS NOT NULL AND kind IN (SELECT kind FROM lim)",
+        "replace": "WHERE state = 'counted-nowhere' AND limit_key IS NOT NULL AND kind IN (SELECT kind FROM lim)"
+      }
+    ]
+  },
+  {
+    "plant": "RanksBatch",
+    "test": {
+      "dir": "specs/sqlitejobs-limit",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "find": "SELECT id FROM ranked WHERE most IS NULL OR n + place <= most",
+        "replace": "SELECT id FROM ranked WHERE most IS NULL OR n < most"
+      }
+    ]
+  }
+]

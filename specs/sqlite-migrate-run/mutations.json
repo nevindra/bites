@@ -1,0 +1,44 @@
+[
+  {
+    "plant": "RetryOpen",
+    "test": {
+      "dir": "specs/sqlite-migrate-run",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug/SqliteMigrateRun.cfg/RetryOpen"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/open.go",
+        "find": "\t\tif !errors.Is(translate(err, \"open\", \"\"), ErrContention) {\n\t\t\treturn err\n\t\t}\n",
+        "replace": "\t\tif true {\n\t\t\treturn err\n\t\t}\n"
+      }
+    ]
+  },
+  {
+    "plant": "RetryBusy",
+    "test": {
+      "dir": "specs/sqlite-migrate-run",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug/SqliteMigrateRun.cfg/RetryBusy"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/migrate.go",
+        "find": "\t\t\tif errors.Is(err, ErrContention) {\n",
+        "replace": "\t\t\tif false && errors.Is(err, ErrContention) {\n"
+      }
+    ]
+  },
+  {
+    "plant": "Immediate",
+    "test": {
+      "dir": "specs/sqlite-migrate-run",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug/SqliteMigrateRun.cfg/Immediate"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/open.go",
+        "find": "\tq.Set(\"_txlock\", \"immediate\")\n",
+        "replace": "\tq.Set(\"_txlock\", \"deferred\")\n"
+      }
+    ]
+  }
+]

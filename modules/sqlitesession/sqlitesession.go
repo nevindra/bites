@@ -1,0 +1,470 @@
+// Package sqlitesession is a bites.OwnerSessionStore over SQLite: an application that keeps its
+// data in a SQLite file keeps its sessions there, and ends every session of a User with
+// Sessions.RevokeOwner, without writing a store of its own (ADR 0122, ADR 0082, ADR 0056). It is
+// modules/pgsession on modules/sqlite, with pgsession's names and behaviour, so what an agent
+// learned on one is right on the other.
+//
+// The session id is kept only as its SHA-256, so a copy of the file hands out no id that a cookie
+// could be forged from. One row holds the id's hash, the owner, the data and the expiry; the owner
+// and the expiry are indexed, so ending an owner's sessions and sweeping expired rows do not scan
+// the table.
+//
+// Whether a session has expired is judged on the application's clock, bites.Now(ctx), never on
+// SQLite's. To end sessions in the same transaction as the application's own change, such as a
+// password change, run the calls on Store.On(tx), a store bound to the transaction.
+//
+// A Store is a Component (ADR 0079): give it to app.Manage after the sqlite.Pool it runs on, and
+// the app makes its table at start (the Pool applies Migrations), refuses to start on a table
+// behind them (Check), and deletes expired rows while it serves (Run); there is no migration to run
+// by hand and no sweep to start:
+//
+//	db := sqlite.Open(cfg.DatabasePath, sqlite.Options{})
+//	store := sqlitesession.New(db)
+//	app.Manage(db, store)
+//	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+//
+// What differs from pgsession is what SQLite or modules/sqlite forces:
+//
+//   - The table is always bites_sessions, and Options has no Table: every statement is a sqlite
+//     declaration, which Pool.Check prepares against the database, and a declaration's SQL is fixed
+//     text. Two Sessions types on one Store share the table, so
+//     Sessions.RevokeOwner of one ends the sessions of that owner in both.
+//   - The table is STRICT, the id's hash and the data are BLOBs, and expires is TEXT, in UTC to the
+//     millisecond, as modules/sqlite binds every time.Time: an expiry is truncated to the
+//     millisecond when it is saved.
+//   - New and On take a sqlite.DB; there is no sqlitesession.DB, since sqlite.DB is already the
+//     interface a pool, a transaction and a connection share.
+//   - There is no row lock: every write runs in a sqlite.Tx, which holds the database's one write
+//     lock from its BEGIN IMMEDIATE (a savepoint when the Store is bound to a transaction), so
+//     sweeps on several Stores at once run one after the other, not side by side as pgsession's
+//     FOR UPDATE SKIP LOCKED lets them.
+//
+// The statements are declared by the first New or NewWith, not when the package is linked, so a
+// program that imports the package and makes no Store has nothing of it checked. Once a Store is
+// made, Pool.Check and sqlitetest.Check prepare its statements (a declaration made after a Check is
+// checked by the next), and fail with "no such table: bites_sessions" on a database that has not
+// applied the Store's Migrations. The app applies them when the Store is given to app.Manage; a test
+// applies them beside its own set:
+//
+//	sqlitetest.Migrate(t, pool, appSet, store.Migrations())
+package sqlitesession
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/modules/sqlite"
+)
+
+// table is the table the sessions are kept in.
+const table = "bites_sessions"
+
+// defaultSweepEvery is how often expired rows are deleted when Options.SweepEvery is zero: 10
+// minutes.
+const defaultSweepEvery = 10 * time.Minute
+
+// sweepBatch is how many expired rows one DELETE removes, so a sweep after a long outage holds the
+// database's write lock for one batch at a time, never for the whole sweep.
+const sweepBatch = 1000
+
+// schema is version 1 of Migrations.
+const schema = `CREATE TABLE IF NOT EXISTS bites_sessions (
+	id_hash BLOB NOT NULL PRIMARY KEY,
+	owner   TEXT,
+	data    BLOB NOT NULL,
+	expires TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS bites_sessions_owner_idx ON bites_sessions (owner) WHERE owner IS NOT NULL;
+CREATE INDEX IF NOT EXISTS bites_sessions_expires_idx ON bites_sessions (expires);
+`
+
+// The statements of the Store, declared once by the first New or NewWith (declare), so Pool.Check
+// prepares each against the database only in a program that makes a Store, never in one that only
+// links the package.
+var (
+	declareOnce  sync.Once
+	loadQuery    *sqlite.Query[[]byte]
+	saveStmt     *sqlite.Statement
+	touchStmt    *sqlite.Statement
+	deleteStmt   *sqlite.Statement
+	ownerStmt    *sqlite.Statement
+	sweepStmt    *sqlite.Statement
+	hasMigrated  *sqlite.Query[int64]
+	versionQuery *sqlite.Query[int64]
+)
+
+// declare declares the statements of the Store, the first time it is called.
+func declare() {
+	declareOnce.Do(func() {
+		loadQuery = sqlite.NewQuery[[]byte](`SELECT data FROM bites_sessions WHERE id_hash = $1 AND expires > $2`)
+		saveStmt = sqlite.NewStatement(`INSERT INTO bites_sessions (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4)
+	ON CONFLICT (id_hash) DO UPDATE SET owner = excluded.owner, data = excluded.data, expires = excluded.expires`)
+		touchStmt = sqlite.NewStatement(`UPDATE bites_sessions SET expires = $3 WHERE id_hash = $1 AND expires > $2`)
+		deleteStmt = sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash = $1`)
+		ownerStmt = sqlite.NewStatement(`DELETE FROM bites_sessions WHERE owner = $1 AND id_hash <> $2`)
+		sweepStmt = sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash IN (SELECT id_hash FROM bites_sessions WHERE expires <= $1 LIMIT 1000)`)
+		hasMigrated = sqlite.NewQuery[int64](`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'bites_migrations'`)
+		versionQuery = sqlite.NewQuery[int64](`SELECT coalesce(max(version), 0) FROM bites_migrations WHERE set_name = $1`)
+	})
+}
+
+var (
+	_ bites.OwnerSessionStore = (*Store)(nil)
+	_ bites.OwnerSessionStore = (*Bound)(nil)
+)
+
+// Options are the settings of NewWith. The zero Options is New's: a sweep every ten minutes, the
+// default logger. There is no Table, unlike pgsession's: the table is always bites_sessions (see
+// the package doc).
+type Options struct {
+	// SweepEvery is how often Run deletes expired rows. Zero means 10 minutes. An expired row is
+	// never loaded whether or not it was swept; the sweep only frees the space.
+	SweepEvery time.Duration
+	// Log receives each sweep that deleted rows, at Info. Nil means slog.Default(). A failed sweep
+	// is logged at Warn by bites.Every with the app's logger.
+	Log *slog.Logger
+}
+
+// Store implements bites.OwnerSessionStore over SQLite. Make one with New; the zero value is not
+// usable. It is safe for concurrent use.
+type Store struct {
+	db  sqlite.DB
+	opt Options
+
+	sweeper bites.Task
+	running atomic.Bool
+}
+
+// New returns a Store on db with the default sweep; it opens nothing and creates nothing. The first
+// New or NewWith of the program declares the Store's statements, which Pool.Check then prepares. db is the
+// application's pool, the *sqlite.Pool of sqlite.Open, or that pool wrapped by sqlite.Observe:
+// each write runs in a sqlite.Tx on it, and a DB sqlite.Tx cannot begin on is that write's error.
+// New panics, naming the line that called it, when db is nil.
+func New(db sqlite.DB) *Store { return newStore("New", db, Options{}) }
+
+// NewWith is New with the settings of o. It panics, naming the line that called it, when db is nil
+// or SweepEvery is negative.
+func NewWith(db sqlite.DB, o Options) *Store { return newStore("NewWith", db, o) }
+
+func newStore(fn string, db sqlite.DB, o Options) *Store {
+	_, file, line, _ := runtime.Caller(2)
+	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
+	fail := func(format string, args ...any) {
+		panic(fmt.Sprintf("sqlitesession.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
+	}
+	if db == nil {
+		fail("db is nil: give the application's pool, the *sqlite.Pool that sqlite.Open(path, sqlite.Options{}) returns, or any sqlite.DB")
+	}
+	if o.SweepEvery < 0 {
+		fail("SweepEvery is %v, which is not a time: give a positive duration, or zero for %v", o.SweepEvery, defaultSweepEvery)
+	}
+	if o.SweepEvery == 0 {
+		o.SweepEvery = defaultSweepEvery
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	declare()
+	s := &Store{db: db, opt: o}
+	s.sweeper = bites.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
+		n, err := s.Sweep(ctx)
+		if err != nil {
+			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, table, n)
+		}
+		if n > 0 {
+			s.opt.Log.Info("sqlitesession: swept expired sessions", "table", table, "deleted", n)
+		}
+		return nil
+	})
+	return s
+}
+
+// Migrations is the schema of the Store's table as a migrate.Set named
+// "sqlitesession/bites_sessions": version 1 creates the STRICT table and its two indexes, each
+// statement with IF NOT EXISTS. It makes the Store a bites.MigrationSource: app.Manage gives the set
+// to the sqlite.Pool, which applies it at start, beside the application's own. A test applies it
+// with sqlitetest.Migrate. A release that changes the table adds a version and never changes one
+// that was released.
+func (s *Store) Migrations() migrate.Set {
+	return migrate.Set{Name: s.Name(), Migrations: []migrate.Migration{{Version: 1, SQL: schema}}}
+}
+
+// Name is what the log and the errors of a failed start call the Store by:
+// "sqlitesession/bites_sessions", in pgsession's form "<module>/<table>".
+func (s *Store) Name() string { return "sqlitesession/" + table }
+
+// Check is the Store's check at start, run by app.Manage after the pool has migrated: it reads the
+// schema version of the table once and fails the start, naming the Store, for a table behind
+// Migrations (the Store was not given to app.Manage beside the pool, or the pool is not the one the
+// Store runs on). It returns nil otherwise. That every statement of the Store fits the table is the
+// pool's Check, which prepares them.
+func (s *Store) Check(ctx context.Context) error {
+	set := s.Migrations()
+	v := int64(0)
+	n, err := hasMigrated.One(ctx, s.db)
+	if err != nil {
+		return fmt.Errorf("sqlitesession: read the schema version of %s: %w", table, err)
+	}
+	if n > 0 {
+		if v, err = versionQuery.One(ctx, s.db, set.Name); err != nil {
+			return fmt.Errorf("sqlitesession: read the schema version of %s: %w", table, err)
+		}
+	}
+	if int(v) < set.Version() {
+		return fmt.Errorf("sqlitesession: the table of set %q is at version %d and this code needs version %d: give the Store to app.Manage beside the sqlite.Pool it runs on, as app.Manage(db, store), which applies the set when the app starts (a test runs sqlitetest.Migrate with store.Migrations())", set.Name, v, set.Version())
+	}
+	return nil
+}
+
+// Bound is a Store bound to one sqlite.DB, usually the application's transaction: every call of it
+// runs on that DB and nowhere else, so a session change commits or rolls back with the
+// application's own statements. Make one with Store.On; its zero value is not usable. It implements
+// bites.OwnerSessionStore as the Store does, and has no Sweep, Run, Check or Migrations: those are
+// the Store's, which always runs them on the pool.
+type Bound struct {
+	s  *Store
+	db sqlite.DB
+}
+
+// On returns the Store bound to db: Load, Save, SaveOwned, Touch, Delete and DeleteOwner of the
+// result run on db instead of on the pool, so a password change sets the hash and ends the other
+// sessions of the owner in one transaction,
+//
+//	err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+//		// UPDATE users SET password_hash = ... run on tx
+//		_, err := store.On(tx).DeleteOwner(ctx, owner, "")
+//		return err
+//	})
+//
+// Each write of the Bound is a savepoint of db, so a write that fails leaves the transaction as it
+// was. The binding is a value, not a ctx: a call made on the Store itself runs on the pool, and one made
+// on the Bound runs on db, so nothing runs outside the transaction without the code saying which.
+// The Store does not begin, commit or roll back db. A db whose transaction has ended makes each call
+// return database/sql's error (sql.ErrTxDone), wrapped as "sqlitesession: <operation>: ...", and
+// does not fall back to the pool.
+//
+// Unlike Postgres, SQLite has one writer: a read-write sqlite.Tx holds the database's write lock
+// from its BEGIN, so a write made on the Store itself (the pool) while that transaction is open
+// waits for it, and past the pool's busy timeout fails with sqlite.ErrContention. Inside the
+// transaction, make every session change on the Bound. On panics when db is nil, since a nil would
+// fail only at the first call, far from the line that made it.
+func (s *Store) On(db sqlite.DB) *Bound {
+	if db == nil {
+		panic("sqlitesession.Store.On: db is nil: give the application's transaction, the tx that sqlite.Tx gives its function")
+	}
+	return &Bound{s: s, db: db}
+}
+
+// hash is the key a session is stored under: the id is never written to the table.
+func hash(id string) []byte { h := sha256.Sum256([]byte(id)); return h[:] }
+
+// Load returns the data saved for id, and false when there is none or it has expired. Whether a row
+// has expired is judged on the application's clock, bites.Now(ctx), which is the same clock that
+// computed the expiry and that checks the one sealed in the cookie, and never on SQLite's: an
+// application on a test clock does not disagree with the cookie. A ctx that carries no app (a
+// test's context.Background) reads time.Now().
+func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
+	return s.load(ctx, s.db, id)
+}
+
+func (s *Store) load(ctx context.Context, db sqlite.DB, id string) ([]byte, bool, error) {
+	data, err := loadQuery.One(ctx, db, hash(id), bites.Now(ctx))
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("sqlitesession: load: %w", unmanaged(err))
+	}
+	if data == nil {
+		data = []byte{}
+	}
+	return data, true, nil
+}
+
+// Save keeps data for id until expires with no owner, replacing what id had, owner included. The
+// framework calls SaveOwned, not Save, for a session type that states an owner. expires is stored
+// to the millisecond, truncated.
+func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
+	return s.saveOwned(ctx, s.db, id, "", data, expires)
+}
+
+// SaveOwned is Save that also records owner for id, replacing the owner id had. An empty owner is
+// stored as NULL: the session is kept and DeleteOwner never finds it. SQLite stores any owner text
+// as it is given, a NUL byte and invalid UTF-8 included, and DeleteOwner finds it by the same
+// bytes.
+func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
+	return s.saveOwned(ctx, s.db, id, owner, data, expires)
+}
+
+func (s *Store) saveOwned(ctx context.Context, db sqlite.DB, id, owner string, data []byte, expires time.Time) error {
+	if data == nil {
+		data = []byte{} // the column is NOT NULL: no data is the empty BLOB, not NULL
+	}
+	err := write(ctx, db, func(tx sqlite.DB) error {
+		_, err := saveStmt.Exec(ctx, tx, hash(id), owner, data, expires)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("sqlitesession: save: %w", unmanaged(err))
+	}
+	return nil
+}
+
+// Touch moves the expiry of id to expires and changes nothing else, owner and data included. It is
+// an UPDATE of the live row, never an insert, so a session that was deleted, swept or has expired
+// on the application's clock stays gone and Touch returns false; the framework calls it to slide a
+// session, so a slide that races Sessions.RevokeOwner cannot bring the session back.
+func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, error) {
+	return s.touch(ctx, s.db, id, expires)
+}
+
+func (s *Store) touch(ctx context.Context, db sqlite.DB, id string, expires time.Time) (bool, error) {
+	var n int64
+	err := write(ctx, db, func(tx sqlite.DB) (err error) {
+		n, err = touchStmt.Exec(ctx, tx, hash(id), bites.Now(ctx), expires)
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("sqlitesession: touch: %w", unmanaged(err))
+	}
+	return n == 1, nil
+}
+
+// Delete forgets id. Deleting an id that has nothing is not an error.
+func (s *Store) Delete(ctx context.Context, id string) error {
+	return s.del(ctx, s.db, id)
+}
+
+func (s *Store) del(ctx context.Context, db sqlite.DB, id string) error {
+	err := write(ctx, db, func(tx sqlite.DB) error {
+		_, err := deleteStmt.Exec(ctx, tx, hash(id))
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("sqlitesession: delete: %w", unmanaged(err))
+	}
+	return nil
+}
+
+// DeleteOwner forgets every session of owner but the one whose id is keep, expired rows not yet
+// swept included, and returns how many rows it deleted. An empty keep keeps none: no id hashes to
+// the digest of "". An owner with no session, and the empty owner, which names no one, are (0, nil)
+// without a query.
+func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
+	return s.deleteOwner(ctx, s.db, owner, keep)
+}
+
+func (s *Store) deleteOwner(ctx context.Context, db sqlite.DB, owner, keep string) (int, error) {
+	if owner == "" {
+		return 0, nil
+	}
+	var n int64
+	err := write(ctx, db, func(tx sqlite.DB) (err error) {
+		n, err = ownerStmt.Exec(ctx, tx, owner, hash(keep))
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("sqlitesession: delete owner: %w", unmanaged(err))
+	}
+	return int(n), nil
+}
+
+// Load is Store.Load on the bound DB.
+func (b *Bound) Load(ctx context.Context, id string) ([]byte, bool, error) {
+	return b.s.load(ctx, b.db, id)
+}
+
+// Save is Store.Save on the bound DB.
+func (b *Bound) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
+	return b.s.saveOwned(ctx, b.db, id, "", data, expires)
+}
+
+// SaveOwned is Store.SaveOwned on the bound DB.
+func (b *Bound) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
+	return b.s.saveOwned(ctx, b.db, id, owner, data, expires)
+}
+
+// Touch is Store.Touch on the bound DB.
+func (b *Bound) Touch(ctx context.Context, id string, expires time.Time) (bool, error) {
+	return b.s.touch(ctx, b.db, id, expires)
+}
+
+// Delete is Store.Delete on the bound DB.
+func (b *Bound) Delete(ctx context.Context, id string) error { return b.s.del(ctx, b.db, id) }
+
+// DeleteOwner is Store.DeleteOwner on the bound DB.
+func (b *Bound) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
+	return b.s.deleteOwner(ctx, b.db, owner, keep)
+}
+
+// Sweep deletes the rows that have expired on the application's clock, bites.Now(ctx) (Run's ctx
+// carries it; any other ctx reads time.Now()), in batches of 1000, and returns how many. It always
+// runs on the pool, never on a Bound. It is what Run does every SweepEvery; call it directly to
+// sweep at a moment of the application's choosing.
+//
+// Each batch is one DELETE in a sqlite.Tx of its own, which holds the database's one write lock from
+// its BEGIN IMMEDIATE and commits, so a request's write waits for one batch at most, never for the
+// whole sweep. SQLite has no row lock and no SKIP LOCKED: several Stores that sweep at once (two
+// processes on one file) take the lock in turn, so each row is deleted once, and a batch that waits
+// past the pool's busy timeout fails the sweep with sqlite.ErrContention, tried again at the next
+// tick.
+func (s *Store) Sweep(ctx context.Context) (int, error) {
+	now := bites.Now(ctx)
+	total := 0
+	for {
+		var n int64
+		err := write(ctx, s.db, func(tx sqlite.DB) (err error) {
+			n, err = sweepStmt.Exec(ctx, tx, now)
+			return err
+		})
+		if err != nil {
+			return total, fmt.Errorf("sqlitesession: sweep: %w", unmanaged(err))
+		}
+		total += int(n)
+		if n < sweepBatch {
+			return total, nil
+		}
+	}
+}
+
+// Run deletes expired rows every SweepEvery, on the application's clock, until ctx ends, and
+// returns once a sweep in progress has ended: it is what makes the Store a bites.Runner, which
+// app.Manage runs for the life of the app. It is built on bites.Every, named as the Store, so it
+// sweeps first after one SweepEvery, not at start. A failed sweep is logged at Warn with the app's
+// logger and tried again at the next tick. Run returns an error, doing nothing, when it has run
+// before: a Store has one sweep, so give it to app.Manage once.
+func (s *Store) Run(ctx context.Context) error {
+	if !s.running.CompareAndSwap(false, true) {
+		return errors.New("sqlitesession: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once")
+	}
+	return s.sweeper.Run(ctx)
+}
+
+// write runs fn in a sqlite.Tx on db: on the pool a transaction begun IMMEDIATE, which holds the
+// database's one write lock from its BEGIN, waiting up to the pool's busy timeout for another
+// writer; on a transaction (a Bound's) a savepoint of it, so a write that fails leaves the
+// application's transaction as it was.
+func write(ctx context.Context, db sqlite.DB, fn func(tx sqlite.DB) error) error {
+	return sqlite.Tx(ctx, db, sqlite.TxOptions{}, fn)
+}
+
+// unmanaged adds to the error of a table that does not exist what usually makes it: the Store was
+// not given to app.Manage beside the pool, so its migrations never ran. It reads the error's text
+// only on an error, never on a call that succeeds.
+func unmanaged(err error) error {
+	if strings.Contains(err.Error(), "no such table: "+table) {
+		return fmt.Errorf("%w; the table %s is made by the Store's migrations: give the Store to app.Manage beside the pool, as app.Manage(db, store)", err, table)
+	}
+	return err
+}

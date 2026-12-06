@@ -1,0 +1,144 @@
+const DefaultKeepCompleted
+const DefaultKeepFailed
+const DefaultLease
+const DefaultMaxAttempts
+const DefaultPollEvery
+const DefaultQueue
+const DefaultStopWait
+const DefaultTimeout
+const DefaultWorkers
+const MaxArgs
+const MaxUniqueKey
+const StateAvailable State
+const StateCancelled State
+const StateCompleted State
+const StateFailed State
+const StateRunning State
+const Table
+field Count.Jobs int
+field Count.Queue string
+field Count.State State
+field EnqueueOptions.Delay time.Duration
+field EnqueueOptions.LimitKey string
+field EnqueueOptions.MaxAttempts int
+field EnqueueOptions.Priority int
+field EnqueueOptions.Queue NamedQueue
+field EnqueueOptions.RunAt time.Time
+field EnqueueOptions.UniqueKey string
+field Enqueued.Duplicate bool
+field Enqueued.ID uuid.UUID
+field Job.Args T
+field Job.Attempt int
+field Job.CreatedAt time.Time
+field Job.ID uuid.UUID
+field Job.Kind string
+field Job.LimitKey string
+field Job.MaxAttempts int
+field Job.Priority int
+field Job.Queue string
+field Job.ScheduledAt time.Time
+field Job.UniqueKey string
+field KindOptions.Backoff func(attempt int) time.Duration
+field KindOptions.MaxAttempts int
+field KindOptions.MaxRunningPerKey int
+field KindOptions.Queue NamedQueue
+field KindOptions.Timeout time.Duration
+field ListOptions.Before uuid.UUID
+field ListOptions.Kind string
+field ListOptions.Limit int
+field ListOptions.Queue string
+field ListOptions.State State
+field Options.Clock bites.Clock
+field Options.KeepCompleted time.Duration
+field Options.KeepFailed time.Duration
+field Options.Lease time.Duration
+field Options.Log *slog.Logger
+field Options.Observers []Observer
+field Options.PollEvery time.Duration
+field Options.Queues map[string]int
+field Options.StopWait time.Duration
+field Outcome.Err error
+field Outcome.Lost bool
+field Outcome.Next time.Time
+field Outcome.Panicked bool
+field Outcome.Released bool
+field Outcome.Snoozed bool
+field Outcome.State State
+field Outcome.Took time.Duration
+field Paused.Queue string
+field Paused.Reason string
+field Paused.Since time.Time
+field Record.Args []byte
+field Record.Attempt int
+field Record.AttemptedAt time.Time
+field Record.CreatedAt time.Time
+field Record.FinishedAt time.Time
+field Record.ID uuid.UUID
+field Record.Kind string
+field Record.LastError string
+field Record.LeaseUntil time.Time
+field Record.LimitKey string
+field Record.MaxAttempts int
+field Record.Priority int
+field Record.Queue string
+field Record.RunAt time.Time
+field Record.ScheduledAt time.Time
+field Record.State State
+field Record.Trace bites.Trace
+field Record.UniqueKey string
+field ScheduleOptions.Name string
+func DefaultBackoff(attempt int) time.Duration
+func Fail(err error) error
+func New(db sqlite.DB) *Queue
+func NewWith(db sqlite.DB, o Options) *Queue
+func Snooze(d time.Duration) error
+method Job.Complete func(ctx context.Context, tx *sql.Tx) error
+method Job.Fence func(ctx context.Context, tx *sql.Tx) error
+method Kind.Cron func(spec string, args T, opts ...ScheduleOptions)
+method Kind.Enqueue func(ctx context.Context, db sqlite.DB, args T, opts ...EnqueueOptions) (Enqueued, error)
+method Kind.Every func(interval time.Duration, args T, opts ...ScheduleOptions)
+method Kind.Name func() string
+method NamedQueue.String func() string
+method Observer.End func(ctx context.Context, job Record, out Outcome)
+method Observer.Start func(ctx context.Context, job Record) context.Context
+method Queue.Cancel func(ctx context.Context, id uuid.UUID) error
+method Queue.Check func(ctx context.Context) error
+method Queue.Counts func(ctx context.Context) ([]Count, error)
+method Queue.Get func(ctx context.Context, id uuid.UUID) (Record, error)
+method Queue.Kind func[T any](name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T]
+method Queue.List func(ctx context.Context, o ListOptions) ([]Record, error)
+method Queue.Migrations func() migrate.Set
+method Queue.Name func() string
+method Queue.Named func(name string) NamedQueue
+method Queue.Pause func(ctx context.Context, queue, reason string) error
+method Queue.Pauses func(ctx context.Context) ([]Paused, error)
+method Queue.Prune func(ctx context.Context) (int, error)
+method Queue.Resume func(ctx context.Context, queue string) error
+method Queue.Retry func(ctx context.Context, id uuid.UUID) error
+method Queue.Work func(ctx context.Context) (int, error)
+method Queue.Worker func() *Worker
+method Worker.Check func(ctx context.Context) error
+method Worker.Name func() string
+method Worker.Run func(ctx context.Context) error
+type Count struct
+type EnqueueOptions struct
+type Enqueued struct
+type Job[T any] struct
+type KindOptions struct
+type Kind[T any] struct
+type ListOptions struct
+type NamedQueue struct
+type Observer interface
+type Options struct
+type Outcome struct
+type Paused struct
+type Queue struct
+type Record struct
+type ScheduleOptions struct
+type State string
+type Worker struct
+var ErrFinished error
+var ErrLost
+var ErrNotFound error
+var ErrRunning error
+var ErrStopping
