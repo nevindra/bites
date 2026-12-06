@@ -1161,7 +1161,7 @@ func build(levels []*level, i int) (*FieldRules, error) {
 			it := &Items{Max: math.MaxInt}
 			if lv.hasLen {
 				it.Min, it.Max, it.Bounded = lv.lenLo, lv.lenHi, true
-				it.Message = countMessage(lv.lenLo, lv.lenHi, "items")
+				it.Message = CountMessage(lv.lenLo, lv.lenHi, "item")
 			}
 			if lv.unique {
 				dup, err := dupFinder(lv.t.Elem())
@@ -1173,11 +1173,11 @@ func build(levels []*level, i int) (*FieldRules, error) {
 			r.Items = it
 		}
 		if lv.file != nil && lv.hasLen && !lv.unique {
-			r.Items = &Items{Min: lv.lenLo, Max: lv.lenHi, Bounded: true, Message: countMessage(lv.lenLo, lv.lenHi, "files")}
+			r.Items = &Items{Min: lv.lenLo, Max: lv.lenHi, Bounded: true, Message: CountMessage(lv.lenLo, lv.lenHi, "file")}
 		}
 	case classMap:
 		if lv.hasLen {
-			r.Members = &Members{Min: lv.lenLo, Max: lv.lenHi, Message: countMessage(lv.lenLo, lv.lenHi, "members")}
+			r.Members = &Members{Min: lv.lenLo, Max: lv.lenHi, Message: CountMessage(lv.lenLo, lv.lenHi, "member")}
 		}
 	}
 	if i+1 < len(levels) {
@@ -1192,17 +1192,18 @@ func build(levels []*level, i int) (*FieldRules, error) {
 	return r, nil
 }
 
-// countMessage is the sentence of a count of items, files or members out of its bounds.
-func countMessage(lo, hi int, unit string) string {
+// CountMessage is the sentence of a count of items, files or members out of its bounds; unit is
+// the singular ("item"), which is made plural for any count but 1.
+func CountMessage(lo, hi int, unit string) string {
 	switch {
 	case hi == math.MaxInt:
-		return "must have at least " + strconv.Itoa(lo) + " " + unit
+		return "must have at least " + plural(lo, unit)
 	case lo == hi:
-		return "must have exactly " + strconv.Itoa(hi) + " " + unit
+		return "must have exactly " + plural(hi, unit)
 	case lo == 0:
-		return "must have at most " + strconv.Itoa(hi) + " " + unit
+		return "must have at most " + plural(hi, unit)
 	}
-	return "must have between " + strconv.Itoa(lo) + " and " + strconv.Itoa(hi) + " " + unit
+	return "must have between " + strconv.Itoa(lo) + " and " + plural(hi, unit)
 }
 
 // checkDefault refuses a default where nothing could read it.

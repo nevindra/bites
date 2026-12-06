@@ -336,6 +336,20 @@ The `jwt` module uses the standard library's crypto and, for `JWKS`, `net/http`.
 
 Add it with `go get github.com/nevindra/bites/modules/jwt`. Until the first release tags the modules, do it from inside the repository. See [the API documentation UI](./api-docs-ui.md) for the same caveat.
 
+A 401 for a missing credential carries no `code`: the built-in credential types answer without one. To give it a `code`, write your own Provider that reads the header and returns `bites.Unauthorized(..).WithCode(..)`:
+
+<!-- compiles: decls -->
+```go
+func userOfHeader(ctx context.Context, req bites.Request) (User, error) {
+	if req.Header("Authorization") == "" {
+		return User{}, bites.Unauthorized("sign in first").WithCode("sign_in_required")
+	}
+	return User{}, nil // look the credential up here
+}
+```
+
+The answer has `"code":"sign_in_required"` beside `detail`. A Provider that reads the header itself states no security scheme in the API document.
+
 ### What the API document says about it
 
 The [OpenAPI document](./openapi.md) reads the security of each route from what the route runs:
@@ -534,6 +548,21 @@ func limitedPerUser(perUser *limit.Rate) bites.Policy {
 ```
 
 Give the routes [`ErrorStatuses(429)`](../reference/openapi.md#errorstatuses) so the API document lists the 429. Do not call `Allow` inside the user's Provider: every route that asks for the user is then limited, and the 429 is in none of their documents.
+
+### A limit per client tier
+
+A `limit.Rate` has one `Limit`, so each tier needs a limiter of its own. The key is still the user's id, and the tier picks the limiter:
+
+<!-- compiles: decls -->
+```go
+func limitedByTier(tiers map[string]*limit.Rate, tierOf func(User) string) bites.Policy {
+	return bites.Allow(func(ctx context.Context, u User) error {
+		return tiers[tierOf(u)].Allow(ctx, strconv.FormatInt(u.ID, 10))
+	})
+}
+```
+
+A per-key bucket comes from [`Allow`](../reference/limit.md#limitrateallow)`(ctx, key)`, or from `RateOptions.Key` for the middleware. A tier missing from the map is a nil limiter, so fill the map for every tier `tierOf` can return.
 
 ### A limit by a key in the body
 

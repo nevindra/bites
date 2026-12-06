@@ -748,7 +748,7 @@ Migrate applies the migration sets in order, each version in one `IMMEDIATE` tra
 - **A version recorded with another checksum** is refused (`version 1 was changed after it was applied ...: add the change as version 3`), as are a `Set` that `migrate.Set.Check` refuses and two sets of one name.
 - **A migration's SQL runs inside the transaction**, several statements allowed, where SQLite ignores `PRAGMA foreign_keys`: a migration that rebuilds a table uses `PRAGMA defer_foreign_keys = ON`.
 
-Each applied version is logged on `slog.Default` at Info.
+Each applied version is logged on the app's logger (`bites.Logger` of the ctx, `slog.Default` outside a Service's life) at Info.
 
 ### `sqlite.Pool.Secondary`
 

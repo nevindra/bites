@@ -393,7 +393,7 @@ type statements struct {
 	qRelease       *sqlite.Statement
 	qFence         *sqlite.Query[int64]
 	qCompleteIn    *sqlite.Statement
-	qPause         *sqlite.Statement
+	qPause         *sqlite.Query[int64]
 	qResume        *sqlite.Statement
 	qPauses        *sqlite.Query[Paused]
 	qHeartbeat     *sqlite.Query[uuid.UUID]
@@ -480,8 +480,11 @@ RETURNING ` + cols)
 			qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING 1`)
 			qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)
 
-			qPause = sqlite.NewStatement(`INSERT INTO bites_jobs_queues (queue, paused_at, reason) VALUES ($1, $2, $3)
-ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(bites_jobs_queues.paused_at, excluded.paused_at), reason = excluded.reason`)
+			// qPause returns a row when it paused the queue and none when the queue was paused already,
+			// whose time and reason it keeps.
+			qPause = sqlite.NewQuery[int64](`INSERT INTO bites_jobs_queues (queue, paused_at, reason) VALUES ($1, $2, $3)
+ON CONFLICT (queue) DO UPDATE SET paused_at = excluded.paused_at, reason = excluded.reason WHERE bites_jobs_queues.paused_at IS NULL
+RETURNING 1`)
 			qResume = sqlite.NewStatement(`UPDATE bites_jobs_queues SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL`)
 			qPauses = sqlite.NewQuery[Paused](`SELECT queue, reason, paused_at AS since FROM bites_jobs_queues WHERE paused_at IS NOT NULL ORDER BY queue`)
 
@@ -505,7 +508,7 @@ RETURNING 1`)
 			qGet      = sqlite.NewQuery[jobRow](`SELECT ` + cols + ` FROM bites_jobs WHERE id = $1`)
 			qState    = sqlite.NewQuery[string](`SELECT state FROM bites_jobs WHERE id = $1`)
 			qStateOwn = sqlite.NewQuery[stateOwn](`SELECT state, claim IS $2 AS ours FROM bites_jobs WHERE id = $1`)
-			qCounts   = sqlite.NewQuery[Count](`SELECT queue, state, count(*) AS jobs FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`)
+			qCounts   = sqlite.NewQuery[Count](`SELECT queue, state, count(*) AS jobs, sum(state = 'available' AND run_at <= $1) AS due FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`)
 			// qList keeps the jobs whose state, queue and kind are $1, $2 and $3 and whose id sorts before
 			// $4, each only when not empty.
 			qList = sqlite.NewQuery[jobRow](`SELECT ` + cols + ` FROM bites_jobs

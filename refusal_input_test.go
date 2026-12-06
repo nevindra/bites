@@ -625,6 +625,24 @@ type (
 	}
 )
 
+// The rows of a rule name a located error is given (FieldError.WithRule): refused at the call.
+func TestAMalformedOrReservedRuleNameOfALocatedErrorIsRefusedAtTheCall(t *testing.T) {
+	runRefusals(t, "refusal_input_test.go", []refusal{
+		{"WithRule with a name that is not snake_case", func(*bites.App) {
+			bites.InvalidAt("body.sku", "no such product").WithRule(at("Unknown SKU"))
+		},
+			`FieldError.WithRule: "Unknown SKU" is not a rule name: use 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter, such as "unknown_sku"`, false},
+		{"WithRule with an empty name", func(*bites.App) {
+			bites.InvalidAt("body.sku", "no such product").WithRule(at(""))
+		},
+			`FieldError.WithRule: "" is not a rule name: use 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter, such as "unknown_sku"`, false},
+		{"WithRule with one of the framework's own codes", func(*bites.App) {
+			bites.InvalidAt("body.sku", "no such product").WithRule(at("length"))
+		},
+			`FieldError.WithRule: "length" is one of the framework's own rule codes, which a client reads with bounds a custom check does not send: give your own name, such as "length_invalid"`, false},
+	})
+}
+
 // The rows whose Input carries a rule tag, which wire.ParseFieldRules reads (wave 1A).
 func TestEveryMistakeInAnInputsRuleTagsIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	bites.NeedsRuleTags(t)

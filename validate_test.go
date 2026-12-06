@@ -221,11 +221,11 @@ func TestValidateTagsAreCheckedInPathQueryHeaderAndCookieWithWireNames(t *testin
 	r := srv.Do(bitesReq("/c/0?q=&limit=0&tags=x&tags=&tags=z", "a", ""))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"path.id","message":"expected an integer of at least 1","rule":"range","min":1},`+
-		`{"location":"query.q","message":"must be at least 1 characters","rule":"length","min":1},`+
+		`{"location":"query.q","message":"must be at least 1 character","rule":"length","min":1},`+
 		`{"location":"query.limit","message":"expected an integer of at least 1","rule":"range","min":1},`+
-		`{"location":"query.tags[1]","message":"must be at least 1 characters","rule":"length","min":1},`+
+		`{"location":"query.tags[1]","message":"must be at least 1 character","rule":"length","min":1},`+
 		`{"location":"header.Token","message":"must be between 2 and 5 characters","rule":"length","min":2,"max":5},`+
-		`{"location":"cookie.session","message":"must be at least 1 characters","rule":"length","min":1}]}`)
+		`{"location":"cookie.session","message":"must be at least 1 character","rule":"length","min":1}]}`)
 	// A value that is not a number keeps the message of the base type.
 	r = srv.Do(bitesReq("/c/x?q=a", "abc", "s"))
 	if !strings.Contains(r.Text(), `{"location":"path.id","message":"expected an integer","rule":"type"}`) {
@@ -258,7 +258,7 @@ func TestValidateTagsAreCheckedInAJSONBodyAndReportedWithTheOtherErrors(t *testi
 	}
 	r = srv.Do(jsonReq("POST", "/s", `{"name":"","nick":"abcd","code":"123","seats":-1,"opt":"a"}`))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
-		`{"location":"body.name","message":"must be at least 1 characters","rule":"length","min":1},`+
+		`{"location":"body.name","message":"must be at least 1 character","rule":"length","min":1},`+
 		`{"location":"body.nick","message":"must be at most 3 characters","rule":"length","min":0,"max":3},`+
 		`{"location":"body.code","message":"must be exactly 4 characters","rule":"length","min":4,"max":4},`+
 		`{"location":"body.seats","message":"expected an integer of at least 1","rule":"range","min":1},`+
@@ -301,7 +301,7 @@ func TestADiveRuleOnAListNamesTheElementThatFails(t *testing.T) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	wantProblem(t, srv.Do(jsonReq("POST", "/p", `{"pals":["x",""]}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.pals[1]","message":"must be at least 1 characters","rule":"length","min":1}]}`)
+		`{"title":"Bad Request","status":400,"errors":[{"location":"body.pals[1]","message":"must be at least 1 character","rule":"length","min":1}]}`)
 }
 
 type mixedValidated struct {
@@ -318,7 +318,7 @@ func TestARuleFailureStopsTheRequestBeforeValidateRuns(t *testing.T) {
 		app.Public().Post("/m", func(_ context.Context, in mixedValidated) (struct{}, error) { return struct{}{}, nil })
 	})
 	wantProblem(t, srv.Do(jsonReq("POST", "/m", `{"name":""}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"must be at least 1 characters","rule":"length","min":1}]}`)
+		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"must be at least 1 character","rule":"length","min":1}]}`)
 	wantProblem(t, srv.Do(jsonReq("POST", "/m", `{"name":"x"}`)), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"taken"}]}`)
 }
@@ -575,7 +575,7 @@ func TestACSVElementThatIsWrongNamesItsIndexAndAnEmptyElementIsDecodedNotDropped
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/c?stage=won,bogus&name=a,,b&ids=1,x"}), 400,
 		`{"title":"Bad Request","status":400,"errors":[`+
 			`{"location":"query.stage[1]","message":"expected one of: won, lost, open","rule":"values"},`+
-			`{"location":"query.name[1]","message":"must be at least 1 characters","rule":"length","min":1},`+
+			`{"location":"query.name[1]","message":"must be at least 1 character","rule":"length","min":1},`+
 			`{"location":"query.ids[1]","message":"expected an integer","rule":"type"}]}`)
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/c?stage=won,&name=a"}), 400,
 		`{"title":"Bad Request","status":400,"errors":[{"location":"query.stage[1]","message":"expected one of: won, lost, open","rule":"values"}]}`)
@@ -1174,4 +1174,47 @@ func TestInvalidFromAHandlerIsA500AndLogsAMistakeThatFailsTheTest(t *testing.T) 
 	c := bitetest.New(t, app)
 	c.ExpectMistake("is not a field of the route's Input")
 	c.Get("/h?q=x").Expect(500)
+}
+
+// ---- a rule on a located error of the application's own (ADR 0012) ----
+
+type skuOrder struct {
+	Body struct {
+		SKU string
+		Qty int
+	}
+}
+
+func (in *skuOrder) Validate() error {
+	if in.Body.Qty == 13 {
+		return bites.Invalid(&in.Body.Qty, "is unlucky").WithRule("unlucky_qty")
+	}
+	return nil
+}
+
+func TestAnInvalidAtWithARuleCarriesItAsTheRuleMemberOfItsEntry(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Get("/sku", func(context.Context, struct{}) (struct{}, error) {
+			return struct{}{}, errors.Join(
+				bites.InvalidAt("query.sku", "no such product").WithRule("unknown_sku"),
+				bites.InvalidAt("query.q", "is bad"))
+		})
+	})
+	wantProblem(t, srv.Do(req("GET", "/sku")), 400, `{"title":"Bad Request","status":400,"errors":[`+
+		`{"location":"query.sku","message":"no such product","rule":"unknown_sku"},`+
+		`{"location":"query.q","message":"is bad"}]}`)
+}
+
+func TestAnInvalidWithARuleFromValidateIsLocatedByItsFieldAndKeepsTheRule(t *testing.T) {
+	srv := start(t, func(app *bites.App) { app.Public().Post("/o", echo[skuOrder]) })
+	wantProblem(t, srv.Do(jsonReq("POST", "/o", `{"sku":"a","qty":13}`)), 400,
+		`{"title":"Bad Request","status":400,"errors":[{"location":"body.qty","message":"is unlucky","rule":"unlucky_qty"}]}`)
+}
+
+func TestWithRuleReturnsACopyAndTheOriginalKeepsItsRule(t *testing.T) {
+	base := bites.InvalidAt("body.x", "bad")
+	ruled := base.WithRule("first").WithRule("second")
+	if base.Rule != "" || ruled.Rule != "second" || ruled.Location != "body.x" {
+		t.Fatalf("base %q, ruled %q at %q", base.Rule, ruled.Rule, ruled.Location)
+	}
 }

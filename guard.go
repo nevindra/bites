@@ -272,7 +272,7 @@ func (a *App) guardError(err error, policy string) *GuardError {
 	n, lost := collectFieldErrors(&st.errs, err)
 	if n > 0 && !lost {
 		for _, fe := range st.errs.List {
-			ge.Fields = append(ge.Fields, FieldError{Location: fe.Location, Message: fe.Message})
+			ge.Fields = append(ge.Fields, FieldError{Location: fe.Location, Message: fe.Message, Rule: fe.Rule})
 		}
 		putState(st)
 		ge.Status, ge.Message = 400, "the request is not valid"

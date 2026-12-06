@@ -2,9 +2,9 @@
 
 **KeyLimit.tla models the claims of several instances taking the jobs of one limit key, under READ COMMITTED, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 485e7ec (2026-12-06)
+Last verified against the code: 455322e (2026-12-06)
 
-Verified against the working-tree change of the 2026-12-06 design review (the commit holding it does not exist yet; move the line above to it). The change: the rescue statement (`buildQueries`, `rescue`) sets `run_at` to the rescue time plus 2^(attempt-1) - 1 seconds, at most an hour, so a rescued job is available again but not due at once. The model is unchanged: it leaves out the rescue and the lease (a rescued job is available again, as at the start), and a later `run_at` only delays when a claim may take the job, never whether more than the limit run or whether a claim commits after `Pause`.
+Verified against the working-tree change of 2026-12-06 that reads job times on the database (the commit holding it does not exist yet; move the line above to it). The claim statements take their time and lease as `coalesce($1, statement_timestamp())` and a lease in microseconds instead of two times of the instance's clock; the lock, the statements' order and what they count did not change, so the model is unchanged.
 
 Read again for the readable API: `pgjobs.New(db)` and `NewWith(db, Options)` take the `pg.DB` that `Options.DB` was, the Queue keeps it as `c.db`, and the Worker is a Component whose `Run` does what the Service's `Start` and `Stop` did; the statements, their order and the claim, the fence, the record and the rescue are the same, so the model is unchanged.
 

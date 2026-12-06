@@ -101,8 +101,8 @@ func TestAPausedQueueIsNotClaimedAndItsJobsRunOnceItIsResumed(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(sqlitejobs.Options{})
 	k := c.Kind("send", func(context.Context, sqlitejobs.Job[mail]) error { return nil })
-	if err := c.Pause(ctx, "default", "the mail provider's quota is spent"); err != nil {
-		t.Fatal(err)
+	if was, err := c.Pause(ctx, w.pool, "default", "the mail provider's quota is spent"); err != nil || was {
+		t.Fatalf("Pause = %v, %v; want false, nil", was, err)
 	}
 	enqueue(t, k, w.pool, mail{})
 	if n := work(t, c); n != 0 {
@@ -112,23 +112,101 @@ func TestAPausedQueueIsNotClaimedAndItsJobsRunOnceItIsResumed(t *testing.T) {
 	if len(ps) != 1 || ps[0].Queue != "default" || ps[0].Reason != "the mail provider's quota is spent" || ps[0].Since.IsZero() {
 		t.Fatalf("Pauses = %+v", ps)
 	}
+	if was, err := c.Pause(ctx, w.pool, "default", "still spent"); err != nil || !was {
+		t.Fatalf("Pause of a paused queue = %v, %v; want true, nil", was, err)
+	}
+	if again := must(c.Pauses(ctx)); again[0] != ps[0] {
+		t.Fatalf("pausing again gave %+v; want the first reason and time kept, %+v", again[0], ps[0])
+	}
 	if err := c.Check(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(w.logs.String(), "sqlitejobs: the queue is paused, so its jobs wait") {
 		t.Fatalf("Check did not log the pause:\n%s", w.logs)
 	}
-	if err := c.Resume(ctx, "default"); err != nil {
+	if err := c.Resume(ctx, w.pool, "default"); err != nil {
 		t.Fatal(err)
 	}
 	if n := work(t, c); n != 1 {
 		t.Fatalf("after Resume Work ran %d jobs", n)
 	}
-	if err := c.Pause(ctx, "smtp", "x"); err == nil || !strings.Contains(err.Error(), "not one of Options.Queues") {
+	if _, err := c.Pause(ctx, w.pool, "smtp", "x"); err == nil || !strings.Contains(err.Error(), "not one of Options.Queues") {
 		t.Fatalf("Pause of an undeclared queue: %v", err)
 	}
-	if err := c.Pause(ctx, "default", " "); err == nil || !strings.Contains(err.Error(), "the reason is empty") {
+	if _, err := c.Pause(ctx, w.pool, "default", " "); err == nil || !strings.Contains(err.Error(), "the reason is empty") {
 		t.Fatalf("Pause with no reason: %v", err)
+	}
+	if _, err := c.Pause(ctx, nil, "default", "x"); err == nil || !strings.Contains(err.Error(), "db is nil") {
+		t.Fatalf("Pause through a nil db: %v", err)
+	}
+	if err := c.Resume(ctx, nil, "default"); err == nil || !strings.Contains(err.Error(), "db is nil") {
+		t.Fatalf("Resume through a nil db: %v", err)
+	}
+}
+
+// ADR 0095, "A queue is paused and resumed": Pause and Resume in the caller's transaction commit
+// with it; one that rolls back leaves the queue as it was.
+func TestAPauseAndAResumeInTheCallersTransactionTakeEffectWhenItCommits(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{})
+	k := c.Kind("send", func(context.Context, sqlitejobs.Job[mail]) error { return nil })
+	tx := must(w.pool.BeginTx(ctx, nil))
+	if _, err := c.Pause(ctx, tx, "default", "rolled back"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, k, w.pool, mail{})
+	if n := work(t, c); n != 1 || len(must(c.Pauses(ctx))) != 0 {
+		t.Fatalf("after a rolled-back Pause Work ran %d jobs; want 1 and no pause", n)
+	}
+	tx = must(w.pool.BeginTx(ctx, nil))
+	if _, err := c.Pause(ctx, tx, "default", "committed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, k, w.pool, mail{})
+	if n := work(t, c); n != 0 {
+		t.Fatalf("after a committed Pause Work ran %d jobs", n)
+	}
+	tx = must(w.pool.BeginTx(ctx, nil))
+	if err := c.Resume(ctx, tx, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if n := work(t, c); n != 0 {
+		t.Fatalf("after a rolled-back Resume Work ran %d jobs", n)
+	}
+	tx = must(w.pool.BeginTx(ctx, nil))
+	if err := c.Resume(ctx, tx, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if n := work(t, c); n != 1 {
+		t.Fatalf("after a committed Resume Work ran %d jobs", n)
+	}
+}
+
+// ADR 0095, "What an operator page needs": Counts splits the available jobs due now from those
+// waiting for their time.
+func TestCountsSaysHowManyAvailableJobsAreDueAndHowManyWait(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(sqlitejobs.Options{})
+	k := c.Kind("send", func(context.Context, sqlitejobs.Job[mail]) error { return nil })
+	for range 2 {
+		enqueue(t, k, w.pool, mail{})
+	}
+	enqueue(t, k, w.pool, mail{}, sqlitejobs.EnqueueOptions{Delay: time.Hour})
+	want := sqlitejobs.Count{Queue: "default", State: sqlitejobs.StateAvailable, Jobs: 3, Due: 2}
+	if got := must(c.Counts(ctx)); len(got) != 1 || got[0] != want {
+		t.Fatalf("Counts = %+v, want %+v", got, want)
 	}
 }
 

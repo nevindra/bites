@@ -415,7 +415,7 @@ func (Node) JSONSchema() bites.JSONSchema {
 
 A type is described one way. These are refused: a type with the method that is also given to `JSONSchemaOf`, one with a method that is not `func() bites.JSONSchema`, and one whose JSON is written from its fields.
 
-- A `json.RawMessage` field is free-form by name and needs nothing.
+- A `json.RawMessage` field is free-form by name and needs nothing. Write free-form JSON this way: a field of type `any` or another interface, `Opt[map[string]any]` among them, is refused at Registration.
 - A type with only a text form is a string already. It takes [`TextFormat`](../reference/app.md#textformat) when it needs a format.
 - A member that is "any JSON" accepts `null` as the bytes `null`.
 - A member whose shape the document should state, though the app does not decode it, is a [`RawJSON[T]`](../reference/input.md#rawjson).

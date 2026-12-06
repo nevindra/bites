@@ -618,7 +618,9 @@ func invalidAt(err error) (at uintptr, msg string, ok bool) {
 }
 
 func (l *loader) collect(err error) {
-	if fe, ok := err.(*bites.FieldError); ok {
+	// An InvalidAt names its setting; an Invalid has no Location here (the core locates it by wire
+	// name for an Input only), so it is found by its address below.
+	if fe, ok := err.(*bites.FieldError); ok && fe.Location != "" {
 		l.add(l.locate(fe.Location), "", fe.Message)
 		return
 	}

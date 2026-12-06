@@ -406,17 +406,25 @@ func methodOf(t reflect.Type, name string) (reflect.Method, bool) {
 func lengthConstraint(lo, hi int) Constraint {
 	var msg string
 	if hi == math.MaxInt {
-		return Constraint{Kind: ConLength, MinLen: lo, MaxLen: -1, Message: "must be at least " + strconv.Itoa(lo) + " characters", Rule: RuleLength}
+		return Constraint{Kind: ConLength, MinLen: lo, MaxLen: -1, Message: "must be at least " + plural(lo, "character"), Rule: RuleLength}
 	}
 	switch {
 	case lo == hi:
-		msg = "must be exactly " + strconv.Itoa(hi) + " characters"
+		msg = "must be exactly " + plural(hi, "character")
 	case lo == 0:
-		msg = "must be at most " + strconv.Itoa(hi) + " characters"
+		msg = "must be at most " + plural(hi, "character")
 	default:
-		msg = "must be between " + strconv.Itoa(lo) + " and " + strconv.Itoa(hi) + " characters"
+		msg = "must be between " + strconv.Itoa(lo) + " and " + plural(hi, "character")
 	}
 	return Constraint{Kind: ConLength, MinLen: lo, MaxLen: hi, Message: msg, Rule: RuleLength}
+}
+
+// plural writes n and its unit, the unit in the singular for 1: "1 character", "2 characters".
+func plural(n int, unit string) string {
+	if n == 1 {
+		return "1 " + unit
+	}
+	return strconv.Itoa(n) + " " + unit + "s"
 }
 
 // constrainedDecoder decodes a constraint type (ADR 0021): the base type's decoder, then the

@@ -48,23 +48,7 @@
                         "type": "number"
                       },
                       "rule": {
-                        "description": "The machine-readable code of the message. Absent when the message has none.",
-                        "enum": [
-                          "type",
-                          "required",
-                          "length",
-                          "range",
-                          "items",
-                          "nonempty",
-                          "positive",
-                          "values",
-                          "readonly",
-                          "pattern",
-                          "multiple",
-                          "members",
-                          "unique",
-                          "format"
-                        ],
+                        "description": "The machine-readable code of the message: type, required, length, range, items, nonempty, positive, values, readonly, pattern, multiple, members, unique, format, or a code the application gave a located error of its own. Absent when the message has none.",
                         "type": "string"
                       }
                     },
@@ -147,23 +131,7 @@
                         "type": "number"
                       },
                       "rule": {
-                        "description": "The machine-readable code of the message. Absent when the message has none.",
-                        "enum": [
-                          "type",
-                          "required",
-                          "length",
-                          "range",
-                          "items",
-                          "nonempty",
-                          "positive",
-                          "values",
-                          "readonly",
-                          "pattern",
-                          "multiple",
-                          "members",
-                          "unique",
-                          "format"
-                        ],
+                        "description": "The machine-readable code of the message: type, required, length, range, items, nonempty, positive, values, readonly, pattern, multiple, members, unique, format, or a code the application gave a located error of its own. Absent when the message has none.",
                         "type": "string"
                       }
                     },
@@ -247,23 +215,7 @@
                         "type": "number"
                       },
                       "rule": {
-                        "description": "The machine-readable code of the message. Absent when the message has none.",
-                        "enum": [
-                          "type",
-                          "required",
-                          "length",
-                          "range",
-                          "items",
-                          "nonempty",
-                          "positive",
-                          "values",
-                          "readonly",
-                          "pattern",
-                          "multiple",
-                          "members",
-                          "unique",
-                          "format"
-                        ],
+                        "description": "The machine-readable code of the message: type, required, length, range, items, nonempty, positive, values, readonly, pattern, multiple, members, unique, format, or a code the application gave a located error of its own. Absent when the message has none.",
                         "type": "string"
                       }
                     },
@@ -366,23 +318,7 @@
                         "type": "number"
                       },
                       "rule": {
-                        "description": "The machine-readable code of the message. Absent when the message has none.",
-                        "enum": [
-                          "type",
-                          "required",
-                          "length",
-                          "range",
-                          "items",
-                          "nonempty",
-                          "positive",
-                          "values",
-                          "readonly",
-                          "pattern",
-                          "multiple",
-                          "members",
-                          "unique",
-                          "format"
-                        ],
+                        "description": "The machine-readable code of the message: type, required, length, range, items, nonempty, positive, values, readonly, pattern, multiple, members, unique, format, or a code the application gave a located error of its own. Absent when the message has none.",
                         "type": "string"
                       }
                     },

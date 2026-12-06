@@ -200,6 +200,21 @@ A `query` tag is the one exception, on routes a browser opens without a header o
 
 A header the Input also has is decoded twice, once for each. The document lists the parameter once.
 
+## The client's address
+
+A Provider reads [`Request.ClientAddr`](../reference/middleware.md#requestclientaddr) for the caller's address. It honours [`Options.TrustedProxies`](../reference/app.md#options): behind a trusted proxy it is the address the proxy forwarded, else the peer's.
+
+<!-- compiles: decls -->
+```go
+type ClientIP struct{ Addr netip.Addr }
+
+func clientIP(ctx context.Context, req bites.Request) (ClientIP, error) {
+	return ClientIP{Addr: req.ClientAddr()}, nil
+}
+```
+
+Register it with `app.Provide(clientIP)`. A handler that has a `ClientIP` field gets the address, and a request with no usable address gets the zero `netip.Addr`.
+
 ## Providing for a Router
 
 A Provider covers the scope it is registered in: the whole app, or a Router and the groups made from it. [`Router.Provide`](../reference/providers.md#routerprovide) registers for a Router.

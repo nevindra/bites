@@ -297,6 +297,9 @@ func (r *runner) claimAll() {
 		// Not the life's ctx: a claim cut off after Postgres ran it would leave its jobs to the
 		// lease. It is bounded instead.
 		ctx, cancel := context.WithTimeout(r.vals, writeWait)
+		// The lease this instance counts on is measured on its own clock from before the claim was
+		// sent, so it ends no later than the one the database wrote, whatever the clocks' skew.
+		until := r.c.now().Add(r.c.opt.Lease)
 		recs, claim, err := r.c.claim(ctx, q, n, r.kinds, nil)
 		cancel()
 		if err != nil {
@@ -307,17 +310,18 @@ func (r *runner) claimAll() {
 		r.more[q] = len(recs) == n
 		r.mu.Unlock()
 		for _, rec := range recs {
-			r.begin(rec, claim)
+			r.begin(rec, claim, until)
 		}
 	}
 }
 
-// begin runs one claimed job on its own goroutine.
-func (r *runner) begin(rec Record, claim [16]byte) {
+// begin runs one claimed job on its own goroutine; until is when its lease ends on this instance's
+// clock.
+func (r *runner) begin(rec Record, claim [16]byte, until time.Time) {
 	k := r.c.kindOf(rec.Kind)
 	ctx, cancel := context.WithCancelCause(r.base)
 	r.mu.Lock()
-	r.held[rec.ID] = &held{claim: claim, until: rec.LeaseUntil, cancel: cancel}
+	r.held[rec.ID] = &held{claim: claim, until: until, cancel: cancel}
 	r.free[rec.Queue]--
 	r.mu.Unlock()
 	r.jobs.Add(1)
@@ -375,11 +379,13 @@ func (r *runner) beat() {
 	if len(ids) == 0 {
 		return
 	}
+	// The lease is written on the database's time; until is its end as this instance counts it, on
+	// its own clock from before the statement, so never later than the database's.
 	now := r.c.now()
 	until := now.Add(r.c.opt.Lease)
 	ctx, cancel := context.WithTimeout(r.vals, r.c.opt.Lease/3)
 	defer cancel()
-	rows, err := r.c.db.Query(ctx, r.c.q.heartbeat, until, ids, claims)
+	rows, err := r.c.db.Query(ctx, r.c.q.heartbeat, r.c.at(), ids, claims, micros(r.c.opt.Lease))
 	var kept []uuid.UUID
 	if err == nil {
 		kept, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (uuid.UUID, error) {
@@ -452,8 +458,8 @@ func (r *runner) houseLoop() {
 // claim takes up to n due jobs of queue whose kind is one of kinds and none of skip, for a lease,
 // under one claim token.
 func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, skip [][16]byte) ([]Record, [16]byte, error) {
-	now := c.now()
-	token := [16]byte(newID(now))
+	token := [16]byte(newID(c.now()))
+	at, lease := c.at(), micros(c.opt.Lease)
 	if len(kinds) == 0 {
 		return nil, token, nil
 	}
@@ -478,7 +484,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 	c.mu.Unlock()
 	scan := func(row pgx.CollectableRow) (Record, error) { return scanRecord(row) }
 	if len(limited) == 0 {
-		rows, err := c.db.Query(ctx, c.q.claim, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip)
+		rows, err := c.db.Query(ctx, c.q.claim, at, lease, token, queue, kinds, n, skip)
 		if err != nil {
 			return nil, token, err
 		}
@@ -492,7 +498,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+queue); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, c.q.claimLimited, now, now.Add(c.opt.Lease), token, queue, kinds, n, skip, limited, most)
+		rows, err := tx.Query(ctx, c.q.claimLimited, at, lease, token, queue, kinds, n, skip, limited, most)
 		if err != nil {
 			return err
 		}
@@ -584,7 +590,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	claim := own.claim
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(stopping), writeWait)
 	defer cancel()
-	now := c.now()
+	at := c.at()
 	out := Outcome{Err: err}
 	id := [16]byte(rec.ID)
 	var snz *snoozeError
@@ -594,31 +600,45 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		err = fmt.Errorf("pgjobs.Snooze(%v): a snooze is a time to wait; give zero or more", snz.d)
 		out.Err, snz = err, nil
 	}
-	var tag pgconn.CommandTag
 	var werr error
+	written := false
+	// exec runs a statement that ends the attempt; next runs one that leaves the job available and
+	// returns its new run time, which the database computed, as Outcome.Next.
+	exec := func(sql string, args ...any) {
+		var tag pgconn.CommandTag
+		tag, werr = c.db.Exec(ctx, sql, args...)
+		written = werr == nil && tag.RowsAffected() > 0
+	}
+	next := func(sql string, args ...any) {
+		werr = c.db.QueryRow(ctx, sql, args...).Scan(&out.Next)
+		written = werr == nil
+		if errors.Is(werr, pgx.ErrNoRows) {
+			werr = nil
+		}
+	}
 	switch {
 	case err == nil:
 		out.State = StateCompleted
-		tag, werr = c.db.Exec(ctx, c.q.complete, id, claim, now)
+		exec(c.q.complete, id, claim, at)
 	case stopping.Err() != nil && !failed:
-		out.State, out.Released, out.Next = StateAvailable, true, now
-		tag, werr = c.db.Exec(ctx, c.q.release, id, claim, now)
+		out.State, out.Released = StateAvailable, true
+		next(c.q.release, id, claim, at)
 	case snz != nil:
-		out.State, out.Snoozed, out.Next = StateAvailable, true, now.Add(snz.d)
-		tag, werr = c.db.Exec(ctx, c.q.snooze, id, claim, out.Next)
+		out.State, out.Snoozed = StateAvailable, true
+		next(c.q.snooze, id, claim, at, micros(snz.d))
 	case failed || rec.Attempt >= rec.MaxAttempts:
 		out.State = StateFailed
-		tag, werr = c.db.Exec(ctx, c.q.fail, id, claim, now, clean(err.Error()))
+		exec(c.q.fail, id, claim, at, clean(err.Error()))
 	default:
-		out.State, out.Next = StateAvailable, now.Add(max(k.backoff(rec.Attempt), 0))
-		tag, werr = c.db.Exec(ctx, c.q.retry, id, claim, out.Next, clean(err.Error()))
+		out.State = StateAvailable
+		next(c.q.retry, id, claim, at, clean(err.Error()), micros(max(k.backoff(rec.Attempt), 0)))
 	}
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
 	switch {
 	case werr != nil:
 		log.Error("pgjobs: what the attempt came to could not be recorded; the job runs again once its lease has run out", "outcome", out.State, "err", werr)
 		out.State = StateRunning
-	case tag.RowsAffected() == 0:
+	case !written:
 		var st string
 		var ours bool
 		if c.db.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours) == nil {
@@ -653,7 +673,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 func (c *Queue) rescue(ctx context.Context) (int, error) {
 	total := 0
 	for {
-		rows, err := c.db.Query(ctx, c.q.rescue, c.now())
+		rows, err := c.db.Query(ctx, c.q.rescue, c.at())
 		if err != nil {
 			return total, fmt.Errorf("pgjobs: rescue: %w", err)
 		}
@@ -677,19 +697,19 @@ func (c *Queue) rescue(ctx context.Context) (int, error) {
 }
 
 // Prune deletes the completed jobs older than KeepCompleted and the failed and cancelled ones older
-// than KeepFailed (by when they finished, on the Queue's clock), in batches of 1000, and returns
+// than KeepFailed (by when they finished, on the database's time), in batches of 1000, and returns
 // how many. The Service runs it once a minute; call it directly to prune at a moment of the
 // application's choosing. Several instances may prune at once: a row being deleted by one is
 // skipped by the others.
 func (c *Queue) Prune(ctx context.Context) (int, error) {
-	now := c.now()
+	at := c.at()
 	total := 0
 	for _, p := range []struct {
 		state State
 		keep  time.Duration
 	}{{StateCompleted, c.opt.KeepCompleted}, {StateFailed, c.opt.KeepFailed}, {StateCancelled, c.opt.KeepFailed}} {
 		for {
-			tag, err := c.db.Exec(ctx, c.q.prune, string(p.state), now.Add(-p.keep))
+			tag, err := c.db.Exec(ctx, c.q.prune, string(p.state), at, micros(p.keep))
 			if err != nil {
 				return total, fmt.Errorf("pgjobs: prune %s jobs: %w (%d deleted before it failed)", p.state, err, total)
 			}
@@ -706,12 +726,12 @@ func (c *Queue) Prune(ctx context.Context) (int, error) {
 	return total, nil
 }
 
-// Work runs, on the caller's goroutine and one at a time, every job that is due on the Queue's
-// clock in the queues of Options.Queues, until none is due, and returns how many attempts it ran.
-// Before it looks it takes back the jobs whose lease ran out and enqueues the periodic jobs whose
-// period has come, as the Service does. The jobs a run enqueues are run too when they are due; a
-// job is attempted at most once by one call, so a failure with no back-off or a zero snooze does
-// not loop.
+// Work runs, on the caller's goroutine and one at a time, every job that is due (on the database's
+// time, or Options.Clock's) in the queues of Options.Queues, until none is due, and returns how
+// many attempts it ran. Before it looks it takes back the jobs whose lease ran out and enqueues the
+// periodic jobs whose period has come, as the Service does. The jobs a run enqueues are run too
+// when they are due; a job is attempted at most once by one call, so a failure with no back-off or
+// a zero snooze does not loop.
 //
 // It is for a test, which then needs no sleep and no Service (enqueue, call Work, look at what the
 // job did), and for a tool that drains a queue. It runs beside a started Service, which may take

@@ -15,6 +15,7 @@ const StateCancelled State
 const StateCompleted State
 const StateFailed State
 const StateRunning State
+field Count.Due int
 field Count.Jobs int
 field Count.Queue string
 field Count.State State
@@ -116,10 +117,10 @@ method Queue.List func(ctx context.Context, o ListOptions) ([]Record, error)
 method Queue.Migrations func() migrate.Set
 method Queue.Name func() string
 method Queue.Named func(name string) NamedQueue
-method Queue.Pause func(ctx context.Context, queue, reason string) error
+method Queue.Pause func(ctx context.Context, q Querier, queue, reason string) (wasPaused bool, err error)
 method Queue.Pauses func(ctx context.Context) ([]Paused, error)
 method Queue.Prune func(ctx context.Context) (int, error)
-method Queue.Resume func(ctx context.Context, queue string) error
+method Queue.Resume func(ctx context.Context, q Querier, queue string) error
 method Queue.Retry func(ctx context.Context, id uuid.UUID) error
 method Queue.Work func(ctx context.Context) (int, error)
 method Queue.Worker func() *Worker

@@ -108,7 +108,7 @@ type Options struct {
 }
 ```
 
-`Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pgjobs.Notifier`](#pgjobsnotifier), which a `*pgnotify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Worker hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Worker logs it at Error and goes on polling. `Clock` is the one clock every time of the Queue is read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`, nil is the real clock. With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Worker claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Worker extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `StopWait` (20 seconds, [`pgjobs.DefaultStopWait`](#pgjobsdefaultstopwait)) is how long the Worker lets running jobs finish once the app stops it before it cancels them with `ErrStopping`; it and the second the Worker allows after cancelling must stay under the app's `ComponentTimeout` (30 seconds) or the app abandons the Worker with its jobs held to their lease; negative is refused. `Log` receives the Queue's lines; nil is the app's logger once the Worker started, else `slog.Default()`.
+`Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pgjobs.Notifier`](#pgjobsnotifier), which a `*pgnotify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Worker hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Worker logs it at Error and goes on polling. `Clock` is the clock the Queue's times are read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`. Nil is the database's time (`statement_timestamp()`) for every time a statement stores in a job's row or compares with one, so instances whose clocks differ agree on leases and run times, and the machine's clock for the timers, a period's start and a job's id. With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Worker claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Worker extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `StopWait` (20 seconds, [`pgjobs.DefaultStopWait`](#pgjobsdefaultstopwait)) is how long the Worker lets running jobs finish once the app stops it before it cancels them with `ErrStopping`; it and the second the Worker allows after cancelling must stay under the app's `ComponentTimeout` (30 seconds) or the app abandons the Worker with its jobs held to their lease; negative is refused. `Log` receives the Queue's lines; nil is the app's logger once the Worker started, else `slog.Default()`.
 
 ### `pgjobs.Notifier`
 
@@ -188,7 +188,7 @@ Work runs every due job on the caller's goroutine, one at a time, until none is 
 func (c *Queue) Prune(ctx context.Context) (int, error)
 ```
 
-Prune deletes the completed jobs that finished more than `KeepCompleted` ago and the failed and cancelled ones past `KeepFailed`, on the Queue's clock, 1,000 rows a statement, and returns how many. The Service runs it once a minute; several instances may prune at once.
+Prune deletes the completed jobs that finished more than `KeepCompleted` ago and the failed and cancelled ones past `KeepFailed`, on the database's time (the Clock's when one is given), 1,000 rows a statement, and returns how many. The Service runs it once a minute; several instances may prune at once.
 
 ### `pgjobs.Queue.Counts`
 
@@ -196,7 +196,7 @@ Prune deletes the completed jobs that finished more than `KeepCompleted` ago and
 func (c *Queue) Counts(ctx context.Context) ([]Count, error)
 ```
 
-Counts returns how many jobs each queue has in each state, sorted by queue and state, pairs with none left out. It reads the whole table: 41 to 45 ms for a million rows in [the measurement](../research/pgjobs/README.md).
+Counts returns how many jobs each queue has in each state, sorted by queue and state, pairs with none left out, and of the available jobs how many are due now on the database's time (`Count.Due`). It reads the whole table: 41 to 45 ms for a million rows in [the measurement](../research/pgjobs/README.md).
 
 ### `pgjobs.Queue.List`
 
@@ -233,18 +233,18 @@ Cancel makes a job cancelled so it never runs again: an available one at once; a
 ### `pgjobs.Queue.Pause`
 
 ```go
-func (c *Queue) Pause(ctx context.Context, queue, reason string) error
+func (c *Queue) Pause(ctx context.Context, q Querier, queue, reason string) (wasPaused bool, err error)
 ```
 
-Pause stops every instance from claiming the jobs of `queue` until `Resume`, and records `reason` and the time. When it returns, the claims already under way have committed and no claim of the queue takes a job: a claim that began before it waits for it and claims nothing. Jobs already running go on; Enqueue still stores jobs, which wait. Pausing a paused queue changes its reason and keeps its time. It returns an error for a queue not in `Options.Queues` and for an empty reason, and logs at Warn.
+Pause stops every instance from claiming the jobs of `queue` until `Resume`, and records `reason` and the time, through `q`: the pool, or the caller's transaction, so the pause commits or rolls back with the caller's own write. It returns `wasPaused` true for a queue already paused, and then changes nothing: the first Pause's reason and time stay. Once the pause has committed no claim of the queue takes a job: through the pool that is when Pause returns, the claims already under way having committed; through a transaction the queue's claims wait from Pause until it ends, so keep it short. Jobs already running go on; Enqueue still stores jobs, which wait. It returns an error for a queue not in `Options.Queues`, an empty reason and a nil `q`, and logs a pause it makes at Warn, with `in_transaction`, when its statement runs.
 
 ### `pgjobs.Queue.Resume`
 
 ```go
-func (c *Queue) Resume(ctx context.Context, queue string) error
+func (c *Queue) Resume(ctx context.Context, q Querier, queue string) error
 ```
 
-Resume lets the instances claim the queue's jobs again, at their next poll, or at once with `Options.Notify`. Resuming a queue that is not paused changes nothing. It returns an error for a queue not in `Options.Queues`, and logs at Info.
+Resume lets the instances claim the queue's jobs again, through `q`: the pool, or the caller's transaction. They claim at their next poll, or at once with `Options.Notify`, whose wake-up goes through `q` and is delivered when its transaction commits. No claim sees the queue resumed before that commit. Resuming a queue that is not paused changes nothing. It returns an error for a queue not in `Options.Queues`, a nil `q`, and in a transaction a wake-up that failed, which aborts it; it logs at Info.
 
 ### `pgjobs.Queue.Pauses`
 
@@ -264,7 +264,7 @@ type Paused struct {
 }
 ```
 
-Paused is a paused queue: its name, the reason `Pause` was given, and when it was first paused.
+Paused is a paused queue: its name, the reason the Pause that paused it was given, and when, on the database's time.
 
 ### `pgjobs.Queue.Kind`
 
@@ -418,7 +418,7 @@ type EnqueueOptions struct {
 
 `LimitKey` limits how many jobs of the kind with this key run at once to the kind's `MaxRunningPerKey`, across every instance; it stores every job, where `UniqueKey` stores one. At most 512 bytes of UTF-8 with no NUL; refused for a kind with no limit and with a `Queue` other than the kind's.
 
-The zero value is due now, on the kind's queue, priority 0, the kind's attempts and no unique key. `RunAt` is when it becomes due; `Delay` is that long from now on the Queue's clock; give one. `Queue` overrides the kind's. `Priority` orders the due jobs of a queue, higher first, then by run time and id; -100 to 100. `MaxAttempts` overrides the kind's. `UniqueKey` makes the enqueue store nothing while a job of the same kind with that key is available (due, or waiting for its time or a back-off) or running; completed, failed and cancelled jobs do not hold it. At most 512 bytes.
+The zero value is due now, on the kind's queue, priority 0, the kind's attempts and no unique key. `RunAt` is when it becomes due; `Delay` is that long from now on the database's time (the Clock's when one is given); give one. `Queue` overrides the kind's. `Priority` orders the due jobs of a queue, higher first, then by run time and id; -100 to 100. `MaxAttempts` overrides the kind's. `UniqueKey` makes the enqueue store nothing while a job of the same kind with that key is available (due, or waiting for its time or a back-off) or running; completed, failed and cancelled jobs do not hold it. At most 512 bytes.
 
 ### `pgjobs.Enqueued`
 
@@ -576,10 +576,11 @@ type Count struct {
 	Queue string
 	State State
 	Jobs  int
+	Due   int
 }
 ```
 
-Count is the jobs of one queue in one state.
+Count is the jobs of one queue in one state. `Due` is how many of them are due now on the database's time, for `StateAvailable`: the jobs a claim may take, where `Jobs - Due` wait for their `RunAt`, a back-off or a snooze. It is zero for every other state.
 
 ### `pgjobs.ListOptions`
 

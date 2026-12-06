@@ -244,9 +244,27 @@ The limit counts running rows, not handlers. A handler that goes on after its jo
 
 ## Pausing a queue
 
-`Pause(ctx, queue, reason)` stops every instance from claiming the queue's jobs until `Resume(ctx, queue)`. Use it for a licence that ran out, a quota spent or a service that is down.
+`Pause` stops every instance from claiming a queue's jobs until `Resume`. Use it for a licence that ran out, a quota spent or a service that is down.
 
-- When `Pause` returns, no claim of the queue takes a job.
+```go
+tx, err := pool.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx)
+wasPaused, err := jobs.Pause(ctx, tx, "mail", "the provider's quota is spent")
+if err != nil {
+	return err
+}
+// ... write the audit row in tx ...
+return tx.Commit(ctx)
+```
+
+- Give the pool, or a transaction to commit the pause with your own write.
+- Once the pause commits, no claim of the queue takes a job. Through the pool, that is when `Pause` returns.
+- While the transaction is open, the queue's claims wait for it. Keep it short.
+- `wasPaused` is true when the queue was paused already. Nothing changes then: the first reason and time stay.
+- `Resume(ctx, q, queue)` takes the same `q`. No claim sees the queue resumed before it commits, and the [`Notifier`](../reference/pgjobs.md#pgjobsnotifier) wake-up goes out at the commit.
 - Jobs already running go on. New jobs are stored and wait.
 - `Pauses` lists the paused queues with their reasons, for an operator page.
 - The Queue's `Check` logs each paused queue when an instance starts.
@@ -273,6 +291,10 @@ With `-auth`, the password reset and the email verification links are jobs. [A n
 ## Looking at the queue
 
 `Counts`, `List` and `Get` read the jobs for an operator page. `Retry` runs a failed job again and `Cancel` stops one.
+
+`Counts` gives each queue's jobs per state. For available jobs, `Due` counts those a claim may take now; the rest wait for their run time, a back-off or a snooze.
+
+**Time:** every run time and lease is read on the database's clock, so instances whose clocks differ agree. A test that gives `Options.Clock` moves the queue with it instead.
 
 An [`Observer`](../reference/pgjobs.md#pgjobsobserver) sees each attempt, with the trace of the request that enqueued it in its `ctx`, the way the `otel` module sees a request.
 

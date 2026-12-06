@@ -121,13 +121,18 @@ type Count struct {
 	Queue string
 	State State
 	Jobs  int
+	// Due is how many of Jobs are due now, on the Queue's clock: for StateAvailable, the jobs a
+	// claim may take, as against those waiting for their RunAt, a back-off or a snooze (Jobs - Due).
+	// It is zero for every other state.
+	Due int
 }
 
-// Counts returns how many jobs each queue has in each state, the pairs with none left out, sorted
-// by queue and state. It reads the whole table, so on a table of millions of completed jobs it
-// takes as long as a scan of them; KeepCompleted is what keeps it short.
+// Counts returns how many jobs each queue has in each state, and of the available ones how many are
+// due, the pairs with none left out, sorted by queue and state. It reads the whole table, so on a
+// table of millions of completed jobs it takes as long as a scan of them; KeepCompleted is what
+// keeps it short.
 func (c *Queue) Counts(ctx context.Context) ([]Count, error) {
-	out, err := st.qCounts.All(ctx, c.db)
+	out, err := st.qCounts.All(ctx, c.db, c.now())
 	if err != nil {
 		return nil, fmt.Errorf("sqlitejobs: counts: %w", err)
 	}
@@ -261,44 +266,70 @@ type Paused struct {
 	Since time.Time
 }
 
-// Pause stops the Worker from claiming jobs of queue until Resume, and records why. When it
-// returns, the claims already under way have committed (Pause is a write, so it waits for the one
-// that holds the lock) and no claim of the queue takes a job again. Jobs already running go on to
-// their end, Enqueue still stores jobs on the queue, and they wait. The pause is in the database,
-// so it holds across a restart. Pausing a paused queue changes only its reason.
+// Pause stops the Worker from claiming jobs of queue until Resume, and records why, through db: the
+// pool, or the caller's transaction (begun with pool.BeginTx), so that the pause commits with what
+// the caller writes beside it, as Enqueue's does. It reports whether the queue was paused already,
+// in which case nothing changes: its reason and its time stay those of the Pause that paused it, and
+// reason is not recorded.
 //
-// It returns an error for a queue that is not one of Options.Queues, an empty reason, and an error
-// of the database. It is logged at Warn with the reason.
-func (c *Queue) Pause(ctx context.Context, queue, reason string) error {
+// Once the pause has committed (when Pause returns, through the pool) no claim of the queue takes a
+// job: Pause is a write, so it waits for the claim that holds the write lock, and a claim waits for
+// it. Through a transaction, which holds the write lock from Pause until it ends, the claims wait
+// for it and take nothing once it has committed; one that rolls back leaves the queue as it was.
+// Jobs already running go on to their end, Enqueue still stores jobs on the queue, and they wait.
+// The pause is in the database, so it holds across a restart.
+//
+// It returns an error for a queue that is not one of Options.Queues, an empty reason, a nil db, and
+// an error of the database. A pause it makes is logged at Warn with the reason; the log line is
+// written when the statement has run, before a transaction commits.
+func (c *Queue) Pause(ctx context.Context, db sqlite.DB, queue, reason string) (wasPaused bool, err error) {
 	if _, ok := c.opt.Queues[queue]; !ok {
-		return fmt.Errorf("sqlitejobs: Pause(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
+		return false, fmt.Errorf("sqlitejobs: Pause(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
 	}
 	if strings.TrimSpace(reason) == "" {
-		return fmt.Errorf("sqlitejobs: Pause(%q): the reason is empty: say why the queue waits (\"the mail provider's quota is spent\"), for whoever reads the operator page", queue)
+		return false, fmt.Errorf("sqlitejobs: Pause(%q): the reason is empty: say why the queue waits (\"the mail provider's quota is spent\"), for whoever reads the operator page", queue)
 	}
-	if _, err := st.qPause.Exec(ctx, c.db, queue, c.now(), clean(reason)); err != nil {
-		return fmt.Errorf("sqlitejobs: Pause(%q): %w", queue, err)
+	if db == nil || nilPointer(db) {
+		return false, fmt.Errorf("sqlitejobs: Pause(%q): db is nil: give the transaction the pause belongs to, or the pool", queue)
 	}
-	c.log().Warn("sqlitejobs: the queue is paused; its jobs are not claimed until Resume", "queue", queue, "reason", reason)
-	return nil
+	_, err = st.qPause.One(ctx, db, queue, c.now(), clean(reason))
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("sqlitejobs: Pause(%q): %w", queue, err)
+	}
+	c.log().Warn("sqlitejobs: the queue is paused; its jobs are not claimed until Resume", "queue", queue, "reason", reason, "in_transaction", !c.committed(db))
+	return false, nil
 }
 
-// Resume lets the Worker claim the jobs of queue again, at once. Resuming a queue that is not
-// paused changes nothing. It returns an error for a queue that is not one of Options.Queues, and an
-// error of the database. It is logged at Info.
-func (c *Queue) Resume(ctx context.Context, queue string) error {
+// Resume lets the Worker claim the jobs of queue again, through db: the pool, or the caller's
+// transaction, so that the resume commits with what the caller writes beside it. Resuming a queue
+// that is not paused changes nothing. Through the pool it wakes this process's Worker at once;
+// through a transaction it does not, since the Worker cannot tell when it commits, and the Worker
+// claims at its next poll. No claim sees the queue resumed before the resume has committed: a
+// claim's transaction waits for the write lock the resume's holds.
+//
+// It returns an error for a queue that is not one of Options.Queues, a nil db, and an error of the
+// database. It is logged at Info.
+func (c *Queue) Resume(ctx context.Context, db sqlite.DB, queue string) error {
 	if _, ok := c.opt.Queues[queue]; !ok {
 		return fmt.Errorf("sqlitejobs: Resume(%q): not one of Options.Queues (%s)", queue, strings.Join(c.queues, ", "))
 	}
-	n, err := st.qResume.Exec(ctx, c.db, queue)
+	if db == nil || nilPointer(db) {
+		return fmt.Errorf("sqlitejobs: Resume(%q): db is nil: give the transaction the resume belongs to, or the pool", queue)
+	}
+	n, err := st.qResume.Exec(ctx, db, queue)
 	if err != nil {
 		return fmt.Errorf("sqlitejobs: Resume(%q): %w", queue, err)
 	}
 	if n == 0 {
 		return nil
 	}
-	c.log().Info("sqlitejobs: the queue is resumed", "queue", queue)
-	c.poke()
+	c.log().Info("sqlitejobs: the queue is resumed", "queue", queue, "in_transaction", !c.committed(db))
+	if c.committed(db) {
+		c.poke()
+	}
 	return nil
 }
 

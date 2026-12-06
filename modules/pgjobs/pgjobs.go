@@ -193,9 +193,12 @@ type Options struct {
 	// compiler refuses it, and the workers poll. Nil means the workers find new jobs by polling
 	// only, within PollEvery.
 	Notify Notifier
-	// Clock is the clock every time of the Queue is read on and its timers run on: a job's run
-	// time, a lease, a back-off, a period, a retention. Give the test's bitetest.Clock (the same one
-	// given to bites.Options.Clock) to move the queue by advancing it. Nil means the real clock. The
+	// Clock is the clock the Queue's times are read on and its timers run on: a job's run time, a
+	// lease, a back-off, a period, a retention. Give the test's bitetest.Clock (the same one given
+	// to bites.Options.Clock) to move the queue by advancing it. Nil means the database's time
+	// (statement_timestamp()) for every time a statement stores in a job's row or compares with one
+	// (a run time, a lease, the rescue, a retention, a pause), so instances whose clocks differ
+	// agree on them, and the machine's clock for the timers, a period's start and a job's id. The
 	// timeout of an attempt and the waits of Stop are in real time when it is nil.
 	Clock bites.Clock
 	// PollEvery is how often the Worker looks for due jobs without a notification, and how often
@@ -351,15 +354,24 @@ func buildQueries(table string) queries {
 	const cols = `id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, attempted_at, finished_at, lease_until, last_error, trace, limit_key`
 	qs := `"` + table + `_queues"`
 	const unique = `(kind, unique_key) WHERE unique_key IS NOT NULL AND state IN ('available', 'running')`
+	// at(n) is the time a statement stamps and compares job times with: its parameter n, which is
+	// NULL unless Options.Clock is given (Queue.at), else the database's time, so instances whose
+	// clocks differ agree on every lease and run time. statement_timestamp() rather than now():
+	// in a transaction (an Enqueue in the caller's, a claim after its lock) now() is when the
+	// transaction began, and a lease written from it would be short by the wait. us(n) is
+	// parameter n, a count of microseconds (micros), as an interval.
+	at := func(n int) string { return fmt.Sprintf("coalesce($%d::timestamptz, statement_timestamp())", n) }
+	us := func(n int) string { return fmt.Sprintf("$%d::bigint * interval '1 microsecond'", n) }
+	runAt := `coalesce($8::timestamptz, ` + at(9) + ` + ` + us(12) + `)`
 	q := queries{
 		insert: `INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, limit_key)
-VALUES ($1, $2, $3, 'available', $4, $5, 0, $6, $7, $8, $8, $9, $10, $11)
-ON CONFLICT ` + unique + ` DO NOTHING RETURNING id`,
+VALUES ($1, $2, $3, 'available', $4, $5, 0, $6, $7, ` + runAt + `, ` + runAt + `, ` + at(9) + `, $10, $11)
+ON CONFLICT ` + unique + ` DO NOTHING RETURNING id, run_at <= created_at`,
 		existing: `SELECT id FROM ` + t + ` WHERE kind = $1 AND unique_key = $2 AND state IN ('available', 'running')`,
-		claim: `UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = $1, lease_until = $2, claim = $3
+		claim: `UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + at(1) + `, lease_until = ` + at(1) + ` + ` + us(2) + `, claim = $3
 WHERE state = 'available' AND id IN (
 	SELECT id FROM ` + t + `
-	WHERE state = 'available' AND queue = $4 AND run_at <= $1 AND kind = ANY($5) AND NOT (id = ANY($7))
+	WHERE state = 'available' AND queue = $4 AND run_at <= ` + at(1) + ` AND kind = ANY($5) AND NOT (id = ANY($7))
 	AND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4 FOR SHARE) IS NULL
 	ORDER BY priority DESC, run_at, id
 	LIMIT $6
@@ -367,16 +379,17 @@ WHERE state = 'available' AND id IN (
 RETURNING ` + cols,
 		// The writes that end an attempt are guarded by its claim. complete also ends an attempt whose
 		// handler completed it in its own transaction (completeIn), which keeps the claim for this.
-		complete: `UPDATE ` + t + ` SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
-		retry:    `UPDATE ` + t + ` SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
-		fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
-		snooze:   `UPDATE ` + t + ` SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
-		release:  `UPDATE ` + t + ` SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		// retry, snooze and release return the run time they wrote, for Outcome.Next.
+		complete: `UPDATE ` + t + ` SET state = 'completed', finished_at = coalesce(finished_at, ` + at(3) + `), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
+		retry:    `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + ` + ` + us(5) + `, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
+		fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = ` + at(3) + `, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		snooze:   `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + ` + ` + us(4) + `, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
+		release:  `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + `, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
 		// FOR KEY SHARE is the weakest row lock, and the one the rescue's FOR UPDATE SKIP LOCKED
 		// passes over: the job cannot be taken back while the handler's transaction is open, and the
 		// heartbeat's UPDATE, which changes no key, does not wait for it.
 		fence:      `SELECT true FROM ` + t + ` WHERE id = $1 AND claim = $2 AND state = 'running' FOR KEY SHARE`,
-		completeIn: `UPDATE ` + t + ` SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		completeIn: `UPDATE ` + t + ` SET state = 'completed', finished_at = ` + at(3) + `, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
 		// The claim of a queue with a kind whose jobs are limited per limit key. claimLock, in a
 		// statement of its own, serialises these claims of the queue across instances; the claim
 		// that follows in the same transaction takes its snapshot after the lock, so it counts the
@@ -398,7 +411,7 @@ RETURNING ` + cols,
 	FROM ` + t + ` j
 	LEFT JOIN unnest($8::text[], $9::int[]) AS l(kind, most) ON l.kind = j.kind AND j.limit_key IS NOT NULL
 	LEFT JOIN running r ON r.kind = j.kind AND r.limit_key = j.limit_key
-	WHERE j.state = 'available' AND j.queue = $4 AND j.run_at <= $1 AND j.kind = ANY($5) AND NOT (j.id = ANY($7))
+	WHERE j.state = 'available' AND j.queue = $4 AND j.run_at <= ` + at(1) + ` AND j.kind = ANY($5) AND NOT (j.id = ANY($7))
 	AND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4 FOR SHARE) IS NULL
 	AND (l.most IS NULL OR coalesce(r.n, 0) < l.most)
 	ORDER BY j.priority DESC, j.run_at, j.id
@@ -408,7 +421,7 @@ RETURNING ` + cols,
 		row_number() OVER (PARTITION BY kind, limit_key ORDER BY priority DESC, run_at, id) AS rank
 	FROM due
 )
-UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = $1, lease_until = $2, claim = $3
+UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + at(1) + `, lease_until = ` + at(1) + ` + ` + us(2) + `, claim = $3
 WHERE state = 'available' AND id IN (
 	SELECT id FROM ` + t + ` WHERE state = 'available' AND id IN (
 		SELECT id FROM ranked WHERE most IS NULL OR n + rank <= most
@@ -420,30 +433,33 @@ RETURNING ` + cols,
 		// lock, which the claim's FOR SHARE waits for: a claim that began before a Pause committed
 		// claims nothing once it has, and the Pause returns after the claims already under way.
 		ensureQueues: `INSERT INTO ` + qs + ` (queue) SELECT unnest($1::text[]) ON CONFLICT (queue) DO NOTHING`,
-		pause: `INSERT INTO ` + qs + ` AS q (queue, paused_at, reason) VALUES ($1, $2, $3)
-ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(q.paused_at, EXCLUDED.paused_at), reason = EXCLUDED.reason`,
+		// pause returns a row when it paused the queue and none when the queue was paused already,
+		// whose time and reason it keeps. The conflict's row is locked either way.
+		pause: `INSERT INTO ` + qs + ` AS q (queue, paused_at, reason) VALUES ($1, ` + at(2) + `, $3)
+ON CONFLICT (queue) DO UPDATE SET paused_at = EXCLUDED.paused_at, reason = EXCLUDED.reason WHERE q.paused_at IS NULL
+RETURNING true`,
 		resume:    `UPDATE ` + qs + ` SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL RETURNING true`,
 		pauses:    `SELECT queue, paused_at, reason FROM ` + qs + ` WHERE paused_at IS NOT NULL ORDER BY queue`,
-		heartbeat: `UPDATE ` + t + ` AS t SET lease_until = CASE WHEN t.state = 'running' THEN $1 ELSE t.lease_until END FROM unnest($2::uuid[], $3::uuid[]) AS h(id, claim) WHERE t.id = h.id AND t.claim = h.claim RETURNING t.id`,
+		heartbeat: `UPDATE ` + t + ` AS t SET lease_until = CASE WHEN t.state = 'running' THEN ` + at(1) + ` + ` + us(4) + ` ELSE t.lease_until END FROM unnest($2::uuid[], $3::uuid[]) AS h(id, claim) WHERE t.id = h.id AND t.claim = h.claim RETURNING t.id`,
 		rescue: `UPDATE ` + t + ` SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
-	finished_at = CASE WHEN attempt >= max_attempts THEN $1::timestamptz END,
-	run_at = $1::timestamptz + make_interval(secs => least(2 ^ least(attempt - 1, 12) - 1, 3600)), lease_until = NULL, claim = NULL,
+	finished_at = CASE WHEN attempt >= max_attempts THEN ` + at(1) + ` END,
+	run_at = ` + at(1) + ` + make_interval(secs => least(2 ^ least(attempt - 1, 12) - 1, 3600)), lease_until = NULL, claim = NULL,
 	last_error = 'the lease ran out during attempt ' || attempt || ': the instance that ran it stopped without finishing it (a crash, a lost connection to the database, or a stop that could not wait)'
 WHERE id IN (
-	SELECT id FROM ` + t + ` WHERE state = 'running' AND lease_until < $1
+	SELECT id FROM ` + t + ` WHERE state = 'running' AND lease_until < ` + at(1) + `
 	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED)
 RETURNING id, kind, queue, state, attempt`,
 		prune: `DELETE FROM ` + t + ` WHERE id IN (
-	SELECT id FROM ` + t + ` WHERE state = $1 AND finished_at IS NOT NULL AND finished_at < $2
+	SELECT id FROM ` + t + ` WHERE state = $1 AND finished_at IS NOT NULL AND finished_at < ` + at(2) + ` - ` + us(3) + `
 	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED)`,
 		period:   `INSERT INTO ` + p + ` (name, period) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET period = EXCLUDED.period WHERE ` + p + `.period < EXCLUDED.period RETURNING true`,
 		get:      `SELECT ` + cols + ` FROM ` + t + ` WHERE id = $1`,
 		state:    `SELECT state FROM ` + t + ` WHERE id = $1`,
 		stateOwn: `SELECT state, claim IS NOT DISTINCT FROM $2 FROM ` + t + ` WHERE id = $1`,
-		counts:   `SELECT queue, state, count(*) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
-		retryJob: `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = $2, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
-		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,
+		counts:   `SELECT queue, state, count(*), count(*) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
+		retryJob: `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = ` + at(2) + `, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
+		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,
 		version:  `SELECT coalesce(max(version), 0) FROM ` + migrate.Table + ` WHERE set_name = $1`,
 	}
 	// Version 1 is the schema of before versions existed, with IF NOT EXISTS, so a table made by it
@@ -563,7 +579,21 @@ func (c *Queue) checkVersion(ctx context.Context) error {
 	return nil
 }
 
-// now is the time on the Queue's clock.
+// at is the time a statement stamps and compares job times with: nil, which the statement reads as
+// the database's time, unless Options.Clock is given, whose time it is then.
+func (c *Queue) at() *time.Time {
+	if c.clk == nil {
+		return nil
+	}
+	t := c.clk.Now()
+	return &t
+}
+
+// micros is d in microseconds, which a statement reads as an interval.
+func micros(d time.Duration) int64 { return d.Microseconds() }
+
+// now is the time on the Queue's clock: its timers, and what is only this instance's (a claim
+// token's id, the lease this instance counts on). A time stored or compared in a row is at's.
 func (c *Queue) now() time.Time {
 	if c.clk == nil {
 		return time.Now()

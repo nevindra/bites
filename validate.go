@@ -3,6 +3,7 @@ package bites
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -29,41 +30,79 @@ import (
 // refuses anything else. The pointer is what lets Invalid find the field it is given.
 
 // FieldError is one located input error: where in the request, and what is wrong with it. It is
-// what InvalidAt returns and what the 400 lists.
+// what Invalid and InvalidAt return and what the 400 lists.
 type FieldError struct {
 	// Location is in wire names, never Go field names: body.name, query.limit, header.X-Token
-	// (a header by the name its tag gives), body.items[2].qty.
+	// (a header by the name its tag gives), body.items[2].qty. Invalid finds it from the field's
+	// address; InvalidAt takes it as written.
 	Location string
 	// Message says what was expected. Write it as the framework's own are written: a short
 	// sentence about the field, without the client's value in it.
 	Message string
+	// Rule is the machine-readable code a client branches on, written as the entry's "rule"
+	// member; "" when there is none, and then the entry has no "rule". Set it with WithRule, which
+	// checks the name.
+	Rule string
+
+	// What Invalid knows before the 400 is built: the address it was given, what that points to
+	// (which tells a struct from its first field), and whether it was made by Invalid. An Invalid
+	// is located when Validate returns, which sets Location.
+	at   uintptr
+	typ  reflect.Type
+	made bool
 }
 
-func (e *FieldError) Error() string { return e.Location + ": " + e.Message }
+func (e *FieldError) Error() string {
+	if e.made && e.Location == "" {
+		return "bites.Invalid was given a pointer that is not a field of the route's Input (" + e.Message + "): Invalid locates a field through the Input that Validate's pointer receiver points to, so a handler, a Provider or a middleware, which hold a copy, name the field with InvalidAt(\"body.end\", ...) instead"
+	}
+	return e.Location + ": " + e.Message
+}
 
-// invalidField is what Invalid returns: the address of a field of the Input, located when Validate
-// returns, and the message.
-type invalidField struct {
-	at  uintptr      // the address Invalid was given
-	typ reflect.Type // what it points to, which tells a struct from its first field
-	msg string
-	loc string // set once located
+// WithRule returns a copy that also carries the rule code, written as the "rule" member of the
+// entry in the 400: the string a client branches on, where Message is the text a person reads.
+// Give it a stable snake_case name that says what is wrong:
+//
+//	return bites.InvalidAt("body.sku", "no such product").WithRule("unknown_sku")
+//
+// The name is 1 to 64 bytes, a lower-case letter first, then lower-case letters, digits and
+// underscores, and it is not one of the framework's own codes (type, required, length, range,
+// items, nonempty, positive, values, readonly, pattern, multiple, members, unique, format), which
+// a client reads with bounds a custom check does not send. Any other name panics at this call. A
+// second call replaces the first, and the receiver is not changed. On the value Invalid returned
+// it keeps the address, so the field is still found.
+func (e *FieldError) WithRule(rule string) *FieldError {
+	if msg := ruleNameRefusal(rule); msg != "" {
+		panic(&RegistrationError{msg: "FieldError.WithRule: " + msg + "\n\tregistered at " + callerWhere()})
+	}
+	c := *e
+	c.Rule = rule
+	return &c
+}
+
+// ruleNameRefusal says why rule cannot be the code of a custom located error, or "" when it can.
+func ruleNameRefusal(rule string) string {
+	ok := rule != "" && len(rule) <= 64 && 'a' <= rule[0] && rule[0] <= 'z'
+	for i := 0; ok && i < len(rule); i++ {
+		c := rule[i]
+		ok = 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '_'
+	}
+	if !ok {
+		return fmt.Sprintf("%q is not a rule name: use 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter, such as \"unknown_sku\"", rule)
+	}
+	if slices.Contains(ruleCodes, any(rule)) {
+		return fmt.Sprintf("%q is one of the framework's own rule codes, which a client reads with bounds a custom check does not send: give your own name, such as \"%s_invalid\"", rule, rule)
+	}
+	return ""
 }
 
 // InvalidAddress and InvalidMessage are how modules/config finds the field an Invalid was given in
 // its own struct, which has no wire names to locate it by: the address Invalid was given and the
-// message. They are methods of the unexported error type, so the exported surface of the core has
-// no name for them, and a program reads them through no other door than a type assertion.
-func (e *invalidField) InvalidAddress() uintptr { return e.at }
+// message. They are not for application code; an application reads Location and Message.
+func (e *FieldError) InvalidAddress() uintptr { return e.at }
 
-func (e *invalidField) InvalidMessage() string { return e.msg }
-
-func (e *invalidField) Error() string {
-	if e.loc != "" {
-		return e.loc + ": " + e.msg
-	}
-	return "bites.Invalid was given a pointer that is not a field of the route's Input (" + e.msg + "): Invalid locates a field through the Input that Validate's pointer receiver points to, so a handler, a Provider or a middleware, which hold a copy, name the field with InvalidAt(\"body.end\", ...) instead"
-}
+// InvalidMessage returns the message; see InvalidAddress.
+func (e *FieldError) InvalidMessage() string { return e.Message }
 
 // Invalid is a located input error for the field field points to, from an Input's Validate method:
 // the 400 lists it at the field's wire location (body.end, query.limit, body.lines[2].qty), as it
@@ -82,19 +121,19 @@ func (e *invalidField) Error() string {
 //
 // modules/config's Validate returns the same error and finds the setting by the address of field in
 // the struct Load filled (the error's InvalidAddress and InvalidMessage methods).
-func Invalid[F any](field *F, format string, args ...any) error {
+func Invalid[F any](field *F, format string, args ...any) *FieldError {
 	msg := format
 	if len(args) > 0 {
 		msg = fmt.Sprintf(format, args...)
 	}
-	return &invalidField{at: uintptr(unsafe.Pointer(field)), typ: reflect.TypeFor[F](), msg: msg}
+	return &FieldError{Message: msg, at: uintptr(unsafe.Pointer(field)), typ: reflect.TypeFor[F](), made: true}
 }
 
 // InvalidAt is a located input error by its wire location (body.sku, query.limit), for a handler,
 // a Provider or a middleware that finds a field wrong only after a lookup (a product that does not
 // exist): found anywhere in the returned error's tree, it makes the answer the 400 that lists it,
 // as from Validate. The message is format, formatted with args as fmt.Sprintf does.
-func InvalidAt(location, format string, args ...any) error {
+func InvalidAt(location, format string, args ...any) *FieldError {
 	msg := format
 	if len(args) > 0 {
 		msg = fmt.Sprintf(format, args...)
@@ -110,13 +149,10 @@ func collectFieldErrors(errs *jsoncodec.Errors, err error) (n int, lost bool) {
 	case nil:
 		return 0, false
 	case *FieldError:
-		addError(errs, e.Location, e.Message)
-		return 1, false
-	case *invalidField:
-		if e.loc == "" {
+		if e.made && e.Location == "" {
 			return 0, true
 		}
-		addError(errs, e.loc, e.msg)
+		addRule(errs, e.Location, e.Message, e.Rule, 0, 0)
 		return 1, false
 	case interface{ Unwrap() []error }:
 		for _, c := range e.Unwrap() {
@@ -209,13 +245,13 @@ type fieldSpot struct {
 // the call and after it. in is the Input after the call.
 func (p *inputPlan) locate(err error, before, after uintptr, in unsafe.Pointer) {
 	switch e := err.(type) {
-	case *invalidField:
-		if e.loc != "" {
+	case *FieldError:
+		if !e.made || e.Location != "" {
 			return
 		}
 		for _, base := range [2]uintptr{after, before} {
 			if loc, ok := findSpot(p.spots, base, e.at, e.typ, in); ok {
-				e.loc = loc
+				e.Location = loc
 				return
 			}
 		}
@@ -499,7 +535,7 @@ func (r *wireRoute) checkLocations(a *App, err error) {
 		switch e := err.(type) {
 		case nil:
 		case *FieldError:
-			if r.lacks(a, e.Location) {
+			if !e.made && r.lacks(a, e.Location) {
 				a.log.Error("bites: InvalidAt was given a location the route's Input does not have; the 400 lists it, but no client can find that field: use a location of the Input (body.sku, query.limit, path.id), as WriteWireTable prints them",
 					"location", e.Location, "route", r.method+" "+r.pattern, "mistake", true)
 			}

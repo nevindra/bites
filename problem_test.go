@@ -520,3 +520,13 @@ func TestAnErrorStatusTheDocumentDoesNotListIsWarnedOfOncePerRouteAndStatus(t *t
 		t.Fatalf("want one warning for /a, got %d:\n%s", n, log)
 	}
 }
+
+func TestStatusErrorCodeReadsBackWhatWithCodeSetAndIsEmptyWithoutOne(t *testing.T) {
+	e := bites.Conflict("taken")
+	if e.Code() != "" {
+		t.Fatalf("code %q before WithCode", e.Code())
+	}
+	if c := e.WithCode("order_paid"); c.Code() != "order_paid" || e.Code() != "" {
+		t.Fatalf("code %q, original %q", c.Code(), e.Code())
+	}
+}

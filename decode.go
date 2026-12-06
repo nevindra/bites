@@ -824,13 +824,29 @@ func (a *App) answerStatus(ex *engine.Exchange, err error, se *StatusError) {
 func (a *App) internalError(ex *engine.Exchange, err error) {
 	h := ex.Head()
 	var rf *refusal
-	var lost *invalidField
 	// An Invalid that was never located points into a copy of the Input (a handler, a Provider or a
 	// middleware called it), which is the code's mistake and not a failure of the request.
-	if errors.As(err, &rf) || errors.As(err, &lost) {
+	if errors.As(err, &rf) || holdsLostInvalid(err) {
 		a.log.Error("bites: handler error", "err", err, "method", string(h.Method), "path", string(h.Path), "mistake", true)
 	} else {
 		a.log.Error("bites: handler error", "err", err, "method", string(h.Method), "path", string(h.Path))
 	}
 	problem(ex, 500, "")
+}
+
+// holdsLostInvalid reports whether err's tree holds an Invalid that was never located.
+func holdsLostInvalid(err error) bool {
+	switch e := err.(type) {
+	case *FieldError:
+		return e.made && e.Location == ""
+	case interface{ Unwrap() []error }:
+		for _, c := range e.Unwrap() {
+			if holdsLostInvalid(c) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return holdsLostInvalid(e.Unwrap())
+	}
+	return false
 }

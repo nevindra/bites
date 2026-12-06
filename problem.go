@@ -47,6 +47,11 @@ func (e *StatusError) Error() string {
 	return e.Message
 }
 
+// Code returns the machine-readable code set with WithCode, or "" when the error has none (the
+// answer then carries no "code" member). It is how a test, an ErrorMapper or a middleware reads
+// back what a constructor or WithCode gave, without matching the message.
+func (e *StatusError) Code() string { return e.code }
+
 // WithCode returns a copy that also carries a machine-readable code, written as the problem+json
 // member "code" (ADR 0088): the string a client branches on, where Message is the text a person
 // reads. Give it a stable snake_case name that says what happened, not a number:

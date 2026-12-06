@@ -2,6 +2,7 @@ package bites
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"unsafe"
 
@@ -13,6 +14,20 @@ type RequestIDOptions struct {
 	// Header is the name of the request and response header that carries the id; "X-Request-ID"
 	// when empty. It must be an HTTP token.
 	Header string
+	// IgnoreIncoming, when true, never takes the id the client sent: every request gets a generated
+	// id, and the header of the request is not read. The zero value, false, takes a well-formed
+	// incoming id as it is (ADR 0032). Set it when the id becomes a key in storage, a lock or a
+	// cache, where an id a client can choose is a way to collide with another request's; leave it
+	// off behind a gateway whose id you want to keep.
+	IgnoreIncoming bool
+	// Generate makes the id of a request that has none to take (all of them with IgnoreIncoming).
+	// Nil uses the built-in generator, 16 lower-case hex digits that are not a secret. The id it
+	// returns must be well formed by the rule of an incoming id: 1 to 64 bytes, each a letter, a
+	// digit or one of "-_.:". RequestID calls it once when it is made and panics if the result is not,
+	// and a later call that returns one is a panic of the request, answered 500 and logged: an id
+	// that could split a header or break a log line is never written. It runs on the request's
+	// goroutine for every request that needs an id, so it must be safe for concurrent use and fast.
+	Generate func() string
 }
 
 const (
@@ -33,6 +48,9 @@ const (
 // long or has other bytes, is not rejected: it is replaced, because a client's formatting error
 // is no reason to fail its request.
 //
+// With RequestIDOptions.IgnoreIncoming no incoming id is taken, and with RequestIDOptions.Generate
+// the generated id is the one that function returns (it must be well formed by the same rule).
+//
 // Without a usable incoming id it generates one: 16 lower-case hex digits of a random 64-bit
 // value from math/rand/v2's per-thread ChaCha8 generator. That is unique enough to find one
 // request in a log and is not a secret or a token; do not use it as one. The text is made in the
@@ -48,7 +66,8 @@ const (
 // naming where it belongs. The 500 the engine writes after a panic carries the id too, in its
 // body and in the same header, although the chain never returned.
 //
-// It panics when more than one options value is given or the header is not a token. Its zero
+// It panics when more than one options value is given, the header is not a token, or Generate
+// returns an id that is not well formed when it is called once here. Its zero
 // options are the ones to use: RequestID() reads and writes X-Request-ID.
 func RequestID(opts ...RequestIDOptions) Middleware {
 	var o RequestIDOptions
@@ -65,23 +84,46 @@ func RequestID(opts ...RequestIDOptions) Middleware {
 	if !isToken(o.Header) {
 		refuseMiddleware("RequestID", "Header %q is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons", o.Header)
 	}
-	return &requestID{header: o.Header}
+	if o.Generate != nil {
+		if id := o.Generate(); !validRequestID(id) {
+			refuseMiddleware("RequestID", "Generate returned %q, which is not a well-formed id: return 1 to 64 bytes, each a letter, a digit or one of \"-_.:\"", id)
+		}
+	}
+	return &requestID{header: o.Header, ignore: o.IgnoreIncoming, gen: o.Generate}
 }
 
 // requestID is the RequestID middleware. It declares the room of the id it generates, so the slab
 // of a request whose chain holds it is sized for that id at Registration (slabRoom).
-type requestID struct{ header string }
+type requestID struct {
+	header string
+	ignore bool          // IgnoreIncoming
+	gen    func() string // Generate, nil for the built-in generator
+}
 
 // Describe states the room in the request's slab RequestID writes a generated id into.
 func (m *requestID) Describe() MiddlewareInfo {
-	return MiddlewareInfo{Name: "RequestID", Place: First, room: generatedIDLen, why: "so that every answer, a 404 and a preflight included, carries the id"}
+	room := generatedIDLen
+	if m.gen != nil {
+		room = 0 // the id is the caller's own string
+	}
+	return MiddlewareInfo{Name: "RequestID", Place: First, room: room, why: "so that every answer, a 404 and a preflight included, carries the id"}
 }
 
 // Serve is the RequestID middleware.
 func (m *requestID) Serve(ctx context.Context, req Request, next Next) (Response, error) {
-	id := req.Header(m.header)
+	var id string
+	if !m.ignore {
+		id = req.Header(m.header)
+	}
 	if !validRequestID(id) {
-		id = req.newRequestID()
+		if m.gen != nil {
+			id = m.gen()
+			if !validRequestID(id) {
+				panic(fmt.Sprintf("bites: RequestID: Generate returned %q, which is not a well-formed id: return 1 to 64 bytes, each a letter, a digit or one of \"-_.:\"", id))
+			}
+		} else {
+			id = req.newRequestID()
+		}
 	}
 	req.SetRequestID(id)
 	req.addFaultHeader(m.header, id) // the 500 after a panic carries it too

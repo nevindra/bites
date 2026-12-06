@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"unsafe"
 
@@ -1131,7 +1130,7 @@ func (c *compiler) mapFieldOf(kind secKind, tf textField, t reflect.Type, pk wir
 	} else {
 		// The head is bounded already, but a client may fit a thousand short members in 8 KiB: the
 		// count is bounded by default, as every limit is (ADR 0024).
-		mem = wire.Members{Max: c.a.limits.MaxFields, Message: "must have at most " + strconv.Itoa(c.a.limits.MaxFields) + " members"}
+		mem = wire.Members{Max: c.a.limits.MaxFields, Message: wire.CountMessage(0, c.a.limits.MaxFields, "member")}
 	}
 	pair := reflect.StructOf([]reflect.StructField{{Name: "K", Type: kt}, {Name: "V", Type: vt}})
 	tf.dec, tf.typ = dec, t

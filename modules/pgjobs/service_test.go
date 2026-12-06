@@ -15,6 +15,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -556,6 +557,55 @@ func TestAQueueRunsItsStatementsThroughAnyPgDBAndNotOnlyAPool(t *testing.T) {
 	}
 	if db.execs.Load() == 0 {
 		t.Fatal("the Queue never used the DB it was given for a statement it executes")
+	}
+}
+
+// aheadDB is the pool as seen from an instance whose clock is an hour behind the database's: every
+// statement reads the database's time an hour later than the machine's.
+type aheadDB struct{ pg.DB }
+
+func (a aheadDB) skew(sql string) string {
+	return strings.ReplaceAll(sql, "statement_timestamp()", "(statement_timestamp() + interval '1 hour')")
+}
+
+func (a aheadDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return a.DB.Exec(ctx, a.skew(sql), args...)
+}
+
+func (a aheadDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return a.DB.Query(ctx, a.skew(sql), args...)
+}
+
+func (a aheadDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return a.DB.QueryRow(ctx, a.skew(sql), args...)
+}
+
+// ADR 0095, "Every time of a job is the database's": with no Options.Clock, what is due, when a
+// lease has run out and what Counts calls due are read on the database's time, not the instance's,
+// so instances whose clocks differ agree on them. Here the instance's clock is an hour behind: a
+// job whose RunAt is half an hour ahead of it is due, and a lease that ends half an hour ahead of it
+// has run out.
+func TestTimesAreReadOnTheDatabasesClockAndNotTheInstancesWhenNoClockIsGiven(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	db := aheadDB{DB: w.pool}
+	c := w.clientOn(db, pgjobs.Options{})
+	ran := 0
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { ran++; return nil })
+	enqueue(t, k, db, mail{}, pgjobs.EnqueueOptions{RunAt: time.Now().Add(30 * time.Minute)})
+	enqueue(t, k, db, mail{}, pgjobs.EnqueueOptions{RunAt: time.Now().Add(90 * time.Minute)})
+	if cs := must(c.Counts(ctx)); len(cs) != 1 || cs[0].Jobs != 2 || cs[0].Due != 1 {
+		t.Fatalf("Counts = %+v; want 2 available of which 1 due on the database's time", cs)
+	}
+	if n := work(t, c); n != 1 || ran != 1 {
+		t.Fatalf("Work ran %d jobs; want the one due on the database's time", n)
+	}
+	held := enqueue(t, k, db, mail{}, pgjobs.EnqueueOptions{RunAt: time.Now().Add(90 * time.Minute)})
+	if _, err := w.pool.Exec(ctx, `UPDATE "`+w.table+`" SET state = 'running', attempt = 1, claim = gen_random_uuid(), lease_until = $2 WHERE id = $1`, [16]byte(held.ID), time.Now().Add(30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n := work(t, c); n != 1 || get(t, c, held.ID).State != pgjobs.StateCompleted {
+		t.Fatalf("Work ran %d jobs and the job whose lease ran out on the database's time is %s; want it taken back and run", n, get(t, c, held.ID).State)
 	}
 }
 

@@ -14,6 +14,7 @@ package sqlitejobspause
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -169,18 +170,34 @@ func (r *rig) state() map[string]any {
 
 func (r *rig) observe(action string) { r.rec.Observe(action, r.state()) }
 
+// inTx runs f in a transaction of the operator's pool and commits it.
+func (r *rig) inTx(f func(tx *sql.Tx) error) {
+	tx, err := r.pool.BeginTx(context.Background(), nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := f(tx); err != nil {
+		_ = tx.Rollback()
+		r.t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
 // step drives the real code through the model's action, by claimer c for Read and Claim.
 func (r *rig) step(action, c string) {
 	switch action {
 	case "Pause":
-		if err := r.admin.Pause(context.Background(), queue, "the spec's Pause"); err != nil {
-			r.t.Fatal(err)
-		}
+		// In a transaction of the operator's, as an application pauses beside a write of its own: the
+		// model's Pause is its commit, which is when the claims see it.
+		r.inTx(func(tx *sql.Tx) error {
+			_, err := r.admin.Pause(context.Background(), tx, queue, "the spec's Pause")
+			return err
+		})
 		r.observe("Pause")
 	case "Resume":
-		if err := r.admin.Resume(context.Background(), queue); err != nil {
-			r.t.Fatal(err)
-		}
+		r.inTx(func(tx *sql.Tx) error { return r.admin.Resume(context.Background(), tx, queue) })
 		r.observe("Resume")
 	case "Read":
 		r.readOf(c)

@@ -55,6 +55,8 @@ In a test, `pgtest.Open(t)` makes a pool on a fresh schema. `pgtest.Migrate(t, p
 
 A program that is not an app, such as a migration tool a deploy runs before the instances start, calls `pgmigrate.Run(ctx, pool, migrations)` itself.
 
+An app that runs `pgmigrate.Run` itself still gives `Manage` its `pg.Pool`. The pool is the `Migrator` a store that brings a set, such as `pgsession.Store`, needs. Without it `app.Check` refuses with `no Component is a Migrator to run them: give Manage the database pool that runs them`. The pool then finds the sets already applied and writes nothing.
+
 ## Changing a table
 
 Add a file. Never edit one that ran.

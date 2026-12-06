@@ -282,6 +282,10 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			bites.RequestID(at(bites.RequestIDOptions{}), bites.RequestIDOptions{})
 		},
 			"RequestID: 2 options values were given; give one RequestIDOptions", false},
+		{"RequestID with a Generate that returns a malformed id is refused at construction", func(*bites.App) {
+			bites.RequestID(at(bites.RequestIDOptions{Generate: func() string { return "a b" }}))
+		},
+			`RequestID: Generate returned "a b", which is not a well-formed id: return 1 to 64 bytes, each a letter, a digit or one of "-_.:"`, false},
 		{"AccessLog with two options values is refused at construction", func(*bites.App) {
 			bites.AccessLog(at(bites.AccessLogOptions{}), bites.AccessLogOptions{})
 		},

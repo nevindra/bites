@@ -18,8 +18,8 @@ func TestAPausedQueueIsNotClaimedAndItsJobsRunOnceItIsResumed(t *testing.T) {
 	ran := map[string]int{}
 	mailK := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { ran["mail"]++; return nil }, pgjobs.KindOptions{Queue: c.Named("mail")})
 	scanK := c.Kind("scan", func(context.Context, pgjobs.Job[mail]) error { ran["scan"]++; return nil }, pgjobs.KindOptions{Queue: c.Named("scan")})
-	if err := c.Pause(ctx, "mail", "the provider's quota is spent"); err != nil {
-		t.Fatal(err)
+	if was, err := c.Pause(ctx, w.pool, "mail", "the provider's quota is spent"); err != nil || was {
+		t.Fatalf("Pause = %v, %v; want false, nil", was, err)
 	}
 	e := enqueue(t, mailK, w.pool, mail{})
 	enqueue(t, scanK, w.pool, mail{})
@@ -31,19 +31,19 @@ func TestAPausedQueueIsNotClaimedAndItsJobsRunOnceItIsResumed(t *testing.T) {
 		t.Fatalf("Pauses = %+v, %v", ps, err)
 	}
 	since := ps[0].Since
-	if err := c.Pause(ctx, "mail", "still spent"); err != nil {
-		t.Fatal(err)
+	if was, err := c.Pause(ctx, w.pool, "mail", "still spent"); err != nil || !was {
+		t.Fatalf("Pause of a paused queue = %v, %v; want true, nil", was, err)
 	}
-	if ps, _ := c.Pauses(ctx); ps[0].Reason != "still spent" || !ps[0].Since.Equal(since) {
-		t.Fatalf("pausing again gave %+v; want the new reason and the first time", ps[0])
+	if ps, _ := c.Pauses(ctx); ps[0].Reason != "the provider's quota is spent" || !ps[0].Since.Equal(since) {
+		t.Fatalf("pausing again gave %+v; want the first reason and time kept", ps[0])
 	}
 	if !strings.Contains(w.logs.String(), "the queue is paused") || !strings.Contains(w.logs.String(), "quota is spent") {
 		t.Fatalf("Pause was not logged with its reason:\n%s", w.logs)
 	}
-	if err := c.Resume(ctx, "mail"); err != nil {
+	if err := c.Resume(ctx, w.pool, "mail"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Resume(ctx, "mail"); err != nil {
+	if err := c.Resume(ctx, w.pool, "mail"); err != nil {
 		t.Fatalf("resuming a queue that is not paused: %v", err)
 	}
 	if n := work(t, c); n != 1 || get(t, c, e.ID).State != pgjobs.StateCompleted {
@@ -60,12 +60,67 @@ func TestAJobAlreadyRunningGoesOnToItsEndWhenItsQueueIsPaused(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{})
 	k := c.Kind("pausing", func(ctx context.Context, job pgjobs.Job[mail]) error {
-		return c.Pause(ctx, pgjobs.DefaultQueue, "paused from inside a running job")
+		_, err := c.Pause(ctx, w.pool, pgjobs.DefaultQueue, "paused from inside a running job")
+		return err
 	})
 	e := enqueue(t, k, w.pool, mail{})
 	work(t, c)
 	if r := get(t, c, e.ID); r.State != pgjobs.StateCompleted {
 		t.Fatalf("the running job is %s after its queue was paused, want completed", r.State)
+	}
+}
+
+// ADR 0095, "A queue is paused and resumed": Pause and Resume in the caller's transaction commit with
+// it. A rolled-back Pause leaves the queue running, a committed one pauses it, and a Resume in a
+// transaction lets no claim take a job before it commits.
+func TestAPauseAndAResumeInTheCallersTransactionTakeEffectWhenItCommits(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(pgjobs.Options{})
+	ran := 0
+	k := c.Kind("k", func(context.Context, pgjobs.Job[mail]) error { ran++; return nil })
+	tx := must(w.pool.Begin(ctx))
+	if was, err := c.Pause(ctx, tx, pgjobs.DefaultQueue, "rolled back"); err != nil || was {
+		t.Fatalf("Pause in a transaction = %v, %v", was, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, k, w.pool, mail{})
+	if n := work(t, c); n != 1 || len(must(c.Pauses(ctx))) != 0 {
+		t.Fatalf("after a rolled-back Pause Work ran %d and Pauses = %v; want the job run and no pause", n, must(c.Pauses(ctx)))
+	}
+	tx = must(w.pool.Begin(ctx))
+	if _, err := c.Pause(ctx, tx, pgjobs.DefaultQueue, "committed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, k, w.pool, mail{})
+	if n := work(t, c); n != 0 {
+		t.Fatalf("after a committed Pause Work ran %d", n)
+	}
+	tx = must(w.pool.Begin(ctx))
+	defer tx.Rollback(ctx)
+	if err := c.Resume(ctx, tx, pgjobs.DefaultQueue); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		n, _ := c.Work(ctx)
+		done <- n
+	}()
+	select {
+	case n := <-done:
+		t.Fatalf("Work ran %d jobs while the Resume was not committed; its claim must wait for it", n)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := <-done; n != 1 || ran != 2 {
+		t.Fatalf("once the Resume committed the waiting claim ran %d jobs (%d in all), want 1 (2)", n, ran)
 	}
 }
 
@@ -77,12 +132,18 @@ func TestPauseRefusesAnUndeclaredQueueAndAnEmptyReason(t *testing.T) {
 		{"nope", "x", "not one of Options.Queues"},
 		{pgjobs.DefaultQueue, " ", "the reason is empty"},
 	} {
-		if err := c.Pause(ctx, tc.queue, tc.reason); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := c.Pause(ctx, w.pool, tc.queue, tc.reason); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("Pause(%q, %q) = %v, want %q", tc.queue, tc.reason, err, tc.want)
 		}
 	}
-	if err := c.Resume(ctx, "nope"); err == nil || !strings.Contains(err.Error(), "not one of Options.Queues") {
+	if err := c.Resume(ctx, w.pool, "nope"); err == nil || !strings.Contains(err.Error(), "not one of Options.Queues") {
 		t.Errorf("Resume of an undeclared queue = %v", err)
+	}
+	if _, err := c.Pause(ctx, nil, pgjobs.DefaultQueue, "x"); err == nil || !strings.Contains(err.Error(), "q is nil") {
+		t.Errorf("Pause through a nil q = %v", err)
+	}
+	if err := c.Resume(ctx, nil, pgjobs.DefaultQueue); err == nil || !strings.Contains(err.Error(), "q is nil") {
+		t.Errorf("Resume through a nil q = %v", err)
 	}
 }
 
@@ -91,7 +152,7 @@ func TestTheQueuesCheckLogsThePausedQueuesWhenTheAppStarts(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(pgjobs.Options{PollEvery: 10 * time.Millisecond})
 	c.Kind("k", func(context.Context, pgjobs.Job[mail]) error { return nil })
-	if err := c.Pause(ctx, pgjobs.DefaultQueue, "maintenance window"); err != nil {
+	if _, err := c.Pause(ctx, w.pool, pgjobs.DefaultQueue, "maintenance window"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Check(ctx); err != nil {

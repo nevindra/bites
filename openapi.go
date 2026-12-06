@@ -148,16 +148,16 @@ func Returns[T any]() RouteOption {
 // route is refused, since the document would drop it; a Tag, usually a group's, is ignored.
 func Undocumented() RouteOption { return func(c *routeConfig) { c.undocumented = true } }
 
-// ErrorStatuses states the error statuses a handler on this route, or on every route of a group,
-// may return, so the API document lists them beside its own (ADR 0069): ErrorStatuses(404, 409)
+// ErrorStatuses states the error statuses a handler on this route may return, so the API document lists them beside its own (ADR 0069): ErrorStatuses(404, 409)
 // on a route whose handler returns NotFound or Conflict. Each is documented as a problem+json
 // answer, the shape every error answer has. The document already states what the framework itself
 // answers (400 for the Input, 401 for a credential, 413 and 415 for a body, 429 and 403 for the
 // first-party middleware), and its default answer covers any other error, so the option is for
 // what the handler and its Providers decide; a 429 is documented as the rate limit's answer, with
-// Retry-After and RateLimit, which is how a Provider that calls limit.Rate.Allow states its
-// limit: ErrorStatuses(429) on the group it is given to. A status outside 400 to 599, or named twice in one
-// call, is refused; a group's and a route's statuses add up. It does not limit what the handler
+// Retry-After and RateLimit, so a route whose Provider calls limit.Rate.Allow names 429 here. A
+// status that a middleware answers on every route it is on is stated by that middleware instead,
+// in MiddlewareInfo.Answers, since no Router method takes a RouteOption. A status outside 400 to
+// 599, or named twice in one call, is refused. It does not limit what the handler
 // may return: an error status not named is still sent, and documented only by the default.
 func ErrorStatuses(statuses ...int) RouteOption {
 	return func(c *routeConfig) {
@@ -1851,13 +1851,24 @@ func (a *App) marshalDocument() ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// ruleCodes are the values of the "rule" member of an entry of a 400's errors list, in the order
-// of internal/wire's constants: the schema's enum is built from them, so a new code is in the
-// document the day it is written (design review 2026-12-06 item 16).
+// ruleCodes are the framework's own values of the "rule" member of an entry of a 400's errors
+// list, in the order of internal/wire's constants: the schema's description lists them, so a new
+// code is in the document the day it is written (design review 2026-12-06 item 16), and
+// FieldError.WithRule refuses them as a custom name. The schema is not an enum because an
+// application's own rule codes (FieldError.WithRule) are values of the member too.
 var ruleCodes = []any{
 	wire.RuleType, wire.RuleRequired, wire.RuleLength, wire.RuleRange, wire.RuleItems,
 	wire.RuleNonEmpty, wire.RulePositive, wire.RuleValues, wire.RuleReadOnly, wire.RulePattern,
 	wire.RuleMultiple, wire.RuleMembers, wire.RuleUnique, wire.RuleFormat,
+}
+
+// ruleCodeList writes ruleCodes as the sentence of the rule member's description.
+func ruleCodeList() string {
+	names := make([]string, len(ruleCodes))
+	for i, c := range ruleCodes {
+		names[i] = c.(string)
+	}
+	return strings.Join(names, ", ")
 }
 
 // fieldErrorSchema is one entry of the errors list: what invalidInputAs writes.
@@ -1868,7 +1879,7 @@ func fieldErrorSchema() map[string]any {
 		"type": "object", "required": []any{"location", "message"},
 		"properties": map[string]any{
 			"location": str, "message": str,
-			"rule":          map[string]any{"type": "string", "enum": ruleCodes, "description": "The machine-readable code of the message. Absent when the message has none."},
+			"rule":          map[string]any{"type": "string", "description": "The machine-readable code of the message: " + ruleCodeList() + ", or a code the application gave a located error of its own. Absent when the message has none."},
 			"min":           num("The inclusive lower bound of a length, range, items or members rule. Absent when the rule has no lower bound."),
 			"max":           num("The inclusive upper bound of a length, range, items or members rule. Absent when the rule has no upper bound."),
 			"exclusive_min": num("The exclusive lower bound of a float range rule, in place of min."),

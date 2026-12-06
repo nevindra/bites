@@ -543,3 +543,25 @@ func TestATypeThatStillDeclaresARuleMethodIsRefusedWithTheTagToWriteInstead(t *t
 		t.Errorf("CompileText: %v", err)
 	}
 }
+
+func TestABoundOfOneNamesTheUnitInTheSingular(t *testing.T) {
+	max := math.MaxInt
+	for _, c := range []struct{ got, want string }{
+		{lengthConstraint(1, max).Message, "must be at least 1 character"},
+		{lengthConstraint(2, max).Message, "must be at least 2 characters"},
+		{lengthConstraint(1, 1).Message, "must be exactly 1 character"},
+		{lengthConstraint(0, 1).Message, "must be at most 1 character"},
+		{lengthConstraint(0, 5).Message, "must be at most 5 characters"},
+		{lengthConstraint(0, 1).Message, "must be at most 1 character"},
+		{lengthConstraint(1, 3).Message, "must be between 1 and 3 characters"},
+		{lengthConstraint(3, 4).Message, "must be between 3 and 4 characters"},
+		{CountMessage(1, max, "item"), "must have at least 1 item"},
+		{CountMessage(0, 1, "file"), "must have at most 1 file"},
+		{CountMessage(1, 1, "member"), "must have exactly 1 member"},
+		{CountMessage(1, 2, "item"), "must have between 1 and 2 items"},
+	} {
+		if c.got != c.want {
+			t.Errorf("got %q, want %q", c.got, c.want)
+		}
+	}
+}

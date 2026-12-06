@@ -103,7 +103,7 @@ func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error {
 	if err := j.own.check("Complete", tx); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, j.own.c.q.completeIn, [16]byte(j.ID), j.own.claim, j.own.c.now())
+	tag, err := tx.Exec(ctx, j.own.c.q.completeIn, [16]byte(j.ID), j.own.claim, j.own.c.at())
 	if err != nil {
 		return fmt.Errorf("pgjobs: Job.Complete: job %s: %w", j.ID, err)
 	}
@@ -183,8 +183,8 @@ type KindOptions struct {
 type EnqueueOptions struct {
 	// RunAt is when the job becomes due. Zero means now. A time in the past is due at once.
 	RunAt time.Time
-	// Delay makes the job due this long from now, on the Queue's clock. Give RunAt or Delay, not
-	// both; a negative Delay is refused.
+	// Delay makes the job due this long from now, on the database's time (Options.Clock's when
+	// given). Give RunAt or Delay, not both; a negative Delay is refused.
 	Delay time.Duration
 	// Queue is the queue the job goes on: give q.Named("mail"), made by the Queue the kind belongs
 	// to. The zero value means the kind's. One made by another Queue is refused by Enqueue.
@@ -411,13 +411,11 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 	if maxAttempts == 0 {
 		maxAttempts = k.maxAttempts
 	}
-	now := c.now()
-	runAt := now
-	switch {
-	case !o.RunAt.IsZero():
-		runAt = o.RunAt
-	case o.Delay > 0:
-		runAt = now.Add(o.Delay)
+	// The run time is the database's time plus Delay, or RunAt, which is absolute; the statement
+	// says whether the job is due, on the database's time.
+	var runAt *time.Time
+	if !o.RunAt.IsZero() {
+		runAt = &o.RunAt
 	}
 	var key, trace, ckey *string
 	if o.UniqueKey != "" {
@@ -430,12 +428,13 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 		s := t.Traceparent()
 		trace = &s
 	}
-	id := newID(now)
+	id := newID(c.now())
 	for range 3 {
 		var got [16]byte
-		err := q.QueryRow(ctx, c.q.insert, [16]byte(id), k.name, queue, args, o.Priority, maxAttempts, key, runAt, now, trace, ckey).Scan(&got)
+		var due bool
+		err := q.QueryRow(ctx, c.q.insert, [16]byte(id), k.name, queue, args, o.Priority, maxAttempts, key, runAt, c.at(), trace, ckey, micros(o.Delay)).Scan(&got, &due)
 		if err == nil {
-			if !runAt.After(now) {
+			if due {
 				if err := c.wake(ctx, q, queue); err != nil {
 					return Enqueued{ID: id}, err
 				}
@@ -489,9 +488,9 @@ func DefaultBackoff(attempt int) time.Duration {
 }
 
 // Snooze is what a handler returns to run its job again after d, without counting an attempt: the
-// job is available again at d from now on the Queue's clock, with the attempt it had. Use it for
-// a job that waits for something (a file still being uploaded, a rate limit of another service). A
-// negative d is a failed attempt naming the mistake.
+// job is available again at d from now on the database's time (Options.Clock's when it is given),
+// with the attempt it had. Use it for a job that waits for something (a file still being uploaded,
+// a rate limit of another service). A negative d is a failed attempt naming the mistake.
 func Snooze(d time.Duration) error { return &snoozeError{d: d} }
 
 // Fail is what a handler returns when its job can never succeed (the thing it works on was

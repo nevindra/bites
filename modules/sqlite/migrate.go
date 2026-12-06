@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 )
 
@@ -74,7 +74,7 @@ func migrateStep(ctx context.Context, db DB, s migrate.Set) (done bool, err erro
 		}
 		if at >= s.Version() {
 			if at > s.Version() {
-				slog.Default().Info("sqlite: migrate: the database is at a higher version of the set than this code (an older binary?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
+				bites.Logger(ctx).Info("sqlite: migrate: the database is at a higher version of the set than this code (an older binary?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
 			}
 			done = true
 			return nil
@@ -94,7 +94,7 @@ func migrateStep(ctx context.Context, db DB, s migrate.Set) (done bool, err erro
 		return false, err
 	}
 	if applied > 0 {
-		slog.Default().Info("sqlite: migrate: applied", "set", s.Name, "version", applied)
+		bites.Logger(ctx).Info("sqlite: migrate: applied", "set", s.Name, "version", applied)
 	}
 	return done, nil
 }

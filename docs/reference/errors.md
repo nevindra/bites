@@ -80,6 +80,14 @@ func (e *StatusError) Error() string
 
 Error returns `Message`, or the status and its text (`404 Not Found`) when the message is empty.
 
+### `StatusError.Code`
+
+```go
+func (e *StatusError) Code() string
+```
+
+Code returns the machine-readable code set with [`WithCode`](#statuserrorwithcode), or `""` when the error has none and the answer carries no `code` member. It is how a test, an `ErrorMapper` or a middleware reads back what a constructor gave, without matching the message. The status and the message are the fields `Status` and `Message`, so they have no method.
+
 ### `StatusError.WithCode`
 
 ```go
@@ -381,7 +389,7 @@ GatewayTimeout is a 504: a service this one called did not answer in time.
 ### `Invalid`
 
 ```go
-func Invalid[F any](field *F, format string, args ...any) error
+func Invalid[F any](field *F, format string, args ...any) *FieldError
 ```
 
 Invalid is a located input error for the field `field` points to, from an Input's `Validate` method: the 400 lists it at the field's wire location (`path.id`, `query.limit`, `header.X-Token`, a `Form` member as `form.title`, `body.end`, `body.items[2].qty`), found from the field's address in the Input, so the location is the one the decoder itself gives and cannot drift from the field's name or tag. `field` must point into the Input that `Validate`'s pointer receiver points to: `&in.ID`, `&in.Body.End`, `&in.Body.Lines[2].Qty`, a member of a nested struct, an element of a slice. The message is `format` formatted with `args` as `fmt.Sprintf` does, a short sentence about the field without the client's value. Several are returned together with `errors.Join`, and a located error wrapped with `%w` is found too. The 400 lists them in the order returned, within the same cap of 20 and the same `truncated`.
@@ -428,10 +436,10 @@ Guide: [validation](../guide/validation.md).
 ### `InvalidAt`
 
 ```go
-func InvalidAt(location, format string, args ...any) error
+func InvalidAt(location, format string, args ...any) *FieldError
 ```
 
-InvalidAt is a located input error by its wire location, for a handler, a Provider or a middleware that finds a field wrong only after a lookup (an order that names a product that does not exist): `bites.InvalidAt("body.sku", "names no product")`. They hold a copy of the Input, so a pointer into it, which `Invalid` needs, is not available. Found anywhere in the returned error's tree, it makes the answer the 400 that lists it, and a status elsewhere in the tree does not change that. `location` is written by hand in wire names (`path.id`, `query.limit`, `header.X-Token`, `body.items[2].qty`); the framework cannot check it, so write it as the problem+json prints it. The message is `format` formatted with `args` as `fmt.Sprintf` does, a short sentence about the field without the client's value. It returns a `*FieldError`. A location the route's Input does not have is still listed, and is logged at Error with `mistake=true`, which fails a [`bitetest`](./bitetest.md#bitetestnew) test unless [`ExpectMistake`](./bitetest.md#bitetestclientexpectmistake) covers it; a list index matches `[]`, and a location under a map, an XML body or a Provider's section is accepted.
+InvalidAt is a located input error by its wire location, for a handler, a Provider or a middleware that finds a field wrong only after a lookup (an order that names a product that does not exist): `bites.InvalidAt("body.sku", "names no product")`. They hold a copy of the Input, so a pointer into it, which `Invalid` needs, is not available. Found anywhere in the returned error's tree, it makes the answer the 400 that lists it, and a status elsewhere in the tree does not change that. `location` is written by hand in wire names (`path.id`, `query.limit`, `header.X-Token`, `body.items[2].qty`); the framework cannot check it, so write it as the problem+json prints it. The message is `format` formatted with `args` as `fmt.Sprintf` does, a short sentence about the field without the client's value. It returns a `*FieldError`, never nil; add a rule code with [`WithRule`](#fielderrorwithrule). A location the route's Input does not have is still listed, and is logged at Error with `mistake=true`, which fails a [`bitetest`](./bitetest.md#bitetestnew) test unless [`ExpectMistake`](./bitetest.md#bitetestclientexpectmistake) covers it; a list index matches `[]`, and a location under a map, an XML body or a Provider's section is accepted.
 
 ### `FieldError`
 
@@ -444,10 +452,44 @@ type FieldError struct {
 	// Message says what was expected. Write it as the framework's own are written: a short
 	// sentence about the field, without the client's value in it.
 	Message string
+	// Rule is the machine-readable code a client branches on, written as the entry's "rule"
+	// member; "" when there is none, and then the entry has no "rule". Set it with WithRule.
+	Rule string
 }
 ```
 
 FieldError is one located input error: where in the request, and what is wrong with it. It is what `Invalid` and `InvalidAt` return (as a `*FieldError`) and what the 400 lists. To read the located errors out of a returned error, use `errors.As(err, &fe)` with `var fe *bites.FieldError`. On a WebSocket route, a message that did not decode is a `*MalformedError` whose `Errors` are `[]FieldError` located as `message.<field>` ([websocket](./websocket.md#malformederror)).
+
+### `FieldError.WithRule`
+
+```go
+func (e *FieldError) WithRule(rule string) *FieldError
+```
+
+WithRule returns a copy that also carries a rule code, written as the `rule` member of the entry in the 400: the string a client branches on, where `Message` is the text a person reads. `bites.InvalidAt("body.sku", "no such product").WithRule("unknown_sku")` answers `{"location":"body.sku","message":"no such product","rule":"unknown_sku"}`. A second call replaces the first and the receiver is not changed. On the value `Invalid` returned it keeps the address, so the field is still located. The entry carries no `min` or `max`: those belong to the framework's rules.
+
+The name is 1 to 64 bytes: a lower-case letter first, then lower-case letters, digits and underscores. It is refused at the call, as a panic naming the call, when it is not, and when it is one of the framework's own codes (`type`, `required`, `length`, `range`, `items`, `nonempty`, `positive`, `values`, `readonly`, `pattern`, `multiple`, `members`, `unique`, `format`), which a client reads with bounds a custom check does not send. The API document types `rule` as a string and lists the framework's codes in its description, since an application's own are values of it too. Decision: [ADR 0012](../adr/0012-client-errors-are-400-problem-json.md).
+
+| Mistake | Message |
+|---|---|
+| a name that is not snake_case, or empty | `FieldError.WithRule: "Unknown SKU" is not a rule name: use 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter, such as "unknown_sku"` |
+| one of the framework's codes | `FieldError.WithRule: "length" is one of the framework's own rule codes, which a client reads with bounds a custom check does not send: give your own name, such as "length_invalid"` |
+
+### `FieldError.InvalidAddress`
+
+```go
+func (e *FieldError) InvalidAddress() uintptr
+```
+
+InvalidAddress returns the address `Invalid` was given, and 0 for an `InvalidAt`. It is for `modules/config`, which finds the setting an `Invalid` names by its address in the struct it loaded; an application reads `Location` and `Message`.
+
+### `FieldError.InvalidMessage`
+
+```go
+func (e *FieldError) InvalidMessage() string
+```
+
+InvalidMessage returns the message, as the field `Message` does. It is the other half of what `modules/config` reads (see [`InvalidAddress`](#fielderrorinvalidaddress)).
 
 ### `FieldError.Error`
 

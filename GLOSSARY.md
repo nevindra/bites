@@ -458,7 +458,7 @@ _Avoid_: lock, visibility timeout, reservation
 _Avoid_: token check, guard (for the method), fencing token (there is no token to pass)
 
 **Pause**:
-`Queue.Pause(ctx, queue, reason)`: an operator's stop of a Named queue, recorded with its reason, after which no instance claims the queue's Jobs until `Resume`; Jobs already running go on and new ones wait.
+`Queue.Pause(ctx, q, queue, reason)`: an operator's stop of a Named queue, recorded with its reason through the pool or the caller's transaction, after which, once it commits, no instance claims the queue's Jobs until `Resume`; Jobs already running go on and new ones wait. A Pause of a paused queue changes nothing and says so.
 _Avoid_: suspend, disable, freeze
 
 **Limit key**:

@@ -95,6 +95,7 @@ A value that fails is a decoding error at its location. The sentence is fixed an
 - `expected a number between 0.01 and 1000000`
 - `must be an email address`
 - `must have between 1 and 8 items`
+- `must have at least 1 item`
 - `must have at most 20 members`
 - `repeats an earlier item`
 - `expected a number greater than 0`
@@ -108,6 +109,8 @@ A non-number keeps the base type's sentence, `expected an integer`. Length is co
 ### Types that check themselves
 
 A type that checks itself decodes itself. A rule no tag states (a checksum, a normalised form) is the type's `UnmarshalText`. Decoding calls it, and a failure is a 400 naming the field, `expected a valid value of type main.IBAN`, without the client's value.
+
+A domain type that checks itself in `UnmarshalText` shares its rule across every field of that type, so a forgotten tag cannot drop it. Its limits do not appear in the API description: the document calls it a plain string.
 
 A rule across fields is the Input's `Validate`, below.
 
@@ -179,6 +182,22 @@ return bites.Created[Line]{}, bites.InvalidAt("body.sku", "names no product") //
 - It is answered in the same 400 as a decoding mistake.
 - The framework cannot check the location it is given, so write it as the wire location the problem+json prints.
 - A [`FieldError`](../reference/errors.md#fielderror) is what both return.
+
+### A rule for a custom check
+
+A located error carries no `rule` unless you give one. `WithRule` adds a code, so a client branches on it instead of the English message:
+
+```go
+return bites.Created[Line]{}, bites.InvalidAt("body.sku", "names no product").WithRule("unknown_sku")
+```
+
+```text
+{"location":"body.sku","message":"names no product","rule":"unknown_sku"}
+```
+
+- It works on `Invalid` and `InvalidAt`, and a second call replaces the first.
+- A name is 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter. Any other panics at the call.
+- A name the framework uses (`length`, `range`, `required` and the rest) panics too: a client reads those with bounds your check does not send.
 
 ## What runs when
 

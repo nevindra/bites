@@ -771,7 +771,7 @@ func TestAMapAndAListOfStructsAreReadFromAFileOnlyAndTheEnvironmentSaysSo(t *tes
 	has(t, e.Error(), "HOSTS[0].port: expected an integer (file a.yaml, line 3)")
 	has(t, e.Error(), "HOSTS[0].nme: unknown setting (file a.yaml, line 4); did you mean HOSTS[0].name?")
 	empty := config.File{FS: files(map[string]string{"a.yaml": "labels: {}\nhosts: []\n"}), Name: "a.yaml"}
-	has(t, loadErr[Complex](t, config.Sources{Files: []config.File{empty}}).Error(), "HOSTS: must have at least 1 items (file a.yaml, line 2)")
+	has(t, loadErr[Complex](t, config.Sources{Files: []config.File{empty}}).Error(), "HOSTS: must have at least 1 item (file a.yaml, line 2)")
 }
 
 type ruleInElement struct {

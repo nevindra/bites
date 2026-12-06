@@ -204,3 +204,57 @@ func TestAContextKeptPastTheRequestKeepsItsOwnRequestIDWhileOthersRun(t *testing
 		}
 	}
 }
+
+func TestIgnoreIncomingNeverTakesTheClientsIDAndGenerateMakesTheOneInstead(t *testing.T) {
+	var n int
+	srv := start(t, func(app *bites.App) {
+		app.Use(bites.RequestID(bites.RequestIDOptions{IgnoreIncoming: true, Generate: func() string { n++; return fmt.Sprintf("req-%d", n) }}))
+		app.Public().Get("/users/{id}", getUser)
+	})
+	r := srv.Do(bitetestWith("/users/1", "X-Request-ID", "client-chosen"))
+	if r.Status != 200 || r.Get("x-request-id") == "client-chosen" || !strings.HasPrefix(r.Get("x-request-id"), "req-") {
+		t.Fatalf("%d %v", r.Status, r.Header)
+	}
+}
+
+func TestIgnoreIncomingAloneUsesTheBuiltInGenerator(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Use(bites.RequestID(bites.RequestIDOptions{IgnoreIncoming: true}))
+		app.Public().Get("/users/{id}", getUser)
+	})
+	r := srv.Do(bitetestWith("/users/1", "X-Request-ID", "client-chosen"))
+	if !hexID.MatchString(r.Get("x-request-id")) {
+		t.Fatalf("%v", r.Header)
+	}
+}
+
+func TestAGenerateIsUsedOnlyWhenThereIsNoIncomingIDToTake(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Use(bites.RequestID(bites.RequestIDOptions{Generate: func() string { return "gen-1" }}))
+		app.Public().Get("/users/{id}", getUser)
+	})
+	if got := srv.Do(bitetestWith("/users/1", "X-Request-ID", "kept-1")).Get("x-request-id"); got != "kept-1" {
+		t.Fatalf("incoming id %q", got)
+	}
+	if got := srv.Do(bitetestWith("/users/1")).Get("x-request-id"); got != "gen-1" {
+		t.Fatalf("generated id %q", got)
+	}
+}
+
+func TestAGenerateThatReturnsAMalformedIDAfterConstructionIsARequestPanicAnswered500(t *testing.T) {
+	bad := false
+	srv := start(t, func(app *bites.App) {
+		app.Use(bites.RequestID(bites.RequestIDOptions{Generate: func() string {
+			if bad {
+				return ""
+			}
+			return "ok-1"
+		}}))
+		app.Public().Get("/users/{id}", getUser)
+	})
+	bad = true
+	r := srv.Do(bitetestWith("/users/1"))
+	if r.Status != 500 || r.Get("x-request-id") != "" {
+		t.Fatalf("%d %v", r.Status, r.Header)
+	}
+}

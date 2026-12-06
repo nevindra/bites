@@ -102,6 +102,23 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 	}
 }
 
+// ADR 0095, "What an operator page needs": Counts splits the available jobs due now from those
+// waiting for their time, so a queue that is behind reads apart from one that holds delayed jobs.
+func TestCountsSaysHowManyAvailableJobsAreDueAndHowManyWait(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(pgjobs.Options{})
+	k := c.Kind("send", func(context.Context, pgjobs.Job[mail]) error { return nil })
+	for range 2 {
+		enqueue(t, k, w.pool, mail{})
+	}
+	enqueue(t, k, w.pool, mail{}, pgjobs.EnqueueOptions{Delay: time.Hour})
+	want := pgjobs.Count{Queue: pgjobs.DefaultQueue, State: pgjobs.StateAvailable, Jobs: 3, Due: 2}
+	if got := must(c.Counts(ctx)); len(got) != 1 || got[0] != want {
+		t.Fatalf("Counts = %+v, want %+v", got, want)
+	}
+}
+
 func TestCountsListAndGetDescribeTheJobsOfEachQueueAndState(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

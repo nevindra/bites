@@ -29,9 +29,8 @@ func TestAClaimThatWaitsForAnotherClaimOfTheQueueCountsTheJobsItTook(t *testing.
 	if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+DefaultQueue); err != nil {
 		t.Fatal(err)
 	}
-	now := c.now()
 	var took int
-	rows, err := tx.Query(ctx, c.q.claimLimited, now, now.Add(time.Minute), [16]byte(newID(now)), DefaultQueue, []string{"upload"}, 10, [][16]byte{}, []string{"upload"}, []int32{1})
+	rows, err := tx.Query(ctx, c.q.claimLimited, c.at(), micros(time.Minute), [16]byte(newID(c.now())), DefaultQueue, []string{"upload"}, 10, [][16]byte{}, []string{"upload"}, []int32{1})
 	if err != nil {
 		t.Fatal(err)
 	}

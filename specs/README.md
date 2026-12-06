@@ -5,7 +5,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | Folder | Rule | Kept by |
 |---|---|---|
 | [`pgjobs-lease`](pgjobs-lease/README.md) | a job claimed under a lease, a handler's writes fenced or completed in its transaction, the end of an attempt guarded by its claim | runs of one job, the rescue, the heartbeat |
-| [`pgjobs-pause`](pgjobs-pause/README.md) | once `Pause` returns no claim of the queue commits a job | claim statements of every instance, a Pause |
+| [`pgjobs-pause`](pgjobs-pause/README.md) | once a `Pause` has committed, through the pool or the caller's transaction, no claim of the queue commits a job | claim statements of every instance, a Pause |
 | [`pgjobs-limit`](pgjobs-limit/README.md) | no more jobs of one limit key run than the kind's limit | claim transactions of every instance |
 | [`sqlitejobs-lease`](sqlitejobs-lease/README.md) | `pgjobs-lease`'s rule on SQLite: a job claimed under a lease, a handler's writes fenced or completed in its transaction, the end of an attempt guarded by its claim, a Cancel that never changes a finished job | runs of one job in one or two processes on the file, the rescue, the heartbeat, the database's one write lock |
 | [`sqlitejobs-pause`](sqlitejobs-pause/README.md) | once `Pause` returns no claim of the queue commits a job until `Resume` | the claims of every process on the file, Pause and Resume |

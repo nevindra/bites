@@ -20,13 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 )
 
@@ -82,7 +82,7 @@ const (
 // advisory lock, reads what is recorded, applies the next version's SQL and records it, so an
 // instance that waited for another's lock finds the version applied and goes on; a version that
 // fails rolls back alone, and the ones before it stay applied. Each applied version is logged on
-// slog.Default at Info.
+// the app's logger (bites.Logger of ctx, slog.Default outside a Service's life) at Info.
 //
 // It returns an error, and applies nothing, for a Set that migrate.Set.Check refuses and two Sets
 // of one name; it stops with an error at a recorded migration whose checksum differs from the
@@ -149,7 +149,7 @@ func step(ctx context.Context, db DB, s migrate.Set) (done bool, err error) {
 	}
 	if at >= s.Version() {
 		if at > s.Version() {
-			slog.Default().Info("pgmigrate: the database is at a higher version of the set than this code (an older instance during a rolling deploy?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
+			bites.Logger(ctx).Info("pgmigrate: the database is at a higher version of the set than this code (an older instance during a rolling deploy?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
 		}
 		return true, tx.Commit(ctx)
 	}
@@ -169,7 +169,7 @@ func step(ctx context.Context, db DB, s migrate.Set) (done bool, err error) {
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("pgmigrate: set %q version %d: %w", s.Name, m.Version, err)
 	}
-	slog.Default().Info("pgmigrate: applied", "set", s.Name, "version", m.Version)
+	bites.Logger(ctx).Info("pgmigrate: applied", "set", s.Name, "version", m.Version)
 	return m.Version == s.Version(), nil
 }
 
@@ -247,7 +247,7 @@ func stepRetrying(ctx context.Context, db DB, s migrate.Set) (bool, error) {
 			return done, err
 		}
 		wait := time.Duration(attempt) * 500 * time.Millisecond
-		slog.Default().Warn("pgmigrate: a migration could not take its lock in "+lockTimeout+" and is tried again", "set", s.Name, "attempt", attempt, "of", lockAttempts, "wait", wait)
+		bites.Logger(ctx).Warn("pgmigrate: a migration could not take its lock in "+lockTimeout+" and is tried again", "set", s.Name, "attempt", attempt, "of", lockAttempts, "wait", wait)
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
@@ -282,7 +282,7 @@ func upToDate(ctx context.Context, db DB, sets []migrate.Set) (bool, error) {
 			return false, nil
 		}
 		if at > s.Version() {
-			slog.Default().Info("pgmigrate: the database is at a higher version of the set than this code (an older instance during a rolling deploy?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
+			bites.Logger(ctx).Info("pgmigrate: the database is at a higher version of the set than this code (an older instance during a rolling deploy?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
 		}
 	}
 	return true, tx.Commit(ctx)
@@ -323,7 +323,7 @@ func outsideTransaction(ctx context.Context, db DB, s migrate.Set, m migrate.Mig
 	if _, err := c.Exec(ctx, qRecord, s.Name, m.Version, m.Checksum()); err != nil {
 		return fmt.Errorf("pgmigrate: set %q version %d: recording it: %w", s.Name, m.Version, err)
 	}
-	slog.Default().Info("pgmigrate: applied", "set", s.Name, "version", m.Version, "transaction", false)
+	bites.Logger(ctx).Info("pgmigrate: applied", "set", s.Name, "version", m.Version, "transaction", false)
 	return nil
 }
 
@@ -380,7 +380,7 @@ func dropInvalidIndexes(ctx context.Context, c *pgx.Conn, sql string) error {
 		if _, err := c.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+q); err != nil {
 			return fmt.Errorf("dropping the invalid index %s left by a build that failed: %w", q, err)
 		}
-		slog.Default().Warn("pgmigrate: dropped an invalid index a failed build left, before it is built again", "index", q)
+		bites.Logger(ctx).Warn("pgmigrate: dropped an invalid index a failed build left, before it is built again", "index", q)
 	}
 	return nil
 }

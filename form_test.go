@@ -70,7 +70,7 @@ func TestAFormFieldThatIsWrongIsA400NamingBodyDotTheField(t *testing.T) {
 	srv := start(t, formApp())
 	r := srv.Do(formReq("name=&page=x&age=0&tags=ok"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
-		`{"location":"form.name","message":"must be at least 1 characters","rule":"length","min":1},`+
+		`{"location":"form.name","message":"must be at least 1 character","rule":"length","min":1},`+
 		`{"location":"form.page","message":"expected an integer","rule":"type"},`+
 		`{"location":"form.age","message":"expected an integer of at least 1","rule":"range","min":1}]}`)
 	r = srv.Do(formReq("age=3"))

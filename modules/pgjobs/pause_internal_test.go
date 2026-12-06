@@ -55,7 +55,7 @@ func claimMeetsPause(t *testing.T, c *Queue, pool *pg.Pool) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, c.q.pause, DefaultQueue, c.now(), "in flight"); err != nil {
+	if _, err := c.Pause(ctx, tx, DefaultQueue, "in flight"); err != nil {
 		t.Fatal(err)
 	}
 	ran := make(chan int, 1)

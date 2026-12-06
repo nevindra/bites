@@ -2,9 +2,9 @@
 
 **SqliteLease.tla models one job of `modules/sqlitejobs` taken by successive runs under a lease, in one process or in two sharing the file, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 485e7ec (2026-12-06)
+Last verified against the code: 455322e (2026-12-06)
 
-Verified against the working-tree change of the 2026-12-06 design review (the commit holding it does not exist yet; move the line above to it). `qRescue` now sets `run_at` to the rescue time plus 2^(attempt-1) - 1 seconds, at most an hour (see What it leaves out for why the model is unchanged).
+Verified against the working-tree change of 2026-12-06 (the commit holding it does not exist yet; move the line above to it): in `sqlitejobs.go` only `qPause` (it returns whether it paused) and `qCounts` (the due jobs) changed, neither of which the model reads, so the model is unchanged. The times stay on the Queue's clock: sqlitejobs runs on one file of one machine, whose processes share its clock.
 
 Sources: `modules/sqlitejobs/sqlitejobs.go`, `modules/sqlitejobs/service.go` (Queue.claim, Queue.record, Queue.rescue, runner.beat), `modules/sqlitejobs/kind.go` (Job.Fence, Job.Complete), `modules/sqlitejobs/admin.go` (Queue.Cancel)
 

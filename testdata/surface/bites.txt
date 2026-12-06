@@ -82,6 +82,7 @@ field Events.Run func(ctx context.Context, e EventSender[T]) error
 field EveryOptions.AtStart bool
 field FieldError.Location string
 field FieldError.Message string
+field FieldError.Rule string
 field File.Attachment string
 field File.ContentType string
 field File.Cookies []SetCookie
@@ -208,7 +209,9 @@ field Redirect.Location string
 field RedirectPermanent.Cookies []SetCookie
 field RedirectPermanent.Header Header
 field RedirectPermanent.Location string
+field RequestIDOptions.Generate func() string
 field RequestIDOptions.Header string
+field RequestIDOptions.IgnoreIncoming bool
 field RouteInfo.Builtin string
 field RouteInfo.Deprecated bool
 field RouteInfo.Method string
@@ -329,8 +332,8 @@ func Gone(format string, args ...any) *StatusError
 func GzipDecoder() Decoder
 func GzipEncoder() Encoder
 func InternalServerError(format string, args ...any) *StatusError
-func InvalidAt(location, format string, args ...any) error
-func Invalid[F any](field *F, format string, args ...any) error
+func InvalidAt(location, format string, args ...any) *FieldError
+func Invalid[F any](field *F, format string, args ...any) *FieldError
 func JSONSchemaOf[T any](s JSONSchema) TypeInfo
 func ListenUnix(path string, perm fs.FileMode) (net.Listener, error)
 func LoadCerts(certFile, keyFile string) (*Certs, error)
@@ -443,6 +446,9 @@ method EventSender.Comment func(text string) error
 method EventSender.Send func(v T) error
 method EventSender.SendEvent func(ev Event, v T) error
 method FieldError.Error func() string
+method FieldError.InvalidAddress func() uintptr
+method FieldError.InvalidMessage func() string
+method FieldError.WithRule func(rule string) *FieldError
 method FormFile.Ext func() string
 method FormFile.Open func() (io.ReadSeekCloser, error)
 method Guard.Check func(ctx context.Context, r GuardRequest) error
@@ -593,6 +599,7 @@ method SocketObserver.SocketClosed func(route string, info CloseInfo)
 method SocketObserver.SocketOpened func(route string)
 method SocketObserver.SocketPongMissed func(route string)
 method SpanID.String func() string
+method StatusError.Code func() string
 method StatusError.Error func() string
 method StatusError.WithCode func(code string) *StatusError
 method StatusError.WithHeader func(name, value string) *StatusError

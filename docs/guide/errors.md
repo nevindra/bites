@@ -27,7 +27,7 @@ Each entry of `errors` has:
 
 - a `location`: `path.id`, `query.page_size`, `header.X-Api-Key`, `body.items[2].qty`.
 - a `message` that says what was expected.
-- often a `rule` code, which a client can translate instead of parsing the message.
+- often a `rule` code, which a client can translate instead of parsing the message. The framework's rules have one; your own checks get one with `WithRule`.
 
 ```http
 GET /search?page=0&color=blue HTTP/1.1
@@ -53,7 +53,7 @@ With the bounds a client can show "between 3 and 40" in its own language:
 {"location":"body.room","message":"must be between 3 and 40 characters","rule":"length","min":3,"max":40}
 ```
 
-A mistake without a code has no `rule` member. An error from your `Validate` method never has one. The server does not translate; the code lets the client do it.
+A mistake without a code has no `rule` member. An error from your `Validate` method or `InvalidAt` has one only when you give it with [`FieldError.WithRule`](../reference/errors.md#fielderrorwithrule): `bites.InvalidAt("body.sku", "names no product").WithRule("unknown_sku")`. The server does not translate; the code lets the client do it.
 
 Limits on the answer:
 
@@ -88,6 +88,8 @@ Two answers are not 400, because the request's form is wrong, not its content:
 - A request over a limit is a 413 or 431.
 
 See [Requests](./requests.md#reading-a-json-body) and [Limits and timeouts](./limits.md).
+
+The shape of a 400 is fixed. [`Options.ErrorMapper`](../reference/app.md#options) never sees it: a mapper runs only for an error that carries no status, and the framework's own 400 for an Input is not one.
 
 ## Answering with a status
 
@@ -158,7 +160,7 @@ The framework answers Input mistakes with 400, never 422. `UnprocessableEntity` 
 
 ## Adding a code to the problem
 
-[`StatusError.WithCode`](../reference/errors.md#statuserrorwithcode) returns a copy that carries a machine-readable `code`. A client branches on the code; a person reads the message. Give it a stable snake_case name.
+[`StatusError.WithCode`](../reference/errors.md#statuserrorwithcode) returns a copy that carries a machine-readable `code`. A client branches on the code; a person reads the message. Give it a stable snake_case name. To read it back, call `Code()` on the error (`""` when none was set); the status and the message are its `Status` and `Message` fields.
 
 The `code` is a member of the problem, written after `detail`. Every route's problem schema in the [API document](./openapi.md) states it, so a generated client knows it is there. The members `title`, `status`, `detail` and `request_id` belong to the framework. There is no untyped member: more data than a code is a struct, [below](#data-the-client-reads).
 

@@ -37,6 +37,8 @@ func (d *Docs) Create(ctx context.Context, in CreateDoc) (bites.Created[Doc], er
 }
 ```
 
+A nil slice is written `[]` and a nil map `{}`, never `null`. A struct embedded in the returned type is flattened into the parent object. Two fields that end with one wire name after flattening are refused at Registration.
+
 A handler may return `*Doc`. `return nil, nil` is a logged **500**, not a 200 `null`: return a value, or an error such as `bites.NotFound(...)`. A `bitetest` test fails on it unless it calls `ExpectMistake`.
 
 ## Answering 201 with a Location

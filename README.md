@@ -36,7 +36,7 @@ cd notes && go mod tidy && docker compose up -d
 
 It writes an application that builds and passes its tests on the first run: typed settings, Postgres with declared statements and migrations, a job queue, one resource with its tests, a Dockerfile, CI, and the `AGENTS.md` and skills an agent reads first. `-auth` adds sign-up, sign-in, password reset and email verification as code the application owns ([A new application](docs/guide/new-application.md)).
 
-Or use bites as a library (`go get github.com/nevindra/bites`, Go 1.27 or later):
+Or use bites as a library (`go get github.com/nevindra/bites`, Go 1.27 or later). An app pinned to an old pseudo-version, or to `v0.0.0` with a `replace`, moves to the release with `go mod edit -dropreplace=github.com/nevindra/bites -droprequire=github.com/nevindra/bites` and then `go get github.com/nevindra/bites@latest`:
 
 <!-- compiles -->
 ```go
