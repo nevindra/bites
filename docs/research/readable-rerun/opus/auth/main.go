@@ -202,7 +202,7 @@ func newApp(cfg Config) *bites.App {
 		a.db = cfg.Pool
 		sessions := pgsession.New(cfg.Pool)
 		buckets := pgratelimit.New(cfg.Pool)
-		so.Store = sessions // logout forgets the session on the server
+		so.Store = sessions  // logout forgets the session on the server
 		rate.Store = buckets // the limit holds across every instance
 		app.Manage(cfg.Pool, migrate.FS("auth", migrations, "migrations"), sessions, buckets)
 	}

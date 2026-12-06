@@ -135,7 +135,7 @@ func TestOneEncoderCompressesFromManyGoroutinesAtOnce(t *testing.T) {
 	}
 }
 
-func TestATypedJSONAnswerOf4KiBCompressedWithZstdAllocatesTwice(t *testing.T) {
+func TestATypedJSONAnswerOf4KiBCompressedWithZstdAllocatesOnceAsAPlainOneDoes(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
@@ -161,8 +161,10 @@ func TestATypedJSONAnswerOf4KiBCompressedWithZstdAllocatesTwice(t *testing.T) {
 	}
 	got := testing.AllocsPerRun(2000, do)
 	t.Logf("a 4 KiB typed JSON answer as zstd: %v allocations per request", got)
-	if got != 2 {
-		t.Errorf("allocs/request = %v, want exactly 2, as with gzip (ADR 0003, ADR 0061)", got)
+	// The route's Input holds no text, so the request makes no slab: the context is the one
+	// allocation, as with gzip and as without compression (ADR 0003, ADR 0061).
+	if got != 1 {
+		t.Errorf("allocs/request = %v, want exactly 1, as with gzip (ADR 0003, ADR 0061)", got)
 	}
 }
 

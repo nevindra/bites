@@ -250,10 +250,11 @@ func missingFuncs(path string, want []string) ([]string, error) {
 }
 
 // changedFuncs lists the functions of want whose source differs between old and now; with want
-// empty, the whole file is compared.
+// empty, the whole file is compared, around its leading and trailing space, since git's output
+// reaches here trimmed and the file on disk ends in a newline.
 func changedFuncs(old, now []byte, want []string) []string {
 	if len(want) == 0 {
-		if !bytes.Equal(old, now) {
+		if !bytes.Equal(bytes.TrimSpace(old), bytes.TrimSpace(now)) {
 			return []string{"(the whole file)"}
 		}
 		return nil

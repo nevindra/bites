@@ -127,6 +127,8 @@ jobs:
           --health-retries 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the drift test reads each spec's "Last verified" commit and origin/master
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.work
