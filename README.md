@@ -1,8 +1,18 @@
-# bites
-
-**A Go HTTP framework where your types are the contract.**
-
-[![Go Reference](https://pkg.go.dev/badge/github.com/nevindra/bites.svg)](https://pkg.go.dev/github.com/nevindra/bites) [![Go version](https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go)](go.mod) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange.svg)](docs/adr/0034-versioning-before-1-0.md)
+<div align="center">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/bites-logo-dark.svg">
+<img alt="bites" src="docs/assets/bites-logo-light.svg" width="310">
+</picture>
+<p><strong>A Go HTTP framework where your types are the contract.</strong></p>
+<p>
+<a href="https://github.com/nevindra/bites/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nevindra/bites/actions/workflows/ci.yml/badge.svg"></a>
+<a href="https://pkg.go.dev/github.com/nevindra/bites"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/nevindra/bites.svg"></a>
+<a href="go.mod"><img alt="Go version" src="https://img.shields.io/badge/go-1.27%2B-00ADD8?logo=go"></a>
+<a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+<a href="docs/adr/0034-versioning-before-1-0.md"><img alt="Status: pre-1.0" src="https://img.shields.io/badge/status-pre--1.0-orange.svg"></a>
+</p>
+<p><a href="#quick-start">Quick start</a> · <a href="docs/guide/README.md">Guide</a> · <a href="docs/reference/README.md">Reference</a> · <a href="#features">Features</a> · <a href="docs/roadmap.md">Roadmap</a></p>
+</div>
 
 Write a plain Go function. Its input struct becomes the route, the decoding, the validation, a 400 that names the field a client got wrong, and the OpenAPI 3.1 document. A mistake in those types is refused before the first request, and a route that states no policy does not compile. Around that core, bites ships what an application needs next: SQL checked against the database, jobs, cache, files, sign-in, and the commands a coding agent uses to read the app. The core imports the standard library only; anything with a driver or an SDK is a module with its own `go.mod`.
 
