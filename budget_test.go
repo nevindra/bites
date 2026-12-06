@@ -1420,7 +1420,7 @@ func TestAFileAnswerAllocatesWhatTheStatTheOpenAndTheStreamNeed(t *testing.T) {
 	}
 }
 
-func TestAFileWithOneHeaderEntryStaysWithinTheCeilingOfAFileAnswer(t *testing.T) {
+func TestAFileWithOneHeaderEntryCostsOnlyTheEntryOverTheSameFileWithout(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
@@ -1431,18 +1431,23 @@ func TestAFileWithOneHeaderEntryStaysWithinTheCeilingOfAFileAnswer(t *testing.T)
 	t.Cleanup(func() { root.Close() })
 	os.WriteFile(filepath.Join(root.Name(), "f.txt"), []byte("0123456789"), 0o644)
 	c := memRig(t, func(a *App) {
+		a.Public().Get("/plain", func(context.Context, struct{}) (File, error) { return FileRoot(root, "f.txt"), nil })
 		a.Public().Get("/one", func(context.Context, struct{}) (File, error) {
 			f := FileRoot(root, "f.txt")
 			f.Header = Header{"X-Kind": {"text"}}
 			return f, nil
 		})
 	})
-	got := keepAlive(t, c, []byte("GET /one HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
-	t.Logf("allocations per request, a File of 10 bytes with one Header entry: %v", got)
-	// The entry's name is not copied into a slice to be sorted (17 before), so the ceiling of a
-	// File without one holds for it too.
-	if got > 16 {
-		t.Errorf("allocs/request = %v, want at most 16", got)
+	plain := keepAlive(t, c, []byte("GET /plain HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
+	one := keepAlive(t, c, []byte("GET /one HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
+	t.Logf("allocations per request, a File of 10 bytes: %v without a Header, %v with one entry", plain, one)
+	// Measured against the same file in the same run, because os.Root's own walk moves the
+	// absolute count by a few from one machine to another (the row of ADR 0003 is a ceiling for
+	// that reason). The entry costs the handler's map and its value slice, and the answer adds
+	// nothing for it: its name is matched in place and not copied into a slice to be sorted, which
+	// cost 2 more before.
+	if one-plain > 3 {
+		t.Errorf("one Header entry costs %v allocations over the same File without one, want at most 3", one-plain)
 	}
 }
 

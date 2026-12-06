@@ -164,10 +164,21 @@ func TestOpenGivesEachTestASchemaOfItsOwnWithNoTablesAndDropsItWhenTheTestEnds(t
 
 func TestOpenSkipsTheTestSayingHowToRunItWhenNoDatabaseIsNamed(t *testing.T) {
 	t.Setenv("BITES_PG_URL", "")
+	t.Setenv("CI", "") // under CI a missing database fails instead, which the next test holds
 	rec := &skipRecorder{TB: t}
 	run(func() { pgtest.Open(rec) })
 	if !strings.Contains(rec.skipped, "BITES_PG_URL names no Postgres") || !strings.Contains(rec.skipped, "for example BITES_PG_URL=postgres://") {
 		t.Fatalf("Open skipped with %q; want it to say what to set", rec.skipped)
+	}
+}
+
+func TestOpenFailsTheTestUnderCIWhenNoDatabaseIsNamedSoAMissingServiceIsNotASkip(t *testing.T) {
+	t.Setenv("BITES_PG_URL", "")
+	t.Setenv("CI", "true")
+	rec := &skipRecorder{TB: t}
+	run(func() { pgtest.Open(rec) })
+	if rec.skipped != "" || !strings.Contains(rec.failed, "CI is set") || !strings.Contains(rec.failed, "for example BITES_PG_URL=postgres://") {
+		t.Fatalf("Open skipped with %q and failed with %q; want a failure saying CI is set and what to set", rec.skipped, rec.failed)
 	}
 }
 
