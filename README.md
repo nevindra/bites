@@ -3,7 +3,7 @@
 <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bites-logo-dark.svg">
 <img alt="bites" src="docs/assets/bites-logo-light.svg" width="310">
 </picture>
-<p><strong>A Go HTTP framework where your types are the contract.</strong></p>
+<p><strong>Go APIs your coding agent gets right on the first try.</strong></p>
 <p>
 <a href="https://github.com/nevindra/bites/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nevindra/bites/actions/workflows/ci.yml/badge.svg"></a>
 <a href="https://pkg.go.dev/github.com/nevindra/bites"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/nevindra/bites.svg"></a>
@@ -14,7 +14,12 @@
 <p><a href="#quick-start">Quick start</a> · <a href="docs/guide/README.md">Guide</a> · <a href="docs/reference/README.md">Reference</a> · <a href="#features">Features</a> · <a href="docs/roadmap.md">Roadmap</a></p>
 </div>
 
-Write a plain Go function. Its input struct becomes the route, the decoding, the validation, a 400 that names the field a client got wrong, and the OpenAPI 3.1 document. A mistake in those types is refused before the first request, and a route that states no policy does not compile. Around that core, bites ships what an application needs next: SQL checked against the database, jobs, cache, files, sign-in, and the commands a coding agent uses to read the app. The core imports the standard library only; anything with a driver or an SDK is a module with its own `go.mod`.
+AI agents write Go fast, and get it subtly wrong: a missing auth check, a field that never validates, docs that drift from the code. bites stops those mistakes before they ship. Your types become the route, the validation, the errors and the API docs, and anything wrong is refused before the first request, telling the agent exactly what to fix.
+
+- **No runtime surprises.** A route that can't work fails at start-up with the field, the line, and what to change. A route with no access policy doesn't compile.
+- **One struct, zero glue.** Routing, validation, a 400 that names the bad field, OpenAPI 3.1 and a typed TypeScript client, all from the same types.
+- **Batteries for real apps.** SQL checked against the database, jobs, cache, files, sign-in and gRPC, as modules you add when you need them.
+- **Fast and lean.** 2 allocations a request, and no dependencies in the core.
 
 > [!WARNING]
 > bites is pre-1.0 and not tagged yet. The API may change before 1.0, and every breaking change says what to change ([ADR 0034](docs/adr/0034-versioning-before-1-0.md)).
