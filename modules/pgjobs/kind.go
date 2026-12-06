@@ -67,6 +67,9 @@ type owned struct {
 // Fence, write, commit. The lock is light: the heartbeat goes on beside it and only the taking back
 // waits, so a lease that runs out while tx is open takes the job back once tx has ended. Fence
 // does not complete the job; Complete does both.
+//
+// tx is a pgx.Tx, so a pool given by mistake does not compile: begin it with Pool.Begin. pg.Tx
+// hands its function a pg.DB, which is not one.
 func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error {
 	if err := j.own.check("Fence", tx); err != nil {
 		return err
@@ -92,6 +95,10 @@ func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error {
 // Complete no job of the instance has its lease extended. After a commit the handler returns nil;
 // an error it returns then is logged and not recorded, since the job has completed. A job
 // completed this way is counted, observed and pruned as any completed job.
+//
+// tx is a pgx.Tx, so a pool given by mistake does not compile: begin it with Pool.Begin, as in
+// tx, err := pool.Begin(ctx); defer tx.Rollback(ctx). pg.Tx hands its function a pg.DB, which is
+// not one.
 func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error {
 	if err := j.own.check("Complete", tx); err != nil {
 		return err

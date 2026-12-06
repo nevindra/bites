@@ -106,7 +106,7 @@ Close other work first, and do not run a fuzzer or a build beside it: the pinned
 
 ## The release run
 
-`release.sh` is the release run, one command on the bench machine; v0.1.0 was released without it, the machine out of reach ([roadmap](../docs/roadmap.md), milestone 3), and the next release with the machine makes it. It refuses to start off Linux or on a tree with uncommitted changes, and writes everything under `out/release/` (gitignored), with the commit in `commit.txt`:
+`release.sh` is the release run, one command on the bench machine; v0.1.0 is released without it, the machine out of reach ([roadmap](../docs/roadmap.md#the-first-tag)), and the next release with the machine makes it. It refuses to start off Linux or on a tree with uncommitted changes, and writes everything under `out/release/` (gitignored), with the commit in `commit.txt`:
 
 | phase | what it runs | what it answers |
 |---|---|---|

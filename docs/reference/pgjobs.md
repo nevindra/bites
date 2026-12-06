@@ -16,6 +16,8 @@ app.Manage(pool, jobs, jobs.Worker()) // the pool migrates the Queue's tables at
 _, err = welcome.Enqueue(ctx, tx, Welcome{UserID: id})
 ```
 
+**Every call is a method.** `Kind` is a generic method of the Queue, called as `jobs.Kind(name, handle)`, never `pgjobs.Kind(jobs, ...)`: `pgjobs.Kind` is the type it returns. `Enqueue`, `Cron` and the rest are methods of that `*Kind[T]`, called as `welcome.Cron(spec, args)`.
+
 **Delivery is at least once.** A job runs again when its instance dies mid-run, when the statement that records its success fails, and when a stop could not wait for it, so a handler must be idempotent: key what it writes on `Job.ID` or `Job.ScheduledAt`. A write to this database keyed on `Job.ID` (a unique column, `ON CONFLICT DO NOTHING`) happens once; an effect outside it (a mail, a call to another service) cannot be made to happen once by the queue, since an instance that dies after the effect and before the job is marked done runs it again. Pass `job.ID.String()` as the other service's idempotency key when it takes one (most mail and payment APIs do), so the second call is a no-op there; without such a key, a claim row written before the effect (`INSERT ... ON CONFLICT DO NOTHING` on the id) narrows the window to a death between the claim and the effect and does not close it.
 
 **The Postgres floor** is the oldest version the community supports, as for pgx (15 when this was written). The SQL uses nothing newer than Postgres 9.5; the module is tested on 18.7. Ids are `uuid.UUID` (the standard library's) of version 7 made in Go on the Queue's clock, to a 244 ns fraction of a millisecond and 62 random bits, so they sort by enqueue time and, within one process, in the order made; not `uuidv7()`, which needs 18. A route takes one as a path parameter and `uuid.Parse` reads one.
@@ -390,7 +392,7 @@ Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a rele
 func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error
 ```
 
-Fence makes `tx`'s writes count only while this attempt still holds the job: it checks in `tx` that the job runs under this attempt's claim and keeps a `FOR KEY SHARE` lock on its row until `tx` ends, which the rescue passes over and the heartbeat does not wait for. So a run whose lease ran out and whose job was taken back cannot commit a write after the second run started. It returns an error wrapping `ErrLost` when the job is no longer this attempt's: roll `tx` back and return. It refuses a `Job` a test made and a nil `tx`. Begin `tx`, call Fence, write, commit.
+Fence makes `tx`'s writes count only while this attempt still holds the job: it checks in `tx` that the job runs under this attempt's claim and keeps a `FOR KEY SHARE` lock on its row until `tx` ends, which the rescue passes over and the heartbeat does not wait for. So a run whose lease ran out and whose job was taken back cannot commit a write after the second run started. It returns an error wrapping `ErrLost` when the job is no longer this attempt's: roll `tx` back and return. It refuses a `Job` a test made and a nil `tx`. Begin `tx`, call Fence, write, commit. `tx` is a `pgx.Tx`, so a pool given by mistake does not compile: begin it with `Pool.Begin`, since `pg.Tx` hands its function a `pg.DB`, which is not one.
 
 ### `pgjobs.Job.Complete`
 
@@ -398,7 +400,7 @@ Fence makes `tx`'s writes count only while this attempt still holds the job: it 
 func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error
 ```
 
-Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`: its `UPDATE` holds the row, and the heartbeat, one statement for every job of the instance, waits for it, so while `tx` stays open after Complete no job of the instance has its lease extended. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded.
+Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`: its `UPDATE` holds the row, and the heartbeat, one statement for every job of the instance, waits for it, so while `tx` stays open after Complete no job of the instance has its lease extended. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded. `tx` is a `pgx.Tx`, so a pool given by mistake does not compile: begin it with `Pool.Begin` (`tx, err := pool.Begin(ctx)`, then `defer tx.Rollback(ctx)`), since `pg.Tx` hands its function a `pg.DB`, which is not one.
 
 ### `pgjobs.EnqueueOptions`
 

@@ -1,5 +1,6 @@
 // Package pgtest gives a test of code on package pg a database of its own, a transaction of its own
-// and a check of every declaration (ADR 0099).
+// and a check of every declaration (ADR 0099). migrate in the examples is the core's package
+// github.com/nevindra/bites/migrate.
 //
 //	func TestCreatingAUserWithATakenEmailIsA409(t *testing.T) {
 //		t.Parallel()

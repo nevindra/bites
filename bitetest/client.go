@@ -163,10 +163,11 @@ func ActingAs[T any](c *Client, sessions *bites.Sessions[T], value T) *Client {
 // what the answer sets. It is the primitive Get, Post and the others are built on: use it for what
 // they cannot say (a Header of the Request's own, a Body that is not JSON, Follow, Remote). A
 // "Cookie" field of r's own Header is sent as given, and the Client's cookies of other names are
-// added to it. With r.Follow it then follows the redirects. Cookies are sent by the rules of a
-// browser at https://test: the host (a Header "Host" of r changes it), the Path, Expires and
-// Max-Age on the app's clock, the longest Path first. A response that does not arrive in five real
-// seconds (or the wait WaitEnv sets) fails the test.
+// added to it. The Client's Sec-Fetch-Site: same-origin is sent too unless r's Header sets that
+// field (see Request.Header). With r.Follow it then follows the redirects. Cookies are sent by the
+// rules of a browser at https://test: the host (a Header "Host" of r changes it), the Path,
+// Expires and Max-Age on the app's clock, the longest Path first. A response that does not arrive
+// in five real seconds (or the wait WaitEnv sets) fails the test.
 func (c *Client) Do(r Request) *Response {
 	c.tb.Helper()
 	follow := r.Follow

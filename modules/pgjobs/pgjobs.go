@@ -13,6 +13,10 @@
 // exponential back-off with jitter, and after its last attempt the job is kept as failed with its
 // error. Delivery is at least once: a handler must be idempotent.
 //
+// Every call is a method. Kind is a generic method of the Queue, called as jobs.Kind(name, handle),
+// never pgjobs.Kind(jobs, ...): pgjobs.Kind is the type it returns. Enqueue, Cron and the rest are
+// methods of that *Kind[T], called as welcome.Cron(spec, args).
+//
 // The package depends on github.com/jackc/pgx/v5 and modules/pg. A Notifier, which
 // modules/pgnotify's Broker is, wakes the workers of every instance as soon as a job is committed;
 // without one they poll.

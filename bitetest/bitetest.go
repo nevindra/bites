@@ -297,7 +297,10 @@ type Request struct {
 	Target string
 	// Header holds the header fields to send, as Response.Header holds them: a name sent with
 	// several values is sent as that many lines. Host is "test" unless set here. A field the
-	// Client sends on every request (WithHeader) is not sent twice: this one wins.
+	// Client sends on every request (WithHeader) is not sent twice: this one wins. Every Client
+	// sends Sec-Fetch-Site: same-origin, as a page's own fetch does, so a request given only an
+	// Origin here still passes a CSRF check as same-origin: set Sec-Fetch-Site here too
+	// ("cross-site"), or send it from c.WithHeader("Sec-Fetch-Site", "") to send none.
 	Header map[string][]string
 	// Body is the request body as bytes; Content-Length is set from it unless Header sets it.
 	Body []byte

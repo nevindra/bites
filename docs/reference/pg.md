@@ -898,7 +898,7 @@ Open, in `github.com/nevindra/bites/modules/pg/pgtest`, makes a pool on a schema
 func Migrate(t testing.TB, db pg.DB, sets ...migrate.Set) 
 ```
 
-Migrate runs the migration sets on db and fails the test with the error of the one that does not apply, naming its set and version (`pgmigrate: set "app" version 2 failed and was rolled back ...`). It is what the app does at start for the sets given to `app.Manage`, so a test sees the tables the app has: `pgtest.Migrate(t, pool, migrations)`.
+Migrate runs the migration sets on db and fails the test with the error of the one that does not apply, naming its set and version (`pgmigrate: set "app" version 2 failed and was rolled back ...`). It is what the app does at start for the sets given to `app.Manage`, so a test sees the tables the app has: `pgtest.Migrate(t, pool, migrate.FS("app", migrations, "migrations"))`, where `migrate` is the core's package `github.com/nevindra/bites/migrate`.
 
 ### `pgtest.Begin`
 
