@@ -386,6 +386,7 @@ type lifecycle struct {
 	live      []*liveService
 	startDone chan struct{} // closed when the start phase ends
 	startErr  error
+	current   string // the Component whose start is running now, "" outside the start phase; guarded by mu
 
 	beforeOnce sync.Once
 	stopOnce   sync.Once
@@ -403,8 +404,13 @@ func (lc *lifecycle) wait() time.Duration {
 // beginComponents runs the start phase once, for the first Serve; any other
 // waits for it. A nil error means every Start returned nil. ErrServerClosed itself is returned
 // when Shutdown or Close came first.
-func (a *App) beginComponents() error {
+func (a *App) beginComponents() (err error) {
 	lc := &a.life
+	defer func() {
+		if err == nil { // a failed start keeps answering 503 until the server is closed (ADR 0079)
+			a.starting.Store(false)
+		}
+	}()
 	if len(lc.services) == 0 {
 		return nil
 	}
@@ -423,7 +429,8 @@ func (a *App) beginComponents() error {
 		return ErrServerClosed
 	}
 	lc.mu.Unlock()
-	err, failed := a.runStarts()
+	var failed bool
+	err, failed = a.runStarts()
 	if failed {
 		lc.beforeOnce.Do(func() {})
 		ctx, cancel := context.WithTimeout(context.Background(), lc.wait())
@@ -451,6 +458,7 @@ func (a *App) runStarts() (err error, failed bool) {
 		ctx, cancel := context.WithCancelCause(context.WithValue(context.Background(), serviceAppKey{}, &a.info))
 		ls := &liveService{serviceEntry: e, cancel: cancel}
 		lc.live = append(lc.live, ls)
+		lc.current = e.Name
 		lc.mu.Unlock()
 		if e.Start != nil {
 			if err := a.invoke(e.Name, "Start", e.Start, ctx, true); err != nil {
@@ -475,6 +483,20 @@ func (a *App) runStarts() (err error, failed bool) {
 	return nil, false
 }
 
+// setCurrent records the Component the start phase is working on, for /readyz while it starts.
+func (a *App) setCurrent(name string) {
+	a.life.mu.Lock()
+	a.life.current = name
+	a.life.mu.Unlock()
+}
+
+// startingNow is the name of the Component whose start is running, "" between two of them.
+func (a *App) startingNow() string {
+	a.life.mu.Lock()
+	defer a.life.mu.Unlock()
+	return a.life.current
+}
+
 // migrateAndCheck runs the migrations through the Migrator, then every Component's Check, in
 // order, each within the component timeout.
 func (a *App) migrateAndCheck() error {
@@ -493,6 +515,7 @@ func (a *App) migrateAndCheck() error {
 		}
 	}
 	if migrator != nil && len(sets) > 0 {
+		a.setCurrent(migrator.Name)
 		m := migrator.migrator
 		if err := a.invoke(migrator.Name, "Migrate", func(ctx context.Context) error { return m.Migrate(ctx, sets...) }, ctx, true); err != nil {
 			return err
@@ -500,6 +523,7 @@ func (a *App) migrateAndCheck() error {
 	}
 	for _, e := range lc.services {
 		if e.checker != nil {
+			a.setCurrent(e.Name)
 			if err := a.invoke(e.Name, "Check", e.checker.Check, ctx, true); err != nil {
 				return err
 			}

@@ -121,6 +121,20 @@ func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)
 
 // keepAlive drives one request over and over on one connection and returns the mallocs per
 // request. The response must be the same length every time so the reader can take it exactly.
+// waitComponentsStarted blocks until the app's Components have started and it serves every route,
+// since a request sent before is answered 503 (ADR 0079).
+func waitComponentsStarted(t *testing.T, a *App) {
+	t.Helper()
+	select {
+	case <-a.life.startDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Components did not start within 5 s")
+	}
+	for a.starting.Load() {
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func keepAlive(t *testing.T, c net.Conn, request []byte, wantStatus string) float64 {
 	t.Helper()
 	buf := make([]byte, 16<<10)
@@ -1977,7 +1991,9 @@ func TestARouteBesideAServiceKeepsTheRequestAllocationsAtTwo(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
+	var app *App
 	c := memRig(t, func(a *App) {
+		app = a
 		a.Manage(Service{
 			Name:           "pool",
 			Start:          func(context.Context) error { return nil },
@@ -1986,6 +2002,7 @@ func TestARouteBesideAServiceKeepsTheRequestAllocationsAtTwo(t *testing.T) {
 		})
 		a.Public().Post("/users/{id}", budgetHandler)
 	})
+	waitComponentsStarted(t, app)
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, typed JSON POST beside a Service: %v", got)
 	if got != 2 {

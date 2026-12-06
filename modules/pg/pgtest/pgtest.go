@@ -46,6 +46,17 @@ import (
 // cannot have tested no database, and fails when the database cannot be reached.
 func Open(t testing.TB) *pg.Pool {
 	t.Helper()
+	return OpenDatabase(t, nil)
+}
+
+// OpenDatabase is Open for the pool of a database other than the default: the pool has
+// Options.Database set to db, so Check prepares the declarations bound to db with pg.On, and a
+// declaration of another database run on it is an error. A nil db is the default database, which is
+// what Open makes. Each call makes a schema of its own in the one BITES_PG_URL, which stands in for
+// the second database. A pool of pgtest is not counted when Pool.Check refuses two pools for one
+// database.
+func OpenDatabase(t testing.TB, db *pg.Database) *pg.Pool {
+	t.Helper()
 	base := os.Getenv("BITES_PG_URL")
 	if base == "" {
 		if os.Getenv("CI") != "" {
@@ -78,7 +89,8 @@ func Open(t testing.TB) *pg.Pool {
 	if err := admin.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE n.nspname = 'public')`).Scan(&ext); err != nil {
 		t.Fatalf("pgtest.Open: reading the extensions of the database: %v", err)
 	}
-	pool := pg.Open(bites.NewSecret(withSearchPath(base, schema, ext)), pg.Options{})
+	pool := pg.Open(bites.NewSecret(withSearchPath(base, schema, ext)), pg.Options{Database: db})
+	checkhook.Isolate(pool)
 	t.Cleanup(func() { pool.Close() })
 	return pool
 }

@@ -76,9 +76,15 @@ type Limits struct {
 	// SendQueue is the bytes one WebSocket's send queue holds, 1 MiB; the socket whose queue would
 	// pass it is closed with 1008.
 	SendQueue int64
-	// SendBudget is the bytes queued to be sent on all WebSockets together, 64 MiB; the socket
-	// that would pass it is closed with 1013.
+	// SendBudget is the bytes queued to be sent on all WebSockets together, 64 MiB; a frame that
+	// would pass it closes the socket holding the largest queue with 1013 and is tried again once,
+	// and the sender is closed only when it holds the largest queue itself.
 	SendBudget int64
+	// MaxSocketsPerAddr is the most WebSockets one client address may hold open at once, 64; the
+	// upgrade that would pass it is answered 429 before it. The address is Request.ClientAddr (a
+	// trusted proxy's forwarded address counts), and an IPv6 address counts as its /64. The count
+	// is of this instance alone. To raise it, set a larger value; it cannot be switched off.
+	MaxSocketsPerAddr int
 	// HeartbeatInterval is how often the server pings a WebSocket, 30 s.
 	HeartbeatInterval time.Duration
 	// MissedPongs is how many pings in a row may go unanswered before the socket is closed, 2.
@@ -127,6 +133,7 @@ func (l Limits) check(where string) {
 	neg("ReassemblyBudget", l.ReassemblyBudget < 0, l.ReassemblyBudget, "number of bytes", "64 MiB")
 	neg("SendQueue", l.SendQueue < 0, l.SendQueue, "number of bytes", "1 MiB")
 	neg("SendBudget", l.SendBudget < 0, l.SendBudget, "number of bytes", "64 MiB")
+	neg("MaxSocketsPerAddr", l.MaxSocketsPerAddr < 0, l.MaxSocketsPerAddr, "number of sockets", "64")
 	neg("HeartbeatInterval", l.HeartbeatInterval < 0, l.HeartbeatInterval, "duration", "30 s")
 	neg("MissedPongs", l.MissedPongs < 0, l.MissedPongs, "number of pongs", "2")
 	neg("MaxFieldBytes", l.MaxFieldBytes < 0, l.MaxFieldBytes, "number of bytes", "64 KiB")
@@ -200,6 +207,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.SendBudget <= 0 {
 		l.SendBudget = 64 << 20
+	}
+	if l.MaxSocketsPerAddr <= 0 {
+		l.MaxSocketsPerAddr = 64
 	}
 	if l.HeartbeatInterval <= 0 {
 		l.HeartbeatInterval = 30 * time.Second
@@ -529,10 +539,12 @@ type App struct {
 	origin      *originPolicy // Options.Origins and AnyOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
 	originWhere string        // where they were given, for the refusals that name the app's list (ADR 0057)
 	wsRoutes    int           // the WebSocket routes, for the start-up log
+	wsAddrs     wsAddrCount   // the open WebSockets of each client address (ADR 0037)
 
 	obs      []Observer // Options.Observers, in order (ADR 0051)
 	obsWhere string     // where it was given, for the refusal of a second one
 
+	starting   atomic.Bool          // the Components are starting: only the health paths are answered (ADR 0079); set by start, cleared by beginComponents
 	health     health               // Options.Health and ShutdownDelay, and the Components' readiness (ADR 0052)
 	drains     drainSet             // the concurrency limiters this app has served a request through, told of Shutdown (ADR 0091)
 	limitNames map[string]limitSeen // the limiters given to the app, a group or a route, by kind and name (ADR 0055)
@@ -875,6 +887,10 @@ type handler struct{ a *App }
 func (h handler) Serve(ex *engine.Exchange) {
 	a := h.a
 	head := ex.Head()
+	if a.starting.Load() { // one atomic load while the Components start, and a false one after (ADR 0079)
+		a.answerStarting(ex, head.Method, head.Path)
+		return
+	}
 	if a.health.on && a.answerHealth(ex, head.Method, head.Path) {
 		return
 	}
@@ -996,6 +1012,7 @@ func (a *App) start() *engine.Server {
 	}
 	a.router.Freeze()
 	a.serving = true
+	a.starting.Store(len(a.life.services) > 0)
 	a.room = slabRoom(a.mw) + a.routeRoom
 	for _, st := range a.statics {
 		st.prepare(a)
@@ -1120,6 +1137,7 @@ func (a *App) logSettings() {
 		log("websocket reassembly budget bytes", l.ReassemblyBudget, g.ReassemblyBudget > 0)
 		log("websocket send queue bytes", l.SendQueue, g.SendQueue > 0)
 		log("websocket send budget bytes", l.SendBudget, g.SendBudget > 0)
+		log("websocket sockets per client address", l.MaxSocketsPerAddr, g.MaxSocketsPerAddr > 0)
 		log("websocket heartbeat interval", l.HeartbeatInterval, g.HeartbeatInterval > 0)
 		log("websocket missed pongs before close", l.MissedPongs, g.MissedPongs > 0)
 		spread := 3 * time.Second

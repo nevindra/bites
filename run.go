@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"sync/atomic"
 
 	"github.com/nevindra/bites/internal/engine"
 )
@@ -17,7 +18,7 @@ var ErrServerClosed = engine.ErrServerClosed
 
 // ListenAndServe runs the app on the TCP address addr until ctx is done (ADR 0029, ADR 0079):
 // Check, then it binds addr, then the Components given to Manage are migrated, checked and run,
-// in the order given, and only then is a connection accepted. Once ctx is done it fails readiness, waits Options.ShutdownDelay,
+// in the order given, while the listener answers only the health paths and a 503 with Retry-After until the last has started (ADR 0079). Once ctx is done it fails readiness, waits Options.ShutdownDelay,
 // stops accepting, drains the requests in flight within Options.ShutdownGrace, and stops the
 // Components in reverse. It installs no signal handler: main passes the context of
 // signal.NotifyContext.
@@ -79,25 +80,50 @@ func (a *App) serveCtx(ctx context.Context, ln net.Listener, cfg *tls.Config, px
 		return ErrServerClosed
 	default:
 	}
-	srv, err := a.bind(ln, cfg != nil, px != nil)
-	if errors.Is(err, ErrServerClosed) {
-		return a.stopResult() // stopped while the Components started: what the stop returned
-	}
-	if err != nil {
-		return err
-	}
+	srv := a.start()
+	a.logListener(ln, cfg != nil, px != nil)
 	stop := context.AfterFunc(ctx, func() {
 		a.log.Info("bites: the context of Serve ended: shutting down", "grace", a.grace, "cause", context.Cause(ctx))
 		a.drain(ctx)
 	})
 	defer stop()
-	err = a.serveOn(srv, ln, cfg, px)
-	if errors.Is(err, ErrServerClosed) {
+	// The Components start while the listener already serves: only the health paths are answered
+	// until the last has started (ADR 0079). A start that fails closes the server, and its error is
+	// what Serve returns.
+	var failed atomic.Pointer[error]
+	started := make(chan struct{})
+	if a.starting.Load() {
+		a.logStartingServe()
+	}
+	go func() {
+		defer close(started)
+		if err := a.beginComponents(); err != nil && err != ErrServerClosed {
+			failed.Store(&err)
+			srv.Close()
+		}
+	}()
+	err := srv.ServeWith(ln, cfg, px)
+	if errors.Is(err, engine.ErrServerClosed) {
+		<-started
+		if e := failed.Load(); e != nil {
+			return *e
+		}
+		a.waitStopped()
+		<-a.stopped
 		return a.stopResult()
 	}
 	// The listener failed while the app served: the app is stopped, its other listeners drained.
 	a.stopNow(err)
 	return err
+}
+
+// logStartingServe says at start that the health paths are answered while the Components start.
+func (a *App) logStartingServe() {
+	if a.health.on {
+		a.log.Info("bites: serving the health paths while the Components start: every other request is a 503 with Retry-After until the last has started", "live", a.health.live, "ready", a.health.ready)
+		return
+	}
+	a.log.Info("bites: answering 503 with Retry-After to every request while the Components start (Options.Health is Off, so no probe is answered)")
 }
 
 // stopResult is what every Serve returns once the app has stopped: nil after a clean drain, else

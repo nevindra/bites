@@ -18,7 +18,8 @@ import (
 // "/livez" and "/readyz".
 //
 //   - Live: 200 text/plain "ok" for as long as the app serves, the drain included.
-//   - Ready: the same 200 while the app wants traffic; 503 problem+json from the moment the drain
+//   - Ready: the same 200 while the app wants traffic; 503 problem+json while the Components start
+//     ("the app is starting", naming the Component, with Retry-After 1), from the moment the drain
 //     starts ("the app is shutting down") or while a Component's Ready returns false ("the app is
 //     not ready").
 //
@@ -153,6 +154,9 @@ func (a *App) answerHealth(ex *engine.Exchange, method, path []byte) bool {
 	}
 	if ready {
 		switch {
+		case a.starting.Load():
+			starting(problem(ex, 503, a.startingDetail()))
+			return true
 		case h.draining.Load():
 			problem(ex, 503, "the app is shutting down")
 			return true
@@ -230,4 +234,25 @@ func (h *health) closeDelay() {
 	h.closed = true
 	h.endDelayLocked()
 	h.mu.Unlock()
+}
+
+// answerStarting answers every request while the Components start (ADR 0079): the health paths as
+// they are answered later, with /readyz naming the Component still starting, and a 503 problem+json
+// with Retry-After for anything else. No route, middleware or Observer runs.
+func (a *App) answerStarting(ex *engine.Exchange, method, path []byte) {
+	if a.health.on && a.answerHealth(ex, method, path) {
+		return
+	}
+	starting(problem(ex, 503, a.startingDetail()))
+}
+
+// starting adds the Retry-After of an answer sent while the Components start.
+func starting(r *engine.Response) { r.Header("Retry-After", "1") }
+
+// startingDetail is the detail of the 503 sent while the Components start.
+func (a *App) startingDetail() string {
+	if name := a.startingNow(); name != "" {
+		return "the app is starting: " + name + " is still starting"
+	}
+	return "the app is starting"
 }

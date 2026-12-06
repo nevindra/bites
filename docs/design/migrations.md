@@ -11,7 +11,7 @@ An application on Postgres runs three kinds of tables through one runner: its ow
 ```text
 main
   app.Manage(pool, migrate.FS("app", files, "migrations"), jobs, sessions)
-app.ListenAndServe: bind, then before the first accept
+app.ListenAndServe: bind, then before any route runs
   pool.Migrate(ctx, every set of every Component, in Manage order)      pgmigrate.Run on a connection of its own, no statement_timeout
     every set already applied: read bites_migrations, no lock, no write, return
     every Set checked (names, versions 1..n, SQL)            -> error, nothing applied

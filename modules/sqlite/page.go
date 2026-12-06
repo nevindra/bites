@@ -156,15 +156,17 @@ type Feed[T any] struct {
 // SELECT * FROM (sql) AS q WHERE (q.created_at, q.id) < ($2, $3) ORDER BY q.created_at DESC,
 // q.id DESC LIMIT $4, which SQLite flattens, so an index on (user_id, created_at, id) serves it.
 // NewFeed panics, naming the line, for what NewQuery panics for, an order with no column, an
-// order column T has no field for, and one whose field may be NULL.
-func NewFeed[T any](sql string, order Order) *Feed[T] {
-	return newFeed[T]("sqlite.NewFeed["+typeName[T]()+"]", sql, order)
+// order column T has no field for, and one whose field may be NULL. The option sqlite.On binds it
+// to a database other than the default (see Database).
+func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T] {
+	kind := "sqlite.NewFeed[" + typeName[T]() + "]"
+	return newFeed[T](kind, sql, order, databaseOpt(kind, opts))
 }
 
 // newFeed is NewFeed under the kind a declaration is named by, so the feeds of a SortedFeed say
 // which sort they are.
-func newFeed[T any](kind, sql string, order Order) *Feed[T] {
-	f := &Feed[T]{decl: newDecl(kind, sql), order: order}
+func newFeed[T any](kind, sql string, order Order, db *Database) *Feed[T] {
+	f := &Feed[T]{decl: newDecl(kind, sql, db), order: order}
 	f.rt = rowTypeFor[T](f.where)
 	f.cols = order.check(f.where, f.rt)
 	inner := "SELECT * FROM (\n" + trimSQL(sql) + "\n) AS q"
@@ -301,14 +303,16 @@ type Page[T any] struct {
 //
 // The SQL is the query without ORDER BY, LIMIT or OFFSET: sqlite wraps it as
 // SELECT q.*, count(*) OVER () FROM (sql) AS q ORDER BY ... LIMIT ... OFFSET .... NewPage panics as
-// NewFeed does.
-func NewPage[T any](sql string, order Order) *Page[T] {
-	return newPage[T]("sqlite.NewPage["+typeName[T]()+"]", sql, order)
+// NewFeed does, and the option sqlite.On binds it to a database other than the default (see
+// Database).
+func NewPage[T any](sql string, order Order, opts ...DeclOption) *Page[T] {
+	kind := "sqlite.NewPage[" + typeName[T]() + "]"
+	return newPage[T](kind, sql, order, databaseOpt(kind, opts))
 }
 
 // newPage is NewPage under the kind a declaration is named by (see newFeed).
-func newPage[T any](kind, sql string, order Order) *Page[T] {
-	p := &Page[T]{decl: newDecl(kind, sql)}
+func newPage[T any](kind, sql string, order Order, db *Database) *Page[T] {
+	p := &Page[T]{decl: newDecl(kind, sql, db)}
 	p.rt = rowTypeFor[T](p.where)
 	order.check(p.where, p.rt)
 	n := p.facts.params

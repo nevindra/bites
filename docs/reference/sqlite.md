@@ -111,7 +111,7 @@ DB is where a statement runs: a [`*sqlite.Pool`](#sqlitepool), a `*sql.Tx` or a 
 ### `sqlite.NewQuery`
 
 ```go
-func NewQuery[T any](sql string) *Query[T]
+func NewQuery[T any](sql string, opts ...DeclOption) *Query[T]
 ```
 
 NewQuery declares a statement whose rows fill `T`. It is called at package level (`var findUser = sqlite.NewQuery[User](...)`), so [`Pool.Check`](#sqlitepoolcheck) prepares it before the first request; a declaration inside a function works and is checked by the next `Check`. It records the file and line it was called from, which every error of the statement begins with (`users.go:12 sqlite.NewQuery[app.User] (SELECT id, email ...)`).
@@ -160,7 +160,7 @@ One runs the statement and returns its one row. No row is an error that `errors.
 ### `sqlite.NewStatement`
 
 ```go
-func NewStatement(sql string) *Statement
+func NewStatement(sql string, opts ...DeclOption) *Statement
 ```
 
 NewStatement declares a statement that answers no rows (`DELETE`, `UPDATE` or `INSERT` without `RETURNING`), at package level as `NewQuery` is. A statement that answers rows is a `NewQuery`, and the pool's `Check` says so. It panics, naming the line, for what `NewQuery` panics for in the SQL.
@@ -192,7 +192,7 @@ ExecOne runs a statement that must change exactly one row, a `DELETE` or an `UPD
 ### `sqlite.NewTable`
 
 ```go
-func NewTable[T any](name string) *Table[T]
+func NewTable[T any](name string, opts ...DeclOption) *Table[T]
 ```
 
 NewTable declares the table `name` (a lower-case name), which rows of `T` are written to, at package level so the pool's `Check` prepares its insert, update and delete and reads its columns. Every exported field of `T` is a column, named as in a query.
@@ -380,7 +380,7 @@ Desc orders by the columns, descending: `sqlite.Desc("created_at", "id")` is new
 ### `sqlite.NewFeed`
 
 ```go
-func NewFeed[T any](sql string, order Order) *Feed[T]
+func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T]
 ```
 
 NewFeed declares a query read a page at a time after a cursor, at package level so the pool's `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`; `sqlite` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which SQLite flattens, so an index on `(user_id, created_at, id)` serves each page without a sort (the module's test reads the plan). It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
@@ -445,7 +445,7 @@ PageQuery is the paging of a list read by offset, embedded in an Input or used a
 ### `sqlite.NewPage`
 
 ```go
-func NewPage[T any](sql string, order Order) *Page[T]
+func NewPage[T any](sql string, order Order, opts ...DeclOption) *Page[T]
 ```
 
 NewPage declares a query read in pages by offset with its total, at package level. The SQL is the query without `ORDER BY`, `LIMIT` or `OFFSET`; `sqlite` wraps it as `SELECT q.*, count(*) OVER () AS bites_total FROM (sql) AS q ORDER BY ... LIMIT $n OFFSET $m`, so the total and the page come from one statement. It panics as `NewFeed` does.
@@ -512,7 +512,7 @@ Sort is the sort a client chose for a list of the spec `P`, `name` for ascending
 ### `sqlite.NewSortedFeed`
 
 ```go
-func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P]
+func NewSortedFeed[T any, P SortSpec](sql string, opts ...DeclOption) *SortedFeed[T, P]
 ```
 
 NewSortedFeed declares a [Feed](#sqlitefeed) whose order the client chooses among the columns the spec `P` lists, a Feed of its own for each value, each prepared by `Check` and held to an index by `CheckIndexes`. A cursor belongs to the sort that made it. It panics as [`pg.NewSortedFeed`](./pg.md#pgnewsortedfeed) does: for no column, an empty `Unique`, a column `T` has no field for, a column listed twice, a column with a minus sign, a column whose field may be NULL and a scalar `T`.
@@ -536,7 +536,7 @@ Fetch is [`Feed.Fetch`](#sqlitefeedfetch) in the order `sort` names. An empty so
 ### `sqlite.NewSortedPage`
 
 ```go
-func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P]
+func NewSortedPage[T any, P SortSpec](sql string, opts ...DeclOption) *SortedPage[T, P]
 ```
 
 NewSortedPage declares a [Page](#sqlitepage) whose order the client chooses among the columns the spec lists, as [`NewSortedFeed`](#sqlitenewsortedfeed) does for a Feed.
@@ -560,7 +560,7 @@ Fetch is [`Page.Fetch`](#sqlitepagefetch) in the order `sort` names; an empty or
 ### `sqlite.NewKeyed`
 
 ```go
-func NewKeyed[K comparable, T any](sql string, key string) *Keyed[K, T]
+func NewKeyed[K comparable, T any](sql string, key string, opts ...DeclOption) *Keyed[K, T]
 ```
 
 NewKeyed declares a statement that reads the rows of many keys at once, at package level so the pool's `Check` prepares it: the lines of every order of a page, the author of every post. A list and the rows each item holds are then two statements, never one for the list and one more for each item (the N+1, which [`sqlitetest.Statements`](#sqliteteststatements) shows in a test):
@@ -626,6 +626,46 @@ It panics, naming the line, for:
 
 A Pool that is not given to `app.Manage` is closed with `Close`.
 
+### `sqlite.NewDatabase`
+
+```go
+func NewDatabase(name string) *Database
+```
+
+NewDatabase declares a database an app reaches besides its default, at package level (`var Analytics = sqlite.NewDatabase("analytics")`). The name is for messages and does not reach the server: the path given to [`sqlite.Open`](#sqliteopen) says where the database is. It panics, naming the line, for an empty name, a name with a space, quote or control character (`the name is empty or holds a space, quote or control character`) and a name another call took (`the name is taken, first at analytics.go:9`). See [A second database](../guide/database.md#a-second-database).
+
+### `sqlite.Database`
+
+```go
+type Database struct { /* unexported */ }
+```
+
+Database is the handle of a database, compared by identity: give the one value to every [`sqlite.On`](#sqliteon) and to [`Options.Database`](#sqliteoptions). A declaration with no `sqlite.On` and a pool opened with a nil `Options.Database` are the default database, the app's one. Each pool's `Check` prepares only the declarations of its database; a declaration whose database has no pool is refused, and so are two pools of one database. The zero Database is not usable.
+
+### `sqlite.Database.Name`
+
+```go
+func (d *Database) Name() string
+```
+
+Name is the name `NewDatabase` was given, and `"default"` for a nil Database.
+
+### `sqlite.On`
+
+```go
+func On(db *Database) DeclOption
+```
+
+On binds a declaration to a database other than the default. It is the one option of `NewQuery`, `NewStatement`, `NewTable`, `NewFeed`, `NewPage`, `NewKeyed`, `NewSortedFeed` and `NewSortedPage` (`sqlite.NewQuery[Visit](sql, sqlite.On(Analytics))`). It panics, naming the line, for a nil Database (leave the option out for the default) and a constructor panics for two `On`. A declaration run on a pool of another database is an error naming the declaration and both databases (`users.go:12 sqlite.NewQuery[app.Visit] (SELECT ...) is declared for the database "analytics" and was run on a pool of the default database`); a call in a transaction is not held to its pool, since a `*sql.Tx` does not say which pool began it. The check is a type switch and a pointer compare: it allocates nothing.
+
+### `sqlite.DeclOption`
+
+```go
+type DeclOption struct { /* unexported */ }
+```
+
+DeclOption is what a declaration constructor takes after its arguments. Make one with [`sqlite.On`](#sqliteon); the zero DeclOption is a panic.
+
 ### `sqlite.Pool`
 
 ```go
@@ -685,6 +725,8 @@ sqlite: 1 Feed has no index that serves its order:
 
 It asks SQLite itself: `EXPLAIN QUERY PLAN` of the Feed's first page and of a page after a cursor, each placeholder bound NULL, and a plan that sorts in a temporary b-tree has no index that serves the order. An index on `(user_id, created_at)` serves `Desc("created_at", "id")` for `WHERE user_id = $1` when `id` is the rowid, since an index's rows end with it and SQLite reads an index backwards. A `SortedFeed`'s `name` and `-name` are reported once. A `Page` is not checked, since its total counts every matching row whatever the index. A Feed that does not prepare is left to `Check`. [`sqlitetest.Check`](#sqlitetestcheck) runs it; [`Pool.Check`](#sqlitepoolcheck) does not. `db` is the pool, a transaction of it, or either wrapped by `Observe`; another is an error.
 
+**Databases.** It prepares only the declarations of its own database (`Options.Database`; nil is the default). It refuses, naming the line of each, a declaration whose database has no pool opened (`database "analytics" ... no pool is open for it`), and a second checked pool of one database (`two pools are open for the database "analytics"`); pools of [`sqlitetest`](#sqlitetestopendatabase) are not counted for the second. See [A second database](../guide/database.md#a-second-database).
+
 ### `sqlite.Pool.Ready`
 
 ```go
@@ -707,6 +749,54 @@ Migrate applies the migration sets in order, each version in one `IMMEDIATE` tra
 - **A migration's SQL runs inside the transaction**, several statements allowed, where SQLite ignores `PRAGMA foreign_keys`: a migration that rebuilds a table uses `PRAGMA defer_foreign_keys = ON`.
 
 Each applied version is logged on `slog.Default` at Info.
+
+### `sqlite.Pool.Secondary`
+
+```go
+func (p *Pool) Secondary() *Secondary
+```
+
+Secondary returns what `app.Manage` is given for the pool of a database other than the default (`app.Manage(db, analytics.Secondary())`): the pool is the app's [`Migrator`](./app.md#migrator) only for the default database, and `app.Check` refuses a second Migrator. The Secondary has `Check` (the pool's), `Ready`, `Close` and `Name` (`"sqlite analytics"`), and no `Migrate`: run the second database's migrations with `Pool.Migrate` before the app starts. It panics, naming the line, on the pool of the default database, which is given to `app.Manage` itself.
+
+### `sqlite.Secondary`
+
+```go
+type Secondary struct { /* unexported */ }
+```
+
+Secondary is the Component of a second database's pool, made by [`Pool.Secondary`](#sqlitepoolsecondary).
+
+### `sqlite.Secondary.Check`
+
+```go
+func (s *Secondary) Check(ctx context.Context) error
+```
+
+Check is [`Pool.Check`](#sqlitepoolcheck) of the pool, which the app runs in `Manage` order after the migrations.
+
+### `sqlite.Secondary.Ready`
+
+```go
+func (s *Secondary) Ready() bool
+```
+
+Ready is [`Pool.Ready`](#sqlitepoolready) of the pool: a flag, true once its `Check` passed and until it is closed.
+
+### `sqlite.Secondary.Close`
+
+```go
+func (s *Secondary) Close() error
+```
+
+Close is [`Pool.Close`](#sqlitepoolclose) of the pool, called after the drain.
+
+### `sqlite.Secondary.Name`
+
+```go
+func (s *Secondary) Name() string
+```
+
+Name is how the log and the errors of the app call the Component: `"sqlite analytics"` for the database named `analytics`.
 
 ### `sqlite.Pool.Close`
 
@@ -750,6 +840,7 @@ type Options struct {
 	SlowQuery   time.Duration
 	Log         *slog.Logger
 	Observers   []Observer
+	Database    *Database
 }
 ```
 
@@ -763,6 +854,7 @@ Options are the limits of the [`Pool`](#sqlitepool) `Open` makes and what it rep
 | `SlowQuery` | **500 ms** | how long a statement may take before the pool logs it at Warn; negative is none |
 | `Log` | nil | the logger of the pool's lines (see below) |
 | `Observers` | none | told of every statement, in the order given, after the log |
+| `Database` | nil, the default database | the [`Database`](#sqlitedatabase) a declaration's `sqlite.On` names; see [A second database](../guide/database.md#a-second-database) |
 
 - **`SlowQuery`'s line** is written on the logger of the request (`bites.Logger` of the statement's context) with `where` (the declaration), `verb`, `duration`, `rows`, `args` (how many), `threshold`, the `code` of an error (SQLite's extended result code) and never its text, and never an argument. A statement not declared with `sqlite` says so in the line.
 - **`Log`** nil writes the slow statements on the request's logger and nothing else. A logger given here receives the slow statements and also every statement as a Debug line.
@@ -873,6 +965,14 @@ func Open(t testing.TB) *sqlite.Pool
 ```
 
 Open, in `github.com/nevindra/bites/modules/sqlite/sqlitetest`, makes a pool on a new database file in `t.TempDir()`, so tests that each `Open` run side by side and never meet one another's tables, and closes it when the test ends (the testing package removes the folder). No variable names a database and nothing is skipped. Its Options are `sqlite.Options{}` with a `BusyTimeout` of **1 second**, so a test that waits on a lock it holds itself fails in a second, not five. It has no tables: give it the app's with [`sqlitetest.Migrate`](#sqlitetestmigrate). A file that cannot be made fails the test.
+
+### `sqlitetest.OpenDatabase`
+
+```go
+func OpenDatabase(t testing.TB, db *sqlite.Database) *sqlite.Pool
+```
+
+OpenDatabase is [`sqlitetest.Open`](#sqlitetestopen) for the pool of a database other than the default: the pool has `Options.Database` set to `db`, so `sqlitetest.Check` on it prepares the declarations bound to `db` with [`sqlite.On`](#sqliteon) and a declaration of another database run on it is an error. Each call makes a file of its own, which stands in for the second database. A nil `db` is the default database, which is what `Open` makes. A pool of sqlitetest is not counted when `Pool.Check` refuses two pools for one database. Give `Check` the pool, not a transaction of it: a transaction does not say which database it is of, so it is checked as the default's.
 
 ### `sqlitetest.Migrate`
 

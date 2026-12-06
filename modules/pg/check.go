@@ -16,15 +16,22 @@ import (
 
 // checkDecls prepares every declared query, statement, feed, page and table against the database
 // db reaches, and returns one error listing every one that does not fit, each with the line that
-// declared it, or nil when all fit (the words of Pool.Check). Pool.Check and pgtest.Check are its
+// declared it, or nil when all fit (the words of Pool.Check). Only the declarations of the database
+// db reaches are prepared (see Database). Pool.Check and pgtest.Check are its
 // two callers. Each declaration is prepared in a transaction (a savepoint when db is one) that is
 // rolled back.
 func checkDecls(ctx context.Context, db DB) error {
 	if db == nil {
 		return errors.New("pg: checking the declarations: the DB is nil: give the pool")
 	}
+	mine, _ := databaseOf(db) // a DB that does not say is the default database's
 	registry.mu.Lock()
-	list := append([]declared(nil), registry.list...)
+	var list []declared
+	for _, d := range registry.list {
+		if d.forDatabase() == mine {
+			list = append(list, d)
+		}
+	}
 	registry.mu.Unlock()
 	var problems []string
 	broken := 0
@@ -262,6 +269,13 @@ func failed(p pgtype.ScanPlan) bool {
 }
 
 func init() {
+	checkhook.Isolate = func(pool any) {
+		if p, ok := pool.(*Pool); ok {
+			pools.mu.Lock()
+			p.test = true
+			pools.mu.Unlock()
+		}
+	}
 	checkhook.Decls = func(ctx context.Context, db any) error {
 		d, ok := db.(DB)
 		if !ok {

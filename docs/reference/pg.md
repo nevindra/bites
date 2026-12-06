@@ -69,7 +69,7 @@ DB is where a statement runs: a [`*pg.Pool`](#pgpool), a `pgx.Tx` or a `*pgx.Con
 ### `pg.NewQuery`
 
 ```go
-func NewQuery[T any](sql string) *Query[T]
+func NewQuery[T any](sql string, opts ...DeclOption) *Query[T]
 ```
 
 NewQuery declares a statement whose rows fill `T`. It is called at package level (`var findUser = pg.NewQuery[User](...)`), so [`Pool.Check`](#pgpoolcheck) prepares it before the first request; a declaration inside a function works and is checked by the next `Check`. It records the file and line it was called from, which every error of the statement begins with (`users.go:12 pg.NewQuery[app.User] (SELECT id, email ...)`).
@@ -103,7 +103,7 @@ One runs the statement and returns its one row. No row is an error that `errors.
 ### `pg.NewStatement`
 
 ```go
-func NewStatement(sql string) *Statement
+func NewStatement(sql string, opts ...DeclOption) *Statement
 ```
 
 NewStatement declares a statement that answers no rows (`DELETE`, `UPDATE` or `INSERT` without `RETURNING`, a `CALL`), at package level as `NewQuery` is. A statement that answers rows is a `NewQuery`, and the pool's `Check` says so. It panics, naming the line, for empty SQL and an unterminated literal, quoted name, comment or dollar-quoted string.
@@ -135,7 +135,7 @@ ExecOne runs a statement that must change exactly one row, a `DELETE` or an `UPD
 ### `pg.NewTable`
 
 ```go
-func NewTable[T any](name string) *Table[T]
+func NewTable[T any](name string, opts ...DeclOption) *Table[T]
 ```
 
 NewTable declares the table `name` (a lower-case name, or `schema.name`), which rows of `T` are written to, at package level so the pool's `Check` prepares its insert and update and reads its columns. Every exported field of `T` is a column, named as in a query.
@@ -465,7 +465,7 @@ Desc orders by the columns, descending: `pg.Desc("created_at", "id")` is newest 
 ### `pg.NewFeed`
 
 ```go
-func NewFeed[T any](sql string, order Order) *Feed[T]
+func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T]
 ```
 
 NewFeed declares a query read a page at a time after a cursor, at package level so the pool's `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`; `pg` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which Postgres flattens, so an index whose columns end with the order's serves each page in what the first costs. It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
@@ -530,7 +530,7 @@ PageQuery is the paging of a list read by offset, as the query parameters a clie
 ### `pg.NewPage`
 
 ```go
-func NewPage[T any](sql string, order Order) *Page[T]
+func NewPage[T any](sql string, order Order, opts ...DeclOption) *Page[T]
 ```
 
 NewPage declares a query read in pages by offset with its total, at package level. The SQL is the query without `ORDER BY`, `LIMIT` or `OFFSET`; `pg` wraps it as `SELECT q.*, count(*) OVER () AS bites_total FROM (sql) AS q ORDER BY ... LIMIT $n OFFSET $m`, so the total and the page come from one statement and cannot disagree. Counting reads every row the query matches. It panics as `NewFeed` does.
@@ -597,7 +597,7 @@ Sort is the sort a client chose for a list of the spec `P`, `name` for ascending
 ### `pg.NewSortedFeed`
 
 ```go
-func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P]
+func NewSortedFeed[T any, P SortSpec](sql string, opts ...DeclOption) *SortedFeed[T, P]
 ```
 
 NewSortedFeed declares a [Feed](#pgfeed) whose order the client chooses among the columns the spec `P` lists, at package level so the pool's `Check` prepares every sort before the first request:
@@ -640,7 +640,7 @@ Fetch is [`Feed.Fetch`](#pgfeedfetch) in the order `sort` names. An empty sort i
 ### `pg.NewSortedPage`
 
 ```go
-func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P]
+func NewSortedPage[T any, P SortSpec](sql string, opts ...DeclOption) *SortedPage[T, P]
 ```
 
 NewSortedPage declares a [Page](#pgpage) whose order the client chooses among the columns the spec lists. The spec, the values (`name`, `-name`), the `pg.Sort` field with its `default` tag, an index for each sort and the panics are those of [`NewSortedFeed`](#pgnewsortedfeed).
@@ -664,7 +664,7 @@ Fetch is [`Page.Fetch`](#pgpagefetch) in the order `sort` names; an empty or unl
 ### `pg.NewKeyed`
 
 ```go
-func NewKeyed[K comparable, T any](sql string, key string) *Keyed[K, T]
+func NewKeyed[K comparable, T any](sql string, key string, opts ...DeclOption) *Keyed[K, T]
 ```
 
 NewKeyed declares a statement that reads the rows of many keys at once, at package level so the pool's `Check` prepares it: the lines of every order of a page, the author of every post. A list and the rows each item holds are then two statements, never one for the list and one more for each item (the N+1, which [`pgtest.Statements`](#pgteststatements) shows in a test):
@@ -710,6 +710,46 @@ Open makes the [`Pool`](#pgpool) for `url` with the limits of `o`. It opens no c
 
 It panics, naming the line, for what cannot be a setting: a negative `MaxConns` (`Options.MaxConns is -1, which is not a number of connections: leave it 0 for the default ...`), and a nil Observer in `Observers` (`Options.Observers[1] is nil: give the function that is told of each statement, or leave it out`). A Pool that is not given to `app.Manage` is closed with `Close`.
 
+### `pg.NewDatabase`
+
+```go
+func NewDatabase(name string) *Database
+```
+
+NewDatabase declares a database an app reaches besides its default, at package level (`var Analytics = pg.NewDatabase("analytics")`). The name is for messages and does not reach the server: the URL given to [`pg.Open`](#pgopen) says where the database is. It panics, naming the line, for an empty name, a name with a space, quote or control character (`the name is empty or holds a space, quote or control character`) and a name another call took (`the name is taken, first at analytics.go:9`). See [A second database](../guide/database.md#a-second-database).
+
+### `pg.Database`
+
+```go
+type Database struct { /* unexported */ }
+```
+
+Database is the handle of a database, compared by identity: give the one value to every [`pg.On`](#pgon) and to [`Options.Database`](#pgoptions). A declaration with no `pg.On` and a pool opened with a nil `Options.Database` are the default database, the app's one. Each pool's `Check` prepares only the declarations of its database; a declaration whose database has no pool is refused, and so are two pools of one database. The zero Database is not usable.
+
+### `pg.Database.Name`
+
+```go
+func (d *Database) Name() string
+```
+
+Name is the name `NewDatabase` was given, and `"default"` for a nil Database.
+
+### `pg.On`
+
+```go
+func On(db *Database) DeclOption
+```
+
+On binds a declaration to a database other than the default. It is the one option of `NewQuery`, `NewStatement`, `NewTable`, `NewFeed`, `NewPage`, `NewKeyed`, `NewSortedFeed` and `NewSortedPage` (`pg.NewQuery[Visit](sql, pg.On(Analytics))`). It panics, naming the line, for a nil Database (leave the option out for the default) and a constructor panics for two `On`. A declaration run on a pool of another database is an error naming the declaration and both databases (`users.go:12 pg.NewQuery[app.Visit] (SELECT ...) is declared for the database "analytics" and was run on a pool of the default database`). The check is a type switch and a pointer compare: it allocates nothing.
+
+### `pg.DeclOption`
+
+```go
+type DeclOption struct { /* unexported */ }
+```
+
+DeclOption is what a declaration constructor takes after its arguments. Make one with [`pg.On`](#pgon); the zero DeclOption is a panic.
+
 ### `pg.Pool`
 
 ```go
@@ -751,6 +791,8 @@ An order is served by a valid btree index of its table whose key columns hold th
 
 It is a finding, not a refusal at start: [`pgtest.Check`](#pgtestcheck) runs it, so `go test` fails on a feed with no index, and the generated application's `check` command lists it before a deploy, while [`Pool.Check`](#pgpoolcheck) does not, so an app that lacks an index still starts. A nil `db` is an error saying to give the pool.
 
+**Databases.** It prepares only the declarations of its own database (`Options.Database`; nil is the default). It refuses, naming the line of each, a declaration whose database has no pool opened (`database "analytics" ... no pool is open for it`), and a second checked pool of one database (`two pools are open for the database "analytics"`); pools of [`pgtest`](#pgtestopendatabase) are not counted for the second. See [A second database](../guide/database.md#a-second-database).
+
 ### `pg.Pool.Ready`
 
 ```go
@@ -777,6 +819,54 @@ func (p *Pool) Close() error
 
 Close closes the connections once the statements running on them have finished, after which `Ready` is false. The app calls it last, after the drain, so a statement still running at shutdown finishes; calling it again is harmless. It returns nil.
 
+### `pg.Pool.Secondary`
+
+```go
+func (p *Pool) Secondary() *Secondary
+```
+
+Secondary returns what `app.Manage` is given for the pool of a database other than the default (`app.Manage(db, analytics.Secondary())`): the pool is the app's [`Migrator`](./app.md#migrator) only for the default database, and `app.Check` refuses a second Migrator. The Secondary has `Check` (the pool's), `Ready`, `Close` and `Name` (`"pg analytics"`), and no `Migrate`: run the second database's migrations with `Pool.Migrate` before the app starts. It panics, naming the line, on the pool of the default database, which is given to `app.Manage` itself.
+
+### `pg.Secondary`
+
+```go
+type Secondary struct { /* unexported */ }
+```
+
+Secondary is the Component of a second database's pool, made by [`Pool.Secondary`](#pgpoolsecondary).
+
+### `pg.Secondary.Check`
+
+```go
+func (s *Secondary) Check(ctx context.Context) error
+```
+
+Check is [`Pool.Check`](#pgpoolcheck) of the pool, which the app runs in `Manage` order after the migrations.
+
+### `pg.Secondary.Ready`
+
+```go
+func (s *Secondary) Ready() bool
+```
+
+Ready is [`Pool.Ready`](#pgpoolready) of the pool: a flag, true once its `Check` passed and until it is closed.
+
+### `pg.Secondary.Close`
+
+```go
+func (s *Secondary) Close() error
+```
+
+Close is [`Pool.Close`](#pgpoolclose) of the pool, called after the drain.
+
+### `pg.Secondary.Name`
+
+```go
+func (s *Secondary) Name() string
+```
+
+Name is how the log and the errors of the app call the Component: `"pg analytics"` for the database named `analytics`.
+
 ### `pg.Pool.ConnConfig`
 
 ```go
@@ -797,6 +887,7 @@ type Options struct {
 	SlowQuery                time.Duration
 	Log                      *slog.Logger
 	Observers                []Observer
+	Database                 *Database
 }
 ```
 
@@ -804,6 +895,7 @@ Options are the limits of the [`Pool`](#pgpool) `Open` makes and what it reports
 
 - **`SlowQuery`** is how long a statement may take before the pool logs it at Warn; 0 is 500 milliseconds, negative none. The line is written on the logger of the request (`bites.Logger` of the statement's context, so it carries `request_id` and the route) with `where` (the declaration), `verb`, `duration`, `rows`, `args` (how many), `threshold`, the `sqlstate` of an error and never its text, and never an argument. A statement not declared with `pg` says so in the line.
 - **`Log`** is the logger the lines go to. Nil writes the slow statements on the request's logger and nothing else. A logger given here receives the slow statements and also every statement as a Debug line, which its handler shows or drops; Debug lines are written only to a logger given here, because asking the request's logger whether Debug is on would cost an allocation for each statement.
+- **`Database`** is the database the pool reaches, the [`Database`](#pgdatabase) a declaration's `pg.On` names; nil is the default. See [A second database](../guide/database.md#a-second-database).
 - **`Observers`** are told of every statement (see [`pg.Observer`](#pgobserver)), in the order given, after the logging above, which they do not replace: for metrics, OpenTelemetry spans ([`otelpg.Statements`](./otelpg.md#otelpgstatements)) or a log of the application's own. `Open` panics for a nil one, naming its index ([ADR 0116](../adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)).
 
 With `SlowQuery` negative, no `Log` and no `Observers`, no tracer is installed and nothing is paid. Reporting costs one allocation for each statement, the same with the log alone, with `Observers` alone or with both, since they are joined into one function at `Open` ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
@@ -911,6 +1003,14 @@ func Open(t testing.TB) *pg.Pool
 ```
 
 Open, in `github.com/nevindra/bites/modules/pg/pgtest`, makes a pool on a schema of its own in the database `BITES_PG_URL` names, and drops the schema with everything in it when the test ends, so tests that each `Open` run side by side and never meet one another's tables. The pool reaches the schema through its `search_path`, so statements name their tables unqualified as the application's do. The path holds the test's schema alone, so a table the test did not make is an error and never a table of the same name that another run left in `public`; `public` is added only when an extension is installed there, for its types and functions. It has no tables: give it the app's with [`pgtest.Migrate`](#pgtestmigrate). The test is skipped, saying how to run it (`BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://...`), when the variable is not set (a failure when `CI` is set), and fails when the database cannot be reached. It does not run the declaration check, since a fresh schema has no tables yet: `pgtest.Check` does, after `Migrate`.
+
+### `pgtest.OpenDatabase`
+
+```go
+func OpenDatabase(t testing.TB, db *pg.Database) *pg.Pool
+```
+
+OpenDatabase is [`pgtest.Open`](#pgtestopen) for the pool of a database other than the default: the pool has `Options.Database` set to `db`, so `pgtest.Check` on it prepares the declarations bound to `db` with [`pg.On`](#pgon) and a declaration of another database run on it is an error. Each call makes a schema of its own, which stands in for the second database. A nil `db` is the default database, which is what `Open` makes. A pool of pgtest is not counted when `Pool.Check` refuses two pools for one database.
 
 ### `pgtest.Migrate`
 

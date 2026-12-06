@@ -40,7 +40,19 @@ import (
 // that cannot be made fails that statement.
 func Open(t testing.TB) *sqlite.Pool {
 	t.Helper()
-	pool := sqlite.Open(filepath.Join(t.TempDir(), "test.db"), sqlite.Options{BusyTimeout: time.Second})
+	return OpenDatabase(t, nil)
+}
+
+// OpenDatabase is Open for the pool of a database other than the default: the pool has
+// Options.Database set to db, so Check prepares the declarations bound to db with sqlite.On, and a
+// declaration of another database run on it is an error. A nil db is the default database, which is
+// what Open makes. Each call makes a file of its own. A pool of sqlitetest is not counted when
+// Pool.Check refuses two pools for one database. Give Check the pool, not a transaction of it: a
+// transaction does not say which database it is of, so it is checked as the default's.
+func OpenDatabase(t testing.TB, db *sqlite.Database) *sqlite.Pool {
+	t.Helper()
+	pool := sqlite.Open(filepath.Join(t.TempDir(), "test.db"), sqlite.Options{BusyTimeout: time.Second, Database: db})
+	hook.Isolate(pool)
 	t.Cleanup(func() { pool.Close() })
 	if err := pool.QueryRowContext(context.Background(), `SELECT 1`).Err(); err != nil {
 		t.Fatalf("sqlitetest.Open: %v", err)

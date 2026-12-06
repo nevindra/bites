@@ -79,7 +79,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 func (c *Consumer) Ready() bool { return c.connected.Load() }
 
 // A Component is any value with Migrate, Check, Run, Ready or Close methods. The app runs them
-// before the first accept, in the order given, and stops them in reverse after the drain.
+// before any route is served, in the order given, and stops them in reverse after the drain.
 func ExampleApp_Manage() {
 	app := bites.New(bites.Options{})
 	app.Manage(&Pool{}, &Consumer{}) // the pool first: it stops last

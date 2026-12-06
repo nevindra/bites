@@ -111,6 +111,8 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 			"Options.Limits: Limits.SendQueue is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 1 MiB", false},
 		{"a negative SendBudget in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{SendBudget: -1}}) },
 			"Options.Limits: Limits.SendBudget is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 64 MiB", false},
+		{"a negative MaxSocketsPerAddr in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{MaxSocketsPerAddr: -1}}) },
+			"Options.Limits: Limits.MaxSocketsPerAddr is -1, which is not a limit: a limit cannot be switched off, so give a positive number of sockets, or zero for the default of 64", false},
 		{"a negative HeartbeatInterval in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{HeartbeatInterval: -1}}) },
 			"Options.Limits: Limits.HeartbeatInterval is -1ns, which is not a limit: a limit cannot be switched off, so give a positive duration, or zero for the default of 30 s", false},
 		{"a negative MissedPongs in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{MissedPongs: -1}}) },

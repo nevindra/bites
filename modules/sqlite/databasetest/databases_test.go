@@ -1,0 +1,175 @@
+// Package databasetest holds the tests of an app that reaches two database files. Its declarations
+// are linked into this test binary alone, so the pools of the other tests of package sqlite never
+// meet a declaration for a database they have no pool for.
+package databasetest
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/modules/sqlite/sqlitetest"
+)
+
+var Analytics = sqlite.NewDatabase("analytics")
+
+type Account struct {
+	ID    int64
+	Email string
+}
+
+type Visit struct {
+	ID   int64
+	Path string
+}
+
+var (
+	findAccounts = sqlite.NewQuery[Account](`SELECT id, email FROM accounts ORDER BY id`)
+	findVisits   = sqlite.NewQuery[Visit](`SELECT id, path FROM visits ORDER BY id`, sqlite.On(Analytics))
+	visitsTable  = sqlite.NewTable[Visit]("visits", sqlite.On(Analytics))
+)
+
+func migrateBoth(t *testing.T, main, analytics *sqlite.Pool) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := main.ExecContext(ctx, `CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := analytics.ExecContext(ctx, `CREATE TABLE visits (id INTEGER PRIMARY KEY, path TEXT NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTwoDatabasesAreEachPreparedOnTheirOwnPool(t *testing.T) {
+	main, analytics := sqlitetest.Open(t), sqlitetest.OpenDatabase(t, Analytics)
+	migrateBoth(t, main, analytics)
+	sqlitetest.Check(t, main)
+	sqlitetest.Check(t, analytics)
+	ctx := context.Background()
+	if _, err := visitsTable.Insert(ctx, analytics, Visit{ID: 1, Path: "/"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := findVisits.All(ctx, analytics)
+	if err != nil || len(rows) != 1 || rows[0].Path != "/" {
+		t.Fatalf("visits = %v, %v", rows, err)
+	}
+}
+
+func TestADeclarationRunOnThePoolOfAnotherDatabaseIsAnErrorNamingBoth(t *testing.T) {
+	main, analytics := sqlitetest.Open(t), sqlitetest.OpenDatabase(t, Analytics)
+	migrateBoth(t, main, analytics)
+	ctx := context.Background()
+	_, err := findVisits.All(ctx, main)
+	if err == nil || !strings.Contains(err.Error(), `the database "analytics"`) || !strings.Contains(err.Error(), "the default database") || !strings.Contains(err.Error(), "databases_test.go:") {
+		t.Fatalf("Query on the default pool: %v", err)
+	}
+	if _, err := findAccounts.All(ctx, analytics); err == nil || !strings.Contains(err.Error(), "the default database") {
+		t.Fatalf("Query of the default database on the analytics pool: %v", err)
+	}
+	if _, err := visitsTable.Insert(ctx, main, Visit{ID: 2, Path: "/x"}); err == nil || !strings.Contains(err.Error(), `"analytics"`) {
+		t.Fatalf("Table.Insert on the default pool: %v", err)
+	}
+	obs := sqlite.Observe(main, func(context.Context, sqlite.Event) {})
+	if _, err := findVisits.All(ctx, obs); err == nil || !strings.Contains(err.Error(), `"analytics"`) {
+		t.Fatalf("Query on an observed default pool: %v", err)
+	}
+}
+
+func openRaw(t *testing.T, name string, o sqlite.Options) *sqlite.Pool {
+	t.Helper()
+	p := sqlite.Open(filepath.Join(t.TempDir(), name+".db"), o)
+	t.Cleanup(func() { p.Close() })
+	return p
+}
+
+func TestADeclarationWhoseDatabaseHasNoPoolIsRefusedAtCheckNamingItsLineAndTheDatabase(t *testing.T) {
+	main := openRaw(t, "main", sqlite.Options{})
+	if _, err := main.ExecContext(context.Background(), `CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	err := main.Check(context.Background())
+	if err == nil {
+		t.Fatal("Check passed with no pool for the analytics database")
+	}
+	for _, want := range []string{`the database "analytics"`, "databases_test.go:", "no pool is open for it", "Options{Database"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal lacks %q:\n%v", want, err)
+		}
+	}
+}
+
+func TestTwoPoolsForOneDatabaseAreRefusedAtCheck(t *testing.T) {
+	main := openRaw(t, "main", sqlite.Options{})
+	analytics := openRaw(t, "a1", sqlite.Options{Database: Analytics})
+	twin := openRaw(t, "a2", sqlite.Options{Database: Analytics})
+	ctx := context.Background()
+	migrateBoth(t, main, analytics)
+	if _, err := twin.ExecContext(ctx, `CREATE TABLE visits (id INTEGER PRIMARY KEY, path TEXT NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]*sqlite.Pool{"main": main, "first analytics": analytics} {
+		if err := p.Check(ctx); err != nil {
+			t.Fatalf("Check of the %s pool: %v", name, err)
+		}
+	}
+	err := twin.Check(ctx)
+	if err == nil || !strings.Contains(err.Error(), `two pools are open for the database "analytics"`) {
+		t.Fatalf("Check of the second analytics pool: %v", err)
+	}
+}
+
+func TestAPoolOfASecondDatabaseIsManagedAsASecondaryThatHasNoMigrate(t *testing.T) {
+	main := openRaw(t, "main", sqlite.Options{})
+	analytics := openRaw(t, "a", sqlite.Options{Database: Analytics})
+	migrateBoth(t, main, analytics)
+	ctx := context.Background()
+	s := analytics.Secondary()
+	if _, ok := any(s).(bites.Migrator); ok {
+		t.Fatal("a Secondary is a Migrator, so app.Manage would refuse it as a second one")
+	}
+	if err := main.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Check(ctx); err != nil || !s.Ready() || s.Name() != "sqlite analytics" {
+		t.Fatalf("Check %v, Ready %v, Name %q", err, s.Ready(), s.Name())
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil || !strings.Contains(r.(error).Error(), "databases_test.go:") {
+				t.Fatalf("Secondary on the default pool panicked with %v", r)
+			}
+		}()
+		main.Secondary()
+	}()
+	if err := s.Close(); err != nil || s.Ready() {
+		t.Fatalf("Close %v, Ready %v", err, s.Ready())
+	}
+}
+
+func TestADatabaseNeedsAUniqueNameAndAnOptionNeedsADatabase(t *testing.T) {
+	for name, fn := range map[string]func(){
+		"a taken name":      func() { sqlite.NewDatabase("analytics") },
+		"an empty name":     func() { sqlite.NewDatabase("") },
+		"a name with space": func() { sqlite.NewDatabase("my db") },
+		"On(nil)":           func() { sqlite.On(nil) },
+		"two On":            func() { sqlite.NewQuery[int64](`SELECT 1`, sqlite.On(Analytics), sqlite.On(Analytics)) },
+		"the zero option":   func() { sqlite.NewQuery[int64](`SELECT 1`, sqlite.DeclOption{}) },
+	} {
+		func() {
+			defer func() {
+				r := recover()
+				err, ok := r.(error)
+				if !ok || !strings.Contains(err.Error(), "databases_test.go:") {
+					t.Errorf("%s: panicked with %v, which does not name the line", name, r)
+				}
+			}()
+			fn()
+		}()
+	}
+	if (*sqlite.Database)(nil).Name() != "default" || Analytics.Name() != "analytics" {
+		t.Error("Name of the default and of analytics")
+	}
+}

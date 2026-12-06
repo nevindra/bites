@@ -20,3 +20,11 @@ func TestATextEventPutsEachLineOfTheTextInItsOwnDataField(t *testing.T) {
 		}
 	}
 }
+
+// A field of Socket is a field of every idle WebSocket (ADR 0003): Slot, the app's count of the
+// client address (ADR 0037), lands in the padding after Bin, so the struct did not grow.
+func TestTheSlotOfASocketAddsNoBytesToAnIdleWebSocket(t *testing.T) {
+	if got, want := unsafe.Sizeof(Socket{}), uintptr(32); got != want {
+		t.Fatalf("sizeof(Socket) = %d, want %d: a new field costs every idle socket", got, want)
+	}
+}

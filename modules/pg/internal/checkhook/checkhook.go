@@ -11,3 +11,7 @@ import "context"
 // package cannot import pg) and returns the error that lists those that do not fit, or nil. It
 // is an error when db is not a pg.DB.
 var Decls func(ctx context.Context, db any) error
+
+// Isolate marks a pool (a *pg.Pool, as any) as a test's: it is not counted when Pool.Check refuses a
+// second pool for one database, so tests that each open a pool run side by side.
+var Isolate func(pool any)

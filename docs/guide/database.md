@@ -575,6 +575,40 @@ order := pgtest.Insert(t, db, orderFactory, func(o *Order) { o.UserID = u.ID }) 
 - `userFactory.Make(...)` builds the row without the database.
 - `userFactory.Insert(ctx, db, ...)` returns the error, for a seed, where there is no test to fail.
 
+## A second database
+
+An app that reads a second database (an analytics replica, another server) declares a handle and binds each declaration to it.
+
+```go
+var Analytics = pg.NewDatabase("analytics")
+
+var visits = pg.NewQuery[Visit](`SELECT id, path FROM visits`, pg.On(Analytics))
+
+func main() {
+	db := pg.Open(cfg.DatabaseURL, pg.Options{})
+	analytics := pg.Open(cfg.AnalyticsURL, pg.Options{Database: Analytics})
+	app := bites.New()
+	app.Manage(db, analytics.Secondary(), migrations)
+}
+```
+
+The pool of the default database is the app's Migrator. The second pool is given as `Secondary()`, which checks, reports ready and closes it but has no `Migrate`. Run its migrations with `analytics.Migrate(ctx, sets...)` before the app starts.
+
+- Each pool's `Check` prepares only the declarations of its own database.
+- A declaration with no `pg.On` belongs to the default database.
+- Every constructor takes `pg.On` last: `NewQuery`, `NewStatement`, `NewTable`, `NewFeed`, `NewPage`, `NewKeyed`, `NewSortedFeed` and `NewSortedPage`.
+
+Mistakes are refused with the line that made them:
+
+| Mistake | When |
+|---|---|
+| a declaration whose database has no pool | `Check`, naming the declaration and the database |
+| two pools opened for one database | `Check`, naming the database |
+| a declaration run on the pool of another database | the call, naming both databases |
+| two `NewDatabase` of one name, `pg.On(nil)`, two `pg.On` in one call | a panic at the call |
+
+In a test, `pgtest.OpenDatabase(t, Analytics)` makes a pool for it on a schema of its own, and `pgtest.Check` on it prepares the declarations bound to it. The `sqlite` module has the same names (`sqlite.NewDatabase`, `sqlite.On`, `Options.Database`, `Secondary`, `sqlitetest.OpenDatabase`), with one difference: a SQLite transaction does not say which pool began it, so a call in one is not held to its pool.
+
 ## Seeing the statements
 
 A statement that takes longer than **500 ms** is a Warn line with no code of yours. The pool reports it on the request's logger, so it carries the `request_id` and the route:

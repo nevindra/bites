@@ -37,6 +37,7 @@ field OffsetPage.Offset int
 field OffsetPage.Total int64
 field Options.AcquireTimeout time.Duration
 field Options.ConnectTimeout time.Duration
+field Options.Database *Database
 field Options.IdleInTransactionTimeout time.Duration
 field Options.Log *slog.Logger
 field Options.MaxConns int32
@@ -84,16 +85,18 @@ func Asc(columns ...string) Order
 func CheckIndexes(ctx context.Context, db DB) error
 func Desc(columns ...string) Order
 func Describe(ctx context.Context, db DB, sql string) (Description, error)
+func NewDatabase(name string) *Database
 func NewFactory[T any](table *Table[T], build func(n int) T) *Factory[T]
-func NewFeed[T any](sql string, order Order) *Feed[T]
-func NewKeyed[K comparable, T any](sql string, key string) *Keyed[K, T]
-func NewPage[T any](sql string, order Order) *Page[T]
-func NewQuery[T any](sql string) *Query[T]
-func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P]
-func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P]
-func NewStatement(sql string) *Statement
-func NewTable[T any](name string) *Table[T]
+func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T]
+func NewKeyed[K comparable, T any](sql string, key string, opts ...DeclOption) *Keyed[K, T]
+func NewPage[T any](sql string, order Order, opts ...DeclOption) *Page[T]
+func NewQuery[T any](sql string, opts ...DeclOption) *Query[T]
+func NewSortedFeed[T any, P SortSpec](sql string, opts ...DeclOption) *SortedFeed[T, P]
+func NewSortedPage[T any, P SortSpec](sql string, opts ...DeclOption) *SortedPage[T, P]
+func NewStatement(sql string, opts ...DeclOption) *Statement
+func NewTable[T any](name string, opts ...DeclOption) *Table[T]
 func Observe(db DB, fn Observer) DB
+func On(db *Database) DeclOption
 func Open(url bites.Secret, o Options) *Pool
 func ReadSchema(ctx context.Context, db DB) (Schema, error)
 func Seed(ctx context.Context, db DB, seeds ...SeedFunc) error
@@ -104,6 +107,7 @@ method DB.Begin func(ctx context.Context) (pgx.Tx, error)
 method DB.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 method DB.Query func(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
+method Database.Name func() string
 method Factory.Insert func(ctx context.Context, db DB, overrides ...func(*T)) (T, error)
 method Factory.Make func(overrides ...func(*T)) T
 method Feed.Fetch func(ctx context.Context, db DB, q FeedQuery, args ...any) (FeedPage[T], error)
@@ -119,8 +123,13 @@ method Pool.Migrate func(ctx context.Context, sets ...migrate.Set) error
 method Pool.Query func(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 method Pool.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Pool.Ready func() bool
+method Pool.Secondary func() *Secondary
 method Query.All func(ctx context.Context, db DB, args ...any) ([]T, error)
 method Query.One func(ctx context.Context, db DB, args ...any) (T, error)
+method Secondary.Check func(ctx context.Context) error
+method Secondary.Close func() error
+method Secondary.Name func() string
+method Secondary.Ready func() bool
 method Sort.Values func() []Sort[P]
 method SortSpec.SortBy func() SortBy
 method SortedFeed.Fetch func(ctx context.Context, db DB, sort Sort[P], q FeedQuery, args ...any) (FeedPage[T], error)
@@ -134,6 +143,8 @@ type ConstraintError struct
 type ConstraintKind string
 type Cursor string
 type DB interface
+type Database struct
+type DeclOption struct
 type DescribedColumn struct
 type Description struct
 type Event struct
@@ -158,6 +169,7 @@ type SchemaForeignKey struct
 type SchemaIndex struct
 type SchemaTable struct
 type SchemaUnique struct
+type Secondary struct
 type SeedFunc func(ctx context.Context, tx DB) error
 type SortBy struct
 type SortSpec interface

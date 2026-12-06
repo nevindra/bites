@@ -1,0 +1,58 @@
+[
+  {
+    "plant": "ChargeGuard",
+    "test": {
+      "dir": ".",
+      "run": "TestAFrameThatWouldPassSendBudgetClosesTheSenderWhenItHoldsTheMost"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/ws.go",
+        "find": "\t\tif cur+n > max {\n\t\t\treturn false",
+        "replace": "\t\tif false {\n\t\t\treturn false"
+      }
+    ]
+  },
+  {
+    "plant": "CloseLargest",
+    "test": {
+      "dir": ".",
+      "run": "TestAFrameThatWouldPassSendBudgetClosesTheSocketHoldingTheMostAndTheHonestSendersFrameGoesThrough"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/ws.go",
+        "find": "if v := w.c.srv.largestSocket(w, own); v != nil {",
+        "replace": "if v := w.c.srv.largestSocket(w, own+1<<62); v != nil {"
+      }
+    ]
+  },
+  {
+    "plant": "RetryAfterClose",
+    "test": {
+      "dir": ".",
+      "run": "TestAFrameThatWouldPassSendBudgetClosesTheSocketHoldingTheMostAndTheHonestSendersFrameGoesThrough"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/ws.go",
+        "find": "\t\t\treturn w.send(frame, true)\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "AddrGuard",
+    "test": {
+      "dir": ".",
+      "run": "TestAnUpgradeThatWouldPassMaxSocketsPerAddrIsA429NamingTheLimitAndAnEndedSocketFreesItsPlace"
+    },
+    "edits": [
+      {
+        "file": "websocket.go",
+        "find": "if s := &c.slots[i-1]; s.n < max {",
+        "replace": "if s := &c.slots[i-1]; s.n < max || true {"
+      }
+    ]
+  }
+]

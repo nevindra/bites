@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -57,6 +58,12 @@ type Options struct {
 	// SlowQuery and Log, which they do not replace: for metrics, spans (modules/otelpg) or a log of
 	// your own (ADR 0099). Nil or empty adds nothing. A nil Observer in it is refused by Open.
 	Observers []Observer
+	// Database is the database this pool reaches, the Database a declaration's pg.On names. Nil is
+	// the default database, which the declarations with no pg.On belong to. Check prepares only the
+	// declarations of this pool's database, refuses a declaration whose database has no pool, and
+	// refuses a second pool for one database. The default database's pool is the app's Migrator,
+	// given to app.Manage itself; the pool of another database is given as Pool.Secondary.
+	Database *Database
 }
 
 // Pool is the database of an application: a pg.DB that opens its connections as the statements
@@ -80,6 +87,10 @@ type Pool struct {
 	inUse   atomic.Int32 // connections taken, or being taken, through conn: counted here because pgxpool.Stat allocates on every statement
 	ready   atomic.Bool
 	closed  atomic.Bool
+
+	database *Database // the database it reaches; nil is the default
+	test     bool      // opened by pgtest: not counted for the refusal of two pools of one database
+	checked  bool      // its Check passed; held by pools.mu
 }
 
 var (
@@ -100,9 +111,18 @@ var (
 // or wrap a string with bites.NewSecret.
 //
 // Open panics, naming the line, for what cannot be a setting: a negative MaxConns, and a nil
-// Observer in Observers. A Pool that is never given to app.Manage is closed with Close.
+// Observer in Observers. A Pool reaches one database, Options.Database, which is the default
+// database when nil; see Database for an app with a second. A Pool that is never given to app.Manage is closed with Close.
 func Open(url bites.Secret, o Options) *Pool {
-	where := callerWhere()
+	p := openPool(url, o, callerWhere())
+	p.database = o.Database
+	pools.mu.Lock()
+	pools.live = append(pools.live, p)
+	pools.mu.Unlock()
+	return p
+}
+
+func openPool(url bites.Secret, o Options, where string) *Pool {
 	if o.MaxConns < 0 {
 		panic(fmt.Errorf("%s: pg.Open: Options.MaxConns is %d, which is not a number of connections: leave it 0 for the default (10), or give the most the database may serve this app", where, o.MaxConns))
 	}
@@ -196,6 +216,11 @@ func setParam(cfg *pgxpool.Config, name string, opt, def time.Duration) {
 // rolled back. A declaration made after Check ran is usable, and is checked by the next Check; a
 // test runs it with pgtest.Check. Check does not hold a Feed to an index (CheckIndexes does, in
 // pgtest.Check and before a deploy), so a missing index never stops the app from starting.
+//
+// It prepares only the declarations of the pool's database (Options.Database). It refuses, naming
+// the line, a declaration whose database has no pool opened, and a second checked pool of one
+// database (pools opened by pgtest are not counted, so tests that each make a pool run side by
+// side).
 func (p *Pool) Check(ctx context.Context) error {
 	if p == nil || (p.pool == nil && p.err == nil) {
 		return errors.New("pg: the Pool is the zero value: make one with pg.Open")
@@ -204,9 +229,15 @@ func (p *Pool) Check(ctx context.Context) error {
 		return err
 	}
 	p.warnMaxConns(ctx)
+	if err := p.refuseDatabases(); err != nil {
+		return err
+	}
 	if err := checkDecls(ctx, p); err != nil {
 		return err
 	}
+	pools.mu.Lock()
+	p.checked = true
+	pools.mu.Unlock()
 	p.ready.Store(!p.closed.Load())
 	return nil
 }
@@ -289,6 +320,9 @@ func poolerHint(err error) string {
 func (p *Pool) Close() error {
 	p.closed.Store(true)
 	p.ready.Store(false)
+	pools.mu.Lock()
+	pools.live = slices.DeleteFunc(pools.live, func(o *Pool) bool { return o == p })
+	pools.mu.Unlock()
 	if p.pool != nil {
 		p.pool.Close()
 	}

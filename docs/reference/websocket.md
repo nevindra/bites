@@ -170,7 +170,7 @@ ErrSocketClosed is what a Socket returns once its connection is closed or closin
 var ErrSendQueueFull = engine.ErrWSQueueFull
 ```
 
-ErrSendQueueFull is what `Send` returns when the message would overflow the socket's send queue (`Limits.SendQueue`, 1 MiB) or the app's (`Limits.SendBudget`, 64 MiB); the socket is closed, with `ClosePolicyViolation` (1008) for its own queue and [`CloseTryAgainLater`](#closetryagainlater) (1013) for the app's budget ([ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md)). Test with `errors.Is(err, bites.ErrSendQueueFull)`.
+ErrSendQueueFull is what `Send` returns when the message would overflow the socket's send queue (`Limits.SendQueue`, 1 MiB) or the app's (`Limits.SendBudget`, 64 MiB) while the sender holds the largest queue, or still does not fit after the largest was closed; the sender is closed, with `ClosePolicyViolation` (1008) for its own queue and [`CloseTryAgainLater`](#closetryagainlater) (1013) for the app's budget ([ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md)). Test with `errors.Is(err, bites.ErrSendQueueFull)`.
 
 ## Receiving
 

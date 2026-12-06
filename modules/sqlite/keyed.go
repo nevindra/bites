@@ -47,9 +47,11 @@ type Keyed[K comparable, T any] struct {
 // of each key (the author of every post: FROM users WHERE id IN (SELECT value FROM
 // json_each($1)), key "id"). NewKeyed panics, naming the line, for what NewQuery panics for, SQL
 // that does not read json_each($1), a T that is one value, a key T has no field for, and a key
-// field that is not of type K or may be NULL.
-func NewKeyed[K comparable, T any](sql string, key string) *Keyed[K, T] {
-	q := &Keyed[K, T]{decl: newDecl("sqlite.NewKeyed["+typeName[K]()+", "+typeName[T]()+"]", sql)}
+// field that is not of type K or may be NULL. The option sqlite.On binds it to a database other
+// than the default (see Database).
+func NewKeyed[K comparable, T any](sql string, key string, opts ...DeclOption) *Keyed[K, T] {
+	kind := "sqlite.NewKeyed[" + typeName[K]() + ", " + typeName[T]() + "]"
+	q := &Keyed[K, T]{decl: newDecl(kind, sql, databaseOpt(kind, opts))}
 	q.rt = rowTypeFor[T](q.where)
 	if !q.facts.jsonEach {
 		panic(fmt.Errorf("%s: the SQL does not read json_each($1): Load binds the keys as one JSON array, so read the rows of every key with WHERE %s IN (SELECT value FROM json_each($1))", q.where, key))

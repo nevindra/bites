@@ -310,7 +310,7 @@ func newChatApp() *bites.App {
 
 ## Services that live as long as the app
 
-A database pool, a queue consumer, a scheduler or a registry entry lives exactly as long as the app. Give it to [`app.Manage`](../reference/app.md#appmanage). The app migrates, checks and runs it before the first accept, and stops it after the drain.
+A database pool, a queue consumer, a scheduler or a registry entry lives exactly as long as the app. Give it to [`app.Manage`](../reference/app.md#appmanage). The app migrates, checks and runs it before any route is served, and stops it after the drain.
 
 A Component is any value with one or more of these methods: `Run(ctx) error`, `Check(ctx) error`, `Ready() bool`, `Migrate`, `Migrations` and `Close() error`. The app finds them by assertion, so there is nothing to wrap and nothing to name. You write no ordering around `ListenAndServe`.
 
@@ -340,7 +340,7 @@ func newOrdersApp(pool *Pool, queue *Consumer) *bites.App {
 	return app
 }
 ```
-- **`Migrate`, then `Check`, then `Run`** happen once the address is bound and before the first connection is accepted, in the order you gave the Components to `Manage`. An address in use is returned before any Component starts. A connection that arrives meanwhile waits in the kernel's backlog and is answered after the last `Run` has started, so give a slow starter a start-up probe in your platform.
+- **`Migrate`, then `Check`, then `Run`** happen once the address is bound, in the order you gave the Components to `Manage`. An address in use is returned before any Component starts. Meanwhile the app answers only the health paths, and every route is a 503 until the last `Run` has started (see [health](#health-readiness-and-the-shutdown-delay)).
 - **`Run` blocks until its `ctx` ends**, on a goroutine of its own. The `ctx` is the Component's life, cancelled when the drain is over. A `Run` that returns before that, with an error or nil, stops the app, and `ListenAndServe` returns the error naming the Component.
 - **A `Check` that fails stops what started, in reverse.** `ListenAndServe` returns the error naming the Component, and `errors.Is` and `errors.As` see the cause. The app never serves without a Component it was written to have.
 - **`Ready` is the AND of the Components'.** `/readyz` is 503 while one returns false, and from the moment the drain starts. It is called on every probe, so it reads a flag and does no I/O.
@@ -466,7 +466,7 @@ func newProbed() *bites.App {
 - Both are answered before app middleware, so an auth middleware does not refuse a probe and a rate limiter does not count one.
 - Both are not in the API document, not in the access log and not in the metrics.
 - A route registered at a health path is refused by `Check`, naming both.
-- While a Component starts (a migration, a cache warm-up), the app accepts no request, so `/livez` does not answer either. Give the orchestrator a `startupProbe` on `/livez` that outlasts the longest migration, or a liveness probe kills the pod in a loop.
+- While a Component starts (a migration, a cache warm-up), the app already accepts connections: `/livez` is 200, `/readyz` is a 503 problem+json naming the Component still starting, and every other request is a 503 problem+json with `Retry-After: 1`. No route runs before the last Component has started. A `startupProbe` is not needed for a slow migration; a failed start stops the app as before.
 
 ```http
 GET /readyz HTTP/1.1
@@ -635,6 +635,7 @@ func newProxiedApp() *bites.App {
 Two more things follow:
 
 - A [WebSocket](./websockets.md#choosing-which-sites-may-open-a-socket) compares the `Origin` to the request's `Host`, and to the forwarded host when `ForwardedHost` is set. It never infers the scheme of the connection, so a TLS-terminating balancer that forwards or rewrites the host works without listing your own origin.
+- The cap on [WebSockets per client address](./websockets.md#limits-slow-readers-and-heartbeats) counts `Request.ClientAddr`. Without `TrustedProxies` every client behind the balancer is the balancer's address and shares one cap of **64**, so list the balancer.
 - A balancer's idle timeout should be shorter than the app's `IdleTimeout` (**60 seconds**), so the balancer closes first ([limits](./limits.md#timeouts)).
 
 ## Serving only your own hosts

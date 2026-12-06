@@ -557,6 +557,10 @@ _Avoid_: migration group, schema (for the set), plan
 A statement of the `pg` module made once at package level, `pg.NewQuery[T]`, `pg.NewStatement`, `pg.NewTable[T]`, `pg.NewFeed[T]`, `pg.NewPage[T]`, their sorted forms or `pg.NewKeyed[K, T]`, recording the line that made it, which `pg.Pool.Check` prepares against the database and every error of the statement names.
 _Avoid_: raw query, inline SQL, ORM, model, repository (for the declaration), query builder
 
+**Database (a handle)**:
+A `pg.Database` made by `pg.NewDatabase("analytics")` (and `sqlite.NewDatabase`): the name of a database an app reaches besides its default one. A Declaration is bound to it with `pg.On(db)`, a pool is opened for it with `pg.Options{Database: db}`, and each pool's Check prepares only the Declarations of its own database. A Declaration with no `On` belongs to the default database. Not the database server or a schema, which the URL names.
+_Avoid_: connection name, data source, tenant
+
 **Check (of declarations)**:
 `pg.Pool.Check`: every Declaration prepared against the live database (Postgres's parse and describe, nothing read or written) and held to its Go type, with one error listing each that does not fit; the app runs it when it starts the `pg.Pool` given to `app.Manage`, and a test runs `pgtest.Check`.
 _Avoid_: schema validation, introspection, dry run

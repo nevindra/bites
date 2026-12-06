@@ -602,7 +602,8 @@ Everything a client sends and everything queued for it is bounded. A socket that
 - A message not finished within the message timeout closes with `ClosePolicyViolation` (1008).
 - The memory all sockets hold for messages being assembled is one app-wide budget. A socket that would pass it closes with `CloseTryAgainLater` (1013).
 - **A socket's send queue is bounded, 1 MiB by default.** `Send` and `Publish` never block. A message that would overflow the queue makes `Send` return [`ErrSendQueueFull`](../reference/websocket.md#errsendqueuefull) and closes the socket with `ClosePolicyViolation`.
-- The bytes queued on all sockets together are bounded too (**64 MiB**). A socket that would pass that closes with `CloseTryAgainLater`. A reader that falls behind loses its connection and does not grow the server's memory.
+- The bytes queued on all sockets together are bounded too (**64 MiB**). A frame that would pass that closes the socket holding the largest queue with `CloseTryAgainLater`, and the frame is tried again once. A reader that falls behind loses its connection and does not grow the server's memory, and the sockets that keep up are not the ones closed.
+- **One client address may hold 64 open sockets** (`Limits.MaxSocketsPerAddr`). The upgrade past it is a 429 problem+json naming the limit. The address is [`Request.ClientAddr`](../reference/middleware.md#requestclientaddr), so set `Options.TrustedProxies` behind a proxy, or every client counts as the proxy. An IPv6 address counts as its /64. The count is of one instance. To raise it, set `Options.Limits.MaxSocketsPerAddr`.
 - **The server pings every socket every 30 seconds** and closes it at the second ping in a row that goes unanswered, with `ClosePolicyViolation`. Any pong, solicited or not, counts. All sockets share one timer wheel, so an idle socket holds no timer of its own.
 - A burst of more than 32 pings or pongs closes with `ClosePolicyViolation`.
 

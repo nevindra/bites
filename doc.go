@@ -151,7 +151,7 @@
 //
 // A database pool, a queue consumer or a scheduler is a Component, given to app.Manage in the order
 // it must start: any value with Migrate, Migrations, Check, Run, Ready or Close methods, which the
-// app runs before the first accept and stops, in reverse, after the drain. Every and Cron run a
+// app runs before any route is served and stops, in reverse, after the drain. Every and Cron run a
 // function on a schedule, and Worker runs one until the app stops, each as a Component.
 //
 // # Around the handler

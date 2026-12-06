@@ -133,7 +133,7 @@ func TestServicesStartInRegistrationOrderAndStopInReverse(t *testing.T) {
 	}
 }
 
-func TestAServiceStartRunsAfterTheListenerIsBoundAndBeforeTheFirstConnectionIsAccepted(t *testing.T) {
+func TestAServiceStartRunsAfterTheListenerIsBoundAndANoRouteRunsUntilItHasReturned(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip(err)
@@ -149,9 +149,9 @@ func TestAServiceStartRunsAfterTheListenerIsBoundAndBeforeTheFirstConnectionIsAc
 		}
 		defer c.Close()
 		fmt.Fprint(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
-		c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-		if n, err := c.Read(make([]byte, 1)); err == nil || n != 0 {
-			return errors.New("a connection was answered during Start")
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if line, _ := bufio.NewReader(c).ReadString('\n'); !strings.HasPrefix(line, "HTTP/1.1 503") {
+			return fmt.Errorf("a route was not answered 503 during Start: %q", line)
 		}
 		e.add("probe start")
 		return nil
@@ -167,7 +167,7 @@ func TestAServiceStartRunsAfterTheListenerIsBoundAndBeforeTheFirstConnectionIsAc
 	r.Body.Close()
 }
 
-func TestAConnectionDuringStartIsAnsweredOnlyAfterEveryStartHasReturned(t *testing.T) {
+func TestARouteRequestDuringStartIsA503AndRunsNoHandlerUntilEveryStartHasReturned(t *testing.T) {
 	var e svcEvents
 	release := make(chan struct{})
 	entered := make(chan struct{})
@@ -183,32 +183,22 @@ func TestAConnectionDuringStartIsAnsweredOnlyAfterEveryStartHasReturned(t *testi
 	app.Manage(e.recording("fast"))
 	addr, _ := svcServeTCP(t, app)
 	<-entered
-	answered := make(chan string, 1)
-	go func() {
+	get := func() string {
 		c, err := net.Dial("tcp", addr)
 		if err != nil {
-			answered <- err.Error()
-			return
+			return err.Error()
 		}
 		defer c.Close()
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
 		fmt.Fprint(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
 		line, _ := bufio.NewReader(c).ReadString('\n')
-		answered <- line
-	}()
-	select {
-	case l := <-answered:
-		t.Fatalf("answered during Start: %q", l)
-	case <-time.After(100 * time.Millisecond):
+		return line
+	}
+	if l := get(); !strings.HasPrefix(l, "HTTP/1.1 503") {
+		t.Fatalf("during Start got %q", l)
 	}
 	close(release)
-	select {
-	case l := <-answered:
-		if !strings.HasPrefix(l, "HTTP/1.1 2") {
-			t.Fatalf("got %q", l)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("never answered")
-	}
+	svcEventually(t, "the route to serve", func() bool { return strings.HasPrefix(get(), "HTTP/1.1 2") })
 	if got, want := e.list(), []string{"slow start", "fast start", "handled"}; !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}

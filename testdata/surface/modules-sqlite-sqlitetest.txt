@@ -6,5 +6,6 @@ func Insert[T any](t testing.TB, db sqlite.DB, f *sqlite.Factory[T], overrides .
 func Migrate(t testing.TB, db sqlite.DB, sets ...migrate.Set)
 func Missing[T any](t testing.TB, db sqlite.DB, q *sqlite.Query[T], args ...any)
 func Open(t testing.TB) *sqlite.Pool
+func OpenDatabase(t testing.TB, db *sqlite.Database) *sqlite.Pool
 func Rows[T any](t testing.TB, db sqlite.DB, q *sqlite.Query[T], want int, args ...any)
 func Statements(t testing.TB, db sqlite.DB, want int, fn func(db sqlite.DB))

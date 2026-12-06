@@ -9,6 +9,13 @@ import (
 )
 
 func init() {
+	hook.Isolate = func(pool any) {
+		if p, ok := pool.(*Pool); ok {
+			pools.mu.Lock()
+			p.test = true
+			pools.mu.Unlock()
+		}
+	}
 	hook.Decls = func(ctx context.Context, db any) error {
 		d, ok := db.(DB)
 		if !ok {

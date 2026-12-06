@@ -173,8 +173,15 @@ func (r Request) ClientAddr() netip.Addr {
 		}
 		return peer
 	}
+	return p.forwardedClient(peer, r.headers)
+}
+
+// forwardedClient is the client's address for a request from a trusted peer: what its proxies'
+// header says, read from the header lines as received, or the peer when the header says nothing
+// usable. Request.ClientAddr and a WebSocket's upgrade (which has no Request) share it.
+func (p *proxyPolicy) forwardedClient(peer netip.Addr, headers string) netip.Addr {
 	if !p.list {
-		v, ok := r.lastHeader(p.header)
+		v, ok := lastHeaderIn(headers, p.header)
 		if !ok {
 			return peer
 		}
@@ -184,7 +191,7 @@ func (r Request) ClientAddr() netip.Addr {
 		return peer
 	}
 	last := peer // the nearest address the walk has trusted so far
-	for b := r.headers; len(b) > 0; {
+	for b := headers; len(b) > 0; {
 		var line string
 		line, b = lastLine(b)
 		v, ok := headerLineValue(line, p.header)
@@ -213,6 +220,18 @@ func (r Request) ClientAddr() netip.Addr {
 		}
 	}
 	return last
+}
+
+// lastHeaderIn is the value of the last line of headers named name.
+func lastHeaderIn(headers, name string) (string, bool) {
+	for b := headers; len(b) > 0; {
+		var line string
+		line, b = lastLine(b)
+		if v, ok := headerLineValue(line, name); ok {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 // warnForwarded logs, once for the app, that a request from an untrusted peer carried a header a
@@ -519,16 +538,7 @@ func isHex(c byte) bool {
 }
 
 // lastHeader is the value of the last line of the header called name.
-func (r Request) lastHeader(name string) (string, bool) {
-	for b := r.headers; len(b) > 0; {
-		var line string
-		line, b = lastLine(b)
-		if v, ok := headerLineValue(line, name); ok {
-			return v, true
-		}
-	}
-	return "", false
-}
+func (r Request) lastHeader(name string) (string, bool) { return lastHeaderIn(r.headers, name) }
 
 // lastLine splits the last line off a block of header lines, without its line ending, and
 // returns it with what comes before it.

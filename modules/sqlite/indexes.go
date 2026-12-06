@@ -35,10 +35,11 @@ func CheckIndexes(ctx context.Context, db DB) error {
 	if err := checkDB(db, "checking the indexes"); err != nil {
 		return err
 	}
+	mine, _ := databaseOf(db)
 	registry.mu.Lock()
 	var list []ordered
 	for _, d := range registry.list {
-		if o, ok := d.(ordered); ok {
+		if o, ok := d.(ordered); ok && d.forDatabase() == mine {
 			list = append(list, o)
 		}
 	}

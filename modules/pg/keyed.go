@@ -41,9 +41,11 @@ type Keyed[K comparable, T any] struct {
 // ANY($1), key "id"). Pool.Check prepares the SQL and holds $1 to an array of K's column type, as
 // it holds any declaration's columns to T. NewKeyed panics, naming the line, for what NewQuery
 // panics for, SQL without $1, a T that is one value, a key T has no field for, and a key field
-// that is not of type K or may be NULL.
-func NewKeyed[K comparable, T any](sql string, key string) *Keyed[K, T] {
-	q := &Keyed[K, T]{decl: newDecl("pg.NewKeyed["+typeName[K]()+", "+typeName[T]()+"]", sql)}
+// that is not of type K or may be NULL. The option pg.On binds it to a database other than the
+// default (see Database).
+func NewKeyed[K comparable, T any](sql string, key string, opts ...DeclOption) *Keyed[K, T] {
+	kind := "pg.NewKeyed[" + typeName[K]() + ", " + typeName[T]() + "]"
+	q := &Keyed[K, T]{decl: newDecl(kind, sql, databaseOpt(kind, opts))}
 	q.rt = rowTypeFor[T](q.where)
 	if q.facts.params < 1 {
 		panic(fmt.Errorf("%s: the SQL has no $1: read the rows of every key with WHERE %s = ANY($1), where $1 is the keys Load is given", q.where, key))

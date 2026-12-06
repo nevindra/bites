@@ -135,6 +135,7 @@ field Limits.MaxFields int
 field Limits.MaxFormBytes int
 field Limits.MaxHead int
 field Limits.MaxMessage int
+field Limits.MaxSocketsPerAddr int
 field Limits.MessageTimeout time.Duration
 field Limits.MissedPongs int
 field Limits.ReassemblyBudget int64

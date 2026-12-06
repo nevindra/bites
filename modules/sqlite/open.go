@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/url"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -53,6 +54,13 @@ type Options struct {
 	// SlowQuery and Log, which they do not replace: for metrics, spans or a log of your own. Nil or
 	// empty adds nothing. A nil Observer in it is refused by Open.
 	Observers []Observer
+	// Database is the database file this pool reaches, the Database a declaration's sqlite.On
+	// names. Nil is the default database, which the declarations with no sqlite.On belong to. Check
+	// prepares only the declarations of this pool's database, refuses a declaration whose database
+	// has no pool, and refuses a second pool for one database. The default database's pool is the
+	// app's Migrator, given to app.Manage itself; the pool of another database is given as
+	// Pool.Secondary.
+	Database *Database
 }
 
 // Pool is the database of an application: a sqlite.DB that opens its connections to one SQLite
@@ -79,6 +87,10 @@ type Pool struct {
 	path   string
 	ready  atomic.Bool
 	closed atomic.Bool
+
+	database *Database // the database it reaches; nil is the default
+	test     bool      // opened by sqlitetest: not counted for the refusal of two pools of one database
+	checked  bool      // its Check passed; held by pools.mu
 }
 
 var (
@@ -102,7 +114,15 @@ var (
 // MaxConns, and a nil Observer in Observers. A Pool that is never given to app.Manage is closed
 // with Close.
 func Open(path string, o Options) *Pool {
-	where := callerWhere()
+	p := openPool(path, o, callerWhere())
+	p.database = o.Database
+	pools.mu.Lock()
+	pools.live = append(pools.live, p)
+	pools.mu.Unlock()
+	return p
+}
+
+func openPool(path string, o Options, where string) *Pool {
 	if strings.TrimSpace(path) == "" || path == ":memory:" || strings.HasPrefix(path, "file::memory:") || strings.Contains(path, "mode=memory") {
 		panic(fmt.Errorf("%s: sqlite.Open: %q is an in-memory database, and each connection of the pool would open a database of its own: give the path of a file (\"data/app.db\"); a test uses sqlitetest.Open(t), a fresh file in t.TempDir()", where, path))
 	}
@@ -190,7 +210,10 @@ func dsn(path string, o Options) string {
 // Every table of the database must be STRICT (CREATE TABLE ... STRICT): without it SQLite stores
 // the text 'abc' in an INTEGER column, and a field reads it as an error at run time or as a
 // value of the wrong type. A declaration made after Check ran is usable, and is checked by the
-// next Check; a test runs it with sqlitetest.Check. Check does not hold a Feed to an index
+// next Check; a test runs it with sqlitetest.Check. It prepares only the declarations of the pool's
+// database (Options.Database), refuses, naming the line, a declaration whose database has no pool
+// opened, and refuses a second checked pool of one database (pools opened by sqlitetest are not
+// counted). Check does not hold a Feed to an index
 // (CheckIndexes does, in sqlitetest.Check), so a missing index never stops the app from starting.
 func (p *Pool) Check(ctx context.Context) error {
 	if p == nil || p.db == nil {
@@ -199,9 +222,15 @@ func (p *Pool) Check(ctx context.Context) error {
 	if err := p.ping(ctx); err != nil {
 		return err
 	}
+	if err := p.refuseDatabases(); err != nil {
+		return err
+	}
 	if err := checkDecls(ctx, p); err != nil {
 		return err
 	}
+	pools.mu.Lock()
+	p.checked = true
+	pools.mu.Unlock()
 	p.ready.Store(!p.closed.Load())
 	return nil
 }
@@ -256,6 +285,9 @@ func (p *Pool) ping(ctx context.Context) error {
 func (p *Pool) Close() error {
 	p.closed.Store(true)
 	p.ready.Store(false)
+	pools.mu.Lock()
+	pools.live = slices.DeleteFunc(pools.live, func(o *Pool) bool { return o == p })
+	pools.mu.Unlock()
 	if p.db != nil {
 		return p.db.Close()
 	}

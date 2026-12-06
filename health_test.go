@@ -2,6 +2,9 @@ package bites_test
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -10,6 +13,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/internal/memconn"
 )
 
 func healthApp(t *testing.T, register func(*bites.App), opts ...func(*bites.Options)) (*bites.App, *bitetest.Client, *bitetest.Clock) {
@@ -241,4 +245,101 @@ func TestReadyIsTheAndOfEveryReadierComponent(t *testing.T) {
 	if r := srv.Do(req("GET", "/readyz")); r.Status != 200 {
 		t.Fatalf("both ready: %d", r.Status)
 	}
+}
+
+// getOver sends one GET to a listener from runOver and reads the whole answer.
+func getOver(t *testing.T, ln *memconn.Listener, target string) *http.Response {
+	t.Helper()
+	resp, err := http.ReadResponse(sendOver(t, ln, target), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func bodyOf(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestWhileAComponentStartsLiveIs200ReadyNamesItAndARouteIs503WithRetryAfterThenRoutesServe(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var routeRan atomic.Bool
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Manage(bites.Service{Name: "migrator", Start: func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	}})
+	app.Public().Get("/users/{id}", func(ctx context.Context, in GetUser) (User, error) {
+		routeRan.Store(true)
+		return getUser(ctx, in)
+	})
+	ln, _ := runOver(t, app, context.Background())
+	<-entered
+
+	if r := getOver(t, ln, "/livez"); r.StatusCode != 200 {
+		t.Fatalf("live: %d", r.StatusCode)
+	}
+	r := getOver(t, ln, "/readyz")
+	if body := bodyOf(t, r); r.StatusCode != 503 || r.Header.Get("Retry-After") != "1" || !strings.Contains(body, "migrator") {
+		t.Fatalf("ready: %d %v %s", r.StatusCode, r.Header, body)
+	}
+	r = getOver(t, ln, "/users/1")
+	if body := bodyOf(t, r); r.StatusCode != 503 || r.Header.Get("Retry-After") != "1" ||
+		r.Header.Get("Content-Type") != "application/problem+json" || !strings.Contains(body, "the app is starting") {
+		t.Fatalf("route: %d %v %s", r.StatusCode, r.Header, body)
+	}
+	if routeRan.Load() {
+		t.Fatal("a route ran before every Component had started")
+	}
+
+	close(release)
+	waitFor(t, "the route to serve", func() bool { return getOver(t, ln, "/readyz").StatusCode == 200 })
+	if r := getOver(t, ln, "/users/1"); r.StatusCode != 200 || !routeRan.Load() {
+		t.Fatalf("route after the start: %d", r.StatusCode)
+	}
+}
+
+func TestAComponentThatFailsToStartStopsTheAppAndServeReturnsItsErrorAfterAnsweringWhileStarting(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Manage(bites.Service{Name: "migrator", Start: func(context.Context) error {
+		close(entered)
+		<-release
+		return errors.New("migration 7 failed")
+	}})
+	app.Public().Get("/users/{id}", getUser)
+	ln, ran := runOver(t, app, context.Background())
+	<-entered
+	if r := getOver(t, ln, "/users/1"); r.StatusCode != 503 {
+		t.Fatalf("route while starting: %d", r.StatusCode)
+	}
+	close(release)
+	if err := runReturns(t, ran); err == nil || !strings.Contains(err.Error(), "migration 7 failed") {
+		t.Fatalf("Serve returned %v", err)
+	}
+}
+
+func TestWithHealthOffEveryRequestIsA503WhileAComponentStarts(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Health: bites.Health{Off: true}})
+	app.Manage(bites.Service{Name: "migrator", Start: func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	}})
+	app.Public().Get("/users/{id}", getUser)
+	ln, _ := runOver(t, app, context.Background())
+	<-entered
+	if r := getOver(t, ln, "/livez"); r.StatusCode != 503 || r.Header.Get("Retry-After") != "1" {
+		t.Fatalf("live with Health off: %d", r.StatusCode)
+	}
+	close(release)
+	waitFor(t, "the route to serve", func() bool { return getOver(t, ln, "/users/1").StatusCode == 200 })
 }

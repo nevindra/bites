@@ -308,6 +308,9 @@ func (w *WS) Abort() {
 	for _, l := range leave {
 		l.fn(w)
 	}
+	if a, ok := w.h.(interface{ Aborted() }); ok {
+		a.Aborted() // the handler was given to Upgrade, and the 101 never went out
+	}
 }
 
 // Upgrade answers the handshake: the 101 is written after Serve returns and every middleware has
@@ -930,6 +933,12 @@ func (w *WS) SendFrame(frame []byte) (kept bool, err error) {
 }
 
 func (w *WS) sendFrame(frame []byte) (kept bool, err error) {
+	return w.send(frame, false)
+}
+
+// send is sendFrame; retried is true on the one second try a refused frame gets after the
+// socket holding the most was closed (ADR 0037).
+func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 	s := w.c.srv
 	w.mu.Lock()
 	if w.closeSent || w.done {
@@ -970,8 +979,7 @@ func (w *WS) sendFrame(frame []byte) (kept bool, err error) {
 	}
 	if !s.charge(&s.sendUsed, size, s.o.WS.SendBudget) {
 		w.mu.Unlock()
-		w.beginClose(ws.CloseTryAgain, "too many messages are waiting to be sent", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseQueueFull, Reason: "send budget"}, true, false)
-		return false, ErrWSQueueFull
+		return w.overBudget(frame, retried)
 	}
 	start := w.queueCharged(frame, size)
 	w.mu.Unlock()
@@ -979,6 +987,53 @@ func (w *WS) sendFrame(frame []byte) (kept bool, err error) {
 		go w.flushFn()
 	}
 	return true, nil
+}
+
+// overBudget is the answer to a frame the app's SendBudget refuses (ADR 0037): the socket that
+// holds the largest queue is closed with 1013, so the sockets that keep their queues short are
+// not the ones to pay for a socket that never reads, and the frame is tried again once. When the
+// sender holds the largest queue itself, or the budget still refuses the frame (the bytes of a
+// closed socket's batch in flight come back only when its write ends), the sender is closed. The
+// scan runs here and nowhere else, so a send that fits never looks at another socket.
+func (w *WS) overBudget(frame []byte, retried bool) (bool, error) {
+	if !retried {
+		w.mu.Lock()
+		own := w.qbytes
+		w.mu.Unlock()
+		if v := w.c.srv.largestSocket(w, own); v != nil {
+			v.beginClose(ws.CloseTryAgain, "too many messages are waiting to be sent", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseQueueFull, Reason: "send budget"}, true, false)
+			return w.send(frame, true)
+		}
+	}
+	w.beginClose(ws.CloseTryAgain, "too many messages are waiting to be sent", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseQueueFull, Reason: "send budget"}, true, false)
+	return false, ErrWSQueueFull
+}
+
+// largestSocket is the open WebSocket other than self whose queue holds more than own bytes and
+// the most of all, or nil when self holds the most (a tie is self's: the sender pays as it did).
+// It walks the connection list under the server's lock and each socket's own one at a time, and
+// only a refused frame reaches it.
+func (s *Server) largestSocket(self *WS, own int64) *WS {
+	var best *WS
+	most := own
+	s.mu.Lock()
+	for c := s.conns; c != nil; c = c.next {
+		if c.state.Load() != stWS {
+			continue
+		}
+		x := c.ws
+		if x == nil || x == self {
+			continue
+		}
+		x.mu.Lock()
+		n, live := x.qbytes, !x.closeSent && !x.done
+		x.mu.Unlock()
+		if live && n > most {
+			best, most = x, n
+		}
+	}
+	s.mu.Unlock()
+	return best
 }
 
 // control queues a ping, pong or other control frame: not counted against the queue's bound,

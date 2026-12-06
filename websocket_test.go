@@ -1444,3 +1444,164 @@ func TestAMessageThatBreaksAValidateRuleIsMalformedAndClosesTheSocketWith1007Nam
 		t.Fatalf("the reason %q does not name message.text", reason)
 	}
 }
+
+// ---- sockets per client address and the send budget (ADR 0037) ----
+
+func TestAnUpgradeThatWouldPassMaxSocketsPerAddrIsA429NamingTheLimitAndAnEndedSocketFreesItsPlace(t *testing.T) {
+	e := newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) },
+		func(o *bites.Options) { o.Limits = bites.Limits{MaxSocketsPerAddr: 2} })
+	first := memWS(t, srv, "/rooms/1")
+	memWS(t, srv, "/rooms/2")
+	refused := handshake(t, srv.Conn("203.0.113.9:4001"), "/rooms/3")
+	if refused.status != 429 || !strings.Contains(string(refused.body), "Limits.MaxSocketsPerAddr") || !strings.Contains(string(refused.body), "2 WebSockets") {
+		t.Fatalf("third socket of one address: %d %s, want a 429 naming Limits.MaxSocketsPerAddr and the 2", refused.status, refused.body)
+	}
+	if got := refused.hdr["content-type"]; got != "application/problem+json" {
+		t.Fatalf("Content-Type %q, want application/problem+json", got)
+	}
+	if w := handshake(t, srv.Conn("203.0.113.10:4000"), "/rooms/4"); w.status != 101 {
+		t.Fatalf("another address answered %d, want 101: the cap is per address", w.status)
+	}
+	e.sock(t)
+	e.sock(t)
+	first.closeWith(1000, "")
+	first.expectClose(1000)
+	e.waitClosed(t)
+	if w := handshake(t, srv.Conn("203.0.113.9:4002"), "/rooms/5"); w.status != 101 {
+		t.Fatalf("after a socket ended the same address answered %d, want 101", w.status)
+	}
+}
+
+func TestAnIPv6ClientCountsAsItsSlash64AndAnotherPrefixIsAnotherClient(t *testing.T) {
+	e := newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) }, func(o *bites.Options) {
+		o.Limits = bites.Limits{MaxSocketsPerAddr: 1}
+		o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	})
+	from := func(client string) int {
+		return handshake(t, srv.Conn("10.0.0.5:4000"), "/rooms/1", "X-Forwarded-For: "+client).status
+	}
+	if got := from("2001:db8:0:1::1"); got != 101 {
+		t.Fatalf("first socket of 2001:db8:0:1::/64: %d, want 101", got)
+	}
+	if got := from("2001:db8:0:1:ffff::9"); got != 429 {
+		t.Fatalf("another address of the same /64: %d, want 429", got)
+	}
+	if got := from("2001:db8:0:2::1"); got != 101 {
+		t.Fatalf("an address of the next /64: %d, want 101", got)
+	}
+	if got := from("198.51.100.7"); got != 101 {
+		t.Fatalf("an IPv4 client of the same app: %d, want 101", got)
+	}
+}
+
+func TestAHandlerThatRefusesTheHandshakeDoesNotKeepItsPlaceAmongTheSocketsOfItsAddress(t *testing.T) {
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/refused", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, bites.Forbidden("no")
+		})
+		app.Public().WebSocket("/ok", func(context.Context, Empty, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, nil
+		})
+	}, func(o *bites.Options) { o.Limits = bites.Limits{MaxSocketsPerAddr: 1} })
+	for range 3 {
+		if w := memHandshake(t, srv, "/refused"); w != 403 {
+			t.Fatalf("status %d, want 403 every time: a refused handshake must not count", w)
+		}
+	}
+	memWS(t, srv, "/ok")
+}
+
+// memHandshake is a handshake from the test's usual address, answered with its status alone.
+func memHandshake(t *testing.T, srv *bitetest.Client, target string) int {
+	t.Helper()
+	return handshake(t, srv.Conn("203.0.113.9:4000"), target).status
+}
+
+// The sockets of these tests never read, and an in-memory connection holds 64 KiB: the flusher
+// blocks inside the frame that does not fit, so that frame is in flight and the frames sent after
+// it stay queued, which the budget counts and a close drops.
+func TestAFrameThatWouldPassSendBudgetClosesTheSocketHoldingTheMostAndTheHonestSendersFrameGoesThrough(t *testing.T) {
+	hog, honest := newRoom(), newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/hog/{id}", hog.join)
+		app.Public().WebSocket("/honest/{id}", honest.join)
+	}, func(o *bites.Options) { o.Limits = bites.Limits{SendBudget: 300 << 10} })
+	hw := memWS(t, srv, "/hog/1")
+	bw := memWS(t, srv, "/honest/1")
+	h, b := hog.sock(t), honest.sock(t)
+	frame := func(n int) wsOut { return wsOut{Text: strings.Repeat("x", n<<10)} }
+	for range 2 {
+		if err := h.Send(frame(50)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond) // the flusher writes the frame, or blocks inside it, before the next is sent
+	}
+	for range 4 {
+		if err := h.Send(frame(50)); err != nil {
+			t.Fatalf("the hog's send within the budget: %v", err)
+		}
+	}
+	if err := b.Send(frame(60)); err != nil {
+		t.Fatalf("the honest socket's frame that the budget refused must go through once the largest queue is closed: %v", err)
+	}
+	for range 2 {
+		if op, _ := hw.next(); op != ws.OpText {
+			t.Fatalf("the hog's frames written before the close: got opcode %d", op)
+		}
+	}
+	hw.expectClose(1013)
+	hw.closeWith(1013, "")
+	if info := hog.waitClosed(t); info.Status != 1013 {
+		t.Fatalf("the hog was closed with %+v, want 1013", info)
+	}
+	if op, p := bw.next(); op != ws.OpText || len(p) < 60<<10 {
+		t.Fatalf("honest socket got opcode %d with %d bytes, want its 60 KiB text frame", op, len(p))
+	}
+	select {
+	case info := <-honest.closed:
+		t.Fatalf("the honest socket was closed: %+v", info)
+	default:
+	}
+}
+
+func TestAFrameThatWouldPassSendBudgetClosesTheSenderWhenItHoldsTheMost(t *testing.T) {
+	e := newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) },
+		func(o *bites.Options) { o.Limits = bites.Limits{SendBudget: 100 << 10} })
+	w := memWS(t, srv, "/rooms/1")
+	s := e.sock(t)
+	// The first frame is more than the connection holds, so it stays charged until the client reads.
+	if err := s.Send(wsOut{Text: strings.Repeat("x", 80<<10)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(wsOut{Text: strings.Repeat("x", 30<<10)}); !errors.Is(err, bites.ErrSendQueueFull) {
+		t.Fatalf("a second frame that passes the 100 KiB budget when it holds the most: %v, want ErrSendQueueFull", err)
+	}
+	for op, _ := w.next(); op != ws.OpClose; op, _ = w.next() {
+	}
+	w.closeWith(1013, "")
+	if info := e.waitClosed(t); info.Status != 1013 {
+		t.Fatalf("closed with %+v, want 1013", info)
+	}
+}
+
+func TestTheStartUpLogListsTheSocketsPerAddressLimitAndSaysWhetherItIsTheDefault(t *testing.T) {
+	route := func(app *bites.App) {
+		app.Public().WebSocket("/rooms/{id}", newRoom().join)
+	}
+	_, _, lb := startWS(t, route)
+	_, _, lb2 := startWS(t, route, func(o *bites.Options) { o.Limits = bites.Limits{MaxSocketsPerAddr: 8} })
+	for _, tc := range []struct{ log, want string }{
+		{lb.String(), "websocket sockets per client address"},
+		{lb2.String(), "websocket sockets per client address"},
+	} {
+		if !strings.Contains(tc.log, tc.want) {
+			t.Fatalf("the start-up log has no %q line:\n%s", tc.want, tc.log)
+		}
+	}
+	if !strings.Contains(lb.String(), "value=64") || !strings.Contains(lb2.String(), "value=8") {
+		t.Fatalf("the values are not 64 and 8:\n%s\n%s", lb.String(), lb2.String())
+	}
+}

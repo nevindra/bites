@@ -16,6 +16,10 @@ import (
 // nil.
 var Decls func(ctx context.Context, db any) error
 
+// Isolate marks a pool (a *sqlite.Pool, as any) as a test's: it is not counted when Pool.Check
+// refuses a second pool for one database, so tests that each open a pool run side by side.
+var Isolate func(pool any)
+
 // Migrate applies sets on db (a sqlite.DB) as Pool.Migrate does, in savepoints when db is a
 // transaction.
 var Migrate func(ctx context.Context, db any, sets []migrate.Set) error

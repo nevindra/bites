@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"reflect"
 	"runtime/debug"
 	"slices"
@@ -67,7 +68,9 @@ func closeError(err error) error {
 }
 
 // ErrSendQueueFull is what Send returns when the message would overflow the socket's send queue
-// (Limits.SendQueue) or the app's (Limits.SendBudget); the socket is closed (ADR 0037).
+// (Limits.SendQueue), or the app's (Limits.SendBudget) while the sender holds the largest queue or
+// still does not fit after the largest was closed; the sender is closed (ADR 0037). A send the
+// budget refuses while another socket holds the largest queue closes that socket and succeeds.
 var ErrSendQueueFull = engine.ErrWSQueueFull
 
 // ErrMalformedMessage is matched by errors.Is on the error an Inbox's OnMalformed receives.
@@ -119,7 +122,8 @@ const (
 	// CauseHandlerError: OnMessage or OnMalformed returned an error or panicked (close status 1011).
 	CauseHandlerError = engine.WSCauseHandlerError
 	// CauseQueueFull: a send overflowed the socket's queue (Limits.SendQueue) or the app's send
-	// budget (Limits.SendBudget), the case Send reports as ErrSendQueueFull. A reader too slow.
+	// budget (Limits.SendBudget), the case Send reports as ErrSendQueueFull, or the socket held the
+	// largest queue when the app's budget refused another socket's frame. A reader too slow.
 	CauseQueueFull = engine.WSCauseQueueFull
 	// CausePongTimeout: the client missed Limits.MissedPongs pings in a row.
 	CausePongTimeout = engine.WSCausePongTimeout
@@ -342,6 +346,7 @@ type wsPlan struct {
 	origin   *originPolicy
 	pattern  string
 	validate bool
+	addrs    *wsAddrCount // the app's count of open sockets by client address (ADR 0037)
 	app      *reqctx.App  // the app's logger and clock, which a callback's context answers with
 	watch    *socketWatch // the Observers that watch sockets; nil when no Observer does (ADR 0063)
 }
@@ -504,12 +509,112 @@ func closeReason(prefix string, e FieldError) string {
 }
 
 func (h *wsHandler[Out, Msg]) Closed(w *engine.WS, info engine.WSCloseInfo) {
+	h.plan.addrs.release(&h.sock.c.Slot)
 	if sw := h.plan.watch; sw != nil {
 		defer sw.closed(info) // after OnClose, whether it returns or panics
 	}
 	if h.inbox.OnClose != nil {
 		h.inbox.OnClose(info)
 	}
+}
+
+// Aborted is called by the engine when a socket whose handler returned never opened (the 101 was
+// not sent): Closed does not run for it, so the client address's count is given back here.
+func (h *wsHandler[Out, Msg]) Aborted() {
+	h.plan.addrs.release(&h.sock.c.Slot)
+}
+
+// wsClientAddr is Request.ClientAddr for an upgrade, which has no Request when no middleware
+// runs: the peer, or a trusted proxy's forwarded address read from the head.
+func (a *App) wsClientAddr(ex *engine.Exchange, req *Request) netip.Addr {
+	if req != nil {
+		return req.ClientAddr()
+	}
+	peer, trusted := a.proxies.peer(ex)
+	if !trusted {
+		return peer
+	}
+	var b strings.Builder
+	for _, h := range ex.Head().Headers {
+		b.WriteString(string(h.Name))
+		b.WriteString(": ")
+		b.Write(h.Value)
+		b.WriteString("\r\n")
+	}
+	return a.proxies.forwardedClient(peer, b.String())
+}
+
+// wsAddrCount counts the open WebSockets of each client address (ADR 0037): one lock for the
+// app, touched at an upgrade and at the end of a socket, never by a frame. A socket holds the
+// index of its address's entry (realtimehook.Socket.Slot), so it carries no pointer; an entry
+// exists only while its address has a socket open.
+type wsAddrCount struct {
+	mu    sync.Mutex
+	index map[netip.Addr]uint32 // the entry of each address
+	slots []wsAddrSlot          // slots[i-1] is entry i; 0 is no entry
+	free  []uint32              // entries to reuse
+}
+
+// wsAddrSlot is the count of one address, which every socket of that address points to.
+type wsAddrSlot struct {
+	addr netip.Addr
+	n    int
+}
+
+// wsAddrKey is what an address is counted as: an IPv6 address as its /64, since one subscriber
+// is handed a whole /64 and could otherwise open a socket cap from each address in it. The zero
+// Addr (a request whose address is unknown) is one address of its own.
+func wsAddrKey(a netip.Addr) netip.Addr {
+	a = a.WithZone("")
+	if a.Is6() && !a.Is4In6() {
+		return netip.PrefixFrom(a, 64).Masked().Addr()
+	}
+	return a.Unmap()
+}
+
+// acquire counts one more socket for the address and returns its entry, or 0 when the address
+// already has max.
+func (c *wsAddrCount) acquire(addr netip.Addr, max int) uint32 {
+	addr = wsAddrKey(addr)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	i, ok := c.index[addr]
+	if !ok {
+		if c.index == nil {
+			c.index = map[netip.Addr]uint32{}
+		}
+		if n := len(c.free); n > 0 {
+			i, c.free = c.free[n-1], c.free[:n-1]
+			c.slots[i-1] = wsAddrSlot{addr: addr}
+		} else {
+			c.slots = append(c.slots, wsAddrSlot{addr: addr})
+			i = uint32(len(c.slots))
+		}
+		c.index[addr] = i
+	}
+	if s := &c.slots[i-1]; s.n < max {
+		s.n++
+		return i
+	}
+	return 0
+}
+
+// release gives back the place held by *slot and clears it; a zero slot does nothing, so a
+// second call is harmless.
+func (c *wsAddrCount) release(slot *uint32) {
+	i := *slot
+	if i == 0 {
+		return
+	}
+	*slot = 0
+	c.mu.Lock()
+	s := &c.slots[i-1]
+	if s.n--; s.n <= 0 {
+		delete(c.index, s.addr)
+		*s = wsAddrSlot{}
+		c.free = append(c.free, i)
+	}
+	c.mu.Unlock()
 }
 
 // ---- Origin (ADR 0046) ----
@@ -769,7 +874,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	if err := a.checkNarrowed(&cfg); err != nil {
 		fail(err)
 	}
-	plan := &wsPlan{origin: cfg.origin, pattern: full, app: &a.info, watch: a.socketWatch(full)}
+	plan := &wsPlan{origin: cfg.origin, pattern: full, addrs: &a.wsAddrs, app: &a.info, watch: a.socketWatch(full)}
 	lim := ws.DefaultLimits()
 	lim.MaxMessage = cfg.maxMessage
 	plan.lim = &lim
@@ -948,7 +1053,7 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 	if !ok {
 		return
 	}
-	rt.call(a, ex, ctx, in, key)
+	rt.call(a, ex, ctx, req, in, key)
 }
 
 func (rt *wsRoute[In, Out, Msg]) afterProviders(f *provFrame) {
@@ -959,11 +1064,11 @@ func (rt *wsRoute[In, Out, Msg]) afterProviders(f *provFrame) {
 	if !ok {
 		return
 	}
-	rt.call(f.a, f.ex, f.ctx, *in, f.key)
+	rt.call(f.a, f.ex, f.ctx, f.req, *in, f.key)
 }
 
 // call runs Validate and the handler, and upgrades when the handler returns an Inbox.
-func (rt *wsRoute[In, Out, Msg]) call(a *App, ex *engine.Exchange, ctx context.Context, in In, key []byte) {
+func (rt *wsRoute[In, Out, Msg]) call(a *App, ex *engine.Exchange, ctx context.Context, req *Request, in In, key []byte) {
 	if rt.validate != nil {
 		if err := rt.validate((*In)(noescapeP(unsafe.Pointer(&in)))); err != nil {
 			a.answerInvalid(ex, err)
@@ -971,8 +1076,19 @@ func (rt *wsRoute[In, Out, Msg]) call(a *App, ex *engine.Exchange, ctx context.C
 		}
 	}
 	p := rt.plan
+	slot := a.wsAddrs.acquire(a.wsClientAddr(ex, req), a.limits.MaxSocketsPerAddr)
+	if slot == 0 {
+		problem(ex, 429, fmt.Sprintf("WebSocket route %s: this client address already has %d WebSockets open, the most Limits.MaxSocketsPerAddr allows: close one, or raise the limit in Options.Limits", p.pattern, a.limits.MaxSocketsPerAddr))
+		return
+	}
 	w := ex.NewWS(p.spec)
-	h := &wsHandler[Out, Msg]{plan: p, sock: Socket[Out]{c: realtimehook.Socket{W: w, Enc: p.enc, Bin: p.outBin, Hint: &p.hint}}}
+	h := &wsHandler[Out, Msg]{plan: p, sock: Socket[Out]{c: realtimehook.Socket{W: w, Enc: p.enc, Bin: p.outBin, Slot: slot, Hint: &p.hint}}}
+	handed := false
+	defer func() {
+		if !handed { // the handler failed or panicked: the socket never opens
+			p.addrs.release(&slot)
+		}
+	}()
 	inbox, err := rt.h(ctx, in, &h.sock)
 	if err != nil {
 		w.Abort()
@@ -980,6 +1096,7 @@ func (rt *wsRoute[In, Out, Msg]) call(a *App, ex *engine.Exchange, ctx context.C
 		return
 	}
 	h.inbox = inbox
+	handed = true // Closed or Aborted gives the count back from here
 	ex.Upgrade(w, key, h)
 }
 

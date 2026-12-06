@@ -12,14 +12,15 @@ import (
 // Table is a declared table that rows of T are inserted into and updated in, with SQL built from
 // T's fields. Make one with NewTable at package level; its zero value is not usable.
 type Table[T any] struct {
-	where string
-	name  string // as given: "users" or "app.users"
-	ref   string // quoted: "users" or "app"."users"
-	rt    *rowType
-	keys  []int    // the key fields, in declaration order
-	defs  []int    // the fields tagged default, in declaration order
-	sqls  sync.Map // kind and mask -> SQL
-	plans planCache
+	where    string
+	database *Database // the database it is for; nil is the default
+	name     string    // as given: "users" or "app.users"
+	ref      string    // quoted: "users" or "app"."users"
+	rt       *rowType
+	keys     []int    // the key fields, in declaration order
+	defs     []int    // the fields tagged default, in declaration order
+	sqls     sync.Map // kind and mask -> SQL
+	plans    planCache
 }
 
 // NewTable declares the table name, which rows of T are written to, at package level so Pool.Check
@@ -47,14 +48,16 @@ type Table[T any] struct {
 // function names the column, and its message gives the SQL of the trigger.
 //
 // NewTable panics, naming the line, for a name that is not a lower-case SQL name or schema.name,
-// a T that cannot be a row (as NewQuery), and a T with no key.
-func NewTable[T any](name string) *Table[T] {
+// a T that cannot be a row (as NewQuery), and a T with no key. The option pg.On binds it to a
+// database other than the default (see Database).
+func NewTable[T any](name string, opts ...DeclOption) *Table[T] {
 	where := callerWhere() + " pg.NewTable[" + typeName[T]() + "](" + strconv.Quote(name) + ")"
+	db := databaseOpt("pg.NewTable["+typeName[T]()+"]", opts)
 	schema, table, qualified := strings.Cut(name, ".")
 	if !isIdent(schema) || (qualified && !isIdent(table)) {
 		panic(fmt.Errorf("%s: the table name %q is not a lower-case SQL name or schema.name (letters, digits and _): Postgres folds an unquoted name to lower case, so give the name the table has", where, name))
 	}
-	t := &Table[T]{where: where, name: name, ref: quote(schema)}
+	t := &Table[T]{where: where, name: name, ref: quote(schema), database: db}
 	if qualified {
 		t.ref += "." + quote(table)
 	}
@@ -85,7 +88,8 @@ func NewTable[T any](name string) *Table[T] {
 	return t
 }
 
-func (t *Table[T]) declaredAt() string { return t.where }
+func (t *Table[T]) declaredAt() string     { return t.where }
+func (t *Table[T]) forDatabase() *Database { return t.database }
 
 func (t *Table[T]) statements() []stmt {
 	s := []stmt{
@@ -275,6 +279,9 @@ func (t *Table[T]) Delete(ctx context.Context, db DB, key ...any) error {
 		}
 		return fmt.Errorf("pg: %s: %d key value(s) given and %s has %d key column(s) (%s): give one value for each, in that order", where, len(key), t.rt.t, len(t.keys), strings.Join(names, ", "))
 	}
+	if got, wrong := wrongPool(t.database, db); wrong {
+		return poolError(t.where, t.database, got)
+	}
 	tag, err := db.Exec(ctx, t.deleteSQL(), pgArgs(key)...)
 	if err != nil {
 		return translate(err, where, t.deleteSQL())
@@ -290,6 +297,9 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	where := t.where + "." + verb
 	if db == nil {
 		return zero, fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.Tx", where)
+	}
+	if got, wrong := wrongPool(t.database, db); wrong {
+		return zero, poolError(t.where, t.database, got)
 	}
 	rows, err := db.Query(ctx, sql, a...)
 	if err != nil {

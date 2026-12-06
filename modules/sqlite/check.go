@@ -64,8 +64,14 @@ func checkDecls(ctx context.Context, db DB) error {
 	if err := checkDB(db, "checking the declarations"); err != nil {
 		return err
 	}
+	mine, _ := databaseOf(db) // a DB that does not say is the default database's
 	registry.mu.Lock()
-	list := append([]declared(nil), registry.list...)
+	var list []declared
+	for _, d := range registry.list {
+		if d.forDatabase() == mine {
+			list = append(list, d)
+		}
+	}
 	registry.mu.Unlock()
 	tables := tableCache{}
 	var problems []string

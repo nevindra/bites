@@ -154,14 +154,16 @@ type SortedFeed[T any, P SortSpec] struct {
 // index per sort serves it. A cursor belongs to the sort that made it: one sent with another sort
 // is a 400 from Fetch. NewSortedFeed panics, naming the line, for what NewFeed panics for, no
 // column, an empty Unique, a column T has no field for, a column listed twice and a column that
-// begins with a minus sign.
-func NewSortedFeed[T any, P SortSpec](sql string) *SortedFeed[T, P] {
+// begins with a minus sign. The option sqlite.On binds every sort to a database other than the
+// default (see Database).
+func NewSortedFeed[T any, P SortSpec](sql string, opts ...DeclOption) *SortedFeed[T, P] {
 	kind := "sqlite.NewSortedFeed[" + typeName[T]() + ", " + typeName[P]() + "]"
+	db := databaseOpt(kind, opts)
 	var spec P
 	f := &SortedFeed[T, P]{s: newSorts[Sort[P], T](callerWhere()+" "+kind, spec.SortBy()), feeds: map[Sort[P]]*Feed[T]{}}
 	for _, v := range f.s.values {
 		// newDecl puts the file and line before the kind, so the kind is given without them.
-		f.feeds[v] = newFeed[T](kind+" sort "+string(v), sql, f.s.orders[v])
+		f.feeds[v] = newFeed[T](kind+" sort "+string(v), sql, f.s.orders[v], db)
 	}
 	return f
 }
@@ -187,12 +189,13 @@ type SortedPage[T any, P SortSpec] struct {
 // the first request. Everything is as NewSortedFeed's: the spec, its Unique and Columns, the
 // values (name and -name), the sqlite.Sort field with its default tag, a Page of its own for
 // each value, and the panics.
-func NewSortedPage[T any, P SortSpec](sql string) *SortedPage[T, P] {
+func NewSortedPage[T any, P SortSpec](sql string, opts ...DeclOption) *SortedPage[T, P] {
 	kind := "sqlite.NewSortedPage[" + typeName[T]() + ", " + typeName[P]() + "]"
+	db := databaseOpt(kind, opts)
 	var spec P
 	p := &SortedPage[T, P]{s: newSorts[Sort[P], T](callerWhere()+" "+kind, spec.SortBy()), pages: map[Sort[P]]*Page[T]{}}
 	for _, v := range p.s.values {
-		p.pages[v] = newPage[T](kind+" sort "+string(v), sql, p.s.orders[v])
+		p.pages[v] = newPage[T](kind+" sort "+string(v), sql, p.s.orders[v], db)
 	}
 	return p
 }

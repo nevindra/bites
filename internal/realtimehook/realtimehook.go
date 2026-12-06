@@ -47,6 +47,10 @@ type Socket struct {
 	Enc *jsoncodec.Encoder
 	// Bin is true when Out is []byte, sent as a binary frame.
 	Bin bool
+	// Slot is the app's count of the client address the socket holds a place of (ADR 0037), an
+	// index only the app reads, 0 for none. It sits in the padding after Bin, so it costs an
+	// idle socket nothing.
+	Slot uint32
 	// Hint is the size of the largest message sent on the route, to size the next one.
 	Hint *atomic.Int32
 }

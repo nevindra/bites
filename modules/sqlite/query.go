@@ -12,9 +12,10 @@ import (
 
 // decl is what every declaration has: where it was declared, its SQL and what reading it told.
 type decl struct {
-	where string // "users.go:12 sqlite.NewQuery[app.User]"
-	sql   string
-	facts sqlFacts
+	where    string // "users.go:12 sqlite.NewQuery[app.User]"
+	sql      string
+	facts    sqlFacts
+	database *Database // the database it is for; nil is the default
 }
 
 // stmt is one statement Pool.Check prepares for a declaration.
@@ -29,6 +30,7 @@ type stmt struct {
 type declared interface {
 	declaredAt() string
 	statements() []stmt
+	forDatabase() *Database
 }
 
 var registry struct {
@@ -68,8 +70,8 @@ func callerWhere() string {
 
 // newDecl reads a declaration's SQL, panicking with where it was declared at a mistake of the text
 // and at a row lock, which SQLite does not have.
-func newDecl(kind, sql string) decl {
-	d := decl{where: callerWhere() + " " + kind, sql: sql, facts: readSQL(sql)}
+func newDecl(kind, sql string, db *Database) decl {
+	d := decl{where: callerWhere() + " " + kind, sql: sql, facts: readSQL(sql), database: db}
 	if strings.TrimSpace(sql) == "" {
 		panic(fmt.Errorf("%s: the SQL is empty: write the statement", d.where))
 	}
@@ -104,6 +106,9 @@ func (d *decl) before(db DB, n int) error {
 	if db == nil {
 		return fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.Tx", d.named())
 	}
+	if got, wrong := wrongPool(d.database, db); wrong {
+		return poolError(d.named(), d.database, got)
+	}
 	if n != d.facts.params {
 		return fmt.Errorf("sqlite: %s: the SQL takes %d arguments ($1 to $%d) and was given %d: give one argument for each placeholder", d.named(), d.facts.params, d.facts.params, n)
 	}
@@ -131,9 +136,11 @@ type Query[T any] struct {
 // $name), a second statement after a semicolon, a row lock (FOR UPDATE, which SQLite does not
 // have: write inside sqlite.Tx), and a T that cannot be a row (a pointer, an interface, a struct
 // with no exported field, two fields of one column, a db tag that is not a lower-case name or has
-// an unknown option).
-func NewQuery[T any](sql string) *Query[T] {
-	q := &Query[T]{decl: newDecl("sqlite.NewQuery["+typeName[T]()+"]", sql)}
+// an unknown option). The option sqlite.On binds it to a database other than the default (see
+// Database).
+func NewQuery[T any](sql string, opts ...DeclOption) *Query[T] {
+	kind := "sqlite.NewQuery[" + typeName[T]() + "]"
+	q := &Query[T]{decl: newDecl(kind, sql, databaseOpt(kind, opts))}
 	q.rt = rowTypeFor[T](q.where)
 	register(q)
 	return q
@@ -242,9 +249,10 @@ type Statement struct {
 //	var deleteUser = sqlite.NewStatement(`DELETE FROM users WHERE id = $1`)
 //
 // A statement that answers rows (a SELECT, a RETURNING) is declared with NewQuery, and Pool.Check
-// says so. NewStatement panics, naming the line, for what NewQuery panics for in the SQL.
-func NewStatement(sql string) *Statement {
-	s := &Statement{decl: newDecl("sqlite.NewStatement", sql)}
+// says so. NewStatement panics, naming the line, for what NewQuery panics for in the SQL. The
+// option sqlite.On binds it to a database other than the default (see Database).
+func NewStatement(sql string, opts ...DeclOption) *Statement {
+	s := &Statement{decl: newDecl("sqlite.NewStatement", sql, databaseOpt("sqlite.NewStatement", opts))}
 	register(s)
 	return s
 }
