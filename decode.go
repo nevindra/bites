@@ -713,7 +713,20 @@ func xmlContentType(head *h1.Request) string {
 		if !(v == "application/xml" || v == "text/xml" || (typ != "" && len(sub) > len("+xml") && strings.HasSuffix(sub, "+xml"))) {
 			return want
 		}
-		return charsetRefusal([]byte(params))
+		for p := range strings.SplitSeq(params, ";") {
+			k, val, _ := strings.Cut(p, "=")
+			if !strings.EqualFold(strings.TrimSpace(k), "charset") {
+				continue
+			}
+			val = strings.Trim(strings.TrimSpace(val), `"`)
+			if !strings.EqualFold(val, "utf-8") {
+				if len(val) > 64 {
+					val = val[:64]
+				}
+				return "the body must be encoded as UTF-8, not " + strconv.Quote(val)
+			}
+		}
+		return ""
 	}
 	return want
 }
