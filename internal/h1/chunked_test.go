@@ -192,3 +192,40 @@ func TestChunkedDecoder(t *testing.T) {
 		}
 	})
 }
+
+func TestAChunkSizeLineOrATrailerTwoParsersCouldReadTwoWaysIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{"1 \r\na\r\n0\r\n\r\n", false},
+		{"1\t\r\na\r\n0\r\n\r\n", false},
+		{"0 \r\n\r\n", false},
+		{"1 x\r\na\r\n0\r\n\r\n", false},
+		{"1 ;x\r\na\r\n0\r\n\r\n", true},
+		{"1\t ; x=y\r\na\r\n0\r\n\r\n", true},
+		{"0\r\ngarbage\r\n\r\n", false},
+		{"0\r\n: v\r\n\r\n", false},
+		{"0\r\nX Y: v\r\n\r\n", false},
+		{"0\r\nX : v\r\n\r\n", false},
+		{"0\r\n@x: v\r\n\r\n", false},
+		{"0\r\nX-A: v w\r\nX-B:\r\n\r\n", true},
+	} {
+		// One byte at a time and whole must agree.
+		for _, step := range []int{1, len(tc.body)} {
+			var d ChunkedDecoder
+			d.Reset(1 << 10)
+			var out [16]byte
+			var done bool
+			var err error
+			for in := []byte(tc.body); len(in) > 0 && err == nil && !done; {
+				var n int
+				n, _, done, err = d.Decode(in[:min(step, len(in))], out[:])
+				in = in[n:]
+			}
+			if ok := err == nil && done; ok != tc.ok {
+				t.Errorf("%q by %d: done %v, err %v, want ok %v", tc.body, step, done, err, tc.ok)
+			}
+		}
+	}
+}

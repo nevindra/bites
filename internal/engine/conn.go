@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -996,12 +997,13 @@ func (c *conn) write(keep bool) bool {
 		}
 	}
 	now := s.now()
+	c.logDropped()
 	head = r.appendLate(head)
 	head = append(head, s.dateLine(now)...)
 	hasBody := r.status >= 200 && r.status != 204 && r.status != 304
 	if hasBody {
 		head = append(head, "Content-Length: "...)
-		head = appendInt(head, len(payload))
+		head = strconv.AppendInt(head, int64(len(payload)), 10)
 		head = append(head, '\r', '\n')
 	}
 	switch {
@@ -1047,20 +1049,6 @@ func (c *conn) write(keep bool) bool {
 }
 
 var headMethod = []byte("HEAD")
-
-func appendInt(b []byte, n int) []byte {
-	if n == 0 {
-		return append(b, '0')
-	}
-	var t [20]byte
-	i := len(t)
-	for n > 0 {
-		i--
-		t[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return append(b, t[i:]...)
-}
 
 // lingerClose ends a connection after an answer the client may not have finished sending
 // for. Closing a socket with unread bytes in its receive buffer sends a reset that can destroy

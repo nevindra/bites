@@ -165,11 +165,19 @@ func (w *Wheel) Remove(n *Node) bool {
 	return true
 }
 
-// Close stops the wheel's timer. Armed nodes never fire; Add after Close does nothing.
+// Close stops the wheel's timer and disarms every node, which lets go of the ring and of the
+// other nodes. None of them fires; Add after Close does nothing.
 func (w *Wheel) Close() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
+	for i := range w.slots {
+		s := &w.slots[i]
+		for s.next != s {
+			unlink(s.next)
+		}
+	}
+	w.count = 0
 	if w.timer != nil {
 		w.timer.Stop()
 	}

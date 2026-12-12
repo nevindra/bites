@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -20,7 +21,7 @@ func (t tagEncoder) Encode(dst, src []byte) []byte {
 	return append(dst, string(t)+":"+itoa(len(src))...)
 }
 
-func itoa(n int) string { return string(appendInt(nil, n)) }
+func itoa(n int) string { return strconv.Itoa(n) }
 
 func codersOf(names ...string) []coder {
 	var cs []coder

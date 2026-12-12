@@ -118,7 +118,12 @@ func statusText(code int) string {
 // problem+json answer (ADR 0012), so the two can never name a status differently.
 func StatusText(code int) string { return statusText(code) }
 
+// appendStatusLine panics for a code that is not three digits, which no client can read: the
+// engine recovers it, logs it with its stack and answers 500.
 func appendStatusLine(b []byte, code int) []byte {
+	if code < 100 || code > 999 {
+		panic("bites: " + strconv.Itoa(code) + " is not an HTTP status: a status is between 100 and 999")
+	}
 	b = append(b, "HTTP/1.1 "...)
 	b = strconv.AppendInt(b, int64(code), 10)
 	b = append(b, ' ')

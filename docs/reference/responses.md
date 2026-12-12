@@ -387,7 +387,7 @@ app.Public().Static("/", bites.Static{FS: os.DirFS("dist"), Fallback: "index.htm
 type Header map[string][]string
 ```
 
-Header is the response headers a wrapper carries. The framework adds `Date`, `Content-Length` and `Connection` itself, and ignores those names (and `Transfer-Encoding`) if a handler sets them, because two of them would make the response unparseable. A `Content-Type` set here replaces the JSON one. A header whose name is decided at run time cannot appear in the API document.
+Header is the response headers a wrapper carries. The framework adds `Date`, `Content-Length` and `Connection` itself, and leaves those names (and `Transfer-Encoding`) out if a handler or a middleware sets them, because two of them would make the response unparseable. A name that is not an HTTP token is left out too. Each is logged at Error, with the name. A `Content-Type` set here replaces the JSON one. A header whose name is decided at run time cannot appear in the API document.
 
 The zero `Header` of a wrapper is empty and ready: [`Set`](#headerset) and [`Add`](#headeradd) make the map on first use, so a wrapper that sets no header allocates nothing for it, and none of them panics on a nil map. A map literal is the same value.
 
@@ -771,7 +771,7 @@ type StreamWriter = engine.StreamWriter
 
 StreamWriter is the writer a Stream's function receives. It is valid only while that function runs: once the function has returned, `Write`, `WriteString` and `Flush` fail with [`ErrStreamClosed`](#errstreamclosed) and touch nothing, so a goroutine that kept the writer cannot write into whatever connection owns it next ([ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)). It is safe for concurrent use.
 
-Methods: `Write(p []byte) (int, error)`, `WriteString(s string) (int, error)`, `Flush() error`, `ReadFrom(r io.Reader) (int64, error)` (so `io.Copy` into it copies once), and `Live() bool`. Writes are buffered up to 64 KiB and sent as one chunk when the buffer fills, on `Flush`, and when the function returns. Nothing is sent before the first of those, not even the headers, so an error or a panic before it is still an ordinary 500. A write that fails (the client left, or took longer than `Limits.WriteTimeout` for one chunk) fails every later write too.
+Methods: `Write(p []byte) (int, error)`, `WriteString(s string) (int, error)`, `Flush() error`, `ReadFrom(r io.Reader) (int64, error)` (so `io.Copy` into it needs no buffer of its own; the writer is not locked while `r` is read, so a `Write` or a `Flush` from another goroutine goes ahead), and `Live() bool`. Writes are buffered up to 64 KiB and sent as one chunk when the buffer fills, on `Flush`, and when the function returns. Nothing is sent before the first of those, not even the headers, so an error or a panic before it is still an ordinary 500. A write that fails (the client left, or took longer than `Limits.WriteTimeout` for one chunk) fails every later write too.
 
 ### `ErrStreamClosed`
 

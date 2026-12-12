@@ -44,9 +44,12 @@ type watchdog struct {
 	walk  sync.Mutex    // one walk at a time (expireDue's cursor, Server.dueAt, is one)
 	next  atomic.Uint32 // the millisecond of the next wake, while armed
 	armed atomic.Bool   // a wake is pending, and no wake has begun since it was set
-	last  uint32        // the millisecond of the last wake
-	woke  bool          // last is set
-	timer clock.Timer   // the one timer, re-armed in place
+	// last is when the last wake was, since the Server's start, in whole milliseconds. It is not
+	// cut to 31 bits as a due time is: a Server quiet for more than half of that range (12 days)
+	// would read the old wake as one still to come, and every deadline after it would wait for it.
+	last  time.Duration
+	woke  bool        // last is set
+	timer clock.Timer // the one timer, re-armed in place
 	fire  func()
 }
 
@@ -106,14 +109,16 @@ func (s *Server) dueArm(due uint32) {
 // dueSchedule sets the next wake at due, or DueTick after the last wake when that is later.
 // s.wd.mu is held.
 func (s *Server) dueSchedule(due uint32) {
+	e := clock.Since(s.o.Clock, s.epoch)
 	if s.wd.woke {
-		if spaced := (s.wd.last + s.dueGap) & reqctx.DueMask; dueBefore(due, spaced) {
-			due = spaced
+		if at := s.wd.last + time.Duration(s.dueGap)*time.Millisecond; e < at {
+			if spaced := uint32(at/time.Millisecond) & reqctx.DueMask; dueBefore(due, spaced) {
+				due = spaced
+			}
 		}
 	}
 	s.wd.next.Store(due)
 	s.wd.armed.Store(true)
-	e := clock.Since(s.o.Clock, s.epoch)
 	var d time.Duration // zero for a due time already past
 	if now := uint32(e/time.Millisecond) & reqctx.DueMask; dueBefore(now, due) {
 		d = time.Duration((due-now)&reqctx.DueMask)*time.Millisecond - e%time.Millisecond
@@ -135,8 +140,9 @@ func (s *Server) dueWake() {
 	defer s.wd.walk.Unlock()
 	s.wd.mu.Lock()
 	s.wd.armed.Store(false)
-	now := s.dueNow(false)
-	s.wd.last, s.wd.woke = now, true
+	at := clock.Since(s.o.Clock, s.epoch).Truncate(time.Millisecond)
+	now := uint32(at/time.Millisecond) & reqctx.DueMask
+	s.wd.last, s.wd.woke = at, true
 	s.wd.mu.Unlock()
 	next, ok := s.expireDue(now)
 	if !ok {

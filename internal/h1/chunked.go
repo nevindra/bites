@@ -15,13 +15,15 @@ type chunkState uint8
 const (
 	csSize         chunkState = iota // hex digits of the size
 	csSizeAfter                      // after the digits: BWS, ';' or CR
+	csSizeBWS                        // whitespace after the digits, which only ';' may end
 	csExt                            // chunk extension, up to CR
 	csSizeLF                         // CR of the size line seen
 	csData                           // chunk data
 	csDataCR                         // expecting CR after data
 	csDataLF                         // expecting LF after data
 	csTrailerStart                   // start of a trailer line, or the blank line
-	csTrailerLine                    // inside a trailer line
+	csTrailerName                    // inside a trailer's field name, up to ':'
+	csTrailerLine                    // inside a trailer's value
 	csTrailerLF                      // CR of a trailer line seen
 	csEndLF                          // CR of the final blank line seen
 	csDone
@@ -89,6 +91,7 @@ func (d *ChunkedDecoder) Decode(in, out []byte) (consumed int, outN int, done bo
 				if err = d.spend(1); err != nil {
 					return consumed, outN, false, err
 				}
+				d.state = csSizeBWS
 			case ';':
 				if err = d.spend(1); err != nil {
 					return consumed, outN, false, err
@@ -98,6 +101,17 @@ func (d *ChunkedDecoder) Decode(in, out []byte) (consumed int, outN int, done bo
 				d.state = csSizeLF
 			default:
 				return consumed, outN, false, errChunkSyntax
+			}
+		case csSizeBWS:
+			// RFC 9112 7.1.1: the whitespace belongs to an extension, so "5 \r\n" is not a size line.
+			if b != ' ' && b != '\t' && b != ';' {
+				return consumed, outN, false, errChunkSyntax
+			}
+			if err = d.spend(1); err != nil {
+				return consumed, outN, false, err
+			}
+			if b == ';' {
+				d.state = csExt
 			}
 		case csExt:
 			if b == '\r' {
@@ -133,14 +147,22 @@ func (d *ChunkedDecoder) Decode(in, out []byte) (consumed int, outN int, done bo
 			switch {
 			case b == '\r':
 				d.state = csEndLF
-			case b == ' ' || b == '\t': // obs-fold, as in a head
-				return consumed, outN, false, errChunkSyntax
-			case badLineByte(b):
+			case !tchar[b]: // obs-fold included, as in a head
 				return consumed, outN, false, errChunkSyntax
 			default:
 				if err = d.spend(1); err != nil {
 					return consumed, outN, false, err
 				}
+				d.state = csTrailerName
+			}
+		case csTrailerName:
+			if b != ':' && !tchar[b] {
+				return consumed, outN, false, errChunkSyntax
+			}
+			if err = d.spend(1); err != nil {
+				return consumed, outN, false, err
+			}
+			if b == ':' {
 				d.state = csTrailerLine
 			}
 		case csTrailerLine:

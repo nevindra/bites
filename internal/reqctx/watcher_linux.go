@@ -129,7 +129,7 @@ func (w *Watcher) Unwatch(id uint64) {
 	idx, gen := int(uint32(id)), uint32(id>>32)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed || idx >= len(w.slots) {
+	if w.closed || idx < 0 || idx >= len(w.slots) { // below 0 only where int is 32 bits
 		return
 	}
 	s := w.slots[idx]

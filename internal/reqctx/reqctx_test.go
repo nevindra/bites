@@ -554,3 +554,67 @@ func TestExpireLeavesADeadlineAheadAndFiresOnePastEvenAcrossTheWrap(t *testing.T
 		}
 	}
 }
+
+type countWatch struct{ armed int }
+
+func (w *countWatch) Arm(*Ctx) { w.armed++ }
+func (w *countWatch) Disarm()  {}
+
+func TestAContextUnderAParentAlreadyCancelledIsCancelledBeforeDoneOrAfterFuncAnswers(t *testing.T) {
+	why := errors.New("why")
+	parent, cancel := context.WithCancelCause(context.Background())
+	cancel(why)
+
+	w := &countWatch{}
+	c := New(parent, w)
+	select {
+	case <-c.Done():
+	default:
+		t.Fatal("Done is open while the parent is cancelled")
+	}
+	if c.Err() != context.Canceled || c.Cause() != why || w.armed != 0 {
+		t.Fatalf("err %v cause %v armed %d", c.Err(), c.Cause(), w.armed)
+	}
+
+	ran := make(chan struct{})
+	a := New(parent, w)
+	stop := a.AfterFunc(func() { close(ran) })
+	if stop() {
+		t.Fatal("stop claims it prevented a function of a cancelled context")
+	}
+	<-ran
+	if w.armed != 0 {
+		t.Fatalf("armed %d", w.armed)
+	}
+}
+
+func TestAStoppedOrRunAfterFuncIsNoLongerHeld(t *testing.T) {
+	c := New(context.Background(), nil)
+	stop := c.AfterFunc(func() {})
+	if !stop() || c.ext.first.f != nil {
+		t.Fatal("a stopped first function is still held")
+	}
+	d := New(context.Background(), nil)
+	d.AfterFunc(func() {})
+	d.Cancel(nil)
+	if d.ext.first.f != nil {
+		t.Fatal("a run first function is still held")
+	}
+}
+
+func TestErrIsNeverNonNilWhileDoneIsStillOpen(t *testing.T) {
+	for range 2000 {
+		c := New(context.Background(), nil)
+		done := c.Done()
+		go c.Cancel(nil)
+		for c.Err() == nil {
+			runtime.Gosched()
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("Err is set and Done is open")
+		}
+		c.Finish()
+	}
+}

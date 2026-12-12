@@ -163,11 +163,44 @@ func TestParseHead(t *testing.T) {
 		wantRefusal(t, "GET / HTTP/1.1\r\nHost: a b\r\n\r\n", 400, true)
 	})
 
-	t.Run("an empty Host is accepted in HTTP/1.1", func(t *testing.T) {
-		req, _, err := parse(t, "GET / HTTP/1.1\r\nHost:\r\n\r\n")
+	t.Run("an empty Host is a 400 in HTTP/1.1 and accepted in HTTP/1.0", func(t *testing.T) {
+		wantRefusal(t, "GET / HTTP/1.1\r\nHost:\r\n\r\n", 400, true)
+		req, _, err := parse(t, "GET / HTTP/1.0\r\nHost:\r\n\r\n")
 		if err != nil || len(req.Host) != 0 {
 			t.Fatal(err)
 		}
+	})
+
+	t.Run("a Host that is not a host and an optional numeric port is refused", func(t *testing.T) {
+		for _, h := range []string{"::::", ":80", "a:b:c", "a:x", "a:65536", "[::1", "::1", "[::1]x", "[::1]:x", "[]", "[1.2.3.4]", "[fe80::g]", "a]", "a[", "[v1.a]"} {
+			wantRefusal(t, "GET / HTTP/1.1\r\nHost: "+h+"\r\n\r\n", 400, true)
+		}
+		for _, h := range []string{"a", "a.example.com.", "a:", "a:0", "a:8080", "1.2.3.4:65535", "[::1]", "[2001:db8::1]:443", "[::ffff:1.2.3.4]", "a_b", "xn--bcher-kva"} {
+			if _, _, err := parse(t, "GET / HTTP/1.1\r\nHost: "+h+"\r\n\r\n"); err != nil {
+				t.Errorf("Host %q: %v", h, err)
+			}
+		}
+	})
+
+	t.Run("an authority in the target is held to the same rule", func(t *testing.T) {
+		for _, line := range []string{"GET http://::::/ HTTP/1.1", "GET http://[::1/ HTTP/1.1", "CONNECT a:x HTTP/1.1"} {
+			wantRefusal(t, line+"\r\nHost: a\r\n\r\n", 400, true)
+		}
+	})
+
+	t.Run("any Expect line that is not 100-continue is a 417, whatever its place", func(t *testing.T) {
+		for _, lines := range []string{"Expect: unsupported\r\nExpect: 100-continue\r\n", "Expect: 100-continue\r\nExpect: unsupported\r\n", "Expect:\r\nExpect: 100-continue\r\n"} {
+			wantRefusal(t, "POST / HTTP/1.1\r\nHost: a\r\n"+lines+"Content-Length: 1\r\n\r\n", 417, true)
+		}
+		req, _, err := parse(t, "POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nexpect: 100-Continue\r\nContent-Length: 1\r\n\r\n")
+		if err != nil || !req.Expect100 {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("a second Content-Type is a 400, even with the same value", func(t *testing.T) {
+		wantRefusal(t, "POST / HTTP/1.1\r\nHost: a\r\nContent-Type: a/b\r\ncontent-type: a/b\r\nContent-Length: 0\r\n\r\n", 400, true)
+		wantRefusal(t, "POST / HTTP/1.1\r\nHost: a\r\nContent-Type:\r\nContent-Type: a/b\r\n\r\n", 400, true)
 	})
 
 	t.Run("HTTP/1.0 needs no Host", func(t *testing.T) {
@@ -488,13 +521,13 @@ func BenchmarkParseHead(b *testing.B) {
 	}
 }
 
-func TestTheHeadRecordsItsFirstContentTypeAndCountsItsContentEncodings(t *testing.T) {
-	req, _, err := parse(t, "POST /a HTTP/1.1\r\n"+okHost+"cOnTeNt-TyPe: application/json; charset=utf-8\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\ncontent-encoding: br\r\nContent-Length: 0\r\n\r\n")
+func TestTheHeadRecordsItsContentTypeAndCountsItsContentEncodings(t *testing.T) {
+	req, _, err := parse(t, "POST /a HTTP/1.1\r\n"+okHost+"cOnTeNt-TyPe: application/json; charset=utf-8\r\nContent-Encoding: gzip\r\ncontent-encoding: br\r\nContent-Length: 0\r\n\r\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !req.HasContentType || string(req.ContentType) != "application/json; charset=utf-8" {
-		t.Fatalf("content type = %q (has %v), want the first line's value", req.ContentType, req.HasContentType)
+		t.Fatalf("content type = %q (has %v), want the line's value", req.ContentType, req.HasContentType)
 	}
 	if req.ContentEncodings != 2 {
 		t.Fatalf("content encodings = %d, want 2", req.ContentEncodings)

@@ -655,3 +655,75 @@ func TestAPlainRequestNeverTakesTheLiveStateOfAConnection(t *testing.T) {
 		t.Fatalf("a plain request ran in state %d, want stActive", st.Load())
 	}
 }
+
+type chanReader chan string
+
+func (r chanReader) Read(p []byte) (int, error) {
+	s, ok := <-r
+	if !ok {
+		return 0, io.EOF
+	}
+	return copy(p, s), nil
+}
+
+type runFunc func(w *StreamWriter) error
+
+func (f runFunc) Run(w *StreamWriter) error  { return f(w) }
+func (f runFunc) Fail(ex *Exchange, _ error) { ex.Respond(500) }
+
+func TestAWriteAndAFlushDoNotWaitForTheReaderReadFromIsReading(t *testing.T) {
+	for _, sized := range []bool{false, true} {
+		src := make(chanReader)
+		flushed := make(chan error, 1)
+		copied := make(chan error, 1)
+		r := newRig(t, func(ex *Exchange) {
+			ex.Respond(200)
+			run := runFunc(func(w *StreamWriter) error {
+				go func() {
+					_, err := w.ReadFrom(src)
+					copied <- err
+				}()
+				src <- "first " // ReadFrom is now inside its next Read
+				_, err := w.Write([]byte("mine "))
+				if err == nil {
+					err = w.Flush()
+				}
+				flushed <- err
+				src <- "last"
+				close(src)
+				return <-copied
+			})
+			if sized {
+				ex.StreamSized(int64(len("first mine last")), run)
+			} else {
+				ex.Stream(false, run)
+			}
+		}, nil)
+		c := r.dial()
+		c.send("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+		all, err := io.ReadAll(c.br)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-flushed; err != nil {
+			t.Fatalf("sized %v: %v", sized, err)
+		}
+		got := string(all)
+		// "first " and "mine " may land in either order: the Write races the piece already read.
+		if !strings.Contains(got, "first ") || !strings.Contains(got, "mine ") || !strings.Contains(got, "last") {
+			t.Fatalf("sized %v: %q", sized, got)
+		}
+	}
+}
+
+func TestASizedStreamOfANegativeLengthIsA500(t *testing.T) {
+	r := newRig(t, func(ex *Exchange) {
+		ex.Respond(200)
+		ex.StreamSized(-5, runFunc(func(*StreamWriter) error { return nil }))
+	}, nil)
+	c := r.dial()
+	c.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+	if rp := c.read(); rp.status != 500 {
+		t.Fatal(rp.status)
+	}
+}

@@ -358,3 +358,37 @@ func BenchmarkReArm(b *testing.B) {
 		w.Add(&socks[i&1023].node, 30*time.Second)
 	}
 }
+
+func TestCloseDisarmsEveryNodeSoNoneStaysTiedToTheWheel(t *testing.T) {
+	w, clk := newWheel()
+	a, b, c := newSock(1, nil), newSock(2, nil), newSock(3, nil)
+	w.Add(&a.node, time.Second)
+	w.Add(&b.node, time.Second)
+	w.Add(&c.node, 40*time.Second)
+	w.Close()
+	for i, s := range []*sock{a, b, c} {
+		if s.node.Armed() || s.node.prev != nil {
+			t.Errorf("node %d is still linked", i)
+		}
+		if w.Remove(&s.node) {
+			t.Errorf("node %d was removed again", i)
+		}
+	}
+	clk.Advance(time.Minute)
+	if w.Len() != 0 || a.fired+b.fired+c.fired != 0 {
+		t.Fatalf("len %d, fired %d", w.Len(), a.fired+b.fired+c.fired)
+	}
+}
+
+func TestANodesFunctionMayCloseTheWheel(t *testing.T) {
+	w, clk := newWheel()
+	other := newSock(2, nil)
+	var n Node
+	n.Init(w.Close)
+	w.Add(&n, time.Second)
+	w.Add(&other.node, time.Second)
+	clk.Advance(2 * time.Second)
+	if other.node.Armed() || other.fired != 0 || w.Len() != 0 {
+		t.Fatalf("armed %v fired %d len %d", other.node.Armed(), other.fired, w.Len())
+	}
+}

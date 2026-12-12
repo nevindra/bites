@@ -62,6 +62,9 @@ var varyLine = []byte("Vary: Accept-Encoding\r\n")
 // in a pooled buffer the caller gives back with putEncBuf after the write; the head comes back
 // with Content-Encoding added and a strong ETag weakened. Otherwise it returns the head with only
 // Vary and a nil buffer.
+//
+// A HEAD is negotiated and compressed as a GET is, and its body not sent: RFC 9110 section 9.3.2
+// wants the Content-Encoding, the Content-Length and the ETag the GET would have.
 func (c *conn) negotiate(head []byte) ([]byte, *encBuf) {
 	s := c.srv
 	r := &c.sc.resp
@@ -72,7 +75,7 @@ func (c *conn) negotiate(head []byte) ([]byte, *encBuf) {
 	}
 	// Anything the head says that makes the body unfit moves nothing: Vary is still right.
 	if r.status < 200 || r.status == 204 || r.status == 304 || r.status == 206 || r.stream != nil ||
-		len(r.body) < s.o.Compress.MinSize || bytes.Equal(req.Method, headMethod) ||
+		len(r.body) < s.o.Compress.MinSize ||
 		hs.encoded || hs.noTransform || hs.ranged || incompressible(r.ctype) {
 		return head, nil
 	}

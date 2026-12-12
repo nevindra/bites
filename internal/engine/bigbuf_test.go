@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"testing"
+	"unsafe"
 )
 
 func TestReserveKeepsTheBodyAndSetsTheScratchsOwnBufferAside(t *testing.T) {
@@ -50,4 +51,21 @@ func TestALargeBufferGoesBackToItsSizeClassAndComesBackEmpty(t *testing.T) {
 		t.Fatalf("a buffer above the largest class is made to its size, got cap %d", cap(b))
 	}
 	putBig(make([]byte, 0, 1000)) // below the smallest class: left to the collector, no panic
+}
+
+func TestABufferOverTheLargestClassIsNotPooled(t *testing.T) {
+	big := make([]byte, 0, 12<<20)
+	putBig(big)
+	got := takeBig(8 << 20)
+	if unsafe.SliceData(got[:1]) == unsafe.SliceData(big[:1]) {
+		t.Fatal("a 12 MiB buffer came back from the 8 MiB class")
+	}
+}
+
+func TestTakeBigOfNothingOrLessIsTheSmallestClass(t *testing.T) {
+	for _, n := range []int{0, -1} {
+		if b := takeBig(n); len(b) != 0 || cap(b) != 1<<bigMinShift {
+			t.Errorf("takeBig(%d): len %d cap %d", n, len(b), cap(b))
+		}
+	}
 }

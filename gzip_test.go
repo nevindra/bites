@@ -250,7 +250,7 @@ func TestAStrongETagIsWeakenedWhenTheBodyIsCompressedAndAWeakOneIsKept(t *testin
 	}
 }
 
-func TestA304A204AndAHEADAreNotCompressedButCarryVary(t *testing.T) {
+func TestA304AndA204AreNotCompressedButCarryVary(t *testing.T) {
 	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
 		sized(a)
 		a.Public().Get("/nm", func(context.Context, Empty) (bites.NotModified, error) {
@@ -258,7 +258,7 @@ func TestA304A204AndAHEADAreNotCompressedButCarryVary(t *testing.T) {
 		})
 		a.Public().Get("/nc", func(context.Context, Empty) (bites.NoContent, error) { return bites.NoContent{}, nil })
 	})
-	for _, tc := range []struct{ method, path string }{{"GET", "/nm"}, {"GET", "/nc"}, {"HEAD", "/rows/2048"}} {
+	for _, tc := range []struct{ method, path string }{{"GET", "/nm"}, {"GET", "/nc"}} {
 		r := srv.Do(bitetest.Request{Method: tc.method, Target: tc.path, Header: map[string][]string{"Accept-Encoding": {"gzip"}}})
 		if r.Get("content-encoding") != "" || !varyHas(r, "Accept-Encoding") {
 			t.Errorf("%s %s: %v", tc.method, tc.path, r.Header)
@@ -414,6 +414,27 @@ func TestTheStartUpLogNamesTheCodingsInTheAppsOrder(t *testing.T) {
 	for _, want := range []string{`setting=compression value="rev, gzip" source=custom`, `setting="compression min size bytes" value=2048 source=custom`} {
 		if !strings.Contains(lb.String(), want) {
 			t.Errorf("no %q in\n%s", want, lb.String())
+		}
+	}
+}
+
+func TestAHEADHasTheContentEncodingLengthAndWeakETagOfItsGETAndNoBody(t *testing.T) {
+	srv := startGzip(t, &bites.Compression{}, func(a *bites.App) {
+		a.Public().Get("/big", func(context.Context, Empty) (bites.Text, error) {
+			return bites.Text{Body: strings.Repeat("abc", 2000), Header: bites.Header{"ETag": {`"abc"`}}}, nil
+		})
+	})
+	for _, accept := range []string{"gzip", ""} {
+		h := map[string][]string{"Accept-Encoding": {accept}}
+		get := srv.Do(bitetest.Request{Method: "GET", Target: "/big", Header: h})
+		head := srv.Do(bitetest.Request{Method: "HEAD", Target: "/big", Header: h})
+		for _, name := range []string{"content-encoding", "content-length", "etag", "vary", "content-type"} {
+			if head.Get(name) != get.Get(name) {
+				t.Errorf("Accept-Encoding %q: HEAD %s %q, GET %q", accept, name, head.Get(name), get.Get(name))
+			}
+		}
+		if head.Text() != "" {
+			t.Errorf("HEAD had a body of %d bytes", len(head.Text()))
 		}
 	}
 }
