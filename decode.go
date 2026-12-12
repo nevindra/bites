@@ -453,6 +453,14 @@ func (r *textRun) queryPair(key, value []byte) bool {
 func (r *textRun) headerLine(h *h1.Header) {
 	var buf [64]byte
 	if len(h.Name) > len(buf) {
+		// A name too long for the stack buffer is compared where it lies: a field may be declared
+		// with one, and a client's long header must not cost an allocation.
+		for idx, name := range r.sec.keys {
+			if equalFold(h.Name, name) {
+				r.offer(idx, h.Value)
+				return
+			}
+		}
 		return
 	}
 	for i, c := range h.Name {
@@ -574,8 +582,8 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *js
 			}
 			return true
 		}
-		if !isJSONContentType(head) {
-			problem(ex, 415, "the body must be sent as application/json")
+		if msg := jsonContentType(head); msg != "" {
+			problem(ex, 415, msg)
 			return false
 		}
 	}
@@ -705,22 +713,28 @@ func xmlContentType(head *h1.Request) string {
 		if !(v == "application/xml" || v == "text/xml" || (typ != "" && len(sub) > len("+xml") && strings.HasSuffix(sub, "+xml"))) {
 			return want
 		}
-		for p := range strings.SplitSeq(params, ";") {
-			k, val, _ := strings.Cut(p, "=")
-			if !strings.EqualFold(strings.TrimSpace(k), "charset") {
-				continue
-			}
-			val = strings.Trim(strings.TrimSpace(val), `"`)
-			if !strings.EqualFold(val, "utf-8") {
-				if len(val) > 64 {
-					val = val[:64]
-				}
-				return "the body must be encoded as UTF-8, not " + strconv.Quote(val)
-			}
-		}
-		return ""
+		return charsetRefusal([]byte(params))
 	}
 	return want
+}
+
+// charsetRefusal is the detail of the 415 for a charset parameter other than UTF-8 among a
+// Content-Type's params (what follows its first ';'), or "" when there is none. It allocates
+// nothing unless it refuses.
+func charsetRefusal(params []byte) string {
+	for len(params) > 0 {
+		p, rest, _ := bytes.Cut(params, []byte{';'})
+		params = rest
+		k, val, _ := bytes.Cut(p, []byte{'='})
+		if !equalFold(bytes.TrimSpace(k), "charset") {
+			continue
+		}
+		val = bytes.Trim(bytes.TrimSpace(val), `"`)
+		if !equalFold(val, "utf-8") {
+			return "the body must be encoded as UTF-8, not " + strconv.Quote(string(val[:min(len(val), 64)]))
+		}
+	}
+	return ""
 }
 
 // bodyLocation prefixes a location relative to the body root with the section's name.
@@ -734,34 +748,29 @@ func bodyLocation(loc string) string {
 	return "body." + loc
 }
 
-// isJSONContentType accepts application/json and application/*+json, any case, with parameters
-// ignored. A missing Content-Type is not accepted (ADR 0044).
-func isJSONContentType(head *h1.Request) bool {
+// jsonContentType checks the Content-Type of a JSON body: application/json or application/*+json,
+// any case and of any length, and a charset parameter, when there is one, of UTF-8 (other
+// parameters are ignored). It returns the detail of the 415, or "" when the body may be read. A
+// missing Content-Type is not accepted (ADR 0044).
+func jsonContentType(head *h1.Request) string {
+	const want = "the body must be sent as application/json"
 	v := head.ContentType // the first Content-Type line, found as the head was parsed
+	var params []byte
 	if i := bytes.IndexByte(v, ';'); i >= 0 {
-		v = v[:i]
+		v, params = v[:i], v[i+1:]
 	}
 	v = bytes.TrimSpace(v)
-	if string(v) == "application/json" { // what nearly every client sends
-		return true
-	}
-	var buf [64]byte
-	if len(v) > len(buf) {
-		return false
-	}
-	for j, c := range v {
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
+	if string(v) != "application/json" { // what nearly every client sends
+		const prefix, suffix = "application/", "+json"
+		if len(v) <= len(prefix) || !equalFold(v[:len(prefix)], prefix) {
+			return want
 		}
-		buf[j] = c
+		sub := v[len(prefix):]
+		if !equalFold(sub, "json") && !(len(sub) > len(suffix) && equalFold(sub[len(sub)-len(suffix):], suffix)) {
+			return want
+		}
 	}
-	s := buf[:len(v)]
-	const prefix = "application/"
-	if !bytes.HasPrefix(s, []byte(prefix)) {
-		return false
-	}
-	sub := s[len(prefix):]
-	return string(sub) == "json" || (len(sub) > len("+json") && bytes.HasSuffix(sub, []byte("+json")))
+	return charsetRefusal(params)
 }
 
 // answerError writes the answer for an error a handler returned (ADR 0012, ADR 0049). A located

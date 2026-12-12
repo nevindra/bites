@@ -363,6 +363,7 @@ Content-Type: application/problem+json
 
 Three more answers:
 
+- A JSON body whose `charset` is not UTF-8 is a 415.
 - **A body whose `Content-Type` the route does not accept is a 415**, including a JSON body sent with none. It is the one input mistake that is not a 400, because the media type is wrong and not the content.
 - **An empty JSON body is a 400 `required` at `body`.** A `[]byte` body may be empty, and so may a body typed `bites.Opt[T]` (below).
 - **A member the Body type does not have is a 400 `unknown field` at `body.<name>`.** A misspelt field is a lost write if it is dropped silently. Opt out per route or group with [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers). A query field never needs it, since it ignores keys it does not know.

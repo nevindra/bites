@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 // JSONSchema is the shape an app declares for a type that writes or reads its own JSON, with
@@ -52,9 +53,11 @@ var JSONTypes = []string{"string", "number", "integer", "boolean", "object", "ar
 
 // Check says what is wrong with s, or nil: its own rules, then those of each property and of its
 // items. A message names the property by its path from s, such as properties "meta.tags".
-func (s JSONSchema) Check() error { return s.check("") }
+func (s JSONSchema) Check() error { return s.check("", map[any]bool{}) }
 
-func (s JSONSchema) check(path string) error {
+// check is Check of the schema at path. above holds the Items pointers and Properties arrays of the
+// schemas s is inside, so one that points back at them is refused instead of walked for ever.
+func (s JSONSchema) check(path string, above map[any]bool) error {
 	at := ""
 	if path != "" {
 		at = " (property " + strconv.Quote(path) + ")"
@@ -73,6 +76,15 @@ func (s JSONSchema) check(path string) error {
 	case s.Items != nil && s.Type != "array":
 		return errors.New("Items belongs to an array, and the type is " + strconv.Quote(s.Type) + at)
 	}
+	cycle := errors.New("the schema holds itself through Items or Properties, so it never ends: a JSONSchema is a tree, so write each level out, and leave the last one without Items or Properties" + at)
+	if len(s.Properties) > 0 {
+		key := unsafe.SliceData(s.Properties)
+		if above[key] {
+			return cycle
+		}
+		above[key] = true
+		defer delete(above, key)
+	}
 	seen := map[string]bool{}
 	for _, p := range s.Properties {
 		name := p.Name
@@ -86,7 +98,7 @@ func (s JSONSchema) check(path string) error {
 			return fmt.Errorf("the property %q is listed twice%s", p.Name, at)
 		}
 		seen[p.Name] = true
-		if err := p.Schema.check(name); err != nil {
+		if err := p.Schema.check(name, above); err != nil {
 			return err
 		}
 	}
@@ -95,7 +107,12 @@ func (s JSONSchema) check(path string) error {
 		if path != "" {
 			item = path + "[]"
 		}
-		return s.Items.check(item)
+		if above[s.Items] {
+			return cycle
+		}
+		above[s.Items] = true
+		defer delete(above, s.Items)
+		return s.Items.check(item, above)
 	}
 	return nil
 }
@@ -107,7 +124,13 @@ const SchemaMethodName = "JSONSchema"
 // the method. The method is called on a zero value, once, at Registration, so it must not depend
 // on the value. An error says the method has the wrong signature or states a schema that is
 // not valid, so that the mistake is refused instead of ignored.
-func DeclaredOf(t reflect.Type) (JSONSchema, bool, error) {
+//
+// A nil, pointer or interface type states none: a pointer's method set holds its element's value
+// methods, which cannot be called on a nil pointer, so a caller asks about the element.
+func DeclaredOf(t reflect.Type) (schema JSONSchema, has bool, err error) {
+	if t == nil || t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface {
+		return JSONSchema{}, false, nil
+	}
 	m, ok := t.MethodByName(SchemaMethodName)
 	recvIsPtr := false
 	if !ok {
@@ -124,6 +147,12 @@ func DeclaredOf(t reflect.Type) (JSONSchema, bool, error) {
 	if !recvIsPtr {
 		recv = recv.Elem()
 	}
+	// A method promoted from an embedded nil pointer panics on the zero value.
+	defer func() {
+		if r := recover(); r != nil {
+			schema, has, err = JSONSchema{}, true, fmt.Errorf("the JSONSchema method of %s panics on a zero value (%v): it is called once, at Registration, so return the schema without reading the receiver", t, r)
+		}
+	}()
 	s := SchemaFrom(m.Func.Call([]reflect.Value{recv})[0])
 	if err := s.Check(); err != nil {
 		return JSONSchema{}, true, fmt.Errorf("the JSONSchema method of %s states a schema that is not valid: %w", t, err)
@@ -139,8 +168,18 @@ func isSchemaType(t reflect.Type) bool {
 // SchemaFrom copies a value of the root package's JSONSchema, or of this package's own, into this
 // package's, member by member and by name: the two declare the same exported fields, and the
 // root's Properties and Items hold the root's types, which this package cannot name. It runs at
-// Registration only.
-func SchemaFrom(v reflect.Value) JSONSchema {
+// Registration only. A schema that holds itself is copied as one that holds itself, for Check to
+// refuse.
+func SchemaFrom(v reflect.Value) JSONSchema { return schemaFrom(v, map[schemaPart]reflect.Value{}) }
+
+// schemaPart is an Items pointer (n is -1) or a Properties array of the schema being copied.
+type schemaPart struct {
+	p uintptr
+	n int
+}
+
+// schemaFrom is SchemaFrom; copied holds the copy of each part already met.
+func schemaFrom(v reflect.Value, copied map[schemaPart]reflect.Value) JSONSchema {
 	if s, ok := v.Interface().(JSONSchema); ok {
 		return s
 	}
@@ -151,15 +190,27 @@ func SchemaFrom(v reflect.Value) JSONSchema {
 		Open:     v.FieldByName("Open").Bool(),
 	}
 	if props := v.FieldByName("Properties"); props.Len() > 0 {
-		s.Properties = make([]JSONProperty, props.Len())
-		for i := range props.Len() {
-			p := props.Index(i)
-			s.Properties[i] = JSONProperty{Name: p.FieldByName("Name").String(), Schema: SchemaFrom(p.FieldByName("Schema")), Required: p.FieldByName("Required").Bool()}
+		key := schemaPart{props.Pointer(), props.Len()}
+		if done, ok := copied[key]; ok {
+			s.Properties = done.Interface().([]JSONProperty)
+		} else {
+			s.Properties = make([]JSONProperty, props.Len())
+			copied[key] = reflect.ValueOf(s.Properties)
+			for i := range props.Len() {
+				p := props.Index(i)
+				s.Properties[i] = JSONProperty{Name: p.FieldByName("Name").String(), Schema: schemaFrom(p.FieldByName("Schema"), copied), Required: p.FieldByName("Required").Bool()}
+			}
 		}
 	}
 	if items := v.FieldByName("Items"); !items.IsNil() {
-		it := SchemaFrom(items.Elem())
-		s.Items = &it
+		key := schemaPart{items.Pointer(), -1}
+		if done, ok := copied[key]; ok {
+			s.Items = done.Interface().(*JSONSchema)
+		} else {
+			s.Items = new(JSONSchema)
+			copied[key] = reflect.ValueOf(s.Items)
+			*s.Items = schemaFrom(items.Elem(), copied)
+		}
 	}
 	return s
 }

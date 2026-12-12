@@ -578,7 +578,15 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 			}
 			lv.enum = vals
 		}
-	case classInt, classFloat:
+	case classInt, classUint, classFloat:
+		if lv.cls == classUint && lv.t.Kind() == reflect.Uintptr {
+			for _, w := range ws {
+				if w.name != "readonly" {
+					return unfit(w.name)
+				}
+			}
+			return nil
+		}
 		for _, n := range []string{"len", "unique"} {
 			if has(n) {
 				if n == "len" {
@@ -590,7 +598,7 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 		if formatWord != "" {
 			return unfit(formatWord)
 		}
-		if lv.cls == classInt {
+		if lv.cls != classFloat {
 			for _, n := range []string{"gt", "lt"} {
 				if w, ok := seen[n]; ok {
 					v, err := strconv.ParseInt(w.arg, 10, 64)
@@ -608,7 +616,11 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 					return fail("%s is an exclusive bound, and an integer's bound is stated once, both included: write %s", n, instead)
 				}
 			}
-			c, err := intRule(fail, lv.t, seen)
+			rule := intRule
+			if lv.cls == classUint {
+				rule = uintRule
+			}
+			c, err := rule(fail, lv.t, seen)
 			if err != nil {
 				return err
 			}
@@ -769,6 +781,15 @@ func parseEnum(fail func(string, ...any) error, arg string, t reflect.Type) ([]s
 		if slices.Contains(vals[:i], v) {
 			return nil, fail("oneof lists %s twice: list each value once", v)
 		}
+		if k := t.Kind(); k >= reflect.Uint && k <= reflect.Uint64 {
+			n, err := strconv.ParseUint(v, 10, int(t.Size())*8)
+			if err != nil {
+				return nil, fail("oneof lists %s, which is not an integer %s can hold", v, PublicName(t))
+			}
+			if strconv.FormatUint(n, 10) != v {
+				return nil, fail("oneof lists %s, which a client writes %d: list it as %[2]d", v, n)
+			}
+		}
 		if k := t.Kind(); k >= reflect.Int && k <= reflect.Int64 {
 			n, err := strconv.ParseInt(v, 10, int(t.Size())*8)
 			if err != nil {
@@ -857,6 +878,82 @@ func intRule(fail func(string, ...any) error, t reflect.Type, seen map[string]wo
 	}
 	if hasMul {
 		c.MulInt, c.MulMessage = mul, "expected a multiple of "+strconv.FormatInt(mul, 10)
+	}
+	return c, nil
+}
+
+// uintRule is intRule for an unsigned integer. Its bounds are held in the Constraint's int64
+// fields, so a bound or a step above math.MaxInt64, which only a uint or a uint64 could hold, is
+// refused.
+func uintRule(fail func(string, ...any) error, t reflect.Type, seen map[string]word) (*Constraint, error) {
+	tmax := uint64(math.MaxUint64) >> (64 - int(t.Size())*8)
+	get := func(n string) (uint64, bool, error) {
+		w, ok := seen[n]
+		if !ok {
+			return 0, false, nil
+		}
+		v, err := strconv.ParseUint(w.arg, 10, 64)
+		if err != nil {
+			return 0, true, fail("%s=%s is not a non-negative integer: write a whole number of 0 or more, as %s=10", n, w.arg, n)
+		}
+		if v > tmax {
+			return 0, true, fail("%s=%s is beyond what %s can hold (0 to %d)", n, w.arg, PublicName(t), tmax)
+		}
+		if v > math.MaxInt64 {
+			return 0, true, fail("%s=%s is above %d, the greatest number a rule can state: write one up to that, or check it in the Input's Validate", n, w.arg, int64(math.MaxInt64))
+		}
+		return v, true, nil
+	}
+	lo, hasMin, err := get("min")
+	if err != nil {
+		return nil, err
+	}
+	hi, hasMax, err := get("max")
+	if err != nil {
+		return nil, err
+	}
+	mul, hasMul, err := get("multipleof")
+	if err != nil {
+		return nil, err
+	}
+	if !hasMin && !hasMax && !hasMul {
+		return nil, nil
+	}
+	if hasMul && mul < 1 {
+		return nil, fail("multipleof=%d is not a step: a step is at least 2", mul)
+	}
+	if hasMul && mul == 1 {
+		return nil, fail("multipleof=1 bounds nothing, since every integer is a multiple of 1: drop it")
+	}
+	if hasMin && !hasMax && !hasMul && lo == 0 {
+		return nil, fail("min=0 is the least any value has, so it bounds nothing: drop it")
+	}
+	hasUpper := hasMax && hi < tmax
+	if hasMax && hi < lo {
+		return nil, fail("min=%d is above max=%d, so no value could be valid", lo, hi)
+	}
+	if hasMax && !hasUpper && lo == 0 {
+		return nil, fail("the bounds are the whole of %s and bound nothing: drop them", PublicName(t))
+	}
+	if hasMul && hasUpper && !hasMultipleIn(int64(lo), int64(hi), int64(mul)) {
+		return nil, fail("no integer between %d and %d is a multiple of %d, so no value could be valid", lo, hi, mul)
+	}
+	var msg string
+	switch {
+	case lo == 0 && !hasUpper:
+	case lo == 0:
+		msg = "expected an integer of at most " + strconv.FormatUint(hi, 10)
+	case !hasUpper:
+		msg = "expected an integer of at least " + strconv.FormatUint(lo, 10)
+	default:
+		msg = "expected an integer between " + strconv.FormatUint(lo, 10) + " and " + strconv.FormatUint(hi, 10)
+	}
+	c := &Constraint{Kind: ConMin, Unsigned: true, MinInt: int64(lo), MaxInt: int64(hi), HasMax: hasUpper, Message: msg, Rule: RuleRange}
+	if !hasUpper {
+		c.MaxInt = math.MaxInt64
+	}
+	if hasMul {
+		c.MulInt, c.MulMessage = int64(mul), "expected a multiple of "+strconv.FormatUint(mul, 10)
 	}
 	return c, nil
 }
@@ -1152,7 +1249,7 @@ func build(levels []*level, i int) (*FieldRules, error) {
 			c = Constraint{Kind: ConFormat, MaxLen: -1, Message: lv.fr.Message, Rule: RuleFormat, Fmt: lv.fr}
 		}
 		r.Con = c
-	case classInt, classFloat:
+	case classInt, classUint, classFloat:
 		if lv.num != nil {
 			r.Con = *lv.num
 		}
@@ -1316,6 +1413,8 @@ func CompileTextRules(t reflect.Type, formats Formats, r *FieldRules) (TextDecod
 		return constrainedDecoder(t, r.Con), nil
 	case k >= reflect.Int && k <= reflect.Int64 && classify(t) == classInt:
 		return intRuleDecoder(t, base, r), nil
+	case k >= reflect.Uint && k <= reflect.Uint64 && classify(t) == classUint:
+		return uintRuleDecoder(t, base, r), nil
 	case (k == reflect.Float32 || k == reflect.Float64) && classify(t) == classFloat && r.Con.Kind == ConFloat:
 		return constrainedDecoder(t, r.Con), nil
 	}
@@ -1384,6 +1483,81 @@ func intRuleDecoder(t reflect.Type, base TextDecoder, r *FieldRules) TextDecoder
 		}
 		return nil
 	}
+}
+
+// uintRuleDecoder is intRuleDecoder for an unsigned integer type.
+func uintRuleDecoder(t reflect.Type, base TextDecoder, r *FieldRules) TextDecoder {
+	c := r.Con
+	lo, hi, _ := c.Bounds()
+	err := &TextError{msg: c.Message, Rule: c.Rule, Min: lo, Max: hi}
+	merr := &TextError{msg: c.MulMessage, Rule: RuleMultiple, Min: c.MulInt}
+	vals := UintEnum(r)
+	var eerr *TextError
+	if vals != nil {
+		eerr = &TextError{msg: "expected one of: " + strings.Join(r.Enum, ", "), Rule: RuleValues}
+	}
+	size := t.Size()
+	read := func(p unsafe.Pointer) uint64 {
+		switch size {
+		case 1:
+			return uint64(*(*uint8)(p))
+		case 2:
+			return uint64(*(*uint16)(p))
+		case 4:
+			return uint64(*(*uint32)(p))
+		}
+		return *(*uint64)(p)
+	}
+	write := func(p unsafe.Pointer, v uint64) {
+		switch size {
+		case 1:
+			*(*uint8)(p) = uint8(v)
+		case 2:
+			*(*uint16)(p) = uint16(v)
+		case 4:
+			*(*uint32)(p) = uint32(v)
+		default:
+			*(*uint64)(p) = v
+		}
+	}
+	return func(dst unsafe.Pointer, s string) error {
+		old := read(dst)
+		if e := base(dst, s); e != nil {
+			return e
+		}
+		v := read(dst)
+		if vals != nil {
+			if !slices.Contains(vals, v) {
+				write(dst, old)
+				return eerr
+			}
+			return nil
+		}
+		if !c.OKUint(v) {
+			write(dst, old)
+			if !c.InRangeUint(v) {
+				return err
+			}
+			return merr
+		}
+		return nil
+	}
+}
+
+// UintEnum is IntEnum for an unsigned integer field.
+func UintEnum(r *FieldRules) []uint64 {
+	if r == nil || r.Enum == nil {
+		return nil
+	}
+	out := make([]uint64, 0, len(r.Enum))
+	for _, v := range r.Enum {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return nil
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 // IntEnum is the values of an integer field's oneof, parsed: nil when r has none.

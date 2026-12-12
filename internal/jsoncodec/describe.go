@@ -101,6 +101,9 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 		return Shape{Kind: KindNull, Elem: elem}, nil
 	}
 	if elem, ok := wire.RawJSONOf(t); ok {
+		if err := checkRawJSON(t, path); err != nil {
+			return Shape{}, err
+		}
 		return Shape{Kind: KindRaw, Elem: elem}, nil
 	}
 	switch wire.Canonical(t) {
@@ -113,13 +116,21 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	case ulidType:
 		return Shape{Kind: KindULID}, nil
 	}
-	if err := wire.RuleMethodRefusal(t); err != nil {
-		return Shape{}, refusal(path, "%v", err)
-	}
 	if o.Binary != nil && o.Binary(t) {
 		return Shape{Kind: KindDeclared, Declared: wire.JSONSchema{Type: "string", Format: "binary"}}, nil
 	}
-	if js, ok, err := o.declared(t); err != nil {
+	if msg := wire.DurationRefusal(t); msg != "" && !o.Undescribed {
+		return Shape{}, refusal(path, "%s", msg)
+	}
+	if err := wire.RuleMethodRefusal(t); err != nil {
+		return Shape{}, refusal(path, "%v", err)
+	}
+	if opaque, err := o.opaque(t, dir); err != nil {
+		return Shape{}, refusal(path, "%v", err)
+	} else if opaque {
+		return Shape{}, o.opaqueRefusal(path, t, dir)
+	}
+	if js, ok, err := o.declared(t, dir); err != nil {
 		return Shape{}, refusal(path, "%v", err)
 	} else if ok {
 		return Shape{Kind: KindDeclared, Declared: js}, nil
@@ -184,6 +195,9 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 				s.Fields = append(s.Fields, Field{Name: v.tag, GoPath: v.goPath, Type: v.typ})
 			}
 			return s, nil
+		}
+		if err := refuseXML(t, path); err != nil {
+			return Shape{}, err
 		}
 		specs, err := collectFields(t, o, path, dir == Decoding)
 		if err != nil {
