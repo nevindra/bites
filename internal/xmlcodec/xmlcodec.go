@@ -65,6 +65,15 @@ var (
 	textUnmarsh = reflect.TypeFor[encoding.TextUnmarshaler]()
 )
 
+// writesText reports whether a value of t writes itself as text, with AppendText or MarshalText.
+func writesText(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		return false
+	}
+	pt := reflect.PointerTo(t)
+	return pt.Implements(textAppender) || pt.Implements(textMarshaler)
+}
+
 // IsXML reports whether t is a type read and written as XML: a struct with a field named XMLName
 // (ADR 0120). An Opt or a Raw around it is the caller's to see through.
 func IsXML(t reflect.Type) bool {
@@ -93,7 +102,7 @@ const (
 type member struct {
 	idx      int
 	goPath   string // Order.Lines, for refusals and the API document
-	space    string // the namespace the tag gives; "" matches any
+	space    string // the namespace the tag gives; "" matches any element, and only an attribute with none
 	local    string
 	loc      string // the location segment: Qty, or @id for an attribute
 	kind     mkind
@@ -139,9 +148,12 @@ func (n *node) elem(space, local string) *member {
 	return nil
 }
 
+// attr is the member of the attribute named space and local. Unlike an element's, an attribute's
+// namespace must be the tag's exactly: an attribute with no prefix is in no namespace, so a
+// prefixed one is another attribute (XML Namespaces 1.0 §6.2).
 func (n *node) attr(space, local string) *member {
 	for _, m := range n.attrs {
-		if m.local == local && (m.space == "" || m.space == space) {
+		if m.local == local && m.space == space {
 			return m
 		}
 	}
@@ -220,6 +232,20 @@ func parseTag(goPath string, f reflect.StructField) (tag, error) {
 	if name == "" {
 		return tag{}, refusal(goPath, "has an xml tag with no name; an XML element is named by its integration, so write xml:%q", f.Name)
 	}
+	if err := checkNamespace(goPath, t.space, t.attr); err != nil {
+		return tag{}, err
+	}
+	for _, p := range t.path {
+		if err := checkName(goPath, p); err != nil {
+			return tag{}, err
+		}
+	}
+	if err := checkName(goPath, name); err != nil {
+		return tag{}, err
+	}
+	if t.attr && name == "xmlns" {
+		return tag{}, refusal(goPath, "is the attribute xmlns, which declares a namespace and carries no value: give the namespace in the tag of the XMLName or of the element, as xml:\"urn:example Name\"")
+	}
 	t.local = name
 	return t, nil
 }
@@ -243,6 +269,35 @@ type compiler struct {
 	o        Options
 	building map[reflect.Type]bool
 	encoding bool
+	// describing is Describe's: the decoder's plan, but a type that only writes itself as text
+	// and cannot be read as a struct of members is a scalar, so an answer holding one is
+	// described. Describe is not told whether the type is read or written.
+	describing bool
+}
+
+// leaf reports whether a value of t is text in this plan's direction: an encoder also takes a
+// type that only writes itself, which a decoder cannot read from text.
+func (c *compiler) leaf(t reflect.Type) bool {
+	switch {
+	case isLeaf(t):
+		return true
+	case !writesText(t):
+		return false
+	case c.encoding:
+		return true
+	case !c.describing:
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		sub, err := c.compileStruct(t, typeName(t))
+		return err != nil || len(sub.all) == 0
+	case reflect.Slice:
+		return t.Elem().Kind() == reflect.Uint8 // bytes that write themselves are no list of numbers
+	case reflect.Array, reflect.Map, reflect.Interface:
+		return true
+	}
+	return false
 }
 
 // rootName reads the XMLName field of the struct t: its tag gives the element's name and
@@ -262,10 +317,47 @@ func rootName(t reflect.Type, goPath string) (space, local string, off uintptr, 
 	if strings.ContainsAny(v, ",>") {
 		return "", "", 0, refusal(goPath+".XMLName", "is tagged xml:%q; XMLName takes the element's name and its namespace only, as xml:%q", v, "urn:example "+typeName(t))
 	}
-	if sp, l, ok := strings.Cut(v, " "); ok {
-		return sp, l, f.Offset, nil
+	sp, l, ok := strings.Cut(v, " ")
+	if !ok {
+		sp, l = "", v
 	}
-	return "", v, f.Offset, nil
+	if err := checkNamespace(goPath+".XMLName", sp, false); err != nil {
+		return "", "", 0, err
+	}
+	if err := checkName(goPath+".XMLName", l); err != nil {
+		return "", "", 0, err
+	}
+	return sp, l, f.Offset, nil
+}
+
+// checkName refuses a name a tag gives that is not an XML NCName, which the encoder would write
+// into a document no parser reads. What a name is, is what encoding/xml's tokenizer reads back,
+// so a member an encoder writes is one a decoder can be sent.
+func checkName(goPath, name string) error {
+	if before, after, ok := strings.Cut(name, ":"); ok {
+		want := "urn:example " + after
+		if before == "xml" {
+			want = xmlNS + " " + after + ",attr"
+		}
+		return refusal(goPath, "has the name %q: a tag takes no prefix, so give the namespace itself, as xml:%q", name, want)
+	}
+	tok, err := xml.NewDecoder(strings.NewReader("<" + name + "/>")).RawToken()
+	if start, ok := tok.(xml.StartElement); err != nil || !ok || start.Name.Local != name {
+		return refusal(goPath, "has the name %q, which is not an XML name: it starts with a letter or _ and holds letters, digits, _, - and . only, so write the name the integration's schema gives", name)
+	}
+	return nil
+}
+
+// checkNamespace refuses the two namespaces XML reserves where a document cannot hold them: the
+// one of namespace declarations anywhere, and the xml one on an element, whose names it has none.
+func checkNamespace(goPath, space string, attr bool) error {
+	switch {
+	case space == xmlnsNS:
+		return refusal(goPath, "has the namespace %q, which is the one of namespace declarations and names nothing a document holds: give the namespace the integration's schema declares, or none", space)
+	case space == xmlNS && !attr:
+		return refusal(goPath, "has the namespace %q, which holds only the attributes xml:lang, xml:space, xml:base and xml:id, never an element: tag an attribute with it, or give the element the namespace its schema declares", space)
+	}
+	return nil
 }
 
 // compileStruct builds the node of the struct t. space and local are the name its element has,
@@ -276,6 +368,9 @@ func (c *compiler) compileStruct(t reflect.Type, goPath string) (*node, error) {
 	}
 	c.building[t] = true
 	defer delete(c.building, t)
+	if err := wire.RuleMethodRefusal(t); err != nil {
+		return nil, refusal(goPath+":", "%v", err)
+	}
 	n := &node{typ: t}
 	if _, ok := t.FieldByName("XMLName"); ok {
 		sp, l, off, err := rootName(t, goPath)
@@ -370,7 +465,7 @@ func (c *compiler) member(n *node, tg tag, f reflect.StructField, base uintptr, 
 		if ek, _, _, _ := wire.PresenceOf(elem); ek != wire.None {
 			return refusal(fpath, "is an Opt of %s; an XML member is an Opt of a plain value", sourceName(elem))
 		}
-		if elem.Kind() == reflect.Slice && !isLeaf(elem) {
+		if elem.Kind() == reflect.Slice && !c.leaf(elem) {
 			return refusal(fpath, "is an Opt of a list; an XML list is its repeated elements and none is an empty list, so drop the Opt (and write validate:\"min=1\" when one is required)")
 		}
 		if elem.Kind() == reflect.Pointer || elem.Kind() == reflect.Interface || elem.Kind() == reflect.Map {
@@ -380,14 +475,20 @@ func (c *compiler) member(n *node, tg tag, f reflect.StructField, base uintptr, 
 		t = elem
 	}
 	m.vt = t
+	if err := wire.RuleMethodRefusal(t); err != nil {
+		return refusal(fpath+":", "%v", err)
+	}
 	switch {
-	case isLeaf(t):
+	case c.leaf(t):
 		m.kind = mLeaf
-		if c.encoding {
-			if m.enc, err = compileText(t); err != nil {
+		switch {
+		case c.encoding:
+			if m.enc, err = compileText(t, fpath); err != nil {
 				return refusal(fpath+":", "%v", err)
 			}
-		} else {
+		case c.describing && !isLeaf(t):
+			// Only written, so it has no decoder, and Describe's plan reads nothing.
+		default:
 			// The decoder of the field's own type: an Opt's sets its flag, so the member reads as a
 			// text value does.
 			if m.dec, err = wire.CompileTextRules(f.Type, c.o.Formats, &rules); err != nil {
@@ -418,16 +519,23 @@ func (c *compiler) member(n *node, tg tag, f reflect.StructField, base uintptr, 
 		if ek, _, _, _ := wire.PresenceOf(et); ek != wire.None {
 			return refusal(fpath, "is a list of %s; an element that is absent is not sent, so make it a list of the value", sourceName(et))
 		}
+		if err := wire.RuleMethodRefusal(et); err != nil {
+			return refusal(fpath+":", "%v", err)
+		}
 		switch {
-		case isLeaf(et):
+		case c.leaf(et):
 			m.kind, m.vt = mList, et
 			m.keep, m.trim = et.Kind() == reflect.String, et.Kind() != reflect.String
-			if c.encoding {
-				if m.enc, err = compileText(et); err != nil {
+			switch {
+			case c.encoding:
+				if m.enc, err = compileText(et, fpath); err != nil {
 					return refusal(fpath+":", "%v", err)
 				}
-			} else if m.dec, err = wire.CompileTextRules(et, c.o.Formats, rules.Elem); err != nil {
-				return refusal(fpath+":", "%v", err)
+			case c.describing && !isLeaf(et):
+			default:
+				if m.dec, err = wire.CompileTextRules(et, c.o.Formats, rules.Elem); err != nil {
+					return refusal(fpath+":", "%v", err)
+				}
 			}
 		case et.Kind() == reflect.Struct:
 			m.kind, m.vt = mStructList, et
@@ -490,6 +598,13 @@ func (n *node) add(m *member, path []string, fpath string) error {
 		for _, e := range at.elems {
 			if e.local == g {
 				grp = e
+			}
+		}
+		if grp == nil {
+			for _, e := range at.attrs {
+				if e.local == g {
+					return refusal(fpath, "is tagged with a path through %q, but %s is the attribute %q; the API document names a member once, so rename one of them", g, e.goPath, g)
+				}
 			}
 		}
 		switch {
@@ -575,7 +690,10 @@ type Decoder struct {
 // CompileDecoder builds the plan for reading t, a struct with an XMLName field. The error is a
 // Registration refusal naming the field by its Go path.
 func CompileDecoder(t reflect.Type, o Options) (*Decoder, error) {
-	c := &compiler{o: o.withDefaults(), building: map[reflect.Type]bool{}}
+	return compileDecoder(t, &compiler{o: o.withDefaults(), building: map[reflect.Type]bool{}})
+}
+
+func compileDecoder(t reflect.Type, c *compiler) (*Decoder, error) {
 	n, err := c.root(t)
 	if err != nil {
 		return nil, err

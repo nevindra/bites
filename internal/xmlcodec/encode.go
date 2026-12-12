@@ -2,12 +2,16 @@ package xmlcodec
 
 import (
 	"encoding"
+	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"time"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/nevindra/bites/internal/wire"
 )
 
 // textEncoder appends the value at p as XML text, escaped.
@@ -18,8 +22,12 @@ var (
 	textMarshaler = reflect.TypeFor[encoding.TextMarshaler]()
 )
 
-// compileText returns the writer of a leaf of type t, which is not an Opt.
-func compileText(t reflect.Type) (textEncoder, error) {
+// compileText returns the writer of a leaf of type t, which is not an Opt, in the field goPath,
+// which the error of a value it cannot write names.
+func compileText(t reflect.Type, goPath string) (textEncoder, error) {
+	if msg := wire.DurationRefusal(t); msg != "" {
+		return nil, errors.New(msg)
+	}
 	if t == timeType {
 		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
 			return (*time.Time)(p).AppendFormat(dst, time.RFC3339Nano), nil
@@ -36,7 +44,7 @@ func compileText(t reflect.Type) (textEncoder, error) {
 				b, err = v.(encoding.TextMarshaler).MarshalText()
 			}
 			if err != nil {
-				return dst, fmt.Errorf("xmlcodec: %s: %w", t, err)
+				return dst, fmt.Errorf("xmlcodec: %s (%s): %w", goPath, t, err)
 			}
 			return appendEscaped(dst, b), nil
 		}, nil
@@ -65,7 +73,7 @@ func compileText(t reflect.Type) (textEncoder, error) {
 			}
 			return strconv.AppendInt(dst, v, 10), nil
 		}, nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		size := t.Size()
 		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
 			var v uint64
@@ -83,14 +91,23 @@ func compileText(t reflect.Type) (textEncoder, error) {
 		}, nil
 	case reflect.Float32:
 		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
-			return strconv.AppendFloat(dst, float64(*(*float32)(p)), 'g', -1, 32), nil
+			return appendFloat(dst, float64(*(*float32)(p)), 32, goPath)
 		}, nil
 	case reflect.Float64:
 		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
-			return strconv.AppendFloat(dst, *(*float64)(p), 'g', -1, 64), nil
+			return appendFloat(dst, *(*float64)(p), 64, goPath)
 		}, nil
 	}
 	return nil, fmt.Errorf("%s cannot be written as XML text: give it a MarshalText method", sourceName(t))
+}
+
+// appendFloat appends v, refusing NaN and the infinities: the decoder does not read them, and
+// Go's spelling of them is not XML Schema's.
+func appendFloat(dst []byte, v float64, bits int, goPath string) ([]byte, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return dst, fmt.Errorf("xmlcodec: %s is %v, which is not written as XML: answer a finite number, or make the field an Opt and leave it unset", goPath, v)
+	}
+	return strconv.AppendFloat(dst, v, 'g', -1, bits), nil
 }
 
 // appendEscaped appends b escaped as xml.EscapeText escapes it: the five markup characters, tab,
@@ -140,9 +157,15 @@ func inCharRange(r rune) bool {
 }
 
 // Append appends the value at src, a *T of the type the plan was compiled for, as an XML
-// document: its root element, in its namespace, with no XML declaration.
+// document: its root element, in its namespace, with no XML declaration. On an error it returns
+// dst as long as it was, with nothing of the document in it.
 func (e *Encoder) Append(dst []byte, src unsafe.Pointer) ([]byte, error) {
-	return appendElement(dst, e.root, src, e.root.space, e.root.local, "", true)
+	start := len(dst)
+	dst, err := appendElement(dst, e.root, src, e.root.space, e.root.local, "", true)
+	if err != nil {
+		return dst[:start], err
+	}
+	return dst, nil
 }
 
 // appendElement writes the struct n at base as the element local. space is its namespace and
@@ -165,7 +188,12 @@ func appendElement(dst []byte, n *node, base unsafe.Pointer, space, local, inher
 			p = unsafe.Add(p, m.valOff)
 		}
 		dst = append(dst, ' ')
-		if m.space != "" {
+		switch m.space {
+		case "":
+		case xmlNS:
+			// Bound to xml by definition, and to no other prefix (XML Namespaces 1.0 §3).
+			dst = append(dst, "xml:"...)
+		default:
 			dst = append(dst, "xmlns:"...)
 			dst = append(dst, m.nsAttr...)
 			dst = append(dst, `="`...)
