@@ -79,6 +79,9 @@ func (r *Registry) addRules(s Schema, t reflect.Type, rules *wire.FieldRules, m 
 			if k := t.Kind(); k >= reflect.Int && k <= reflect.Int64 {
 				n, _ := strconv.ParseInt(v, 10, 64)
 				vals[i] = n
+			} else if k >= reflect.Uint && k <= reflect.Uint64 {
+				n, _ := strconv.ParseUint(v, 10, 64)
+				vals[i] = n
 			}
 		}
 		if ts, ok := s["type"].([]any); ok && len(ts) == 2 && ts[1] == "null" {
