@@ -142,7 +142,7 @@ func TestAnImageWildcardAcceptsEveryImageTypeTheSnifferKnowsAndNeitherSvgNorHtml
 		}, bites.MaxBody(1<<20))
 	}, bites.Limits{})
 	for data, want := range map[string]string{
-		"RIFF\x00\x00\x00\x00WEBPVP8 ": "image/webp", "\x00\x00\x00\x18ftypavif": "image/avif", "BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00": "image/bmp",
+		"RIFF\x00\x00\x00\x00WEBPVP8 ": "image/webp", "\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1": "image/avif", "BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00": "image/bmp",
 	} {
 		r := doRaw(t, srv, mpRequest("/img", fileField("f", "a", "x/y", data)+closing()))
 		if r.Status != 200 || !strings.Contains(r.Text(), `"sniffed":"`+want+`"`) {

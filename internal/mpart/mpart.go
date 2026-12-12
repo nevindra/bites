@@ -1,13 +1,16 @@
 // Package mpart is the framework's own multipart/form-data parser (ADR 0044). It reads a body
 // part by part over a window it is given, never holds the body whole, and refuses what
 // mime/multipart would allow: a part header over 8 KiB or with more than 16 fields, more parts
-// than the caller allows, a boundary over 70 bytes. It imports the standard library and h1 (for
+// than the caller allows, a boundary over 70 bytes. What another reader could read two ways is
+// refused and not guessed at: a repeated name or filename, parameters with no ';' between them, a
+// header name that is not a token, a bare CR, LF or NUL in a header line. It imports the standard library and h1 (for
 // the error type) only, never net/http.
 package mpart
 
 import (
 	"bytes"
 	"io"
+	"strings"
 
 	"github.com/nevindra/bites/internal/h1"
 )
@@ -19,6 +22,9 @@ const (
 	MaxHeaderBytes = 8 << 10
 	// MaxHeaderFields is the most header fields one part may have.
 	MaxHeaderFields = 16
+	// MaxPadding is the most spaces and tabs (RFC 2046 transport padding) between a delimiter and
+	// the CRLF that ends its line.
+	MaxPadding = 64
 	// MinWindow is the smallest window the parser works in: a header block, its terminator and
 	// the longest delimiter must fit with room to spare.
 	MinWindow = MaxHeaderBytes + 2*MaxBoundary + 64
@@ -28,12 +34,14 @@ const (
 // the connection: after one the framing of the rest of the body is not trusted (ADR 0045).
 var (
 	ErrNotMultipart   = &h1.Error{Status: 415, Reason: "the body must be sent as multipart/form-data"}
-	ErrBadBoundary    = &h1.Error{Status: 400, Reason: "the multipart boundary is missing, longer than 70 bytes, or has a character a boundary cannot have"}
+	ErrBadBoundary    = &h1.Error{Status: 400, Reason: "the multipart boundary is missing, longer than 70 bytes, or has a character a boundary cannot have; or the Content-Type's parameters are not name=value separated by ';'"}
 	ErrTooManyParts   = &h1.Error{Status: 413, Close: true, Reason: "the upload has more parts than this route allows"}
 	ErrHeaderTooLarge = &h1.Error{Status: 431, Close: true, Reason: "a part's header block is over 8192 bytes"}
 	ErrTooManyFields  = &h1.Error{Status: 431, Close: true, Reason: "a part has more than 16 header fields"}
 	ErrMalformed      = &h1.Error{Status: 400, Close: true, Reason: "the multipart body is malformed"}
 	ErrNoName         = &h1.Error{Status: 400, Close: true, Reason: "a part has no Content-Disposition of type form-data with a name"}
+	ErrBadDisposition = &h1.Error{Status: 400, Close: true, Reason: "a part's Content-Disposition is malformed: send form-data; name=\"...\" with each parameter once, separated by ';', and quote a value that has a space"}
+	ErrBadPartHeader  = &h1.Error{Status: 400, Close: true, Reason: "a part has a header line that is not name: value with a token name, or that holds a bare CR, LF or NUL"}
 	ErrTruncated      = &h1.Error{Status: 400, Close: true, Reason: "the multipart body ended inside a part"}
 	errNoProgress     = &h1.Error{Status: 400, Close: true, Reason: "the multipart body could not be read"}
 )
@@ -223,26 +231,80 @@ func (p *Parser) Next() (Head, error) {
 	}
 }
 
-// findFirst skips the preamble up to and including the first delimiter.
+type tail uint8
+
+const (
+	tailData  tail = iota // not a delimiter: the bytes only start like one
+	tailShort             // more bytes are needed to tell
+	tailDelim             // a delimiter: "--", or the CRLF after any padding, follows
+	tailOver              // more than MaxPadding bytes of padding
+)
+
+// delimTail looks at what follows "--boundary" and says whether it was a delimiter. For one, pad
+// is the transport padding to skip to reach its "--" or CRLF.
+func delimTail(b []byte) (t tail, pad int) {
+	if len(b) >= 2 && b[0] == '-' && b[1] == '-' {
+		return tailDelim, 0
+	}
+	if len(b) == 1 && b[0] == '-' {
+		return tailShort, 0
+	}
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+		if i > MaxPadding {
+			return tailOver, 0
+		}
+	}
+	switch {
+	case i == len(b):
+		return tailShort, 0
+	case b[i] != '\r':
+		return tailData, 0
+	case i+1 == len(b):
+		return tailShort, 0
+	case b[i+1] == '\n':
+		return tailDelim, i
+	}
+	return tailData, 0
+}
+
+// findFirst skips the preamble up to and including the first delimiter. A preamble line that only
+// starts like the delimiter ("--abcdef" for the boundary "abc") is preamble.
 func (p *Parser) findFirst() error {
 	dash := p.delim[2:p.dlen]
 	for {
 		avail := p.buf[p.r:p.w]
+		i, n := -1, 0 // where a candidate starts in avail, and its length
 		if p.first && len(avail) >= len(dash) {
-			p.first = false
 			if bytes.HasPrefix(avail, dash) {
-				p.r += len(dash)
-				p.st = sAfter
-				return nil
+				i, n = 0, len(dash)
+			} else {
+				p.first = false
 			}
 		}
-		if i := bytes.Index(avail, p.delim[:p.dlen]); i >= 0 {
-			p.first = false
-			p.r += i + p.dlen
-			p.st = sAfter
-			return nil
+		if i < 0 {
+			if i = bytes.Index(avail, p.delim[:p.dlen]); i >= 0 {
+				p.first = false
+				n = p.dlen
+			}
 		}
-		if !p.first && len(avail) > p.dlen-1 {
+		if i >= 0 {
+			switch t, pad := delimTail(avail[i+n:]); t {
+			case tailDelim:
+				p.first = false
+				p.r += i + n + pad
+				p.st = sAfter
+				return nil
+			case tailOver:
+				return ErrMalformed
+			case tailData:
+				p.first = false
+				p.r += i + 1
+				continue
+			}
+			p.r += i // keep the candidate and read on
+		} else if !p.first && len(avail) > p.dlen-1 {
 			p.r += len(avail) - (p.dlen - 1)
 		}
 		if err := p.fill(); err != nil {
@@ -277,7 +339,9 @@ func (p *Parser) header() (Head, error) {
 			p.st = sBody
 			return parseHeader(block)
 		}
-		if len(avail) > MaxHeaderBytes {
+		// A block of MaxHeaderBytes and its terminator fit in MaxHeaderBytes+4: with that much
+		// read and no terminator, the block is over the limit.
+		if len(avail) >= MaxHeaderBytes+4 {
 			return h, ErrHeaderTooLarge
 		}
 		if err := p.fill(); err != nil {
@@ -305,18 +369,19 @@ func parseHeader(block []byte) (Head, error) {
 			return h, ErrTooManyFields
 		}
 		c := bytes.IndexByte(line, ':')
-		if c <= 0 || line[0] == ' ' || line[0] == '\t' {
-			return h, ErrMalformed
+		// A line with a leading space (a folded header) has no token before its ':' either.
+		if c <= 0 || !isToken(line[:c]) || hasCtl(line[c+1:]) {
+			return h, ErrBadPartHeader
 		}
-		name, val := line[:c], bytes.TrimSpace(line[c+1:])
+		name, val := line[:c], trimOWS(line[c+1:])
 		switch {
 		case equalFold(name, "content-disposition"):
 			if haveDisp {
 				return h, ErrMalformed
 			}
 			haveDisp = true
-			if !parseDisposition(val, &h) {
-				return h, ErrNoName
+			if err := parseDisposition(val, &h); err != nil {
+				return h, err
 			}
 		case equalFold(name, "content-type"):
 			if haveType {
@@ -333,74 +398,149 @@ func parseHeader(block []byte) (Head, error) {
 }
 
 // parseDisposition reads `form-data; name="x"; filename="y"`. Quoted values are unescaped in
-// place (the header block is ours and parsed once). It reports false when the type is not
-// form-data or there is no name.
-func parseDisposition(v []byte, h *Head) bool {
-	typ := v
-	rest := []byte(nil)
-	if i := bytes.IndexByte(v, ';'); i >= 0 {
-		typ, rest = v[:i], v[i+1:]
-	}
-	if !equalFold(bytes.TrimSpace(typ), "form-data") {
-		return false
+// place (the header block is ours and parsed once). It returns ErrNoName when the type is not
+// form-data or there is no name, and ErrBadDisposition when the parameters cannot be read one way.
+func parseDisposition(v []byte, h *Head) error {
+	typ, rest := splitType(v)
+	if !equalFold(typ, "form-data") {
+		return ErrNoName
 	}
 	for {
-		rest = bytes.TrimLeft(rest, " \t;")
-		if len(rest) == 0 {
+		key, val, escaped, tail, ok := nextParam(rest)
+		if !ok {
+			return ErrBadDisposition
+		}
+		if key == nil {
 			break
 		}
-		eq := bytes.IndexByte(rest, '=')
-		if eq <= 0 {
-			return false
-		}
-		key := bytes.TrimSpace(rest[:eq])
-		val, tail, ok := paramValue(rest[eq+1:])
-		if !ok {
-			return false
-		}
 		rest = tail
+		if escaped {
+			val = unescape(val[:0], val)
+		}
 		switch {
 		case equalFold(key, "name"):
-			h.Name = val
-			if h.Name == nil {
-				h.Name = []byte{}
+			if h.Name != nil {
+				return ErrBadDisposition
 			}
+			h.Name = val // never nil: it is a view of the block, empty or not
 		case equalFold(key, "filename"):
+			if h.HasFileName {
+				return ErrBadDisposition
+			}
 			h.FileName, h.HasFileName = val, true
 		}
 	}
-	return h.Name != nil
+	if h.Name == nil {
+		return ErrNoName
+	}
+	return nil
 }
 
-// paramValue reads a token or a quoted string from the start of s and returns the value, what
-// follows it, and whether it was well formed. A quoted string is unescaped in place.
-func paramValue(s []byte) (val, rest []byte, ok bool) {
-	s = bytes.TrimLeft(s, " \t")
+// splitType splits a header value into what is before its first ';', trimmed, and the parameters
+// from that ';' on.
+func splitType(v []byte) (typ, params []byte) {
+	i := bytes.IndexByte(v, ';')
+	if i < 0 {
+		i = len(v)
+	}
+	return trimOWS(v[:i]), v[i:]
+}
+
+// nextParam reads the next `; key=value` of s, which is "" or starts at a ';' (empty parameters,
+// as in ";;" or a trailing ';', are skipped). A nil key with ok means there are no more. val is a
+// view of s; when escaped, it is what stands between the quotes and still holds its backslashes.
+// rest is "" or starts at a ';'. ok is false for anything else: no ';' before a parameter, a key
+// that is not a token, no '=', an unterminated quoted string, or an unquoted value with a space,
+// a tab or a quote in it. s is never written.
+func nextParam(s []byte) (key, val []byte, escaped bool, rest []byte, ok bool) {
+	s = trimOWS(s)
+	if len(s) == 0 {
+		return nil, nil, false, nil, true
+	}
+	if s[0] != ';' {
+		return nil, nil, false, nil, false
+	}
+	for len(s) > 0 && (s[0] == ';' || s[0] == ' ' || s[0] == '\t') {
+		s = s[1:]
+	}
+	if len(s) == 0 {
+		return nil, nil, false, nil, true
+	}
+	eq := bytes.IndexByte(s, '=')
+	if eq <= 0 {
+		return nil, nil, false, nil, false
+	}
+	key = trimOWS(s[:eq])
+	if !isToken(key) {
+		return nil, nil, false, nil, false
+	}
+	s = trimOWS(s[eq+1:])
 	if len(s) > 0 && s[0] == '"' {
-		out := 0
 		for i := 1; i < len(s); i++ {
-			switch c := s[i]; c {
+			switch s[i] {
 			case '"':
-				return s[1 : 1+out], s[i+1:], true
-			case '\\':
-				if i+1 < len(s) {
-					i++
-					c = s[i]
+				rest = trimOWS(s[i+1:])
+				if len(rest) > 0 && rest[0] != ';' {
+					return nil, nil, false, nil, false
 				}
-				s[1+out] = c
-				out++
-			default:
-				s[1+out] = c
-				out++
+				return key, s[1:i], escaped, rest, true
+			case '\\':
+				escaped = true
+				i++
 			}
 		}
-		return nil, nil, false
+		return nil, nil, false, nil, false
 	}
 	end := bytes.IndexByte(s, ';')
 	if end < 0 {
 		end = len(s)
 	}
-	return bytes.TrimSpace(s[:end]), s[end:], true
+	val = trimOWS(s[:end])
+	if bytes.ContainsAny(val, " \t\"") {
+		return nil, nil, false, nil, false
+	}
+	return key, val, false, s[end:], true
+}
+
+// unescape appends to dst the inside of a quoted string with each backslash escape resolved. dst
+// may be src[:0]: the result is never longer than what was read.
+func unescape(dst, src []byte) []byte {
+	for i := 0; i < len(src); i++ {
+		if src[i] == '\\' && i+1 < len(src) {
+			i++
+		}
+		dst = append(dst, src[i])
+	}
+	return dst
+}
+
+// trimOWS trims the whitespace of HTTP, which is the space and the tab only.
+func trimOWS(b []byte) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t') {
+		b = b[1:]
+	}
+	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
+// isToken reports whether b is a token of RFC 9110 section 5.6.2.
+func isToken(b []byte) bool {
+	for _, c := range b {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return len(b) > 0
+}
+
+// hasCtl reports whether a header line's value holds a CR, an LF or a NUL.
+func hasCtl(b []byte) bool {
+	return bytes.IndexByte(b, '\r') >= 0 || bytes.IndexByte(b, '\n') >= 0 || bytes.IndexByte(b, 0) >= 0
 }
 
 func equalFold(b []byte, lower string) bool {
@@ -448,17 +588,18 @@ func (p *Parser) Read(b []byte) (int, error) {
 			p.r += n
 			return n, nil
 		case i == 0:
-			if p.w-p.r < p.dlen+2 {
-				if err := p.need(p.dlen + 2); err != nil {
+			switch t, pad := delimTail(avail[p.dlen:]); t {
+			case tailShort:
+				if err := p.need(len(avail) + 1); err != nil {
 					return 0, err
 				}
 				continue
-			}
-			f := p.buf[p.r+p.dlen : p.r+p.dlen+2]
-			if (f[0] == '-' && f[1] == '-') || (f[0] == '\r' && f[1] == '\n') {
-				p.r += p.dlen
+			case tailDelim:
+				p.r += p.dlen + pad
 				p.st = sAfter
 				return 0, io.EOF
+			case tailOver:
+				return 0, ErrMalformed
 			}
 			// "\r\n--boundary" followed by more boundary characters is data.
 			b[0] = '\r'
@@ -480,35 +621,31 @@ func (p *Parser) Read(b []byte) (int, error) {
 }
 
 // ParseContentType reads a Content-Type value for a multipart/form-data body and returns its
-// boundary, a view of v. It returns ErrNotMultipart when the type is another one, and
-// ErrBadBoundary when the boundary is missing or cannot be one.
+// boundary. It returns ErrNotMultipart when the type is another one, and ErrBadBoundary when the
+// boundary is missing or cannot be one, or the parameters cannot be read one way. v is the live
+// header of a request and is never written: the boundary is a view of v, or a copy when it was
+// quoted with a backslash.
 func ParseContentType(v []byte) ([]byte, error) {
-	typ, rest := v, []byte(nil)
-	if i := bytes.IndexByte(v, ';'); i >= 0 {
-		typ, rest = v[:i], v[i+1:]
-	}
-	if !equalFold(bytes.TrimSpace(typ), "multipart/form-data") {
+	typ, rest := splitType(v)
+	if !equalFold(typ, "multipart/form-data") {
 		return nil, ErrNotMultipart
 	}
 	var boundary []byte
 	for {
-		rest = bytes.TrimLeft(rest, " \t;")
-		if len(rest) == 0 {
-			break
-		}
-		eq := bytes.IndexByte(rest, '=')
-		if eq <= 0 {
-			return nil, ErrBadBoundary
-		}
-		key := bytes.TrimSpace(rest[:eq])
-		val, tail, ok := paramValue(rest[eq+1:])
+		key, val, escaped, tail, ok := nextParam(rest)
 		if !ok {
 			return nil, ErrBadBoundary
+		}
+		if key == nil {
+			break
 		}
 		rest = tail
 		if equalFold(key, "boundary") {
 			if boundary != nil {
 				return nil, ErrBadBoundary
+			}
+			if escaped {
+				val = unescape(make([]byte, 0, len(val)), val)
 			}
 			boundary = val
 		}

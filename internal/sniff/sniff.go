@@ -7,9 +7,18 @@
 // fonts are left out on purpose: a file that is text is text/plain, so a file a browser would run
 // is never told apart from one it would show, and SVG is never an image here. The answer never
 // carries a parameter (no charset).
+//
+// A container is named only when its own header says which one it is: a WebP has a VP8 chunk
+// after "RIFF....WEBP", a WebM declares the DocType "webm" (any other EBML, a Matroska file
+// included, is not one), and an ISO base media file has a well formed ftyp box with a brand this
+// package knows. A container it cannot name is Binary.
 package sniff
 
-import "strings"
+import (
+	"encoding/binary"
+	"math/bits"
+	"strings"
+)
 
 // Window is the bytes Detect looks at: the standard's 512.
 const Window = 512
@@ -60,7 +69,7 @@ func Detect(b []byte) string {
 		return "image/jpeg"
 	case hasPrefix(b, "GIF87a"), hasPrefix(b, "GIF89a"):
 		return "image/gif"
-	case hasPrefix(b, "RIFF") && len(b) >= 12 && string(b[8:12]) == "WEBP":
+	case hasPrefix(b, "RIFF") && len(b) >= 14 && string(b[8:14]) == "WEBPVP":
 		return "image/webp"
 	case hasPrefix(b, "RIFF") && len(b) >= 12 && string(b[8:12]) == "WAVE":
 		return "audio/wav"
@@ -77,12 +86,13 @@ func Detect(b []byte) string {
 		return "application/gzip"
 	case hasPrefix(b, "OggS\x00"):
 		return "application/ogg"
-	case hasPrefix(b, "\x1a\x45\xdf\xa3"):
+	case isWebM(b):
 		return "video/webm"
 	case hasPrefix(b, "ID3"):
 		return "audio/mpeg"
-	case len(b) >= 12 && string(b[4:8]) == "ftyp":
-		return ftyp(string(b[8:12]))
+	}
+	if t := ftyp(b); t != "" {
+		return t
 	}
 	if isText(b) {
 		return "text/plain"
@@ -90,15 +100,89 @@ func Detect(b []byte) string {
 	return Binary
 }
 
-// ftyp names an ISO base media file by its major brand: AVIF and HEIC share the container of MP4.
-func ftyp(brand string) string {
-	switch brand {
+// ftyp names an ISO base media file (MP4, AVIF and HEIC share the container) by the brands of its
+// first box, or "" when b does not start with a whole ftyp box or no brand of it is known. The box
+// is checked as the standard's MP4 signature does (WHATWG MIME Sniffing, "matches the signature
+// for MP4"): its size is a multiple of 4, at least the 16 bytes a major brand and a version take,
+// and inside b, so that four letters of text before "ftyp" are not a file of that type.
+//
+// The major brand decides when it is known. When it is mif1 or msf1 (the HEIF image brands, which
+// an AVIF also uses) or unknown, the compatible brands decide: AVIF first, then HEIC, then MP4.
+func ftyp(b []byte) string {
+	if len(b) < 16 || string(b[4:8]) != "ftyp" {
+		return ""
+	}
+	size := binary.BigEndian.Uint32(b)
+	if size < 16 || size%4 != 0 || size > uint32(len(b)) {
+		return ""
+	}
+	major := brandType(b[8:12])
+	heif := string(b[8:12]) == "mif1" || string(b[8:12]) == "msf1"
+	if major != "" && !heif {
+		return major
+	}
+	var heic, mp4 bool
+	// b[12:16] is the minor version, not a brand.
+	for i := 16; i < int(size); i += 4 {
+		switch brandType(b[i : i+4]) {
+		case "image/avif":
+			return "image/avif"
+		case "image/heic":
+			heic = true
+		case "video/mp4":
+			mp4 = true
+		}
+	}
+	switch {
+	case heif || heic:
+		return "image/heic"
+	case mp4:
+		return "video/mp4"
+	}
+	return ""
+}
+
+// brandType is the type a four byte brand of an ftyp box stands for, or "" for a brand that is not
+// one of the three: QuickTime ("qt  "), JPEG 2000 ("jp2 ") and the rest are not MP4.
+func brandType(brand []byte) string {
+	switch string(brand) {
 	case "avif", "avis":
 		return "image/avif"
 	case "heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1":
 		return "image/heic"
+	case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7", "iso8", "iso9",
+		"avc1", "dash", "msdh", "msix", "cmfc", "cmf2", "MSNV",
+		"M4V ", "M4VH", "M4VP", "M4A ", "M4B ", "M4P ", "F4V ", "f4v ":
+		return "video/mp4"
 	}
-	return "video/mp4"
+	if string(brand[:3]) == "mp4" {
+		return "video/mp4"
+	}
+	return ""
+}
+
+// isWebM reports whether b is an EBML file whose DocType is "webm", as the standard's WebM
+// signature does: the DocType element (0x42 0x82) is looked for in the first bytes of the header,
+// and its value may be padded with zeros.
+func isWebM(b []byte) bool {
+	if !hasPrefix(b, "\x1a\x45\xdf\xa3") {
+		return false
+	}
+	for i := 4; i < 38 && i+2 < len(b); i++ {
+		if b[i] != 0x42 || b[i+1] != 0x82 {
+			continue
+		}
+		// The element's size is a variable length integer: the zeros before the first set bit of
+		// its first byte count the bytes that follow it.
+		v := i + 2 + bits.LeadingZeros8(b[i+2]) + 1
+		for v < len(b) && b[v] == 0 {
+			v++
+		}
+		if v < len(b) && hasPrefix(b[v:], "webm") {
+			return true
+		}
+	}
+	return false
 }
 
 func hasPrefix(b []byte, p string) bool { return len(b) >= len(p) && string(b[:len(p)]) == p }
