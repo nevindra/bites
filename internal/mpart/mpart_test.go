@@ -243,10 +243,203 @@ func TestDrainReadsTheEpilogueToTheEnd(t *testing.T) {
 	}
 }
 
+func TestReadingAContentTypeNeverWritesIntoTheHeader(t *testing.T) {
+	for in, want := range map[string]string{
+		`multipart/form-data; boundary="a\-b"`:            "a-b",
+		`multipart/form-data; x="a\"b"; boundary=xyz`:     "xyz",
+		`multipart/form-data; boundary=xyz; x="\\\"tail"`: "xyz",
+		`multipart/form-data; boundary="plain"`:           "plain",
+	} {
+		v := []byte(in)
+		b, err := ParseContentType(v)
+		if err != nil || string(b) != want {
+			t.Errorf("%q: %q %v", in, b, err)
+		}
+		if string(v) != in {
+			t.Errorf("the header %q was changed to %q", in, v)
+		}
+	}
+}
+
+func TestContentTypeParametersNeedASemicolonAndATokenName(t *testing.T) {
+	for _, in := range []string{
+		`multipart/form-data; x="a"boundary=b`,
+		`multipart/form-data; boundary="a"x=y`,
+		`multipart/form-data; boundary=a x=y`,
+		`multipart/form-data; a b=c; boundary=b`,
+		"multipart/form-data; boundary\n=b",
+		`multipart/form-data; x="unterminated\"; boundary=b`,
+	} {
+		if _, err := ParseContentType([]byte(in)); !isErr(err, ErrBadBoundary) {
+			t.Errorf("%q: err = %v, want ErrBadBoundary", in, err)
+		}
+	}
+	for _, in := range []string{
+		"multipart/form-data ;\tboundary=b ; ",
+		`multipart/form-data;; boundary=b;charset=utf-8`,
+		`multipart/form-data; boundary = b`,
+	} {
+		if b, err := ParseContentType([]byte(in)); err != nil || string(b) != "b" {
+			t.Errorf("%q: %q %v", in, b, err)
+		}
+	}
+}
+
+// headerOfSize is a part whose header block, without its terminator, is n bytes.
+func headerOfSize(n int) string {
+	head := "Content-Disposition: form-data; name=\"a\"\r\nX-Pad: "
+	return "--XyZ\r\n" + head + strings.Repeat("a", n-len(head)) + "\r\n\r\nx\r\n--XyZ--"
+}
+
+// split gives the parser the first at bytes, then the rest.
+type split struct {
+	b  []byte
+	at int
+}
+
+func (s *split) Fill(dst []byte) (int, error) {
+	if len(s.b) == 0 {
+		return 0, io.EOF
+	}
+	k := len(s.b)
+	if s.at > 0 {
+		k = min(k, s.at)
+	}
+	k = copy(dst, s.b[:k])
+	s.b, s.at = s.b[k:], s.at-k
+	return k, nil
+}
+
+func TestTheHeaderLimitDoesNotDependOnWhereTheBytesAreSplit(t *testing.T) {
+	for size := MaxHeaderBytes - 4; size <= MaxHeaderBytes+2; size++ {
+		body := headerOfSize(size)
+		end := strings.Index(body, "\r\n\r\n")
+		for at := end - 2; at <= end+4; at++ {
+			var p Parser
+			if err := p.Reset([]byte("XyZ"), make([]byte, MinWindow), &split{[]byte(body), at}, 1); err != nil {
+				t.Fatal(err)
+			}
+			_, err := p.Next()
+			if size <= MaxHeaderBytes && err != nil {
+				t.Errorf("a header of %d bytes split at %d: %v", size, at, err)
+			}
+			if size > MaxHeaderBytes && !isErr(err, ErrHeaderTooLarge) {
+				t.Errorf("a header of %d bytes split at %d: err = %v, want ErrHeaderTooLarge", size, at, err)
+			}
+		}
+	}
+}
+
+func TestAPreambleLineThatOnlyStartsLikeTheDelimiterIsPreamble(t *testing.T) {
+	end := part(`form-data; name="a"`, "", "x") + "--XyZ--"
+	for _, preamble := range []string{
+		"--XyZdef\r\n",
+		"--XyZ-\r\n",
+		"--XyZ \t junk\r\n",
+		"--XyZ\rjunk\r\n",
+		"--XyZ\n\r\n",
+		"text\r\n--XyZdef\r\n",
+		"text\r\n--XyZ-x\r\n--XyZmore\r\n",
+		"--XyZ\r\r\n",
+	} {
+		for _, step := range []int{1, 2, 5, 1 << 20} {
+			parts, err := parseAll(t, preamble+end, step, 10)
+			if err != nil || len(parts) != 1 || parts[0].body != "x" {
+				t.Errorf("preamble %q step %d: %+v %v", preamble, step, parts, err)
+			}
+		}
+	}
+}
+
+func TestTransportPaddingAfterADelimiterIsSkipped(t *testing.T) {
+	head := "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n"
+	body := "--XyZ \t" + head + "one\r\n--XyZ   " + head + "two\r\n--XyZ-- \r\nepilogue"
+	for _, in := range []string{body, "preamble\r\n" + body} {
+		for _, step := range []int{1, 3, 7, 1 << 20} {
+			parts, err := parseAll(t, in, step, 10)
+			if err != nil || len(parts) != 2 || parts[0].body != "one" || parts[1].body != "two" {
+				t.Errorf("step %d: %+v %v", step, parts, err)
+			}
+		}
+	}
+}
+
+func TestPaddingOverTheLimitIsRefused(t *testing.T) {
+	head := "Content-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n"
+	pad := func(n int) string { return strings.Repeat(" ", n) }
+	for name, body := range map[string]string{
+		"first delimiter": "--XyZ" + pad(MaxPadding+1) + "\r\n" + head + "--XyZ--",
+		"after a part":    "--XyZ\r\n" + head + "--XyZ" + pad(MinWindow) + "\r\n" + head + "--XyZ--",
+	} {
+		for _, step := range []int{1, 1 << 20} {
+			if _, err := parseAll(t, body, step, 10); !isErr(err, ErrMalformed) {
+				t.Errorf("%s (step %d): err = %v, want ErrMalformed", name, step, err)
+			}
+		}
+	}
+	at := "--XyZ" + pad(MaxPadding) + "\r\n" + head + "--XyZ" + pad(MaxPadding) + "\r\n" + head + "--XyZ--"
+	if parts, err := parseAll(t, at, 1, 10); err != nil || len(parts) != 2 {
+		t.Errorf("padding of MaxPadding: %+v %v", parts, err)
+	}
+}
+
+func TestADispositionThatCanBeReadTwoWaysIsRefused(t *testing.T) {
+	for _, disp := range []string{
+		`form-data; name="a"; name="b"`,
+		`form-data; name="a"; NAME=b`,
+		`form-data; name="a"; filename="x"; filename="y"`,
+		`form-data; name="a"filename="b"`,
+		`form-data; name="a" filename="b"`,
+		`form-data; name=a filename=b`,
+		`form-data; name=a"b"`,
+		`form-data; name="a"; file name="b"`,
+		`form-data; name="a"; flag`,
+		`form-data; name="a`,
+	} {
+		if _, err := parseAll(t, part(disp, "", "x")+"--XyZ--", 100, 10); !isErr(err, ErrBadDisposition) {
+			t.Errorf("%s: err = %v, want ErrBadDisposition", disp, err)
+		}
+	}
+	for _, disp := range []string{`form-data ; name="a" ;`, `form-data;;name=a`, "form-data;\tname = \"a\"\t; filename=\"\""} {
+		parts, err := parseAll(t, part(disp, "", "x")+"--XyZ--", 100, 10)
+		if err != nil || len(parts) != 1 || parts[0].name != "a" {
+			t.Errorf("%s: %+v %v", disp, parts, err)
+		}
+	}
+}
+
+func TestAPartHeaderLineMustHaveATokenNameAndNoBareControlByte(t *testing.T) {
+	disp := "Content-Disposition: form-data; name=\"a\""
+	for name, line := range map[string]string{
+		"bare LF":             "X: 1\nContent-Type: text/html",
+		"bare CR":             "X: 1\rContent-Type: text/html",
+		"NUL":                 "X: a\x00b",
+		"LF in a disposition": "X: \n",
+		"a space before ':'":  "Content-Type : text/plain",
+		"a space in a name":   "Content Type: text/plain",
+		"a NUL in a name":     "X\x00: 1",
+		"a name of one VT":    "\vContent-Type: text/plain",
+	} {
+		body := "--XyZ\r\n" + disp + "\r\n" + line + "\r\n\r\nx\r\n--XyZ--"
+		if _, err := parseAll(t, body, 100, 10); !isErr(err, ErrBadPartHeader) {
+			t.Errorf("%s: err = %v, want ErrBadPartHeader", name, err)
+		}
+	}
+}
+
+func TestOnlyTheWhitespaceOfHTTPIsTrimmedFromAPartHeader(t *testing.T) {
+	body := part(`form-data; name="a"`, "\t \vtext/plain\u00a0 \t", "x") + "--XyZ--"
+	parts, err := parseAll(t, body, 100, 10)
+	if err != nil || parts[0].ctype != "\vtext/plain\u00a0" {
+		t.Fatalf("%q %v", parts, err)
+	}
+}
+
 func FuzzParserNeverPanicsAndKeepsItsLimits(f *testing.F) {
 	f.Add("--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--XyZ--", 3)
 	f.Add("--XyZ\r\nContent-Disposition: form-data; name=\"a\"; filename=\"\\\"\r\n\r\n\r\n--XyZ", 1)
 	f.Add("junk\r\n--XyZ\r\n\r\n", 2)
+	f.Add("--XyZq\r\n--XyZ \t\r\nContent-Disposition: form-data; name=\"a\\b\"\r\n\r\nx\r\n--XyZ \r\n", 1)
 	f.Fuzz(func(t *testing.T, body string, step int) {
 		if step < 1 {
 			step = 1
