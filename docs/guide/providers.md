@@ -202,7 +202,7 @@ A header the Input also has is decoded twice, once for each. The document lists 
 
 ## The client's address
 
-A Provider reads [`Request.ClientAddr`](../reference/middleware.md#requestclientaddr) for the caller's address. It honours [`Options.TrustedProxies`](../reference/app.md#options): behind a trusted proxy it is the address the proxy forwarded, else the peer's.
+A handler that only needs the address takes `Request bites.Request` in its Input, with no Provider. [`Request.ClientAddr`](../reference/middleware.md#requestclientaddr) is the caller's address. It honours [`Options.TrustedProxies`](../reference/app.md#options): behind a trusted proxy it is the address the proxy forwarded, else the peer's.
 
 <!-- compiles: decls -->
 ```go
@@ -213,7 +213,7 @@ func clientIP(ctx context.Context, req bites.Request) (ClientIP, error) {
 }
 ```
 
-Register it with `app.Provide(clientIP)`. A handler that has a `ClientIP` field gets the address, and a request with no usable address gets the zero `netip.Addr`.
+Write a Provider when another Provider or a policy needs a type of your own. Register it with `app.Provide(clientIP)`. A request with no usable address gets the zero `netip.Addr`.
 
 ## Providing for a Router
 

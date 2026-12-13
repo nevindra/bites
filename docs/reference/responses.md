@@ -50,6 +50,14 @@ func createItem(ctx context.Context, in CreateItem) (bites.Created[Item], error)
 
 ## JSON with a status
 
+### `NewOK`
+
+```go
+func NewOK[T any](body T) OK[T]
+```
+
+NewOK is an `OK` of `body` with no `ETag`, `Header` or `Cookies`; set them on the value it returns, or write the `OK[T]` literal. The type argument is inferred from `body`, so `return bites.NewOK(user), nil` names no type twice. It is for a handler that returns `OK[T]` for its headers on some answers and a plain body on others; a handler whose every answer is bare returns `T`.
+
 ### `OK`
 
 ```go
@@ -95,7 +103,7 @@ type Created[T any] struct {
 }
 ```
 
-Created is a 201 with a JSON body and the `Location` of what was made, which is required: a `Created` with an empty `Location` is sent as a 201 without it and logged at Error naming the route (`POST /notes: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it`), and the API document states `Location` as a required header of the 201 on every route that may answer a `Created`, plainly, as a `OneOf` variant or through `Returns`, with no option to give ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). Build the `Location` with [`Route.URL`](./app.md#routeurl), from the typed Route of the record, so it cannot drift from the pattern ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)): `bites.Created[Note]{Body: n, Location: h.show.URL(GetNote{ID: n.ID})}`. A `URL` that cannot be built (the zero `Route`, an empty path value, a route checked by `SignedBy`) panics with a `*LinkError` naming the route and the field, which the handler's answer makes a logged 500. A PUT that creates the record at its own URL gives that URL. A non-zero `ETag` is sent in the `ETag` header, never with a 304, since a 201 answers a write.
+Created is a 201 with a JSON body and, when `Location` is not empty, the `Location` of what was made. An empty `Location` sends the 201 with no header, for a record that no route shows, and the API document states the header as optional on every route that may answer a `Created` ([ADR 0013](../adr/0013-other-statuses-are-wrapper-types.md)). Where a route shows the record, build the `Location` with [`Route.URL`](./app.md#routeurl), so it cannot drift from the pattern ([ADR 0107](../adr/0107-a-route-method-returns-a-typed-route-whose-url-is-built-from-the-routes-own-input-type.md)): `bites.NewCreated(n, h.show.URL(GetNote{ID: n.ID}))`. A `URL` that cannot be built (the zero `Route`, an empty path value, a route checked by `SignedBy`) panics with a `*LinkError` naming the route and the field, which is a logged 500, so return the handler's error before building it: a failed write leaves an empty record, and an empty string ID is an empty path value. A PUT that creates the record at its own URL gives that URL. A non-zero `ETag` is sent in the `ETag` header, never with a 304, since a 201 answers a write.
 
 <!-- compiles: decls -->
 
@@ -119,9 +127,17 @@ type Notes struct {
 
 func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
 	n := Note{ID: 7, Title: in.Body.Title}
-	return bites.Created[Note]{Body: n, Location: h.show.URL(GetNote{ID: n.ID})}, nil
+	return bites.NewCreated(n, h.show.URL(GetNote{ID: n.ID})), nil
 }
 ```
+
+### `NewCreated`
+
+```go
+func NewCreated[T any](body T, location string) Created[T]
+```
+
+NewCreated is a `Created` of `body` whose `Location` is `location`; `""` sends no `Location` header. `ETag`, `Header` and `Cookies` are left unset: set them on the value it returns, or write the `Created[T]` literal. The type argument is inferred from `body`.
 
 ### `Accepted`
 
@@ -136,6 +152,14 @@ type Accepted[T any] struct {
 ```
 
 Accepted is a 202 with a JSON body: the work was taken and is not done. `Location`, when not empty, is sent in the `Location` header and says where the client asks how the work is going; the API document states it as an optional header of the 202. A non-zero `ETag` is sent in the `ETag` header.
+
+### `NewAccepted`
+
+```go
+func NewAccepted[T any](body T) Accepted[T]
+```
+
+NewAccepted is an `Accepted` of `body` with no `Location`, `ETag`, `Header` or `Cookies`; set them on the value it returns, or write the `Accepted[T]` literal. The type argument is inferred from `body`.
 
 ### `NoContent`
 

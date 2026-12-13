@@ -1686,11 +1686,10 @@ func (a *App) responses(reg *openapi.Registry, t reflect.Type, p *outPlan) (map[
 				hd := map[string]any{"schema": map[string]any{"type": "string"}}
 				switch {
 				case status == 201 && h == "Location":
-					// A Created always carries a Location: an empty one is a logged 500 (ADR 0013).
-					hd["description"] = "The URL of the created resource."
-					hd["required"] = true
+					// A Created sends Location when the handler gives one (ADR 0013).
+					hd["description"] = "The URL of the created resource, when the answer says."
 				case (status == 303 || status == 307 || status == 308) && h == "Location":
-					// A redirect with no Location is a logged 500, as a Created's is.
+					// A redirect with no Location is a logged 500.
 					hd["required"] = true
 				case status == 202 && h == "Location":
 					// An Accepted sends Location when the handler gives one.

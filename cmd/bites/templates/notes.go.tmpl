@@ -78,7 +78,10 @@ type CreateNote struct {
 
 func (h *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
 	n, err := notesTable.Insert(ctx, h.db, Note{[[if .Auth]]AuthorID: in.User.ID, [[end]]Title: in.Body.Title, Body: in.Body.Body})
-	return bites.Created[Note]{Body: n, Location: h.show.URL(NoteID{ID: n.ID})}, err
+	if err != nil {
+		return bites.Created[Note]{}, err // before the Location: a note that was not made has no URL
+	}
+	return bites.NewCreated(n, h.show.URL(NoteID{ID: n.ID})), nil
 }
 
 // NoteID is the Input of every route of one note.

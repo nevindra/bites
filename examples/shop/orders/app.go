@@ -100,7 +100,7 @@ func (o *Orders) Create(ctx context.Context, in CreateOrder) (bites.Created[Orde
 	o.next++
 	o.orders[order.ID] = order
 	o.mu.Unlock()
-	return bites.Created[Order]{Body: *order, Location: o.show.URL(OrderID{ID: order.ID})}, nil
+	return bites.NewCreated(*order, o.show.URL(OrderID{ID: order.ID})), nil
 }
 
 // OrderID is the Input of the routes of one order.

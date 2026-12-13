@@ -93,7 +93,7 @@ What Registration refuses, as rows of the refusal table (the label is `app`, `gr
 | a `query` field on a route a browser sends headers to | `GET /x: WithA: Provide[PA] reads Tenant from the query, which a Provider may do only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input` |
 | an `APIKeyCredential` with no tag, from the query, in `Authorization`, or as the whole `D` | `app: Provide[PA]: the dependency Key is an APIKeyCredential with no tag to say where the key is sent: write `header:"X-API-Key"` or `cookie:"sid"` on it` |
 | an `Opt[Request]` | `app: Provide[PA]: the dependency R is Opt[Request], but the request view is always there` |
-| a `T` that is an unnamed struct, `Request`, a credential or an `Opt` | `app: Provide[Request]: Request is the request view, which a Provider or a policy asks for and the framework gives; provide a type of your own` |
+| a `T` that is an unnamed struct, `Request`, a credential or an `Opt` | `app: Provide[Request]: Request is the request view, which the framework gives to an Input field, a Provider or a policy that asks for it; provide a type of your own` |
 | a nil Provider | `app: Provide[PA]: the Provider is nil` |
 | a second Provider of a type in one scope | `app: Provide[PA]: this scope already has a Provider of PA (at file.go:N); a scope has one Provider for a type` (`group "/g": Provide[PA]: ...` on a Router) |
 | a route that needs more than 16 Providers | `GET /x: Many needs 17 Providers; a route runs at most 16` |

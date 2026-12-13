@@ -4,7 +4,7 @@
 
 **Guide:** [requests](../guide/requests.md) · **Design:** [request input](../design/request-input.md)
 
-A handler takes exactly one Input value: a flat struct whose fields each say where their value comes from. A field tagged `path`, `query`, `header` or `cookie` is read from that place by the name in the tag; a field named `Body` is the request body, and a field named `Form` is a urlencoded or multipart form; any other field is a value a Provider gives ([providers](./providers.md)). A route with no input takes `struct{}`. Every field is a type that says what the request may hold, and a mistake in those types and tags is a panic at Registration, not a failure of the first request ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md), [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
+A handler takes exactly one Input value: a flat struct whose fields each say where their value comes from. A field tagged `path`, `query`, `header` or `cookie` is read from that place by the name in the tag; a field named `Body` is the request body, and a field named `Form` is a urlencoded or multipart form; a field of type [`bites.Request`](./middleware.md#request) is the request view, with no Provider; any other field is a value a Provider gives ([providers](./providers.md)). A route with no input takes `struct{}`. Every field is a type that says what the request may hold, and a mistake in those types and tags is a panic at Registration, not a failure of the first request ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md), [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
 
 <!-- compiles: decls -->
 
@@ -81,6 +81,11 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 | an unexported field, or any in a JSON `Body` not tagged `json:"-"` | `is unexported, so nothing can fill it` |
 | a tag key bites does not read on an Input field | `Q has a querry tag, which bites does not read; did you mean query? An Input field takes path, query, header, cookie, validate, pattern, default or example` |
 | two source tags on one field, a source tag with no name, a source tag on `Body` or `Form` | `Q has both a query and a header tag, and a value comes from one place: keep one`, `Q has query:"", which names nothing: write the name a client sends, as query:"q"` |
+| a tag on a `Request` field | `Request is bites.Request, the request view the framework fills, so its tag ... is read by nothing: drop it, ...` |
+| a `*Request` or `Opt[Request]` field | `Request is *bites.Request, but the request view is always there and is taken by value: write Request bites.Request` |
+| a `Request` field named `Body` or `Form` | `Body is bites.Request, but a field named Body is the request body: name the field Request` |
+| a `Request` inside a `Body` or a `Form` | `Body holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside Body` |
+| `bites.Request` as the whole Input | `the handler takes bites.Request as its Input, which is a field of an Input, not the Input: take struct{ Request bites.Request }, or a named struct with that field` |
 | a rule tag with no source tag | ``Q has a validate tag but no source: give it a path, query, header or cookie tag, as `query:"q" validate:"min=1"` `` |
 | a `json` tag or a `form` tag on a field of the Input | ``Q has a json tag, but json names a member of a JSON Body: a JSON body is one field named Body of a struct type, as Body struct{ Title string `json:"title"` }; a field of the Input that is not in the body says where it comes from with path, query, header or cookie, as `query:"limit"` `` |
 | a `,comma` option other than on a `query` slice, or any other option | `Q has path:"id,comma", but ,comma is read on a query value only`, `X has header:"X-Ids,comma", but a header slice is always a comma list, its lines joined as RFC 9110 section 5.3 says: drop ,comma`, `is tagged ,comma, which reads one comma-separated value into a slice, but it is a int: make it a slice, or drop ,comma` |

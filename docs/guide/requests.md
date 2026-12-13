@@ -159,6 +159,19 @@ A field tagged `header:"X-Token"` or `cookie:"session"` is read like a query val
 - A header list is its lines joined with commas, so `X-Tags: a, b` and two `X-Tags` lines both give `a`, `b`. Empty elements are ignored. Do not tag it `,comma`.
 - A cookie name sent twice takes the first value, as a browser sends it when one cookie is set on `/` and another on `/app`.
 
+## Reading the request itself
+
+A field of type `bites.Request` is the read-only request view. It needs no tag and no Provider.
+
+<!-- compiles: decls -->
+```go
+func whoAmI(ctx context.Context, in struct{ Request bites.Request }) (bites.Text, error) {
+	return bites.Text{Body: in.Request.ClientAddr().String()}, nil
+}
+```
+
+Use it for what has no field of its own, such as the client's address. Read a header or a cookie through a tagged field, which is checked and documented. See [`Request`](../reference/middleware.md#request).
+
 ## Text values are decoded by type
 
 A path, query, header or cookie field, and a member of a `Form`, may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `bites.ULID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these. Anything else, such as a nested struct, a map or a `time.Duration`, is refused at Registration. For a duration, take an `int` named for its unit (`TimeoutSeconds int`) and convert it in the handler.

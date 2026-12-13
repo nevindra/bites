@@ -384,7 +384,7 @@ type createdShow struct {
 	ID int64 `path:"id"`
 }
 
-func TestACreatedWithAnEmptyLocationIsStillA201AndTheMistakeIsLoggedNamingTheRoute(t *testing.T) {
+func TestACreatedWithAnEmptyLocationIsA201WithNoLocationHeaderAndNothingLogged(t *testing.T) {
 	srv, logs := startLogged(t, func(app *bites.App) {
 		app.Public().Post("/a", func(_ context.Context, in struct {
 			Empty bites.Opt[bool] `query:"empty"`
@@ -398,11 +398,15 @@ func TestACreatedWithAnEmptyLocationIsStillA201AndTheMistakeIsLoggedNamingTheRou
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a"}); r.Status != 201 || r.Get("location") != "/a/1" {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
-	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/a?empty=true"}); r.Status != 201 || r.Get("location") != "" {
-		t.Fatalf("an empty Location is %d with location %q, want a 201 without one", r.Status, r.Get("location"))
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/a?empty=true"})
+	if r.Status != 201 {
+		t.Fatalf("an empty Location is %d, want a 201", r.Status)
 	}
-	if !strings.Contains(logs.String(), "POST /a: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it") || !strings.Contains(logs.String(), "level=ERROR") {
-		t.Fatalf("the mistake is logged with its cause: %s", logs.String())
+	if _, present := r.Header["location"]; present {
+		t.Fatalf("no Location header at all: %v", r.Header)
+	}
+	if strings.Contains(logs.String(), "mistake") || strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatalf("an optional Location is no mistake: %s", logs.String())
 	}
 }
 
@@ -587,4 +591,48 @@ func TestANilPointerReturnedWithANilErrorIsA500AndAMistakeNotA200Null(t *testing
 	c.ExpectMistake("the handler returned a nil pointer and no error")
 	c.Get("/u/1").Expect(200)
 	c.Get("/u/2").Expect(500)
+}
+
+func TestTheWrapperConstructorsAnswerAsTheirLiteralsDo(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Get("/ok", func(context.Context, none) (bites.OK[Item], error) { return bites.NewOK(Item{ID: 1}), nil })
+		app.Public().Post("/accepted", func(context.Context, none) (bites.Accepted[Item], error) { return bites.NewAccepted(Item{ID: 2}), nil })
+		app.Public().Post("/created", func(context.Context, none) (bites.Created[Item], error) {
+			return bites.NewCreated(Item{ID: 3}, "/items/3"), nil
+		})
+		app.Public().Post("/unrouted", func(context.Context, none) (bites.Created[Item], error) {
+			out := bites.NewCreated(Item{ID: 4}, "")
+			out.Header.Set("Cache-Control", "no-store")
+			return out, nil
+		})
+	})
+	for _, c := range []struct {
+		method, target, body, location string
+		status                         int
+	}{
+		{"GET", "/ok", `{"id":1,"name":""}`, "", 200},
+		{"POST", "/accepted", `{"id":2,"name":""}`, "", 202},
+		{"POST", "/created", `{"id":3,"name":""}`, "/items/3", 201},
+		{"POST", "/unrouted", `{"id":4,"name":""}`, "", 201},
+	} {
+		r := srv.Do(req(c.method, c.target))
+		if r.Status != c.status || r.Text() != c.body || r.Get("location") != c.location {
+			t.Errorf("%s: %d %q %q", c.target, r.Status, r.Text(), r.Get("location"))
+		}
+	}
+	if got := srv.Do(req("POST", "/unrouted")).Get("cache-control"); got != "no-store" {
+		t.Errorf("a header set on the constructed value is sent: %q", got)
+	}
+}
+
+func TestALocationWithALineBreakCannotSplitTheResponse(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/a", func(context.Context, none) (bites.Created[Item], error) {
+			return bites.NewCreated(Item{}, "/a\r\nSet-Cookie: x=1"), nil
+		})
+	})
+	r := srv.Do(req("POST", "/a"))
+	if r.Status != 201 || r.Get("set-cookie") != "" || r.Get("location") != "/a  Set-Cookie: x=1" {
+		t.Fatalf("%d %v", r.Status, r.Header)
+	}
 }

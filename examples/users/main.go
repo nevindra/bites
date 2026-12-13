@@ -68,7 +68,7 @@ func (u *Users) Create(ctx context.Context, in CreateUser) (bites.Created[User],
 	id := int64(len(u.byID) + 1)
 	user := User{ID: id, Name: in.Body.Name, Email: in.Body.Email.Or("")}
 	u.byID[id] = user
-	return bites.Created[User]{Body: user, Location: u.show.URL(GetUser{ID: id})}, nil
+	return bites.NewCreated(user, u.show.URL(GetUser{ID: id})), nil
 }
 
 // newApp builds the app without serving it, so a test can check it (ADR 0007).

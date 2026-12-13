@@ -654,8 +654,7 @@
                 }
               },
               "Location": {
-                "description": "The URL of the created resource.",
-                "required": true,
+                "description": "The URL of the created resource, when the answer says.",
                 "schema": {
                   "type": "string"
                 }

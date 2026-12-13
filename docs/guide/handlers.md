@@ -69,6 +69,7 @@ An Input is a flat struct. Each field says where it comes from:
 | `header:"X-Token"` | a request header |
 | `cookie:"session"` | a cookie |
 | `Body` or `Form` | the body: a struct, list, map, `[]byte`, `Raw[T]`, `Upload` or `BodyReader` |
+| `bites.Request` | the read-only [request view](../reference/middleware.md#request), with no tag |
 | any other untagged field | a provided type, which a Provider fills |
 
 The tag is the exact wire name ([Source tags](../reference/input.md#source-tags)). Providers are in [Providers](./providers.md).

@@ -180,7 +180,7 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 		{"a Provider of the request view", func(a *bites.App) {
 			here()
 			a.Provide(func(context.Context, struct{}) (bites.Request, error) { return bites.Request{}, nil })
-		}, "app: Provide[Request]: Request is the request view, which a Provider or a policy asks for and the framework gives; provide a type of your own", false},
+		}, "app: Provide[Request]: Request is the request view, which the framework gives to an Input field, a Provider or a policy that asks for it; provide a type of your own", false},
 		{"a Provider of a credential type", func(a *bites.App) {
 			here()
 			a.Provide(func(context.Context, struct{}) (bites.BearerCredential, error) { return "", nil })

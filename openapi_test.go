@@ -371,7 +371,7 @@ func TestEachWrapperIsDescribedByItsStatusAndMediaType(t *testing.T) {
 	status := func(path, method string) map[string]any {
 		return dig(doc, "paths", path, method, "responses").(map[string]any)
 	}
-	if r := status("/users", "post"); dig(r, "201", "headers", "Location", "required") != true || dig(r, "201", "content", "application/json") == nil || r["200"] != nil {
+	if r := status("/users", "post"); dig(r, "201", "headers", "Location", "required") != nil || dig(r, "201", "content", "application/json") == nil || r["200"] != nil {
 		t.Errorf("Created: %s", jsonOf(r))
 	}
 	if r := status("/users/{id}", "delete"); dig(r, "204") == nil || dig(r, "204", "content") != nil {
@@ -468,8 +468,8 @@ func TestAnInterfaceReturnIsDescribedByTheStatusOfEveryTypeItDeclared(t *testing
 	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	r := dig(doc, "paths", "/users/{id}", "put", "responses").(map[string]any)
-	if dig(r, "201", "headers", "Location", "required") != true {
-		t.Errorf("201 states its Location as required: %s", jsonOf(r))
+	if dig(r, "201", "headers", "Location", "schema") == nil || dig(r, "201", "headers", "Location", "required") != nil {
+		t.Errorf("201 states its Location as optional: %s", jsonOf(r))
 	}
 	// OK[docUser] and the plain docUser are both a 200 with the same schema: listed once.
 	if got := jsonOf(dig(r, "200", "content", "application/json")); got != `{"schema":{"$ref":"#/components/schemas/docUser"}}` {
@@ -1276,21 +1276,21 @@ func locationDocOf(t *testing.T, opts ...bites.RouteOption) map[string]any {
 	return dig(doc, "paths", "/things", "post", "responses", "201").(map[string]any)
 }
 
-func TestACreatedRouteStatesLocationAsARequiredHeaderWithNoOption(t *testing.T) {
+func TestACreatedRouteStatesLocationAsAnOptionalHeaderWithNoOption(t *testing.T) {
 	h := dig(locationDocOf(t), "headers", "Location")
-	if h == nil || dig(h, "required") != true || dig(h, "schema", "type") != "string" {
-		t.Fatalf("Location is a required string header: %v", h)
+	if h == nil || dig(h, "required") != nil || dig(h, "schema", "type") != "string" {
+		t.Fatalf("Location is an optional string header: %v", h)
 	}
 }
 
-func TestACreatedInsideAOneOfAndAReturnsStatesItsLocationAsRequired(t *testing.T) {
+func TestACreatedInsideAOneOfAndAReturnsStatesItsLocationAsOptional(t *testing.T) {
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Post("/a", func(context.Context, Empty) (docAnswer, error) { return docAnswer{}, nil })
 		app.Public().Post("/b", func(context.Context, Empty) (docResult, error) { return nil, nil }, bites.Returns[bites.Created[docUser]](), bites.Returns[docUser]())
 	})
 	for _, p := range []string{"/a", "/b"} {
-		if dig(doc, "paths", p, "post", "responses", "201", "headers", "Location", "required") != true {
+		if h := dig(doc, "paths", p, "post", "responses", "201", "headers", "Location"); h == nil || dig(h, "required") != nil {
 			t.Errorf("%s: %s", p, jsonOf(dig(doc, "paths", p, "post", "responses")))
 		}
 	}

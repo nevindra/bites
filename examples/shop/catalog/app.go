@@ -93,7 +93,7 @@ func (s *Products) Create(ctx context.Context, in CreateProduct) (bites.Created[
 	if err != nil {
 		return bites.Created[Product]{}, mapErr(err)
 	}
-	return bites.Created[Product]{Body: p, Location: s.show.URL(ProductID{ID: p.ID})}, nil
+	return bites.NewCreated(p, s.show.URL(ProductID{ID: p.ID})), nil
 }
 
 // UpdateProduct is the Input of PUT /products/{id}: the body replaces the product.

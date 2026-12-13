@@ -43,7 +43,7 @@ A handler may return `*Doc`. `return nil, nil` is a logged **500**, not a 200 `n
 
 ## Answering 201 with a Location
 
-[`Created`](../reference/responses.md#created) is a 201 with a JSON body and the `Location` of what was made. Build the `Location` with [`Route.URL`](../reference/app.md#routeurl) from the typed Route of the record. The URL comes from the route that serves the record, never from a string put together by hand, so it cannot drift from the pattern.
+[`Created`](../reference/responses.md#created) is a 201 with a JSON body and, when there is one, the `Location` of what was made. [`NewCreated`](../reference/responses.md#newcreated) takes both and infers the type. Build the `Location` with [`Route.URL`](../reference/app.md#routeurl) from the typed Route of the record. The URL comes from the route that serves the record, never from a string put together by hand, so it cannot drift from the pattern.
 
 ```http
 POST /docs HTTP/1.1
@@ -58,10 +58,17 @@ Content-Type: application/json
 {"id":42,"title":"Plan"}
 ```
 
-`Location` is required. The API document states it on every route that may answer a `Created`, with no option to give.
+`Location` is optional. The API document states it as such, with no option to give.
 
-- A `Created` with an empty `Location` is a logged 500 naming the route.
-- A `URL` that cannot be built (the zero `Route`, an empty path value) panics in the handler with a `*LinkError` naming the route and the field. That is the same logged 500.
+<!-- compiles: decls -->
+```go
+func createKey(ctx context.Context, in struct{}) (bites.Created[string], error) {
+	return bites.NewCreated("k-1", ""), nil // a 201 with no Location: no route shows one key
+}
+```
+
+- Return the error before you build the `Location`. A failed write leaves an empty record.
+- A `URL` that cannot be built (the zero `Route`, an empty path value) panics with a `*LinkError` naming the route and the field. That is a logged **500**.
 
 ## The other status wrappers
 
@@ -70,7 +77,7 @@ Each wrapper is a type with the fields its status needs, plus `Header` and `Cook
 | Wrapper | Status | Fields beyond `Header` and `Cookies` |
 |---|---|---|
 | [`OK[T]`](../reference/responses.md#ok) | 200, or 304 on a GET whose `If-None-Match` names its `ETag` | `Body`, `ETag` ([conditional requests](./conditional-requests.md)) |
-| [`Created[T]`](../reference/responses.md#created) | 201 | `Body`, `Location` (required), `ETag` |
+| [`Created[T]`](../reference/responses.md#created) | 201 | `Body`, `Location`, `ETag` |
 | [`Accepted[T]`](../reference/responses.md#accepted) | 202 | `Body`, `Location`, `ETag` |
 | [`NoContent`](../reference/responses.md#nocontent) | 204 | none, no body |
 | [`NotModified`](../reference/responses.md#notmodified) | 304 | none, no body; put the `ETag` in `Header` |
@@ -81,12 +88,17 @@ Each wrapper is a type with the fields its status needs, plus `Header` and `Cook
 - A redirect with an empty `Location` is a logged 500, because it can only be a mistake.
 - 301 and 302 are not offered. A client may turn the POST they answer into a GET, which 303, 307 and 308 each say plainly.
 - The zero `ETag` sends no tag.
+- [`NewOK`](../reference/responses.md#newok), [`NewCreated`](../reference/responses.md#newcreated) and [`NewAccepted`](../reference/responses.md#newaccepted) infer the type from the body. Write the literal to set `Location` on an `Accepted`, or `ETag`.
 - A wrapper never answers an error status. Error statuses come from the returned error ([Errors](./errors.md)).
 
 <!-- compiles: decls -->
 ```go
 func startExport(ctx context.Context, in struct{}) (bites.Accepted[string], error) {
 	return bites.Accepted[string]{Body: "queued", Location: "/exports/9"}, nil
+}
+
+func startImport(ctx context.Context, in struct{}) (bites.Accepted[string], error) {
+	return bites.NewAccepted("queued"), nil
 }
 
 func afterLogin(ctx context.Context, in struct{}) (bites.SeeOther, error) {

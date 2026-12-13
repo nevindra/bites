@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -132,7 +131,6 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	perAddress := limit.NewRate(limit.RateOptions{Name: "auth-address", Limit: 20, Period: time.Minute, Burst: 10, Store: a.limits, OnStoreError: limit.FailClosed})
 	open := public.Group("/auth")
 	open.Use(perAddress)
-	open.Provide(clientOf)
 	open.Post("/sign-up", a.SignUp, bites.ErrorStatuses(429))
 	open.Post("/sign-in", a.SignIn, bites.ErrorStatuses(401, 429))
 	open.Post("/password-reset", a.RequestReset, bites.ErrorStatuses(429))
@@ -248,7 +246,7 @@ type SignedUp struct {
 // for 5 times a minute, checked before the account is looked for, so the 429 tells nothing either.
 // The password is hashed in both cases, so the two take about as long.
 func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Accepted[SignedUp], error) {
-	answer := bites.Accepted[SignedUp]{Body: SignedUp{Message: "if the address can be used, the account is made: sign in with it, and check your mail"}}
+	answer := bites.NewAccepted(SignedUp{Message: "if the address can be used, the account is made: sign in with it, and check your mail"})
 	email := string(in.Body.Email)
 	if err := a.perAccount.Allow(ctx, "sign-up:"+email); err != nil {
 		return bites.Accepted[SignedUp]{}, err
@@ -281,21 +279,11 @@ func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Accepted[SignedUp],
 	return answer, nil
 }
 
-// Client is the address the request came from, as bites.Request.ClientAddr reads it: behind a
-// proxy, list its network in APP_TRUSTED_PROXIES or every client is the proxy's address.
-type Client struct {
-	Addr netip.Addr
-}
-
-// clientOf is the Provider of Client. Attempt takes the address as an argument because only the
-// request has it.
-func clientOf(_ context.Context, req bites.Request) (Client, error) {
-	return Client{Addr: req.ClientAddr()}, nil
-}
-
 // SignIn is the Input of POST /auth/sign-in.
 type SignIn struct {
-	Client  Client
+	// Request gives the address the request came from. Behind a proxy, list its network in
+	// APP_TRUSTED_PROXIES or every client is the proxy's address.
+	Request bites.Request
 	Session session.Session[Login]
 	Body    Credentials
 }
@@ -307,7 +295,7 @@ type SignIn struct {
 // an id planted in the browser before the sign-in is not the one that is signed in; the framework
 // saves it and sends the cookie after this returns.
 func (a *Auth) SignIn(ctx context.Context, in SignIn) (User, error) {
-	acct, err := a.accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password)
+	acct, err := a.accounts.Attempt(ctx, in.Request.ClientAddr(), in.Body.Email, in.Body.Password)
 	if err != nil {
 		return User{}, err
 	}
@@ -366,7 +354,7 @@ type ResetRequested struct {
 // RequestReset queues a reset link for the owner of the email, when it has an account, and answers
 // the same 202 whether it has one or not. Each email may be asked for 5 times a minute.
 func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepted[ResetRequested], error) {
-	answer := bites.Accepted[ResetRequested]{Body: ResetRequested{Message: "if an account has this email, a link to reset its password is on its way"}}
+	answer := bites.NewAccepted(ResetRequested{Message: "if an account has this email, a link to reset its password is on its way"})
 	email := string(in.Body.Email)
 	if err := a.perAccount.Allow(ctx, "reset:"+email); err != nil {
 		return bites.Accepted[ResetRequested]{}, err
@@ -481,7 +469,7 @@ func (a *Auth) ResendVerification(ctx context.Context, in struct{ User User }) (
 			return bites.Accepted[VerificationRequested]{}, err
 		}
 	}
-	return bites.Accepted[VerificationRequested]{Body: VerificationRequested{Message: "if the email is not verified yet, a link to verify it is on its way"}}, nil
+	return bites.NewAccepted(VerificationRequested{Message: "if the email is not verified yet, a link to verify it is on its way"}), nil
 }
 
 // ConfirmVerification is the Input of POST /auth/verify-email/confirm: the query of the link.
