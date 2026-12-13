@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -72,6 +73,13 @@ func (e *echo) Echo(ctx context.Context, in *wrapperspb.StringValue) (*wrappersp
 		return nil, fmt.Errorf("charge: %w", status.Error(codes.Aborted, "try again"))
 	case "limited":
 		return nil, bites.TooManyRequests("slow down")
+	case "deadline":
+		return nil, fmt.Errorf("query db-7.internal as app_rw: %w", context.DeadlineExceeded)
+	case "canceled":
+		return nil, fmt.Errorf("query db-7.internal as app_rw: %w", context.Canceled)
+	case "wait":
+		<-ctx.Done()
+		return nil, fmt.Errorf("query db-7.internal as app_rw: %w", ctx.Err())
 	case "trace":
 		t, ok := observe.TraceFrom(ctx)
 		bites.Logger(ctx).Info("from the handler")
@@ -333,4 +341,50 @@ func ignoreEOF(err error) error {
 		return nil
 	}
 	return err
+}
+
+func TestAContextErrorAnswersItsCodeWithAFixedMessageAndTheTextStaysInTheRecord(t *testing.T) {
+	for _, tc := range []struct {
+		send  string
+		code  codes.Code
+		msg   string
+		level string
+	}{
+		{"deadline", codes.DeadlineExceeded, "the deadline was exceeded", "ERROR"},
+		{"canceled", codes.Canceled, "the call was canceled", "ERROR"},
+	} {
+		t.Run(tc.send, func(t *testing.T) {
+			s := serve(t, grpcbites.Options{}, func(srv *grpcbites.Server, e *echo) {
+				srv.Public().RegisterService(&echoDesc, e)
+			})
+			_, err := echoClient{s.conn}.Echo(context.Background(), tc.send)
+			if st := status.Convert(err); st.Code() != tc.code || st.Message() != tc.msg {
+				t.Errorf("got %v %q, want %v %q", st.Code(), st.Message(), tc.code, tc.msg)
+			}
+			rs := s.log.records(t, "grpc")
+			if len(rs) != 1 || rs[0]["level"] != tc.level || !strings.Contains(fmt.Sprint(rs[0]["error"]), "db-7.internal") {
+				t.Errorf("records %v, want one at %s with the error's text", rs, tc.level)
+			}
+		})
+	}
+}
+
+// The client's own deadline is not the server's fault: the record is at Info, as an HTTP route logs
+// nothing for a client that is gone.
+func TestAContextErrorOfACallThatIsItselfOverIsNotLoggedAtError(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, func(srv *grpcbites.Server, e *echo) {
+		srv.Public().RegisterService(&echoDesc, e)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := (echoClient{s.conn}).Echo(ctx, "wait"); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("got %v", err)
+	}
+	var rs []map[string]any
+	for until := time.Now().Add(5 * time.Second); len(rs) == 0 && time.Now().Before(until); time.Sleep(time.Millisecond) {
+		rs = s.log.records(t, "grpc")
+	}
+	if len(rs) != 1 || rs[0]["level"] != "INFO" || !strings.Contains(fmt.Sprint(rs[0]["error"]), "db-7.internal") {
+		t.Fatalf("records %v, want one at INFO with the error's text", rs)
+	}
 }

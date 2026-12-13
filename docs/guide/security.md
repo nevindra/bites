@@ -456,7 +456,9 @@ accounts := auth.New(auth.Options[Account]{
 		return a, a.PasswordHash, err
 	},
 	SetHash: func(ctx context.Context, a Account, hash string) error {
-		return setPassword.ExecOne(ctx, db, a.ID, hash)
+		// UPDATE users SET password_hash = $3 WHERE id = $1 AND password_hash = $2
+		_, err := upgradeHash.Exec(ctx, db, a.ID, a.PasswordHash, hash)
+		return err
 	},
 	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
 	PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
@@ -493,6 +495,7 @@ func (a *Auth) LogIn(ctx context.Context, in struct {
 }
 ```
 
+- **`SetHash` writes only over the hash `Find` returned.** A password reset during the sign-in then wins.
 - **Give the route `bites.ErrorStatuses(401, 429)`**, since the API document cannot see inside the handler.
 - **`Attempt` takes the address from the handler,** because only the request has it. The zero `netip.Addr` is one shared bucket for every request with no address.
 - **`PerClient` is keyed on email and address.** A guesser is stopped at its own address, so it cannot lock the owner out from another. An IPv6 address counts as its `/64`. Its limit is **5 tries a minute** here.

@@ -76,6 +76,12 @@ type Options[A any] struct {
 	// Hasher.Legacy), so each account moves to the current parameters at its next sign-in. Its
 	// error does not fail the sign-in: Attempt logs it as a warning and signs the user in with
 	// the old hash kept. Required.
+	//
+	// Store it only where the account still holds the hash Find returned: a is the account as Find
+	// returned it, so keep the hash in A and compare it in the write, such as UPDATE users SET
+	// password_hash = $3 WHERE id = $1 AND password_hash = $2. Attempt spends the time of two
+	// hashes between Find and SetHash, and a write by id alone puts the old password back over one
+	// that was changed or reset meanwhile. A write that found the hash changed returns nil.
 	SetHash func(ctx context.Context, a A, hash string) error
 
 	// PerClient is the strict limit of tries: Attempt takes one try from it for every attempt,
@@ -86,6 +92,11 @@ type Options[A any] struct {
 	// with limit.NewRate and a Name of its own, such as "login-client", 5 tries a Minute; give it a
 	// Store (pg/ratelimit, redis/ratelimit) when the application runs more than one instance, so the
 	// limit holds across them. Required.
+	//
+	// Neither limit stops one address trying a password on many accounts: put a limit.Rate keyed by
+	// the client address on the route as well (Rate.Serve). Every request with no address (the zero
+	// netip.Addr, as over a Unix socket) is one client, "unknown", so there the 5 tries of an email
+	// are shared by everyone who tries it.
 	PerClient *limit.Rate
 
 	// PerEmail is the looser limit behind PerClient: Attempt takes one try from it, keyed on the
@@ -165,11 +176,9 @@ func New[A any](o Options[A]) *Accounts[A] {
 // taken in its canonical form: an Email made by a conversion and not by decoding (auth.Email(" A@B.co "))
 // is trimmed of ASCII white space and lower-cased (A to Z only) as the decoder does, so the limit and Find see one spelling of an address,
 // and one over 254 bytes is no account's, so it is ErrInvalidCredentials at once. The session is not
-// opened: the handler opens it, so the cookie is the visible part of the answer.
-//
-// The decoy hash is made by the first check that needs it, so the first unknown email a process
-// answers takes two hashes and the others one: a slower answer once per process, which tells an
-// attacker of one request that the address has no account, and tells nothing across requests.
+// opened: the handler opens it, so the cookie is the visible part of the answer. Attempt does not
+// check that an Email made by a conversion is an address: it is looked up as it is. Take the
+// address as an auth.Email field of the Input, which refuses one that is not.
 func (a *Accounts[A]) Attempt(ctx context.Context, client netip.Addr, email Email, plain string) (A, error) {
 	var zero A
 	email = canonical(email)

@@ -385,7 +385,6 @@ func TestAnEmptyStoredHashRefusesALongPasswordAndAnEndedContext(t *testing.T) {
 		t.Errorf("err = %v, want ErrTooLong", err)
 	}
 	g := oneSlot()
-	g.decoyOnce.Do(func() { g.decoy, _ = g.Hash(bg, "x") })
 	g.slots <- struct{}{}
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
 	defer cancel()
@@ -468,5 +467,47 @@ func BenchmarkCheck(b *testing.B) {
 		if _, err := passwords.Check(bg, "correct horse battery staple", h); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestADecoyCheckRefusedWithErrBusyLeavesNothingBehindForTheNextOne(t *testing.T) {
+	h := oneSlot()
+	h.slots <- struct{}{} // the only slot is taken
+	ctx, cancel := context.WithCancel(bg)
+	var wg sync.WaitGroup
+	for range waitersPerSlot {
+		wg.Go(func() { _, _ = h.Hash(ctx, "pw") })
+	}
+	for h.waiting.Load() < waitersPerSlot {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := h.Check(bg, "pw", ""); !errors.Is(err, ErrBusy) {
+		t.Fatalf("an empty stored hash past the bound: err = %v, want ErrBusy", err)
+	}
+	cancel()
+	wg.Wait()
+	<-h.slots
+	for range 2 {
+		if res, err := h.Check(bg, "pw", ""); err != nil || res != (Result{}) {
+			t.Fatalf("an empty stored hash once the queue is gone = %+v, %v; want the zero Result and no error", res, err)
+		}
+	}
+}
+
+func TestALegacyVerifierThatPanicsGivesItsSlotBack(t *testing.T) {
+	h := oneSlot()
+	h.Legacy = func(string) (Verifier, bool) {
+		return func(context.Context, string, string) (bool, error) { panic("a broken verifier") }, true
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the verifier's panic was swallowed")
+			}
+		}()
+		_, _ = h.Check(bg, "pw", "legacy$x")
+	}()
+	if n := len(h.slots); n != 0 {
+		t.Fatalf("%d slots still taken after the panic", n)
 	}
 }

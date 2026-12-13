@@ -1,6 +1,7 @@
 package jwt_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/jwt"
 )
 
@@ -173,20 +176,24 @@ func TestAFailingServerWithNoCachedSetIsNotAnAnswerOf401(t *testing.T) {
 func TestAServerFailureAfterAGoodFetchStillVerifiesCachedKids(t *testing.T) {
 	a := rsKey(t)
 	srv := newKeyServer(t, rsJWK("a", &a.PublicKey, nil))
-	c := clockAt(base)
+	c := bitetest.NewClock() // the refresh behind reads it while the test moves it
 	src := jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: c, MaxAge: time.Hour})
 	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: src, Clock: c})
-	tok := rsSign(t, a, map[string]any{"alg": "RS256", "kid": "a"}, good(nil))
+	tok := rsSign(t, a, map[string]any{"alg": "RS256", "kid": "a"}, good(map[string]any{"exp": c.Now().Add(time.Hour).Unix()}))
 	if _, err := v.Verify(context.Background(), tok); err != nil {
 		t.Fatal(err)
 	}
 	srv.set(500, "")
-	c.t = c.t.Add(2 * time.Hour)
+	c.Advance(2 * time.Hour)
 	if _, err := src.Key(context.Background(), "a"); err != nil {
 		t.Fatalf("stale set, refetch fails: %v", err)
 	}
 	waitHits(t, &srv.hits, 2)
-	c.t = c.t.Add(3 * time.Minute)
+	// Waits for the refresh to end, since MinRefresh is counted from there.
+	if _, err := src.Key(context.Background(), "zz"); !errors.Is(err, jwt.ErrUnknownKey) {
+		t.Fatalf("unknown kid right after the failed refresh = %v, want ErrUnknownKey", err)
+	}
+	c.Advance(3 * time.Minute)
 	_, err := src.Key(context.Background(), "zz")
 	if err == nil || answers401(err) {
 		t.Fatalf("unknown kid while the server fails = %v, want the fetch error", err)
@@ -326,4 +333,94 @@ func TestAClientThatLeavesDoesNotCancelTheFetchEveryOtherLookupWaitsFor(t *testi
 func answers401(err error) bool {
 	var hs bites.HasStatus
 	return errors.As(err, &hs)
+}
+
+// doer is a key set endpoint inside the test: do answers each fetch.
+type doer struct {
+	hits atomic.Int32
+	do   func(n int32, r *http.Request) (*http.Response, error)
+}
+
+func (d *doer) Do(r *http.Request) (*http.Response, error) { return d.do(d.hits.Add(1), r) }
+
+func setOf(keys ...map[string]any) *http.Response {
+	if keys == nil {
+		keys = []map[string]any{}
+	}
+	b, _ := json.Marshal(map[string]any{"keys": keys})
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(b))}
+}
+
+func TestALookupWaitingForAnotherLookupsFetchGivesUpWhenItsContextEnds(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	d := &doer{do: func(int32, *http.Request) (*http.Response, error) {
+		close(started)
+		<-release
+		return setOf(), nil
+	}}
+	src := jwt.JWKS("https://id.example.com/jwks", jwt.JWKSOptions{Client: d})
+	first := make(chan error, 1)
+	go func() { _, err := src.Key(context.Background(), "a"); first <- err }()
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	second := make(chan error, 1)
+	go func() { _, err := src.Key(ctx, "b"); second <- err }()
+	select {
+	case err := <-second:
+		if !errors.Is(err, context.DeadlineExceeded) || answers401(err) {
+			t.Errorf("the waiting lookup = %v, want a wrapped DeadlineExceeded that is not a 401", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the lookup is still waiting 2s after its context ended")
+	}
+	close(release)
+	if err := <-first; !errors.Is(err, jwt.ErrUnknownKey) {
+		t.Fatalf("the fetching lookup = %v", err)
+	}
+}
+
+func TestEveryFetchOfTheKeySetHasADeadlineTheRequestsCancellationDoesNotReach(t *testing.T) {
+	rk := rsKey(t)
+	type seen struct {
+		bounded bool
+		err     error
+	}
+	got := make(chan seen, 2)
+	d := &doer{do: func(_ int32, r *http.Request) (*http.Response, error) {
+		at, ok := r.Context().Deadline()
+		got <- seen{ok && time.Until(at) <= 10*time.Second, r.Context().Err()}
+		return setOf(rsJWK("r", &rk.PublicKey, nil)), nil
+	}}
+	c := bitetest.NewClock() // the refresh behind reads it while the test moves it
+	src := jwt.JWKS("https://id.example.com/jwks", jwt.JWKSOptions{Client: d, Clock: c})
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, which := range []string{"the foreground fetch", "the background refresh"} {
+		if _, err := src.Key(gone, "r"); err != nil {
+			t.Fatal(err)
+		}
+		if s := <-got; !s.bounded || s.err != nil {
+			t.Errorf("%s: deadline within 10s = %t, context error = %v", which, s.bounded, s.err)
+		}
+		c.Advance(2 * time.Hour) // stale: the next lookup refreshes behind
+	}
+}
+
+func TestMinRefreshIsCountedFromTheEndOfTheLastFetch(t *testing.T) {
+	c := clockAt(base)
+	d := &doer{do: func(int32, *http.Request) (*http.Response, error) {
+		c.t = c.t.Add(2 * time.Minute) // the fetch takes longer than MinRefresh
+		return setOf(), nil
+	}}
+	src := jwt.JWKS("https://id.example.com/jwks", jwt.JWKSOptions{Client: d, Clock: c, MinRefresh: time.Minute})
+	for _, kid := range []string{"a", "b", "c"} {
+		if _, err := src.Key(context.Background(), kid); !errors.Is(err, jwt.ErrUnknownKey) {
+			t.Fatal(err)
+		}
+	}
+	if n := d.hits.Load(); n != 1 {
+		t.Fatalf("%d fetches for three lookups right after a slow one, want 1", n)
+	}
 }

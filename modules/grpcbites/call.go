@@ -31,7 +31,7 @@ type call struct {
 	trace  observe.Trace
 	traced bool
 	policy string      // the policy that refused the call, when one did
-	cause  error       // the error behind an Internal, for the record
+	cause  error       // the error behind an Internal or a context error, for the record
 	md     metadata.MD // the call's metadata, grpc-go's copy, read once
 }
 
@@ -200,8 +200,15 @@ func (s *Server) toStatus(c *call, err error) error {
 	if st, ok := status.FromError(err); ok {
 		return st.Err()
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return status.FromContextError(err).Err()
+	// A context error keeps its code and loses its text, which may name a host or a query that the
+	// wrapping added: the client reads a fixed message and the record holds the text.
+	if errors.Is(err, context.DeadlineExceeded) {
+		c.cause = err
+		return status.Error(codes.DeadlineExceeded, "the deadline was exceeded")
+	}
+	if errors.Is(err, context.Canceled) {
+		c.cause = err
+		return status.Error(codes.Canceled, "the call was canceled")
 	}
 	var fields []bites.FieldError
 	collectFields(err, &fields)
@@ -330,12 +337,14 @@ func (s *Server) panicked(c *call, v any) error {
 }
 
 // end writes the call's one record: method, code, duration, peer, and the request id, the trace,
-// the policy that refused it and the cause of an Internal when there are.
+// the policy that refused it and the cause of an Internal or a context error when there are.
 func (s *Server) end(ctx context.Context, c *call, err error) {
 	// The level is known before any attribute is built: an Internal is logged at Error, whatever
 	// the Info level says, and a record the logger would drop costs nothing.
+	// A context error of a call that is itself over is the client leaving or its own deadline, as a
+	// client that is gone is on an HTTP route, and no client chooses that a record is an Error.
 	level := slog.LevelInfo
-	if c.cause != nil {
+	if c.cause != nil && (ctx.Err() == nil || !errors.Is(c.cause, context.Canceled) && !errors.Is(c.cause, context.DeadlineExceeded)) {
 		level = slog.LevelError
 	}
 	lg := s.logger()

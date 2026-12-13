@@ -55,7 +55,7 @@ HS256 returns a key that verifies HMAC SHA-256 signatures. The secret is copied.
 func RS256(id string, pub *rsa.PublicKey) Key
 ```
 
-RS256 returns a key that verifies RSASSA-PKCS1-v1_5 SHA-256 signatures. It panics for a nil key and for a modulus under 2048 bits.
+RS256 returns a key that verifies RSASSA-PKCS1-v1_5 SHA-256 signatures. It panics for a nil key, for a modulus under 2048 bits and for a public exponent that is even, under 3 or over 2^31-1.
 
 ### `jwt.ES256`
 
@@ -155,6 +155,8 @@ func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error)
 
 Verify checks the token and decodes its claims into a `C`; call it from a Provider that asks for a `bites.BearerCredential`, with `string(tok)`, and return its error as it is. An empty token is `ErrNoToken`. It checks, in this order: the size, the three strict base64url parts and the header (`crit` is refused), the key the `kid` names, that the header's `alg` is the key's algorithm, the signature, and only then the claims: `exp` is required, then `exp`, `nbf` and `iat` against the clock and the leeway, `iss` and `aud`. Unknown claims are ignored.
 
+Names are case-sensitive and unique (RFC 7519 section 4). The header and the registered claims are read under their exact names, so `EXP` is not `exp`. One name twice in any object of the header or the payload is `ErrMalformed`, and so are two top-level claims whose names differ only in case, such as `sub` and `SUB`. The claims type `C` is decoded as `encoding/json` does, matching a field's name without regard to case.
+
 ### `jwt.Expiry`
 
 ```go
@@ -177,7 +179,7 @@ ExpiresAt is the time `exp` names, without the leeway `Verify` allows. It is the
 func JWKS(url string, o JWKSOptions) KeySource
 ```
 
-JWKS returns a `KeySource` that fetches a JSON Web Key Set (RFC 7517) from `url`, on the first lookup and then when `MaxAge` has passed or when a `kid` is not in the set and the last attempt is older than `MinRefresh`. One fetch serves all concurrent lookups. A set older than `MaxAge` that holds the `kid` is used at once and refreshed once in the background (at most one refresh at a time, bounded to 10 seconds, a failure logged at Warn with the old set kept), so no lookup waits for the endpoint; a `kid` the set lacks still waits for its fetch, which `MinRefresh` rate-limits. The fetch does not take the request's cancellation, so a client that leaves does not fail it for the others; the default client gives up after 10 seconds and follows a redirect only to https, at most five. A failed fetch keeps the old set; a lookup whose own fetch failed returns that error, which is not an invalid credential. RSA keys of 2048 bits or more and EC P-256 keys are read; a key whose `use` is not `sig`, whose `alg` does not fit, a symmetric key and any other type are skipped. It panics for a `url` that is not https (http is allowed for `localhost`, `127.0.0.1` and `::1`) and for a negative option.
+JWKS returns a `KeySource` that fetches a JSON Web Key Set (RFC 7517) from `url`, on the first lookup and then when `MaxAge` has passed or when a `kid` is not in the set and the last attempt ended more than `MinRefresh` ago. One fetch serves all concurrent lookups. A set older than `MaxAge` that holds the `kid` is used at once and refreshed once in the background (at most one refresh at a time, a failure logged at Warn with the old set kept), so no lookup waits for the endpoint; a `kid` the set lacks still waits for its fetch, which `MinRefresh` rate-limits. A lookup waiting for another's fetch gives up when its context ends, with an error that wraps `ctx.Err()`. The fetch itself does not take the request's cancellation, so a client that leaves does not fail it for the others, and every fetch's request carries a deadline of **10 seconds**, whatever the client. The default client follows a redirect only to https, at most five; an `http` url (the loopback) may also be redirected to `http` on the loopback. A failed fetch keeps the old set; a lookup whose own fetch failed returns that error, which is not an invalid credential. RSA keys of 2048 bits or more and EC P-256 keys are read; a key whose `use` is not `sig`, whose `alg` does not fit, a symmetric key and any other type are skipped. It panics for a `url` that is not https (http is allowed for `localhost`, `127.0.0.1` and `::1`) and for a negative option.
 
 ### `jwt.JWKSOptions`
 
@@ -191,7 +193,7 @@ type JWKSOptions struct {
 }
 ```
 
-JWKSOptions configures `JWKS`. `Client` fetches the document: an [`httpclient.Doer`](./httpclient.md#httpclientdoer), which an `*http.Client` and an `httpclient` `*Client` both are; nil is an `*http.Client` with a 10 second timeout that follows at most 5 redirects, and only to https. A client given has the same responsibility: one that follows a redirect to http would fetch keys in the clear. `MinRefresh` is the shortest time between two fetches, 1 minute when zero. `MaxAge` is how long a set is used, 1 hour when zero. `MaxSize` is the largest document read, 1 MiB when zero. `Clock` is the real clock when nil.
+JWKSOptions configures `JWKS`. `Client` fetches the document: an [`httpclient.Doer`](./httpclient.md#httpclientdoer), which an `*http.Client` and an `httpclient` `*Client` both are; nil is an `*http.Client` with a 10 second timeout that follows at most 5 redirects, to https only (an `http` url may also be redirected to `http` on the loopback). A client given has the same responsibility: one that follows a redirect to http would fetch keys in the clear. `MinRefresh` is the shortest time between two fetches, 1 minute when zero. `MaxAge` is how long a set is used, 1 hour when zero. `MaxSize` is the largest document read, 1 MiB when zero. `Clock` is the real clock when nil.
 
 ### `jwt.ErrNoToken`
 
@@ -207,7 +209,7 @@ An empty token given to `Verify`: a 401 that wraps `bites.ErrNoCredential`, so a
 var ErrMalformed error
 ```
 
-A token that is not three base64url parts, has bad JSON, is over `MaxSize`, has a `crit` header, or has padding or bytes outside the base64url alphabet.
+A token that is not three base64url parts, has bad JSON or one name twice in an object, has two claims whose names differ only in case, has a registered claim of the wrong type, is over `MaxSize`, has a `crit` header, or has padding or bytes outside the base64url alphabet.
 
 ### `jwt.ErrAlgorithm`
 
@@ -231,7 +233,7 @@ A `kid` the key source does not have, or no `kid` where several keys exist.
 var ErrSignature error
 ```
 
-A signature that does not verify, or an ES256 signature that is not 64 bytes.
+A signature that does not verify, or an ES256 signature that is not 64 bytes. An ES256 signature with a high `s` verifies as its low `s` form does (RFC 7518 does not ask for low-S), so key a deny list on `jti`, never on the token's bytes.
 
 ### `jwt.ErrExpired`
 

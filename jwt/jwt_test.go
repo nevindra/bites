@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -689,5 +690,110 @@ func TestAClaimsTypeThatEmbedsExpiryAnswersTheTimeTheTokenExpires(t *testing.T) 
 	}
 	if !(jwt.Expiry{}).ExpiresAt().IsZero() {
 		t.Fatal("the zero Expiry names a time, not the zero time")
+	}
+}
+
+// rawHS signs a header and a payload written byte for byte, for members a Go map cannot hold.
+func rawHS(header, payload string) string {
+	in := enc.EncodeToString([]byte(header)) + "." + enc.EncodeToString([]byte(payload))
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte(in))
+	return in + "." + enc.EncodeToString(m.Sum(nil))
+}
+
+func TestARegisteredClaimUnderAnotherCaseIsNotThatClaim(t *testing.T) {
+	ctx := context.Background()
+	exp := base.Add(time.Hour).Unix()
+	cfg := jwt.Config{Issuers: []string{"https://id"}, Audiences: []string{"api"}}
+	for name, tc := range map[string]struct {
+		pl   map[string]any
+		want error
+	}{
+		"EXP is not exp": {map[string]any{"EXP": exp, "iss": "https://id", "aud": "api"}, jwt.ErrNoExpiry},
+		"ISS is not iss": {map[string]any{"exp": exp, "ISS": "https://id", "aud": "api"}, jwt.ErrIssuer},
+		"Aud is not aud": {map[string]any{"exp": exp, "iss": "https://id", "Aud": "api"}, jwt.ErrAudience},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := newHS(cfg).Verify(ctx, hsToken(secret, hs(""), tc.pl))
+			mustErr(t, err, tc.want)
+		})
+	}
+}
+
+func TestAHeaderOrPayloadWithOneNameTwiceIsMalformed(t *testing.T) {
+	exp := base.Add(time.Hour).Unix()
+	past := base.Add(-time.Hour).Unix()
+	h := `{"alg":"HS256"}`
+	for name, tok := range map[string]string{
+		"two alg":                   rawHS(`{"alg":"RS256","alg":"HS256"}`, fmt.Sprintf(`{"exp":%d}`, exp)),
+		"two kid":                   rawHS(`{"alg":"HS256","kid":"a","kid":""}`, fmt.Sprintf(`{"exp":%d}`, exp)),
+		"two exp":                   rawHS(h, fmt.Sprintf(`{"exp":%d,"exp":%d}`, past, exp)),
+		"two sub":                   rawHS(h, fmt.Sprintf(`{"exp":%d,"sub":"ann","sub":"root"}`, exp)),
+		"two sub, one escaped":      rawHS(h, fmt.Sprintf(`{"exp":%d,"sub":"ann","sub":"root"}`, exp)),
+		"two names in a nested one": rawHS(h, fmt.Sprintf(`{"exp":%d,"x":[{"a":1,"a":2}]}`, exp)),
+		"exp and EXP":               rawHS(h, fmt.Sprintf(`{"exp":%d,"EXP":%d}`, past, exp)),
+		"EXP after exp":             rawHS(h, fmt.Sprintf(`{"exp":%d,"EXP":%d}`, exp, past)),
+		"iss and ISS":               rawHS(h, fmt.Sprintf(`{"exp":%d,"iss":"evil","ISS":"trusted"}`, exp)),
+		"sub and SUB":               rawHS(h, fmt.Sprintf(`{"exp":%d,"sub":"ann","SUB":"root"}`, exp)),
+		"text after the object":     rawHS(h, fmt.Sprintf(`{"exp":%d} {}`, exp)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := newHS(jwt.Config{}).Verify(context.Background(), tok)
+			if err == nil {
+				t.Fatalf("accepted, claims = %+v", c)
+			}
+			mustErr(t, err, jwt.ErrMalformed)
+		})
+	}
+}
+
+func TestANullOrANonStringInTheAudienceArrayIsMalformed(t *testing.T) {
+	for name, aud := range map[string]any{
+		"only null":       []any{nil},
+		"null beside api": []any{nil, "api"},
+		"a number":        []any{"api", 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := newHS(jwt.Config{Audiences: []string{"", "api"}}).Verify(context.Background(), hsToken(secret, hs(""), good(map[string]any{"aud": aud})))
+			mustErr(t, err, jwt.ErrMalformed)
+		})
+	}
+}
+
+func TestRS256RefusesAPublicExponentThatIsNotAnOddNumberOfAtLeast3(t *testing.T) {
+	priv := rsKey(t)
+	tooBig := 1<<31 - 1
+	tooBig += 2 // not a constant, so this builds where int is 32 bits and wraps to a negative there
+	for _, e := range []int{-3, 0, 1, 2, 4, 65536, tooBig} {
+		pub := priv.PublicKey
+		pub.E = e
+		msg := recovered(func() { jwt.RS256("r", &pub) })
+		if !strings.HasPrefix(msg, "jwt.RS256: ") || !strings.Contains(msg, "exponent") || !strings.Contains(msg, "jwt_test.go:") {
+			t.Errorf("E=%d: panic = %q, want a refusal naming the exponent", e, msg)
+		}
+	}
+	for _, e := range []int{3, 65537, 1<<31 - 1} {
+		pub := priv.PublicKey
+		pub.E = e
+		if msg := recovered(func() { jwt.RS256("r", &pub) }); msg != "" {
+			t.Errorf("E=%d: panic = %q, want a key", e, msg)
+		}
+	}
+}
+
+// RFC 7518 section 3.4 does not ask for a low s, and most signers write either: refusing the high
+// one would refuse about half the tokens an identity provider signs.
+func TestAnES256SignatureWithAHighSVerifiesAsItsLowSDoes(t *testing.T) {
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.ES256("e", &priv.PublicKey)), Clock: clockAt(base)})
+	tok := esSign(t, priv, map[string]any{"alg": "ES256", "kid": "e"}, good(nil))
+	i := strings.LastIndexByte(tok, '.')
+	sig, _ := enc.DecodeString(tok[i+1:])
+	s := new(big.Int).SetBytes(sig[32:])
+	new(big.Int).Sub(elliptic.P256().Params().N, s).FillBytes(sig[32:])
+	for _, each := range []string{tok, tok[:i+1] + enc.EncodeToString(sig)} {
+		if _, err := v.Verify(context.Background(), each); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

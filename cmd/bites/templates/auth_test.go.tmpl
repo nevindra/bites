@@ -98,6 +98,26 @@ func TestSigningInWithTheRightPasswordStartsASession(t *testing.T) {
 	}
 }
 
+// An account whose hash an older release stored moves to the current parameters when it signs in.
+func TestASignInOnAWeakerHashStoresAStrongerOneOfTheSamePassword(t *testing.T) {
+	t.Parallel()
+	d, ctx := testDeps(t), context.Background()
+	srv := bitetest.New(t, newApp(d))
+	const weak = "$argon2id$v=19$m=65536,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$EPChAjyqo0Bo2CoZLlp5kCW3bfDGxZ/PEERiruDEYg4" // "a long password", with 2 passes
+	if _, err := accounts.Insert(ctx, d.DB, Account{Email: adaEmail, PasswordHash: weak}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if r := srv.Fresh().Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "a long password"}); r.Status != 200 {
+			t.Fatalf("sign-in: %d %s", r.Status, r.Text())
+		}
+	}
+	a, err := accountByEmail.One(ctx, d.DB, adaEmail)
+	if err != nil || !strings.HasPrefix(a.PasswordHash, "$argon2id$v=19$m=65536,t=3,p=1$") {
+		t.Fatalf("stored hash after sign-in = %q, %v; want one with 3 passes", a.PasswordHash, err)
+	}
+}
+
 func TestAnEmailWithNoAccountGetsTheSame401AsAWrongPasswordAndTakesAsLong(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := startAuth(t)

@@ -35,7 +35,7 @@ func (h *Hasher) Check(ctx context.Context, plain, encoded string) (Result, erro
 
 Check reports whether plain matches encoded, a string `Hash` returned (or one `Legacy` reads), and hands the replacement in `Result.NewHash` when encoded should be replaced. A wrong password is `Result{}` with a nil error. The error is only for a stored hash that cannot be checked (`ErrMalformed`, `ErrUnsupported`), a password over `MaxLen` (`ErrTooLong`), or a context that ended while waiting for a hashing slot. The comparison takes constant time.
 
-**An empty `encoded` is an account that does not exist.** The password is checked against a hash nobody knows the password of, with the current parameters, so the call takes as long as for a real account and is never OK; the error is nil, so it is a wrong password. The first call that needs it also makes that hash, which costs one more hash. Pass `user.PasswordHash` whether or not the lookup found the user (the zero value is `""`) and answer the same 401.
+**An empty `encoded` is an account that does not exist.** The password is checked against a decoy hash with the current parameters and the comparison's answer is thrown away, so the call takes as long as for a real account and is never OK; the error is nil, so it is a wrong password. It takes a slot like any check, so it can be `ErrBusy` or end with its context, and nothing of one call is kept for the next. Pass `user.PasswordHash` whether or not the lookup found the user (the zero value is `""`) and answer the same 401.
 
 ```go
 res, err := passwords.Check(ctx, in.Body.Password, user.PasswordHash) // "" when there is no such user
@@ -71,7 +71,7 @@ Verifier checks a password against a stored hash of an algorithm this module doe
 Legacy func(hash string) (Verifier, bool)
 ```
 
-Legacy, when not nil, is asked about every stored hash that does not begin `$argon2id$`: it returns the `Verifier` for that hash and true, or false for a hash it does not know, which is then `ErrUnsupported` as without it. It is how users imported from another system sign in and are moved to argon2id: a matching legacy hash is `OK` with a `NewHash`, always. The `Verifier` runs inside a hashing slot, so the bound on concurrent hashes holds for it, and its error is returned wrapped. The module ships no bcrypt `Verifier`: it is a few lines over `golang.org/x/crypto/bcrypt` in the application. Set `Legacy` before the first call.
+Legacy, when not nil, is asked about every stored hash that does not begin `$argon2id$`: it returns the `Verifier` for that hash and true, or false for a hash it does not know, which is then `ErrUnsupported` as without it. It is how users imported from another system sign in and are moved to argon2id: a matching legacy hash is `OK` with a `NewHash`, always. The `Verifier` runs inside a hashing slot, so the bound on concurrent hashes holds for it; its error is returned wrapped, and a panic of it gives the slot back. The module ships no bcrypt `Verifier`: it is a few lines over `golang.org/x/crypto/bcrypt` in the application. Set `Legacy` before the first call.
 
 ```go
 passwords := password.Hasher{Legacy: func(hash string) (password.Verifier, bool) {

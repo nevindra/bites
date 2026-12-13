@@ -70,6 +70,9 @@ var (
 	userByID       = pg.NewQuery[User](`SELECT id, email, email_verified_at IS NOT NULL AS email_verified, created_at FROM users WHERE id = $1`)
 	lockAccount    = pg.NewQuery[Account](`SELECT id, email, password_hash, email_verified_at, created_at FROM users WHERE id = $1 FOR UPDATE`)
 	setPassword    = pg.NewStatement(`UPDATE users SET password_hash = $2 WHERE id = $1`)
+	// upgradeHash writes a stronger hash of the same password only over the hash the sign-in read,
+	// so it cannot put an old password back over one reset meanwhile.
+	upgradeHash = pg.NewStatement(`UPDATE users SET password_hash = $3 WHERE id = $1 AND password_hash = $2`)
 	// setVerified writes the time once: a second use of the link changes no row.
 	setVerified = pg.NewStatement(`UPDATE users SET email_verified_at = $2 WHERE id = $1 AND email_verified_at IS NULL`)
 )
@@ -105,7 +108,8 @@ func newAuth(app *bites.App, d Deps) *Auth {
 				return a, a.PasswordHash, err
 			},
 			SetHash: func(ctx context.Context, a Account, hash string) error {
-				return setPassword.ExecOne(ctx, d.DB, a.ID, hash)
+				_, err := upgradeHash.Exec(ctx, d.DB, a.ID, a.PasswordHash, hash) // no row: the password changed
+				return err
 			},
 			// PerClient is the strict limit, per email and client address: a guesser spends its own
 			// address's 5 tries and cannot lock the owner out from another. PerEmail is the looser

@@ -142,10 +142,6 @@ type Hasher struct {
 	slotsOnce sync.Once
 	slots     chan struct{}
 	waiting   atomic.Int64 // calls waiting for a slot
-
-	decoyOnce sync.Once
-	decoy     string
-	decoyErr  error
 }
 
 // acquire waits for a slot or for ctx, and returns the function that gives the slot back.
@@ -196,9 +192,10 @@ func (h *Hasher) Hash(ctx context.Context, plain string) (string, error) {
 // hands the replacement when encoded should be replaced (Result.NewHash).
 //
 // An empty encoded is an account with no password to check: the password is checked against a
-// hash nobody knows the password of, with the current parameters, so the call takes as long as
-// for a real account and is never OK, and the nil error makes it a wrong password. The first call
-// that needs it also makes that hash, which costs one more hash.
+// decoy hash with the current parameters, and the answer of the comparison is thrown away, so the
+// call takes as long as for a real account and is never OK, and the nil error makes it a wrong
+// password. It takes a slot like any check, so it can be ErrBusy; nothing of one call is kept for
+// the next.
 //
 // A wrong password is Result{} with a nil error; the error is only for a stored hash that cannot
 // be checked (ErrMalformed, ErrUnsupported), a password over MaxLen (ErrTooLong), or ctx done
@@ -208,11 +205,7 @@ func (h *Hasher) Check(ctx context.Context, plain, encoded string) (Result, erro
 		return Result{}, ErrTooLong
 	}
 	if encoded == "" {
-		decoy, err := h.decoyHash()
-		if err != nil {
-			return Result{}, err
-		}
-		if _, _, err := h.checkArgon(ctx, plain, decoy); err != nil {
+		if _, _, err := h.checkArgon(ctx, plain, decoyHash()); err != nil {
 			return Result{}, err
 		}
 		return Result{}, nil
@@ -223,8 +216,10 @@ func (h *Hasher) Check(ctx context.Context, plain, encoded string) (Result, erro
 			if err != nil {
 				return Result{}, err
 			}
-			match, err := verify(ctx, plain, encoded)
-			release()
+			match, err := func() (bool, error) {
+				defer release() // the application's code: a panic must not keep the slot
+				return verify(ctx, plain, encoded)
+			}()
 			switch {
 			case err != nil:
 				return Result{}, fmt.Errorf("password: the legacy verifier could not read the stored hash: %w", err)
@@ -275,15 +270,11 @@ func (h *Hasher) checkArgon(ctx context.Context, plain, encoded string) (match, 
 	return true, p.m < memory || p.t < passes || len(p.salt) < saltLen || len(p.key) < keyLen, nil
 }
 
-// decoyHash is the hash an empty stored hash is checked against: the current parameters, a random
-// password nobody knows, made once.
-func (h *Hasher) decoyHash() (string, error) {
-	h.decoyOnce.Do(func() {
-		var secret [32]byte
-		_, _ = rand.Read(secret[:])
-		h.decoy, h.decoyErr = h.Hash(context.Background(), base64.RawStdEncoding.EncodeToString(secret[:]))
-	})
-	return h.decoy, h.decoyErr
+// decoyHash is the hash an empty stored hash is checked against: the current parameters, and a
+// salt and a key of zeros. Check throws the comparison's answer away, so no password stands behind
+// it, and writing it costs no hash that a full Hasher could refuse.
+func decoyHash() string {
+	return encode(memory, passes, lanes, make([]byte, saltLen), make([]byte, keyLen))
 }
 
 type params struct {

@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,9 +23,10 @@ import (
 type JWKSOptions struct {
 	// Client fetches the document: an *http.Client, or the httpclient module's *Client, which adds
 	// retries of what is safe, a response cap and the trace of the request. Nil is an *http.Client
-	// with a 10 second timeout that follows at most 5 redirects and only to https. A client given
-	// has the same responsibility: one that follows a redirect to http would fetch keys in the
-	// clear.
+	// with a 10 second timeout that follows at most 5 redirects, to https only; an http url (the
+	// loopback, for tests) may also be redirected to http on the loopback. A client given has the
+	// same responsibility: one that follows a redirect to http would fetch keys in the clear.
+	// Whatever the client, each fetch's request carries a deadline of 10 seconds.
 	Client httpclient.Doer
 	// MinRefresh is the shortest time between two fetches. 1 minute when zero. A kid the set does
 	// not hold causes a fetch only when the last fetch is older than this.
@@ -46,7 +48,9 @@ type jwks struct {
 	maxSize    int64
 	now        func() time.Time
 
-	fetchMu sync.Mutex // one fetch at a time; held across the request, by a background refresh too
+	// fetching holds one value while a fetch runs, a background refresh's too: one fetch at a time,
+	// and a lookup can stop waiting for it when its context ends.
+	fetching chan struct{}
 
 	mu        sync.RWMutex
 	haveSet   bool
@@ -62,10 +66,12 @@ type jwks struct {
 // fetches; lookups are safe for concurrent use and one fetch serves all that wait for it. A set
 // older than MaxAge that holds the kid is used at once and refreshed once in the background (a
 // failure is logged at Warn and the old set stays), so no lookup waits for the endpoint. A kid
-// the cached set does not hold causes a fetch only when the last attempt is older than
-// MinRefresh, so a client sending random kids causes at most one fetch per MinRefresh. A failed
-// fetch keeps the old set. A lookup whose own fetch failed, or that follows a failed first fetch
-// within MinRefresh, returns that fetch's error, which is not an invalid credential.
+// the cached set does not hold causes a fetch only when the last attempt ended more than
+// MinRefresh ago, so a client sending random kids causes at most one fetch per MinRefresh. A
+// lookup waiting for another's fetch gives up when its context ends, with an error that wraps
+// ctx.Err(); a fetch itself does not take the request's cancellation and is given 10 seconds.
+// A failed fetch keeps the old set. A lookup whose own fetch failed, or that follows a failed first
+// fetch within MinRefresh, returns that fetch's error, which is not an invalid credential.
 //
 // RSA keys of 2048 bits or more and EC P-256 keys are read; a key with use other than "sig", an
 // alg that does not fit its type, a symmetric key or another type is skipped. A key without kid is
@@ -87,13 +93,14 @@ func JWKS(rawURL string, o JWKSOptions) KeySource {
 	if o.MinRefresh < 0 || o.MaxAge < 0 || o.MaxSize < 0 {
 		fail("JWKS", where, "an option is negative")
 	}
-	j := &jwks{url: rawURL, client: o.Client, minRefresh: o.MinRefresh, maxAge: o.MaxAge, maxSize: o.MaxSize, now: time.Now}
+	j := &jwks{fetching: make(chan struct{}, 1), url: rawURL, client: o.Client, minRefresh: o.MinRefresh, maxAge: o.MaxAge, maxSize: o.MaxSize, now: time.Now}
 	if j.client == nil {
 		j.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return fmt.Errorf("jwt: the key set endpoint redirected more than 5 times")
 			}
-			if !secureURL(r.URL) {
+			wasHTTPS := slices.ContainsFunc(via, func(p *http.Request) bool { return p.URL.Scheme == "https" })
+			if !secureURL(r.URL) || wasHTTPS && r.URL.Scheme != "https" {
 				return fmt.Errorf("jwt: the key set endpoint redirected to %s, which is not https", r.URL.Redacted())
 			}
 			return nil
@@ -150,8 +157,16 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 		return k, nil
 	}
 
-	j.fetchMu.Lock()
-	defer j.fetchMu.Unlock()
+	select {
+	case j.fetching <- struct{}{}: // free: a context already ended still fetches, for the others
+	default:
+		select {
+		case j.fetching <- struct{}{}:
+		case <-ctx.Done():
+			return Key{}, fmt.Errorf("jwt: gave up waiting for the key set another lookup is fetching: %w", ctx.Err())
+		}
+	}
+	defer func() { <-j.fetching }()
 	now = j.now()
 	j.mu.RLock()
 	k, ok = pick(j.keys, j.byID, kid)
@@ -189,34 +204,36 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 	return k, nil
 }
 
-// refreshTimeout bounds a background refresh whatever the client's own timeout is.
+// refreshTimeout bounds every fetch, whatever the client's own timeout is.
 const refreshTimeout = 10 * time.Second
 
 // refreshInBackground fetches the set once, on a goroutine of its own, unless a fetch is already
 // running. A failure keeps the old set, is remembered as the last error and is logged at Warn
 // with the logger of the request that started it.
 func (j *jwks) refreshInBackground(ctx context.Context, now time.Time) {
-	if !j.fetchMu.TryLock() {
+	select {
+	case j.fetching <- struct{}{}:
+	default:
 		return
 	}
 	log := bites.Logger(ctx)
-	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	bg := context.WithoutCancel(ctx)
 	go func() {
-		defer j.fetchMu.Unlock()
-		defer cancel()
+		defer func() { <-j.fetching }()
 		if err := j.fetchAndStore(bg, now); err != nil {
 			log.Warn("jwt: refreshing the key set failed, the cached set is still used", "url", j.url, "error", err)
 		}
 	}()
 }
 
-// fetchAndStore fetches the set and replaces the cached one; the caller holds fetchMu. A failed
-// fetch keeps the old set and is remembered in lastErr.
+// fetchAndStore fetches the set and replaces the cached one; the caller holds fetching. A failed
+// fetch keeps the old set and is remembered in lastErr. The set's age is counted from now, when the
+// fetch began, and MinRefresh from its end, so a slow endpoint does not use up the wait.
 func (j *jwks) fetchAndStore(ctx context.Context, now time.Time) error {
 	keys, err := j.fetch(ctx)
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.attempted, j.attempt = true, now
+	j.attempted, j.attempt = true, j.now()
 	if err != nil {
 		j.lastErr = err
 		return err
@@ -236,8 +253,10 @@ func (j *jwks) fetchAndStore(ctx context.Context, now time.Time) error {
 func (j *jwks) fetch(ctx context.Context) ([]Key, error) {
 	// The fetch serves every request waiting for the set, so the one that started it leaving must
 	// not cancel it: a client that disconnects at once would otherwise fail the fetch and leave
-	// every lookup without keys until MinRefresh has passed. The client's timeout bounds it.
-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), http.MethodGet, j.url, nil)
+	// every lookup without keys until MinRefresh has passed. refreshTimeout bounds it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, j.url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("jwt: fetching the key set failed: %w", err)
 	}
@@ -300,7 +319,7 @@ func (k jwk) key() (Key, bool) {
 		}
 		N := new(big.Int).SetBytes(n)
 		E := new(big.Int).SetBytes(e)
-		if N.BitLen() < 2048 || !E.IsInt64() || E.Int64() < 3 || E.Int64()%2 == 0 || E.Int64() > 1<<31-1 {
+		if N.BitLen() < 2048 || !E.IsInt64() || !validExponent(E.Int64()) {
 			return Key{}, false
 		}
 		return Key{id: k.Kid, alg: "RS256", rsa: &rsa.PublicKey{N: N, E: int(E.Int64())}}, true

@@ -13,6 +13,10 @@
 // checked: Config.Audiences is required, and Config.AnyAudience is the one way to accept a token for
 // any audience. The payload is decoded into the type C only after all of that holds.
 //
+// Names are case-sensitive and unique (RFC 7519 section 4): "EXP" is not exp, and a header or a
+// payload that holds one name twice, or a payload that holds two claims whose names differ only in
+// case, is malformed.
+//
 // Every failure of the token is one of the Err values below, which answer 401: a Provider that
 // returns it unchanged gives the client the challenge with error="invalid_token". A key source
 // that could not look (a key set endpoint that is down) is any other error, and the answer is a
@@ -51,6 +55,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -99,8 +105,9 @@ var ErrNoToken error = noToken{}
 // The errors Verify returns for a token that is there. Each answers 401 (a bites.HasStatus), and
 // none wraps bites.ErrNoCredential.
 var (
-	// ErrMalformed is a token that is not three base64url parts, has bad JSON, is over MaxSize, has a
-	// crit header, padding or bytes outside the base64url alphabet.
+	// ErrMalformed is a token that is not three base64url parts, has bad JSON or one name twice in an
+	// object, has two claims whose names differ only in case, a registered claim of the wrong type,
+	// is over MaxSize, has a crit header, padding or bytes outside the base64url alphabet.
 	ErrMalformed error = &tokenError{"the token is malformed"}
 	// ErrAlgorithm is a header whose alg is not the algorithm of the key selected for the token.
 	ErrAlgorithm error = &tokenError{"the token's algorithm is not the key's"}
@@ -148,19 +155,24 @@ func HS256(id string, secret []byte) Key {
 	return Key{id: id, alg: "HS256", secret: append([]byte(nil), secret...)}
 }
 
-// RS256 returns a key that verifies RSASSA-PKCS1-v1_5 SHA-256 signatures. It panics for a nil key
-// and for a modulus under 2048 bits.
+// RS256 returns a key that verifies RSASSA-PKCS1-v1_5 SHA-256 signatures. It panics for a nil key,
+// for a modulus under 2048 bits and for a public exponent that is even, under 3 or over 2^31-1.
 func RS256(id string, pub *rsa.PublicKey) Key {
 	switch {
 	case pub == nil || pub.N == nil:
 		fail("RS256", caller(), "the public key is nil")
 	case pub.N.BitLen() < 2048:
 		fail("RS256", caller(), "the modulus is %d bits and must be at least 2048", pub.N.BitLen())
+	case !validExponent(int64(pub.E)):
+		fail("RS256", caller(), "the public exponent is %d and must be an odd number from 3 to 2147483647 (it is usually 65537)", pub.E)
 	}
 	cp := *pub
 	cp.N = new(big.Int).Set(pub.N)
 	return Key{id: id, alg: "RS256", rsa: &cp}
 }
+
+// validExponent reports whether e is a public exponent an RSA key may have.
+func validExponent(e int64) bool { return e >= 3 && e%2 == 1 && e <= math.MaxInt32 }
 
 // ES256 returns a key that verifies ECDSA P-256 SHA-256 signatures. It panics for a nil key and for
 // a curve other than P-256.
@@ -330,13 +342,14 @@ func (e Expiry) ExpiresAt() time.Time {
 	return t
 }
 
-// registered is the part of the claims Verify reads itself.
+// registered is the part of the claims Verify reads itself. encoding/json/v2 matches these names
+// exactly, where the claims type is matched without regard to case.
 type registered struct {
-	Exp *float64        `json:"exp"`
-	Nbf *float64        `json:"nbf"`
-	Iat *float64        `json:"iat"`
-	Iss string          `json:"iss"`
-	Aud json.RawMessage `json:"aud"`
+	Exp *float64       `json:"exp"`
+	Nbf *float64       `json:"nbf"`
+	Iat *float64       `json:"iat"`
+	Iss string         `json:"iss"`
+	Aud jsontext.Value `json:"aud"`
 }
 
 // Verify checks the token and decodes its claims into a C. Call it from a Provider that asks for a
@@ -408,8 +421,9 @@ func parseHeader(b []byte) (alg, kid string, err error) {
 	if len(b) == 0 || b[0] != '{' {
 		return "", "", ErrMalformed
 	}
+	// encoding/json/v2 refuses a name twice in one object, which encoding/json reads as its last.
 	var h map[string]json.RawMessage
-	if json.Unmarshal(b, &h) != nil {
+	if jsonv2.Unmarshal(b, &h, jsontext.AllowInvalidUTF8(true)) != nil {
 		return "", "", ErrMalformed
 	}
 	if _, ok := h["crit"]; ok {
@@ -458,13 +472,87 @@ func numericDate(f float64) (time.Time, bool) {
 	return time.Unix(int64(sec), int64((f-sec)*1e9)), true
 }
 
+// namesDifferOnlyInCase reports whether two members of the top level of obj, a JSON object already
+// known to be valid and to hold each name once, have names that fold to one. The claims type is
+// matched without regard to case, so it could read the claim Verify did not check.
+func namesDifferOnlyInCase(obj []byte) bool {
+	var buf [16][]byte
+	names := buf[:0]
+	depth, atName := 0, false
+	for i := 0; i < len(obj); i++ {
+		switch obj[i] {
+		case '{', '[':
+			depth++
+			atName = depth == 1
+		case '}', ']':
+			depth--
+		case ',':
+			atName = depth == 1
+		case '"':
+			start := i
+			for i++; obj[i] != '"'; i++ {
+				if obj[i] == '\\' {
+					i++
+				}
+			}
+			if !atName || depth != 1 {
+				continue
+			}
+			atName = false
+			name := obj[start+1 : i]
+			if bytes.IndexByte(name, '\\') >= 0 {
+				name, _ = jsontext.AppendUnquote(nil, obj[start:i+1]) // valid: it was decoded once
+			}
+			for _, n := range names {
+				if bytes.EqualFold(n, name) {
+					return true
+				}
+			}
+			names = append(names, name)
+		}
+	}
+	return false
+}
+
+// audience is the aud claim as a list: a string, or an array of strings, and nothing for an absent
+// one and for null.
+func audience(raw jsontext.Value) ([]string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	switch raw[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return nil, fmt.Errorf("aud is malformed: %w", ErrMalformed)
+		}
+		return []string{s}, nil
+	case '[':
+		// Pointers, so that a null is seen: a []string would read it as "".
+		var each []*string
+		if json.Unmarshal(raw, &each) != nil || slices.Contains(each, nil) {
+			return nil, fmt.Errorf("aud is not an array of strings: %w", ErrMalformed)
+		}
+		aud := make([]string, len(each))
+		for i, s := range each {
+			aud[i] = *s
+		}
+		return aud, nil
+	}
+	return nil, fmt.Errorf("aud is neither a string nor an array: %w", ErrMalformed)
+}
+
 func (v *Verifier[C]) checkClaims(payload []byte) error {
 	if p := bytes.TrimSpace(payload); len(p) == 0 || p[0] != '{' {
 		return fmt.Errorf("the payload is not a JSON object: %w", ErrMalformed)
 	}
 	var r registered
-	if json.Unmarshal(payload, &r) != nil {
-		return fmt.Errorf("a registered claim has the wrong type: %w", ErrMalformed)
+	// It refuses one name twice in any object, at any depth (RFC 7519 section 4).
+	if jsonv2.Unmarshal(payload, &r, jsontext.AllowInvalidUTF8(true)) != nil {
+		return fmt.Errorf("the payload holds a name twice, is not JSON or has a registered claim of the wrong type: %w", ErrMalformed)
+	}
+	if namesDifferOnlyInCase(payload) {
+		return fmt.Errorf("two claims of the payload differ only in the case of their name: %w", ErrMalformed)
 	}
 	var exp, nbf, iat time.Time
 	for _, d := range []struct {
@@ -480,22 +568,9 @@ func (v *Verifier[C]) checkClaims(payload []byte) error {
 		}
 		*d.out = t
 	}
-	var aud []string
-	if raw := r.Aud; len(raw) > 0 && string(raw) != "null" {
-		switch raw[0] {
-		case '"':
-			var s string
-			if json.Unmarshal(raw, &s) != nil {
-				return fmt.Errorf("aud is malformed: %w", ErrMalformed)
-			}
-			aud = []string{s}
-		case '[':
-			if json.Unmarshal(raw, &aud) != nil {
-				return fmt.Errorf("aud is not an array of strings: %w", ErrMalformed)
-			}
-		default:
-			return fmt.Errorf("aud is neither a string nor an array: %w", ErrMalformed)
-		}
+	aud, err := audience(r.Aud)
+	if err != nil {
+		return err
 	}
 	now := v.now()
 	switch {

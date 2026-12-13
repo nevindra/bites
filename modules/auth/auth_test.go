@@ -650,3 +650,37 @@ func TestAnAnswerToAnAttemptIsPlain401JSONAProblemThatNamesNoEmail(t *testing.T)
 		t.Errorf("the 401 names the email: %s", r.Body)
 	}
 }
+
+// SetHash gets the account as Find returned it, old hash included, so its write can compare: a
+// password changed while Attempt hashed the new one is kept (issue 43).
+func TestASetHashThatComparesTheHashFindReturnedKeepsAPasswordChangedMeanwhile(t *testing.T) {
+	const changed = "$argon2id$v=19$m=65536,t=3,p=1$the-password-set-meanwhile"
+	weak := "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc" // "password"
+	s := &store{}
+	s.add(account{ID: 7, Email: "ada@example.com", Hash: weak})
+	var calls int
+	accounts := newAccounts(t, s, auth.Options[account]{
+		Find: func(ctx context.Context, email auth.Email) (account, string, error) {
+			a, hash, err := s.find(ctx, email)
+			s.add(account{ID: 7, Email: "ada@example.com", Hash: changed}) // a reset, after the row was read
+			return a, hash, err
+		},
+		SetHash: func(ctx context.Context, a account, hash string) error {
+			calls++
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if cur := s.byEmail[a.Email]; cur.Hash == a.Hash { // WHERE password_hash = a.Hash
+				cur.Hash = hash
+				s.byEmail[a.Email] = cur
+			}
+			return nil
+		},
+	})
+	got, err := accounts.Attempt(context.Background(), home, "ada@example.com", "password")
+	if err != nil || got.ID != 7 || calls != 1 {
+		t.Fatalf("Attempt = %+v, %v with %d SetHash calls; want account 7 and one call", got, err, calls)
+	}
+	if got := s.byEmail["ada@example.com"].Hash; got != changed {
+		t.Fatalf("stored hash = %q, want the password set meanwhile", got)
+	}
+}
