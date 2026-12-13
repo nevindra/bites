@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -96,5 +97,40 @@ func TestAPeriodRecordedBeforeARestartIsNotEnqueuedAgainAfterIt(t *testing.T) {
 	work(t, restarted)
 	if runs.Load() != 1 || w.count() != 1 {
 		t.Fatalf("%d runs and %d jobs in one period across a restart, want one", runs.Load(), w.count())
+	}
+}
+
+// An interval under a second has several periods in one second, each with a unique key of its own:
+// a key of whole seconds would drop every period after the first while its job still waits.
+func TestEveryPeriodOfAnIntervalUnderASecondEnqueuesItsJob(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	c := w.client(jobs.Options{Clock: clk, PollEvery: 10 * time.Millisecond})
+	c.Kind("tick", func(context.Context, jobs.Job[report]) error { return nil }).Every(100*time.Millisecond, report{})
+	if _, err := c.Pause(ctx, w.pool, jobs.DefaultQueue, "the jobs stay, waiting"); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		work(t, c)
+		clk.Advance(100 * time.Millisecond)
+	}
+	if n := w.count(); n != 4 {
+		t.Fatalf("four periods of 100ms enqueued %d jobs, want 4", n)
+	}
+}
+
+// A period whose unique key is held by a job that has not finished enqueues none: the log says so,
+// and not that a job was enqueued.
+func TestAPeriodWhoseUniqueKeyIsHeldSaysNoJobWasEnqueued(t *testing.T) {
+
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	c := w.client(jobs.Options{Clock: clk})
+	k := c.Kind("hourly", func(context.Context, jobs.Job[report]) error { return nil })
+	k.Every(time.Hour, report{})
+	held := enqueue(t, k, w.pool, report{}, jobs.EnqueueOptions{UniqueKey: "hourly@" + strconv.FormatInt(clk.Now().Truncate(time.Hour).Unix(), 10)})
+	work(t, c)
+	if log := w.logs.String(); !strings.Contains(log, "a periodic job was not enqueued") || !strings.Contains(log, held.ID.String()) || strings.Contains(log, "periodic job enqueued") {
+		t.Fatalf("the log does not say that no job was enqueued for the period, and why:\n%s", log)
 	}
 }

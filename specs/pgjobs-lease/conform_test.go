@@ -279,6 +279,8 @@ func (r *rig) step(action string, n int) {
 		}
 	case "Cancel":
 		r.cancel()
+	case "BeatSend", "BeatFail":
+		r.t.Skip("the run needs a heartbeat that fails, which Queue.Work does not send; TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited in modules/pg/jobs holds it")
 	case "Heartbeat":
 		r.t.Skip("the run needs a heartbeat, which Queue.Work does not send; it is checked by the model only")
 	case "BeginTx", "Fence", "Complete", "Commit", "RecordDone", "RecordError", "RecordSnooze", "Crash":

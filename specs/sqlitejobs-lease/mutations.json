@@ -60,5 +60,57 @@
         "replace": "qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 RETURNING 1`)"
       }
     ]
+  },
+  {
+    "plant": "ClaimReadsClockUnderLock",
+    "test": {
+      "dir": "specs/sqlitejobs-lease",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/jobs/service.go",
+        "find": "at := c.now()\n",
+        "replace": "at := now\n"
+      }
+    ]
+  },
+  {
+    "plant": "BeatReadsClockUnderLock",
+    "test": {
+      "dir": "modules/sqlite/jobs",
+      "run": "TestAHeartbeatThatWaitedForTheWriteLockLeasesFromTheTimeItGotIt"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/jobs/service.go",
+        "find": "\terr := busy(ctx, func() error {\n\t\treturn sqlite.WithTx(",
+        "replace": "\tuntil = r.c.now().Add(r.c.opt.Lease)\n\terr := busy(ctx, func() error {\n\t\treturn sqlite.WithTx("
+      },
+      {
+        "file": "modules/sqlite/jobs/service.go",
+        "find": "\t\t\tuntil = r.c.now().Add(r.c.opt.Lease)\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "BeatReadsClockAfter",
+    "test": {
+      "dir": "modules/sqlite/jobs",
+      "run": "TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/jobs/service.go",
+        "find": "\tvar until time.Time\n",
+        "replace": "\tvar until time.Time\n\tsent := r.c.now()\n"
+      },
+      {
+        "file": "modules/sqlite/jobs/service.go",
+        "find": "failed := r.c.now()",
+        "replace": "failed := sent"
+      }
+    ]
   }
 ]

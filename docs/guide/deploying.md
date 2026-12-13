@@ -431,7 +431,9 @@ func sendDigest(context.Context) error             { return nil }
 ```
 - **The spec is the five fields of cron** (minute, hour, day of month, month, day of week) or `@daily`, `@hourly`, `@weekly`, `@monthly`, `@yearly`.
 - **Each field takes** `*`, numbers, ranges, lists and steps (`*/15`, `10-40/10`). Months and days may be `jan` and `mon`.
+- **A step is at most the size of its field.** `*/90` in the minute field is refused. For every 90 minutes, use `job.Every`.
 - **When both the day of month and the day of week are given**, a day matches either.
+- **A day field that starts with `*`** (`*/2` too) makes a day match both: `0 0 */2 * mon` is the Mondays with an odd date.
 - **Not supported:** seconds, `?`, `L`, `W`, `#` and `@every`.
 - **A wrong spec panics at the call** and names the field and what to write: `spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`.
 - **The time zone is the first word of the spec and is required**: `"CRON_TZ=Asia/Jakarta 30 2 * * *"`, or `CRON_TZ=UTC`. A spec with no zone, `CRON_TZ=Local` and a name that does not load are refused, since the same spec is a different schedule on another machine's zone.

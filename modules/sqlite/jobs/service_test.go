@@ -314,3 +314,131 @@ func TestAnAttemptsOutcomeWaitsPastTheBusyTimeoutForAWriterThatHoldsTheLock(t *t
 		t.Fatalf("the outcome was given up:\n%s", w.logs)
 	}
 }
+
+// A claim of a limited kind ranks only the first jobs in the claim's order, so one key with many
+// jobs can give a short batch while other keys wait behind it. The Worker claims again, and does not
+// leave its idle workers until the next poll.
+func TestAKeyWithManyDueJobsDoesNotHoldBackAnotherKeyUntilThePoll(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{PollEvery: time.Hour, Queues: map[string]int{jobs.DefaultQueue: 4}})
+	release := make(chan struct{})
+	other := make(chan struct{})
+	k := c.Kind("upload", func(ctx context.Context, job jobs.Job[mail]) error {
+		if job.Args.To == "b" {
+			close(other)
+			return nil
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	}, jobs.KindOptions{MaxRunningPerKey: 1})
+	for range 20 {
+		enqueue(t, k, w.pool, mail{To: "a"}, jobs.EnqueueOptions{LimitKey: "a", Priority: 1})
+	}
+	enqueue(t, k, w.pool, mail{To: "b"}, jobs.EnqueueOptions{LimitKey: "b"})
+	serve(t, c)
+	defer close(release)
+	select {
+	case <-other:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job of key b did not run while 3 workers were idle: it waits for the next poll, an hour away")
+	}
+}
+
+// A job whose key has no free place is claimed when one ends, not at the next poll.
+func TestTheNextJobOfALimitKeyRunsWhenTheOneBeforeItEnds(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{PollEvery: time.Hour, Queues: map[string]int{jobs.DefaultQueue: 4}})
+	ran := make(chan struct{}, 3)
+	k := c.Kind("upload", func(context.Context, jobs.Job[mail]) error {
+		ran <- struct{}{}
+		return nil
+	}, jobs.KindOptions{MaxRunningPerKey: 1})
+	for range 3 {
+		enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{LimitKey: "a"})
+	}
+	serve(t, c)
+	for i := range 3 {
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("job %d of the key did not run after the one before it ended: it waits for the next poll, an hour away", i+1)
+		}
+	}
+}
+
+// outcomes is an Observer that keeps the last Outcome it was given.
+type outcomes struct{ last jobs.Outcome }
+
+func (o *outcomes) Start(ctx context.Context, _ jobs.Record) context.Context { return ctx }
+func (o *outcomes) End(_ context.Context, _ jobs.Record, out jobs.Outcome)   { o.last = out }
+
+// An Outcome says what was recorded. When nothing was (the job was lost, or the write failed) or the
+// handler had completed the job itself, it is not Snoozed or Released and has no Next, and its State
+// is what the row holds, empty when that cannot be read.
+func TestAnOutcomeDoesNotSayAJobWasSnoozedOrPutBackWhenThatWasNotRecorded(t *testing.T) {
+	rows := []struct {
+		name string
+		// run is what the handler does; stop cancels the ctx given to Work.
+		run   func(w *world, c *jobs.Queue, job jobs.Job[mail], stop context.CancelFunc) error
+		state jobs.State
+		lost  bool
+	}{
+		{"a job cancelled while it ran and then snoozed", func(_ *world, c *jobs.Queue, job jobs.Job[mail], _ context.CancelFunc) error {
+			if err := c.Cancel(context.Background(), job.ID); err != nil {
+				return err
+			}
+			return jobs.Snooze(time.Minute)
+		}, jobs.StateCancelled, true},
+		{"a job cancelled while it ran at shutdown", func(_ *world, c *jobs.Queue, job jobs.Job[mail], stop context.CancelFunc) error {
+			if err := c.Cancel(context.Background(), job.ID); err != nil {
+				return err
+			}
+			stop()
+			return context.Canceled
+		}, jobs.StateCancelled, true},
+		{"a job deleted while it ran, so its state cannot be read", func(w *world, _ *jobs.Queue, job jobs.Job[mail], _ context.CancelFunc) error {
+			if _, err := w.pool.ExecContext(context.Background(), `DELETE FROM bites_jobs WHERE id = $1`, job.ID.String()); err != nil {
+				return err
+			}
+			return jobs.Snooze(time.Minute)
+		}, "", true},
+		{"a job the handler completed in its transaction and then snoozed", func(w *world, _ *jobs.Queue, job jobs.Job[mail], _ context.CancelFunc) error {
+			tx, err := w.pool.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			if err := job.Complete(context.Background(), tx); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			return jobs.Snooze(time.Minute)
+		}, jobs.StateCompleted, false},
+		{"a snooze that cannot be written", func(w *world, _ *jobs.Queue, _ jobs.Job[mail], _ context.CancelFunc) error {
+			if _, err := w.pool.ExecContext(context.Background(), `ALTER TABLE bites_jobs RENAME TO bites_jobs_gone`); err != nil {
+				return err
+			}
+			return jobs.Snooze(time.Minute)
+		}, jobs.StateRunning, false},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			w := newWorld(t)
+			var seen outcomes
+			c := w.client(jobs.Options{Observers: []jobs.Observer{&seen}})
+			workCtx, stop := context.WithCancel(ctx)
+			defer stop()
+			k := c.Kind("send", func(_ context.Context, job jobs.Job[mail]) error { return row.run(w, c, job, stop) })
+			enqueue(t, k, w.pool, mail{})
+			c.Work(workCtx) // its error is that of the stop, or of the table that was taken away
+			out := seen.last
+			if out.State != row.state || out.Lost != row.lost || out.Snoozed || out.Released || !out.Next.IsZero() {
+				t.Fatalf("outcome State %q, Lost %v, Snoozed %v, Released %v, Next %v; want State %q, Lost %v and nothing snoozed, released or due", out.State, out.Lost, out.Snoozed, out.Released, out.Next, row.state, row.lost)
+			}
+		})
+	}
+}

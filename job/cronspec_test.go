@@ -80,6 +80,7 @@ func TestACronSpecRunsAtTheTimesItsFieldsName(t *testing.T) {
 		{"0 0 * * 0", "2026-01-01 00:00:00", []string{"2026-01-04 00:00:00"}},
 		{"0 0 13 * fri", "2026-02-01 00:00:00", []string{"2026-02-06 00:00:00", "2026-02-13 00:00:00", "2026-02-20 00:00:00", "2026-02-27 00:00:00", "2026-03-06 00:00:00", "2026-03-13 00:00:00"}}, // the 13th or a Friday
 		{"0 0 */2 * mon", "2026-02-01 00:00:00", []string{"2026-02-09 00:00:00", "2026-02-23 00:00:00"}},                                                                                            // '*' first: the day must match both (odd days that are Mondays)
+		{"*/60 */24 * * *", "2026-01-01 05:00:00", []string{"2026-01-02 00:00:00"}},                                                                                                                 // a step of the field's size names its first value
 		{"@daily", "2026-01-01 05:00:00", []string{"2026-01-02 00:00:00"}},
 		{"@midnight", "2026-01-01 05:00:00", []string{"2026-01-02 00:00:00"}},
 		{"@hourly", "2026-01-01 05:10:00", []string{"2026-01-01 06:00:00", "2026-01-01 07:00:00"}},
@@ -286,6 +287,12 @@ func TestACronSpecThatIsNotASchedulePanicsWithTheFieldAndWhatToWrite(t *testing.
 		{"1,,2 * * * *", `minute "1,,2": an empty item in the list`},
 		{"1, * * * *", `minute "1,": an empty item in the list`},
 		{"*/0 * * * *", `minute "*/0": the step: a step of 0 does nothing`},
+		{"*/61 * * * *", `minute "*/61": the step: 61 is larger than the field 0-59`},
+		{"1-59/9223372036854775807 * * * *", `the step: 9223372036854775807 is larger than the field 0-59`},
+		{"* */25 * * *", `hour "*/25": the step: 25 is larger than the field 0-23`},
+		{"* * 1-31/32 * *", `day of month "1-31/32": the step: 32 is larger than the field 1-31`},
+		{"* * * */13 *", `month "*/13": the step: 13 is larger than the field 1-12`},
+		{"* * * * */9", `day of week "*/9": the step: 9 is larger than the field 0-7`},
 		{"*/x * * * *", `minute "*/x": the step: "x" is not a number`},
 		{"*/ * * * *", `minute "*/": the step: an empty number`},
 		{"5/15 * * * *", `minute "5/15": a step needs a range or *: write 5-59/15`},

@@ -4,6 +4,8 @@
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
+Read again for the working-tree change of 2026-12-13 (issue #40): `runner.beat`, when its statement fails, judges each lease on the clock read after the statement, where it used the one read before it, so a lease that ran out while the statement waited cancels the job at once. The model gained `BeatSend`, `BeatFail`, the plant `BeatReadsClockAfter` and the property `AFailedBeatCancelsALapsedRun`. In the same change `Queue.record` clears `Outcome.Snoozed`, `Released` and `Next` and empties `State` when it recorded nothing, which the model does not read (the statements and their guards are the same), and `runner.claimAll` claims again after a short claim of a limited kind, one more `Queue.claim`, which this model of one job takes at any step already.
+
 Read again for the working-tree change of 2026-12-13 that types the handler's transaction: `Job.Fence` and `Job.Complete` take a `pg.Tx` where they took a `pgx.Tx`, and every `pgx.Tx` is one. The statements they run, the row lock and the claim they check did not change, so the model is unchanged.
 
 Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `buildQueries` gained `pauseOf` and `makeQueue`, and `pause`, `pauses` and `counts` changed (`counts` reads `OldestDue`); the claim, the heartbeat, the rescue, the writes that end an attempt, `Cancel` and `Job.Complete` did not change, so the model is unchanged.
@@ -25,6 +27,7 @@ One job's row (`state`, `attempt`, `claim`, whether its lease has run out, which
 | `Claim` | `Queue.claim`: the claim statement counts the attempt and writes a new token and lease |
 | `Heartbeat(r)` | `runner.beat`: extends the lease of a row that still carries the run's claim; FOR KEY SHARE does not make it wait |
 | `Expire` | time passing with no heartbeat: a slow handler, a lost connection, a dead instance |
+| `BeatSend(r)`, `BeatFail` | `runner.beat` whose statement fails: sent, then judged after any other steps, cancelling the runs whose lease ran out |
 | `Rescue` | `Queue.rescue`: an expired running job is available again, or failed on its last attempt; `FOR UPDATE SKIP LOCKED` passes over a held row |
 | `BeginTx(r)`, `Commit(r)` | the handler's transaction and its write to the application's table |
 | `Fence(r)` | `Job.Fence`: `SELECT ... FOR KEY SHARE` under the claim |
@@ -37,17 +40,17 @@ The properties are the promises of ADR 0095: `NoStaleWrite` (a fenced write neve
 
 ## What it leaves out
 
-Several jobs, queues, priorities and the claim's batch (the claim of one job does not depend on another's); `Retry` and the prune of the operator; the run's ctx, which `Cancel` cancels on its own instance (the run's next `Fence` or `Complete` finds the job gone either way); a transaction that rolls back after `Complete` (the row is as before `Complete`, the same as a `Crash` of the transaction without the run's end); the release at shutdown (a `RecordSnooze` with the attempt given back is the same write); unique keys and periodic jobs; the back-off and the run time (a job is due as soon as it is available); since 2026-12-06 a rescued job waits a back-off of 2^(attempt-1) - 1 seconds, at most an hour, so the first rescue is still due at once and the configurations (at most 2 attempts) are unchanged, but the conformance test has no run past the second attempt and does not exercise the wait; the spec run is not repeated for it. Time is two values, a lease that holds and one that ran out. A crash that kills the database's session in the middle of a statement is not modelled: Postgres makes each statement atomic.
+Several jobs, queues, priorities and the claim's batch (the claim of one job does not depend on another's); `Retry` and the prune of the operator; the run's ctx, which `Cancel` cancels on its own instance and a failed heartbeat cancels for a run it judges lapsed (only whether that judgement was right is modelled) (the run's next `Fence` or `Complete` finds the job gone either way); a transaction that rolls back after `Complete` (the row is as before `Complete`, the same as a `Crash` of the transaction without the run's end); the release at shutdown (a `RecordSnooze` with the attempt given back is the same write); unique keys and periodic jobs; the back-off and the run time (a job is due as soon as it is available); since 2026-12-06 a rescued job waits a back-off of 2^(attempt-1) - 1 seconds, at most an hour, so the first rescue is still due at once and the configurations (at most 2 attempts) are unchanged, but the conformance test has no run past the second attempt and does not exercise the wait; the spec run is not repeated for it. Time is two values, a lease that holds and one that ran out. A crash that kills the database's session in the middle of a statement is not modelled: Postgres makes each statement atomic.
 
 ## Configurations
 
 | File | Expect | Tier | What it checks |
 |---|---|---|---|
-| `JobLease.cfg` | ok | quick | a handler that completes with `Job.Complete`: every property, `EffectOnce` included; plants `GuardClaim` |
+| `JobLease.cfg` | ok | quick | a handler that completes with `Job.Complete`: every property, `EffectOnce` included; plants `GuardClaim`, `BeatReadsClockAfter` |
 | `Fenced.cfg` | ok | quick | a handler that fences with `Job.Fence`; plants `FenceLocks`, `GuardClaim` and `CancelWaits` |
 | `AtLeastOnce.cfg` | violation `EffectOnce` | quick | the race ADR 0095 accepts: a fenced handler whose write committed is run again when its attempt was not recorded in time |
 
-At `MaxRuns = 3`, `MaxAttempts = 2` the model has 428 distinct states with `Job.Complete` and 1,136 with `Job.Fence`, checked in under a second.
+At `MaxRuns = 3`, `MaxAttempts = 2` the model has 2,558 distinct states with `Job.Complete` and 7,164 with `Job.Fence`, checked in under a second.
 
 ## Calibration
 
@@ -55,12 +58,13 @@ At `MaxRuns = 3`, `MaxAttempts = 2` the model has 428 distinct states with `Job.
 - `FenceLocks = FALSE` (the fence only checks, as a `SELECT` without a lock would) fails `NoStaleWrite`: the handler fences, the lease runs out, the rescue takes the job back, the first run's write commits after.
 - `CancelWaits = FALSE` (Cancel is one `UPDATE`, whose lock the fence's `FOR KEY SHARE` does not block) fails `NoStaleWrite`: the handler fences, Cancel cancels the job, the fenced write commits after Cancel returned. The risk review of 2026-12-03 found it in the code; it was the code's behaviour until then.
 - `GuardClaim = FALSE` (the writes that end an attempt check the state but not the claim) fails `EndedOnlyByItsRun`: the lease runs out, a second run takes the job, and the first run's error ends the second run's attempt.
+- `BeatReadsClockAfter = FALSE` (a failed heartbeat judges each lease on the clock of before the statement) fails `AFailedBeatCancelsALapsedRun`: a claim, a heartbeat sent, the lease runs out while it waits, the statement fails and the run is not cancelled.
 
-Each plant has a mutation of the code in `mutations.json`, and the conformance test fails on each.
+Each plant has a mutation of the code in `mutations.json`, and the conformance test fails on each, but `BeatReadsClockAfter`, whose test is `TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited` in `modules/pg/jobs/service_internal_test.go`.
 
 ## Conformance
 
-`conform_test.go` drives the real queue on Postgres through each planted run above and through seeded random orders, records the row after each step (`state`, `attempt`, `claim` as the run's number, `effects`, and `expired` while the job runs), and checks the recording with `everystate conform` against the configuration with its plants TRUE. It uses only what pg/jobs exports: `Queue.Work` on a goroutine per run, a handler held on a channel, `Options.Clock` advanced past the lease, and a second `Queue` with no kinds registered, whose `Work` takes back expired leases and claims nothing. `Work` sends no heartbeat, so `Heartbeat` is checked by the model only. A `Cancel` that waits for a transaction holding the row is left pending; the `Commit` or `Crash` that ends that transaction is recorded with only what the Cancel does not change (`attempt`, `effects`), since the Cancel runs before the row can be read, and the Cancel is recorded after it, as the model takes it. Where the model's run for a planted bug goes on and the code refuses (a `Fence` that returns `ErrLost`, a rescue that passes over a held row), the test records what the code did, as an application's handler would: the run returns its error.
+`conform_test.go` drives the real queue on Postgres through each planted run above and through seeded random orders, records the row after each step (`state`, `attempt`, `claim` as the run's number, `effects`, and `expired` while the job runs), and checks the recording with `everystate conform` against the configuration with its plants TRUE. It uses only what pg/jobs exports: `Queue.Work` on a goroutine per run, a handler held on a channel, `Options.Clock` advanced past the lease, and a second `Queue` with no kinds registered, whose `Work` takes back expired leases and claims nothing. `Work` sends no heartbeat, so `Heartbeat` is checked by the model only, and a failed one (`BeatSend`, `BeatFail`) by the model and the module's test, which fails the statement and moves the clock inside it. A `Cancel` that waits for a transaction holding the row is left pending; the `Commit` or `Crash` that ends that transaction is recorded with only what the Cancel does not change (`attempt`, `effects`), since the Cancel runs before the row can be read, and the Cancel is recorded after it, as the model takes it. Where the model's run for a planted bug goes on and the code refuses (a `Fence` that returns `ErrLost`, a rescue that passes over a held row), the test records what the code did, as an application's handler would: the run returns its error.
 
 ## How to run it
 

@@ -197,6 +197,11 @@ func parseCronField(field, label string, lo, hi int, names []string) (uint64, er
 				}
 				return bad("the step: %v", err)
 			}
+			// A step past the field's size names only the range's first value (*/90 in the minute
+			// field is minute 0, not every 90 minutes), and one near the largest int overflows the loop.
+			if size := hi - lo + 1; n > size {
+				return bad("the step: %d is larger than the field %d-%d, so it would name only the first value: give %d or less, or list the values; a longer interval is job.Every", n, lo, hi, size)
+			}
 			step = n
 		}
 		from, to := lo, hi

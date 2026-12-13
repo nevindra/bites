@@ -7,7 +7,8 @@
 // file, as a process of its own: Worker.Run claims at once, as many jobs as its queue has workers
 // (the model's Batch), and claims again only on a tick of Options.Clock, which the test never
 // advances, or when a job of its own ends, which none does while the test runs, since each handler
-// holds its job until the test ends. The claim's two statements cannot be stopped between from
+// holds its job until the test ends. It also claims again at once after a claim that came short and
+// took a job with a limit key; the test never lets that second claim past its read. The claim's two statements cannot be stopped between from
 // outside, so the pool is opened with an Options.Observers function, which modules/sqlite exports:
 // it holds the claim once its qDue read has run (the model's Read) until the test lets its
 // transaction run (the model's Claim), and says when qClaim has run, after which the test waits for

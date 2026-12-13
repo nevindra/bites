@@ -287,34 +287,46 @@ func (r *runner) claimLoop() {
 // starts them.
 func (r *runner) claimAll() {
 	for _, q := range r.c.queues {
-		if r.isLeaving() || r.life.Err() != nil {
-			return
-		}
-		r.mu.Lock()
-		n := min(r.free[q], maxBatch)
-		r.mu.Unlock()
-		if n <= 0 {
-			continue
-		}
-		// Not the life's ctx: a claim cut off after Postgres ran it would leave its jobs to the
-		// lease. It is bounded instead.
-		ctx, cancel := context.WithTimeout(r.vals, writeWait)
-		// The lease this instance counts on is measured on its own clock from before the claim was
-		// sent, so it ends no later than the one the database wrote, whatever the clocks' skew.
-		until := r.c.now().Add(r.c.opt.Lease)
-		recs, claim, err := r.c.claim(ctx, q, n, r.kinds, nil)
-		cancel()
-		if err != nil {
-			r.c.log().Warn("pg/jobs: claiming jobs failed; trying again at the next poll", "queue", q, "err", err)
-			continue
-		}
-		r.mu.Lock()
-		r.more[q] = len(recs) == n
-		r.mu.Unlock()
-		for _, rec := range recs {
-			r.begin(rec, claim, until)
+		for r.claimOnce(q) {
 		}
 	}
+}
+
+// claimOnce claims from q once, at most as many due jobs as it has free workers, and starts them.
+// again is true when the claim came short and took a job with a limit key: a limited claim ranks
+// only the first due jobs in its order, so the jobs of one key can fill them and hide other keys'
+// jobs, which the next claim, with that key at its limit, sees.
+func (r *runner) claimOnce(q string) (again bool) {
+	if r.isLeaving() || r.life.Err() != nil {
+		return false
+	}
+	r.mu.Lock()
+	n := min(r.free[q], maxBatch)
+	r.mu.Unlock()
+	if n <= 0 {
+		return false
+	}
+	// Not the life's ctx: a claim cut off after Postgres ran it would leave its jobs to the
+	// lease. It is bounded instead.
+	ctx, cancel := context.WithTimeout(r.vals, writeWait)
+	// The lease this instance counts on is measured on its own clock from before the claim was
+	// sent, so it ends no later than the one the database wrote, whatever the clocks' skew.
+	until := r.c.now().Add(r.c.opt.Lease)
+	recs, claim, err := r.c.claim(ctx, q, n, r.kinds, nil)
+	cancel()
+	if err != nil {
+		r.c.log().Warn("pg/jobs: claiming jobs failed; trying again at the next poll", "queue", q, "err", err)
+		return false
+	}
+	r.mu.Lock()
+	r.more[q] = len(recs) == n
+	r.mu.Unlock()
+	keyed := false
+	for _, rec := range recs {
+		keyed = keyed || rec.LimitKey != ""
+		r.begin(rec, claim, until)
+	}
+	return keyed && len(recs) < n
 }
 
 // begin runs one claimed job on its own goroutine; until is when its lease ends on this instance's
@@ -334,7 +346,8 @@ func (r *runner) begin(rec Record, claim [16]byte, until time.Time) {
 		r.mu.Lock()
 		delete(r.held, rec.ID)
 		r.free[rec.Queue]++
-		more := r.more[rec.Queue]
+		// A job with a limit key frees its key's place, so a job that waited for it can be claimed.
+		more := r.more[rec.Queue] || rec.LimitKey != ""
 		r.mu.Unlock()
 		if more {
 			r.poke()
@@ -399,8 +412,10 @@ func (r *runner) beat() {
 	var lost []*held
 	r.mu.Lock()
 	if err != nil {
+		// Read again: the statement may have waited up to a third of the lease before it failed.
+		failed := r.c.now()
 		for id, h := range r.held {
-			if !h.until.After(now) {
+			if !h.until.After(failed) {
 				lost = append(lost, h)
 				r.c.log().Warn("pg/jobs: the heartbeat failed and the job's lease has run out, so another worker may take it; its ctx is cancelled", "id", id.String(), "err", err)
 			}
@@ -635,6 +650,10 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		out.State = StateAvailable
 		next(c.q.retry, id, claim, at, clean(err.Error()), micros(max(k.backoff(rec.Attempt), 0)))
 	}
+	if !written {
+		// Nothing was recorded, so the Outcome does not say the job was snoozed, put back or due.
+		out.Snoozed, out.Released, out.Next = false, false, time.Time{}
+	}
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
 	switch {
 	case werr != nil:
@@ -643,6 +662,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	case !written:
 		var st string
 		var ours bool
+		out.State = "" // stays empty when the row cannot be read
 		if c.db.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours) == nil {
 			out.State = State(st)
 		}

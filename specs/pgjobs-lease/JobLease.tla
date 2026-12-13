@@ -9,6 +9,8 @@
 \*   EndedOnlyByItsRun   only the run whose claim the row carries ends an attempt
 \*   EffectOnce          with Job.Complete, the handler's write lands once (else at least once)
 \*   AttemptsBounded     a job is never tried more than its MaxAttempts
+\*   AFailedBeatCancelsALapsedRun   a heartbeat that failed cancels every run whose lease ran out,
+\*                       the time the statement waited included
 EXTENDS Naturals
 
 CONSTANTS
@@ -18,7 +20,8 @@ CONSTANTS
   \* Plants: each is TRUE in the code; FALSE brings back the bug it guards.
   GuardClaim,    \* the writes that end an attempt carry WHERE claim = $2 (queries.complete, retry, ...)
   FenceLocks,    \* Job.Fence takes FOR KEY SHARE, which the rescue's FOR UPDATE SKIP LOCKED passes over
-  CancelWaits    \* Client.Cancel locks the row FOR UPDATE first, so it waits for a fence (queries.cancel)
+  CancelWaits,   \* Client.Cancel locks the row FOR UPDATE first, so it waits for a fence (queries.cancel)
+  BeatReadsClockAfter  \* runner.beat judges a lease after its failed statement, not as it was sent
 
 None == 0
 Runs == 1..MaxRuns
@@ -33,14 +36,20 @@ VARIABLES
   claimed,      \* how many runs have claimed the job
   run,          \* run[r]: "idle", "handling", "intx", "fenced", "completing", "committed", "lost", "ended"
   staleLanded,  \* a write committed by a run that no longer held the job (a history variable)
-  foreignEnd    \* a run ended an attempt that was not its own (a history variable)
+  foreignEnd,   \* a run ended an attempt that was not its own (a history variable)
+  beater,       \* the run whose heartbeat statement is in flight and will fail, or None
+  sentLapsed,   \* that run's lease had run out when the statement was sent
+  unheard       \* a failed heartbeat left a run whose lease had run out uncancelled (a history variable)
 
-vars == <<state, attempt, claim, expired, locked, effects, claimed, run, staleLanded, foreignEnd>>
+vars == <<state, attempt, claim, expired, locked, effects, claimed, run, staleLanded, foreignEnd, beater, sentLapsed, unheard>>
+jobVars == <<state, attempt, claim, expired, locked, effects, claimed, run, staleLanded, foreignEnd>>
+beatVars == <<beater, sentLapsed, unheard>>
 
 Init ==
   /\ state = "available" /\ attempt = 0 /\ claim = None /\ expired = FALSE /\ locked = None
   /\ effects = 0 /\ claimed = 0 /\ run = [r \in Runs |-> "idle"]
   /\ staleLanded = FALSE /\ foreignEnd = FALSE
+  /\ beater = None /\ sentLapsed = FALSE /\ unheard = FALSE
 
 \* Client.claim: the claim statement takes an available job, counts the attempt and writes a new
 \* token and a lease. The rescue has already made a job whose attempts are spent failed.
@@ -50,6 +59,7 @@ Claim ==
        /\ state' = "running" /\ attempt' = attempt + 1 /\ claim' = r /\ expired' = FALSE
        /\ claimed' = r /\ run' = [run EXCEPT ![r] = "handling"]
   /\ UNCHANGED <<locked, effects, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* runner.beat: the heartbeat extends the lease of a row that still carries the run's claim; it
 \* does not wait for the fence (FOR KEY SHARE does not block an UPDATE that changes no key).
@@ -58,12 +68,14 @@ Heartbeat(r) ==
   /\ claim = r /\ state = "running" /\ expired
   /\ expired' = FALSE
   /\ UNCHANGED <<state, attempt, claim, locked, effects, claimed, run, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* Time passes with no heartbeat reaching the row: a slow handler, a lost connection, a crash.
 Expire ==
   /\ state = "running" /\ ~expired
   /\ expired' = TRUE
   /\ UNCHANGED <<state, attempt, claim, locked, effects, claimed, run, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* Client.rescue: a running job whose lease ran out is available again, or failed on its last
 \* attempt. FOR UPDATE SKIP LOCKED passes over a row an open transaction holds.
@@ -73,6 +85,7 @@ Rescue ==
   /\ state' = IF attempt >= MaxAttempts THEN "failed" ELSE "available"
   /\ claim' = None
   /\ UNCHANGED <<attempt, expired, locked, effects, claimed, run, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* Client.Cancel: the operator cancels the job. Its sub-select takes FOR UPDATE, which waits for a
 \* transaction that holds the row (a fence or a completion) and then re-reads it. Without that lock
@@ -85,12 +98,14 @@ Cancel ==
      \/ ~CancelWaits /\ locked # None /\ run[locked] = "fenced"
   /\ state' = "cancelled" /\ claim' = None
   /\ UNCHANGED <<attempt, expired, locked, effects, claimed, run, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* The handler begins its transaction and writes to the application's tables (not yet committed).
 BeginTx(r) ==
   /\ run[r] = "handling"
   /\ run' = [run EXCEPT ![r] = "intx"]
   /\ UNCHANGED <<state, attempt, claim, expired, locked, effects, claimed, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* Job.Fence: SELECT ... WHERE id AND claim AND state = 'running' FOR KEY SHARE. Without the lock
 \* (FenceLocks FALSE) it only checks.
@@ -102,6 +117,7 @@ Fence(r) ==
        ELSE /\ run' = [run EXCEPT ![r] = "lost"]
             /\ UNCHANGED locked
   /\ UNCHANGED <<state, attempt, claim, expired, effects, claimed, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* Job.Complete: UPDATE ... SET state = 'completed' WHERE id AND claim AND state = 'running', in the
 \* handler's transaction: it holds the row until the transaction ends, as any UPDATE does.
@@ -112,6 +128,7 @@ Complete(r) ==
        THEN /\ run' = [run EXCEPT ![r] = "completing"] /\ locked' = r
        ELSE /\ run' = [run EXCEPT ![r] = "lost"] /\ UNCHANGED locked
   /\ UNCHANGED <<state, attempt, claim, expired, effects, claimed, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* The handler commits: its write lands, and with Complete the job is completed with it.
 Commit(r) ==
@@ -122,6 +139,7 @@ Commit(r) ==
   /\ locked' = IF locked = r THEN None ELSE locked
   /\ run' = [run EXCEPT ![r] = "committed"]
   /\ UNCHANGED <<attempt, claim, expired, claimed, foreignEnd>>
+  /\ UNCHANGED beatVars
 
 \* An attempt ends: Client.record writes what the handler returned, guarded by the claim (and, but
 \* for the completion, by state = 'running'). A write that matches no row changes nothing.
@@ -139,6 +157,7 @@ RecordDone(r) ==
        ELSE UNCHANGED <<state, claim, foreignEnd>>
   /\ UNCHANGED attempt
   /\ Ends(r)
+  /\ UNCHANGED beatVars
 
 \* The handler returned an error (a failure, or ErrLost from Fence or Complete), also after its
 \* transaction committed: queries.retry, or queries.fail on the last attempt.
@@ -151,6 +170,7 @@ RecordError(r) ==
        ELSE UNCHANGED <<state, claim, foreignEnd>>
   /\ UNCHANGED attempt
   /\ Ends(r)
+  /\ UNCHANGED beatVars
 
 \* The handler returned Snooze: queries.snooze gives the attempt back.
 RecordSnooze(r) ==
@@ -160,6 +180,7 @@ RecordSnooze(r) ==
             /\ foreignEnd' = (foreignEnd \/ claim # r)
        ELSE UNCHANGED <<state, claim, attempt, foreignEnd>>
   /\ Ends(r)
+  /\ UNCHANGED beatVars
 
 \* The instance dies: an open transaction is rolled back and nothing is recorded.
 Crash(r) ==
@@ -167,12 +188,34 @@ Crash(r) ==
   /\ locked' = IF locked = r THEN None ELSE locked
   /\ run' = [run EXCEPT ![r] = "ended"]
   /\ UNCHANGED <<state, attempt, claim, expired, effects, claimed, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
+
+\* The lease run r counts on has run out: the row's, while it carries r's claim; a claim that is gone
+\* was taken back after its lease ran out (or cancelled, which only a heartbeat that succeeds tells).
+Lapsed(r) == claim # r \/ expired
+Beats(r) == run[r] \in {"handling", "intx", "fenced", "completing", "committed", "lost"}
+
+\* runner.beat sends a heartbeat that will fail: a lost connection, a statement past its timeout.
+BeatSend(r) ==
+  /\ beater = None /\ Beats(r)
+  /\ beater' = r /\ sentLapsed' = Lapsed(r)
+  /\ UNCHANGED <<jobVars, unheard>>
+
+\* The statement has failed, after any of the other steps: runner.beat cancels, with ErrLost, the
+\* runs whose lease it judges to have run out, on the clock read now (BeatReadsClockAfter) or on the
+\* one read before the statement.
+BeatFail ==
+  /\ beater # None
+  /\ LET judged == IF BeatReadsClockAfter THEN Lapsed(beater) ELSE sentLapsed
+     IN unheard' = (unheard \/ (Beats(beater) /\ Lapsed(beater) /\ ~judged))
+  /\ beater' = None /\ sentLapsed' = FALSE
+  /\ UNCHANGED jobVars
 
 Next ==
-  \/ Claim \/ Expire \/ Rescue \/ Cancel
+  \/ Claim \/ Expire \/ Rescue \/ Cancel \/ BeatFail
   \/ \E r \in Runs :
        \/ Heartbeat(r) \/ BeginTx(r) \/ Fence(r) \/ Complete(r) \/ Commit(r)
-       \/ RecordDone(r) \/ RecordError(r) \/ RecordSnooze(r) \/ Crash(r)
+       \/ RecordDone(r) \/ RecordError(r) \/ RecordSnooze(r) \/ Crash(r) \/ BeatSend(r)
 
 Spec == Init /\ [][Next]_vars
 
@@ -190,6 +233,7 @@ NoStaleWrite == ~staleLanded
 EndedOnlyByItsRun == ~foreignEnd
 EffectOnce == effects <= 1
 AttemptsBounded == attempt <= MaxAttempts
+AFailedBeatCancelsALapsedRun == ~unheard
 \* A completed job stays completed: no later step of any run moves it.
 CompletedStaysCompleted == [][state = "completed" => state' = "completed"]_vars
 ====

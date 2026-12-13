@@ -27,9 +27,9 @@ type schedule struct {
 // value is valid.
 type ScheduleOptions struct {
 	// Name names the schedule in the periodic table, in the unique key of the jobs it enqueues
-	// ("<name>@<unix seconds>") and in the logs. Empty means the kind's name, which is what a kind
-	// with one schedule should use: a schedule is named by its kind. Give a Name to a second
-	// schedule of the same kind (the second schedule is refused without one), or to a name kept
+	// ("<name>@<unix seconds>", with a fraction for a period that does not start on a whole second)
+	// and in the logs. Empty means the kind's name, which is what a kind with one schedule should
+	// use: a schedule is named by its kind. Give a Name to a second schedule of the same kind (the second schedule is refused without one), or to a name kept
 	// from before the kind was renamed. A plain name: letters, digits and ".", "_", ":", "-",
 	// starting with a letter or digit, at most 100 bytes. It is the key of the schedule's last
 	// period, so changing it makes a new schedule whose current period runs at once.
@@ -56,7 +56,8 @@ func scheduleName(k *kind, opts []ScheduleOptions) (string, string) {
 // that first sees a period records it in the periodic table, in the transaction that enqueues the
 // job, so no other instance enqueues it again. The job's ScheduledAt is the start of its period,
 // its UniqueKey is the schedule's name (the kind's, unless ScheduleOptions.Name says another), "@"
-// and the period's Unix seconds, and it has the kind's queue and attempts.
+// and the period's Unix seconds (with a fraction, "report@1767225600.25", when an interval with a
+// part of a second makes the period start between two), and it has the kind's queue and attempts.
 //
 // A period is seen at the Worker's poll (PollEvery) and by Work, so the job is enqueued within a
 // poll of the period's start; a period in which no instance ran (all of them stopped) is enqueued
@@ -201,15 +202,31 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	if err != nil {
 		return false, fmt.Errorf("pg/jobs: schedule %s: %w", s.name, err)
 	}
-	key := s.name + "@" + strconv.FormatInt(period.Unix(), 10)
-	if _, err := c.enqueue(ctx, tx, s.k, s.args, EnqueueOptions{RunAt: period, UniqueKey: key}); err != nil {
+	key := periodKey(s.name, period)
+	e, err := c.enqueue(ctx, tx, s.k, s.args, EnqueueOptions{RunAt: period, UniqueKey: key})
+	if err != nil {
 		return false, fmt.Errorf("pg/jobs: schedule %s: %w", s.name, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("pg/jobs: schedule %s: %w", s.name, err)
+	}
+	if e.Duplicate {
+		c.log().Warn("pg/jobs: a periodic job was not enqueued: a job of the kind that has not finished holds its unique key, so this period is that job's", "schedule", s.name, "kind", s.k.name, "period", period, "key", key, "id", e.ID.String())
+		return false, nil
 	}
 	c.log().Debug("pg/jobs: periodic job enqueued", "schedule", s.name, "kind", s.k.name, "period", period)
 	return true, nil
 }
 
 func cronOf(name string, t job.Task) cron { return cron{name: name, task: t} }
+
+// periodKey is the UniqueKey of the job of a period: the schedule's name, "@" and the period's Unix
+// seconds, with the fraction of a second when the period does not start on a whole one, so that the
+// periods of an interval under a second have a key each.
+func periodKey(name string, period time.Time) string {
+	key := name + "@" + strconv.FormatInt(period.Unix(), 10)
+	if ns := period.Nanosecond(); ns != 0 {
+		key += strings.TrimRight(fmt.Sprintf(".%09d", ns), "0")
+	}
+	return key
+}

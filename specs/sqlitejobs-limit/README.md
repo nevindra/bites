@@ -4,17 +4,19 @@
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
+Read again for the working-tree change of 2026-12-13 (issue #40). `runner.claimAll` claims again, at once, after a claim (`runner.claimOnce`) that came short and took a job with a limit key, since one key can fill the prefix a claim ranks and hide other keys' jobs, and `Queue.claim` reads the clock for the lease inside its transaction. A further claim is one more of the model's `Claims`, which start at any step, and `qClaim` is the same, so the model is unchanged. In the conformance test a Worker's second claim is held after its read and takes nothing.
+
 Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `jobs.go` gained `qPauseOf`, `qPause` became an upsert run after it, and `qCounts` reads `OldestDue`; `qClaim` and the claims of `runner.claimAll` did not change, so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06: in `jobs.go` only `qPause` and `qCounts` changed, neither of which the claim reads, so the model is unchanged.
 
-Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.claim, runner.claimAll)
+Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.claim, runner.claimAll, runner.claimOnce)
 
 `jobs.go` is named whole: its statements (`qDue`, `qClaim`) are package-level declarations, not a function.
 
 ## The protocol, read from the code
 
-- **A claim asks for a batch** (`runner.claimAll`): as many jobs as the queue has free workers, at most 100; `Queue.Work` asks for one.
+- **A claim asks for a batch** (`runner.claimAll`, `runner.claimOnce`): as many jobs as the queue has free workers, at most 100, and again after a short batch that took a job with a limit key; `Queue.Work` asks for one.
 - **It reads first** (`Queue.claim`): `qDue`, outside the write lock, says whether any job of the queue is due. It does not count the key.
 - **Then one statement in one transaction**: `sqlite.WithTx` begins `IMMEDIATE`, which holds the database's one write lock, and `qClaim` counts the running jobs of each limited key (its CTE `running`), leaves a key at its limit out (`coalesce(r.n, 0) < l.most`), ranks each key's due jobs (`row_number() OVER (PARTITION BY kind, limit_key ...)`) within the first four times the batch, takes those whose rank fits the key's free places (`n + place <= most`) up to the batch, and commits. No other claim, of this process or another on the file, writes between its count and its update: what pg/jobs' advisory lock (`queries.claimLock`) is for.
 
@@ -51,7 +53,7 @@ Each plant has a mutation of the code in `mutations.json`: the `running` CTE cou
 
 ## Conformance
 
-`conform_test.go` drives the real claims on a SQLite file in `t.TempDir()` (no server, no variable) through each planted run and 16 seeded random orders, records each job's state after each step (cancelled read as `done`), and checks the recording with `everystate conform` against the configuration with its plants TRUE. Each of the model's claims is the first claim of a `Worker` started on a pool of its own on the file, as a process of its own, with the queue's workers set to the configuration's `Batch`: `Worker.Run` claims at once, and claims again only on a tick of `Options.Clock`, which the test never advances, or when one of its jobs ends, which none does, since each handler holds its job until the test ends. The claim's two statements cannot be stopped between from outside, so the pool is opened with an `Options.Observers` function, which modules/sqlite exports and calls on the claim's goroutine once a statement has run: it holds the claim after `qDue` (the model's `Read`) until the test lets its transaction run (the model's `Claim`), and signals when `qClaim` has run, after which the test waits for the write lock, so it reads the rows once the claim has committed. A job's row ends (`End`) by `Queue.Cancel` from an operator's `Queue` on another pool, which frees the job's place while its handler still runs; `Return` is not driven.
+`conform_test.go` drives the real claims on a SQLite file in `t.TempDir()` (no server, no variable) through each planted run and 16 seeded random orders, records each job's state after each step (cancelled read as `done`), and checks the recording with `everystate conform` against the configuration with its plants TRUE. Each of the model's claims is the first claim of a `Worker` started on a pool of its own on the file, as a process of its own, with the queue's workers set to the configuration's `Batch`: `Worker.Run` claims at once, and claims again only on a tick of `Options.Clock`, which the test never advances, when one of its jobs ends, which none does, since each handler holds its job until the test ends, or after a short claim that took a job with a limit key, which the test never lets past its read. The claim's two statements cannot be stopped between from outside, so the pool is opened with an `Options.Observers` function, which modules/sqlite exports and calls on the claim's goroutine once a statement has run: it holds the claim after `qDue` (the model's `Read`) until the test lets its transaction run (the model's `Claim`), and signals when `qClaim` has run, after which the test waits for the write lock, so it reads the rows once the claim has committed. A job's row ends (`End`) by `Queue.Cancel` from an operator's `Queue` on another pool, which frees the job's place while its handler still runs; `Return` is not driven.
 
 ## How to run it
 

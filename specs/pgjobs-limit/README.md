@@ -4,6 +4,8 @@
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
+Read again for the working-tree change of 2026-12-13 (issue #40): `runner.claimAll` claims again, at once, after a claim that came short and took a job with a limit key, since one key can fill the prefix a claim ranks and hide other keys' jobs. It is one more `Queue.claim`, the same transaction, and the model's claimers claim at any step, so the model is unchanged.
+
 Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `buildQueries` gained `pauseOf` and `makeQueue`, and `pause`, `pauses` and `counts` changed; `claimLock`, `claimLimited` and the claim did not change, so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06 that reads job times on the database. The claim statements take their time and lease as `coalesce($1, statement_timestamp())` and a lease in microseconds instead of two times of the instance's clock; the lock, the statements' order and what they count did not change, so the model is unchanged.
@@ -14,7 +16,7 @@ The word for the key is now "limit key" (`EnqueueOptions.LimitKey`, the column `
 
 Read again after `Options.Pool` became `Options.DB`, a field renamed and typed as an interface: `claim` and `Pause` run the same statements in the same order, so the model is unchanged.
 
-Sources: `modules/pg/jobs/jobs.go` (buildQueries), `modules/pg/jobs/service.go` (Queue.claim)
+Sources: `modules/pg/jobs/jobs.go` (buildQueries), `modules/pg/jobs/service.go` (Queue.claim, runner.claimAll, runner.claimOnce)
 
 ## What it models
 

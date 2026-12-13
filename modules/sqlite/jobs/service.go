@@ -274,31 +274,43 @@ func (r *runner) claimLoop() {
 // starts them.
 func (r *runner) claimAll() {
 	for _, q := range r.c.queues {
-		if r.isLeaving() || r.life.Err() != nil {
-			return
-		}
-		r.mu.Lock()
-		n := min(r.free[q], maxBatch)
-		r.mu.Unlock()
-		if n <= 0 {
-			continue
-		}
-		// Not the life's ctx: a claim cut off after SQLite ran it would leave its jobs to the
-		// lease. It is bounded instead.
-		ctx, cancel := context.WithTimeout(r.vals, writeWait)
-		recs, claim, err := r.c.claim(ctx, q, n, r.kinds, nil)
-		cancel()
-		if err != nil {
-			r.c.log().Warn("sqlite/jobs: claiming jobs failed; trying again at the next poll", "queue", q, "err", err)
-			continue
-		}
-		r.mu.Lock()
-		r.more[q] = len(recs) == n
-		r.mu.Unlock()
-		for _, rec := range recs {
-			r.begin(rec, claim)
+		for r.claimOnce(q) {
 		}
 	}
+}
+
+// claimOnce claims from q once, at most as many due jobs as it has free workers, and starts them.
+// again is true when the claim came short and took a job with a limit key: a limited claim ranks
+// only the first due jobs in its order, so the jobs of one key can fill them and hide other keys'
+// jobs, which the next claim, with that key at its limit, sees.
+func (r *runner) claimOnce(q string) (again bool) {
+	if r.isLeaving() || r.life.Err() != nil {
+		return false
+	}
+	r.mu.Lock()
+	n := min(r.free[q], maxBatch)
+	r.mu.Unlock()
+	if n <= 0 {
+		return false
+	}
+	// Not the life's ctx: a claim cut off after SQLite ran it would leave its jobs to the
+	// lease. It is bounded instead.
+	ctx, cancel := context.WithTimeout(r.vals, writeWait)
+	recs, claim, err := r.c.claim(ctx, q, n, r.kinds, nil)
+	cancel()
+	if err != nil {
+		r.c.log().Warn("sqlite/jobs: claiming jobs failed; trying again at the next poll", "queue", q, "err", err)
+		return false
+	}
+	r.mu.Lock()
+	r.more[q] = len(recs) == n
+	r.mu.Unlock()
+	keyed := false
+	for _, rec := range recs {
+		keyed = keyed || rec.LimitKey != ""
+		r.begin(rec, claim)
+	}
+	return keyed && len(recs) < n
 }
 
 // begin runs one claimed job on its own goroutine.
@@ -317,7 +329,8 @@ func (r *runner) begin(rec Record, claim uuid.UUID) {
 		r.mu.Lock()
 		delete(r.held, rec.ID)
 		r.free[rec.Queue]++
-		more := r.more[rec.Queue]
+		// A job with a limit key frees its key's place, so a job that waited for it can be claimed.
+		more := r.more[rec.Queue] || rec.LimitKey != ""
 		r.mu.Unlock()
 		if more {
 			r.poke()
@@ -350,11 +363,12 @@ func (r *runner) heartbeatLoop() {
 }
 
 // beat extends the lease of every job this process runs, in one statement, waiting for the write
-// lock for up to a third of the lease. A job whose row no longer carries its claim (cancelled, or
-// taken back after its lease ran out) is cancelled with ErrLost, and so is one whose lease has run
-// out while the statement failed: a heartbeat that waited for another writer's lock does not by
-// itself lose a job whose lease still holds, and while that writer holds the lock nobody can take
-// the job back either.
+// lock for up to a third of the lease. The statement runs in a transaction that reads the clock once
+// it holds the lock, so the wait does not shorten the lease. A job whose row no longer carries its
+// claim (cancelled, or taken back after its lease ran out) is cancelled with ErrLost, and so is one
+// whose lease has run out while the statement failed: a heartbeat that waited for another writer's
+// lock does not by itself lose a job whose lease still holds, and while that writer holds the lock
+// nobody can take the job back either.
 func (r *runner) beat() {
 	r.mu.Lock()
 	pairs := make([][2]string, 0, len(r.held))
@@ -371,19 +385,22 @@ func (r *runner) beat() {
 	defer cancel()
 	var kept []uuid.UUID
 	var until time.Time
-	now := r.c.now()
 	err := busy(ctx, func() error {
-		now = r.c.now()
-		until = now.Add(r.c.opt.Lease)
-		var err error
-		kept, err = st.qHeartbeat.All(ctx, r.c.db, until, jsonArray(pairs))
-		return err
+		return sqlite.WithTx(ctx, r.c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			// Read under the write lock: the lease counts from here, not from before the wait for it.
+			until = r.c.now().Add(r.c.opt.Lease)
+			var err error
+			kept, err = st.qHeartbeat.All(ctx, tx, until, jsonArray(pairs))
+			return err
+		})
 	})
 	var lost []*held
 	r.mu.Lock()
 	if err != nil {
+		// Read again: the statement may have waited up to a third of the lease before it failed.
+		failed := r.c.now()
 		for id, h := range r.held {
-			if !h.until.After(now) {
+			if !h.until.After(failed) {
 				lost = append(lost, h)
 				r.c.log().Warn("sqlite/jobs: the heartbeat failed and the job's lease has run out, so it may be taken back; its ctx is cancelled", "id", id.String(), "err", err)
 			}
@@ -469,7 +486,9 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 	var rows []jobRow
 	err = sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		var err error
-		rows, err = st.qClaim.All(ctx, tx, now, now.Add(c.opt.Lease), token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
+		// Read under the write lock: the lease counts from here, not from before the wait for it.
+		at := c.now()
+		rows, err = st.qClaim.All(ctx, tx, at, at.Add(c.opt.Lease), token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
 		return err
 	})
 	if err != nil {
@@ -600,6 +619,10 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		n, err = write()
 		return err
 	})
+	if werr != nil || n == 0 {
+		// Nothing was recorded, so the Outcome does not say the job was snoozed, put back or due.
+		out.Snoozed, out.Released, out.Next = false, false, time.Time{}
+	}
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
 	switch {
 	case werr != nil:
@@ -607,6 +630,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		out.State = StateRunning
 	case n == 0:
 		so, serr := st.qStateOwn.One(ctx, c.db, rec.ID, claim)
+		out.State = "" // stays empty when the row cannot be read
 		if serr == nil {
 			out.State = State(so.State)
 		}

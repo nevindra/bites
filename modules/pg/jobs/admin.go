@@ -81,14 +81,15 @@ type Observer interface {
 // Outcome is what one attempt came to.
 type Outcome struct {
 	// State is the state the attempt left the job in: completed, available (a retry, a snooze or a
-	// release), failed, or cancelled when it was cancelled while it ran. It is empty when the job
-	// was no longer this worker's (Lost) and could not be read.
+	// release), failed, cancelled when it was cancelled while it ran, or running when the outcome
+	// could not be written. It is empty when the job was no longer this worker's (Lost) and could
+	// not be read.
 	State State
 	// Err is what the handler returned, a panic as an error, or nil when it completed.
 	Err error
 	// Panicked is true when the handler panicked.
 	Panicked bool
-	// Snoozed is true when the handler returned Snooze.
+	// Snoozed is true when the handler returned Snooze and the snooze was recorded.
 	Snoozed bool
 	// Released is true when the Service was stopping and put the job back without counting the
 	// attempt.
@@ -96,7 +97,9 @@ type Outcome struct {
 	// Lost is true when the job was no longer this worker's when the attempt ended (cancelled, or
 	// its lease had run out and another worker took it), so nothing was recorded.
 	Lost bool
-	// Next is when the job is due again, for an attempt that left it available.
+	// Next is when the job is due again, for an attempt that left it available. It is the zero time,
+	// and Snoozed and Released are false, when nothing was recorded (Lost, a failed write, or a job
+	// the handler had completed itself).
 	Next time.Time
 	// Took is how long the handler ran, in real time.
 	Took time.Duration

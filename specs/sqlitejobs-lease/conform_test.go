@@ -57,6 +57,8 @@ type op struct {
 type rig struct {
 	t      *testing.T
 	pool   *sqlite.Pool // the process that runs the kind
+	other  *sqlite.Pool // another process on the file
+	slow   bool         // each claim waits for the write lock longer than its lease
 	clk    *bitetest.Clock
 	c      *jobs.Queue // runs the kind
 	rescue *jobs.Queue // another process on the file, no kinds: its Work only takes back expired leases
@@ -85,7 +87,7 @@ func newRig(t *testing.T) *rig {
 	path := filepath.Join(t.TempDir(), "jobs.db")
 	pool := open(t, path)
 	other := open(t, path)
-	r := &rig{t: t, pool: pool, clk: bitetest.NewClock(), started: make(chan int, maxRuns), tokens: map[string]int{}}
+	r := &rig{t: t, pool: pool, other: other, clk: bitetest.NewClock(), started: make(chan int, maxRuns), tokens: map[string]int{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.ctx = ctx
 	for i := range r.ops {
@@ -233,10 +235,25 @@ func (r *rig) claim() bool {
 	if n > maxRuns {
 		return false
 	}
+	unlock := func() {}
+	if r.slow {
+		// Another process holds the write lock while the claim waits for it and the clock passes
+		// the lease the claim is to write.
+		tx, err := r.other.BeginTx(context.Background(), nil)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		unlock = func() {
+			time.Sleep(200 * time.Millisecond)
+			r.clk.Advance(2 * lease)
+			tx.Rollback()
+		}
+	}
 	go func() {
 		defer close(r.worked[n])
 		r.c.Work(r.ctx)
 	}()
+	unlock()
 	select {
 	case got := <-r.started:
 		r.phase[got] = "handling"
@@ -255,6 +272,8 @@ func (r *rig) claim() bool {
 // step drives the real code through the model's action for run n (0 for an action of no run).
 func (r *rig) step(action string, n int) {
 	switch action {
+	case "BeatSend", "BeatFail":
+		r.t.Skip("the run needs a heartbeat that fails, which Queue.Work does not send; TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited in modules/sqlite/jobs holds it")
 	case "Claim":
 		if !r.claim() {
 			r.t.Fatalf("the model claims the job here and Work found nothing to claim; the run so far:\n%s", r.rec.String())
@@ -377,6 +396,7 @@ func TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug(t *testing.T) {
 			t.Run(c.Base()+"/"+plant, func(t *testing.T) {
 				trace := spectest.PlantedRun(t, f, c, plant)
 				r := newRig(t)
+				r.slow = plant == "ClaimReadsClockUnderLock"
 				for i := 1; i < len(trace); i++ {
 					r.step(trace[i].Action, runOf(trace[i-1], trace[i]))
 				}

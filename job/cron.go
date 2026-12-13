@@ -51,9 +51,10 @@ func ScheduledAt(ctx context.Context) time.Time {
 // shortcuts @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly. A field is *, a
 // number, a range a-b, a list a,b,c of those, or a range or * with a step, */15 and 10-40/10;
 // months and days of the week may be three-letter names (jan, mon), and 0 and 7 are both Sunday.
-// When both the day of month and the day of week name days (neither is *), a day matches either,
-// as in Vixie cron. There are no seconds, no ?, L, W or #, and no @every (an interval is
-// Every).
+// A step is at most the size of its field (*/90 in the minute field is refused). When both the
+// day of month and the day of week name days, a day matches either; when one of them starts with *
+// (*/2 too), a day must match both, as in Vixie cron. There are no seconds, no ?, L, W or #, and
+// no @every (an interval is Every).
 //
 // Daylight saving: a spec that names hours is a time of day, run once. A time skipped when the
 // clocks go forward runs once, at the first instant after the gap (02:30 on the day 02:00 becomes

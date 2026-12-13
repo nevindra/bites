@@ -362,7 +362,7 @@ type KindOptions struct {
 | `Backoff` | `DefaultBackoff` | the wait after failed attempt n; a negative result is zero |
 | `MaxRunningPerKey` | no limit | how many jobs of the kind with one `EnqueueOptions.LimitKey` run at once; an Enqueue with a key is refused without it |
 
-A job whose key has no free place stays available and is claimed when one ends. The claim counts the running jobs of each key inside its `IMMEDIATE` transaction, so no lock beyond SQLite's own is taken. The limit counts running rows, not handlers: a handler still at work after its job was cancelled, completed with `Job.Complete` or taken back after its lease frees its place early.
+A job whose key has no free place stays available and is claimed when one ends in this process, and within `PollEvery` when it ends in another. A claim ranks only the first due jobs, so when one key fills them the Worker claims again at once for the other keys. The claim counts the running jobs of each key inside its `IMMEDIATE` transaction, so no lock beyond SQLite's own is taken. The limit counts running rows, not handlers: a handler still at work after its job was cancelled, completed with `Job.Complete` or taken back after its lease frees its place early.
 
 ### `sqlite/jobs.Kind`
 
@@ -401,7 +401,7 @@ It returns an error beginning `sqlite/jobs: enqueue <kind>: `, and stores nothin
 func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 ```
 
-Every enqueues a job of the kind with `args` once in every period of `interval`. Periods count from the zero time in UTC (24 hours is a UTC day), and the period is recorded in the periodic table (a row per schedule) in the transaction that enqueues the job, so a restart, or a second process on the file, never enqueues a period twice. The job's `UniqueKey` is `<kind>@<Unix seconds>` unless `ScheduleOptions.Name` gives another name, which a second schedule of the same kind needs; its `ScheduledAt` is the period's start. A period is seen at the Worker's poll and by `Work`; a period missed while the process was stopped is enqueued once when it starts, and the ones before it are not; a new schedule's current period runs at once. It panics, `sqlite/jobs: Kind("<kind>").Every("<name>"): <reason>` and the line, for an interval under `PollEvery`, a name that is not plain or is another schedule's, arguments that do not encode, two options values, and a call after the Worker started.
+Every enqueues a job of the kind with `args` once in every period of `interval`. Periods count from the zero time in UTC (24 hours is a UTC day), and the period is recorded in the periodic table (a row per schedule) in the transaction that enqueues the job, so a restart, or a second process on the file, never enqueues a period twice. The job's `UniqueKey` is `<kind>@<Unix seconds>` unless `ScheduleOptions.Name` gives another name, which a second schedule of the same kind needs; a period that does not start on a whole second adds the fraction, `<kind>@1767225600.25`, so every period has its own key, and a period whose key an unfinished job already holds enqueues nothing and is logged at Warn. Its `ScheduledAt` is the period's start. A period is seen at the Worker's poll and by `Work`; a period missed while the process was stopped is enqueued once when it starts, and the ones before it are not; a new schedule's current period runs at once. It panics, `sqlite/jobs: Kind("<kind>").Every("<name>"): <reason>` and the line, for an interval under `PollEvery`, a name that is not plain or is another schedule's, arguments that do not encode, two options values, and a call after the Worker started.
 
 ### `sqlite/jobs.Kind.Cron`
 
@@ -629,7 +629,7 @@ type Outcome struct {
 }
 ```
 
-Outcome is what an attempt came to. `State` is the state it left the job in (empty when `Lost` and unreadable, `StateRunning` when the record could not be written). `Released` is a job put back at shutdown; `Lost` is a job that was no longer this worker's, so nothing was recorded. `Next` is when an available job is due again. `Took` is the handler's real time.
+Outcome is what an attempt came to. `State` is the state it left the job in (empty when `Lost` and unreadable, `StateRunning` when the record could not be written). `Snoozed` is a snooze that was recorded and `Released` a job put back at shutdown; `Lost` is a job that was no longer this worker's, so nothing was recorded. `Next` is when an available job is due again. When nothing was recorded (`Lost`, a failed write, or a job the handler had completed itself), `Snoozed` and `Released` are false and `Next` is the zero time. `Took` is the handler's real time.
 
 ### `sqlite/jobs.Count`
 
