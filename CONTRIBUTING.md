@@ -10,7 +10,7 @@ go test -race ./...                   # and with the race detector
 cd specs && npm ci && go test ./...   # the TLA+ specs (needs Node.js)
 ```
 
-Each module under `modules/` is its own Go module holding the packages that share a third-party dependency, tested from its folder (`cd modules/pg && go test ./...`); `go.work` joins them to the core, and `GOWORK=off go test ./...` in a module tests that its pin of the core is enough. A feature with no dependency is a package of the core module.
+Each module under `modules/` is its own Go module holding the packages that share a third-party dependency, tested from its folder (`cd modules/pg && go test -p 1 ./...`; `-p 1` because the packages of a module share one database); `go.work` joins them to the core, and `GOWORK=off go test ./...` in a module tests that its pin of the core is enough. A feature with no dependency is a package of the core module.
 
 Tests that need a store read its URL from the environment and are skipped, saying so, without it:
 

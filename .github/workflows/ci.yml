@@ -89,12 +89,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.work
+      # -p 1: the packages of a module share one database, and some of their tests take a lock or read a
+      # table that is the whole database's.
       - name: Test with the workspace (core and module together)
         working-directory: ${{ matrix.module }}
-        run: go test -race ./...
+        run: go test -race -p 1 ./...
       - name: Test against the pinned core (GOWORK=off)
         working-directory: ${{ matrix.module }}
-        run: GOWORK=off go test ./...
+        run: GOWORK=off go test -p 1 ./...
 
   specs:
     runs-on: ubuntu-latest
