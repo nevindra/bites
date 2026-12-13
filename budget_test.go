@@ -606,47 +606,6 @@ func TestAMiddlewareThatWritesNothingInTheSlabAddsNoByteToARequest(t *testing.T)
 	}
 }
 
-func TestRequestIDKeepsItsRoomOnEveryPathThroughTheChain(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	// The cases with a limit.Rate beside RequestID are in limit/budget_test.go, since package
-	// limit imports this one and a test of this package cannot import it.
-	for _, tc := range []struct {
-		name string
-		reg  func(a *App)
-	}{
-		{"RequestID on the app", func(a *App) { a.Use(RequestID()); a.Public().Post("/users/{id}", budgetHandler) }},
-		{"RequestID on the app, before a group's pass-through middleware", func(a *App) {
-			a.Use(RequestID())
-			g := a.Public().Group("/users")
-			g.Use(passThrough)
-			g.Post("/{id}", budgetHandler)
-		}},
-		{"RequestID on the app of an app with an Observer", func(a *App) {
-			WithObserver(&noopObserver{})(a)
-			a.Use(RequestID())
-			a.Public().Post("/users/{id}", budgetHandler)
-		}},
-		{"RequestID on the app, before a pass-through app middleware", func(a *App) {
-			a.Use(RequestID(), passThrough)
-			a.Public().Post("/users/{id}", budgetHandler)
-		}},
-		{"RequestID on the app, wrapped in a function with Wrap", func(a *App) {
-			id := RequestID()
-			a.Use(Wrap(id, func(ctx context.Context, req Request, next Next) (Response, error) { return id.Serve(ctx, req, next) }))
-			a.Public().Post("/users/{id}", budgetHandler)
-		}},
-	} {
-		c := memRig(t, tc.reg)
-		got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request", tc.name, got)
-		if got != 2 {
-			t.Errorf("%s: allocs/request = %v, want exactly 2: the generated id is written in room the slab was sized with (slabRoom)", tc.name, got)
-		}
-	}
-}
-
 type budgetAuthIn struct {
 	Authorization string `header:"Authorization"`
 }
@@ -1003,61 +962,6 @@ func postWith(target, extra, body string) []byte {
 	return []byte("POST " + target + " HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" + extra + "Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body)
 }
 
-func TestATypedJSONPOSTBehindTheFirstPartyMiddlewareCostsWhatTheTableOfADR0032Says(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
-	jsonDiscard := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	const origin = "Origin: https://app.example.com\r\n"
-	cors := CORS(CORSOptions{Origins: []string{"https://app.example.com"}, Credentials: true, ExposeHeaders: []string{"X-Request-ID"}})
-	corsFunc := CORS(CORSOptions{AllowOrigin: func(o string) bool { return o == "https://tenant.example.net" }})
-	corsWild := CORS(CORSOptions{Origins: []string{"https://*.example.com"}, Credentials: true, ExposeHeaders: []string{"X-Request-ID"}})
-	// The rows that give their route a Timeout, which is a route's option and not middleware.
-	withTimeout := map[string]bool{"Timeout, finished in time": true, "all four, a JSON access log": true}
-	for _, tc := range []struct {
-		name  string
-		extra string
-		mw    []Middleware
-		want  float64
-		obs   []Observer
-	}{
-		{"RequestID, one generated", "", []Middleware{RequestID()}, 2, nil},
-		{"RequestID, one taken from the request", "X-Request-ID: 3f2b8a4e-9c1d-4e8a-b0a1-5d6c7e8f9a0b\r\n", []Middleware{RequestID()}, 2, nil},
-		{"CORS, a simple request from a listed origin", origin, []Middleware{cors}, 2, nil},
-		{"CORS, a request with no Origin", "", []Middleware{cors}, 2, nil},
-		{"CORS, a simple request matched by a wildcard subdomain", "Origin: https://a.b.example.com\r\n", []Middleware{corsWild}, 2, nil},
-		{"CORS, a simple request allowed by an AllowOrigin that allocates nothing", "Origin: https://tenant.example.net\r\n", []Middleware{corsFunc}, 2, nil},
-		{"CORS, a simple request from an origin no wildcard matches", "Origin: https://evilexample.com\r\n", []Middleware{corsWild}, 2, nil},
-		{"Timeout, finished in time", "", nil, 2, nil},
-		{"all four, a JSON access log", origin + "X-Request-ID: abc\r\n", []Middleware{RequestID(), cors}, 3, []Observer{AccessLog(AccessLogOptions{Logger: jsonDiscard})}},
-		{"AccessLog, a text handler that discards", "", nil, 2, []Observer{AccessLog(AccessLogOptions{Logger: discard})}},
-		{"AccessLog, a JSON handler that discards", "", nil, 2, []Observer{AccessLog(AccessLogOptions{Logger: jsonDiscard})}},
-		{"RequestID and AccessLog, a text handler that discards", "", []Middleware{RequestID()}, 3, []Observer{AccessLog(AccessLogOptions{Logger: discard})}},
-		{"RequestID and AccessLog, a JSON handler that discards", "", []Middleware{RequestID()}, 3, []Observer{AccessLog(AccessLogOptions{Logger: jsonDiscard})}},
-		{"AccessLog, a level the logger does not log", "", nil, 2, []Observer{AccessLog(AccessLogOptions{Logger: discard, Level: slog.LevelDebug})}},
-	} {
-		c := memRig(t, func(a *App) {
-			if len(tc.obs) > 0 {
-				WithObserver(tc.obs...)(a)
-			}
-			if len(tc.mw) > 0 {
-				a.Use(tc.mw...)
-			}
-			var opts []RouteOption
-			if withTimeout[tc.name] {
-				opts = append(opts, Timeout(time.Second))
-			}
-			a.Public().Post("/users/{id}", budgetHandler, opts...)
-		})
-		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request", tc.name, got)
-		if tc.want >= 0 && got != tc.want {
-			t.Errorf("%s: allocs/request = %v, want exactly %v", tc.name, got, tc.want)
-		}
-	}
-}
-
 // ---- Observers, health and trace context (ADR 0051, ADR 0052, ADR 0059) ----
 
 // noopObserver allocates nothing of its own, so what it measures is the hook.
@@ -1065,34 +969,6 @@ type noopObserver struct{ n int }
 
 func (o *noopObserver) Start(ctx context.Context, _ Request) context.Context { return ctx }
 func (o *noopObserver) End(context.Context, Request, Outcome)                { o.n++ }
-
-func TestATypedJSONPOSTWithANoOpObserverStillAllocatesTwice(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	for _, tc := range []struct {
-		name string
-		mw   []Middleware
-		obs  []Observer
-	}{
-		{"one Observer, no middleware", nil, []Observer{&noopObserver{}}},
-		{"three Observers, no middleware", nil, []Observer{&noopObserver{}, &noopObserver{}, &noopObserver{}}},
-		{"one Observer behind RequestID", []Middleware{RequestID()}, []Observer{&noopObserver{}}},
-	} {
-		c := memRig(t, func(a *App) {
-			WithObserver(tc.obs...)(a)
-			if len(tc.mw) > 0 {
-				a.Use(tc.mw...)
-			}
-			a.Public().Post("/users/{id}", budgetHandler)
-		})
-		got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request", tc.name, got)
-		if got != 2 {
-			t.Errorf("%s: allocs/request = %v, want exactly 2 (ADR 0051: the hook costs none)", tc.name, got)
-		}
-	}
-}
 
 func TestANoOpObserverOnTheRealClockCostsNothingOverLoopbackTCP(t *testing.T) {
 	if raceEnabled {
@@ -1126,157 +1002,6 @@ func TestAHealthProbeCostsOnlyTheContextAndARouteBesideItIsUnchanged(t *testing.
 	}
 	if got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK"); got != 2 {
 		t.Errorf("a typed POST beside WithHealth: allocs/request = %v, want exactly 2", got)
-	}
-}
-
-func TestATypedJSONPOSTWithATraceContextStillAllocatesTwice(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	const tp = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntracestate: congo=t61rcWkgMzE,rojo=00f067aa0ba902b7\r\n"
-	for _, tc := range []struct {
-		name  string
-		extra string
-		begin bool
-		mw    bool
-	}{
-		{"a valid traceparent and tracestate, no middleware", tp, false, false},
-		{"a valid traceparent and tracestate, behind middleware", tp, false, true},
-		{"no traceparent, Begin", "", true, false},
-		{"no traceparent, not Begin", "", false, false},
-	} {
-		c := memRig(t, func(a *App) {
-			WithTraceContext(TraceContext{Begin: tc.begin})(a)
-			if tc.mw {
-				a.Use(RequestID())
-			}
-			a.Public().Post("/users/{id}", func(ctx context.Context, in budgetIn) (budgetOut, error) {
-				if tr, ok := TraceFrom(ctx); ok && tr.ID == (TraceID{}) {
-					return budgetOut{}, nil
-				}
-				return budgetHandler(ctx, in)
-			})
-		})
-		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request", tc.name, got)
-		if got != 2 {
-			t.Errorf("%s: allocs/request = %v, want exactly 2 (ADR 0059: the trace lives in the slab)", tc.name, got)
-		}
-	}
-}
-
-func TestATypedJSONPOSTCountedByMetricsStillAllocatesTwice(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	m := NewMetrics()
-	c := memRig(t, func(a *App) {
-		WithObserver(m)(a)
-		a.Public().Post("/users/{id}", budgetHandler)
-	})
-	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
-	t.Logf("a typed POST counted by Metrics: %v allocations per request", got)
-	if got != 2 {
-		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0060: a series that exists costs none)", got)
-	}
-}
-
-func TestAnAccessLogWithATraceCostsWhatTheTableOfADR0059Says(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	const tp = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"
-	c := memRig(t, func(a *App) {
-		WithTraceContext(TraceContext{})(a)
-		WithObserver(AccessLog(AccessLogOptions{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}))(a)
-		a.Public().Post("/users/{id}", budgetHandler)
-	})
-	got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tp, typedBody), "HTTP/1.1 200 OK")
-	t.Logf("AccessLog with trace_id and span_id: %v allocations per request", got)
-	if got != 3 {
-		t.Fatalf("allocs/request = %v, want exactly 3 (the record's attributes past five, as with a request id)", got)
-	}
-}
-
-// AccessLogOptions.Headers adds its attributes into the record's buffer, sized for all eight, with
-// keys made at construction, so a header costs only what an attribute past the record's inline
-// five costs (one allocation, once for any number); a configured header the request does not carry
-// costs nothing. A request that succeeds on a route of Skip writes no record and allocates
-// nothing for it (ADR 0003's row of AccessLog).
-func TestAnAccessLogWithHeadersOrSkipCostsWhatTheTableOfADR0003Says(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	jsonDiscard := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	eight := []string{"User-Agent", "X-Tenant", "Accept-Language", "X-Client", "X-Region", "X-Build", "X-Device", "X-App"}
-	var sent8 string
-	for i, h := range eight {
-		sent8 += h + ": v" + strconv.Itoa(i) + "\r\n"
-	}
-	for _, tc := range []struct {
-		name  string
-		extra string
-		o     AccessLogOptions
-		want  float64
-	}{
-		{"no header configured", "", AccessLogOptions{}, 2},
-		{"three headers configured, none sent", "", AccessLogOptions{Headers: eight[:3]}, 2},
-		{"three headers configured and sent", "User-Agent: curl/8.5\r\nX-Tenant: acme\r\nAccept-Language: en\r\n", AccessLogOptions{Headers: eight[:3]}, 3},
-		{"eight headers configured and sent", sent8, AccessLogOptions{Headers: eight}, 3},
-		{"a route of Skip, succeeding", "", AccessLogOptions{Skip: []string{"/users/{id}"}}, 2},
-		{"a route of Skip, succeeding, eight headers sent", sent8, AccessLogOptions{Skip: []string{"/users/{id}"}, Headers: eight}, 2},
-	} {
-		tc.o.Logger = jsonDiscard
-		c := memRig(t, func(a *App) {
-			WithObserver(AccessLog(tc.o))(a)
-			a.Public().Post("/users/{id}", budgetHandler)
-		})
-		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", tc.extra, typedBody), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request", tc.name, got)
-		if got != tc.want {
-			t.Errorf("%s: allocs/request = %v, want exactly %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-// A request that never calls AddLogAttrs(ctx, ...) pays nothing for it, and the context stays in
-// its 144-byte size class (reqctx_test.go). The attributes live in the lazily made part of the
-// context (ADR 0032), so a handler that adds one pays three allocations on a line that is written:
-// that part (1), the room its slice grows to for one attribute (1), and the record's sixth
-// attribute (1, past the five it holds inline: method, path, status, size and duration), which the
-// base of 2 does not include. With no Observer there is no line to carry the attribute, and
-// nothing is kept or allocated.
-func TestAHandlerThatAddsALogAttributeThroughItsContextPaysThreeAllocationsOnALineAndNothingWithoutOne(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	jsonDiscard := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	adds := func(ctx context.Context, in budgetIn) (budgetOut, error) {
-		AddLogAttrs(ctx, slog.Int64("order", in.ID))
-		return budgetHandler(ctx, in)
-	}
-	for _, tc := range []struct {
-		name string
-		obs  []Observer
-		want float64
-	}{
-		// With no Observer there is no line to carry the attribute: nothing is kept, nothing allocated.
-		{"no Observer", nil, 2},
-		// 2 for the request, 1 for the part of the context that holds the attributes, 1 for their
-		// slice and 1 for the record's sixth attribute.
-		{"an access log, a JSON handler that discards", []Observer{AccessLog(AccessLogOptions{Logger: jsonDiscard})}, 5},
-	} {
-		c := memRig(t, func(a *App) {
-			if len(tc.obs) > 0 {
-				WithObserver(tc.obs...)(a)
-			}
-			a.Public().Post("/users/{id}", adds)
-		})
-		got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request", tc.name, got)
-		if got != tc.want {
-			t.Errorf("%s: allocs/request = %v, want exactly %v", tc.name, got, tc.want)
-		}
 	}
 }
 
@@ -2011,37 +1736,6 @@ func TestAnObserverToldTheErrorOfAFailedRequestAddsNoAllocationToTheFailure(t *t
 
 var errBudget = errors.New("budget: the handler failed")
 
-func TestReadingTheRequestIDFromTheContextCostsNothingAndLoggerCostsItsWith(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	for _, tc := range []struct {
-		name string
-		h    func(context.Context, budgetIn) (budgetOut, error)
-		want float64
-	}{
-		{"RequestIDFrom in the handler", func(ctx context.Context, in budgetIn) (budgetOut, error) {
-			_ = RequestIDFrom(ctx)
-			return budgetHandler(ctx, in)
-		}, 2},
-		{"Logger in the handler, with the request id", func(ctx context.Context, in budgetIn) (budgetOut, error) {
-			_ = Logger(ctx)
-			return budgetHandler(ctx, in)
-		}, -1},
-	} {
-		c := memRig(t, func(a *App) {
-			WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))(a)
-			a.Use(RequestID())
-			a.Public().Post("/users/{id}", tc.h)
-		})
-		got := keepAlive(t, c, postWith("/users/42?expand=true&page=3", "", typedBody), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request", tc.name, got)
-		if tc.want >= 0 && got != tc.want {
-			t.Errorf("%s: allocs/request = %v, want exactly %v", tc.name, got, tc.want)
-		}
-	}
-}
-
 func TestARouteBesideAServiceKeepsTheRequestAllocationsAtTwo(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
@@ -2268,62 +1962,6 @@ func TestATypedGETOfFlatTaggedPathQueryAndHeaderFieldsAllocatesTwice(t *testing.
 	t.Logf("allocs/request, flat path, query and header fields = %v", got)
 	if got != 2 {
 		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0003): a flat Input is read at offsets fixed at Registration", got)
-	}
-}
-
-// The session rows of ADR 0003 (D10's gate): a route whose Input asks for the Session[T] that
-// NewSessions provides, and only reads it with Get or also changes it with Set. Before Get, Set and
-// Clear were saved after the handler, the session route cost 6 for a request with its cookie that
-// read the session, 18 for one that also saved it, 2 for a request with no cookie that read it and
-// 13 for one that saved a new session (a T of two strings in a slice, measured with these four
-// requests on the tree before NewSessions took the app, 2026-12-04). It costs 5, 13, 3 and 10 now:
-// the three that are at or under their number are what D10 asked for, and the request with no
-// cookie that only reads costs one more, because its session has a state for a Set to write to.
-func TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Names(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the race detector changes allocation counts")
-	}
-	var k Key
-	for i := range k {
-		k[i] = byte(i + 1)
-	}
-	seedApp := New(Options{})
-	seed, err := NewSessions[budgetCart](seedApp, SessionOptions{Keys: []Key{k}}).issue(seedApp, budgetCart{Items: []string{"tea", "milk"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	get := func(cookie bool) []byte {
-		line := ""
-		if cookie {
-			line = "Cookie: " + seed.Name + "=" + seed.Value + "\r\n"
-		}
-		return []byte("GET /c/1 HTTP/1.1\r\nHost: x\r\n" + line + "\r\n")
-	}
-	for _, tc := range []struct {
-		name         string
-		cookie, set  bool
-		before, want float64
-	}{
-		{"a session read with Get", true, false, 6, 5},
-		{"a session read with Get and changed with Set", true, true, 18, 13},
-		{"a new session read with Get", false, false, 2, 3},
-		{"a new session made with Set", false, true, 13, 10},
-	} {
-		c := memRigWith(t, nil, func(a *App) {
-			NewSessions[budgetCart](a, SessionOptions{Keys: []Key{k}})
-			a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) {
-				v, _ := in.S.Get()
-				if tc.set {
-					in.S.Set(v)
-				}
-				return v, nil
-			})
-		})
-		got := keepAlive(t, c, get(tc.cookie), "HTTP/1.1 200 OK")
-		t.Logf("%s: %v allocations per request (%v before)", tc.name, got, tc.before)
-		if got != tc.want {
-			t.Errorf("%s: allocs/request = %v, want exactly %v (ADR 0003)", tc.name, got, tc.want)
-		}
 	}
 }
 

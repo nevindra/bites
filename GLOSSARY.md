@@ -266,7 +266,7 @@ The W3C `traceparent` and `tracestate` a request carries; with `Options.TraceCon
 _Avoid_: correlation id (for this), span context, trace header
 
 **Server span**:
-The OpenTelemetry span `modules/otel` records for one request from Observer Start to End, the child of the caller's span, and named to the core with `Request.SetTrace` ([ADR 0063](docs/adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md)).
+The OpenTelemetry span `modules/otel` records for one request from Observer Start to End, the child of the caller's span, and named to the core with `observe.SetTrace` ([ADR 0063](docs/adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md)).
 _Avoid_: request span, root span (it is a root only when no caller sent a trace)
 
 **Statement span**:
@@ -294,7 +294,7 @@ One content coding the framework can decode a request body from, the counterpart
 _Avoid_: request decompression middleware, inflater
 
 **Metrics**:
-The Observer `NewMetrics` returns, which counts requests by method, route pattern and status code and is served in the Prometheus text format by `ServeMetrics` ([ADR 0060](docs/adr/0060-metrics-are-an-observer-in-the-prometheus-text-format-labelled-by-what-the-app-bounds.md)).
+The Observer `observe.NewMetrics` returns, which counts requests by method, route pattern and status code and is served in the Prometheus text format by `observe.ServeMetrics` ([ADR 0060](docs/adr/0060-metrics-are-an-observer-in-the-prometheus-text-format-labelled-by-what-the-app-bounds.md)).
 _Avoid_: stats, telemetry (for this), monitoring
 
 **Series**:
@@ -422,11 +422,11 @@ The struct shape of a Component that the first version had and that `app.Manage`
 _Avoid_: lifecycle hook, plugin, daemon
 
 **Worker**:
-A Task that runs one function on its own goroutine for the life of the app, made with `bites.Worker`; `bites.Every` makes the one that calls a function once per interval on the app's clock. Neither is restarted when it fails.
+A Task that runs one function on its own goroutine for the life of the app, made with `job.Worker`; `job.Every` makes the one that calls a function once per interval on the app's clock. Neither is restarted when it fails.
 _Avoid_: daemon, background job
 
 **Cron job**:
-A Task made with `bites.Cron` that calls a function at the times of a cron spec read in the time zone the spec starts with (`"CRON_TZ=Asia/Jakarta 0 2 * * *"`, required, never the machine's), on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pg/jobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
+A Task made with `job.Cron` that calls a function at the times of a cron spec read in the time zone the spec starts with (`"CRON_TZ=Asia/Jakarta 0 2 * * *"`, required, never the machine's), on the app's clock; `job.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pg/jobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
 _Avoid_: scheduler, timer, task
 
 **Occurrence**:
@@ -471,7 +471,7 @@ _Avoid_: defer, postpone, retry (a retry counts the attempt)
 
 **Periodic job**:
 A Job kind with a schedule (`Kind.Every` for an interval, `Kind.Cron` for a cron spec with its zone), named by its kind unless `ScheduleOptions.Name` gives a second one: each period becomes one Job, enqueued by whichever instance records the period first, with no leader, and run, retried and kept as any Job is. A Cron job runs a function on each instance's schedule and keeps nothing.
-_Avoid_: scheduled task, recurring job, cron job (that is `bites.Cron`)
+_Avoid_: scheduled task, recurring job, cron job (that is `job.Cron`)
 
 **Topic**:
 One key of a Topics: the Sockets, event readers and `Listen` functions that one published message reaches, framed once. There is no type of its own: a name the code knows is a constant key of a family ([ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
@@ -897,7 +897,7 @@ _Avoid_: `pg.Limit` and `pg.Offset` as types, passing the cursor and the limit t
 
 **Job worker**:
 `pg/jobs.Worker`, the Component `queue.Worker()` returns: its `Run` claims the due Jobs of the Job queue, extends their leases, takes back the ones whose lease ran out and runs the schedules of the Job kinds, until the app stops it; then it waits `Options.StopWait` for the running Jobs and puts back the ones it could not wait for. Giving `Manage` the Job queue and not its Job worker migrates the tables and runs nothing.
-_Avoid_: Worker alone for it (a `bites.Worker` is a Task that runs one function), service, consumer, runner
+_Avoid_: Worker alone for it (a `job.Worker` is a Task that runs one function), service, consumer, runner
 
 **TryLock**:
 `cache.Cache.TryLock(ctx, key, ttl)`: take a lock if no one holds it and otherwise return `ErrLocked` at once; `Cache.Lock` is the same lock that waits until it holds it or its context ends (the shapes of `sync.Mutex.TryLock` and `Lock`). There is no wait argument: the wait is the context's.

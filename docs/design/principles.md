@@ -38,6 +38,7 @@ bites is a framework offered to the public: a JSON API over Postgres with long-l
 8. **Before 1.0 a breaking change is made when it buys a cleaner design, and it says what a user has to change.** The module stays at v0.x with no promise of stability, there is no changelog before the first tag and from it each release page says what a user has to change, a version bump follows the size of the change and not the word used for it, and a tag is created only when the maintainer asks, with the exact version stated first. [ADR 0034](../adr/0034-versioning-before-1-0.md)
 
 9. **A feature with a third-party dependency is in a module under `modules/` cut by that dependency, and one with none is a package of the core module.** Every Postgres feature is a package of `modules/pg`, every Redis one of `modules/redis`. A module builds against the core beside it through the root `go.work` and requires the core at a pushed commit for an application outside the repository, is released by `cmd/release`, has its exported surface held by a golden file, uses the core's exported API only and is tested with its own `go test`; the core never imports it. [ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)
+10. **A feature an app opts into is a package of its own, and the root package imports none of them.** `session`, `seal`, `middleware`, `job` and `observe` import `bites`; the root holds what every handler and app is written with, and a moved name has one spelling, in its package. [ADR 0124](../adr/0124-a-feature-an-app-opts-into-is-a-package-of-its-own-and-the-root-package-imports-none-of-them.md)
 
 ## Decisions
 
@@ -52,6 +53,7 @@ bites is a framework offered to the public: a JSON API over Postgres with long-l
 | [0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md) | configuration is the module `modules/config`, which fills a struct whose fields are tagged `env`, `flag`, `default` and `validate` from the `Sources` it is given (`config.Process()` is the one place that looks at the process), reads nothing by itself, and refuses every wrong setting at start-up, listing them all |
 | [0026](../adr/0026-no-global-state-and-one-behaviour.md) | no package-level state, no environment variables, one behaviour in every build |
 | [0034](../adr/0034-versioning-before-1-0.md) | breaking changes are allowed before 1.0; no changelog before the first tag, and a release page says what to change |
+| [0124](../adr/0124-a-feature-an-app-opts-into-is-a-package-of-its-own-and-the-root-package-imports-none-of-them.md) | the specialised features are packages of the core module that import the root, which imports none of them |
 
 ## Open questions
 

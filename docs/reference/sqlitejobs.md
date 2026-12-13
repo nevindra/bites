@@ -391,7 +391,7 @@ Enqueue stores a job of the kind through `db`: the caller's transaction (the `sq
 - **Through the pool** the job is committed when Enqueue returns, and a job due now wakes this process's running Worker at once.
 - **In a transaction** the job is found at the Worker's next poll, never before the commit: `database/sql` tells nobody when a transaction commits, and SQLite has no LISTEN/NOTIFY.
 - **A `UniqueKey`** that an available or running job of the kind holds stores nothing; the result names that job with `Duplicate` set.
-- The trace of `ctx` (`bites.TraceFrom`) is stored with the job.
+- The trace of `ctx` (`observe.TraceFrom`) is stored with the job.
 
 It returns an error beginning `sqlite/jobs: enqueue <kind>: `, and stores nothing, for a nil `db`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, a `LimitKey` for a kind with no `MaxRunningPerKey`, two options values, and the database's error; an error naming a table or column the database lacks adds that the tables may be missing or behind and to give the Queue to `app.Manage` beside the `sqlite.Pool`.
 
@@ -409,7 +409,7 @@ Every enqueues a job of the kind with `args` once in every period of `interval`.
 func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions)
 ```
 
-Cron enqueues a job of the kind with `args` at each time of `spec`. `spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 0 2 * * *"` (`TZ=` is read too), required and never `Local`, as [`bites.Cron`](./app.md#cron) reads it: a binary on an image with no zoneinfo imports `time/tzdata` or is built with `-tags timetzdata`. The Worker runs a `bites.Cron` named `sqlitejobs-<schedule>` on the app's clock, and each occurrence is recorded in the periodic table in the transaction that enqueues its job, so an occurrence is enqueued once across a restart and when the next release starts while the last still runs. An occurrence that came while no Worker ran is not made up. A process that registers the kind and does not add the Worker runs no schedule. The job's `ScheduledAt` is the occurrence and its `UniqueKey` is `<schedule>@<Unix seconds>`. It panics with `bites.Cron`'s message for a spec, zone or missing zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
+Cron enqueues a job of the kind with `args` at each time of `spec`. `spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 0 2 * * *"` (`TZ=` is read too), required and never `Local`, as [`job.Cron`](./app.md#jobcron) reads it: a binary on an image with no zoneinfo imports `time/tzdata` or is built with `-tags timetzdata`. The Worker runs a `job.Cron` named `sqlitejobs-<schedule>` on the app's clock, and each occurrence is recorded in the periodic table in the transaction that enqueues its job, so an occurrence is enqueued once across a restart and when the next release starts while the last still runs. An occurrence that came while no Worker ran is not made up. A process that registers the kind and does not add the Worker runs no schedule. The job's `ScheduledAt` is the occurrence and its `UniqueKey` is `<schedule>@<Unix seconds>`. It panics with `job.Cron`'s message for a spec, zone or missing zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
 
 ### `sqlite/jobs.ScheduleOptions`
 
@@ -599,7 +599,7 @@ type Record struct {
 	FinishedAt  time.Time
 	LeaseUntil  time.Time
 	LastError   string
-	Trace       bites.Trace
+	Trace       observe.Trace
 }
 ```
 

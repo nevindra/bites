@@ -22,6 +22,8 @@ import (
 	"github.com/nevindra/bites"
 
 	"github.com/nevindra/bites/bench/common"
+	"github.com/nevindra/bites/middleware"
+	"github.com/nevindra/bites/observe"
 )
 
 type postIn struct {
@@ -150,7 +152,7 @@ func main() {
 	o := bites.Options{Logger: quiet}
 	if v := os.Getenv("BITES_VARIANT"); v == "mw4" || v == "log" {
 		// AccessLog is an Observer (ADR 0051), given at New rather than with Use.
-		o.Observers = []bites.Observer{bites.AccessLog(bites.AccessLogOptions{Logger: quiet})}
+		o.Observers = []bites.Observer{observe.AccessLog(observe.AccessLogOptions{Logger: quiet})}
 	}
 	app := bites.New(o)
 	public := app.Public()
@@ -176,10 +178,10 @@ func main() {
 	case "mw4", "cors", "rid", "log", "timeout":
 		v := os.Getenv("BITES_VARIANT")
 		if v == "mw4" || v == "cors" {
-			app.Use(bites.CORS(bites.CORSOptions{Origins: []string{"https://app.example.com"}}))
+			app.Use(middleware.CORS(middleware.CORSOptions{Origins: []string{"https://app.example.com"}}))
 		}
 		if v == "mw4" || v == "rid" {
-			app.Use(bites.RequestID())
+			app.Use(middleware.RequestID())
 		}
 		if v == "mw4" || v == "timeout" {
 			mw = append(mw, bites.Timeout(5*time.Second))

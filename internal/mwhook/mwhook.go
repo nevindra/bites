@@ -29,6 +29,19 @@ type Declaration struct {
 	// on a route of one of these methods. Nil is every method.
 	Methods []string
 
+	// Room is the bytes the middleware writes in the request's slab, reserved at Registration.
+	Room int
+
+	// Fix says what to do instead, in the refusal of a misplaced one, in place of the plain one.
+	Fix string
+
+	// WritesOnly: the Answers are only for methods other than GET, HEAD, OPTIONS and TRACE.
+	WritesOnly bool
+
+	// Bind checks the middleware against the app's own settings; app is a *bites.App and the
+	// error is the refusal. Nil checks nothing.
+	Bind func(app any) error
+
 	// OnRoute checks a typed route the middleware is on, at Registration; the error is the
 	// route's refusal. Nil checks nothing.
 	OnRoute func(Route) error

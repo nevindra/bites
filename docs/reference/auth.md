@@ -35,7 +35,7 @@ type Credentials struct {
 
 func (a *Auth) LogIn(ctx context.Context, in struct {
 	Client  Client
-	Session bites.Session[Login]
+	Session session.Session[Login]
 	Body    Credentials
 }) (User, error) {
 	acct, err := a.accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password)

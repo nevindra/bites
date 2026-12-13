@@ -20,7 +20,7 @@ import (
 
 // ErrShed is what errors.Is finds in the error of a request a Concurrency refused, in the Err of
 // its bites.Outcome (ADR 0051), so an Observer can tell a request the framework shed from a 503
-// the handler chose; bites.Metrics counts it. The answer itself is a 503 problem+json with
+// the handler chose; observe.Metrics counts it. The answer itself is a 503 problem+json with
 // Retry-After.
 var ErrShed = limithook.ErrShed
 

@@ -172,10 +172,10 @@ type Options struct {
 Options are the settings of an App, given to [`New`](#new). A zero field is the safe default its entry below names, and the start-up log says, line by line, which settings are the defaults and which were given. A value that cannot work panics in `New` with a message that starts `Options.<Field>:` and the line of the call, so an Options value is written once and read in one place. Decision: [ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md).
 
 - **`Logger`** is where the start-up settings (each limit, marked `default` or `custom`), handler errors that are logged and recovered panics go. Nil is `slog.Default()`. `AccessLog` uses it when its own `Logger` is nil.
-- **`Clock`** is what the app measures its timeouts and its [`Task`](#task)s on, and what [`Now`](#now) reads, so a test moves time instead of waiting for it. Nil is the real clock. `bitetest.NewClock` returns one that moves only when told to ([bitetest](./bitetest.md#bitetestnewclock)). Guide: [testing](../guide/testing.md). Decision: [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md).
+- **`Clock`** is what the app measures its timeouts and its [`Task`](#jobtask)s on, and what [`Now`](#now) reads, so a test moves time instead of waiting for it. Nil is the real clock. `bitetest.NewClock` returns one that moves only when told to ([bitetest](./bitetest.md#bitetestnewclock)). Guide: [testing](../guide/testing.md). Decision: [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md).
 - **`Limits`** are the limits of [`Limits`](#limits). A zero field keeps its default. A negative field panics, because no limit can be switched off: `Options.Limits: Limits.MaxHead is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 8 KiB`. Every field has such a row in the refusal table. Guide: [limits and timeouts](../guide/limits.md). Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 - **`TrustedProxies`** names the proxies in front of the app: see [`TrustedProxies`](#trustedproxies). The zero value trusts none.
-- **`Hosts`** are the hosts the app serves. Nil or empty serves every host: [`Request.PublicHost`](./middleware.md#requestpublichost) then answers the `Host` the client sent, start-up logs a warning, and `Check` refuses a route behind [`SignedURL`](./policies.md#signedurl) (`the route is behind SignedURL, whose links are given to people as absolute URLs, and Options.Hosts is nil, ...: set Options.Hosts to the hosts the app answers on`). With a list, a request whose host is not matched is answered `421 Misdirected Request` as problem+json, with the detail `the host "attacker.example" is not one this app serves: Options.Hosts does not list it`, before any middleware runs; a request that names no host is refused too. The Observers see the 421, and the health paths answer whatever the host. An entry is a host name (matched without regard to case or a trailing dot), `*.example.com` (one or more labels in front of `example.com`, never `example.com` itself), an IPv4 address or an IPv6 address in brackets, each with an optional `:port` that must then match (an entry without one matches any port), or an address prefix such as `10.0.0.0/8`, which matches an IP-literal host inside it at any port and never a name. When the target is absolute-form (`GET http://host/path`), its host and the `Host` header must both be listed. An `X-Forwarded-Host` that `Request.PublicHost` would read from a trusted proxy is read only when the list holds it, and a WebSocket's Origin check compares it only then; `PublicHost` answers the `Host` header otherwise. Matching allocates nothing. The start-up log has a `hosts` line. It panics for an entry that could never match or would match every host, starting `Options.Hosts: Hosts[i] "entry"`: an empty one (`... is empty: list host names such as "api.example.com"; leave Hosts nil to serve every host`), a URL, a path, a userinfo, a `%`, a name that is not ASCII, a character a host name never carries, an empty label, `*` alone, a `*` that is not the whole first label, a wildcard over an address, a last label of digits that is not an IPv4 address, an IPv6 address without brackets (`... is an IPv6 address without brackets: write it as "[::1]", as a client sends it in Host`), brackets around anything else, a port that is not 1 to 65535, the port 80 or 443 (a browser leaves it out), a prefix with a port, a prefix of length 0, and an entry listed twice once normalised. Guide: [deploying](../guide/deploying.md#serving-only-your-own-hosts). Decision: [ADR 0119](../adr/0119-an-app-that-lists-its-hosts-answers-421-to-any-other-before-its-middleware.md).
+- **`Hosts`** are the hosts the app serves. Nil or empty serves every host: [`Request.PublicHost`](./middleware.md#requestpublichost) then answers the `Host` the client sent, start-up logs a warning, and `Check` refuses a route behind [`SignedURL`](./policies.md#sealsignedurl) (`the route is behind SignedURL, whose links are given to people as absolute URLs, and Options.Hosts is nil, ...: set Options.Hosts to the hosts the app answers on`). With a list, a request whose host is not matched is answered `421 Misdirected Request` as problem+json, with the detail `the host "attacker.example" is not one this app serves: Options.Hosts does not list it`, before any middleware runs; a request that names no host is refused too. The Observers see the 421, and the health paths answer whatever the host. An entry is a host name (matched without regard to case or a trailing dot), `*.example.com` (one or more labels in front of `example.com`, never `example.com` itself), an IPv4 address or an IPv6 address in brackets, each with an optional `:port` that must then match (an entry without one matches any port), or an address prefix such as `10.0.0.0/8`, which matches an IP-literal host inside it at any port and never a name. When the target is absolute-form (`GET http://host/path`), its host and the `Host` header must both be listed. An `X-Forwarded-Host` that `Request.PublicHost` would read from a trusted proxy is read only when the list holds it, and a WebSocket's Origin check compares it only then; `PublicHost` answers the `Host` header otherwise. Matching allocates nothing. The start-up log has a `hosts` line. It panics for an entry that could never match or would match every host, starting `Options.Hosts: Hosts[i] "entry"`: an empty one (`... is empty: list host names such as "api.example.com"; leave Hosts nil to serve every host`), a URL, a path, a userinfo, a `%`, a name that is not ASCII, a character a host name never carries, an empty label, `*` alone, a `*` that is not the whole first label, a wildcard over an address, a last label of digits that is not an IPv4 address, an IPv6 address without brackets (`... is an IPv6 address without brackets: write it as "[::1]", as a client sends it in Host`), brackets around anything else, a port that is not 1 to 65535, the port 80 or 443 (a browser leaves it out), a prefix with a port, a prefix of length 0, and an entry listed twice once normalised. Guide: [deploying](../guide/deploying.md#serving-only-your-own-hosts). Decision: [ADR 0119](../adr/0119-an-app-that-lists-its-hosts-answers-421-to-any-other-before-its-middleware.md).
 - **`Health`** is the liveness and readiness paths: the zero value serves `/livez` and `/readyz`, and `Health{Off: true}` serves neither ([observability](./observability.md#health-readiness-and-the-shutdown-delay)).
 - **`Naming`** is the one naming policy of the app: the function that turns a Go field name into the name a client sends, in paths, queries, cookies, bodies, error locations and the API document. Nil is `SnakeCase`. Headers are not under the policy: a header field's name becomes its canonical kebab form (`RequestID` is `Request-Id`). Decision: [ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md).
 - **`Compression`** turns response compression on with the encoders `Compression.Encoders` lists, in the server's order of preference: a body of at least `MinSize` is compressed with the registered coding the request's `Accept-Encoding` weighs highest, and on a tie with the one listed first. `&Compression{}` is gzip alone for a body of 1 KiB or more. Nil is off, because the reference workload usually sits behind a load balancer that compresses. The engine compresses the finished body, so a middleware sees the uncompressed answer, and adds `Vary: Accept-Encoding` to every answer. A compressed typed answer is 2 allocations with gzip, zstd or brotli ([ADR 0003](../adr/0003-the-trade-budget.md)). The start-up log has a `compression` line listing the codings in order. It panics when `MinSize` is from 1 to 1,023 or negative (`Options.Compression: Compression.MinSize is 512, which is below the floor of 1024 bytes: ...`), for a nil `Encoder` (`Options.Compression: Encoders[1] is nil`), for a `Coding` that is not a lowercase token or is `identity` or `*` (`Options.Compression: Encoders[0] has the coding "Br", which is not a lowercase content coding token such as "br", "zstd" or "gzip"`), and for a coding listed twice (`Options.Compression: Encoders[2] has the coding "gzip", as Encoders[1] has: list each coding once, in the order the server prefers`). Guide: [deploying](../guide/deploying.md#compressing-responses). Decisions: [ADR 0031](../adr/0031-gzip-only-and-off-by-default.md), [ADR 0061](../adr/0061-compression-chooses-among-the-apps-encoders-by-the-clients-weights-then-the-apps-order.md).
@@ -444,7 +444,7 @@ Delete registers a typed handler for DELETE. Like GET and HEAD, a DELETE route m
 func (r *Router) Options[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
-Options registers a typed handler for OPTIONS. A CORS preflight is answered by the `CORS` middleware before routing and never reaches a route ([middleware](./middleware.md#cors)); an OPTIONS request to a path with no OPTIONS route is answered by the engine with the `Allow` header.
+Options registers a typed handler for OPTIONS. A CORS preflight is answered by the `CORS` middleware before routing and never reaches a route ([middleware](./middleware.md#middlewarecors)); an OPTIONS request to a path with no OPTIONS route is answered by the engine with the `Allow` header.
 
 ### `Router.Handle`
 
@@ -490,9 +490,9 @@ It panics with a `*LinkError` naming the route and the field, because a link tha
 - a path value is empty, or a `{name...}` value has an empty segment (a leading slash or `//`), which the router would not match;
 - a `comma` list element holds a comma, a map key holds `[` or `]`, a required map has no member, or a float is NaN or infinite;
 - a field is of a type read with `UnmarshalText` that has no `MarshalText` to write it with;
-- the route is behind [`SignedURL`](./policies.md#signedurl) alone, whose URL needs a signature: use [`Signer.SignURL`](./security.md#signersignurl).
+- the route is behind [`SignedURL`](./policies.md#sealsignedurl) alone, whose URL needs a signature: use [`Signer.SignURL`](./security.md#sealsignersignurl).
 
-It does not run `Validate` or any constraint on the values, so a value the route would answer 400 is written as given. A URL for a route with one path parameter and no query is 3 allocations (`TestBuildingTheURLOfARouteWithOnePathParameterAndNoQueryCostsThreeAllocations`). The route methods that return a Route are those of `Router` for a typed route and `WebSocket`; `Static`, `OpenAPI` and `ServeMetrics` return none.
+It does not run `Validate` or any constraint on the values, so a value the route would answer 400 is written as given. A URL for a route with one path parameter and no query is 3 allocations (`TestBuildingTheURLOfARouteWithOnePathParameterAndNoQueryCostsThreeAllocations`). The route methods that return a Route are those of `Router` for a typed route and `WebSocket`; `Static`, `OpenAPI` and `observe.ServeMetrics` return none.
 
 ### `Route.Info`
 
@@ -554,7 +554,7 @@ Guide: [middleware](../guide/middleware.md#default-deny-a-middleware-built-for-e
 func (a *App) Routes() []RouteInfo
 ```
 
-Routes returns every route of the app, in the order it was registered, each as the function given to [`UseEach`](#appuseeach) is told about it: one [`RouteInfo`](./middleware.md#routeinfo) per typed route (a [`stdhttp.Handle`](./stdhttp.md) route among them, one per method), WebSocket route and Static route, and one for the API document and the metrics page when [`OpenAPI`](./openapi.md) and [`ServeMetrics`](./observability.md) registered them, with `Builtin` set. It runs `Check` first when nothing has, and panics with its `RegistrationErrors` when the routes have mistakes. The health paths are answered before routing and are not routes, so they are not listed. An app with no route returns an empty slice. The slice is new on every call and each `Tags` is a copy, so a caller that changes what it got changes nothing in the app. It may be called from any goroutine and costs nothing a request pays. Nothing can be misused, so it has no refusal.
+Routes returns every route of the app, in the order it was registered, each as the function given to [`UseEach`](#appuseeach) is told about it: one [`RouteInfo`](./middleware.md#routeinfo) per typed route (a [`stdhttp.Handle`](./stdhttp.md) route among them, one per method), WebSocket route and Static route, and one for the API document and the metrics page when [`OpenAPI`](./openapi.md) and [`observe.ServeMetrics`](./observability.md) registered them, with `Builtin` set. It runs `Check` first when nothing has, and panics with its `RegistrationErrors` when the routes have mistakes. The health paths are answered before routing and are not routes, so they are not listed. An app with no route returns an empty slice. The slice is new on every call and each `Tags` is a copy, so a caller that changes what it got changes nothing in the app. It may be called from any goroutine and costs nothing a request pays. Nothing can be misused, so it has no refusal.
 
 Guide: [routing](../guide/routing.md#listing-the-routes). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 
@@ -711,7 +711,7 @@ Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app),
 func (a *App) Manage(components ...any)
 ```
 
-Manage gives the app what has a lifetime: each component is migrated, checked and run before the app accepts connections, in the order given across every call, and stopped after the drain in the reverse order, so register the pool before the worker that uses it. A component is any value with one or more of `Run`, `Check`, `Ready`, `Migrate`, `Migrations` and `Close`, a [`Task`](#task) made by `Every`, `Cron` or `Worker`, a [`migrate.Set`](./migrate.md), or a [`Service`](#service). It panics, naming the argument and the line, for a nil value, a value with none of the methods, a zero `Task`, a `Service` with no name or no function, two Services or Tasks with one name (`app: Manage: "queue" is given twice, first at file.go:N: a name is one Component; give the second its own name`), and a call after `Check`. A second [`Migrator`](#migrator), and a [`MigrationSource`](#migrationsource) with no Migrator, are refused by `Check`.
+Manage gives the app what has a lifetime: each component is migrated, checked and run before the app accepts connections, in the order given across every call, and stopped after the drain in the reverse order, so register the pool before the worker that uses it. A component is any value with one or more of `Run`, `Check`, `Ready`, `Migrate`, `Migrations` and `Close`, a [`Task`](#jobtask) made by `Every`, `Cron` or `Worker`, a [`migrate.Set`](./migrate.md), or a [`Service`](#service). It panics, naming the argument and the line, for a nil value, a value with none of the methods, a zero `Task`, a `Service` with no name or no function, two Services or Tasks with one name (`app: Manage: "queue" is given twice, first at file.go:N: a name is one Component; give the second its own name`), and a call after `Check`. A second [`Migrator`](#migrator), and a [`MigrationSource`](#migrationsource) with no Migrator, are refused by `Check`.
 
 A `Run` that returns before its context ends, with an error or nil, stops the app, and `ListenAndServe` returns the error naming the Component. A function that has not returned within `Options.ComponentTimeout` (or when its context is already done) is abandoned, logged by name, and the next one goes on; Go cannot kill its goroutine, so it leaks until the process ends. A panic in one is recovered, logged with its stack and treated as an error. `bites.Now(ctx)` and `bites.Logger(ctx)` work on the `ctx` of `Run`: the app's clock and logger.
 
@@ -799,7 +799,7 @@ Service is the Component shape of the modules that still return one in this rele
 
 Each function logs one line when it ends: `bites: service started`, `bites: service left` or `bites: service stopped`, with `service` and `took`, at Error with `err` when it failed.
 
-### `Task`
+### `job.Task`
 
 ```go
 type Task struct {
@@ -807,9 +807,9 @@ type Task struct {
 }
 ```
 
-A Task is a Component made by [`Every`](#every), [`Cron`](#cron) and [`Worker`](#worker): in-process work that lives as long as the app, run by `Manage`. The zero Task is refused by `Manage`.
+A Task is a Component made by [`Every`](#jobevery), [`Cron`](#jobcron) and [`Worker`](#jobworker): in-process work that lives as long as the app, run by `Manage`. The zero Task is refused by `Manage`.
 
-### `Task.Run`
+### `job.Task.Run`
 
 ```go
 func (t Task) Run(ctx context.Context) error
@@ -817,17 +817,17 @@ func (t Task) Run(ctx context.Context) error
 
 Run runs the task until `ctx` ends and returns once its work in progress has returned. A module that runs a Task inside its own Component calls it from that Component's `Run`; a Task given to `Manage` directly is run by the app, so an application does not call it. On the zero Task it returns an error saying to make one with `Every`, `Cron` or `Worker`.
 
-### `Worker`
+### `job.Worker`
 
 ```go
 func Worker(name string, run func(ctx context.Context) error) Task
 ```
 
-Worker returns a [`Task`](#task) that runs `run` on its own goroutine for the life of the app. It runs `run` on its own goroutine with the Task's life as `ctx` and starts at once, so a slow `run` never delays the app's start. At stop it waits for `run` to return: the app cancels `ctx` (cause `ErrServerClosed`) first, so `run` must watch `ctx.Done()` and return, and one that does not within the drain's grace is abandoned and logged. [`Logger(ctx)`](observability.md#logger) is the app's logger and [`Now(ctx)`](#now) its clock.
+Worker returns a [`Task`](#jobtask) that runs `run` on its own goroutine for the life of the app. It runs `run` on its own goroutine with the Task's life as `ctx` and starts at once, so a slow `run` never delays the app's start. At stop it waits for `run` to return: the app cancels `ctx` (cause `ErrServerClosed`) first, so `run` must watch `ctx.Done()` and return, and one that does not within the drain's grace is abandoned and logged. [`Logger(ctx)`](observability.md#logger) is the app's logger and [`Now(ctx)`](#now) its clock.
 
 A `run` that returns before `Stop`, with an error or nil, or that panics, is logged at Error as `bites: worker returned before Stop and is not restarted` with `worker` and `err`, and is not restarted: a worker that must survive its own failure loops inside `run`. An error returned after `ctx` was cancelled is logged at Warn, except `context.Canceled`, which is the expected way to stop.
 
-It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character (`bites.Worker: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as "mail-sender"`) and for a nil `run` (`bites.Worker("mail"): run is nil: give the function the worker runs until its ctx is cancelled`).
+It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character (`job.Worker: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as "mail-sender"`) and for a nil `run` (`job.Worker("mail"): run is nil: give the function the worker runs until its ctx is cancelled`).
 
 Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
@@ -835,7 +835,7 @@ Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.m
 
 ```go
 func registerMailer(app *bites.App, outbox *Outbox) {
-	app.Manage(bites.Worker("mailer", func(ctx context.Context) error {
+	app.Manage(job.Worker("mailer", func(ctx context.Context) error {
 		for {
 			select {
 			case <-ctx.Done():
@@ -858,19 +858,19 @@ func (Mail) Send(context.Context) error { return nil }
 
 Guide: [deploying](../guide/deploying.md#periodic-work-and-a-background-worker). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
 
-### `Every`
+### `job.Every`
 
 ```go
 func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task
 ```
 
-Every returns a [`Task`](#task) that calls `fn` once every `interval` for the life of the app, on the app's clock (`Options.Clock`, `bitetest.NewClock`), so a test moves time instead of waiting. By default the first call is one interval after the app started serving, not at start: a start never waits for the work. For a first call right after the start, give [`EveryOptions{AtStart: true}`](#everyoptions).
+Every returns a [`Task`](#jobtask) that calls `fn` once every `interval` for the life of the app, on the app's clock (`Options.Clock`, `bitetest.NewClock`), so a test moves time instead of waiting. By default the first call is one interval after the app started serving, not at start: a start never waits for the work. For a first call right after the start, give [`EveryOptions{AtStart: true}`](#jobeveryoptions).
 
 Calls are serial: `fn` never runs twice at once. A call that takes longer than `interval` delays the next until it returns, and the ticks it missed are dropped, not run in a burst: the next call is at the next multiple of `interval` after the first due time that is still ahead, and the log says at Warn (`bites: job took longer than its interval, the missed ticks are dropped`, with `job`, `interval` and `skipped`) how many were skipped. `fn`'s `ctx` is the Task's life, cancelled at stop, which waits for a call in progress to return.
 
-An error from `fn` is logged at Warn (`bites: job failed, trying again at the next tick`, with `job` and `err`) and the loop goes on. A panic in `fn` is recovered, logged at Error with its stack, and the loop goes on. There is no jitter option; a schedule at a clock time is [`Cron`](#cron).
+An error from `fn` is logged at Warn (`bites: job failed, trying again at the next tick`, with `job` and `err`) and the loop goes on. A panic in `fn` is recovered, logged at Error with its stack, and the loop goes on. There is no jitter option; a schedule at a clock time is [`Cron`](#jobcron).
 
-It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn` (`bites.Every("purge"): fn is nil: give the function called once every interval`), for an interval of zero or less (`bites.Every("purge"): the interval 0 is not a time between calls: give a positive duration, such as time.Minute`), and when more than one options value is given (`bites.Every("purge"): 2 options values were given; give one EveryOptions`).
+It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn` (`job.Every("purge"): fn is nil: give the function called once every interval`), for an interval of zero or less (`job.Every("purge"): the interval 0 is not a time between calls: give a positive duration, such as time.Minute`), and when more than one options value is given (`job.Every("purge"): 2 options values were given; give one EveryOptions`).
 
 Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
@@ -878,7 +878,7 @@ Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.m
 
 ```go
 func registerSweeps(app *bites.App, db *Store) {
-	app.Manage(bites.Every("purge-deleted", time.Hour, func(ctx context.Context) error {
+	app.Manage(job.Every("purge-deleted", time.Hour, func(ctx context.Context) error {
 		return db.PurgeDeletedBefore(ctx, bites.Now(ctx).AddDate(0, 0, -30))
 	}))
 }
@@ -888,7 +888,7 @@ type Store struct{}
 func (*Store) PurgeDeletedBefore(context.Context, time.Time) error { return nil }
 ```
 
-### `EveryOptions`
+### `job.EveryOptions`
 
 ```go
 type EveryOptions struct {
@@ -896,7 +896,7 @@ type EveryOptions struct {
 }
 ```
 
-EveryOptions configures [`Every`](#every). The zero value is valid: the first call is one interval after the app started serving.
+EveryOptions configures [`Every`](#jobevery). The zero value is valid: the first call is one interval after the app started serving.
 
 `AtStart`, when true, makes the first call of `fn` right after the Task started, on the Task's own goroutine and before the first interval has passed: warm a cache, or reconcile what a crash left behind. The call does not delay the start, because the Task starts first and the app accepts connections while `fn` runs. It is the same call as every other one: the app's clock, logger and `ctx`, serial with the interval calls, an error logged at Warn and a panic recovered, and stopping cancels its `ctx` and waits for it. The intervals count from the start, so when the call at start takes longer than `interval` the ticks it missed are dropped and logged as for any call. False is no call at start.
 
@@ -904,7 +904,7 @@ EveryOptions configures [`Every`](#every). The zero value is valid: the first ca
 
 ```go
 func registerWarmup(app *bites.App, cache *Cache) {
-	app.Manage(bites.Every("warm-cache", 10*time.Minute, cache.Refresh, bites.EveryOptions{AtStart: true}))
+	app.Manage(job.Every("warm-cache", 10*time.Minute, cache.Refresh, job.EveryOptions{AtStart: true}))
 }
 
 type Cache struct{}
@@ -914,25 +914,25 @@ func (*Cache) Refresh(context.Context) error { return nil }
 
 Guide: [deploying](../guide/deploying.md#periodic-work-and-a-background-worker), [testing](../guide/testing.md#testing-a-component). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
 
-### `Cron`
+### `job.Cron`
 
 ```go
 func Cron(name, spec string, fn func(ctx context.Context) error) Task
 ```
 
-Cron returns a [`Task`](#task) that calls `fn` at the times a cron expression names, read in the time zone the spec starts with, for the life of the app, on the app's clock (`Options.Clock`, `bitetest.NewClock`), so a test moves time instead of waiting. Give the result to [`App.Manage`](#appmanage).
+Cron returns a [`Task`](#jobtask) that calls `fn` at the times a cron expression names, read in the time zone the spec starts with, for the life of the app, on the app's clock (`Options.Clock`, `bitetest.NewClock`), so a test moves time instead of waiting. Give the result to [`App.Manage`](#appmanage).
 
-`spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 30 2 * * *"` (`TZ=` is read too): an IANA name or `UTC`, read with `time.LoadLocation`, so a binary on an image with no zoneinfo imports `time/tzdata` (a blank import in the main package) or is built with `-tags timetzdata`. The zone is required, because a schedule read in the machine's zone is a different schedule on another machine: a spec with no zone, an empty one, `CRON_TZ=Local` and a name that does not load are refused, and each message shows the spec to write. After the zone come the five fields of cron, minute hour day-of-month month day-of-week, or one of the shortcuts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly`. A field is `*`, a number, a range `a-b`, a list `a,b,c` of those, or `*` or a range with a step (`*/15`, `10-40/10`); months and days of the week may be three-letter names (`jan`, `mon`) and `0` and `7` are both Sunday. When both the day of month and the day of week name days (neither starts with `*`), a day matches either, as in Vixie cron; when one is `*` the day must match both. There are no seconds and no `?`, `L`, `W` or `#`, and no `@every`: an interval is [`Every`](#every).
+`spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 30 2 * * *"` (`TZ=` is read too): an IANA name or `UTC`, read with `time.LoadLocation`, so a binary on an image with no zoneinfo imports `time/tzdata` (a blank import in the main package) or is built with `-tags timetzdata`. The zone is required, because a schedule read in the machine's zone is a different schedule on another machine: a spec with no zone, an empty one, `CRON_TZ=Local` and a name that does not load are refused, and each message shows the spec to write. After the zone come the five fields of cron, minute hour day-of-month month day-of-week, or one of the shortcuts `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly`. A field is `*`, a number, a range `a-b`, a list `a,b,c` of those, or `*` or a range with a step (`*/15`, `10-40/10`); months and days of the week may be three-letter names (`jan`, `mon`) and `0` and `7` are both Sunday. When both the day of month and the day of week name days (neither starts with `*`), a day matches either, as in Vixie cron; when one is `*` the day must match both. There are no seconds and no `?`, `L`, `W` or `#`, and no `@every`: an interval is [`Every`](#jobevery).
 
 A spec that names hours is a time of day and runs once on each calendar day, through the nights the zone's offset changes: a time that does not exist when the clocks go forward runs once, at the first instant after the gap (`30 2 * * *` on the day 02:00 becomes 03:00 runs at 03:00), and a time that occurs twice when they go back runs once, at its first occurrence. A spec that has every hour set (`@hourly`, `*/15 * * * *`) follows the clock instead: a time that does not exist is not run, and one that occurs twice runs twice.
 
 There is no run at start: the first occurrence is the first time after the app started serving, and `bites: job scheduled` at Info says when, in the zone, with `job`, `spec`, `zone` and `next`. Runs are serial. An occurrence that comes due while the last run is still going is skipped and logged at Warn when it comes due (`bites: job skipped: its last run is still going`, with `job`, `due` and `dropped`), never queued. A run starts at its due time or within a minute after it; an occurrence whose timer fired later than that (a suspended machine, a stopped container, a clock stepped forward) is skipped and logged at Warn (`bites: job skipped: its time passed while the clock jumped or the process was paused`, with `late`, `grace` and `dropped`), and the times after a pause are never made up in a burst. A clock set back never repeats an occurrence that was run: the job logs `bites: the clock went back before a job's time, it waits for the clock to reach it` and waits.
 
-The job runs on every instance of the application that registers it: there is no lock. A schedule that must run once across instances is a [`pg/jobs.Kind.Cron`](./pgjobs.md#pgjobskindcron), and any other job is made safe to run twice, keyed on [`ScheduledAt`](#scheduledat).
+The job runs on every instance of the application that registers it: there is no lock. A schedule that must run once across instances is a [`pg/jobs.Kind.Cron`](./pgjobs.md#pgjobskindcron), and any other job is made safe to run twice, keyed on [`ScheduledAt`](#jobscheduledat).
 
-An error from `fn` is logged at Warn (`bites: job failed, trying again at its next time`, with `job`, `due` and `err`) and a panic is recovered and logged at Error with its stack, and the schedule goes on. `fn`'s `ctx` is the Task's life with [`ScheduledAt`](#scheduledat); stopping cancels it and waits for a run in progress, bounded as every Component function is.
+An error from `fn` is logged at Warn (`bites: job failed, trying again at its next time`, with `job`, `due` and `err`) and a panic is recovered and logged at Error with its stack, and the schedule goes on. `fn`'s `ctx` is the Task's life with [`ScheduledAt`](#jobscheduledat); stopping cancels it and waits for a run in progress, bounded as every Component function is.
 
-It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn`, for a spec with no time zone, an empty zone, `Local` or a zone that does not load, for a `spec` that is not a schedule (the message quotes the spec, names the field and says what to write: `bites.Cron("report"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`) or never matches a date (the 31st of February).
+It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn`, for a spec with no time zone, an empty zone, `Local` or a zone that does not load, for a `spec` that is not a schedule (the message quotes the spec, names the field and says what to write: `job.Cron("report"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`) or never matches a date (the 31st of February).
 
 Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
@@ -940,8 +940,8 @@ Allocations: none on the request path ([ADR 0003](../adr/0003-the-trade-budget.m
 
 ```go
 func registerReport(app *bites.App) {
-	app.Manage(bites.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
-		bites.Logger(ctx).Info("building the report", "for", bites.ScheduledAt(ctx))
+	app.Manage(job.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
+		bites.Logger(ctx).Info("building the report", "for", job.ScheduledAt(ctx))
 		return nil
 	}))
 }
@@ -949,13 +949,13 @@ func registerReport(app *bites.App) {
 
 Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md).
 
-### `ScheduledAt`
+### `job.ScheduledAt`
 
 ```go
 func ScheduledAt(ctx context.Context) time.Time
 ```
 
-ScheduledAt is the time a [`Cron`](#cron) run was due, the occurrence the run belongs to, or the zero time when `ctx` is not the `ctx` of a Cron job. It is the schedule's time and not the clock's: a run that starts a few milliseconds late, or a minute late at most, has the `ScheduledAt` its due time says. It is in UTC; call `In` for the job's zone. It is the value to key an idempotent write on, which is how a job is made safe to run twice.
+ScheduledAt is the time a [`Cron`](#jobcron) run was due, the occurrence the run belongs to, or the zero time when `ctx` is not the `ctx` of a Cron job. It is the schedule's time and not the clock's: a run that starts a few milliseconds late, or a minute late at most, has the `ScheduledAt` its due time says. It is in UTC; call `In` for the job's zone. It is the value to key an idempotent write on, which is how a job is made safe to run twice.
 
 Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md).
 

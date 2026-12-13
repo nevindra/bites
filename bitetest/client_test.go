@@ -10,6 +10,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/session"
 )
 
 // login is what the test app's session keeps.
@@ -76,11 +77,11 @@ func (m *memStore) count() int {
 }
 
 type signIn struct {
-	Session bites.Session[login]
+	Session session.Session[login]
 	Body    struct{ ID int64 }
 }
 
-type signOut struct{ Session bites.Session[login] }
+type signOut struct{ Session session.Session[login] }
 
 type admin struct{ W who }
 
@@ -88,9 +89,9 @@ type echo struct{ Body []byte }
 
 // clientApp is an app with a session, a user the session names, a policy that needs the user, and
 // routes that set cookies and redirect.
-func clientApp(clk bites.Clock, key byte, store bites.SessionStore) (*bites.App, *bites.Sessions[login]) {
+func clientApp(clk bites.Clock, key byte, store session.SessionStore) (*bites.App, *session.Sessions[login]) {
 	app := bites.New(bites.Options{Clock: clk})
-	sessions := bites.NewSessions[login](app, bites.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{key}, 32))}, Store: store, MaxAge: time.Hour})
+	sessions := session.NewSessions[login](app, session.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{key}, 32))}, Store: store, MaxAge: time.Hour})
 	app.Provide(func(_ context.Context, l login) (who, error) { return who{ID: l.UserID}, nil })
 	app.Provide(func(_ context.Context, req bites.Request) (seen, error) {
 		return seen{Cookie: req.Header("Cookie")}, nil
@@ -282,7 +283,7 @@ func TestActingAsWithNoSessionsFailsTheTestSayingWhatToGive(t *testing.T) {
 		bitetest.ActingAs[login](srv, nil, login{})
 	}()
 	<-done
-	if !strings.Contains(tb.msg, "sessions is nil: give the *bites.Sessions the app loads") {
+	if !strings.Contains(tb.msg, "sessions is nil: give the *session.Sessions the app loads") {
 		t.Fatalf("the failure was %q", tb.msg)
 	}
 }

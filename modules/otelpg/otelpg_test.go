@@ -23,6 +23,7 @@ import (
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/jobs"
 	"github.com/nevindra/bites/modules/pg/pgtest"
+	"github.com/nevindra/bites/observe"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -140,7 +141,7 @@ func TestAStatementOfARequestIsAClientSpanChildOfTheServerSpanStartingWhenTheSta
 	if db.Parent().SpanID() != server.SpanContext().SpanID() || db.SpanContext().TraceID().String() != callerTrace {
 		t.Errorf("the statement's span is not the server span's child in the caller's trace: parent %v, server %v", db.Parent(), server.SpanContext())
 	}
-	if want := "SELECT otelpg_test.go:41 pg.NewQuery[int64]"; db.Name() != want {
+	if want := "SELECT otelpg_test.go:42 pg.NewQuery[int64]"; db.Name() != want {
 		t.Errorf("name %q, want %q", db.Name(), want)
 	}
 	if got := db.EndTime().Sub(db.StartTime()); got != time.Duration(took.Load()) || got < 30*time.Millisecond {
@@ -150,7 +151,7 @@ func TestAStatementOfARequestIsAClientSpanChildOfTheServerSpanStartingWhenTheSta
 		t.Errorf("the statement's span [%v, %v] is not inside the request's [%v, %v]", db.StartTime(), db.EndTime(), server.StartTime(), server.EndTime())
 	}
 	a := attrs(db)
-	if a["db.system.name"].AsString() != "postgresql" || a["db.operation.name"].AsString() != "SELECT" || a["db.response.returned_rows"].AsInt64() != 1 || a["bites.pg.where"].AsString() != "otelpg_test.go:41 pg.NewQuery[int64]" {
+	if a["db.system.name"].AsString() != "postgresql" || a["db.operation.name"].AsString() != "SELECT" || a["db.response.returned_rows"].AsInt64() != 1 || a["bites.pg.where"].AsString() != "otelpg_test.go:42 pg.NewQuery[int64]" {
 		t.Errorf("attributes %v", a)
 	}
 	if db.Status().Code == codes.Error {
@@ -195,7 +196,7 @@ func TestThePoolsSlowStatementLogIsStillWrittenBesideTheSpans(t *testing.T) {
 	mu.Lock()
 	out := buf.String()
 	mu.Unlock()
-	if !strings.Contains(out, "pg: slow statement") || !strings.Contains(out, "otelpg_test.go:41") {
+	if !strings.Contains(out, "pg: slow statement") || !strings.Contains(out, "otelpg_test.go:42") {
 		t.Errorf("the slow statement was not logged with the span Observer installed:\n%s", out)
 	}
 }
@@ -232,7 +233,7 @@ type jobWorld struct {
 	q    *jobs.Queue
 	db   pg.DB
 	kind *jobs.Kind[mail]
-	seen chan bites.Trace
+	seen chan observe.Trace
 }
 
 type mail struct {
@@ -245,11 +246,11 @@ func newJobWorld(t *testing.T, handle func(ctx context.Context, db pg.DB) error)
 	cfg := otelpg.Config{TracerProvider: tp}
 	pool := pgtest.Open(t)
 	db := pg.Observe(pool, otelpg.Statements(cfg))
-	w := &jobWorld{rec: rec, db: db, seen: make(chan bites.Trace, 4)}
+	w := &jobWorld{rec: rec, db: db, seen: make(chan observe.Trace, 4)}
 	w.q = jobs.NewWith(db, jobs.Options{Table: "t_otelpg_jobs", Log: quiet(), Observers: []jobs.Observer{otelpg.Jobs(cfg)}})
 	pgtest.Migrate(t, pool, w.q.Migrations())
 	w.kind = w.q.Kind("send-mail", func(ctx context.Context, job jobs.Job[mail]) error {
-		tr, _ := bites.TraceFrom(ctx)
+		tr, _ := observe.TraceFrom(ctx)
 		w.seen <- tr
 		return handle(ctx, db)
 	})
@@ -296,10 +297,10 @@ func TestAJobEnqueuedInARequestRunsAsTheChildOfTheRequestsSpanLinkedToItAndItsSt
 	}
 	noSecret(t, job)
 	tr := <-w.seen
-	if tr.Span != bites.SpanID(job.SpanContext().SpanID()) || tr.Parent != bites.SpanID(server.SpanContext().SpanID()) {
-		t.Errorf("bites.TraceFrom in the handler is %+v, want the job's span %v with the request's as Parent", tr, job.SpanContext().SpanID())
+	if tr.Span != observe.SpanID(job.SpanContext().SpanID()) || tr.Parent != observe.SpanID(server.SpanContext().SpanID()) {
+		t.Errorf("observe.TraceFrom in the handler is %+v, want the job's span %v with the request's as Parent", tr, job.SpanContext().SpanID())
 	}
-	stmt := waitFor(t, w.rec, trace.SpanKindClient, "SELECT otelpg_test.go:41")
+	stmt := waitFor(t, w.rec, trace.SpanKindClient, "SELECT otelpg_test.go:42")
 	if stmt.Parent().SpanID() != job.SpanContext().SpanID() {
 		t.Errorf("the handler's statement is not the job span's child: %v", stmt.Parent())
 	}
@@ -315,8 +316,8 @@ func TestAJobEnqueuedOutsideAnySpanIsTheRootOfATraceOfItsOwn(t *testing.T) {
 	if job.Parent().IsValid() || len(job.Links()) != 0 {
 		t.Errorf("parent %v links %v, want a root with no link", job.Parent(), job.Links())
 	}
-	if tr := <-w.seen; tr.Span != bites.SpanID(job.SpanContext().SpanID()) || tr.Parent != (bites.SpanID{}) {
-		t.Errorf("bites.TraceFrom in the handler is %+v, want the job's span with no Parent", tr)
+	if tr := <-w.seen; tr.Span != observe.SpanID(job.SpanContext().SpanID()) || tr.Parent != (observe.SpanID{}) {
+		t.Errorf("observe.TraceFrom in the handler is %+v, want the job's span with no Parent", tr)
 	}
 }
 
@@ -365,10 +366,10 @@ func TestALostJobIsAnEventAndNotAnError(t *testing.T) {
 
 func TestANoOpProviderLeavesTheAttemptsTraceAsPgjobsGaveIt(t *testing.T) {
 	ob := otelpg.Jobs(otelpg.Config{TracerProvider: noop.NewTracerProvider()})
-	given := bites.Trace{ID: bites.TraceID{1}, Span: bites.SpanID{2}, Parent: bites.SpanID{3}, Flags: 1}
-	ctx := bites.ContextWithTrace(context.Background(), given)
-	r := jobs.Record{Kind: "k", Trace: bites.Trace{ID: given.ID, Parent: given.Parent, Flags: 1}}
-	got, _ := bites.TraceFrom(ob.Start(ctx, r))
+	given := observe.Trace{ID: observe.TraceID{1}, Span: observe.SpanID{2}, Parent: observe.SpanID{3}, Flags: 1}
+	ctx := observe.ContextWithTrace(context.Background(), given)
+	r := jobs.Record{Kind: "k", Trace: observe.Trace{ID: given.ID, Parent: given.Parent, Flags: 1}}
+	got, _ := observe.TraceFrom(ob.Start(ctx, r))
 	if got != given {
 		t.Errorf("TraceFrom is %+v, want %+v", got, given)
 	}
@@ -396,7 +397,7 @@ func TestTheAllocationsOfAStatementSpanAndAJobSpanAreMeasured(t *testing.T) {
 	_, sampled := recorder()
 	dropped := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
 	e := pg.Event{Where: "users.go:12 pg.NewQuery[app.User]", Verb: "SELECT", Duration: time.Millisecond, Rows: 1}
-	r := jobs.Record{Kind: "send-mail", Queue: "default", Attempt: 1, MaxAttempts: 20, Trace: bites.Trace{ID: bites.TraceID{1}, Parent: bites.SpanID{2}, Flags: 1}}
+	r := jobs.Record{Kind: "send-mail", Queue: "default", Attempt: 1, MaxAttempts: 20, Trace: observe.Trace{ID: observe.TraceID{1}, Parent: observe.SpanID{2}, Flags: 1}}
 	for _, c := range []struct {
 		name      string
 		tp        trace.TracerProvider

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/middleware"
 )
 
 // The axes a Rate spends (ADR 0055, ADR 0003): none beyond the two allocations of a typed JSON
@@ -40,11 +41,11 @@ func TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain(t *testing.T) 
 	}{
 		{"a Rate on the route", func(a *bites.App, l *Rate) { a.Public().Post("/users/{id}", budgetHandler, bites.Use(l)) }, nil},
 		{"RequestID on the app and a Rate on the route", func(a *bites.App, l *Rate) {
-			a.Use(bites.RequestID())
+			a.Use(middleware.RequestID())
 			a.Public().Post("/users/{id}", budgetHandler, bites.Use(l))
 		}, nil},
 		{"RequestID on the app and two Rates on the route", func(a *bites.App, l *Rate) {
-			a.Use(bites.RequestID())
+			a.Use(middleware.RequestID())
 			a.Public().Post("/users/{id}", budgetHandler, bites.Use(l, unreached("second")))
 		}, nil},
 		{"a Rate on the route of an app with an Observer, behind a pass-through app middleware", func(a *bites.App, l *Rate) {
@@ -52,7 +53,7 @@ func TestRequestIDAndARateKeepTheirRoomOnEveryPathThroughTheChain(t *testing.T) 
 			a.Public().Post("/users/{id}", budgetHandler, bites.Use(l))
 		}, []func(*bites.Options){func(o *bites.Options) { o.Observers = []bites.Observer{&noopObserver{}} }}},
 		{"RequestID and a Rate on the app, each wrapped in a function with Wrap", func(a *bites.App, l *Rate) {
-			id := bites.RequestID()
+			id := middleware.RequestID()
 			a.Use(bites.Wrap(id, func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 				return id.Serve(ctx, req, next)
 			}),
@@ -117,7 +118,7 @@ func TestTheWholeSecurityStackOnATypedPOSTStillAllocatesTwice(t *testing.T) {
 		o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}}
 	}}
 	c := memRigWith(t, opts, func(a *bites.App) {
-		a.Use(bites.RequestID(), bites.SecurityHeaders(), unreached("default"), bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
+		a.Use(middleware.RequestID(), middleware.SecurityHeaders(), unreached("default"), middleware.CSRF(middleware.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 		a.Provide(func(_ context.Context, tok bites.BearerCredential) (budgetUser, error) {
 			return budgetUser{ID: "ada"}, nil
 		})

@@ -47,6 +47,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/idempotency"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
 )
@@ -338,7 +339,7 @@ func (s *Store) Run(ctx context.Context) error {
 		s.running = false
 		s.mu.Unlock()
 	}()
-	return bites.Every(s.Name(), s.opt.SweepEvery, func(ctx context.Context) error {
+	return job.Every(s.Name(), s.opt.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)

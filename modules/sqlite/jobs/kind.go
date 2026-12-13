@@ -14,6 +14,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/observe"
 )
 
 // Job is one job of a kind as its handler gets it: its arguments decoded into T and where it stands.
@@ -436,7 +437,7 @@ func (c *Queue) enqueue(ctx context.Context, db sqlite.DB, k *kind, args []byte,
 	if o.LimitKey != "" {
 		limitKey = bites.Some(o.LimitKey)
 	}
-	if t, ok := bites.TraceFrom(ctx); ok {
+	if t, ok := observe.TraceFrom(ctx); ok {
 		trace = bites.Some(t.Traceparent())
 	}
 	due := !runAt.After(now)

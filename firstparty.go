@@ -5,13 +5,10 @@ import (
 	"strings"
 )
 
-// The four first-party middleware of ADR 0032 (CORS, RequestID, AccessLog, Timeout) live in the
-// root package: each reaches the app's logger and clock and the request's slab through the
-// Request it is given, which only this package can do without widening the public API (ADR
-// 0022). CORS, RequestID and Timeout are plain Middleware values; nothing about them is special
-// to the chain. AccessLog is an Observer since milestone 3 (ADR 0051). A first-party middleware
-// that stands alone lives in a package of its own (bites/idempotency) and reaches the same
-// things through internal/mwhook (mwhook.go).
+// The first-party middleware of ADR 0032 are in packages of their own (CORS and RequestID in
+// bites/middleware, AccessLog in bites/observe, ADR 0124); Timeout is a route option of this one.
+// A package of this module reaches the app's logger, clock and the request's slab through
+// internal/mwhook and internal/corehook, without widening the public API (ADR 0022).
 
 // refuseMiddleware panics with a RegistrationError for a first-party middleware that was given a
 // configuration that cannot work (ADR 0007). fn is the constructor ("CORS"), and the message

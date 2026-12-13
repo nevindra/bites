@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/observe"
 )
 
 // levelHandler enables the levels from min up and records what it was asked and what it handled.
@@ -31,7 +31,7 @@ func tracedCall(cause error) *call {
 		begin:  time.Now(),
 		peer:   netip.MustParseAddrPort("203.0.113.7:50051"),
 		reqID:  "req-1",
-		trace:  bites.Trace{ID: [16]byte{1}, Span: [8]byte{2}},
+		trace:  observe.Trace{ID: [16]byte{1}, Span: [8]byte{2}},
 		traced: true,
 		policy: "Authenticated",
 		cause:  cause,

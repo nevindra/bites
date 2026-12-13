@@ -125,7 +125,7 @@ The limits are on by default. `New` refuses a negative one.
 
 Each call is one record, `grpc`, through the app's logger. It has `method`, `code`, `duration` and `peer`. It has `request_id`, `trace_id` and `span_id` when the caller sent `x-request-id` and `traceparent`.
 
-In the method, `bites.Logger(ctx)`, `bites.Now(ctx)` and `bites.TraceFrom(ctx)` work as in an HTTP handler. An outgoing call with `bites/httpclient` carries the trace on.
+In the method, `bites.Logger(ctx)`, `bites.Now(ctx)` and `observe.TraceFrom(ctx)` work as in an HTTP handler. An outgoing call with `bites/httpclient` carries the trace on.
 
 For metrics and spans, give otelgrpc's handler:
 

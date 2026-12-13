@@ -16,9 +16,11 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/modules/sqlite"
 	"github.com/nevindra/bites/modules/sqlite/session"
 	"github.com/nevindra/bites/modules/sqlite/sqlitetest"
+	coresession "github.com/nevindra/bites/session"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -479,19 +481,19 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	st, pool := newStore(t, session.Options{})
 	app := bites.New(bites.Options{Logger: quiet})
 
-	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
+	logins := coresession.NewSessions[Login](app, coresession.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
 	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
-		S    bites.Session[Login]
+		S    coresession.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
 		in.S.Set(Login{UserID: in.User})
 		return bites.NoContent{}, nil
 	})
-	app.Public().Post("/logout", func(_ context.Context, in struct{ S bites.Session[Login] }) (bites.NoContent, error) {
+	app.Public().Post("/logout", func(_ context.Context, in struct{ S coresession.Session[Login] }) (bites.NoContent, error) {
 		in.S.Clear()
 		return bites.NoContent{}, nil
 	})
-	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+	app.Public().Get("/me", func(_ context.Context, in struct{ S coresession.Session[Login] }) (string, error) {
 		if v, ok := in.S.Get(); ok {
 			return v.UserID, nil
 		}
@@ -542,11 +544,11 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 }
 
 func TestTheStoreKeepsTheContractOfEverySessionStoreAndOwnerSessionStore(t *testing.T) {
-	newOwned := func(t *testing.T) bites.OwnerSessionStore {
+	newOwned := func(t *testing.T) coresession.OwnerSessionStore {
 		st, _ := newStore(t, session.Options{})
 		return st
 	}
-	bitetest.TestSessionStore(t, func(t *testing.T) bites.SessionStore { return newOwned(t) })
+	bitetest.TestSessionStore(t, func(t *testing.T) coresession.SessionStore { return newOwned(t) })
 	bitetest.TestOwnerSessionStore(t, newOwned)
 }
 
@@ -557,7 +559,7 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: clk, Logger: quiet})
-	app.Manage(bites.Worker("clock", func(c context.Context) error { got <- c; <-c.Done(); return nil }))
+	app.Manage(job.Worker("clock", func(c context.Context) error { got <- c; <-c.Done(); return nil }))
 	bitetest.New(t, app)
 	select {
 	case c := <-got:
@@ -723,16 +725,16 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 	st, pool := newStore(t, session.Options{})
 	app := bites.New(bites.Options{Logger: quiet})
 
-	bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
+	coresession.NewSessions[Login](app, coresession.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
 	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
-		S    bites.Session[Login]
+		S    coresession.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
 		in.S.Set(Login{UserID: in.User})
 		return bites.NoContent{}, nil
 	})
 	app.Public().Post("/password/{outcome}", func(ctx context.Context, in struct {
-		S       bites.Session[Login]
+		S       coresession.Session[Login]
 		Outcome string `path:"outcome"`
 	}) (bites.NoContent, error) {
 		login, _ := in.S.Get()
@@ -756,7 +758,7 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 		in.S.Set(login)
 		return bites.NoContent{}, nil
 	})
-	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+	app.Public().Get("/me", func(_ context.Context, in struct{ S coresession.Session[Login] }) (string, error) {
 		if v, ok := in.S.Get(); ok {
 			return v.UserID, nil
 		}

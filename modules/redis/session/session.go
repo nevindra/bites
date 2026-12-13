@@ -1,4 +1,4 @@
-// Package session is a bites.OwnerSessionStore over Redis or Valkey: an application that runs
+// Package session is a session.OwnerSessionStore over Redis or Valkey: an application that runs
 // Redis keeps its sessions there, and ends every session of a User with Sessions.RevokeOwner,
 // without writing a store of its own (ADR 0093, ADR 0056).
 //
@@ -26,7 +26,7 @@
 //	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 //	store := session.New(client)
 //	app.Manage(store)
-//	carts := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+//	carts := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 package session
 
 import (
@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/session"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -58,7 +59,7 @@ const batch = 500
 const touchTries = 3
 
 var (
-	_ bites.OwnerSessionStore = (*Store)(nil)
+	_ session.OwnerSessionStore = (*Store)(nil)
 )
 
 // Options are the settings of NewWith. The zero Options is New's: the default prefix.
@@ -70,7 +71,7 @@ type Options struct {
 	Prefix string
 }
 
-// Store implements bites.OwnerSessionStore over Redis or Valkey. Make one with New; the zero value
+// Store implements session.OwnerSessionStore over Redis or Valkey. Make one with New; the zero value
 // is not usable. It is safe for concurrent use, and any number of instances may share a Redis.
 type Store struct {
 	client redis.UniversalClient
@@ -282,7 +283,7 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 // It is one script, which Redis runs without running another, so the framework's Set from a loaded
 // session needs no Load of the old id after the save: a DeleteOwner or Delete of old before it is
 // seen and nothing is written, and one after it finds id in the owner's set. It is what makes the
-// Store a bites.RenewSessionStore.
+// Store a session.RenewSessionStore.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
 	now := bites.Now(ctx)
 	h, oh := hash(id), ""

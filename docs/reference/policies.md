@@ -4,7 +4,7 @@
 
 **Guide:** [policies](../guide/policies.md) · **Design:** [security](../design/security.md)
 
-Every route states its policy by the Router it is added to ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): a typed route, a `WebSocket` route, a `Static` route, a route of `stdhttp.Handle` or `docsui.Mount`, and the routes of [`Router.OpenAPI`](./openapi.md#routeropenapi) and [`Router.ServeMetrics`](./observability.md#routerservemetrics). A Router comes only from `app.Public()` or `app.Require(policy)`, and the app has no route method of its own, so a route that states neither does not compile, and there is no switch that turns the check off. The health paths of `Options.Health` are not routes and are exempt.
+Every route states its policy by the Router it is added to ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): a typed route, a `WebSocket` route, a `Static` route, a route of `stdhttp.Handle` or `docsui.Mount`, and the routes of [`Router.OpenAPI`](./openapi.md#routeropenapi) and [`observe.ServeMetrics`](./observability.md#observeservemetrics). A Router comes only from `app.Public()` or `app.Require(policy)`, and the app has no route method of its own, so a route that states neither does not compile, and there is no switch that turns the check off. The health paths of `Options.Health` are not routes and are exempt.
 
 A policy has the shape `func(ctx context.Context, d D) error`, a [Provider](./providers.md) that returns no value:
 
@@ -61,14 +61,14 @@ What Registration refuses, as rows of the refusal table (the label is the route,
 | a zero `Policy` given to `Require` | `Require: policy 1 is the zero Policy, which checks nothing: make one with bites.Allow, or use app.Public() if anyone may call the routes` (`policy 2` for the second) |
 | a nil policy function | `Allow: the policy is nil: give the function that decides who may call the route, or use app.Public() if anyone may` |
 | a route on a nil `*Router` | `Router.Get: the Router is nil: get one from app.Public() or app.Require(policy)` |
-| an option `OpenAPI` or `ServeMetrics` have no use for | `OpenAPI /openapi.json: an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented) is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Use and UseEach` |
+| an option `OpenAPI` or `observe.ServeMetrics` have no use for | `OpenAPI /openapi.json: an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented) is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Use and UseEach` |
 | a dependency no Provider covers | `GET /x: Policy (at file.go:N) needs User, and no Provider of User covers this route; provide it with app.Provide, or, if it is a bundle of dependencies, write it as an unnamed struct in the parameter of the function (an unnamed struct is a bundle, a named type is one dependency)` |
 | a `path` tag, or a `Body` or `Form` section | `Allow: the dependency ID has a path tag, which a policy cannot read: it decides from a type a Provider made (an Org read with path:"org" on a Router whose prefix has {org}), so ask for that type; the body is the Input's, decoded after the policy has run` |
 | a `query` field where a browser sends headers | `GET /x: Empty: Policy (at file.go:N) reads T from the query, which a policy may do only on a route a browser opens without headers of its own, a WebSocket route or one that answers Events: elsewhere send the value in a header, or ask for it in the Input` |
 | dependencies that are a type no Provider provides, or unexported | `Allow: the policy's dependencies are int, which no Provider provides: ask for a provided type (a named type), Request, a credential type, or an unnamed struct of them, or struct{} when it needs none`; `Allow: the dependency user is unexported, so nothing can fill it` |
 | an `APIKey` with an empty key, a header that is not a token, or `Authorization` | `APIKey: the key is empty, which would be a key anyone can send (an unset setting): give the Secret the application keeps outside its source` |
 | a `BearerToken` with an empty token | `BearerToken: the token is empty, which would be a token anyone can send (an unset setting): give the Secret the application keeps outside its source` |
-| a `SignedURL` with a nil Signer or one with no key | `SignedURL: the Signer has no key: make one with bites.NewSigner(key) and give it here` |
+| a `SignedURL` with a nil Signer or one with no key | `SignedURL: the Signer has no key: make one with seal.NewSigner(key) and give it here` |
 | two `SignedURL` of different Signers on one route | `GET /x: SignedURL: a route is checked by one Signer, and another SignedURL (a Router above may have given one) names a different one: keep one, and give its Signer the old key as a second key to rotate` |
 | an `AnyOf` of one policy, with the zero Policy, of two that read one credential or of two Signers | `AnyOf: it chooses among two policies or more, and one is given: give a single policy to Require directly` |
 | more than 16 steps | `GET /x: Empty needs 0 Providers and has 17 policies, 17 steps in all; a route runs at most 16 Providers and policies together: join policies that always go together into one function` |
@@ -85,7 +85,7 @@ type Policy struct {
 }
 ```
 
-A Policy is a check a route runs before its Input is decoded: a nil error allows the request, an error is the answer. It is given to [`App.Require`](#apprequire) or [`Router.Require`](#routerrequire), which is the only way a route gets one. Make one with [`Allow`](#allow), [`Authenticated`](#authenticated), [`APIKey`](#apikey), [`BearerToken`](#bearertoken), [`SignedURL`](#signedurl) or [`AnyOf`](#anyof); the zero Policy is refused by `Require`, naming its position.
+A Policy is a check a route runs before its Input is decoded: a nil error allows the request, an error is the answer. It is given to [`App.Require`](#apprequire) or [`Router.Require`](#routerrequire), which is the only way a route gets one. Make one with [`Allow`](#allow), [`Authenticated`](#authenticated), [`APIKey`](#apikey), [`BearerToken`](#bearertoken), [`SignedURL`](#sealsignedurl) or [`AnyOf`](#anyof); the zero Policy is refused by `Require`, naming its position.
 
 ### `Allow`
 
@@ -136,13 +136,13 @@ func BearerToken(token Secret, more ...Secret) Policy
 
 BearerToken makes the Policy that allows a request whose `Authorization` header is `Bearer token`, and answers 401 otherwise. It is for a shared secret between the app and one caller; a token that belongs to a user is a [`BearerCredential`](./providers.md#bearercredential) a Provider verifies. The token is compared in constant time, over hashes. A request with no Bearer token is a 401 that wraps `ErrNoCredential` with `WWW-Authenticate: Bearer realm="api"`; a different token is a 401 with `error="invalid_token"`; a malformed header is a 400. The API document states an http `bearer` scheme on the route. To rotate a token without downtime, give the new token and the old one, `BearerToken(next, previous)`. It panics when a `token` is empty.
 
-### `SignedURL`
+### `seal.SignedURL`
 
 ```go
 func SignedURL(s *Signer) Policy
 ```
 
-SignedURL makes the Policy that allows a request whose `expires` and `signature` query parameters `s` signed for its method, path and query and whose expiry has not passed ([ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)). It is checked before the Input is decoded. A request with neither parameter is a 401 that wraps `ErrNoCredential`, which is what lets `AnyOf` offer a signed link or a token on one route; a signature that is present and not good, malformed or repeated, and one whose expiry has passed, are a 403 whose message says which. The expiry is read on the app's clock (`Options.Clock`). A route behind it whose Input reads a query field called `expires` or `signature` is refused, and so is any route behind it on an app whose [`Options.Hosts`](./app.md#options) is nil, since its links reach people as absolute URLs built from the host. The API document states the two parameters as required (optional beside an `AnyOf`) with a 401 and a 403. Make the links with [`Signer.SignURL`](./security.md#signersignurl). It panics when `s` is nil or has no key.
+SignedURL makes the Policy that allows a request whose `expires` and `signature` query parameters `s` signed for its method, path and query and whose expiry has not passed ([ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md)). It is checked before the Input is decoded. A request with neither parameter is a 401 that wraps `ErrNoCredential`, which is what lets `AnyOf` offer a signed link or a token on one route; a signature that is present and not good, malformed or repeated, and one whose expiry has passed, are a 403 whose message says which. The expiry is read on the app's clock (`Options.Clock`). A route behind it whose Input reads a query field called `expires` or `signature` is refused, and so is any route behind it on an app whose [`Options.Hosts`](./app.md#options) is nil, since its links reach people as absolute URLs built from the host. The API document states the two parameters as required (optional beside an `AnyOf`) with a 401 and a 403. Make the links with [`Signer.SignURL`](./security.md#sealsignersignurl). It panics when `s` is nil or has no key.
 
 ### `AnyOf`
 
@@ -156,9 +156,9 @@ AnyOf makes the Policy that allows a request when one of its policies does, tryi
 
 ```go
 app := bites.New()
-signer := bites.NewSigner(bites.Key{1})
+signer := seal.NewSigner(bites.Key{1})
 token := bites.BearerToken(bites.NewSecret("tok"))
-app.Require(bites.AnyOf(bites.SignedURL(signer), token)).Get("/files", listUsers)
+app.Require(bites.AnyOf(seal.SignedURL(signer), token)).Get("/files", listUsers)
 ```
 
 ## Getting a Router
@@ -207,7 +207,7 @@ A module that serves another protocol on its own listener runs the app's policie
 func (a *App) Guard(p Policy, more ...Policy) Guard
 ```
 
-Guard returns a Guard that checks `p` and every policy in `more`, in order, each of which must allow, against a request that did not come through an HTTP route. The policies are the same values a Router is given, with the Providers given to the app (`App.Provide`); a Router's own Providers and middleware do not reach it, and nothing of it is in the API document. It is compiled when `App.Check` runs, which refuses, naming the line the policy was made on (`Guard: bites.SignedURL (at main.go:12) is a SignedURL, which reads the query a Guard's request does not have, so it could never allow one: ...`): a `SignedURL`; a policy or a Provider whose bundle reads a `header`, `cookie` or `query` field (read the value with `req.Header` from a `Request` dependency, or ask for a credential type); a Provider with a step after the handler (a `Session`); and a provided type no app Provider covers. A zero Policy panics, naming its position (`Guard: policy 1 is the zero Policy, which checks nothing: ...`), and so does a call after `Check`.
+Guard returns a Guard that checks `p` and every policy in `more`, in order, each of which must allow, against a request that did not come through an HTTP route. The policies are the same values a Router is given, with the Providers given to the app (`App.Provide`); a Router's own Providers and middleware do not reach it, and nothing of it is in the API document. It is compiled when `App.Check` runs, which refuses, naming the line the policy was made on (`Guard: seal.SignedURL (at main.go:12) is a SignedURL, which reads the query a Guard's request does not have, so it could never allow one: ...`): a `SignedURL`; a policy or a Provider whose bundle reads a `header`, `cookie` or `query` field (read the value with `req.Header` from a `Request` dependency, or ask for a credential type); a Provider with a step after the handler (a `Session`); and a provided type no app Provider covers. A zero Policy panics, naming its position (`Guard: policy 1 is the zero Policy, which checks nothing: ...`), and so does a call after `Check`.
 
 ### `Guard`
 
@@ -223,7 +223,7 @@ Guard is a Policy, or several, compiled at Registration to check a request that 
 func (g Guard) Check(ctx context.Context, r GuardRequest) error
 ```
 
-Check runs the Guard's policies, and the app's Providers they need, against `r`, and returns nil when every policy allows, or a `*GuardError` with the answer an HTTP route with the same policies would have given. `ctx` is what the policies and Providers receive; when it holds no app, the app's logger and clock are added, so `Logger(ctx)` and `Now(ctx)` work in them. The policies read `r` through the [`Request`](./middleware.md#request) view, as on a route: `Method`, `Path`, `Header`, `Cookie`, `Headers` and `Host` read its fields; `RemoteAddr` reads `Peer` and `ClientAddr` starts from it, reading `X-Forwarded-For` only when `Peer` is one of `Options.TrustedProxies`; `Scheme` is `https` with `TLS`; `VerifiedChains` is `r.VerifiedChains`; `RawQuery` is empty; `AddLogAttrs` and `SetRequestID` keep their values for the call and `SetTrace` does nothing. A `BearerCredential`, `BasicCredential` or `APIKeyCredential` is read from `Header` as from a request's headers. A `Request` kept past the call reads nothing of the connection, as one kept past its request. A header name that is not an HTTP token and a value with a CR, LF or NUL are a 400 `GuardError` naming it, since written into the view they would forge a line of their own. It panics for the zero Guard, before `App.Check` has run, and for a Guard `App.Check` refused: each is a program that would otherwise let every request through or none, and the message says what to change. Each call allocates the view's headers and its connection; the run it uses is the pooled one of the HTTP path, released before `Check` returns.
+Check runs the Guard's policies, and the app's Providers they need, against `r`, and returns nil when every policy allows, or a `*GuardError` with the answer an HTTP route with the same policies would have given. `ctx` is what the policies and Providers receive; when it holds no app, the app's logger and clock are added, so `Logger(ctx)` and `Now(ctx)` work in them. The policies read `r` through the [`Request`](./middleware.md#request) view, as on a route: `Method`, `Path`, `Header`, `Cookie`, `Headers` and `Host` read its fields; `RemoteAddr` reads `Peer` and `ClientAddr` starts from it, reading `X-Forwarded-For` only when `Peer` is one of `Options.TrustedProxies`; `Scheme` is `https` with `TLS`; `VerifiedChains` is `r.VerifiedChains`; `RawQuery` is empty; `AddLogAttrs` and `SetRequestID` keep their values for the call and `observe.SetTrace` does nothing. A `BearerCredential`, `BasicCredential` or `APIKeyCredential` is read from `Header` as from a request's headers. A `Request` kept past the call reads nothing of the connection, as one kept past its request. A header name that is not an HTTP token and a value with a CR, LF or NUL are a 400 `GuardError` naming it, since written into the view they would forge a line of their own. It panics for the zero Guard, before `App.Check` has run, and for a Guard `App.Check` refused: each is a program that would otherwise let every request through or none, and the message says what to change. Each call allocates the view's headers and its connection; the run it uses is the pooled one of the HTTP path, released before `Check` returns.
 
 ### `GuardRequest`
 

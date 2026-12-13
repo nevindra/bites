@@ -66,11 +66,11 @@ func (c *Clock) AfterFunc(d time.Duration, f func()) bites.Timer { return c.f.Af
 
 // Advance moves the clock forward by d and runs every function that falls due, earliest first,
 // each with Now reading its own time, before it returns. A function may set new timers, which also
-// run if they fall due within d. A job of bites.Every or bites.Cron runs on a goroutine of its own,
+// run if they fall due within d. A job of job.Every or job.Cron runs on a goroutine of its own,
 // started by its timer, so it may still be running when Advance returns: call Settle to wait for it.
 func (c *Clock) Advance(d time.Duration) { c.f.Advance(d) }
 
-// Settle waits until every run of a bites.Every or bites.Cron job that a timer of this clock
+// Settle waits until every run of a job.Every or job.Cron job that a timer of this clock
 // started has returned, so a test reads what the job did without sleeping:
 //
 //	clk.Advance(time.Hour) // the hourly sweep is due
@@ -110,7 +110,7 @@ func (c *Clock) Next() (time.Time, bool) { return c.f.Next() }
 // the same Key, and never the zero key bites refuses. It is a test's: bites keeps no secret in it, so
 // an application that gave it to a production App would sign with a key anyone can read.
 //
-//	sessions := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bitetest.Key()}})
+//	sessions := session.NewSessions[Login](app, session.SessionOptions{Keys: []bites.Key{bitetest.Key()}})
 func Key() bites.Key {
 	var k bites.Key
 	for i := range k {

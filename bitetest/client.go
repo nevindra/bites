@@ -12,6 +12,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/sessionhook"
+	"github.com/nevindra/bites/session"
 )
 
 // maxRedirects is how many redirects Request.Follow follows before the test fails.
@@ -145,13 +146,13 @@ func (c *Client) ExpectMistake(contains string) {
 // switch that lets a request in without a credential: this makes a real one. A route that reads
 // a Bearer token or an API key is acted as by sending a token the app's own code minted, with
 // WithHeader or in Request.Header.
-func ActingAs[T any](c *Client, sessions *bites.Sessions[T], value T) *Client {
+func ActingAs[T any](c *Client, sessions *session.Sessions[T], value T) *Client {
 	c.tb.Helper()
 	if !testing.Testing() {
 		panic("bitetest.ActingAs runs only inside a test binary")
 	}
 	if sessions == nil {
-		c.tb.Fatalf("bitetest.ActingAs: sessions is nil: give the *bites.Sessions the app loads, the one its Providers read")
+		c.tb.Fatalf("bitetest.ActingAs: sessions is nil: give the *session.Sessions the app loads, the one its Providers read")
 	}
 	issued, err := sessionhook.Issue(c.srv.app, sessions, value)
 	if err != nil {

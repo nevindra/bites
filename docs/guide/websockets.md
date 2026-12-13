@@ -564,7 +564,7 @@ app = bites.New(bites.Options{Origins: []string{"https://app.example.com"}})
 app.Public().WebSocket("/chat", (&Chat{}).Join, bites.AllowOrigins("https://app.example.com", "http://localhost:5173"))
 ```
 
-- [`Options.Origins`](../reference/websocket.md#optionsorigins) sets the app's list, the origins of your own pages. [`CSRF`](../reference/security.md#csrfoptions) with no `Origins` takes the same list, so a page with forms and sockets is named once. See the [security guide](./security.md#refusing-cross-site-forgeries).
+- [`Options.Origins`](../reference/websocket.md#optionsorigins) sets the app's list, the origins of your own pages. [`CSRF`](../reference/security.md#middlewarecsrfoptions) with no `Origins` takes the same list, so a page with forms and sockets is named once. See the [security guide](./security.md#refusing-cross-site-forgeries).
 - [`AllowOrigins`](../reference/websocket.md#alloworigins) sets a route's or a group's list and narrows the app's. When the app has a list, an origin outside it panics at Registration (`WebSocket /chat: AllowOrigins("https://other.example") is not in the app's list ...`). To give one route an origin of its own, add it to the app's list, or give the app no list and list origins per route.
 - The request's own host matches when the Origin's scheme is the connection's: `https` over the app's TLS, or what a trusted proxy's `X-Forwarded-Proto` says. With neither, the scheme is not compared.
 - Each entry is a full origin, `scheme://host[:port]`, compared exactly after lower-casing.
@@ -640,10 +640,10 @@ func (l Login) SessionOwner() string { return strconv.FormatInt(l.UserID, 10) }
 
 type Feed struct {
 	sockets  *realtime.SocketOwners
-	sessions *bites.Sessions[Login]
+	sessions *session.Sessions[Login]
 }
 
-func NewFeed(b realtime.Broker, sessions *bites.Sessions[Login]) *Feed {
+func NewFeed(b realtime.Broker, sessions *session.Sessions[Login]) *Feed {
 	return &Feed{sockets: realtime.NewSocketOwners("signout", b, realtime.SocketOwnersOptions{}), sessions: sessions}
 }
 
@@ -662,7 +662,7 @@ Give the `SocketOwners` to the sessions, and `RevokeOwner` closes the owner's so
 
 ```go
 sockets := realtime.NewSocketOwners("signout", broker, realtime.SocketOwnersOptions{})
-logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store, Sockets: sockets})
+logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store, Sockets: sockets})
 ```
 
 Without `Sockets`, call `sockets.Close(owner, bites.CloseUnauthorized, "signed out")` after `RevokeOwner`. A single sign-out (`Clear`) closes none: a socket is held by owner, not by session.

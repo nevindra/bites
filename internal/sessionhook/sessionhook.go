@@ -4,7 +4,7 @@
 // itself loads, whose keys are what seal the cookie.
 package sessionhook
 
-// Issue makes the session cookie that sessions (a *bites.Sessions[T]) would give a browser
+// Issue makes the session cookie that sessions (a *session.Sessions[T]) would give a browser
 // after a sign-in that Set value (a T), by the same save the application's handlers cause with
 // Session.Set, on the clock of app (a *bites.App). It returns a bites.SetCookie, as any, because
 // this package cannot import bites. It is an error when value is not a T, or when the save fails

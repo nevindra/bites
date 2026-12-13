@@ -13,8 +13,8 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/observe"
 )
 
 // Job is one job of a kind as its handler gets it: its arguments decoded into T and where it stands.
@@ -424,7 +424,7 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 	if o.LimitKey != "" {
 		ckey = &o.LimitKey
 	}
-	if t, ok := bites.TraceFrom(ctx); ok {
+	if t, ok := observe.TraceFrom(ctx); ok {
 		s := t.Traceparent()
 		trace = &s
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/middleware"
 )
 
 // doAsync sends r and returns the channel its response arrives on.
@@ -52,7 +53,7 @@ func TestAHandlerThatIgnoresItsContextIsWaitedForAndAnErrorItReturnsIsA503Naming
 	entered, release := make(chan struct{}), make(chan struct{})
 	var cause atomic.Value
 	srv, logs := startLogged(t, func(app *bites.App) {
-		app.Use(bites.RequestID())
+		app.Use(middleware.RequestID())
 		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (User, error) {
 			close(entered)
 			<-release

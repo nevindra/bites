@@ -21,7 +21,9 @@ import (
 	"[[.Core]]/limit"
 	"[[.Core]]/modules/auth"
 	"[[.Core]]/modules/pg"
-	"[[.Core]]/modules/pg/session"
+	pgsession "[[.Core]]/modules/pg/session"
+	"[[.Core]]/seal"
+	"[[.Core]]/session"
 )
 
 // User is the signed-in user as handlers and clients see it: never the password hash.
@@ -83,9 +85,9 @@ const (
 type Auth struct {
 	db          pg.DB
 	accounts    *auth.Accounts[Account]
-	sessions    *bites.Sessions[Login]
-	store       *session.Store // the sessions' store, bound to a transaction with On
-	signer      *bites.Signer
+	sessions    *session.Sessions[Login]
+	store       *pgsession.Store // the sessions' store, bound to a transaction with On
+	signer      *seal.Signer
 	perAccount  *limit.Rate // reset and verification requests per account; the sign-in has its own, inside accounts
 	limits      limit.Store
 	resetRoute  bites.Route[ConfirmReset]
@@ -114,7 +116,7 @@ func newAuth(app *bites.App, d Deps) *Auth {
 		}),
 		sessions:   newSessions(app, d),
 		store:      d.Sessions,
-		signer:     bites.NewSigner(d.SignKey),
+		signer:     seal.NewSigner(d.SignKey),
 		perAccount: limit.NewRate(limit.RateOptions{Name: "auth-account", Limit: 5, Period: time.Minute, Store: d.Limits, OnStoreError: limit.FailClosed}),
 		limits:     d.Limits,
 		resetPage:  d.ResetPage,
@@ -136,7 +138,7 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	open.Post("/password-reset", a.RequestReset, bites.ErrorStatuses(429))
 	// The signature is the check of these routes: whoever holds a link the app signed may use it.
 	// Each link is signed for its own route, so a reset link does not open the verification one.
-	confirm := app.Require(bites.SignedURL(a.signer)).Group("/auth")
+	confirm := app.Require(seal.SignedURL(a.signer)).Group("/auth")
 	confirm.Use(perAddress)
 	a.resetRoute = confirm.Post("/password-reset/confirm", a.ConfirmReset)
 	a.verifyRoute = confirm.Post("/verify-email/confirm", a.ConfirmVerification)
@@ -147,13 +149,13 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	account.Post("/verify-email", a.ResendVerification, bites.ErrorStatuses(429))
 	// Managing the sessions and the tokens takes the session: an API token is a 403 here.
 	// A token alone is the session's 401 (it carries no session); beside a cookie, bySession's 403.
-	session := app.Require(bites.Authenticated[Login](), bites.Allow(bySession)).Group("/auth")
-	session.Provide(a.SessionUser)
-	session.Post("/sign-out", a.SignOut)
-	session.Post("/sign-out-everywhere", a.SignOutEverywhere)
-	session.Post("/tokens", a.CreateToken, bites.ErrorStatuses(409))
-	session.Get("/tokens", a.ListTokens)
-	session.Delete("/tokens/{id}", a.RevokeToken)
+	owner := app.Require(bites.Authenticated[Login](), bites.Allow(bySession)).Group("/auth")
+	owner.Provide(a.SessionUser)
+	owner.Post("/sign-out", a.SignOut)
+	owner.Post("/sign-out-everywhere", a.SignOutEverywhere)
+	owner.Post("/tokens", a.CreateToken, bites.ErrorStatuses(409))
+	owner.Get("/tokens", a.ListTokens)
+	owner.Delete("/tokens/{id}", a.RevokeToken)
 }
 
 // newSessions is the sessions of the app: one lives 30 days from its last use and 90 days from the
@@ -164,8 +166,8 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 // under test. NewSessions also gives the app the Providers of Session[Login] and of Login, so a
 // Provider that needs the session asks for a Login and a request with no session is a 401 that
 // wraps bites.ErrNoCredential: a bites.Opt[Login] is absent, as the User Provider reads it.
-func newSessions(app *bites.App, d Deps) *bites.Sessions[Login] {
-	return bites.NewSessions[Login](app, bites.SessionOptions{
+func newSessions(app *bites.App, d Deps) *session.Sessions[Login] {
+	return session.NewSessions[Login](app, session.SessionOptions{
 		Keys:         []bites.Key{d.SessionKey},
 		Store:        d.Sessions,
 		MaxAge:       30 * 24 * time.Hour,
@@ -294,7 +296,7 @@ func clientOf(_ context.Context, req bites.Request) (Client, error) {
 // SignIn is the Input of POST /auth/sign-in.
 type SignIn struct {
 	Client  Client
-	Session bites.Session[Login]
+	Session session.Session[Login]
 	Body    Credentials
 }
 
@@ -319,7 +321,7 @@ func (a *Auth) Me(ctx context.Context, in struct{ User User }) (User, error) {
 }
 
 type SignOut struct {
-	Session bites.Session[Login]
+	Session session.Session[Login]
 }
 
 // SignOut ends this session: the store forgets it, so a copy of the cookie opens nothing.
@@ -330,7 +332,7 @@ func (a *Auth) SignOut(ctx context.Context, in SignOut) (bites.NoContent, error)
 
 type SignOutEverywhere struct {
 	User    User
-	Session bites.Session[Login]
+	Session session.Session[Login]
 }
 
 // SignedOut says how many sessions a sign-out ended.
@@ -406,7 +408,7 @@ func stamp(hash string) string {
 
 // ConfirmReset is the Input of POST /auth/password-reset/confirm: the query of the link, and the new password.
 type ConfirmReset struct {
-	// User is the number of the account the link was made for; bites.SignedURL checked the signature that covers it.
+	// User is the number of the account the link was made for; seal.SignedURL checked the signature that covers it.
 	User int64 `query:"user"`
 	// Stamp is a fingerprint of the password the link was made for: it stops matching once the password changes.
 	Stamp string `query:"stamp"`
@@ -419,7 +421,7 @@ type ConfirmReset struct {
 // ConfirmReset sets the new password of a reset link and ends every session and every API token of
 // the user, since whoever knew the old password could have made one. A link whose password has
 // changed since it was made, by this link or otherwise, is a 410; one past its expiry never gets
-// here, since bites.SignedURL answers it with a 403.
+// here, since seal.SignedURL answers it with a 403.
 func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoContent, error) {
 	hash, err := a.accounts.Hash(ctx, in.Body.Password)
 	if err != nil {
@@ -484,7 +486,7 @@ func (a *Auth) ResendVerification(ctx context.Context, in struct{ User User }) (
 
 // ConfirmVerification is the Input of POST /auth/verify-email/confirm: the query of the link.
 type ConfirmVerification struct {
-	// User is the number of the account the link was made for; bites.SignedURL checked the signature that covers it.
+	// User is the number of the account the link was made for; seal.SignedURL checked the signature that covers it.
 	User int64 `query:"user"`
 	// Stamp is a fingerprint of the address the link was made for: it stops matching if the address changes.
 	Stamp string `query:"stamp"`

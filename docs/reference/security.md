@@ -11,13 +11,13 @@ The order, outermost first: `RequestID`, `CORS`, `SecurityHeaders`, a [`limit.Ra
 <!-- compiles: body -->
 ```go
 perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute})
-app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP,
-	bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
+app.Use(middleware.RequestID(), middleware.SecurityHeaders(), perIP,
+	middleware.CSRF(middleware.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 ```
 
 ## Security headers
 
-### `SecurityHeaders`
+### `middleware.SecurityHeaders`
 
 ```go
 func SecurityHeaders(opts ...SecurityHeadersOptions) Middleware
@@ -31,7 +31,7 @@ It panics when more than one options value is given; the CSP has no `frame-ances
 
 Decision: [ADR 0053](../adr/0053-security-headers-are-one-middleware-with-safe-defaults.md).
 
-### `SecurityHeadersOptions`
+### `middleware.SecurityHeadersOptions`
 
 ```go
 type SecurityHeadersOptions struct {
@@ -52,7 +52,7 @@ type SecurityHeadersOptions struct {
 
 SecurityHeadersOptions configures `SecurityHeaders`; the zero value is the safe one. `CSP` must have a `frame-ancestors` directive. `ReferrerPolicy` is one of `no-referrer`, `no-referrer-when-downgrade`, `origin`, `origin-when-cross-origin`, `same-origin`, `strict-origin`, `strict-origin-when-cross-origin`, `unsafe-url`. `HSTSMaxAge` is 365 days when zero. `HSTSIncludeSubdomains` pins every subdomain to HTTPS too, so it is off by default. `NoHSTS` is for an app whose balancer already sends HSTS. `PermissionsPolicy` is a Structured Fields dictionary of `feature=allowlist` members and is `DefaultPermissionsPolicy` when empty; its shape is checked and its feature names are not, since a browser skips the names it does not know; `NoPermissionsPolicy` leaves it out, for a page group that needs the camera, the microphone or the location. `CrossOriginOpenerPolicy` is `same-origin`, `same-origin-allow-popups` or `unsafe-none` and is not sent when empty: `same-origin` breaks an OAuth or payment popup, `same-origin-allow-popups` keeps it. `CrossOriginEmbedderPolicy` is `require-corp`, `credentialless` or `unsafe-none` and is not sent when empty: `require-corp` blocks every cross-origin image, script or frame that does not send `Cross-Origin-Resource-Policy: cross-origin`. `CrossOriginResourcePolicy` is `same-site` when empty, `same-origin` or `cross-origin`: it decides who may load an answer as an image, script or frame, and a `fetch` under CORS is decided by CORS alone; `cross-origin` is for answers other sites embed.
 
-### `DefaultCSP`
+### `middleware.DefaultCSP`
 
 ```go
 const DefaultCSP = "default-src 'none'; frame-ancestors 'none'"
@@ -60,7 +60,7 @@ const DefaultCSP = "default-src 'none'; frame-ancestors 'none'"
 
 DefaultCSP is the policy `SecurityHeaders` sends when it is given none: nothing may load and no page may frame the answer, which is right for a JSON API.
 
-### `DefaultPermissionsPolicy`
+### `middleware.DefaultPermissionsPolicy`
 
 ```go
 const DefaultPermissionsPolicy = "geolocation=(), camera=(), microphone=()"
@@ -101,19 +101,19 @@ The rate limiter is [`limit.Rate`](./limit.md#limitrate), in the core's package 
 
 ## Sessions
 
-### `NewSessions`
+### `session.NewSessions`
 
 ```go
 func NewSessions[T any](app *App, o SessionOptions) *Sessions[T]
 ```
 
-NewSessions makes the sessions of type `T` for `app` and registers two Providers on it: one of `Session[T]`, which a handler asks for to `Get`, `Set` or `Clear` the session, and one of `T`, which a handler or another Provider asks for when it needs the signed-in value. A request whose session holds no `T` is a 401 that wraps `ErrNoCredential`, so `Opt[T]` and `AnyOf` treat it as absent. The API document states the session cookie, by the name in `SessionOptions.Cookie`, as the credential of every route that asks for `T`, directly or through another Provider or a policy, with the 401; a route that asks for `Session[T]` alone, a sign-in, is documented as needing none. The returned `Sessions` is for [`RevokeOwner`](#sessionsrevokeowner) and `bitetest.ActingAs`.
+NewSessions makes the sessions of type `T` for `app` and registers two Providers on it: one of `Session[T]`, which a handler asks for to `Get`, `Set` or `Clear` the session, and one of `T`, which a handler or another Provider asks for when it needs the signed-in value. A request whose session holds no `T` is a 401 that wraps `ErrNoCredential`, so `Opt[T]` and `AnyOf` treat it as absent. The API document states the session cookie, by the name in `SessionOptions.Cookie`, as the credential of every route that asks for `T`, directly or through another Provider or a policy, with the 401; a route that asks for `Session[T]` alone, a sign-in, is documented as needing none. The returned `Sessions` is for [`RevokeOwner`](#sessionsessionsrevokeowner) and `bitetest.ActingAs`.
 
 Every mistake panics at the call, naming where it was called, with the label `NewSessions[T]:` (the type is written as the application names it):
 
 | Mistake | Message |
 |---|---|
-| `app` is nil | `the app is nil: give the *App the sessions are for, as bites.NewSessions[Cart](app, bites.SessionOptions{...})` |
+| `app` is nil | `the app is nil: give the *App the sessions are for, as session.NewSessions[Cart](app, session.SessionOptions{...})` |
 | called after `Check` | `called after Check, which has compiled every route already, so the routes that ask for Session[Cart] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.New` |
 | a `Store` that brings migrations and was never given to `Manage` (refused by `Check`, a deployment's start and `bites check`, not by `bitetest.New`) | `app: NewSessions[Cart]: Store: pgsession/bites_sessions brings migrations (the set "pgsession/bites_sessions") but was never given to app.Manage, so its table is not created and the first request that uses it fails with relation does not exist: give it to Manage beside the database pool, as app.Manage(db, store)` |
 | the app already has sessions | `the app already has sessions, NewSessions[Cart] registered at main.go:21, and an answer carries one session cookie, so a second would lose the cookie of one of them: keep what both need in one session type` |
@@ -126,16 +126,16 @@ Every mistake panics at the call, naming where it was called, with the label `Ne
 | the `__Host-` prefix with a `Domain`, a `Path` other than `/` or `NotSecure` | `Cookie "__Host-s" has the __Host- prefix, which browsers accept only with Secure, Path=/ and no Domain: drop the prefix or those options` |
 | the `__Secure-` prefix with `NotSecure` | `Cookie "__Secure-s" has the __Secure- prefix, which browsers accept only with Secure: drop the prefix or NotSecure` |
 | `SameSite` is `NoSameSite` with `NotSecure` | `SameSite is None without Secure, which browsers reject: drop NotSecure` |
-| a route that is not GET, HEAD, OPTIONS or TRACE reads the session, its `SameSite` is `NoSameSite` and no `CSRF` is on the app or the route (refused at `Check`, naming the route) | `the route reads a session whose cookie is SameSite=None, which a browser sends on a request another site makes, and no CSRF middleware is on the app or the route: give app.Use(bites.CSRF(bites.CSRFOptions{Origins: ...})) with the origins of your front end, or use the zero SameSite (Lax), which that request does not carry` |
+| a route that is not GET, HEAD, OPTIONS or TRACE reads the session, its `SameSite` is `NoSameSite` and no `CSRF` is on the app or the route (refused at `Check`, naming the route) | `the route reads a session whose cookie is SameSite=None, which a browser sends on a request another site makes, and no CSRF middleware is on the app or the route: give app.Use(middleware.CSRF(middleware.CSRFOptions{Origins: ...})) with the origins of your front end, or use the zero SameSite (Lax), which that request does not carry` |
 | `MaxAge` is negative or not whole seconds | `MaxAge is -1s, which is not a whole number of seconds: give zero for 24 hours, or whole seconds` |
 | `RefreshAfter` is negative or not under `MaxAge` | `RefreshAfter is 1h0m0s, but it must be under MaxAge (1h0m0s) and not negative, or a session would expire before it is refreshed: give MaxAge/2, or zero for a session that does not slide` |
 | `T` cannot be encoded as JSON | `the session's type sessionChan cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields` |
 
-The rows for a `T` that states an owner are under [`OwnerSessionStore`](#ownersessionstore). A second `Provide` of `T` or of `Session[T]` in the same scope is refused at `Check` as any second Provider of a type is.
+The rows for a `T` that states an owner are under [`OwnerSessionStore`](#sessionownersessionstore). A second `Provide` of `T` or of `Session[T]` in the same scope is refused at `Check` as any second Provider of a type is.
 
 Guide: [keeping a session](../guide/security.md#keeping-a-session). Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
 
-### `Sessions`
+### `session.Sessions`
 
 ```go
 type Sessions[T any] struct {
@@ -145,7 +145,7 @@ type Sessions[T any] struct {
 
 Sessions seals and opens the session cookie of type `T` with AES-256-GCM, or keeps the value in a `SessionStore` with a sealed id in the cookie. It is what `NewSessions` returns: a handler reaches the session through the Providers it registered, so a `Sessions` is kept for `RevokeOwner` and for `bitetest.ActingAs`.
 
-### `Session`
+### `session.Session`
 
 ```go
 type Session[T any] struct {
@@ -153,9 +153,9 @@ type Session[T any] struct {
 }
 ```
 
-Session is the request's session: the value `T` the application keeps for a browser, and the way to change it. An Input asks for it as an untagged field of the type `Session[T]`, which the Provider `NewSessions` registered fills with the session the cookie holds, or with an empty one for a request with no cookie, one that opens with no key, or one past its `MaxAge` (`IsNew` true, `Get` false), which is not an error. A store's error when it loads is logged and answers a 500 that names the sessions. `Get` reads it; `Set` and `Clear` change it, and the framework saves the change and sends the cookie after the handler returns, so the answer is still the return value and a handler has no cookie to forget. Nothing is saved when the answer is an error (a status of 400 or more). A `Session` is a handle on its request's session: do not keep it past the answer. A `Set` or `Clear` on it after the handler returned changes nothing and, when the answer succeeded, is logged at Warn. It is not safe for use from several goroutines at once. A `Session` made by hand (`var s bites.Session[T]`) has nowhere to keep a change: `Get` answers false, `Set` and `Clear` panic naming what to change.
+Session is the request's session: the value `T` the application keeps for a browser, and the way to change it. An Input asks for it as an untagged field of the type `Session[T]`, which the Provider `NewSessions` registered fills with the session the cookie holds, or with an empty one for a request with no cookie, one that opens with no key, or one past its `MaxAge` (`IsNew` true, `Get` false), which is not an error. A store's error when it loads is logged and answers a 500 that names the sessions. `Get` reads it; `Set` and `Clear` change it, and the framework saves the change and sends the cookie after the handler returns, so the answer is still the return value and a handler has no cookie to forget. Nothing is saved when the answer is an error (a status of 400 or more). A `Session` is a handle on its request's session: do not keep it past the answer. A `Set` or `Clear` on it after the handler returned changes nothing and, when the answer succeeded, is logged at Warn. It is not safe for use from several goroutines at once. A `Session` made by hand (`var s session.Session[T]`) has nowhere to keep a change: `Get` answers false, `Set` and `Clear` panic naming what to change.
 
-### `Session.Get`
+### `session.Session.Get`
 
 ```go
 func (s Session[T]) Get() (T, bool)
@@ -167,7 +167,7 @@ Get returns the session's value and whether the session holds one: false for a n
 cart, _ := in.Cart.Get() // the zero Cart for a new session
 ```
 
-### `Session.Set`
+### `session.Session.Set`
 
 ```go
 func (s Session[T]) Set(v T)
@@ -179,7 +179,7 @@ Set makes `v` the session's value, under a new session id, and saves it after th
 in.Session.Set(Login{UserID: acct.ID}) // the answer carries the cookie
 ```
 
-### `Session.Clear`
+### `session.Session.Clear`
 
 ```go
 func (s Session[T]) Clear()
@@ -187,7 +187,7 @@ func (s Session[T]) Clear()
 
 Clear ends the session after the handler returns: it deletes it from the store and sends the cookie that deletes it from the browser (`Max-Age=0`). Without a store, a copy of the cookie taken before still opens until it expires: a session that must be revocable needs a store. Nothing is cleared when the answer is an error (a status of 400 or more), so a handler that signs the user out and then fails leaves them signed in.
 
-### `Session.IsNew`
+### `session.Session.IsNew`
 
 ```go
 func (s Session[T]) IsNew() bool
@@ -195,7 +195,7 @@ func (s Session[T]) IsNew() bool
 
 IsNew reports whether the request came with no session: no cookie, one that did not open, or one that had expired. It answers for the request as it came, so it stays true after a `Set`; `Get` answers for the session as the handler has left it.
 
-### `Session.StoreID`
+### `session.Session.StoreID`
 
 ```go
 func (s Session[T]) StoreID() string
@@ -203,13 +203,13 @@ func (s Session[T]) StoreID() string
 
 StoreID is the id the session has in its `Store`: the 22 characters the store was given by `Load`, `Save`, `SaveOwned`, `Touch` and `Delete`. It is what an application keys a row on when something should live and die with a browser's session, such as a push subscription, a list of "your sessions" with this one marked, or a lock or a draft per session. It is empty for a session with no `Store` (the cookie holds the whole value), for a new session, and for a zero `Session`. It is the id the request came with: a `Set` gives the session a new id after the handler returns, which the handler does not learn, and the old id goes with it, so a row hung off the old id goes with it. The id is a secret of the same kind as the cookie that names it: do not log it or send it to the browser; key rows on a hash of it, as `pg/session` does.
 
-### `Session.RevokeOthers`
+### `session.Session.RevokeOthers`
 
 ```go
 func (s Session[T]) RevokeOthers(ctx context.Context) (int, error)
 ```
 
-RevokeOthers ends every other session of this session's owner (from `T.SessionOwner()`) now, and keeps this one, and returns how many it ended: "sign out everywhere else", and a password change. The browser keeps its cookie, so the handler returns none. It needs what [`RevokeOwner`](#sessionsrevokeowner) needs, a `T` with `SessionOwner` and an `OwnerSessionStore`, and returns an error, ending nothing, for: a new session that the handler has not `Set` (it is not in the store: `Set` it first); an empty owner; a session this request has `Clear`ed, which leaves nothing to keep (call `RevokeOthers` before `Clear`); and a session that ended elsewhere since the request loaded it, found by loading its own id before deleting anything. A session the handler `Set` is the one kept, whichever call comes first: the owner is the one the `Set` names, every other session of it ends, and the session the `Set` makes after the handler returns is the only one left. A sign-in that signs out everywhere else is `Set` and `RevokeOthers`.
+RevokeOthers ends every other session of this session's owner (from `T.SessionOwner()`) now, and keeps this one, and returns how many it ended: "sign out everywhere else", and a password change. The browser keeps its cookie, so the handler returns none. It needs what [`RevokeOwner`](#sessionsessionsrevokeowner) needs, a `T` with `SessionOwner` and an `OwnerSessionStore`, and returns an error, ending nothing, for: a new session that the handler has not `Set` (it is not in the store: `Set` it first); an empty owner; a session this request has `Clear`ed, which leaves nothing to keep (call `RevokeOthers` before `Clear`); and a session that ended elsewhere since the request loaded it, found by loading its own id before deleting anything. A session the handler `Set` is the one kept, whichever call comes first: the owner is the one the `Set` names, every other session of it ends, and the session the `Set` makes after the handler returns is the only one left. A sign-in that signs out everywhere else is `Set` and `RevokeOthers`.
 
 ```go
 n, err := in.Session.RevokeOthers(ctx) // n other sessions of this User ended
@@ -217,7 +217,7 @@ n, err := in.Session.RevokeOthers(ctx) // n other sessions of this User ended
 
 Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
 
-### `SessionOptions`
+### `session.SessionOptions`
 
 ```go
 type SessionOptions struct {
@@ -234,9 +234,9 @@ type SessionOptions struct {
 }
 ```
 
-SessionOptions configures `NewSessions`. `Keys` are [`Key`s](#key), 32 random bytes each (read one from a setting with `ParseKey`); the first seals and every one opens, so a key is rotated by putting the new one first and dropping the old one after `MaxAge`. `Cookie` is `__Host-session` when empty (`session` when `Domain`, another `Path` or `NotSecure` rule the prefix out); the API document states it by this name, so it is written here and nowhere else. `MaxAge` is 24 hours when zero, counted from the last `Set`, sealed in the cookie and checked on every request. The cookie is always `HttpOnly`, and `Secure` and `SameSite=Lax` unless loosened. `RefreshAfter` makes a session slide: a request whose session was set more than `RefreshAfter` ago gets its expiry moved by the framework, so a session in use lives `MaxAge` from its last use and one left alone still expires. The Provider of `Session[T]` does it: with a `Store` by [`SessionStore.Touch`](#sessionstore), which changes the expiry and nothing else, under the same id; with none by sealing the value again. It adds the new cookie to the answer when its status is under 400 and the answer sets no cookie of the session's name itself, so a `Set` or `Clear` of the handler wins; a WebSocket's 101 is not refreshed. Zero is never. It must be under `MaxAge`, and `MaxAge/2` saves a session at most twice a `MaxAge`. A refresh that fails is logged at Warn (`bites: a session was not refreshed; it keeps the expiry of its last Set`) and the request goes on. A refresh never recreates a session that ended since the request loaded it: `Touch` finds no row, the slide is logged at Info (`bites: a session ended before it could be refreshed, so its cookie is not extended`) and the answer carries no new cookie, so a `RevokeOwner` ("sign out everywhere") holds against a request in flight. `MaxLifetime` is the absolute end of a sliding session: the time of the `Set` that made it is sealed in the cookie and a slide never moves it, so a session ends `MaxLifetime` after its `Set` however much it is used. It is read only with `RefreshAfter`; zero is **30 days**, or `MaxAge` when that is longer. It must be at least `MaxAge` and whole seconds, and is refused without `RefreshAfter`. A `Set` starts it again, so `Set` at sign-in and not on every request. A `Set` from a session loaded from a `Store` is kept only if the id it loaded still exists: when a `RevokeOwner`, a `Clear` or another `Set` ended it in flight, the new row is deleted and the answer is a 401 (`the session ended while this request ran`), so a revoked session does not come back; the Provider of the User still refuses a disabled User on every request. The AES key of a cookie is derived with HKDF-SHA256 from the `Key`, the cookie's name and the hour it is sealed in, so no key seals more than an hour of cookies; a cookie sealed by an earlier version does not open, and its user signs in again. An answer that carries a session cookie, or that was made for an open session, is sent `Cache-Control: private, no-store` unless the handler set a `Cache-Control`. `Sockets` is what [`Sessions.RevokeOwner`](#sessionsrevokeowner) closes the owner's WebSockets with: give the [`realtime.SocketOwners`](./realtime.md#realtimesocketowners) the routes `Add` their sockets to. Nil closes none. It needs a `T` with `SessionOwner` and is refused without one.
+SessionOptions configures `NewSessions`. `Keys` are [`Key`s](#key), 32 random bytes each (read one from a setting with `ParseKey`); the first seals and every one opens, so a key is rotated by putting the new one first and dropping the old one after `MaxAge`. `Cookie` is `__Host-session` when empty (`session` when `Domain`, another `Path` or `NotSecure` rule the prefix out); the API document states it by this name, so it is written here and nowhere else. `MaxAge` is 24 hours when zero, counted from the last `Set`, sealed in the cookie and checked on every request. The cookie is always `HttpOnly`, and `Secure` and `SameSite=Lax` unless loosened. `RefreshAfter` makes a session slide: a request whose session was set more than `RefreshAfter` ago gets its expiry moved by the framework, so a session in use lives `MaxAge` from its last use and one left alone still expires. The Provider of `Session[T]` does it: with a `Store` by [`SessionStore.Touch`](#sessionsessionstore), which changes the expiry and nothing else, under the same id; with none by sealing the value again. It adds the new cookie to the answer when its status is under 400 and the answer sets no cookie of the session's name itself, so a `Set` or `Clear` of the handler wins; a WebSocket's 101 is not refreshed. Zero is never. It must be under `MaxAge`, and `MaxAge/2` saves a session at most twice a `MaxAge`. A refresh that fails is logged at Warn (`bites: a session was not refreshed; it keeps the expiry of its last Set`) and the request goes on. A refresh never recreates a session that ended since the request loaded it: `Touch` finds no row, the slide is logged at Info (`bites: a session ended before it could be refreshed, so its cookie is not extended`) and the answer carries no new cookie, so a `RevokeOwner` ("sign out everywhere") holds against a request in flight. `MaxLifetime` is the absolute end of a sliding session: the time of the `Set` that made it is sealed in the cookie and a slide never moves it, so a session ends `MaxLifetime` after its `Set` however much it is used. It is read only with `RefreshAfter`; zero is **30 days**, or `MaxAge` when that is longer. It must be at least `MaxAge` and whole seconds, and is refused without `RefreshAfter`. A `Set` starts it again, so `Set` at sign-in and not on every request. A `Set` from a session loaded from a `Store` is kept only if the id it loaded still exists: when a `RevokeOwner`, a `Clear` or another `Set` ended it in flight, the new row is deleted and the answer is a 401 (`the session ended while this request ran`), so a revoked session does not come back; the Provider of the User still refuses a disabled User on every request. The AES key of a cookie is derived with HKDF-SHA256 from the `Key`, the cookie's name and the hour it is sealed in, so no key seals more than an hour of cookies; a cookie sealed by an earlier version does not open, and its user signs in again. An answer that carries a session cookie, or that was made for an open session, is sent `Cache-Control: private, no-store` unless the handler set a `Cache-Control`. `Sockets` is what [`Sessions.RevokeOwner`](#sessionsessionsrevokeowner) closes the owner's WebSockets with: give the [`realtime.SocketOwners`](./realtime.md#realtimesocketowners) the routes `Add` their sockets to. Nil closes none. It needs a `T` with `SessionOwner` and is refused without one.
 
-### `SocketCloser`
+### `session.SocketCloser`
 
 ```go
 type SocketCloser interface {
@@ -246,7 +246,7 @@ type SocketCloser interface {
 
 SocketCloser closes the open WebSockets of one owner on every instance of the app; a [`*realtime.SocketOwners`](./realtime.md#realtimesocketowners) is one. Give it as `SessionOptions.Sockets`, and `Sessions.RevokeOwner` closes the owner's sockets with [`CloseUnauthorized`](./websocket.md#closeunauthorized) (4401) after it ends the sessions. The owner is the string the routes gave `SocketOwners.Add`, the one `SessionOwner` returns.
 
-### `SessionStore`
+### `session.SessionStore`
 
 ```go
 type SessionStore interface {
@@ -257,9 +257,9 @@ type SessionStore interface {
 }
 ```
 
-SessionStore keeps sessions on the server, for a value too large for a cookie or a session that must be revoked at once. An id is 22 characters of base64url over 16 random bytes; the data is the JSON of `T`. `Load` judges whether a session has expired on `bites.Now(ctx)`, the clock that computed `expires`, never on its own clock or a database's `now()`, so a store and the cookie agree and a test on `bitetest.Clock` moves both; a store with a TTL of its own (Redis) sets it to `expires` minus `bites.Now(ctx)`. `Save` is not called for a `T` that has a `SessionOwner` method, whose saves all go through [`OwnerSessionStore.SaveOwned`](#ownersessionstore), so a store written only for owned types may return an error from it. `Touch` moves the expiry of `id` to `expires` and changes nothing else, neither the data nor the owner; it is how a session slides, and it must never create a row: for an `id` with nothing, or one expired on `bites.Now(ctx)`, it returns `found` false and writes nothing, so a session that was deleted stays deleted. A missing id is `(false, nil)`; an error is the store failing. A store written before `Touch` existed must add it: in SQL it is an `UPDATE ... WHERE id = $1 AND expires > $2`, in Redis an `EXPIRE` that does nothing for a missing key. `bitetest.TestSessionStore` and `TestOwnerSessionStore` hold a store to it.
+SessionStore keeps sessions on the server, for a value too large for a cookie or a session that must be revoked at once. An id is 22 characters of base64url over 16 random bytes; the data is the JSON of `T`. `Load` judges whether a session has expired on `bites.Now(ctx)`, the clock that computed `expires`, never on its own clock or a database's `now()`, so a store and the cookie agree and a test on `bitetest.Clock` moves both; a store with a TTL of its own (Redis) sets it to `expires` minus `bites.Now(ctx)`. `Save` is not called for a `T` that has a `SessionOwner` method, whose saves all go through [`OwnerSessionStore.SaveOwned`](#sessionownersessionstore), so a store written only for owned types may return an error from it. `Touch` moves the expiry of `id` to `expires` and changes nothing else, neither the data nor the owner; it is how a session slides, and it must never create a row: for an `id` with nothing, or one expired on `bites.Now(ctx)`, it returns `found` false and writes nothing, so a session that was deleted stays deleted. A missing id is `(false, nil)`; an error is the store failing. A store written before `Touch` existed must add it: in SQL it is an `UPDATE ... WHERE id = $1 AND expires > $2`, in Redis an `EXPIRE` that does nothing for a missing key. `bitetest.TestSessionStore` and `TestOwnerSessionStore` hold a store to it.
 
-### `OwnerSessionStore`
+### `session.OwnerSessionStore`
 
 ```go
 type OwnerSessionStore interface {
@@ -280,7 +280,7 @@ Refused by `NewSessions` (after the label `NewSessions[T]:`):
 | `SessionOwner` is declared on `*T` | `SessionOwner is declared on *Login but a Session holds a Login, so it would never be found: declare it on the value receiver, func (Login) SessionOwner() string` |
 | `SessionOwner` is not `func() string` | `Login has a SessionOwner method of type func(x.Login) int; it must be func() string, returning the owner of the session` |
 
-### `RenewSessionStore`
+### `session.RenewSessionStore`
 
 ```go
 type RenewSessionStore interface {
@@ -306,7 +306,7 @@ RenewSessionStore is a `SessionStore` that saves a session's new id only while i
 
 Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
 
-### `Sessions.RevokeOwner`
+### `session.Sessions.RevokeOwner`
 
 ```go
 func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error)
@@ -322,7 +322,7 @@ n, err := logins.RevokeOwner(ctx, userID) // n sessions ended
 
 ## Cross-site request forgery
 
-### `CSRF`
+### `middleware.CSRF`
 
 ```go
 func CSRF(o CSRFOptions) Middleware
@@ -336,7 +336,7 @@ An operation behind it whose method is not `GET`, `HEAD`, `OPTIONS` or `TRACE` h
 
 Decision: [ADR 0057](../adr/0057-csrf-trusts-the-browsers-origin-and-falls-back-to-a-double-submit-token.md).
 
-### `CSRFOptions`
+### `middleware.CSRFOptions`
 
 ```go
 type CSRFOptions struct {
@@ -351,17 +351,17 @@ CSRFOptions configures `CSRF`. `Origins` are full origins, the app's own include
 
 ## Signed URLs
 
-### `NewSigner`
+### `seal.NewSigner`
 
 ```go
 func NewSigner(keys ...Key) *Signer
 ```
 
-NewSigner makes the `Signer` that signs URLs and, given to [`SignedURL`](./policies.md#signedurl), checks them. The first key signs and every key verifies, so a key is rotated by putting the new one first and dropping the old one once the last URL it signed has expired. Each key is a [`Key`](#key), 32 random bytes from `crypto/rand`, kept out of the source. It panics, naming the line, when no key is given, a key is all zeros or two keys are equal.
+NewSigner makes the `Signer` that signs URLs and, given to [`SignedURL`](./policies.md#sealsignedurl), checks them. The first key signs and every key verifies, so a key is rotated by putting the new one first and dropping the old one once the last URL it signed has expired. Each key is a [`Key`](#key), 32 random bytes from `crypto/rand`, kept out of the source. It panics, naming the line, when no key is given, a key is all zeros or two keys are equal.
 
 Decision: [ADR 0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md).
 
-### `Signer`
+### `seal.Signer`
 
 ```go
 type Signer struct{ /* unexported */ }
@@ -371,7 +371,7 @@ Signer makes signed URLs with `SignURL` and is the check `SignedURL` puts before
 
 A signed URL names the method, the path, the query and the moment it stops being valid, and the signature is HMAC-SHA256 over those, so a URL signed for one path or one value does not verify for another. It does not say who followed the link and it does not make a link work once: whoever holds the URL may use it, as often as they like, until it expires. A link that must work once is tied to state its use changes, as [the guide](../guide/security.md#signed-links) shows.
 
-### `Signer.SignURL`
+### `seal.Signer.SignURL`
 
 ```go
 func (s *Signer) SignURL[In any](route Route[In], in In, expires time.Time) (string, error)
@@ -393,13 +393,13 @@ type downloadIn struct {
 func download(ctx context.Context, in downloadIn) (string, error) { return "the file", nil }
 
 type downloads struct {
-	signer *bites.Signer
+	signer *seal.Signer
 	show   bites.Route[downloadIn]
 }
 
-func newDownloads(app *bites.App, signer *bites.Signer) *downloads {
+func newDownloads(app *bites.App, signer *seal.Signer) *downloads {
 	d := &downloads{signer: signer}
-	d.show = app.Require(bites.SignedURL(signer)).Get("/files/{id}", download)
+	d.show = app.Require(seal.SignedURL(signer)).Get("/files/{id}", download)
 	return d
 }
 
@@ -412,7 +412,7 @@ Guide: [signed links](../guide/security.md#signed-links). Decision: [ADR 0107](.
 
 ## Sealed values
 
-### `NewSealer`
+### `seal.NewSealer`
 
 ```go
 func NewSealer[T any](purpose string, keys ...Key) *Sealer[T]
@@ -422,7 +422,7 @@ NewSealer makes the `Sealer` for one purpose. The first key seals and every key 
 
 Decision: [ADR 0108](../adr/0108-an-application-secret-is-sealed-with-aes-gcm-for-one-purpose-and-opened-with-any-key-it-has.md).
 
-### `Sealer`
+### `seal.Sealer`
 
 ```go
 type Sealer[T any] struct{ /* unexported */ }
@@ -432,7 +432,7 @@ Sealer encrypts and signs values of type `T` for one purpose and opens them. Mak
 
 A sealed value is a string of base64url characters, safe in a URL, a cookie, a form and a text column, holding AES-256-GCM over the value's JSON and its expiry. It is secret and tamper-evident: whoever holds it reads nothing and changes nothing. It is not revocable one at a time: whoever holds the string may present it until it expires, and a value that must be revoked is a row, not a sealed string. The guide shows [what to seal and how](../guide/security.md#sealed-values).
 
-### `Sealer.Seal`
+### `seal.Sealer.Seal`
 
 ```go
 func (s *Sealer[T]) Seal(v T, expires time.Time) (string, error)
@@ -440,7 +440,7 @@ func (s *Sealer[T]) Seal(v T, expires time.Time) (string, error)
 
 Seal returns `v` sealed with the first key. `expires` is the moment the value stops opening, to the second; the zero `time.Time` means it never expires, which is right for a value kept in a column and wrong for one in a link or a cookie. A nonzero time before 1970 is refused; a time already past is not, because `Seal` does not know the app's clock, and the value is `ErrSealExpired` when opened. Each call makes a different string for the same value, so two seals cannot be compared; compare the opened values. It returns an error, naming what to change, for a `Sealer` that `NewSealer` did not make, an `expires` before 1970, a value that cannot be encoded as JSON and one whose JSON is longer than `SealMaxLen`.
 
-### `Sealer.Open`
+### `seal.Sealer.Open`
 
 ```go
 func (s *Sealer[T]) Open(ctx context.Context, text string) (T, error)
@@ -448,7 +448,7 @@ func (s *Sealer[T]) Open(ctx context.Context, text string) (T, error)
 
 Open returns the value sealed in `text`, if a key of the `Sealer` made it for this purpose and it has not expired. The expiry is read on the app's clock through `Now(ctx)`, so a test moves it with `bitetest.Clock`. The error is `ErrSealInvalid` for a value that is not good, whatever the reason, and `ErrSealExpired` for one that is good and ran out; the second is returned only after the value opened. Returned from a handler as it is, they are a 403 and a 410 problem+json that name no key, purpose or value; the text of the error, for the log, says what was wrong. It looks at no more text than a value of `SealMaxLen` seals to.
 
-### `ErrSealInvalid`
+### `seal.ErrSealInvalid`
 
 ```go
 var ErrSealInvalid error
@@ -456,7 +456,7 @@ var ErrSealInvalid error
 
 ErrSealInvalid is a value that does not open: not made by this `Sealer`'s keys, changed, sealed for another purpose, not text `Seal` wrote, longer than `SealMaxLen` allows, or not a `T`. Find it with `errors.Is`. As an answer it is a 403 whose message says the value was changed, made for something else or made with a key the app no longer has, and nothing more; the error's own text names the reason for the log.
 
-### `ErrSealExpired`
+### `seal.ErrSealExpired`
 
 ```go
 var ErrSealExpired error
@@ -464,7 +464,7 @@ var ErrSealExpired error
 
 ErrSealExpired is a value that is authentic and whose expiry has passed. Find it with `errors.Is`. As an answer it is a 410 that says to ask for a new one. It is returned only after the value opened, so a forged value is never told it expired.
 
-### `SealMaxLen`
+### `seal.SealMaxLen`
 
 ```go
 const SealMaxLen = 64 << 10
@@ -495,7 +495,7 @@ type Settings struct {
 func fromSettings(s Settings) *bites.App {
 	app := bites.New()
 	app.Require(bites.BearerToken(s.Token)).Get("/jobs", func(ctx context.Context, in struct{}) (string, error) { return "ok", nil })
-	_ = bites.NewSigner(s.SignKey)
+	_ = seal.NewSigner(s.SignKey)
 	return app
 }
 ```

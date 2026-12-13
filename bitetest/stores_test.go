@@ -12,6 +12,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/session"
 )
 
 // fkStore is an OwnerSessionStore that behaves like a sessions table whose owner column refers to
@@ -92,8 +93,8 @@ func (f *fkStore) DeleteOwner(ctx context.Context, owner, keep string) (int, err
 
 func TestAnOwnerSessionStoreWhoseOwnersAreRealRowsPassesWhenTheSuiteCreatesThem(t *testing.T) {
 	var asked sync.Map
-	bitetest.TestOwnerSessionStore(t, func(t *testing.T) bites.OwnerSessionStore { return newFKStore() }, bitetest.OwnerSessionSuite{
-		Owner: func(t *testing.T, s bites.OwnerSessionStore, name string) string {
+	bitetest.TestOwnerSessionStore(t, func(t *testing.T) session.OwnerSessionStore { return newFKStore() }, bitetest.OwnerSessionSuite{
+		Owner: func(t *testing.T, s session.OwnerSessionStore, name string) string {
 			asked.Store(name, true)
 			s.(*fkStore).addUser("user:" + name)
 			return "user:" + name
@@ -118,8 +119,8 @@ func TestChildFKStoreSuite(t *testing.T) {
 	if os.Getenv("BITETEST_CHILD") == "" {
 		t.Skip("run by its parent")
 	}
-	bitetest.TestOwnerSessionStore(t, func(t *testing.T) bites.OwnerSessionStore { return newFKStore() }, bitetest.OwnerSessionSuite{
-		Owner: func(t *testing.T, s bites.OwnerSessionStore, name string) string {
+	bitetest.TestOwnerSessionStore(t, func(t *testing.T) session.OwnerSessionStore { return newFKStore() }, bitetest.OwnerSessionSuite{
+		Owner: func(t *testing.T, s session.OwnerSessionStore, name string) string {
 			s.(*fkStore).addUser(name)
 			return name
 		},
@@ -138,7 +139,7 @@ func TestChildFKStoreWithoutOwner(t *testing.T) {
 	if os.Getenv("BITETEST_CHILD") == "" {
 		t.Skip("run by its parent")
 	}
-	bitetest.TestOwnerSessionStore(t, func(t *testing.T) bites.OwnerSessionStore { return newFKStore() })
+	bitetest.TestOwnerSessionStore(t, func(t *testing.T) session.OwnerSessionStore { return newFKStore() })
 }
 
 func TestAnOwnerThatIsEmptyOrNotDistinctFailsTheSuiteSayingWhatToChange(t *testing.T) {
@@ -154,14 +155,14 @@ func TestAnOwnerThatIsEmptyOrNotDistinctFailsTheSuiteSayingWhatToChange(t *testi
 	}
 }
 
-func okStore(t *testing.T) bites.OwnerSessionStore { return newFKStore() }
+func okStore(t *testing.T) session.OwnerSessionStore { return newFKStore() }
 
 func TestChildEmptyOwner(t *testing.T) {
 	if os.Getenv("BITETEST_CHILD") == "" {
 		t.Skip("run by its parent")
 	}
 	bitetest.TestOwnerSessionStore(t, okStore, bitetest.OwnerSessionSuite{
-		Owner: func(*testing.T, bites.OwnerSessionStore, string) string { return "" },
+		Owner: func(*testing.T, session.OwnerSessionStore, string) string { return "" },
 	})
 }
 
@@ -170,7 +171,7 @@ func TestChildSameOwner(t *testing.T) {
 		t.Skip("run by its parent")
 	}
 	bitetest.TestOwnerSessionStore(t, okStore, bitetest.OwnerSessionSuite{
-		Owner: func(_ *testing.T, s bites.OwnerSessionStore, _ string) string {
+		Owner: func(_ *testing.T, s session.OwnerSessionStore, _ string) string {
 			s.(*fkStore).addUser("x")
 			return "x"
 		},

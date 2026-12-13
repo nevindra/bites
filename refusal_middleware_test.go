@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/middleware"
+	"github.com/nevindra/bites/observe"
 )
 
 // The rows of the refusal table of ADR 0007 for middleware and where it is placed, UseEach, the
@@ -22,7 +24,7 @@ func (m declared) Serve(ctx context.Context, _ bites.Request, next bites.Next) (
 func (m declared) Describe() bites.MiddlewareInfo { return m.d }
 
 // corsMW is a CORS middleware for the rows that give it where a preflight never reaches it.
-var corsMW = bites.CORS(bites.CORSOptions{Origins: []string{"https://a.io"}})
+var corsMW = middleware.CORS(middleware.CORSOptions{Origins: []string{"https://a.io"}})
 
 func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	runRefusals(t, "refusal_middleware_test.go", []refusal{
@@ -68,7 +70,7 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			here()
 			a.UseEach(refuseAll)
 			hereFirst()
-			a.Public().ServeMetrics("/metrics", bites.NewMetrics())
+			observe.ServeMetrics(a.Public(), "/metrics", observe.NewMetrics())
 		}, "ServeMetrics /metrics: the function given to UseEach (at refusal_middleware_test.go:%d) refused the route: no permission for \n\tregistered at refusal_middleware_test.go:%d", true},
 		{"a negative MinSize in Options.Compression is refused naming the floor", func(*bites.App) { here(); bites.New(bites.Options{Compression: &bites.Compression{MinSize: -1}}) },
 			"Options.Compression: Compression.MinSize is -1, which is below the floor of 1024 bytes: under about 1.2 KiB an answer fits one TCP segment, so compressing it saves bytes and no packets; give 1024 or more, or zero for the default of 1 KiB", false},
@@ -95,27 +97,27 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 		},
 			`Options.Compression: Encoders[2] has the coding "gzip", as Encoders[1] has: list each coding once, in the order the server prefers`, false},
 		{"a nil Observer is refused naming its place in the list", func(*bites.App) {
-			bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog()), nil}})
+			bites.New(bites.Options{Observers: []bites.Observer{at(observe.AccessLog()), nil}})
 		},
 			"Options.Observers: Observers[1] is nil", false},
 		{"NewMetrics with two options values is refused at construction", func(*bites.App) {
-			bites.NewMetrics(at(bites.MetricsOptions{}), bites.MetricsOptions{})
+			observe.NewMetrics(at(observe.MetricsOptions{}), observe.MetricsOptions{})
 		},
 			"NewMetrics: 2 options values were given; give one MetricsOptions", false},
 		{"NewMetrics with an empty bucket list is refused at construction", func(*bites.App) {
-			bites.NewMetrics(at(bites.MetricsOptions{Buckets: []time.Duration{}}))
+			observe.NewMetrics(at(observe.MetricsOptions{Buckets: []time.Duration{}}))
 		},
 			"NewMetrics: Buckets is empty: give at least one upper bound, or nil for the default", false},
 		{"NewMetrics with a bucket that is not positive is refused at construction", func(*bites.App) {
-			bites.NewMetrics(at(bites.MetricsOptions{Buckets: []time.Duration{0}}))
+			observe.NewMetrics(at(observe.MetricsOptions{Buckets: []time.Duration{0}}))
 		},
 			"NewMetrics: Buckets[0] is 0s, which is not an upper bound: give positive durations in increasing order", false},
 		{"NewMetrics with buckets out of order is refused at construction", func(*bites.App) {
-			bites.NewMetrics(at(bites.MetricsOptions{Buckets: []time.Duration{time.Second, time.Second}}))
+			observe.NewMetrics(at(observe.MetricsOptions{Buckets: []time.Duration{time.Second, time.Second}}))
 		},
 			"NewMetrics: Buckets[1] is 1s, which is not above Buckets[0] (1s): give the bounds in increasing order, each once", false},
 		{"NewMetrics with a negative MaxSeries is refused at construction", func(*bites.App) {
-			bites.NewMetrics(at(bites.MetricsOptions{MaxSeries: -1}))
+			observe.NewMetrics(at(observe.MetricsOptions{MaxSeries: -1}))
 		},
 			"NewMetrics: MaxSeries is -1, which is not a limit: give a positive number of series, or zero for the default of 10,000", false},
 		{"CORS given to a route", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Use(passthru, corsMW)) },
@@ -171,179 +173,179 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 		{"Wrap with a nil function is refused at construction", func(*bites.App) { bites.Wrap(at[bites.Middleware](passthru), nil) },
 			"Wrap: the function is nil: give the function that runs in place of inner and calls inner.Serve", false},
 		{"CORS Paths of /", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Paths: []string{"/"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Paths: []string{"/"}}))
 		},
 			`CORS: Paths[0] is "/", which is every path: leave Paths empty for that`, false},
 		{"CORS Paths that are not a prefix", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Paths: []string{"/api", "api/"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Paths: []string{"/api", "api/"}}))
 		},
 			`CORS: Paths[1] "api/" is not a path prefix: it starts with a slash, does not end with one and has no wildcard, query or fragment ("/api")`, false},
 		{"CORS Paths given twice", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Paths: []string{"/api", "/api"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Paths: []string{"/api", "/api"}}))
 		},
 			`CORS: Paths[1] "/api" is given twice`, false},
 		{"CORS with no origin is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{}))
+			middleware.CORS(at(middleware.CORSOptions{}))
 		},
 			`CORS: Origins is empty and AllowOrigin is nil: list the full origins that may call this API ("https://app.example.com") or a wildcard subdomain ("https://*.example.com"), set AllowOrigin to decide at run time, or use "*" for any origin`, false},
 		{"CORS with * and another origin is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"*", "https://a.io"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"*", "https://a.io"}}))
 		},
 			`CORS: Origins has "*" together with 1 other origins: "*" already allows every origin, so list it alone`, false},
 		{"CORS with * and credentials is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"*"}, Credentials: true}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"*"}, Credentials: true}))
 		},
 			`CORS: Origins is "*" with Credentials: a browser refuses a wildcard answer to a request with credentials, so list the full origins (https://app.example.com) or drop Credentials`, false},
 		{"CORS with an origin that has no scheme is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"app.example.com"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"app.example.com"}}))
 		},
 			`CORS: Origins[0] "app.example.com" is not a full origin: it must start with http:// or https://`, false},
 		{"CORS with an origin that has a trailing slash is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://ok.example", "https://app.example.com/"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://ok.example", "https://app.example.com/"}}))
 		},
 			`CORS: Origins[1] "https://app.example.com/" is not a full origin: it must be scheme://host[:port], with no path, no trailing slash, no query and no user`, false},
 		{"CORS with * and a wildcard subdomain is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://*.example.com", "*"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://*.example.com", "*"}}))
 		},
 			`CORS: Origins has "*" together with the wildcard subdomain "https://*.example.com": "*" already allows every origin, so list it alone`, false},
 		{"CORS with * and AllowOrigin is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"*"}, AllowOrigin: func(string) bool { return true }}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"*"}, AllowOrigin: func(string) bool { return true }}))
 		},
 			`CORS: Origins is "*" with AllowOrigin: "*" already allows every origin, so AllowOrigin would never be asked; drop one of them`, false},
 		{"CORS with a * inside a label is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://app-*.example.com"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://app-*.example.com"}}))
 		},
 			`CORS: Origins[0] "https://app-*.example.com" has a * that is not the whole leftmost label: write a wildcard subdomain as https://*.example.com, and list any other host in full`, false},
 		{"CORS with a * that is not the leftmost label is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://app.*.com"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://app.*.com"}}))
 		},
 			`CORS: Origins[0] "https://app.*.com" has a * that is not the whole leftmost label: write a wildcard subdomain as https://*.example.com, and list any other host in full`, false},
 		{"CORS with a wildcard over a top-level domain is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://*.com"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://*.com"}}))
 		},
 			`CORS: Origins[0] "https://*.com" is a wildcard over fewer than two labels: a wildcard such as https://*.com would allow a whole top-level domain, so name a domain you control (https://*.example.com)`, false},
 		{"CORS with a wildcard over localhost is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"http://*.localhost:5173"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"http://*.localhost:5173"}}))
 		},
 			`CORS: Origins[0] "http://*.localhost:5173" is a wildcard over fewer than two labels: a wildcard such as https://*.com would allow a whole top-level domain, so name a domain you control (https://*.example.com)`, false},
 		{"CORS with a wildcard that has no scheme is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"*.example.com"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"*.example.com"}}))
 		},
 			`CORS: Origins[0] "*.example.com" is not a full origin: it must start with http:// or https://`, false},
 		{"CORS with a wildcard that has a path is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://*.example.com/"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://*.example.com/"}}))
 		},
 			`CORS: Origins[0] "https://*.example.com/" is not a full origin: it must be scheme://host[:port], with no path, no trailing slash, no query and no user`, false},
 		{"CORS with the origin null is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"null"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"null"}}))
 		},
 			`CORS: Origins[0] "null" is not a full origin: "null" is what any sandboxed page sends, so it cannot be listed`, false},
 		{"CORS with an origin whose port is not a number is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"http://localhost:http"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"http://localhost:http"}}))
 		},
 			`CORS: Origins[0] "http://localhost:http" is not a full origin: the port is not a number from 1 to 65535`, false},
 		{"CORS with a method that is not a token is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"GET", "PU T"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"GET", "PU T"}}))
 		},
 			`CORS: Methods[1] "PU T" is not an HTTP method`, false},
 		{"CORS with * as a method and credentials is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"*"}, Credentials: true}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"*"}, Credentials: true}))
 		},
 			`CORS: Methods[0] is "*" with Credentials: a browser reads "*" literally when credentials are sent, so name the methods`, false},
 		{"CORS with * as a header and credentials is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Headers: []string{"*"}, Credentials: true}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Headers: []string{"*"}, Credentials: true}))
 		},
 			`CORS: Headers[0] is "*" with Credentials: a browser reads "*" literally when credentials are sent, so name the headers`, false},
 		{"CORS with * and another header is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Headers: []string{"*", "X-A"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Headers: []string{"*", "X-A"}}))
 		},
 			`CORS: Headers has "*" together with 1 other headers: "*" already allows every header, so list it alone`, false},
 		{"CORS with a header that is not a token is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, Headers: []string{"Content Type"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Headers: []string{"Content Type"}}))
 		},
 			`CORS: Headers[0] "Content Type" is not an HTTP header name`, false},
 		{"CORS with an exposed header that is not a token is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, ExposeHeaders: []string{"X:A"}}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, ExposeHeaders: []string{"X:A"}}))
 		},
 			`CORS: ExposeHeaders[0] "X:A" is not an HTTP header name`, false},
 		{"CORS with a negative max age is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, MaxAge: -time.Second}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, MaxAge: -time.Second}))
 		},
 			"CORS: MaxAge is -1s, which is not a whole number of seconds: give zero for the browser's default, or at least a second", false},
 		{"CORS with a max age under a second is refused at construction", func(*bites.App) {
-			bites.CORS(at(bites.CORSOptions{Origins: []string{"https://a.io"}, MaxAge: 500 * time.Millisecond}))
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, MaxAge: 500 * time.Millisecond}))
 		},
 			"CORS: MaxAge is 500ms, which is not a whole number of seconds: give zero for the browser's default, or at least a second", false},
 		{"RequestID with a header that is not a token is refused at construction", func(*bites.App) {
-			bites.RequestID(at(bites.RequestIDOptions{Header: "X Request"}))
+			middleware.RequestID(at(middleware.RequestIDOptions{Header: "X Request"}))
 		},
 			`RequestID: Header "X Request" is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons`, false},
 		{"RequestID with two options values is refused at construction", func(*bites.App) {
-			bites.RequestID(at(bites.RequestIDOptions{}), bites.RequestIDOptions{})
+			middleware.RequestID(at(middleware.RequestIDOptions{}), middleware.RequestIDOptions{})
 		},
 			"RequestID: 2 options values were given; give one RequestIDOptions", false},
 		{"RequestID with a Generate that returns a malformed id is refused at construction", func(*bites.App) {
-			bites.RequestID(at(bites.RequestIDOptions{Generate: func() string { return "a b" }}))
+			middleware.RequestID(at(middleware.RequestIDOptions{Generate: func() string { return "a b" }}))
 		},
 			`RequestID: Generate returned "a b", which is not a well-formed id: return 1 to 64 bytes, each a letter, a digit or one of "-_.:"`, false},
 		{"AccessLog with two options values is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{}), bites.AccessLogOptions{})
+			observe.AccessLog(at(observe.AccessLogOptions{}), observe.AccessLogOptions{})
 		},
 			"AccessLog: 2 options values were given; give one AccessLogOptions", false},
 		{"AccessLog with an empty Skip entry is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{Skip: []string{"/metrics", ""}}))
+			observe.AccessLog(at(observe.AccessLogOptions{Skip: []string{"/metrics", ""}}))
 		},
 			`AccessLog: Skip[1] is empty: give the pattern of a route, such as "/metrics"`, false},
 		{"AccessLog with a Skip entry without a leading slash is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{Skip: []string{"metrics"}}))
+			observe.AccessLog(at(observe.AccessLogOptions{Skip: []string{"metrics"}}))
 		},
 			`AccessLog: Skip[0] "metrics" does not start with a slash: give the route's pattern with its Router's prefix, such as "/metrics"`, false},
 		{"AccessLog with a Skip entry given twice is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{Skip: []string{"/metrics", "/livez2", "/metrics"}}))
+			observe.AccessLog(at(observe.AccessLogOptions{Skip: []string{"/metrics", "/livez2", "/metrics"}}))
 		},
 			`AccessLog: Skip[2] "/metrics" is given twice (also Skip[0]): give each route once`, false},
 		{"AccessLog with a Skip entry that is no route's pattern is refused by Check, naming the nearest", func(*bites.App) {
-			app := bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/metric"}}))}})
-			app.Public().ServeMetrics("/metrics", bites.NewMetrics())
+			app := bites.New(bites.Options{Observers: []bites.Observer{at(observe.AccessLog(observe.AccessLogOptions{Skip: []string{"/metric"}}))}})
+			observe.ServeMetrics(app.Public(), "/metrics", observe.NewMetrics())
 			app.Public().Get("/users/{id}", ok[GetUser])
 			checked(app)
 		},
 			`AccessLog: Skip "/metric" is not the pattern of any route, so it would skip nothing: did you mean "/metrics"? An entry is the route's pattern with its Router's prefix and no method, as Outcome.Route has it`, false},
 		{"AccessLog with a Skip entry that is a path rather than a pattern is refused by Check, naming the pattern", func(*bites.App) {
-			app := bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/v1/users/7"}}))}})
+			app := bites.New(bites.Options{Observers: []bites.Observer{at(observe.AccessLog(observe.AccessLogOptions{Skip: []string{"/v1/users/7"}}))}})
 			app.Public().Group("/v1").Get("/users/{id}", ok[GetUser])
 			checked(app)
 		},
 			`AccessLog: Skip "/v1/users/7" is not the pattern of any route, so it would skip nothing: did you mean "/v1/users/{id}"? An entry is the route's pattern with its Router's prefix and no method, as Outcome.Route has it`, false},
 		{"AccessLog with a Skip entry in an app with no route is refused by Check", func(*bites.App) {
-			app := bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/metrics"}}))}})
+			app := bites.New(bites.Options{Observers: []bites.Observer{at(observe.AccessLog(observe.AccessLogOptions{Skip: []string{"/metrics"}}))}})
 			checked(app)
 		},
 			`AccessLog: Skip "/metrics" is not the pattern of a route, and the app has no route: remove the entry`, false},
 		{"AccessLog with a Skip entry that is a health path is refused by Check", func(*bites.App) {
-			app := bites.New(bites.Options{Observers: []bites.Observer{at(bites.AccessLog(bites.AccessLogOptions{Skip: []string{"/readyz"}}))}})
+			app := bites.New(bites.Options{Observers: []bites.Observer{at(observe.AccessLog(observe.AccessLogOptions{Skip: []string{"/readyz"}}))}})
 			app.Public().Get("/x", ok[Empty])
 			checked(app)
 		},
 			`AccessLog: Skip "/readyz" is the Ready path of Options.Health, whose probes are never observed or logged: remove the entry`, false},
 		{"AccessLog with a header name that is not a token is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"User Agent"}}))
+			observe.AccessLog(at(observe.AccessLogOptions{Headers: []string{"User Agent"}}))
 		},
 			`AccessLog: Headers[0] "User Agent" is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons`, false},
 		{"AccessLog with a header given twice in another case is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"User-Agent", "user-agent"}}))
+			observe.AccessLog(at(observe.AccessLogOptions{Headers: []string{"User-Agent", "user-agent"}}))
 		},
 			`AccessLog: Headers[1] "user-agent" is given twice (also Headers[0], as names are case-insensitive): give each header once`, false},
 		{"AccessLog with more than eight headers is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"A", "B", "C", "D", "E", "F", "G", "H", "I"}}))
+			observe.AccessLog(at(observe.AccessLogOptions{Headers: []string{"A", "B", "C", "D", "E", "F", "G", "H", "I"}}))
 		},
 			"AccessLog: 9 Headers were given, more than 8: each is an attribute of every record, so keep the few that say how a request came (User-Agent, a tenant or client header)", false},
 		{"AccessLog with the Authorization header is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"User-Agent", "Authorization"}}))
+			observe.AccessLog(at(observe.AccessLogOptions{Headers: []string{"User-Agent", "Authorization"}}))
 		},
 			`AccessLog: Headers[1] "Authorization" carries a credential, which a log must never hold: log who is calling with Request.AddLogAttrs in the Provider that knows it (a user's or a key's id), never the credential`, false},
 		{"AccessLog with a header whose name holds a credential word is refused at construction", func(*bites.App) {
-			bites.AccessLog(at(bites.AccessLogOptions{Headers: []string{"X-API-Key"}}))
+			observe.AccessLog(at(observe.AccessLogOptions{Headers: []string{"X-API-Key"}}))
 		},
 			`AccessLog: Headers[0] "X-API-Key" carries a credential, which a log must never hold: log who is calling with Request.AddLogAttrs in the Provider that knows it (a user's or a key's id), never the credential`, false},
 		{"Timeout of zero given to a route is refused", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Timeout(0)) },
@@ -360,76 +362,76 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			a.Public().Get("/x", streamOK, bites.Timeout(time.Second))
 		},
 			"GET /x: Timeout bounds how long the handler takes to return, and a Stream or Events runs after the handler has returned, outside the deadline, so the option would bound only the time to start the stream: end the stream on its context or a timer of its own, and set Limits.HandlerTimeout to bound producing it; a Timeout given to a Group goes on each route that is not a stream", false},
-		{"RequestID given after another middleware in the same Use call", func(a *bites.App) { here(); a.Use(passthru, bites.RequestID()) },
+		{"RequestID given after another middleware in the same Use call", func(a *bites.App) { here(); a.Use(passthru, middleware.RequestID()) },
 			"app: Use: middleware 2 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): it was given after a middleware of type bites.MiddlewareFunc: give RequestID as the first argument of the app's first Use call, before every other middleware", false},
 		{"RequestID given in a later Use call than another middleware", func(a *bites.App) {
 			a.Use(passthru)
 			here()
-			a.Use(bites.RequestID())
+			a.Use(middleware.RequestID())
 		},
 			"app: Use: middleware 1 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): it was given after a middleware of type bites.MiddlewareFunc: give RequestID as the first argument of the app's first Use call, before every other middleware", false},
-		{"RequestID given to a Router's Use", func(a *bites.App) { here(); a.Public().Group("/g").Use(bites.RequestID()) },
+		{"RequestID given to a Router's Use", func(a *bites.App) { here(); a.Public().Group("/g").Use(middleware.RequestID()) },
 			`group "/g": Use: middleware 1 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): give it to App.Use, as the first middleware the app is given`, false},
-		{"RequestID given to a route", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Use(bites.RequestID())) },
+		{"RequestID given to a route", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.Use(middleware.RequestID())) },
 			"GET /x: Use: middleware 1 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): give it to App.Use, as the first middleware the app is given", false},
 		{"SecurityHeaders with two options values is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{}), bites.SecurityHeadersOptions{})
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{}), middleware.SecurityHeadersOptions{})
 		},
 			"SecurityHeaders: 2 options values were given; give one SecurityHeadersOptions", false},
 		{"SecurityHeaders with a CSP that has no frame-ancestors is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{CSP: "default-src 'self'"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{CSP: "default-src 'self'"}))
 		},
 			`SecurityHeaders: CSP "default-src 'self'" has no frame-ancestors directive, so any site could frame these answers: add frame-ancestors 'none', 'self', or the origins that may frame them`, false},
 		{"SecurityHeaders with a CSP that would split the header is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{CSP: "default-src 'self';\r\nframe-ancestors 'none'"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{CSP: "default-src 'self';\r\nframe-ancestors 'none'"}))
 		},
 			"SecurityHeaders: CSP has the byte 0xd at 19, which a header value cannot carry", false},
 		{"SecurityHeaders with a referrer policy that is not one is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{ReferrerPolicy: "none"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{ReferrerPolicy: "none"}))
 		},
 			`SecurityHeaders: ReferrerPolicy "none" is not a referrer policy: use one of no-referrer, no-referrer-when-downgrade, origin, origin-when-cross-origin, same-origin, strict-origin, strict-origin-when-cross-origin, unsafe-url`, false},
 		{"SecurityHeaders with a negative HSTS max-age is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{HSTSMaxAge: -time.Second}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{HSTSMaxAge: -time.Second}))
 		},
 			"SecurityHeaders: HSTSMaxAge is -1s, which is not a whole number of seconds: give zero for a year, or whole seconds", false},
 		{"SecurityHeaders with an HSTS max-age that is not whole seconds is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{HSTSMaxAge: 1500 * time.Millisecond}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{HSTSMaxAge: 1500 * time.Millisecond}))
 		},
 			"SecurityHeaders: HSTSMaxAge is 1.5s, which is not a whole number of seconds: give zero for a year, or whole seconds", false},
 		{"SecurityHeaders with preload but not includeSubDomains is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{HSTSPreload: true}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{HSTSPreload: true}))
 		},
 			"SecurityHeaders: HSTSPreload needs HSTSIncludeSubdomains and an HSTSMaxAge of at least a year, or the preload list refuses the host", false},
 		{"SecurityHeaders with preload and a max-age under a year is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{HSTSPreload: true, HSTSIncludeSubdomains: true, HSTSMaxAge: time.Hour}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{HSTSPreload: true, HSTSIncludeSubdomains: true, HSTSMaxAge: time.Hour}))
 		},
 			"SecurityHeaders: HSTSPreload needs HSTSIncludeSubdomains and an HSTSMaxAge of at least a year, or the preload list refuses the host", false},
 		{"SecurityHeaders with NoHSTS and an HSTS field is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{NoHSTS: true, HSTSMaxAge: time.Hour}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{NoHSTS: true, HSTSMaxAge: time.Hour}))
 		},
 			"SecurityHeaders: NoHSTS is given together with an HSTS field: keep one of the two", false},
 		{"SecurityHeaders with a Permissions-Policy that is not name=value members is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{PermissionsPolicy: "geolocation"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{PermissionsPolicy: "geolocation"}))
 		},
 			`SecurityHeaders: PermissionsPolicy "geolocation" has a member that is not name=value: write feature=(allowlist) members separated by commas, as in "geolocation=(), camera=(), microphone=()"`, false},
 		{"SecurityHeaders with a Permissions-Policy that leaves a parenthesis open is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{PermissionsPolicy: "camera=(self"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{PermissionsPolicy: "camera=(self"}))
 		},
 			`SecurityHeaders: PermissionsPolicy "camera=(self" leaves a quote or parenthesis open: write feature=(allowlist) members separated by commas, as in "geolocation=(), camera=(), microphone=()"`, false},
 		{"SecurityHeaders with NoPermissionsPolicy and a PermissionsPolicy is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{NoPermissionsPolicy: true, PermissionsPolicy: "camera=()"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{NoPermissionsPolicy: true, PermissionsPolicy: "camera=()"}))
 		},
 			"SecurityHeaders: NoPermissionsPolicy is given together with PermissionsPolicy: keep one of the two", false},
 		{"SecurityHeaders with an opener policy that is not one is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{CrossOriginOpenerPolicy: "same-site"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{CrossOriginOpenerPolicy: "same-site"}))
 		},
 			`SecurityHeaders: CrossOriginOpenerPolicy "same-site" is not one of same-origin, same-origin-allow-popups, unsafe-none`, false},
 		{"SecurityHeaders with an embedder policy that is not one is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{CrossOriginEmbedderPolicy: "require-cors"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{CrossOriginEmbedderPolicy: "require-cors"}))
 		},
 			`SecurityHeaders: CrossOriginEmbedderPolicy "require-cors" is not one of require-corp, credentialless, unsafe-none`, false},
 		{"SecurityHeaders with a resource policy that is not one is refused at construction", func(*bites.App) {
-			bites.SecurityHeaders(at(bites.SecurityHeadersOptions{CrossOriginResourcePolicy: "none"}))
+			middleware.SecurityHeaders(at(middleware.SecurityHeadersOptions{CrossOriginResourcePolicy: "none"}))
 		},
 			`SecurityHeaders: CrossOriginResourcePolicy "none" is not one of same-site, same-origin, cross-origin`, false},
 		{"Options.Decompression with a nil Decoder", func(*bites.App) { here(); bites.New(bites.Options{Decompression: []bites.Decoder{nil}}) },
@@ -446,37 +448,37 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			a.Public().Post("/x", ok[UploadBody], bites.Decompress(), bites.MaxBody(1<<20))
 		},
 			"POST /x: UploadBody.Body is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide Options.Decompression leaves such a route alone)", false},
-		{"CSRF with no origin on an app with no list is refused when the app gets it", func(a *bites.App) { here(); a.Use(bites.CSRF(bites.CSRFOptions{})) },
+		{"CSRF with no origin on an app with no list is refused when the app gets it", func(a *bites.App) { here(); a.Use(middleware.CSRF(middleware.CSRFOptions{})) },
 			`app: Use: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.Origins`, false},
 		{"CSRF with no origin on a route of an app with no list is refused at the route", func(a *bites.App) {
 			here()
-			a.Public().Post("/x", ok[Empty], bites.Use(bites.CSRF(bites.CSRFOptions{})))
+			a.Public().Post("/x", ok[Empty], bites.Use(middleware.CSRF(middleware.CSRFOptions{})))
 		},
 			`POST /x: CSRF: Origins is empty and the app has no list to take them from: list the full origins of the pages that send forms and scripts to this app ("https://app.example.com"), its own included, in CSRFOptions.Origins, or once for the app, WebSocket routes too, with Options.Origins`, false},
 		{"CSRF with no origin on an app that allows any origin is refused when the app gets it", func(*bites.App) {
 			a := bites.New(bites.Options{AnyOrigin: true})
 
-			a.Use(at(bites.CSRF(bites.CSRFOptions{})))
+			a.Use(at(middleware.CSRF(middleware.CSRFOptions{})))
 		},
 			"app: Use: CSRF: Origins is empty and the app's list is Options.AnyOrigin, which would let every site send requests with the user's cookies: list the origins in CSRFOptions.Origins, or give the app Options.Origins instead", false},
 		{"CSRF with the origin * is refused at construction", func(*bites.App) {
-			bites.CSRF(at(bites.CSRFOptions{Origins: []string{"*"}}))
+			middleware.CSRF(at(middleware.CSRFOptions{Origins: []string{"*"}}))
 		},
 			`CSRF: Origins[0] is "*", which would let every site send requests with the user's cookies: list the origins`, false},
 		{"CSRF with an origin that is not a full origin is refused at construction", func(*bites.App) {
-			bites.CSRF(at(bites.CSRFOptions{Origins: []string{"https://a.io", "app.example.com"}}))
+			middleware.CSRF(at(middleware.CSRFOptions{Origins: []string{"https://a.io", "app.example.com"}}))
 		},
 			`CSRF: Origins[1] "app.example.com" is not a full origin: it must start with http:// or https://`, false},
 		{"CSRF with a cookie name that is not a token is refused at construction", func(*bites.App) {
-			bites.CSRF(at(bites.CSRFOptions{Origins: []string{"https://a.io"}, Cookie: "my csrf"}))
+			middleware.CSRF(at(middleware.CSRFOptions{Origins: []string{"https://a.io"}, Cookie: "my csrf"}))
 		},
 			`CSRF: Cookie "my csrf" is not a cookie name: use an HTTP token`, false},
 		{"CSRF with a prefixed cookie and NotSecure is refused at construction", func(*bites.App) {
-			bites.CSRF(at(bites.CSRFOptions{Origins: []string{"https://a.io"}, Cookie: "__Host-x", NotSecure: true}))
+			middleware.CSRF(at(middleware.CSRFOptions{Origins: []string{"https://a.io"}, Cookie: "__Host-x", NotSecure: true}))
 		},
 			`CSRF: Cookie "__Host-x" has a prefix browsers accept only with Secure: drop the prefix or NotSecure`, false},
 		{"CSRF with a header that is not a token is refused at construction", func(*bites.App) {
-			bites.CSRF(at(bites.CSRFOptions{Origins: []string{"https://a.io"}, Header: "X CSRF"}))
+			middleware.CSRF(at(middleware.CSRFOptions{Origins: []string{"https://a.io"}, Header: "X CSRF"}))
 		},
 			`CSRF: Header "X CSRF" is not an HTTP header name`, false},
 	})

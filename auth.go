@@ -23,8 +23,8 @@ import (
 
 // ErrNoCredential is wrapped by the error of a Provider or a policy whose request carries no
 // credential of the kind it reads: the 401 of a BearerCredential, a BasicCredential or an
-// APIKeyCredential that is absent, of APIKey and BearerToken, of SignedURL, and of the Provider of
-// T that Sessions registers when the session holds no T. Find it with errors.Is. Each of those 401s
+// APIKeyCredential that is absent, of APIKey and BearerToken, of seal.SignedURL, and of the Provider of
+// T that session.Sessions registers when the session holds no T. Find it with errors.Is. Each of those 401s
 // carries the code "unauthorized", as does one a credential's Provider returns with no code of its
 // own; a code the Provider gave is kept.
 //

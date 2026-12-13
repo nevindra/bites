@@ -1,4 +1,4 @@
-// Package session is a bites.OwnerSessionStore over SQLite: an application that keeps its
+// Package session is a session.OwnerSessionStore over SQLite: an application that keeps its
 // data in a SQLite file keeps its sessions there, and ends every session of a User with
 // Sessions.RevokeOwner, without writing a store of its own (ADR 0122, ADR 0082, ADR 0056). It is
 // modules/pg/session on modules/sqlite, with pg/session's names and behaviour, so what an agent
@@ -21,7 +21,7 @@
 //	db := sqlite.Open(cfg.DatabasePath, sqlite.Options{})
 //	store := session.New(db)
 //	app.Manage(db, store)
-//	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+//	logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 //
 // What differs from pg/session is what SQLite or modules/sqlite forces:
 //
@@ -63,8 +63,10 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/session"
 )
 
 // table is the table the sessions are kept in.
@@ -124,8 +126,8 @@ func declare() {
 }
 
 var (
-	_ bites.OwnerSessionStore = (*Store)(nil)
-	_ bites.OwnerSessionStore = (*Bound)(nil)
+	_ session.OwnerSessionStore = (*Store)(nil)
+	_ session.OwnerSessionStore = (*Bound)(nil)
 )
 
 // Options are the settings of NewWith. The zero Options is New's: a sweep every ten minutes, the
@@ -136,17 +138,17 @@ type Options struct {
 	// never loaded whether or not it was swept; the sweep only frees the space.
 	SweepEvery time.Duration
 	// Log receives each sweep that deleted rows, at Info. Nil means slog.Default(). A failed sweep
-	// is logged at Warn by bites.Every with the app's logger.
+	// is logged at Warn by job.Every with the app's logger.
 	Log *slog.Logger
 }
 
-// Store implements bites.OwnerSessionStore over SQLite. Make one with New; the zero value is not
+// Store implements session.OwnerSessionStore over SQLite. Make one with New; the zero value is not
 // usable. It is safe for concurrent use.
 type Store struct {
 	db  sqlite.DB
 	opt Options
 
-	sweeper bites.Task
+	sweeper job.Task
 	running atomic.Bool
 }
 
@@ -181,7 +183,7 @@ func newStore(fn string, db sqlite.DB, o Options) *Store {
 	}
 	declare()
 	s := &Store{db: db, opt: o}
-	s.sweeper = bites.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
+	s.sweeper = job.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, table, n)
@@ -234,7 +236,7 @@ func (s *Store) Check(ctx context.Context) error {
 // Bound is a Store bound to one sqlite.DB, usually the application's transaction: every call of it
 // runs on that DB and nowhere else, so a session change commits or rolls back with the
 // application's own statements. Make one with Store.On; its zero value is not usable. It implements
-// bites.OwnerSessionStore as the Store does, and has no Sweep, Run, Check or Migrations: those are
+// session.OwnerSessionStore as the Store does, and has no Sweep, Run, Check or Migrations: those are
 // the Store's, which always runs them on the pool.
 type Bound struct {
 	s  *Store
@@ -331,7 +333,7 @@ func (s *Store) saveOwned(ctx context.Context, db sqlite.DB, id, owner string, d
 // which holds the database's write lock, so the framework's Set from a loaded session needs no Load
 // of the old id after the save: a DeleteOwner or Delete of old that committed first is seen and
 // nothing is written, and one after it finds id under the owner. It is what makes the Store a
-// bites.RenewSessionStore. expires is stored to the millisecond, truncated.
+// session.RenewSessionStore. expires is stored to the millisecond, truncated.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
 	return s.renew(ctx, s.db, old, id, owner, data, expires)
 }
@@ -475,7 +477,7 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 
 // Run deletes expired rows every SweepEvery, on the application's clock, until ctx ends, and
 // returns once a sweep in progress has ended: it is what makes the Store a bites.Runner, which
-// app.Manage runs for the life of the app. It is built on bites.Every, named as the Store, so it
+// app.Manage runs for the life of the app. It is built on job.Every, named as the Store, so it
 // sweeps first after one SweepEvery, not at start. A failed sweep is logged at Warn with the app's
 // logger and tried again at the next tick. Run returns an error, doing nothing, when it has run
 // before: a Store has one sweep, so give it to app.Manage once.

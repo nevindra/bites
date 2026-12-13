@@ -10,6 +10,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/observe"
 )
 
 // State is where a job stands.
@@ -55,13 +56,13 @@ type Record struct {
 	FinishedAt  time.Time // when it completed, failed or was cancelled; zero before
 	LeaseUntil  time.Time // while it runs, when its lease ends; zero otherwise
 	LastError   string    // the error of the last failed attempt; empty when none
-	// Trace is the trace context the job carries from the request that enqueued it (bites.TraceFrom
-	// of Enqueue's ctx), as bites.ParseTraceparent reads it: the trace ID, the enqueuing request's
+	// Trace is the trace context the job carries from the request that enqueued it (observe.TraceFrom
+	// of Enqueue's ctx), as observe.ParseTraceparent reads it: the trace ID, the enqueuing request's
 	// span as Parent, and the flags; the zero Trace when there was none. The tracestate is not
 	// carried. Each attempt's ctx carries the same trace with a new span of its own, so
-	// bites.TraceFrom in the handler and in an Observer has the shape of a request's trace (Span its
+	// observe.TraceFrom in the handler and in an Observer has the shape of a request's trace (Span its
 	// own, Parent the caller's).
-	Trace bites.Trace
+	Trace observe.Trace
 }
 
 // record is the Record a row holds.
@@ -74,7 +75,7 @@ func (r jobRow) record() Record {
 		LastError: r.LastError.Or(""),
 	}
 	if t, ok := r.Trace.Get(); ok {
-		out.Trace, _ = bites.ParseTraceparent(t)
+		out.Trace, _ = observe.ParseTraceparent(t)
 	}
 	return out
 }

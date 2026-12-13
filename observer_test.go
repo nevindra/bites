@@ -14,6 +14,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/middleware"
 )
 
 // recorder is an Observer that writes what it is told into a shared list and hands each Outcome
@@ -323,7 +324,7 @@ func TestTheRequestAnObserverKeptAnswersZeroValuesOnceEndHasReturned(t *testing.
 	var log []string
 	rec := newRecorder("r", &mu, &log)
 	srv, _, _ := observed(t, rec, func(app *bites.App) {
-		app.Use(bites.RequestID())
+		app.Use(middleware.RequestID())
 		app.Public().Get("/users/{id}", getUser)
 	})
 	srv.Do(bitetestWith("/users/1", "X-Request-ID", "req-1"))
@@ -339,7 +340,7 @@ func TestAnObserverReadsTheRequestIDAMiddlewareSetAtEnd(t *testing.T) {
 	var got = make(chan string, 1)
 	obs := endFunc(func(_ context.Context, req bites.Request, _ bites.Outcome) { got <- req.RequestID() })
 	srv, _, _ := observed(t, obs, func(app *bites.App) {
-		app.Use(bites.RequestID())
+		app.Use(middleware.RequestID())
 		app.Public().Get("/users/{id}", getUser)
 	})
 	srv.Do(bitetestWith("/users/1", "X-Request-ID", "req-7"))

@@ -17,6 +17,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/grpcbites"
+	"github.com/nevindra/bites/observe"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -72,7 +73,7 @@ func (e *echo) Echo(ctx context.Context, in *wrapperspb.StringValue) (*wrappersp
 	case "limited":
 		return nil, bites.TooManyRequests("slow down")
 	case "trace":
-		t, ok := bites.TraceFrom(ctx)
+		t, ok := observe.TraceFrom(ctx)
 		bites.Logger(ctx).Info("from the handler")
 		return wrapperspb.String(fmt.Sprint(ok, " ", t.ID.String())), nil
 	default:

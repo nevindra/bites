@@ -13,6 +13,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/seal"
 )
 
 // Named routes and the typed URL builder (ADR 0107).
@@ -308,12 +309,12 @@ func TestAnElementTheRouteCannotReadBackIsALinkErrorSayingWhatToAdd(t *testing.T
 }
 
 func TestASignedRouteHasNoPlainURLAndSignURLMakesTheURLTheRouteChecks(t *testing.T) {
-	sg := bites.NewSigner(keyOf(1))
-	other := bites.NewSigner(keyOf(2))
+	sg := seal.NewSigner(keyOf(1))
+	other := seal.NewSigner(keyOf(2))
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk, Hosts: []string{"test"}, Logger: linkQuiet().Logger})
 
-	file := app.Require(bites.SignedURL(sg)).Get("/files/{id}", signedHandler)
+	file := app.Require(seal.SignedURL(sg)).Get("/files/{id}", signedHandler)
 	open := app.Public().Get("/open/{id}", signedHandler)
 	srv := bitetest.New(t, app)
 
@@ -340,7 +341,7 @@ func TestASignedRouteHasNoPlainURLAndSignURLMakesTheURLTheRouteChecks(t *testing
 	if _, err := sg.SignURL(file, seven, time.Time{}); err == nil || !strings.Contains(err.Error(), "expires") {
 		t.Fatalf("Sign's own refusal of a missing expiry comes through: %v", err)
 	}
-	var zero *bites.Signer
+	var zero *seal.Signer
 	if _, err := zero.SignURL(file, seven, signedAt); err == nil {
 		t.Fatal("a nil Signer must be refused")
 	}
@@ -420,4 +421,12 @@ func TestAnInputThatEmbedsASectionStructGivesItsPathParametersToTheRoute(t *test
 	if u := e.URL(in); u != "/s/a%20b?page=2" {
 		t.Fatalf("%q", u)
 	}
+}
+func signedHandler(_ context.Context, in signedFileIn) (string, error) {
+	return fmt.Sprintf("file %d %s", in.ID, in.Name.Or("")), nil
+}
+
+type signedFileIn struct {
+	ID   int64             `path:"id"`
+	Name bites.Opt[string] `query:"name"`
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/cache"
+	"github.com/nevindra/bites/job"
 )
 
 // TestStore checks a cache.Store against the contract of its doc comment, one subtest a promise:
@@ -469,7 +470,7 @@ func Context(t *testing.T) (context.Context, *bitetest.Clock) {
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: clk})
-	app.Manage(bites.Worker("cachetest-clock", func(ctx context.Context) error {
+	app.Manage(job.Worker("cachetest-clock", func(ctx context.Context) error {
 		got <- ctx
 		<-ctx.Done()
 		return nil

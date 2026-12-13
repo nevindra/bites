@@ -555,6 +555,24 @@ func lastLine(b string) (line, rest string) {
 	return line, b[:i+1]
 }
 
+// cutLine returns the value of the next Cookie line of a block of header lines, the rest of the
+// block, and whether there was one. Lines of other headers are skipped.
+func cutLine(b string) (string, string, bool) {
+	for b != "" {
+		i := strings.IndexByte(b, '\n')
+		var line string
+		if i < 0 {
+			line, b = b, ""
+		} else {
+			line, b = b[:i], b[i+1:]
+		}
+		if v, ok := headerLineValue(line, "Cookie"); ok {
+			return v, b, true
+		}
+	}
+	return "", "", false
+}
+
 // headerLineValue is the value of one header line ("Name: value", a CR at the end allowed) when the
 // line is the header called name, matched without regard to case.
 func headerLineValue(line, name string) (string, bool) {

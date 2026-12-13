@@ -14,6 +14,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/observe"
 )
 
 // trail records the order middleware ran in, safe across the connections' goroutines.
@@ -630,7 +631,7 @@ func TestUseEachIsToldAboutTheDocumentAndTheMetricsPageWithTheirBuiltinName(t *t
 
 	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) { seen = append(seen, r); return nil, nil })
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-	app.Public().ServeMetrics("/metrics", bites.NewMetrics())
+	observe.ServeMetrics(app.Public(), "/metrics", observe.NewMetrics())
 	app.Public().Get("/users/{id}", getUser)
 	checked(app)
 	want := []bites.RouteInfo{
@@ -647,7 +648,7 @@ func TestADefaultDenyUseEachGuardsTheDocumentUntilTheGuardExemptsItByName(t *tes
 	srv := start(t, func(app *bites.App) {
 		app.UseEach(guardBuiltins("metrics"))
 		app.Public().Get("/users/{id}", getUser)
-		app.Public().ServeMetrics("/metrics", bites.NewMetrics())
+		observe.ServeMetrics(app.Public(), "/metrics", observe.NewMetrics())
 	})
 	if r := srv.Do(req("GET", "/metrics")); r.Status != 200 {
 		t.Fatalf("an exempted built-in route: %d", r.Status)
@@ -690,7 +691,7 @@ func TestAGuardThatDoesNotExemptTheDocumentIsAnsweredWith401BeforeTheDocumentIsS
 func TestAnAppWithNoUseEachServesTheDocumentAndTheMetricsPageAsBefore(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-		app.Public().ServeMetrics("/metrics", bites.NewMetrics())
+		observe.ServeMetrics(app.Public(), "/metrics", observe.NewMetrics())
 	})
 	for _, p := range []string{"/openapi.json", "/metrics"} {
 		if r := srv.Do(req("GET", p)); r.Status != 200 {

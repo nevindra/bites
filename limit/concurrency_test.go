@@ -16,6 +16,8 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/internal/servehook"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/middleware"
+	"github.com/nevindra/bites/observe"
 )
 
 // limiterRig is a route whose handler holds each request until the test lets it go, counting how
@@ -141,7 +143,7 @@ func TestARequestPastTheBacklogIsA503ProblemNamingTheLimiterWithRetryAfter(t *te
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: 3 * time.Second})
 	rec := &shedRecorder{}
 	srv := startWith(t, func(app *bites.App) {
-		app.Use(bites.RequestID())
+		app.Use(middleware.RequestID())
 		app.Public().Get("/r", rig.handler, bites.Use(lim))
 	}, func(o *bites.Options) { o.Observers = append(o.Observers, rec) })
 	running := doAsync(srv, req("GET", "/r"))
@@ -442,7 +444,7 @@ func TestARequestThatWaitedSaysSoInTheAccessLog(t *testing.T) {
 	rig := newLimiterRig()
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1})
 	lb := &logBuf{}
-	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Observers: []bites.Observer{bites.AccessLog(bites.AccessLogOptions{Logger: slog.New(slog.NewTextHandler(lb, nil))})}})
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Observers: []bites.Observer{observe.AccessLog(observe.AccessLogOptions{Logger: slog.New(slog.NewTextHandler(lb, nil))})}})
 
 	app.Public().Get("/r", rig.handler, bites.Use(lim))
 	srv := bitetest.New(t, app)
@@ -514,10 +516,10 @@ func TestAConcurrencyLimiterGivenToTheAppBoundsEveryRequestIncluding404(t *testi
 func TestAnErrorFromTheLimiterIsFoundAsErrShedInTheOutcomeAndMetricsCountsIt(t *testing.T) {
 	rig := newLimiterRig()
 	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
-	m := bites.NewMetrics()
+	m := observe.NewMetrics()
 	srv := startWith(t, func(app *bites.App) {
 		app.Public().Get("/r", rig.handler, bites.Use(lim))
-		app.Public().ServeMetrics("/metrics", m)
+		observe.ServeMetrics(app.Public(), "/metrics", m)
 	}, func(o *bites.Options) { o.Observers = append(o.Observers, m) })
 	running := doAsync(srv, req("GET", "/r"))
 	<-rig.entered

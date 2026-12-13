@@ -16,6 +16,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/observe"
 )
 
 // The scenarios of ADR 0102: every route states the policy that decides who may call it, or that
@@ -368,11 +369,11 @@ func TestAStaticRouteRunsItsPolicyBeforeItLooksForTheFile(t *testing.T) {
 }
 
 func TestTheAPIDocumentAndTheMetricsPageStateTheirPolicyAsAnyRouteDoes(t *testing.T) {
-	m := bites.NewMetrics()
+	m := observe.NewMetrics()
 	app := newQuietApp(func(o *bites.Options) { o.Observers = []bites.Observer{m} })
 	app.Provide(polBearer(nil))
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
-	app.Require(bites.Allow(isAdmin)).ServeMetrics("/metrics", m)
+	observe.ServeMetrics(app.Require(bites.Allow(isAdmin)), "/metrics", m)
 	app.Public().Get("/x", polPlain)
 	srv := bitetest.New(t, app)
 	if r := polGet(srv, "/openapi.json", ""); r.Status != 200 {
@@ -421,7 +422,7 @@ func TestADenialNamesThePolicyThatSaidNoInTheAccessLogAndNotInTheAnswer(t *testi
 	var logs strings.Builder
 	var mu sync.Mutex
 	w := writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return logs.Write(p) })
-	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(w, nil)), Observers: []bites.Observer{bites.AccessLog()}})
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(w, nil)), Observers: []bites.Observer{observe.AccessLog()}})
 	app.Provide(polBearer(nil))
 	app.Require(bites.Allow(isAdmin)).Get("/admin", polPlain)
 	srv := bitetest.New(t, app)

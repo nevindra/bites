@@ -16,7 +16,7 @@ Make a policy with [`bites.Allow(fn)`](../reference/policies.md#allow) or with a
 - [`Authenticated`](../reference/policies.md#authenticated)
 - [`APIKey`](../reference/policies.md#apikey)
 - [`BearerToken`](../reference/policies.md#bearertoken)
-- [`SignedURL`](../reference/policies.md#signedurl)
+- [`SignedURL`](../reference/policies.md#sealsignedurl)
 - [`AnyOf`](../reference/policies.md#anyof)
 
 A zero `bites.Policy` given to `Require` is refused at the call, naming its position and what to use instead:
@@ -26,7 +26,7 @@ panic: Require: policy 1 is the zero Policy, which checks nothing: make one with
 	registered at routes.go:42
 ```
 
-Typed routes, WebSocket routes, `Static` routes, `stdhttp.Handle`, the docs page of `docsui`, and the two routes the app registers for itself, `OpenAPI` and `ServeMetrics`, are all added to a Router. Each states a policy.
+Typed routes, WebSocket routes, `Static` routes, `stdhttp.Handle`, the docs page of `docsui`, and the two routes the app registers for itself, `OpenAPI` and `observe.ServeMetrics`, are all added to a Router. Each states a policy.
 
 The paths of `Options.Health` are not routes and are exempt, since a load balancer's probe carries no credential.
 
@@ -90,8 +90,8 @@ func jobRoutes(app *bites.App, key bites.Secret) {
 
 <!-- compiles: decls -->
 ```go
-func fileRoutes(app *bites.App, signer *bites.Signer, token bites.Secret) bites.Route[struct{}] {
-	either := app.Require(bites.AnyOf(bites.SignedURL(signer), bites.BearerToken(token)))
+func fileRoutes(app *bites.App, signer *seal.Signer, token bites.Secret) bites.Route[struct{}] {
+	either := app.Require(bites.AnyOf(seal.SignedURL(signer), bites.BearerToken(token)))
 	return either.Get("/files", func(ctx context.Context, in struct{}) (string, error) { return "bytes", nil })
 }
 ```

@@ -2,13 +2,13 @@
 // Observer (ADR 0051) in a module apart from the core (ADR 0063, ADR 0070), which keeps the
 // OpenTelemetry API out of every application that does not import it.
 //
-//	app := bites.New(bites.Options{Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()}})
+//	app := bites.New(bites.Options{Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), observe.AccessLog()}})
 //
 // Start reads the caller's W3C trace context (ADR 0059): the trace the core read when the app has
 // Options.TraceContext, or else the request's traceparent and tracestate headers. It starts a server
 // span whose remote parent is the caller's span, or a new trace, and returns a context holding
 // it, so a span the handler starts (a database query's) is its child. It then gives the request
-// the span's ids with Request.SetTrace, so bites.TraceFrom, an outgoing call's traceparent and
+// the span's ids with Request.SetTrace, so observe.TraceFrom, an outgoing call's traceparent and
 // the access log name the span this module records. End names the span "METHOD /route", sets the
 // HTTP attributes of the OpenTelemetry semantic conventions (method, route, status, sizes),
 // records a 5xx and a panic as an error and an abandoned request as an event, and ends the span.
@@ -32,6 +32,7 @@ import (
 	"strconv"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/observe"
 	gotel "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -116,15 +117,15 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 	if o.skip != nil && o.skip(req) {
 		return context.WithValue(ctx, skipped{}, true)
 	}
-	parent, ok := bites.TraceFrom(ctx)
+	parent, ok := observe.TraceFrom(ctx)
 	if !ok {
-		parent, ok = bites.ParseTraceparent(req.Header("traceparent"))
+		parent, ok = observe.ParseTraceparent(req.Header("traceparent"))
 		if ok {
 			parent.State = req.Header("tracestate")
 		}
 	}
 	// A trace the core began with TraceContext.Begin has no parent: the span is a root.
-	remote := ok && parent.Parent != (bites.SpanID{})
+	remote := ok && parent.Parent != (observe.SpanID{})
 	if remote {
 		ts, _ := trace.ParseTraceState(parent.State)
 		ctx = trace.ContextWithRemoteSpanContext(ctx, trace.NewSpanContext(trace.SpanContextConfig{
@@ -160,7 +161,7 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 	if !sc.IsValid() || (remote && sc.SpanID() == trace.SpanID(parent.Parent)) {
 		return ctx
 	}
-	t := bites.Trace{ID: bites.TraceID(sc.TraceID()), Span: bites.SpanID(sc.SpanID()), Flags: byte(sc.TraceFlags())}
+	t := observe.Trace{ID: observe.TraceID(sc.TraceID()), Span: observe.SpanID(sc.SpanID()), Flags: byte(sc.TraceFlags())}
 	if remote {
 		t.Parent = parent.Parent
 		t.State = parent.State
@@ -168,7 +169,7 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 			t.State = ts.String() // the sampler changed it
 		}
 	}
-	req.SetTrace(t)
+	observe.SetTrace(req, t)
 	return ctx
 }
 
@@ -318,7 +319,7 @@ func HTTPClient(cfg Config) func(ctx context.Context, req *http.Request, attempt
 			return ctx, func(*http.Response, error) {}
 		}
 		// A span a sampler dropped has ids and no recording: the trace goes on, unsampled.
-		ctx = bites.ContextWithTrace(ctx, bites.Trace{ID: bites.TraceID(sc.TraceID()), Span: bites.SpanID(sc.SpanID()), Flags: byte(sc.TraceFlags()), State: sc.TraceState().String()})
+		ctx = observe.ContextWithTrace(ctx, observe.Trace{ID: observe.TraceID(sc.TraceID()), Span: observe.SpanID(sc.SpanID()), Flags: byte(sc.TraceFlags()), State: sc.TraceState().String()})
 		return ctx, func(resp *http.Response, err error) {
 			switch {
 			case err != nil:

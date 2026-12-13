@@ -1,0 +1,36 @@
+embeds OwnerSessionStore SessionStore
+embeds RenewSessionStore SessionStore
+field SessionOptions.Cookie string
+field SessionOptions.Domain string
+field SessionOptions.Keys []bites.Key
+field SessionOptions.MaxAge time.Duration
+field SessionOptions.MaxLifetime time.Duration
+field SessionOptions.NotSecure bool
+field SessionOptions.Path string
+field SessionOptions.RefreshAfter time.Duration
+field SessionOptions.SameSite bites.SameSite
+field SessionOptions.Sockets SocketCloser
+field SessionOptions.Store SessionStore
+func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T]
+method OwnerSessionStore.DeleteOwner func(ctx context.Context, owner, keep string) (int, error)
+method OwnerSessionStore.SaveOwned func(ctx context.Context, id, owner string, data []byte, expires time.Time) error
+method RenewSessionStore.Renew func(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (kept bool, err error)
+method Session.Clear func()
+method Session.Get func() (T, bool)
+method Session.IsNew func() bool
+method Session.RevokeOthers func(ctx context.Context) (int, error)
+method Session.Set func(v T)
+method Session.StoreID func() string
+method SessionStore.Delete func(ctx context.Context, id string) error
+method SessionStore.Load func(ctx context.Context, id string) (data []byte, found bool, err error)
+method SessionStore.Save func(ctx context.Context, id string, data []byte, expires time.Time) error
+method SessionStore.Touch func(ctx context.Context, id string, expires time.Time) (found bool, err error)
+method Sessions.RevokeOwner func(ctx context.Context, owner string) (int, error)
+method SocketCloser.Close func(owner string, status uint16, reason string) (int, error)
+type OwnerSessionStore interface
+type RenewSessionStore interface
+type SessionOptions struct
+type SessionStore interface
+type Session[T any] struct
+type Sessions[T any] struct
+type SocketCloser interface

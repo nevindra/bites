@@ -19,6 +19,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
 )
 
@@ -784,7 +785,7 @@ func everyApp(t *testing.T, interval time.Duration, fn func(context.Context) err
 	}
 	app := bites.New(o)
 
-	app.Manage(bites.Every("job", interval, fn))
+	app.Manage(job.Every("job", interval, fn))
 	bitetest.New(t, app)
 	return clk, app
 }
@@ -933,7 +934,7 @@ func TestAWorkerRunsWithTheServicesContextAndStopCancelsItAndWaits(t *testing.T)
 	returned := make(chan struct{})
 	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
 
-	app.Manage(bites.Worker("w", func(ctx context.Context) error {
+	app.Manage(job.Worker("w", func(ctx context.Context) error {
 		<-ctx.Done()
 		cause.Store(context.Cause(ctx))
 		time.Sleep(30 * time.Millisecond)
@@ -957,7 +958,7 @@ func TestAWorkerThatReturnsAnErrorIsLoggedAndNotRestarted(t *testing.T) {
 	lb, log := newSvcLogBuf()
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
 
-	app.Manage(bites.Worker("mailer", func(context.Context) error { runs.Add(1); return errors.New("smtp refused") }))
+	app.Manage(job.Worker("mailer", func(context.Context) error { runs.Add(1); return errors.New("smtp refused") }))
 	bitetest.New(t, app)
 	svcEventually(t, "the log line", func() bool { return strings.Contains(lb.String(), "not restarted") })
 	out := lb.String()
@@ -977,7 +978,7 @@ func TestAWorkerThatReturnsNilBeforeStopIsLoggedAtErrorToo(t *testing.T) {
 	lb, log := newSvcLogBuf()
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
 
-	app.Manage(bites.Worker("w", func(context.Context) error { return nil }))
+	app.Manage(job.Worker("w", func(context.Context) error { return nil }))
 	bitetest.New(t, app)
 	svcEventually(t, "the log line", func() bool { return strings.Contains(lb.String(), "it returned nil") })
 	if !strings.Contains(lb.String(), "level=ERROR") {
@@ -989,7 +990,7 @@ func TestAPanicInAWorkerIsRecoveredLoggedNamingItAndNotRestarted(t *testing.T) {
 	lb, log := newSvcLogBuf()
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: log})
 
-	app.Manage(bites.Worker("w", func(context.Context) error { panic("kaput") }))
+	app.Manage(job.Worker("w", func(context.Context) error { panic("kaput") }))
 	bitetest.New(t, app)
 	svcEventually(t, "the log lines", func() bool { return strings.Contains(lb.String(), "not restarted") })
 	out := lb.String()
@@ -1009,7 +1010,7 @@ func everyAtStartApp(t *testing.T, interval time.Duration, fn func(context.Conte
 	}
 	app := bites.New(o)
 
-	app.Manage(bites.Every("job", interval, fn, bites.EveryOptions{AtStart: true}))
+	app.Manage(job.Every("job", interval, fn, job.EveryOptions{AtStart: true}))
 	bitetest.New(t, app)
 	return clk, app
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/job"
 )
 
 type idNote struct {
@@ -111,7 +112,7 @@ func TestAnIDMadeInAServiceMovesWithTheAppsClockToo(t *testing.T) {
 	app := bites.New(bites.Options{Clock: clk})
 
 	got := make(chan uuid.UUID, 1)
-	app.Manage(bites.Worker("ids", func(ctx context.Context) error {
+	app.Manage(job.Worker("ids", func(ctx context.Context) error {
 		got <- bites.NewID(ctx)
 		<-ctx.Done()
 		return ctx.Err()

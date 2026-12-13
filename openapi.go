@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nevindra/bites/internal/corehook"
+
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/openapi"
@@ -1056,12 +1058,12 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		}
 	}
 	if cfg.signer != nil {
-		// SignedURL (ADR 0101): the two parameters Signer.SignURL adds, which the route needs whatever
+		// SignedURL (ADR 0101): the two parameters seal.Signer.SignURL adds, which the route needs whatever
 		// its Input reads, unless another policy of an AnyOf may let the request through without them.
-		for _, name := range []string{signExpiresParam, signSignatureParam} {
-			desc := "The moment the URL stops working, in Unix seconds, added by Signer.SignURL."
-			if name == signSignatureParam {
-				desc = "The signature of the method, path, query and expiry, added by Signer.SignURL."
+		for _, name := range []string{corehook.SignExpiresParam, corehook.SignSignatureParam} {
+			desc := "The moment the URL stops working, in Unix seconds, added by seal.Signer.SignURL."
+			if name == corehook.SignSignatureParam {
+				desc = "The signature of the method, path, query and expiry, added by seal.Signer.SignURL."
 			}
 			params = append(params, map[string]any{"name": name, "in": "query", "required": !cfg.signerOptional, "description": desc, "schema": map[string]any{"type": "string"}})
 		}

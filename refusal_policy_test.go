@@ -1,11 +1,14 @@
 package bites_test
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/seal"
+	"github.com/nevindra/bites/session"
 )
 
 // The rows of the refusal table of ADR 0007 for policies and Providers, the credentials, signed
@@ -211,41 +214,41 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			"APIKey: the key (the 2 of those given) is empty, which would be a key anyone can send (an unset setting): give the Secret the application keeps outside its source", false},
 		{"BearerToken with an empty token is refused at construction", func(*bites.App) { here(); bites.BearerToken(bites.Secret{}) },
 			"BearerToken: the token is empty, which would be a token anyone can send (an unset setting): give the Secret the application keeps outside its source", false},
-		{"SignedURL with a nil Signer is refused at construction", func(*bites.App) { here(); bites.SignedURL(nil) },
-			"SignedURL: the Signer has no key: make one with bites.NewSigner(key) and give it here", false},
-		{"SignedURL with a Signer that has no key is refused at construction", func(*bites.App) { here(); bites.SignedURL(&bites.Signer{}) },
-			"SignedURL: the Signer has no key: make one with bites.NewSigner(key) and give it here", false},
+		{"SignedURL with a nil Signer is refused at construction", func(*bites.App) { here(); seal.SignedURL(nil) },
+			"SignedURL: the Signer has no key: make one with seal.NewSigner(key) and give it here", false},
+		{"SignedURL with a Signer that has no key is refused at construction", func(*bites.App) { here(); seal.SignedURL(&seal.Signer{}) },
+			"SignedURL: the Signer has no key: make one with seal.NewSigner(key) and give it here", false},
 		{"AnyOf of one policy is refused at construction", func(*bites.App) { here(); bites.AnyOf(bites.BearerToken(bites.NewSecret("t"))) },
 			"AnyOf: it chooses among two policies or more, and one is given: give a single policy to Require directly", false},
 		{"AnyOf with the zero Policy is refused at construction", func(*bites.App) { here(); bites.AnyOf(bites.BearerToken(bites.NewSecret("t")), bites.Policy{}) },
-			"AnyOf: policy 2 is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey, bites.BearerToken or bites.SignedURL", false},
+			"AnyOf: policy 2 is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey, bites.BearerToken or seal.SignedURL", false},
 		{"AnyOf of two policies that read one credential is refused at construction", func(*bites.App) {
 			here()
 			bites.AnyOf(bites.BearerToken(bites.NewSecret("a")), bites.BearerToken(bites.NewSecret("b")))
 		}, "AnyOf: policy 2 reads the bearer scheme of Authorization, as an earlier one does, so it would never run: keep one of the two", false},
 		{"AnyOf of two SignedURL policies with different Signers is refused at construction", func(*bites.App) {
 			here()
-			bites.AnyOf(bites.SignedURL(bites.NewSigner(keyOf(1))), bites.SignedURL(bites.NewSigner(keyOf(2))))
+			bites.AnyOf(seal.SignedURL(seal.NewSigner(keyOf(1))), seal.SignedURL(seal.NewSigner(keyOf(2))))
 		}, "AnyOf: policy 2 is a SignedURL of another Signer than an earlier one: a route is checked by one Signer, so give it the old key as a second key to rotate", false},
-		{"NewSigner with no key is refused at construction", func(*bites.App) { here(); bites.NewSigner() },
+		{"NewSigner with no key is refused at construction", func(*bites.App) { here(); seal.NewSigner() },
 			"NewSigner: no key is given: give at least one Key (32 random bytes, kept outside the source), from bites.ParseKey or a bites.Key field of the settings", false},
-		{"NewSigner with a key of zeros is refused at construction", func(*bites.App) { here(); bites.NewSigner(keyOf(1), bites.Key{}) },
+		{"NewSigner with a key of zeros is refused at construction", func(*bites.App) { here(); seal.NewSigner(keyOf(1), bites.Key{}) },
 			"NewSigner: key 2 is all zeros, a placeholder and not a key: generate 32 random bytes with crypto/rand (openssl rand -hex 32)", false},
-		{"NewSigner with the same key twice is refused at construction", func(*bites.App) { here(); bites.NewSigner(keyOf(1), keyOf(1)) },
+		{"NewSigner with the same key twice is refused at construction", func(*bites.App) { here(); seal.NewSigner(keyOf(1), keyOf(1)) },
 			"NewSigner: key 2 is the same key as key 1", false},
-		{"NewSealer with an empty purpose is refused at construction", func(*bites.App) { here(); bites.NewSealer[string]("", keyOf(1)) },
+		{"NewSealer with an empty purpose is refused at construction", func(*bites.App) { here(); seal.NewSealer[string]("", keyOf(1)) },
 			"NewSealer: purpose is empty: say what the value is for, as \"oauth-refresh-token\", so a value sealed for one use never opens as another", false},
-		{"NewSealer with a purpose that is not visible ASCII is refused at construction", func(*bites.App) { here(); bites.NewSealer[string]("oauth refresh", keyOf(1)) },
+		{"NewSealer with a purpose that is not visible ASCII is refused at construction", func(*bites.App) { here(); seal.NewSealer[string]("oauth refresh", keyOf(1)) },
 			"NewSealer: purpose \"oauth refresh\" holds a space, a control or a non-ASCII byte: use visible ASCII characters, as \"oauth-refresh-token\"", false},
-		{"NewSealer with a purpose over 64 bytes is refused at construction", func(*bites.App) { here(); bites.NewSealer[string](strings.Repeat("p", 65), keyOf(1)) },
+		{"NewSealer with a purpose over 64 bytes is refused at construction", func(*bites.App) { here(); seal.NewSealer[string](strings.Repeat("p", 65), keyOf(1)) },
 			"NewSealer: purpose is 65 bytes; at most 64: it names a use, not the value", false},
-		{"NewSealer with no key is refused at construction", func(*bites.App) { here(); bites.NewSealer[string]("token") },
+		{"NewSealer with no key is refused at construction", func(*bites.App) { here(); seal.NewSealer[string]("token") },
 			"NewSealer: no key is given: give at least one Key (32 random bytes, kept outside the source), from bites.ParseKey or a bites.Key field of the settings", false},
-		{"NewSealer with a key of zeros is refused at construction", func(*bites.App) { here(); bites.NewSealer[string]("token", keyOf(1), bites.Key{}) },
+		{"NewSealer with a key of zeros is refused at construction", func(*bites.App) { here(); seal.NewSealer[string]("token", keyOf(1), bites.Key{}) },
 			"NewSealer: key 2 is all zeros, a placeholder and not a key: generate 32 random bytes with crypto/rand (openssl rand -hex 32)", false},
-		{"NewSealer with the same key twice is refused at construction", func(*bites.App) { here(); bites.NewSealer[string]("token", keyOf(1), keyOf(1)) },
+		{"NewSealer with the same key twice is refused at construction", func(*bites.App) { here(); seal.NewSealer[string]("token", keyOf(1), keyOf(1)) },
 			"NewSealer: key 2 is the same key as key 1", false},
-		{"NewSealer of a type that cannot be encoded as JSON is refused at construction", func(*bites.App) { here(); bites.NewSealer[chan int]("token", keyOf(1)) },
+		{"NewSealer of a type that cannot be encoded as JSON is refused at construction", func(*bites.App) { here(); seal.NewSealer[chan int]("token", keyOf(1)) },
 			"NewSealer: chan int cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's", false},
 		{"a Router's Provide that replaces what its own policy reads is refused", func(a *bites.App) {
 			a.Provide(provA)
@@ -261,14 +264,14 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 		}, "GET /g/x: Policy (at refusal_policy_test.go:%[2]d) reads PA, and a Provide at refusal_policy_test.go:%[1]d replaces it for this route after the policy's Router was made: that would change who the policy lets in, and a Router can be closed further, never opened; to give a policy a different PA, call Provide on the Router before Require\n\tregistered at refusal_policy_test.go:%[3]d", true},
 		{"a query field that reads the signature parameter of a route behind SignedURL is refused", func(a *bites.App) {
 			here()
-			a.Require(bites.SignedURL(bites.NewSigner(keyOf(1)))).Get("/x", ok[signedClash])
+			a.Require(seal.SignedURL(seal.NewSigner(keyOf(1)))).Get("/x", ok[signedClash])
 		}, `GET /x: signedClash: the route is behind SignedURL, whose URL carries a query parameter "signature" of its own, and a query field or a Provider also reads "signature": rename that parameter, since the two would be one`, false},
 		{"a route behind SignedURL on an app with no Options.Hosts is refused", func(a *bites.App) {
 			here()
-			a.Require(bites.SignedURL(bites.NewSigner(keyOf(1)))).Get("/x", ok[Empty])
+			a.Require(seal.SignedURL(seal.NewSigner(keyOf(1)))).Get("/x", ok[Empty])
 		}, `GET /x: the route is behind SignedURL, whose links are given to people as absolute URLs, and Options.Hosts is nil, so Request.PublicHost and PublicURL answer the Host the client sent, which an attacker can choose: set Options.Hosts to the hosts the app answers on`, false},
 		{"two SignedURL policies of different Signers on one route are refused", func(a *bites.App) {
-			r := a.Require(bites.SignedURL(bites.NewSigner(keyOf(1))), bites.SignedURL(bites.NewSigner(keyOf(2))))
+			r := a.Require(seal.SignedURL(seal.NewSigner(keyOf(1))), seal.SignedURL(seal.NewSigner(keyOf(2))))
 			here()
 			r.Get("/x", ok[Empty])
 		}, "GET /x: SignedURL: a route is checked by one Signer, and another SignedURL (a Router above may have given one) names a different one: keep one, and give its Signer the old key as a second key to rotate", false},
@@ -312,7 +315,7 @@ func headerDep(context.Context, struct {
 	return PA{}, nil
 }
 
-func cartPolicy(context.Context, bites.Session[Cart]) error { return nil }
+func cartPolicy(context.Context, session.Session[Cart]) error { return nil }
 
 func TestEveryMistakeInAGuardIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	runRefusals(t, "refusal_policy_test.go", []refusal{
@@ -322,17 +325,18 @@ func TestEveryMistakeInAGuardIsRefusedAtRegistrationWithTheMessageWrittenForIt(t
 			"app: Guard is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New", false},
 		{"a Guard whose policy needs a type no app Provider covers", func(a *bites.App) { here(); a.Guard(bites.Authenticated[PA]()) },
 			"Guard: Policy (at refusal_policy_test.go:%[1]d) needs PA, and no Provider of PA covers this route; provide it with app.Provide, or, if it is a bundle of dependencies, write it as an unnamed struct in the parameter of the function (an unnamed struct is a bundle, a named type is one dependency)\n\tregistered at refusal_policy_test.go:%[1]d", true},
-		{"a Guard with a SignedURL", func(a *bites.App) { here(); a.Guard(bites.SignedURL(bites.NewSigner(key(1)))) },
-			"Guard: bites.SignedURL (at refusal_policy_test.go:%[1]d) is a SignedURL, which reads the query a Guard's request does not have, so it could never allow one: check the caller with BearerToken, APIKey or a Provider of a credential\n\tregistered at refusal_policy_test.go:%[1]d", true},
+		{"a Guard with a SignedURL", func(a *bites.App) { here(); a.Guard(seal.SignedURL(seal.NewSigner(key(1)))) },
+			"Guard: seal.SignedURL (at refusal_policy_test.go:%[1]d) is a SignedURL, which reads the query a Guard's request does not have, so it could never allow one: check the caller with BearerToken, APIKey or a Provider of a credential\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"a Guard whose policy reads a header field of its bundle", func(a *bites.App) { here(); a.Guard(bites.Allow(headerPolicy)) },
 			"Guard: bites_test.headerPolicy (at refusal_policy_test.go:%[1]d) reads the header field Tenant of its bundle, which a Guard cannot decode: ask for Request and read it with req.Header, or ask for a credential type (BearerCredential, APIKeyCredential)\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"a Guard whose Provider reads a header field of its bundle", func(a *bites.App) { here(); a.Provide(headerDep); a.Guard(bites.Authenticated[PA]()) },
 			"Guard: Provide[PA] (at refusal_policy_test.go:%[1]d) reads the header field Tenant of its bundle, which a Guard cannot decode: ask for Request and read it with req.Header, or ask for a credential type (BearerCredential, APIKeyCredential)\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"a Guard whose policy needs a Session", func(a *bites.App) {
 			hereFirst()
-			bites.NewSessions[Cart](a, bites.SessionOptions{Keys: []bites.Key{key(1)}})
+			session.NewSessions[Cart](a, session.SessionOptions{Keys: []bites.Key{key(1)}})
 			here()
 			a.Guard(bites.Allow(cartPolicy))
 		}, "Guard: NewSessions[Cart] (at refusal_policy_test.go:%[2]d) is needed by the Guard and changes the answer after the handler (a cookie), which a request that did not come through an HTTP route cannot carry: check the caller with a credential (BearerToken, APIKey, a Provider of a BearerCredential)\n\tregistered at refusal_policy_test.go:%[1]d", true},
 	})
 }
+func key(b byte) bites.Key { return bites.Key(bytes.Repeat([]byte{b}, 32)) }

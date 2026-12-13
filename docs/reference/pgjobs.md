@@ -358,7 +358,7 @@ Name is the name the kind was registered with, for `ListOptions.Kind`.
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error)
 ```
 
-Enqueue stores a job of the kind through `q`: the caller's `pgx.Tx`, so it is stored if and only if the transaction commits, or the pool. With `Options.Notify` a job due now also sends its wake-up through `q`. With a `UniqueKey` that an available or running job of the kind holds, nothing is stored and the result names that job with `Duplicate` set. The trace of `ctx` (`bites.TraceFrom`) is stored with the job. It returns an error beginning `pg/jobs: enqueue <kind>: `, and stores nothing, for a nil `q`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, two options values, and the database's error (which, in a transaction, has aborted it); an error naming a column or table the tables lack (42703, 42P01) adds that the tables may be behind the code and to give the Queue to `app.Manage` beside the pool, as `Work`'s does. A wake-up that fails through a pool or a `*pgx.Conn` is logged and the job is found by polling; in a transaction it is returned.
+Enqueue stores a job of the kind through `q`: the caller's `pgx.Tx`, so it is stored if and only if the transaction commits, or the pool. With `Options.Notify` a job due now also sends its wake-up through `q`. With a `UniqueKey` that an available or running job of the kind holds, nothing is stored and the result names that job with `Duplicate` set. The trace of `ctx` (`observe.TraceFrom`) is stored with the job. It returns an error beginning `pg/jobs: enqueue <kind>: `, and stores nothing, for a nil `q`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, two options values, and the database's error (which, in a transaction, has aborted it); an error naming a column or table the tables lack (42703, 42P01) adds that the tables may be behind the code and to give the Queue to `app.Manage` beside the pool, as `Work`'s does. A wake-up that fails through a pool or a `*pgx.Conn` is logged and the job is found by polling; in a transaction it is returned.
 
 ### `pg/jobs.Kind.Every`
 
@@ -374,7 +374,7 @@ Every enqueues a job of the kind with `args` once in every period of `interval`,
 func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions)
 ```
 
-Cron enqueues a job of the kind with `args` at each time of `spec`, across every instance, with no leader. `spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 0 2 * * *"` (`TZ=` is read too), required and never `Local`, as [`bites.Cron`](./app.md#cron) reads it: a binary on an image with no zoneinfo imports `time/tzdata`. Each instance runs a `bites.Cron` named `pgjobs-<schedule>` (its fields, zone and daylight-saving rules, [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)) on the app's clock, started and stopped with the Queue's Worker, and the instance that first records an occurrence in the periodic table enqueues it. A process that registers the kind and does not add the Worker runs no schedule. The schedule is named by its kind (`ScheduleOptions.Name` for a second one); the job's `ScheduledAt` is the occurrence and its `UniqueKey` is `<schedule>@<Unix seconds>`. It panics with `bites.Cron`'s message for a spec, zone or missing zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
+Cron enqueues a job of the kind with `args` at each time of `spec`, across every instance, with no leader. `spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 0 2 * * *"` (`TZ=` is read too), required and never `Local`, as [`job.Cron`](./app.md#jobcron) reads it: a binary on an image with no zoneinfo imports `time/tzdata`. Each instance runs a `job.Cron` named `pgjobs-<schedule>` (its fields, zone and daylight-saving rules, [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)) on the app's clock, started and stopped with the Queue's Worker, and the instance that first records an occurrence in the periodic table enqueues it. A process that registers the kind and does not add the Worker runs no schedule. The schedule is named by its kind (`ScheduleOptions.Name` for a second one); the job's `ScheduledAt` is the occurrence and its `UniqueKey` is `<schedule>@<Unix seconds>`. It panics with `job.Cron`'s message for a spec, zone or missing zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
 
 ### `pg/jobs.ScheduleOptions`
 
@@ -406,7 +406,7 @@ type Job[T any] struct {
 
 `LimitKey` is the key it was enqueued with, empty when none.
 
-Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does, and the job then waits `2^(attempt-1) - 1` seconds, at most an hour, before it is claimed again (the first rescue is due at once), so a job that kills its process does not run its attempts one after another. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start) and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own (`bites.TraceFrom(ctx)`).
+Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does, and the job then waits `2^(attempt-1) - 1` seconds, at most an hour, before it is claimed again (the first rescue is due at once), so a job that kills its process does not run its attempts one after another. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start) and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own (`observe.TraceFrom(ctx)`).
 
 ### `pg/jobs.Job.Fence`
 
@@ -557,11 +557,11 @@ type Record struct {
 	FinishedAt  time.Time
 	LeaseUntil  time.Time
 	LastError   string
-	Trace       bites.Trace
+	Trace       observe.Trace
 }
 ```
 
-Record is a job of any kind as stored, its arguments as raw JSON: what `List` and `Get` return and what an Observer sees. `Attempt` counts the attempts so far, the running one included. `AttemptedAt`, `FinishedAt` and `LeaseUntil` are zero when they do not apply. `Trace` is the trace context of the request that enqueued it as `bites.ParseTraceparent` reads it (the enqueuing request's span as `Parent`); the zero Trace when none, and the tracestate is not kept.
+Record is a job of any kind as stored, its arguments as raw JSON: what `List` and `Get` return and what an Observer sees. `Attempt` counts the attempts so far, the running one included. `AttemptedAt`, `FinishedAt` and `LeaseUntil` are zero when they do not apply. `Trace` is the trace context of the request that enqueued it as `observe.ParseTraceparent` reads it (the enqueuing request's span as `Parent`); the zero Trace when none, and the tracestate is not kept.
 
 ### `pg/jobs.Observer`
 
@@ -572,7 +572,7 @@ type Observer interface {
 }
 ```
 
-Observer sees each attempt, as a `bites.Observer` sees a request: `Start` before the handler, returning the `ctx` the handler runs with, and `End` with that `ctx` after the attempt was recorded. The first of `Options.Observers` is the outermost. A panic in either is recovered and logged. A tracing Observer starts its span in `Start` from `bites.TraceFrom(ctx)`, whose `Parent` is the enqueuing request's span, as the otel module does for a request; [`otelpg.Jobs`](./otelpg.md#otelpgjobs) is that Observer for OpenTelemetry.
+Observer sees each attempt, as a `bites.Observer` sees a request: `Start` before the handler, returning the `ctx` the handler runs with, and `End` with that `ctx` after the attempt was recorded. The first of `Options.Observers` is the outermost. A panic in either is recovered and logged. A tracing Observer starts its span in `Start` from `observe.TraceFrom(ctx)`, whose `Parent` is the enqueuing request's span, as the otel module does for a request; [`otelpg.Jobs`](./otelpg.md#otelpgjobs) is that Observer for OpenTelemetry.
 
 ### `pg/jobs.Outcome`
 

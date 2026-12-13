@@ -3,10 +3,10 @@
 A `Session[T]` is a value of the application's type `T` kept for a browser across requests. `NewSessions[T](app, SessionOptions{Keys, ...})` returns the `Sessions[T]` that makes them and registers two Providers on the app ([ADR 0023](0023-provided-sections-are-checked-at-registration.md)): one of `Session[T]`, the handle a handler reads and changes the session through, and one of `T`, the value itself, which is a 401 wrapping `ErrNoCredential` for a request whose session holds none. Built 2026-11-01, milestone 3 wave 1 (`session.go`); revised 2026-12-04 for the readable API (decision D10 of `docs/research/api-redesign/readable/decisions.md`). The word is `Session`; the WebSocket's value is `Inbox` ([ADR 0047](0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)), so the two never share a word.
 
 ```go
-bites.NewSessions[Cart](app, bites.SessionOptions{Keys: keys})
+session.NewSessions[Cart](app, session.SessionOptions{Keys: keys})
 
 func addItem(_ context.Context, in struct {
-	Cart bites.Session[Cart]
+	Cart session.Session[Cart]
 	Body Item
 }) (Cart, error) {
 	cart, _ := in.Cart.Get()

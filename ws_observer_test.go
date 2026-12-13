@@ -12,6 +12,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/observe"
 )
 
 // sockRec is an Observer and a SocketObserver that records what it is told (ADR 0063).
@@ -202,12 +203,12 @@ func (onlyObserver) Start(ctx context.Context, _ bites.Request) context.Context 
 func (onlyObserver) End(context.Context, bites.Request, bites.Outcome)          {}
 
 func TestMetricsCountOpenSocketsAndClosesByReasonAndMissedPongsPerRoute(t *testing.T) {
-	m := bites.NewMetrics()
+	m := observe.NewMetrics()
 	clk := bitetest.NewClock()
 	e := newRoom()
 	app := bites.New(bites.Options{Clock: clk, Observers: []bites.Observer{m}, Logger: slog.New(slog.NewTextHandler(&logBuf{}, nil))})
 
-	app.Public().ServeMetrics("/metrics", m)
+	observe.ServeMetrics(app.Public(), "/metrics", m)
 	app.Public().WebSocket("/rooms/{id}", e.join)
 	srv := bitetest.New(t, app)
 
@@ -248,7 +249,7 @@ func TestMetricsCountOpenSocketsAndClosesByReasonAndMissedPongsPerRoute(t *testi
 }
 
 func TestMetricsOfAnAppWithNoWebSocketRouteHaveNoSocketSamples(t *testing.T) {
-	m := bites.NewMetrics()
+	m := observe.NewMetrics()
 	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) { app.Public().Get("/users/{id}", getUser) })
 	text := scrape(t, srv, "bites_websocket_connections_open")
 	if strings.Contains(text, "bites_websocket_connections_open{") {
@@ -257,7 +258,7 @@ func TestMetricsOfAnAppWithNoWebSocketRouteHaveNoSocketSamples(t *testing.T) {
 }
 
 func TestMetricsPastMaxSeriesCountTheSocketsOfANewRouteAsDropped(t *testing.T) {
-	m := bites.NewMetrics(bites.MetricsOptions{MaxSeries: 1})
+	m := observe.NewMetrics(observe.MetricsOptions{MaxSeries: 1})
 	m.SocketOpened("/a")
 	m.SocketOpened("/b")
 	var sb strings.Builder
@@ -265,4 +266,30 @@ func TestMetricsPastMaxSeriesCountTheSocketsOfANewRouteAsDropped(t *testing.T) {
 	if !strings.Contains(sb.String(), "bites_metrics_dropped_total 1\n") || strings.Contains(sb.String(), `route="/b"`) {
 		t.Errorf("%s", sb.String())
 	}
+}
+
+// scrape reads the metrics once the requests before it have ended.
+func scrape(t *testing.T, srv *bitetest.Client, want string) string {
+	t.Helper()
+	var text string
+	waitFor(t, "the metrics to show "+want, func() bool {
+		r := srv.Do(req("GET", "/metrics"))
+		if r.Status != 200 || r.Get("Content-Type") != observe.MetricsContentType {
+			t.Fatalf("%d %v", r.Status, r.Header)
+		}
+		text = r.Text()
+		return strings.Contains(text, want)
+	})
+	return text
+}
+
+// metricsApp serves an app observed by m, with the metrics at /metrics.
+func metricsApp(t *testing.T, m *observe.Metrics, register func(*bites.App, *bitetest.Clock)) (*bitetest.Client, *bitetest.Clock) {
+	t.Helper()
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk, Observers: []bites.Observer{m}})
+
+	observe.ServeMetrics(app.Public(), "/metrics", m)
+	register(app, clk)
+	return bitetest.New(t, app), clk
 }

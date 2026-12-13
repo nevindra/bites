@@ -15,6 +15,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/seal"
 	"github.com/nevindra/bites/storage"
 	"github.com/nevindra/bites/storage/storagetest"
 )
@@ -388,7 +389,7 @@ func TestALocalDiskServesAndTakesFilesThroughSignedURLsOfRoutesTheApplicationReg
 		},
 	})
 	defer l.Close()
-	signed := app.Require(bites.SignedURL(signer))
+	signed := app.Require(seal.SignedURL(signer))
 	show = signed.Get("/files/{key...}", func(ctx context.Context, in getQ) (bites.File, error) {
 		f, err := storage.Serve(ctx, l, in.Key)
 		f.Attachment = in.Attachment

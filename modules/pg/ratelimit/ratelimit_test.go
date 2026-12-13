@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/pgtest"
@@ -104,7 +105,7 @@ func at(now time.Time) context.Context {
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: fixedClock{bitetest.NewClock(), now}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	app.Manage(bites.Worker("clock", func(ctx context.Context) error { got <- ctx; <-ctx.Done(); return nil }))
+	app.Manage(job.Worker("clock", func(ctx context.Context) error { got <- ctx; <-ctx.Done(); return nil }))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		panic(err)

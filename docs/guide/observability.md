@@ -32,7 +32,7 @@ func (s slowLog) End(ctx context.Context, req bites.Request, out bites.Outcome) 
 }
 
 func newWatched() *bites.App {
-	return bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(), slowLog{limit: time.Second, log: slog.Default()}}})
+	return bites.New(bites.Options{Observers: []bites.Observer{observe.AccessLog(), slowLog{limit: time.Second, log: slog.Default()}}})
 }
 ```
 
@@ -103,7 +103,7 @@ func (o toTracker) End(ctx context.Context, req bites.Request, out bites.Outcome
 }
 
 func newReported(t tracker) *bites.App {
-	return bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(), toTracker{t: t}}})
+	return bites.New(bites.Options{Observers: []bites.Observer{observe.AccessLog(), toTracker{t: t}}})
 }
 ```
 
@@ -116,11 +116,11 @@ func newReported(t tracker) *bites.App {
 
 ## Logging each request
 
-[`AccessLog()`](../reference/observability.md#accesslog) is the Observer that writes one `slog` record per request. It has the real status and size, after a stream has ended and after a panic too.
+[`AccessLog()`](../reference/observability.md#observeaccesslog) is the Observer that writes one `slog` record per request. It has the real status and size, after a stream has ended and after a panic too.
 
 Its attributes and options are on [the first-party page](./first-party-middleware.md#logging-each-request). That page also shows how a handler's own lines carry `request_id`, `method` and `route`. [`Logger(ctx)`](../reference/observability.md#logger) joins them to the access line by `request_id`.
 
-[`AccessLogOptions`](../reference/observability.md#accesslogoptions) shapes the log:
+[`AccessLogOptions`](../reference/observability.md#observeaccesslogoptions) shapes the log:
 
 - **`Skip`** keeps the successes of a noisy route out of it.
 - **`Headers`** adds the request headers that say how a request came.
@@ -128,12 +128,12 @@ Its attributes and options are on [the first-party page](./first-party-middlewar
 <!-- compiles: decls -->
 ```go
 func newShapedLog() *bites.App {
-	m := bites.NewMetrics()
-	app := bites.New(bites.Options{Observers: []bites.Observer{m, bites.AccessLog(bites.AccessLogOptions{
+	m := observe.NewMetrics()
+	app := bites.New(bites.Options{Observers: []bites.Observer{m, observe.AccessLog(observe.AccessLogOptions{
 		Skip:    []string{"/metrics"},   // a scrape that succeeds writes no line; one that fails does
 		Headers: []string{"User-Agent"}, // header.user-agent on each line of a request that sent it
 	})}})
-	app.Public().ServeMetrics("/metrics", m)
+	observe.ServeMetrics(app.Public(), "/metrics", m)
 	return app
 }
 ```
@@ -148,16 +148,16 @@ An entry in `Skip` is the route's pattern with its Router's prefix, as `Outcome.
 
 ## Counting requests for Prometheus
 
-[`NewMetrics()`](../reference/observability.md#newmetrics) is an Observer that counts requests by method, route pattern and status code. [`ServeMetrics`](../reference/observability.md#routerservemetrics) writes the counts in the Prometheus text format. Nothing outside the standard library is involved.
+[`NewMetrics()`](../reference/observability.md#observenewmetrics) is an Observer that counts requests by method, route pattern and status code. [`observe.ServeMetrics`](../reference/observability.md#observeservemetrics) writes the counts in the Prometheus text format. Nothing outside the standard library is involved.
 
 <!-- compiles: decls -->
 ```go
 func operators(ctx context.Context, d struct{}) error { return nil }
 
 func newCounted() *bites.App {
-	m := bites.NewMetrics()
-	app := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(), m}})
-	app.Require(bites.Allow(operators)).ServeMetrics("/metrics", m) // the policy chooses who reads it
+	m := observe.NewMetrics()
+	app := bites.New(bites.Options{Observers: []bites.Observer{observe.AccessLog(), m}})
+	observe.ServeMetrics(app.Require(bites.Allow(operators)), "/metrics", m) // the policy chooses who reads it
 	app.Public().Get("/ping", func(ctx context.Context, in struct{}) (bites.Text, error) { return bites.Text{Body: "pong"}, nil })
 	return app
 }
@@ -183,7 +183,7 @@ The labels cannot be chosen by a client:
 | `method` | one of the nine standard methods, or `OTHER` |
 | `code` | a status your app answered |
 
-The number of series is your routes times the statuses each answers. [`MetricsOptions.MaxSeries`](../reference/observability.md#metricsoptions) (**10,000** by default) is the ceiling behind that. `Buckets` changes the histogram's bounds, which are Prometheus' defaults, 5 ms to 10 s.
+The number of series is your routes times the statuses each answers. [`MetricsOptions.MaxSeries`](../reference/observability.md#observemetricsoptions) (**10,000** by default) is the ceiling behind that. `Buckets` changes the histogram's bounds, which are Prometheus' defaults, 5 ms to 10 s.
 
 The metrics route is a route of the app. App middleware runs before it, so put your auth check there. Or serve it from a second `App` on an internal port, since one `Metrics` given to the public app can be served by another.
 
@@ -290,7 +290,7 @@ func (socketLog) SocketPongMissed(route string)                  {}
 
 ## Following a request across services
 
-[`Options.TraceContext`](../reference/observability.md#optionstracecontext) reads the W3C `traceparent` and `tracestate` a caller sent and gives the request a span id of its own. [`TraceFrom(ctx)`](../reference/observability.md#tracefrom) returns it to every Provider, middleware, handler and Observer.
+[`Options.TraceContext`](../reference/observability.md#optionstracecontext) reads the W3C `traceparent` and `tracestate` a caller sent and gives the request a span id of its own. [`TraceFrom(ctx)`](../reference/observability.md#observetracefrom) returns it to every Provider, middleware, handler and Observer.
 
 The access log then carries `trace_id` and `span_id`, so one search finds this service's lines among those of the ingress, the database and the services it calls.
 
@@ -303,7 +303,7 @@ type Order struct {
 // placeOrder calls another service, passing the trace on.
 func placeOrder(ctx context.Context, in struct{ Body Order }) (bites.Text, error) {
 	header := map[string]string{}
-	if t, ok := bites.TraceFrom(ctx); ok {
+	if t, ok := observe.TraceFrom(ctx); ok {
 		call := t.Child() // the outgoing call is a span of its own, under this request's
 		header["traceparent"] = call.Traceparent()
 		if t.State != "" {
@@ -315,7 +315,7 @@ func placeOrder(ctx context.Context, in struct{ Body Order }) (bites.Text, error
 }
 
 func newTraced() *bites.App {
-	app := bites.New(bites.Options{TraceContext: bites.TraceContext{Begin: true}, Observers: []bites.Observer{bites.AccessLog()}})
+	app := bites.New(bites.Options{TraceContext: bites.TraceContext{Begin: true}, Observers: []bites.Observer{observe.AccessLog()}})
 	app.Public().Post("/orders", placeOrder)
 	return app
 }
@@ -324,8 +324,8 @@ func newTraced() *bites.App {
 - A request with one valid `traceparent` gets the caller's trace id, the caller's span as `Parent`, its flags and its `tracestate`. One with none, or an invalid one, has no trace, unless `TraceContext.Begin` is set. Then it begins a trace with a new id and the sampled flag clear.
 - The trace is the request's own memory. A goroutine that keeps the context after the request still finds it, and so does a context derived from it.
 - Nothing is added to the answer.
-- The core records no span. Recording is the job of a tracer, which the [OpenTelemetry module](#opentelemetry) does as an Observer. It sets its own span with [`Request.SetTrace`](../reference/observability.md#requestsettrace), so the log lines name the span it records.
-- For work that is not a request, such as a job taken from a queue with a traceparent beside it, [`ParseTraceparent`](../reference/observability.md#parsetraceparent) reads the header and [`ContextWithTrace`](../reference/observability.md#contextwithtrace) puts the trace in a context.
+- The core records no span. Recording is the job of a tracer, which the [OpenTelemetry module](#opentelemetry) does as an Observer. It sets its own span with [`observe.SetTrace`](../reference/observability.md#observesettrace), so the log lines name the span it records.
+- For work that is not a request, such as a job taken from a queue with a traceparent beside it, [`ParseTraceparent`](../reference/observability.md#observeparsetraceparent) reads the header and [`ContextWithTrace`](../reference/observability.md#observecontextwithtrace) puts the trace in a context.
 
 Reading the trace costs no allocation.
 
@@ -337,13 +337,13 @@ The [`otelbites` package of `modules/otel`](../reference/otel.md) records one Op
 import "github.com/nevindra/bites/modules/otel" // the package is named otelbites
 
 tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exporter))
-app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()}})
+app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), observe.AccessLog()}})
 ```
 
 - **The span is the caller's child.** The `traceparent` the caller sent is its remote parent. Without one the span begins a trace and your sampler decides. `Options.TraceContext` is optional: without it the module reads the header itself.
 - **A noisy route can be left out.** `Config.Skip` takes the request and returns true for the ones that get no span, by path: `Skip: func(r bites.Request) bool { return r.Path() == "/metrics" }`.
 - **Your spans are its children.** The context the handler gets holds the span, so the statements and jobs below, and any span you start with `ctx`, are its children.
-- **One id everywhere.** The module gives the request the span's ids. [`TraceFrom`](../reference/observability.md#tracefrom), an outgoing call's `TraceFrom(ctx).Child().Traceparent()` and the access log's `trace_id` and `span_id` name the span it records.
+- **One id everywhere.** The module gives the request the span's ids. [`TraceFrom`](../reference/observability.md#observetracefrom), an outgoing call's `TraceFrom(ctx).Child().Traceparent()` and the access log's `trace_id` and `span_id` name the span it records.
 - **What is recorded.** The span is named `GET /users/{id}` from the route pattern, with the method, route, status and body sizes of the HTTP semantic conventions. A 5xx and a panic are errors, a 4xx is not, and a client that left is an `abandoned` event.
 
 It costs **7 allocations** a request with a no-op provider and **16** when sampled, the module's own. The core's two are unchanged.
@@ -360,7 +360,7 @@ queue := jobs.NewWith(pool, jobs.Options{Observers: []jobs.Observer{otelpg.Jobs(
 
 - **The slow-statement log stays.** `pg.Options.Observers` are told beside the pool's log, so `SlowQuery` and `Log` work as before. Turn the log off with `SlowQuery: -1`.
 - **A statement is a span only inside a span.** Inside a request or a job it is the child of that span, named `SELECT users.go:12 pg.NewQuery[app.User]` after its declaration, and it starts and ends when the statement did. The worker's poll, `Check` and the migrations run outside any span and record none.
-- **A job's attempt is the child of the request that enqueued it**, with a link to it, named `job <kind>`. A job enqueued outside a request, such as a periodic one, begins a trace. In the handler, `bites.TraceFrom(ctx)` names the job's span.
+- **A job's attempt is the child of the request that enqueued it**, with a link to it, named `job <kind>`. A job enqueued outside a request, such as a periodic one, begins a trace. In the handler, `observe.TraceFrom(ctx)` names the job's span.
 - **No argument and no error's text reach a span.** A failed statement carries its SQLSTATE as `error.type`, a failed job its SQLSTATE or `_OTHER`, a panic `panic`. The text of a job's error is its `LastError`, read with `Queue.Get`. The server span keeps a database error's text off too, since Postgres's message can quote the value it refused.
 
 A statement span costs **5 allocations** with a no-op provider and **10** when sampled. A job attempt costs **11** and **26**.

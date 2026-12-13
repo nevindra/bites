@@ -18,7 +18,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`ws-send-budget`](ws-send-budget/README.md) | the app's send budget is never passed, the socket holding the largest queue is the one closed when a frame is refused, and no client address holds more than `MaxSocketsPerAddr` sockets | the senders and flushers of every socket, the upgrades of one address |
 | [`cache-lock`](cache-lock/README.md) | one instance is inside its lease on a cache lock, a Release never removes and an Extend never extends another holder's lock, an Extend never brings back a lock that ended, a lost lock is reported as `ErrLockLost` | the instances sharing a Store, the ttl, the clock |
 
-`cron-joblock` is retired (2026-12-03): it modelled `bites.Cron` against a shared `JobLock`, which was removed before the first tag. What is left of `Cron` is one job on one instance, held by its tests in `cron_test.go`, and a schedule shared by instances is `pg/jobs` `Kind.Cron`, held by the `pg/jobs` specs ([design](../docs/design/specs.md)).
+`cron-joblock` is retired (2026-12-03): it modelled `job.Cron` against a shared `JobLock`, which was removed before the first tag. What is left of `Cron` is one job on one instance, held by its tests in `cron_test.go`, and a schedule shared by instances is `pg/jobs` `Kind.Cron`, held by the `pg/jobs` specs ([design](../docs/design/specs.md)).
 
 ## Running them
 

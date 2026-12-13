@@ -1,0 +1,39 @@
+const BuiltinMetrics
+const MetricsContentType
+field AccessLogOptions.Headers []string
+field AccessLogOptions.Level slog.Level
+field AccessLogOptions.Logger *slog.Logger
+field AccessLogOptions.Path func(path string) string
+field AccessLogOptions.Skip []string
+field MetricsOptions.Buckets []time.Duration
+field MetricsOptions.MaxSeries int
+field Trace.Flags byte
+field Trace.ID TraceID
+field Trace.Parent SpanID
+field Trace.Span SpanID
+field Trace.State string
+func AccessLog(opts ...AccessLogOptions) bites.Observer
+func ContextWithTrace(ctx context.Context, t Trace) context.Context
+func NewMetrics(opts ...MetricsOptions) *Metrics
+func ParseTraceparent(value string) (Trace, bool)
+func ServeMetrics(r *bites.Router, path string, m *Metrics, opts ...bites.RouteOption)
+func SetTrace(req bites.Request, t Trace)
+func TraceFrom(ctx context.Context) (Trace, bool)
+method Metrics.End func(_ context.Context, req bites.Request, out bites.Outcome)
+method Metrics.SocketClosed func(route string, info bites.CloseInfo)
+method Metrics.SocketOpened func(route string)
+method Metrics.SocketPongMissed func(route string)
+method Metrics.Start func(ctx context.Context, _ bites.Request) context.Context
+method Metrics.WriteTo func(w io.Writer) (int64, error)
+method SpanID.String func() string
+method Trace.AppendTraceparent func(dst []byte) []byte
+method Trace.Child func() Trace
+method Trace.Sampled func() bool
+method Trace.Traceparent func() string
+method TraceID.String func() string
+type AccessLogOptions struct
+type Metrics struct
+type MetricsOptions struct
+type SpanID [8]byte
+type Trace struct
+type TraceID [16]byte

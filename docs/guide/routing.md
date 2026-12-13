@@ -270,7 +270,7 @@ A `Route` nothing assigned is the zero value, and a route whose app was not chec
 
 The other sections of the value (a `Header`, a `Cookie`, a `Body`, a Provider's field) carry no URL and are not read. `URL` cannot tell that a field you left unset, an `int64` id for instance, should not be 0.
 
-A route that checks a signature has no plain URL. A route behind [`SignedURL`](../reference/policies.md#signedurl) answers 401 to a URL without a signature, so `URL` refuses it. `Signer.SignURL(route, in, expires)` writes the URL the route checks, for the route's own method, path and query. It is refused when the route is not behind `SignedURL`, or is behind another Signer.
+A route that checks a signature has no plain URL. A route behind [`SignedURL`](../reference/policies.md#sealsignedurl) answers 401 to a URL without a signature, so `URL` refuses it. `Signer.SignURL(route, in, expires)` writes the URL the route checks, for the route's own method, path and query. It is refused when the route is not behind `SignedURL`, or is behind another Signer.
 
 A route that a token also opens, `AnyOf(SignedURL(s), token)`, has a plain URL as well. See [signed links](./security.md#signed-links).
 

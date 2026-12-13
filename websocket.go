@@ -144,7 +144,7 @@ const (
 	// CloseNormal (1000): the purpose of the connection is fulfilled.
 	CloseNormal uint16 = ws.CloseNormal
 	// CloseUnauthorized (4401): the credential that opened the socket is no longer good: the User
-	// signed out (Sessions.RevokeOwner sends it), was disabled, or the token expired (Socket.CloseAt
+	// signed out (session.Sessions.RevokeOwner sends it), was disabled, or the token expired (Socket.CloseAt
 	// at the token's exp). A client does not reconnect with the same credential.
 	CloseUnauthorized uint16 = 4401
 	// CloseGoingAway (1001): the server is going away; Shutdown sends it to every socket.

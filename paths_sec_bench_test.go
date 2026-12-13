@@ -1,4 +1,4 @@
-package bites
+package bites_test
 
 import (
 	"bufio"
@@ -21,13 +21,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/proxyproto"
+	"github.com/nevindra/bites/internal/sessionhook"
+	"github.com/nevindra/bites/middleware"
+	"github.com/nevindra/bites/observe"
+	"github.com/nevindra/bites/session"
 )
-
-// Exploration benchmarks for the security track: CPU per request of each security middleware,
-// Provider and endpoint over memory on the real clock (and TLS over loopback TCP). Throwaway.
 
 // exploreRead reads one answer with a Content-Length body and returns its status code.
 func exploreRead(br *bufio.Reader) (int, error) {
@@ -64,13 +66,13 @@ func getReq(target, extra string) []byte {
 }
 
 // exploreMem serves register over memory and times request on one connection a goroutine.
-func exploreMem(b *testing.B, opts []Option, register func(*App), request []byte, wantStatus int) {
-	app := newWith(append([]Option{WithClock(clock.Real()), WithLogger(quiet())}, opts...)...)
+func exploreMem(b *testing.B, opts []bites.Option, register func(*bites.App), request []byte, wantStatus int) {
+	app := newWith(append([]bites.Option{bites.WithClock(clock.Real()), bites.WithLogger(quiet())}, opts...)...)
 
 	register(app)
-	ln := memconn.Listen(app.clk)
+	ln := memconn.Listen(bites.ClockForTest(app))
 	go app.Serve(context.Background(), ln)
-	defer app.close()
+	defer bites.CloseForTest(app)
 	var mu sync.Mutex
 	dial := func() (net.Conn, *bufio.Reader) {
 		mu.Lock()
@@ -134,90 +136,93 @@ type exploreCount struct{ n int }
 func (w *exploreCount) Write(p []byte) (int, error) { w.n += len(p); return len(p), nil }
 
 func BenchmarkExploreSecurity(b *testing.B) {
-	var k Key
+	var k bites.Key
 	for i := range k {
 		k[i] = byte(i + 1)
 	}
-	seedApp := New(Options{})
-	sc, err := NewSessions[budgetCart](seedApp, SessionOptions{Keys: []Key{k}}).issue(seedApp, budgetCart{Items: []string{"tea", "milk"}})
+	seedApp := bites.New(bites.Options{})
+	made, err := sessionhook.Issue(seedApp, session.NewSessions[budgetCart](seedApp, session.SessionOptions{Keys: []bites.Key{k}}), budgetCart{Items: []string{"tea", "milk"}})
 	if err != nil {
 		b.Fatal(err)
 	}
+	sc := made.(bites.SetCookie)
 	cookie := "Cookie: " + sc.Name + "=" + sc.Value + "\r\n"
 	const target = "/users/42?expand=true&page=3"
 	const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
 	const csrfTok = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c"
-	csrfMW := CSRF(CSRFOptions{Origins: []string{"https://app.example.com"}})
-	trusted := WithTrustedProxies(TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}})
-	verifyBearer := func(_ context.Context, tok BearerCredential) (budgetUser, error) {
+	csrfMW := middleware.CSRF(middleware.CSRFOptions{Origins: []string{"https://app.example.com"}})
+	trusted := bites.WithTrustedProxies(bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}})
+	verifyBearer := func(_ context.Context, tok bites.BearerCredential) (budgetUser, error) {
 		if string(tok) != token {
-			return budgetUser{}, Unauthorized("the token is not valid")
+			return budgetUser{}, bites.Unauthorized("the token is not valid")
 		}
 		return budgetUser{ID: "ada"}, nil
 	}
 	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("ada:secret"))
-	m := NewMetrics()
+	m := observe.NewMetrics()
 
 	for _, v := range []struct {
 		name    string
-		opts    []Option
-		reg     func(a *App)
+		opts    []bites.Option
+		reg     func(a *bites.App)
 		request []byte
 	}{
-		{"baseline_GET", nil, func(a *App) { a.Public().Get("/users/{id}", exploreGetHandler) }, getReq("/users/42", "")},
-		{"baseline_POST", nil, func(a *App) { a.Public().Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
-		{"Sessions_read", nil, func(a *App) {
-			NewSessions[budgetCart](a, SessionOptions{Keys: []Key{k}})
+		{"baseline_GET", nil, func(a *bites.App) { a.Public().Get("/users/{id}", exploreGetHandler) }, getReq("/users/42", "")},
+		{"baseline_POST", nil, func(a *bites.App) { a.Public().Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
+		{"Sessions_read", nil, func(a *bites.App) {
+			session.NewSessions[budgetCart](a, session.SessionOptions{Keys: []bites.Key{k}})
 			a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) { v, _ := in.S.Get(); return v, nil })
 		}, getReq("/c/1", cookie)},
-		{"Sessions_save", nil, func(a *App) {
-			NewSessions[budgetCart](a, SessionOptions{Keys: []Key{k}})
+		{"Sessions_save", nil, func(a *bites.App) {
+			session.NewSessions[budgetCart](a, session.SessionOptions{Keys: []bites.Key{k}})
 			a.Public().Get("/c/{id}", func(_ context.Context, in budgetCartIn) (budgetCart, error) {
 				v, _ := in.S.Get()
 				in.S.Set(v)
 				return v, nil
 			})
 		}, getReq("/c/1", cookie)},
-		{"CSRF_POST_token", nil, func(a *App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) },
+		{"CSRF_POST_token", nil, func(a *bites.App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) },
 			postWith(target, "Cookie: s=1; __Host-csrf="+csrfTok+"\r\nX-CSRF-Token: "+csrfTok+"\r\n", typedBody)},
-		{"CSRF_POST_origin", nil, func(a *App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) },
+		{"CSRF_POST_origin", nil, func(a *bites.App) { a.Use(csrfMW); a.Public().Post("/users/{id}", budgetHandler) },
 			postWith(target, "Cookie: s=1\r\nSec-Fetch-Site: same-origin\r\n", typedBody)},
-		{"CSRF_GET_issues", nil, func(a *App) { a.Use(csrfMW); a.Public().Get("/users/{id}", exploreGetHandler) }, getReq("/users/42", "")},
-		{"BasicCredential", nil, func(a *App) {
-			a.Provide(func(_ context.Context, c BasicCredential) (budgetUser, error) {
+		{"CSRF_GET_issues", nil, func(a *bites.App) { a.Use(csrfMW); a.Public().Get("/users/{id}", exploreGetHandler) }, getReq("/users/42", "")},
+		{"BasicCredential", nil, func(a *bites.App) {
+			a.Provide(func(_ context.Context, c bites.BasicCredential) (budgetUser, error) {
 				if c.User != "ada" || c.Password != "secret" {
-					return budgetUser{}, Unauthorized("the credentials are not valid")
+					return budgetUser{}, bites.Unauthorized("the credentials are not valid")
 				}
 				return budgetUser{ID: c.User}, nil
 			})
 			a.Public().Post("/users/{id}", budgetAuthedHandler)
 		}, postWith(target, "Authorization: "+basic+"\r\n", typedBody)},
-		{"BearerCredential", nil, func(a *App) { a.Provide(verifyBearer); a.Public().Post("/users/{id}", budgetAuthedHandler) },
+		{"BearerCredential", nil, func(a *bites.App) { a.Provide(verifyBearer); a.Public().Post("/users/{id}", budgetAuthedHandler) },
 			postWith(target, "Authorization: Bearer "+token+"\r\n", typedBody)},
-		{"APIKeyCredential", nil, func(a *App) {
+		{"APIKeyCredential", nil, func(a *bites.App) {
 			a.Provide(func(_ context.Context, d struct {
-				Key APIKeyCredential `header:"X-API-Key"`
+				Key bites.APIKeyCredential `header:"X-API-Key"`
 			}) (budgetUser, error) {
 				if string(d.Key) != "k_live_0123456789abcdef" {
-					return budgetUser{}, Unauthorized("the key is not valid")
+					return budgetUser{}, bites.Unauthorized("the key is not valid")
 				}
 				return budgetUser{ID: "svc"}, nil
 			})
 			a.Public().Post("/users/{id}", budgetAuthedHandler)
 		}, postWith(target, "X-API-Key: k_live_0123456789abcdef\r\n", typedBody)},
-		{"BearerToken", nil, func(a *App) { a.Require(BearerToken(NewSecret(token))).Post("/users/{id}", budgetHandler) },
+		{"BearerToken", nil, func(a *bites.App) {
+			a.Require(bites.BearerToken(bites.NewSecret(token))).Post("/users/{id}", budgetHandler)
+		},
 			postWith(target, "Authorization: Bearer "+token+"\r\n", typedBody)},
-		{"APIKey", nil, func(a *App) {
-			a.Require(APIKey("X-API-Key", NewSecret("k_live_0123456789abcdef"))).Post("/users/{id}", budgetHandler)
+		{"APIKey", nil, func(a *bites.App) {
+			a.Require(bites.APIKey("X-API-Key", bites.NewSecret("k_live_0123456789abcdef"))).Post("/users/{id}", budgetHandler)
 		}, postWith(target, "X-API-Key: k_live_0123456789abcdef\r\n", typedBody)},
-		{"SecurityHeaders", nil, func(a *App) { a.Use(SecurityHeaders()); a.Public().Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
-		{"CORS_preflight", nil, func(a *App) {
-			a.Use(CORS(CORSOptions{Origins: []string{"https://app.example.com"}, Credentials: true}))
+		{"SecurityHeaders", nil, func(a *bites.App) { a.Use(middleware.SecurityHeaders()); a.Public().Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
+		{"CORS_preflight", nil, func(a *bites.App) {
+			a.Use(middleware.CORS(middleware.CORSOptions{Origins: []string{"https://app.example.com"}, Credentials: true}))
 			a.Public().Post("/users/{id}", budgetHandler)
 		}, []byte("OPTIONS /users/42 HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example.com\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n")},
-		{"Metrics_request", nil, func(a *App) { WithObserver(m)(a); a.Public().Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
-		{"Health_livez", []Option{WithHealth(Health{Live: "/livez", Ready: "/readyz"})}, func(a *App) { a.Public().Get("/users/{id}", exploreGetHandler) }, getReq("/livez", "")},
-		{"TrustedProxy_XFF5", []Option{trusted}, func(a *App) { a.Use(readsClient); a.Public().Post("/users/{id}", budgetHandler) },
+		{"Metrics_request", nil, func(a *bites.App) { bites.WithObserver(m)(a); a.Public().Post("/users/{id}", budgetHandler) }, post(target, typedBody)},
+		{"Health_livez", []bites.Option{bites.WithHealth(bites.Health{Live: "/livez", Ready: "/readyz"})}, func(a *bites.App) { a.Public().Get("/users/{id}", exploreGetHandler) }, getReq("/livez", "")},
+		{"TrustedProxy_XFF5", []bites.Option{trusted}, func(a *bites.App) { a.Use(readsClient); a.Public().Post("/users/{id}", budgetHandler) },
 			postWith(target, "X-Forwarded-For: 1.1.1.1, 2.2.2.2, 3.3.3.3, 198.51.100.9, 203.0.113.7\r\nX-Forwarded-Proto: https\r\n", typedBody)},
 	} {
 		code := 200
@@ -230,16 +235,16 @@ func BenchmarkExploreSecurity(b *testing.B) {
 	// The limit.Rate cases are BenchmarkRate in limit/bench_test.go.
 
 	b.Run("Metrics_scrape_50routes", func(b *testing.B) {
-		mm := NewMetrics()
-		app := New(Options{Clock: clock.Real(), Logger: quiet(), Observers: []Observer{mm}})
+		mm := observe.NewMetrics()
+		app := bites.New(bites.Options{Clock: clock.Real(), Logger: quiet(), Observers: []bites.Observer{mm}})
 
-		app.Public().ServeMetrics("/metrics", mm)
+		observe.ServeMetrics(app.Public(), "/metrics", mm)
 		for i := range 50 {
 			app.Public().Get("/r"+strconv.Itoa(i)+"/{id}", exploreGetHandler)
 		}
-		ln := memconn.Listen(app.clk)
+		ln := memconn.Listen(bites.ClockForTest(app))
 		go app.Serve(context.Background(), ln)
-		defer app.close()
+		defer bites.CloseForTest(app)
 		c, _ := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
 		defer c.Close()
 		br := bufio.NewReaderSize(c, 1<<16)
@@ -293,11 +298,11 @@ func BenchmarkExploreSecurity(b *testing.B) {
 		if err != nil {
 			b.Skip(err)
 		}
-		app := New(Options{Logger: quiet()})
+		app := bites.New(bites.Options{Logger: quiet()})
 
 		app.Public().Post("/users/{id}", budgetHandler)
-		go app.Serve(context.Background(), ln, TLS(cfg))
-		b.Cleanup(func() { app.close() })
+		go app.Serve(context.Background(), ln, bites.TLS(cfg))
+		b.Cleanup(func() { bites.CloseForTest(app) })
 		return ln.Addr().String(), &tls.Config{RootCAs: pool, ServerName: "x.test"}
 	}
 	b.Run("TLS_request_established", func(b *testing.B) {
@@ -362,4 +367,13 @@ func BenchmarkExploreSecurity(b *testing.B) {
 			}
 		})
 	}
+}
+
+type budgetCart struct {
+	Items []string `json:"items"`
+}
+
+type budgetCartIn struct {
+	S  session.Session[budgetCart]
+	ID int64 `path:"id"`
 }
