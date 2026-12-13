@@ -78,7 +78,7 @@ func TestBeginGivesEachTestATransactionRolledBackWhenItEnds(t *testing.T) {
 			if err != nil || n != 1 {
 				t.Fatalf("the test sees %d of its rows, %v; want 1, not another test's", n, err)
 			}
-			err = pg.Tx(ctx, db, pg.TxOptions{}, func(tx pg.DB) error {
+			err = pg.WithTx(ctx, db, pg.TxOptions{}, func(tx pg.Tx) error {
 				notes.Insert(ctx, tx, Note{Text: "inner"})
 				return fmt.Errorf("undo")
 			})

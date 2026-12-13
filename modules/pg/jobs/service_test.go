@@ -662,11 +662,11 @@ func TestAnAppGivenThePoolTheQueueAndItsWorkerMakesTheTablesAtStartAndRunsTheJob
 func TestTheQueueAndItsWorkerAreNamedByTheirTable(t *testing.T) {
 	pool := lazyPool(t)
 	q := jobs.New(pool)
-	if q.Name() != "pgjobs" || q.Worker().Name() != "pgjobs worker" {
-		t.Fatalf("the default table's Queue and Worker are %q and %q", q.Name(), q.Worker().Name())
+	if q.ComponentName() != "pgjobs" || q.Worker().ComponentName() != "pgjobs worker" {
+		t.Fatalf("the default table's Queue and Worker are %q and %q", q.ComponentName(), q.Worker().ComponentName())
 	}
 	o := jobs.NewWith(pool, jobs.Options{Table: "mail_jobs"})
-	if o.Name() != "pgjobs/mail_jobs" || o.Worker().Name() != "pgjobs/mail_jobs worker" {
-		t.Fatalf("a named table's Queue and Worker are %q and %q", o.Name(), o.Worker().Name())
+	if o.ComponentName() != "pgjobs/mail_jobs" || o.Worker().ComponentName() != "pgjobs/mail_jobs worker" {
+		t.Fatalf("a named table's Queue and Worker are %q and %q", o.ComponentName(), o.Worker().ComponentName())
 	}
 }

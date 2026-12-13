@@ -329,7 +329,7 @@ type Paused struct {
 
 // Pause stops every instance from claiming jobs of queue until Resume, and records why, through q:
 // the pool, or the caller's transaction, so that the pause commits with what the caller writes
-// beside it (a pg.Tx's DB, a pgx.Tx), as Enqueue's does. It reports whether the queue was paused
+// beside it (a pg.Tx, a wrapper), as Enqueue's does. It reports whether the queue was paused
 // already, in which case reason replaces the reason recorded and the pause keeps its time (Since):
 // the last Pause says why the queue waits, so an operator's Pause replaces an automatic one. A
 // caller that must not replace a reason reads it first with PauseOf in the same transaction.

@@ -110,7 +110,7 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 
 // Name is what the log and the errors of a failed start call the Store by: "redisidempotency/<prefix>"
 // ("redisidempotency/bites:idempotency" by default).
-func (s *Store) Name() string { return "redisidempotency/" + s.opt.Prefix }
+func (s *Store) ComponentName() string { return "redisidempotency/" + s.opt.Prefix }
 
 // Check pings the server and returns its error, naming the Store; the app calls it at start when the
 // Store is given to Manage. It loads the Store's three scripts, and a server that refuses them (one
@@ -130,11 +130,11 @@ func (s *Store) Check(ctx context.Context) error {
 	}
 	info, err := s.client.Info(ctx, "memory").Result()
 	if err != nil {
-		s.opt.Log.Warn("redis/idempotency: could not read the server's eviction policy from INFO memory; if the server has a maxmemory and a policy other than noeviction it may drop a claim while its request runs, and a request sent again then runs beside it: set maxmemory-policy noeviction", "store", s.Name(), "error", err)
+		s.opt.Log.Warn("redis/idempotency: could not read the server's eviction policy from INFO memory; if the server has a maxmemory and a policy other than noeviction it may drop a claim while its request runs, and a request sent again then runs beside it: set maxmemory-policy noeviction", "store", s.ComponentName(), "error", err)
 		return nil
 	}
 	if limit, policy, evicts := memoryPolicy(info); evicts {
-		s.opt.Log.Warn("redis/idempotency: the server may evict keys under memory pressure, and every key of this store has a TTL, so a claim may be dropped while its request runs and a request sent again then runs beside it: set maxmemory-policy noeviction, or give this store a Redis of its own that has it", "store", s.Name(), "maxmemory", limit, "maxmemory_policy", policy)
+		s.opt.Log.Warn("redis/idempotency: the server may evict keys under memory pressure, and every key of this store has a TTL, so a claim may be dropped while its request runs and a request sent again then runs beside it: set maxmemory-policy noeviction, or give this store a Redis of its own that has it", "store", s.ComponentName(), "maxmemory", limit, "maxmemory_policy", policy)
 	}
 	return nil
 }

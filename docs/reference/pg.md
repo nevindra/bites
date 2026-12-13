@@ -64,7 +64,7 @@ type DB interface {
 }
 ```
 
-DB is where a statement runs: a [`*pg.Pool`](#pgpool), a `pgx.Tx` or a `*pgx.Conn`. A handler's struct holds one, so a test gives it the transaction of [`pgtest.Begin`](#pgtestbegin). A DB that is a `pgx.Tx` is a transaction to `pg`: a row lock is allowed through it and [`pg.Tx`](#pgtx) makes a savepoint in it.
+DB is where a statement runs: a [`*pg.Pool`](#pgpool), a [`pg.Tx`](#pgtx) (every `pgx.Tx` is one) or a `*pgx.Conn`. A handler's struct holds one, so a test gives it the transaction of [`pgtest.Begin`](#pgtestbegin). A DB that is a `pg.Tx` is a transaction to `pg`: a row lock is allowed through it and [`pg.WithTx`](#pgwithtx) makes a savepoint in it.
 
 ### `pg.NewQuery`
 
@@ -90,7 +90,7 @@ Query is a declared statement whose rows are read into `T`, made by [`pg.NewQuer
 func (q *Query[T]) All(ctx context.Context, db DB, args ...any) ([]T, error)
 ```
 
-All runs the statement and returns every row; no row is an empty slice, never nil and not an error. Before sending, it returns an error for a nil DB, a number of arguments other than the placeholders, and SQL that takes a row lock (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`) on a DB that is not a transaction (`the SQL takes a row lock (FOR UPDATE) ... run it inside pg.Tx`). The match of the result's columns to `T`'s fields is built on the first call and kept on the declaration.
+All runs the statement and returns every row; no row is an empty slice, never nil and not an error. Before sending, it returns an error for a nil DB, a number of arguments other than the placeholders, and SQL that takes a row lock (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`) on a DB that is not a transaction (`the SQL takes a row lock (FOR UPDATE) ... run it inside pg.WithTx`). The match of the result's columns to `T`'s fields is built on the first call and kept on the declaration.
 
 ### `pg.Query.One`
 
@@ -130,7 +130,7 @@ Exec runs the statement and returns the number of rows it changed. No row change
 func (s *Statement) ExecOne(ctx context.Context, db DB, args ...any) error
 ```
 
-ExecOne runs a statement that must change exactly one row, a `DELETE` or an `UPDATE` by its key. No row changed is `ErrNotFound` wrapped with the declaration (`errors.Is(err, pg.ErrNotFound)`, a 404 from a handler). More than one row changed is an error naming the declaration and the count (`changed 2 rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key ...`), and the rows stay changed: inside [`pg.Tx`](#pgtx) the error rolls the change back, outside one it cannot, so run a statement whose `WHERE` may match many rows in `pg.Tx`. The checks before sending are those of `Query.All`.
+ExecOne runs a statement that must change exactly one row, a `DELETE` or an `UPDATE` by its key. No row changed is `ErrNotFound` wrapped with the declaration (`errors.Is(err, pg.ErrNotFound)`, a 404 from a handler). More than one row changed is an error naming the declaration and the count (`changed 2 rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key ...`), and the rows stay changed: inside [`pg.WithTx`](#pgwithtx) the error rolls the change back, outside one it cannot, so run a statement whose `WHERE` may match many rows in `pg.WithTx`. The checks before sending are those of `Query.All`.
 
 ### `pg.NewTable`
 
@@ -168,10 +168,10 @@ Insert writes `v` as a new row, `INSERT INTO "users" ("email", ...) VALUES ($1, 
 func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error)
 ```
 
-Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, and returns the row as stored. A `default` field that is zero is left out, so the stored value stays. No row of that key is an error that `errors.Is(err, pg.ErrNotFound)`. A `T` whose fields are all key, or `default` and zero, has nothing to write and is an error. **Update writes every column but the key, the ones the caller did not change included: the last write wins on all of them**, so a `v` read earlier and written now undoes what another request changed in between, with no error. A change that depends on what the row holds reads it with `SELECT ... FOR UPDATE` inside [`pg.Tx`](#pgtx) and updates through that transaction:
+Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, and returns the row as stored. A `default` field that is zero is left out, so the stored value stays. No row of that key is an error that `errors.Is(err, pg.ErrNotFound)`. A `T` whose fields are all key, or `default` and zero, has nothing to write and is an error. **Update writes every column but the key, the ones the caller did not change included: the last write wins on all of them**, so a `v` read earlier and written now undoes what another request changed in between, with no error. A change that depends on what the row holds reads it with `SELECT ... FOR UPDATE` inside [`pg.WithTx`](#pgtx) and updates through that transaction:
 
 ```go
-err := pg.Tx(ctx, db, pg.TxOptions{}, func(tx pg.DB) error {
+err := pg.WithTx(ctx, db, pg.TxOptions{}, func(tx pg.Tx) error {
 	acct, err := lockAccount.One(ctx, tx, id) // SELECT ... FOR UPDATE
 	if err != nil {
 		return err
@@ -197,12 +197,26 @@ There is no `Upsert`: whether a conflict does nothing, replaces every column or 
 ### `pg.Tx`
 
 ```go
-func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) error
+type Tx interface {
+	DB
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
+}
 ```
 
-Tx runs fn in a transaction, committed when fn returns nil. When fn returns an error, Tx rolls back and returns that error as it is; when fn panics, Tx rolls back and the panic goes on. The rollback uses a context that is not cancelled, so a client that left does not leave the transaction open. A commit that fails returns its error, translated as a statement's (a deferred constraint is a `ConstraintError`); a transaction one of whose statements failed while fn returned nil is an error saying to return the statement's error.
+Tx is a transaction in progress: what [`WithTx`](#pgwithtx) gives its function, and what `Pool.Begin` returns, since every `pgx.Tx` is one. It is a [`DB`](#pgdb), so every declaration runs on it. [`jobs.Job.Complete` and `Job.Fence`](./pgjobs.md) take it. A `*pg.Pool` and a `*pgx.Conn` have no `Commit`, so they are not one and do not compile there. Its zero value is nil, which every function that takes a Tx refuses.
 
-When db is already a transaction (a `pg.Tx` inside another, the transaction of `pgtest.Begin`), Tx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone and the outer transaction goes on. Options other than `TxOptions{}` there are an error, since a savepoint keeps the outer transaction's. Tx never runs fn again: a contention is `ErrContention`. A nil DB or fn is an error.
+Inside `WithTx` do not call `Commit` or `Rollback`: `WithTx` does, and returns an error for a function that did. Call them only on a Tx you began with `Pool.Begin`.
+
+### `pg.WithTx`
+
+```go
+func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) error
+```
+
+WithTx runs fn in a transaction, committed when fn returns nil. When fn returns an error, WithTx rolls back and returns that error as it is; when fn panics, WithTx rolls back and the panic goes on. The rollback uses a context that is not cancelled, so a client that left does not leave the transaction open. A commit that fails returns its error, translated as a statement's (a deferred constraint is a `ConstraintError`); a transaction one of whose statements failed while fn returned nil is an error saying to return the statement's error. A fn that called `Commit` or `Rollback` is an error saying to remove the call.
+
+When db is already a transaction (the tx of an outer `WithTx`, the transaction of `pgtest.Begin`), WithTx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone and the outer transaction goes on. Options other than `TxOptions{}` there are an error, since a savepoint keeps the outer transaction's. WithTx never runs fn again: a contention is `ErrContention`. A nil DB or fn is an error.
 
 ### `pg.TxOptions`
 
@@ -227,7 +241,7 @@ const (
 )
 ```
 
-Isolation is the isolation level of a transaction `pg.Tx` begins. A serializable transaction can fail with `ErrContention`, which the client or the caller runs again.
+Isolation is the isolation level of a transaction `pg.WithTx` begins. A serializable transaction can fail with `ErrContention`, which the client or the caller runs again.
 
 ### `pg.ReadSchema`
 
@@ -372,7 +386,7 @@ ErrNotFound is what `One`, `Table.Update` and `Table.Delete` answer when no row 
 var ErrContention error
 ```
 
-ErrContention is what a statement or a commit answers when Postgres gave up on it because of other transactions: a serialization failure (40001), a deadlock (40P01) or a lock `NOWAIT` could not take (55P03). The transaction was rolled back and running it again may succeed. Returned from a handler it is a 503 with `Retry-After: 1`; `errors.Is(err, pg.ErrContention)` finds it for a caller that runs `pg.Tx` again itself.
+ErrContention is what a statement or a commit answers when Postgres gave up on it because of other transactions: a serialization failure (40001), a deadlock (40P01) or a lock `NOWAIT` could not take (55P03). The transaction was rolled back and running it again may succeed. Returned from a handler it is a 503 with `Retry-After: 1`; `errors.Is(err, pg.ErrContention)` finds it for a caller that runs `pg.WithTx` again itself.
 
 ### `pg.ErrStatementTimeout`
 
@@ -756,7 +770,15 @@ DeclOption is what a declaration constructor takes after its arguments. Make one
 type Pool struct { /* unexported */ }
 ```
 
-Pool is the database of an application: a [`DB`](#pgdb) and a Component. Give it to `app.Manage` before everything that uses it: it is the app's `Migrator` (it applies the migration sets the app brings, before any `Check`), checks the database and every declaration in its `Check` (a database that is down or a statement that does not fit stops the start), feeds `/readyz` with `Ready`, and is closed after the drain. It has `Begin`, `Exec`, `Query` and `QueryRow` as `DB` states, `BeginTx` (which `pg.Tx` uses to begin a transaction with an isolation level), `ConnConfig`, and the Component methods below. A `*Pool` is safe for use from many goroutines; its zero value is not usable. Make one with [`pg.Open`](#pgopen), or in a test with [`pgtest.Open`](#pgtestopen).
+Pool is the database of an application: a [`DB`](#pgdb) and a Component. Give it to `app.Manage` before everything that uses it: it is the app's `Migrator` (it applies the migration sets the app brings, before any `Check`), checks the database and every declaration in its `Check` (a database that is down or a statement that does not fit stops the start), feeds `/readyz` with `Ready`, and is closed after the drain. It has `Begin`, `Exec`, `Query` and `QueryRow` as `DB` states, `BeginTx` (which `pg.WithTx` uses to begin a transaction with an isolation level), `ConnConfig`, and the Component methods below. A `*Pool` is safe for use from many goroutines; its zero value is not usable. Make one with [`pg.Open`](#pgopen), or in a test with [`pgtest.Open`](#pgtestopen).
+
+### `pg.Pool.ComponentName`
+
+```go
+func (p *Pool) ComponentName() string
+```
+
+ComponentName is `"pg"`, or `"pg "` and the name of its [Database](#pgdatabase) for a second pool; it makes the Pool a [`Component`](./app.md#component).
 
 ### `pg.Pool.Check`
 
@@ -859,13 +881,13 @@ func (s *Secondary) Close() error
 
 Close is [`Pool.Close`](#pgpoolclose) of the pool, called after the drain.
 
-### `pg.Secondary.Name`
+### `pg.Secondary.ComponentName`
 
 ```go
-func (s *Secondary) Name() string
+func (s *Secondary) ComponentName() string
 ```
 
-Name is how the log and the errors of the app call the Component: `"pg analytics"` for the database named `analytics`.
+ComponentName is how the log and the errors of the app call the Component: `"pg analytics"` for the database named `analytics`.
 
 ### `pg.Pool.ConnConfig`
 
@@ -921,7 +943,7 @@ Event is one statement that ran, as an Observer sees it. `Where` is the declarat
 type Observer func(ctx context.Context, e Event)
 ```
 
-Observer is told of each statement after it ran, on the goroutine that ran it, with the context the statement was given (so `bites.Logger(ctx)` names the request). It must be quick, safe for concurrent use, and must not run statements through the DB it observes. BEGIN, COMMIT, ROLLBACK and the savepoints of `pg.Tx` are not told of, so the count of statements is the count the code wrote.
+Observer is told of each statement after it ran, on the goroutine that ran it, with the context the statement was given (so `bites.Logger(ctx)` names the request). It must be quick, safe for concurrent use, and must not run statements through the DB it observes. BEGIN, COMMIT, ROLLBACK and the savepoints of `pg.WithTx` are not told of, so the count of statements is the count the code wrote.
 
 ### `pg.Observe`
 
@@ -935,7 +957,7 @@ Observe returns a DB that runs every statement on `db` and tells `fn` of each af
 db := pg.Observe(pool, func(ctx context.Context, e pg.Event) { metrics.Observe(e.Where, e.Duration) })
 ```
 
-A transaction begun on the result, a `pg.Tx` on it and the savepoints in it are observed too, and the result is a `pgx.Tx` exactly when `db` is one, so `pg.Tx` and the refusal of a row lock outside a transaction treat it as `db`. A copy, a batch or a prepared statement made with the `pgx.Tx` it gives is not observed: declare the statement. It costs a call of `fn` and one allocation for a query. The pool `Open` makes already reports to its `Options.Observers` and its log, so wrapping that pool for the same purpose reports each statement twice. It panics, naming the line, for a nil `db` or `fn`.
+A transaction begun on the result, a `pg.WithTx` on it and the savepoints in it are observed too, and the result is a `pgx.Tx` exactly when `db` is one, so `pg.WithTx` and the refusal of a row lock outside a transaction treat it as `db`. A copy, a batch or a prepared statement made with the `pgx.Tx` it gives is not observed: declare the statement. It costs a call of `fn` and one allocation for a query. The pool `Open` makes already reports to its `Options.Observers` and its log, so wrapping that pool for the same purpose reports each statement twice. It panics, naming the line, for a nil `db` or `fn`.
 
 ### `pg.Seed`
 
@@ -1026,7 +1048,7 @@ Migrate runs the migration sets on db and fails the test with the error of the o
 func Begin(t testing.TB, db pg.DB) pg.DB
 ```
 
-Begin, in `github.com/nevindra/bites/modules/pg/pgtest`, begins a transaction on db and rolls it back when the test ends, so what the test writes is seen by the test alone and never kept; tests that each `Begin` run with `t.Parallel` on one database. The code under test gets it as its `pg.DB`: its `pg.Tx` makes a savepoint and its row locks are allowed. A statement that fails outside a `pg.Tx` aborts the whole transaction, as in Postgres, so a test that goes on after an expected failure runs that statement inside `pg.Tx`. A db that cannot begin fails the test.
+Begin, in `github.com/nevindra/bites/modules/pg/pgtest`, begins a transaction on db and rolls it back when the test ends, so what the test writes is seen by the test alone and never kept; tests that each `Begin` run with `t.Parallel` on one database. The code under test gets it as its `pg.DB`: its `pg.WithTx` makes a savepoint and its row locks are allowed. A statement that fails outside a `pg.WithTx` aborts the whole transaction, as in Postgres, so a test that goes on after an expected failure runs that statement inside `pg.WithTx`. A db that cannot begin fails the test.
 
 ### `pgtest.Check`
 
@@ -1082,7 +1104,7 @@ pgtest.Statements: 11 statements ran, want 2
 	10 x users.go:12 pg.NewQuery[app.User] (4.8ms in all)
 ```
 
-It is the guard against a list that asks the database once for each row it shows. A test gives the DB to the handler it builds, so the count is the request's: `pgtest.Statements(t, db, 2, func(db pg.DB) { bitetest.New(t, newApp(&Orders{db: db})).Get("/orders").Expect(200) })`. The count is of statements through the DB `fn` was given, including those of a transaction begun on it; the savepoints `pg.Tx` makes are not counted, and a statement run through another DB is not. `fn` may run requests concurrently.
+It is the guard against a list that asks the database once for each row it shows. A test gives the DB to the handler it builds, so the count is the request's: `pgtest.Statements(t, db, 2, func(db pg.DB) { bitetest.New(t, newApp(&Orders{db: db})).Get("/orders").Expect(200) })`. The count is of statements through the DB `fn` was given, including those of a transaction begun on it; the savepoints `pg.WithTx` makes are not counted, and a statement run through another DB is not. `fn` may run requests concurrently.
 
 ### `pgtest.CheckSeed`
 
@@ -1147,7 +1169,7 @@ func (p *Pool) Begin(ctx context.Context) (pgx.Tx, error)
 func (p *Pool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
 ```
 
-The methods that make a [`Pool`](#pgpool) a [`DB`](#pgdb). `Exec`, `Query` and `QueryRow` take the SQL as a string, so they skip `Check` and the translation of errors that the declarations give: they are for the modules of the core, a migration and a program that has no declaration to make, never for a handler. `Begin` starts a transaction on a connection of the pool, and `BeginTx` one with the isolation level and access mode of `opts`; [`pg.Tx`](#pgtx) calls it.
+The methods that make a [`Pool`](#pgpool) a [`DB`](#pgdb). `Exec`, `Query` and `QueryRow` take the SQL as a string, so they skip `Check` and the translation of errors that the declarations give: they are for the modules of the core, a migration and a program that has no declaration to make, never for a handler. `Begin` starts a transaction on a connection of the pool, and `BeginTx` one with the isolation level and access mode of `opts`; [`pg.WithTx`](#pgwithtx) calls it.
 
 ### `pg.Sort.Values`
 

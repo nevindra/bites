@@ -62,7 +62,7 @@ func waitSubscribed(t *testing.T, broker *bitetest.Broker, name string, n int) {
 
 func newRoom(t *testing.T, c *bitetest.Client, name string) Room {
 	t.Helper()
-	return bitetest.JSON[Room](as(c, "ada").Post("/rooms", room(name)).Expect(201))
+	return as(c, "ada").Post("/rooms", room(name)).Expect(201).JSON[Room]()
 }
 
 // room is the Body of POST /rooms.
@@ -79,7 +79,7 @@ func TestEveryDeclarationFitsTheSchema(t *testing.T) {
 func TestACreatedRoomAnswers201WithItsLocation(t *testing.T) {
 	c, _ := start(t)
 	r := as(c, "ada").Post("/rooms", room("general")).Expect(201).ExpectHeader("Location", "/rooms/1/messages")
-	if room := bitetest.JSON[Room](r); room.ID != 1 || room.Name != "general" || room.CreatedAt.IsZero() {
+	if room := r.JSON[Room](); room.ID != 1 || room.Name != "general" || room.CreatedAt.IsZero() {
 		t.Fatalf("%+v", room)
 	}
 }
@@ -115,12 +115,12 @@ func TestRoomsArePagedWithACursor(t *testing.T) {
 	for _, n := range []string{"alpha", "bravo", "charlie"} {
 		newRoom(t, c, n)
 	}
-	page := bitetest.JSON[pg.FeedPage[Room]](c.Get("/rooms?limit=2").Expect(200))
+	page := c.Get("/rooms?limit=2").Expect(200).JSON[pg.FeedPage[Room]]()
 	next, ok := page.Next.Get()
 	if len(page.Items) != 2 || page.Items[0].Name != "alpha" || !ok {
 		t.Fatalf("%+v", page)
 	}
-	page = bitetest.JSON[pg.FeedPage[Room]](c.Get("/rooms?limit=2&after=" + string(next)).Expect(200))
+	page = c.Get("/rooms?limit=2&after=" + string(next)).Expect(200).JSON[pg.FeedPage[Room]]()
 	if len(page.Items) != 1 || page.Items[0].Name != "charlie" || page.Next.IsSet() {
 		t.Fatalf("%+v", page)
 	}
@@ -140,7 +140,7 @@ func TestAMessageIsStoredWithItsAuthorFromTheToken(t *testing.T) {
 	c, _ := start(t)
 	newRoom(t, c, "general")
 	r := as(c, "grace").Post("/rooms/1/messages", Say{Text: "hello"}).Expect(201).ExpectHeader("Location", "/rooms/1/messages")
-	if m := bitetest.JSON[Message](r); m.Author != "grace" || m.Text != "hello" || m.RoomID != 1 || m.ID == 0 {
+	if m := r.JSON[Message](); m.Author != "grace" || m.Text != "hello" || m.RoomID != 1 || m.ID == 0 {
 		t.Fatalf("%s", r.Text())
 	}
 }
@@ -165,12 +165,12 @@ func TestHistoryIsNewestFirstAndPaged(t *testing.T) {
 	for _, text := range []string{"one", "two", "three"} {
 		as(c, "ada").Post("/rooms/1/messages", Say{Text: text}).Expect(201)
 	}
-	page := bitetest.JSON[pg.FeedPage[Message]](c.Get("/rooms/1/messages?limit=2").Expect(200))
+	page := c.Get("/rooms/1/messages?limit=2").Expect(200).JSON[pg.FeedPage[Message]]()
 	next, ok := page.Next.Get()
 	if len(page.Items) != 2 || page.Items[0].Text != "three" || page.Items[1].Text != "two" || !ok {
 		t.Fatalf("%+v", page)
 	}
-	page = bitetest.JSON[pg.FeedPage[Message]](c.Get("/rooms/1/messages?limit=2&after=" + string(next)).Expect(200))
+	page = c.Get("/rooms/1/messages?limit=2&after=" + string(next)).Expect(200).JSON[pg.FeedPage[Message]]()
 	if len(page.Items) != 1 || page.Items[0].Text != "one" || page.Next.IsSet() {
 		t.Fatalf("%+v", page)
 	}
@@ -185,7 +185,7 @@ func TestEverySocketInTheRoomHearsAMessageAndTheSenderToo(t *testing.T) {
 
 	ada.Send(Say{Text: "hello"}) // inserted by the socket, announced, delivered to both
 	for name, ws := range map[string]*bitetest.WS{"ada": ada, "grace": grace} {
-		f := bitetest.Read[Frame](ws)
+		f := ws.Read[Frame]()
 		if f.Kind != "message" || f.Message == nil || f.Message.Author != "ada" || f.Message.Text != "hello" || f.Message.RoomID != 1 {
 			t.Fatalf("%s got %+v", name, f)
 		}
@@ -193,7 +193,7 @@ func TestEverySocketInTheRoomHearsAMessageAndTheSenderToo(t *testing.T) {
 
 	as(c, "grace").Post("/rooms/1/messages", Say{Text: "from http"}).Expect(201) // the HTTP route reaches the sockets too
 	for _, ws := range []*bitetest.WS{ada, grace} {
-		if f := bitetest.Read[Frame](ws); f.Message == nil || f.Message.Text != "from http" || f.Message.Author != "grace" {
+		if f := ws.Read[Frame](); f.Message == nil || f.Message.Text != "from http" || f.Message.Author != "grace" {
 			t.Fatalf("%+v", f)
 		}
 	}
@@ -208,7 +208,7 @@ func TestAnInvalidSocketMessageClosesTheSocketWith1007AndStoresNothing(t *testin
 		ws.SendText(bad)
 		ws.ExpectClose(1007)
 	}
-	if page := bitetest.JSON[pg.FeedPage[Message]](c.Get("/rooms/1/messages").Expect(200)); len(page.Items) != 0 {
+	if page := c.Get("/rooms/1/messages").Expect(200).JSON[pg.FeedPage[Message]](); len(page.Items) != 0 {
 		t.Fatalf("stored %+v", page)
 	}
 }
@@ -253,9 +253,12 @@ func TestTheOperationalRoutesAnswer(t *testing.T) {
 
 func TestTheOpenAPIDocumentDescribesTheRoutesAndTheSocketsHandshake(t *testing.T) {
 	c, _ := start(t)
-	doc := bitetest.JSON[struct {
-		Paths map[string]map[string]map[string]any
-	}](c.Get("/openapi.json").Expect(200))
+	doc :=
+
+		c.Get("/openapi.json").Expect(200).JSON[struct {
+			Paths map[string]map[string]map[string]any
+		}]()
+
 	for _, p := range []struct{ path, method string }{{"/rooms", "post"}, {"/rooms", "get"}, {"/rooms/{id}/messages", "get"}, {"/rooms/{id}/events", "get"}} {
 		if _, ok := doc.Paths[p.path][p.method]; !ok {
 			t.Errorf("the document has no %s %s", p.method, p.path)
@@ -274,7 +277,7 @@ func TestBehindAProxyThatStripsAPrefixTheLocationAndTheDocumentsServersCarryTheP
 	s := settings(t, "CHAT_PUBLIC_URL=https://example.com/chat")
 	c := instance(t, s, database(t), bitetest.NewBroker())
 	as(c, "ada").Post("/rooms", room("general")).Expect(201).ExpectHeader("Location", "/chat/rooms/1/messages")
-	doc := bitetest.JSON[struct{ Servers []struct{ URL string } }](c.Get("/openapi.json").Expect(200))
+	doc := c.Get("/openapi.json").Expect(200).JSON[struct{ Servers []struct{ URL string } }]()
 	if len(doc.Servers) != 1 || doc.Servers[0].URL != "https://example.com/chat" {
 		t.Fatalf("%+v", doc)
 	}
@@ -319,7 +322,7 @@ func TestAGapInTheBrokerTellsTheSocketsOfThatInstanceToReadTheHistoryAgain(t *te
 	ada := as(c, "ada").Dial("/rooms/1/ws")
 	waitSubscribed(t, broker, "room.1", 1)
 	broker.Gap()
-	if f := bitetest.Read[Frame](ada); f.Kind != "resync" || f.Message != nil {
+	if f := ada.Read[Frame](); f.Kind != "resync" || f.Message != nil {
 		t.Fatalf("%+v", f)
 	}
 }
@@ -334,7 +337,7 @@ func TestAMessagePostedOnAnotherInstanceReachesThisInstancesSocketsOnce(t *testi
 	as(there, "grace").Post("/rooms/1/messages", Say{Text: "from afar"}).Expect(201)
 	as(there, "grace").Post("/rooms/1/messages", Say{Text: "second"}).Expect(201)
 	for _, want := range []string{"from afar", "second"} {
-		if f := bitetest.Read[Frame](ada); f.Message == nil || f.Message.Text != want {
+		if f := ada.Read[Frame](); f.Message == nil || f.Message.Text != want {
 			t.Fatalf("got %+v, want %q", f, want)
 		}
 	}

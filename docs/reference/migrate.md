@@ -62,6 +62,14 @@ type Set struct {
 
 Set is the migrations of one owner of tables. `Name` says whose they are (`app`, or a module's such as `pgjobs/bites_jobs`) and is the key of their versions in `Table`; `Migrations` are in order, versions 1, 2, 3 with none missing. The zero value has no name and is refused by `Check`.
 
+### `migrate.Set.ComponentName`
+
+```go
+func (s Set) ComponentName() string
+```
+
+ComponentName is `"migrations "` and `Name`, which makes a Set a [`Component`](./app.md#component).
+
 ### `migrate.Set.Version`
 
 ```go

@@ -187,11 +187,11 @@ func TestTheStoreHoldsTheLockSpec(t *testing.T) {
 func TestTheStoreIsNamedByItsTableSoTwoTablesAreTwoComponents(t *testing.T) {
 	pool := pg.Open(bites.NewSecret("postgres://u@127.0.0.1:1/none"), pg.Options{})
 	defer pool.Close()
-	if got := pgcache.New(pool).Name(); got != "pgcache/"+pgcache.DefaultTable {
+	if got := pgcache.New(pool).ComponentName(); got != "pgcache/"+pgcache.DefaultTable {
 		t.Fatalf("the default table's Store is named %q", got)
 	}
-	a := pgcache.NewWith(pool, pgcache.Options{Table: "t_a"}).Name()
-	b := pgcache.NewWith(pool, pgcache.Options{Table: "t_b"}).Name()
+	a := pgcache.NewWith(pool, pgcache.Options{Table: "t_a"}).ComponentName()
+	b := pgcache.NewWith(pool, pgcache.Options{Table: "t_b"}).ComponentName()
 	if a != "pgcache/t_a" || b != "pgcache/t_b" {
 		t.Fatalf("Stores are named %q and %q, want pgcache/t_a and pgcache/t_b", a, b)
 	}

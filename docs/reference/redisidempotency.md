@@ -90,13 +90,13 @@ func (s *Store) Release(ctx context.Context, key string, token idempotency.Token
 
 Release removes the claim of `key` when it holds `token`, and nothing else. One script, run even when the server is over its `maxmemory`. A key held by another claim, a key that holds an answer and a key that holds nothing are left as they are, and none is an error.
 
-### `redis/idempotency.Store.Name`
+### `redis/idempotency.Store.ComponentName`
 
 ```go
-func (s *Store) Name() string
+func (s *Store) ComponentName() string
 ```
 
-Name is what the log and the errors of a failed start call the Store by: `redisidempotency/<prefix>` (`redisidempotency/bites:idempotency` by default).
+ComponentName is what the log and the errors of a failed start call the Store by: `redisidempotency/<prefix>` (`redisidempotency/bites:idempotency` by default).
 
 ### `redis/idempotency.Store.Check`
 

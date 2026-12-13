@@ -169,7 +169,7 @@ func (h *Notes) Get(ctx context.Context, in struct {
 }
 ```
 
-A handler that loads the row and then changes it does both in [`pg.Tx`](#transactions), reading it `FOR UPDATE`. A `DELETE` or an `UPDATE` by the key and the owner is one `ExecOne`, whose no row is the same 404.
+A handler that loads the row and then changes it does both in [`pg.WithTx`](#transactions), reading it `FOR UPDATE`. A `DELETE` or an `UPDATE` by the key and the owner is one `ExecOne`, whose no row is the same 404.
 
 ### Optional filters
 
@@ -230,13 +230,13 @@ type Note struct {
 }
 ```
 
-Make the function once, in the first migration that needs it. Every table with an `updated_at` gets its own `CREATE TRIGGER`. `now()` is the time the transaction began, so two writes in one `pg.Tx` share it.
+Make the function once, in the first migration that needs it. Every table with an `updated_at` gets its own `CREATE TRIGGER`. `now()` is the time the transaction began, so two writes in one `pg.WithTx` share it.
 
 ### The last write wins
 
 `Update` writes every column but the key. A row read, changed and written back undoes what another request wrote to it in between, and nothing fails.
 
-When the new value depends on the old one (a balance, a counter, a status that may only move forward), read the row with `SELECT ... FOR UPDATE` inside `pg.Tx` and update through that transaction, as the example under [Transactions](#transactions) does. A row that only one request writes at a time needs nothing more.
+When the new value depends on the old one (a balance, a counter, a status that may only move forward), read the row with `SELECT ... FOR UPDATE` inside `pg.WithTx` and update through that transaction, as the example under [Transactions](#transactions) does. A row that only one request writes at a time needs nothing more.
 
 ### Deleting
 
@@ -281,12 +281,12 @@ A NOT NULL or CHECK violation is a 500 logged with the constraint. The code sent
 
 ## Transactions
 
-Run statements that must happen together in `pg.Tx`, through the `tx` it gives:
+Run statements that must happen together in `pg.WithTx`, through the `tx` it gives:
 
 ```go
 var lockAccount = pg.NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = $1 FOR UPDATE`)
 
-err := pg.Tx(ctx, h.db, pg.TxOptions{}, func(tx pg.DB) error {
+err := pg.WithTx(ctx, h.db, pg.TxOptions{}, func(tx pg.Tx) error {
 	acct, err := lockAccount.One(ctx, tx, in.ID)
 	if err != nil {
 		return err
@@ -306,10 +306,10 @@ err := pg.Tx(ctx, h.db, pg.TxOptions{}, func(tx pg.DB) error {
 A row lock outside a transaction is refused, since the lock would end with the statement:
 
 ```text
-the SQL takes a row lock (FOR UPDATE) ... run it inside pg.Tx
+the SQL takes a row lock (FOR UPDATE) ... run it inside pg.WithTx
 ```
 
-A serialization failure, a deadlock and a `NOWAIT` lock that was taken are `pg.ErrContention`. They answer 503 with `Retry-After: 1`. `pg.Tx` does not run your function again, because it cannot see what else the function did. Loop on `errors.Is(err, pg.ErrContention)` yourself when the function only touches the database.
+A serialization failure, a deadlock and a `NOWAIT` lock that was taken are `pg.ErrContention`. They answer 503 with `Retry-After: 1`. `pg.WithTx` does not run your function again, because it cannot see what else the function did. Loop on `errors.Is(err, pg.ErrContention)` yourself when the function only touches the database.
 
 ## Pages
 
@@ -660,7 +660,7 @@ func TestATakenEmailIsA409(t *testing.T) {
 - `pgtest.Check` fails with every declaration that does not fit, each with its line, so a misspelled column fails `go test` before it reaches a deploy. It is the check the pool runs at the start of the app.
 - `pgtest.Open` has no tables until `pgtest.Migrate` applies the sets your app gives `Manage`. Its `search_path` is its schema alone, so a table you forgot to migrate is an error and not a table another run left in `public`.
 - Tests that each `pgtest.Begin` run in parallel on one database and keep nothing. A `pg.Tx` in the code under test is a savepoint.
-- A statement that fails outside a `pg.Tx` aborts the test's transaction. A test that goes on after an expected failure runs it in `pg.Tx`.
+- A statement that fails outside a `pg.WithTx` aborts the test's transaction. A test that goes on after an expected failure runs it in `pg.WithTx`.
 
 ### Asserting with declared statements
 

@@ -196,6 +196,9 @@ type LocalBroker struct {
 	subs map[string]map[*localSub]struct{}
 }
 
+// ComponentName is "localbroker", which makes it a Component of the app.
+func (b *LocalBroker) ComponentName() string { return "localbroker" }
+
 type localSub struct{ s Subscriber }
 
 // NewLocalBroker returns a Broker of this process only.

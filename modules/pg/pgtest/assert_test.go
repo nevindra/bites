@@ -79,7 +79,7 @@ func TestStatementsFailsTheTestListingEachDeclarationThatRanAndHowManyTimes(t *t
 	ctx := context.Background()
 	pgtest.Statements(t, db, 2, func(db pg.DB) {
 		allNotes.All(ctx, db)
-		pg.Tx(ctx, db, pg.TxOptions{}, func(tx pg.DB) error { _, err := allNotes.All(ctx, tx); return err })
+		pg.WithTx(ctx, db, pg.TxOptions{}, func(tx pg.Tx) error { _, err := allNotes.All(ctx, tx); return err })
 	})
 	msg := failed(t, func(tb testing.TB) {
 		pgtest.Statements(tb, db, 1, func(db pg.DB) {

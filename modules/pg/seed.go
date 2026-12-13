@@ -41,7 +41,7 @@ func Seed(ctx context.Context, db DB, seeds ...SeedFunc) error {
 			return fmt.Errorf("pg: %s: seed %d of %d is nil: pass the function that writes the rows", where, i+1, len(seeds))
 		}
 	}
-	return Tx(ctx, db, TxOptions{}, func(tx DB) error {
+	return WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 		for i, s := range seeds {
 			if err := s(ctx, tx); err != nil {
 				return fmt.Errorf("pg: %s: seed %d of %d (%s) failed, and none of them was applied: %w", where, i+1, len(seeds), seedName(s), err)

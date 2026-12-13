@@ -739,7 +739,7 @@ func TestPutFile(t *testing.T, newStore func(t *testing.T) storage.Store) {
 	}
 	run("a file is stored whole with the type sniffed from its bytes and the size received", func(t *testing.T, s storage.Store, c *bitetest.Client) {
 		r := c.PostForm("/put?key=up/a.dat", bitetest.Form{"file": bitetest.FileField{Name: "a.txt", ContentType: "text/plain", Data: png}}).Expect(200)
-		got := bitetest.JSON[storage.Object](r)
+		got := r.JSON[storage.Object]()
 		if got.Size != int64(len(png)) || got.ContentType != "image/png" {
 			t.Fatalf("PutFile returned %+v, want size %d and image/png (the bytes say PNG, the client said text/plain)", got, len(png))
 		}

@@ -138,7 +138,7 @@ func TestTwoUploadsPipelinedOnOneConnectionBothAnswerAfterTheEpilogueIsSkipped(t
 	c := srv.Conn("203.0.113.9:4000")
 	defer c.Close()
 	fmt.Fprint(c, upRequest("/up", body)+upRequest("/up", field("b", "2")+closing()))
-	// bitetest.Read buffers, so a pipelined pair is read by hand.
+	// bitetest.WS.Read buffers, so a pipelined pair is read by hand.
 	var got strings.Builder
 	buf := make([]byte, 4096)
 	c.SetReadDeadline(time.Now().Add(5 * time.Second))

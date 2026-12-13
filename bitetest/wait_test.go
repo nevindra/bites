@@ -173,6 +173,8 @@ type warmingComponent struct {
 	after time.Duration
 }
 
+func (w *warmingComponent) ComponentName() string { return "warming" }
+
 func (w *warmingComponent) Ready() bool { return w.ready.Load() }
 func (w *warmingComponent) Run(ctx context.Context) error {
 	if w.after >= 0 {
@@ -206,7 +208,7 @@ func TestChildNeverReady(t *testing.T) {
 
 func TestNewGoesOnWithAComponentThatIsNeverReadyAfterTheWaitAndNamesItInTheLog(t *testing.T) {
 	out, took := runWithWait(t, "TestChildNeverReady", "50ms")
-	for _, want := range []string{"--- PASS: TestChildNeverReady", "bitetest.New: *bitetest_test.warmingComponent not ready after 50ms: the test goes on, as the app serves while its Ready returns false and /readyz answers 503"} {
+	for _, want := range []string{"--- PASS: TestChildNeverReady", "bitetest.New: warming not ready after 50ms: the test goes on, as the app serves while its Ready returns false and /readyz answers 503"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("no %q in\n%s", want, out)
 		}

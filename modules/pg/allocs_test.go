@@ -71,7 +71,7 @@ func TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem(t *testing.T) {
 		next++
 	})
 	empty := testing.AllocsPerRun(50, func() {
-		if err := Tx(ctx, db, TxOptions{}, func(tx DB) error { return nil }); err != nil {
+		if err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -92,7 +92,7 @@ func TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem(t *testing.T) {
 	loadKey := (loadAll - loadOne) / 100
 	t.Logf("Keyed.Load of User by id: %.0f allocations for one key, %.1f a further key with its row", loadOne, loadKey)
 	t.Logf("All of User: %.0f allocations for a call of one row, %.1f a further row with the plan kept; %.0f and %.1f with a plan built for each call", oneCall, rowCached, oneUncached, rowUncached)
-	t.Logf("All of int64: %.1f a further row; One with no row: %.0f; Insert of a User: %.0f; an empty pg.Tx (a savepoint): %.0f", rowScalar, one, insert, empty)
+	t.Logf("All of int64: %.1f a further row; One with no row: %.0f; Insert of a User: %.0f; an empty pg.WithTx (a savepoint): %.0f", rowScalar, one, insert, empty)
 	for _, c := range []struct {
 		name     string
 		got, max float64
@@ -102,7 +102,7 @@ func TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem(t *testing.T) {
 		{"a call of All of one User", oneCall, 24},
 		{"One with no row", one, 10},
 		{"Insert of a User", insert, 30},
-		{"an empty pg.Tx", empty, 12},
+		{"an empty pg.WithTx", empty, 12},
 		{"a Keyed.Load of one key", loadOne, 30},
 		{"a further key of a Keyed.Load", loadKey, 5.5},
 	} {

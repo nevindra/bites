@@ -65,6 +65,7 @@ method Error.Error func() string
 method Error.Unwrap func() error
 method Local.Check func(ctx context.Context) error
 method Local.Close func() error
+method Local.ComponentName func() string
 method Local.Delete func(ctx context.Context, key string) error
 method Local.List func(ctx context.Context, o ListOptions) (Page, error)
 method Local.Open func(ctx context.Context, key string) (io.ReadSeekCloser, error)
@@ -85,6 +86,7 @@ method Memory.Stat func(ctx context.Context, key string) (Object, error)
 method Presigner.PresignGet func(ctx context.Context, key string, o GetURL) (Signed, error)
 method Presigner.PresignPut func(ctx context.Context, key string, o PutURL) (Signed, error)
 method S3.Check func(ctx context.Context) error
+method S3.ComponentName func() string
 method S3.Copy func(ctx context.Context, from, to string) error
 method S3.Delete func(ctx context.Context, key string) error
 method S3.List func(ctx context.Context, o ListOptions) (Page, error)

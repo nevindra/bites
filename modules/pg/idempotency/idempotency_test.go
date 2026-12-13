@@ -261,10 +261,10 @@ func TestCheckPassesOnATableMigratedToItsVersion(t *testing.T) {
 func TestTheStoreIsNamedByItsTable(t *testing.T) {
 	pool := pg.Open(bites.NewSecret("postgres://u@127.0.0.1:1/none"), pg.Options{})
 	defer pool.Close()
-	if got := pgidempotency.New(pool).Name(); got != "pgidempotency/bites_idempotency" {
+	if got := pgidempotency.New(pool).ComponentName(); got != "pgidempotency/bites_idempotency" {
 		t.Fatalf("the default table's Store is named %q", got)
 	}
-	if got := pgidempotency.NewWith(pool, pgidempotency.Options{Table: "t_a"}).Name(); got != "pgidempotency/t_a" {
+	if got := pgidempotency.NewWith(pool, pgidempotency.Options{Table: "t_a"}).ComponentName(); got != "pgidempotency/t_a" {
 		t.Fatalf("the Store of t_a is named %q", got)
 	}
 }

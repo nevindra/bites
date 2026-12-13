@@ -115,7 +115,7 @@ func actingAs(t *testing.T, c *bitetest.Client, d Deps, email string) *bitetest.
 	if err != nil {
 		t.Fatal(err)
 	}
-	return bitetest.ActingAs(c, newSessions(bites.New(), d), Login{UserID: acct.ID})
+	return c.ActingAs(newSessions(bites.New(), d), Login{UserID: acct.ID})
 }
 [[- end]]
 

@@ -33,7 +33,7 @@ func TestTheGeneratedDescriptionsReachTheAPIDocumentThroughTheRegistrationCheck(
 	public.Get("/users/{user_id}/posts", described.ListPosts)
 	public.Get("/users/{id}", described.GetUser)
 	public.OpenAPI("/openapi.json", bites.Info{Title: "Described", Version: "1"})
-	doc := bitetest.JSON[document](bitetest.New(t, app).Get("/openapi.json").Expect(200))
+	doc := bitetest.New(t, app).Get("/openapi.json").Expect(200).JSON[document]()
 
 	got := map[string]string{}
 	for _, p := range doc.Paths["/users/{user_id}/posts"]["get"].Parameters {

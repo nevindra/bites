@@ -8,6 +8,7 @@ method Migration.Checksum func() string
 method Migration.Matches func(recorded string) bool
 method Set.Behind func(at int) error
 method Set.Check func() error
+method Set.ComponentName func() string
 method Set.Version func() int
 type Migration struct
 type Set struct

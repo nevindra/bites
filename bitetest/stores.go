@@ -20,7 +20,7 @@ import (
 )
 
 // This file holds the conformance suites of the interfaces a module or an application implements:
-// limit.Store, session.SessionStore, session.OwnerSessionStore and realtime.Broker. Each suite
+// limit.Store, session.SessionStore and realtime.Broker. Each suite
 // is a function that takes a *testing.T and a factory, and runs one subtest for each promise the
 // doc comment of its interface makes. A store written outside the core calls the suite from its own
 // test, so a promise it breaks fails with the sentence of the promise:
@@ -401,32 +401,104 @@ func clockContextOn(t *testing.T, clk bites.Clock) context.Context {
 	}
 }
 
+// SessionSuite is what TestSessionStore needs beyond the store when the store cannot take the
+// owners the suite would choose. The zero value is the default: the suite saves sessions for
+// owners it names itself, empty included.
+type SessionSuite struct {
+	// Owner returns the owner string the suite saves sessions under for name, one of the eight
+	// names the suite uses ("alice", "bob", "nobody", "Alice", "alice ", "ali", "alice@example.com"
+	// and "café"). It is called in each subtest after newStore, with that subtest's store, at most
+	// once for a name, so it can create a real row for the owner (a users row that the sessions'
+	// owner column refers to) and register its removal with t.Cleanup. It must return a non-empty
+	// string, and a different one for each name: the suite fails the test with a message that says
+	// which name broke the rule. Returning name itself is right for a column of text. Where the
+	// owner is an id that cannot be spelled like the names (a UUID), return one for each name; the
+	// subtest about owners that differ in case, space or prefix then holds the ids apart and no
+	// more. Nil means the suite uses the names as they are, which a store that accepts any owner
+	// needs nothing else for.
+	Owner func(t *testing.T, s session.SessionStore, name string) string
+	// NoEmptyOwner is true for a store that refuses an empty owner, as a foreign key to a users
+	// table does. The subtest about a session saved with an empty owner is then skipped, and the
+	// skip says why in the test output; the other subtests save under the owner of "nobody" where
+	// they would have saved none. The store then cannot keep an anonymous session: the
+	// application's session type must never return "" from SessionOwner, because bites cannot
+	// tell before the first request (the owner is read from each session value when a handler's
+	// Set is saved, and NewSessions sees only the type), so such a session surfaces as the store's
+	// error at the request that saves it. False means the store keeps a session with an empty owner
+	// that DeleteOwner never finds, as the interface says.
+	NoEmptyOwner bool
+}
+
 // TestSessionStore checks a session.SessionStore against the contract of its doc comment, one
-// subtest a promise: Load of an id that was never saved, was deleted or has expired is not found,
-// Save keeps data for an id until its expiry and replaces what the id had (the expiry too),
-// Touch moves an expiry and nothing else and never creates a session, Delete of an id with nothing
-// is not an error, and ids do not share data. newStore is called once
-// for each subtest and must return a store with no state of any earlier one; it may call
-// t.Cleanup. The suite calls Save, so a store written only for owned types, whose Save returns an
-// error, is checked by TestOwnerSessionStore alone. Expiry is judged on bites.Now(ctx), the clock of
-// the app whose request made the call, and not on the store's own clock or the database's: the
-// suite gives every call a context of an app on a bitetest.Clock, gives expiries relative to it,
-// and moves it with Advance instead of sleeping, so a store that reads time.Now() finds the
-// sessions of a clock set in 2026 expired at once and fails. A store that hands the expiry to a
-// server (a Redis TTL) computes it as expires minus bites.Now(ctx). A nil newStore fails the test.
-func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionStore) {
+// subtest a promise. Load of an id that was never saved, was deleted or has expired is not found;
+// Save keeps data for an id until its expiry, records its owner and replaces what the id had (the
+// expiry and the owner too); Renew writes the new id only while the old one holds a live session,
+// in one step against a concurrent Delete; Touch moves an expiry and nothing else and never creates
+// a session; Delete of an id with nothing is not an error; an empty owner is a session that is kept
+// and that DeleteOwner never finds; and DeleteOwner forgets every session of an owner but keep and
+// returns how many. newStore is called once for each subtest and must return a store with no state
+// of any earlier one; it may call t.Cleanup. A store whose owners must be real rows, or that
+// refuses an empty owner, passes one SessionSuite; more than one fails the test.
+//
+// Expiry is judged on bites.Now(ctx), the clock of the app whose request made the call, and not on
+// the store's own clock or the database's: the suite gives every call a context of an app on a
+// bitetest.Clock, gives expiries relative to it, and moves it with Advance instead of sleeping, so a
+// store that reads time.Now() finds the sessions of a clock set in 2026 expired at once and fails. A
+// store that hands the expiry to a server (a Redis TTL) computes it as expires minus
+// bites.Now(ctx). A nil newStore fails the test.
+func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionStore, suite ...SessionSuite) {
 	t.Helper()
 	if newStore == nil {
 		t.Fatal("bitetest.TestSessionStore: newStore is nil: give a function that returns a new session.SessionStore for each subtest")
 	}
+	if len(suite) > 1 {
+		t.Fatalf("bitetest.TestSessionStore: %d SessionSuite values given: give one, with the Owner and NoEmptyOwner the store needs", len(suite))
+	}
+	var cfg SessionSuite
+	if len(suite) == 1 {
+		cfg = suite[0]
+	}
 	var ctx context.Context // the app's, on clk: set by run for each subtest
 	var clk *Clock
+	var own func(t *testing.T, name string) string // the owner for name, set by run for each subtest
 	hour := func() time.Time { return clk.Now().Add(time.Hour) }
 	run := func(name string, f func(t *testing.T, s session.SessionStore)) {
 		t.Run(name, func(t *testing.T) {
 			ctx, clk = clockContext(t)
-			f(t, newStore(t))
+			s := newStore(t)
+			given, names := map[string]string{}, map[string]string{} // name -> owner, owner -> name
+			own = func(t *testing.T, name string) string {
+				t.Helper()
+				if name == "" {
+					return ""
+				}
+				if cfg.Owner == nil {
+					return name
+				}
+				if o, ok := given[name]; ok {
+					return o
+				}
+				o := cfg.Owner(t, s, name)
+				if o == "" {
+					t.Fatalf("bitetest.TestSessionStore: SessionSuite.Owner returned an empty owner for %q: return the id of a real owner, and set NoEmptyOwner if the store refuses an empty one", name)
+				}
+				if prev, dup := names[o]; dup {
+					t.Fatalf("bitetest.TestSessionStore: SessionSuite.Owner returned %q for both %q and %q: return a different owner for each name", o, prev, name)
+				}
+				given[name], names[o] = o, name
+				return o
+			}
+			f(t, s)
 		})
+	}
+	// anon is the owner of a session the subtest does not care about: none, or a real one for a
+	// store that refuses none.
+	anon := func(t *testing.T) string {
+		t.Helper()
+		if cfg.NoEmptyOwner {
+			return own(t, "nobody")
+		}
+		return ""
 	}
 	load := func(t *testing.T, s session.SessionStore, id string) ([]byte, bool) {
 		t.Helper()
@@ -438,9 +510,36 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 	}
 	save := func(t *testing.T, s session.SessionStore, id string, data []byte, exp time.Time) {
 		t.Helper()
-		if err := s.Save(ctx, id, data, exp); err != nil {
+		if err := s.Save(ctx, id, anon(t), data, exp); err != nil {
 			t.Fatalf("Save(%q) returned the error %v", id, err)
 		}
+	}
+	saveAs := func(t *testing.T, s session.SessionStore, id, owner string) {
+		t.Helper()
+		if err := s.Save(ctx, id, own(t, owner), []byte("data-"+id), hour()); err != nil {
+			t.Fatalf("Save(%q, %q) returned the error %v", id, owner, err)
+		}
+	}
+	found := func(t *testing.T, s session.SessionStore, id string) bool {
+		t.Helper()
+		_, ok := load(t, s, id)
+		return ok
+	}
+	deleteOwner := func(t *testing.T, s session.SessionStore, owner, keep string) int {
+		t.Helper()
+		n, err := s.DeleteOwner(ctx, own(t, owner), keep)
+		if err != nil {
+			t.Fatalf("DeleteOwner(%q, %q) returned the error %v", owner, keep, err)
+		}
+		return n
+	}
+	renew := func(t *testing.T, s session.SessionStore, old, id string, data []byte) bool {
+		t.Helper()
+		kept, err := s.Renew(ctx, old, id, anon(t), data, hour())
+		if err != nil {
+			t.Fatalf("Renew(%q, %q) returned the error %v", old, id, err)
+		}
+		return kept
 	}
 
 	run("Load of an id that was never saved is not found and not an error", func(t *testing.T, s session.SessionStore) {
@@ -604,6 +703,7 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 	})
 	run("concurrent saves, loads and deletes of many ids are safe and keep each id's own data", func(t *testing.T, s session.SessionStore) {
 		const n = 16
+		who := anon(t)
 		var wg sync.WaitGroup
 		for i := range n {
 			wg.Add(1)
@@ -612,7 +712,7 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 				id := "conc-" + strconv.Itoa(i)
 				for round := range 10 {
 					want := []byte(id + "/" + strconv.Itoa(round))
-					if err := s.Save(ctx, id, want, hour()); err != nil {
+					if err := s.Save(ctx, id, who, want, hour()); err != nil {
 						t.Errorf("Save returned %v", err)
 						return
 					}
@@ -634,26 +734,9 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 			}
 		}
 	})
-	renewer := func(t *testing.T, s session.SessionStore) session.RenewSessionStore {
-		t.Helper()
-		r, ok := s.(session.RenewSessionStore)
-		if !ok {
-			t.Skip("the store is not a session.RenewSessionStore, which is optional: the framework saves, loads and deletes instead")
-		}
-		return r
-	}
-	renew := func(t *testing.T, r session.RenewSessionStore, old, id string, data []byte) bool {
-		t.Helper()
-		kept, err := r.Renew(ctx, old, id, "", data, hour())
-		if err != nil {
-			t.Fatalf("Renew(%q, %q) returned the error %v", old, id, err)
-		}
-		return kept
-	}
 	run("Renew from a live id keeps the new id with its data and leaves the old one", func(t *testing.T, s session.SessionStore) {
-		r := renewer(t, s)
 		save(t, s, "old-id", []byte("before"), hour())
-		if !renew(t, r, "old-id", "new-id", []byte("after")) {
+		if !renew(t, s, "old-id", "new-id", []byte("after")) {
 			t.Fatal("Renew from a live id said it kept nothing")
 		}
 		if d, ok := load(t, s, "new-id"); !ok || string(d) != "after" {
@@ -664,7 +747,6 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 		}
 	})
 	run("Renew from an id that has nothing, was deleted or has expired writes nothing", func(t *testing.T, s session.SessionStore) {
-		r := renewer(t, s)
 		save(t, s, "deleted", []byte("x"), hour())
 		if err := s.Delete(ctx, "deleted"); err != nil {
 			t.Fatal(err)
@@ -672,7 +754,7 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 		save(t, s, "expiring", []byte("x"), clk.Now().Add(time.Second))
 		clk.Advance(2 * time.Second)
 		for _, old := range []string{"never-saved", "deleted", "expiring"} {
-			if renew(t, r, old, "new-from-"+old, []byte("y")) {
+			if renew(t, s, old, "new-from-"+old, []byte("y")) {
 				t.Fatalf("Renew from %s said it kept the new id", old)
 			}
 			if d, ok := load(t, s, "new-from-"+old); ok {
@@ -681,7 +763,7 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 		}
 	})
 	run("concurrent Renews from one live id and a Delete of it never keep a new id after the Delete", func(t *testing.T, s session.SessionStore) {
-		r := renewer(t, s)
+		who := anon(t)
 		for round := range 20 {
 			old := "old-" + strconv.Itoa(round)
 			save(t, s, old, []byte("x"), hour())
@@ -691,7 +773,7 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					k, err := r.Renew(ctx, old, old+"-new-"+strconv.Itoa(i), "", []byte("y"), hour())
+					k, err := s.Renew(ctx, old, old+"-new-"+strconv.Itoa(i), who, []byte("y"), hour())
 					if err != nil {
 						t.Errorf("Renew returned %v", err)
 					}
@@ -709,138 +791,31 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 				}
 			}
 			for i := range kept {
-				if renew(t, r, old, old+"-late-"+strconv.Itoa(i), []byte("z")) {
+				if renew(t, s, old, old+"-late-"+strconv.Itoa(i), []byte("z")) {
 					t.Fatalf("round %d: a Renew after the Delete of its old id kept the new id", round)
 				}
 			}
 		}
 	})
-}
-
-// OwnerSessionSuite is what TestOwnerSessionStore needs beyond the store when the store cannot take
-// the owners the suite would choose. The zero value is the default: the suite saves sessions for
-// owners it names itself, empty included.
-type OwnerSessionSuite struct {
-	// Owner returns the owner string the suite saves sessions under for name, one of the eight
-	// names the suite uses ("alice", "bob", "nobody", "Alice", "alice ", "ali", "alice@example.com"
-	// and "café"). It is called in each subtest after newStore, with that subtest's store, at most
-	// once for a name, so it can create a real row for the owner (a users row that the sessions'
-	// owner column refers to) and register its removal with t.Cleanup. It must return a non-empty
-	// string, and a different one for each name: the suite fails the test with a message that says
-	// which name broke the rule. Returning name itself is right for a column of text. Where the
-	// owner is an id that cannot be spelled like the names (a UUID), return one for each name; the
-	// subtest about owners that differ in case, space or prefix then holds the ids apart and no
-	// more. Nil means the suite uses the names as they are, which a store that accepts any owner
-	// needs nothing else for.
-	Owner func(t *testing.T, s session.OwnerSessionStore, name string) string
-	// NoEmptyOwner is true for a store that refuses an empty owner, as a foreign key to a users
-	// table does. The subtest about a session saved with an empty owner is then skipped, and the
-	// skip says why in the test output. The store then cannot keep an anonymous session: the
-	// application's session type must never return "" from SessionOwner, because bites cannot
-	// tell before the first request (the owner is read from each session value when a handler's
-	// Set is saved, and NewSessions sees only the type), so such a session surfaces as the store's
-	// error at the request that saves it. False means the store keeps a session with an empty owner
-	// that DeleteOwner never finds, as the interface says.
-	NoEmptyOwner bool
-}
-
-// TestOwnerSessionStore checks a session.OwnerSessionStore against the contract of its doc comment,
-// one subtest a promise: SaveOwned keeps data and records the owner, replacing the owner the id had,
-// an empty owner is a session that is kept and that DeleteOwner never finds, and DeleteOwner
-// forgets every session of an owner but keep and returns how many, with keep empty, keep a
-// session of the owner, keep an id of another owner or of none, and an owner with no session. It
-// also holds that a Delete or an expiry ends an id's link to its owner. The SessionStore half of
-// the contract is TestSessionStore; call both. newStore is called once for each subtest and must
-// return a store with no state of any earlier one; it may call t.Cleanup. A nil newStore fails the
-// test. A store whose owners must be real rows, or that refuses an empty owner, passes one
-// OwnerSessionSuite; more than one fails the test.
-func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.OwnerSessionStore, suite ...OwnerSessionSuite) {
-	t.Helper()
-	if newStore == nil {
-		t.Fatal("bitetest.TestOwnerSessionStore: newStore is nil: give a function that returns a new session.OwnerSessionStore for each subtest")
-	}
-	if len(suite) > 1 {
-		t.Fatalf("bitetest.TestOwnerSessionStore: %d OwnerSessionSuite values given: give one, with the Owner and NoEmptyOwner the store needs", len(suite))
-	}
-	var cfg OwnerSessionSuite
-	if len(suite) == 1 {
-		cfg = suite[0]
-	}
-	var ctx context.Context // the app's, on clk: set by run for each subtest
-	var clk *Clock
-	var own func(t *testing.T, name string) string // the owner for name, set by run for each subtest
-	hour := func() time.Time { return clk.Now().Add(time.Hour) }
-	run := func(name string, f func(t *testing.T, s session.OwnerSessionStore)) {
-		t.Run(name, func(t *testing.T) {
-			ctx, clk = clockContext(t)
-			s := newStore(t)
-			given, names := map[string]string{}, map[string]string{} // name -> owner, owner -> name
-			own = func(t *testing.T, name string) string {
-				t.Helper()
-				if name == "" {
-					return ""
-				}
-				if cfg.Owner == nil {
-					return name
-				}
-				if o, ok := given[name]; ok {
-					return o
-				}
-				o := cfg.Owner(t, s, name)
-				if o == "" {
-					t.Fatalf("bitetest.TestOwnerSessionStore: OwnerSessionSuite.Owner returned an empty owner for %q: return the id of a real owner, and set NoEmptyOwner if the store refuses an empty one", name)
-				}
-				if prev, dup := names[o]; dup {
-					t.Fatalf("bitetest.TestOwnerSessionStore: OwnerSessionSuite.Owner returned %q for both %q and %q: return a different owner for each name", o, prev, name)
-				}
-				given[name], names[o] = o, name
-				return o
-			}
-			f(t, s)
-		})
-	}
-	saveOwned := func(t *testing.T, s session.OwnerSessionStore, id, owner string) {
-		t.Helper()
-		if err := s.SaveOwned(ctx, id, own(t, owner), []byte("data-"+id), hour()); err != nil {
-			t.Fatalf("SaveOwned(%q, %q) returned the error %v", id, owner, err)
-		}
-	}
-	found := func(t *testing.T, s session.OwnerSessionStore, id string) bool {
-		t.Helper()
-		_, ok, err := s.Load(ctx, id)
-		if err != nil {
-			t.Fatalf("Load(%q) returned the error %v", id, err)
-		}
-		return ok
-	}
-	deleteOwner := func(t *testing.T, s session.OwnerSessionStore, owner, keep string) int {
-		t.Helper()
-		n, err := s.DeleteOwner(ctx, own(t, owner), keep)
-		if err != nil {
-			t.Fatalf("DeleteOwner(%q, %q) returned the error %v", owner, keep, err)
-		}
-		return n
-	}
-
-	run("SaveOwned keeps the data for the id until its expiry", func(t *testing.T, s session.OwnerSessionStore) {
-		saveOwned(t, s, "id-1", "alice")
+	run("Save keeps the data for the id until its expiry", func(t *testing.T, s session.SessionStore) {
+		saveAs(t, s, "id-1", "alice")
 		if d, ok, err := s.Load(ctx, "id-1"); err != nil || !ok || string(d) != "data-id-1" {
 			t.Fatalf("Load = %q, %v, %v", d, ok, err)
 		}
-		if err := s.SaveOwned(ctx, "id-2", own(t, "alice"), []byte("x"), clk.Now().Add(-time.Hour)); err != nil {
+		if err := s.Save(ctx, "id-2", own(t, "alice"), []byte("x"), clk.Now().Add(-time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 		if found(t, s, "id-2") {
 			t.Fatal("a session saved already expired was found")
 		}
 	})
-	run("SaveOwned replaces the data, the expiry and the owner the id had", func(t *testing.T, s session.OwnerSessionStore) {
-		saveOwned(t, s, "id-1", "alice")
-		if err := s.SaveOwned(ctx, "id-1", own(t, "bob"), []byte("new"), hour()); err != nil {
+	run("Save replaces the data, the expiry and the owner the id had", func(t *testing.T, s session.SessionStore) {
+		saveAs(t, s, "id-1", "alice")
+		if err := s.Save(ctx, "id-1", own(t, "bob"), []byte("new"), hour()); err != nil {
 			t.Fatal(err)
 		}
 		if d, ok, _ := s.Load(ctx, "id-1"); !ok || string(d) != "new" {
-			t.Fatalf("Load after a second SaveOwned = %q, %v", d, ok)
+			t.Fatalf("Load after a second Save = %q, %v", d, ok)
 		}
 		if n := deleteOwner(t, s, "alice", ""); n != 0 {
 			t.Fatalf("DeleteOwner of the owner the id left forgot %d sessions, want 0", n)
@@ -852,12 +827,12 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			t.Fatalf("DeleteOwner of the new owner forgot %d sessions, want 1 and the id gone", n)
 		}
 	})
-	run("a session saved with an empty owner is kept and DeleteOwner never finds it", func(t *testing.T, s session.OwnerSessionStore) {
+	run("a session saved with an empty owner is kept and DeleteOwner never finds it", func(t *testing.T, s session.SessionStore) {
 		if cfg.NoEmptyOwner {
-			t.Skip("OwnerSessionSuite.NoEmptyOwner is set: the store refuses an empty owner, so it cannot keep an anonymous session, and the application's SessionOwner must never return \"\"")
+			t.Skip("SessionSuite.NoEmptyOwner is set: the store refuses an empty owner, so it cannot keep an anonymous session, and the application's SessionOwner must never return \"\"")
 		}
-		saveOwned(t, s, "anon-1", "")
-		saveOwned(t, s, "anon-2", "")
+		saveAs(t, s, "anon-1", "")
+		saveAs(t, s, "anon-2", "")
 		if !found(t, s, "anon-1") || !found(t, s, "anon-2") {
 			t.Fatal("a session with an empty owner was not kept")
 		}
@@ -869,13 +844,13 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 		if !found(t, s, "anon-1") || !found(t, s, "anon-2") {
 			t.Fatal("DeleteOwner of the empty owner forgot a session of no owner")
 		}
-		saveOwned(t, s, "alice-1", "alice")
+		saveAs(t, s, "alice-1", "alice")
 		if n := deleteOwner(t, s, "alice", ""); n != 1 || !found(t, s, "anon-1") {
 			t.Fatalf("DeleteOwner(alice) forgot %d sessions or touched a session of no owner", n)
 		}
 	})
-	run("Touch keeps the owner of the session and creates nothing once DeleteOwner forgot it", func(t *testing.T, s session.OwnerSessionStore) {
-		saveOwned(t, s, "id-1", "alice")
+	run("Touch keeps the owner of the session and creates nothing once DeleteOwner forgot it", func(t *testing.T, s session.SessionStore) {
+		saveAs(t, s, "id-1", "alice")
 		if ok, err := s.Touch(ctx, "id-1", clk.Now().Add(2*time.Hour)); err != nil || !ok {
 			t.Fatalf("Touch of an owned session = %v, %v", ok, err)
 		}
@@ -892,11 +867,11 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			t.Fatal("Touch brought back a session DeleteOwner forgot, the race of a slide against \"sign out everywhere\"")
 		}
 	})
-	run("DeleteOwner with keep empty forgets every session of the owner and returns how many", func(t *testing.T, s session.OwnerSessionStore) {
+	run("DeleteOwner with keep empty forgets every session of the owner and returns how many", func(t *testing.T, s session.SessionStore) {
 		for i := range 5 {
-			saveOwned(t, s, "alice-"+strconv.Itoa(i), "alice")
+			saveAs(t, s, "alice-"+strconv.Itoa(i), "alice")
 		}
-		saveOwned(t, s, "bob-1", "bob")
+		saveAs(t, s, "bob-1", "bob")
 		if n := deleteOwner(t, s, "alice", ""); n != 5 {
 			t.Fatalf("DeleteOwner forgot %d sessions, want 5", n)
 		}
@@ -912,9 +887,9 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			t.Fatalf("a second DeleteOwner forgot %d sessions, want 0", n)
 		}
 	})
-	run("DeleteOwner keeps the session whose id is keep and forgets the owner's others", func(t *testing.T, s session.OwnerSessionStore) {
+	run("DeleteOwner keeps the session whose id is keep and forgets the owner's others", func(t *testing.T, s session.SessionStore) {
 		for i := range 4 {
-			saveOwned(t, s, "alice-"+strconv.Itoa(i), "alice")
+			saveAs(t, s, "alice-"+strconv.Itoa(i), "alice")
 		}
 		if n := deleteOwner(t, s, "alice", "alice-2"); n != 3 {
 			t.Fatalf("DeleteOwner forgot %d sessions, want 3", n)
@@ -928,10 +903,10 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			t.Fatalf("DeleteOwner with only the kept session left forgot %d, want 0", n)
 		}
 	})
-	run("a keep that is not a session of the owner keeps nothing of the owner's", func(t *testing.T, s session.OwnerSessionStore) {
-		saveOwned(t, s, "alice-1", "alice")
-		saveOwned(t, s, "alice-2", "alice")
-		saveOwned(t, s, "bob-1", "bob")
+	run("a keep that is not a session of the owner keeps nothing of the owner's", func(t *testing.T, s session.SessionStore) {
+		saveAs(t, s, "alice-1", "alice")
+		saveAs(t, s, "alice-2", "alice")
+		saveAs(t, s, "bob-1", "bob")
 		if n := deleteOwner(t, s, "alice", "bob-1"); n != 2 {
 			t.Fatalf("DeleteOwner(alice, a session of bob) forgot %d sessions, want 2", n)
 		}
@@ -941,12 +916,12 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 		if !found(t, s, "bob-1") {
 			t.Fatal("DeleteOwner(alice, a session of bob) forgot the session of bob")
 		}
-		saveOwned(t, s, "alice-3", "alice")
+		saveAs(t, s, "alice-3", "alice")
 		if n := deleteOwner(t, s, "alice", "no-such-id"); n != 1 || found(t, s, "alice-3") {
 			t.Fatalf("DeleteOwner(alice, an unknown id) forgot %d sessions, want 1", n)
 		}
 	})
-	run("an owner with no session is zero and not an error", func(t *testing.T, s session.OwnerSessionStore) {
+	run("an owner with no session is zero and not an error", func(t *testing.T, s session.SessionStore) {
 		if n := deleteOwner(t, s, "nobody", ""); n != 0 {
 			t.Fatalf("DeleteOwner of an unknown owner returned %d", n)
 		}
@@ -954,13 +929,13 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			t.Fatalf("DeleteOwner of an unknown owner with a keep returned %d", n)
 		}
 	})
-	run("owners that differ only in case, space or a prefix are different owners", func(t *testing.T, s session.OwnerSessionStore) {
+	run("owners that differ only in case, space or a prefix are different owners", func(t *testing.T, s session.SessionStore) {
 		owners := []string{"alice", "Alice", "alice ", "ali", "alice@example.com", "café"}
 		for _, o := range owners {
 			own(t, o) // every owner exists before the first save, and a bad Owner fails here
 		}
 		for i, o := range owners {
-			saveOwned(t, s, "id-"+strconv.Itoa(i), o)
+			saveAs(t, s, "id-"+strconv.Itoa(i), o)
 		}
 		if n := deleteOwner(t, s, "alice", ""); n != 1 {
 			t.Fatalf("DeleteOwner(alice) forgot %d sessions, want 1", n)
@@ -971,9 +946,9 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			}
 		}
 	})
-	run("Delete ends the id's link to its owner, so DeleteOwner does not count it", func(t *testing.T, s session.OwnerSessionStore) {
-		saveOwned(t, s, "alice-1", "alice")
-		saveOwned(t, s, "alice-2", "alice")
+	run("Delete ends the id's link to its owner, so DeleteOwner does not count it", func(t *testing.T, s session.SessionStore) {
+		saveAs(t, s, "alice-1", "alice")
+		saveAs(t, s, "alice-2", "alice")
 		if err := s.Delete(ctx, "alice-1"); err != nil {
 			t.Fatal(err)
 		}
@@ -981,10 +956,10 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			t.Fatalf("DeleteOwner forgot %d sessions after one was deleted, want 1", n)
 		}
 	})
-	run("a session saved again with an owner after DeleteOwner belongs to that owner", func(t *testing.T, s session.OwnerSessionStore) {
-		saveOwned(t, s, "alice-1", "alice")
+	run("a session saved again with an owner after DeleteOwner belongs to that owner", func(t *testing.T, s session.SessionStore) {
+		saveAs(t, s, "alice-1", "alice")
 		deleteOwner(t, s, "alice", "")
-		saveOwned(t, s, "alice-1", "alice")
+		saveAs(t, s, "alice-1", "alice")
 		if !found(t, s, "alice-1") {
 			t.Fatal("a session saved after DeleteOwner was not found")
 		}
@@ -992,7 +967,7 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			t.Fatalf("DeleteOwner forgot %d sessions, want 1", n)
 		}
 	})
-	run("concurrent SaveOwned and DeleteOwner of one owner are safe and end with none", func(t *testing.T, s session.OwnerSessionStore) {
+	run("concurrent Save and DeleteOwner of one owner are safe and end with none", func(t *testing.T, s session.SessionStore) {
 		alice := own(t, "alice")
 		var wg sync.WaitGroup
 		for i := range 8 {
@@ -1001,8 +976,8 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 				defer wg.Done()
 				for r := range 10 {
 					id := fmt.Sprintf("alice-%d-%d", i, r)
-					if err := s.SaveOwned(ctx, id, alice, []byte(id), hour()); err != nil {
-						t.Errorf("SaveOwned returned %v", err)
+					if err := s.Save(ctx, id, alice, []byte(id), hour()); err != nil {
+						t.Errorf("Save returned %v", err)
 						return
 					}
 					if _, err := s.DeleteOwner(ctx, alice, ""); err != nil {
@@ -1018,21 +993,17 @@ func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.Own
 			t.Fatalf("a session of alice survived the last DeleteOwner: %d left", n)
 		}
 	})
-	run("Renew records the owner, so a DeleteOwner after it ends the new id, and one before it keeps the Renew from writing", func(t *testing.T, s session.OwnerSessionStore) {
-		r, ok := s.(session.RenewSessionStore)
-		if !ok {
-			t.Skip("the store is not a session.RenewSessionStore, which is optional: the framework saves, loads and deletes instead")
-		}
-		saveOwned(t, s, "old", "alice")
-		if kept, err := r.Renew(ctx, "old", "new", own(t, "alice"), []byte("renewed"), hour()); err != nil || !kept {
+	run("Renew records the owner, so a DeleteOwner after it ends the new id, and one before it keeps the Renew from writing", func(t *testing.T, s session.SessionStore) {
+		saveAs(t, s, "old", "alice")
+		if kept, err := s.Renew(ctx, "old", "new", own(t, "alice"), []byte("renewed"), hour()); err != nil || !kept {
 			t.Fatalf("Renew from a live id = (%v, %v); want kept", kept, err)
 		}
 		if n := deleteOwner(t, s, "alice", ""); n != 2 || found(t, s, "new") || found(t, s, "old") {
 			t.Fatalf("DeleteOwner after a Renew ended %d sessions; want the old id and the new one", n)
 		}
-		saveOwned(t, s, "old2", "alice")
+		saveAs(t, s, "old2", "alice")
 		deleteOwner(t, s, "alice", "")
-		if kept, err := r.Renew(ctx, "old2", "new2", own(t, "alice"), []byte("late"), hour()); err != nil || kept || found(t, s, "new2") {
+		if kept, err := s.Renew(ctx, "old2", "new2", own(t, "alice"), []byte("late"), hour()); err != nil || kept || found(t, s, "new2") {
 			t.Fatalf("Renew after a DeleteOwner of its old id = (%v, %v), new id found %v; want nothing written", kept, err, found(t, s, "new2"))
 		}
 	})

@@ -23,14 +23,14 @@ var (
 func TestTxCommitsWhenTheFunctionReturnsNilAndRollsBackOnAnErrorOrAPanic(t *testing.T) {
 	t.Parallel()
 	db := open(t)
-	if err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+	if err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 		_, err := accounts.Insert(ctx, tx, Account{ID: 1, Balance: 10})
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	boom := errors.New("boom")
-	if err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+	if err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 		accounts.Insert(ctx, tx, Account{ID: 2, Balance: 20})
 		return boom
 	}); err != boom {
@@ -38,7 +38,7 @@ func TestTxCommitsWhenTheFunctionReturnsNilAndRollsBackOnAnErrorOrAPanic(t *test
 	}
 	func() {
 		defer func() { recover() }()
-		Tx(ctx, db, TxOptions{}, func(tx DB) error {
+		WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 			accounts.Insert(ctx, tx, Account{ID: 3, Balance: 30})
 			panic("in fn")
 		})
@@ -49,19 +49,19 @@ func TestTxCommitsWhenTheFunctionReturnsNilAndRollsBackOnAnErrorOrAPanic(t *test
 			t.Errorf("account %d: %v; committed should be %v", id, err, want)
 		}
 	}
-	mustContain(t, Tx(ctx, nil, TxOptions{}, func(DB) error { return nil }), "the DB is nil")
-	mustContain(t, Tx(ctx, db, TxOptions{}, nil), "the function is nil")
-	mustContain(t, Tx(ctx, struct{ DB }{db}, TxOptions{}, func(DB) error { return nil }), "cannot begin a transaction", "*sqlite.Pool")
+	mustContain(t, WithTx(ctx, nil, TxOptions{}, func(Tx) error { return nil }), "the DB is nil")
+	mustContain(t, WithTx(ctx, db, TxOptions{}, nil), "the function is nil")
+	mustContain(t, WithTx(ctx, struct{ DB }{db}, TxOptions{}, func(Tx) error { return nil }), "cannot begin a transaction", "*sqlite.Pool")
 }
 
 func TestTxInsideATransactionIsASavepointThatRollsBackAlone(t *testing.T) {
 	t.Parallel()
 	db := open(t)
-	err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 		if _, err := accounts.Insert(ctx, tx, Account{ID: 1, Balance: 1}); err != nil {
 			return err
 		}
-		inner := Tx(ctx, tx, TxOptions{}, func(tx DB) error {
+		inner := WithTx(ctx, tx, TxOptions{}, func(tx Tx) error {
 			if _, err := accounts.Insert(ctx, tx, Account{ID: 2, Balance: 2}); err != nil {
 				return err
 			}
@@ -70,7 +70,7 @@ func TestTxInsideATransactionIsASavepointThatRollsBackAlone(t *testing.T) {
 		if inner == nil {
 			t.Error("the inner Tx did not fail")
 		}
-		mustContain(t, Tx(ctx, tx, TxOptions{ReadOnly: true}, func(DB) error { return nil }), "inside a transaction, which is a savepoint")
+		mustContain(t, WithTx(ctx, tx, TxOptions{ReadOnly: true}, func(Tx) error { return nil }), "inside a transaction, which is a savepoint")
 		_, err := accounts.Insert(ctx, tx, Account{ID: 3, Balance: 3})
 		return err
 	})
@@ -94,7 +94,7 @@ func TestTwoTransactionsThatReadThenWriteBothCommitSinceEachBeginsImmediate(t *t
 	errs := make(chan error, 8)
 	for range 8 {
 		wg.Go(func() {
-			errs <- Tx(ctx, db, TxOptions{}, func(tx DB) error {
+			errs <- WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 				a, err := findAccount.One(ctx, tx, int64(1))
 				if err != nil {
 					return err
@@ -125,7 +125,7 @@ func TestAWriterThatWaitsPastTheBusyTimeoutIsErrContentionAnswering503WithRetryA
 	}
 	holding := make(chan struct{})
 	release := make(chan struct{})
-	go Tx(ctx, db, TxOptions{}, func(tx DB) error {
+	go WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 		close(holding)
 		<-release
 		return nil
@@ -133,7 +133,7 @@ func TestAWriterThatWaitsPastTheBusyTimeoutIsErrContentionAnswering503WithRetryA
 	<-holding
 	defer close(release)
 	ran := false
-	err := Tx(ctx, db, TxOptions{}, func(tx DB) error { ran = true; return nil })
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error { ran = true; return nil })
 	if !errors.Is(err, ErrContention) || ran {
 		t.Fatalf("a second writer = %v (fn ran: %v); want ErrContention before fn runs", err, ran)
 	}
@@ -159,7 +159,7 @@ func TestAReadOnlyTransactionDoesNotWaitForAWriterRefusesAWriteAndLeavesItsConne
 	release := make(chan struct{})
 	writerDone := make(chan error)
 	go func() {
-		writerDone <- Tx(ctx, db, TxOptions{}, func(tx DB) error {
+		writerDone <- WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 			if err := setBalance.ExecOne(ctx, tx, int64(8), int64(1)); err != nil {
 				return err
 			}
@@ -171,7 +171,7 @@ func TestAReadOnlyTransactionDoesNotWaitForAWriterRefusesAWriteAndLeavesItsConne
 	<-holding
 	start := time.Now()
 	var seen int64
-	err := Tx(ctx, db, TxOptions{ReadOnly: true}, func(tx DB) error {
+	err := WithTx(ctx, db, TxOptions{ReadOnly: true}, func(tx Tx) error {
 		a, err := findAccount.One(ctx, tx, int64(1))
 		seen = a.Balance
 		if err != nil {
@@ -194,10 +194,10 @@ func TestAReadOnlyTransactionDoesNotWaitForAWriterRefusesAWriteAndLeavesItsConne
 	// after a cancelled context, a read-only transaction leaves no connection with query_only on.
 	func() {
 		defer func() { recover() }()
-		Tx(ctx, db, TxOptions{ReadOnly: true}, func(tx DB) error { panic("in fn") })
+		WithTx(ctx, db, TxOptions{ReadOnly: true}, func(tx Tx) error { panic("in fn") })
 	}()
 	cctx, cancel := context.WithCancel(ctx)
-	Tx(cctx, db, TxOptions{ReadOnly: true}, func(tx DB) error {
+	WithTx(cctx, db, TxOptions{ReadOnly: true}, func(tx Tx) error {
 		cancel()
 		_, err := findAccount.One(cctx, tx, int64(1))
 		return err
@@ -205,7 +205,7 @@ func TestAReadOnlyTransactionDoesNotWaitForAWriterRefusesAWriteAndLeavesItsConne
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() {
-			if err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+			if err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 				time.Sleep(5 * time.Millisecond)
 				return addToBalance.ExecOne(ctx, tx, int64(1), int64(1))
 			}); err != nil {

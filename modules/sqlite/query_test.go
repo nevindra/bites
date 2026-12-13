@@ -188,7 +188,7 @@ func TestExecOneAnswersNotFoundForNoRowAndRefusesAStatementThatChangedManyRows(t
 	}
 	mustInsertUser(t, db, "m1@x", "Many")
 	mustInsertUser(t, db, "m2@x", "Many")
-	err := Tx(ctx, db, TxOptions{}, func(tx DB) error { return renameAll.ExecOne(ctx, tx, "Renamed", "Many") })
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error { return renameAll.ExecOne(ctx, tx, "Renamed", "Many") })
 	mustContain(t, err, "changed 2 rows", "ExecOne is for a statement that changes one")
 	if n, _ := usersNamed.All(ctx, db, "Many"); len(n) != 2 {
 		t.Fatalf("the change was not rolled back with the transaction: %d rows still named Many", len(n))

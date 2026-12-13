@@ -26,7 +26,7 @@ type Doer interface {
 
 // Problem is the problem+json body of an error answer ([RFC 9457]), as a bites service writes it
 // (ADR 0012). A member the answer lacks is the zero value; Raw holds the whole body, for the
-// members this type does not name (a code, or the fields of bites.WithMembers).
+// members this type does not name (a code, or the fields of StatusError.WithMembers).
 //
 // [RFC 9457]: https://www.rfc-editor.org/rfc/rfc9457
 type Problem struct {

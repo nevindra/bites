@@ -131,7 +131,7 @@ Every mistake panics at the call, naming where it was called, with the label `Ne
 | `RefreshAfter` is negative or not under `MaxAge` | `RefreshAfter is 1h0m0s, but it must be under MaxAge (1h0m0s) and not negative, or a session would expire before it is refreshed: give MaxAge/2, or zero for a session that does not slide` |
 | `T` cannot be encoded as JSON | `the session's type sessionChan cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields` |
 
-The rows for a `T` that states an owner are under [`OwnerSessionStore`](#sessionownersessionstore). A second `Provide` of `T` or of `Session[T]` in the same scope is refused at `Check` as any second Provider of a type is.
+The rows for a `T` that states an owner are under [`SessionStore`](#sessionsessionstore). A second `Provide` of `T` or of `Session[T]` in the same scope is refused at `Check` as any second Provider of a type is.
 
 Guide: [keeping a session](../guide/security.md#keeping-a-session). Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
 
@@ -143,7 +143,7 @@ type Sessions[T any] struct {
 }
 ```
 
-Sessions seals and opens the session cookie of type `T` with AES-256-GCM, or keeps the value in a `SessionStore` with a sealed id in the cookie. It is what `NewSessions` returns: a handler reaches the session through the Providers it registered, so a `Sessions` is kept for `RevokeOwner` and for `bitetest.ActingAs`.
+Sessions seals and opens the session cookie of type `T` with AES-256-GCM, or keeps the value in a `SessionStore` with a sealed id in the cookie. It is what `NewSessions` returns: a handler reaches the session through the Providers it registered, so a `Sessions` is kept for `RevokeOwner` and for [`bitetest.Client.ActingAs`](./bitetest.md#bitetestclientactingas).
 
 ### `session.Session`
 
@@ -201,7 +201,7 @@ IsNew reports whether the request came with no session: no cookie, one that did 
 func (s Session[T]) StoreID() string
 ```
 
-StoreID is the id the session has in its `Store`: the 22 characters the store was given by `Load`, `Save`, `SaveOwned`, `Touch` and `Delete`. It is what an application keys a row on when something should live and die with a browser's session, such as a push subscription, a list of "your sessions" with this one marked, or a lock or a draft per session. It is empty for a session with no `Store` (the cookie holds the whole value), for a new session, and for a zero `Session`. It is the id the request came with: a `Set` gives the session a new id after the handler returns, which the handler does not learn, and the old id goes with it, so a row hung off the old id goes with it. The id is a secret of the same kind as the cookie that names it: do not log it or send it to the browser; key rows on a hash of it, as `pg/session` does.
+StoreID is the id the session has in its `Store`: the 22 characters the store was given by `Load`, `Save`, `Renew`, `Touch` and `Delete`. It is what an application keys a row on when something should live and die with a browser's session, such as a push subscription, a list of "your sessions" with this one marked, or a lock or a draft per session. It is empty for a session with no `Store` (the cookie holds the whole value), for a new session, and for a zero `Session`. It is the id the request came with: a `Set` gives the session a new id after the handler returns, which the handler does not learn, and the old id goes with it, so a row hung off the old id goes with it. The id is a secret of the same kind as the cookie that names it: do not log it or send it to the browser; key rows on a hash of it, as `pg/session` does.
 
 ### `session.Session.RevokeOthers`
 
@@ -209,7 +209,7 @@ StoreID is the id the session has in its `Store`: the 22 characters the store wa
 func (s Session[T]) RevokeOthers(ctx context.Context) (int, error)
 ```
 
-RevokeOthers ends every other session of this session's owner (from `T.SessionOwner()`) now, and keeps this one, and returns how many it ended: "sign out everywhere else", and a password change. The browser keeps its cookie, so the handler returns none. It needs what [`RevokeOwner`](#sessionsessionsrevokeowner) needs, a `T` with `SessionOwner` and an `OwnerSessionStore`, and returns an error, ending nothing, for: a new session that the handler has not `Set` (it is not in the store: `Set` it first); an empty owner; a session this request has `Clear`ed, which leaves nothing to keep (call `RevokeOthers` before `Clear`); and a session that ended elsewhere since the request loaded it, found by loading its own id before deleting anything. A session the handler `Set` is the one kept, whichever call comes first: the owner is the one the `Set` names, every other session of it ends, and the session the `Set` makes after the handler returns is the only one left. A sign-in that signs out everywhere else is `Set` and `RevokeOthers`.
+RevokeOthers ends every other session of this session's owner (from `T.SessionOwner()`) now, and keeps this one, and returns how many it ended: "sign out everywhere else", and a password change. The browser keeps its cookie, so the handler returns none. It needs what [`RevokeOwner`](#sessionsessionsrevokeowner) needs, a `T` with `SessionOwner`, and returns an error, ending nothing, for: a new session that the handler has not `Set` (it is not in the store: `Set` it first); an empty owner; a session this request has `Clear`ed, which leaves nothing to keep (call `RevokeOthers` before `Clear`); and a session that ended elsewhere since the request loaded it, found by loading its own id before deleting anything. A session the handler `Set` is the one kept, whichever call comes first: the owner is the one the `Set` names, every other session of it ends, and the session the `Set` makes after the handler returns is the only one left. A sign-in that signs out everywhere else is `Set` and `RevokeOthers`.
 
 ```go
 n, err := in.Session.RevokeOthers(ctx) // n other sessions of this User ended
@@ -251,58 +251,45 @@ SocketCloser closes the open WebSockets of one owner on every instance of the ap
 ```go
 type SessionStore interface {
 	Load(ctx context.Context, id string) (data []byte, found bool, err error)
-	Save(ctx context.Context, id string, data []byte, expires time.Time) error
+	Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error
+	Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (kept bool, err error)
 	Touch(ctx context.Context, id string, expires time.Time) (found bool, err error)
 	Delete(ctx context.Context, id string) error
-}
-```
-
-SessionStore keeps sessions on the server, for a value too large for a cookie or a session that must be revoked at once. An id is 22 characters of base64url over 16 random bytes; the data is the JSON of `T`. `Load` judges whether a session has expired on `bites.Now(ctx)`, the clock that computed `expires`, never on its own clock or a database's `now()`, so a store and the cookie agree and a test on `bitetest.Clock` moves both; a store with a TTL of its own (Redis) sets it to `expires` minus `bites.Now(ctx)`. `Save` is not called for a `T` that has a `SessionOwner` method, whose saves all go through [`OwnerSessionStore.SaveOwned`](#sessionownersessionstore), so a store written only for owned types may return an error from it. `Touch` moves the expiry of `id` to `expires` and changes nothing else, neither the data nor the owner; it is how a session slides, and it must never create a row: for an `id` with nothing, or one expired on `bites.Now(ctx)`, it returns `found` false and writes nothing, so a session that was deleted stays deleted. A missing id is `(false, nil)`; an error is the store failing. A store written before `Touch` existed must add it: in SQL it is an `UPDATE ... WHERE id = $1 AND expires > $2`, in Redis an `EXPIRE` that does nothing for a missing key. `bitetest.TestSessionStore` and `TestOwnerSessionStore` hold a store to it.
-
-### `session.OwnerSessionStore`
-
-```go
-type OwnerSessionStore interface {
-	SessionStore
-	SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 	DeleteOwner(ctx context.Context, owner, keep string) (int, error)
 }
 ```
 
-OwnerSessionStore is a `SessionStore` that can find every session of one owner, the User a session belongs to. A session type `T` with a `SessionOwner` method needs one: every `Set` then calls `SaveOwned` with the owner, which replaces the owner the id had (an empty owner is a session no owner reaches), and `Sessions.RevokeOwner` calls `DeleteOwner` with an empty `keep`. `DeleteOwner` forgets every session of `owner` but the one whose id is `keep` (an empty `keep` keeps none; `Session.RevokeOthers` passes its own id, or none for a session the handler `Set`), returns how many sessions it forgot and is `(0, nil)` for an owner with none. A store written before `keep` existed must add the parameter. A store that is an `OwnerSessionStore` is not told an owner for a `T` without `SessionOwner`: `Save` is called as before; for a `T` with one, `Save` is never called. The store is told no tenant or other column: what it needs beyond the owner it reads from its own rows of that owner. Two `Sessions` types over one store share its owners.
+SessionStore keeps sessions on the server, for a value too large for a cookie or a session that must be revoked at once. An id is 22 characters of base64url over 16 random bytes; the data is the JSON of `T`. An owner is the User a session belongs to: what `T.SessionOwner()` returns, `""` for a type without one. The store keeps its own index from an owner to its ids, and is told no tenant or other column. Two `Sessions` types over one store share its owners.
+
+| Method | Promise |
+|---|---|
+| `Load` | The data of `id`, or `found` false for a missing or expired one, which is not an error. |
+| `Save` | Keeps data for `id` until `expires` under `owner`, replacing what `id` had, owner included. An empty owner is a session `DeleteOwner` never finds. |
+| `Renew` | `Save` of `id`, only while `old` holds a session that has not expired. Otherwise it writes nothing and returns `false`. It leaves `old` as it was. |
+| `Touch` | Moves the expiry of `id` and nothing else. It never creates a row: a missing or expired `id` is `found` false. |
+| `Delete` | Forgets `id`. A missing id is not an error. |
+| `DeleteOwner` | Forgets every session of `owner` but the one whose id is `keep`, and returns how many. An empty `keep` keeps none. An owner with none is `(0, nil)`. |
+
+- Expiry is judged on `bites.Now(ctx)`, the clock that computed `expires`, never on the store's clock or a database's `now()`. A store with a TTL of its own (Redis) sets it to `expires` minus `bites.Now(ctx)`.
+- `Renew` looks at `old` and writes `id` in one atomic step for every instance. A delete of `old` (`RevokeOwner`, a `Clear`, a `Set` elsewhere) is either seen by `Renew`, or comes after it and finds `id` under the owner too.
+- A store that cannot do `Renew` in one step is not a `SessionStore`.
+
+The calls after the handler returns:
+
+| The handler | Store calls |
+|---|---|
+| `Set` on a session the request loaded | `Renew`, then `Delete` of the old id once the answer carries the cookie: **2** |
+| `Set` on a new session, or after `RevokeOthers` in the same request | `Save`: **1** |
+
+`pg/session`, `redis/session` and `sqlite/session` implement it. [`bitetest.TestSessionStore`](./bitetest.md#bitetesttestsessionstore) holds a store to it.
 
 Refused by `NewSessions` (after the label `NewSessions[T]:`):
 
 | Mistake | Message |
 |---|---|
-| `T` has `SessionOwner` and there is no `Store` | `Login states an owner (a SessionOwner method) but SessionOptions has no Store, and a session sealed in a cookie cannot be revoked: give a Store that implements OwnerSessionStore, or drop the SessionOwner method` |
-| `T` has `SessionOwner` and the `Store` is not an `OwnerSessionStore` | `Login states an owner (a SessionOwner method) but the Store *x.Redis does not implement OwnerSessionStore (SaveOwned and DeleteOwner), so it cannot find the sessions of one owner: add those two methods to the store, or drop the SessionOwner method` |
+| `T` has `SessionOwner` and there is no `Store` | `Login states an owner (a SessionOwner method) but SessionOptions has no Store, and a session sealed in a cookie cannot be revoked: give a Store, or drop the SessionOwner method` |
 | `SessionOwner` is declared on `*T` | `SessionOwner is declared on *Login but a Session holds a Login, so it would never be found: declare it on the value receiver, func (Login) SessionOwner() string` |
 | `SessionOwner` is not `func() string` | `Login has a SessionOwner method of type func(x.Login) int; it must be func() string, returning the owner of the session` |
-
-### `session.RenewSessionStore`
-
-```go
-type RenewSessionStore interface {
-	SessionStore
-	Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (kept bool, err error)
-}
-```
-
-RenewSessionStore is a `SessionStore` that saves a session's new id only while its old id still holds a live session, in one atomic step. It is optional: `NewSessions` looks for it and falls back when the `Store` lacks it.
-
-| A `Set` from a session the request loaded | Store calls after the handler |
-|---|---|
-| with a `RenewSessionStore` | `Renew`, then `Delete` of the old id once the answer carries the cookie: **2** |
-| with any other store | `Save` or `SaveOwned`, `Load` of the old id, then `Delete` of it: **3** |
-
-- `Renew` writes `id` as `SaveOwned` does with `owner`, or as `Save` does when `owner` is empty (a `T` with no `SessionOwner`).
-- It writes only when `old` holds a session not expired on `bites.Now(ctx)`. Otherwise it writes nothing and returns `false`, and the `Set` is the same 401 as on any store.
-- A delete of `old` (`RevokeOwner`, a `Clear`, a `Set` elsewhere) is either seen by `Renew`, or comes after it and, for an owned session, finds `id` under the owner too.
-- It leaves `old` as it was: the framework deletes it once the answer carries the new cookie.
-- A `Set` after `RevokeOthers` in the same request, and a `Set` on a new session, call `SaveOwned` or `Save`: there is no old id to look at.
-
-`pg/session`, `redis/session` and `sqlite/session` implement it. `bitetest.TestSessionStore` and `TestOwnerSessionStore` hold a store that implements it to it, and skip those subtests, saying so, for one that does not.
 
 Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
 
@@ -312,7 +299,7 @@ Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-
 func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error)
 ```
 
-RevokeOwner ends every session of `owner` at once, closes the owner's WebSockets when `SessionOptions.Sockets` is set (with `CloseUnauthorized`; an error from that is returned with the count, saying the sockets may still be open), and returns how many sessions it ended: "sign out everywhere", and a User who has been disabled. `T` must have `func (T) SessionOwner() string` and the `Store` must be an `OwnerSessionStore`, both checked by `NewSessions`; for a `T` without `SessionOwner` it returns an error saying what to add, and an empty owner is an error too, since it names no one. A browser that holds the cookie of an ended session is a new session on its next request. A request that loaded the session before the call and `Set`s it after puts it back, so the Provider of the User must refuse a disabled User on every request. With no `Sockets` set, close the User's sockets yourself with [`realtime.SocketOwners.Close`](./realtime.md#realtimesocketownersclose) after this.
+RevokeOwner ends every session of `owner` at once, closes the owner's WebSockets when `SessionOptions.Sockets` is set (with `CloseUnauthorized`; an error from that is returned with the count, saying the sockets may still be open), and returns how many sessions it ended: "sign out everywhere", and a User who has been disabled. `T` must have `func (T) SessionOwner() string`, and then `NewSessions` requires a `Store`; for a `T` without `SessionOwner` it returns an error saying what to add, and an empty owner is an error too, since it names no one. A browser that holds the cookie of an ended session is a new session on its next request. A request that loaded the session before the call and `Set`s it after puts it back, so the Provider of the User must refuse a disabled User on every request. With no `Sockets` set, close the User's sockets yourself with [`realtime.SocketOwners.Close`](./realtime.md#realtimesocketownersclose) after this.
 
 ```go
 func (l Login) SessionOwner() string { return l.UserID }

@@ -58,13 +58,13 @@ type Options struct {
 
 `Prefix` is what every key starts with, before a colon, `bites:ratelimit` when empty; applications that share a Redis and want separate buckets use different prefixes. The client is not an option: it is the first argument of `New` and `NewWith`.
 
-### `redis/ratelimit.Store.Name`
+### `redis/ratelimit.Store.ComponentName`
 
 ```go
-func (s *Store) Name() string
+func (s *Store) ComponentName() string
 ```
 
-Name is what the log and the errors of a failed start call the Store by: `redisratelimit/<prefix>`, `redisratelimit/bites:ratelimit` by default.
+ComponentName is what the log and the errors of a failed start call the Store by: `redisratelimit/<prefix>`, `redisratelimit/bites:ratelimit` by default.
 
 ### `redis/ratelimit.Store.Check`
 

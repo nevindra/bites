@@ -71,6 +71,9 @@ func Migrator(db DB) bites.Migrator {
 // migrator is the bites.Migrator Migrator returns.
 type migrator struct{ db DB }
 
+// ComponentName is "pgmigrate", which makes it a Component of the app.
+func (migrator) ComponentName() string { return "pgmigrate" }
+
 // Migrate applies sets in order through Run, on a connection of its own when db is a pool.
 func (m migrator) Migrate(ctx context.Context, sets ...migrate.Set) error {
 	var db DB = m.db

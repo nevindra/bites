@@ -40,10 +40,12 @@ func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWritt
 			"app: Manage: argument 1 is nil: give the value whose life the app manages", false},
 		{"a zero Task is refused", func(a *bites.App) { here(); a.Manage(job.Task{}) },
 			"app: Manage: argument 1 is the zero Task: make one with job.Every, job.Cron or job.Worker", false},
-		{"a function given to Manage is refused naming what a Component has", func(a *bites.App) { here(); a.Manage(svcNoop) },
-			"app: Manage: argument 1 is a func(context.Context) error, which has none of the methods a Component has: Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set, Close() error", false},
-		{"a value with none of a Component's methods is refused", func(a *bites.App) { here(); a.Manage(42) },
-			"app: Manage: argument 1 is a int, which has none of the methods a Component has: Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set, Close() error", false},
+		{"a nil pointer to a Component is refused", func(a *bites.App) { here(); a.Manage((*bites.Service)(nil)) },
+			"app: Manage: argument 1 is a nil *bites.Service: give the value whose life the app manages", false},
+		{"a Component with no method of a lifetime is refused naming them", func(a *bites.App) { here(); a.Manage(nameOnly("n")) },
+			"app: Manage: argument 1 is a bites_test.nameOnly, which has a ComponentName and none of the methods a lifetime has: add Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set or Close() error", false},
+		{"a Component with an empty name is refused", func(a *bites.App) { here(); a.Manage(nameOnly("")) },
+			"app: Manage: argument 1 is a bites_test.nameOnly whose ComponentName is empty: return the word the log and the errors call it by", false},
 		{"a second Migrator is refused naming both", func(a *bites.App) {
 			a.Manage(atFirst(migratorA{}))
 			a.Manage(at(migratorB{}))
@@ -115,6 +117,11 @@ func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWritt
 	})
 }
 
+// nameOnly is a Component that has no method of a lifetime.
+type nameOnly string
+
+func (n nameOnly) ComponentName() string { return string(n) }
+
 // migratorA and migratorB are two Components that run migrations; sourceOnly brings some.
 type (
 	migratorA  struct{}
@@ -122,9 +129,9 @@ type (
 	sourceOnly struct{}
 )
 
-func (migratorA) Name() string                                  { return "a" }
+func (migratorA) ComponentName() string                         { return "a" }
 func (migratorA) Migrate(context.Context, ...migrate.Set) error { return nil }
-func (migratorB) Name() string                                  { return "b" }
+func (migratorB) ComponentName() string                         { return "b" }
 func (migratorB) Migrate(context.Context, ...migrate.Set) error { return nil }
-func (sourceOnly) Name() string                                 { return "src" }
+func (sourceOnly) ComponentName() string                        { return "src" }
 func (sourceOnly) Migrations() migrate.Set                      { return migrate.Set{} }

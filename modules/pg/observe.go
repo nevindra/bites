@@ -79,7 +79,7 @@ func siteOf(sql string) string {
 	return ""
 }
 
-// ours reports whether the SQL is one pg or pgx sends for a transaction: the savepoints pg.Tx
+// ours reports whether the SQL is one pg or pgx sends for a transaction: the savepoints pg.WithTx
 // makes, and BEGIN, COMMIT and ROLLBACK. No Observer is told of them, so the count of statements
 // a function ran is the count its code wrote.
 func ours(sql string) bool {
@@ -125,9 +125,9 @@ func eventOf(sql string, nargs int, d time.Duration, rows int64, err error) Even
 //
 //	db := pg.Observe(pool, func(ctx context.Context, e pg.Event) { metrics.Observe(e.Where, e.Duration) })
 //
-// A transaction begun on the result, a pg.Tx on it and a savepoint in it are observed too, and the
-// result is a pgx.Tx exactly when db is one, so pg.Tx and the row lock check treat it as db. The
-// savepoints pg.Tx makes are not reported. A copy, a batch or a prepared statement made with the
+// A transaction begun on the result, a pg.WithTx on it and a savepoint in it are observed too, and the
+// result is a pgx.Tx exactly when db is one, so pg.WithTx and the row lock check treat it as db. The
+// savepoints pg.WithTx makes are not reported. A copy, a batch or a prepared statement made with the
 // pgx.Tx the result gives is not observed: declare the statement instead. Observe costs a call of
 // the function and, for a query, one allocation for the rows it wraps; a DB that is not wrapped
 // costs nothing. It panics, naming the line, for a nil db or fn, since both are a mistake of the
@@ -174,7 +174,7 @@ func (o *obsDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	return observeQueryRow(ctx, o.fn, o.DB, sql, args)
 }
 
-// obsPool is an observed DB whose database can begin a transaction with options, which pg.Tx asks
+// obsPool is an observed DB whose database can begin a transaction with options, which pg.WithTx asks
 // the DB for.
 type obsPool struct {
 	obsDB

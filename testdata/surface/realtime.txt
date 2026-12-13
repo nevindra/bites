@@ -20,6 +20,7 @@ method Broker.Publish func(ctx context.Context, name string, payload []byte) err
 method Broker.Subscribe func(name string, s Subscriber) (stop func())
 method BrokerReadiness.Listening func() bool
 method LocalBroker.Accepts func(name string) error
+method LocalBroker.ComponentName func() string
 method LocalBroker.Publish func(_ context.Context, name string, payload []byte) error
 method LocalBroker.Ready func() bool
 method LocalBroker.Subscribe func(name string, s Subscriber) (stop func())

@@ -105,7 +105,7 @@ func TestBeginGivesTheTestATransactionRolledBackWhenItEnds(t *testing.T) {
 		if err != nil || n != 1 {
 			t.Fatalf("the test sees %d of its rows, %v; want 1", n, err)
 		}
-		err = sqlite.Tx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+		err = sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 			notes.Insert(ctx, tx, Note{Text: "inner"})
 			return fmt.Errorf("undo")
 		})

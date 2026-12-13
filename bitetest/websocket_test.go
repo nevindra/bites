@@ -50,7 +50,7 @@ func TestAWebSocketClientSendsTextAndJSONAndReadsTheEchoAsTextAndJSON(t *testing
 		t.Fatalf("got %q", got)
 	}
 	w.Send(map[string]string{"text": "again"})
-	if o := bitetest.Read[out](w); o.Text != "again" {
+	if o := w.Read[out](); o.Text != "again" {
 		t.Fatalf("got %+v", o)
 	}
 }
@@ -151,7 +151,7 @@ func TestSendWritesTheRoutesOwnTypeUnderTheAppsNamingPolicy(t *testing.T) {
 		})
 		w := bitetest.New(t, app).Dial("/echo")
 		w.Send(camelMsg{ItemName: "lamp"})
-		if got := bitetest.Read[camelMsg](w); got.ItemName != "lamp" {
+		if got := w.Read[camelMsg](); got.ItemName != "lamp" {
 			t.Errorf("%s: echoed %+v", name, got)
 		}
 	}
@@ -226,7 +226,7 @@ func TestExpectNothingConsumesTheFramesItFailedOnSoTheNextReadStartsAfterThem(t 
 		t.Fatal("ExpectNothing did not fail for a frame that arrived")
 	}
 	all.Publish("k", out{Text: "two"})
-	if m := bitetest.Read[out](w); m.Text != "two" {
+	if m := w.Read[out](); m.Text != "two" {
 		t.Fatalf("the next read was %q, want two", m.Text)
 	}
 }
@@ -251,7 +251,7 @@ func TestExpectNothingPassesTooEarlyForAFrameAnAsyncBrokerHasNotDeliveredAndARea
 	}
 	w.ExpectNothing() // passes: the broker has not handed the frame to the Topic, so the server has queued nothing
 	close(gate)
-	if m := bitetest.Read[out](w); m.Text != "late" { // the fix: read the frame the test expects, and assert absence only after it
+	if m := w.Read[out](); m.Text != "late" { // the fix: read the frame the test expects, and assert absence only after it
 		t.Fatalf("read %q, want the frame ExpectNothing passed too early for", m.Text)
 	}
 	w.ExpectNothing()
@@ -306,7 +306,7 @@ func TestAWebSocketMessageReadsIntoATaggedUnionWithTheAppsCodecWhateverVariantAr
 	})
 	w := bitetest.New(t, app).Dial("/ws")
 	w.Send(clientFrame{Join: bites.Some(joinMsg{RoomID: 7})})
-	f := bitetest.Read[serverFrame](w)
+	f := w.Read[serverFrame]()
 	if j, ok := f.Joined.Get(); !ok || j.RoomID != 7 {
 		t.Errorf("joined: %+v", f)
 	}
@@ -314,12 +314,12 @@ func TestAWebSocketMessageReadsIntoATaggedUnionWithTheAppsCodecWhateverVariantAr
 		t.Errorf("the other variant is set: %+v", f)
 	}
 	w.SendText(`{"type":"join","room_id":0}`)
-	g := bitetest.Read[serverFrame](w)
+	g := w.Read[serverFrame]()
 	if l, ok := g.Left.Get(); !ok || l.RoomID != 9 {
 		t.Errorf("left: %+v", g)
 	}
 	w.SendText(`{"type":"join","room_id":3}`)
-	m := bitetest.Read[map[string]any](w)
+	m := w.Read[map[string]any]()
 	if m["type"] != "joined" || m["room_id"] != float64(3) {
 		t.Errorf("map: %v", m)
 	}

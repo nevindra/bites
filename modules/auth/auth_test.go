@@ -495,7 +495,7 @@ func TestAStrongerHashThatCannotBeStoredIsLoggedAsAWarningAndTheSignInSucceeds(t
 	c := loginApp(t, newAccounts(t, s, auth.Options[account]{Hasher: legacyHasher()}), &buf)
 
 	r := login(c, "ada@example.com", correct).Expect(200)
-	if got := bitetest.JSON[signedIn](r); got.ID != 7 {
+	if got := r.JSON[signedIn](); got.ID != 7 {
 		t.Fatalf("answer = %+v; want account 7", got)
 	}
 	log := buf.String()

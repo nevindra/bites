@@ -40,13 +40,13 @@ type Store struct { /* unexported */ }
 
 Store implements `cache.Store` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a Redis. A Redis error is returned wrapped, `redis/cache: <operation>: <error>`, with `errors.Is` and `errors.As` working through it. An `Increment` of an entry that is not an integer, or that would overflow, says so and changes nothing. The methods are those of [`cache.Store`](./cache.md#cachestore); times are kept in whole microseconds, so a time after the year 2255 is an error.
 
-### `redis/cache.Store.Name`
+### `redis/cache.Store.ComponentName`
 
 ```go
-func (s *Store) Name() string
+func (s *Store) ComponentName() string
 ```
 
-Name is how the app's log and errors call the Store: `redis/cache`.
+ComponentName is how the app's log and errors call the Store: `redis/cache`.
 
 ### `redis/cache.Store.Check`
 

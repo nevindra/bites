@@ -101,6 +101,9 @@ type Broker struct {
 	closeOnce sync.Once
 }
 
+// ComponentName is "pgnotify", which makes it a Component of the app.
+func (b *Broker) ComponentName() string { return "pgnotify" }
+
 type subscriber struct {
 	deliver func([]byte)
 	gap     func()

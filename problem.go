@@ -76,14 +76,14 @@ func (e *StatusError) WithCode(code string) *StatusError {
 //
 //	type StaleBlocks struct{ Conflicts []Conflict }
 //
-//	return bites.WithMembers(bites.Conflict("stale batch"), StaleBlocks{Conflicts: cs})
+//	return bites.Conflict("stale batch").WithMembers(StaleBlocks{Conflicts: cs})
 //
 // T is a struct, not a pointer; a field whose wire name is one of the problem's own (type, title,
 // status, detail, instance, errors, truncated, request_id) is refused by ErrorStatus[T] at
 // Registration. An error carries one T: a second call replaces the first. A route that returns
 // members for a status without stating ErrorStatus[T](status) still sends them, and logs a warning
 // that the document does not describe them.
-func WithMembers[T any](e *StatusError, members T) *StatusError {
+func (e *StatusError) WithMembers[T any](members T) *StatusError {
 	c := *e
 	c.typed = members
 	return &c
@@ -544,7 +544,7 @@ func (a *App) appendTyped(b *[]byte, se *StatusError) map[string]struct{} {
 	rv := reflect.ValueOf(se.typed)
 	t := rv.Type()
 	if t.Kind() != reflect.Struct {
-		a.log.Error("bites: WithMembers was given a value that is not a struct, so its members are left out: give a struct, as WithMembers(err, Details{...})", "type", t.String(), "status", se.Status)
+		a.log.Error("bites: WithMembers was given a value that is not a struct, so its members are left out: give a struct, as err.WithMembers(Details{...})", "type", t.String(), "status", se.Status)
 		return nil
 	}
 	mp, err := a.memberPlanOf(t)

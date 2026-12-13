@@ -23,7 +23,7 @@ const (
 )
 
 // runMigrations applies, set by set in the order given, every migration of sets the database has
-// not recorded (the rule of Pool.Migrate). Each version is one sqlite.Tx: IMMEDIATE on a pool, so
+// not recorded (the rule of Pool.Migrate). Each version is one sqlite.WithTx: IMMEDIATE on a pool, so
 // a second process waits at its BEGIN and then finds the version applied; a savepoint when db is
 // a transaction (sqlitetest.Migrate on the transaction of sqlitetest.Begin). A BEGIN that waited
 // past the busy timeout is tried again until ctx ends, since another process's migration can take
@@ -64,7 +64,7 @@ func runMigrations(ctx context.Context, db DB, sets []migrate.Set) error {
 // migrateStep applies the next version of s in one transaction; done is true when there is none.
 func migrateStep(ctx context.Context, db DB, s migrate.Set) (done bool, err error) {
 	var applied int
-	err = Tx(ctx, db, TxOptions{}, func(tx DB) error {
+	err = WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 		if _, err := tx.ExecContext(ctx, qMigrationsTable); err != nil {
 			return fmt.Errorf("sqlite: migrate: creating %s: %w", migrate.Table, err)
 		}

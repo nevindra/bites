@@ -50,7 +50,7 @@ func TestSigningUpSignsNoOneInAndSigningInAfterwardsMakesMeAnswerTheUser(t *test
 		t.Fatal("sign-in after sign-up set no session cookie")
 	}
 	r := b.Get("/auth/me")
-	if got := bitetest.JSON[User](r); r.Status != 200 || got.Email != "grace@example.com" {
+	if got := r.JSON[User](); r.Status != 200 || got.Email != "grace@example.com" {
 		t.Fatalf("me: %d %s", r.Status, r.Text())
 	}
 	if strings.Contains(r.Text(), "argon2") {
@@ -65,7 +65,7 @@ func TestAClientActingAsAUserReachesMeWithNoSignIn(t *testing.T) {
 	srv := bitetest.New(t, newApp(d))
 	b := actingAs(t, srv, d, adaEmail)
 	r := b.Get("/auth/me")
-	if got := bitetest.JSON[User](r); r.Status != 200 || got.Email != adaEmail {
+	if got := r.JSON[User](); r.Status != 200 || got.Email != adaEmail {
 		t.Fatalf("me: %d %s", r.Status, r.Text())
 	}
 	clock.Advance(31 * 24 * time.Hour) // past the session's 30 days
@@ -111,7 +111,7 @@ func TestAnEmailWithNoAccountGetsTheSame401AsAWrongPasswordAndTakesAsLong(t *tes
 	unknownTook := time.Since(start)
 
 	type problem struct{ Status int; Detail string } // the request_id differs, and nothing else may
-	if wrong.Status != 401 || bitetest.JSON[problem](wrong) != bitetest.JSON[problem](unknown) {
+	if wrong.Status != 401 || wrong.JSON[problem]() != unknown.JSON[problem]() {
 		t.Fatalf("a wrong password: %d %s\nno account: %d %s", wrong.Status, wrong.Text(), unknown.Status, unknown.Text())
 	}
 	// Without the check against an empty hash an unknown email is answered in a query's time, far less than a hash's.
@@ -158,7 +158,7 @@ func TestSigningOutEverywhereEndsTheSessionsOfOtherDevices(t *testing.T) {
 		t.Fatalf("sign-in: %d %s", r.Status, r.Text())
 	}
 	r := laptop.Post("/auth/sign-out-everywhere", nil)
-	if got := bitetest.JSON[SignedOut](r); r.Status != 200 || got.Sessions != 2 {
+	if got := r.JSON[SignedOut](); r.Status != 200 || got.Sessions != 2 {
 		t.Fatalf("sign-out everywhere: %d %s", r.Status, r.Text())
 	}
 	if r := phone.Get("/auth/me"); r.Status != 401 {
@@ -250,7 +250,7 @@ func TestSigningUpQueuesAVerificationLinkAndTheUserIsNotVerifiedYet(t *testing.T
 		t.Fatalf("%d verification links were queued by the sign-up, want 1", n)
 	}
 	r := b.Get("/auth/me")
-	if got := bitetest.JSON[User](r); got.EmailVerified || !strings.Contains(r.Text(), `"email_verified":false`) {
+	if got := r.JSON[User](); got.EmailVerified || !strings.Contains(r.Text(), `"email_verified":false`) {
 		t.Fatalf("me before verifying: %s", r.Text())
 	}
 }
@@ -292,7 +292,7 @@ func TestAVerificationLinkVerifiesTheEmailAndUsingItAgainIsTheSame204(t *testing
 		}
 	}
 	r := b.Get("/auth/me")
-	if got := bitetest.JSON[User](r); !got.EmailVerified || !strings.Contains(r.Text(), `"email_verified":true`) {
+	if got := r.JSON[User](); !got.EmailVerified || !strings.Contains(r.Text(), `"email_verified":true`) {
 		t.Fatalf("me after verifying: %s", r.Text())
 	}
 }
@@ -313,7 +313,7 @@ func TestAResetLinkDoesNotVerifyAndAVerificationLinkDoesNotReset(t *testing.T) {
 	if r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "the old password"}); r.Status != 200 {
 		t.Errorf("the password after the refused reset: %d %s", r.Status, r.Text())
 	}
-	if r := b.Get("/auth/me"); bitetest.JSON[User](r).EmailVerified {
+	if r := b.Get("/auth/me"); r.JSON[User]().EmailVerified {
 		t.Error("the email was verified by a reset link")
 	}
 }

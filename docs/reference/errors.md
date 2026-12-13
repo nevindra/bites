@@ -94,7 +94,7 @@ Code returns the machine-readable code set with [`WithCode`](#statuserrorwithcod
 func (e *StatusError) Member(name string) (any, bool)
 ```
 
-Member returns the member that [`WithMembers`](#withmembers) gave, found by its wire name, and whether there is one. The wire name is the field's `json` tag name, or the snake_case of the Go name (`BlockID` is `block_id`), as under the default `Options.Naming`; an app with another `Naming` finds a field it did not tag by that Go name's snake_case all the same. It is how a test, an `ErrorMapper` or a middleware reads back what an error sends without asserting the whole struct. The zero value, `nil` and `false`, is the answer for an error with no members, a name no field has, an unexported field, and a field written `json:"-"`. The value is the field as `WithMembers` received it, an `Opt` is not unwrapped, and the `code` of [`WithCode`](#statuserrorwithcode) is not a member: read it with [`Code`](#statuserrorcode).
+Member returns the member that [`WithMembers`](#statuserrorwithmembers) gave, found by its wire name, and whether there is one. The wire name is the field's `json` tag name, or the snake_case of the Go name (`BlockID` is `block_id`), as under the default `Options.Naming`; an app with another `Naming` finds a field it did not tag by that Go name's snake_case all the same. It is how a test, an `ErrorMapper` or a middleware reads back what an error sends without asserting the whole struct. The zero value, `nil` and `false`, is the answer for an error with no members, a name no field has, an unexported field, and a field written `json:"-"`. The value is the field as `WithMembers` received it, an `Opt` is not unwrapped, and the `code` of [`WithCode`](#statuserrorwithcode) is not a member: read it with [`Code`](#statuserrorcode).
 
 <!-- compiles: decls -->
 
@@ -118,7 +118,7 @@ func lastBlock(err *bites.StatusError) int {
 func (e *StatusError) WithCode(code string) *StatusError
 ```
 
-WithCode returns a copy that also carries a machine-readable code, written as the problem+json member `code`: the string a client branches on, where `Message` is the text a person reads. Give it a stable snake_case name that says what happened, not a number. It comes after `detail` (and after the members of [`WithMembers`](#withmembers)), and before `request_id`. Every route's problem schema in the API document states the member. An empty code sends none, a second call replaces the first, and the receiver is not changed. A type given to `WithMembers` that has a field written as `code` loses to this method: the code of the type is left in the answer, `WithCode`'s is left out, and the clash is logged at `WARN`. The members `title`, `status`, `detail` and `request_id` were never open to an application; a member of any other name is a field of a struct given to [`WithMembers`](#withmembers) and stated with [`ErrorStatus`](./openapi.md#errorstatus), which is how the document knows it. Decision: [ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md).
+WithCode returns a copy that also carries a machine-readable code, written as the problem+json member `code`: the string a client branches on, where `Message` is the text a person reads. Give it a stable snake_case name that says what happened, not a number. It comes after `detail` (and after the members of [`WithMembers`](#statuserrorwithmembers)), and before `request_id`. Every route's problem schema in the API document states the member. An empty code sends none, a second call replaces the first, and the receiver is not changed. A type given to `WithMembers` that has a field written as `code` loses to this method: the code of the type is left in the answer, `WithCode`'s is left out, and the clash is logged at `WARN`. The members `title`, `status`, `detail` and `request_id` were never open to an application; a member of any other name is a field of a struct given to [`WithMembers`](#statuserrorwithmembers) and stated with [`ErrorStatus`](./openapi.md#errorstatus), which is how the document knows it. Decision: [ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md).
 
 <!-- compiles: body -->
 
@@ -130,10 +130,10 @@ app.Public().Post("/orders/{id}/pay", func(ctx context.Context, in struct {
 }, bites.ErrorStatuses(409))
 ```
 
-### `WithMembers`
+### `StatusError.WithMembers`
 
 ```go
-func WithMembers[T any](e *StatusError, members T) *StatusError
+func (e *StatusError) WithMembers[T any](members T) *StatusError
 ```
 
 WithMembers returns a copy that also carries the fields of `members`, a struct, as problem+json members, written by the response codec: wire names by the app's naming policy, an empty `Opt` left out. They come after `detail`, then the `code` of [`WithCode`](#statuserrorwithcode), and before `request_id`. The route states the same type to the API document with [`ErrorStatus[T]`](./openapi.md#errorstatus), which refuses a field whose wire name is one of the problem's own (`type`, `title`, `status`, `detail`, `instance`, `errors`, `truncated`, `request_id`) at Registration. An error carries one `T`: a second call replaces the first. Members of a type no route states for that status are sent and logged at `WARN`, naming the option to give; a value that is not a struct, that the codec cannot write, or that is not written as a JSON object, is left out and logged at `ERROR`. The receiver is not changed. Allocations: none on a success; an error with members costs one more than one without. Decision: [ADR 0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md).
@@ -146,7 +146,7 @@ type StaleBlocks struct {
 }
 
 func apply(ctx context.Context, in struct{}) (bites.NoContent, error) {
-	return bites.NoContent{}, bites.WithMembers(bites.Conflict("stale batch"), StaleBlocks{Conflicts: []string{"b1"}})
+	return bites.NoContent{}, bites.Conflict("stale batch").WithMembers(StaleBlocks{Conflicts: []string{"b1"}})
 }
 ```
 
@@ -173,7 +173,7 @@ type HasStatus interface {
 }
 ```
 
-HasStatus is implemented by an application's own error type to say which HTTP answer it is, so a handler returns it, wrapped or not, without converting it at each return: `func (e *NotFoundError) HTTPError() *bites.StatusError { return bites.NotFound("%s does not exist", e.What) }`. It is found by the same walk of the error chain as a [`StatusError`](#statuserror) (through `Unwrap` and through the branches of an `errors.Join`), and the nearer of the two wins: an application error wrapping a `StatusError` answers as itself, and a `StatusError` wrapping the application's error answers as the status error. The method returns the whole answer, so it may carry a code ([`WithCode`](#statuserrorwithcode)), members ([`WithMembers`](#withmembers)) and headers ([`WithHeader`](#statuserrorwithheader)) as a `StatusError` returned by a handler does. Build the value with [`NewError`](#newerror) or a named constructor. A nil return means the error has no answer of its own, and the walk goes on to the error it wraps. The answer's `detail` is the message of the returned value; the text of the errors that wrap it, and the error's own `Error()`, never reach the client. A status below 400 or above 599 is answered as a 500 and logged, as for `NewError`. A `Verify` function given to the auth Providers may return one, and a 401 gets its `WWW-Authenticate` challenge like a `StatusError`'s. The framework still maps no driver's errors: the application implements the method on its own type, or maps a type it does not own with [`Options.ErrorMapper`](#optionserrormapper).
+HasStatus is implemented by an application's own error type to say which HTTP answer it is, so a handler returns it, wrapped or not, without converting it at each return: `func (e *NotFoundError) HTTPError() *bites.StatusError { return bites.NotFound("%s does not exist", e.What) }`. It is found by the same walk of the error chain as a [`StatusError`](#statuserror) (through `Unwrap` and through the branches of an `errors.Join`), and the nearer of the two wins: an application error wrapping a `StatusError` answers as itself, and a `StatusError` wrapping the application's error answers as the status error. The method returns the whole answer, so it may carry a code ([`WithCode`](#statuserrorwithcode)), members ([`WithMembers`](#statuserrorwithmembers)) and headers ([`WithHeader`](#statuserrorwithheader)) as a `StatusError` returned by a handler does. Build the value with [`NewError`](#newerror) or a named constructor. A nil return means the error has no answer of its own, and the walk goes on to the error it wraps. The answer's `detail` is the message of the returned value; the text of the errors that wrap it, and the error's own `Error()`, never reach the client. A status below 400 or above 599 is answered as a 500 and logged, as for `NewError`. A `Verify` function given to the auth Providers may return one, and a 401 gets its `WWW-Authenticate` challenge like a `StatusError`'s. The framework still maps no driver's errors: the application implements the method on its own type, or maps a type it does not own with [`Options.ErrorMapper`](#optionserrormapper).
 
 ### `RegistrationErrors.Unwrap`
 

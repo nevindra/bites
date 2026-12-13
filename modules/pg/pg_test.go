@@ -367,7 +367,7 @@ func TestARowLockOutsideATransactionIsRefusedWithTheAdvice(t *testing.T) {
 	}
 	t.Parallel()
 	_, err := lockAccount.One(ctx, pool, int64(1))
-	mustContain(t, err, "takes a row lock (FOR UPDATE)", "run it inside pg.Tx")
+	mustContain(t, err, "takes a row lock (FOR UPDATE)", "run it inside pg.WithTx")
 	db := begin(t)
 	if _, err := accounts.Insert(ctx, db, Account{ID: 1, Balance: 10}); err != nil {
 		t.Fatal(err)
@@ -463,7 +463,7 @@ func TestExecOneAnswersNotFoundForNoRowAndRefusesAStatementThatChangedManyRowsRo
 	}
 	mustInsertUser(t, db, "execone-a@x", "many")
 	mustInsertUser(t, db, "execone-b@x", "many")
-	err = Tx(ctx, db, TxOptions{}, func(tx DB) error { return renameAll.ExecOne(ctx, tx, "renamed", "many") })
+	err = WithTx(ctx, db, TxOptions{}, func(tx Tx) error { return renameAll.ExecOne(ctx, tx, "renamed", "many") })
 	mustContain(t, err, "pg.NewStatement", "changed 2 rows", "ExecOne is for a statement that changes one", "rolls the change back")
 	if n, err := countUsers.One(ctx, db); err != nil || n < 2 {
 		t.Fatalf("users = %d, %v", n, err)
@@ -482,7 +482,7 @@ func newWriteApp(db DB) *bites.App {
 	conflicts := []bites.RouteOption{bites.ErrorStatus[Violation](409), bites.ErrorStatus[Violation](422)}
 	g.Post("/users", func(ctx context.Context, in struct{ Body User }) (bites.Created[User], error) {
 		var out User
-		err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+		err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 			var err error
 			out, err = users.Insert(ctx, tx, in.Body)
 			return err
@@ -491,7 +491,7 @@ func newWriteApp(db DB) *bites.App {
 	}, conflicts...)
 	g.Post("/orders", func(ctx context.Context, in struct{ Body OrderRow }) (bites.Created[OrderRow], error) {
 		var out OrderRow
-		err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+		err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 			var err error
 			out, err = orders.Insert(ctx, tx, in.Body)
 			return err
@@ -537,14 +537,14 @@ func TestADeleteOfAReferredRowIsA409AndNotNullOrCheckIsA500(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ce *ConstraintError
-	err := Tx(ctx, db, TxOptions{}, func(tx DB) error { _, err := deleteUser.Exec(ctx, tx, u.ID); return err })
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error { _, err := deleteUser.Exec(ctx, tx, u.ID); return err })
 	if !errors.As(err, &ce) || ce.Kind != KindReferenced {
 		t.Fatalf("delete of a referred user = %v; want KindReferenced", err)
 	}
 	if se := statusOf(err); se == nil || se.Status != 409 {
 		t.Fatalf("status %v; want 409", se)
 	}
-	err = Tx(ctx, db, TxOptions{}, func(tx DB) error { _, err := orders.Insert(ctx, tx, OrderRow{UserID: u.ID, Total: -1}); return err })
+	err = WithTx(ctx, db, TxOptions{}, func(tx Tx) error { _, err := orders.Insert(ctx, tx, OrderRow{UserID: u.ID, Total: -1}); return err })
 	if !errors.As(err, &ce) || ce.Kind != KindCheck || ce.Constraint != "orders_total_check" {
 		t.Fatalf("a negative total = %v; want KindCheck", err)
 	}
@@ -552,7 +552,7 @@ func TestADeleteOfAReferredRowIsA409AndNotNullOrCheckIsA500(t *testing.T) {
 		t.Fatalf("a check violation carries the status %d; want none, a 500", se.Status)
 	}
 	nullName := NewStatement(`INSERT INTO users (email, name) VALUES ($1, NULL)`)
-	err = Tx(ctx, db, TxOptions{}, func(tx DB) error { _, err := nullName.Exec(ctx, tx, "nn@x"); return err })
+	err = WithTx(ctx, db, TxOptions{}, func(tx Tx) error { _, err := nullName.Exec(ctx, tx, "nn@x"); return err })
 	if !errors.As(err, &ce) || ce.Kind != KindNotNull || ce.Constraint != "name" || statusOf(err) != nil {
 		t.Fatalf("a NULL name = %v; want KindNotNull with no status", err)
 	}
@@ -576,12 +576,12 @@ func TestTxCommitsWhenTheFunctionReturnsNilAndRollsBackOnAnErrorOrAPanic(t *test
 	t.Parallel()
 	email := func(s string) string { return s + strconv.Itoa(os.Getpid()) + "@tx" }
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM users WHERE email LIKE '%@tx'`) })
-	err := Tx(ctx, pool, TxOptions{}, func(tx DB) error { _, err := users.Insert(ctx, tx, User{Email: email("kept"), Name: "K"}); return err })
+	err := WithTx(ctx, pool, TxOptions{}, func(tx Tx) error { _, err := users.Insert(ctx, tx, User{Email: email("kept"), Name: "K"}); return err })
 	if err != nil {
 		t.Fatal(err)
 	}
 	boom := errors.New("boom")
-	err = Tx(ctx, pool, TxOptions{}, func(tx DB) error {
+	err = WithTx(ctx, pool, TxOptions{}, func(tx Tx) error {
 		users.Insert(ctx, tx, User{Email: email("gone"), Name: "G"})
 		return boom
 	})
@@ -594,13 +594,13 @@ func TestTxCommitsWhenTheFunctionReturnsNilAndRollsBackOnAnErrorOrAPanic(t *test
 				t.Fatalf("recover = %v; want the panic to go on", p)
 			}
 		}()
-		Tx(ctx, pool, TxOptions{}, func(tx DB) error {
+		WithTx(ctx, pool, TxOptions{}, func(tx Tx) error {
 			users.Insert(ctx, tx, User{Email: email("panic"), Name: "P"})
 			panic("panicked")
 		})
 	}()
 	cancelled, cancel := context.WithCancel(ctx)
-	err = Tx(cancelled, pool, TxOptions{}, func(tx DB) error {
+	err = WithTx(cancelled, pool, TxOptions{}, func(tx Tx) error {
 		users.Insert(cancelled, tx, User{Email: email("cancel"), Name: "C"})
 		cancel()
 		return context.Canceled
@@ -619,7 +619,7 @@ func TestTxInsideATransactionIsASavepointThatRollsBackAlone(t *testing.T) {
 	t.Parallel()
 	db := begin(t)
 	outer := mustInsertUser(t, db, "outer@x", "O")
-	err := Tx(ctx, db, TxOptions{}, func(tx DB) error {
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 		users.Insert(ctx, tx, User{Email: "inner@x", Name: "I"})
 		_, err := users.Insert(ctx, tx, User{Email: "outer@x", Name: "dup"})
 		return err
@@ -635,9 +635,9 @@ func TestTxInsideATransactionIsASavepointThatRollsBackAlone(t *testing.T) {
 	if len(inner) != 0 {
 		t.Fatal("the savepoint's insert was kept")
 	}
-	err = Tx(ctx, db, TxOptions{Isolation: Serializable}, func(tx DB) error { return nil })
+	err = WithTx(ctx, db, TxOptions{Isolation: Serializable}, func(tx Tx) error { return nil })
 	mustContain(t, err, "a transaction inside a transaction", "pg.TxOptions{}")
-	err = Tx(ctx, db, TxOptions{}, func(tx DB) error {
+	err = WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
 		users.Insert(ctx, tx, User{Email: "outer@x", Name: "swallowed"})
 		return nil
 	})
@@ -653,7 +653,7 @@ func TestATransactionWithOptionsIsReadOnlyAndSerializable(t *testing.T) {
 	}
 	t.Parallel()
 	level := NewQuery[string](`SELECT current_setting('transaction_isolation')`)
-	err := Tx(ctx, pool, TxOptions{Isolation: Serializable, ReadOnly: true}, func(tx DB) error {
+	err := WithTx(ctx, pool, TxOptions{Isolation: Serializable, ReadOnly: true}, func(tx Tx) error {
 		l, err := level.One(ctx, tx)
 		if err != nil || l != "serializable" {
 			t.Errorf("isolation %q, %v", l, err)
@@ -697,7 +697,7 @@ func TestASerializationFailureAndALockNotAvailableAreErrContentionAnswering503Wi
 	if _, err := lockAccount.One(ctx, holder, id); err != nil {
 		t.Fatal(err)
 	}
-	err = Tx(ctx, pool, TxOptions{}, func(tx DB) error { _, err := lockNowait.One(ctx, tx, id); return err })
+	err = WithTx(ctx, pool, TxOptions{}, func(tx Tx) error { _, err := lockNowait.One(ctx, tx, id); return err })
 	if !errors.Is(err, ErrContention) {
 		t.Fatalf("NOWAIT on a held row = %v; want ErrContention", err)
 	}
@@ -757,7 +757,7 @@ func TestATamperedCursorIsA400AndNeverA500(t *testing.T) {
 	})
 	srv := bitetest.New(t, app)
 	base := "/users/" + strconv.FormatInt(u.ID, 10) + "/orders?limit=1"
-	first := bitetest.JSON[FeedPage[OrderRow]](srv.Get(base).Expect(200))
+	first := srv.Get(base).Expect(200).JSON[FeedPage[OrderRow]]()
 	if !first.Next.IsSet() {
 		t.Fatalf("first page: %+v; want a next cursor", first)
 	}
@@ -806,23 +806,23 @@ func TestFeedQueryAndPageQueryStateTheirRulesAsTagsWhetherEmbeddedOrUsedAsTheInp
 	})
 	srv := bitetest.New(t, app)
 	id := "id=" + strconv.FormatInt(u.ID, 10)
-	if got := bitetest.JSON[FeedPage[OrderRow]](srv.Get("/embedded?" + id).Expect(200)); len(got.Items) != 3 || got.Next.IsSet() {
+	if got := srv.Get("/embedded?" + id).Expect(200).JSON[FeedPage[OrderRow]](); len(got.Items) != 3 || got.Next.IsSet() {
 		t.Errorf("no limit sent: %+v; want the default 50, so all 3 rows and no next page", got)
 	}
 	for _, target := range []string{"/embedded?" + id + "&limit=101", "/embedded?" + id + "&limit=0"} {
 		srv.Get(target).Expect(400).ExpectInvalid("query.limit")
 	}
 	srv.Get("/embedded?" + id + "&after=bad*").Expect(400).ExpectInvalid("query.after")
-	if got := bitetest.JSON[FeedPage[OrderRow]](srv.Get("/input?limit=2").Expect(200)); len(got.Items) != 2 || !got.Next.IsSet() {
+	if got := srv.Get("/input?limit=2").Expect(200).JSON[FeedPage[OrderRow]](); len(got.Items) != 2 || !got.Next.IsSet() {
 		t.Errorf("FeedQuery as the Input, limit 2: %+v; want 2 rows and a next cursor", got)
 	}
 	srv.Get("/input?limit=101").Expect(400).ExpectInvalid("query.limit")
-	if got := bitetest.JSON[OffsetPage[OrderRow]](srv.Get("/offset?limit=2&offset=1").Expect(200)); len(got.Items) != 2 || got.Total != 3 || got.Offset != 1 {
+	if got := srv.Get("/offset?limit=2&offset=1").Expect(200).JSON[OffsetPage[OrderRow]](); len(got.Items) != 2 || got.Total != 3 || got.Offset != 1 {
 		t.Errorf("offset 1 limit 2: %+v; want 2 rows of 3", got)
 	}
 	srv.Get("/offset?offset=10001").Expect(400).ExpectInvalid("query.offset")
 	srv.Get("/offset?limit=101").Expect(400).ExpectInvalid("query.limit")
-	if got := bitetest.JSON[OffsetPage[OrderRow]](srv.Get("/offset").Expect(200)); len(got.Items) != 3 || got.Offset != 0 {
+	if got := srv.Get("/offset").Expect(200).JSON[OffsetPage[OrderRow]](); len(got.Items) != 3 || got.Offset != 0 {
 		t.Errorf("nothing sent: %+v; want offset 0 and the default limit 50", got)
 	}
 }

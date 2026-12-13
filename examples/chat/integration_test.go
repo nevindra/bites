@@ -47,7 +47,7 @@ func TestAMessagePostedOnOneInstanceReachesTheSocketsOfBothThroughTheBroker(t *t
 
 	ada.Send(Say{Text: "over the socket"})
 	for _, ws := range []*bitetest.WS{ada, grace} {
-		f := bitetest.Read[Frame](ws)
+		f := ws.Read[Frame]()
 		if f.Message == nil || f.Message.Text != "over the socket" || f.Message.Author != "ada" || f.Message.RoomID != created.ID || f.Message.ID == 0 {
 			t.Fatalf("%+v", f)
 		}
@@ -55,13 +55,13 @@ func TestAMessagePostedOnOneInstanceReachesTheSocketsOfBothThroughTheBroker(t *t
 
 	as(other, "grace").Post(fmt.Sprintf("/rooms/%d/messages", created.ID), Say{Text: "over http, with \"quotes\" and é"}).Expect(201)
 	for _, ws := range []*bitetest.WS{ada, grace} {
-		f := bitetest.Read[Frame](ws)
+		f := ws.Read[Frame]()
 		if f.Message == nil || f.Message.Text != `over http, with "quotes" and é` || f.Message.Author != "grace" {
 			t.Fatalf("%+v", f)
 		}
 	}
 
-	page := bitetest.JSON[pg.FeedPage[Message]](one.Get(fmt.Sprintf("/rooms/%d/messages", created.ID)).Expect(200))
+	page := one.Get(fmt.Sprintf("/rooms/%d/messages", created.ID)).Expect(200).JSON[pg.FeedPage[Message]]()
 	if len(page.Items) != 2 || page.Items[0].Author != "grace" {
 		t.Fatalf("%+v", page)
 	}

@@ -24,7 +24,7 @@ func startTokens(t *testing.T) (*bitetest.Client, Deps, *bitetest.Clock) {
 // makeToken makes a token through the API with the session of c, and answers what POST /auth/tokens answered.
 func makeToken(t *testing.T, c *bitetest.Client, body map[string]any) IssuedToken {
 	t.Helper()
-	return bitetest.JSON[IssuedToken](c.Post("/auth/tokens", body).Expect(201))
+	return c.Post("/auth/tokens", body).Expect(201).JSON[IssuedToken]()
 }
 
 // bearer is a client with no cookie that sends token, as a script does.
@@ -41,10 +41,10 @@ func TestATokenIsAnsweredOnceAndOpensTheRoutesOfItsAbilities(t *testing.T) {
 	}
 
 	script := bearer(c, issued.Token)
-	if got := bitetest.JSON[User](script.Get("/auth/me").Expect(200)); got.Email != adaEmail {
+	if got := script.Get("/auth/me").Expect(200).JSON[User](); got.Email != adaEmail {
 		t.Fatalf("me with the token: %+v", got)
 	}
-	n := bitetest.JSON[Note](script.Post("/notes", NoteBody{Title: "from the script"}).Expect(201))
+	n := script.Post("/notes", NoteBody{Title: "from the script"}).Expect(201).JSON[Note]()
 	// The session reads what the token wrote: they are the same user.
 	c.Get("/notes/" + strconv.FormatInt(n.ID, 10)).Expect(200)
 }
@@ -54,7 +54,7 @@ func TestTheListOfTokensHoldsNeitherATokenNorItsHash(t *testing.T) {
 	c, _, _ := startTokens(t)
 	issued := makeToken(t, c, map[string]any{"name": "ci", "abilities": []Ability{NotesRead}})
 	r := c.Get("/auth/tokens").Expect(200)
-	list := bitetest.JSON[ []APIToken](r)
+	list := r.JSON[ []APIToken]()
 	if len(list) != 1 || list[0].ID != issued.Details.ID || list[0].Name != "ci" {
 		t.Fatalf("list: %s", r.Text())
 	}
@@ -96,7 +96,7 @@ func TestAnExpiredTokenIsTheSame401AsAnUnknownOne(t *testing.T) {
 		Status int
 		Detail string
 	}
-	if bitetest.JSON[problem](expired) != bitetest.JSON[problem](unknown) || expired.Get("WWW-Authenticate") != unknown.Get("WWW-Authenticate") {
+	if expired.JSON[problem]() != unknown.JSON[problem]() || expired.Get("WWW-Authenticate") != unknown.Get("WWW-Authenticate") {
 		t.Fatalf("expired: %s %s\nunknown: %s %s", expired.Get("WWW-Authenticate"), expired.Text(), unknown.Get("WWW-Authenticate"), unknown.Text())
 	}
 }
@@ -190,7 +190,7 @@ func TestTheLastUseOfATokenIsWrittenAtMostOnceAMinute(t *testing.T) {
 	issued := makeToken(t, c, map[string]any{"name": "ci", "abilities": []Ability{NotesRead}})
 	lastUsed := func() time.Time {
 		t.Helper()
-		list := bitetest.JSON[ []APIToken](c.Get("/auth/tokens").Expect(200))
+		list := c.Get("/auth/tokens").Expect(200).JSON[ []APIToken]()
 		at, _ := list[0].LastUsedAt.Get()
 		return at
 	}

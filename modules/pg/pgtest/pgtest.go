@@ -129,11 +129,11 @@ func Migrate(t testing.TB, db pg.DB, sets ...migrate.Set) {
 
 // Begin begins a transaction on db and rolls it back when the test ends, so what the test writes
 // is seen by the test alone and never kept: tests that each Begin their own run in parallel with
-// t.Parallel on one database. Give the result to the code under test as its pg.DB; a pg.Tx in that
+// t.Parallel on one database. Give the result to the code under test as its pg.DB; a pg.WithTx in that
 // code makes a savepoint in it, and a row lock (FOR UPDATE) is allowed, since it is a transaction.
-// A statement that fails outside a pg.Tx aborts the whole transaction, as in Postgres, so the
+// A statement that fails outside a pg.WithTx aborts the whole transaction, as in Postgres, so the
 // statements after it fail: a test that goes on after an expected failure runs the failing
-// statement inside pg.Tx. A db that cannot begin fails the test.
+// statement inside pg.WithTx. A db that cannot begin fails the test.
 func Begin(t testing.TB, db pg.DB) pg.DB {
 	t.Helper()
 	if db == nil {

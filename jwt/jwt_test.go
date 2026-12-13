@@ -486,7 +486,7 @@ func TestThroughTheFrameworkAGoodTokenIs200AnExpiredOneIs401AndAFailingSourceIs5
 	c := clockAt(base)
 	srv := meApp(t, jwt.Keys(jwt.HS256("", secret)), c)
 	bearer := func(tok string) *bitetest.Client { return srv.WithHeader("Authorization", "Bearer "+tok) }
-	got := bitetest.JSON[claims](bearer(hsToken(secret, hs(""), good(map[string]any{"http://example.com/is_root": true}))).Get("/me").Expect(200))
+	got := bearer(hsToken(secret, hs(""), good(map[string]any{"http://example.com/is_root": true}))).Get("/me").Expect(200).JSON[claims]()
 	if got.Sub != "ann" || !got.IsRoot {
 		t.Fatalf("good = %+v", got)
 	}

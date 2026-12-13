@@ -179,9 +179,9 @@ func (s *Store) Migrations() migrate.Set {
 	return migrate.Set{Name: "pgcache/" + s.opt.Table, Migrations: []migrate.Migration{{Version: 1, SQL: s.q.schema}}}
 }
 
-// Name is how the log and the errors of the app call the Store: "pgcache/<table>" (Options.Table,
+// ComponentName is how the log and the errors of the app call the Store: "pgcache/<table>" (Options.Table,
 // so "pgcache/bites_cache" by default).
-func (s *Store) Name() string { return "pgcache/" + s.opt.Table }
+func (s *Store) ComponentName() string { return "pgcache/" + s.opt.Table }
 
 // Check is the Store's start-up check, run by the app after it has run the migrations: it reads the
 // table's schema version and refuses a table behind Migrations, with the error of migrate.Set.Behind,
@@ -365,7 +365,7 @@ func (s *Store) Run(ctx context.Context) error {
 		s.running = false
 		s.mu.Unlock()
 	}()
-	return job.Every(s.Name(), s.opt.SweepEvery, func(ctx context.Context) error {
+	return job.Every(s.ComponentName(), s.opt.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)

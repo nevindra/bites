@@ -313,13 +313,14 @@ func newChatApp() *bites.App {
 
 A database pool, a queue consumer, a scheduler or a registry entry lives exactly as long as the app. Give it to [`app.Manage`](../reference/app.md#appmanage). The app migrates, checks and runs it before any route is served, and stops it after the drain.
 
-A Component is any value with one or more of these methods: `Run(ctx) error`, `Check(ctx) error`, `Ready() bool`, `Migrate`, `Migrations` and `Close() error`. The app finds them by assertion, so there is nothing to wrap and nothing to name. You write no ordering around `ListenAndServe`.
+A [`Component`](../reference/app.md#component) is a value with a `ComponentName` and one or more of these methods: `Run(ctx) error`, `Check(ctx) error`, `Ready() bool`, `Migrate`, `Migrations` and `Close() error`. The log and the errors call it by its name. The app finds the other methods by assertion, so there is nothing to wrap. A value with no `ComponentName` does not compile. You write no ordering around `ListenAndServe`.
 
 <!-- compiles: decls -->
 ```go
 // Pool is a Component: it checks its database at start and closes it at stop.
 type Pool struct{ db *sql.DB }
 
+func (p *Pool) ComponentName() string           { return "pool" }
 func (p *Pool) Check(ctx context.Context) error { return p.db.PingContext(ctx) }
 func (p *Pool) Close() error                    { return p.db.Close() }
 
@@ -333,7 +334,8 @@ func (c *Consumer) Run(ctx context.Context) error {
 	return nil
 }
 
-func (c *Consumer) Ready() bool { return c.connected.Load() }
+func (c *Consumer) Ready() bool           { return c.connected.Load() }
+func (c *Consumer) ComponentName() string { return "orders-consumer" }
 
 func newOrdersApp(pool *Pool, queue *Consumer) *bites.App {
 	app := bites.New()
@@ -349,7 +351,7 @@ func newOrdersApp(pool *Pool, queue *Consumer) *bites.App {
 - **`ListenAndServe` returns only after the stops have finished**, so `main` returning does not cut them. A function that ignores its context is abandoned and logged when the grace ends.
 - **[`Options.ComponentTimeout`](../reference/app.md#options)** (**30 seconds** by default) bounds `Migrate`, `Check` and a start, and a stop called with a context already done.
 
-A Component's `Run` or `Close` must not wait for the drain it is part of. A `bites.Service` struct (`Start`, `Stop`, `BeforeShutdown`) is still accepted by `Manage` while code moves to Components. New code has no use for it.
+A Component's `Run` or `Close` must not wait for the drain it is part of. For what has no type of its own, give a [`bites.Service`](../reference/app.md#service): a name with `Start`, `BeforeShutdown` and `Stop` functions.
 
 ### Periodic work and a background worker
 

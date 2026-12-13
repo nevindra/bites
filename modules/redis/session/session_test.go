@@ -78,13 +78,12 @@ func keysOf(t *testing.T, c redis.UniversalClient, prefix string) []string {
 	return keys
 }
 
-func TestTheStoreKeepsTheContractOfEverySessionStoreAndOwnerSessionStore(t *testing.T) {
-	newOwned := func(t *testing.T) coresession.OwnerSessionStore {
+func TestTheStoreKeepsTheContractOfEverySessionStore(t *testing.T) {
+	newStoreOf := func(t *testing.T) coresession.SessionStore {
 		st, _, _ := newStore(t)
 		return st
 	}
-	bitetest.TestSessionStore(t, func(t *testing.T) coresession.SessionStore { return newOwned(t) })
-	bitetest.TestOwnerSessionStore(t, newOwned)
+	bitetest.TestSessionStore(t, newStoreOf)
 }
 
 // A cluster is optional: BITES_REDIS_CLUSTER_ADDR names a node of one (a single node that owns every
@@ -96,11 +95,10 @@ func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 	}
 	c := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{addr}})
 	t.Cleanup(func() { c.Close() })
-	newOwned := func(t *testing.T) coresession.OwnerSessionStore {
+	newStoreOf := func(t *testing.T) coresession.SessionStore {
 		return session.NewWith(c, session.Options{Prefix: fmt.Sprintf("t_sess_c_%d_%d", os.Getpid(), seq.Add(1))})
 	}
-	bitetest.TestSessionStore(t, func(t *testing.T) coresession.SessionStore { return newOwned(t) })
-	bitetest.TestOwnerSessionStore(t, newOwned)
+	bitetest.TestSessionStore(t, newStoreOf)
 }
 
 // appCtx returns a ctx that bites.Now reads as clk: the ctx of a Worker in an app on a
@@ -126,7 +124,7 @@ func TestExpiryIsJudgedOnTheAppClockNotRedisClock(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
 	actx, clk := appCtx(t) // 2026-01-01: long before the server's now
-	if err := st.Save(actx, "a", []byte("x"), clk.Now().Add(time.Hour)); err != nil {
+	if err := st.Save(actx, "a", "", []byte("x"), clk.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := st.Load(actx, "a"); err != nil || !found {
@@ -144,7 +142,7 @@ func TestExpiryIsJudgedOnTheAppClockNotRedisClock(t *testing.T) {
 func TestTheKeyHasATTLOfTheExpiryAndATouchMovesIt(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
-	if err := st.SaveOwned(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Minute)); err != nil {
+	if err := st.Save(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	ttls := func() (session, owner time.Duration) {
@@ -167,7 +165,7 @@ func TestTheKeyHasATTLOfTheExpiryAndATouchMovesIt(t *testing.T) {
 	if s, o := ttls(); s < 59*time.Minute || o < 59*time.Minute {
 		t.Fatalf("TTLs after a Touch to an hour: session %v, owner's set %v", s, o)
 	}
-	if err := st.SaveOwned(ctx, "b", "ana", []byte("y"), time.Now().Add(time.Minute)); err != nil {
+	if err := st.Save(ctx, "b", "ana", []byte("y"), time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if _, o := ttls(); o < 59*time.Minute {
@@ -178,7 +176,7 @@ func TestTheKeyHasATTLOfTheExpiryAndATouchMovesIt(t *testing.T) {
 func TestRedisDeletesASessionWhenItsTimeEnds(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
-	if err := st.SaveOwned(ctx, "a", "ana", []byte("x"), time.Now().Add(700*time.Millisecond)); err != nil {
+	if err := st.Save(ctx, "a", "ana", []byte("x"), time.Now().Add(700*time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(keysOf(t, c, prefix)); n != 2 {
@@ -193,8 +191,8 @@ func TestRedisDeletesASessionWhenItsTimeEnds(t *testing.T) {
 func TestAnExpiryInThePastKeepsNothingAndDeletesWhatTheIdHad(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
-	st.SaveOwned(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Hour))
-	if err := st.SaveOwned(ctx, "a", "ana", []byte("y"), time.Now().Add(-time.Second)); err != nil {
+	st.Save(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Hour))
+	if err := st.Save(ctx, "a", "ana", []byte("y"), time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, _ := st.Load(ctx, "a"); found {
@@ -210,7 +208,7 @@ func TestAnExpiryInThePastKeepsNothingAndDeletesWhatTheIdHad(t *testing.T) {
 func TestTheIdAndTheOwnerAreNotStoredInTheClear(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
-	st.SaveOwned(ctx, "secret-session-id", "ana@example.com", []byte("payload"), time.Now().Add(time.Hour))
+	st.Save(ctx, "secret-session-id", "ana@example.com", []byte("payload"), time.Now().Add(time.Hour))
 	keys := keysOf(t, c, prefix)
 	if len(keys) != 2 {
 		t.Fatalf("keys = %v, want the session and its owner's set", keys)
@@ -233,8 +231,8 @@ func TestTheIdAndTheOwnerAreNotStoredInTheClear(t *testing.T) {
 func TestEveryKeyOfAStoreSharesOneClusterHashTag(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
-	st.SaveOwned(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Hour))
-	st.SaveOwned(ctx, "b", "budi", []byte("y"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "b", "budi", []byte("y"), time.Now().Add(time.Hour))
 	keys := keysOf(t, c, prefix)
 	if len(keys) != 4 {
 		t.Fatalf("keys = %v, want two sessions and two owners' sets", keys)
@@ -249,11 +247,11 @@ func TestEveryKeyOfAStoreSharesOneClusterHashTag(t *testing.T) {
 func TestADeletedSessionIsNeverCountedByItsOwnersRevoke(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
-	st.SaveOwned(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
-	st.SaveOwned(ctx, "a2", "ana", []byte("y"), time.Now().Add(time.Hour))
-	st.SaveOwned(ctx, "a3", "ana", []byte("z"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a2", "ana", []byte("y"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a3", "ana", []byte("z"), time.Now().Add(time.Hour))
 	st.Delete(ctx, "a1")
-	st.SaveOwned(ctx, "a2", "budi", []byte("y"), time.Now().Add(time.Hour)) // a2 changes hands
+	st.Save(ctx, "a2", "budi", []byte("y"), time.Now().Add(time.Hour)) // a2 changes hands
 	set := "{" + prefix + "}:owner:"
 	var ana string
 	for _, k := range keysOf(t, c, prefix) {
@@ -280,10 +278,10 @@ func TestAnOwnersSetIsTrimmedOfExpiredSessionsWhenTheOwnerSavesAnother(t *testin
 	st, c, prefix := newStore(t)
 	actx, clk := appCtx(t)
 	for i := range 5 {
-		st.SaveOwned(actx, fmt.Sprint("old-", i), "ana", []byte("x"), clk.Now().Add(time.Minute))
+		st.Save(actx, fmt.Sprint("old-", i), "ana", []byte("x"), clk.Now().Add(time.Minute))
 	}
 	clk.Advance(2 * time.Minute)
-	st.SaveOwned(actx, "new", "ana", []byte("y"), clk.Now().Add(time.Hour))
+	st.Save(actx, "new", "ana", []byte("y"), clk.Now().Add(time.Hour))
 	for _, k := range keysOf(t, c, prefix) {
 		if strings.Contains(k, ":owner:") {
 			if n := c.ZCard(ctx, k).Val(); n != 1 {
@@ -297,12 +295,12 @@ func TestATouchedSessionIsNotTrimmedFromItsOwnersSetAndSoIsRevoked(t *testing.T)
 	t.Parallel()
 	st, _, _ := newStore(t)
 	actx, clk := appCtx(t)
-	st.SaveOwned(actx, "slid", "ana", []byte("x"), clk.Now().Add(time.Minute))
+	st.Save(actx, "slid", "ana", []byte("x"), clk.Now().Add(time.Minute))
 	if ok, err := st.Touch(actx, "slid", clk.Now().Add(3*time.Hour)); err != nil || !ok {
 		t.Fatalf("Touch = %v, %v", ok, err)
 	}
 	clk.Advance(2 * time.Minute) // past the expiry it was saved with
-	st.SaveOwned(actx, "other", "ana", []byte("y"), clk.Now().Add(time.Hour))
+	st.Save(actx, "other", "ana", []byte("y"), clk.Now().Add(time.Hour))
 	if n, err := st.DeleteOwner(actx, "ana", ""); err != nil || n != 2 {
 		t.Fatalf("DeleteOwner(ana) = %d, %v, want 2: a session that slid is still hers, and a revoke that misses it leaves a stolen cookie working", n, err)
 	}
@@ -323,7 +321,7 @@ func (h *changeOwnerOnce) ProcessHook(next redis.ProcessHook) redis.ProcessHook 
 	return func(c context.Context, cmd redis.Cmder) error {
 		err := next(c, cmd)
 		if cmd.Name() == "hget" && h.done.CompareAndSwap(false, true) {
-			h.other.SaveOwned(ctx, "a", "budi", []byte("x"), time.Now().Add(2*time.Hour))
+			h.other.Save(ctx, "a", "budi", []byte("x"), time.Now().Add(2*time.Hour))
 		}
 		return err
 	}
@@ -336,7 +334,7 @@ func TestATouchThatReadAStaleOwnerReadsAgainAndMovesTheRightSet(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
 	other := session.NewWith(newClient(t), session.Options{Prefix: prefix})
-	st.SaveOwned(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Hour))
 	c.AddHook(&changeOwnerOnce{other: other})
 	if ok, err := st.Touch(ctx, "a", time.Now().Add(3*time.Hour)); err != nil || !ok {
 		t.Fatalf("Touch = %v, %v, want it to read the new owner and succeed", ok, err)
@@ -350,7 +348,7 @@ func TestTwoStoresOnOneRedisShareTheirSessions(t *testing.T) {
 	t.Parallel()
 	a, _, prefix := newStore(t)
 	b := session.NewWith(newClient(t), session.Options{Prefix: prefix}) // an instance has a client of its own
-	a.SaveOwned(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
+	a.Save(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
 	if d, ok, err := b.Load(ctx, "a1"); err != nil || !ok || string(d) != "x" {
 		t.Fatalf("an instance did not see a session another saved: %q, %v, %v", d, ok, err)
 	}
@@ -367,8 +365,8 @@ func TestStoresWithDifferentPrefixesDoNotShareSessionsOrOwners(t *testing.T) {
 	a, c, prefix := newStore(t)
 	b := session.NewWith(c, session.Options{Prefix: prefix + "_other"})
 	t.Cleanup(func() { deleteAll(c, prefix+"_other") })
-	a.SaveOwned(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
-	b.SaveOwned(ctx, "b1", "ana", []byte("y"), time.Now().Add(time.Hour))
+	a.Save(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
+	b.Save(ctx, "b1", "ana", []byte("y"), time.Now().Add(time.Hour))
 	if _, ok, _ := b.Load(ctx, "a1"); ok {
 		t.Fatal("a Store on another prefix loaded a session of this one")
 	}
@@ -385,7 +383,7 @@ func TestAnOwnerWithMoreSessionsThanOneBatchIsEndedWhole(t *testing.T) {
 	st, _, _ := newStore(t)
 	const n = 1234
 	for i := range n {
-		if err := st.SaveOwned(ctx, fmt.Sprint("id-", i), "ana", []byte("x"), time.Now().Add(time.Hour)); err != nil {
+		if err := st.Save(ctx, fmt.Sprint("id-", i), "ana", []byte("x"), time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -420,7 +418,7 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	}
 	_, _, err = st.Load(ctx, "a")
 	check("load", err)
-	check("save", st.Save(ctx, "a", nil, time.Now().Add(time.Hour)))
+	check("save", st.Save(ctx, "a", "", nil, time.Now().Add(time.Hour)))
 	_, err = st.Touch(ctx, "a", time.Now().Add(time.Hour))
 	check("touch", err)
 	check("delete", st.Delete(ctx, "a"))
@@ -461,8 +459,8 @@ func TestCheckPingsRedisAndNamesTheStoreWhenItDoesNotAnswer(t *testing.T) {
 	if err := st.Check(ctx); err != nil {
 		t.Fatalf("Check on a Redis that answers: %v", err)
 	}
-	if st.Name() != "redissession/"+prefix {
-		t.Fatalf("Name = %q", st.Name())
+	if st.ComponentName() != "redissession/"+prefix {
+		t.Fatalf("ComponentName = %q", st.ComponentName())
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0") // a port nothing listens on once it is closed
 	if err != nil {
@@ -523,7 +521,7 @@ func TestARenewFromAnIdRevokedBeforeItWritesNothingAndOneAfterItIsFoundByTheRevo
 	t.Parallel()
 	st, c, prefix := newStore(t)
 	exp := time.Now().Add(time.Hour)
-	if err := st.SaveOwned(ctx, "old-id", "ana", []byte("x"), exp); err != nil {
+	if err := st.Save(ctx, "old-id", "ana", []byte("x"), exp); err != nil {
 		t.Fatal(err)
 	}
 	if kept, err := st.Renew(ctx, "old-id", "new-id", "ana", []byte("y"), exp); err != nil || !kept {
@@ -600,7 +598,7 @@ func TestEachCallIsOneRoundTripRenewIncludedExceptATouchWhichIsTwo(t *testing.T)
 	t.Parallel()
 	st, c, _ := newStore(t)
 	exp := time.Now().Add(time.Hour)
-	st.SaveOwned(ctx, "warm", "ana", []byte("x"), exp) // the first use may send a script whole
+	st.Save(ctx, "warm", "ana", []byte("x"), exp) // the first use may send a script whole
 	st.Touch(ctx, "warm", exp)
 	st.DeleteOwner(ctx, "nobody", "")
 	st.Renew(ctx, "warm", "warm2", "ana", []byte("x"), exp)
@@ -611,8 +609,8 @@ func TestEachCallIsOneRoundTripRenewIncludedExceptATouchWhichIsTwo(t *testing.T)
 		want int32
 		do   func() error
 	}{
-		{"SaveOwned", 1, func() error { return st.SaveOwned(ctx, "a", "ana", []byte("x"), exp) }},
-		{"Save", 1, func() error { return st.Save(ctx, "b", []byte("x"), exp) }},
+		{"Save", 1, func() error { return st.Save(ctx, "a", "ana", []byte("x"), exp) }},
+		{"Save", 1, func() error { return st.Save(ctx, "b", "", []byte("x"), exp) }},
 		{"Load", 1, func() error { _, _, err := st.Load(ctx, "a"); return err }},
 		{"Renew", 1, func() error { _, err := st.Renew(ctx, "a", "a2", "ana", []byte("y"), exp); return err }},
 		{"Touch", 2, func() error { _, err := st.Touch(ctx, "a", exp); return err }},

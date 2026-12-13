@@ -146,17 +146,17 @@ func (c *Client) ExpectMistake(contains string) {
 // switch that lets a request in without a credential: this makes a real one. A route that reads
 // a Bearer token or an API key is acted as by sending a token the app's own code minted, with
 // WithHeader or in Request.Header.
-func ActingAs[T any](c *Client, sessions *session.Sessions[T], value T) *Client {
+func (c *Client) ActingAs[T any](sessions *session.Sessions[T], value T) *Client {
 	c.tb.Helper()
 	if !testing.Testing() {
-		panic("bitetest.ActingAs runs only inside a test binary")
+		panic("bitetest: Client.ActingAs runs only inside a test binary")
 	}
 	if sessions == nil {
-		c.tb.Fatalf("bitetest.ActingAs: sessions is nil: give the *session.Sessions the app loads, the one its Providers read")
+		c.tb.Fatalf("bitetest: Client.ActingAs: sessions is nil: give the *session.Sessions the app loads, the one its Providers read")
 	}
 	issued, err := sessionhook.Issue(c.srv.app, sessions, value)
 	if err != nil {
-		c.tb.Fatalf("bitetest.ActingAs: the session cookie was not made: %v", err)
+		c.tb.Fatalf("bitetest: Client.ActingAs: the session cookie was not made: %v", err)
 	}
 	ck := issued.(bites.SetCookie)
 	out := &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: c.hdr}

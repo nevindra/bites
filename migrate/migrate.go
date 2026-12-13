@@ -67,6 +67,10 @@ type Set struct {
 	Migrations []Migration
 }
 
+// ComponentName is "migrations " and the Name, which makes a Set a Component of the app
+// (bites.Component).
+func (s Set) ComponentName() string { return "migrations " + s.Name }
+
 // Version is the version the Set brings its tables to: its last migration's, or zero for none.
 func (s Set) Version() int { return len(s.Migrations) }
 

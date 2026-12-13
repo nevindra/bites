@@ -237,9 +237,9 @@ func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error) {
 // Update writes every column it names, not only the ones the caller changed: the last write wins on
 // all of them, so a v read earlier and written now undoes what another request changed in between,
 // with no error. A change that depends on what the row holds reads it and writes it in one
-// sqlite.Tx, whose BEGIN takes the database's write lock, so no other write comes between:
+// sqlite.WithTx, whose BEGIN takes the database's write lock, so no other write comes between:
 //
-//	err := sqlite.Tx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+//	err := sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 //		acct, err := findAccount.One(ctx, tx, id)
 //		if err != nil {
 //			return err
@@ -278,7 +278,7 @@ func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error) {
 func (t *Table[T]) Delete(ctx context.Context, db DB, key ...any) error {
 	where := t.where + ".Delete"
 	if db == nil {
-		return fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.Tx", where)
+		return fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.WithTx", where)
 	}
 	if len(key) != len(t.keys) {
 		return fmt.Errorf("sqlite: %s: %d key value(s) given and %s has %d key column(s) (%s): give one value for each, in that order", where, len(key), t.rt.t, len(t.keys), strings.Join(t.keyColumns(), ", "))
@@ -305,7 +305,7 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	where := t.where + "." + verb
 	upper := strings.ToUpper(verb)
 	if db == nil {
-		return zero, fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.Tx", where)
+		return zero, fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.WithTx", where)
 	}
 	if got, wrong := wrongPool(t.database, db); wrong {
 		return zero, poolError(t.where, t.database, got)

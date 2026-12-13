@@ -1,4 +1,4 @@
-// Package session is a session.OwnerSessionStore over Postgres: an application that runs only
+// Package session is a session.SessionStore over Postgres: an application that runs only
 // Postgres keeps its sessions there, and ends every session of a User with
 // Sessions.RevokeOwner, without writing a store of its own (ADR 0082, ADR 0056).
 //
@@ -60,8 +60,8 @@ const maxTable = 50
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 var (
-	_ session.OwnerSessionStore = (*Store)(nil)
-	_ session.OwnerSessionStore = (*Bound)(nil)
+	_ session.SessionStore = (*Store)(nil)
+	_ session.SessionStore = (*Bound)(nil)
 )
 
 // Options are the settings of NewWith. The zero Options is New's: the default table, a sweep every
@@ -79,7 +79,7 @@ type Options struct {
 	Log *slog.Logger
 }
 
-// Store implements session.OwnerSessionStore over Postgres. Make one with New; the zero value is
+// Store implements session.SessionStore over Postgres. Make one with New; the zero value is
 // not usable. It is safe for concurrent use, and any number of instances may share a table.
 type Store struct {
 	db    DB
@@ -151,7 +151,7 @@ CREATE INDEX IF NOT EXISTS "%[2]s_owner_idx" ON %[1]s (owner) WHERE owner IS NOT
 CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
 `, t, o.Table),
 	}
-	s.sweeper = job.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
+	s.sweeper = job.Every(s.ComponentName(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
@@ -176,7 +176,7 @@ func (s *Store) Migrations() migrate.Set {
 
 // Name is what the log and the errors of a failed start call the Store by: "pgsession/<table>"
 // (Options.Table, so "pgsession/bites_sessions" by default).
-func (s *Store) Name() string { return "pgsession/" + s.opt.Table }
+func (s *Store) ComponentName() string { return "pgsession/" + s.opt.Table }
 
 // Check is the Store's check at start, run by app.Manage after the pool has migrated: it reads the
 // schema version of the table once and fails the start, naming the Store, for a table behind
@@ -201,8 +201,8 @@ func (s *Store) Check(ctx context.Context) error {
 }
 
 // DB is where the Store runs its statements, and what Store.On accepts: the two methods of pgx it
-// calls, so the *pg.Pool of pg.Open, a *pgxpool.Pool, a pgx.Tx, a *pgx.Conn and a pg.DB (the
-// transaction of pgtest.Begin) all satisfy it, and nothing needs wrapping. The Store never closes
+// calls, so the *pg.Pool of pg.Open, a *pgxpool.Pool, a pg.Tx (every pgx.Tx is one), a *pgx.Conn
+// and a pg.DB (the transaction of pgtest.Begin) all satisfy it, and nothing needs wrapping. The Store never closes
 // it: the app closes the pool after it has stopped the Store.
 type DB interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
@@ -212,18 +212,18 @@ type DB interface {
 // Bound is a Store bound to one DB, usually the application's transaction: every call of it runs
 // on that DB and nowhere else, so a session change commits or rolls back with the application's
 // own statements. Make one with Store.On; its zero value is not usable. It implements
-// session.OwnerSessionStore as the Store does, and has no Sweep, Run, Check or Migrations: those are
+// session.SessionStore as the Store does, and has no Sweep, Run, Check or Migrations: those are
 // the Store's, which always runs them on the pool.
 type Bound struct {
 	s  *Store
 	db DB
 }
 
-// On returns the Store bound to db: Load, Save, SaveOwned, Renew, Touch, Delete and DeleteOwner of the
+// On returns the Store bound to db: Load, Save, Renew, Touch, Delete and DeleteOwner of the
 // result run on db instead of on the pool, so a password change sets the hash and ends the other
 // sessions of the owner in one transaction,
 //
-//	err := pg.Tx(ctx, pool, pg.TxOptions{}, func(tx pg.DB) error {
+//	err := pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
 //		// UPDATE users SET password_hash = ... run on tx
 //		_, err := store.On(tx).DeleteOwner(ctx, owner, in.S.StoreID())
 //		return err
@@ -237,7 +237,7 @@ type Bound struct {
 // first call, far from the line that made it.
 func (s *Store) On(db DB) *Bound {
 	if db == nil {
-		panic("pg/session.Store.On: db is nil: give the application's transaction, such as the tx of pg.Tx or the pgx.Tx that pool.Begin(ctx) returned")
+		panic("pg/session.Store.On: db is nil: give the application's transaction, such as the tx of pg.WithTx or the one pool.Begin(ctx) returned")
 	}
 	return &Bound{s: s, db: db}
 }
@@ -267,33 +267,26 @@ func (s *Store) load(ctx context.Context, db DB, id string) ([]byte, bool, error
 	return data, true, nil
 }
 
-// Save keeps data for id until expires with no owner, replacing what id had, owner included. The
-// framework calls SaveOwned, not Save, for a session type that states an owner.
-func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
-	return s.saveOwned(ctx, s.db, id, "", data, expires)
+// Save keeps data for id until expires under owner, replacing what id had, owner included. An
+// empty owner is stored as NULL: the session is kept and DeleteOwner never finds it. An owner is
+// text Postgres can store: one with a NUL byte or invalid UTF-8 is an error from the database,
+// which the framework answers as a 500; a User's id is neither.
+func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
+	return s.save(ctx, s.db, id, owner, data, expires)
 }
 
-// SaveOwned is Save that also records owner for id, replacing the owner id had. An empty owner
-// is stored as NULL: the session is kept and DeleteOwner never finds it. An owner is text
-// Postgres can store: one with a NUL byte or invalid UTF-8 is an error from the database, which
-// the framework answers as a 500; a User's id is neither.
-func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
-	return s.saveOwned(ctx, s.db, id, owner, data, expires)
-}
-
-func (s *Store) saveOwned(ctx context.Context, db DB, id, owner string, data []byte, expires time.Time) error {
+func (s *Store) save(ctx context.Context, db DB, id, owner string, data []byte, expires time.Time) error {
 	if _, err := db.Exec(ctx, s.q.save, hash(id), owner, data, expires); err != nil {
 		return fmt.Errorf("pg/session: save: %w", s.unmanaged(err))
 	}
 	return nil
 }
 
-// Renew keeps data for id until expires under owner, as SaveOwned does (an empty owner is Save's
-// NULL), only when old has a row that has not expired on bites.Now(ctx), and says whether it did;
-// it leaves old as it was. It is one INSERT ... SELECT ... WHERE EXISTS that reads the old row FOR
-// SHARE, one round trip, so the framework's Set from a loaded session needs no Load of the old id
-// after the save: a DeleteOwner or Delete of old that committed first, or that held old's lock, is
-// seen and nothing is written. It is what makes the Store a session.RenewSessionStore.
+// Renew keeps data for id until expires under owner, as Save does (an empty owner is NULL), only
+// when old has a row that has not expired on bites.Now(ctx), and says whether it did; it leaves old
+// as it was. It is one INSERT ... SELECT ... WHERE EXISTS that reads the old row FOR SHARE, one
+// round trip, so it is the one atomic step session.SessionStore asks for: a DeleteOwner or Delete
+// of old that committed first, or that held old's lock, is seen and nothing is written.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
 	return s.renew(ctx, s.db, old, id, owner, data, expires)
 }
@@ -359,13 +352,8 @@ func (b *Bound) Load(ctx context.Context, id string) ([]byte, bool, error) {
 }
 
 // Save is Store.Save on the bound DB.
-func (b *Bound) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
-	return b.s.saveOwned(ctx, b.db, id, "", data, expires)
-}
-
-// SaveOwned is Store.SaveOwned on the bound DB.
-func (b *Bound) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
-	return b.s.saveOwned(ctx, b.db, id, owner, data, expires)
+func (b *Bound) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
+	return b.s.save(ctx, b.db, id, owner, data, expires)
 }
 
 // Renew is Store.Renew on the bound DB.

@@ -91,7 +91,7 @@ func Insert[T any](t testing.TB, db pg.DB, f *pg.Factory[T], overrides ...func(*
 //	})
 //
 // The count is of statements that reached the database from the DB fn was given, including those
-// of a transaction begun on it; the savepoints pg.Tx makes are not counted. Statements run
+// of a transaction begun on it; the savepoints pg.WithTx makes are not counted. Statements run
 // through another DB are not. fn may run requests concurrently.
 func Statements(t testing.TB, db pg.DB, want int, fn func(db pg.DB)) {
 	t.Helper()

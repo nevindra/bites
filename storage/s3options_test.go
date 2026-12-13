@@ -253,7 +253,7 @@ func TestAnS3DiskStoresAFormFileWithTheSniffedTypeAndTheSizeItReceived(t *testin
 	})
 	png := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 40)...)
 	r := bitetest.New(t, app).PostForm("/put", bitetest.Form{"file": bitetest.FileField{Name: "a.txt", ContentType: "text/plain", Data: png}}).Expect(200)
-	if got := bitetest.JSON[storage.Object](r); got.Size != int64(len(png)) {
+	if got := r.JSON[storage.Object](); got.Size != int64(len(png)) {
 		t.Fatalf("PutFile returned %+v, want size %d", got, len(png))
 	}
 	f.mu.Lock()

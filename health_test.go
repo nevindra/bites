@@ -63,6 +63,8 @@ func TestAHealthPathAnswersAnotherMethodWith405(t *testing.T) {
 // warming is a Component that is not ready until ready is set: a cache still filling.
 type warming struct{ ready atomic.Bool }
 
+func (w *warming) ComponentName() string { return "warming" }
+
 func (w *warming) Ready() bool { return w.ready.Load() }
 
 func TestReadyIs503ProblemJSONWhileAComponentIsNotReadyAndLiveStays200(t *testing.T) {

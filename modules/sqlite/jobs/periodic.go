@@ -187,12 +187,12 @@ func (c *Queue) enqueuePeriodic(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// claimPeriod records period as the last of s and enqueues its job, in one sqlite.Tx, unless a
+// claimPeriod records period as the last of s and enqueues its job, in one sqlite.WithTx, unless a
 // process recorded it (or a later one) first, and wakes the Worker once it has committed. It
 // reports whether this call enqueued it.
 func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) (bool, error) {
 	won := false
-	err := sqlite.Tx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	err := sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		_, err := st.qPeriod.One(ctx, tx, s.name, period)
 		if errors.Is(err, sqlite.ErrNotFound) {
 			return nil

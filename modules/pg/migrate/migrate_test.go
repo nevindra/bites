@@ -273,6 +273,7 @@ func TestARunOnAppliedSetsWritesNothingSoAReadOnlyTransactionSucceeds(t *testing
 // source is a MigrationSource that brings one set, as a module that keeps tables does.
 type source struct{ set migrate.Set }
 
+func (s source) ComponentName() string   { return "source" }
 func (s source) Migrations() migrate.Set { return s.set }
 
 func TestMigratorRunsTheSetsOfAComponentOnAPlainPoolWhenTheAppStarts(t *testing.T) {

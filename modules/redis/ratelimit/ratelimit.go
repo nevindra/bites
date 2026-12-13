@@ -111,7 +111,7 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 
 // Name is what the log and the errors of a failed start call the Store by: "redisratelimit/<prefix>"
 // ("redisratelimit/bites:ratelimit" by default).
-func (s *Store) Name() string { return "redisratelimit/" + s.opt.Prefix }
+func (s *Store) ComponentName() string { return "redisratelimit/" + s.opt.Prefix }
 
 // Check pings Redis. It is the Store's check at start, run by app.Manage before the app accepts
 // connections: an unreachable server, or a wrong password, stops the start naming the Store, and

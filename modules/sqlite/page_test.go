@@ -66,7 +66,7 @@ func TestATamperedCursorIsA400AndNeverA500(t *testing.T) {
 	})
 	srv := bitetest.New(t, app)
 	base := "/users/" + strconv.FormatInt(u.ID, 10) + "/orders?limit=1"
-	first := bitetest.JSON[FeedPage[OrderRow]](srv.Get(base).Expect(200))
+	first := srv.Get(base).Expect(200).JSON[FeedPage[OrderRow]]()
 	if !first.Next.IsSet() {
 		t.Fatalf("first page: %+v; want a next cursor", first)
 	}
@@ -115,23 +115,23 @@ func TestFeedQueryAndPageQueryStateTheirRulesAsTagsWhetherEmbeddedOrUsedAsTheInp
 	})
 	srv := bitetest.New(t, app)
 	id := "id=" + strconv.FormatInt(u.ID, 10)
-	if got := bitetest.JSON[FeedPage[OrderRow]](srv.Get("/embedded?" + id).Expect(200)); len(got.Items) != 3 || got.Next.IsSet() {
+	if got := srv.Get("/embedded?" + id).Expect(200).JSON[FeedPage[OrderRow]](); len(got.Items) != 3 || got.Next.IsSet() {
 		t.Errorf("no limit sent: %+v; want the default 50, so all 3 rows and no next page", got)
 	}
 	for _, target := range []string{"/embedded?" + id + "&limit=101", "/embedded?" + id + "&limit=0"} {
 		srv.Get(target).Expect(400).ExpectInvalid("query.limit")
 	}
 	srv.Get("/embedded?" + id + "&after=bad*").Expect(400).ExpectInvalid("query.after")
-	if got := bitetest.JSON[FeedPage[OrderRow]](srv.Get("/input?limit=2").Expect(200)); len(got.Items) != 2 || !got.Next.IsSet() {
+	if got := srv.Get("/input?limit=2").Expect(200).JSON[FeedPage[OrderRow]](); len(got.Items) != 2 || !got.Next.IsSet() {
 		t.Errorf("FeedQuery as the Input, limit 2: %+v; want 2 rows and a next cursor", got)
 	}
 	srv.Get("/input?limit=101").Expect(400).ExpectInvalid("query.limit")
-	if got := bitetest.JSON[OffsetPage[OrderRow]](srv.Get("/offset?limit=2&offset=1").Expect(200)); len(got.Items) != 2 || got.Total != 3 || got.Offset != 1 {
+	if got := srv.Get("/offset?limit=2&offset=1").Expect(200).JSON[OffsetPage[OrderRow]](); len(got.Items) != 2 || got.Total != 3 || got.Offset != 1 {
 		t.Errorf("offset 1 limit 2: %+v; want 2 rows of 3", got)
 	}
 	srv.Get("/offset?offset=10001").Expect(400).ExpectInvalid("query.offset")
 	srv.Get("/offset?limit=101").Expect(400).ExpectInvalid("query.limit")
-	if got := bitetest.JSON[OffsetPage[OrderRow]](srv.Get("/offset").Expect(200)); len(got.Items) != 3 || got.Offset != 0 {
+	if got := srv.Get("/offset").Expect(200).JSON[OffsetPage[OrderRow]](); len(got.Items) != 3 || got.Offset != 0 {
 		t.Errorf("nothing sent: %+v; want offset 0 and the default limit 50", got)
 	}
 }

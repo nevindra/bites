@@ -41,7 +41,7 @@ func TestObserveTellsEachStatementItsDeclarationVerbRowsAndNumberOfArgumentsAndN
 	var rec recorder
 	o := Observe(db, rec.observe)
 	if _, ok := o.(pgx.Tx); !ok {
-		t.Fatal("the observed transaction is no longer a pgx.Tx, so pg.Tx would begin a transaction in it and the row lock check would refuse it")
+		t.Fatal("the observed transaction is no longer a pgx.Tx, so pg.WithTx would begin a transaction in it and the row lock check would refuse it")
 	}
 	u, err := users.Insert(ctx, o, User{Email: "observed-secret@x", Name: "Obs"})
 	if err != nil {
@@ -100,7 +100,7 @@ func TestObserveReportsAFailedStatementWithItsErrorAndZeroRowsAndSkipsTheSavepoi
 	mustInsertUser(t, db, "dupobs@x", "D")
 	var rec recorder
 	o := Observe(db, rec.observe)
-	err := Tx(ctx, o, TxOptions{}, func(tx DB) error {
+	err := WithTx(ctx, o, TxOptions{}, func(tx Tx) error {
 		_, err := users.Insert(ctx, tx, User{Email: "dupobs@x", Name: "E"})
 		return err
 	})
@@ -109,7 +109,7 @@ func TestObserveReportsAFailedStatementWithItsErrorAndZeroRowsAndSkipsTheSavepoi
 	}
 	ev := rec.take()
 	if len(ev) != 1 || ev[0].Err == nil || ev[0].Rows != 0 || !strings.HasSuffix(ev[0].Where, ".Insert") {
-		t.Fatalf("events = %+v; want the one failed insert and no SAVEPOINT or ROLLBACK TO of pg.Tx", ev)
+		t.Fatalf("events = %+v; want the one failed insert and no SAVEPOINT or ROLLBACK TO of pg.WithTx", ev)
 	}
 }
 
@@ -120,7 +120,7 @@ func TestObserveOfAPoolKeepsBeginningTransactionsWithOptionsAndRefusingARowLockO
 	t.Parallel()
 	var rec recorder
 	o := Observe(pool, rec.observe)
-	err := Tx(ctx, o, TxOptions{ReadOnly: true, Isolation: Serializable}, func(tx DB) error {
+	err := WithTx(ctx, o, TxOptions{ReadOnly: true, Isolation: Serializable}, func(tx Tx) error {
 		_, err := countUsers.One(ctx, tx)
 		return err
 	})
@@ -131,7 +131,7 @@ func TestObserveOfAPoolKeepsBeginningTransactionsWithOptionsAndRefusingARowLockO
 		t.Fatal("the statement of the transaction begun on an observed pool was not observed")
 	}
 	_, err = lockAccount.One(ctx, o, int64(1))
-	mustContain(t, err, "row lock", "pg.Tx")
+	mustContain(t, err, "row lock", "pg.WithTx")
 }
 
 func TestObserveRefusesANilDBOrFunctionNamingTheLine(t *testing.T) {
@@ -216,19 +216,19 @@ func TestAPoolWithALoggerWritesEveryStatementAtDebugAndASlowOneAtWarnAndNoSQLSta
 func TestAPoolTellsTheObserverOfEveryStatementInATransactionToo(t *testing.T) {
 	var rec recorder
 	p := poolFor(t, Options{Observers: []Observer{rec.observe}})
-	err := Tx(ctx, p, TxOptions{}, func(tx DB) error {
+	err := WithTx(ctx, p, TxOptions{}, func(tx Tx) error {
 		_, err := countUsers.One(ctx, tx)
 		if err != nil {
 			return err
 		}
-		return Tx(ctx, tx, TxOptions{}, func(tx DB) error { _, err := countUsers.One(ctx, tx); return err })
+		return WithTx(ctx, tx, TxOptions{}, func(tx Tx) error { _, err := countUsers.One(ctx, tx); return err })
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ev := rec.take()
 	if len(ev) != 2 || ev[0].Where == "" || ev[1].Rows != 1 {
-		t.Fatalf("events = %+v; want the two counts and not the savepoint pg.Tx made", ev)
+		t.Fatalf("events = %+v; want the two counts and not the savepoint pg.WithTx made", ev)
 	}
 }
 

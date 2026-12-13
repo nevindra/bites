@@ -45,9 +45,9 @@ type Worker struct {
 // Queue alone runs nothing. The Queue serves one running Worker at a time, so give Manage one.
 func (c *Queue) Worker() *Worker { return &Worker{c: c} }
 
-// Name is how the log and the errors of the app call the Worker: "pgjobs worker" for the default
+// ComponentName is how the log and the errors of the app call the Worker: "pgjobs worker" for the default
 // table, "pgjobs/<table> worker" for another.
-func (w *Worker) Name() string { return w.c.Name() + " worker" }
+func (w *Worker) ComponentName() string { return w.c.ComponentName() + " worker" }
 
 // Check refuses tables behind the Queue's Migrations: the Worker cannot claim from tables that were
 // never made. The error says to give the Queue to app.Manage beside the pool and before the Worker.

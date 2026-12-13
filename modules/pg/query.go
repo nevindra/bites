@@ -102,7 +102,7 @@ func (d *decl) named() string { return d.where + " (" + short(d.sql) + ")" }
 // SQL, and a row lock against a DB that is not a transaction.
 func (d *decl) before(db DB, n int) error {
 	if db == nil {
-		return fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.Tx", d.named())
+		return fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.WithTx", d.named())
 	}
 	if got, wrong := wrongPool(d.database, db); wrong {
 		return poolError(d.named(), d.database, got)
@@ -112,7 +112,7 @@ func (d *decl) before(db DB, n int) error {
 	}
 	if d.facts.lock != "" {
 		if _, ok := db.(pgx.Tx); !ok {
-			return fmt.Errorf("pg: %s: the SQL takes a row lock (%s), and a lock outside a transaction is released when the statement ends, so it protects nothing: run it inside pg.Tx and do the write in the same function", d.named(), d.facts.lock)
+			return fmt.Errorf("pg: %s: the SQL takes a row lock (%s), and a lock outside a transaction is released when the statement ends, so it protects nothing: run it inside pg.WithTx and do the write in the same function", d.named(), d.facts.lock)
 		}
 	}
 	return nil
@@ -279,8 +279,8 @@ func (s *Statement) Exec(ctx context.Context, db DB, args ...any) (int64, error)
 //	}
 //
 // A statement that changed more than one row is an error naming the declaration and the count, and
-// the rows stay changed: inside pg.Tx the error rolls the transaction back, outside one it cannot,
-// so a statement whose WHERE may match many rows is run in pg.Tx or narrowed to a key. The
+// the rows stay changed: inside pg.WithTx the error rolls the transaction back, outside one it cannot,
+// so a statement whose WHERE may match many rows is run in pg.WithTx or narrowed to a key. The
 // arguments are as for Query.All.
 func (s *Statement) ExecOne(ctx context.Context, db DB, args ...any) error {
 	n, err := s.Exec(ctx, db, args...)
@@ -291,7 +291,7 @@ func (s *Statement) ExecOne(ctx context.Context, db DB, args ...any) error {
 	case n == 0:
 		return fmt.Errorf("pg: %s: no row was changed: %w", s.named(), ErrNotFound)
 	case n > 1:
-		return fmt.Errorf("pg: %s: changed %d rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key, or use Exec when many rows are meant; inside pg.Tx this error rolls the change back", s.named(), n)
+		return fmt.Errorf("pg: %s: changed %d rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key, or use Exec when many rows are meant; inside pg.WithTx this error rolls the change back", s.named(), n)
 	}
 	return nil
 }

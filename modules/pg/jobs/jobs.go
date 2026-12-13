@@ -533,9 +533,9 @@ func (c *Queue) Migrations() migrate.Set {
 	return s
 }
 
-// Name is how the log and the errors of the app call the Queue: "pgjobs" for the default table,
+// ComponentName is how the log and the errors of the app call the Queue: "pgjobs" for the default table,
 // "pgjobs/<table>" for another.
-func (c *Queue) Name() string {
+func (c *Queue) ComponentName() string {
 	if c.table == DefaultTable {
 		return "pgjobs"
 	}

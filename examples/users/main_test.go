@@ -18,7 +18,7 @@ func TestAUserIsReadWithAnExpandedFlagAndAMissingOneIsA404(t *testing.T) {
 	if want := `{"id":1,"name":"Ada","admin":true}`; got != want {
 		t.Fatalf("got %s, want %s", got, want)
 	}
-	if got := bitetest.JSON[User](c.Get("/users/1").Expect(200)); got.Admin {
+	if got := c.Get("/users/1").Expect(200).JSON[User](); got.Admin {
 		t.Fatalf("an admin without ?expand=true: %+v", got)
 	}
 

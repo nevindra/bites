@@ -231,7 +231,8 @@ func TestServeReturnsEveryRegistrationMistakeBeforeItStartsAnything(t *testing.T
 // failingRunner is a Component whose Run fails while the app serves.
 type failingRunner struct{}
 
-func (failingRunner) Name() string                  { return "feed" }
+func (failingRunner) ComponentName() string { return "feed" }
+
 func (failingRunner) Run(ctx context.Context) error { return errors.New("the feed went away") }
 
 func TestAComponentWhoseRunFailsStopsTheAppAndServeReturnsItsErrorNamingIt(t *testing.T) {

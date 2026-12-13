@@ -43,7 +43,7 @@ func TestJSONReadsAnAnswerIntoTheHandlersOwnTypeUnderEitherNamingPolicy(t *testi
 	for name, opts := range map[string][]func(*bites.Options){"SnakeCase": nil, "CamelCase": {func(o *bites.Options) { o.Naming = bites.CamelCase }}} {
 		srv := bitetest.New(t, accountApp(opts...))
 		resp := srv.Do(bitetest.Request{Method: "GET", Target: "/accounts/7"})
-		got := bitetest.JSON[account](resp)
+		got := resp.JSON[account]()
 		if got.ItemID != 7 || got.Name != "ada" || got.CreatedAt != "2026-01-01" || len(got.Tags) != 1 {
 			t.Errorf("%s: %s read as %+v", name, resp.Text(), got)
 		}
@@ -52,7 +52,7 @@ func TestJSONReadsAnAnswerIntoTheHandlersOwnTypeUnderEitherNamingPolicy(t *testi
 
 func TestJSONOfAGetMatchesTheWireNamesOfTheAnswer(t *testing.T) {
 	srv := bitetest.New(t, accountApp())
-	got := bitetest.JSON[account](srv.Get("/accounts/7").Expect(200))
+	got := srv.Get("/accounts/7").Expect(200).JSON[account]()
 	if got.ItemID != 7 || got.CreatedAt != "2026-01-01" {
 		t.Fatalf("%+v", got)
 	}
@@ -61,10 +61,13 @@ func TestJSONOfAGetMatchesTheWireNamesOfTheAnswer(t *testing.T) {
 func TestJSONReadsAProblemAnswerIntoAProblemType(t *testing.T) {
 	srv := bitetest.New(t, accountApp())
 	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/accounts/abc"})
-	p := bitetest.JSON[struct {
-		Status int
-		Errors []struct{ Location, Message string }
-	}](resp)
+	p :=
+
+		resp.JSON[struct {
+			Status int
+			Errors []struct{ Location, Message string }
+		}]()
+
 	if p.Status != 400 || len(p.Errors) != 1 || p.Errors[0].Location != "path.id" {
 		t.Fatalf("%s read as %+v", resp.Text(), p)
 	}
@@ -86,7 +89,7 @@ func TestJSONFailsTheTestWithTheStatusAndTheBodyWhenTheAnswerIsNotJSONOfThatShap
 
 	tb := &fatalTB{TB: t}
 	text := srv.For(tb).Do(bitetest.Request{Method: "GET", Target: "/text"})
-	bitetest.JSON[account](text)
+	text.JSON[account]()
 	if !strings.HasPrefix(tb.msg, "bitetest: decoding the 200 answer of GET /text as bitetest_test.account: ") || !strings.HasSuffix(tb.msg, "\nbody: not json") {
 		t.Errorf("a body that is not JSON: the failure was %q", tb.msg)
 	}
@@ -94,7 +97,7 @@ func TestJSONFailsTheTestWithTheStatusAndTheBodyWhenTheAnswerIsNotJSONOfThatShap
 	// A problem's "status" is a number, which a string field cannot hold.
 	tb = &fatalTB{TB: t}
 	problem := srv.For(tb).Do(bitetest.Request{Method: "GET", Target: "/accounts/abc"})
-	bitetest.JSON[struct{ Status string }](problem)
+	problem.JSON[struct{ Status string }]()
 	if !strings.HasPrefix(tb.msg, "bitetest: decoding the 400 answer of GET /accounts/abc as struct { Status string }: ") || !strings.HasSuffix(tb.msg, "\nbody: "+problem.Text()) {
 		t.Errorf("a member of another type: the failure was %q", tb.msg)
 	}
@@ -227,7 +230,7 @@ func TestJSONReadsNullOptAndDateAsTheAppWritesThem(t *testing.T) {
 	app.Public().Get("/t", func(context.Context, struct{}) (task, error) {
 		return task{Title: "docs", Due: bites.NonNull(due), Note: bites.Some("soon")}, nil
 	})
-	got := bitetest.JSON[task](bitetest.New(t, app).Do(bitetest.Request{Method: "GET", Target: "/t"}))
+	got := bitetest.New(t, app).Do(bitetest.Request{Method: "GET", Target: "/t"}).JSON[task]()
 	if d, ok := got.Due.Get(); !ok || d != due || !got.Assignee.IsNull() || got.Note.Or("") != "soon" || got.Tag.IsSet() || got.Title != "docs" {
 		t.Fatalf("%#v", got)
 	}
@@ -259,11 +262,11 @@ func profileApp() *bites.App {
 
 func TestResponseJSONFillsAPresentOptAndLeavesAnAbsentOneEmptyUnderTheAppsNaming(t *testing.T) {
 	srv := bitetest.New(t, profileApp())
-	with := bitetest.JSON[profile](srv.Do(bitetest.Request{Method: "GET", Target: "/profile/1"}))
+	with := srv.Do(bitetest.Request{Method: "GET", Target: "/profile/1"}).JSON[profile]()
 	if v, ok := with.Nickname.Get(); !ok || v != "ace" || with.DisplayName != "Ada" {
 		t.Errorf("present: %+v", with)
 	}
-	without := bitetest.JSON[profile](srv.Do(bitetest.Request{Method: "GET", Target: "/profile/2"}))
+	without := srv.Do(bitetest.Request{Method: "GET", Target: "/profile/2"}).JSON[profile]()
 	if _, ok := without.Nickname.Get(); ok || without.DisplayName != "Ada" {
 		t.Errorf("absent: %+v", without)
 	}
@@ -271,11 +274,11 @@ func TestResponseJSONFillsAPresentOptAndLeavesAnAbsentOneEmptyUnderTheAppsNaming
 
 func TestResponseJSONFillsANullThatHoldsAValueAndOneThatIsNull(t *testing.T) {
 	srv := bitetest.New(t, profileApp())
-	with := bitetest.JSON[profile](srv.Do(bitetest.Request{Method: "GET", Target: "/profile/1"}))
+	with := srv.Do(bitetest.Request{Method: "GET", Target: "/profile/1"}).JSON[profile]()
 	if v, ok := with.Deleted.Get(); !ok || v != "gone" {
 		t.Errorf("holds: %+v", with.Deleted)
 	}
-	without := bitetest.JSON[profile](srv.Do(bitetest.Request{Method: "GET", Target: "/profile/2"}))
+	without := srv.Do(bitetest.Request{Method: "GET", Target: "/profile/2"}).JSON[profile]()
 	if _, ok := without.Deleted.Get(); ok {
 		t.Errorf("null: %+v", without.Deleted)
 	}
@@ -287,7 +290,7 @@ func TestResponseJSONReadsSnakeCaseWireNamesIntoGoFieldNamesWithTheAppsCodec(t *
 	if !strings.Contains(body.Text(), `"display_name"`) {
 		t.Fatalf("the app wrote %s", body.Text())
 	}
-	got := bitetest.JSON[profile](body)
+	got := body.JSON[profile]()
 	if got.DisplayName != "Ada" {
 		t.Errorf("read as %+v", got)
 	}
@@ -296,10 +299,13 @@ func TestResponseJSONReadsSnakeCaseWireNamesIntoGoFieldNamesWithTheAppsCodec(t *
 func TestJSONSkipsAMemberTheTypeHasNoFieldForAndLeavesAMissingRequiredOneZero(t *testing.T) {
 	srv := bitetest.New(t, profileApp())
 	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/loose"})
-	small := bitetest.JSON[struct {
-		Nope string
-		Ok   int
-	}](resp)
+	small :=
+
+		resp.JSON[struct {
+			Nope string
+			Ok   int
+		}]()
+
 	if small.Ok != 0 || small.Nope != "" {
 		t.Errorf("app: %+v", small)
 	}
@@ -308,14 +314,14 @@ func TestJSONSkipsAMemberTheTypeHasNoFieldForAndLeavesAMissingRequiredOneZero(t 
 func TestJSONStillReadsIntoAMapAnAnyAndFailsTheTestForTheWrongType(t *testing.T) {
 	srv := bitetest.New(t, profileApp())
 	resp := srv.Do(bitetest.Request{Method: "GET", Target: "/profile/1"})
-	if m := bitetest.JSON[map[string]any](resp); m["display_name"] != "Ada" || m["nickname"] != "ace" {
+	if m := resp.JSON[map[string]any](); m["display_name"] != "Ada" || m["nickname"] != "ace" {
 		t.Errorf("map: %v", m)
 	}
-	if a := bitetest.JSON[any](resp); a.(map[string]any)["display_name"] != "Ada" {
+	if a := resp.JSON[any](); a.(map[string]any)["display_name"] != "Ada" {
 		t.Errorf("any: %v", a)
 	}
 	tb := &fatalTB{TB: t}
-	bitetest.JSON[struct{ DisplayName int }](srv.For(tb).Do(bitetest.Request{Method: "GET", Target: "/profile/1"}))
+	srv.For(tb).Do(bitetest.Request{Method: "GET", Target: "/profile/1"}).JSON[struct{ DisplayName int }]()
 	if tb.msg == "" {
 		t.Errorf("a string read as an int did not fail the test")
 	}
@@ -357,7 +363,7 @@ func TestRequestJSONIsWrittenWithTheAppsNamingPolicyAndSentAsApplicationJSON(t *
 	for name, opts := range map[string][]func(*bites.Options){"SnakeCase": nil, "CamelCase": {func(o *bites.Options) { o.Naming = bites.CamelCase }}} {
 		srv := bitetest.New(t, orderApp(opts...))
 		resp := srv.Do(bitetest.Request{Method: "POST", Target: "/orders", JSON: order{CustomerName: "Ada", Gift: bites.NonNull("socks")}})
-		got := bitetest.JSON[map[string]string](resp)
+		got := resp.JSON[map[string]string]()
 		if resp.Status != 200 || got["customer"] != "Ada" || got["has_note"] != "false" || got["gift"] != "socks" || got["content_type"] != "application/json" {
 			t.Errorf("%s: %d %s", name, resp.Status, resp.Body)
 		}
@@ -368,7 +374,7 @@ func TestRequestJSONKeepsTheContentTypeTheHeaderGivesAndWritesAMapWithItsKeys(t 
 	srv := bitetest.New(t, orderApp())
 	resp := srv.Do(bitetest.Request{Method: "PATCH", Target: "/orders", Header: map[string][]string{"content-type": {"application/json; charset=utf-8"}},
 		JSON: map[string]any{"gift": nil}})
-	got := bitetest.JSON[map[string]string](resp)
+	got := resp.JSON[map[string]string]()
 	if resp.Status != 200 || got["content_type"] != "application/json; charset=utf-8" || got["body"] != `{"gift":null}` {
 		t.Fatalf("%d %s", resp.Status, resp.Body)
 	}
@@ -455,7 +461,7 @@ func TestARequestFormWithNoFileFieldIsWrittenURLEncodedUnderTheAppsWireNames(t *
 	pendingrules.Skip(t)
 	srv := bitetest.New(t, formApp())
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/notes", Form: noteForm{ShortTitle: "a & b", Tags: []string{"x", "y"}}})
-	got := bitetest.JSON[map[string]string](r)
+	got := r.JSON[map[string]string]()
 	if r.Status != 200 || got["title"] != "a & b" || got["tags"] != "x,y" || got["note"] != "false" || got["content_type"] != "application/x-www-form-urlencoded" {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -467,13 +473,13 @@ func TestAFormWithAFileIsWrittenAsMultipartWithTheFileUnderItsFieldName(t *testi
 	cover := bitetest.File("c.png", []byte("the cover"))
 	cover.ContentType = "image/png"
 	r := srv.PostForm("/listings", bitetest.Form{"short_title": "Flat", "price": 1200, "tags": []string{"a", "b"}, "cover": cover})
-	got := bitetest.JSON[map[string]string](r.Expect(200))
+	got := r.Expect(200).JSON[map[string]string]()
 	if got["title"] != "Flat" || got["price"] != "1200" || got["tags"] != "a,b" || got["cover"] != "c.png image/png the cover" || got["gallery"] != "false" {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	// A file part needs a file name and the route sniffs the content: both have defaults.
 	r = srv.PostForm("/listings", bitetest.Form{"short_title": "Flat", "price": 1, "tags": []string{"a"}, "cover": bitetest.File("", []byte("x"))})
-	if got := bitetest.JSON[map[string]string](r.Expect(200)); got["cover"] != "upload application/octet-stream x" {
+	if got := r.Expect(200).JSON[map[string]string](); got["cover"] != "upload application/octet-stream x" {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
@@ -482,7 +488,7 @@ func TestAFormWithNoFileIsWrittenURLEncodedWithListsAsRepeatedFieldsAndNilLeftOu
 	pendingrules.Skip(t)
 	srv := bitetest.New(t, formApp())
 	r := srv.PostForm("/notes", bitetest.Form{"short_title": "a & b", "tags": []string{"x", "y"}, "note": nil})
-	got := bitetest.JSON[map[string]string](r.Expect(200))
+	got := r.Expect(200).JSON[map[string]string]()
 	if got["title"] != "a & b" || got["tags"] != "x,y" || got["note"] != "false" || got["content_type"] != "application/x-www-form-urlencoded" {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -512,7 +518,7 @@ func TestRequestJSONWritesATaggedUnionByItsVariant(t *testing.T) {
 	})
 	srv := bitetest.New(t, app)
 	resp := srv.Do(bitetest.Request{Method: "POST", Target: "/frames", JSON: frame{Say: bites.Some(struct{ Text string }{"hi"})}})
-	got := bitetest.JSON[map[string]string](resp)
+	got := resp.JSON[map[string]string]()
 	if resp.Status != 200 || got["say"] != "true" || got["text"] != "hi" || got["join"] != "false" {
 		t.Fatalf("%d %s", resp.Status, resp.Body)
 	}

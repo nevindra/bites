@@ -53,8 +53,8 @@ type Worker struct {
 // Queue alone runs nothing. The Queue serves one running Worker at a time, so give Manage one.
 func (c *Queue) Worker() *Worker { return &Worker{c: c} }
 
-// Name is how the log and the errors of the app call the Worker: "sqlitejobs worker".
-func (w *Worker) Name() string { return w.c.Name() + " worker" }
+// ComponentName is how the log and the errors of the app call the Worker: "sqlitejobs worker".
+func (w *Worker) ComponentName() string { return w.c.ComponentName() + " worker" }
 
 // Check refuses tables behind the Queue's Migrations: the Worker cannot claim from tables that were
 // never made. The error says to give the Queue to app.Manage beside the pool and before the Worker.
@@ -441,7 +441,7 @@ func (r *runner) houseLoop() {
 }
 
 // claim takes up to n due jobs of queue whose kind is one of kinds and none of skip, for a lease,
-// under one claim token, in one sqlite.Tx: its BEGIN IMMEDIATE holds the write lock, so no other
+// under one claim token, in one sqlite.WithTx: its BEGIN IMMEDIATE holds the write lock, so no other
 // claim (of this process or another on the file) takes the same job.
 func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, skip []uuid.UUID) ([]Record, uuid.UUID, error) {
 	now := c.now()
@@ -467,7 +467,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		return nil, token, err
 	}
 	var rows []jobRow
-	err = sqlite.Tx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	err = sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		var err error
 		rows, err = st.qClaim.All(ctx, tx, now, now.Add(c.opt.Lease), token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
 		return err

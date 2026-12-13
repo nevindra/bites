@@ -86,19 +86,19 @@ func TestAPoolTellsTheObserverOfEveryStatementInATransactionAndNotTheSavepointsO
 	var rec recorder
 	p := openWith(t, Options{Observers: []Observer{rec.observe}})
 	rec.take()
-	err := Tx(ctx, p, TxOptions{}, func(tx DB) error {
+	err := WithTx(ctx, p, TxOptions{}, func(tx Tx) error {
 		_, err := countUsers.One(ctx, tx)
 		if err != nil {
 			return err
 		}
-		return Tx(ctx, tx, TxOptions{}, func(tx DB) error { _, err := countUsers.One(ctx, tx); return err })
+		return WithTx(ctx, tx, TxOptions{}, func(tx Tx) error { _, err := countUsers.One(ctx, tx); return err })
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ev := rec.take()
 	if len(ev) != 2 || ev[0].Where == "" || ev[1].Rows != 1 {
-		t.Fatalf("events = %+v; want the two counts and not the savepoint sqlite.Tx made", ev)
+		t.Fatalf("events = %+v; want the two counts and not the savepoint sqlite.WithTx made", ev)
 	}
 }
 
@@ -108,11 +108,11 @@ func TestObserveTellsEachStatementOfADBAndOfATransactionBegunOnItAndKeepsATransa
 	mustInsertUser(t, db, "dupobs@x", "D")
 	var rec recorder
 	o := Observe(db, rec.observe)
-	err := Tx(ctx, o, TxOptions{}, func(tx DB) error {
+	err := WithTx(ctx, o, TxOptions{}, func(tx Tx) error {
 		if _, err := countUsers.One(ctx, tx); err != nil {
 			return err
 		}
-		return Tx(ctx, tx, TxOptions{}, func(tx DB) error {
+		return WithTx(ctx, tx, TxOptions{}, func(tx Tx) error {
 			_, err := users.Insert(ctx, tx, User{Email: "dupobs@x", Name: "E"})
 			return err
 		})
@@ -122,7 +122,7 @@ func TestObserveTellsEachStatementOfADBAndOfATransactionBegunOnItAndKeepsATransa
 	}
 	ev := rec.take()
 	if len(ev) != 2 || ev[0].Rows != -1 || !strings.Contains(ev[0].Where, "sqlite.NewQuery[int64]") || !strings.HasSuffix(ev[1].Where, ".Insert") {
-		t.Fatalf("events = %+v; want the count (rows -1, unknown through Observe) and the insert, and no SAVEPOINT of sqlite.Tx", ev)
+		t.Fatalf("events = %+v; want the count (rows -1, unknown through Observe) and the insert, and no SAVEPOINT of sqlite.WithTx", ev)
 	}
 	if n, err := deleteUser.Exec(ctx, o, int64(-1)); err != nil || n != 0 {
 		t.Fatal(n, err)

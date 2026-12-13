@@ -133,8 +133,8 @@ func TestAPoolOfASecondDatabaseIsManagedAsASecondaryThatHasNoMigrate(t *testing.
 	if err := main.Check(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Check(ctx); err != nil || !s.Ready() || s.Name() != "sqlite analytics" {
-		t.Fatalf("Check %v, Ready %v, Name %q", err, s.Ready(), s.Name())
+	if err := s.Check(ctx); err != nil || !s.Ready() || s.ComponentName() != "sqlite analytics" {
+		t.Fatalf("Check %v, Ready %v, Name %q", err, s.Ready(), s.ComponentName())
 	}
 	func() {
 		defer func() {

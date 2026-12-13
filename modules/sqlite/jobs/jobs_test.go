@@ -291,7 +291,7 @@ func TestAJobEnqueuedInATransactionThatRollsBackStoresNothing(t *testing.T) {
 		return nil
 	})
 	refused := errors.New("the change is refused")
-	err := sqlite.Tx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	err := sqlite.WithTx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		enqueue(t, k, tx, mail{To: "rolled-back@example.com"})
 		return refused
 	})
@@ -308,7 +308,7 @@ func TestAJobEnqueuedInATransactionThatRollsBackStoresNothing(t *testing.T) {
 	enqueue(t, k, raw, mail{To: "rolled-back-too@example.com"})
 	raw.Rollback()
 	var e jobs.Enqueued
-	if err := sqlite.Tx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	if err := sqlite.WithTx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		e = enqueue(t, k, tx, mail{To: "committed@example.com"})
 		return nil
 	}); err != nil {
@@ -380,7 +380,7 @@ func TestAnEnqueueThroughThePoolWakesTheWorkerAndOneInATransactionWaitsForThePol
 		t.Fatalf("%q ran", to)
 	}
 	time.Sleep(100 * time.Millisecond) // a wake-up still pending from the first enqueue claims nothing
-	if err := sqlite.Tx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	if err := sqlite.WithTx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		_, err := k.Enqueue(ctx, tx, mail{To: "in-a-transaction"})
 		return err
 	}); err != nil {
@@ -438,8 +438,8 @@ func TestAnAppGivenThePoolTheQueueAndItsWorkerMakesTheTablesAtStartAndRunsTheJob
 
 func TestTheQueueAndItsWorkerAreNamedSqlitejobs(t *testing.T) {
 	c := jobs.New(sqlitetest.Open(t))
-	if c.Name() != "sqlitejobs" || c.Worker().Name() != "sqlitejobs worker" {
-		t.Fatalf("%q, %q", c.Name(), c.Worker().Name())
+	if c.ComponentName() != "sqlitejobs" || c.Worker().ComponentName() != "sqlitejobs worker" {
+		t.Fatalf("%q, %q", c.ComponentName(), c.Worker().ComponentName())
 	}
 }
 

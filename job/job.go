@@ -28,6 +28,10 @@ type Task struct{ base }
 // base is what App.Manage knows a Task by.
 type base = jobhook.Base
 
+// ComponentName is the name the constructor was given, which makes a Task a Component
+// (bites.Component); empty for the zero Task.
+func (t Task) ComponentName() string { return jobhook.SpecOf(t.base).Name }
+
 // Run runs the task until ctx ends and returns once its work in progress has returned: a module
 // that runs a Task inside its own Component calls it. A Task given to Manage is run by the app.
 func (t Task) Run(ctx context.Context) error {

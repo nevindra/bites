@@ -883,7 +883,7 @@ func TestRequestCookieAgreesWithTheCookieFieldsOnTheSameHeader(t *testing.T) {
 			app.Public().Get("/c", echo[in])
 		})
 		resp := srv.Do(bitetest.Request{Method: "GET", Target: "/c", Header: map[string][]string{"Cookie": {h}}})
-		got := bitetest.JSON[map[string]string](resp)
+		got := resp.JSON[map[string]string]()
 		if !maps.Equal(got, viaView) {
 			t.Errorf("%q: cookie fields %v, view %v", h, got, viaView)
 		}

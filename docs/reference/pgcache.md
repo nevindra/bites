@@ -93,13 +93,13 @@ func (s *Store) Migrations() migrate.Set
 
 Migrations is the schema of the Store's table as a `migrate.Set` named `pgcache/<table>`: version 1 creates the table and its index, each statement with `IF NOT EXISTS`. The app applies it at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
-### `pg/cache.Store.Name`
+### `pg/cache.Store.ComponentName`
 
 ```go
-func (s *Store) Name() string
+func (s *Store) ComponentName() string
 ```
 
-Name is how the app's log and errors call the Store: `pgcache/<table>` (`pgcache/bites_cache` by default), so Stores on different tables are different Components.
+ComponentName is how the app's log and errors call the Store: `pgcache/<table>` (`pgcache/bites_cache` by default), so Stores on different tables are different Components.
 
 ### `pg/cache.Store.Check`
 

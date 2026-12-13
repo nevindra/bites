@@ -20,6 +20,9 @@ type Broker struct {
 	bus *bus
 }
 
+// ComponentName is "bitetest-broker", which makes it a Component of the app.
+func (b *Broker) ComponentName() string { return "bitetest-broker" }
+
 type bus struct {
 	mu    sync.Mutex
 	subs  map[string][]*subscription

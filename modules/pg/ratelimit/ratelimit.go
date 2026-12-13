@@ -171,7 +171,7 @@ SELECT (SELECT tat FROM up), (SELECT tat FROM cur)`,
 CREATE INDEX IF NOT EXISTS "%[2]s_tat_idx" ON %[1]s (tat);
 `, t, o.Table),
 	}
-	s.sweeper = job.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
+	s.sweeper = job.Every(s.ComponentName(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
@@ -196,7 +196,7 @@ func (s *Store) Migrations() migrate.Set {
 
 // Name is what the log and the errors of a failed start call the Store by: "pgratelimit/<table>"
 // (Options.Table, so "pgratelimit/bites_ratelimit" by default).
-func (s *Store) Name() string { return "pgratelimit/" + s.opt.Table }
+func (s *Store) ComponentName() string { return "pgratelimit/" + s.opt.Table }
 
 // Check is the Store's check at start, run by app.Manage after the pool has migrated: it reads the
 // schema version of the table once and fails the start, naming the Store, for a table behind

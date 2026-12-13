@@ -229,9 +229,9 @@ func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error) {
 // Update writes every column it names, not only the ones the caller changed: the last write wins on
 // all of them, so a v read earlier and written now undoes what another request changed in between,
 // with no error. A change that depends on what the row holds reads it with SELECT ... FOR UPDATE in
-// pg.Tx and writes through that transaction:
+// pg.WithTx and writes through that transaction:
 //
-//	err := pg.Tx(ctx, db, pg.TxOptions{}, func(tx pg.DB) error {
+//	err := pg.WithTx(ctx, db, pg.TxOptions{}, func(tx pg.Tx) error {
 //		acct, err := lockAccount.One(ctx, tx, id) // SELECT ... FOR UPDATE
 //		if err != nil {
 //			return err
@@ -270,7 +270,7 @@ func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error) {
 func (t *Table[T]) Delete(ctx context.Context, db DB, key ...any) error {
 	where := t.where + ".Delete"
 	if db == nil {
-		return fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.Tx", where)
+		return fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.WithTx", where)
 	}
 	if len(key) != len(t.keys) {
 		names := make([]string, len(t.keys))
@@ -296,7 +296,7 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	var zero T
 	where := t.where + "." + verb
 	if db == nil {
-		return zero, fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.Tx", where)
+		return zero, fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.WithTx", where)
 	}
 	if got, wrong := wrongPool(t.database, db); wrong {
 		return zero, poolError(t.where, t.database, got)

@@ -149,6 +149,9 @@ type Broker struct {
 	closeOnce sync.Once
 }
 
+// ComponentName is "natsbroker", which makes it a Component of the app.
+func (b *Broker) ComponentName() string { return "natsbroker" }
+
 // entry is one name with a subscriber.
 type entry struct {
 	name string

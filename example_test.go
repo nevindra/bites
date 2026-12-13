@@ -70,7 +70,7 @@ func TestTheNotesAppOfThePackageDocAnswersAsItSays(t *testing.T) {
 	c.Get("/notes/abc").Expect(400).ExpectInvalid("path.id")
 	c.Get("/notes/2").Expect(404)
 	c.Post("/notes", map[string]any{"title": ""}).Expect(400).ExpectInvalid("body.title")
-	note := bitetest.JSON[Note](c.Get("/notes/1").Expect(200))
+	note := c.Get("/notes/1").Expect(200).JSON[Note]()
 	if note.ID != 1 || note.Title != "buy milk" {
 		t.Fatalf("note = %+v", note)
 	}

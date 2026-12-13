@@ -43,7 +43,7 @@ func TestThePackageDocExampleRunsAsItIsWritten(t *testing.T) {
 
 	c.Get("/users/7").Expect(200)
 	c.Get("/users/abc").Expect(400).ExpectInvalid("path.id")
-	user := bitetest.JSON[User](c.Get("/users/7").Expect(200))
+	user := c.Get("/users/7").Expect(200).JSON[User]()
 	if user.ID != 7 {
 		t.Fatalf("user = %+v", user)
 	}

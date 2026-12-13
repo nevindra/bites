@@ -50,6 +50,14 @@ type Broker struct { /* unexported */ }
 
 Broker implements [`realtime.Broker`](./realtime.md#realtimebroker). Make one with `New`; the zero value is not usable. It is safe for concurrent use.
 
+### `pg/notify.Broker.ComponentName`
+
+```go
+func (b *Broker) ComponentName() string
+```
+
+ComponentName is `"pgnotify"`, what the log and the errors of the app call it by; it makes the value a [`Component`](./app.md#component).
+
 ### `pg/notify.Broker.Run`
 
 ```go

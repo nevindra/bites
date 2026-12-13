@@ -98,13 +98,13 @@ func (s *Store) Migrations() migrate.Set
 
 Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgratelimit/<table>`: version 1 is the SQL above, the unlogged table and its index, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. `IF NOT EXISTS` never converts a table that exists to or from `UNLOGGED`. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `pg.Pool`, which applies it at start beside the application's own set; a tool that is not an app runs it with [`pg/migrate.Run`](./pgmigrate.md#pgmigraterun) ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Check` refuses to start on a table behind it.
 
-### `pg/ratelimit.Store.Name`
+### `pg/ratelimit.Store.ComponentName`
 
 ```go
-func (s *Store) Name() string
+func (s *Store) ComponentName() string
 ```
 
-Name is what the log and the errors of a failed start call the Store by: `pgratelimit/<table>`, `pgratelimit/bites_ratelimit` by default.
+ComponentName is what the log and the errors of a failed start call the Store by: `pgratelimit/<table>`, `pgratelimit/bites_ratelimit` by default.
 
 ### `pg/ratelimit.Store.Check`
 

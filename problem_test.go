@@ -348,7 +348,7 @@ type staleBlocks struct {
 
 func TestAnErrorWithMembersWritesThemWithTheResponseCodecAtTheProblemsTopLevel(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Public().Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale batch"), staleBlocks{
+		app.Public().Post("/ops", failWith(bites.Conflict("stale batch").WithMembers(staleBlocks{
 			Conflicts: []staleConflict{{ID: "b1", BlockVersion: 3}},
 		})), bites.ErrorStatus[staleBlocks](409))
 	})
@@ -357,7 +357,7 @@ func TestAnErrorWithMembersWritesThemWithTheResponseCodecAtTheProblemsTopLevel(t
 
 func TestAnErrorWithMembersWritesAnOptThatIsSetAsItIsWrittenElsewhere(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Public().Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale"), staleBlocks{Hint: bites.Some("reload")})), bites.ErrorStatus[staleBlocks](409))
+		app.Public().Post("/ops", failWith(bites.Conflict("stale").WithMembers(staleBlocks{Hint: bites.Some("reload")})), bites.ErrorStatus[staleBlocks](409))
 	})
 	wantProblem(t, srv.Do(req("POST", "/ops")), 409, `{"title":"Conflict","status":409,"detail":"stale","conflicts":[],"hint":"reload"}`)
 }
@@ -375,7 +375,7 @@ func TestACodeGivenWithWithCodeIsTheMemberAfterTheDetailAndTheLastCallWins(t *te
 
 func TestACodeIsWrittenAfterTheMembersOfAWithMembersType(t *testing.T) {
 	srv := start(t, func(app *bites.App) {
-		app.Public().Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale").WithCode("stale_batch"), staleBlocks{})), bites.ErrorStatus[staleBlocks](409))
+		app.Public().Post("/ops", failWith(bites.Conflict("stale").WithCode("stale_batch").WithMembers(staleBlocks{})), bites.ErrorStatus[staleBlocks](409))
 	})
 	wantProblem(t, srv.Do(req("POST", "/ops")), 409, `{"title":"Conflict","status":409,"detail":"stale","conflicts":[],"code":"stale_batch"}`)
 }
@@ -395,7 +395,7 @@ func TestAMessageWithNoArgumentsIsSentAsWrittenAndOneWithArgumentsIsFormatted(t 
 func TestACodeIsLeftOutAndLoggedWhenTheMembersTypeHasAFieldWrittenAsCode(t *testing.T) {
 	type withCode struct{ Code string }
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Public().Get("/x", failWith(bites.WithMembers(bites.Conflict("c").WithCode("mine"), withCode{Code: "typed"})), bites.ErrorStatus[withCode](409))
+		app.Public().Get("/x", failWith(bites.Conflict("c").WithCode("mine").WithMembers(withCode{Code: "typed"})), bites.ErrorStatus[withCode](409))
 	})
 	wantProblem(t, srv.Do(req("GET", "/x")), 409, `{"title":"Conflict","status":409,"detail":"c","code":"typed"}`)
 	if !strings.Contains(lb.String(), "WithCode owns that member") {
@@ -405,7 +405,7 @@ func TestACodeIsLeftOutAndLoggedWhenTheMembersTypeHasAFieldWrittenAsCode(t *test
 
 func TestMembersOfATypeNoRouteStatesAreSentAndLoggedAsOnesTheDocumentLacks(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Public().Post("/ops", failWith(bites.WithMembers(bites.Conflict("stale"), staleBlocks{})), bites.ErrorStatuses(409))
+		app.Public().Post("/ops", failWith(bites.Conflict("stale").WithMembers(staleBlocks{})), bites.ErrorStatuses(409))
 	})
 	wantProblem(t, srv.Do(req("POST", "/ops")), 409, `{"title":"Conflict","status":409,"detail":"stale","conflicts":[]}`)
 	if log := lb.String(); !strings.Contains(log, "ErrorStatus[bites_test.staleBlocks](409)") || !strings.Contains(log, "level=WARN") {
@@ -415,7 +415,7 @@ func TestMembersOfATypeNoRouteStatesAreSentAndLoggedAsOnesTheDocumentLacks(t *te
 
 func TestMembersThatAreNotAStructAreLeftOutAndLoggedAsAnError(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Public().Get("/x", failWith(bites.WithMembers(bites.Conflict("c"), 7)))
+		app.Public().Get("/x", failWith(bites.Conflict("c").WithMembers(7)))
 	})
 	wantProblem(t, srv.Do(req("GET", "/x")), 409, `{"title":"Conflict","status":409,"detail":"c"}`)
 	if !strings.Contains(lb.String(), "not a struct") {
@@ -528,7 +528,7 @@ func TestStatusErrorMemberReadsBackAMemberWithMembersSetByItsWireNameAndNothingE
 		Tagged    string `json:"renamed"`
 		hidden    int
 	}
-	e := bites.WithMembers(bites.Conflict("stale"), details{Conflicts: []string{"b1"}, BlockID: 3, Tagged: "x"})
+	e := bites.Conflict("stale").WithMembers(details{Conflicts: []string{"b1"}, BlockID: 3, Tagged: "x"})
 	if v, ok := e.Member("block_id"); !ok || v != 3 {
 		t.Fatalf("block_id: %v %v", v, ok)
 	}

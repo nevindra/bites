@@ -427,8 +427,8 @@ func TestCheckPingsRedisAndNamesTheStoreWhenItDoesNotAnswer(t *testing.T) {
 	if err := st.Check(ctx); err != nil {
 		t.Fatalf("Check on a Redis that answers: %v", err)
 	}
-	if st.Name() != "redisratelimit/"+prefix {
-		t.Fatalf("Name = %q", st.Name())
+	if st.ComponentName() != "redisratelimit/"+prefix {
+		t.Fatalf("ComponentName = %q", st.ComponentName())
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0") // a port nothing listens on once it is closed
 	if err != nil {

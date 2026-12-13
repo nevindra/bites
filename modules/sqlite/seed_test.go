@@ -139,7 +139,7 @@ func TestAFactoryThatBuildsTheSameUniqueValueTwiceFailsWithTheTablesUniqueError(
 	if _, err := f.Insert(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	err := Tx(ctx, db, TxOptions{}, func(tx DB) error { _, err := f.Insert(ctx, tx); return err })
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error { _, err := f.Insert(ctx, tx); return err })
 	var ce *ConstraintError
 	if !errors.As(err, &ce) || ce.Kind != KindUnique {
 		t.Fatalf("a second row with the same email = %v; want a KindUnique", err)

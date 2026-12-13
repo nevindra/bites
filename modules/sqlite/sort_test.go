@@ -78,7 +78,7 @@ func readAllPages(t *testing.T, srv *bitetest.Client, sort string) []User {
 	var out []User
 	target := "/users?limit=2&sort=" + sort
 	for page := 0; ; page++ {
-		got := bitetest.JSON[FeedPage[User]](srv.Get(target).Expect(200))
+		got := srv.Get(target).Expect(200).JSON[FeedPage[User]]()
 		out = append(out, got.Items...)
 		c, ok := got.Next.Get()
 		if !ok {
@@ -114,7 +114,7 @@ func TestASortFromTheDefaultsIsUsedWhenNoneIsSentAndABadOneIsA400NamingQuerySort
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.New(t, sortApp(db))
-	if got := bitetest.JSON[FeedPage[User]](srv.Get("/users?limit=2").Expect(200)); emails(got.Items) != "0c 2b" {
+	if got := srv.Get("/users?limit=2").Expect(200).JSON[FeedPage[User]](); emails(got.Items) != "0c 2b" {
 		t.Fatalf("no sort: %q; want the default -name, cara and bo first", emails(got.Items))
 	}
 	for _, bad := range []string{"email", "password", "name;drop", "-", "NAME", "name,-id"} {
@@ -129,7 +129,7 @@ func TestACursorOfOneSortSentWithAnotherIsA400AndNeverAWrongPage(t *testing.T) {
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.New(t, sortApp(db))
-	got := bitetest.JSON[FeedPage[User]](srv.Get("/users?sort=name&limit=2").Expect(200))
+	got := srv.Get("/users?sort=name&limit=2").Expect(200).JSON[FeedPage[User]]()
 	c, ok := got.Next.Get()
 	if !ok {
 		t.Fatal("no next cursor")
@@ -144,11 +144,11 @@ func TestASortedPageSortsByTheChosenColumnAndCountsTheTotal(t *testing.T) {
 	t.Parallel()
 	db, _ := sortedFixture(t)
 	srv := bitetest.New(t, sortApp(db))
-	got := bitetest.JSON[OffsetPage[User]](srv.Get("/paged?sort=-id&limit=2&offset=1").Expect(200))
+	got := srv.Get("/paged?sort=-id&limit=2&offset=1").Expect(200).JSON[OffsetPage[User]]()
 	if emails(got.Items) != "3a 2b" || got.Total != 5 || got.Offset != 1 {
 		t.Fatalf("sort=-id offset=1: %+v; want 3a 2b of 5", got)
 	}
-	if got := bitetest.JSON[OffsetPage[User]](srv.Get("/paged?limit=2").Expect(200)); emails(got.Items) != "1a 3a" {
+	if got := srv.Get("/paged?limit=2").Expect(200).JSON[OffsetPage[User]](); emails(got.Items) != "1a 3a" {
 		t.Fatalf("no sort: %q; want the default name with ties by id", emails(got.Items))
 	}
 	if r := srv.Get("/paged?sort=age"); r.Status != 400 || !strings.Contains(r.Text(), "query.sort") {

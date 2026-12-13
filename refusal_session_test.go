@@ -25,7 +25,7 @@ type sessionIface interface{ Name() string }
 // migratingStore is a session store that, like pg/session's, brings the migrations of its table.
 type migratingStore struct{ *memStore }
 
-func (migratingStore) Name() string { return "fake/sessions" }
+func (migratingStore) ComponentName() string { return "fake/sessions" }
 func (migratingStore) Migrations() migrate.Set {
 	return migrate.Set{Name: "fake/sessions", Migrations: []migrate.Migration{{Version: 1, SQL: "CREATE TABLE fake_sessions ()"}}}
 }
@@ -99,7 +99,7 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 		{"NewSessions with Sockets for a type that states no owner is refused at construction", func(a *bites.App) {
 			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Sockets: noSockets{}}))
 		},
-			"NewSessions[Cart]: SessionOptions.Sockets is set but Cart states no owner (a SessionOwner method), so RevokeOwner, the only call that closes them, cannot be used: add func (Cart) SessionOwner() string and a Store that implements OwnerSessionStore, or drop Sockets", false},
+			"NewSessions[Cart]: SessionOptions.Sockets is set but Cart states no owner (a SessionOwner method), so RevokeOwner, the only call that closes them, cannot be used: add func (Cart) SessionOwner() string and give a Store, or drop Sockets", false},
 		{"NewSessions with a negative MaxAge is refused at construction", func(a *bites.App) {
 			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: -time.Second}))
 		},
@@ -127,11 +127,7 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 		{"NewSessions of a type that states an owner with no Store is refused at construction", func(a *bites.App) {
 			session.NewSessions[Login](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
 		},
-			"NewSessions[Login]: Login states an owner (a SessionOwner method) but SessionOptions has no Store, and a session sealed in a cookie cannot be revoked: give a Store that implements OwnerSessionStore, or drop the SessionOwner method", false},
-		{"NewSessions of a type that states an owner with a Store that cannot keep owners is refused at construction", func(a *bites.App) {
-			session.NewSessions[Login](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Store: plainStore{}}))
-		},
-			"NewSessions[Login]: Login states an owner (a SessionOwner method) but the Store bites_test.plainStore does not implement OwnerSessionStore (SaveOwned and DeleteOwner), so it cannot find the sessions of one owner: add those two methods to the store, or drop the SessionOwner method", false},
+			"NewSessions[Login]: Login states an owner (a SessionOwner method) but SessionOptions has no Store, and a session sealed in a cookie cannot be revoked: give a Store, or drop the SessionOwner method", false},
 		{"NewSessions of a type whose SessionOwner is on the pointer receiver is refused at construction", func(a *bites.App) {
 			session.NewSessions[ptrOwner](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Store: newMemStore()}))
 		},
@@ -150,6 +146,8 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 
 // fakeMigrator is the Component that runs the sets of the app, as a database pool does.
 type fakeMigrator struct{ sets []migrate.Set }
+
+func (m *fakeMigrator) ComponentName() string { return "fake-migrator" }
 
 func (m *fakeMigrator) Migrate(_ context.Context, sets ...migrate.Set) error {
 	m.sets = append(m.sets, sets...)
@@ -197,7 +195,7 @@ type memStore struct {
 	expires map[string]time.Time
 	deleted []string
 	touched []string          // ids Touch extended
-	owners  map[string]string // id to owner, for SaveOwned
+	owners  map[string]string // id to owner
 	calls   []string          // the methods called, in order
 }
 
@@ -211,14 +209,6 @@ func (m *memStore) Load(_ context.Context, id string) ([]byte, bool, error) {
 	m.calls = append(m.calls, "Load")
 	d, ok := m.data[id]
 	return d, ok, nil
-}
-
-func (m *memStore) Save(_ context.Context, id string, data []byte, exp time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.calls = append(m.calls, "Save")
-	m.data[id], m.expires[id] = data, exp
-	return nil
 }
 
 func (m *memStore) Touch(ctx context.Context, id string, exp time.Time) (bool, error) {
@@ -243,17 +233,31 @@ func (m *memStore) Delete(_ context.Context, id string) error {
 	return nil
 }
 
-// SaveOwned and DeleteOwner make memStore an OwnerSessionStore.
-func (m *memStore) SaveOwned(_ context.Context, id, owner string, data []byte, exp time.Time) error {
+func (m *memStore) Save(_ context.Context, id, owner string, data []byte, exp time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.calls = append(m.calls, "SaveOwned")
+	m.calls = append(m.calls, "Save")
 	m.data[id], m.expires[id] = data, exp
 	if m.owners == nil {
 		m.owners = map[string]string{}
 	}
 	m.owners[id] = owner
 	return nil
+}
+
+func (m *memStore) Renew(ctx context.Context, old, id, owner string, data []byte, exp time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, "Renew")
+	if _, ok := m.data[old]; !ok || (!m.expires[old].IsZero() && !m.expires[old].After(bites.Now(ctx))) {
+		return false, nil
+	}
+	m.data[id], m.expires[id] = data, exp
+	if m.owners == nil {
+		m.owners = map[string]string{}
+	}
+	m.owners[id] = owner
+	return true, nil
 }
 
 func (m *memStore) DeleteOwner(_ context.Context, owner, keep string) (int, error) {
@@ -324,17 +328,6 @@ type CartView struct {
 	New   bool     `json:"new"`
 	Items []string `json:"items"`
 }
-
-// plainStore is a SessionStore that keeps nothing and cannot keep owners.
-type plainStore struct{}
-
-func (plainStore) Load(context.Context, string) ([]byte, bool, error) { return nil, false, nil }
-
-func (plainStore) Save(context.Context, string, []byte, time.Time) error { return nil }
-
-func (plainStore) Delete(context.Context, string) error { return nil }
-
-func (plainStore) Touch(context.Context, string, time.Time) (bool, error) { return false, nil }
 
 type ptrOwner struct{ ID string }
 
