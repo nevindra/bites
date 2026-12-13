@@ -42,7 +42,7 @@ type Route[In any] struct {
 //
 // It panics with a *LinkError, naming the route and the field, for a mistake in the program, which
 // a handler answers as a logged 500: the zero Route, a Route of an app whose Check has not run, a
-// route behind SignedURL alone (its URL needs a signature: use Signer.SignURL), an empty path value
+// route behind seal.SignedURL alone (its URL needs a signature: use seal.Signer.SignURL), an empty path value
 // or an empty segment in a {name...} rest, a field's type with no MarshalText, a comma-separated
 // element that holds a comma, a map key that holds "[" or "]", and an empty required map. A value
 // that holds "..", a slash, a "?" or any byte is escaped and reaches the handler as it was.
@@ -58,7 +58,7 @@ func (r Route[In]) URL(in In) string {
 func (r Route[In]) tryURL(in In) (string, error) {
 	path, q, err := r.parts(&in)
 	if err == nil && r.p.signer != nil && !r.p.signerOptional {
-		err = r.p.fail("", "the route is behind SignedURL, so a URL without a signature is a 401: make its URL with Signer.SignURL")
+		err = r.p.fail("", "the route is behind SignedURL, so a URL without a signature is a 401: make its URL with seal.Signer.SignURL")
 	}
 	if err != nil {
 		return "", err
@@ -87,34 +87,6 @@ func (r Route[In]) parts(in *In) (string, url.Values, error) {
 		return "", nil, r.p.fail("", "the route is not compiled yet: the app's Check compiles every route (ListenAndServe, Serve and bitetest.New call it), so build a URL from a handler, or after app.Check()")
 	}
 	return r.p.build(unsafe.Pointer(in))
-}
-
-// SignURL returns the signed URL of route for the values of in, valid until expires: the path and
-// query Route.URL builds, signed by s for the route's method, then "expires" and "signature" added
-// (ADR 0101, ADR 0107). It is the way to sign a URL of a typed route, because the route, and not a
-// string written by hand, says the method, the path and the query that are signed, so the
-// signature is for the route the app serves. Sign is for a path no Route names: a mounted
-// handler, a Static prefix.
-//
-// It returns the *LinkError URL panics with, and one naming the fix when the route is not checked
-// by SignedURL at all (a signature nothing checks protects nothing), or is checked by another
-// Signer than s (its links would be a 403). Its own errors are returned for expires and for a
-// Signer with no key; a route registered for HEAD is refused.
-func (s *Signer) SignURL[In any](route Route[In], in In, expires time.Time) (string, error) {
-	path, q, err := route.parts(&in)
-	if err != nil {
-		return "", err
-	}
-	p := route.p
-	switch {
-	case s == nil || len(s.keys) == 0:
-		return "", signError("the Signer has no key: make it with NewSigner")
-	case p.signer == nil:
-		return "", p.fail("", "the route is not behind SignedURL, so a signature on its URL protects nothing: put bites.SignedURL(signer) among the policies of the route's Router, or use Route.URL")
-	case p.signer != s:
-		return "", p.fail("", "the route is checked by another Signer than this one, so its links would be a 403: sign with the Signer given to SignedURL")
-	}
-	return s.sign(p.method, path, q, expires)
 }
 
 // LinkError is why a URL could not be built from a Route (ADR 0107). It says which route and,
@@ -147,7 +119,7 @@ func (e *LinkError) Error() string {
 
 // routePlan is what a Route needs, made at Registration: the pattern cut into literals and
 // wildcards, the types of the fields of the Path and Query sections (the plan keeps offsets, and
-// a value is read with its type), and the Signer that checks the route.
+// a value is read with its type), and the signer that checks the route.
 type routePlan struct {
 	method, pattern string
 	where           string
@@ -157,7 +129,7 @@ type routePlan struct {
 	queryTypes      []reflect.Type
 	parts           []patternPart
 	inT             reflect.Type
-	signer          *Signer
+	signer          any    // the signer a seal.SignedURL gave, nil when none
 	signerOptional  bool   // the SignedURL is one alternative of an AnyOf: a URL without a signature may be allowed by another
 	opID            string // the operation id, for Route.Info
 }
@@ -169,7 +141,7 @@ type patternPart struct {
 	rest bool // {name...}
 }
 
-func newRoutePlan(method, pattern, where string, in *inputPlan, inT reflect.Type, signer *Signer) *routePlan {
+func newRoutePlan(method, pattern, where string, in *inputPlan, inT reflect.Type, signer any) *routePlan {
 	p := &routePlan{method: method, pattern: pattern, where: where, in: in, path: in.path, query: in.query, inT: inT, signer: signer}
 	if in.path != nil {
 		p.pathTypes = sectionFieldTypes(in.path)

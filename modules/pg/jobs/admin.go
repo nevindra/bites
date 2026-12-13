@@ -10,7 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/observe"
 )
 
 // State is where a job stands.
@@ -56,13 +56,13 @@ type Record struct {
 	FinishedAt  time.Time // when it completed, failed or was cancelled; zero before
 	LeaseUntil  time.Time // while it runs, when its lease ends; zero otherwise
 	LastError   string    // the error of the last failed attempt; empty when none
-	// Trace is the trace context the job carries from the request that enqueued it (bites.TraceFrom
-	// of Enqueue's ctx), as bites.ParseTraceparent reads it: the trace ID, the enqueuing request's
+	// Trace is the trace context the job carries from the request that enqueued it (observe.TraceFrom
+	// of Enqueue's ctx), as observe.ParseTraceparent reads it: the trace ID, the enqueuing request's
 	// span as Parent, and the flags; the zero Trace when there was none. The tracestate is not
 	// carried. Each attempt's ctx carries the same trace with a new span of its own, so
-	// bites.TraceFrom in the handler and in an Observer has the shape of a request's trace (Span its
+	// observe.TraceFrom in the handler and in an Observer has the shape of a request's trace (Span its
 	// own, Parent the caller's), which is what the otel module reads.
-	Trace bites.Trace
+	Trace observe.Trace
 }
 
 // Observer sees each attempt of a job: Start before the handler, End after the attempt has been
@@ -302,7 +302,7 @@ func scanRecord(row pgx.Row) (Record, error) {
 		r.LastError = *lastErr
 	}
 	if trace != nil {
-		r.Trace, _ = bites.ParseTraceparent(*trace)
+		r.Trace, _ = observe.ParseTraceparent(*trace)
 	}
 	for _, p := range []struct {
 		src *time.Time

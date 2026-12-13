@@ -11,6 +11,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/docsui"
+	"github.com/nevindra/bites/middleware"
 )
 
 type user struct {
@@ -34,7 +35,7 @@ func TestThePageUnderTheDefaultSecurityHeadersStillLoadsItsPinnedCDNAssets(t *te
 	// CDN's own Cross-Origin-Resource-Policy: cross-origin (jsdelivr sends it) and every https image.
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	app.Use(bites.SecurityHeaders())
+	app.Use(middleware.SecurityHeaders())
 	docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "/openapi.json"})
 	r := bitetest.New(t, app).Do(bitetest.Request{Method: "GET", Target: "/docs"})
 	for _, k := range []string{"cross-origin-embedder-policy", "cross-origin-opener-policy"} {

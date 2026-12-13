@@ -441,7 +441,7 @@ func referenceHeadings(t *testing.T) (map[string]string, []string) {
 
 func TestEveryExportedNameHasItsReferenceHeading(t *testing.T) {
 	where, _ := referenceHeadings(t)
-	for _, pkg := range []struct{ dir, prefix string }{{".", ""}, {"bitetest", "bitetest."}, {"stdhttp", "stdhttp."}, {"migrate", "migrate."}, {"idempotency", "idempotency."}, {"limit", "limit."}, {"realtime", "realtime."}, {"cache", "cache."}, {"cache/cachetest", "cachetest."}, {"docsui", "docsui."}, {"httpclient", "httpclient."}, {"httpclient/httpclienttest", "httpclienttest."}, {"jwt", "jwt."}, {"jwt/jwttest", "jwttest."}, {"storage", "storage."}, {"storage/storagetest", "storagetest."}} {
+	for _, pkg := range []struct{ dir, prefix string }{{".", ""}, {"bitetest", "bitetest."}, {"stdhttp", "stdhttp."}, {"migrate", "migrate."}, {"idempotency", "idempotency."}, {"limit", "limit."}, {"realtime", "realtime."}, {"cache", "cache."}, {"cache/cachetest", "cachetest."}, {"docsui", "docsui."}, {"httpclient", "httpclient."}, {"httpclient/httpclienttest", "httpclienttest."}, {"jwt", "jwt."}, {"jwt/jwttest", "jwttest."}, {"storage", "storage."}, {"storage/storagetest", "storagetest."}, {"session", "session."}, {"seal", "seal."}, {"middleware", "middleware."}, {"job", "job."}, {"observe", "observe."}} {
 		for _, name := range exported(t, pkg.dir) {
 			if where[pkg.prefix+name] == "" {
 				t.Errorf("no heading \"### `%s`\" in docs/reference for the exported %s%s", pkg.prefix+name, pkg.prefix, name)
@@ -568,6 +568,7 @@ func snippets(t *testing.T) []snippet {
 // importPaths are the packages a snippet may name without importing them.
 var importPaths = map[string]string{
 	"bites": "github.com/nevindra/bites", "bitetest": "github.com/nevindra/bites/bitetest", "idempotency": "github.com/nevindra/bites/idempotency", "stdhttp": "github.com/nevindra/bites/stdhttp", "limit": "github.com/nevindra/bites/limit", "realtime": "github.com/nevindra/bites/realtime", "http": "net/http",
+	"session": "github.com/nevindra/bites/session", "seal": "github.com/nevindra/bites/seal", "middleware": "github.com/nevindra/bites/middleware", "job": "github.com/nevindra/bites/job", "observe": "github.com/nevindra/bites/observe",
 	"bytes": "bytes", "context": "context", "crypto/tls": "crypto/tls", "tls": "crypto/tls", "errors": "errors",
 	"fmt": "fmt", "fs": "io/fs", "io": "io", "json": "encoding/json", "log": "log", "slog": "log/slog",
 	"net": "net", "os": "os", "signal": "os/signal", "slices": "slices", "strconv": "strconv",
@@ -583,9 +584,12 @@ var selectorRe = regexp.MustCompile(`\b([a-z][a-z0-9]*)\.[A-Za-z_]`)
 // quotedRe is an interpreted string literal; a selector inside one ("path.id") names no package.
 var quotedRe = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"`)
 
+// commentRe is a line comment; a selector inside one names no package either.
+var commentRe = regexp.MustCompile(`//[^\n]*`)
+
 func importsFor(code string) string {
 	used := map[string]bool{}
-	for _, m := range selectorRe.FindAllStringSubmatch(quotedRe.ReplaceAllString(code, `""`), -1) {
+	for _, m := range selectorRe.FindAllStringSubmatch(commentRe.ReplaceAllString(quotedRe.ReplaceAllString(code, `""`), ""), -1) {
 		if p, ok := importPaths[m[1]]; ok && m[1] != "crypto/tls" {
 			used[p] = true
 		}

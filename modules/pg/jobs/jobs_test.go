@@ -223,7 +223,7 @@ func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
 	})
 	mustPanic(t, "name", `the name is not a plain name`, func() { k.Every(time.Hour, mail{}, jobs.ScheduleOptions{Name: "a b"}) })
 	mustPanic(t, "two", "2 options values were given; give one ScheduleOptions", func() { k.Every(time.Hour, mail{}, jobs.ScheduleOptions{}, jobs.ScheduleOptions{}) })
-	mustPanic(t, "spec", `Kind("report").Cron("bad"): bites.Cron("pgjobs-bad"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25"`, func() { k.Cron("CRON_TZ=UTC 0 25 * * *", mail{}, jobs.ScheduleOptions{Name: "bad"}) })
+	mustPanic(t, "spec", `Kind("report").Cron("bad"): job.Cron("pgjobs-bad"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25"`, func() { k.Cron("CRON_TZ=UTC 0 25 * * *", mail{}, jobs.ScheduleOptions{Name: "bad"}) })
 	mustPanic(t, "zone", `spec "0 2 * * *" is not a schedule: it names no time zone: start it with one, such as "CRON_TZ=Asia/Jakarta 0 2 * * *"`, func() { k.Cron("0 2 * * *", mail{}, jobs.ScheduleOptions{Name: "nozone"}) })
 	mustPanic(t, "local", `the time zone is Local`, func() { k.Cron("CRON_TZ=Local 0 2 * * *", mail{}, jobs.ScheduleOptions{Name: "local"}) })
 	mustPanic(t, "unknown zone", `import _ "time/tzdata"`, func() { k.Cron("CRON_TZ=Mars/Olympus 0 2 * * *", mail{}, jobs.ScheduleOptions{Name: "mars"}) })

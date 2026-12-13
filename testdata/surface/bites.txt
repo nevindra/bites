@@ -1,6 +1,5 @@
 const AnyScope Placement
 const AppOnly
-const BuiltinMetrics
 const BuiltinOpenAPI
 const CauseClient
 const CauseClientFault
@@ -20,30 +19,19 @@ const CloseServiceRestart uint16
 const CloseTryAgainLater uint16
 const CloseUnauthorized uint16
 const CloseUnsupportedData uint16
-const DefaultCSP
-const DefaultPermissionsPolicy
 const DefaultWebSocketCompressionMinSize
 const First
 const Lax SameSite
-const MetricsContentType
 const MinCompressSize
 const NoSameSite
 const NotOnApp
-const SealMaxLen
 const Strict
 embeds HasStatus error
-embeds OwnerSessionStore SessionStore
-embeds RenewSessionStore SessionStore
 field Accepted.Body T
 field Accepted.Cookies []SetCookie
 field Accepted.ETag ETag
 field Accepted.Header Header
 field Accepted.Location string
-field AccessLogOptions.Headers []string
-field AccessLogOptions.Level slog.Level
-field AccessLogOptions.Logger *slog.Logger
-field AccessLogOptions.Path func(path string) string
-field AccessLogOptions.Skip []string
 field BasicCredential.Password string
 field BasicCredential.User string
 field Bytes.Attachment string
@@ -51,18 +39,6 @@ field Bytes.Body []byte
 field Bytes.ContentType string
 field Bytes.Cookies []SetCookie
 field Bytes.Header Header
-field CORSOptions.AllowOrigin func(origin string) bool
-field CORSOptions.Credentials bool
-field CORSOptions.ExposeHeaders []string
-field CORSOptions.Headers []string
-field CORSOptions.MaxAge time.Duration
-field CORSOptions.Methods []string
-field CORSOptions.Origins []string
-field CORSOptions.Paths []string
-field CSRFOptions.Cookie string
-field CSRFOptions.Header string
-field CSRFOptions.NotSecure bool
-field CSRFOptions.Origins []string
 field CloseError.Reason string
 field CloseError.Status uint16
 field Compression.Encoders []Encoder
@@ -79,7 +55,6 @@ field Events.Cookies []SetCookie
 field Events.Done func()
 field Events.Header Header
 field Events.Run func(ctx context.Context, e EventSender[T]) error
-field EveryOptions.AtStart bool
 field FieldError.Location string
 field FieldError.Message string
 field FieldError.Rule string
@@ -150,8 +125,6 @@ field LinkError.Field string
 field LinkError.Reason string
 field LinkError.Route string
 field MalformedError.Errors []FieldError
-field MetricsOptions.Buckets []time.Duration
-field MetricsOptions.MaxSeries int
 field MiddlewareInfo.Answers []int
 field MiddlewareInfo.Name string
 field MiddlewareInfo.Place Placement
@@ -209,9 +182,6 @@ field Redirect.Location string
 field RedirectPermanent.Cookies []SetCookie
 field RedirectPermanent.Header Header
 field RedirectPermanent.Location string
-field RequestIDOptions.Generate func() string
-field RequestIDOptions.Header string
-field RequestIDOptions.IgnoreIncoming bool
 field RouteInfo.Builtin string
 field RouteInfo.Deprecated bool
 field RouteInfo.Method string
@@ -220,17 +190,6 @@ field RouteInfo.Pattern string
 field RouteInfo.Static bool
 field RouteInfo.Tags []string
 field RouteInfo.WebSocket bool
-field SecurityHeadersOptions.CSP string
-field SecurityHeadersOptions.CrossOriginEmbedderPolicy string
-field SecurityHeadersOptions.CrossOriginOpenerPolicy string
-field SecurityHeadersOptions.CrossOriginResourcePolicy string
-field SecurityHeadersOptions.HSTSIncludeSubdomains bool
-field SecurityHeadersOptions.HSTSMaxAge time.Duration
-field SecurityHeadersOptions.HSTSPreload bool
-field SecurityHeadersOptions.NoHSTS bool
-field SecurityHeadersOptions.NoPermissionsPolicy bool
-field SecurityHeadersOptions.PermissionsPolicy string
-field SecurityHeadersOptions.ReferrerPolicy string
 field SeeOther.Cookies []SetCookie
 field SeeOther.Header Header
 field SeeOther.Location string
@@ -240,17 +199,6 @@ field Service.BeforeShutdown func(ctx context.Context) error
 field Service.Name string
 field Service.Start func(ctx context.Context) error
 field Service.Stop func(ctx context.Context) error
-field SessionOptions.Cookie string
-field SessionOptions.Domain string
-field SessionOptions.Keys []Key
-field SessionOptions.MaxAge time.Duration
-field SessionOptions.MaxLifetime time.Duration
-field SessionOptions.NotSecure bool
-field SessionOptions.Path string
-field SessionOptions.RefreshAfter time.Duration
-field SessionOptions.SameSite SameSite
-field SessionOptions.Sockets SocketCloser
-field SessionOptions.Store SessionStore
 field SetCookie.Domain string
 field SetCookie.Expires time.Time
 field SetCookie.MaxAge time.Duration
@@ -279,11 +227,6 @@ field Stream.Write func(ctx context.Context, w *StreamWriter) error
 field Text.Body string
 field Text.Cookies []SetCookie
 field Text.Header Header
-field Trace.Flags byte
-field Trace.ID TraceID
-field Trace.Parent SpanID
-field Trace.Span SpanID
-field Trace.State string
 field TraceContext.Begin bool
 field TraceContext.On bool
 field TrustedProxies.ForwardedHost bool
@@ -295,7 +238,6 @@ field WebSocketCompression.MinSize int
 func APIKey(header string, key Secret, more ...Secret) Policy
 func AcceptUnknownMembers() RouteOption
 func AcceptUnknownQueryKeys() RouteOption
-func AccessLog(opts ...AccessLogOptions) Observer
 func AddLogAttrs(ctx context.Context, attrs ...slog.Attr)
 func AllowAnyOrigin() RouteOption
 func AllowOrigins(origins ...string) RouteOption
@@ -306,13 +248,9 @@ func BadGateway(format string, args ...any) *StatusError
 func BadRequest(format string, args ...any) *StatusError
 func BearerToken(token Secret, more ...Secret) Policy
 func BodyTimeout(d time.Duration) RouteOption
-func CORS(o CORSOptions) Middleware
-func CSRF(o CSRFOptions) Middleware
 func CamelCase(goName string) string
 func Cause(ctx context.Context) error
 func Conflict(format string, args ...any) *StatusError
-func ContextWithTrace(ctx context.Context, t Trace) context.Context
-func Cron(name, spec string, fn func(ctx context.Context) error) Task
 func DateOf(t time.Time) Date
 func Decompress(decoders ...Decoder) RouteOption
 func Deprecated() RouteOption
@@ -321,7 +259,6 @@ func ETagOf(version string) ETag
 func ETagOfBody() ETag
 func ErrorStatus[T any](status int) RouteOption
 func ErrorStatuses(statuses ...int) RouteOption
-func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task
 func FileBytes(name string, content []byte, modTime time.Time) File
 func FileFS(fsys fs.FS, name string) File
 func FileOpen(name string, size int64, modTime time.Time, open func(ctx context.Context) (io.ReadSeekCloser, error)) File
@@ -348,12 +285,8 @@ func New(opts ...Options) *App
 func NewDate(year int, month time.Month, day int) (Date, error)
 func NewError(status int, format string, args ...any) *StatusError
 func NewID(ctx context.Context) uuid.UUID
-func NewMetrics(opts ...MetricsOptions) *Metrics
 func NewResponse(status int) Response
-func NewSealer[T any](purpose string, keys ...Key) *Sealer[T]
 func NewSecret(s string) Secret
-func NewSessions[T any](app *App, o SessionOptions) *Sessions[T]
-func NewSigner(keys ...Key) *Signer
 func NewULID(ctx context.Context) ULID
 func NonNull[T any](v T) Null[T]
 func NotFound(format string, args ...any) *StatusError
@@ -363,22 +296,16 @@ func OperationID(id string) RouteOption
 func OptOf[T any](p *T) Opt[T]
 func ParseDate(s string) (Date, error)
 func ParseKey(s string) (Key, error)
-func ParseTraceparent(value string) (Trace, bool)
 func ParseULID(s string) (ULID, error)
 func PayloadTooLarge(format string, args ...any) *StatusError
 func PreconditionFailed(format string, args ...any) *StatusError
 func PreconditionRequired(format string, args ...any) *StatusError
 func ProxyProtocol() ListenOption
 func RejectUnknownQueryKeys() RouteOption
-func RequestID(opts ...RequestIDOptions) Middleware
-func RequestIDFrom(ctx context.Context) string
 func RequestTimeout(format string, args ...any) *StatusError
 func Returns[T any]() RouteOption
-func ScheduledAt(ctx context.Context) time.Time
-func SecurityHeaders(opts ...SecurityHeadersOptions) Middleware
 func SendsHeader[T any](name, description string) RouteOption
 func ServiceUnavailable(format string, args ...any) *StatusError
-func SignedURL(s *Signer) Policy
 func SnakeCase(goName string) string
 func SniffMediaType(r io.Reader) (string, io.Reader, error)
 func SniffedTypes() []string
@@ -389,7 +316,6 @@ func Tag(names ...string) RouteOption
 func TextFormat[T any](format string) TypeInfo
 func Timeout(d time.Duration) RouteOption
 func TooManyRequests(format string, args ...any) *StatusError
-func TraceFrom(ctx context.Context) (Trace, bool)
 func ULIDOf(u uuid.UUID) ULID
 func Unauthorized(format string, args ...any) *StatusError
 func Undocumented() RouteOption
@@ -399,7 +325,6 @@ func Use(mw ...Middleware) RouteOption
 func UseEach(build func(r RouteInfo) (Middleware, error)) RouteOption
 func WeakETagOf(version string) ETag
 func WithMembers[T any](e *StatusError, members T) *StatusError
-func Worker(name string, run func(ctx context.Context) error) Task
 func Wrap(inner Middleware, fn func(ctx context.Context, req Request, next Next) (Response, error)) Middleware
 method App.Check func() error
 method App.Guard func(p Policy, more ...Policy) Guard
@@ -471,12 +396,6 @@ method Key.UnmarshalText func(text []byte) error
 method LinkError.Error func() string
 method MalformedError.Error func() string
 method MalformedError.Is func(target error) bool
-method Metrics.End func(_ context.Context, req Request, out Outcome)
-method Metrics.SocketClosed func(route string, info CloseInfo)
-method Metrics.SocketOpened func(route string)
-method Metrics.SocketPongMissed func(route string)
-method Metrics.Start func(ctx context.Context, _ Request) context.Context
-method Metrics.WriteTo func(w io.Writer) (int64, error)
 method Middleware.Serve func(ctx context.Context, req Request, next Next) (Response, error)
 method MiddlewareFunc.Serve func(ctx context.Context, req Request, next Next) (Response, error)
 method MigrationSource.Migrations func() migrate.Set
@@ -507,8 +426,6 @@ method Opt.Or func(def T) T
 method Opt.Ptr func() *T
 method Opt.Set func(v T)
 method Opt.String func() string
-method OwnerSessionStore.DeleteOwner func(ctx context.Context, owner, keep string) (int, error)
-method OwnerSessionStore.SaveOwned func(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 method Part.Read func(b []byte) (int, error)
 method Placement.String func() string
 method Raw.Bytes func() []byte
@@ -518,7 +435,6 @@ method Readier.Ready func() bool
 method RegistrationError.Error func() string
 method RegistrationErrors.Error func() string
 method RegistrationErrors.Unwrap func() []error
-method RenewSessionStore.Renew func(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (kept bool, err error)
 method Request.AddLogAttrs func(attrs ...slog.Attr)
 method Request.AppendLogAttrs func(dst []slog.Attr) []slog.Attr
 method Request.ClientAddr func() netip.Addr
@@ -536,7 +452,6 @@ method Request.RemoteAddr func() netip.AddrPort
 method Request.RequestID func() string
 method Request.Scheme func() string
 method Request.SetRequestID func(id string)
-method Request.SetTrace func(t Trace)
 method Request.VerifiedChains func() [][]*x509.Certificate
 method Response.AddHeader func(name, value string)
 method Response.ContentType func() string
@@ -562,14 +477,11 @@ method Router.Post func[In, Out any](pattern string, h func(context.Context, In)
 method Router.Provide func[T, D any](fn func(ctx context.Context, d D) (T, error))
 method Router.Put func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 method Router.Require func(p Policy, more ...Policy) *Router
-method Router.ServeMetrics func(path string, m *Metrics, opts ...RouteOption)
 method Router.Static func(prefix string, s Static, opts ...RouteOption)
 method Router.Use func(mw ...Middleware)
 method Router.UseEach func(build func(r RouteInfo) (Middleware, error))
 method Router.WebSocket func[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Msg], error), opts ...RouteOption) Route[In]
 method Runner.Run func(ctx context.Context) error
-method Sealer.Open func(ctx context.Context, text string) (T, error)
-method Sealer.Seal func(v T, expires time.Time) (string, error)
 method Secret.Format func(f fmt.State, verb rune)
 method Secret.GoString func() string
 method Secret.LogValue func() slog.Value
@@ -578,38 +490,18 @@ method Secret.MarshalText func() ([]byte, error)
 method Secret.Reveal func() string
 method Secret.String func() string
 method Secret.UnmarshalText func(text []byte) error
-method Session.Clear func()
-method Session.Get func() (T, bool)
-method Session.IsNew func() bool
-method Session.RevokeOthers func(ctx context.Context) (int, error)
-method Session.Set func(v T)
-method Session.StoreID func() string
-method SessionStore.Delete func(ctx context.Context, id string) error
-method SessionStore.Load func(ctx context.Context, id string) (data []byte, found bool, err error)
-method SessionStore.Save func(ctx context.Context, id string, data []byte, expires time.Time) error
-method SessionStore.Touch func(ctx context.Context, id string, expires time.Time) (found bool, err error)
-method Sessions.RevokeOwner func(ctx context.Context, owner string) (int, error)
-method Signer.SignURL func[In any](route Route[In], in In, expires time.Time) (string, error)
 method Socket.Close func(status uint16, reason string) error
 method Socket.CloseAt func(t time.Time, status uint16, reason string) error
 method Socket.Context func() context.Context
 method Socket.Send func(v Out) error
-method SocketCloser.Close func(owner string, status uint16, reason string) (int, error)
 method SocketObserver.SocketClosed func(route string, info CloseInfo)
 method SocketObserver.SocketOpened func(route string)
 method SocketObserver.SocketPongMissed func(route string)
-method SpanID.String func() string
 method StatusError.Code func() string
 method StatusError.Error func() string
 method StatusError.Member func(name string) (any, bool)
 method StatusError.WithCode func(code string) *StatusError
 method StatusError.WithHeader func(name, value string) *StatusError
-method Task.Run func(ctx context.Context) error
-method Trace.AppendTraceparent func(dst []byte) []byte
-method Trace.Child func() Trace
-method Trace.Sampled func() bool
-method Trace.Traceparent func() string
-method TraceID.String func() string
 method ULID.AppendText func(b []byte) []byte
 method ULID.Compare func(v ULID) int
 method ULID.IsZero func() bool
@@ -622,14 +514,11 @@ method ULID.Value func() (driver.Value, error)
 method Upload.NextPart func() (Part, error)
 type APIKeyCredential string
 type Accepted[T any] struct
-type AccessLogOptions struct
 type App struct
 type BasicCredential struct
 type BearerCredential string
 type BodyReader struct
 type Bytes struct
-type CORSOptions struct
-type CSRFOptions struct
 type Certs struct
 type Checker interface
 type Clock interface
@@ -646,7 +535,6 @@ type Encoder interface
 type Event struct
 type EventSender[T any] struct
 type Events[T any] struct
-type EveryOptions struct
 type FieldError struct
 type File struct
 type FormFile struct
@@ -666,8 +554,6 @@ type Limits struct
 type LinkError struct
 type ListenOption func(*listenConfig)
 type MalformedError struct
-type Metrics struct
-type MetricsOptions struct
 type Middleware interface
 type MiddlewareFunc func(ctx context.Context, req Request, next Next) (Response, error)
 type MiddlewareInfo struct
@@ -686,7 +572,6 @@ type OneOf4[A, B, C, D any] struct
 type Opt[T any] struct
 type Options struct
 type Outcome struct
-type OwnerSessionStore interface
 type Part struct
 type Placement uint8
 type Policy struct
@@ -697,9 +582,7 @@ type Redirect struct
 type RedirectPermanent struct
 type RegistrationError struct
 type RegistrationErrors []*RegistrationError
-type RenewSessionStore interface
 type Request struct
-type RequestIDOptions struct
 type Response struct
 type RouteInfo struct
 type RouteOption func(*routeConfig)
@@ -707,34 +590,22 @@ type Route[In any] struct
 type Router struct
 type Runner interface
 type SameSite uint8
-type Sealer[T any] struct
 type Secret struct
-type SecurityHeadersOptions struct
 type SeeOther struct
 type SendOnly = Inbox[struct{}]
 type Server struct
 type ServerOnlyError = jsoncodec.ServerOnlyError
 type Service struct
-type SessionOptions struct
-type SessionStore interface
-type Session[T any] struct
-type Sessions[T any] struct
 type SetCookie struct
-type Signer struct
-type SocketCloser interface
 type SocketObserver interface
 type Socket[Out any] struct
-type SpanID [8]byte
 type Static struct
 type StatusError struct
 type Stream struct
 type StreamWriter = engine.StreamWriter
-type Task struct
 type Text struct
 type Timer = interface{ Stop() bool }
-type Trace struct
 type TraceContext struct
-type TraceID [16]byte
 type TrustedProxies struct
 type TypeInfo struct
 type ULID [16]byte
@@ -749,8 +620,6 @@ var ErrMalformedMessage
 var ErrNoCertFiles
 var ErrNoCredential
 var ErrPartClosed
-var ErrSealExpired error
-var ErrSealInvalid error
 var ErrSendQueueFull
 var ErrServerClosed
 var ErrSocketClosed

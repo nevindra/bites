@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/job"
+	"github.com/nevindra/bites/observe"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -72,10 +74,10 @@ func (w *Worker) Run(ctx context.Context) error {
 	return err
 }
 
-// cron is the schedule of a Kind.Cron: a bites.Cron task the Worker runs.
+// cron is the schedule of a Kind.Cron: a job.Cron task the Worker runs.
 type cron struct {
 	name string
-	task bites.Task
+	task job.Task
 }
 
 // runner is a started Worker.
@@ -515,10 +517,10 @@ func (c *Queue) attempt(ctx, stopping context.Context, k *kind, rec Record, clai
 	jctx, cancel := c.withTimeout(ctx, k.timeout)
 	defer cancel()
 	cur := jctx
-	if rec.Trace.ID != (bites.TraceID{}) {
+	if rec.Trace.ID != (observe.TraceID{}) {
 		// The attempt is a span of the trace that enqueued it: TraceFrom(ctx) in the handler and in
 		// an Observer is a child of the request's span, as a request's own Trace is of its caller's.
-		cur = bites.ContextWithTrace(cur, bites.Trace{ID: rec.Trace.ID, Span: rec.Trace.Parent, Flags: rec.Trace.Flags}.Child())
+		cur = observe.ContextWithTrace(cur, observe.Trace{ID: rec.Trace.ID, Span: rec.Trace.Parent, Flags: rec.Trace.Flags}.Child())
 	}
 	ends := make([]context.Context, len(c.opt.Observers))
 	for i, ob := range c.opt.Observers {

@@ -6,7 +6,7 @@ A design page is where a reader starts and an ADR is where the evidence is. Ever
 
 | Page | What it covers | ADRs |
 |---|---|---|
-| [Principles](principles.md) | the four principles and their order, independence from nilo, the reference workload, Go 1.27, the standard library only, no global state, versioning | 0077, 0001, 0002, 0004, 0006, 0026, 0034, 0070, 0080 |
+| [Principles](principles.md) | the four principles and their order, independence from nilo, the reference workload, Go 1.27, the standard library only, no global state, versioning | 0077, 0001, 0002, 0004, 0006, 0026, 0034, 0070, 0080, 0124 |
 | [The trade budget](trade-budget.md) | the four axes, allocation and idle-memory budgets, nothing pooled reaching the user, rules as tests | 0003, 0008, 0033 |
 | [The engine](engine.md) | the HTTP/1.1 engine, parking, cancellation on disconnect, TLS, panics, shutdown and the shutdown delay, Components and tasks, parser strictness, trusted proxies | 0005, 0016, 0017, 0025, 0028, 0029, 0045, 0052 |
 | [Background work](background-work.md) | Components and tasks started with the app, schedules at a clock time, a job queue in the database, a change with several reactions and no event bus | 0079, 0092, 0095, 0112 |

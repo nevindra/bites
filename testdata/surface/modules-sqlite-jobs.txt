@@ -86,7 +86,7 @@ field Record.Queue string
 field Record.RunAt time.Time
 field Record.ScheduledAt time.Time
 field Record.State State
-field Record.Trace bites.Trace
+field Record.Trace observe.Trace
 field Record.UniqueKey string
 field ScheduleOptions.Name string
 func DefaultBackoff(attempt int) time.Duration

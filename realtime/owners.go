@@ -14,6 +14,7 @@ import (
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/realtimehook"
 	"github.com/nevindra/bites/internal/ws"
+	"github.com/nevindra/bites/session"
 )
 
 // SocketOwners holds the open Sockets of each owner, the User a socket belongs to, so that the
@@ -44,9 +45,9 @@ type SocketOwners struct {
 	stop func()
 }
 
-// SocketOwners is a bites.SocketCloser: given as SessionOptions.Sockets, Sessions.RevokeOwner closes
+// SocketOwners is a session.SocketCloser: given as SessionOptions.Sockets, Sessions.RevokeOwner closes
 // the owner's sockets with it.
-var _ bites.SocketCloser = (*SocketOwners)(nil)
+var _ session.SocketCloser = (*SocketOwners)(nil)
 
 // SocketOwnersOptions are the settings of a SocketOwners. The zero value is valid.
 type SocketOwnersOptions struct {

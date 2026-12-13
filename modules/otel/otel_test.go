@@ -17,7 +17,8 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
-	"github.com/nevindra/bites/modules/otel"
+	otelbites "github.com/nevindra/bites/modules/otel"
+	"github.com/nevindra/bites/observe"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -34,7 +35,7 @@ const (
 
 type seen struct {
 	mu    sync.Mutex
-	trace bites.Trace
+	trace observe.Trace
 	ok    bool
 	span  trace.SpanContext
 }
@@ -55,7 +56,7 @@ func serve(t *testing.T, tp trace.TracerProvider, opts ...func(*bites.Options)) 
 		func(o *bites.Options) { o.Clock = bitetest.NewClock() },
 		func(o *bites.Options) { o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil)) },
 		func(o *bites.Options) {
-			o.Observers = append(o.Observers, otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog(bites.AccessLogOptions{Logger: logger}))
+			o.Observers = append(o.Observers, otelbites.Tracing(otelbites.Config{TracerProvider: tp}), observe.AccessLog(observe.AccessLogOptions{Logger: logger}))
 		},
 	}, opts...)
 	app := bites.New(optionsOf(all...))
@@ -63,7 +64,7 @@ func serve(t *testing.T, tp trace.TracerProvider, opts ...func(*bites.Options)) 
 	s := &seen{}
 	app.Public().Get("/users/{id}", func(ctx context.Context, in userIn) (user, error) {
 		s.mu.Lock()
-		s.trace, s.ok = bites.TraceFrom(ctx)
+		s.trace, s.ok = observe.TraceFrom(ctx)
 		s.mu.Unlock()
 		_, db := tp.Tracer("db").Start(ctx, "SELECT users")
 		s.mu.Lock()
@@ -203,7 +204,7 @@ func TestTheHandlersSpansAreChildrenOfTheServerSpanAndTraceFromNamesIt(t *testin
 			s := serverSpan(t, rec)
 			seen.mu.Lock()
 			defer seen.mu.Unlock()
-			if !seen.ok || seen.trace.ID != bites.TraceID(s.SpanContext().TraceID()) || seen.trace.Span != bites.SpanID(s.SpanContext().SpanID()) || seen.trace.Parent.String() != callerSpan || !seen.trace.Sampled() {
+			if !seen.ok || seen.trace.ID != observe.TraceID(s.SpanContext().TraceID()) || seen.trace.Span != observe.SpanID(s.SpanContext().SpanID()) || seen.trace.Parent.String() != callerSpan || !seen.trace.Sampled() {
 				t.Errorf("TraceFrom %+v, server span %s/%s", seen.trace, s.SpanContext().TraceID(), s.SpanContext().SpanID())
 			}
 			for _, e := range rec.Ended() {
@@ -225,7 +226,7 @@ func TestARequestWithNoTraceparentBeginsATraceOfItsOwn(t *testing.T) {
 		srv.Do(bitetest.Request{Method: "GET", Target: "/users/7"})
 		s := serverSpan(t, rec)
 		seen.mu.Lock()
-		if s.Parent().IsValid() || !seen.ok || seen.trace.ID != bites.TraceID(s.SpanContext().TraceID()) || seen.trace.Parent != (bites.SpanID{}) || !seen.trace.Sampled() {
+		if s.Parent().IsValid() || !seen.ok || seen.trace.ID != observe.TraceID(s.SpanContext().TraceID()) || seen.trace.Parent != (observe.SpanID{}) || !seen.trace.Sampled() {
 			t.Errorf("parent %v, TraceFrom %+v", s.Parent(), seen.trace)
 		}
 		seen.mu.Unlock()
@@ -475,15 +476,15 @@ func clientSpans(rec *tracetest.SpanRecorder) []sdktrace.ReadOnlySpan {
 
 func TestEachAttemptOfAnOutgoingCallIsAClientSpanChildOfTheCallsSpanAndItsIDIsWhatIsSent(t *testing.T) {
 	rec, tp := recorder()
-	observe := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
+	hook := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
 	ctx, server := tp.Tracer("test").Start(context.Background(), "GET /orders", trace.WithSpanKind(trace.SpanKindServer))
 	defer server.End()
 
 	req, _ := http.NewRequest("POST", "https://user:hunter2@payments.example.com:8443/v1/charges/ch_secret?api_key=sekret", nil)
 	var sent []string
 	for attempt, status := range []int{503, 200} {
-		actx, done := observe(ctx, req, attempt+1)
-		tr, ok := bites.TraceFrom(actx)
+		actx, done := hook(ctx, req, attempt+1)
+		tr, ok := observe.TraceFrom(actx)
 		if !ok || tr.ID.String() != server.SpanContext().TraceID().String() {
 			t.Fatalf("attempt %d: trace %+v ok %v", attempt+1, tr, ok)
 		}
@@ -529,9 +530,9 @@ func TestEachAttemptOfAnOutgoingCallIsAClientSpanChildOfTheCallsSpanAndItsIDIsWh
 
 func TestAnAttemptThatFailedIsRecordedWithTheTypeOfItsErrorAndNotItsText(t *testing.T) {
 	rec, tp := recorder()
-	observe := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
+	hook := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
 	req, _ := http.NewRequest("GET", "http://payments.example.com/v1", nil)
-	_, done := observe(context.Background(), req, 1)
+	_, done := hook(context.Background(), req, 1)
 	done(nil, errors.New("dial tcp 10.0.0.7: refused, token=sekret"))
 	spans := clientSpans(rec)
 	if len(spans) != 1 || spans[0].Status().Code != codes.Error || strings.Contains(spans[0].Status().Description, "sekret") {
@@ -543,13 +544,13 @@ func TestAnAttemptThatFailedIsRecordedWithTheTypeOfItsErrorAndNotItsText(t *test
 }
 
 func TestANoOpProviderRecordsNoClientSpanAndLeavesTheTraceOfTheCall(t *testing.T) {
-	observe := otelbites.HTTPClient(otelbites.Config{TracerProvider: noop.NewTracerProvider()})
-	tr, _ := bites.ParseTraceparent(traceparent)
-	ctx := bites.ContextWithTrace(context.Background(), tr)
+	hook := otelbites.HTTPClient(otelbites.Config{TracerProvider: noop.NewTracerProvider()})
+	tr, _ := observe.ParseTraceparent(traceparent)
+	ctx := observe.ContextWithTrace(context.Background(), tr)
 	req, _ := http.NewRequest("GET", "http://payments.example.com/", nil)
-	actx, done := observe(ctx, req, 1)
+	actx, done := hook(ctx, req, 1)
 	done(&http.Response{StatusCode: 200}, nil)
-	if got, _ := bites.TraceFrom(actx); got != tr {
+	if got, _ := observe.TraceFrom(actx); got != tr {
 		t.Errorf("trace %+v, want the call's own %+v", got, tr)
 	}
 }
@@ -557,11 +558,11 @@ func TestANoOpProviderRecordsNoClientSpanAndLeavesTheTraceOfTheCall(t *testing.T
 func TestASamplerThatDropsAClientSpanStillSendsItsIDUnsampled(t *testing.T) {
 	rec := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec), sdktrace.WithSampler(sdktrace.NeverSample()))
-	observe := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
+	hook := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
 	req, _ := http.NewRequest("GET", "http://payments.example.com/", nil)
-	actx, done := observe(context.Background(), req, 1)
+	actx, done := hook(context.Background(), req, 1)
 	done(&http.Response{StatusCode: 200}, nil)
-	tr, ok := bites.TraceFrom(actx)
+	tr, ok := observe.TraceFrom(actx)
 	if !ok || tr.Sampled() || len(rec.Ended()) != 0 {
 		t.Errorf("trace %+v ok %v, %d spans recorded", tr, ok, len(rec.Ended()))
 	}

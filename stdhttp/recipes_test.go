@@ -25,6 +25,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/internal/servehook"
+	"github.com/nevindra/bites/middleware"
 	"github.com/nevindra/bites/stdhttp"
 )
 
@@ -180,8 +181,8 @@ func TestAnAppServedByANetHTTPServerWithTLSAndHTTP2AnswersOverHTTP2ButSeesScheme
 		scheme, link = req.Scheme(), req.PublicURL("/users/8")
 		return next.Call(ctx), nil
 	}))
-	app.Use(bites.SecurityHeaders())
-	app.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
+	app.Use(middleware.SecurityHeaders())
+	app.Use(middleware.CSRF(middleware.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 	app.Public().Get("/users/{id}", getUser)
 	type msg struct{ Text string }
 	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[msg]) (bites.Inbox[msg], error) {
@@ -232,7 +233,7 @@ func TestAnAppServedByANetHTTPServerWithTLSAndHTTP2AnswersOverHTTP2ButSeesScheme
 
 func TestHSTSSetByTheNetHTTPWrapperReachesTheClientBesideTheAppsHeaders(t *testing.T) {
 	app := quietApp()
-	app.Use(bites.SecurityHeaders())
+	app.Use(middleware.SecurityHeaders())
 	app.Public().Get("/users/{id}", getUser)
 	h := stdhttp.Handler(app)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

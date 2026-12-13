@@ -10,6 +10,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/observe"
 )
 
 // The rows of the refusal table of ADR 0007 for a route and its scope: the handler, the method and
@@ -145,13 +146,13 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			func() { hereFirst(); a.Public().Static("/s", bites.Static{FS: fstest.MapFS{}}) }()
 			func() { here(); a.Public().Static("/s", bites.Static{FS: fstest.MapFS{}}) }()
 		}, `pattern "GET /s/{path...}" (registered at refusal_route_test.go:%[1]d) conflicts with pattern "GET /s/{path...}" (registered at refusal_route_test.go:%[2]d): they match the same requests`, true},
-		{"ServeMetrics with a nil Metrics", func(a *bites.App) { here(); a.Public().ServeMetrics("/metrics", nil) },
+		{"ServeMetrics with a nil Metrics", func(a *bites.App) { here(); observe.ServeMetrics(a.Public(), "/metrics", nil) },
 			"ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to Options.Observers", false},
-		{"ServeMetrics at a path with no slash", func(a *bites.App) { here(); a.Public().ServeMetrics("metrics", bites.NewMetrics()) },
+		{"ServeMetrics at a path with no slash", func(a *bites.App) { here(); observe.ServeMetrics(a.Public(), "metrics", observe.NewMetrics()) },
 			"ServeMetrics metrics: the path must start with a slash and have no wildcard, query or fragment", false},
 		{"ServeMetrics at a path a route already has", func(a *bites.App) {
 			a.Public().Get(atFirst("/metrics"), ok[Empty])
-			a.Public().ServeMetrics(at("/metrics"), bites.NewMetrics())
+			observe.ServeMetrics(a.Public(), at("/metrics"), observe.NewMetrics())
 		},
 			`pattern "GET /metrics" (registered at refusal_route_test.go:%[1]d) conflicts with pattern "GET /metrics" (registered at refusal_route_test.go:%[2]d): they match the same requests`, true},
 		{"an option that describes an operation, given to the API document's route, is refused", func(a *bites.App) {

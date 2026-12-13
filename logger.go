@@ -10,7 +10,7 @@ import (
 // Logger returns the app's logger (the one Options.Logger gave, else slog.Default() as it was when
 // the app was made) with the attributes of the request ctx belongs to: request_id when a
 // middleware gave the request an id, method, and route, the pattern that matched, when one did.
-// request_id and method are the names of the access log (AccessLog), so a line a handler writes
+// request_id and method are the names of the access log (observe.AccessLog), so a line a handler writes
 // and the access line of the same request are joined on request_id.
 //
 // On a Service's life (the ctx its Start receives, and what it derives) it returns the app's logger
@@ -47,7 +47,7 @@ func Logger(ctx context.Context) *slog.Logger {
 	return lg.With(args...)
 }
 
-// AddLogAttrs adds attributes to the access log line of the request ctx belongs to (AccessLog,
+// AddLogAttrs adds attributes to the access log line of the request ctx belongs to (observe.AccessLog,
 // ADR 0032), the way a Provider or a middleware does with Request.AddLogAttrs (ADR 0023). A handler
 // has only its ctx, so it is how a handler says what the line should carry, such as the id of what
 // it changed:

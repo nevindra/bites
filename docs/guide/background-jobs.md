@@ -4,7 +4,7 @@
 
 **Reference:** [`pg/jobs`](../reference/pgjobs.md) · **Design:** [Background work](../design/background-work.md)
 
-`bites.Every` and `bites.Cron` run a function on a schedule, see [Deploying](./deploying.md#periodic-work-and-a-background-worker). They keep nothing, so a run that fails or an instance that dies loses the work.
+`job.Every` and `job.Cron` run a function on a schedule, see [Deploying](./deploying.md#periodic-work-and-a-background-worker). They keep nothing, so a run that fails or an instance that dies loses the work.
 
 A job is the other case. It is a piece of work with its own arguments that must happen once the request that asked for it has committed, even when the instance that took it dies. `github.com/nevindra/bites/modules/pg/jobs` keeps jobs in a table of the database the application already has. It is a module of its own, so an application that does not use it neither downloads nor links it.
 

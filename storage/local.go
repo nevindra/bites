@@ -43,7 +43,7 @@ type LocalOptions struct {
 	//		return signer.SignURL(f.put, PutIn{Key: key, Size: size}, exp)
 	//	},
 	//
-	// The routes are the application's, each behind bites.SignedURL(signer) and each stating its
+	// The routes are the application's, each behind seal.SignedURL(signer) and each stating its
 	// policy: a GET that returns storage.Serve, and a PUT whose Body is a bites.BodyReader and that
 	// calls Put with the signed size. GetLink gets the Attachment name of GetURL, "" for none, for
 	// the GET route to set File.Attachment from. A Local with neither answers PresignGet and

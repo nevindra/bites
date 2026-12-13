@@ -55,7 +55,7 @@ type routeConfig struct {
 	typedErrors      []typedError   // ErrorStatus: the error statuses with the type of their members, for the API document
 	mediaType        string         // MediaType: the media type of a Bytes, File or Stream answer, for the API document
 	sendsHeaders     []sentHeader   // SendsHeader: the headers a success answer carries, for the API document
-	signer           *Signer        // SignedURL: the Signer that checks the route's URL (ADR 0101)
+	signer           any            // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
 	signerOptional   bool           // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
 	policies         []policyEntry  // Policy, outermost scope first: each must allow (ADR 0102)
 	public           string         // where the innermost Public was given; "" when none was (ADR 0102)
@@ -213,7 +213,7 @@ type RouteInfo struct {
 	// Static is true for a route made with Static.
 	Static bool
 	// Builtin names the route when the app registered it for itself: BuiltinOpenAPI for the API
-	// document OpenAPI serves and BuiltinMetrics for the page ServeMetrics serves; it is "" for every
+	// document OpenAPI serves and observe.BuiltinMetrics for the page observe.ServeMetrics serves; it is "" for every
 	// route the application wrote. Method is "GET" and Pattern the path given, and there is no
 	// OperationID. A function that refuses what it does not know refuses these too, so a guard
 	// exempts them by name or the app does not start.
@@ -224,7 +224,6 @@ type RouteInfo struct {
 // misspelling does not compile.
 const (
 	BuiltinOpenAPI = "openapi" // the API document OpenAPI serves
-	BuiltinMetrics = "metrics" // the page ServeMetrics serves
 )
 
 // eachHook is one UseEach and the line that gave it.

@@ -17,6 +17,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/observe"
 	"github.com/nevindra/bites/stdhttp"
 )
 
@@ -335,7 +336,7 @@ func TestRoutesListsEveryRouteInTheOrderItWasRegisteredAsUseEachSeesIt(t *testin
 		app = a
 		a.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) { seen = append(seen, r); return nil, nil })
 		a.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
-		a.Public().ServeMetrics("/metrics", bites.NewMetrics())
+		observe.ServeMetrics(a.Public(), "/metrics", observe.NewMetrics())
 		a.Public().Get("/ping", ok[Empty], bites.OperationID("ping"))
 		api := a.Public().Group("/api")
 		api.Get("/users", ok[Empty], bites.Tag("api"), bites.Tag("users"))
@@ -353,7 +354,7 @@ func TestRoutesListsEveryRouteInTheOrderItWasRegisteredAsUseEachSeesIt(t *testin
 			t.Errorf("route %d is %q, want %q", i, g, w)
 		}
 	}
-	if got[0].Builtin != bites.BuiltinOpenAPI || got[1].Builtin != bites.BuiltinMetrics || got[2].Builtin != "" {
+	if got[0].Builtin != bites.BuiltinOpenAPI || got[1].Builtin != observe.BuiltinMetrics || got[2].Builtin != "" {
 		t.Errorf("Builtin of the first three: %q %q %q", got[0].Builtin, got[1].Builtin, got[2].Builtin)
 	}
 	if got[2].OperationID != "ping" || !slices.Equal(got[3].Tags, []string{"api", "users"}) || !got[4].WebSocket || got[4].OperationID != "getRoomsById" || !got[5].Static {

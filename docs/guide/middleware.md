@@ -219,7 +219,7 @@ Every route is passed to the function:
 
 - A typed route. A [mounted `net/http` handler](./mounting-net-http.md) is one, with an empty operation ID because it is not documented, so key those on `Method` and `Pattern`.
 - A WebSocket route and a Static route.
-- The two routes the app registers for itself: the API document from `OpenAPI` and the page from `ServeMetrics`, with `Builtin` set.
+- The two routes the app registers for itself: the API document from `OpenAPI` and the page from `observe.ServeMetrics`, with `Builtin` set.
 
 A built-in route is guarded like any other. A guard that checks a session answers 401 for `/openapi.json` unless it returns nil for `r.Builtin == "openapi"`. A function that refuses what it does not know stops the program at start with `OpenAPI /openapi.json: the function given to UseEach ... refused the route`, which is the loud answer you want. The docs UI of the `docsui` module is an ordinary typed route.
 

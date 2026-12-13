@@ -162,12 +162,13 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/middleware"
 	"github.com/nevindra/bites/stdhttp"
 )
 
 func main() {
 	app := bites.New()
-	app.Use(bites.SecurityHeaders())
+	app.Use(middleware.SecurityHeaders())
 	app.Public().Get("/ping", func(ctx context.Context, _ struct{}) (bites.Text, error) {
 		return bites.Text{Body: "pong"}, nil
 	})
@@ -352,18 +353,18 @@ A Component's `Run` or `Close` must not wait for the drain it is part of. A `bit
 
 ### Periodic work and a background worker
 
-[`bites.Every`](../reference/app.md#every) calls a function once per interval for the life of the app. [`bites.Worker`](../reference/app.md#worker) runs a function on its own goroutine until the app stops. Both return a [`Task`](../reference/app.md#task) for `app.Manage`.
+[`job.Every`](../reference/app.md#jobevery) calls a function once per interval for the life of the app. [`job.Worker`](../reference/app.md#jobworker) runs a function on its own goroutine until the app stops. Both return a [`Task`](../reference/app.md#jobtask) for `app.Manage`.
 
 <!-- compiles: decls -->
 ```go
 func registerBackground(app *bites.App, db *Rows, outbox chan string) {
-	app.Manage(bites.Every("purge-deleted", time.Hour, func(ctx context.Context) error {
+	app.Manage(job.Every("purge-deleted", time.Hour, func(ctx context.Context) error {
 		return db.PurgeDeletedBefore(ctx, bites.Now(ctx).AddDate(0, 0, -30))
 	}))
-	app.Manage(bites.Every("meeting-check", time.Minute, func(ctx context.Context) error {
+	app.Manage(job.Every("meeting-check", time.Minute, func(ctx context.Context) error {
 		return db.NotifyStarting(ctx, bites.Now(ctx))
 	}))
-	app.Manage(bites.Worker("mailer", func(ctx context.Context) error {
+	app.Manage(job.Worker("mailer", func(ctx context.Context) error {
 		for {
 			select {
 			case <-ctx.Done():
@@ -383,13 +384,13 @@ func (*Rows) NotifyStarting(context.Context, time.Time) error     { return nil }
 Use `Every` for a sweep of expired rows, a purge of rows deleted more than 30 days ago, or a check each minute for meetings that start. Use `Worker` for a loop of your own, such as a consumer of a channel.
 
 - **The first call of `Every` is one interval after the app started serving, not at start.** A start never waits for the work, and a deploy of many instances does not run every sweep at once.
-- **To run right after the start** (warm a cache, reconcile what a crash left behind), give `bites.EveryOptions{AtStart: true}` as the last argument. That call runs on the Task's goroutine, so the start does not wait for it, and the stop cancels it like any other call.
+- **To run right after the start** (warm a cache, reconcile what a crash left behind), give `job.EveryOptions{AtStart: true}` as the last argument. That call runs on the Task's goroutine, so the start does not wait for it, and the stop cancels it like any other call.
 - **Calls are serial.** A run longer than the interval delays the next and never overlaps it. The ticks it missed are dropped, not run in a burst, and the log says at Warn how many (`bites: job took longer than its interval`).
 - **With several instances each runs the job.** Make it safe to run twice: a `DELETE` of old rows is, a mail is not. Guard a mail with a row lock or a claim in the database.
 - **An error from the function is logged at Warn and the loop goes on.** A panic is recovered, logged at Error, and the loop goes on.
 - **A `Worker` that returns before the app stops**, with an error or nil, or panics, is logged at Error with its name and is not restarted. Loop inside it when it must survive.
 - **`ctx` is the Task's life.** `bites.Now(ctx)` and `bites.Logger(ctx)` read the app's clock and logger. The stop cancels `ctx` and waits for a call in progress, so pass it to the database call. A call that ignores it is abandoned and logged when the grace ends.
-- **There is no jitter option.** For a schedule at a time of day, use [`bites.Cron`](#a-schedule-at-a-time-of-day).
+- **There is no jitter option.** For a schedule at a time of day, use [`job.Cron`](#a-schedule-at-a-time-of-day).
 
 ### Roles of a generated application
 
@@ -410,15 +411,15 @@ Put the role in the container's command, not in the image, so one image is both:
 
 ### A schedule at a time of day
 
-[`bites.Cron`](../reference/app.md#cron) calls a function at the times of a cron expression, read in the time zone the spec starts with, on every instance that registers it. Use it for a report at 02:30, a digest on weekdays at nine, a purge every night. Use `Every` for an interval.
+[`job.Cron`](../reference/app.md#jobcron) calls a function at the times of a cron expression, read in the time zone the spec starts with, on every instance that registers it. Use it for a report at 02:30, a digest on weekdays at nine, a purge every night. Use `Every` for an interval.
 
 <!-- compiles: decls -->
 ```go
 func registerSchedules(app *bites.App) {
-	app.Manage(bites.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
-		return buildReport(ctx, bites.ScheduledAt(ctx))
+	app.Manage(job.Cron("daily-report", "CRON_TZ=Asia/Jakarta 30 2 * * *", func(ctx context.Context) error {
+		return buildReport(ctx, job.ScheduledAt(ctx))
 	}))
-	app.Manage(bites.Cron("digest", "CRON_TZ=Asia/Jakarta 0 9 * * mon-fri", func(ctx context.Context) error {
+	app.Manage(job.Cron("digest", "CRON_TZ=Asia/Jakarta 0 9 * * mon-fri", func(ctx context.Context) error {
 		return sendDigest(ctx)
 	}))
 }
@@ -442,7 +443,7 @@ func sendDigest(context.Context) error             { return nil }
 - **An error is logged at Warn and a panic at Error**, and the schedule goes on.
 - **It runs on every instance that registers it, and there is no lock.** Three instances run the job three times each time, and an instance that is down misses it. That is right for what each instance does for itself (a sweep of what is expired, a cache refreshed in memory).
 - **A schedule that must run once across instances** is a [`Kind.Cron`](../reference/pgjobs.md#pgjobskindcron) of `pg/jobs`. It enqueues one job for each time, a worker claims it under a lease, and a failed run is retried.
-- **A job that runs on several instances is made safe to run twice.** Key the write on `bites.ScheduledAt(ctx)`, the time the run was due (an `INSERT ... ON CONFLICT DO NOTHING` of it, or a row lock). It is the same value on every instance and on a retry, whatever the clock says.
+- **A job that runs on several instances is made safe to run twice.** Key the write on `job.ScheduledAt(ctx)`, the time the run was due (an `INSERT ... ON CONFLICT DO NOTHING` of it, or a row lock). It is the same value on every instance and on a retry, whatever the clock says.
 - **Test it with `bitetest.Clock`.** Start the app with `bitetest.New`, advance the clock to the time and wait for the job. `bitetest.NewClock` reads 2026-01-01 00:00 UTC, and a job set for a later time is reached by `Advance`.
 
 ## Health, readiness and the shutdown delay

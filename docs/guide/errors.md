@@ -328,7 +328,7 @@ A panic at Registration is different. It is a [`RegistrationError`](../reference
 
 Once a middleware gives the request an ID, every error answer carries it as the last member, `request_id`. That includes answers the framework writes before your handler: a 404, a 405, a 400 and the 500 after a panic.
 
-[`RequestID`](../reference/middleware.md#requestid) is the middleware that sets it and echoes it in a response header. A middleware of your own calls [`Request.SetRequestID`](../reference/middleware.md#requestsetrequestid). See [First-party middleware](./first-party-middleware.md).
+[`RequestID`](../reference/middleware.md#middlewarerequestid) is the middleware that sets it and echoes it in a response header. A middleware of your own calls [`Request.SetRequestID`](../reference/middleware.md#requestsetrequestid). See [First-party middleware](./first-party-middleware.md).
 
 ```http
 GET /search?page=0 HTTP/1.1

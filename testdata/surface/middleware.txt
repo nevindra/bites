@@ -1,0 +1,37 @@
+const DefaultCSP
+const DefaultPermissionsPolicy
+field CORSOptions.AllowOrigin func(origin string) bool
+field CORSOptions.Credentials bool
+field CORSOptions.ExposeHeaders []string
+field CORSOptions.Headers []string
+field CORSOptions.MaxAge time.Duration
+field CORSOptions.Methods []string
+field CORSOptions.Origins []string
+field CORSOptions.Paths []string
+field CSRFOptions.Cookie string
+field CSRFOptions.Header string
+field CSRFOptions.NotSecure bool
+field CSRFOptions.Origins []string
+field RequestIDOptions.Generate func() string
+field RequestIDOptions.Header string
+field RequestIDOptions.IgnoreIncoming bool
+field SecurityHeadersOptions.CSP string
+field SecurityHeadersOptions.CrossOriginEmbedderPolicy string
+field SecurityHeadersOptions.CrossOriginOpenerPolicy string
+field SecurityHeadersOptions.CrossOriginResourcePolicy string
+field SecurityHeadersOptions.HSTSIncludeSubdomains bool
+field SecurityHeadersOptions.HSTSMaxAge time.Duration
+field SecurityHeadersOptions.HSTSPreload bool
+field SecurityHeadersOptions.NoHSTS bool
+field SecurityHeadersOptions.NoPermissionsPolicy bool
+field SecurityHeadersOptions.PermissionsPolicy string
+field SecurityHeadersOptions.ReferrerPolicy string
+func CORS(o CORSOptions) bites.Middleware
+func CSRF(o CSRFOptions) bites.Middleware
+func RequestID(opts ...RequestIDOptions) bites.Middleware
+func RequestIDFrom(ctx context.Context) string
+func SecurityHeaders(opts ...SecurityHeadersOptions) bites.Middleware
+type CORSOptions struct
+type CSRFOptions struct
+type RequestIDOptions struct
+type SecurityHeadersOptions struct

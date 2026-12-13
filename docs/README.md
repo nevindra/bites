@@ -74,7 +74,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | Topic | Reference | Design |
 |---|---|---|
 | [Middleware](./guide/middleware.md) | [Middleware](./reference/middleware.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
-| [CORS, request IDs, access logs and timeouts](./guide/first-party-middleware.md) | [First-party middleware](./reference/middleware.md), [`AccessLog`](./reference/observability.md#accesslog) | [Middleware and Providers](./design/middleware-and-providers.md), [Observability](./design/observability.md) |
+| [CORS, request IDs, access logs and timeouts](./guide/first-party-middleware.md) | [First-party middleware](./reference/middleware.md), [`AccessLog`](./reference/observability.md#observeaccesslog) | [Middleware and Providers](./design/middleware-and-providers.md), [Observability](./design/observability.md) |
 | [Idempotency keys](./guide/idempotency.md) | [Idempotency](./reference/idempotency.md), [`pg/idempotency`](./reference/pgidempotency.md), [`redis/idempotency`](./reference/redisidempotency.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
 | [Providers](./guide/providers.md) | [Providers](./reference/providers.md) | [Middleware and Providers](./design/middleware-and-providers.md) |
 | [Policies](./guide/policies.md) | [Policies](./reference/policies.md) | [Security](./design/security.md) |

@@ -1,6 +1,6 @@
 # sqlite/session
 
-**The module that keeps sessions in a SQLite file as a `bites.OwnerSessionStore`, the counterpart of [`pg/session`](./pgsession.md) on [`sqlite`](./sqlite.md): a session can be ended at once and every session of one User with `RevokeOwner`, with the session id stored only as its SHA-256 and expired rows swept.**
+**The module that keeps sessions in a SQLite file as a `session.OwnerSessionStore`, the counterpart of [`pg/session`](./pgsession.md) on [`sqlite`](./sqlite.md): a session can be ended at once and every session of one User with `RevokeOwner`, with the session id stored only as its SHA-256 and expired rows swept.**
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
@@ -10,7 +10,7 @@
 db := sqlite.Open(cfg.DatabasePath, sqlite.Options{})
 store := session.New(db)
 app.Manage(db, store) // the pool makes the table at start; the store checks it and sweeps it
-logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
 The table, as version 1 of `Migrations` makes it:
@@ -73,7 +73,7 @@ type Options struct {
 }
 ```
 
-`SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each sweep that deleted rows (Info); `slog.Default()` when nil. A failed sweep is logged at Warn by `bites.Every`, with the app's logger. There is no `Table`, unlike `pg/session.Options`: the table is always `bites_sessions`, so two `Sessions` types given one Store share it, and `Sessions.RevokeOwner` of one ends that owner's sessions of both. The database is not an option: it is the first argument of `New` and `NewWith`, and `Sweep` and the schema check always run on it, as does every other call of the Store itself; a call that must run on a transaction is made on [`Store.On(tx)`](#sqlitesessionstoreon).
+`SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each sweep that deleted rows (Info); `slog.Default()` when nil. A failed sweep is logged at Warn by `job.Every`, with the app's logger. There is no `Table`, unlike `pg/session.Options`: the table is always `bites_sessions`, so two `Sessions` types given one Store share it, and `Sessions.RevokeOwner` of one ends that owner's sessions of both. The database is not an option: it is the first argument of `New` and `NewWith`, and `Sweep` and the schema check always run on it, as does every other call of the Store itself; a call that must run on a transaction is made on [`Store.On(tx)`](#sqlitesessionstoreon).
 
 ### `sqlite/session.Store`
 
@@ -81,7 +81,7 @@ type Options struct {
 type Store struct { /* unexported */ }
 ```
 
-Store implements `bites.OwnerSessionStore` over SQLite. Make one with `New`; the zero value is not usable. It is safe for concurrent use. An error is returned wrapped, `sqlite/session: <operation>: <sqlite error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500. A write waits for another writer up to the pool's busy timeout, then fails with `sqlite.ErrContention`.
+Store implements `session.OwnerSessionStore` over SQLite. Make one with `New`; the zero value is not usable. It is safe for concurrent use. An error is returned wrapped, `sqlite/session: <operation>: <sqlite error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500. A write waits for another writer up to the pool's busy timeout, then fails with `sqlite.ErrContention`.
 
 ### `sqlite/session.Store.Migrations`
 
@@ -137,7 +137,7 @@ SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id`
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 ```
 
-Renew keeps `data` for `id` until `expires` under `owner`, as `SaveOwned` does (an empty owner is `Save`'s NULL), only when `old` has a row that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one `INSERT ... SELECT ... WHERE EXISTS` in one write transaction, which holds the database's write lock. A `Delete` or `DeleteOwner` of `old` that committed first is seen and nothing is written; one after it finds `id` under the owner. `expires` is stored to the millisecond, truncated. It makes the Store a [`bites.RenewSessionStore`](./security.md#renewsessionstore), so the framework's `Set` from a loaded session is the `Renew` and the `Delete` of the old id, with no `Load` of it after the save.
+Renew keeps `data` for `id` until `expires` under `owner`, as `SaveOwned` does (an empty owner is `Save`'s NULL), only when `old` has a row that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one `INSERT ... SELECT ... WHERE EXISTS` in one write transaction, which holds the database's write lock. A `Delete` or `DeleteOwner` of `old` that committed first is seen and nothing is written; one after it finds `id` under the owner. `expires` is stored to the millisecond, truncated. It makes the Store a [`session.RenewSessionStore`](./security.md#sessionrenewsessionstore), so the framework's `Set` from a loaded session is the `Renew` and the `Delete` of the old id, with no `Load` of it after the save.
 
 ### `sqlite/session.Store.Touch`
 
@@ -145,7 +145,7 @@ Renew keeps `data` for `id` until `expires` under `owner`, as `SaveOwned` does (
 func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, error)
 ```
 
-Touch moves the expiry of `id` to `expires` and changes nothing else, owner and data included. It is an `UPDATE` of the live row and never an insert, so a session that was deleted, swept or has expired on the application's clock stays gone and Touch returns false: the framework calls it to slide a session ([`RefreshAfter`](./security.md#sessionoptions)), so a slide that races `Sessions.RevokeOwner` cannot bring the session back.
+Touch moves the expiry of `id` to `expires` and changes nothing else, owner and data included. It is an `UPDATE` of the live row and never an insert, so a session that was deleted, swept or has expired on the application's clock stays gone and Touch returns false: the framework calls it to slide a session ([`RefreshAfter`](./security.md#sessionsessionoptions)), so a slide that races `Sessions.RevokeOwner` cannot bring the session back.
 
 ### `sqlite/session.Store.Delete`
 
@@ -189,7 +189,7 @@ SQLite has one writer, which Postgres does not make a trap of: a read-write `sql
 type Bound struct { /* unexported */ }
 ```
 
-Bound is a Store bound to one `sqlite.DB`, made by [`Store.On`](#sqlitesessionstoreon). It has `Load`, `Save`, `SaveOwned`, `Renew`, `Touch`, `Delete` and `DeleteOwner` with the signatures and the behaviour of the Store's, on the bound DB, and implements `bites.OwnerSessionStore`; it has no `Sweep`, `Run`, `Check` or `Migrations`, which are the Store's and always run on the pool. Its zero value is not usable.
+Bound is a Store bound to one `sqlite.DB`, made by [`Store.On`](#sqlitesessionstoreon). It has `Load`, `Save`, `SaveOwned`, `Renew`, `Touch`, `Delete` and `DeleteOwner` with the signatures and the behaviour of the Store's, on the bound DB, and implements `session.OwnerSessionStore`; it has no `Sweep`, `Run`, `Check` or `Migrations`, which are the Store's and always run on the pool. Its zero value is not usable.
 
 ### `sqlite/session.Store.Sweep`
 
@@ -205,7 +205,7 @@ Sweep deletes the rows whose `expires` has passed on `bites.Now(ctx)` (`Run`'s c
 func (s *Store) Run(ctx context.Context) error
 ```
 
-Run deletes expired rows every `SweepEvery` until `ctx` ends and returns once a sweep in progress has ended, nil when `ctx` ended: it makes the Store a `bites.Runner`, which `app.Manage` runs on its own goroutine for the life of the app. It is built on [`bites.Every`](./app.md#every) named `sqlitesession/bites_sessions`, so the first sweep is after one `SweepEvery`, not at start, and it runs on the app's clock (`bitetest.Clock` in a test). A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. A second `Run` on a Store that has run returns the error `sqlite/session: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once`. Give a file one Store: a second Store given to the same app is refused by `app.Manage`, which panics with `"sqlitesession/bites_sessions" is given twice`, since both have that name, and two processes on one file sweep the same rows in turn, which is harmless and wasteful.
+Run deletes expired rows every `SweepEvery` until `ctx` ends and returns once a sweep in progress has ended, nil when `ctx` ended: it makes the Store a `bites.Runner`, which `app.Manage` runs on its own goroutine for the life of the app. It is built on [`job.Every`](./app.md#jobevery) named `sqlitesession/bites_sessions`, so the first sweep is after one `SweepEvery`, not at start, and it runs on the app's clock (`bitetest.Clock` in a test). A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. A second `Run` on a Store that has run returns the error `sqlite/session: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once`. Give a file one Store: a second Store given to the same app is refused by `app.Manage`, which panics with `"sqlitesession/bites_sessions" is given twice`, since both have that name, and two processes on one file sweep the same rows in turn, which is harmless and wasteful.
 
 ### `sqlite/session.Bound.Renew`
 

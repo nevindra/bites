@@ -171,7 +171,14 @@ func infoOf(m Middleware) MiddlewareInfo {
 	}
 	if x, ok := m.(mwhook.Declarer); ok {
 		fp := x.FirstParty()
-		d.why, d.methods, d.onRoute = fp.Why, fp.Methods, fp.OnRoute
+		d.why, d.methods, d.onRoute, d.fix = fp.Why, fp.Methods, fp.OnRoute, fp.Fix
+		d.writesOnly = d.writesOnly || fp.WritesOnly
+		if fp.Room != 0 {
+			d.room = fp.Room
+		}
+		if bind := fp.Bind; bind != nil {
+			d.bind = func(a *App) error { return bind(a) }
+		}
 	}
 	return d
 }

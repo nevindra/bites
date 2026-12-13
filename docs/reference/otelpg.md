@@ -8,7 +8,7 @@
 
 ```go
 cfg := otelpg.Config{TracerProvider: tp}
-app := bites.New(bites.Options{Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()}})
+app := bites.New(bites.Options{Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), observe.AccessLog()}})
 pool := pg.Open(url, pg.Options{Observers: []pg.Observer{otelpg.Statements(cfg)}})
 queue := jobs.NewWith(pool, jobs.Options{Observers: []jobs.Observer{otelpg.Jobs(cfg)}})
 ```
@@ -31,7 +31,7 @@ Allocations a statement inside a span: 5 with the no-op provider, 5 with the SDK
 func Jobs(cfg Config) jobs.Observer
 ```
 
-Jobs returns the [`pg/jobs.Observer`](./pgjobs.md#pgjobsobserver) that records a span of kind consumer for each attempt of a job. Give it to `pg/jobs.Options.Observers`. A job enqueued inside a span (`Record.Trace`, read from `bites.TraceFrom` at `Enqueue`) has its attempts' spans as children of that span, each with a link to it, the creation context of the OpenTelemetry messaging conventions; a job enqueued outside any span is the root of a trace of its own. The context `Start` returns holds the span, so the handler's statements are its children, and [`bites.TraceFrom`](./observability.md#tracefrom) in the handler names it. With a no-op provider no span is made and the attempt keeps the trace `pg/jobs` gave it.
+Jobs returns the [`pg/jobs.Observer`](./pgjobs.md#pgjobsobserver) that records a span of kind consumer for each attempt of a job. Give it to `pg/jobs.Options.Observers`. A job enqueued inside a span (`Record.Trace`, read from `observe.TraceFrom` at `Enqueue`) has its attempts' spans as children of that span, each with a link to it, the creation context of the OpenTelemetry messaging conventions; a job enqueued outside any span is the root of a trace of its own. The context `Start` returns holds the span, so the handler's statements are its children, and [`observe.TraceFrom`](./observability.md#observetracefrom) in the handler names it. With a no-op provider no span is made and the attempt keeps the trace `pg/jobs` gave it.
 
 The span is named `job <kind>`, with `messaging.system` `pg/jobs`, `messaging.operation.type` and `messaging.operation.name` `process`, `messaging.destination.name` the queue, `messaging.message.id` the job's id, `bites.job.kind`, `bites.job.attempt`, `bites.job.max_attempts`, and at the end `bites.job.state` and, for an attempt that left the job available, `bites.job.next`. A panic is status Error with `error.type` `panic`; a returned error is status Error with `error.type` the SQLSTATE of a Postgres error in its chain, `timeout`, `canceled` or `_OTHER`, and a description that names `Queue.Get` and the job's id, where its text is kept: the text is not on the span. A snooze (`bites.job.snoozed`), a release at shutdown (`bites.job.released`) and a job no longer this worker's when the attempt ended (`bites.job.lost` and an event `lost`) are not errors.
 

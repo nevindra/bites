@@ -9,6 +9,8 @@ import (
 	"github.com/nevindra/bites/docsui"
 	"github.com/nevindra/bites/jwt"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/middleware"
+	"github.com/nevindra/bites/observe"
 )
 
 // Settings is what the catalog reads from its environment, once, in main.
@@ -123,10 +125,10 @@ func mapErr(err error) error {
 
 // newApp registers every route; main and the tests both call it.
 func newApp(s Settings, store Store) *bites.App {
-	app := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog()}})
+	app := bites.New(bites.Options{Observers: []bites.Observer{observe.AccessLog()}})
 	app.Use(
-		bites.RequestID(),
-		bites.CORS(bites.CORSOptions{
+		middleware.RequestID(),
+		middleware.CORS(middleware.CORSOptions{
 			Origins: s.Origins,
 			Methods: []string{"GET", "POST", "PUT", "DELETE"},
 			Headers: []string{"Content-Type", "Authorization"},

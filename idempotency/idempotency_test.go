@@ -14,6 +14,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/idempotency"
+	"github.com/nevindra/bites/observe"
 )
 
 type payIn struct {
@@ -422,7 +423,7 @@ func TestARetryIsLoggedAsReplayedInTheAccessLog(t *testing.T) {
 	p := &payments{}
 	srv, logs := startLogged(t, func(app *bites.App) {
 		app.Public().Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
-	}, func(o *bites.Options) { o.Observers = append(o.Observers, bites.AccessLog()) })
+	}, func(o *bites.Options) { o.Observers = append(o.Observers, observe.AccessLog()) })
 	srv.Do(pay("k", `{"amount":1}`))
 	srv.Do(pay("k", `{"amount":1}`))
 	srv.WaitEnded()

@@ -55,7 +55,7 @@ func Key() bites.Key
 Key is a fixed key for a test's sessions, signer and sealer: the same 32 bytes on every call and in every process, so a cookie or a signed link made by one test is read by another App given the same Key, and never the zero key `bites` refuses. It is a test's key: an application that gave it to a production App would sign with a key anyone can read.
 
 ```go
-sessions := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bitetest.Key()}})
+sessions := session.NewSessions[Login](app, session.SessionOptions{Keys: []bites.Key{bitetest.Key()}})
 ```
 
 ## The client
@@ -287,7 +287,7 @@ Cookie is a cookie a Client keeps. `Domain` is the host that set it, or its `Dom
 ### `bitetest.ActingAs`
 
 ```go
-func ActingAs[T any](c *Client, sessions *bites.Sessions[T], value T) *Client
+func ActingAs[T any](c *Client, sessions *session.Sessions[T], value T) *Client
 ```
 
 ActingAs returns a Client that is signed in as `value`, with no sign-in request. It makes the cookie a sign-in handler's `Set` of `value` on `sessions` makes, so the cookie is sealed with the app's keys and a `SessionStore` holds a real row; the app then opens it with the Providers `NewSessions` registered, and every Provider, Policy and middleware runs on it. A route whose Policy refuses that user answers 403, and one that needs a user the Provider cannot find answers as it does for a deleted one. It skips the sign-in and nothing after it.
@@ -876,7 +876,7 @@ AfterFunc schedules `f` to run once `d` has passed on this clock, that is during
 func (c *Clock) Advance(d time.Duration)
 ```
 
-Advance moves the clock forward by `d` and runs every function that falls due, earliest first, each with `Now` reading its own time, before it returns. A function may set new timers, which also run if they fall due within `d`. A job of `bites.Every` or `bites.Cron` runs on a goroutine of its own, started by its timer, so it may still be running when `Advance` returns: call [`Settle`](#bitetestclocksettle) to wait for it.
+Advance moves the clock forward by `d` and runs every function that falls due, earliest first, each with `Now` reading its own time, before it returns. A function may set new timers, which also run if they fall due within `d`. A job of `job.Every` or `job.Cron` runs on a goroutine of its own, started by its timer, so it may still be running when `Advance` returns: call [`Settle`](#bitetestclocksettle) to wait for it.
 
 ### `bitetest.Clock.Settle`
 
@@ -884,7 +884,7 @@ Advance moves the clock forward by `d` and runs every function that falls due, e
 func (c *Clock) Settle()
 ```
 
-Settle waits until every run of a `bites.Every` or `bites.Cron` job that a timer of this clock started has returned, so a test reads what the job did without sleeping:
+Settle waits until every run of a `job.Every` or `job.Cron` job that a timer of this clock started has returned, so a test reads what the job did without sleeping:
 
 ```go
 clk.Advance(time.Hour) // the hourly sweep is due
@@ -1046,24 +1046,24 @@ TestIdempotencyStore checks an [`idempotency.Store`](./idempotency.md#idempotenc
 ### `bitetest.TestSessionStore`
 
 ```go
-func TestSessionStore(t *testing.T, newStore func(t *testing.T) bites.SessionStore)
+func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionStore)
 ```
 
-TestSessionStore checks a [`bites.SessionStore`](./security.md#sessionstore): `Load` of an id never saved, deleted or expired is not found and not an error, `Save` keeps data byte for byte (binary, empty and 1 MiB) and replaces data and expiry, `Delete` of an id with nothing is not an error, ids that differ in a character do not share a session, and concurrent saves, loads and deletes are safe. Expiry is judged on `bites.Now(ctx)`: the suite gives every call a context of an app on a `bitetest.Clock`, expiries relative to that clock, and moves it with `Advance` instead of sleeping, so a store that reads `time.Now()` or a database's clock fails. It calls `Save`, so a store written only for owned types calls `TestOwnerSessionStore` alone.
+TestSessionStore checks a [`session.SessionStore`](./security.md#sessionsessionstore): `Load` of an id never saved, deleted or expired is not found and not an error, `Save` keeps data byte for byte (binary, empty and 1 MiB) and replaces data and expiry, `Delete` of an id with nothing is not an error, ids that differ in a character do not share a session, and concurrent saves, loads and deletes are safe. Expiry is judged on `bites.Now(ctx)`: the suite gives every call a context of an app on a `bitetest.Clock`, expiries relative to that clock, and moves it with `Advance` instead of sleeping, so a store that reads `time.Now()` or a database's clock fails. It calls `Save`, so a store written only for owned types calls `TestOwnerSessionStore` alone.
 
 ### `bitetest.TestOwnerSessionStore`
 
 ```go
-func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) bites.OwnerSessionStore, suite ...OwnerSessionSuite)
+func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.OwnerSessionStore, suite ...OwnerSessionSuite)
 ```
 
-TestOwnerSessionStore checks the owner half of a [`bites.OwnerSessionStore`](./security.md#ownersessionstore): `SaveOwned` keeps data and replaces the owner an id had, an empty owner is a session that is kept and that `DeleteOwner` never finds, and `DeleteOwner` with `keep` empty, `keep` a session of the owner, `keep` a session of another owner, an unknown `keep` and an unknown owner returns the count of sessions forgotten and touches no other owner's. A store calls `TestSessionStore` as well. An owner is a User's id: one with a NUL byte is not tested. With no third argument the suite saves sessions for owners it names itself ("alice", "bob" and six more) and for an empty owner; a store whose owner column refers to a users table passes one [`OwnerSessionSuite`](#bitetestownersessionsuite). More than one fails the test with `2 OwnerSessionSuite values given: give one, with the Owner and NoEmptyOwner the store needs`.
+TestOwnerSessionStore checks the owner half of a [`session.OwnerSessionStore`](./security.md#sessionownersessionstore): `SaveOwned` keeps data and replaces the owner an id had, an empty owner is a session that is kept and that `DeleteOwner` never finds, and `DeleteOwner` with `keep` empty, `keep` a session of the owner, `keep` a session of another owner, an unknown `keep` and an unknown owner returns the count of sessions forgotten and touches no other owner's. A store calls `TestSessionStore` as well. An owner is a User's id: one with a NUL byte is not tested. With no third argument the suite saves sessions for owners it names itself ("alice", "bob" and six more) and for an empty owner; a store whose owner column refers to a users table passes one [`OwnerSessionSuite`](#bitetestownersessionsuite). More than one fails the test with `2 OwnerSessionSuite values given: give one, with the Owner and NoEmptyOwner the store needs`.
 
 ### `bitetest.OwnerSessionSuite`
 
 ```go
 type OwnerSessionSuite struct {
-	Owner        func(t *testing.T, s bites.OwnerSessionStore, name string) string
+	Owner        func(t *testing.T, s session.OwnerSessionStore, name string) string
 	NoEmptyOwner bool
 }
 ```
@@ -1076,7 +1076,7 @@ OwnerSessionSuite is what `TestOwnerSessionStore` needs when the store cannot ta
 
 ```go
 bitetest.TestOwnerSessionStore(t, newSessions, bitetest.OwnerSessionSuite{
-	Owner: func(t *testing.T, s bites.OwnerSessionStore, name string) string {
+	Owner: func(t *testing.T, s session.OwnerSessionStore, name string) string {
 		return insertUser(t, s.(*mySessions).db, name) // a users row, removed by ON DELETE CASCADE or t.Cleanup
 	},
 	NoEmptyOwner: true,

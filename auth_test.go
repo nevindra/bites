@@ -10,6 +10,8 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/middleware"
+	"github.com/nevindra/bites/observe"
 )
 
 // Credentials (ADR 0054): BearerCredential, BasicCredential and APIKeyCredential are types a
@@ -184,7 +186,7 @@ func TestAProviderThatFailsToVerifyIsA500AndNotA401(t *testing.T) {
 func TestNoCredentialIsWrittenInTheLogOrInAnyAnswer(t *testing.T) {
 	const secret = "s3cr3tT0ken"
 	srv, lb := startLogged(t, func(app *bites.App) {
-		app.Use(bites.RequestID())
+		app.Use(middleware.RequestID())
 		app.Provide(func(_ context.Context, token bites.BearerCredential) (Principal, error) {
 			if string(token) == secret+"db" {
 				return Principal{}, errors.New("lookup failed")
@@ -192,7 +194,7 @@ func TestNoCredentialIsWrittenInTheLogOrInAnyAnswer(t *testing.T) {
 			return Principal{}, bites.Unauthorized("the Bearer token is not valid")
 		})
 		app.Public().Get("/me", whoami)
-	}, func(o *bites.Options) { o.Observers = append(o.Observers, bites.AccessLog()) })
+	}, func(o *bites.Options) { o.Observers = append(o.Observers, observe.AccessLog()) })
 	var bodies strings.Builder
 	for _, v := range []string{"Bearer " + secret, "Bearer " + secret + "db", "Bearer " + secret + " x", "Basic " + secret} {
 		r := srv.Do(authReq("Authorization", v))

@@ -206,18 +206,18 @@ What the three add as middleware, often from a contrib module, and where it is i
 | Task | Gin | Echo v5 | Fiber v3 | bites |
 |---|---|---|---|---|
 | Recover from a panic | `gin.Default()` has `Recovery` (a 500, no body); `gin.New()` has none | `middleware.Recover()` | `recover.New()` | on by default: a 500 problem+json, the stack logged ([errors](./errors.md#panics)) |
-| CORS | gin-contrib `cors.New(cors.Config{...})` | `middleware.CORS(origins...)` | `cors.New(cors.Config{...})` | [`bites.CORS(bites.CORSOptions{Origins: ...})`](./first-party-middleware.md#letting-a-browser-page-call-the-api) |
-| CSRF | gin-contrib `csrf` (not read from source) | `middleware.CSRF()` | `csrf.New()` | [`bites.CSRF(...)`](./security.md#refusing-cross-site-forgeries) |
-| Security headers | gin-contrib `secure.New(secure.DefaultConfig())` | `middleware.Secure()` | `helmet.New()` | [`bites.SecurityHeaders()`](./security.md#security-headers-on-every-answer) |
-| Request id | gin-contrib `requestid.New()` | `middleware.RequestID()` | `requestid.New()` | [`bites.RequestID()`](./first-party-middleware.md#giving-every-request-an-id) |
-| Access log | `gin.Logger()`, `LoggerConfig{SkipPaths}` | `middleware.RequestLoggerWithConfig(...)` | `logger.New()` | [`bites.AccessLog(bites.AccessLogOptions{Skip: ..., Headers: ...})`](./first-party-middleware.md#logging-each-request), an Observer, in `Options.Observers` |
+| CORS | gin-contrib `cors.New(cors.Config{...})` | `middleware.CORS(origins...)` | `cors.New(cors.Config{...})` | [`middleware.CORS(middleware.CORSOptions{Origins: ...})`](./first-party-middleware.md#letting-a-browser-page-call-the-api) |
+| CSRF | gin-contrib `csrf` (not read from source) | `middleware.CSRF()` | `csrf.New()` | [`middleware.CSRF(...)`](./security.md#refusing-cross-site-forgeries) |
+| Security headers | gin-contrib `secure.New(secure.DefaultConfig())` | `middleware.Secure()` | `helmet.New()` | [`middleware.SecurityHeaders()`](./security.md#security-headers-on-every-answer) |
+| Request id | gin-contrib `requestid.New()` | `middleware.RequestID()` | `requestid.New()` | [`middleware.RequestID()`](./first-party-middleware.md#giving-every-request-an-id) |
+| Access log | `gin.Logger()`, `LoggerConfig{SkipPaths}` | `middleware.RequestLoggerWithConfig(...)` | `logger.New()` | [`observe.AccessLog(observe.AccessLogOptions{Skip: ..., Headers: ...})`](./first-party-middleware.md#logging-each-request), an Observer, in `Options.Observers` |
 | Rate limit | none | `middleware.RateLimiter(store)` | `limiter.New()` | [`limit.NewRate(limit.RateOptions{...})`](./security.md#limiting-requests), in memory, Postgres or Redis |
 | Timeout | gin-contrib `timeout.New(timeout.WithTimeout(d))` | `middleware.ContextTimeout(d)` | `timeout.New(h, ...)` | the route option [`bites.Timeout(d)`](./first-party-middleware.md#cutting-off-a-slow-handler), a 503 |
 | Body limit | none | `middleware.BodyLimit(n)` | `Config.BodyLimit`, 4 MiB | on by default, 1 MiB a route; [`bites.MaxBody(n)`](./limits.md#raising-the-body-limit-for-one-route) changes it |
 | Server timeouts | `ReadHeaderTimeout` only, on `Run` | `ReadTimeout` only | none | on by default: head 10 s, body 30 s, write 30 s, idle 60 s ([limits](./limits.md)) |
 | gzip | gin-contrib `gzip.Gzip(level)` | `middleware.Gzip()` | `compress.New()` | [`Options.Compression`](./deploying.md#compressing-responses), gzip in the core, zstd and brotli as modules |
 | Static files | `r.Static("/assets", "./public")` | `e.Static("/assets", "public")` | `static.New("./public")` | [`app.Public().Static("/assets", bites.Static{Root: root})`](./files.md) |
-| Sessions | gin-contrib `sessions.Sessions(name, store)` | echo-contrib `session` | `session.New()` | [`bites.NewSessions[T]`](./security.md#keeping-a-session), a typed `Session[T]` in the Input |
+| Sessions | gin-contrib `sessions.Sessions(name, store)` | echo-contrib `session` | `session.New()` | [`session.NewSessions[T]`](./security.md#keeping-a-session), a typed `Session[T]` in the Input |
 | WebSocket | none (gorilla/websocket) | none (gorilla/websocket) | contrib `websocket.New(...)` | [`Router.WebSocket`](./websockets.md), typed messages |
 | Server-sent events | `c.SSEvent(name, msg)` | none (flush by hand) | `sse.New()` | [`bites.Events[T]`](./streaming.md#sending-typed-events) returned by the handler |
 | Hosts allowed | gin-contrib `secure` `AllowedHosts` | none | `hostauthorization.New(...)`, a 403 | [`Options.Hosts`](./deploying.md#serving-only-your-own-hosts), a 421 before any middleware |
@@ -225,17 +225,17 @@ What the three add as middleware, often from a contrib module, and where it is i
 
 <!-- compiles: body -->
 ```go
-m := bites.NewMetrics()
+m := observe.NewMetrics()
 logged := bites.New(bites.Options{
 	Hosts: []string{"api.example.com"},
-	Observers: []bites.Observer{m, bites.AccessLog(bites.AccessLogOptions{
+	Observers: []bites.Observer{m, observe.AccessLog(observe.AccessLogOptions{
 		Skip:    []string{"/metrics"},
 		Headers: []string{"User-Agent"},
 	})},
 })
-logged.Use(bites.RequestID(), bites.SecurityHeaders(), stamp)
+logged.Use(middleware.RequestID(), middleware.SecurityHeaders(), stamp)
 logged.Use(limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute, Burst: 100}))
-logged.Public().ServeMetrics("/metrics", m)
+observe.ServeMetrics(logged.Public(), "/metrics", m)
 logged.Public().Get("/orders/{id}", getOrder, bites.Timeout(2*time.Second))
 logged.Public().Post("/shops/{shop_id}/orders", placeOrder, bites.MaxBody(64<<10))
 ```

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/observe"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -27,7 +28,7 @@ type call struct {
 	begin  time.Time
 	peer   netip.AddrPort
 	reqID  string
-	trace  bites.Trace
+	trace  observe.Trace
 	traced bool
 	policy string      // the policy that refused the call, when one did
 	cause  error       // the error behind an Internal, for the record
@@ -103,10 +104,10 @@ func (s *Server) begin(ctx context.Context, method string) *call {
 			c.reqID = v[0]
 		}
 		if v := md.Get("traceparent"); len(v) == 1 {
-			if t, ok := bites.ParseTraceparent(v[0]); ok {
+			if t, ok := observe.ParseTraceparent(v[0]); ok {
 				// The caller's span is the parent of this call's own, as on an HTTP request.
 				t.State = strings.Join(md.Get("tracestate"), ",")
-				c.trace, c.traced = bites.Trace{ID: t.ID, Span: t.Parent, Flags: t.Flags, State: t.State}.Child(), true
+				c.trace, c.traced = observe.Trace{ID: t.ID, Span: t.Parent, Flags: t.Flags, State: t.State}.Child(), true
 			}
 		}
 	}
@@ -114,10 +115,10 @@ func (s *Server) begin(ctx context.Context, method string) *call {
 }
 
 // callContext is the context the policies and the handler get: the call's, which also answers
-// with the app's logger and clock (bites.Logger, bites.Now) and the caller's trace (bites.TraceFrom).
+// with the app's logger and clock (bites.Logger, bites.Now) and the caller's trace (observe.TraceFrom).
 func (s *Server) callContext(ctx context.Context, c *call) context.Context {
 	if c.traced {
-		ctx = bites.ContextWithTrace(ctx, c.trace)
+		ctx = observe.ContextWithTrace(ctx, c.trace)
 	}
 	return appContext{Context: ctx, app: s.life}
 }

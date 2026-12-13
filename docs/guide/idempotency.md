@@ -35,7 +35,7 @@ Make the middleware with `idempotency.New` and give it to the routes that take p
 <!-- compiles: body -->
 ```go
 pay := idempotency.New(idempotency.Options{Required: true})
-app.Use(bites.RequestID())
+app.Use(middleware.RequestID())
 app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
 

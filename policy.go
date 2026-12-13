@@ -25,7 +25,7 @@ import (
 // from and its own all run, outermost first, and each must allow; a Router can be closed further
 // with Require, never opened.
 //
-// A Policy is made by Allow, Authenticated, APIKey, BearerToken, SignedURL or AnyOf, and by
+// A Policy is made by Allow, Authenticated, APIKey, BearerToken, seal.SignedURL or AnyOf, and by
 // nothing else: the zero Policy checks nothing and is refused.
 
 // policyDef is one Policy: what it needs, what it runs, the credential it states in the API
@@ -38,7 +38,7 @@ type policyDef struct {
 	run    policyRunner // what checks one request; the alternatives of an AnyOf have their own
 	alts   []*policyDef // an AnyOf: its alternatives, in order, each a policy with no alternatives
 	cred   *credential  // the credential the policy states in the API document, or nil
-	signer *Signer      // a SignedURL: the Signer whose links it checks
+	signer any          // a seal.SignedURL: the signer whose links it checks
 	label  string       // the function's name or the constructor, and where it was given: the "policy" attribute of a denial
 	where  string
 }
@@ -172,7 +172,7 @@ func (p Policy) definition() *policyDef {
 
 // signerOf is the Signer a SignedURL among the policy's alternatives checks, and whether a request
 // may pass without its signature (it is one alternative of an AnyOf).
-func (d *policyDef) signerOf() (*Signer, bool) {
+func (d *policyDef) signerOf() (any, bool) {
 	if d.alts == nil {
 		return d.signer, false
 	}
@@ -242,7 +242,7 @@ func runPolicy(f *provFrame, k int, r policyRunner, label string) {
 }
 
 // requestPolicy is a policy the framework makes that reads the request view only: APIKey,
-// BearerToken, SignedURL.
+// BearerToken, seal.SignedURL.
 type requestPolicy struct {
 	fn  func(f *provFrame, req Request) error
 	def *policyDef
@@ -251,7 +251,7 @@ type requestPolicy struct {
 func (p *requestPolicy) check(f *provFrame, st *provStep) error { return p.fn(f, *f.req) }
 func (p *requestPolicy) run(f *provFrame, k int)                { runPolicy(f, k, p, p.def.label) }
 
-func newRequestPolicy(label, where string, cred *credential, signer *Signer, fn func(f *provFrame, req Request) error) Policy {
+func newRequestPolicy(label, where string, cred *credential, signer any, fn func(f *provFrame, req Request) error) Policy {
 	def := &policyDef{where: where, dt: requestType, deps: []depField{{t: requestType, req: true}}, cred: cred, signer: signer, label: label + " (at " + where + ")"}
 	node := &requestPolicy{fn: fn, def: def}
 	def.node, def.run = node, node
@@ -378,35 +378,10 @@ func (e *StatusError) withChallenge(challenge string) *StatusError {
 	return e.WithHeader("WWW-Authenticate", challenge)
 }
 
-// SignedURL makes the Policy that allows a request whose "expires" and "signature" query
-// parameters s signed for its method, path and query and whose expiry has not passed (ADR 0101). It
-// is checked before the Input is decoded, so a link that is not good costs the app nothing more.
-//
-//	downloads := app.Require(bites.SignedURL(signer))
-//
-// A request with no signature is a 401 that wraps ErrNoCredential, which is what lets AnyOf offer
-// a signed link or a token on one route. A signature that is present and does not match (the URL
-// was changed, was signed for another method or path, or with a key the app no longer has), one
-// that is malformed or repeated, and one whose expiry has passed are all a 403 whose message says
-// which, so the answer tells a forger nothing more than a client holding a real link needs. The
-// expiry is read on the app's clock (Options.Clock), so a test moves it with a bitetest clock.
-//
-// The two parameters belong to the framework: a route behind SignedURL whose Input reads a query
-// field called "expires" or "signature" is refused, and RejectUnknownQueryKeys lets them
-// through. The API document states them as required query parameters, and 401 and 403. Make the
-// links with Signer.SignURL(route, in, expires). It panics when s is nil or has no key.
-func SignedURL(s *Signer) Policy {
-	where := callerWhere()
-	if s == nil || len(s.keys) == 0 {
-		panic(refusePolicy("SignedURL", where, "the Signer has no key: make one with bites.NewSigner(key) and give it here"))
-	}
-	return newRequestPolicy("bites.SignedURL", where, nil, s, func(f *provFrame, req Request) error { return s.check(f.ctx, req) })
-}
-
 // AnyOf makes the Policy that allows a request when one of its policies does, trying them in the
 // order given (ADR 0102):
 //
-//	app.Require(bites.AnyOf(bites.SignedURL(signer), bites.BearerToken(token)))
+//	app.Require(bites.AnyOf(seal.SignedURL(signer), bites.BearerToken(token)))
 //
 // A policy whose credential is absent, an error that wraps ErrNoCredential, passes to the next. Any
 // other refusal is the answer at once: a signature that is present and wrong is a 403 and never
@@ -427,7 +402,7 @@ func AnyOf(p Policy, more ...Policy) Policy {
 	for i, q := range append([]Policy{p}, more...) {
 		d := q.definition()
 		if d == nil {
-			panic(refusePolicy("AnyOf", where, "policy %d is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey, bites.BearerToken or bites.SignedURL", i+1))
+			panic(refusePolicy("AnyOf", where, "policy %d is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey, bites.BearerToken or seal.SignedURL", i+1))
 		}
 		for _, leaf := range d.leaves() {
 			for _, prev := range leaves {

@@ -109,7 +109,7 @@ db := sqlite.Open("data/app.db", sqlite.Options{})
 store := session.New(db) // a session a sign-out revokes
 queue := jobs.New(db)     // queue that survive a restart
 app.Manage(db, migrations, store, queue, queue.Worker())
-bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
 They have the names of [`pg/session`](../reference/pgsession.md) and [`pg/jobs`](./background-jobs.md). The differences:

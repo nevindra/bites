@@ -5,7 +5,9 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/middleware"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/observe"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -13,11 +15,11 @@ import (
 // memory (ADR 0027). The pool and the broker are given, so a test passes a pool of its own and an
 // in-memory broker.
 func newApp(s Settings, db pg.DB, broker realtime.Broker) *bites.App {
-	metrics := bites.NewMetrics()
+	metrics := observe.NewMetrics()
 	o := bites.Options{
 		// The access log and the metrics are Observers: they see the real status of every request,
 		// a stream or a panic included, after the last byte (ADR 0051).
-		Observers: []bites.Observer{bites.AccessLog(), metrics},
+		Observers: []bites.Observer{observe.AccessLog(), metrics},
 		// A request with a traceparent joins its trace; one without begins one, so each log line
 		// has a trace id.
 		TraceContext: bites.TraceContext{Begin: true},
@@ -36,8 +38,8 @@ func newApp(s Settings, db pg.DB, broker realtime.Broker) *bites.App {
 	}
 	app := bites.New(o)
 	app.Use(
-		bites.RequestID(),
-		bites.SecurityHeaders(),
+		middleware.RequestID(),
+		middleware.SecurityHeaders(),
 		limit.NewRate(limit.RateOptions{Name: "chat", Limit: s.RateLimit, Period: time.Minute, Burst: max(s.RateLimit/6, 1)}),
 	)
 
@@ -59,7 +61,7 @@ func newApp(s Settings, db pg.DB, broker realtime.Broker) *bites.App {
 
 	// The metrics and the API document are open here; a deployment that must hide its metrics
 	// serves them on a Router from app.Require, or from a second app on an internal listener.
-	public.ServeMetrics("/metrics", metrics)
+	observe.ServeMetrics(public, "/metrics", metrics)
 	info := bites.Info{
 		Title:       "Chat",
 		Version:     "1.0.0",

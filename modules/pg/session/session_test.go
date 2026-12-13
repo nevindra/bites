@@ -18,9 +18,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/pgtest"
 	"github.com/nevindra/bites/modules/pg/session"
+	coresession "github.com/nevindra/bites/session"
 )
 
 // The DB of a Store is the *pg.Pool of pg.Open, which the module does not import outside its
@@ -419,15 +421,15 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	st, pool := newStore(t, session.Options{})
 	app := bites.New(bites.Options{Logger: quiet})
 
-	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
+	logins := coresession.NewSessions[Login](app, coresession.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
 	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
-		S    bites.Session[Login]
+		S    coresession.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
 		in.S.Set(Login{UserID: in.User})
 		return bites.NoContent{}, nil
 	})
-	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+	app.Public().Get("/me", func(_ context.Context, in struct{ S coresession.Session[Login] }) (string, error) {
 		if v, ok := in.S.Get(); ok {
 			return v.UserID, nil
 		}
@@ -481,9 +483,9 @@ func TestASetFromALoadedSessionIsThreeStatementsTheLoadTheRenewAndTheDeleteOfThe
 	db := &countingDB{DB: pool}
 	st := session.New(db)
 	app := bites.New(bites.Options{Logger: quiet})
-	bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
+	coresession.NewSessions[Login](app, coresession.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
 	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
-		S    bites.Session[Login]
+		S    coresession.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
 		in.S.Set(Login{UserID: in.User})
@@ -538,11 +540,11 @@ func TestARenewWaitingOnARevokeThatHoldsTheOldRowSeesItGoneAndWritesNothing(t *t
 }
 
 func TestTheStoreKeepsTheContractOfEverySessionStoreAndOwnerSessionStore(t *testing.T) {
-	newOwned := func(t *testing.T) bites.OwnerSessionStore {
+	newOwned := func(t *testing.T) coresession.OwnerSessionStore {
 		st, _ := newStore(t, session.Options{})
 		return st
 	}
-	bitetest.TestSessionStore(t, func(t *testing.T) bites.SessionStore { return newOwned(t) })
+	bitetest.TestSessionStore(t, func(t *testing.T) coresession.SessionStore { return newOwned(t) })
 	bitetest.TestOwnerSessionStore(t, newOwned)
 }
 
@@ -553,7 +555,7 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	clk := bitetest.NewClock()
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: clk})
-	app.Manage(bites.Worker("clock", func(c context.Context) error { got <- c; <-c.Done(); return nil }))
+	app.Manage(job.Worker("clock", func(c context.Context) error { got <- c; <-c.Done(); return nil }))
 	bitetest.New(t, app)
 	select {
 	case c := <-got:
@@ -709,16 +711,16 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 	st, pool := newStore(t, session.Options{})
 	app := bites.New(bites.Options{Logger: quiet})
 
-	bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
+	coresession.NewSessions[Login](app, coresession.SessionOptions{Keys: []bites.Key{key(7)}, Store: st})
 	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
-		S    bites.Session[Login]
+		S    coresession.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
 		in.S.Set(Login{UserID: in.User})
 		return bites.NoContent{}, nil
 	})
 	app.Public().Post("/password/{outcome}", func(ctx context.Context, in struct {
-		S       bites.Session[Login]
+		S       coresession.Session[Login]
 		Outcome string `path:"outcome"`
 	}) (bites.NoContent, error) {
 		login, _ := in.S.Get()
@@ -741,7 +743,7 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 		in.S.Set(login)
 		return bites.NoContent{}, nil
 	})
-	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+	app.Public().Get("/me", func(_ context.Context, in struct{ S coresession.Session[Login] }) (string, error) {
 		if v, ok := in.S.Get(); ok {
 			return v.UserID, nil
 		}

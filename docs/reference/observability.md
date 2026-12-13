@@ -8,15 +8,15 @@ An Observer is told when a request starts, before app middleware, and when it ha
 
 Allocations: an Observer that allocates nothing costs none, so the typed JSON POST stays at 2 with any number of them; `Metrics` costs none once a label set has its series; `Options.TraceContext` costs none; `AccessLog` costs what its slog record costs (2 up to five attributes, 3 beyond); a health probe is 1, the request's context ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
-What Registration refuses: `Options.Observers`, `Options.Health`, `Options.ShutdownDelay` or `Options.TraceContext` given twice; a nil Observer; a health path that does not start with a slash or has a wildcard, query or fragment, the same path twice, or neither; a route at a health path; a negative delay; `NewMetrics` with two options values, empty or unordered or non-positive buckets, or a negative `MaxSeries`; `ServeMetrics` with a nil `Metrics` or a bad path. Each panics with a `RegistrationError` naming where it was given.
+What Registration refuses: `Options.Observers`, `Options.Health`, `Options.ShutdownDelay` or `Options.TraceContext` given twice; a nil Observer; a health path that does not start with a slash or has a wildcard, query or fragment, the same path twice, or neither; a route at a health path; a negative delay; `NewMetrics` with two options values, empty or unordered or non-positive buckets, or a negative `MaxSeries`; `observe.ServeMetrics` with a nil `Metrics` or a bad path. Each panics with a `RegistrationError` naming where it was given.
 
 <!-- compiles: decls -->
 
 ```go
 func observedApp() *bites.App {
-	m := bites.NewMetrics()
-	app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Health: bites.Health{Live: "/livez", Ready: "/readyz"}, ShutdownDelay: 5*time.Second, Observers: []bites.Observer{bites.AccessLog(), m}})
-	app.Public().ServeMetrics("/metrics", m)
+	m := observe.NewMetrics()
+	app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Health: bites.Health{Live: "/livez", Ready: "/readyz"}, ShutdownDelay: 5*time.Second, Observers: []bites.Observer{observe.AccessLog(), m}})
+	observe.ServeMetrics(app.Public(), "/metrics", m)
 	return app
 }
 ```
@@ -89,7 +89,7 @@ Observers []Observer
 
 Observers is the field of [`Options`](./app.md#options) that gives the app its Observers, in order. With Observers every request takes the chain's path, as a route with middleware does, which copies the head into the request's slab without an allocation. A nil Observer makes `New` panic (`Options.Observers: Observer 2 is nil`).
 
-### `AccessLog`
+### `observe.AccessLog`
 
 ```go
 func AccessLog(opts ...AccessLogOptions) Observer
@@ -107,7 +107,7 @@ AccessLog is the access log, an Observer: one `slog` record, `request`, for each
 
 Allocations: 2 with up to five attributes, 3 with a request id, a trace, a header of `Headers` or any attribute beyond five, because a `slog.Record` holds five inline; a request skipped by `Skip` costs none ([ADR 0032](../adr/0032-four-first-party-middleware.md)). It panics when more than one options value is given (`AccessLog: 2 options values were given; give one AccessLogOptions`) and for a `Skip` or `Headers` entry refused at the call (see `AccessLogOptions`); `App.Check` refuses a `Skip` entry that names no route.
 
-### `AccessLogOptions`
+### `observe.AccessLogOptions`
 
 ```go
 type AccessLogOptions struct {
@@ -133,13 +133,13 @@ type AccessLogOptions struct {
 
 AccessLogOptions configures `AccessLog`. `Path` is for a route whose path holds a secret, such as a capability URL (a calendar feed, a download link, a password-reset link): it is given the raw path, without the query, and returns what is logged in its place, usually that path with the secret segment swapped for a placeholder. Nil logs the raw path. It is called once for each logged request, on the goroutine that ends it, so it must be quick and must not block; it is not called when the logger is not enabled at `Level`. A panic in it is recovered and logged at Error with the app's logger, and the record carries the path `[path function panicked]`, never the raw one, since a function that fails must not let a secret through. It changes only the record: the API document, a Trace's span and the Observer of another module still see the path.
 
-`Skip` is for a route whose every success would bury the lines that matter, such as the `/metrics` a scraper reads every 15 seconds. Each entry is the route's pattern as `Outcome.Route` has it: with its Router's prefix and no method, `"/v1/users/{id}"`, `"/metrics"` for `ServeMetrics`, `"/debug/pprof/"` for a subtree mounted with `stdhttp.Handle`, `"/assets/{path...}"` for a `Static` at `/assets`. A request on such a route is still logged when something went wrong: a status of 500 or more, a panic, a `Stream` or `Events` that failed after its status was sent, or a client that left before its answer (`Outcome.Abandoned`); a 4xx, a 404 the handler or `Static` answered included, is the client's mistake and stays skipped. A request no route matched (a 404 or a 405 of the router, a preflight) has no pattern and is never skipped. The lookup is a map built by `AccessLog`, and a skipped request allocates nothing. `AccessLog` panics for an empty entry (`AccessLog: Skip[1] is empty: give the pattern of a route, such as "/metrics"`), an entry without a leading slash and one given twice; `App.Check` refuses an entry that is not the pattern of a registered route, naming the nearest (`AccessLog: Skip "/metric" is not the pattern of any route, so it would skip nothing: did you mean "/metrics"? ...`), and an entry that is a path of `Options.Health`, whose probes are never observed or logged, each with the line of the `AccessLog` call.
+`Skip` is for a route whose every success would bury the lines that matter, such as the `/metrics` a scraper reads every 15 seconds. Each entry is the route's pattern as `Outcome.Route` has it: with its Router's prefix and no method, `"/v1/users/{id}"`, `"/metrics"` for `observe.ServeMetrics`, `"/debug/pprof/"` for a subtree mounted with `stdhttp.Handle`, `"/assets/{path...}"` for a `Static` at `/assets`. A request on such a route is still logged when something went wrong: a status of 500 or more, a panic, a `Stream` or `Events` that failed after its status was sent, or a client that left before its answer (`Outcome.Abandoned`); a 4xx, a 404 the handler or `Static` answered included, is the client's mistake and stays skipped. A request no route matched (a 404 or a 405 of the router, a preflight) has no pattern and is never skipped. The lookup is a map built by `AccessLog`, and a skipped request allocates nothing. `AccessLog` panics for an empty entry (`AccessLog: Skip[1] is empty: give the pattern of a route, such as "/metrics"`), an entry without a leading slash and one given twice; `App.Check` refuses an entry that is not the pattern of a registered route, naming the nearest (`AccessLog: Skip "/metric" is not the pattern of any route, so it would skip nothing: did you mean "/metrics"? ...`), and an entry that is a path of `Options.Health`, whose probes are never observed or logged, each with the line of the `AccessLog` call.
 
 `Headers` is for what says how a request came, such as `User-Agent` or a tenant header. The attribute is keyed `header.` and the name in lower case (`header.user-agent`), the key made once by `AccessLog`; a header the request does not carry adds nothing. The value is the first one sent, as sent: its length is bounded by the head limit of `Options.Limits`, so it is not cut. `AccessLog` panics for a name that is not an RFC 9110 token, a name given twice (names are case-insensitive), more than eight names, and a header that carries a credential: `Authorization`, `Proxy-Authorization`, `Cookie`, and any name whose lower-case form holds `token`, `secret`, `password`, `passwd`, `session`, `api-key`, `apikey`, `csrf`, `xsrf`, `signature` or `auth`. Log who is calling with `Request.AddLogAttrs` in the Provider that knows it (a user's or a key's id), never the credential. A header present on the request costs what an attribute past the record's five costs, one allocation for any number of them ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 ## Metrics
 
-### `Metrics`
+### `observe.Metrics`
 
 ```go
 type Metrics struct{ /* unexported fields */ }
@@ -163,7 +163,7 @@ Metrics is an Observer that counts requests by method, route pattern and status 
 
 `method` is one of the nine standard methods or `OTHER`; `route` is a registered pattern or `""` (a 404, a 405, an answer before the match); `code` is the status sent. A request abandoned before anything was sent is counted only as abandoned. The WebSocket families come from Metrics being a [`SocketObserver`](#socketobserver): `reason` is a [`CloseCause`](./websocket.md#closecause) label, always one of eight, and `route` a registered WebSocket pattern; they cost nothing on the HTTP request path. One Metrics may observe several apps; their counts add up.
 
-### `NewMetrics`
+### `observe.NewMetrics`
 
 ```go
 func NewMetrics(opts ...MetricsOptions) *Metrics
@@ -171,7 +171,7 @@ func NewMetrics(opts ...MetricsOptions) *Metrics
 
 NewMetrics returns a Metrics with no series. It panics when more than one options value is given (`NewMetrics: 2 options values were given; give one MetricsOptions`), `Buckets` is empty but not nil, a bucket is not positive (`NewMetrics: Buckets[0] is 0s, which is not an upper bound: give positive durations in increasing order`) or not above the one before, or `MaxSeries` is negative.
 
-### `MetricsOptions`
+### `observe.MetricsOptions`
 
 ```go
 type MetricsOptions struct {
@@ -182,15 +182,15 @@ type MetricsOptions struct {
 
 MetricsOptions configures `NewMetrics`. Past `MaxSeries` a request that would add a label set is counted in `bites_metrics_dropped_total` instead.
 
-### `MetricsContentType`
+### `observe.MetricsContentType`
 
 ```go
 const MetricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 ```
 
-MetricsContentType is the Content-Type `ServeMetrics` answers with.
+MetricsContentType is the Content-Type `observe.ServeMetrics` answers with.
 
-### `Metrics.Start`
+### `observe.Metrics.Start`
 
 ```go
 func (m *Metrics) Start(ctx context.Context, _ Request) context.Context
@@ -198,7 +198,7 @@ func (m *Metrics) Start(ctx context.Context, _ Request) context.Context
 
 Start counts the request as active and returns `ctx`.
 
-### `Metrics.End`
+### `observe.Metrics.End`
 
 ```go
 func (m *Metrics) End(_ context.Context, req Request, out Outcome)
@@ -206,7 +206,7 @@ func (m *Metrics) End(_ context.Context, req Request, out Outcome)
 
 End counts the request in its series. It allocates nothing once the series exists; the first request of a label set copies the map of series once.
 
-### `Metrics.SocketOpened`
+### `observe.Metrics.SocketOpened`
 
 ```go
 func (m *Metrics) SocketOpened(route string)
@@ -214,7 +214,7 @@ func (m *Metrics) SocketOpened(route string)
 
 SocketOpened counts the socket in `bites_websocket_connections_open` and `..._opened_total`. It allocates nothing once the route has its series.
 
-### `Metrics.SocketClosed`
+### `observe.Metrics.SocketClosed`
 
 ```go
 func (m *Metrics) SocketClosed(route string, info CloseInfo)
@@ -222,7 +222,7 @@ func (m *Metrics) SocketClosed(route string, info CloseInfo)
 
 SocketClosed takes the socket out of the open gauge and counts it in `bites_websocket_connections_closed_total` under `info.Cause`.
 
-### `Metrics.SocketPongMissed`
+### `observe.Metrics.SocketPongMissed`
 
 ```go
 func (m *Metrics) SocketPongMissed(route string)
@@ -230,7 +230,7 @@ func (m *Metrics) SocketPongMissed(route string)
 
 SocketPongMissed counts a ping the client did not answer in `bites_websocket_pongs_missed_total`.
 
-### `Metrics.WriteTo`
+### `observe.Metrics.WriteTo`
 
 ```go
 func (m *Metrics) WriteTo(w io.Writer) (int64, error)
@@ -238,13 +238,13 @@ func (m *Metrics) WriteTo(w io.Writer) (int64, error)
 
 WriteTo writes the text format to `w`, the series sorted by method, route and code.
 
-### `Router.ServeMetrics`
+### `observe.ServeMetrics`
 
 ```go
 func (r *Router) ServeMetrics(path string, m *Metrics, opts ...RouteOption)
 ```
 
-ServeMetrics answers `GET path`, below the Router's prefix, with what `m` counted. Like the API document of `OpenAPI` it is a route: app middleware runs before it, it is observed, it is not in the API document, and it runs the policies of its Router, so it is on `app.Public()` or on a Router from `app.Require(...)` ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)); `opts` takes `Use` and `UseEach`. To serve it on an internal listener, give `m` to the public app in `Options.Observers` and call `ServeMetrics` on a second `App`. It is refused when `m` is nil (`ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to Options.Observers`), the path does not start with a slash or has a wildcard, query or fragment, a route is already at the path, or `Options.Health` answers it.
+ServeMetrics answers `GET path`, below the Router's prefix, with what `m` counted. Like the API document of `OpenAPI` it is a route: app middleware runs before it, it is observed, it is not in the API document, and it runs the policies of its Router, so it is on `app.Public()` or on a Router from `app.Require(...)` ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)); `opts` takes `Use` and `UseEach`. To serve it on an internal listener, give `m` to the public app in `Options.Observers` and call `observe.ServeMetrics` on a second `App`. It is refused when `m` is nil (`ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to Options.Observers`), the path does not start with a slash or has a wildcard, query or fragment, a route is already at the path, or `Options.Health` answers it.
 
 The route is passed to the function of an app-level [`UseEach`](./middleware.md#useeach) with `RouteInfo.Builtin` set to `"metrics"`, so a default-deny guard sees it and must exempt it by that name or guard it. The paths of `Options.Health` are not passed, because they are answered before routing.
 
@@ -269,7 +269,7 @@ type TraceContext struct {
 
 TraceContext is what `Options.TraceContext` takes. `On` reads the headers as above. With `Begin`, a request with no valid `traceparent` begins a trace here: a new trace id, a span id, no parent and the flags 0 (not sampled); `Begin` implies `On`. Without `Begin` such a request has no `Trace`.
 
-### `Trace`
+### `observe.Trace`
 
 ```go
 type Trace struct {
@@ -283,7 +283,7 @@ type Trace struct {
 
 Trace is a request's W3C trace context.
 
-### `TraceID`
+### `observe.TraceID`
 
 ```go
 type TraceID [16]byte
@@ -291,7 +291,7 @@ type TraceID [16]byte
 
 TraceID is the 16-byte id of a trace. The zero value is not valid.
 
-### `TraceID.String`
+### `observe.TraceID.String`
 
 ```go
 func (id TraceID) String() string
@@ -299,7 +299,7 @@ func (id TraceID) String() string
 
 String is the id as 32 lower-case hex digits. It allocates.
 
-### `SpanID`
+### `observe.SpanID`
 
 ```go
 type SpanID [8]byte
@@ -307,7 +307,7 @@ type SpanID [8]byte
 
 SpanID is the 8-byte id of a span. The zero value is not valid.
 
-### `SpanID.String`
+### `observe.SpanID.String`
 
 ```go
 func (id SpanID) String() string
@@ -315,7 +315,7 @@ func (id SpanID) String() string
 
 String is the id as 16 lower-case hex digits. It allocates.
 
-### `Trace.Sampled`
+### `observe.Trace.Sampled`
 
 ```go
 func (t Trace) Sampled() bool
@@ -323,7 +323,7 @@ func (t Trace) Sampled() bool
 
 Sampled reports whether the sampled flag (0x01) is set.
 
-### `Trace.Child`
+### `observe.Trace.Child`
 
 ```go
 func (t Trace) Child() Trace
@@ -331,7 +331,7 @@ func (t Trace) Child() Trace
 
 Child returns the trace context of an outgoing call made from this request: the same trace, flags and state, a new span id, and this request's span as its parent.
 
-### `Trace.Traceparent`
+### `observe.Trace.Traceparent`
 
 ```go
 func (t Trace) Traceparent() string
@@ -339,7 +339,7 @@ func (t Trace) Traceparent() string
 
 Traceparent is the header that names this span as the parent of the next one, `00-<ID>-<Span>-<Flags>`, 55 bytes. Send `t.Child().Traceparent()` with an outgoing call only when the application records the span `Child` names; an outgoing call that records none sends `t.Traceparent()`, the request's own span, as the parent, so the service called has a parent a backend holds. [`httpclient`](./httpclient.md) does this, and records a client span for each attempt with `otelbites.HTTPClient` ([otel](./otel.md#otelbiteshttpclient)). Send `t.State` as its `tracestate`.
 
-### `Trace.AppendTraceparent`
+### `observe.Trace.AppendTraceparent`
 
 ```go
 func (t Trace) AppendTraceparent(dst []byte) []byte
@@ -347,7 +347,7 @@ func (t Trace) AppendTraceparent(dst []byte) []byte
 
 AppendTraceparent appends what `Traceparent` returns to `dst`, without allocating.
 
-### `ParseTraceparent`
+### `observe.ParseTraceparent`
 
 ```go
 func ParseTraceparent(value string) (Trace, bool)
@@ -355,7 +355,7 @@ func ParseTraceparent(value string) (Trace, bool)
 
 ParseTraceparent reads a `traceparent` value: the trace id, the caller's span as `Parent`, and the flags, with `Span` zero. It reports false for a value W3C Trace Context does not allow: a version of `ff`, upper-case hex, a zero trace or parent id, a version 00 value that is not 55 bytes.
 
-### `TraceFrom`
+### `observe.TraceFrom`
 
 ```go
 func TraceFrom(ctx context.Context) (Trace, bool)
@@ -392,7 +392,7 @@ app.Public().Post("/orders", func(ctx context.Context, in struct{}) (bites.Text,
 })
 ```
 
-### `ContextWithTrace`
+### `observe.ContextWithTrace`
 
 ```go
 func ContextWithTrace(ctx context.Context, t Trace) context.Context
@@ -400,7 +400,7 @@ func ContextWithTrace(ctx context.Context, t Trace) context.Context
 
 ContextWithTrace returns a copy of `ctx` that `TraceFrom` answers with `t`, for work that is not a request. It allocates.
 
-### `Request.SetTrace`
+### `observe.SetTrace`
 
 ```go
 func (r Request) SetTrace(t Trace)

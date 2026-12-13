@@ -10,7 +10,7 @@ The order a request goes through is fixed ([ADR 0048](../adr/0048-groups-and-the
 
 An error from a handler, a Provider or an inner middleware is already a problem+json Response at the `Next` boundary, so the middleware outside always sees the final status and can decorate it ([errors](./errors.md)). An error a middleware itself returns is answered the same way and the middleware outside it then sees that answer as a Response. A Stream or Events is seen as a Response with `Streaming()` true and `Size()` 0.
 
-Allocations: a typed POST behind any number of layers of middleware, at app, group or route level, is 2, the same as without. Each of the first-party middleware adds none on its own ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)). The fourth, `AccessLog`, is an Observer given with `Options.Observers`, not a middleware; it is on the [observability](./observability.md#accesslog) page.
+Allocations: a typed POST behind any number of layers of middleware, at app, group or route level, is 2, the same as without. Each of the first-party middleware adds none on its own ([ADR 0003](../adr/0003-the-trade-budget.md), [ADR 0032](../adr/0032-four-first-party-middleware.md)). The fourth, `AccessLog`, is an Observer given with `Options.Observers`, not a middleware; it is on the [observability](./observability.md#observeaccesslog) page.
 
 What a middleware states about itself is its [`MiddlewareInfo`](#middlewareinfo), read through the optional [`Describer`](#describer) interface and nothing else: the statuses it may answer, which the API document lists on every route it is on, and where it may be given. The first-party middleware declare theirs the same way (CORS is `AppOnly`, RequestID `First`, Idempotency `NotOnApp`, a `limit.Rate` answers 429, a `limit.Concurrency` 503, CSRF 403), so a middleware is never recognised by its code, and one wrapped with [`Wrap`](#wrap) keeps what it declared.
 
@@ -29,7 +29,7 @@ var serverHeader = bites.MiddlewareFunc(func(ctx context.Context, req bites.Requ
 })
 
 func wire(app *bites.App) {
-	app.Use(bites.RequestID(), serverHeader)
+	app.Use(middleware.RequestID(), serverHeader)
 	app.Public().Get("/slow", func(ctx context.Context, in struct{}) (bites.Text, error) {
 		return bites.Text{Body: "ok"}, nil
 	}, bites.Timeout(2*time.Second))
@@ -316,7 +316,7 @@ Guide: [deploying](../guide/deploying.md#behind-a-load-balancer). Decision: [ADR
 func (r Request) Scheme() string
 ```
 
-Scheme is `https` when the request came over TLS the app terminated, the value of `X-Forwarded-Proto` when the peer is a trusted proxy and the header's rightmost element says `http` or `https` (in any case), and `http` otherwise. It is what a redirect, a `Secure` cookie and HSTS need ([`SecurityHeaders`](./security.md#securityheaders) sends HSTS only when it is `https`). It allocates nothing, and answers the empty string after the request was answered.
+Scheme is `https` when the request came over TLS the app terminated, the value of `X-Forwarded-Proto` when the peer is a trusted proxy and the header's rightmost element says `http` or `https` (in any case), and `http` otherwise. It is what a redirect, a `Secure` cookie and HSTS need ([`SecurityHeaders`](./security.md#middlewaresecurityheaders) sends HSTS only when it is `https`). It allocates nothing, and answers the empty string after the request was answered.
 
 Decision: [ADR 0025](../adr/0025-no-proxy-is-trusted-by-default.md).
 
@@ -366,7 +366,7 @@ func (r Request) SetRequestID(id string)
 
 SetRequestID gives the request an id. Every problem+json answer written afterwards, by the framework or the engine, carries it as `request_id`. The `RequestID` middleware is its caller; it does not touch the response headers, which are the middleware's.
 
-### `RequestIDFrom`
+### `middleware.RequestIDFrom`
 
 ```go
 func RequestIDFrom(ctx context.Context) string
@@ -535,7 +535,7 @@ type RouteInfo struct {
 }
 ```
 
-RouteInfo is what the function given to [`UseEach`](#useeach) is told about one route at Registration: a value of copies, with nothing of the framework's inside it. `Method` is the route's method (`GET` for a WebSocket and a Static route). `Pattern` is the pattern with its groups' prefixes as it was registered (`/orders/{id}`); a Static route's ends in `/{path...}`. `OperationID` is the operationId the API document gives the route, given with `OperationID` or made from the method and path; it is empty for a route the document leaves out (Static, `Undocumented`, so every `stdhttp.Handle` route) and for a method the document has no name for; a WebSocket route has the id of its handshake's `get`. `Tags` are the route's tags. `Deprecated` is true for a route given [`Deprecated`](./openapi.md#deprecated), including a route the document leaves out; it is the zero value, false, otherwise. `WebSocket` and `Static` say which kind of route it is. `Builtin` is [`BuiltinOpenAPI`](#builtinopenapi) for the document [`OpenAPI`](./openapi.md) serves and [`BuiltinMetrics`](#builtinmetrics) for the page [`ServeMetrics`](./observability.md) serves, and empty for every route the application wrote; for these two `Method` is `GET`, `Pattern` is the path given and `OperationID` is empty. A function that refuses what it does not know refuses them too, so a guard that serves them openly returns nil for their `Builtin`. Only the app-level `UseEach` reaches them. The paths of `Options.Health` are not passed.
+RouteInfo is what the function given to [`UseEach`](#useeach) is told about one route at Registration: a value of copies, with nothing of the framework's inside it. `Method` is the route's method (`GET` for a WebSocket and a Static route). `Pattern` is the pattern with its groups' prefixes as it was registered (`/orders/{id}`); a Static route's ends in `/{path...}`. `OperationID` is the operationId the API document gives the route, given with `OperationID` or made from the method and path; it is empty for a route the document leaves out (Static, `Undocumented`, so every `stdhttp.Handle` route) and for a method the document has no name for; a WebSocket route has the id of its handshake's `get`. `Tags` are the route's tags. `Deprecated` is true for a route given [`Deprecated`](./openapi.md#deprecated), including a route the document leaves out; it is the zero value, false, otherwise. `WebSocket` and `Static` say which kind of route it is. `Builtin` is [`BuiltinOpenAPI`](#builtinopenapi) for the document [`OpenAPI`](./openapi.md) serves and [`BuiltinMetrics`](#observebuiltinmetrics) for the page [`observe.ServeMetrics`](./observability.md) serves, and empty for every route the application wrote; for these two `Method` is `GET`, `Pattern` is the path given and `OperationID` is empty. A function that refuses what it does not know refuses them too, so a guard that serves them openly returns nil for their `Builtin`. Only the app-level `UseEach` reaches them. The paths of `Options.Health` are not passed.
 
 Guide: [middleware](../guide/middleware.md#default-deny-a-middleware-built-for-each-route). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
 
@@ -547,13 +547,13 @@ const BuiltinOpenAPI = "openapi"
 
 BuiltinOpenAPI is the [`RouteInfo`](#routeinfo) `Builtin` of the route [`OpenAPI`](./openapi.md) registers for the API document. A guard compares with it rather than with the literal, so a misspelling is a compile error instead of a refusal at start.
 
-### `BuiltinMetrics`
+### `observe.BuiltinMetrics`
 
 ```go
 const BuiltinMetrics = "metrics"
 ```
 
-BuiltinMetrics is the [`RouteInfo`](#routeinfo) `Builtin` of the route [`ServeMetrics`](./observability.md) registers for the metrics page.
+BuiltinMetrics is the [`RouteInfo`](#routeinfo) `Builtin` of the route [`observe.ServeMetrics`](./observability.md) registers for the metrics page.
 
 ### `UseEach`
 
@@ -567,7 +567,7 @@ Allocations: a route with a built middleware costs what the same route with `Use
 
 ## First-party middleware
 
-### `CORS`
+### `middleware.CORS`
 
 ```go
 func CORS(o CORSOptions) Middleware
@@ -611,7 +611,7 @@ It panics with a `RegistrationError` when the options cannot work. The rows of t
 
 Guide: [CORS, request IDs, access logs and timeouts](../guide/first-party-middleware.md). Decision: [ADR 0032](../adr/0032-four-first-party-middleware.md).
 
-### `CORSOptions`
+### `middleware.CORSOptions`
 
 ```go
 type CORSOptions struct {
@@ -641,8 +641,8 @@ CORSOptions configures `CORS`.
 
 ```go
 app.Use(
-	bites.RequestID(),
-	bites.CORS(bites.CORSOptions{
+	middleware.RequestID(),
+	middleware.CORS(middleware.CORSOptions{
 		Origins:     []string{"https://app.example.com"},
 		Methods:     []string{"GET", "POST", "PATCH"},
 		Headers:     []string{"Content-Type", "Authorization"},
@@ -652,7 +652,7 @@ app.Use(
 )
 ```
 
-### `RequestID`
+### `middleware.RequestID`
 
 ```go
 func RequestID(opts ...RequestIDOptions) Middleware
@@ -668,7 +668,7 @@ Allocations: none, with the id generated by the built-in generator or taken ([AD
 
 It panics when more than one options value is given (`RequestID: 2 options values were given; give one RequestIDOptions`) or the header is not a token (`RequestID: Header "X Request" is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons`).
 
-### `RequestIDOptions`
+### `middleware.RequestIDOptions`
 
 ```go
 type RequestIDOptions struct {

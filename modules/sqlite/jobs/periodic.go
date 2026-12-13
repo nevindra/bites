@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/modules/sqlite"
 )
 
@@ -18,7 +18,7 @@ type schedule struct {
 	name     string
 	k        *kind
 	args     []byte
-	interval time.Duration // zero for a cron schedule, which bites.Cron drives
+	interval time.Duration // zero for a cron schedule, which job.Cron drives
 
 	last time.Time // the last period this process looked at; read and written by one goroutine at a time under Queue.mu
 }
@@ -80,21 +80,21 @@ func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 }
 
 // Cron makes a job of the kind with args be enqueued at each time of spec: the Worker runs a
-// bites.Cron (the zone and the five fields of cron, the daylight-saving rule and the skipped late
+// job.Cron (the zone and the five fields of cron, the daylight-saving rule and the skipped late
 // runs of ADR 0092) on the app's clock, and each occurrence is recorded in the periodic table (a
 // row per schedule, its last occurrence) in the transaction that enqueues the job, so an
 // occurrence is enqueued once across a restart, and when the next release starts on the file
-// while the last still runs. spec starts with its time zone, as bites.Cron reads it:
+// while the last still runs. spec starts with its time zone, as job.Cron reads it:
 // "CRON_TZ=Asia/Jakarta 0 2 * * *" (TZ= is read too), required, never Local; the zone is looked up
 // with time.LoadLocation, so a binary on an image with no zoneinfo imports time/tzdata (a blank
 // import in main) or is built with -tags timetzdata. The job's ScheduledAt is the occurrence, its
 // UniqueKey is the schedule's name (the kind's, unless ScheduleOptions.Name says another), "@" and
 // the occurrence's Unix seconds, and it has the kind's queue and attempts. The schedule starts and
 // stops with the Queue's Worker, so a process that registers the kind and does not add the Worker
-// runs no schedule; an occurrence that came while no Worker ran is not made up, as bites.Cron
+// runs no schedule; an occurrence that came while no Worker ran is not made up, as job.Cron
 // makes up none.
 //
-// Cron panics, naming the line that called it, for what bites.Cron refuses (a spec with no time
+// Cron panics, naming the line that called it, for what job.Cron refuses (a spec with no time
 // zone, an unknown zone or Local, a spec that is not a schedule), when the schedule's name is not a
 // plain name or is the name of another schedule of the Queue (a second schedule of a kind needs
 // its own ScheduleOptions.Name), args do not encode as JSON, more than one ScheduleOptions is
@@ -105,8 +105,8 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 	if bad != "" {
 		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Cron: %s\n\tregistered at %s", k.k.name, bad, where))
 	}
-	k.c.addSchedule(where, "Cron", k.k, name, opts, args, 0, func(s *schedule) bites.Task {
-		var task bites.Task
+	k.c.addSchedule(where, "Cron", k.k, name, opts, args, 0, func(s *schedule) job.Task {
+		var task job.Task
 		func() {
 			defer func() {
 				if v := recover(); v != nil {
@@ -114,8 +114,8 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 					panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Cron(%q): %s\n\tregistered at %s", k.k.name, name, msg, where))
 				}
 			}()
-			task = bites.Cron("sqlitejobs-"+name, spec, func(ctx context.Context) error {
-				_, err := k.c.claimPeriod(ctx, s, bites.ScheduledAt(ctx))
+			task = job.Cron("sqlitejobs-"+name, spec, func(ctx context.Context) error {
+				_, err := k.c.claimPeriod(ctx, s, job.ScheduledAt(ctx))
 				return err
 			})
 		}()
@@ -123,7 +123,7 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 	})
 }
 
-func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []ScheduleOptions, args any, interval time.Duration, cron func(*schedule) bites.Task) {
+func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []ScheduleOptions, args any, interval time.Duration, cron func(*schedule) job.Task) {
 	fail := func(format string, a ...any) {
 		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).%s(%q): %s\n\tregistered at %s", k.name, method, name, fmt.Sprintf(format, a...), where))
 	}
@@ -138,7 +138,7 @@ func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []S
 		fail("the arguments are %d bytes of JSON, over MaxArgs (%d)", len(b), MaxArgs)
 	}
 	s := &schedule{name: name, k: k, args: b, interval: interval}
-	var task bites.Task
+	var task job.Task
 	if cron != nil {
 		task = cron(s)
 	}
@@ -217,4 +217,4 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	return won, nil
 }
 
-func cronOf(name string, t bites.Task) cron { return cron{name: name, task: t} }
+func cronOf(name string, t job.Task) cron { return cron{name: name, task: t} }

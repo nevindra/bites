@@ -45,6 +45,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/migrate"
 )
@@ -102,7 +103,7 @@ type Store struct {
 	table string // quoted
 	q     queries
 
-	sweeper bites.Task
+	sweeper job.Task
 	running atomic.Bool
 }
 
@@ -170,7 +171,7 @@ SELECT (SELECT tat FROM up), (SELECT tat FROM cur)`,
 CREATE INDEX IF NOT EXISTS "%[2]s_tat_idx" ON %[1]s (tat);
 `, t, o.Table),
 	}
-	s.sweeper = bites.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
+	s.sweeper = job.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)

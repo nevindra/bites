@@ -212,7 +212,7 @@ A URL is built with no call to the store, so it is also given for a key that hol
 
 Local has no address of its own, so a temporary URL is a [signed URL](./security.md#signed-links) of two routes you register. You give Local the two lines that sign them.
 
-`Signer.SignURL(route, in, expires)` signs the URL of a typed route, so only your code can: it holds the routes and the `Signer`. Register the routes on a Router from `app.Require(bites.SignedURL(signer))`, since the link is the credential. Keep each `Route`, and give `NewLocalWith` a `GetLink` and a `PutLink` that call `SignURL` for them:
+`Signer.SignURL(route, in, expires)` signs the URL of a typed route, so only your code can: it holds the routes and the `Signer`. Register the routes on a Router from `app.Require(seal.SignedURL(signer))`, since the link is the credential. Keep each `Route`, and give `NewLocalWith` a `GetLink` and a `PutLink` that call `SignURL` for them:
 
 ```go
 type GetFile struct {
@@ -228,12 +228,12 @@ type PutFile struct {
 
 type Files struct {
 	disk   *storage.Local
-	signer *bites.Signer
+	signer *seal.Signer
 	show   bites.Route[GetFile]
 	put    bites.Route[PutFile]
 }
 
-func newFiles(dir string, signer *bites.Signer) *Files {
+func newFiles(dir string, signer *seal.Signer) *Files {
 	f := &Files{signer: signer}
 	f.disk = storage.NewLocalWith(dir, storage.LocalOptions{
 		GetLink: func(key, attachment string, exp time.Time) (string, error) {
@@ -247,7 +247,7 @@ func newFiles(dir string, signer *bites.Signer) *Files {
 }
 
 func (f *Files) Routes(app *bites.App) {
-	signed := app.Require(bites.SignedURL(f.signer))
+	signed := app.Require(seal.SignedURL(f.signer))
 	f.show = signed.Get("/files/{key...}", func(ctx context.Context, in GetFile) (bites.File, error) {
 		file, err := storage.Serve(ctx, f.disk, in.Key)
 		file.Attachment = in.Attachment

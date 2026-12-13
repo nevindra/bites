@@ -1,4 +1,4 @@
-// Package session is a bites.OwnerSessionStore over Postgres: an application that runs only
+// Package session is a session.OwnerSessionStore over Postgres: an application that runs only
 // Postgres keeps its sessions there, and ends every session of a User with
 // Sessions.RevokeOwner, without writing a store of its own (ADR 0082, ADR 0056).
 //
@@ -20,7 +20,7 @@
 //	db := pg.Open(cfg.DatabaseURL, pg.Options{})
 //	store := session.New(db)
 //	app.Manage(db, store)
-//	carts := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+//	carts := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 package session
 
 import (
@@ -38,7 +38,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/session"
 )
 
 // defaultTable is the table used when Options.Table is empty: "bites_sessions".
@@ -58,8 +60,8 @@ const maxTable = 50
 var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 var (
-	_ bites.OwnerSessionStore = (*Store)(nil)
-	_ bites.OwnerSessionStore = (*Bound)(nil)
+	_ session.OwnerSessionStore = (*Store)(nil)
+	_ session.OwnerSessionStore = (*Bound)(nil)
 )
 
 // Options are the settings of NewWith. The zero Options is New's: the default table, a sweep every
@@ -77,7 +79,7 @@ type Options struct {
 	Log *slog.Logger
 }
 
-// Store implements bites.OwnerSessionStore over Postgres. Make one with New; the zero value is
+// Store implements session.OwnerSessionStore over Postgres. Make one with New; the zero value is
 // not usable. It is safe for concurrent use, and any number of instances may share a table.
 type Store struct {
 	db    DB
@@ -85,7 +87,7 @@ type Store struct {
 	table string // quoted
 	q     queries
 
-	sweeper bites.Task
+	sweeper job.Task
 	running atomic.Bool
 }
 
@@ -149,7 +151,7 @@ CREATE INDEX IF NOT EXISTS "%[2]s_owner_idx" ON %[1]s (owner) WHERE owner IS NOT
 CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
 `, t, o.Table),
 	}
-	s.sweeper = bites.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
+	s.sweeper = job.Every(s.Name(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
 			return fmt.Errorf("%w (table %s, %d rows deleted before it failed)", err, s.opt.Table, n)
@@ -210,7 +212,7 @@ type DB interface {
 // Bound is a Store bound to one DB, usually the application's transaction: every call of it runs
 // on that DB and nowhere else, so a session change commits or rolls back with the application's
 // own statements. Make one with Store.On; its zero value is not usable. It implements
-// bites.OwnerSessionStore as the Store does, and has no Sweep, Run, Check or Migrations: those are
+// session.OwnerSessionStore as the Store does, and has no Sweep, Run, Check or Migrations: those are
 // the Store's, which always runs them on the pool.
 type Bound struct {
 	s  *Store
@@ -291,7 +293,7 @@ func (s *Store) saveOwned(ctx context.Context, db DB, id, owner string, data []b
 // it leaves old as it was. It is one INSERT ... SELECT ... WHERE EXISTS that reads the old row FOR
 // SHARE, one round trip, so the framework's Set from a loaded session needs no Load of the old id
 // after the save: a DeleteOwner or Delete of old that committed first, or that held old's lock, is
-// seen and nothing is written. It is what makes the Store a bites.RenewSessionStore.
+// seen and nothing is written. It is what makes the Store a session.RenewSessionStore.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
 	return s.renew(ctx, s.db, old, id, owner, data, expires)
 }

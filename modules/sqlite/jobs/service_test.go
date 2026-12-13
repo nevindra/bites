@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/sqlite"
 	"github.com/nevindra/bites/modules/sqlite/jobs"
+	"github.com/nevindra/bites/observe"
 )
 
 // TestTheChildOfTheCrashTestClaimsAJobAndHangsUntilItIsKilled is the process
@@ -254,15 +254,15 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 	w := newWorld(t)
 	var seen []string
 	c := w.client(jobs.Options{Observers: []jobs.Observer{recorder{"outer", &seen}, recorder{"inner", &seen}}})
-	var traced bites.Trace
+	var traced observe.Trace
 	k := c.Kind("send", func(ctx context.Context, job jobs.Job[mail]) error {
-		traced, _ = bites.TraceFrom(ctx)
+		traced, _ = observe.TraceFrom(ctx)
 		return nil
 	})
-	parent, _ := bites.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	parent, _ := observe.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 	e := enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{})
 	_ = e
-	tctx := bites.ContextWithTrace(ctx, parent)
+	tctx := observe.ContextWithTrace(ctx, parent)
 	e2, err := k.Enqueue(tctx, w.pool, mail{})
 	if err != nil {
 		t.Fatal(err)

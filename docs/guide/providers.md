@@ -331,7 +331,7 @@ app.Public().Get("/me", me)
 This gives three guarantees:
 
 - **A route nobody remembered is guarded.** `requireSession` returns a middleware for everything but the names it exempts. A route added next year is behind the session without anyone editing the guard. A route that should be public is a line in the exempt test that a reviewer reads.
-- **The routes the app registers for itself are in the list.** `OpenAPI` and `ServeMetrics` are passed to the function with `Builtin` set to `"openapi"` or `"metrics"`. The example serves the document openly on purpose.
+- **The routes the app registers for itself are in the list.** `OpenAPI` and `observe.ServeMetrics` are passed to the function with `Builtin` set to `"openapi"` or `"metrics"`. The example serves the document openly on purpose.
   - A guard that did not mention it would answer 401 for it, and a function that refuses what it does not know would stop the program at start, naming it. The health paths of `Options.Health` are not passed: they are answered before routing and need no credential, which is what a load balancer's probe has.
 - **The user reaches only the handlers that ask.** `/ping`, with no `Account` in its Input, never runs the Provider and costs what a route with the guard costs. A Provider that finds no user in the context answers 401, which only an exempt route that asks for one can reach.
 

@@ -136,9 +136,9 @@
 //
 //	app.Require(bites.Allow(onlyAdmins)).Delete("/notes/{id}", deleteNote)
 //
-// Authenticated[User](), APIKey, BearerToken, SignedURL and AnyOf make the common ones, and Public()
-// states that none is needed. Router.Group(prefix) shares a prefix, and Router.Use or the route
-// option Use(...) adds Middleware.
+// Authenticated[User](), APIKey, BearerToken and AnyOf make the common ones (seal.SignedURL one for a
+// signed link), and Public() states that none is needed. Router.Group(prefix) shares a prefix, and
+// Router.Use or the route option Use(...) adds Middleware.
 //
 // # Running it
 //
@@ -151,19 +151,26 @@
 //
 // A database pool, a queue consumer or a scheduler is a Component, given to app.Manage in the order
 // it must start: any value with Migrate, Migrations, Check, Run, Ready or Close methods, which the
-// app runs before any route is served and stops, in reverse, after the drain. Every and Cron run a
-// function on a schedule, and Worker runs one until the app stops, each as a Component.
+// app runs before any route is served and stops, in reverse, after the drain. job.Every and job.Cron
+// run a function on a schedule, and job.Worker runs one until the app stops, each as a Component.
 //
 // # Around the handler
 //
-// Middleware (CORS, CSRF, RequestID, SecurityHeaders, Wrap) and Observers (AccessLog, NewMetrics, your
-// own) watch each request from its start to its real end; Timeout, MaxInFlight and BodyTimeout are
-// route options. Router.WebSocket registers a route whose Socket and Inbox carry typed messages,
+// Middleware (middleware.CORS, CSRF, RequestID and SecurityHeaders, or your own, combined with Wrap)
+// and Observers (observe.AccessLog, observe.NewMetrics, or your own) watch each request from its
+// start to its real end; Timeout, MaxInFlight and BodyTimeout are route options. Router.WebSocket registers a route whose Socket and Inbox carry typed messages,
 // which package realtime fans out to every instance. Router.OpenAPI serves the API document
 // (App.OpenAPIDocument returns it as bytes), Options.Limits bounds what a client may send, and the
 // route options Summary, Description, Tag, Deprecated and ErrorStatus describe a route in it. The
 // engine, the router and the JSON codec are in this repository and the core imports the standard
 // library only.
+//
+// # Packages for the features an app opts into
+//
+// Sessions are in bites/session, sealed values and signed URLs in bites/seal, the first-party
+// middleware in bites/middleware, schedules and workers in bites/job, and the access log, metrics
+// and trace context in bites/observe. Rate limits are in bites/limit, idempotency keys in
+// bites/idempotency and fan-out to sockets in bites/realtime (ADR 0124).
 //
 // # Testing
 //

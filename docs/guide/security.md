@@ -51,11 +51,11 @@ For how to list the names, the pod network a metrics scraper calls and `localhos
 
 ## Security headers on every answer
 
-[`SecurityHeaders`](../reference/security.md#securityheaders) with no options is right for a JSON API.
+[`SecurityHeaders`](../reference/security.md#middlewaresecurityheaders) with no options is right for a JSON API.
 
 <!-- compiles: body -->
 ```go
-app.Use(bites.RequestID(), bites.SecurityHeaders())
+app.Use(middleware.RequestID(), middleware.SecurityHeaders())
 ```
 
 It adds these headers:
@@ -90,7 +90,7 @@ The frame policy is the CSP's `frame-ancestors`, and `X-Frame-Options` follows i
 <!-- compiles: body -->
 ```go
 pages := app.Public().Group("/app")
-pages.Use(bites.SecurityHeaders(bites.SecurityHeadersOptions{
+pages.Use(middleware.SecurityHeaders(middleware.SecurityHeadersOptions{
 	CSP:            "default-src 'self'; frame-ancestors 'self'",
 	ReferrerPolicy: "strict-origin-when-cross-origin",
 }))
@@ -114,7 +114,7 @@ The default `Cross-Origin-Resource-Policy: same-site` stops another site from lo
 <!-- compiles: body -->
 ```go
 isolated := app.Public().Group("/studio")
-isolated.Use(bites.SecurityHeaders(bites.SecurityHeadersOptions{
+isolated.Use(middleware.SecurityHeaders(middleware.SecurityHeadersOptions{
 	CSP:                       "default-src 'self'; frame-ancestors 'self'",
 	CrossOriginOpenerPolicy:   "same-origin",
 	CrossOriginEmbedderPolicy: "credentialless",
@@ -488,7 +488,7 @@ func clientOf(ctx context.Context, req bites.Request) (Client, error) {
 
 func (a *Auth) LogIn(ctx context.Context, in struct {
 	Client  Client
-	Session bites.Session[Login]
+	Session session.Session[Login]
 	Body    Credentials
 }) (User, error) {
 	acct, err := a.accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password)
@@ -632,9 +632,9 @@ Give the server `maxmemory-policy noeviction` (or room). A Redis that evicts buc
 
 ## Keeping a session
 
-A [`Session`](../reference/security.md#session) is a value of your type kept for a browser in a cookie sealed with AES-256-GCM.
+A [`Session`](../reference/security.md#sessionsession) is a value of your type kept for a browser in a cookie sealed with AES-256-GCM.
 
-Call [`NewSessions`](../reference/security.md#newsessions) once, with the app and your keys. An Input field of type `Session[T]` then holds the session. A field of type `T` holds its value for a request that has one.
+Call [`NewSessions`](../reference/security.md#sessionnewsessions) once, with the app and your keys. An Input field of type `Session[T]` then holds the session. A field of type `T` holds its value for a request that has one.
 
 <!-- compiles: decls -->
 ```go
@@ -643,7 +643,7 @@ type Cart struct {
 }
 
 type AddItem struct {
-	Cart bites.Session[Cart]
+	Cart session.Session[Cart]
 	Body struct{ Item string }
 }
 
@@ -658,11 +658,11 @@ func addItem(_ context.Context, in AddItem) (Cart, error) {
 <!-- compiles: body -->
 ```go
 var keys []bites.Key // 32 random bytes each, read from your secret store with bites.ParseKey
-bites.NewSessions[Cart](app, bites.SessionOptions{Keys: keys})
+session.NewSessions[Cart](app, session.SessionOptions{Keys: keys})
 app.Public().Post("/cart", addItem)
 ```
 
-To change the session, call [`Set`](../reference/security.md#sessionset) or [`Clear`](../reference/security.md#sessionclear) on it. The framework saves the change and sends the cookie after your handler returns. There is no cookie to put in the answer and none to forget.
+To change the session, call [`Set`](../reference/security.md#sessionsessionset) or [`Clear`](../reference/security.md#sessionsessionclear) on it. The framework saves the change and sends the cookie after your handler returns. There is no cookie to put in the answer and none to forget.
 
 The answer is still your return value. The session is the one thing a handler changes outside it, and it states it by calling `Set`.
 
@@ -678,7 +678,7 @@ Set-Cookie: __Host-session=5Xq...; Path=/; Max-Age=86400; HttpOnly; Secure; Same
 - **The cookie is safe by default**: `HttpOnly`, `Secure`, `SameSite=Lax`, and the `__Host-` prefix. A browser accepts that prefix only from this host over HTTPS, so a sibling subdomain cannot plant one. Browsers treat `localhost` as secure, so development over plain HTTP works.
 - **The session lives `MaxAge`** (**24 hours**) from its last `Set`. The expiry is sealed inside, so a cookie kept longer does not keep the session. To make it slide, see [a sliding session](#a-sliding-session).
 - **Keys rotate.** Put the new key first. Keep the old one after it until the longest session has expired, then drop it.
-- **A cookie holds 4096 bytes.** A `Set` that would make a bigger cookie is a 500 that names the sessions and logs the cause, rather than a cookie the browser would drop. Keep less, or give a [`SessionStore`](../reference/security.md#sessionstore). A store that fails to save or delete is the same 500, and nothing is sent.
+- **A cookie holds 4096 bytes.** A `Set` that would make a bigger cookie is a 500 that names the sessions and logs the cause, rather than a cookie the browser would drop. Keep less, or give a [`SessionStore`](../reference/security.md#sessionsessionstore). A store that fails to save or delete is the same 500, and nothing is sent.
 - **`Set` is the call at sign-in as well as every other change.** It gives the session a new id each time and deletes the old one, so an id planted before the sign-in cannot follow the session up.
 - **At sign-out call `Clear`.** With a store, `Set` moves the session to a new id and `Clear` deletes it at once. Without one, a cookie copied before `Clear` still opens until it expires, so a session that must be revocable needs a store.
 - **`Get` shows what you did.** After a `Set` it answers the new value, after a `Clear` it answers false, in the same request. `IsNew` answers for the request as it came.
@@ -710,14 +710,14 @@ A Provider that reads the session cookie by hand, from a `Request`, states no sc
 State the owner and use a store that can find it.
 
 1. Give the session type a `SessionOwner` method on the value receiver.
-2. Use a [`Store`](../reference/security.md#ownersessionstore) that implements `OwnerSessionStore`: `SaveOwned` records the owner, `DeleteOwner` forgets every session of one.
-3. Call [`RevokeOwner`](../reference/security.md#sessionsrevokeowner). It ends them all and returns how many.
+2. Use a [`Store`](../reference/security.md#sessionownersessionstore) that implements `OwnerSessionStore`: `SaveOwned` records the owner, `DeleteOwner` forgets every session of one.
+3. Call [`RevokeOwner`](../reference/security.md#sessionsessionsrevokeowner). It ends them all and returns how many.
 
 <!-- compiles: decls -->
 ```go
 func (l Login) SessionOwner() string { return strconv.FormatInt(l.UserID, 10) }
 
-func revoke(ctx context.Context, logins *bites.Sessions[Login], userID int64) (int, error) {
+func revoke(ctx context.Context, logins *session.Sessions[Login], userID int64) (int, error) {
 	return logins.RevokeOwner(ctx, strconv.FormatInt(userID, 10))
 }
 ```
@@ -728,11 +728,11 @@ Disable the user in your own database first, and make the `User` Provider refuse
 
 A user's open WebSockets are closed by the same call when the sessions are given the `SocketOwners` as `SessionOptions.Sockets` ([WebSockets](./websockets.md#closing-every-socket-of-one-user)).
 
-To sign out everywhere else, for a password change, call [`RevokeOthers`](../reference/security.md#sessionrevokeothers) on the session in hand. It ends every other session of the same user now and keeps this one, so the browser needs no new cookie and the handler returns none.
+To sign out everywhere else, for a password change, call [`RevokeOthers`](../reference/security.md#sessionsessionrevokeothers) on the session in hand. It ends every other session of the same user now and keeps this one, so the browser needs no new cookie and the handler returns none.
 
 <!-- compiles: decls -->
 ```go
-func signOutElsewhere(ctx context.Context, login bites.Session[Login]) (int, error) {
+func signOutElsewhere(ctx context.Context, login session.Session[Login]) (int, error) {
 	return login.RevokeOthers(ctx) // n other sessions ended; this one stays
 }
 ```
@@ -747,7 +747,7 @@ With Postgres, the store is the module [`pg/session`](../reference/pgsession.md)
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
 store := session.New(db)
 app.Manage(db, store)
-bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
 With Redis or Valkey, the store is the module [`redis/session`](../reference/redissession.md). It is an `OwnerSessionStore` over the application's `redis.UniversalClient` that keeps only the SHA-256 of each id and of each owner. It gives each session a TTL, so Redis deletes it when it ends and nothing is created or swept.
@@ -758,7 +758,7 @@ With Redis or Valkey, the store is the module [`redis/session`](../reference/red
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 store := session.New(client)
 app.Manage(store)
-bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
+session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
 Sessions are revoked at once, as with Postgres, so do not read them from replicas. Give the server `maxmemory-policy noeviction` (or room): a Redis that evicts signs users out.
@@ -796,7 +796,7 @@ A session lives `MaxAge` from its last `Set`, so one that is only read ends `Max
 Set `RefreshAfter`, and the framework moves the expiry of a session when a request opens one that was saved longer ago than that. `MaxAge/2` is the usual value:
 
 ```go
-bites.NewSessions[Cart](app, bites.SessionOptions{
+session.NewSessions[Cart](app, session.SessionOptions{
 	Keys:         keys,
 	MaxAge:       24 * time.Hour,
 	RefreshAfter: 12 * time.Hour, // a session in use lives 24 hours from its last use
@@ -809,12 +809,12 @@ bites.NewSessions[Cart](app, bites.SessionOptions{
 - A refresh that fails is logged at Warn and the request goes on.
 - `NewSessions` refuses a value that is negative or not under `MaxAge`. Zero (the default) never refreshes.
 - A `Set` from a session loaded from a store is kept only if its id still exists. A `RevokeOwner` that ran first makes the `Set` a 401, so it cannot bring the session back. Keep the `User` Provider refusing a disabled user on every request anyway.
-- A store that implements [`RenewSessionStore`](../reference/security.md#renewsessionstore) checks the old id in the save itself: a `Set` is then two store calls, not three. `pg/session`, `redis/session` and `sqlite/session` implement it.
+- A store that implements [`RenewSessionStore`](../reference/security.md#sessionrenewsessionstore) checks the old id in the save itself: a `Set` is then two store calls, not three. `pg/session`, `redis/session` and `sqlite/session` implement it.
 
 Set `MaxLifetime` to end a sliding session at a fixed time after sign-in:
 
 ```go
-bites.NewSessions[Cart](app, bites.SessionOptions{
+session.NewSessions[Cart](app, session.SessionOptions{
 	Keys:         keys,
 	MaxAge:       24 * time.Hour,
 	RefreshAfter: 12 * time.Hour,
@@ -834,11 +834,11 @@ A type that is not a type of your own (`string`, an unnamed struct) is refused t
 
 ## Refusing cross-site forgeries
 
-A route a browser authenticates with a cookie needs [`CSRF`](../reference/security.md#csrf). Without it, another site's page can make the browser send a request with your user's cookie. List the origins your pages are served from, your own included:
+A route a browser authenticates with a cookie needs [`CSRF`](../reference/security.md#middlewarecsrf). Without it, another site's page can make the browser send a request with your user's cookie. List the origins your pages are served from, your own included:
 
 <!-- compiles: body -->
 ```go
-app.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://app.example.com"}}))
+app.Use(middleware.CSRF(middleware.CSRFOptions{Origins: []string{"https://app.example.com"}}))
 ```
 
 An app with forms and WebSockets lists its pages once. `CSRFOptions.Origins` left empty reads the origins of [`Options.Origins`](../reference/websocket.md#optionsorigins), the same list the app's WebSocket routes use. Adding a page's origin admits its forms and its sockets together, and the two cannot drift apart:
@@ -847,7 +847,7 @@ An app with forms and WebSockets lists its pages once. `CSRFOptions.Origins` lef
 ```go
 func oneList() *bites.App {
 	app := bites.New(bites.Options{Origins: []string{"https://app.example.com", "https://admin.example.com"}})
-	app.Use(bites.CSRF(bites.CSRFOptions{})) // reads the app's list
+	app.Use(middleware.CSRF(middleware.CSRFOptions{})) // reads the app's list
 	return app
 }
 ```
@@ -892,7 +892,7 @@ Put `CORS` before `CSRF`, so that a refused request still carries the CORS heade
 
 ## Signed links
 
-A link that must not be forged, or kept past its time, is a URL you sign with a [`Signer`](../reference/security.md#signer). A route checks it with the policy [`SignedURL`](../reference/policies.md#signedurl).
+A link that must not be forged, or kept past its time, is a URL you sign with a [`Signer`](../reference/security.md#sealsigner). A route checks it with the policy [`SignedURL`](../reference/policies.md#sealsignedurl).
 
 Use it for a download, an address confirmation, an unsubscribe or a password reset you deliver yourself. bites sends no mail, so it makes the link and you send it.
 
@@ -907,18 +907,18 @@ type fileIn struct {
 
 func serveFile(ctx context.Context, in fileIn) (string, error) { return in.Name, nil }
 
-func fileApp(key bites.Key) (*bites.App, *bites.Signer, bites.Route[fileIn]) {
-	signer := bites.NewSigner(key)
+func fileApp(key bites.Key) (*bites.App, *seal.Signer, bites.Route[fileIn]) {
+	signer := seal.NewSigner(key)
 	app := bites.New()
 	// The signature is the check: whoever holds a link signer made may follow it, so the route
 	// states no other policy.
-	file := app.Require(bites.SignedURL(signer)).Get("/files/{id}", serveFile)
+	file := app.Require(seal.SignedURL(signer)).Get("/files/{id}", serveFile)
 	return app, signer, file
 }
 
 // fileLink is the link to put in a mail: good for 15 minutes. The Route the route method returned
 // says the method, the path and the query that are signed.
-func fileLink(signer *bites.Signer, file bites.Route[fileIn], id int64, name string) (string, error) {
+func fileLink(signer *seal.Signer, file bites.Route[fileIn], id int64, name string) (string, error) {
 	return signer.SignURL(file, fileIn{ID: id, Name: name}, time.Now().Add(15*time.Minute))
 }
 ```
@@ -939,9 +939,9 @@ The expiry is read on the app's clock, so a test moves it:
 ```go
 func linkExpires(t *testing.T) {
 	clk := bitetest.NewClock()
-	signer := bites.NewSigner(bites.Key{7})
+	signer := seal.NewSigner(bites.Key{7})
 	app := bites.New(bites.Options{Clock: clk})
-	file := app.Require(bites.SignedURL(signer)).Get("/files/{id}", serveFile)
+	file := app.Require(seal.SignedURL(signer)).Get("/files/{id}", serveFile)
 	c := bitetest.New(t, app)
 
 	u, _ := signer.SignURL(file, fileIn{ID: 7, Name: "a.pdf"}, clk.Now().Add(time.Hour))
@@ -955,8 +955,8 @@ func linkExpires(t *testing.T) {
   - The path is the one your app routes, percent-encoded as the client will send it, and the query is as `url.Values.Encode` writes it. A mail client or proxy that re-encodes the URL breaks the signature, so test the link through the path it will take.
 - **The host is not signed, and `Options.Hosts` must be set.** `Check` refuses a route behind `SignedURL` on an app that lists no hosts. Behind a proxy, sign the path the app routes and give the result to [`Request.PublicURL`](../reference/middleware.md#requestpublicurl), which adds the scheme, the host and the proxy's prefix. In a mail sent by a worker with no request, write the public address of the site yourself in front of the signed path.
 - **`expires` and `signature` are the framework's query parameters.** A `query` field or a Provider that reads either is refused when the route is registered, and an unknown-key check lets them through. The API document lists them as required and states the 401 and the 403.
-- **A link or a token on one route is [`AnyOf`](../reference/policies.md#anyof).** Write `app.Require(bites.AnyOf(bites.SignedURL(signer), bites.BearerToken(token)))`. A valid link opens the route with no token. A bad link is a 403 and never falls back to the token. With neither, the answer is a 401. The route's plain `Route.URL` is the unsigned path there, and `SignURL` makes the link.
-- **Rotate keys as you do for sessions.** `bites.NewSigner(newKey, oldKey)` signs with `newKey` and still accepts links made with `oldKey`. Drop `oldKey` once the last link it signed has expired. Dropping a key voids every link it signed, which is how you revoke all of them.
+- **A link or a token on one route is [`AnyOf`](../reference/policies.md#anyof).** Write `app.Require(bites.AnyOf(seal.SignedURL(signer), bites.BearerToken(token)))`. A valid link opens the route with no token. A bad link is a 403 and never falls back to the token. With neither, the answer is a 401. The route's plain `Route.URL` is the unsigned path there, and `SignURL` makes the link.
+- **Rotate keys as you do for sessions.** `seal.NewSigner(newKey, oldKey)` signs with `newKey` and still accepts links made with `oldKey`. Drop `oldKey` once the last link it signed has expired. Dropping a key voids every link it signed, which is how you revoke all of them.
 - **Use a key of its own for links**, not the one for `NewSessions`.
 - **Keep the lifetime short.** There is no longest lifetime, and nothing makes a long one safe. A link is a bearer token, used by whoever holds it, a mail scanner and a proxy's log included. Use minutes for a reset or a confirmation, hours for a download.
 - **Send `Referrer-Policy: no-referrer` on the page the link opens**, so the link is not passed on to another site. `SecurityHeaders` does it by default.
@@ -972,7 +972,7 @@ A link that must work once is tied to state that its use changes. Put in its sig
 // resetLink signs a stamp of the password hash into the link, so the link dies when the password
 // changes: the handler compares the stamp in the link with the stamp of the hash it loads. The
 // stamp hashes the whole hash, because every argon2id hash starts with the same characters.
-func resetLink(signer *bites.Signer, reset bites.Route[resetIn], userID, passwordHash string) (string, error) {
+func resetLink(signer *seal.Signer, reset bites.Route[resetIn], userID, passwordHash string) (string, error) {
 	sum := sha256.Sum256([]byte(passwordHash))
 	stamp := hex.EncodeToString(sum[:12])
 	return signer.SignURL(reset, resetIn{User: userID, Stamp: stamp}, time.Now().Add(30*time.Minute))
@@ -993,7 +993,7 @@ type resetIn struct {
 
 ## Sealed values
 
-What the application must keep secret or tamper-evident, outside a session, is a value you seal with a [`Sealer`](../reference/security.md#sealer). Examples:
+What the application must keep secret or tamper-evident, outside a session, is a value you seal with a [`Sealer`](../reference/security.md#sealsealer). Examples:
 
 - A token in a URL that names an invitation.
 - An OAuth refresh token or an API secret stored in a column.
@@ -1012,12 +1012,12 @@ type Invite struct {
 }
 
 // invites is made once, at start: it refuses a missing or zero key and an empty purpose then.
-func newInvites(key bites.Key) *bites.Sealer[Invite] {
-	return bites.NewSealer[Invite]("team-invite", key)
+func newInvites(key bites.Key) *seal.Sealer[Invite] {
+	return seal.NewSealer[Invite]("team-invite", key)
 }
 
 // inviteLink is the text to put in a mail: good for a week.
-func inviteLink(invites *bites.Sealer[Invite], teamID int64, email string) (string, error) {
+func inviteLink(invites *seal.Sealer[Invite], teamID int64, email string) (string, error) {
 	return invites.Seal(Invite{TeamID: teamID, Email: email}, time.Now().Add(7*24*time.Hour))
 }
 
@@ -1027,7 +1027,7 @@ type acceptIn struct {
 
 // accept returns the error as it is: a value that does not open is a 403 and an expired one a 410,
 // both problem+json that name nothing secret.
-func accept(invites *bites.Sealer[Invite]) func(context.Context, acceptIn) (string, error) {
+func accept(invites *seal.Sealer[Invite]) func(context.Context, acceptIn) (string, error) {
 	return func(ctx context.Context, in acceptIn) (string, error) {
 		invite, err := invites.Open(ctx, in.Token)
 		if err != nil {
@@ -1043,7 +1043,7 @@ func accept(invites *bites.Sealer[Invite]) func(context.Context, acceptIn) (stri
 - **The expiry is the second argument, and zero means never.** Give a link or a cookie a time, as `time.Now().Add(time.Hour)`. The zero `time.Time` is for a value kept in a column until you replace it, a refresh token for example. It never expires, and nothing else limits it. `Open` reads the expiry on the app's clock, so a test moves it with `bitetest.Clock`.
 - **Two errors, told apart with `errors.Is`.** `ErrSealInvalid` is a value that is not good: changed, sealed for another purpose, too long, made with a key you no longer have. `ErrSealExpired` is a good value that ran out. It is returned only after the value opened, so a forged value is never told it expired.
 - **Returned from a handler as they are**, they are a 403 and a 410 problem+json that name no key, no purpose and no value. The text of the error, for your log, says which of the reasons it was. A message about a key you do not have is the sign that a key was dropped too soon.
-- **Rotate keys as you do for sessions.** `bites.NewSealer[Invite]("team-invite", newKey, oldKey)` seals with `newKey` and still opens what `oldKey` sealed. The value carries the id of its key, so opening tries one key and not each. Drop `oldKey` once the last value it sealed has expired. For a value with no expiry, read each row, open it and seal it again before the key goes, since a dropped key makes its values invalid for good.
+- **Rotate keys as you do for sessions.** `seal.NewSealer[Invite]("team-invite", newKey, oldKey)` seals with `newKey` and still opens what `oldKey` sealed. The value carries the id of its key, so opening tries one key and not each. Drop `oldKey` once the last value it sealed has expired. For a value with no expiry, read each row, open it and seal it again before the key goes, since a dropped key makes its values invalid for good.
 - **One purpose, one `Sealer`, one name.** The same keys may serve several `Sealer`s, because the key each value is sealed with is derived from the key and the purpose. But two uses that share a purpose and a type open each other's values. Name the purpose after the use (`"email-change"`, `"oauth-refresh-token"`).
 - **Use a key of its own where you can**, not the one for `NewSessions` or `NewSigner`. Those keys open nothing a `Sealer` made, and the other way round, but one key for one job is what stays right.
 - **A sealed value is a bearer token, not a revocable one.** Whoever holds the string may present it until it expires, as often as they like. A value that must work once or be revoked one at a time is a row in a table, and what you seal is its id.
@@ -1065,7 +1065,7 @@ var accounts Accounts
 auth := &Auth{accounts: accounts}
 perIP := limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute})
 perUser := limit.NewRate(limit.RateOptions{Name: "user", Limit: 60, Period: time.Minute})
-app.Use(bites.RequestID(), bites.SecurityHeaders(), perIP)
+app.Use(middleware.RequestID(), middleware.SecurityHeaders(), perIP)
 app.Provide(auth.UserOfToken)
 signedIn := app.Require(bites.Authenticated[User](), limitedPerUser(perUser)).Group("/api")
 signedIn.Get("/me", profile, bites.ErrorStatuses(429))

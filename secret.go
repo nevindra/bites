@@ -69,13 +69,13 @@ func (s *Secret) UnmarshalText(text []byte) error {
 	return nil
 }
 
-// Key is 32 random bytes: what a Signer, a Sealer and a Sessions are made from. It is written in
+// Key is 32 random bytes: what a seal.Signer, a seal.Sealer and a session.Sessions are made from. It is written in
 // settings as 64 hexadecimal characters or as base64 (openssl rand -hex 32, openssl rand -base64
 // 32), which UnmarshalText and ParseKey decode and check, so a key of the wrong length or all
 // zeros is refused where the settings load and not when the first link is signed. Generate one
 // with crypto/rand and keep it outside the source, as any secret.
 //
-// The zero Key is all zeros, a placeholder: NewSigner, NewSealer and NewSessions refuse it. It
+// The zero Key is all zeros, a placeholder: seal.NewSigner, seal.NewSealer and session.NewSessions refuse it. It
 // prints as [key] under %v, %s, %x and %#v, so a log that holds one shows nothing.
 type Key [32]byte
 
@@ -160,7 +160,7 @@ func isHexString(s string) bool {
 	return true
 }
 
-// checkKeys is the check NewSigner and NewSealer share on their keys: at least one, none all
+// checkKeys is the check seal.NewSigner and seal.NewSealer share on their keys: at least one, none all
 // zeros, no two the same. It returns the first mistake as a sentence naming the key by its
 // position, or "".
 func checkKeys(keys []Key) string {

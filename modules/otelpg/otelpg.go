@@ -5,7 +5,7 @@
 //
 //	tp := sdktrace.NewTracerProvider(...)
 //	cfg := otelpg.Config{TracerProvider: tp}
-//	app := bites.New(bites.Options{Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()}})
+//	app := bites.New(bites.Options{Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), observe.AccessLog()}})
 //	pool := pg.Open(url, pg.Options{Observers: []pg.Observer{otelpg.Statements(cfg)}})
 //	queue := jobs.NewWith(pool, jobs.Options{Observers: []jobs.Observer{otelpg.Jobs(cfg)}})
 //
@@ -30,9 +30,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/jobs"
+	"github.com/nevindra/bites/observe"
 	gotel "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -198,7 +198,7 @@ func (s *statements) observe(ctx context.Context, e pg.Event) {
 // conventions, so the trace of a request shows the attempts of the jobs it enqueued, a retry
 // included; a job enqueued outside any span (a periodic one, one of a main) is the root of a trace
 // of its own. The context Start returns holds the span, so the handler's statements (Statements)
-// are its children, and bites.TraceFrom in the handler names it, so a log line, a job enqueued by
+// are its children, and observe.TraceFrom in the handler names it, so a log line, a job enqueued by
 // the handler and an outgoing call's traceparent point to the span that is recorded.
 //
 // The span is named "job <kind>", with messaging.system "pgjobs", messaging.operation.type and
@@ -233,7 +233,7 @@ func (j *jobsObserver) Start(ctx context.Context, rec jobs.Record) context.Conte
 	}
 	opts := []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...)}
 	parent := rec.Trace.Parent
-	if rec.Trace.ID != (bites.TraceID{}) && parent != (bites.SpanID{}) {
+	if rec.Trace.ID != (observe.TraceID{}) && parent != (observe.SpanID{}) {
 		sc := trace.NewSpanContext(trace.SpanContextConfig{
 			TraceID:    trace.TraceID(rec.Trace.ID),
 			SpanID:     trace.SpanID(parent),
@@ -243,7 +243,7 @@ func (j *jobsObserver) Start(ctx context.Context, rec jobs.Record) context.Conte
 		ctx = trace.ContextWithRemoteSpanContext(ctx, sc)
 		opts = append(opts, trace.WithLinks(trace.Link{SpanContext: sc}))
 	} else {
-		parent = bites.SpanID{}
+		parent = observe.SpanID{}
 		opts = append(opts, trace.WithNewRoot())
 	}
 	ctx, span := j.tracer.Start(ctx, "job "+rec.Kind, opts...)
@@ -253,7 +253,7 @@ func (j *jobsObserver) Start(ctx context.Context, rec jobs.Record) context.Conte
 	if !sc.IsValid() || sc.SpanID() == trace.SpanID(parent) {
 		return ctx
 	}
-	return bites.ContextWithTrace(ctx, bites.Trace{ID: bites.TraceID(sc.TraceID()), Span: bites.SpanID(sc.SpanID()), Parent: parent, Flags: byte(sc.TraceFlags())})
+	return observe.ContextWithTrace(ctx, observe.Trace{ID: observe.TraceID(sc.TraceID()), Span: observe.SpanID(sc.SpanID()), Parent: parent, Flags: byte(sc.TraceFlags())})
 }
 
 func (j *jobsObserver) End(ctx context.Context, rec jobs.Record, out jobs.Outcome) {

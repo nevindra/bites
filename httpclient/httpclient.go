@@ -46,6 +46,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/observe"
 )
 
 const (
@@ -94,7 +95,7 @@ type Options struct {
 	// "X-Idempotency-Key" or another when the API called uses it.
 	IdempotencyHeader string
 	// NoTraceparent stops the client from sending the trace of the request it is called from. By
-	// default a call whose context carries a trace (bites.TraceFrom: the context of a handler)
+	// default a call whose context carries a trace (observe.TraceFrom: the context of a handler)
 	// sends a traceparent header, and a tracestate, that name the span of the request it is made
 	// from as the parent of the service called, unless the request already has a traceparent. The
 	// client records no span of its own: give Observe to have one recorded for each attempt, and
@@ -108,7 +109,7 @@ type Options struct {
 	// arrived (resp is that response, err nil) or the attempt failed (resp nil, err what the
 	// attempt failed with, before the client has decided on a retry). It is for recording a client span:
 	// otelbites.HTTPClient(otelbites.Config{...}) is that function, and a trace it puts in the
-	// returned context with bites.ContextWithTrace is the one sent as the traceparent, so the
+	// returned context with observe.ContextWithTrace is the one sent as the traceparent, so the
 	// service called takes the span recorded here as its parent. A context derived from the one
 	// given still carries the request's trace, which is then sent, as with a nil Observe. The returned context only carries the trace: the
 	// attempt's timeout and cancellation stay the client's. Nil records nothing. A nil function is
@@ -489,7 +490,7 @@ func (c *Client) attempt(req *http.Request, n int, idem bool) (resp *http.Respon
 		}
 	}
 	if !c.opt.NoTraceparent && r.Header.Get("Traceparent") == "" {
-		if tr, ok := bites.TraceFrom(tctx); ok {
+		if tr, ok := observe.TraceFrom(tctx); ok {
 			// The span of the request that makes the call, or the span Observe recorded for this
 			// attempt: never a made-up child, since a span id no one recorded is a parent no backend has.
 			r.Header.Set("Traceparent", tr.Traceparent())

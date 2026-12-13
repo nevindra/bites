@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/httpclient"
+	"github.com/nevindra/bites/observe"
 )
 
 // ---- helpers
@@ -913,10 +913,10 @@ func TestACallInsideATraceSendsTheSpanOfTheRequestItIsMadeFromAsTheParentOnEvery
 		w.WriteHeader(200)
 	}))
 	t.Cleanup(srv.Close)
-	tr, _ := bites.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-	tr.Span = bites.SpanID{1, 2, 3, 4, 5, 6, 7, 8}
+	tr, _ := observe.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	tr.Span = observe.SpanID{1, 2, 3, 4, 5, 6, 7, 8}
 	tr.State = "vendor=1"
-	ctx := bites.ContextWithTrace(context.Background(), tr)
+	ctx := observe.ContextWithTrace(context.Background(), tr)
 	c := httpclient.New(httpclient.Options{Retry: quick(2)})
 	resp, err := c.Do(newReq(t, ctx, "GET", srv.URL, nil))
 	if err != nil {
@@ -941,8 +941,8 @@ func TestATraceIsNotSentWhenTheCallerAlreadySetOneOrAskedForNone(t *testing.T) {
 	var last atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { last.Store(r.Header.Get("Traceparent")) }))
 	t.Cleanup(srv.Close)
-	tr, _ := bites.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-	ctx := bites.ContextWithTrace(context.Background(), tr)
+	tr, _ := observe.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	ctx := observe.ContextWithTrace(context.Background(), tr)
 	do := func(o httpclient.Options, prepare func(*http.Request)) string {
 		c := httpclient.New(o)
 		req := newReq(t, ctx, "GET", srv.URL, nil)
@@ -1208,8 +1208,8 @@ func TestARequestBuiltByHandWithNoHeaderIsSentWithAndWithoutATrace(t *testing.T)
 	t.Cleanup(srv.Close)
 	u, _ := url.Parse(srv.URL)
 	c := httpclient.New(httpclient.Options{})
-	tr, _ := bites.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-	for name, ctx := range map[string]context.Context{"no trace": context.Background(), "a trace": bites.ContextWithTrace(context.Background(), tr)} {
+	tr, _ := observe.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	for name, ctx := range map[string]context.Context{"no trace": context.Background(), "a trace": observe.ContextWithTrace(context.Background(), tr)} {
 		req := (&http.Request{Method: "GET", URL: u}).WithContext(ctx) // Header is nil
 		resp, err := c.Do(req)
 		if err != nil {
@@ -1319,8 +1319,8 @@ func TestObserveIsCalledForEachAttemptAndTheTraceItReturnsIsTheOneSent(t *testin
 		w.WriteHeader(200)
 	}))
 	t.Cleanup(srv.Close)
-	tr, _ := bites.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-	ctx := bites.ContextWithTrace(context.Background(), tr)
+	tr, _ := observe.ParseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	ctx := observe.ContextWithTrace(context.Background(), tr)
 	var attempts []int
 	var statuses []int
 	c := httpclient.New(httpclient.Options{
@@ -1328,8 +1328,8 @@ func TestObserveIsCalledForEachAttemptAndTheTraceItReturnsIsTheOneSent(t *testin
 		Observe: func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(*http.Response, error)) {
 			attempts = append(attempts, attempt)
 			own := tr
-			own.Span = bites.SpanID{byte(attempt), 2, 3, 4, 5, 6, 7, 8}
-			return bites.ContextWithTrace(ctx, own), func(resp *http.Response, err error) {
+			own.Span = observe.SpanID{byte(attempt), 2, 3, 4, 5, 6, 7, 8}
+			return observe.ContextWithTrace(ctx, own), func(resp *http.Response, err error) {
 				if err != nil {
 					t.Errorf("attempt %d failed: %v", attempt, err)
 					return

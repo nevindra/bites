@@ -23,6 +23,7 @@ import (
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/jobs"
 	"github.com/nevindra/bites/modules/pg/pgtest"
+	"github.com/nevindra/bites/observe"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -326,14 +327,14 @@ type recorder struct {
 	mu     sync.Mutex
 	name   string
 	events *[]string
-	trace  bites.Trace
+	trace  observe.Trace
 }
 
 func (r *recorder) Start(ctx context.Context, job jobs.Record) context.Context {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	*r.events = append(*r.events, r.name+" start "+job.Kind+fmt.Sprintf(" #%d", job.Attempt))
-	r.trace, _ = bites.TraceFrom(ctx)
+	r.trace, _ = observe.TraceFrom(ctx)
 	return context.WithValue(ctx, r, r.name)
 }
 
@@ -349,9 +350,9 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 	var events []string
 	outer, inner := &recorder{name: "outer", events: &events}, &recorder{name: "inner", events: &events}
 	c := w.client(jobs.Options{Observers: []jobs.Observer{outer, inner}})
-	var inHandler bites.Trace
+	var inHandler observe.Trace
 	k := c.Kind("send", func(ctx context.Context, job jobs.Job[mail]) error {
-		inHandler, _ = bites.TraceFrom(ctx)
+		inHandler, _ = observe.TraceFrom(ctx)
 		if job.Attempt == 1 {
 			return errors.New("first try fails")
 		}
@@ -361,9 +362,9 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 	type signup struct{ Body mail }
 	app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}})
 
-	var reqTrace bites.Trace
+	var reqTrace observe.Trace
 	app.Public().Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
-		reqTrace, _ = bites.TraceFrom(ctx)
+		reqTrace, _ = observe.TraceFrom(ctx)
 		_, err := k.Enqueue(ctx, w.pool, in.Body)
 		return bites.Created[mail]{Body: in.Body, Location: "/signup/1"}, err
 	})
@@ -384,7 +385,7 @@ func TestObserversSeeEachAttemptOutermostFirstWithTheTraceOfTheRequestThatEnqueu
 	if reqTrace.ID.String() != "4bf92f3577b34da6a3ce929d0e0e4736" {
 		t.Fatalf("the request's trace is %v", reqTrace)
 	}
-	for name, tr := range map[string]bites.Trace{"the handler": inHandler, "an Observer": outer.trace} {
+	for name, tr := range map[string]observe.Trace{"the handler": inHandler, "an Observer": outer.trace} {
 		if tr.ID != reqTrace.ID || tr.Parent != reqTrace.Span || tr.Span == reqTrace.Span {
 			t.Errorf("%s sees trace %+v, want a child of the request's span %+v", name, tr, reqTrace)
 		}

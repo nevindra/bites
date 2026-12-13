@@ -1,0 +1,11 @@
+const SealMaxLen
+func NewSealer[T any](purpose string, keys ...bites.Key) *Sealer[T]
+func NewSigner(keys ...bites.Key) *Signer
+func SignedURL(s *Signer) bites.Policy
+method Sealer.Open func(ctx context.Context, text string) (T, error)
+method Sealer.Seal func(v T, expires time.Time) (string, error)
+method Signer.SignURL func[In any](route bites.Route[In], in In, expires time.Time) (string, error)
+type Sealer[T any] struct
+type Signer struct
+var ErrSealExpired error
+var ErrSealInvalid error

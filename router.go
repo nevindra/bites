@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nevindra/bites/internal/corehook"
+
 	"github.com/nevindra/bites/internal/contract"
 	"github.com/nevindra/bites/internal/router"
 )
@@ -400,20 +402,6 @@ func (r *Router) OpenAPI(path string, info Info, opts ...RouteOption) {
 		}})
 }
 
-// ServeMetrics answers GET path, below the Router's prefix, with what m counted in the Prometheus
-// text exposition format (ADR 0060), with the Router's policies. It is not in the API document.
-// To keep it off the public listener, serve it from a second App on an internal one. opts takes
-// Use and UseEach. A nil m, or a path that does not start with a slash or has a wildcard, query or
-// fragment, is refused.
-func (r *Router) ServeMetrics(path string, m *Metrics, opts ...RouteOption) {
-	where := callerWhere()
-	r.mustApp("ServeMetrics", where)
-	r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindMetrics, Method: "GET", Pattern: path, Where: where, Options: opts,
-		Compile: func(a *App, outer string, scoped []RouteOption) {
-			registerMetrics(a, outer+path, m, scoped, where)
-		}})
-}
-
 // RegistrationErrors is every mistake Check found, in the order of the calls that made them, each
 // a *RegistrationError naming the route and the file and line of the call.
 type RegistrationErrors []*RegistrationError
@@ -493,23 +481,13 @@ func (a *App) Check() error {
 	return a.checkErr
 }
 
-// routeChecker is an Observer the core made that checks itself against the app's routes at
-// Check (AccessLogOptions.Skip): patterns is every value Outcome.Route can hold, and health the
-// paths of Options.Health, which are never observed.
-type routeChecker interface {
-	checkRoutes(patterns []string, health []healthPath) []*RegistrationError
-}
-
-// healthPath is a path of Options.Health and the name of its field.
-type healthPath struct{ name, path string }
-
-// checkObservers runs the check of each Observer that is a routeChecker. The patterns are those
+// checkObservers runs the check of each Observer that is a corehook.RouteChecker. The patterns are those
 // the Routers recorded, so a route Check refused still counts, and those of the route table,
 // each as Outcome.Route has it.
 func (a *App) checkObservers(pending []pendingRoute) []*RegistrationError {
-	var rcs []routeChecker
+	var rcs []corehook.RouteChecker
 	for _, o := range a.obs {
-		if rc, ok := o.(routeChecker); ok {
+		if rc, ok := o.(corehook.RouteChecker); ok {
 			rcs = append(rcs, rc)
 		}
 	}
@@ -533,10 +511,10 @@ func (a *App) checkObservers(pending []pendingRoute) []*RegistrationError {
 	}
 	a.mu.Lock()
 	a.router.Each(func(_, _ string, rt *route) { add(rt.pattern) })
-	var health []healthPath
+	var health []corehook.HealthPath
 	if h := &a.health; h.on {
-		for _, p := range []healthPath{{"Live", h.live}, {"Ready", h.ready}} {
-			if p.path != "" {
+		for _, p := range []corehook.HealthPath{{Name: "Live", Path: h.live}, {Name: "Ready", Path: h.ready}} {
+			if p.Path != "" {
 				health = append(health, p)
 			}
 		}
@@ -544,7 +522,9 @@ func (a *App) checkObservers(pending []pendingRoute) []*RegistrationError {
 	a.mu.Unlock()
 	var errs []*RegistrationError
 	for _, rc := range rcs {
-		errs = append(errs, rc.checkRoutes(patterns, health)...)
+		for _, msg := range rc.CheckRoutes(patterns, health) {
+			errs = append(errs, &RegistrationError{msg: msg})
+		}
 	}
 	return errs
 }

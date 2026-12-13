@@ -17,6 +17,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/middleware"
 )
 
 var update = flag.Bool("update", false, "rewrite the golden API documents in testdata/openapi")
@@ -608,7 +609,7 @@ func securedApp(app *bites.App) {
 	}, bites.NoContent], bites.Tag("machines"))
 	pages := app.Public().Group("/admin")
 	pages.Provide(docBasic)
-	pages.Use(bites.CSRF(bites.CSRFOptions{Origins: []string{"https://shop.example.com"}}))
+	pages.Use(middleware.CSRF(middleware.CSRFOptions{Origins: []string{"https://shop.example.com"}}))
 	pages.Get("/stats", docEcho[struct{ Staff docStaff }, map[string]int])
 	pages.Post("/reindex", docEcho[struct{ Staff docStaff }, bites.Accepted[docEvent]])
 	internal := app.Public().Group("/internal")
@@ -743,7 +744,7 @@ func TestAppMiddlewareGivenAfterTheRoutesStillAddsItsAnswersToEveryOperation(t *
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Get("/a", docEcho[struct{}, bites.NoContent])
 		app.Public().Post("/b", docEcho[struct{}, bites.NoContent])
-		app.Use(limit.NewRate(limit.RateOptions{Name: "api", Limit: 1, Period: time.Second}), bites.CSRF(bites.CSRFOptions{Origins: []string{"https://a.example"}}))
+		app.Use(limit.NewRate(limit.RateOptions{Name: "api", Limit: 1, Period: time.Second}), middleware.CSRF(middleware.CSRFOptions{Origins: []string{"https://a.example"}}))
 	})
 	for _, c := range []struct{ path, method, code, want string }{
 		{"/a", "get", "429", "TooManyRequests"}, {"/b", "post", "429", "TooManyRequests"}, {"/b", "post", "403", "Error"},

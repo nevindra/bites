@@ -6,9 +6,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/seal"
 )
 
 // The constructors of a Policy that state a credential or compose others (ADR 0054, ADR 0102):
@@ -238,12 +240,12 @@ func TestAnyOfOfAnAuthenticatedPolicyAndATokenPassesAnAbsentCredentialOnAndAnswe
 }
 
 func TestAnyOfOfASignedURLAndATokenOnOneRouteLetsEachInAndASignedLinkWorksWithoutAToken(t *testing.T) {
-	sg := bites.NewSigner(keyOf(1))
+	sg := seal.NewSigner(keyOf(1))
 	app := newQuietApp(func(o *bites.Options) { o.Hosts = []string{"test"} })
 	var show bites.Route[struct {
 		ID int `path:"id"`
 	}]
-	show = app.Require(bites.AnyOf(bites.SignedURL(sg), bites.BearerToken(bites.NewSecret("tok")))).Get("/f/{id}", func(_ context.Context, in struct {
+	show = app.Require(bites.AnyOf(seal.SignedURL(sg), bites.BearerToken(bites.NewSecret("tok")))).Get("/f/{id}", func(_ context.Context, in struct {
 		ID int `path:"id"`
 	}) (string, error) {
 		return fmt.Sprint(in.ID), nil
@@ -308,3 +310,14 @@ func TestTheDocumentOfARouteBehindAnyOfStatesEachPoliciesCredentialAsAnAlternati
 		}
 	}
 }
+
+// keyOf is a fixed Key whose bytes are all b.
+func keyOf(b byte) bites.Key {
+	var k bites.Key
+	for i := range k {
+		k[i] = b
+	}
+	return k
+}
+
+var signedAt = time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)

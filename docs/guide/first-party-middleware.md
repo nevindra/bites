@@ -33,11 +33,11 @@ func slow(ctx context.Context, in Ping) (Pong, error) {
 
 ## Letting a browser page call the API
 
-[`CORS`](../reference/middleware.md#cors) answers a preflight itself and adds the allow headers to every answer for a listed origin. It is app middleware: a preflight is an `OPTIONS` request that no route has, and app middleware runs before routing.
+[`CORS`](../reference/middleware.md#middlewarecors) answers a preflight itself and adds the allow headers to every answer for a listed origin. It is app middleware: a preflight is an `OPTIONS` request that no route has, and app middleware runs before routing.
 
 <!-- compiles: body -->
 ```go
-app.Use(bites.CORS(bites.CORSOptions{
+app.Use(middleware.CORS(middleware.CORSOptions{
 	Origins:       []string{"https://app.example.com", "http://localhost:5173"},
 	Methods:       []string{"GET", "POST", "PUT", "DELETE"},
 	Headers:       []string{"Content-Type", "Authorization"},
@@ -47,7 +47,7 @@ app.Use(bites.CORS(bites.CORSOptions{
 }))
 ```
 
-The fields of [`CORSOptions`](../reference/middleware.md#corsoptions):
+The fields of [`CORSOptions`](../reference/middleware.md#middlewarecorsoptions):
 
 | Field | Meaning | Default |
 |---|---|---|
@@ -62,11 +62,11 @@ The fields of [`CORSOptions`](../reference/middleware.md#corsoptions):
 
 `Origins` or `AllowOrigin` is required.
 
-To give CORS to an API under `/api` and not to the pages beside it, set `Paths`. Do not give it to the `/api` group. A group's middleware runs after routing, and a preflight is an `OPTIONS` request no route has, so the router would answer it 405 before CORS saw it. `bites.Use(bites.CORS(...))` on a group or a route is refused at Registration for that reason, naming the route.
+To give CORS to an API under `/api` and not to the pages beside it, set `Paths`. Do not give it to the `/api` group. A group's middleware runs after routing, and a preflight is an `OPTIONS` request no route has, so the router would answer it 405 before CORS saw it. `bites.Use(middleware.CORS(...))` on a group or a route is refused at Registration for that reason, naming the route.
 
 <!-- compiles: body -->
 ```go
-app.Use(bites.CORS(bites.CORSOptions{
+app.Use(middleware.CORS(middleware.CORSOptions{
 	Origins: []string{"https://app.example.com"},
 	Methods: []string{"GET", "POST", "PUT"},
 	Headers: []string{"Content-Type", "X-API-Key"},
@@ -114,7 +114,7 @@ A SaaS that gives each tenant a subdomain lists one wildcard instead of a hundre
 
 <!-- compiles: body -->
 ```go
-app.Use(bites.CORS(bites.CORSOptions{
+app.Use(middleware.CORS(middleware.CORSOptions{
 	Origins:     []string{"https://example.com", "https://*.example.com"},
 	Headers:     []string{"Content-Type", "Authorization"},
 	Credentials: true,
@@ -140,7 +140,7 @@ A tenant's own domain is decided by `AllowOrigin`, which sees the origin and not
 domains := map[string]bool{"https://shop.customer.io": true} // loaded from your tenant table
 var mu sync.RWMutex
 
-app.Use(bites.CORS(bites.CORSOptions{
+app.Use(middleware.CORS(middleware.CORSOptions{
 	Origins: []string{"https://*.example.com"},
 	AllowOrigin: func(origin string) bool {
 		mu.RLock()
@@ -155,14 +155,14 @@ Compare the whole origin against what you hold. A suffix check written by hand i
 
 ## Giving every request an ID
 
-[`RequestID`](../reference/middleware.md#requestid) gives each request an ID, sets it as a response header and makes every problem+json answer carry it as `request_id`.
+[`RequestID`](../reference/middleware.md#middlewarerequestid) gives each request an ID, sets it as a response header and makes every problem+json answer carry it as `request_id`.
 
 <!-- compiles: body -->
 ```go
-app.Use(bites.RequestID(bites.RequestIDOptions{Header: "X-Correlation-ID"}))
+app.Use(middleware.RequestID(middleware.RequestIDOptions{Header: "X-Correlation-ID"}))
 ```
 
-[`RequestIDOptions`](../reference/middleware.md#requestidoptions) has one field, `Header`, the name of the request and response header. It is `X-Request-ID` when empty, and it must be an HTTP token.
+[`RequestIDOptions`](../reference/middleware.md#middlewarerequestidoptions) has one field, `Header`, the name of the request and response header. It is `X-Request-ID` when empty, and it must be an HTTP token.
 
 - **The client's ID is kept** when it is well formed: 1 to 64 bytes, each a letter, a digit or one of `-_.:`. That covers a UUID, a ULID, a hex trace ID and the IDs gateways add.
 - **Anything else is replaced, not rejected.** A client's formatting mistake is no reason to fail its request. The ID is echoed in a header, in every error body and in the log, so what could split a header or break a log line is kept out.
@@ -181,18 +181,18 @@ X-Request-ID: 0f65dfe672f324af
 
 ## Logging each request
 
-[`AccessLog`](../reference/observability.md#accesslog) is an [Observer](./observability.md). It writes one `slog` record, with the message `request`, when each request has really ended, after the last byte of its answer was written. Give it to the app with `Options.Observers`, not with `app.Use`.
+[`AccessLog`](../reference/observability.md#observeaccesslog) is an [Observer](./observability.md). It writes one `slog` record, with the message `request`, when each request has really ended, after the last byte of its answer was written. Give it to the app with `Options.Observers`, not with `app.Use`.
 
 <!-- compiles: body -->
 ```go
-logged := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog(bites.AccessLogOptions{
+logged := bites.New(bites.Options{Observers: []bites.Observer{observe.AccessLog(observe.AccessLogOptions{
 	Logger: slog.Default(),
 	Level:  slog.LevelInfo,
 })}})
 logged.Public().Get("/ping", ping)
 ```
 
-[`AccessLogOptions`](../reference/observability.md#accesslogoptions) has five fields:
+[`AccessLogOptions`](../reference/observability.md#observeaccesslogoptions) has five fields:
 
 | Field | Meaning | Default |
 |---|---|---|
@@ -227,7 +227,7 @@ Every request that reaches the app is logged, a 404, a 405 and a CORS preflight 
 
 **`Skip` and `Headers`.** `Skip` keeps the successes of a noisy route out of the log. A scraper that reads `/metrics` every 15 seconds writes 5,760 lines a day that say nothing.
 
-With the route in `Skip` those lines are gone, and the request is still logged when it fails: a status of 500 or more, a panic, a stream that broke after its status, a client that gave up waiting. A 4xx is the client's mistake and stays skipped. The [observability guide](./observability.md#logging-each-request) shows it with `ServeMetrics`.
+With the route in `Skip` those lines are gone, and the request is still logged when it fails: a status of 500 or more, a panic, a stream that broke after its status, a client that gave up waiting. A 4xx is the client's mistake and stays skipped. The [observability guide](./observability.md#logging-each-request) shows it with `observe.ServeMetrics`.
 
 An entry is the route's pattern as `Outcome.Route` has it, with its Router's prefix:
 
@@ -245,7 +245,7 @@ An entry is the route's pattern as `Outcome.Route` has it, with its Router's pre
 
 **Cost.** **2 allocations** with up to five attributes. **3** with a request ID, a trace, a header of `Headers` or any attribute beyond five, because a `slog.Record` holds five attributes inline. Eight headers cost the same 3. A request skipped by `Skip` costs nothing. It panics if more than one options value is given, and for a `Skip` or `Headers` entry it refuses.
 
-A handler's own log lines. [`Logger(ctx)`](../reference/observability.md#logger) is the app's logger with `request_id`, `method` and `route` added, so `request_id` joins them to the access line. [`RequestIDFrom(ctx)`](../reference/middleware.md#requestidfrom) is the ID alone, for a header you send on to another service or a field of your own. Both work on a context you derived and on one kept after the request ended.
+A handler's own log lines. [`Logger(ctx)`](../reference/observability.md#logger) is the app's logger with `request_id`, `method` and `route` added, so `request_id` joins them to the access line. [`RequestIDFrom(ctx)`](../reference/middleware.md#middlewarerequestidfrom) is the ID alone, for a header you send on to another service or a field of your own. Both work on a context you derived and on one kept after the request ended.
 
 <!-- compiles: body -->
 ```go
@@ -304,10 +304,10 @@ Give `AccessLog` to `New`, put `RequestID` first, then `CORS`, and give `Timeout
 <!-- compiles: decls -->
 ```go
 func newApp(logger *slog.Logger) *bites.App {
-	app := bites.New(bites.Options{Logger: logger, Observers: []bites.Observer{bites.AccessLog()}})
+	app := bites.New(bites.Options{Logger: logger, Observers: []bites.Observer{observe.AccessLog()}})
 	app.Use(
-		bites.RequestID(),
-		bites.CORS(bites.CORSOptions{
+		middleware.RequestID(),
+		middleware.CORS(middleware.CORSOptions{
 			Origins: []string{"https://app.example.com"},
 			Headers: []string{"Content-Type", "Authorization"},
 		}),

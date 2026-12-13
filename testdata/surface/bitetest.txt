@@ -33,7 +33,7 @@ field Frame.Data []byte
 field Frame.Kind FrameKind
 field Frame.Reason string
 field OwnerSessionSuite.NoEmptyOwner bool
-field OwnerSessionSuite.Owner func(t *testing.T, s bites.OwnerSessionStore, name string) string
+field OwnerSessionSuite.Owner func(t *testing.T, s session.OwnerSessionStore, name string) string
 field Request.Body []byte
 field Request.Follow bool
 field Request.Form any
@@ -47,7 +47,7 @@ field Response.Header bites.Header
 field Response.Redirects []*Response
 field Response.Status int
 field WS.Response *Response
-func ActingAs[T any](c *Client, sessions *bites.Sessions[T], value T) *Client
+func ActingAs[T any](c *Client, sessions *session.Sessions[T], value T) *Client
 func DiffDocuments(before, after []byte) ([]string, error)
 func Document(tb testing.TB, app *bites.App, path string)
 func File(name string, data []byte) FileField
@@ -59,9 +59,9 @@ func NewClock() *Clock
 func Read[T any](ws *WS) T
 func TestBroker(t *testing.T, s BrokerSuite)
 func TestIdempotencyStore(t *testing.T, newStore func(t *testing.T) idempotency.Store)
-func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) bites.OwnerSessionStore, suite ...OwnerSessionSuite)
+func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.OwnerSessionStore, suite ...OwnerSessionSuite)
 func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) limit.Store)
-func TestSessionStore(t *testing.T, newStore func(t *testing.T) bites.SessionStore)
+func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionStore)
 method Broker.Accepts func(string) error
 method Broker.Async func()
 method Broker.Fail func(err error)

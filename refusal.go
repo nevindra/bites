@@ -45,7 +45,10 @@ var pkgDir = func() string {
 // firstPartyDirs are the directories of the first-party packages whose frames are the
 // framework's too: the middleware that refuse through internal/mwhook, and stdhttp, whose Handle
 // adds a route, so a conflict names the application's call to Handle.
-var firstPartyDirs = []string{filepath.Join(pkgDir, "idempotency"), filepath.Join(pkgDir, "stdhttp")}
+var firstPartyDirs = []string{
+	filepath.Join(pkgDir, "idempotency"), filepath.Join(pkgDir, "stdhttp"), filepath.Join(pkgDir, "session"), filepath.Join(pkgDir, "seal"),
+	filepath.Join(pkgDir, "middleware"), filepath.Join(pkgDir, "job"), filepath.Join(pkgDir, "observe"),
+}
 
 // frameworkFile reports whether file is one of the framework's own non-test files.
 func frameworkFile(file string) bool {

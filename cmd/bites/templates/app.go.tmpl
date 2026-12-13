@@ -6,12 +6,14 @@ import (
 
 	"[[.Core]]"
 	"[[.Core]]/limit"
+	"[[.Core]]/middleware"
 	"[[.Core]]/modules/pg"
 	"[[.Core]]/modules/pg/jobs"
 [[- if .Auth]]
 	"[[.Core]]/modules/pg/ratelimit"
-	"[[.Core]]/modules/pg/session"
+	pgsession "[[.Core]]/modules/pg/session"
 [[- end]]
+	"[[.Core]]/observe"
 )
 
 // Deps is what the app is built from. main builds it from the Settings and the pool (newDeps); a
@@ -32,7 +34,7 @@ type Deps struct {
 [[- if .Auth]]
 	// Sessions keeps the sessions on the server, so a sign-out ends one at once and a password
 	// change ends them all.
-	Sessions *session.Store
+	Sessions *pgsession.Store
 	// Limits keeps the sign-in limits for every instance together, each under its Name.
 	Limits *ratelimit.Store
 	// SessionKey seals the session cookies.
@@ -58,7 +60,7 @@ func newDeps(db *pg.Pool, s Settings) Deps {
 		TrustedProxies: s.TrustedProxies.Or(nil),
 		ShutdownDelay:  s.ShutdownDelay,
 [[- if .Auth]]
-		Sessions:       session.New(db),
+		Sessions:       pgsession.New(db),
 		Limits:         ratelimit.New(db),
 		SessionKey:     s.SessionKey,
 		SignKey:        s.SignKey,
@@ -101,7 +103,7 @@ func roleApp(role string, d Deps) *bites.App {
 		app = newApp(d)
 	}
 	if role != "web" {
-		// The Worker also drives the schedules of Kind.Every and Kind.Cron; a bites.Cron of the
+		// The Worker also drives the schedules of Kind.Every and Kind.Cron; a job.Cron of the
 		// application's own is managed here too.
 		app.Manage(d.Jobs.Queue.Worker())
 	}
@@ -113,7 +115,7 @@ func roleApp(role string, d Deps) *bites.App {
 // test with the route and the line, before a deploy; a route with no policy does not compile.
 func newApp(d Deps) *bites.App {
 	app := bites.New(bites.Options{
-		Observers: []bites.Observer{bites.AccessLog()},
+		Observers: []bites.Observer{observe.AccessLog()},
 		// Every limit is on by default; this lowers the body limit to what a JSON API of small
 		// records needs. A route that takes more states its own: bites.MaxBody(n).
 		Limits:         bites.Limits{MaxBody: 64 << 10},
@@ -128,11 +130,11 @@ func newApp(d Deps) *bites.App {
 
 	// The cheap limit by client address comes first, so a flood stops before any work.
 	perAddress := limit.NewRate(limit.RateOptions{Name: "address", Limit: 600, Period: time.Minute, Burst: 100})
-	app.Use(bites.RequestID(), bites.SecurityHeaders(), perAddress)
+	app.Use(middleware.RequestID(), middleware.SecurityHeaders(), perAddress)
 [[- if .Auth]]
 	// The session is a cookie, so another site's page must not be able to send it: CSRF lets
 	// through the app's own origins and refuses the rest.
-	app.Use(bites.CSRF(bites.CSRFOptions{Origins: d.Origins}))
+	app.Use(middleware.CSRF(middleware.CSRFOptions{Origins: d.Origins}))
 	auth := newAuth(app, d)
 	app.Provide(auth.User)
 	app.Provide(auth.TokenLogin)

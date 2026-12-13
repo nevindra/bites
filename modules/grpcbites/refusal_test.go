@@ -12,6 +12,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/grpcbites"
+	"github.com/nevindra/bites/seal"
 	"google.golang.org/grpc/health"
 	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
@@ -104,12 +105,12 @@ func TestEveryMistakeIsRefusedWithTheMessageWrittenForIt(t *testing.T) {
 		{"a policy a Guard cannot evaluate, refused by app.Check", func(a *bites.App) {
 			s := newServer(a)
 			here()
-			signed := bites.SignedURL(bites.NewSigner(bites.Key(bytes.Repeat([]byte{7}, 32))))
+			signed := seal.SignedURL(seal.NewSigner(bites.Key(bytes.Repeat([]byte{7}, 32))))
 			s.Require(signed)
 			if err := a.Check(); err != nil {
 				panic(err)
 			}
-		}, "Guard: bites.SignedURL (at refusal_test.go:%[1]d) is a SignedURL, which reads the query a Guard's request does not have, so it could never allow one: check the caller with BearerToken, APIKey or a Provider of a credential\n\tregistered at refusal_test.go:%[1]d"},
+		}, "Guard: seal.SignedURL (at refusal_test.go:%[1]d) is a SignedURL, which reads the query a Guard's request does not have, so it could never allow one: check the caller with BearerToken, APIKey or a Provider of a credential\n\tregistered at refusal_test.go:%[1]d"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			line, first = 0, 0

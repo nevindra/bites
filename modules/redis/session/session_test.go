@@ -17,7 +17,9 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/modules/redis/session"
+	coresession "github.com/nevindra/bites/session"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -77,11 +79,11 @@ func keysOf(t *testing.T, c redis.UniversalClient, prefix string) []string {
 }
 
 func TestTheStoreKeepsTheContractOfEverySessionStoreAndOwnerSessionStore(t *testing.T) {
-	newOwned := func(t *testing.T) bites.OwnerSessionStore {
+	newOwned := func(t *testing.T) coresession.OwnerSessionStore {
 		st, _, _ := newStore(t)
 		return st
 	}
-	bitetest.TestSessionStore(t, func(t *testing.T) bites.SessionStore { return newOwned(t) })
+	bitetest.TestSessionStore(t, func(t *testing.T) coresession.SessionStore { return newOwned(t) })
 	bitetest.TestOwnerSessionStore(t, newOwned)
 }
 
@@ -94,10 +96,10 @@ func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 	}
 	c := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{addr}})
 	t.Cleanup(func() { c.Close() })
-	newOwned := func(t *testing.T) bites.OwnerSessionStore {
+	newOwned := func(t *testing.T) coresession.OwnerSessionStore {
 		return session.NewWith(c, session.Options{Prefix: fmt.Sprintf("t_sess_c_%d_%d", os.Getpid(), seq.Add(1))})
 	}
-	bitetest.TestSessionStore(t, func(t *testing.T) bites.SessionStore { return newOwned(t) })
+	bitetest.TestSessionStore(t, func(t *testing.T) coresession.SessionStore { return newOwned(t) })
 	bitetest.TestOwnerSessionStore(t, newOwned)
 }
 
@@ -109,7 +111,7 @@ func appCtx(t *testing.T) (context.Context, *bitetest.Clock) {
 	got := make(chan context.Context, 1)
 	app := bites.New(bites.Options{Clock: clk})
 
-	app.Manage(bites.Worker("clock", func(c context.Context) error { got <- c; <-c.Done(); return nil }))
+	app.Manage(job.Worker("clock", func(c context.Context) error { got <- c; <-c.Done(); return nil }))
 	bitetest.New(t, app)
 	select {
 	case c := <-got:
@@ -498,9 +500,9 @@ func TestASetFromALoadedSessionIsThreeCommandsTheLoadTheRenewScriptAndTheDeleteO
 	t.Parallel()
 	st, c, _ := newStore(t)
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}, Store: st})
+	coresession.NewSessions[Login](app, coresession.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}, Store: st})
 	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
-		S    bites.Session[Login]
+		S    coresession.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
 		in.S.Set(Login{UserID: in.User})
@@ -543,15 +545,15 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	st, c, prefix := newStore(t)
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
-	logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}, Store: st})
+	logins := coresession.NewSessions[Login](app, coresession.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}, Store: st})
 	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
-		S    bites.Session[Login]
+		S    coresession.Session[Login]
 		User string `path:"user"`
 	}) (bites.NoContent, error) {
 		in.S.Set(Login{UserID: in.User})
 		return bites.NoContent{}, nil
 	})
-	app.Public().Get("/me", func(_ context.Context, in struct{ S bites.Session[Login] }) (string, error) {
+	app.Public().Get("/me", func(_ context.Context, in struct{ S coresession.Session[Login] }) (string, error) {
 		if v, ok := in.S.Get(); ok {
 			return v.UserID, nil
 		}

@@ -298,15 +298,16 @@ import (
 
 	bites "github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/session"
 )
 
 type Login struct{ UserID int64 }
 
 type User struct{ ID int64 }
 
-func newApp() (*bites.App, *bites.Sessions[Login]) {
+func newApp() (*bites.App, *session.Sessions[Login]) {
 	app := bites.New(bites.Options{})
-	sessions := bites.NewSessions[Login](app, bites.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}})
+	sessions := session.NewSessions[Login](app, session.SessionOptions{Keys: []bites.Key{bites.Key(bytes.Repeat([]byte{7}, 32))}})
 	app.Provide(func(_ context.Context, login Login) (User, error) { return User{ID: login.UserID}, nil })
 	adminOnly := bites.Allow(func(_ context.Context, d struct{ User User }) error {
 		if d.User.ID != 1 {
@@ -361,7 +362,7 @@ A Client keeps and sends cookies by a browser's rules, judged on the app's `Cloc
 - A `Set-Cookie` a browser would refuse fails the test with the reason, as in a browser it is dropped without a word.
 - `WithHeader("Host", "app.example.com")` is a request to another host, which is how a cookie with a `Domain` is tested.
 
-A Client sends `Sec-Fetch-Site: same-origin` on every request, as a page's own fetch does. An app behind [`bites.CSRF`](../reference/security.md#csrf) is met as a browser meets it:
+A Client sends `Sec-Fetch-Site: same-origin` on every request, as a page's own fetch does. An app behind [`middleware.CSRF`](../reference/security.md#middlewarecsrf) is met as a browser meets it:
 
 - `WithHeader("Sec-Fetch-Site", "cross-site")` is the request of another site's page.
 - `WithHeader("Sec-Fetch-Site", "")` is a script that sends none.
@@ -668,7 +669,7 @@ func TestAWorkerRunsWhileTheAppServesAndStopsAtShutdown(t *testing.T) {
 
 ### Jobs on the clock
 
-A job made with [`bites.Every`](../reference/app.md#every) runs on the app's clock. A test gives the app a `bitetest.Clock` and advances it instead of sleeping. The same holds for `bites.Cron`.
+A job made with [`job.Every`](../reference/app.md#jobevery) runs on the app's clock. A test gives the app a `bitetest.Clock` and advances it instead of sleeping. The same holds for `job.Cron`.
 
 The first timer is armed before `bitetest.New` returns, so the first `Advance` cannot miss it. The job runs on a goroutine of its own, so `Advance` can return before it has finished. [`clk.Settle()`](../reference/bitetest.md#bitetestclocksettle) waits until every run the clock started has returned. The test then reads what the job did.
 
@@ -678,7 +679,7 @@ func TestThePurgeRunsAfterOneInterval(t *testing.T) {
 	clk := bitetest.NewClock()
 	var runs atomic.Int64
 	app := bites.New(bites.Options{Clock: clk})
-	app.Manage(bites.Every("purge", time.Hour, func(context.Context) error { runs.Add(1); return nil }))
+	app.Manage(job.Every("purge", time.Hour, func(context.Context) error { runs.Add(1); return nil }))
 	bitetest.New(t, app)
 
 	clk.Advance(time.Hour)
@@ -799,8 +800,8 @@ Each takes a function that returns a new store for each subtest (a new table, a 
 ```go
 func TestMyStoreKeepsTheContract(t *testing.T) {
 	bitetest.TestRateLimitStore(t, func(t *testing.T) limit.Store { return newMyStore(t) })
-	bitetest.TestSessionStore(t, func(t *testing.T) bites.SessionStore { return newMySessions(t) })
-	bitetest.TestOwnerSessionStore(t, func(t *testing.T) bites.OwnerSessionStore { return newMySessions(t) })
+	bitetest.TestSessionStore(t, func(t *testing.T) session.SessionStore { return newMySessions(t) })
+	bitetest.TestOwnerSessionStore(t, func(t *testing.T) session.OwnerSessionStore { return newMySessions(t) })
 	bitetest.TestBroker(t, bitetest.BrokerSuite{
 		New: func(t *testing.T) (realtime.Broker, realtime.Broker) { return newMyBroker(t), newMyBroker(t) }, // two instances that reach each other
 	})

@@ -9,6 +9,8 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/httpclient"
+	"github.com/nevindra/bites/middleware"
+	"github.com/nevindra/bites/observe"
 	"github.com/nevindra/bites/realtime"
 	"github.com/nevindra/bites/storage"
 )
@@ -205,9 +207,9 @@ func newApp(s Settings) *bites.App {
 		next:     1,
 		orders:   map[int64]*Order{},
 	}
-	app := bites.New(bites.Options{Observers: []bites.Observer{bites.AccessLog()}})
+	app := bites.New(bites.Options{Observers: []bites.Observer{observe.AccessLog()}})
 	app.Manage(orders.invoices) // its directory is checked at start
-	app.Use(bites.RequestID())
+	app.Use(middleware.RequestID())
 
 	// The orders service of this example has no sign-in, so every route is on the public Router;
 	// the catalog shows a policy.

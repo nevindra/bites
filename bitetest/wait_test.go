@@ -11,6 +11,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/job"
 )
 
 // endCounter is an Observer that counts the requests whose End has run, after holding each one
@@ -226,7 +227,7 @@ func TestSettleReturnsOnlyAfterTheEveryAndCronRunsAnAdvanceStartedHaveReturned(t
 			return nil
 		}
 	}
-	app.Manage(bites.Every("sweep", time.Hour, slow(&every)), bites.Cron("report", "CRON_TZ=UTC 0 * * * *", slow(&cron)))
+	app.Manage(job.Every("sweep", time.Hour, slow(&every)), job.Cron("report", "CRON_TZ=UTC 0 * * * *", slow(&cron)))
 	bitetest.New(t, app)
 	clk.Advance(time.Hour)
 	clk.Settle()
@@ -240,7 +241,7 @@ func TestSettlePanicsNamingTheRunsStillGoingWhenAJobWaitsOnTheTest(t *testing.T)
 	clk := bitetest.NewClock()
 	app := bites.New(bites.Options{Clock: clk})
 	gate := make(chan struct{})
-	app.Manage(bites.Every("blocked", time.Hour, func(ctx context.Context) error {
+	app.Manage(job.Every("blocked", time.Hour, func(ctx context.Context) error {
 		select {
 		case <-gate:
 		case <-ctx.Done():

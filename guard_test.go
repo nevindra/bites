@@ -11,6 +11,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/observe"
 )
 
 // The scenarios of ADR 0121: a Guard is a Policy compiled at Registration and checked against a
@@ -139,7 +140,7 @@ func TestAGuardsPolicySeesTheRequestThroughTheRequestView(t *testing.T) {
 		kept = r
 		c, _ := r.Cookie("sid")
 		r.SetRequestID("req-7")
-		r.SetTrace(bites.Trace{})
+		observe.SetTrace(r, observe.Trace{})
 		r.AddLogAttrs(slog.String("k", "v"))
 		n := 0
 		for range r.Headers() {

@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/seal"
 	"github.com/nevindra/bites/storage"
 	"github.com/nevindra/bites/storage/storagetest"
 )
@@ -106,7 +106,7 @@ func TestMemoryAndS3AndLocalGiveTemporaryURLsAsPresigners(t *testing.T) {
 	})
 }
 
-func testSigner() *bites.Signer { return bites.NewSigner(bitetest.Key()) }
+func testSigner() *seal.Signer { return seal.NewSigner(bitetest.Key()) }
 
 // The example of AWS's documentation of a presigned GET (virtual-hosted style, so its host and path are used as they are).
 func TestTheSignerGivesTheSignatureAWSDocumentsForItsExample(t *testing.T) {

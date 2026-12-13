@@ -14,7 +14,7 @@
 | `modules/otelpg` | OpenTelemetry and pgx | `otelpg` |
 | `modules/grpcbites` | grpc and protobuf | `grpcbites` |
 | `modules/zstd`, `modules/brotli` | a compressor each | `zstd`, `brotli` |
-| the core module | none | `bites` and `bitetest`, `stdhttp`, `migrate`, `limit`, `idempotency`, `realtime`, `cache`, `jwt`, `httpclient`, `storage`, `docsui` |
+| the core module | none | `bites` and `bitetest`, `session`, `seal`, `middleware`, `job`, `observe`, `stdhttp`, `migrate`, `limit`, `idempotency`, `realtime`, `cache`, `jwt`, `httpclient`, `storage`, `docsui` |
 
 A package under `modules/pg`, `modules/redis` or `modules/sqlite` is named for its feature (`session`, `cache`, `jobs`), not for its backend again. A program that imports two packages of one name gives the backend's an alias (`pgcache`, `rediscache`, `pgmigrate`), and the reference writes such a name with its path (`pg/session.Store`). A refusal or an error of these packages starts with that path, so it says which of them spoke. What a database, a log or a dashboard already holds keeps its name: the migration sets and the Components' `Name` (`pgjobs/<table>`, `rediscache`), advisory locks, channels and a span's `messaging.system`.
 
