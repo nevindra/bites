@@ -141,10 +141,10 @@ func TestFenceAndCompleteRefuseAJobNotGivenBySqlitejobsAndANilTx(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := made.Fence(ctx, tx); err == nil || !strings.Contains(err.Error(), "was not given to a handler by sqlitejobs") {
+	if err := made.Fence(ctx, tx); err == nil || !strings.Contains(err.Error(), "was not given to a handler by sqlite/jobs") {
 		t.Fatalf("Fence: %v", err)
 	}
-	if err := made.Complete(ctx, tx); err == nil || !strings.Contains(err.Error(), "was not given to a handler by sqlitejobs") {
+	if err := made.Complete(ctx, tx); err == nil || !strings.Contains(err.Error(), "was not given to a handler by sqlite/jobs") {
 		t.Fatalf("Complete: %v", err)
 	}
 	tx.Rollback()

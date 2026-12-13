@@ -257,7 +257,7 @@ func TestTheHeartbeatGoesOnWhileAHandlerHoldsTheFence(t *testing.T) {
 func TestFenceAndCompleteRefuseAJobNotGivenByPgjobsAndANilTx(t *testing.T) {
 	var job jobs.Job[mail]
 	for name, err := range map[string]error{"Fence": job.Fence(ctx, nil), "Complete": job.Complete(ctx, nil)} {
-		if err == nil || !strings.Contains(err.Error(), "was not given to a handler by pgjobs") {
+		if err == nil || !strings.Contains(err.Error(), "was not given to a handler by pg/jobs") {
 			t.Errorf("%s on a Job a test made returned %v", name, err)
 		}
 	}

@@ -3,7 +3,7 @@ module github.com/nevindra/bites/modules/redis
 go 1.27
 
 require (
-	github.com/nevindra/bites v0.0.0-20261206152411-8b62d2a2e5dc
+	github.com/nevindra/bites v0.0.0-20261213025730-9a472ee8a133
 	github.com/redis/go-redis/v9 v9.23.0
 )
 
