@@ -1,5 +1,5 @@
-github.com/nevindra/bites v0.0.0-20261213041407-e1cd55d95cbf h1:/wd79Vqd+909CkJwSp7lroS05FWBdeBeuNGzHGuRzVU=
-github.com/nevindra/bites v0.0.0-20261213041407-e1cd55d95cbf/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
+github.com/nevindra/bites v0.0.0-20261213053044-ada530f5a29c h1:B6D2gNNZuqyddEnl5uwZavnygDYIIdIdM+Ew16xtYxA=
+github.com/nevindra/bites v0.0.0-20261213053044-ada530f5a29c/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
 golang.org/x/crypto v0.58.0 h1:COkYLr4k7nDI4r6QtMML2AfzeIswWHAJthLS6K/M/54=
 golang.org/x/crypto v0.58.0/go.mod h1:Xh+kl5A+M0gMiWDytH2Hhr5Z7WbNCpv/eB/EFgfSk+w=
 golang.org/x/sys v0.49.0 h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=
