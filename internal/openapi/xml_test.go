@@ -3,9 +3,11 @@ package openapi
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,5 +71,94 @@ func TestGoldenXMLDocumentsMatch(t *testing.T) {
 				t.Errorf("%s differs from its golden; run with -update if the change is intended\n got: %s\nwant: %s", path, got, want)
 			}
 		})
+	}
+}
+
+type xmlBoth struct{ V string }
+
+func (x *xmlBoth) UnmarshalText(b []byte) error { x.V = string(b); return nil }
+func (x *xmlBoth) UnmarshalJSON([]byte) error   { return nil }
+func (x xmlBoth) MarshalText() ([]byte, error)  { return []byte(x.V), nil }
+
+type xmlStamp struct {
+	A string `xml:"A"`
+}
+
+func (xmlStamp) MarshalText() ([]byte, error) { return []byte("x"), nil }
+
+type xmlEmbed struct {
+	Name string `xml:"Name"`
+}
+
+func (xmlEmbed) Descriptions() map[string]string { return map[string]string{"Name": "embedded"} }
+
+type xmlSpec struct {
+	XMLName xml.Name `xml:"urn:a Spec"`
+	xmlEmbed
+	Lang  string   `xml:"urn:a lang,attr"`
+	Under []string `xml:"Tags>Tag"`
+	ID    string   `xml:"ID" validate:"readonly"`
+	Both  xmlBoth  `xml:"Both"`
+	Codes []int    `xml:"Code" example:"1,2"`
+}
+
+func TestAnXMLMemberIsDescribedAndNamespacedAndRequiredAsTheCodecHasIt(t *testing.T) {
+	r := New(Options{Descriptions: func(typ reflect.Type) map[string]string {
+		if typ == reflect.TypeFor[xmlSpec]() {
+			return map[string]string{"Under": "the tags", "xmlEmbed.Name": "embedded"}
+		}
+		return nil
+	}})
+	s, err := r.XMLSchema(reflect.TypeFor[xmlSpec](), Response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	props := s["properties"].(Schema)
+	if got := asJSON(props["lang"]); !strings.Contains(got, `"namespace":"urn:a"`) {
+		t.Errorf("an attribute states its namespace even when it is the element's: %s", got)
+	}
+	if got := asJSON(props["Tags"]); !strings.Contains(got, `"description":"the tags"`) {
+		t.Errorf("a wrapped list is described: %s", got)
+	}
+	if got := asJSON(props["Name"]); !strings.Contains(got, `"description":"embedded"`) {
+		t.Errorf("an embedded field is described: %s", got)
+	}
+	if got := asJSON(props["Both"]); !strings.Contains(got, `"type":"string"`) {
+		t.Errorf("a text type with JSON methods is text: %s", got)
+	}
+	if got := asJSON(s["required"]); !strings.Contains(got, `"ID"`) {
+		t.Errorf("a response always holds its readonly member: %s", got)
+	}
+	if got := asJSON(props["Code"]); !strings.Contains(got, `"examples":[[1,2]]`) {
+		t.Errorf("a list example: %s", got)
+	}
+}
+
+func TestAnXMLDescriptionsKeyThatNamesNoMemberIsRefused(t *testing.T) {
+	r := New(Options{DeprecatedFields: func(typ reflect.Type) []string {
+		if typ == reflect.TypeFor[xmlSpec]() {
+			return []string{"Nope"}
+		}
+		return nil
+	}})
+	_, err := r.XMLSchema(reflect.TypeFor[xmlSpec](), Request)
+	var de *DescriptionError
+	if !errors.As(err, &de) || de.Name != "Nope" {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestAnAnswerTypeThatOnlyWritesItselfIsTextWhateverItsFields(t *testing.T) {
+	type answer struct {
+		XMLName xml.Name `xml:"A"`
+		At      xmlStamp `xml:"At"`
+	}
+	r := New(Options{})
+	s, err := r.XMLSchema(reflect.TypeFor[answer](), Response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := asJSON(s["properties"].(Schema)["At"]); got != `{"type":"string"}` {
+		t.Errorf("%s", got)
 	}
 }

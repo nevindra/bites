@@ -266,7 +266,7 @@ func TestTheAPIDocumentDescribesAnXMLBodyWithTheXMLObject(t *testing.T) {
 		`"id":{"minLength":1,"type":"string","xml":{"attribute":true}}`,
 		`"Line":{"items":`,
 		`"xml":{"wrapped":false}`,
-		`"required":["id","Qty"]`,
+		`"required":["id","Qty","Line"]`,
 	} {
 		if !strings.Contains(string(got), want) {
 			t.Errorf("the request schema lacks %s:\n%s", want, got)

@@ -422,6 +422,9 @@
           "400": {
             "$ref": "#/components/responses/InvalidInput"
           },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -738,6 +741,7 @@
             "description": "See Other",
             "headers": {
               "Location": {
+                "required": true,
                 "schema": {
                   "type": "string"
                 }
@@ -790,6 +794,7 @@
             "description": "Permanent Redirect",
             "headers": {
               "Location": {
+                "required": true,
                 "schema": {
                   "type": "string"
                 }
@@ -813,6 +818,7 @@
             "description": "Temporary Redirect",
             "headers": {
               "Location": {
+                "required": true,
                 "schema": {
                   "type": "string"
                 }

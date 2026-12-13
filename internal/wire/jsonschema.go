@@ -20,7 +20,7 @@ type JSONSchema struct {
 	// Format is the OpenAPI format of a "string", "number" or "integer" type.
 	Format string
 	// Nullable says the type's own methods can write null (or read it), so the document
-	// allows null beside Type.
+	// allows null beside Type (never on a request's value itself).
 	Nullable bool
 	// Properties are the members an "object" has, each with its own schema, in the order the
 	// document lists them. Empty for an object whose members are not stated, described as a bare

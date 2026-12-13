@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"flag"
 	"os"
 	"path/filepath"
@@ -2004,5 +2005,335 @@ func TestOneInputWithDottedKeysOnTwoRoutesRegistersAndDescribesBoth(t *testing.T
 	}
 	if dig(doc, "components", "schemas", "DocAnonBodyInBody", "properties", "title", "description") != "The title." {
 		t.Errorf("%s", jsonOf(doc["components"]))
+	}
+}
+
+// The types of the regression tests of issues #21 and #22.
+type (
+	badMembers struct{ C chan int }
+
+	formBase struct {
+		Scan bites.FormFile `form:"scan_file" validate:"maxsize=1KiB"`
+	}
+	formUpload struct {
+		formBase
+		User   string           `form:"username"`
+		Avatar bites.FormFile   `form:"avatar_file" validate:"accept=image/png,maxsize=1KiB"`
+		Extra  []bites.FormFile `form:"extra" validate:"min=1,max=2,maxsize=1KiB"`
+		Limit  int              `form:"limit" default:"10"`
+		IDs    bites.Opt[[]int] `form:"ids" example:"1, 2"`
+	}
+
+	writeOnly struct{ n int }
+	respOnly  struct {
+		Name  *string   `example:"ada"`
+		Age   *int      `example:"3"`
+		Any   any       `example:"{\"a\":1}"`
+		Stamp writeOnly `example:"abc"`
+	}
+
+	textExamples struct {
+		Tags  []int            `query:"tags" example:"1,2"`
+		Trace bites.Opt[[]int] `header:"X-Trace" example:"3"`
+		Flag  bool             `query:"flag" example:"1"`
+		Num   float32          `query:"num" example:".5"`
+		Count int              `query:"count" example:"+5"`
+		Level textInt          `query:"level" example:"7"`
+	}
+	textInt int
+
+	boundsBody struct {
+		Small  int8 `validate:"max=10"`
+		Nested nullableProps
+	}
+	nullableProps struct{ raw []byte }
+
+	mapQuery struct {
+		Filter map[string]string `query:"filter" validate:"min=1"`
+	}
+
+	wordsA struct{ Title string }
+	wordsB struct {
+		Title string `json:"other"`
+	}
+	wordsBoth struct {
+		wordsA
+		wordsB
+	}
+)
+
+func (w writeOnly) MarshalJSON() ([]byte, error) { return []byte(`"abc"`), nil }
+
+func (writeOnly) JSONSchema() bites.JSONSchema { return bites.JSONSchema{Type: "string"} }
+
+func (t *textInt) UnmarshalText(b []byte) error { *t = textInt(len(b)); return nil }
+
+func (n nullableProps) MarshalJSON() ([]byte, error) { return n.raw, nil }
+
+func (n *nullableProps) UnmarshalJSON(b []byte) error { n.raw = b; return nil }
+
+func (nullableProps) JSONSchema() bites.JSONSchema {
+	null := bites.JSONSchema{Type: "string", Nullable: true}
+	return bites.JSONSchema{Type: "object", Nullable: true, Properties: []bites.JSONProperty{
+		{Name: "a", Schema: null},
+		{Name: "l", Schema: bites.JSONSchema{Type: "array", Items: &null}},
+	}}
+}
+
+func (wordsA) Descriptions() map[string]string { return map[string]string{"Title": "of A"} }
+func (wordsB) Descriptions() map[string]string { return map[string]string{"Title": "of B"} }
+
+// component follows a $ref to the component it names.
+func component(doc map[string]any, s any) map[string]any {
+	m, _ := s.(map[string]any)
+	if ref, ok := m["$ref"].(string); ok {
+		m, _ = dig(doc, "components", "schemas", strings.TrimPrefix(ref, "#/components/schemas/")).(map[string]any)
+	}
+	return m
+}
+
+func documented(t *testing.T, register func(*bites.App)) map[string]any {
+	t.Helper()
+	return docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		register(app)
+	})
+}
+
+func TestATypeErrorStatusCannotWriteIsRefusedOnEveryRouteThatNamesIt(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	for _, path := range []string{"/a", "/b"} {
+		app.Public().Get(path, docEcho[struct{}, bites.NoContent], bites.ErrorStatus[badMembers](409))
+	}
+	err := app.Check()
+	if err == nil || strings.Count(err.Error(), "ErrorStatus[badMembers](409): the type cannot be written as JSON") != 2 {
+		t.Fatalf("both routes are refused: %v", err)
+	}
+}
+
+func TestAFormIsDescribedByItsFormNamesDefaultsAndFileNotes(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Post("/f", docEcho[struct{ Form formUpload }, bites.NoContent])
+	})
+	entry := dig(doc, "paths", "/f", "post", "requestBody", "content", "multipart/form-data").(map[string]any)
+	schema := component(doc, entry["schema"])
+	props := schema["properties"].(map[string]any)
+	for name := range entry["encoding"].(map[string]any) {
+		if props[name] == nil {
+			t.Errorf("encoding names %s, which is no property: %s", name, jsonOf(props))
+		}
+	}
+	if got := jsonOf(schema["required"]); got != `["scan_file","username","avatar_file","extra"]` {
+		t.Errorf("required: %s", got)
+	}
+	if got := jsonOf(dig(props, "limit", "default")); got != `10` {
+		t.Errorf("default: %s", got)
+	}
+	if got := jsonOf(dig(props, "ids", "examples")); got != `[[1,2]]` {
+		t.Errorf("a list's example: %s", got)
+	}
+	if got := jsonOf(dig(props, "scan_file", "description")); got != `"At most 1024 bytes."` {
+		t.Errorf("an embedded file states its size: %s", got)
+	}
+}
+
+func TestAFileNoteFollowsTheInputsWordsForAnAnonymousForm(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Post("/f", docEcho[dottedFormIn, bites.NoContent])
+	})
+	entry := dig(doc, "paths", "/f", "post", "requestBody", "content", "multipart/form-data", "schema")
+	if got := jsonOf(dig(component(doc, entry), "properties", "scan", "description")); got != `"The scan. At most 1024 bytes."` {
+		t.Errorf("%s", got)
+	}
+}
+
+type dottedFormIn struct {
+	Form struct {
+		Scan bites.FormFile `form:"scan" validate:"maxsize=1KiB"`
+	}
+}
+
+func (dottedFormIn) Descriptions() map[string]string {
+	return map[string]string{"Form.Scan": "The scan."}
+}
+
+func TestAListExampleIsItsElementsSeparatedByCommasAndEveryExampleHasTheJSONTypeOfItsSchema(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Get("/x", docEcho[textExamples, bites.NoContent])
+	})
+	got := map[string]string{}
+	for _, p := range dig(doc, "paths", "/x", "get", "parameters").([]any) {
+		got[p.(map[string]any)["name"].(string)] = jsonOf(dig(p, "schema", "examples"))
+	}
+	for name, want := range map[string]string{"tags": `[[1,2]]`, "X-Trace": `[[3]]`, "flag": `[true]`, "num": `[0.5]`, "count": `[5]`, "level": `["7"]`} {
+		if got[name] != want {
+			t.Errorf("%s: %s, want %s", name, got[name], want)
+		}
+	}
+}
+
+func TestAnExampleOfAValueTheServerOnlyWritesNeedsNoDecoder(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Get("/x", docEcho[struct{}, respOnly])
+	})
+	props := dig(doc, "components", "schemas", "respOnly", "properties")
+	for name, want := range map[string]string{"name": `["ada"]`, "age": `[3]`, "any": `[{"a":1}]`, "stamp": `["abc"]`} {
+		if got := jsonOf(dig(props, name, "examples")); got != want {
+			t.Errorf("%s: %s, want %s", name, got, want)
+		}
+	}
+}
+
+func TestARuleWithNoLowerBoundKeepsTheTypesAndANestedDeclaredNullStaysInARequest(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Post("/x", docEcho[struct{ Body boundsBody }, bites.NoContent])
+	})
+	s := component(doc, dig(doc, "paths", "/x", "post", "requestBody", "content", "application/json", "schema"))
+	if got := jsonOf(dig(s, "properties", "small", "minimum")); got != `-128` {
+		t.Errorf("int8 minimum: %s", got)
+	}
+	n := dig(s, "properties", "nested")
+	if got := jsonOf(dig(n, "type")); got != `"object"` {
+		t.Errorf("a request's value is never null: %s", got)
+	}
+	if got := jsonOf(dig(n, "properties", "a", "type")); got != `["string","null"]` {
+		t.Errorf("a member may be: %s", got)
+	}
+	if got := jsonOf(dig(n, "properties", "l", "items", "type")); got != `["string","null"]` {
+		t.Errorf("an element may be: %s", got)
+	}
+}
+
+func TestAQueryMapWithNoMaximumStatesNone(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Get("/x", docEcho[mapQuery, bites.NoContent])
+	})
+	s := dig(doc, "paths", "/x", "get", "parameters").([]any)[0]
+	if got := jsonOf(dig(s, "schema", "maxProperties")); got != `null` {
+		t.Errorf("maxProperties: %s", got)
+	}
+}
+
+func TestParametersThatDifferOnlyInCaseAreTwoUnlessTheyAreHeaders(t *testing.T) {
+	type session struct{ ID string }
+	doc := documented(t, func(app *bites.App) {
+		app.Provide(func(_ context.Context, _ struct {
+			SID bites.Opt[string] `cookie:"SID"`
+		}) (session, error) {
+			return session{}, nil
+		})
+		app.Public().Get("/orgs/{id}/items/{ID}", docEcho[struct {
+			Org     string            `path:"id"`
+			Item    string            `path:"ID"`
+			Sid     bites.Opt[string] `cookie:"sid"`
+			Session session
+		}, bites.NoContent])
+	})
+	var names []string
+	for _, p := range dig(doc, "paths", "/orgs/{id}/items/{ID}", "get", "parameters").([]any) {
+		names = append(names, p.(map[string]any)["name"].(string))
+	}
+	if got := strings.Join(names, " "); got != "id ID sid SID" {
+		t.Errorf("parameters: %s", got)
+	}
+}
+
+func TestAHandlerThatReturnsAPointerIsNotDocumentedAsNullable(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Get("/x", docEcho[struct{}, *docAdmin])
+	})
+	s := dig(doc, "paths", "/x", "get", "responses", "200", "content", "application/json", "schema")
+	if got := jsonOf(s); got != `{"$ref":"#/components/schemas/docAdmin"}` {
+		t.Errorf("%s", got)
+	}
+}
+
+func TestTwoEmbeddedStructsWithOneFieldNameEachDescribeTheirOwn(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Get("/x", docEcho[struct{}, wordsBoth])
+	})
+	props := dig(doc, "components", "schemas", "wordsBoth", "properties")
+	if a, b := jsonOf(dig(props, "title", "description")), jsonOf(dig(props, "other", "description")); a != `"of A"` || b != `"of B"` {
+		t.Errorf("%s %s", a, b)
+	}
+}
+
+func TestABytesBodyCanBeA413AndARedirectAlwaysHasALocation(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Post("/b", docEcho[struct{ Body []byte }, bites.SeeOther])
+	})
+	rs := dig(doc, "paths", "/b", "post", "responses")
+	if dig(rs, "413") == nil || dig(rs, "415") != nil {
+		t.Errorf("%s", jsonOf(rs))
+	}
+	if dig(rs, "303", "headers", "Location", "required") != true {
+		t.Errorf("%s", jsonOf(rs))
+	}
+}
+
+func TestAConcurrencyLimitOfTheAppAndAnErrorStatusOf503AreRefused(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	app.Public().Get("/x", docEcho[struct{}, bites.NoContent], bites.ErrorStatus[staleBlocks](503))
+	app.Use(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "app", Limit: 1}))
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "ErrorStatus[staleBlocks](503): a limit.Concurrency") {
+		t.Fatalf("%v", err)
+	}
+}
+
+type commentedBodyIn struct {
+	ID   string `path:"id"`
+	Who  docAdmin
+	Body struct{ N int }
+}
+
+func (commentedBodyIn) Descriptions() map[string]string {
+	return map[string]string{"Body": "The new count.", "Who": "The signed-in user."}
+}
+
+func TestTheCommentOfABodyFieldDescribesTheRequestBodyAndThatOfAProvidedFieldStatesNothing(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Provide(func(context.Context, struct{}) (docAdmin, error) { return docAdmin{}, nil })
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	app.Public().Post("/x/{id}", docEcho[commentedBodyIn, bites.NoContent])
+	doc := bitetest.New(t, app).Get("/openapi.json").Expect(200).Body
+	if !strings.Contains(string(doc), "The new count.") || strings.Contains(string(doc), "The signed-in user.") {
+		t.Fatalf("%s", doc)
+	}
+}
+
+type emptyBodyWords struct {
+	Body struct{}
+}
+
+func (emptyBodyWords) Descriptions() map[string]string { return map[string]string{"Body.Nope": "x"} }
+
+func TestAStaleKeyOnAnEmptyAnonymousBodyIsRefused(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Post("/x", docEcho[emptyBodyWords, bites.NoContent])
+	if err := app.Check(); err == nil || !strings.Contains(err.Error(), "names Body.Nope") {
+		t.Fatalf("%v", err)
+	}
+}
+
+type xmlAnonWords struct {
+	Body struct {
+		XMLName xml.Name `xml:"Order"`
+		Qty     int      `xml:"Qty"`
+	}
+}
+
+func (xmlAnonWords) Descriptions() map[string]string {
+	return map[string]string{"Body.Qty": "How many."}
+}
+
+func TestTheInputsWordsDescribeAnAnonymousXMLBody(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		app.Public().Post("/x", docEcho[xmlAnonWords, bites.NoContent])
+	})
+	got := dig(doc, "paths", "/x", "post", "requestBody", "content", "application/xml", "schema", "properties", "Qty", "description")
+	if got != "How many." {
+		t.Errorf("%v", got)
 	}
 }

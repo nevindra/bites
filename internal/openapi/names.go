@@ -117,10 +117,19 @@ func (r *Registry) finalize() (*finalized, error) {
 		if c := strings.Compare(a.t.String(), b.t.String()); c != 0 {
 			return c
 		}
+		if c := strings.Compare(r.pkgOf(a.t), r.pkgOf(b.t)); c != 0 {
+			return c
+		}
 		if c := strings.Compare(a.v, b.v); c != 0 {
 			return c
 		}
-		return int(a.m) - int(b.m)
+		if c := strings.Compare(a.d, b.d); c != 0 {
+			return c
+		}
+		if c := int(a.m) - int(b.m); c != 0 {
+			return c
+		}
+		return boolInt(a.f) - boolInt(b.f)
 	})
 
 	// Group the modes of one type, then split a group whose members differ, until stable.
@@ -183,8 +192,29 @@ func (r *Registry) finalize() (*finalized, error) {
 		sorted := slices.SortedFunc(maps.Keys(types), func(a, b reflect.Type) int {
 			return strings.Compare(r.goTypeOf(a), r.goTypeOf(b))
 		})
+		// Instances that share a package and a short name are given to the namer with their type
+		// arguments' packages, so that it can tell them apart.
+		same := map[[2]string][]reflect.Type{}
 		for _, t := range sorted {
-			n := r.opt.Namer(r.pkgOf(t), r.shortOf(t))
+			k := [2]string{r.pkgOf(t), r.shortOf(t)}
+			same[k] = append(same[k], t)
+		}
+		asked := map[reflect.Type]string{}
+		for k, ts := range same {
+			for _, t := range ts {
+				asked[t] = k[1]
+			}
+			for _, q := range []argName{argLast, argFull} {
+				if !duplicated(ts, asked) {
+					break
+				}
+				for _, t := range ts {
+					asked[t] = r.nameOf(t, q)
+				}
+			}
+		}
+		for _, t := range sorted {
+			n := r.opt.Namer(r.pkgOf(t), asked[t])
 			if n == "" {
 				continue
 			}
@@ -203,32 +233,46 @@ func (r *Registry) finalize() (*finalized, error) {
 			short[r.shortOf(t)] = append(short[r.shortOf(t)], t)
 		}
 	}
+	// A name shared by several types is made longer until each type has one of its own: the
+	// package of the type, then the packages of its type arguments, then both.
+	steps := []func(t reflect.Type) string{
+		func(t reflect.Type) string { return sanitize(lastElem(r.pkgOf(t))) + "." + r.shortOf(t) },
+		func(t reflect.Type) string { return r.nameOf(t, argLast) },
+		func(t reflect.Type) string {
+			return sanitize(strings.ReplaceAll(r.pkgOf(t), "/", ".")) + "." + r.shortOf(t)
+		},
+		func(t reflect.Type) string { return sanitize(lastElem(r.pkgOf(t))) + "." + r.nameOf(t, argLast) },
+		func(t reflect.Type) string {
+			return sanitize(strings.ReplaceAll(r.pkgOf(t), "/", ".")) + "." + r.nameOf(t, argFull)
+		},
+	}
 	for base, ts := range short {
 		if len(ts) == 1 {
 			typeName[ts[0]] = base
 			continue
 		}
-		pkg := map[string][]reflect.Type{}
-		for _, t := range ts {
-			q := sanitize(lastElem(r.pkgOf(t))) + "." + base
-			pkg[q] = append(pkg[q], t)
-		}
-		for q, ps := range pkg {
-			if len(ps) == 1 {
-				typeName[ps[0]] = q
-				continue
+		left := ts
+		for _, step := range steps {
+			by := map[string][]reflect.Type{}
+			for _, t := range left {
+				n := step(t)
+				by[n] = append(by[n], t)
 			}
-			full := map[string][]reflect.Type{}
-			for _, t := range ps {
-				n := sanitize(strings.ReplaceAll(r.pkgOf(t), "/", ".")) + "." + base
-				full[n] = append(full[n], t)
-			}
-			for n, fs := range full {
-				if len(fs) > 1 {
-					return nil, fmt.Errorf("openapi: two different types are both named %s in package %q, so they cannot get distinct component names; give one of them another name", n, r.pkgOf(fs[0]))
+			left = nil
+			for n, us := range by {
+				if len(us) == 1 {
+					typeName[us[0]] = n
+				} else {
+					left = append(left, us...)
 				}
-				typeName[fs[0]] = n
 			}
+			if len(left) == 0 {
+				break
+			}
+		}
+		if len(left) > 0 {
+			slices.SortFunc(left, func(a, b reflect.Type) int { return strings.Compare(r.goTypeOf(a), r.goTypeOf(b)) })
+			return nil, fmt.Errorf("openapi: two different types are both named %s in package %q, so they cannot get distinct component names; give one of them another name", steps[2](left[0]), r.pkgOf(left[0]))
 		}
 	}
 	for _, t := range slices.SortedFunc(maps.Keys(types), func(a, b reflect.Type) int {
@@ -246,15 +290,29 @@ func (r *Registry) finalize() (*finalized, error) {
 		}
 		groupsOf[k.id()][group[k]] = true
 	}
+	hasPlain := map[ident2]bool{}
+	for _, k := range keys {
+		if !k.f {
+			hasPlain[k.id()] = true
+		}
+	}
 	f := &finalized{names: map[key]string{}, comps: map[string]Schema{}, inline: inline}
 	used := map[string]key{}
 	for _, k := range keys {
 		n := typeName[k.t]
 		if k.v != "" {
-			n += "." + pascal(k.v)
+			if p := pascal(k.v); p != "" {
+				n += "." + p
+			} else {
+				n += "." + sanitize(k.v) // a tag of punctuation only, such as "_"
+			}
 		}
 		if len(groupsOf[k.id()]) > 1 {
 			n += "." + k.m.String()
+			// A Form and a JSON Body of one type in one mode differ by the names of their members.
+			if k.f && hasPlain[k.id()] {
+				n += "Form"
+			}
 		}
 		f.names[k] = n
 	}
@@ -281,6 +339,25 @@ func (r *Registry) finalize() (*finalized, error) {
 	}
 	r.final = f
 	return f, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// duplicated reports whether two of ts have one name in names.
+func duplicated(ts []reflect.Type, names map[reflect.Type]string) bool {
+	seen := map[string]bool{}
+	for _, t := range ts {
+		if seen[names[t]] {
+			return true
+		}
+		seen[names[t]] = true
+	}
+	return false
 }
 
 // ident2 is what a component is one of: a type, or a variant of a tagged union.
@@ -317,7 +394,11 @@ func pascal(tag string) string {
 // An anonymous struct that is a request Body is named after the Input that holds it
 // (CreateUser.Body is CreateUserBody), so a client has a component to import where it would
 // otherwise find the shape inlined at every use.
-type ident struct{ pkg, name string }
+type ident struct {
+	pkg, name string
+	input     reflect.Type // the Input, and the suffix (Body, Form) name is made of
+	suffix    string
+}
 
 func (r *Registry) pkgOf(t reflect.Type) string {
 	if id, ok := r.anon[t]; ok {
@@ -326,11 +407,15 @@ func (r *Registry) pkgOf(t reflect.Type) string {
 	return t.PkgPath()
 }
 
-func (r *Registry) shortOf(t reflect.Type) string {
+func (r *Registry) shortOf(t reflect.Type) string { return r.nameOf(t, argShort) }
+
+// nameOf is the default name of t, with the packages of its type arguments (an anonymous
+// struct's are its Input's) kept as q says.
+func (r *Registry) nameOf(t reflect.Type, q argName) string {
 	if id, ok := r.anon[t]; ok {
-		return id.name
+		return genericName(id.input, q) + id.suffix
 	}
-	return shortName(t)
+	return genericName(t, q)
 }
 
 func (r *Registry) goTypeOf(t reflect.Type) string {
@@ -361,17 +446,46 @@ func lastElem(p string) string {
 }
 
 // shortName is the type name without its package, with a generic instance's type arguments
-// reduced to their own short names: Page[example.com/users.User] is Page_User.
-func shortName(t reflect.Type) string {
-	n := t.Name()
+// reduced to their own short names: Page[example.com/users.User] is Page_User, Page[[]users.User]
+// is Page_ListUser and Page[*users.User] is Page_PtrUser.
+func shortName(t reflect.Type) string { return genericName(t, argShort) }
+
+// argName says how much of a type argument's package a name keeps.
+type argName int
+
+const (
+	argShort argName = iota // User
+	argLast                 // users.User
+	argFull                 // example.com.users.User
+)
+
+// genericName is the type's name with each type argument written as q says.
+func genericName(t reflect.Type, q argName) string {
+	// A slice and a pointer are written as marks, which survive the split at brackets.
+	n := strings.ReplaceAll(t.Name(), "[]", "\x01")
+	n = strings.ReplaceAll(n, "*", "\x02")
 	var parts []string
 	for tok := range strings.FieldsFuncSeq(n, func(r rune) bool { return r == '[' || r == ']' || r == ',' }) {
-		tok = lastElem(tok)
-		tok = strings.TrimLeft(tok, "*")
-		if i := strings.LastIndexByte(tok, '.'); i >= 0 {
-			tok = tok[i+1:]
+		var mods strings.Builder
+		for len(tok) > 0 && (tok[0] == '\x01' || tok[0] == '\x02') {
+			if tok[0] == '\x01' {
+				mods.WriteString("List")
+			} else {
+				mods.WriteString("Ptr")
+			}
+			tok = tok[1:]
 		}
-		if tok != "" {
+		full := tok
+		tok = lastElem(tok)
+		if i := strings.LastIndexByte(tok, '.'); i >= 0 {
+			switch q {
+			case argShort:
+				tok = tok[i+1:]
+			case argFull:
+				tok = strings.ReplaceAll(full, "/", ".")
+			}
+		}
+		if tok = mods.String() + tok; tok != "" {
 			parts = append(parts, sanitize(tok))
 		}
 	}

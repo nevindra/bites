@@ -19,7 +19,8 @@ type JSONSchema struct {
 	// Format is the OpenAPI format of a "string", "number" or "integer" type. Empty states none.
 	Format string
 	// Nullable says the type's own methods can write null (or read it), so the document allows
-	// null beside Type.
+	// null beside Type: in a response, and on a member or an element nested in a request's value
+	// (never on the value itself, where a null is refused before the type's method is asked).
 	Nullable bool
 	// Properties are the members an "object" has, each with its own schema, in the order the
 	// document lists them. Empty for an object whose members are not stated, described as a bare
@@ -44,8 +45,8 @@ type JSONProperty struct {
 	Required bool
 }
 
-// Check returns what is wrong with s, or nil: the refusals New makes for JSONSchemaOf and a
-// JSONSchema method, for a program that builds a schema. A message names a property by its path
+// Check returns what is wrong with s, or nil: the same rules a schema given by JSONSchemaOf or a
+// JSONSchema method is held to at Registration, for a program that builds a schema. A message names a property by its path
 // from s, such as properties "meta.tags".
 func (s JSONSchema) Check() error { return s.wire().Check() }
 

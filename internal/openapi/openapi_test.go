@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -696,5 +698,109 @@ func TestASchemaNamerNameThatAnotherTypeHasByDefaultIsRefusedNamingBoth(t *testi
 	want := `openapi: the schema namer named github.com/nevindra/bites/internal/openapi/fixture/a.User "User", which is the name github.com/nevindra/bites/internal/openapi/fixture/b.User has without it: name both or neither`
 	if err == nil || err.Error() != want {
 		t.Errorf("%v", err)
+	}
+}
+
+type page[T any] struct{ Items T }
+
+func componentNames(t *testing.T, o Options, types ...reflect.Type) []string {
+	t.Helper()
+	r := New(o)
+	for _, typ := range types {
+		if _, err := r.Schema(typ, Response); err != nil {
+			t.Fatal(err)
+		}
+	}
+	comps, err := r.Components()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.Sorted(maps.Keys(comps))
+}
+
+func TestGenericInstancesOfDifferentArgumentsHaveDifferentNames(t *testing.T) {
+	types := []reflect.Type{
+		reflect.TypeFor[page[a.User]](), reflect.TypeFor[page[b.User]](),
+		reflect.TypeFor[page[[]a.User]](), reflect.TypeFor[page[*a.User]](),
+	}
+	got := strings.Join(componentNames(t, Options{}, types...), " ")
+	for _, want := range []string{"page_a.User", "page_b.User", "page_ListUser", "page_PtrUser"} {
+		if !strings.Contains(" "+got+" ", " "+want+" ") {
+			t.Errorf("no component %s in %s", want, got)
+		}
+	}
+	// The namer is given names it can tell apart.
+	seen := map[string]bool{}
+	componentNames(t, Options{Namer: func(pkg, name string) string {
+		if seen[pkg+" "+name] {
+			t.Errorf("the namer is asked about %s twice", name)
+		}
+		seen[pkg+" "+name] = true
+		return ""
+	}}, types...)
+}
+
+type recA []recB
+type recB map[string]recA
+
+func TestMutuallyRecursiveListsAreComponentsWhicheverIsMetFirst(t *testing.T) {
+	type ab struct {
+		A recA
+		B recB
+	}
+	type ba struct {
+		B recB
+		A recA
+	}
+	for _, typ := range []reflect.Type{reflect.TypeFor[ab](), reflect.TypeFor[ba]()} {
+		got := strings.Join(componentNames(t, Options{}, typ), " ")
+		if !strings.Contains(got, "recA") || !strings.Contains(got, "recB") {
+			t.Errorf("%s: %s", typ, got)
+		}
+	}
+}
+
+func TestAnAnonymousBodyIsAComponentOnlyAsASection(t *testing.T) {
+	type input struct{}
+	body := reflect.TypeFor[struct{ N int }]()
+	holder := reflect.TypeFor[struct{ Inner struct{ N int } }]()
+	render := func(first bool) string {
+		r := New(Options{})
+		if first {
+			if _, err := r.Schema(holder, Response); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.BodySchema(body, Request, reflect.TypeFor[input](), nil); err != nil {
+			t.Fatal(err)
+		}
+		s, err := r.Schema(holder, Response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err = r.Resolve(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return asJSON(s["$ref"]) + asJSON(s["properties"])
+	}
+	if a, b := render(false), render(true); a != b || strings.Contains(a, "inputBody") {
+		t.Errorf("%s\n%s", a, b)
+	}
+}
+
+func TestAConstraintTypesMinimumSurvivesARuleWithOnlyAMaximum(t *testing.T) {
+	type in struct {
+		P wire.PositiveInt `validate:"max=10"`
+	}
+	props := schemaOf[in](t, Request)["properties"].(Schema)
+	if got := asJSON(props["p"]); !strings.Contains(got, `"minimum":1`) || !strings.Contains(got, `"maximum":10`) {
+		t.Errorf("%s", got)
+	}
+}
+
+func TestAUnionTagOfPunctuationHasNoTrailingDot(t *testing.T) {
+	if got := pascal("_"); got != "" {
+		t.Fatalf("pascal(_) = %q", got)
 	}
 }

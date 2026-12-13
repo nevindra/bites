@@ -119,6 +119,7 @@
     "required": [
       "id",
       "Qty",
+      "Line",
       "Total",
       "Ship"
     ],
