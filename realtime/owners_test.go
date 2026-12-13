@@ -369,3 +369,42 @@ func TestAnIdleSocketOwnersHoldsNoBrokerSubscription(t *testing.T) {
 		t.Fatal("a SocketOwners with no socket holds a subscription")
 	}
 }
+
+func TestASocketAddedAfterABrokerEndedASocketOwnersSubscriptionForGoodIsClosedByAnOrderFromAPeer(t *testing.T) {
+	bus := bitetest.NewBroker()
+	here := realtime.NewSocketOwners("signout", bus, realtime.SocketOwnersOptions{Log: quiet()})
+	peer := realtime.NewSocketOwners("signout", bus.Peer(), realtime.SocketOwnersOptions{Log: quiet()})
+	closed := make(chan bites.CloseInfo, 8)
+	srv, _, _ := startWS(t, ownedRoutes(here, closed))
+	first := memWS(t, srv, "/rooms/1")
+	waitFor(t, "the first socket", func() bool { return here.Len("1") == 1 && bus.Subscriptions("signout") == 1 })
+	bus.FailSubscriptions(nil)
+	second := memWS(t, srv, "/rooms/1") // added while the first is still closing
+	waitFor(t, "the orders to be listened to again", func() bool { return bus.Subscriptions("signout") == 1 })
+	first.expectClose(1011)
+	if _, err := peer.Close("1", 4401, "signed out"); err != nil {
+		t.Fatal(err)
+	}
+	second.expectClose(4401)
+}
+
+func TestACloseOfAnOwnerThatCannotReachABrokerThatIsNotListeningIsErrBrokerDown(t *testing.T) {
+	cause := errors.New("connection refused")
+	owners := realtime.NewSocketOwners("signout", readyBroker{Broker: bitetest.NewBroker(), err: cause}, realtime.SocketOwnersOptions{})
+	if _, err := owners.Close("1", 4401, "signed out"); !errors.Is(err, realtime.ErrBrokerDown) || !errors.Is(err, cause) {
+		t.Fatalf("Close on a broker that is not listening is %v, want ErrBrokerDown wrapping the cause", err)
+	}
+}
+
+func TestTheLineThatClosedTheSocketsOfAnOwnerGoesToTheOptionsLog(t *testing.T) {
+	var logs logBuf
+	owners := realtime.NewSocketOwners("signout", realtime.NewLocalBroker(), realtime.SocketOwnersOptions{Log: logTo(&logs)})
+	srv, _, app := startWS(t, ownedRoutes(owners, make(chan bites.CloseInfo, 1)))
+	memWS(t, srv, "/rooms/1")
+	if n, err := owners.Close("1", 4401, "signed out"); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if !strings.Contains(logs.String(), "closed the sockets of an owner") || strings.Contains(app.String(), "closed the sockets of an owner") {
+		t.Fatalf("the options' log has %q, the app's %q", logs.String(), app.String())
+	}
+}

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -439,5 +441,150 @@ func TestASocketPastMaxKeysPerSocketIsRefusedItsNextKeyAndNotOneItIsInAlready(t 
 	}
 	if rooms.Keys() != 2 {
 		t.Fatalf("Keys %d: the refused key was made", rooms.Keys())
+	}
+}
+
+// openSocket opens one socket on /s of a fresh app, subscribed to nothing, and returns it.
+func openSocket(t *testing.T) *bites.Socket[wsOut] {
+	t.Helper()
+	got := make(chan *bites.Socket[wsOut], 1)
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/s", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			got <- s
+			return bites.Inbox[wsMsg]{}, nil
+		})
+	})
+	memWS(t, srv, "/s")
+	select {
+	case s := <-got:
+		return s
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler was not called")
+		return nil
+	}
+}
+
+func TestSubscribeAndUnsubscribeOfOneSocketOnManyGoroutinesLeaveNothingBehindInTheSocket(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{MaxKeysPerSocket: 8})
+	s := openSocket(t)
+	for round := range 300 {
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					if g%2 == 0 {
+						rooms.Subscribe("k", s)
+					} else {
+						rooms.Unsubscribe("k", s)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		rooms.Unsubscribe("k", s)
+		for i := range 8 { // the socket is in nothing, so it has room for all eight
+			if err := rooms.Subscribe("free-"+strconv.Itoa(i), s); err != nil {
+				t.Fatalf("round %d: after unsubscribing everything, subscription %d: %v", round, i+1, err)
+			}
+		}
+		for i := range 8 {
+			rooms.Unsubscribe("free-"+strconv.Itoa(i), s)
+		}
+	}
+	if n := rooms.Keys(); n != 0 {
+		t.Fatalf("%d keys are still held", n)
+	}
+}
+
+func TestASocketKeptByCloseAtOrByASocketOwnersTakesNoneOfMaxKeysPerSocket(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{MaxKeysPerSocket: 1})
+	s := openSocket(t)
+	if err := s.CloseAt(time.Now().Add(24*time.Hour), bites.CloseUnauthorized, "expired"); err != nil {
+		t.Fatal(err)
+	}
+	if err := localOwners().Add("u1", s); err != nil {
+		t.Fatal(err)
+	}
+	if err := rooms.Subscribe("a", s); err != nil {
+		t.Fatalf("the first topic of a socket with a CloseAt and an owner: %v", err)
+	}
+	if err := rooms.Subscribe("b", s); !errors.Is(err, realtime.ErrTooManyKeys) {
+		t.Fatalf("the second topic: %v, want ErrTooManyKeys", err)
+	}
+}
+
+func TestASocketThatJoinsAfterABrokerEndedASubscriptionForGoodSubscribesAgainThoughListenKeptTheKey(t *testing.T) {
+	bus := bitetest.NewBroker()
+	rooms := realtime.NewTopics[wsOut]("room.", bus, realtime.TopicsOptions[wsOut]{Log: quiet()})
+	heard := make(chan wsOut, 8)
+	stop, err := rooms.Listen("1", func(v wsOut) { heard <- v })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	srv := roomsApp(t, rooms)
+	first := memWS(t, srv, "/room/1")
+	waitFor(t, "the first socket to subscribe", func() bool { return rooms.Len("1") == 1 })
+	bus.FailSubscriptions(nil)
+	if n := bus.Subscriptions("room.1"); n != 0 {
+		t.Fatalf("%d subscriptions right after the failure", n)
+	}
+	second := memWS(t, srv, "/room/1") // joins while the first is still closing
+	waitFor(t, "the key to subscribe again", func() bool { return bus.Subscriptions("room.1") == 1 })
+	first.expectClose(1011)
+	if err := rooms.Publish("1", wsOut{Text: "back"}); err != nil {
+		t.Fatal(err)
+	}
+	second.expectText(`{"text":"back"}`)
+	select {
+	case v := <-heard:
+		if v.Text != "back" {
+			t.Fatalf("Listen heard %+v", v)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Listen heard nothing once the key subscribed again")
+	}
+}
+
+func TestPublishLocalOfAnEmptyKeyOrOneTheBrokerRefusesIsTheErrorPublishGives(t *testing.T) {
+	if err := local[wsOut]().PublishLocal("", wsOut{}); err == nil || !strings.Contains(err.Error(), "the key is empty") {
+		t.Fatalf("an empty key: %v", err)
+	}
+	rooms := realtime.NewTopics[wsOut]("room.", refusalBroker{reject: "too long"}, realtime.TopicsOptions[wsOut]{})
+	if err := rooms.PublishLocal("7", wsOut{}); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("a key the broker refuses: %v", err)
+	}
+}
+
+// heldBroker keeps the Subscriber of the one subscription, for a test that delivers by hand.
+type heldBroker struct {
+	refusalBroker
+	sub chan realtime.Subscriber
+}
+
+func (b heldBroker) Subscribe(_ string, s realtime.Subscriber) func() {
+	b.sub <- s
+	return func() {}
+}
+
+func TestADeliveredPayloadIsReadWithoutWritingPastItsLength(t *testing.T) {
+	bus := heldBroker{sub: make(chan realtime.Subscriber, 1)}
+	rooms := realtime.NewTopics[wsOut]("room.", bus, realtime.TopicsOptions[wsOut]{Log: quiet()})
+	heard := make(chan string, 1)
+	stop, err := rooms.Listen("1", func(v wsOut) { heard <- v.Text })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	payload := `{"text":"a\nb\tc\"d"}`
+	buf := []byte(payload + strings.Repeat("#", 64))
+	(<-bus.sub).Deliver(buf[:len(payload)])
+	if got := <-heard; got != "a\nb\tc\"d" {
+		t.Fatalf("heard %q", got)
+	}
+	if tail := string(buf[len(payload):]); tail != strings.Repeat("#", 64) {
+		t.Fatalf("the bytes past the payload were written: %q", tail)
 	}
 }

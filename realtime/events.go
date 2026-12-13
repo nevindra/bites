@@ -3,12 +3,12 @@ package realtime
 import (
 	"context"
 	"strconv"
-	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/realtimehook"
 )
 
@@ -26,14 +26,18 @@ import (
 // opens and sends the comment "open" at once, so the client's EventSource fires its open event and
 // every message published after that reaches it. Each message is encoded once for every reader of
 // the key on this instance, with the app's naming, and queued; a reader whose queue would pass the
-// app's Limits.SendQueue (the bound of a Socket's queue) has fallen behind: it is sent the
-// GapNotice of key when the family has one, then a comment that says why, its stream ends, and a
-// Warn is logged, so a client never loses messages in silence and its EventSource reconnects. A
+// app's Limits.SendQueue (the bound of a Socket's queue), the batch being written included, has
+// fallen behind: it is sent the GapNotice of key when the family has one, then a comment that says
+// why, its stream ends, and a Warn is logged, so a client never loses messages in silence and its
+// EventSource reconnects. What waits on a reader counts against Limits.SendBudget as a Socket's
+// queue does, and the reader holding the most ends the same way when the budget refuses a frame.
+// The connection of a reader that does not read its end within five seconds is dropped. A
 // comment goes out every Limits.HeartbeatInterval (the interval a Socket is pinged at), so a proxy
 // does not close an idle stream. A broker that ends the key's subscription for good ends the
-// stream too, with a comment. A message published before the stream opened is not sent; the head
-// of the answer goes out with the comment "open", so a client that has read the head (bitetest's
-// Client.Events returns then) gets every message published after.
+// stream too, after what was queued, with a comment. The stream's function returns the context's
+// error when its context ends, as when Shutdown cancels it. A message published before the stream
+// opened is not sent; the head of the answer goes out with the comment "open", so a client that
+// has read the head (bitetest's Client.Events returns then) gets every message published after.
 //
 // It returns an error, and no stream, for an empty key, for one the broker does not carry, and on
 // a Topics NewTopics did not make: the handler returns it as its answer.
@@ -46,91 +50,29 @@ func (ts *Topics[Out]) Events(key string) (bites.Events[Out], error) {
 	}}, nil
 }
 
-// The ways a reader ends other than its client leaving.
-const (
-	readerOpen   uint8 = iota
-	readerBehind       // its queue would have passed Limits.SendQueue
-	readerFailed       // the broker ended the key's subscription for good
-)
-
-// reader is one event stream of a key: the frames a publish queued for it, bounded in bytes by the
-// app's Limits.SendQueue, and the signal that wakes its stream.
-type reader struct {
-	ev    *realtimehook.Events
-	mu    sync.Mutex
-	q     [][]byte
-	spare [][]byte // the queue the stream last wrote, given back so a push reuses it
-	bytes int64
-	state uint8
-	wake  chan struct{} // capacity 1: a publish never blocks on it
-}
-
-// push queues f, or marks the reader behind when f would pass its bound, and wakes it. It never
-// blocks.
-func (r *reader) push(f []byte) {
-	r.mu.Lock()
-	switch {
-	case r.state != readerOpen:
-	case r.bytes+int64(len(f)) > r.ev.Queue:
-		r.state, r.q, r.bytes = readerBehind, nil, 0
-	default:
-		r.q = append(r.q, f)
-		r.bytes += int64(len(f))
-	}
-	r.mu.Unlock()
-	r.signal()
-}
-
-// end marks the reader ended for why, when it is still open, and wakes it.
-func (r *reader) end(why uint8) {
-	r.mu.Lock()
-	if r.state == readerOpen {
-		r.state, r.q, r.bytes = why, nil, 0
-	}
-	r.mu.Unlock()
-	r.signal()
-}
-
-func (r *reader) signal() {
-	select {
-	case r.wake <- struct{}{}:
-	default:
-	}
-}
-
-// take returns what is queued and the reader's state, and starts the next queue in the spare one,
-// so a reader that keeps up queues into two slices it reuses and allocates nothing a message.
-func (r *reader) take() ([][]byte, uint8) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	q, st := r.q, r.state
-	r.q, r.spare, r.bytes = r.spare, nil, 0
-	return q, st
-}
-
-// giveBack keeps q, written, as the spare queue, its frames dropped for the collector.
-func (r *reader) giveBack(q [][]byte) {
-	clear(q)
-	r.mu.Lock()
-	if r.spare == nil && r.state == readerOpen {
-		r.spare = q[:0]
-	}
-	r.mu.Unlock()
-}
-
 // feed is the stream of one reader of key: it joins the key, opens the stream, and writes what is
-// queued until the client leaves, Shutdown cancels ctx, or the reader ends.
+// queued until the client leaves, Shutdown cancels ctx, or the reader's queue ends. The queue is
+// the engine's (engine.EventQueue): bounded by the app's Limits.SendQueue and charged to its
+// SendBudget, as a Socket's is.
 func (ts *Topics[Out]) feed(ctx context.Context, key string, e bites.EventSender[Out]) error {
 	ev := realtimehook.EventsOf(e)
 	if ev == nil {
 		return bites.ErrStreamClosed
 	}
-	r := &reader{ev: ev, wake: make(chan struct{}, 1)}
-	var t *topic[Out]
-	if err := ts.hold(key, func(tp *topic[Out]) { t = tp; tp.addReader(r) }); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	defer t.removeReader(r)
+	q := engine.NewEventQueue(ev.W, ev.Queue)
+	if q == nil {
+		return bites.ErrStreamClosed
+	}
+	defer q.Close()
+	var t *topic[Out]
+	if err := ts.hold(key, func(tp *topic[Out]) { t = tp; tp.addReader(q, ev) }); err != nil {
+		return err
+	}
+	defer t.removeReader(q)
+	defer ts.warnEnded(t, q, ev.Queue)
 	if err := ev.Comment("open"); err != nil {
 		return err
 	}
@@ -155,42 +97,54 @@ func (ts *Topics[Out]) feed(ctx context.Context, key string, e bites.EventSender
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return ctx.Err()
 		case <-tick:
 			if err := ev.Comment("keep-alive"); err != nil {
 				return err
 			}
 			timer = clk.AfterFunc(every, fire)
-		case <-r.wake:
-			q, st := r.take()
-			if len(q) > 0 {
-				if err := ev.WriteFrames(q); err != nil {
+		case <-q.Wake():
+			batch, end := q.Take()
+			if len(batch) > 0 {
+				if err := ev.WriteFrames(batch); err != nil {
 					return err
 				}
-				r.giveBack(q)
+				q.Done(batch)
 			}
-			switch st {
-			case readerBehind:
-				return ts.closeBehind(t, ev)
-			case readerFailed:
+			switch end {
+			case engine.QueueBehind:
+				return ts.closeBehind(t, ev, "closed: this reader fell more than "+strconv.FormatInt(ev.Queue, 10)+" bytes behind; messages were dropped; reconnect")
+			case engine.QueueOverBudget:
+				return ts.closeBehind(t, ev, "closed: the app's send budget was full and this reader held the most; messages were dropped; reconnect")
+			case engine.QueueFailed:
 				return ev.Comment("closed: the broker ended this topic's subscription; reconnect")
 			}
 		}
 	}
 }
 
-// closeBehind ends the stream of a reader that fell behind: the GapNotice when the family has one,
-// a comment that says why, and a Warn.
-func (ts *Topics[Out]) closeBehind(t *topic[Out], ev *realtimehook.Events) error {
-	ts.o.Log.Warn("realtime: an event reader fell behind its topic by more than Limits.SendQueue and was closed; its client reconnects", "topic", t.name, "queue", ev.Queue)
+// warnEnded logs, once for a stream, that its reader was closed for what it did not read.
+func (ts *Topics[Out]) warnEnded(t *topic[Out], q *engine.EventQueue, limit int64) {
+	switch q.Ended() {
+	case engine.QueueBehind:
+		ts.o.Log.Warn("realtime: an event reader fell behind its topic by more than Limits.SendQueue and was closed; its client reconnects", "topic", t.name, "queue", limit)
+	case engine.QueueOverBudget:
+		ts.o.Log.Warn("realtime: an event reader was closed because Limits.SendBudget, the app's send budget, was full and it held the most; its client reconnects", "topic", t.name)
+	}
+}
+
+// closeBehind ends the stream of a reader whose queue dropped messages: the GapNotice when the
+// family has one, and the comment that says why.
+func (ts *Topics[Out]) closeBehind(t *topic[Out], ev *realtimehook.Events, why string) error {
 	if ts.o.GapNotice != nil {
 		if v, ok := t.notice(); ok {
-			if f, err := ev.Frame(noescapeP(unsafe.Pointer(&v))); err == nil {
-				if err := ev.WriteFrames([][]byte{f}); err != nil {
-					return err
-				}
+			f, err := ev.Frame(noescapeP(unsafe.Pointer(&v)))
+			if err != nil {
+				ts.o.Log.Warn("realtime: the gap notice could not be encoded for an event reader that fell behind, which gets the comment only", "topic", t.name, "err", err)
+			} else if err := ev.WriteFrames([][]byte{f}); err != nil {
+				return err
 			}
 		}
 	}
-	return ev.Comment("closed: this reader fell more than " + strconv.FormatInt(ev.Queue, 10) + " bytes behind; messages were dropped; reconnect")
+	return ev.Comment(why)
 }

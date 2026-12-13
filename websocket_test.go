@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1603,5 +1604,124 @@ func TestTheStartUpLogListsTheSocketsPerAddressLimitAndSaysWhetherItIsTheDefault
 	}
 	if !strings.Contains(lb.String(), "value=64") || !strings.Contains(lb2.String(), "value=8") {
 		t.Fatalf("the values are not 64 and 8:\n%s\n%s", lb.String(), lb2.String())
+	}
+}
+
+func TestACloseAtOfASocketThatIsClosingIsErrSocketClosedWhateverTheTime(t *testing.T) {
+	e := newRoom()
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
+	w := memWS(t, srv, "/rooms/1")
+	s := e.sock(t)
+	if err := s.Close(1000, ""); err != nil {
+		t.Fatal(err)
+	}
+	w.expectClose(1000)
+	for _, at := range []time.Time{clk.Now().Add(time.Hour), clk.Now().Add(-time.Hour)} {
+		if err := s.CloseAt(at, bites.CloseUnauthorized, ""); !errors.Is(err, bites.ErrSocketClosed) {
+			t.Fatalf("CloseAt(%v) on a closing socket returned %v, want ErrSocketClosed", at, err)
+		}
+	}
+}
+
+func TestACloseAtCalledAgainLeavesTheEarliestTimeToCloseTheSocket(t *testing.T) {
+	e := newRoom()
+	srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
+	w := memWS(t, srv, "/rooms/1")
+	s := e.sock(t)
+	for _, c := range []struct {
+		in     time.Duration
+		reason string
+	}{{time.Hour, "late"}, {20 * time.Second, "early"}, {time.Minute, "later again"}} {
+		if err := s.CloseAt(clk.Now().Add(c.in), bites.CloseUnauthorized, c.reason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clk.Advance(21 * time.Second)
+	if got := w.expectClose(4401); got != "early" {
+		t.Fatalf("closed for %q, want the earliest time's reason", got)
+	}
+}
+
+func TestASocketItsHandlerClosedBeforeTheUpgradeIsDroppedAfterCloseTimeoutWhenTheClientNeverAnswers(t *testing.T) {
+	e := newRoom()
+	srv, clk, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			if err := s.Close(1000, "not today"); err != nil {
+				return bites.Inbox[wsMsg]{}, err
+			}
+			return e.join(ctx, in, s)
+		})
+	})
+	w := memWS(t, srv, "/rooms/1")
+	w.expectClose(1000)
+	for range 7 { // past CloseTimeout (5s), short of the heartbeat (30s)
+		clk.Advance(time.Second)
+	}
+	w.expectEOF()
+}
+
+func TestOnMalformedIsGivenBytesThatEndAtTheirLengthSoAnAppendWritesNowhereElse(t *testing.T) {
+	spare := make(chan int, 2)
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{
+				OnMessage: func(context.Context, wsMsg) error { return nil },
+				OnMalformed: func(_ context.Context, raw []byte, _ error) error {
+					spare <- cap(raw) - len(raw)
+					return nil
+				},
+			}, nil
+		})
+	})
+	w := memWS(t, srv, "/rooms/1")
+	w.text(`{"text":1}`)                                                    // whole in one read
+	w.write(false, ws.OpText, []byte(`{"text":`+strings.Repeat(" ", 6000))) // assembled in a larger buffer
+	w.write(true, ws.OpContinuation, []byte(`1}`))
+	for i := range 2 {
+		select {
+		case n := <-spare:
+			if n != 0 {
+				t.Fatalf("message %d: OnMalformed was given %d bytes of capacity past its length", i+1, n)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("OnMalformed was not called for message %d", i+1)
+		}
+	}
+}
+
+func TestAHandshakeWithAnEmptyOriginHeaderIsA403(t *testing.T) {
+	e := newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
+	w := handshake(t, srv.Conn("203.0.113.9:4000"), "/rooms/1", "Origin:")
+	if w.status != 403 {
+		t.Fatalf("a handshake with an empty Origin was answered %d, want 403: it is not the request's own origin and not a listed one", w.status)
+	}
+}
+
+type oneText struct{ Text string }
+
+func TestAOneFieldMessageAndInputReachTheSocketWithTheirValues(t *testing.T) {
+	got := make(chan string, 3)
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/one/{id}", func(_ context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[oneText], error) {
+			got <- strconv.FormatInt(in.ID, 10)
+			return bites.Inbox[oneText]{OnMessage: func(_ context.Context, m oneText) error { got <- m.Text; return nil }}, nil
+		})
+		app.Public().WebSocket("/raw/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[bites.Raw[oneText]], error) {
+			return bites.Inbox[bites.Raw[oneText]]{OnMessage: func(_ context.Context, m bites.Raw[oneText]) error { got <- m.Value.Text; return nil }}, nil
+		})
+	})
+	w := memWS(t, srv, "/one/7")
+	w.text(`{"text":"a"}`)
+	memWS(t, srv, "/raw/8").text(`{"text":"b"}`)
+	for _, want := range []string{"7", "a", "b"} {
+		select {
+		case v := <-got:
+			if v != want {
+				t.Fatalf("got %q, want %q", v, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%q never arrived", want)
+		}
 	}
 }

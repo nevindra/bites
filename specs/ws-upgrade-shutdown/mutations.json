@@ -1,0 +1,35 @@
+[
+  {
+    "plant": "RegisterBeforeWrite",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestASocketWhoseClientHasReadThe101IsCountedByAShutdownAndToldToGo"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/ws.go",
+        "find": "\tc.ws = w\n\tc.state.Store(stWS)\n\thead := append(r.head, '\\r', '\\n')\n",
+        "replace": "\thead := append(r.head, '\\r', '\\n')\n"
+      },
+      {
+        "file": "internal/engine/ws.go",
+        "find": "\tw.mu.Lock()\n\tw.active = true\n",
+        "replace": "\tc.ws = w\n\tc.state.Store(stWS)\n\tw.mu.Lock()\n\tw.active = true\n"
+      }
+    ]
+  },
+  {
+    "plant": "ReadsFlag",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestAWebSocketWhoseHandshakeIsInFlightWhenShutdownStartsOpensAndIsToldToGo"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/ws.go",
+        "find": "\tif s.shutting.Load() {\n\t\ts.mu.Lock()\n\t\tset, win := s.leaveSet, s.leaveWin\n",
+        "replace": "\tif false {\n\t\ts.mu.Lock()\n\t\tset, win := s.leaveSet, s.leaveWin\n"
+      }
+    ]
+  }
+]

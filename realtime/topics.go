@@ -356,7 +356,8 @@ func (ts *Topics[Out]) Publish(key string, v Out) error {
 
 // PublishLocal sends v to this instance's Sockets, readers and functions of key only, never
 // through the broker and without Resolve, with Publish's guarantees of one frame and no blocking.
-// It is for a message about this instance. A key with none here is no error.
+// It is for a message about this instance. A key with none here is no error; an empty key, or one
+// the broker does not carry, is Publish's error.
 func (ts *Topics[Out]) PublishLocal(key string, v Out) error {
 	if ts == nil || ts.broker == nil {
 		return errZeroTopics
@@ -364,7 +365,7 @@ func (ts *Topics[Out]) PublishLocal(key string, v Out) error {
 	if t := ts.lookup(key); t != nil {
 		return t.publishLocal(v)
 	}
-	return nil
+	return ts.check(key) // a key nothing can be in is an error, as it is for Publish
 }
 
 // Len is the number of Sockets of key on this instance; readers and functions are not counted.

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
 
@@ -41,8 +42,11 @@ type SocketOwners struct {
 	log    *slog.Logger
 	pc     *payloadCodec
 
-	lmu  sync.Mutex // guards stop: the SocketOwners listens while it has a socket
-	stop func()
+	lmu    sync.Mutex // guards stop and failed: the SocketOwners listens while it has a socket
+	stop   func()
+	failed *atomic.Bool // set by the Fail of the subscription stop ends
+
+	ownLog *slog.Logger // Options.Log as given, nil when it was not
 }
 
 // SocketOwners is a session.SocketCloser: given as SessionOptions.Sockets, Sessions.RevokeOwner closes
@@ -100,7 +104,7 @@ func NewSocketOwners(name string, broker Broker, o SocketOwnersOptions) *SocketO
 	if err != nil {
 		refuse(label, "%v", err)
 	}
-	x := &SocketOwners{name: name, broker: broker, onGap: o.OnGap, log: o.Log, pc: pc}
+	x := &SocketOwners{name: name, broker: broker, onGap: o.OnGap, log: o.Log, ownLog: o.Log, pc: pc}
 	_, x.local = broker.(*LocalBroker)
 	if x.log == nil {
 		x.log = slog.Default()
@@ -161,19 +165,22 @@ func (x *SocketOwners) closeAllSpread() {
 }
 
 // failSockets is the Fail of a SocketOwners' subscription: the orders can no longer arrive, which
-// cannot be told from none, so every Socket is closed with 1011, the way a gap fails closed.
-func (x *SocketOwners) failSockets(err error) {
+// cannot be told from none, so every Socket it holds now is closed with 1011, the way a gap fails
+// closed. failed is that subscription's mark, set before the sockets are listed, so a socket added
+// and not listed finds it and subscribes anew.
+func (x *SocketOwners) failSockets(failed *atomic.Bool, err error) {
+	failed.Store(true)
 	x.log.Error("realtime: the broker ended this SocketOwners' subscription for good, so every socket it holds is closed with 1011 and the next socket added subscribes again; check the broker's own log and its credentials", "owners", x.name, "err", err)
-	go func() {
-		if targets := x.sockets(); len(targets) > 0 {
-			spreadClose(targets, bites.CloseInternalError, "the broker failed")
-		}
-	}()
+	if targets := x.sockets(); len(targets) > 0 {
+		// Its own goroutine: Fail may run inside Subscribe, under lmu, which a leaving socket takes.
+		go spreadClose(targets, bites.CloseInternalError, "the broker failed")
+	}
 }
 
 // sync starts or ends the broker subscription to match whether a socket is held, under lmu so an
-// Add and a leave that race end in the right state. On a LocalBroker it subscribes to nothing.
-func (x *SocketOwners) sync() {
+// Add and a leave that race end in the right state. joining is true for an Add, which replaces a
+// subscription the broker ended for good. On a LocalBroker it subscribes to nothing.
+func (x *SocketOwners) sync(joining bool) {
 	if x.local {
 		return
 	}
@@ -182,11 +189,14 @@ func (x *SocketOwners) sync() {
 	x.mu.Lock()
 	n := len(x.ownerOf)
 	x.mu.Unlock()
-	if n > 0 && x.stop == nil {
-		x.stop = x.broker.Subscribe(x.name, Subscriber{Deliver: x.deliver, Gap: x.gap, Fail: x.failSockets})
-	} else if n == 0 && x.stop != nil {
+	if x.stop != nil && (n == 0 || joining && x.failed.Load()) {
 		x.stop()
 		x.stop = nil
+	}
+	if n > 0 && x.stop == nil {
+		failed := new(atomic.Bool)
+		x.failed = failed
+		x.stop = x.broker.Subscribe(x.name, Subscriber{Deliver: x.deliver, Gap: x.gap, Fail: func(err error) { x.failSockets(failed, err) }})
 	}
 }
 
@@ -204,7 +214,7 @@ func (x *SocketOwners) leave() func(*engine.WS) {
 				}
 			}
 			x.mu.Unlock()
-			x.sync()
+			x.sync(false)
 		}
 	}
 	return x.leaveFn
@@ -249,8 +259,8 @@ func (x *SocketOwners) Add[Out any](owner string, s *bites.Socket[Out]) error {
 	x.ownerOf[c.W] = owner
 	fn := x.leave()
 	x.mu.Unlock()
-	x.sync()
-	c.W.Join(x, fn) // a socket that has ended leaves again at once
+	x.sync(true)
+	c.W.AtEnd(x, fn) // a socket that has ended leaves again at once
 	return nil
 }
 
@@ -283,7 +293,7 @@ func (x *SocketOwners) Close(owner string, status uint16, reason string) (int, e
 		if errors.As(err, &pe) {
 			return n, pe
 		}
-		return n, fmt.Errorf("realtime: SocketOwners %q: the sockets of this instance are closed but the order did not reach the other instances: publish through the broker: %w", x.name, err)
+		return n, fmt.Errorf("realtime: SocketOwners %q: the sockets of this instance are closed but the order did not reach the other instances: publish through the broker: %w", x.name, downIfNotLive(x.broker, err))
 	}
 	return n, nil
 }
@@ -312,7 +322,11 @@ func (x *SocketOwners) closeLocal(owner string, status uint16, reason string) (i
 		}
 	}
 	if n > 0 {
-		targets[0].Logger().Info("realtime: closed the sockets of an owner", "owner", owner, "closed", n, "status", status, "reason", reason)
+		log := x.ownLog
+		if log == nil {
+			log = targets[0].Logger() // the app's, when the options name none
+		}
+		log.Info("realtime: closed the sockets of an owner", "owner", owner, "closed", n, "status", status, "reason", reason)
 	}
 	return n, nil
 }

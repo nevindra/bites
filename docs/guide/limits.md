@@ -40,7 +40,7 @@ Give [`Limits`](../reference/app.md#limits) to [`Options.Limits`](../reference/a
 | `MessageTimeout` | 30 s | the WebSocket is closed with 1008 |
 | `ReassemblyBudget` | 64 MiB | the WebSocket that would pass it is closed with 1013 |
 | `SendQueue` | 1 MiB | the WebSocket is closed with 1008 |
-| `SendBudget` | 64 MiB | the WebSocket holding the largest queue is closed with 1013 |
+| `SendBudget` | 64 MiB | the WebSocket or event reader holding the most is closed, a socket with 1013 |
 | `MaxSocketsPerAddr` | 64 open WebSockets per client address | a 429 before the upgrade |
 | `HeartbeatInterval` | 30 s | (how often the server pings) |
 | `MissedPongs` | 2 | the WebSocket is closed with 1008 |
@@ -237,7 +237,7 @@ Each WebSocket limit closes the socket with the status RFC 6455 gives:
 | `MaxMessage` | 1009 |
 | a message not finished in `MessageTimeout` | 1008 |
 | `ReassemblyBudget`, for the socket that would pass it | 1013 |
-| `SendBudget`, for the socket holding the largest queue | 1013 |
+| `SendBudget`, for the socket holding the most | 1013 |
 | `SendQueue` | 1008 |
 | a ping unanswered `MissedPongs` times in a row, one every `HeartbeatInterval` | 1008 |
 

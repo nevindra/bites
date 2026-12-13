@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/wire"
 	"github.com/nevindra/bites/internal/ws"
 )
@@ -234,6 +237,9 @@ func TestAWebSocketWhoseHandshakeIsInFlightWhenShutdownStartsOpensAndIsToldToGo(
 	if rp := c.read(); rp.status != 101 {
 		t.Fatalf("handshake answered %d", rp.status)
 	}
+	// A socket that is never told to go would leave this read waiting for the test binary's timeout.
+	stuck := time.AfterFunc(5*time.Second, func() { c.c.Close() })
+	defer stuck.Stop()
 	if code, err := c.closeStatus(); err != nil || code != 1001 {
 		t.Fatalf("status %d, %v, want 1001 straight after the 101", code, err)
 	}
@@ -382,5 +388,101 @@ func TestForgetClearsTheSlotItFreesSoTheSocketKeepsNoTopicItLeft(t *testing.T) {
 	}
 	if rest := w.leave[1:cap(w.leave)]; rest[0].key != nil || rest[0].fn != nil {
 		t.Fatal("the freed slot still holds the key it forgot, which keeps it alive")
+	}
+}
+
+// held101 is a listener whose connections, once armed, hand the 101 to the client and then do not
+// return from that Write until released: the moment a client has seen the upgrade and the server
+// has not yet run a line past writing it, which a Shutdown must not miss a socket in.
+type held101 struct {
+	net.Listener
+	armed   *atomic.Bool
+	release chan struct{}
+}
+
+func (l held101) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil || !l.armed.Load() {
+		return c, err
+	}
+	return held101Conn{c, l.release}, nil
+}
+
+type held101Conn struct {
+	net.Conn
+	release chan struct{}
+}
+
+func (c held101Conn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if bytes.HasPrefix(p, []byte("HTTP/1.1 101")) {
+		<-c.release
+	}
+	return n, err
+}
+
+func TestASocketWhoseClientHasReadThe101IsCountedByAShutdownAndToldToGo(t *testing.T) {
+	h := quietWS{closed: make(chan WSCloseInfo, 2)}
+	lg := &spreadLog{}
+	clk := clock.NewFake(epoch)
+	ln := memconn.Listen(clk)
+	hl := held101{ln, new(atomic.Bool), make(chan struct{})}
+	srv := New(upgrading(h, nil), Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(lg, nil))})
+	go srv.Serve(hl)
+	t.Cleanup(func() { srv.Close() })
+	r := &rig{t: t, clk: clk, ln: ln, srv: srv}
+	first := r.dialWS()
+	waitSockets(t, r, 1)
+	hl.armed.Store(true)
+	second := r.dialWS() // the client has read the 101; the server is still inside the Write of it
+	go srv.Shutdown(context.Background())
+	waitFor(t, func() bool { return strings.Contains(lg.String(), "Close 1001 spread") }, "the spread to be logged")
+	if out := lg.String(); !strings.Contains(out, "sockets=2") {
+		t.Errorf("Shutdown did not count the socket whose 101 the client had read:\n%s", out)
+	}
+	close(hl.release)
+	for _, c := range []*client{first, second} {
+		if code, err := c.closeStatus(); err != nil || code != 1001 {
+			t.Fatalf("closed with %d %v, want 1001", code, err)
+		}
+	}
+}
+
+// failing101 is a listener whose connections cannot write the 101.
+type failing101 struct{ net.Listener }
+
+func (l failing101) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	return failing101Conn{c}, err
+}
+
+type failing101Conn struct{ net.Conn }
+
+func (c failing101Conn) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("HTTP/1.1 101")) {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func TestASocketWhose101CannotBeWrittenNeverOpensAndIsNotLeftAsAWebSocket(t *testing.T) {
+	h := quietWS{closed: make(chan WSCloseInfo, 1)}
+	clk := clock.NewFake(epoch)
+	ln := memconn.Listen(clk)
+	srv := New(upgrading(h, nil), Options{Clock: clk, Logger: quietLogger()})
+	go srv.Serve(failing101{ln})
+	t.Cleanup(func() { srv.Close() })
+	c := (&rig{t: t, clk: clk, ln: ln, srv: srv}).dial()
+	c.send(upgradeReq)
+	c.expectClosed()
+	waitFor(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.conns == nil
+	}, "the connection to be gone")
+	select {
+	case info := <-h.closed:
+		t.Fatalf("OnClose ran for a socket that never opened: %+v", info)
+	default:
 	}
 }

@@ -58,8 +58,10 @@ func typeLabel(t reflect.Type) string {
 }
 
 // decodePayload decodes a broker's payload into dst. The strings of the value point into the
-// payload, which the Broker gives each delivery to keep (its contract), so nothing is copied.
+// payload, which the Broker gives each delivery to keep (its contract), so nothing is copied. Its
+// capacity is not the delivery's: it is cut at its length, so no unescaped string is written past it.
 func decodePayload(dec *jsoncodec.Decoder, payload []byte, dst unsafe.Pointer) error {
+	payload = payload[:len(payload):len(payload)]
 	var slab wire.Slab
 	slab.Adopt(payload, len(payload))
 	var errs jsoncodec.Errors
@@ -88,15 +90,18 @@ func publishThrough(broker Broker, name string, max int, enc *jsoncodec.Encoder,
 		if errors.As(err, &pe) {
 			return pe // the broker's own limit, said as it is, with nothing around it to read past
 		}
-		if !errors.Is(err, ErrBrokerDown) && !errors.Is(err, ErrBrokerClosed) {
-			if !brokerLive(broker) {
-				// A Broker that does not say so is found down by the capability it has.
-				err = fmt.Errorf("%w: the broker is not listening: %w", ErrBrokerDown, err)
-			}
-		}
-		return fmt.Errorf("realtime: %q: publish through the broker: %w", name, err)
+		return fmt.Errorf("realtime: %q: publish through the broker: %w", name, downIfNotLive(broker, err))
 	}
 	return nil
+}
+
+// downIfNotLive is a Publish's error, wrapping ErrBrokerDown when the broker is not delivering and
+// did not say so itself: it is found down by the capability it has.
+func downIfNotLive(broker Broker, err error) error {
+	if errors.Is(err, ErrBrokerDown) || errors.Is(err, ErrBrokerClosed) || brokerLive(broker) {
+		return err
+	}
+	return fmt.Errorf("%w: the broker is not listening: %w", ErrBrokerDown, err)
 }
 
 // brokerLive reports whether broker can deliver now: its Listening, or its Ready when it has no

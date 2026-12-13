@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -563,5 +564,86 @@ func TestALocalBrokerGivenToManageIsAComponentThatIsReadyAtOnce(t *testing.T) {
 	}
 	if err := app.Check(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestALocalBrokerCallsDeliverOfOneSubscriptionOneAtATimeInTheOrderItAccepted(t *testing.T) {
+	b := realtime.NewLocalBroker()
+	var in, most, total atomic.Int32
+	stop := b.Subscribe("n", realtime.Subscriber{Deliver: func([]byte) {
+		if n := in.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		time.Sleep(100 * time.Microsecond)
+		total.Add(1)
+		in.Add(-1)
+	}})
+	defer stop()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				b.Publish(context.Background(), "n", []byte("x"))
+			}
+		}()
+	}
+	wg.Wait()
+	waitFor(t, "every payload", func() bool { return total.Load() == 160 })
+	if most.Load() != 1 {
+		t.Fatalf("Deliver ran %d at once", most.Load())
+	}
+}
+
+func TestADeliverThatPublishesToItsOwnNameIsGivenThePayloadAfterItReturns(t *testing.T) {
+	b := realtime.NewLocalBroker()
+	var got []string
+	inside := false
+	b.Subscribe("n", realtime.Subscriber{Deliver: func(p []byte) {
+		if inside {
+			t.Error("Deliver was called while it was running")
+		}
+		inside = true
+		got = append(got, string(p))
+		if string(p) == "a" {
+			b.Publish(context.Background(), "n", []byte("b"))
+		}
+		inside = false
+	}})
+	b.Publish(context.Background(), "n", []byte("a"))
+	if strings.Join(got, "") != "ab" {
+		t.Fatalf("delivered %q", got)
+	}
+}
+
+func TestALocalBrokerStartsNoDeliveryOnceStopHasReturned(t *testing.T) {
+	b := realtime.NewLocalBroker()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var n atomic.Int32
+	stop := b.Subscribe("n", realtime.Subscriber{Deliver: func([]byte) {
+		if n.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+	}})
+	done := make(chan struct{})
+	go func() { b.Publish(context.Background(), "n", []byte("1")); close(done) }()
+	<-entered
+	second := make(chan struct{})
+	go func() { b.Publish(context.Background(), "n", []byte("2")); close(second) }()
+	time.Sleep(20 * time.Millisecond) // the second publish has chosen its subscriptions
+	stop()
+	close(release)
+	<-done
+	<-second
+	if got := n.Load(); got != 1 {
+		t.Fatalf("%d deliveries, want only the one that was running when stop was called", got)
+	}
+}
+
+func TestALocalBrokerRefusesAPublishToAnEmptyName(t *testing.T) {
+	if err := realtime.NewLocalBroker().Publish(context.Background(), "", nil); err == nil {
+		t.Fatal("Publish to an empty name returned nil")
 	}
 }

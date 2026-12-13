@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net"
 	"runtime"
@@ -219,8 +220,9 @@ var (
 // back to the one-byte wait, so a client that sends half a header pins nothing.
 const wsRestWait = 100 * time.Millisecond
 
-// wsLeave is a set of sockets (a Topic) the socket is in, and what to call when it ends. key
-// is how Forget finds it again.
+// wsLeave is what to call when the socket ends: a set of sockets (a Topic) it is in, which Join
+// recorded and key lets Forget find again, or a hook of the framework's own, which AtEnd or
+// CloseAt recorded.
 type wsLeave struct {
 	key any
 	fn  func(*WS)
@@ -265,9 +267,10 @@ type WS struct {
 	partial    bool // q[0] is the rest of a frame already partly written: it is never dropped
 	active     bool // the 101 is out
 	closeSent  bool
-	closeAfter bool // the flusher drops the connection once the queue is empty
-	done       bool // the connection has ended
-	leaving    bool // Shutdown has told the socket to go: its wheel node is the 1001's, not the heartbeat's
+	closeAfter bool  // the flusher drops the connection once the queue is empty
+	done       bool  // the connection has ended
+	leaving    bool  // Shutdown has told the socket to go: its wheel node is the 1001's, not the heartbeat's
+	hooks      uint8 // entries of leave that are no set, so Joined leaves them out; it fills the padding here
 
 	info    WSCloseInfo
 	infoSet bool
@@ -340,25 +343,91 @@ func (w *WS) Logger() *slog.Logger { return w.c.srv.o.Logger }
 // Clock is the clock of the server the socket belongs to, the app's Options.Clock.
 func (w *WS) Clock() clock.Clock { return w.c.srv.o.Clock }
 
-// Join records that the socket is in the set key names, which fn is called to leave when the
-// socket ends (a Topic removes it). A socket that has ended calls fn at once.
-func (w *WS) Join(key any, fn func(*WS)) {
+// Join records that the socket is in the set key names (a Topic), which fn is called to leave when
+// the socket ends. It reports false when the socket has ended: nothing is recorded and fn is not
+// called, so the caller takes back its own add. It never calls fn itself, so the caller may hold
+// the lock fn takes while it joins, which keeps what it holds of the socket and what the socket
+// holds of it one change.
+func (w *WS) Join(key any, fn func(*WS)) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.done {
+		return false
+	}
+	w.leave = append(w.leave, wsLeave{key, fn})
+	return true
+}
+
+// AtEnd records fn, called once when the socket ends, for what holds the socket and is not a set
+// the application named (a SocketOwners' index): Joined does not count it. A socket that has ended
+// calls fn at once.
+func (w *WS) AtEnd(key any, fn func(*WS)) {
 	w.mu.Lock()
 	if w.done {
 		w.mu.Unlock()
 		fn(w)
 		return
 	}
-	w.leave = append(w.leave, wsLeave{key, fn})
+	w.hook(key, fn)
 	w.mu.Unlock()
+}
+
+// hook appends an entry Joined does not count; the caller holds mu.
+func (w *WS) hook(key any, fn func(*WS)) {
+	w.leave = append(w.leave, wsLeave{key, fn})
+	if w.hooks < math.MaxUint8 {
+		w.hooks++
+	}
 }
 
 // Joined is how many sets the socket is in now (the topics it subscribed to, in every family).
 func (w *WS) Joined() int {
 	w.mu.Lock()
-	n := len(w.leave)
+	n := len(w.leave) - int(w.hooks)
 	w.mu.Unlock()
 	return n
+}
+
+// closeAt is the one timer of a socket that called CloseAt, the key of its entry in leave.
+type closeAt struct {
+	at    time.Time
+	timer clock.Timer
+}
+
+// CloseAt is Close when the server's clock reaches at, and at once when it has passed. A socket
+// keeps one timer, for the earliest time it was given. A socket already closing, or ended, is
+// ErrWSClosed whatever the time. The status and reason are the caller's to check (Socket.CloseAt).
+func (w *WS) CloseAt(at time.Time, code uint16, reason string) error {
+	clk := w.c.srv.o.Clock
+	d := at.Sub(clk.Now())
+	if d <= 0 {
+		return w.Close(code, reason)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closeSent || w.done {
+		return ErrWSClosed
+	}
+	var c *closeAt
+	for _, l := range w.leave {
+		if x, ok := l.key.(*closeAt); ok {
+			c = x
+			break
+		}
+	}
+	switch {
+	case c == nil:
+		c = &closeAt{}
+		// Runs after done is set, which the lock above orders after the last write to c.
+		w.hook(c, func(*WS) { c.timer.Stop() })
+	case !at.Before(c.at):
+		return nil // the earlier time closes the socket first
+	default:
+		c.timer.Stop()
+	}
+	c.at = at
+	c.timer = clk.AfterFunc(d, func() { _ = w.Close(code, reason) })
+	return nil
 }
 
 // GoAwayWindow is the window n sockets are spread over when one go-away must not make them all
@@ -392,21 +461,31 @@ func (c *conn) upgraded(w *WS) bool {
 	// The heartbeat is armed before the client can see the 101, so its first ping is due an
 	// interval after the handshake and not after whatever the server got to next.
 	s.wsWheel().Add(&w.node, s.o.WS.HeartbeatInterval)
+	// The connection is a WebSocket before the client can see the 101 (ADR 0029): a client that
+	// has read it can start a Shutdown, which must count this socket. Until active is set nothing
+	// is written for it: a Send, a ping or the Close of a Shutdown is queued, and the flusher
+	// starts once the 101 is out.
+	c.ws = w
+	c.state.Store(stWS)
 	head := append(r.head, '\r', '\n')
 	c.setWriteDeadline(s.now().Add(s.o.WriteTimeout))
 	_, err := c.nc.Write(head)
 	c.setWriteDeadline(time.Time{}) // and the scratch records none: the flusher owns the deadline from here
 	r.head = head[:0]
 	if err != nil {
+		c.state.Store(stActive)
+		c.ws = nil
+		w.Abort() // done is set under mu, so nothing arms the node after the Remove below
 		s.wsWheel().Remove(&w.node)
-		w.Abort()
 		return false
 	}
-	// The connection is no longer a request's. active is set before the state, so a Shutdown that
-	// finds stWS finds a socket that can send its Close and arm the close deadline.
-	c.ws = w
 	w.mu.Lock()
 	w.active = true
+	if w.closeSent {
+		// Closed before the 101 was out (by the handler, or by a Shutdown): the deadline of the
+		// close handshake starts now, when the Close can leave.
+		s.wsWheel().Add(&w.node, s.o.WS.CloseTimeout)
+	}
 	start := len(w.q) > 0 && !w.flushing
 	if start {
 		w.flushing = true
@@ -415,7 +494,6 @@ func (c *conn) upgraded(w *WS) bool {
 	if start {
 		go w.flushFn()
 	}
-	c.state.Store(stWS)
 	if wt, ok := w.h.(WSWatcher); ok {
 		wt.Opened(w)
 	}
@@ -989,48 +1067,68 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 	return true, nil
 }
 
-// overBudget is the answer to a frame the app's SendBudget refuses (ADR 0037): the socket that
-// holds the largest queue is closed with 1013, so the sockets that keep their queues short are
-// not the ones to pay for a socket that never reads, and the frame is tried again once. When the
-// sender holds the largest queue itself, or the budget still refuses the frame (the bytes of a
-// closed socket's batch in flight come back only when its write ends), the sender is closed. The
-// scan runs here and nowhere else, so a send that fits never looks at another socket.
+// overBudget is the answer to a frame the app's SendBudget refuses (ADR 0037): the socket or
+// event reader that holds the largest queue is closed (a socket with 1013), so those that keep
+// their queues short are not the ones to pay for one that never reads, and the frame is tried again
+// once. When the sender holds the largest queue itself, or the budget still refuses the frame (the
+// bytes of a closed queue's batch in flight come back only when its write ends), the sender is
+// closed. The scan runs here and in EventQueue.Push and nowhere else, so a send that fits never
+// looks at another queue.
 func (w *WS) overBudget(frame []byte, retried bool) (bool, error) {
 	if !retried {
 		w.mu.Lock()
 		own := w.qbytes
 		w.mu.Unlock()
-		if v := w.c.srv.largestSocket(w, own); v != nil {
-			v.beginClose(ws.CloseTryAgain, "too many messages are waiting to be sent", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseQueueFull, Reason: "send budget"}, true, false)
+		if v := w.c.srv.largest(w, own); v != nil {
+			v.evict()
 			return w.send(frame, true)
 		}
 	}
-	w.beginClose(ws.CloseTryAgain, "too many messages are waiting to be sent", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseQueueFull, Reason: "send budget"}, true, false)
+	w.evict()
 	return false, ErrWSQueueFull
 }
 
-// largestSocket is the open WebSocket other than self whose queue holds more than own bytes and
-// the most of all, or nil when self holds the most (a tie is self's: the sender pays as it did).
-// It walks the connection list under the server's lock and each socket's own one at a time, and
-// only a refused frame reaches it.
-func (s *Server) largestSocket(self *WS, own int64) *WS {
-	var best *WS
+// budgeted is a queue charged to SendBudget: a WebSocket's, or an event reader's.
+type budgeted interface {
+	// held is the bytes queued and in flight, and whether closing the queue would still help.
+	held() (int64, bool)
+	// evict closes the queue for the budget, dropping what is queued.
+	evict()
+}
+
+func (w *WS) held() (int64, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.qbytes, !w.closeSent && !w.done
+}
+
+func (w *WS) evict() {
+	w.beginClose(ws.CloseTryAgain, "too many messages are waiting to be sent", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseQueueFull, Reason: "send budget"}, true, false)
+}
+
+// largest is the open queue other than self that holds more than own bytes and the most of all, or
+// nil when self holds the most (a tie is self's: the sender pays as it did). It walks the
+// connection list and the event queues under the server's lock and each queue's own one at a time,
+// and only a refused frame reaches it.
+func (s *Server) largest(self budgeted, own int64) budgeted {
+	var best budgeted
 	most := own
-	s.mu.Lock()
-	for c := s.conns; c != nil; c = c.next {
-		if c.state.Load() != stWS {
-			continue
+	look := func(x budgeted) {
+		if x == self {
+			return
 		}
-		x := c.ws
-		if x == nil || x == self {
-			continue
-		}
-		x.mu.Lock()
-		n, live := x.qbytes, !x.closeSent && !x.done
-		x.mu.Unlock()
-		if live && n > most {
+		if n, live := x.held(); live && n > most {
 			best, most = x, n
 		}
+	}
+	s.mu.Lock()
+	for c := s.conns; c != nil; c = c.next {
+		if c.state.Load() == stWS && c.ws != nil {
+			look(c.ws)
+		}
+	}
+	for q := range s.queues {
+		look(q)
 	}
 	s.mu.Unlock()
 	return best

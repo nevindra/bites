@@ -204,7 +204,56 @@ type LocalBroker struct {
 // ComponentName is "localbroker", which makes it a Component of the app.
 func (b *LocalBroker) ComponentName() string { return "localbroker" }
 
-type localSub struct{ s Subscriber }
+// localSub is one subscription of a LocalBroker, whose Deliver runs one call at a time.
+type localSub struct {
+	s Subscriber
+
+	mu            sync.Mutex // guards what follows; never held while Deliver runs
+	waiting       [][]byte   // published while Deliver ran
+	busy, stopped bool
+}
+
+// deliver gives p to the subscription's Deliver, or leaves it for the goroutine already running
+// Deliver, which gives it next.
+func (ls *localSub) deliver(p []byte) {
+	ls.mu.Lock()
+	switch {
+	case ls.stopped:
+		ls.mu.Unlock()
+		return
+	case ls.busy:
+		ls.waiting = append(ls.waiting, p)
+		ls.mu.Unlock()
+		return
+	}
+	ls.busy = true
+	if len(ls.waiting) > 0 { // left by a Deliver that panicked
+		ls.waiting = append(ls.waiting, p)
+		p, ls.waiting = ls.waiting[0], ls.waiting[1:]
+	}
+	done := false
+	defer func() {
+		if !done { // Deliver panicked, which reaches this Publish; the next one goes on
+			ls.mu.Lock()
+			ls.busy = false
+			ls.mu.Unlock()
+		}
+	}()
+	for {
+		ls.mu.Unlock()
+		ls.s.Deliver(p)
+		ls.mu.Lock()
+		if ls.stopped || len(ls.waiting) == 0 {
+			break
+		}
+		p = ls.waiting[0]
+		ls.waiting[0] = nil
+		ls.waiting = ls.waiting[1:]
+	}
+	done = true
+	ls.busy, ls.waiting = false, nil
+	ls.mu.Unlock()
+}
 
 // NewLocalBroker returns a Broker of this process only.
 func NewLocalBroker() *LocalBroker {
@@ -220,8 +269,14 @@ func (b *LocalBroker) Accepts(name string) error {
 }
 
 // Publish delivers a copy of payload to every subscription of name in this process, one after
-// another, on the calling goroutine, and returns nil.
+// another, on the calling goroutine, and returns nil, or Accepts' error for an empty name. A
+// subscription's Deliver runs one call at a time: while it runs, a Publish from another goroutine,
+// or from that Deliver itself, leaves the payload for it and returns, and the goroutine running
+// Deliver gives it next. A payload still waiting when stop is called is dropped.
 func (b *LocalBroker) Publish(_ context.Context, name string, payload []byte) error {
+	if err := b.Accepts(name); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	subs := make([]*localSub, 0, len(b.subs[name]))
 	for s := range b.subs[name] {
@@ -229,11 +284,8 @@ func (b *LocalBroker) Publish(_ context.Context, name string, payload []byte) er
 	}
 	b.mu.Unlock()
 	for _, s := range subs {
-		b.mu.Lock()
-		_, live := b.subs[name][s]
-		b.mu.Unlock()
-		if live && s.s.Deliver != nil {
-			s.s.Deliver(bytes.Clone(payload))
+		if s.s.Deliver != nil {
+			s.deliver(bytes.Clone(payload))
 		}
 	}
 	return nil
@@ -255,6 +307,9 @@ func (b *LocalBroker) Subscribe(name string, s Subscriber) (stop func()) {
 	set[ls] = struct{}{}
 	b.mu.Unlock()
 	return func() {
+		ls.mu.Lock()
+		ls.stopped, ls.waiting = true, nil
+		ls.mu.Unlock()
 		b.mu.Lock()
 		if set := b.subs[name]; set != nil {
 			delete(set, ls)

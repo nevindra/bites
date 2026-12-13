@@ -331,6 +331,7 @@ A reader is held to what a socket is held to:
 - The stream opens with the comment `open`.
 - Each message is encoded once for every reader of the key on the instance.
 - A reader's queue is bounded by `Limits.SendQueue`. A reader that falls behind it is sent the family's `GapNotice`, then a comment that says why, and its stream ends with a Warn. Its `EventSource` reconnects and reads the history.
+- Readers and sockets share `Limits.SendBudget`, **64 MiB** by default. When it is full, the one holding the most is closed.
 - A keep-alive comment goes out every `Limits.HeartbeatInterval`.
 - An empty key, or one the broker does not carry, is the handler's error, before the stream opens.
 
@@ -693,6 +694,7 @@ func (f *Feed) JoinWithToken(ctx context.Context, in struct{ Claims Claims }, s 
 
 - **`CloseAt` closes at once when the time has passed**, so a token that expires during the handshake opens no socket.
 - **The timer lives only for a socket that calls it** and stops when the socket ends.
+- **The earliest time wins.** Calling `CloseAt` again with a later time changes nothing.
 - **The client reconnects with a new token.** 4401 tells it the credential, not the server, is the problem.
 
 See [`Socket.CloseAt`](../reference/websocket.md#socketcloseat) and [`jwt.Expiry`](../reference/jwt.md#jwtexpiry).

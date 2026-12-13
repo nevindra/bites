@@ -150,6 +150,7 @@ It is held to what a Socket is held to, so a hand-written loop does not have to 
 - The comment `open` is sent at once, so `EventSource` fires its open event.
 - Each message is encoded once for every reader of the key on the instance.
 - The queue is at most `Limits.SendQueue` bytes a reader. A reader that falls behind it is sent the family's `GapNotice`, then a comment that says why, and its stream ends with a Warn in the log. A client never loses messages in silence.
+- All readers and sockets share `Limits.SendBudget`, **64 MiB** by default. When it is full, the one holding the most is ended the same way.
 - A keep-alive comment goes out every `Limits.HeartbeatInterval`.
 
 An empty key, or one the Broker does not carry, is an error the handler returns as its answer, before the stream opens.

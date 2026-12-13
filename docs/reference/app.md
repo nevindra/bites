@@ -1188,7 +1188,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `MessageTimeout` | 30 s, to finish a message that did not arrive whole | socket closed with `ClosePolicyViolation` (1008) |
 | `ReassemblyBudget` | 64 MiB, all WebSockets together | the socket that would pass it is closed with `CloseTryAgainLater` (1013) |
 | `SendQueue` | 1 MiB queued on one WebSocket | socket closed with `ClosePolicyViolation` (1008) |
-| `SendBudget` | 64 MiB queued on all WebSockets | the socket holding the largest queue is closed with `CloseTryAgainLater` (1013) and the frame is tried again once; the sender is closed when it holds the largest queue itself |
+| `SendBudget` | 64 MiB queued on all WebSockets and event readers | the socket holding the most is closed with `CloseTryAgainLater` (1013), or the event reader holding it is ended, and the frame is tried again once; the sender is closed when it holds the most itself |
 | `MaxSocketsPerAddr` | 64 open WebSockets of one client address (`Request.ClientAddr`, an IPv6 address as its /64), on this instance | 429 before the upgrade, naming the limit |
 | `HeartbeatInterval` | 30 s between pings | |
 | `MissedPongs` | 2 pings in a row unanswered | socket closed with `ClosePolicyViolation` (1008) |

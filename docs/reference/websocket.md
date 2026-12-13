@@ -135,7 +135,7 @@ Close starts the close handshake with a status and a reason. The status must be 
 func (s *Socket[Out]) CloseAt(t time.Time, status uint16, reason string) error
 ```
 
-CloseAt closes the socket as [`Close`](#socketclose) does when the app's clock (`Options.Clock`) reaches `t`, and at once when `t` has passed. A socket is authenticated once, at the handshake, so a socket that outlives its credential must be closed by the handler: call `CloseAt` with the credential's expiry and [`CloseUnauthorized`](#closeunauthorized), and the client connects again with a new token. The status and reason are checked as `Close` checks them and the error is returned at once; a socket that has ended returns `ErrSocketClosed`. The timer exists only for a socket that calls `CloseAt` and is stopped when the socket ends. A second call adds a second time, and the earliest closes the socket.
+CloseAt closes the socket as [`Close`](#socketclose) does when the app's clock (`Options.Clock`) reaches `t`, and at once when `t` has passed. A socket is authenticated once, at the handshake, so a socket that outlives its credential must be closed by the handler: call `CloseAt` with the credential's expiry and [`CloseUnauthorized`](#closeunauthorized), and the client connects again with a new token. The status and reason are checked as `Close` checks them and the error is returned at once; a socket that is closing or has ended returns `ErrSocketClosed`. The timer exists only for a socket that calls `CloseAt` and is stopped when the socket ends; it does not count against [`MaxKeysPerSocket`](./realtime.md#realtimetopicsoptions). A socket keeps the earliest time it was given, with its status and reason: a later one changes nothing.
 
 ```go
 func joinWithToken(ctx context.Context, in struct{ Claims TokenClaims }, s *bites.Socket[Frame]) (bites.SendOnly, error) {
@@ -170,7 +170,7 @@ ErrSocketClosed is what a Socket returns once its connection is closed or closin
 var ErrSendQueueFull = engine.ErrWSQueueFull
 ```
 
-ErrSendQueueFull is what `Send` returns when the message would overflow the socket's send queue (`Limits.SendQueue`, 1 MiB) or the app's (`Limits.SendBudget`, 64 MiB) while the sender holds the largest queue, or still does not fit after the largest was closed; the sender is closed, with `ClosePolicyViolation` (1008) for its own queue and [`CloseTryAgainLater`](#closetryagainlater) (1013) for the app's budget ([ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md)). Test with `errors.Is(err, bites.ErrSendQueueFull)`.
+ErrSendQueueFull is what `Send` returns when the message would overflow the socket's send queue (`Limits.SendQueue`, 1 MiB) or the app's (`Limits.SendBudget`, 64 MiB, which the [event readers](./realtime.md#realtimetopicsevents) of a topic share) while the sender holds the most, or still does not fit after the one holding the most was closed; the sender is closed, with `ClosePolicyViolation` (1008) for its own queue and [`CloseTryAgainLater`](#closetryagainlater) (1013) for the app's budget ([ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md)). Test with `errors.Is(err, bites.ErrSendQueueFull)`.
 
 ## Receiving
 

@@ -127,8 +127,10 @@ type Server struct {
 	listeners map[net.Listener]struct{}
 	drained   chan struct{}
 	drainOnce sync.Once
-	leaveSet  bool          // Shutdown has fixed the window of the 1001 (mu)
-	leaveWin  time.Duration // the window the 1001 of every WebSocket is spread over (mu)
+	leaveSet  bool // Shutdown has fixed the window of the 1001 (mu)
+	// queues are the event queues the SendBudget's scan looks at besides the sockets (mu).
+	queues   map[*EventQueue]struct{}
+	leaveWin time.Duration // the window the 1001 of every WebSocket is spread over (mu)
 
 	shutting atomic.Bool
 	retiring atomic.Bool // every answer says Connection: close, so a pooled connection retires before the listener does

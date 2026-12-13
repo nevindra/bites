@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -29,13 +30,14 @@ type topic[Out any] struct {
 	subs    map[*engine.WS]*realtimehook.Socket
 	skips   map[*engine.WS]func(Out) bool // SubscribeUnless's functions, only for the Sockets that have one
 	fns     map[*listener[Out]]struct{}
-	readers map[*reader]struct{}
+	readers map[*engine.EventQueue]*realtimehook.Events
 	leaveFn func(*engine.WS)
 	pool    sync.Pool // *snapshot[Out], the list of sockets a publish walks
 	onEmpty func()    // the family's: called when the last Socket, reader or function leaves
 
-	lmu  sync.Mutex // guards stop: the topic listens to the broker while it has a subscriber
-	stop func()
+	lmu    sync.Mutex // guards stop and failed: the topic listens to the broker while it has a subscriber
+	stop   func()
+	failed *atomic.Bool // set by the Fail of the subscription stop ends
 }
 
 // listener is one function Listen added; its address is its identity, so the same function
@@ -47,7 +49,7 @@ type listener[Out any] struct{ fn func(Out) }
 type snapshot[Out any] struct {
 	ws      []*engine.WS
 	skip    []func(Out) bool
-	readers []*reader
+	readers []*engine.EventQueue
 }
 
 func (t *topic[Out]) log() *slog.Logger { return t.ts.o.Log }
@@ -68,7 +70,7 @@ func (t *topic[Out]) leave() func(*engine.WS) {
 // changed follows a Socket, a reader or a function joining or leaving: the topic listens to its
 // broker while it has one, and is dropped from its family when it has none.
 func (t *topic[Out]) changed() {
-	t.sync()
+	t.sync(false)
 	if t.onEmpty != nil && t.count() == 0 {
 		t.onEmpty()
 	}
@@ -102,12 +104,15 @@ func (t *topic[Out]) subscribe(s *realtimehook.Socket, skip func(Out) bool) {
 	} else if t.skips != nil {
 		delete(t.skips, s.W)
 	}
-	fn := t.leave()
-	t.mu.Unlock()
-	if !had {
-		s.W.Join(t, fn) // a socket that has ended leaves again at once
+	// The map and the socket's own list change under one lock, so an Unsubscribe on another
+	// goroutine never forgets before the join it undoes (t.mu, then the socket's: the socket calls
+	// a leave function with no lock of its own held).
+	if !had && !s.W.Join(t, t.leave()) {
+		delete(t.subs, s.W) // a socket that has ended is in no topic
+		delete(t.skips, s.W)
 	}
-	t.sync()
+	t.mu.Unlock()
+	t.sync(true)
 }
 
 // has reports whether the socket is in the topic.
@@ -123,10 +128,10 @@ func (t *topic[Out]) unsubscribe(s *realtimehook.Socket) {
 	_, had := t.subs[s.W]
 	delete(t.subs, s.W)
 	delete(t.skips, s.W)
-	t.mu.Unlock()
 	if had {
 		s.W.Forget(t)
 	}
+	t.mu.Unlock()
 	t.changed()
 }
 
@@ -138,7 +143,7 @@ func (t *topic[Out]) listen(fn func(Out)) (stop func()) {
 	}
 	t.fns[l] = struct{}{}
 	t.mu.Unlock()
-	t.sync()
+	t.sync(true)
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -150,19 +155,19 @@ func (t *topic[Out]) listen(fn func(Out)) (stop func()) {
 	}
 }
 
-func (t *topic[Out]) addReader(r *reader) {
+func (t *topic[Out]) addReader(q *engine.EventQueue, ev *realtimehook.Events) {
 	t.mu.Lock()
 	if t.readers == nil {
-		t.readers = map[*reader]struct{}{}
+		t.readers = map[*engine.EventQueue]*realtimehook.Events{}
 	}
-	t.readers[r] = struct{}{}
+	t.readers[q] = ev
 	t.mu.Unlock()
-	t.sync()
+	t.sync(true)
 }
 
-func (t *topic[Out]) removeReader(r *reader) {
+func (t *topic[Out]) removeReader(q *engine.EventQueue) {
 	t.mu.Lock()
-	delete(t.readers, r)
+	delete(t.readers, q)
 	t.mu.Unlock()
 	t.changed()
 }
@@ -195,8 +200,10 @@ func (t *topic[Out]) publishLocal(v Out) error {
 			skips = append(skips, t.skips[w])
 		}
 	}
-	for r := range t.readers {
+	var ev *realtimehook.Events
+	for r, e := range t.readers {
 		rs = append(rs, r)
+		ev = e
 	}
 	t.mu.Unlock()
 	var err error
@@ -208,10 +215,10 @@ func (t *topic[Out]) publishLocal(v Out) error {
 		}
 	}
 	if len(rs) > 0 {
-		f, rerr := rs[0].ev.Frame(noescapeP(unsafe.Pointer(&v))) // one buffer every reader's queue shares
+		f, rerr := ev.Frame(noescapeP(unsafe.Pointer(&v))) // one buffer every reader's queue shares
 		if rerr == nil {
 			for _, r := range rs {
-				r.push(f)
+				r.Push(f)
 			}
 		} else if err == nil {
 			err = rerr
@@ -360,16 +367,18 @@ func (t *topic[Out]) notice() (v Out, ok bool) {
 	return t.ts.o.GapNotice(t.key), true
 }
 
-// fail is the broker's word that this subscription is dead for good. It runs on any goroutine, and
-// on the goroutine of Subscribe when the broker is already closed, which holds the topic's lmu, so
-// the sockets are closed on a goroutine of their own: closing one makes it leave, which takes that
-// lock.
-func (t *topic[Out]) fail(err error) {
+// fail is the broker's word that a subscription is dead for good. It runs on any goroutine, and on
+// the goroutine of Subscribe when the broker is already closed, which holds the topic's lmu, so the
+// sockets are closed on a goroutine of their own: closing one makes it leave, which takes that
+// lock. failed is that subscription's mark, set before the sockets and readers are listed, so one
+// that joins and is not listed finds it and subscribes anew.
+func (t *topic[Out]) fail(failed *atomic.Bool, err error) {
+	failed.Store(true)
 	t.log().Error("realtime: the broker ended this topic's subscription for good, so its sockets are closed with 1011, its event readers are ended, and the next one to join subscribes again; check the broker's own log and its credentials", "topic", t.name, "err", err)
-	go t.closeAll()
+	t.closeAll()
 }
 
-// closeAll closes every Socket of the topic with 1011, spread as a go-away is, and ends every
+// closeAll closes every Socket the topic has now with 1011, spread as a go-away is, and ends every
 // reader: the broker ended the subscription for good, so the topic can no longer deliver to them,
 // and a client that reconnects joins again, which subscribes anew. Functions of Listen are not
 // told; the Error log of the failure names the topic.
@@ -379,34 +388,39 @@ func (t *topic[Out]) closeAll() {
 	for w := range t.subs {
 		targets = append(targets, w)
 	}
-	rs := make([]*reader, 0, len(t.readers))
+	rs := make([]*engine.EventQueue, 0, len(t.readers))
 	for r := range t.readers {
 		rs = append(rs, r)
 	}
 	t.mu.Unlock()
-	if len(targets) > 0 {
-		spreadClose(targets, bites.CloseInternalError, "the broker failed")
-	}
 	for _, r := range rs {
-		r.end(readerFailed)
+		r.End(engine.QueueFailed)
+	}
+	if len(targets) > 0 {
+		go spreadClose(targets, bites.CloseInternalError, "the broker failed")
 	}
 }
 
 // sync starts or ends the broker subscription to match the number of local subscribers, counted
-// under lmu so a join and a leave that race end in the right state. A family on a LocalBroker
-// subscribes to nothing: its Publish reaches the topic directly.
-func (t *topic[Out]) sync() {
+// under lmu so a join and a leave that race end in the right state. joining is true when a Socket,
+// a reader or a function has just joined: it replaces a subscription the broker ended for good,
+// which a leave does not, so the sockets closed for the failure do not subscribe again on their way
+// out. A family on a LocalBroker subscribes to nothing: its Publish reaches the topic directly.
+func (t *topic[Out]) sync(joining bool) {
 	if t.ts.local {
 		return
 	}
 	t.lmu.Lock()
 	defer t.lmu.Unlock()
 	n := t.count()
-	if n > 0 && t.stop == nil {
-		t.stop = t.ts.broker.Subscribe(t.name, Subscriber{Deliver: t.deliver, Gap: t.gap, Fail: t.fail})
-	} else if n == 0 && t.stop != nil {
+	if t.stop != nil && (n == 0 || joining && t.failed.Load()) {
 		t.stop()
 		t.stop = nil
+	}
+	if n > 0 && t.stop == nil {
+		failed := new(atomic.Bool)
+		t.failed = failed
+		t.stop = t.ts.broker.Subscribe(t.name, Subscriber{Deliver: t.deliver, Gap: t.gap, Fail: func(err error) { t.fail(failed, err) }})
 	}
 }
 

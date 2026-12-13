@@ -30,6 +30,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/internal/ws"
+	"github.com/nevindra/bites/realtime"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -65,7 +66,8 @@ type rig struct {
 	closed chan bites.CloseInfo
 }
 
-func newRig(t *testing.T, limits bites.Limits) *rig {
+// newRig is an app with the socket route and, when room is given, an event stream of that topic.
+func newRig(t *testing.T, limits bites.Limits, rooms ...*realtime.Topics[out]) *rig {
 	r := &rig{t: t, rec: &spectest.Recorder{}, socks: make(chan *bites.Socket[out], 3), closed: make(chan bites.CloseInfo, 3),
 		st: map[string]string{"s1": "idle", "s2": "idle", "s3": "idle"}}
 	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.DiscardHandler), Limits: limits})
@@ -73,6 +75,9 @@ func newRig(t *testing.T, limits bites.Limits) *rig {
 		r.socks <- s
 		return bites.Inbox[msg]{OnClose: func(info bites.CloseInfo) { r.closed <- info }}, nil
 	})
+	for _, room := range rooms {
+		app.Public().Get("/events", func(context.Context, in) (bites.Events[out], error) { return room.Events("1") })
+	}
 	r.srv = bitetest.New(t, app)
 	r.observe()
 	return r
@@ -232,6 +237,57 @@ func TestTheSocketHoldingTheMostIsClosedAndTheHonestSendersFrameGoesThrough(t *t
 		t.Fatalf("the honest socket's frame: opcode %d", op)
 	}
 	conform(t, f, f.ConfigNamed(t, "WsSendBudget.cfg"), r.rec)
+}
+
+// The run in which an event reader that never reads holds the most, a frame of a socket is refused
+// by the budget, the reader is ended and the frame goes through.
+func TestTheReaderHoldingTheMostIsEndedAndTheSocketsFrameGoesThrough(t *testing.T) {
+	f := folder(t)
+	rooms := realtime.NewTopics[out]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[out]{Log: slog.New(slog.DiscardHandler)})
+	r := newRig(t, bites.Limits{SendBudget: 300 << 10}, rooms)
+	reader := r.srv.Conn("203.0.113.1:4000")
+	fmt.Fprint(reader, "GET /events HTTP/1.1\r\nHost: test\r\n\r\n")
+	for deadline := time.Now().Add(5 * time.Second); rooms.Keys() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the reader did not join in 5 s")
+		}
+	}
+	r.st["s1"] = "open"
+	r.observe()
+	socket := r.open("s2", "203.0.113.2")
+	s := r.sock()
+	for i := range 3 {
+		if err := rooms.Publish("1", frame(90)); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			time.Sleep(100 * time.Millisecond) // the stream takes the first and blocks writing it
+		}
+	}
+	if err := s.Send(frame(90)); err != nil {
+		t.Fatalf("the socket's frame was refused: %v", err)
+	}
+	if op, _ := socket.next(); op != ws.OpText {
+		t.Fatalf("the socket's frame: opcode %d", op)
+	}
+	r.st["s1"] = "closing"
+	r.observe()
+	reader.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var got strings.Builder
+	b := make([]byte, 32<<10)
+	for !strings.HasSuffix(got.String(), "\r\n0\r\n\r\n") {
+		n, err := reader.Read(b)
+		got.Write(b[:n])
+		if err != nil {
+			t.Fatalf("reading the stream: %v", err)
+		}
+	}
+	if !strings.Contains(got.String(), "send budget") {
+		t.Fatalf("the stream did not say why it ended: %q", got.String()[max(got.Len()-200, 0):])
+	}
+	r.st["s1"] = "ended"
+	r.observe()
+	conform(t, f, f.ConfigNamed(t, "Readers.cfg"), r.rec)
 }
 
 // The run in which a second socket of one address is refused, and a third gets in once the first

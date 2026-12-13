@@ -2,8 +2,11 @@ package realtime_test
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/internal/ws"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -191,4 +195,262 @@ func TestAMessagePublishedRightAfterBitetestsEventsReturnsReachesTheStreamWithNo
 		}
 		ev.Close()
 	}
+}
+
+// stalled opens the event stream of room on a connection that reads nothing, so the server's
+// write of a frame larger than the connection holds (64 KiB) blocks, and returns the function
+// that reads at last: everything the server sends until the stream ends.
+func stalled(t *testing.T, srv *bitetest.Client, rooms *realtime.Topics[wsOut], room string) (read func() string) {
+	t.Helper()
+	keys := rooms.Keys()
+	c := srv.Conn("203.0.113.9:4000")
+	fmt.Fprintf(c, "GET /rooms/%s/events HTTP/1.1\r\nHost: test\r\n\r\n", room)
+	waitFor(t, "the reader to join its key", func() bool { return rooms.Keys() == keys+1 })
+	return func() string {
+		t.Helper()
+		got := make(chan string, 1)
+		go func() {
+			var all strings.Builder
+			b := make([]byte, 32<<10)
+			for !strings.HasSuffix(all.String(), "\r\n0\r\n\r\n") {
+				n, err := c.Read(b)
+				all.Write(b[:n])
+				if err != nil {
+					break
+				}
+			}
+			got <- all.String()
+		}()
+		select {
+		case s := <-got:
+			return s
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stream did not end in 5 s")
+			return ""
+		}
+	}
+}
+
+func TestTheBatchAReaderIsStillWritingCountsAgainstItsSendQueue(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{Log: quiet()})
+	srv, _, _ := eventsApp(t, rooms, func(o *bites.Options) { o.Limits = bites.Limits{SendQueue: 100 << 10} })
+	read := stalled(t, srv, rooms, "1")
+	big := wsOut{Text: strings.Repeat("x", 90<<10)}
+	rooms.Publish("1", big)
+	time.Sleep(100 * time.Millisecond) // the stream takes the frame and blocks inside its write
+	rooms.Publish("1", big)            // 180 KiB waiting on this reader, over its 100 KiB
+	got := read()
+	if n := strings.Count(got, "data: "); n != 1 || !strings.Contains(got, ": closed: this reader fell more than") {
+		t.Fatalf("got %d events, ending %q, want one event and the comment that it fell behind", n, got[max(len(got)-200, 0):])
+	}
+}
+
+func TestTheReaderHoldingTheMostIsEndedWhenAnotherSendWouldPassSendBudget(t *testing.T) {
+	var logs logBuf
+	rooms := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{Log: logTo(&logs)})
+	srv, _, _ := eventsApp(t, rooms, func(o *bites.Options) { o.Limits = bites.Limits{SendBudget: 300 << 10} })
+	read := stalled(t, srv, rooms, "1")
+	part := wsOut{Text: strings.Repeat("x", 90<<10)}
+	rooms.Publish("1", part)
+	time.Sleep(100 * time.Millisecond) // taken by the stream, which blocks writing it
+	for range 2 {
+		rooms.Publish("1", part) // queued: 270 KiB of the 300 KiB budget is this reader's
+	}
+	little := open(t, srv, "2")
+	rooms.Publish("2", part) // refused by the budget: the reader of "1" holds the most
+	if got, err := little.TryNext(0); err != nil || got.Data == "" {
+		t.Fatalf("the reader that held little got %+v %v, want its message", got, err)
+	}
+	got := read()
+	if n := strings.Count(got, "data: "); n != 1 || !strings.Contains(got, "send budget") {
+		t.Fatalf("got %d events, ending %q, want the one in flight and the comment that names the send budget", n, got[max(len(got)-200, 0):])
+	}
+	if !strings.Contains(logs.String(), "send budget") {
+		t.Fatalf("the log does not say the budget ended a reader: %s", logs.String())
+	}
+}
+
+func TestAWebSocketSendThatTheBudgetRefusesEndsTheReaderHoldingTheMostAndGoesThrough(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{Log: quiet()})
+	e := newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().Get("/rooms/{room}/events", func(_ context.Context, in watchIn) (bites.Events[wsOut], error) { return rooms.Events(in.Room) })
+		app.Public().WebSocket("/s/{id}", e.join)
+	}, func(o *bites.Options) { o.Limits = bites.Limits{SendBudget: 300 << 10} })
+	read := stalled(t, srv, rooms, "1")
+	part := wsOut{Text: strings.Repeat("x", 90<<10)}
+	rooms.Publish("1", part)
+	time.Sleep(100 * time.Millisecond)
+	for range 2 {
+		rooms.Publish("1", part)
+	}
+	w := memWS(t, srv, "/s/1")
+	s := e.sock(t)
+	if err := s.Send(part); err != nil {
+		t.Fatalf("a socket with nothing queued was refused: %v", err)
+	}
+	if op, p := w.next(); op != ws.OpText || len(p) < 90<<10 {
+		t.Fatalf("opcode %d, %d bytes", op, len(p))
+	}
+	if got := read(); !strings.Contains(got, "send budget") {
+		t.Fatalf("the reader ended %q", got[max(len(got)-200, 0):])
+	}
+}
+
+func TestAnEventTheBudgetRefusesClosesTheSocketHoldingTheMostAndReachesItsReader(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{Log: quiet()})
+	e := newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().Get("/rooms/{room}/events", func(_ context.Context, in watchIn) (bites.Events[wsOut], error) { return rooms.Events(in.Room) })
+		app.Public().WebSocket("/s/{id}", e.join)
+	}, func(o *bites.Options) { o.Limits = bites.Limits{SendBudget: 300 << 10} })
+	hog := memWS(t, srv, "/s/1") // reads nothing until the end
+	s := e.sock(t)
+	part := wsOut{Text: strings.Repeat("x", 90<<10)}
+	if err := s.Send(part); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	for range 2 {
+		if err := s.Send(part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev := open(t, srv, "2")
+	rooms.Publish("2", part)
+	if got, err := ev.TryNext(0); err != nil || got.Data == "" {
+		t.Fatalf("the reader got %+v %v, want its message", got, err)
+	}
+	op, p := hog.next()
+	for op == ws.OpText {
+		op, p = hog.next()
+	}
+	if op != ws.OpClose || binary.BigEndian.Uint16(p) != 1013 {
+		t.Fatalf("the hog ended with opcode %d %q, want a Close 1013", op, p)
+	}
+}
+
+func TestABrokerThatEndsASubscriptionStillSendsAReaderWhatWasQueuedForIt(t *testing.T) {
+	bus := bitetest.NewBroker()
+	rooms := realtime.NewTopics[wsOut]("room.", bus, realtime.TopicsOptions[wsOut]{Log: quiet()})
+	srv, _, _ := eventsApp(t, rooms)
+	read := stalled(t, srv, rooms, "4")
+	rooms.Publish("4", wsOut{Text: strings.Repeat("x", 90<<10)})
+	time.Sleep(100 * time.Millisecond) // the stream blocks writing the first
+	rooms.Publish("4", wsOut{Text: "queued"})
+	bus.FailSubscriptions(nil)
+	got := read()
+	if !strings.Contains(got, `data: {"text":"queued"}`) || !strings.Contains(got, "the broker ended") {
+		t.Fatalf("the stream ended %q, want the queued event and then the comment", got[max(len(got)-200, 0):])
+	}
+}
+
+type ratio struct {
+	R float64 `json:"r"`
+}
+
+func TestAGapNoticeThatCannotBeEncodedForAReaderThatFellBehindIsLogged(t *testing.T) {
+	var logs logBuf
+	rooms := realtime.NewTopics[ratio]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[ratio]{
+		GapNotice: func(string) ratio { return ratio{math.NaN()} },
+		Log:       logTo(&logs),
+	})
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().Get("/events", func(context.Context, Empty) (bites.Events[ratio], error) { return rooms.Events("1") })
+	}, func(o *bites.Options) { o.Limits = bites.Limits{SendQueue: 4} }) // every event is over 4 bytes
+	ev := srv.Events("/events")
+	waitFor(t, "the reader to join", func() bool { return rooms.Keys() == 1 })
+	rooms.Publish("1", ratio{1})
+	for {
+		if _, err := ev.TryNext(0); err != nil {
+			break
+		}
+	}
+	if !strings.Contains(logs.String(), "gap notice could not be encoded") {
+		t.Fatalf("the log does not say the notice was lost: %s", logs.String())
+	}
+}
+
+// streamResult serves the event stream of key "1" at /events, running before first, and reports
+// what the stream's function returned.
+func streamResult(t *testing.T, rooms *realtime.Topics[wsOut], before func(context.Context)) (*bitetest.Client, chan error) {
+	t.Helper()
+	res := make(chan error, 1)
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().Get("/events", func(context.Context, Empty) (bites.Events[wsOut], error) {
+			ev, err := rooms.Events("1")
+			run := ev.Run
+			ev.Run = func(ctx context.Context, e bites.EventSender[wsOut]) error {
+				before(ctx)
+				err := run(ctx, e)
+				res <- err
+				return err
+			}
+			return ev, err
+		})
+	})
+	return srv, res
+}
+
+func TestAnEventStreamThatShutdownCancelsReturnsTheContextsErrorAndEndsCleanly(t *testing.T) {
+	rooms := local[wsOut]()
+	srv, res := streamResult(t, rooms, func(context.Context) {})
+	ev := srv.Events("/events")
+	if got, err := ev.TryNext(0); err != nil || got.Comment != "open" {
+		t.Fatalf("the stream opened with %+v %v", got, err)
+	}
+	go srv.Shutdown()
+	if err := <-res; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the stream's function returned %v, want context.Canceled", err)
+	}
+	if _, err := ev.TryNext(0); !errors.Is(err, io.EOF) {
+		t.Fatalf("the stream did not end cleanly: %v", err)
+	}
+}
+
+func TestAnEventStreamWhoseContextHasEndedJoinsNothingAndSendsNoOpenComment(t *testing.T) {
+	rooms := local[wsOut]()
+	cancelled := make(chan struct{})
+	srv, res := streamResult(t, rooms, func(ctx context.Context) { <-ctx.Done(); close(cancelled) })
+	conn := srv.Conn("203.0.113.9:4000")
+	fmt.Fprintf(conn, "GET /events HTTP/1.1\r\nHost: test\r\n\r\n")
+	time.Sleep(50 * time.Millisecond)
+	go srv.Shutdown()
+	body, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-cancelled
+	if err := <-res; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the stream's function returned %v, want context.Canceled", err)
+	}
+	if strings.Contains(string(body), ": open") || !strings.HasSuffix(string(body), "0\r\n\r\n") {
+		t.Fatalf("the answer was %q, want an empty stream that ended cleanly", body)
+	}
+}
+
+func TestAReaderThatNeverReadsItsEndIsDroppedCloseTimeoutLaterAndGivesItsBytesBack(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{Log: quiet()})
+	e := newRoom()
+	srv, clk, _ := startWS(t, func(app *bites.App) {
+		app.Public().Get("/rooms/{room}/events", func(_ context.Context, in watchIn) (bites.Events[wsOut], error) { return rooms.Events(in.Room) })
+		app.Public().WebSocket("/s/{id}", e.join)
+	}, func(o *bites.Options) { o.Limits = bites.Limits{SendQueue: 100 << 10, SendBudget: 120 << 10} })
+	stalled(t, srv, rooms, "1") // never read
+	part := wsOut{Text: strings.Repeat("x", 90<<10)}
+	rooms.Publish("1", part)
+	time.Sleep(100 * time.Millisecond) // the stream blocks writing it
+	rooms.Publish("1", part)           // behind
+	if rooms.Keys() != 1 {
+		t.Fatal("the reader left before its write ended")
+	}
+	for range 6 { // CloseTimeout is 5 s; the write timeout is 30 s
+		clk.Advance(time.Second)
+	}
+	waitFor(t, "the reader to be dropped", func() bool { return rooms.Keys() == 0 })
+	w := memWS(t, srv, "/s/1")
+	if err := e.sock(t).Send(part); err != nil {
+		t.Fatalf("the dropped reader's bytes are still charged: %v", err)
+	}
+	w.next()
 }

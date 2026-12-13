@@ -22,8 +22,8 @@
     "edits": [
       {
         "file": "internal/engine/ws.go",
-        "find": "if v := w.c.srv.largestSocket(w, own); v != nil {",
-        "replace": "if v := w.c.srv.largestSocket(w, own+1<<62); v != nil {"
+        "find": "if v := w.c.srv.largest(w, own); v != nil {",
+        "replace": "if v := w.c.srv.largest(w, own+1<<62); v != nil {"
       }
     ]
   },
@@ -52,6 +52,34 @@
         "file": "websocket.go",
         "find": "if s := &c.slots[i-1]; s.n < max {",
         "replace": "if s := &c.slots[i-1]; s.n < max || true {"
+      }
+    ]
+  },
+  {
+    "plant": "ReaderScanned",
+    "test": {
+      "dir": "realtime",
+      "run": "TestAWebSocketSendThatTheBudgetRefusesEndsTheReaderHoldingTheMostAndGoesThrough"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/ws.go",
+        "find": "for q := range s.queues {\n\t\tlook(q)\n\t}",
+        "replace": "for range s.queues {\n\t}"
+      }
+    ]
+  },
+  {
+    "plant": "InFlightCounted",
+    "test": {
+      "dir": "realtime",
+      "run": "TestTheBatchAReaderIsStillWritingCountsAgainstItsSendQueue"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/queue.go",
+        "find": "if q.queued+q.writing+n > q.limit {",
+        "replace": "if q.queued+n > q.limit {"
       }
     ]
   }

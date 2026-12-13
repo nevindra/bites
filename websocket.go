@@ -68,9 +68,10 @@ func closeError(err error) error {
 }
 
 // ErrSendQueueFull is what Send returns when the message would overflow the socket's send queue
-// (Limits.SendQueue), or the app's (Limits.SendBudget) while the sender holds the largest queue or
-// still does not fit after the largest was closed; the sender is closed (ADR 0037). A send the
-// budget refuses while another socket holds the largest queue closes that socket and succeeds.
+// (Limits.SendQueue), or the app's (Limits.SendBudget) while the sender holds the most or still
+// does not fit after the one holding the most was closed; the sender is closed (ADR 0037). A send
+// the budget refuses while another socket, or an event reader, holds the most closes that one and
+// succeeds.
 var ErrSendQueueFull = engine.ErrWSQueueFull
 
 // ErrMalformedMessage is matched by errors.Is on the error an Inbox's OnMalformed receives.
@@ -123,7 +124,7 @@ const (
 	CauseHandlerError = engine.WSCauseHandlerError
 	// CauseQueueFull: a send overflowed the socket's queue (Limits.SendQueue) or the app's send
 	// budget (Limits.SendBudget), the case Send reports as ErrSendQueueFull, or the socket held the
-	// largest queue when the app's budget refused another socket's frame. A reader too slow.
+	// most when the app's budget refused another frame. A reader too slow.
 	CauseQueueFull = engine.WSCauseQueueFull
 	// CausePongTimeout: the client missed Limits.MissedPongs pings in a row.
 	CausePongTimeout = engine.WSCausePongTimeout
@@ -288,15 +289,15 @@ func (s *Socket[Out]) Close(status uint16, reason string) error {
 // outlives its credential must be closed by the handler: call CloseAt with the credential's
 // expiry, as s.CloseAt(claims.ExpiresAt(), bites.CloseUnauthorized, "token expired") for a JWT,
 // and the client connects again with a new token. It checks the status and the reason as Close
-// does and returns that error at once, and ErrSocketClosed for a socket that has ended. The timer
-// exists only for a socket that calls CloseAt and is stopped when the socket ends, so a socket
-// that never calls it costs nothing. Calling it again adds a second time: the earliest closes the
-// socket. Do not call it from a message handler on every message.
+// does and returns that error at once, and ErrSocketClosed for a socket that is closing or has
+// ended. The timer exists only for a socket that calls CloseAt and is stopped when the socket ends,
+// so a socket that never calls it costs nothing, and it does not count against
+// TopicsOptions.MaxKeysPerSocket. Calling it again keeps the earliest time, with its status and
+// reason: a later one changes nothing.
 func (s *Socket[Out]) CloseAt(t time.Time, status uint16, reason string) error {
 	if s == nil || s.c.W == nil {
 		return ErrSocketClosed
 	}
-	w := s.c.W
 	if !ws.ServerCloseCode(status) {
 		return ws.ErrCloseStatus
 	}
@@ -306,14 +307,7 @@ func (s *Socket[Out]) CloseAt(t time.Time, status uint16, reason string) error {
 	if !utf8.ValidString(reason) {
 		return errors.New("bites: a close reason must be valid UTF-8")
 	}
-	clk := w.Clock()
-	d := t.Sub(clk.Now())
-	if d <= 0 {
-		return w.Close(status, reason)
-	}
-	timer := clk.AfterFunc(d, func() { _ = w.Close(status, reason) })
-	w.Join(timer, func(*engine.WS) { timer.Stop() })
-	return nil
+	return s.c.W.CloseAt(t, status, reason)
 }
 
 // Context is cancelled when the socket starts to close.
@@ -476,7 +470,8 @@ func (h *wsHandler[Out, Msg]) Message(w *engine.WS, op ws.Opcode, msg []byte, sl
 		}
 		putState(st)
 		if in.OnMalformed != nil {
-			return closeError(in.OnMalformed(h, msg, me))
+			// Capped, so an append by the callback never writes into the slab's scratch behind it.
+			return closeError(in.OnMalformed(h, msg[:len(msg):len(msg)], me))
 		}
 		return &engine.WSError{Code: CloseInvalidData, Reason: closeReason("malformed message", me.Errors[0])}
 	}
@@ -804,9 +799,9 @@ func MaxMessage(n int) RouteOption {
 	}
 }
 
-// originOf is the Origin header of the handshake: "" with ok when there is none, and bad when
-// there are two (ADR 0046).
-func originOf(ex *engine.Exchange) (origin string, bad bool) {
+// originOf is the Origin header of the handshake, whether there is one, and bad when there are
+// two (ADR 0046). A header that is there and empty is an Origin, and no origin the route allows.
+func originOf(ex *engine.Exchange) (origin string, sent, bad bool) {
 	n := 0
 	for i := range ex.Head().Headers {
 		h := &ex.Head().Headers[i]
@@ -815,7 +810,7 @@ func originOf(ex *engine.Exchange) (origin string, bad bool) {
 			origin = string(h.Value)
 		}
 	}
-	return origin, n > 1
+	return origin, n > 0, n > 1
 }
 
 // ---- Registration ----
@@ -1036,8 +1031,8 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 		p.refuseHandshake(ex, he)
 		return
 	}
-	origin, bad := originOf(ex)
-	if bad || (origin != "" && !p.origin.allows(origin, string(head.Host), a.proxies.forwardedHost(ex, a.hosts), a.proxies.knownScheme(ex))) {
+	origin, sent, bad := originOf(ex)
+	if bad || (sent && !p.origin.allows(origin, string(head.Host), a.proxies.forwardedHost(ex, a.hosts), a.proxies.knownScheme(ex))) {
 		problem(ex, 403, "WebSocket route "+p.pattern+": the Origin of this handshake is not allowed")
 		return
 	}

@@ -19,7 +19,7 @@
 | time to finish a WebSocket message that did not arrive whole (`MessageTimeout`) | 30 s | close 1008 | [ADR 0046](0046-websocket-origins-and-inbound-limits.md) |
 | WebSocket messages being assembled, app-wide | 64 MiB | close 1013 | [ADR 0046](0046-websocket-origins-and-inbound-limits.md) |
 | bytes queued to send on one WebSocket (`SendQueue`) | 1 MiB | close 1008 | [ADR 0037](0037-a-slow-reader-is-closed-not-buffered-forever.md) |
-| bytes queued to send on all WebSockets together (`SendBudget`) | 64 MiB | the socket holding the most queued is closed with 1013, and the frame is tried again | [ADR 0037](0037-a-slow-reader-is-closed-not-buffered-forever.md) |
+| bytes queued to send on all WebSockets and event readers together (`SendBudget`) | 64 MiB | the socket holding the most queued is closed with 1013, or the reader ended, and the frame is tried again | [ADR 0037](0037-a-slow-reader-is-closed-not-buffered-forever.md) |
 | open WebSockets of one client address (`MaxSocketsPerAddr`) | 64 | 429 before the upgrade | [ADR 0037](0037-a-slow-reader-is-closed-not-buffered-forever.md) |
 | WebSocket heartbeat (`HeartbeatInterval`, `MissedPongs`) | ping every 30 s, close at the 2nd missed pong | close 1008 | [ADR 0039](0039-heartbeats-run-on-one-timer-wheel.md) |
 | text of a multipart `Form` (`MaxFieldBytes`, `MaxFormBytes`) | 64 KiB a field, 1 MiB for all the text of a request | 413 located at the field | the bound a client controls, judgements not measured ([ADR 0044](0044-the-body-type-decides-how-a-body-is-read.md)) |

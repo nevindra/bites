@@ -1,0 +1,44 @@
+[
+  {
+    "plant": "JoinUnderLock",
+    "test": {
+      "dir": "realtime",
+      "run": "TestSubscribeAndUnsubscribeOfOneSocketOnManyGoroutinesLeaveNothingBehindInTheSocket"
+    },
+    "edits": [
+      {
+        "file": "realtime/topic.go",
+        "find": "\tif !had && !s.W.Join(t, t.leave()) {\n\t\tdelete(t.subs, s.W) // a socket that has ended is in no topic\n\t\tdelete(t.skips, s.W)\n\t}\n\tt.mu.Unlock()\n",
+        "replace": "\tleave := t.leave()\n\tt.mu.Unlock()\n\tif !had && !s.W.Join(t, leave) {\n\t\tt.mu.Lock()\n\t\tdelete(t.subs, s.W)\n\t\tdelete(t.skips, s.W)\n\t\tt.mu.Unlock()\n\t}\n"
+      }
+    ]
+  },
+  {
+    "plant": "EndedRefused",
+    "test": {
+      "dir": "realtime",
+      "run": "TestUnsubscribingStopsMessagesAndSubscribingASocketThatClosedDoesNothing"
+    },
+    "edits": [
+      {
+        "file": "realtime/topic.go",
+        "find": "if !had && !s.W.Join(t, t.leave()) {",
+        "replace": "if !had && !s.W.Join(t, t.leave()) && had {"
+      }
+    ]
+  },
+  {
+    "plant": "ResubscribeOnJoin",
+    "test": {
+      "dir": "realtime",
+      "run": "TestASocketThatJoinsAfterABrokerEndedASubscriptionForGoodSubscribesAgainThoughListenKeptTheKey"
+    },
+    "edits": [
+      {
+        "file": "realtime/topic.go",
+        "find": "joining && t.failed.Load()",
+        "replace": "joining && t.failed.Load() && !joining"
+      }
+    ]
+  }
+]
