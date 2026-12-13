@@ -2,7 +2,7 @@
   {
     "plant": "AddIsOneStep",
     "test": {
-      "dir": "bites/cache",
+      "dir": "cache",
       "run": "TestManyCallersNeverHoldOneLockAtOnce"
     },
     "edits": [
@@ -44,7 +44,7 @@
   {
     "plant": "ReleaseChecksOwner",
     "test": {
-      "dir": "bites/cache",
+      "dir": "cache",
       "run": "TestAHolderWhoseTTLEndedCannotReleaseTheLockOfTheOneAfterIt"
     },
     "edits": [
@@ -86,7 +86,7 @@
   {
     "plant": "ExtendChecksOwner",
     "test": {
-      "dir": "bites/cache",
+      "dir": "cache",
       "run": "TestAHolderWhoseTTLEndedCannotExtendTheLockOfTheOneAfterIt"
     },
     "edits": [
@@ -100,7 +100,7 @@
   {
     "plant": "ExtendChecksOwner",
     "test": {
-      "dir": "bites/cache",
+      "dir": "cache",
       "run": "TestTheMemoryStoreHoldsTheLockSpec"
     },
     "edits": [
@@ -142,7 +142,7 @@
   {
     "plant": "ExtendChecksLive",
     "test": {
-      "dir": "bites/cache",
+      "dir": "cache",
       "run": "TestTheMemoryStoreHoldsTheLockSpec"
     },
     "edits": [
