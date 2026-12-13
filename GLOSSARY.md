@@ -317,6 +317,10 @@ _Avoid_: hidden route, private route (it is not access control)
 The OpenAPI 3.1 document of the app's typed routes, built once from the route records when the app starts serving and served as fixed bytes at the path `OpenAPI` was given. A WebSocket route is in it as its handshake, with its messages under `x-websocket`.
 _Avoid_: swagger file, spec, API schema
 
+**Contract check**:
+The check `bitetest` makes of every answer of a route in the API document against that document: status, headers, media type and body. An answer the document does not describe fails the test as contract drift, and `Client.WithoutContractCheck` turns it off where a test provokes one on purpose ([ADR 0126](docs/adr/0126-bitetest-holds-every-answer-to-the-api-document.md)).
+_Avoid_: response validation (nothing validates a response in a running app), schema test, contract test
+
 **Route record**:
 What Registration keeps of a typed route for the API document: its operation, built from the same plans and types the route was compiled from, so a mistake in what it describes is refused at the line that registered the route.
 _Avoid_: route metadata, route table entry

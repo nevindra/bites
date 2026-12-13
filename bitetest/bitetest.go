@@ -41,6 +41,7 @@ import (
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/clockhook"
 	"github.com/nevindra/bites/internal/memconn"
+	"github.com/nevindra/bites/internal/schemacheck"
 	"github.com/nevindra/bites/internal/servehook"
 	"github.com/nevindra/bites/internal/testcodec"
 	"github.com/nevindra/bites/internal/testlog"
@@ -130,6 +131,9 @@ type server struct {
 	// watched is whether bitetest installed the log it reads, which is when the app has no
 	// logger of its own: only then can it see a framework mistake (Client.ExpectMistake).
 	watched bool
+
+	docOnce sync.Once
+	doc     *schemacheck.Document // the API document answers are held to (contract.go)
 }
 
 // stopper is what the cleanup New registers holds of a server: what Close stops, given up once it
@@ -180,6 +184,13 @@ func (st *stopper) close() {
 // process's default logger, so its start-up lines and handler errors show only when the test
 // fails or runs with -v. One that was given a logger keeps it. Nothing is logged into t after
 // the server is closed.
+//
+// Every answer to a route the app's API document describes is held to that document (ADR 0126):
+// its status, its media type, its required headers and, for JSON, its body's members, types,
+// enums, formats and bounds. An answer the document does not describe fails the test with the
+// location and what was expected. An error answer the route does not list is held to the
+// document's default, problem+json. A test that means to send one says so with
+// Client.WithoutContractCheck. A connection read with Client.Conn and ReadResponse is not checked.
 //
 // When bitetest installed that log, the test also fails at its end for each framework mistake the
 // app logged, a line with mistake=true: a OneOf with no variant chosen, a Bytes with a content type
@@ -517,6 +528,7 @@ func (c *Client) send(r Request) *Response {
 		c.tb.Fatalf("bitetest: %s %s: %v", r.Method, r.Target, c.explain(err))
 	}
 	resp.req = r.Method + " " + r.Target
+	c.checkContract(r, resp)
 	return resp
 }
 

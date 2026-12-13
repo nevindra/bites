@@ -214,13 +214,13 @@ func newApp(s Settings) *bites.App {
 	// The orders service of this example has no sign-in, so every route is on the public Router;
 	// the catalog shows a policy.
 	public := app.Public()
-	public.Post("/orders", orders.Create)
-	orders.show = public.Get("/orders/{id}", orders.Get)
-	public.Put("/orders/{id}/status", orders.SetStatus)
-	public.WebSocket("/orders/{id}/ws", orders.Watch)
+	public.Post("/orders", orders.Create, bites.ErrorStatuses(502))
+	orders.show = public.Get("/orders/{id}", orders.Get, bites.ErrorStatuses(404))
+	public.Put("/orders/{id}/status", orders.SetStatus, bites.ErrorStatuses(404))
+	public.WebSocket("/orders/{id}/ws", orders.Watch, bites.ErrorStatuses(404))
 	public.Get("/events", orders.Events)
-	public.Post("/orders/{id}/invoice", orders.UploadInvoice)
-	public.Get("/orders/{id}/invoice", orders.DownloadInvoice)
+	public.Post("/orders/{id}/invoice", orders.UploadInvoice, bites.ErrorStatuses(404))
+	public.Get("/orders/{id}/invoice", orders.DownloadInvoice, bites.ErrorStatuses(404))
 	return app
 }
 

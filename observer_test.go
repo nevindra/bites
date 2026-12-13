@@ -454,7 +454,7 @@ func TestAMiddlewareThatReplacesAnErrorsAnswerWithASuccessLeavesErrNil(t *testin
 		}))
 		app.Public().Get("/x", func(context.Context, Empty) (Empty, error) { return Empty{}, &ledgerError{Account: "s"} })
 	})
-	r := srv.Do(req("GET", "/x"))
+	r := srv.WithoutContractCheck().Do(req("GET", "/x"))
 	o := rec.outcome(t)
 	if r.Status != 200 || o.Status != 200 || o.Err != nil {
 		t.Fatalf("answer %d, outcome %+v", r.Status, o)

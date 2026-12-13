@@ -437,8 +437,8 @@ func TestAnEventsStatesItsEventsAndTheSchemaOfTheirDataUnderTextEventStream(t *t
 		t.Errorf("two Events in one interface: %s", jsonOf(two))
 	}
 	mixed := dig(doc, "paths", "/mixed", "get", "responses", "200", "content", "text/event-stream", "x-itemSchema", "oneOf")
-	if l, _ := mixed.([]any); len(l) != 2 || jsonOf(dig(l[1], "properties", "data", "contentSchema")) != `{"type":"string"}` {
-		t.Errorf("an Events beside an Events[string] states both items, the second's data a JSON string: %s", jsonOf(mixed))
+	if l, _ := mixed.([]any); len(l) != 2 || jsonOf(dig(l[1], "properties", "data")) != `{"type":"string"}` {
+		t.Errorf("an Events beside an Events[string] states both items, the second's data plain text as it is sent: %s", jsonOf(mixed))
 	}
 }
 

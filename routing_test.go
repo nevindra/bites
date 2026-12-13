@@ -40,7 +40,7 @@ func TestAPathThatExistsForOtherMethodsIsA405WithAllow(t *testing.T) {
 
 func TestAPathThatIsNotNormalisedIsA400AndIsNeverRedirected(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
-	wantProblem(t, srv.Do(req("GET", "/users//1")), 400, `{"title":"Bad Request","status":400,"detail":"the path is not normalised"}`)
+	wantProblem(t, srv.Do(req("GET", "/users//1")), 400, `{"title":"Bad Request","status":400,"detail":"the path is not normalised","errors":[]}`)
 	wantProblem(t, srv.Do(req("GET", "/users/1/")), 404, `{"title":"Not Found","status":404}`)
 }
 

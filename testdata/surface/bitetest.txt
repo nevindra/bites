@@ -94,6 +94,7 @@ method Client.Shutdown func()
 method Client.TryDial func(target string) (*WS, *Response)
 method Client.WaitEnded func()
 method Client.WithHeader func(name, value string) *Client
+method Client.WithoutContractCheck func() *Client
 method Clock.Advance func(d time.Duration)
 method Clock.AfterFunc func(d time.Duration, f func()) bites.Timer
 method Clock.Next func() (time.Time, bool)

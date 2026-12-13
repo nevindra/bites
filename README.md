@@ -125,7 +125,7 @@ Coming from Gin, Echo or Fiber? [This guide](docs/guide/coming-from-gin-echo-fib
 bites is designed so an agent that sees only the signatures, the doc comments and the refusals uses it right on the first try ([Principles](#principles)). An application made by `bites new` carries that further:
 
 - **`AGENTS.md` and skills** (add a resource, a migration, a job, a test) say the rules a change keeps.
-- **`bites mcp`** gives an agent the routes, the database schema, what a SQL statement answers before it is declared, the readiness check, and the bites documentation of the exact version the application uses. Each tool is also a plain command, such as `go run . openapi`.
+- **`bites mcp`** gives an agent the routes, the database schema, what a SQL statement answers before it is declared, the readiness check, the findings of `bites vet` (mistakes in the source that the compiler and `app.Check` miss), and the bites documentation of the exact version the application uses. Each tool is also a plain command, such as `go run . openapi`.
 - **Refusals are written to be acted on**: each names what to change, and a test holds its exact words.
 
 ## When not to use bites

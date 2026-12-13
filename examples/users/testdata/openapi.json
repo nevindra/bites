@@ -306,6 +306,9 @@
           "400": {
             "$ref": "#/components/responses/InvalidInput"
           },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }

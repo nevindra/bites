@@ -209,7 +209,7 @@ Send the mail from a job ([Background jobs](./background-jobs.md)), not in the r
 
 ## Asking the application: `bites mcp`
 
-`bites mcp` is an MCP server an agent starts in the application's directory. `bites new` writes the `.mcp.json` that registers it for Claude Code and similar clients. It gives seven tools:
+`bites mcp` is an MCP server an agent starts in the application's directory. `bites new` writes the `.mcp.json` that registers it for Claude Code and similar clients. It gives eight tools:
 
 | Tool | Gives |
 |---|---|
@@ -218,9 +218,10 @@ Send the mail from a job ([Background jobs](./background-jobs.md)), not in the r
 | `schema` | the database, optionally one table |
 | `sql_describe` | what a SQL statement answers, with a struct that reads its rows, before you declare it |
 | `check` | deployment readiness |
+| `vet` | the mistakes in the source that the compiler and `app.Check` miss |
 | `docs_search`, `docs_read` | the bites documentation of the version `go.mod` requires, never the latest one |
 
-The first five run the application's own commands, so each is also a plain command when no MCP client is around:
+`vet` is [`bites vet`](../reference/tools.md#bites-vet), which you can also run yourself. The first five run the application's own commands, so each is also a plain command when no MCP client is around:
 
 ```sh
 go run . openapi     # the OpenAPI document

@@ -50,6 +50,8 @@ type Client struct {
 	// hdr is what the Client sends on every request; it is never changed once made, so a Client
 	// copied by WithHeader or For does not share a map that moves under it.
 	hdr map[string][]string
+	// noContract is WithoutContractCheck.
+	noContract bool
 }
 
 // jar is the cookies of one browser, shared by the Clients made from it with WithHeader and For.
@@ -87,14 +89,14 @@ func (c *Client) WithHeader(name, value string) *Client {
 	if value != "" {
 		h[name] = []string{value}
 	}
-	return &Client{tb: c.tb, srv: c.srv, jar: c.jar, hdr: h}
+	return &Client{tb: c.tb, srv: c.srv, jar: c.jar, hdr: h, noContract: c.noContract}
 }
 
 // Fresh returns another Client on the same app with no cookies and none of the header fields given
 // to WithHeader: another browser, which is how a test says that a second user, or a signed-out
 // visitor, sends the same request. It sends Sec-Fetch-Site: same-origin as New's Client does.
 func (c *Client) Fresh() *Client {
-	return &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: defaultHeader()}
+	return &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: defaultHeader(), noContract: c.noContract}
 }
 
 // For returns this Client bound to t, a subtest: the same cookies and header fields, with every
@@ -106,7 +108,7 @@ func (c *Client) Fresh() *Client {
 //		c.Post("/notes", body).Expect(201)
 //	})
 func (c *Client) For(t testing.TB) *Client {
-	return &Client{tb: t, srv: c.srv, jar: c.jar, hdr: c.hdr}
+	return &Client{tb: t, srv: c.srv, jar: c.jar, hdr: c.hdr, noContract: c.noContract}
 }
 
 // ExpectMistake says this test provokes a framework mistake on purpose: a line the app logs with
@@ -159,7 +161,7 @@ func (c *Client) ActingAs[T any](sessions *session.Sessions[T], value T) *Client
 		c.tb.Fatalf("bitetest: Client.ActingAs: the session cookie was not made: %v", err)
 	}
 	ck := issued.(bites.SetCookie)
-	out := &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: c.hdr}
+	out := &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: c.hdr, noContract: c.noContract}
 	now := clockOf(c.srv.app).Now()
 	e := Cookie{Name: ck.Name, Value: ck.Value, Domain: hostOf(nil), HostOnly: ck.Domain == "", Path: ck.Path, Secure: !ck.NotSecure, HttpOnly: !ck.NotHttpOnly}
 	if ck.Domain != "" {

@@ -77,6 +77,10 @@ func TestANewApplicationFormatsVetsBuildsAndPassesItsOwnTests(t *testing.T) {
 				t.Fatalf("gofmt -l: %v\n%s", err, out)
 			}
 			goCmd(t, dir, nil, "vet", "./...")
+			var found, failed bytes.Buffer
+			if code := run([]string{"vet", "-dir", dir}, &found, &failed); code != 0 {
+				t.Fatalf("bites vet exited %d on a new application: %s%s", code, found.String(), failed.String())
+			}
 			goCmd(t, dir, nil, "build", "./...")
 			out := goCmd(t, dir, []string{"BITES_PG_URL=" + db}, "test", "-count=1", "./...")
 			t.Logf("go test in the generated %s:\n%s", v.name, out)

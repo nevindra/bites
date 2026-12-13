@@ -12,7 +12,7 @@ go vet ./...
 APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/[[.DBName]] [[if .Auth]]APP_SESSION_KEY=$(openssl rand -hex 32) APP_SIGN_KEY=$(openssl rand -hex 32) [[end]]go run .
 ```
 
-The migrations run when a role starts, before it serves: there is no separate migrate command. Without `BITES_PG_URL` the tests that need Postgres skip, saying so; a change is done when `go vet ./...` is clean and `go test ./...` passes **with** the database.
+The migrations run when a role starts, before it serves: there is no separate migrate command. Without `BITES_PG_URL` the tests that need Postgres skip, saying so; a change is done when `go vet ./...` and `bites vet` are clean and `go test ./...` passes **with** the database.
 
 ## Layout
 
@@ -89,7 +89,7 @@ The skill `.agents/skills/add-a-resource` has the steps. In short: a migration, 
 
 ## Asking the application
 
-`.mcp.json` registers `bites mcp` for MCP clients, with seven tools: `routes` and `route` (what is registered, from the running app), `schema` (the database), `sql_describe` (what a SQL statement answers, before you declare it), `check` (deployment readiness), `docs_search` and `docs_read` (the documentation of this version). Without an MCP client each is a plain command: `go run . openapi`, `go run . schema`, `go run . describe 'SELECT ...'`, `go run . check`; the documentation is below.
+`.mcp.json` registers `bites mcp` for MCP clients, with eight tools: `routes` and `route` (what is registered, from the running app), `schema` (the database), `sql_describe` (what a SQL statement answers, before you declare it), `check` (deployment readiness), `vet` (the mistakes in the source the compiler and `app.Check` miss; also `bites vet`), `docs_search` and `docs_read` (the documentation of this version). Without an MCP client each is a plain command: `go run . openapi`, `go run . schema`, `go run . describe 'SELECT ...'`, `go run . check`; the documentation is below.
 
 ## The bites documentation of this version
 

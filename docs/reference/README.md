@@ -48,7 +48,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [config](./config.md) | the module that fills a typed struct from flags, the environment and files, and lists every wrong setting at once |
 | [zstd](./zstd.md) | the module that adds the `zstd` content coding to response compression |
 | [brotli](./brotli.md) | the module that adds the `br` content coding to response compression |
-| [Tools](./tools.md) | the `bites new`, `bites ts`, `bites mcp`, `bites-doc`, `bites-site` and `release` programs |
+| [Tools](./tools.md) | the `bites new`, `bites ts`, `bites mcp`, `bites vet`, `bites-doc`, `bites-site` and `release` programs |
 
 A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#routerget`. The guide for each page is linked on its fifth line, and the map of all three layers is [the documentation map](../README.md).
 
@@ -174,6 +174,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`bitetest.Client.WithHeader`](./bitetest.md#bitetestclientwithheader)
 - [`bitetest.Client.Fresh`](./bitetest.md#bitetestclientfresh)
 - [`bitetest.Client.For`](./bitetest.md#bitetestclientfor)
+- [`bitetest.Client.WithoutContractCheck`](./bitetest.md#bitetestclientwithoutcontractcheck)
 - [`bitetest.Client.ExpectMistake`](./bitetest.md#bitetestclientexpectmistake)
 - [`bitetest.Client.Shutdown`](./bitetest.md#bitetestclientshutdown)
 - [`bitetest.Client.Close`](./bitetest.md#bitetestclientclose)
@@ -1518,6 +1519,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`bites new`](./tools.md#bites-new)
 - [`bites ts`](./tools.md#bites-ts)
 - [`bites mcp`](./tools.md#bites-mcp)
+- [`bites vet`](./tools.md#bites-vet)
 - [`bites-doc`](./tools.md#bites-doc)
 - [`bites-site`](./tools.md#bites-site)
 - [`release`](./tools.md#release)

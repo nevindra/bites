@@ -728,6 +728,8 @@ func init() {
 		a.mu.Unlock()
 	}
 	servehook.NotReady = func(app any) []string { return app.(*App).notReady() }
+	servehook.Document = func(app any) ([]byte, error) { return app.(*App).contractDocument() }
+	servehook.Operation = func(app any, method, path string) (string, bool) { return app.(*App).operation(method, path) }
 	servehook.NoDefaultTimeout = func() any {
 		return RouteOption(func(c *routeConfig) { c.noDefaultTimeout = true })
 	}
