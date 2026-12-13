@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nevindra/bites/internal/wire"
 )
@@ -267,6 +268,9 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 					return refusal(fpath, "an embedded %s is not supported, give the field a name", ft.Name())
 				}
 				if Inlined(f) {
+					if opts != "" {
+						return refusal(fpath, "json:%q: an embedded struct is inlined, so it takes no omitempty or omitzero: drop them and tag the fields of %s, or give the embedded struct a name", tag, ft.Name())
+					}
 					if err := walk(ft, base+f.Offset, fpath); err != nil {
 						return err
 					}
@@ -281,6 +285,9 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 			}
 			if name == "" {
 				name = o.Names(f.Name)
+			}
+			if !utf8.ValidString(name) {
+				return refusal(fpath, "wire name %q is not valid UTF-8, which JSON cannot carry: rename it", name)
 			}
 			if prev, dup := byName[name]; dup {
 				return refusal(fpath, "wire name %q is also the wire name of %s", name, prev)

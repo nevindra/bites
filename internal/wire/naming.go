@@ -97,7 +97,11 @@ func CamelCase(goName string) string {
 // Xapi-Key; this holds for header names only.
 func HeaderName(goName string) string {
 	var ws []string
-	if len(goName) > 1 && goName[0] == 'X' && unicode.IsUpper(rune(goName[1])) {
+	second := rune(0)
+	if len(goName) > 1 {
+		second, _ = utf8.DecodeRuneInString(goName[1:])
+	}
+	if len(goName) > 1 && goName[0] == 'X' && unicode.IsUpper(second) {
 		ws = append([]string{"X"}, Words(goName[1:])...)
 	} else {
 		ws = Words(goName)

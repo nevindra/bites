@@ -66,6 +66,7 @@ A float is compared as its own type, and a step with a tolerance.
 - `multipleof=0.01` on a float is checked by division with a tolerance a few units in the last place wide, so `0.3` is a multiple of `0.1`.
 - Money that must be exact is whole cents in an `int64` with `multipleof`.
 - An integer has no exclusive bound: write `min=1`.
+- A `uint*` takes `min`, `max`, `multipleof` and `oneof`, up to 9223372036854775807.
 - A side is stated once, so `gt` beside `min` is refused.
 
 ### UUIDs

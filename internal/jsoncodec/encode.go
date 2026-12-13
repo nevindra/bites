@@ -59,6 +59,7 @@ type enode struct {
 // evariant is one variant of a union: what is written before its members, `{"type":"join"`.
 type evariant struct {
 	head            []byte
+	tagAt           int // where the quoted tag starts in head, so an error can name it
 	node            *enode
 	valOff, flagOff uintptr
 	tag, field      string // for a server-only variant, set only when this plan refuses one
@@ -71,7 +72,7 @@ type efield struct {
 	typ       reflect.Type
 	omitEmpty bool
 	omitZero  bool
-	zeroer    bool // the type has IsZero
+	zeroer    bool // the type, or a pointer to it, has IsZero
 	zeroerPtr bool // only *T has it, so the method could keep the pointer it is given
 }
 
@@ -140,7 +141,9 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 	if err := wire.RuleMethodRefusal(t); err != nil {
 		return nil, refusal(path, "%v", err)
 	}
-	if c.opt.opaque(t, Encoding) {
+	if opaque, err := c.opt.opaque(t, Encoding); err != nil {
+		return nil, refusal(path, "%v", err)
+	} else if opaque {
 		return nil, c.opt.opaqueRefusal(path, t, Encoding)
 	}
 	if err := checkRawJSON(t, path); err != nil {
@@ -169,8 +172,9 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 			}
 			head, _ := jsontext.AppendQuote([]byte{'{'}, tag)
 			head = append(head, ':')
+			tagAt := len(head)
 			head, _ = jsontext.AppendQuote(head, v.tag)
-			ev := evariant{head: head, node: vn, valOff: v.valOff, flagOff: v.flagOff}
+			ev := evariant{head: head, tagAt: tagAt, node: vn, valOff: v.valOff, flagOff: v.flagOff}
 			if v.serverOnly && !c.opt.ServerVariants {
 				ev.tag, ev.field = v.tag, goFieldName(v.goPath)
 			}
@@ -221,7 +225,7 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 			n.fields = append(n.fields, efield{
 				name: name, off: sp.offset, node: fn, typ: sp.typ,
 				omitEmpty: sp.omitEmpty, omitZero: sp.omitZero,
-				zeroer:    reflect.PointerTo(sp.typ).Implements(isZeroerType),
+				zeroer:    sp.typ.Implements(isZeroerType) || reflect.PointerTo(sp.typ).Implements(isZeroerType),
 				zeroerPtr: !sp.typ.Implements(isZeroerType) && reflect.PointerTo(sp.typ).Implements(isZeroerType),
 			})
 		}
@@ -346,7 +350,7 @@ func appendValue(dst []byte, n *enode, p unsafe.Pointer, depth int) ([]byte, err
 		for i := range n.variants {
 			if *(*bool)(unsafe.Add(p, n.variants[i].flagOff)) {
 				if set != nil {
-					return dst, fmt.Errorf("jsoncodec: the union %s has two variants set, %s and %s: set one", n.typ, set.head[bytesIndexColon(set.head)+1:], n.variants[i].head[bytesIndexColon(n.variants[i].head)+1:])
+					return dst, fmt.Errorf("jsoncodec: the union %s has two variants set, %s and %s: set one", n.typ, set.head[set.tagAt:], n.variants[i].head[n.variants[i].tagAt:])
 				}
 				set = &n.variants[i]
 			}
@@ -444,7 +448,8 @@ func emptyJSON(b []byte) bool {
 }
 
 // isZero is v2's omitzero test: the type's IsZero method when it has one, else Go's zero
-// value. It goes through reflect, which allocates nothing for a pointer to the field.
+// value. A nil pointer or interface is zero without calling it. It goes through reflect, which
+// allocates nothing for a pointer to the field.
 func isZero(f *efield, p unsafe.Pointer) bool {
 	v := reflect.NewAt(f.typ, noescape(p))
 	if f.zeroerPtr {
@@ -455,10 +460,27 @@ func isZero(f *efield, p unsafe.Pointer) bool {
 		return cp.Interface().(interface{ IsZero() bool }).IsZero()
 	}
 	if f.zeroer {
+		switch e := v.Elem(); f.typ.Kind() {
+		case reflect.Pointer:
+			return e.IsNil() || pointeeIsZero(e)
+		case reflect.Interface:
+			if e.IsNil() || e.Elem().Kind() == reflect.Pointer && e.Elem().IsNil() {
+				return true
+			}
+			return e.Interface().(interface{ IsZero() bool }).IsZero()
+		}
 		// A value-receiver method is called through a wrapper that copies the value.
 		return v.Interface().(interface{ IsZero() bool }).IsZero()
 	}
 	return v.Elem().IsZero()
+}
+
+// pointeeIsZero calls IsZero through the non-nil pointer e, on a copy of what it points at: the
+// value may be on a stack, and the method could keep its receiver.
+func pointeeIsZero(e reflect.Value) bool {
+	cp := reflect.New(e.Type().Elem())
+	cp.Elem().Set(e.Elem())
+	return cp.Interface().(interface{ IsZero() bool }).IsZero()
 }
 
 func appendList(dst []byte, n *enode, data unsafe.Pointer, count int, depth int) ([]byte, error) {
@@ -559,14 +581,4 @@ func appendFloat(dst []byte, f float64, bits int) ([]byte, error) {
 		}
 	}
 	return dst, nil
-}
-
-// bytesIndexColon is the index of the colon in a union variant's head, so an error can quote the tag.
-func bytesIndexColon(b []byte) int {
-	for i := len(b) - 1; i >= 0; i-- {
-		if b[i] == ':' {
-			return i
-		}
-	}
-	return -1
 }

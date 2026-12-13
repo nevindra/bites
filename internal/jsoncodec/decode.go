@@ -57,7 +57,8 @@ type dnode struct {
 
 	vals    []string // enum: the strings of a oneof
 	ivals   []int64  // int: the integers of a oneof, nil without one
-	enumMsg string   // enum, and int with ivals
+	uvals   []uint64 // uint: the integers of a oneof, nil without one
+	enumMsg string   // enum, and int and uint with a oneof
 	delMsg  string   // delegate: the sentence for a value its own method refuses
 	delRule string
 
@@ -173,6 +174,14 @@ func (c *dcompiler) ruled(t reflect.Type, r *wire.FieldRules, path string, inFie
 		if r.Con.Kind != wire.ConNone {
 			n.con = r.Con
 		}
+	case dUint:
+		if r.Enum != nil {
+			n.uvals = wire.UintEnum(r)
+			n.enumMsg = msgEnumPrefix + strings.Join(r.Enum, ", ")
+		}
+		if r.Con.Kind != wire.ConNone {
+			n.con = r.Con
+		}
 	case dFloat:
 		if r.Con.Kind != wire.ConNone {
 			n.con = r.Con
@@ -252,7 +261,9 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	} else if csv {
 		return nil, refusal(path, "%s is a comma-separated list, which only a Query or a Header section reads; in JSON a list is an array, so use []%s", wire.PublicName(t), wire.PublicName(t.Elem()))
 	}
-	if c.opt.opaque(t, Decoding) {
+	if opaque, err := c.opt.opaque(t, Decoding); err != nil {
+		return nil, refusal(path, "%v", err)
+	} else if opaque {
 		return nil, c.opt.opaqueRefusal(path, t, Decoding)
 	}
 	if hasUnmarshaler(t) || isByteSeq(t) {
@@ -477,6 +488,7 @@ func (d *Decoder) decodeTokens(body []byte, dst unsafe.Pointer, slab *wire.Slab,
 	s.dec.Reset(&s.buf)
 	s.path = s.path[:0]
 	s.seen = s.seen[:0]
+	defer s.release()
 	_, err := s.value(d.root, dst)
 	if err == nil {
 		// Nothing but whitespace may follow the value.
@@ -484,12 +496,40 @@ func (d *Decoder) decodeTokens(body []byte, dst unsafe.Pointer, slab *wire.Slab,
 			err = s.wrap(e)
 		}
 	}
-	// Drop every reference to the request before the state goes back to the pool.
-	s.plan, s.body, s.slab, s.errs = nil, nil, nil, nil
+	return err
+}
+
+// maxPooled is the largest buffer a state keeps in the pool: one large escaped string or one long
+// location must not hold its memory for as long as the process runs.
+const maxPooled = 64 << 10
+
+// release drops every reference to the request, and every buffer past maxPooled, then puts s back
+// in the pool.
+func (s *state) release() {
+	s.plan, s.body, s.slab, s.errs, s.skipName = nil, nil, nil, nil, ""
 	s.buf = bytes.Buffer{}
 	s.dec.Reset(emptyReader)
+	s.trim()
 	statePool.Put(s)
-	return err
+}
+
+// trim empties the buffers a state reuses. A path segment names a member of the request, so the
+// ones past the length are cleared too.
+func (s *state) trim() {
+	if cap(s.scratch) > maxPooled {
+		s.scratch = nil
+	}
+	if cap(s.locBuf) > maxPooled {
+		s.locBuf = nil
+	}
+	if cap(s.path)*int(unsafe.Sizeof(seg{})) > maxPooled {
+		s.path = nil
+	}
+	clear(s.path[:cap(s.path)])
+	s.path = s.path[:0]
+	if cap(s.seen)*8 > maxPooled {
+		s.seen = nil
+	}
 }
 
 // wrap turns a tokenizer error into a SyntaxError with a fixed message.
@@ -532,6 +572,16 @@ func (s *state) failRule(extra, msg, rule string, lo, hi int64) {
 // failInt records the failure of an integer constraint for v: its bounds, or its MultipleOf.
 func (s *state) failInt(c *wire.Constraint, v int64) {
 	if !c.InRangeInt(v) {
+		lo, hi, _ := c.Bounds()
+		s.failRule("", c.Message, c.Rule, lo, hi)
+		return
+	}
+	s.failRule("", c.MulMessage, wire.RuleMultiple, c.MulInt, 0)
+}
+
+// failUint is failInt for the value of an unsigned integer.
+func (s *state) failUint(c *wire.Constraint, v uint64) {
+	if !c.InRangeUint(v) {
 		lo, hi, _ := c.Bounds()
 		s.failRule("", c.Message, c.Rule, lo, hi)
 		return
@@ -616,6 +666,42 @@ func (s *state) scalar() ([]byte, error) {
 	}
 	end := int(s.dec.InputOffset())
 	return s.body[end-len(v) : end], nil
+}
+
+// withinDepth reports whether the value the tokenizer is about to read nests no deeper than
+// MaxDepth allows here. A value handed on whole (a union's object, a delegated type's JSON) is
+// read by jsontext under its own limit of 10000, so it is measured first. It reads only the
+// brackets and the strings: the tokenizer still judges whether the value is JSON.
+func (s *state) withinDepth() bool {
+	b := s.body[s.dec.InputOffset():]
+	level, room := 0, s.plan.opt.MaxDepth-s.depth
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
+		case '{', '[':
+			if level++; level > room {
+				return false
+			}
+		case '}', ']':
+			if level--; level <= 0 {
+				return true
+			}
+		case '"':
+			for i++; i < len(b) && b[i] != '"'; i++ {
+				if b[i] == '\\' {
+					i++
+				}
+			}
+			if level == 0 {
+				return true
+			}
+		case ' ', '\t', '\n', '\r', ':', ',':
+		default:
+			if level == 0 {
+				return true // a number, true, false or null
+			}
+		}
+	}
+	return true
 }
 
 // skip consumes the next value of any kind. Nesting while skipping counts against MaxDepth
@@ -845,7 +931,7 @@ func (s *state) value(n *dnode, dst unsafe.Pointer) (bool, error) {
 			return false, err
 		}
 		b, _ := s.text(raw)
-		t, ok := parseRFC3339(b)
+		t, ok := wire.ParseRFC3339(b)
 		if !ok {
 			s.failRule("", msgTime, wire.RuleType, 0, 0)
 			return false, nil
@@ -911,6 +997,14 @@ func (s *state) number(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, err
 		v, err := strconv.ParseUint(text, 10, n.bits)
 		if err != nil {
 			s.failNum(err, n.rangeMsg, msgNonNegInt)
+			return false, nil
+		}
+		if n.uvals != nil && !slices.Contains(n.uvals, v) {
+			s.failRule("", n.enumMsg, wire.RuleValues, 0, 0)
+			return false, nil
+		}
+		if n.con.Kind != wire.ConNone && !n.con.OKUint(v) {
+			s.failUint(&n.con, v)
 			return false, nil
 		}
 		switch n.bits {
@@ -1232,6 +1326,9 @@ func (s *state) mapValue(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, e
 // correct and allocates, and the value is built in a fresh variable and copied over so that
 // dst is never handed to code this package does not control (a method could keep it).
 func (s *state) delegate(n *dnode, dst unsafe.Pointer) (bool, error) {
+	if !s.withinDepth() {
+		return false, ErrDepth
+	}
 	raw, err := s.scalar()
 	if err != nil {
 		return false, err
@@ -1265,27 +1362,6 @@ func noescape(p unsafe.Pointer) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&x))
 }
 
-// parseRFC3339 reads b as an RFC 3339 time with an offset. package time's own parser is
-// looser than the RFC (a one-digit hour, a comma before the fraction, an offset of +99:99),
-// so the same three checks encoding/json/v2 adds on top of UnmarshalText are repeated here;
-// the differential fuzz test is what keeps the two in step.
-func parseRFC3339(b []byte) (time.Time, bool) {
-	var t time.Time
-	if t.UnmarshalText(b) != nil || len(b) < len("2006-01-02T15:04:05Z") {
-		return t, false
-	}
-	dec2 := func(p []byte) int { return int(p[0]-'0')*10 + int(p[1]-'0') }
-	switch {
-	case b[len("2006-01-02T")+1] == ':': // the hour must be two digits
-		return t, false
-	case len(b) > len("2006-01-02T15:04:05") && b[len("2006-01-02T15:04:05")] == ',': // the fraction starts with a period
-		return t, false
-	case b[len(b)-1] != 'Z' && (dec2(b[len(b)-len("07:00"):]) >= 24 || dec2(b[len(b)-len("00"):]) >= 60):
-		return t, false // the offset's hour and minute must be in range
-	}
-	return t, true
-}
-
 // union decodes a union (union.go): the object is read whole, its discriminator member is found
 // wherever it sits, and the object is decoded again as that variant, which reads past the
 // discriminator. A tag that names no variant is a mistake at the discriminator's location, and so
@@ -1294,17 +1370,15 @@ func (s *state) union(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 	if k != '{' {
 		return s.mismatch(msgObject)
 	}
+	if !s.withinDepth() {
+		return false, ErrDepth
+	}
 	raw, err := s.scalar() // a slice of the body, so the variant's strings may point into it
 	if err != nil {
 		return false, err
 	}
 	sub := statePool.Get().(*state)
-	defer func() {
-		sub.plan, sub.body, sub.slab, sub.errs, sub.skipName = nil, nil, nil, nil, ""
-		sub.buf = bytes.Buffer{}
-		sub.dec.Reset(emptyReader)
-		statePool.Put(sub)
-	}()
+	defer sub.release()
 	sub.buf = *bytes.NewBuffer(raw)
 	sub.dec.Reset(&sub.buf)
 	tag, found, isString := "", false, false

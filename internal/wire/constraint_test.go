@@ -166,7 +166,16 @@ func TestANumberRuleThatCannotWorkIsRefusedAtRegistration(t *testing.T) {
 		{i8, `validate:"max=1000"`, "max=1000 is beyond what int8 can hold (-128 to 127)"},
 		{i8, `validate:"min=-128"`, "the bounds are the whole of int8"},
 		{i, `validate:"email"`, "email does not fit int, an integer"},
-		{parseRule[uint], `validate:"max=3"`, "max does not fit uint, an unsigned integer"},
+		{parseRule[uint], `validate:"min=-1"`, "min=-1 is not a non-negative integer"},
+		{parseRule[uint], `validate:"min=0"`, "min=0 is the least any value has"},
+		{parseRule[uint], `validate:"gt=0"`, "write min=1"},
+		{parseRule[uint], `validate:"min=5,max=3"`, "min=5 is above max=3"},
+		{parseRule[uint], `validate:"email"`, "email does not fit uint, an unsigned integer"},
+		{parseRule[uint8], `validate:"max=1000"`, "max=1000 is beyond what uint8 can hold (0 to 255)"},
+		{parseRule[uint8], `validate:"min=0,max=255"`, "the bounds are the whole of uint8"},
+		{parseRule[uint64], `validate:"max=18446744073709551615"`, "the greatest number a rule can state"},
+		{parseRule[uint], `validate:"oneof=1 -2"`, "oneof lists -2, which is not an integer uint can hold"},
+		{parseRule[uint], `validate:"min=1,max=4,multipleof=5"`, "no integer between 1 and 4 is a multiple of 5"},
 		{parseRule[bool], `validate:"min=1"`, "min does not fit bool, a bool"},
 	} {
 		if _, err := c.parse(c.tag); err == nil || !strings.Contains(err.Error(), c.want) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nevindra/bites/internal/wire"
 )
@@ -73,6 +74,9 @@ func unionOf(t reflect.Type, o Options, path string) (string, []unionVariant, er
 		return "", nil, refusal(path, "%s declares Discriminator on *%s, but the codec holds a %s: declare it on the value receiver, func (%s) Discriminator() string", typeName(t), t.Name(), t.Name(), t.Name())
 	}
 	tag := reflect.New(t).Elem().Interface().(discriminator).Discriminator()
+	if !utf8.ValidString(tag) {
+		return "", nil, refusal(path, "%s.Discriminator returns a name that is not valid UTF-8", typeName(t))
+	}
 	if tag == "" {
 		return "", nil, refusal(path, "%s.Discriminator returns \"\": return the name of the member that says which variant a value is, such as \"type\"", typeName(t))
 	}
@@ -88,6 +92,9 @@ func unionOf(t reflect.Type, o Options, path string) (string, []unionVariant, er
 		k, elem, vOff, fOff := wire.PresenceOf(sp.typ)
 		if k != wire.Optional || elem.Kind() != reflect.Struct {
 			return "", nil, refusal(sp.goPath, "a field of the union %s is %s, but each is an Opt of a struct, the variant whose tag is %q", typeName(t), sp.typ, sp.name)
+		}
+		if pk, _, _, _ := wire.PresenceOf(elem); pk != wire.None {
+			return "", nil, refusal(sp.goPath, "the variant %s is an Opt or a Null, but a variant is a struct of fields the union writes with its discriminator, and a variant is absent by not being set: make it Opt[S] of a plain struct S", wire.PublicName(elem))
 		}
 		if OwnJSON(elem) || hasUnmarshaler(elem) || hasMarshaler(elem) {
 			return "", nil, refusal(sp.goPath, "the variant %s writes or reads itself, but a variant is an object the union writes with its discriminator: drop the JSON or text methods, or wrap the value in a field", typeName(elem))

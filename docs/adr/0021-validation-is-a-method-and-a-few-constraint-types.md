@@ -24,6 +24,7 @@ type CreateNote struct {
 
 - **`min`, `max` and `len`** bound a string's length in characters, a number's value (both ends included) and a list's or a map's count; `len` is exact and stands alone. A bound at the type's own limit is not a bound and is refused, so the document never states `maximum: 9223372036854775807`.
 - **`gt` and `lt`** bound a float exclusively. A side is stated once: `gt` beside `min` is refused. An integer has no exclusive bound; the refusal says to write `min=n+1`.
+- **An unsigned integer takes the same rules as a signed one** (`min`, `max`, `multipleof`, `oneof`; added for issue #15, since a port is a `uint16` and was refused all of them). A bound and a step are held in the constraint's `int64` fields, so one above `math.MaxInt64`, which only a `uint` or `uint64` could hold, is refused. 0 is the type's own minimum: the document states it, a 400 does not.
 - **`multipleof`** is the step of an integer or a float, composed with the bounds (a value out of range is told so first), refused when no multiple lies between the bounds, of 1 on an integer, or not above 0.
 - **`oneof=a b c`** is a string's or an integer's enum, in the order written: the field's own, so the document states it inline as `enum` and the 400 says `expected one of: a, b, c`. A named type no longer lists its values; `pg.Sort` keeps its `Values` because the same list drives the SQL.
 - **`unique`** on a list of strings, numbers, booleans, UUIDs or ULIDs; a list of structs is the Input's `Validate`, and a map's keys are distinct already.

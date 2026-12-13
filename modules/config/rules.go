@@ -148,6 +148,23 @@ func checkRules(v reflect.Value, r *fieldRules, at string, out *[]bad) {
 				add(r.Con.MulMessage)
 			}
 		}
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		// The bounds of an unsigned integer are read from the same fields as a signed one's, all
+		// zero or more.
+		n := v.Uint()
+		switch {
+		case r.Enum != nil:
+			if !contains(r.Enum, strconv.FormatUint(n, 10)) {
+				add("expected one of: " + strings.Join(r.Enum, ", "))
+			}
+		case r.Con.Kind == conMin:
+			switch {
+			case n < uint64(r.Con.MinInt) || r.Con.HasMax && n > uint64(r.Con.MaxInt):
+				add(r.Con.Message)
+			case r.Con.MulInt != 0 && n%uint64(r.Con.MulInt) != 0:
+				add(r.Con.MulMessage)
+			}
+		}
 	case reflect.Float32, reflect.Float64:
 		x := v.Float()
 		if r.Con.Kind == conFloat && !r.Con.OKFloat(x) {

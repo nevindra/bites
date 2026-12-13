@@ -177,7 +177,7 @@ func fastScalar(n *dnode, b []byte, i int, p unsafe.Pointer) (int, bool) {
 			return i, false
 		}
 		v, err := strconv.ParseUint(asString(b[i:end]), 10, n.bits)
-		if err != nil {
+		if err != nil || (n.con.Kind != wire.ConNone && !n.con.OKUint(v)) || (n.uvals != nil && !slices.Contains(n.uvals, v)) {
 			return i, false
 		}
 		switch n.bits {

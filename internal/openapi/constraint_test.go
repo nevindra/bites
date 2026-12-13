@@ -136,3 +136,16 @@ func TestAFormSectionIsDescribedWithTheSchemaOfItsStructNamedAfterTheInput(t *te
 		t.Fatalf("an anonymous Form struct is named after its Input with Form appended: %v", comps)
 	}
 }
+
+func TestAnUnsignedIntegersOneofIsDocumentedAsNumbers(t *testing.T) {
+	type ported struct {
+		Port uint16   `validate:"oneof=80 443"`
+		List []uint64 `validate:"dive,oneof=1 2"`
+	}
+	got := asJSON(schemaOf[ported](t, Request))
+	for _, want := range []string{`"enum":[80,443]`, `"enum":[1,2]`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("want %s in %s", want, got)
+		}
+	}
+}

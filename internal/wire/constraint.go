@@ -71,12 +71,16 @@ type Constraint struct {
 	MinInt, MaxInt int64 // ConMin; MaxInt counts only when HasMax
 	HasMax         bool
 	NoMin          bool // ConMin: the lower bound is the base type's own minimum, so there is none to state
-	Message        string
-	Rule           string      // the rule code of ADR 0012
-	Pat            *Pattern    // a string's pattern tag, nil when it has none
-	Fmt            *FormatRule // a string's checked format (validate:"email"), nil when it has none
-	MinF, MaxF     float64     // ConFloat: the bounds as the author wrote them, for the document and the sentence
-	loF, hiF       float64     // ConFloat: the bounds a stored value is compared with (float32 rounds them)
+	// Unsigned says a ConMin constraint is of an unsigned integer: a value is checked with OKUint,
+	// MinInt is 0 or more (and 0 is the type's own minimum, stated by no rule), and MaxInt and
+	// MulInt are at most math.MaxInt64.
+	Unsigned   bool
+	Message    string
+	Rule       string      // the rule code of ADR 0012
+	Pat        *Pattern    // a string's pattern tag, nil when it has none
+	Fmt        *FormatRule // a string's checked format (validate:"email"), nil when it has none
+	MinF, MaxF float64     // ConFloat: the bounds as the author wrote them, for the document and the sentence
+	loF, hiF   float64     // ConFloat: the bounds a stored value is compared with (float32 rounds them)
 
 	// ExMin and ExMax say that MinF or MaxF is an exclusive bound (gt or lt), so a value equal to
 	// it fails. They are for ConFloat only.
@@ -147,7 +151,7 @@ func (c *Constraint) Bounds() (lo, hi int64, ok bool) {
 		return int64(c.MinLen), hi, true
 	case RuleRange:
 		lo, hi = c.MinInt, c.MaxInt
-		if c.NoMin {
+		if c.NoMin || c.Unsigned && c.MinInt == 0 {
 			lo = math.MinInt64
 		}
 		if !c.HasMax {
@@ -332,6 +336,16 @@ func ConstraintOf(t reflect.Type) (Constraint, error) {
 		return Constraint{Kind: ConMin, MinInt: 1, Message: "expected a positive integer", Rule: RulePositive}, nil
 	}
 	return Constraint{}, nil
+}
+
+// OKUint is OKInt for the value of an unsigned integer (Unsigned).
+func (c *Constraint) OKUint(v uint64) bool {
+	return c.InRangeUint(v) && (c.MulInt == 0 || v%uint64(c.MulInt) == 0)
+}
+
+// InRangeUint is InRangeInt for the value of an unsigned integer (Unsigned).
+func (c *Constraint) InRangeUint(v uint64) bool {
+	return v >= uint64(c.MinInt) && (!c.HasMax || v <= uint64(c.MaxInt))
 }
 
 // hasMultipleIn reports whether some multiple of step lies in [lo, hi], for lo <= hi.

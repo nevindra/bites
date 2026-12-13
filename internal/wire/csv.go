@@ -3,6 +3,7 @@ package wire
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 )
 
@@ -39,5 +40,25 @@ func CSVOf(t reflect.Type) (bool, error) {
 // use in place of the root package's twin is named as that twin, so wire.Opt[int64] is named
 // bites.Opt[int64] in a message.
 func PublicName(t reflect.Type) string {
-	return strings.ReplaceAll(t.String(), "wire.", "bites.")
+	// Only this package's own types are renamed: an application may have a package named wire too.
+	switch {
+	case t.Name() == "":
+		switch t.Kind() {
+		case reflect.Pointer:
+			return "*" + PublicName(t.Elem())
+		case reflect.Slice:
+			return "[]" + PublicName(t.Elem())
+		case reflect.Array:
+			return "[" + strconv.Itoa(t.Len()) + "]" + PublicName(t.Elem())
+		case reflect.Map:
+			return "map[" + PublicName(t.Key()) + "]" + PublicName(t.Elem())
+		}
+		return t.String()
+	}
+	// The type arguments of a generic name are written with their full import path.
+	name := strings.ReplaceAll(t.String(), wirePkgPath+".", "bites.")
+	if t.PkgPath() == wirePkgPath {
+		name = "bites." + strings.TrimPrefix(name, "wire.")
+	}
+	return name
 }

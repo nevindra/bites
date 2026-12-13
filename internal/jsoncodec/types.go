@@ -81,18 +81,19 @@ func isByteSeq(t reflect.Type) bool {
 // opaque reports whether t writes (Encoding) or reads (Decoding) its own JSON in a way the API
 // document cannot see, and the app has not said what it is: it has a JSON method, or a text one
 // beside a JSON one, and is neither registered nor one of the two types that mean free-form
-// JSON by name. A text-only type is a string and is not this case (ADR 0076).
-func (o Options) opaque(t reflect.Type, dir Direction) bool {
+// JSON by name. A text-only type is a string and is not this case (ADR 0076). The error is a
+// schema the app did give t that cannot stand (declared).
+func (o Options) opaque(t reflect.Type, dir Direction) (bool, error) {
 	if t == rawMessageType || t == jsontextValue || o.Undescribed || isRawJSON(t) {
-		return false
+		return false, nil
 	}
-	if _, ok, _ := o.declared(t); ok {
-		return false
+	if _, ok, err := o.declared(t, dir); ok || err != nil {
+		return false, err
 	}
 	if dir == Decoding {
-		return hasUnmarshaler(t) && delegateKind(t, true) == KindAny
+		return hasUnmarshaler(t) && delegateKind(t, true) == KindAny, nil
 	}
-	return hasMarshaler(t) && delegateKind(t, false) == KindAny
+	return hasMarshaler(t) && delegateKind(t, false) == KindAny, nil
 }
 
 func (o Options) opaqueRefusal(path string, t reflect.Type, dir Direction) error {
@@ -135,22 +136,45 @@ func checkRawJSON(t reflect.Type, path string) error {
 	return nil
 }
 
-// declared is the schema the app gave t: the one it registered with JSONSchemaOf, or the one t
-// states through its own JSONSchema method. A type with the method that no JSON method of its own
-// writes or reads is an error, as is a type with both the method and a registration, since the
-// codec reads and writes its fields and a schema for something else would hide them (ADR 0076).
-func (o Options) declared(t reflect.Type) (wire.JSONSchema, bool, error) {
+// declared is the schema the app gave t for dir: the one it registered with JSONSchemaOf, or the
+// one t states through its own JSONSchema method. It is an error, with ok false, for a method of
+// the wrong signature or an invalid schema, for a type with both the method and a registration,
+// and for a method on a type no method of its own writes or reads, whose fields it would hide
+// (ADR 0076).
+//
+// The schema says what t's own methods read or write, so it holds only in a direction that has
+// one. In a direction with a JSON method it is the answer; with a text method alone the value is
+// a string, and the schema holds when its Type says so; with neither, the codec goes by the
+// fields, and so does the document: ok is false with no error.
+func (o Options) declared(t reflect.Type, dir Direction) (wire.JSONSchema, bool, error) {
+	none := wire.JSONSchema{}
 	reg, registered := o.JSONSchemas[t]
 	m, has, err := wire.DeclaredOf(t)
 	switch {
 	case err != nil:
-		return wire.JSONSchema{}, true, err
+		return none, false, err
 	case has && registered:
-		return wire.JSONSchema{}, true, fmt.Errorf("%s states its schema through a JSONSchema method and is also registered with JSONSchemaOf, and a type is described one way: drop one", t)
+		return none, false, fmt.Errorf("%s states its schema through a JSONSchema method and is also registered with JSONSchemaOf, and a type is described one way: drop one", t)
 	case has && !hasOwnJSON(t):
-		return wire.JSONSchema{}, true, fmt.Errorf("%s has a JSONSchema method but no JSON method of its own, so its JSON is written from its fields and the method would hide them: drop the method, or give the type MarshalJSON", t)
+		return none, false, fmt.Errorf("%s has a JSONSchema method but no JSON method of its own, so its JSON is written from its fields and the method would hide them: drop the method, or give the type MarshalJSON", t)
+	case !has && !registered:
+		return none, false, nil
 	case has:
-		return m, true, nil
+		reg = m
 	}
-	return reg, registered, nil
+	decoding := dir == Decoding
+	own := hasMarshaler(t)
+	if decoding {
+		own = hasUnmarshaler(t)
+	}
+	text := delegateKind(t, decoding) == KindText
+	switch {
+	case !own:
+		return none, false, nil
+	case !text || reg.Type == "string" || reg.Type == "any":
+		return reg, true, nil
+	case OwnJSON(t):
+		return none, false, nil // the schema is of the other direction's JSON method
+	}
+	return none, false, fmt.Errorf("%s has only text methods, so it is a string, but its JSON schema says %q: state Type \"string\"", t, reg.Type)
 }

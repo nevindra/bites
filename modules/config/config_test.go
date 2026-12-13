@@ -1059,3 +1059,29 @@ func TestTheModuleReadsRulesWithTheCoresOwnParser(t *testing.T) {
 	}
 	mustPanic(t, "gte is not a rule bites reads: bites bounds are inclusive and have one word each: write min=1", func() { config.Load[S](config.Sources{}) })
 }
+
+func TestAnUnsignedSettingIsHeldToItsRules(t *testing.T) {
+	type limits struct {
+		Port    uint16 `env:"PORT" validate:"min=1,max=1000"`
+		Workers uint   `env:"WORKERS" validate:"multipleof=4" default:"8"`
+		Mode    uint8  `env:"MODE" validate:"oneof=1 2"`
+	}
+	s := config.Sources{Env: []string{"PORT=80", "MODE=2"}}
+	// CI also runs this module against the core its go.mod pins, which may be older.
+	refused := func() (r any) {
+		defer func() { r = recover() }()
+		_, _ = config.Load[limits](s)
+		return nil
+	}()
+	if strings.Contains(fmt.Sprint(refused), "an unsigned integer") {
+		t.Skip("the pinned core takes no rule on an unsigned integer")
+	}
+	got := mustLoad[limits](t, s)
+	if got.Port != 80 || got.Workers != 8 || got.Mode != 2 {
+		t.Fatalf("loaded %+v", got)
+	}
+	msg := loadErr[limits](t, config.Sources{Env: []string{"PORT=1001", "WORKERS=6", "MODE=3"}}).Error()
+	has(t, msg, "expected an integer between 1 and 1000")
+	has(t, msg, "expected a multiple of 4")
+	has(t, msg, "expected one of: 1, 2")
+}

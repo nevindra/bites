@@ -14,6 +14,16 @@ import (
 // no longer read, and for a type's Descriptions, DeprecatedFields and JSONSchema. The harness
 // (here, at, the runner and the shared fixtures) is refusal_test.go.
 
+type (
+	nullVariantUnion struct {
+		A bites.Opt[struct{ N int }]
+		B bites.Opt[bites.Null[struct{ M int }]]
+	}
+	omittedEmbed struct{ Kept int }
+)
+
+func (nullVariantUnion) Discriminator() string { return "type" }
+
 // The Inputs of the tag rows: one field each, whose tag is the mistake its row names.
 type (
 	TagTypo struct {
@@ -232,6 +242,34 @@ type (
 	TagMulFloatNoneIn struct {
 		Body struct {
 			F float64 `validate:"min=0.1,max=0.4,multipleof=0.5"`
+		}
+	}
+	TagUintNegative struct {
+		Body struct {
+			N uint16 `validate:"min=-1"`
+		}
+	}
+	TagUintWide struct {
+		Body struct {
+			N uint8 `validate:"max=300"`
+		}
+	}
+	TagUintHuge struct {
+		Body struct {
+			N uint64 `validate:"max=18446744073709551615"`
+		}
+	}
+	TagUintZeroMin struct {
+		Body struct {
+			N uint `validate:"min=0"`
+		}
+	}
+	TagNullVariant struct {
+		Body struct{ Frame nullVariantUnion }
+	}
+	TagEmbeddedOmit struct {
+		Body struct {
+			omittedEmbed `json:",omitempty"`
 		}
 	}
 	TagMulOnList struct {
@@ -658,6 +696,18 @@ func TestEveryMistakeInARuleTagIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			"POST /x: TagMulNoneIn.Body.N: validate:\"min=1,max=4,multipleof=5\": no integer between 1 and 4 is a multiple of 5, so no value could be valid", false},
 		{"a float multipleof with bounds that hold no multiple", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulFloatNoneIn]) },
 			"POST /x: TagMulFloatNoneIn.Body.F: validate:\"min=0.1,max=0.4,multipleof=0.5\": no number between 0.1 and 0.4 is a multiple of 0.5, so no value could be valid", false},
+		{"a negative bound on an unsigned integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUintNegative]) },
+			"POST /x: TagUintNegative.Body.N: validate:\"min=-1\": min=-1 is not a non-negative integer: write a whole number of 0 or more, as min=10", false},
+		{"a bound beyond an unsigned type", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUintWide]) },
+			"POST /x: TagUintWide.Body.N: validate:\"max=300\": max=300 is beyond what uint8 can hold (0 to 255)", false},
+		{"a bound beyond what a rule can state", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUintHuge]) },
+			"POST /x: TagUintHuge.Body.N: validate:\"max=18446744073709551615\": max=18446744073709551615 is above 9223372036854775807, the greatest number a rule can state: write one up to that, or check it in the Input's Validate", false},
+		{"a lower bound of zero on an unsigned integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUintZeroMin]) },
+			"POST /x: TagUintZeroMin.Body.N: validate:\"min=0\": min=0 is the least any value has, so it bounds nothing: drop it", false},
+		{"a union variant that is a Null", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagNullVariant]) },
+			"POST /x: nullVariantUnion.B: the variant bites.Null[struct { M int }] is an Opt or a Null, but a variant is a struct of fields the union writes with its discriminator, and a variant is absent by not being set: make it Opt[S] of a plain struct S", false},
+		{"omitempty on an embedded struct", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagEmbeddedOmit]) },
+			"POST /x: TagEmbeddedOmit.Body.omittedEmbed: json:\",omitempty\": an embedded struct is inlined, so it takes no omitempty or omitzero: drop them and tag the fields of omittedEmbed, or give the embedded struct a name", false},
 		{"multipleof on a list", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagMulOnList]) },
 			"POST /x: TagMulOnList.Body.L: validate:\"multipleof=2\": multipleof is about one value, and []int, a list: write it after dive to apply it to each element (validate:\"dive,multipleof=2\")", false},
 		{"unique on a map", func(a *bites.App) { here(); a.Public().Post("/x", ok[TagUniqueOnMap]) },
@@ -862,11 +912,11 @@ func TestAJSONSchemaMethodThatCannotBeReadIsRefusedNamingWhatToChange(t *testing
 		want string
 	}{
 		{"a method with another signature", func(a *bites.App) { a.Public().Get("/x", out[OutWrongSig]) }, bites.Options{},
-			"GET /x: the API description cannot describe the response OutWrongSig: schemaWrongSig: bites_test.schemaWrongSig has a JSONSchema method that is not func() bites.JSONSchema, so it would never be read: change its signature to return the shape its own JSON methods write, or rename it"},
+			"GET /x: the output type cannot be written as JSON: OutWrongSig.N: bites_test.schemaWrongSig has a JSONSchema method that is not func() bites.JSONSchema, so it would never be read: change its signature to return the shape its own JSON methods write, or rename it"},
 		{"a method on a type with no JSON method", func(a *bites.App) { a.Public().Get("/x", out[OutNoJSON]) }, bites.Options{},
-			"GET /x: the API description cannot describe the response OutNoJSON: schemaNoJSON: bites_test.schemaNoJSON has a JSONSchema method but no JSON method of its own, so its JSON is written from its fields and the method would hide them: drop the method, or give the type MarshalJSON"},
+			"GET /x: the output type cannot be written as JSON: OutNoJSON.N: bites_test.schemaNoJSON has a JSONSchema method but no JSON method of its own, so its JSON is written from its fields and the method would hide them: drop the method, or give the type MarshalJSON"},
 		{"a method that states a schema that is not valid", func(a *bites.App) { a.Public().Get("/x", out[OutInvalid]) }, bites.Options{},
-			`GET /x: the API description cannot describe the response OutInvalid: schemaInvalid: the JSONSchema method of bites_test.schemaInvalid states a schema that is not valid: Open is set but there are no Properties: Open says an object with Properties has members beyond them; for an object whose members are not stated, give Type "object" alone`},
+			`GET /x: the output type cannot be written as JSON: OutInvalid.N: the JSONSchema method of bites_test.schemaInvalid states a schema that is not valid: Open is set but there are no Properties: Open says an object with Properties has members beyond them; for an object whose members are not stated, give Type "object" alone`},
 		{"a method and a JSONSchemaOf for the same type", func(a *bites.App) { a.Public().Get("/x", out[OutTwice]) },
 			bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[schemaTwice](bites.JSONSchema{Type: "object"})}}, ""},
 	} {

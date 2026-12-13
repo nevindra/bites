@@ -284,10 +284,32 @@ func floatDecoder[T float32 | float64](bits int) TextDecoder {
 	}
 }
 
+// ParseRFC3339 reads b as an RFC 3339 time with an offset, for a text value and for a JSON body
+// alike. package time's own parser is looser than the RFC (a one-digit hour, a comma before the
+// fraction, an offset of +99:99), so the same three checks encoding/json/v2 adds on top of
+// UnmarshalText are repeated here; the differential fuzz test of jsoncodec is what keeps the two
+// in step. b is not kept.
+func ParseRFC3339(b []byte) (time.Time, bool) {
+	var t time.Time
+	if t.UnmarshalText(b) != nil || len(b) < len("2006-01-02T15:04:05Z") {
+		return time.Time{}, false
+	}
+	dec2 := func(p []byte) int { return int(p[0]-'0')*10 + int(p[1]-'0') }
+	switch {
+	case b[len("2006-01-02T")+1] == ':': // the hour must be two digits
+		return time.Time{}, false
+	case len(b) > len("2006-01-02T15:04:05") && b[len("2006-01-02T15:04:05")] == ',': // the fraction starts with a period
+		return time.Time{}, false
+	case b[len(b)-1] != 'Z' && (dec2(b[len(b)-len("07:00"):]) >= 24 || dec2(b[len(b)-len("00"):]) >= 60):
+		return time.Time{}, false // the offset's hour and minute must be in range
+	}
+	return t, true
+}
+
 func decodeTime(dst unsafe.Pointer, s string) error {
-	// RFC3339 requires the offset (or Z), so a bare date is refused by the layout itself.
-	v, err := time.Parse(time.RFC3339, s)
-	if err != nil {
+	// A read-only view of s: parsing keeps nothing of it, and []byte(s) would allocate.
+	v, ok := ParseRFC3339(unsafe.Slice(unsafe.StringData(s), len(s)))
+	if !ok {
 		return errTime
 	}
 	*(*time.Time)(dst) = v

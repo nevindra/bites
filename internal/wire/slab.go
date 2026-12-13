@@ -48,11 +48,13 @@ func (s *Slab) alias(b []byte) (string, bool) {
 	if len(s.src) == 0 {
 		return "", false
 	}
-	off := int(uintptr(unsafe.Pointer(unsafe.SliceData(b))) - uintptr(unsafe.Pointer(unsafe.SliceData(s.src))))
-	if off < 0 || off+len(b) > len(s.src) {
+	// Unsigned, so a b that lies before src (or is nil) wraps to a huge distance and fails the one
+	// comparison: no signed offset that could overflow back into range.
+	off := uintptr(unsafe.Pointer(unsafe.SliceData(b))) - uintptr(unsafe.Pointer(unsafe.SliceData(s.src)))
+	if off > uintptr(len(s.src)) || uintptr(len(b)) > uintptr(len(s.src))-off {
 		return "", false
 	}
-	return s.dup[off : off+len(b)], true
+	return s.dup[off : off+uintptr(len(b))], true
 }
 
 // NewSlab returns a Slab with size bytes of room.

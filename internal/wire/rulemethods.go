@@ -21,7 +21,7 @@ import (
 // are left alone: JSONSchema, whose Check checks a declared schema, and a type of a module whose
 // Values lists what SQL reads too (pg.Sort, decisions D1). Nil when t carries none.
 func RuleMethodRefusal(t reflect.Type) error {
-	if t == nil || t.Name() == "" || t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface || t == jsonSchemaType {
+	if t == nil || t.Name() == "" || t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface || isSchemaType(t) {
 		return nil
 	}
 	if Canonical(t) != t {
@@ -98,7 +98,7 @@ func RuleMethodRefusal(t reflect.Type) error {
 		if _, framework := frameworkValues(t); framework {
 			return nil
 		}
-		if m, ok := sig("Values", reflect.Slice); ok && k == reflect.String {
+		if m, ok := sig("Values", reflect.Slice); ok && k == reflect.String && m.Type.Out(0).Elem().Kind() == reflect.String {
 			vals := callList(m, t)
 			tag := "validate:\"oneof=a b c\""
 			if len(vals) > 0 {
@@ -118,7 +118,7 @@ func RuleMethodRefusal(t reflect.Type) error {
 		}
 		return fmt.Errorf("%s has an Example method, which is no longer read: give each field an example tag (example:\"ada@example.com\"), which the API document states beside the field", PublicName(t))
 	}
-	if m, ok := sig("ServerOnly", reflect.Slice); ok && k == reflect.Struct {
+	if m, ok := sig("ServerOnly", reflect.Slice); ok && k == reflect.Struct && m.Type.Out(0).Elem().Kind() == reflect.String {
 		names := callList(m, t)
 		which := "each variant field only the server sends"
 		if len(names) > 0 {
@@ -129,10 +129,6 @@ func RuleMethodRefusal(t reflect.Type) error {
 	return nil
 }
 
-// jsonSchemaType is JSONSchema, whose Check checks the schema an application declares and is
-// not a rule of a value.
-var jsonSchemaType = reflect.TypeFor[JSONSchema]()
-
 // frameworkValues returns the list of a framework string type's Values method, the one enum a
 // type still states itself: pg.Sort's, whose list is also the SQL's (decisions D1).
 func frameworkValues(t reflect.Type) ([]string, bool) {
@@ -140,7 +136,7 @@ func frameworkValues(t reflect.Type) ([]string, bool) {
 		return nil, false
 	}
 	m, ok := methodOf(t, "Values")
-	if !ok || m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0).Kind() != reflect.Slice {
+	if !ok || m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0).Kind() != reflect.Slice || m.Type.Out(0).Elem().Kind() != reflect.String {
 		return nil, false
 	}
 	vals := callList(m, t)
