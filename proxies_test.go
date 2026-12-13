@@ -75,6 +75,10 @@ func TestBehindATrustedBalancerTheClientAddrIsTheRightmostUntrustedElementNotThe
 		{"10.2.2.2, 10.1.1.1", "10.2.2.2"},
 		{"198.51.100.9, unknown, 10.1.1.1", "10.1.1.1"},
 		{"198.51.100.9, not-an-ip", "10.0.0.5"},
+		{"198.51.100.9, [198.51.100.7]", "10.0.0.5"},
+		{"198.51.100.9:65536", "10.0.0.5"},
+		{"[2001:db8::1]:99999", "10.0.0.5"},
+		{"198.51.100.9:0", "10.0.0.5"},
 		{"198.51.100.9,, 10.1.1.1", "198.51.100.9"},
 	} {
 		r := srv.Do(fromPeer("10.0.0.5:4000", "X-Forwarded-For", tc.xff))
@@ -400,7 +404,7 @@ func TestAnIPv6ForwardedHostKeepsItsBracketsAndPort(t *testing.T) {
 func TestAForwardedHostThatIsNotAHostAnswersTheHostHeader(t *testing.T) {
 	srv := located(t, rewriters)
 	for _, h := range []string{
-		"evil.example/path", "user@evil.example", "evil.example:99999", "evil.example:", "evil.example:80:80",
+		"evil.example/path", "user@evil.example", "evil.example:99999", "evil.example:", "evil.example:80:80", "evil.example:0",
 		"2001:db8::1", "[2001:db8::1", "[fe80::1%25eth0]", "[192.0.2.1]", "evil example", `evil.example\`, "",
 	} {
 		r := srv.Do(fromPeer("10.0.0.5:4000", "X-Forwarded-Host", h))

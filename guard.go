@@ -47,7 +47,8 @@ type GuardRequest struct {
 	// "/package.Service/Method".
 	Path string
 	// Header holds the request's headers, a name to its values, matched by Request.Header without
-	// regard to case. A name that is not an HTTP token, and a value with a CR, LF or NUL, make Check
+	// regard to case. A name that is not an HTTP token, and a value with a control character other
+	// than a tab (CR, LF, NUL and DEL among them, as an HTTP request refuses them), make Check
 	// return a 400 GuardError naming it, never a guess: drop such entries before (gRPC's binary
 	// "-bin" metadata and its ":authority", which modules/grpcbites gives as Host). Nil is no
 	// header.
@@ -289,6 +290,9 @@ func (a *App) guardError(err error, policy string) *GuardError {
 		return ge
 	}
 	ge.Status, ge.Message, ge.Code = se.Status, se.Message, se.code
+	if se.Status == 500 {
+		ge.Message = "" // InternalServerError's text is for the log, as on an HTTP route
+	}
 	if se.Status >= 500 {
 		a.log.Error("bites: guard error", "err", err, "status", se.Status, "policy", policy)
 	}
@@ -296,8 +300,9 @@ func (a *App) guardError(err error, policy string) *GuardError {
 }
 
 // guardHeaders writes h as the head's header lines, "name: value\r\n" each, the names in order so
-// the view reads the same for the same map. A name that is not a token, or a value with a CR, LF
-// or NUL, is refused: written as it is, it would forge a line of its own.
+// the view reads the same for the same map. A name that is not a token, or a value with a control
+// character other than a tab, is refused: a CR or LF written as it is would forge a line of its
+// own, and an HTTP request carries none of the others either.
 func guardHeaders(h Header) (string, error) {
 	if len(h) == 0 {
 		return "", nil
@@ -309,8 +314,8 @@ func guardHeaders(h Header) (string, error) {
 			return "", fmt.Errorf("the header name %q is not an HTTP token", name)
 		}
 		for _, v := range vs {
-			if strings.ContainsAny(v, "\r\n\x00") {
-				return "", fmt.Errorf("the header %s has a value with a CR, LF or NUL", name)
+			if hasControl(v) {
+				return "", fmt.Errorf("the header %s has a value with a control character: only a tab is allowed", name)
 			}
 			size += len(name) + len(v) + 4
 		}
@@ -329,4 +334,15 @@ func guardHeaders(h Header) (string, error) {
 	}
 	b.WriteString("\r\n")
 	return b.String(), nil
+}
+
+// hasControl reports whether v has a control character other than a tab, what a header value of
+// an HTTP request never carries (internal/h1).
+func hasControl(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c < 0x20 && c != '\t' || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }

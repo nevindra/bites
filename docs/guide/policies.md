@@ -55,7 +55,7 @@ func isAdmin(_ context.Context, u User) error {
 }
 ```
 
-- **"Signed in" is `bites.Authenticated[User]()`.** It allows a request when the Provider of `User` answers. When the Provider fails, it answers what the Provider answers (a 401 with the challenge). There is no function to write. The `User` the handler asks for is the one it checked.
+- **"Signed in" is `bites.Authenticated[User]()`.** It allows a request when the Provider of `User` answers. When the Provider fails, it answers what the Provider answers (a 401 with the challenge). There is no function to write. The `User` the handler asks for is the one it checked. `Authenticated` panics for an `Opt`, `Request`, a credential type or `struct{}`, which would let anyone through.
 - **Return `bites.Forbidden` for a caller who is known and not allowed.** A caller with no credential never reaches the policy: the Provider it asks for answers 401 first, with the challenge.
 - **Any other `StatusError` is answered as it is.** `bites.NotFound` hides that a route exists from a caller who may not know.
 - **A plain error is a 500, logged.** It means the policy could not decide, for example because the permission store is down. That is not the client's fault, so the client is not told it lacks a right it has.

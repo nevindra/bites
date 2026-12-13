@@ -154,7 +154,7 @@ func (p *proxyPolicy) trusts(addr netip.Addr) bool {
 //
 // From X-Forwarded-For, the default header, it is the rightmost address that is not a trusted
 // proxy: the list is read from the right, each line of a repeated header in turn (the last line
-// rightmost), a port written after an address is dropped, and an element that does not parse
+// rightmost), a port from 1 to 65535 written after an address is dropped, and an element that does not parse
 // (or is "unknown") stops the walk and answers the nearest trusted address to its right. When
 // every element is trusted it is the leftmost one. From any other header it is the one address
 // of its last line, and the peer when that does not parse.
@@ -422,7 +422,7 @@ func rightmost(v string) string {
 
 // validHost reports whether s is a URI authority with no userinfo: a host name or IPv4 address of
 // letters, digits, '-', '.' and '_', or an IPv6 address in brackets without a zone, then
-// optionally ':' and a port of 1 to 5 digits no larger than 65535. It allocates nothing.
+// optionally ':' and a port from 1 to 65535. It allocates nothing.
 func validHost(s string) bool {
 	host, port := s, ""
 	if strings.HasPrefix(s, "[") {
@@ -461,7 +461,7 @@ func validHost(s string) bool {
 	return true
 }
 
-// validPort reports whether s is a port number: 1 to 5 digits, at most 65535.
+// validPort reports whether s is a port number: 1 to 5 digits, from 1 to 65535.
 func validPort(s string) bool {
 	if !isPort(s) {
 		return false
@@ -470,7 +470,7 @@ func validPort(s string) bool {
 	for i := 0; i < len(s); i++ {
 		n = n*10 + int(s[i]-'0')
 	}
-	return n <= 65535
+	return n >= 1 && n <= 65535
 }
 
 // cleanPrefix checks a path prefix and drops its trailing slash: "" and "/" are "", and anything
@@ -595,29 +595,29 @@ func trimOWS(v string) string {
 }
 
 // parseForwardedAddr reads one element of a forwarding header: an address, an IPv4 address with
-// a port, or a bracketed IPv6 address with or without a port. A zone is dropped and a mapped
-// IPv4 address unmapped.
+// a port, or a bracketed IPv6 address with or without a port, a port from 1 to 65535. A zone is
+// dropped and a mapped IPv4 address unmapped.
 func parseForwardedAddr(s string) (netip.Addr, bool) {
-	host := s
+	host, bracketed := s, false
 	switch {
 	case strings.HasPrefix(s, "["):
 		j := strings.IndexByte(s, ']')
 		if j < 0 {
 			return netip.Addr{}, false
 		}
-		host = s[1:j]
-		if rest := s[j+1:]; rest != "" && (rest[0] != ':' || !isPort(rest[1:])) {
+		host, bracketed = s[1:j], true
+		if rest := s[j+1:]; rest != "" && (rest[0] != ':' || !validPort(rest[1:])) {
 			return netip.Addr{}, false
 		}
 	case strings.Count(s, ":") == 1:
 		var port string
 		host, port, _ = strings.Cut(s, ":")
-		if !isPort(port) {
+		if !validPort(port) {
 			return netip.Addr{}, false
 		}
 	}
 	a, err := netip.ParseAddr(host)
-	if err != nil {
+	if err != nil || bracketed && !a.Is6() {
 		return netip.Addr{}, false
 	}
 	if a.Zone() != "" {

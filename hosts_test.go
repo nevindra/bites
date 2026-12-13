@@ -77,7 +77,8 @@ func TestAWildcardMatchesOneOrMoreLabelsInFrontButNeverTheApex(t *testing.T) {
 			t.Errorf("Host %q: %d, want 200", h, s)
 		}
 	}
-	for _, h := range []string{"example.com", ".example.com", "aexample.com", "a.example.org"} {
+	for _, h := range []string{"example.com", ".example.com", "aexample.com", "a.example.org",
+		"..example.com", "a..example.com", "';.example.com", "a,b.example.com", "a=b.example.com"} {
 		if s := statusFor(c, h); s != 421 {
 			t.Errorf("Host %q: %d, want 421", h, s)
 		}

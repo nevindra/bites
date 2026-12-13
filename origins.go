@@ -1,12 +1,14 @@
 package bites
 
 import (
+	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 )
 
-// badOrigin says why s is not a full origin, or "" when it is.
+// badOrigin says why s is not a full origin, or "" when it is: http or https, then a host name
+// of letters, digits, '-', '_' and dots (or an IPv6 address in brackets), then an optional port.
+// It allocates nothing for a lower-case origin that is one, so a middleware asks it on a request.
 func badOrigin(s string) string {
 	rest, ok := strings.CutPrefix(strings.ToLower(s), "https://")
 	if !ok {
@@ -24,12 +26,48 @@ func badOrigin(s string) string {
 	case strings.ContainsAny(rest, "/?#@ \t"):
 		return "it must be scheme://host[:port], with no path, no trailing slash, no query and no user"
 	}
-	if i := strings.LastIndexByte(rest, ':'); i >= 0 && !strings.HasSuffix(rest, "]") {
-		if p, err := strconv.Atoi(rest[i+1:]); err != nil || p < 1 || p > 65535 || i == 0 {
-			return "the port is not a number from 1 to 65535"
+	var port string
+	hasPort := false
+	if rest[0] == '[' {
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return "the [ of an IPv6 address has no ]: write it as https://[::1]:8080"
+		}
+		if a, err := netip.ParseAddr(rest[1:end]); err != nil || !a.Is6() || a.Zone() != "" {
+			return "between [ and ] there must be an IPv6 address with no zone, such as https://[::1]"
+		}
+		if after := rest[end+1:]; after != "" {
+			if after[0] != ':' {
+				return "only :port may follow the ] of an IPv6 address"
+			}
+			port, hasPort = after[1:], true
+		}
+	} else {
+		host := rest
+		if i := strings.IndexByte(rest, ':'); i >= 0 {
+			host, port, hasPort = rest[:i], rest[i+1:], true
+		}
+		switch {
+		case strings.IndexByte(port, ':') >= 0:
+			return "it has more than one colon: write an IPv6 address in brackets, as https://[::1]:8080"
+		case host == "":
+			return "the host is missing"
+		}
+		for i := 0; i < len(host); i++ {
+			if c := host[i]; !hostLabelByte(c) && c != '.' {
+				return "the host has a character a host name never carries: write letters, digits, '-', '_' and dots (an internationalised name in its xn-- form)"
+			}
 		}
 	}
+	if hasPort && !validPort(port) {
+		return "the port is not a number from 1 to 65535"
+	}
 	return ""
+}
+
+// hostLabelByte reports whether c may be in a label of a host name.
+func hostLabelByte(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '_'
 }
 
 // checkCrossSiteSession refuses a route that changes state and reads a session whose cookie is

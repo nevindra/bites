@@ -35,7 +35,8 @@ import (
 //
 //	return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
 //
-// which answers 401 as Unauthorized does and is found as absent by whoever asks for the User.
+// which answers 401 as Unauthorized does and is found as absent by whoever asks for the User. When
+// that Provider asks for a credential, its 401 gets the challenge of an absent one.
 var ErrNoCredential = errors.New("bites: the request carries no credential")
 
 // BearerCredential is the token of an Authorization: Bearer header (RFC 6750), read by the
@@ -80,7 +81,7 @@ type BasicCredential struct {
 // ErrNoCredential (with WWW-Authenticate: APIKey realm="api", header="X-API-Key" for a header,
 // since RFC 9110 asks a 401 for a challenge and no scheme for API keys is registered); the header
 // twice, or a key with a space or a control character, is a 400. A key in the query is not read:
-// a query is written in access logs and browser histories. A key is looked up by the Provider,
+// a query is written in access logs and browser histories, and neither is one in the path. A key is looked up by the Provider,
 // best by a hash of it (SHA-256 of a long random key), so the stored keys are not secrets and
 // nothing compares a secret byte by byte. The tag is required: a field of this type with none is
 // refused.
@@ -358,6 +359,18 @@ func newCredentialError(se *StatusError) *credentialError {
 func (e *credentialError) Error() string   { return e.se.Error() }
 func (e *credentialError) Unwrap() []error { return e.errs }
 
+// restatedError is an error whose 401 the framework completed with a challenge or a code. The
+// answer is the completed *StatusError, found first; the error as it was returned stays in the
+// chain, so errors.Is still finds ErrNoCredential and whatever else it wraps.
+type restatedError struct{ errs [2]error }
+
+func restated(se *StatusError, cause error) error {
+	return &restatedError{errs: [2]error{se, cause}}
+}
+
+func (e *restatedError) Error() string   { return e.errs[1].Error() }
+func (e *restatedError) Unwrap() []error { return e.errs[:] }
+
 // absent is the 401 of a request that carries no credential of the kind, with the challenge when
 // there is one.
 func absent(detail, challenge string) error {
@@ -441,7 +454,9 @@ func (s *credSpec) absentError(a *App) error {
 
 // invalidated gives a 401 a Provider returned for a credential that was not good the challenge of
 // the credential it asked for, as RFC 9110 asks, unless the Provider gave one of its own, and the
-// code "unauthorized" unless the Provider gave a code of its own.
+// code "unauthorized" unless the Provider gave a code of its own. An error that wraps
+// ErrNoCredential gets the challenge of an absent credential, with no error="invalid_token"
+// (RFC 6750 3.1), and stays one that wraps it.
 func (s *credSpec) invalidated(a *App, err error) error {
 	se := findStatus(err)
 	if se == nil || se.Status != 401 {
@@ -452,14 +467,18 @@ func (s *credSpec) invalidated(a *App, err error) error {
 		out = out.WithCode(codeUnauthorized)
 	}
 	if !out.hasHeader("WWW-Authenticate") {
-		if _, inv, _ := s.challenge(a); inv != "" {
-			out = out.WithHeader("WWW-Authenticate", inv)
+		absentValue, value, _ := s.challenge(a)
+		if errors.Is(err, ErrNoCredential) {
+			value = absentValue
+		}
+		if value != "" {
+			out = out.WithHeader("WWW-Authenticate", value)
 		}
 	}
 	if out == se {
 		return err
 	}
-	return out
+	return restated(out, err)
 }
 
 // fill reads the credential from req into dst, a BearerCredential, a BasicCredential or an
@@ -559,10 +578,11 @@ func (r Request) uniqueHeader(name string) (string, int) {
 }
 
 // cutScheme returns what follows the auth scheme in an Authorization value, matched without
-// regard to case and followed by at least one space (RFC 9110 11.4).
+// regard to case and followed by at least one space (RFC 9110 11.4), or by nothing: the scheme
+// alone is a credential with no token, which is malformed and not absent.
 func cutScheme(v, scheme string) (string, bool) {
 	n := len(scheme)
-	if len(v) <= n || v[n] != ' ' || !foldEq(v[:n], scheme) {
+	if len(v) < n || !foldEq(v[:n], scheme) || (len(v) > n && v[n] != ' ') {
 		return "", false
 	}
 	return strings.TrimLeft(v[n:], " "), true

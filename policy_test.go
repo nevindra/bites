@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -714,5 +715,24 @@ func TestARouteURLNeedsTheGroupWildcardsInItsInputAndSaysSoWhenTheyAreNotThere(t
 	}()
 	if le == nil || !strings.Contains(le.Reason, "declare it with a path tag") {
 		t.Fatalf("%v", le)
+	}
+}
+
+type polSession struct{}
+
+func TestAnAnyOfWhoseFirstPolicyWritesNoChallengeStillCarriesThoseOfTheOthers(t *testing.T) {
+	app := newQuietApp()
+	app.Provide(func(context.Context, struct{}) (polSession, error) {
+		return polSession{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
+	})
+	app.Require(bites.AnyOf(bites.Authenticated[polSession](), bites.BearerToken(bites.NewSecret("t")), bites.APIKey("X-API-Key", bites.NewSecret("k")))).Get("/x", polPlain)
+	r := bitetest.New(t, app).Get("/x").Expect(401)
+	got := headerValues(r, "WWW-Authenticate")
+	want := []string{`Bearer realm="api"`, `APIKey realm="api", header="X-API-Key"`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("challenges %q, want %q", got, want)
+	}
+	if !strings.Contains(r.Text(), `"detail":"sign in first"`) {
+		t.Fatalf("the answer is the first policy's 401: %s", r.Text())
 	}
 }

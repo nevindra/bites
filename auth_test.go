@@ -94,9 +94,9 @@ func TestAnAnswerMadeForACredentialAProviderReadIsPrivateAndNoStoreAndOneThatRea
 func TestARequestWithNoBearerTokenIsA401WithTheChallenge(t *testing.T) {
 	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
 	for name, r := range map[string]bitetest.Request{
-		"no Authorization":       authReq(),
-		"another scheme":         authReq("Authorization", "Basic YWRhOnB3"),
-		"the scheme with no gap": authReq("Authorization", "Bearer"),
+		"no Authorization": authReq(),
+		"another scheme":   authReq("Authorization", "Basic YWRhOnB3"),
+		"a longer scheme":  authReq("Authorization", "Bearerish"),
 	} {
 		got := srv.Do(r)
 		if got.Status != 401 || got.Get("www-authenticate") != `Bearer realm="api"` || got.Get("content-type") != "application/problem+json" {
@@ -137,7 +137,7 @@ type apiClient struct{}
 
 func TestAMalformedBearerTokenIsA400WithInvalidRequest(t *testing.T) {
 	srv := start(t, authApp(func(app *bites.App) { app.Provide(userOfToken) }))
-	for _, v := range []string{"Bearer a b", "Bearer ab=cd", "Bearer =", "Bearer tok\"en"} {
+	for _, v := range []string{"Bearer", "bearer ", "Bearer a b", "Bearer ab=cd", "Bearer =", "Bearer tok\"en"} {
 		r := srv.Do(authReq("Authorization", v))
 		if r.Status != 400 || r.Get("www-authenticate") != `Bearer realm="api", error="invalid_request"` {
 			t.Errorf("%q: %d %v", v, r.Status, r.Header)
@@ -487,4 +487,36 @@ func TestAnAuthRealmAQuotedStringCannotCarryIsRefusedInNewNamingTheField(t *test
 	if !strings.HasPrefix(got, want) || !strings.Contains(got, "registered at auth_test.go:") {
 		t.Fatalf("recovered %q, want %q and the line", got, want)
 	}
+}
+
+func TestAProvidersErrNoCredentialOverAnOptionalCredentialStaysAbsentAndGetsTheChallengeOfNoCredential(t *testing.T) {
+	provide := func(_ context.Context, d struct {
+		T bites.Opt[bites.BearerCredential]
+	}) (Principal, error) {
+		return Principal{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
+	}
+	var guard bites.Guard
+	srv := start(t, func(app *bites.App) {
+		app.Provide(provide)
+		app.Public().Get("/me", whoami)
+		app.Public().Get("/maybe", maybeWho)
+		app.Require(bites.AnyOf(bites.Authenticated[Principal](), bites.APIKey("X-API-Key", bites.NewSecret("k")))).Get("/either", func(context.Context, struct{}) (string, error) { return "in", nil })
+		guard = app.Guard(bites.Authenticated[Principal]())
+	})
+	r := srv.Do(authReq()).Expect(401)
+	if got := r.Get("www-authenticate"); got != `Bearer realm="api"` {
+		t.Errorf("an absent credential has no error parameter (RFC 6750 3.1): %q", got)
+	}
+	srv.Get("/maybe").Expect(200)
+	srv.Do(bitetest.Request{Method: "GET", Target: "/either", Header: map[string][]string{"X-API-Key": {"k"}}}).Expect(200)
+	if err := guard.Check(context.Background(), bites.GuardRequest{}); !errors.Is(err, bites.ErrNoCredential) {
+		t.Errorf("the error no longer wraps ErrNoCredential: %v", err)
+	}
+}
+
+func TestABasicSchemeWithNothingAfterItIsA400AndNotAnAbsentCredential(t *testing.T) {
+	srv := start(t, authApp(func(app *bites.App) {
+		app.Provide(func(context.Context, bites.BasicCredential) (Principal, error) { return Principal{}, nil })
+	}))
+	srv.Do(authReq("Authorization", "Basic")).Expect(400)
 }

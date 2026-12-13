@@ -158,7 +158,7 @@ app.Provide(clientOfKey)
 type BearerCredential string
 ```
 
-BearerCredential is the token of an `Authorization: Bearer` header (RFC 6750). The scheme is matched without regard to case and the token must be a b64token. A request with no Authorization header, or one of another scheme, is a 401 that wraps `ErrNoCredential` with `WWW-Authenticate: Bearer realm="api"`; a malformed one (no token, a character a token cannot have, the header twice) is a 400 with `error="invalid_request"`. A 401 the Provider returns that carries no challenge gets `error="invalid_token"`; any other error it returns is a 500. The token is a substring of the request's own copy of the head; never log it.
+BearerCredential is the token of an `Authorization: Bearer` header (RFC 6750). The scheme is matched without regard to case and the token must be a b64token. A request with no Authorization header, or one of another scheme, is a 401 that wraps `ErrNoCredential` with `WWW-Authenticate: Bearer realm="api"`; a malformed one (no token, the scheme alone included, a character a token cannot have, the header twice) is a 400 with `error="invalid_request"`. A 401 the Provider returns that carries no challenge gets `error="invalid_token"`, or the plain challenge when the error wraps `ErrNoCredential`, which it keeps doing; any other error it returns is a 500. The token is a substring of the request's own copy of the head; never log it.
 
 ### `BasicCredential`
 
@@ -177,4 +177,4 @@ BasicCredential is the user-id and password of an `Authorization: Basic` header 
 type APIKeyCredential string
 ```
 
-APIKeyCredential is the value of the header or the cookie the tag of its field names, in a bundle: `Key bites.APIKeyCredential `header:"X-API-Key"``. A request without it, or with it empty, is a 401 that wraps `ErrNoCredential` (with `WWW-Authenticate: APIKey realm="api", header="X-API-Key"` for a header); the header twice, or a key with a space or a control character, is a 400. A key in the query is not read. Look the key up by a hash of it, so the stored keys are not secrets. The tag is required: a field of this type with none is refused.
+APIKeyCredential is the value of the header or the cookie the tag of its field names, in a bundle: `Key bites.APIKeyCredential `header:"X-API-Key"``. A request without it, or with it empty, is a 401 that wraps `ErrNoCredential` (with `WWW-Authenticate: APIKey realm="api", header="X-API-Key"` for a header); the header twice, or a key with a space or a control character, is a 400. A key in the query or the path is not read. Look the key up by a hash of it, so the stored keys are not secrets. The tag is required: a field of this type with none is refused.

@@ -175,6 +175,8 @@ func TestAGuardRefusesAHeaderThatWouldForgeALine(t *testing.T) {
 	for name, h := range map[string]bites.Header{
 		"a value with a line break":  {"x-note": {"a\r\nAuthorization: Bearer ada"}},
 		"a value with a NUL":         {"x-note": {"a\x00"}},
+		"a value with a control":     {"x-note": {"a\x01b"}},
+		"a value with a DEL":         {"x-note": {"a\x7fb"}},
 		"a name that is not a token": {"bad name": {"v"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -183,6 +185,15 @@ func TestAGuardRefusesAHeaderThatWouldForgeALine(t *testing.T) {
 				t.Fatalf("status %d, want 400", ge.Status)
 			}
 		})
+	}
+}
+
+func TestAGuardReadsAHeaderValueWithATab(t *testing.T) {
+	g := guardApp(t, bites.Options{}, bites.Authenticated[polUser]())
+	h := bearer("bob")
+	h["x-note"] = []string{"a\tb"}
+	if err := g.Check(context.Background(), bites.GuardRequest{Header: h}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -202,6 +213,12 @@ func TestAGuardResolvesAnErrorAsAnHTTPRouteWould(t *testing.T) {
 		ge := guardErr(t, guardApp(t, o, fail(errDown)).Check(context.Background(), bites.GuardRequest{}))
 		if ge.Status != 500 || ge.Message != "" || !errors.Is(ge, errDown) {
 			t.Fatalf("got %d %q", ge.Status, ge.Message)
+		}
+	})
+	t.Run("an InternalServerError's text is for the log and is not the Message", func(t *testing.T) {
+		ge := guardErr(t, guardApp(t, o, fail(bites.InternalServerError("table users_secret is gone"))).Check(context.Background(), bites.GuardRequest{}))
+		if ge.Status != 500 || ge.Message != "" || !strings.Contains(ge.Error(), "users_secret") {
+			t.Fatalf("got %d %q, Error %q", ge.Status, ge.Message, ge.Error())
 		}
 	})
 	t.Run("an error the app's ErrorMapper maps has the mapped status", func(t *testing.T) {

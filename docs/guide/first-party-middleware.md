@@ -99,7 +99,7 @@ A preflight that is not allowed gets the same 204 with none of the allow headers
 The constructor refuses what a browser would ignore. It panics with a [`RegistrationError`](../reference/app.md#registrationerror) for:
 
 - no origin.
-- an origin that is not a full origin: a path, a trailing slash, no scheme, `"null"`.
+- an origin that is not a full origin: a path, a trailing slash, no scheme, `"null"`, a character no host name carries, or a port outside 1 to 65535.
 - a `*` that is not the whole leftmost label, or a wildcard over fewer than two labels (`https://*.com`).
 - `"*"` beside other origins, a wildcard subdomain or `AllowOrigin`, or together with `Credentials`.
 - a method or header that is not an HTTP token.

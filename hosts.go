@@ -283,7 +283,7 @@ func (p *hostPolicy) allows(host []byte) bool {
 			}
 		case e.ip.IsValid():
 		case e.wild:
-			if len(name) > len(e.name) && foldEqBytes(name[len(name)-len(e.name):], e.name) {
+			if head := len(name) - len(e.name); head > 0 && foldEqBytes(name[head:], e.name) && hostLabels(name[:head]) {
 				return true
 			}
 		case len(name) == len(e.name) && foldEqBytes(name, e.name):
@@ -291,6 +291,27 @@ func (p *hostPolicy) allows(host []byte) bool {
 		}
 	}
 	return false
+}
+
+// hostLabels reports whether b is one or more non-empty labels of a host name, joined by dots:
+// what a wildcard entry stands for. A Host may carry other characters (h1 reads a URI authority),
+// and two dots in a row name no host.
+func hostLabels(b []byte) bool {
+	empty := true
+	for _, c := range b {
+		switch {
+		case c == '.':
+			if empty {
+				return false
+			}
+			empty = true
+		case hostLabelByte(c):
+			empty = false
+		default:
+			return false
+		}
+	}
+	return !empty
 }
 
 // splitHostPort splits a Host value into the host (without the brackets of an IPv6 address) and

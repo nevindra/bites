@@ -277,8 +277,8 @@ func readDeps(verb, noun string, dt, self reflect.Type, provider bool) ([]depFie
 			elem, isOpt = e, true
 		}
 		if len(sources) > 0 && elem == apiKeyType {
-			if len(sources) != 1 || sources[0] == "query" {
-				return nil, nil, refusalf("%s: the dependency %s is an APIKeyCredential read from a header or a cookie, `header:\"X-API-Key\"` or `cookie:\"sid\"`; a query is kept in logs and histories, so a key is not read from one", verb, f.Name)
+			if len(sources) != 1 || (sources[0] != "header" && sources[0] != "cookie") {
+				return nil, nil, refusalf("%s: the dependency %s is an APIKeyCredential read from a header or a cookie, `header:\"X-API-Key\"` or `cookie:\"sid\"`; a path or a query is kept in logs and histories, so a key is not read from one", verb, f.Name)
 			}
 			if len(rules) > 0 {
 				return nil, nil, refusalf("%s: the dependency %s is a credential, which the framework checks as it reads it: drop its %s tag", verb, f.Name, rules[0])

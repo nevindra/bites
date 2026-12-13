@@ -14,6 +14,7 @@ import (
 
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/router"
+	"github.com/nevindra/bites/internal/wire"
 )
 
 // Policies (ADR 0102). Every route states the policies that decide who may call it, or that
@@ -91,10 +92,16 @@ func Allow[D any](fn func(ctx context.Context, d D) error) Policy {
 //	signedIn := app.Require(bites.Authenticated[User]())
 //
 // The Provider of T runs before the policy, so the User the route's handler asks for is the one
-// that was checked. T is a provided type; a type nothing provides is refused when the app is
-// checked.
+// that was checked. T is one provided type; a type nothing provides is refused when the app is
+// checked. It panics when T is not a provided type, since such a policy would let through a
+// request with no good credential: an Opt (absent is not refused), Request, a credential type
+// (nothing verifies it) and an unnamed struct, struct{} and a bundle of several among them
+// (give Require one Authenticated for each type).
 func Authenticated[T any]() Policy {
 	where := callerWhere()
+	if why := notAuthenticated(reflect.TypeFor[T]()); why != "" {
+		panic(refusePolicy("Authenticated", where, "%s", why))
+	}
 	fn := func(context.Context, T) error { return nil }
 	def, err := newPolicy(fn, where)
 	if err != nil {
@@ -102,6 +109,30 @@ func Authenticated[T any]() Policy {
 	}
 	def.label = "bites.Authenticated[" + typeLabel(reflect.TypeFor[T]()) + "] (at " + where + ")"
 	return Policy{opt: policyOption(def), where: where}
+}
+
+// notAuthenticated says why Authenticated[T] cannot be made for t, or "" when it can. Each of
+// these is a dependency that no Provider has to answer well for, so a policy of it would allow a
+// caller who proved nothing (ADR 0102).
+func notAuthenticated(t reflect.Type) string {
+	const name = "name the type a Provider makes of the caller, as bites.Authenticated[User]()"
+	switch kind, elem, _, _ := wire.PresenceOf(t); {
+	case kind == wire.Optional && (elem == requestType || elem == bearerType || elem == basicType || elem == apiKeyType):
+		return notAuthenticated(elem)
+	case kind == wire.Optional:
+		return fmt.Sprintf("T is Opt[%s], which is absent, not refused, without a credential, so every request would pass: write bites.Authenticated[%s]()", typeLabel(elem), typeLabel(elem))
+	case kind != wire.None:
+		return fmt.Sprintf("T is %s, which no Provider makes: %s", typeLabel(t), name)
+	case t == requestType || (t.Kind() == reflect.Pointer && t.Elem() == requestType):
+		return "T is Request, the request view, which is always there, so every request would pass: " + name + ", or check the request in bites.Allow"
+	case t == bearerType || t == basicType || t == apiKeyType:
+		return fmt.Sprintf("T is %s, which is read from the request and verified by nobody, so any value would pass: %s, or compare a shared secret with bites.BearerToken or bites.APIKey", typeLabel(t), name)
+	case t.Kind() == reflect.Struct && t.Name() == "" && t.NumField() == 0:
+		return "T is struct {}, which needs nothing, so every request would pass: " + name + ", or use app.Public() if anyone may call the routes"
+	case t.Kind() == reflect.Struct && t.Name() == "":
+		return "T is an unnamed struct, which is a bundle and not a provided type: give Require one policy for each type, as app.Require(bites.Authenticated[User](), bites.Authenticated[Tenant]()), or write the check with bites.Allow"
+	}
+	return ""
 }
 
 // newPolicy checks what can be checked about fn without a route: that it exists and that its
@@ -342,10 +373,21 @@ func matchesAny(got [sha256.Size]byte, want [][sha256.Size]byte) bool {
 // error="invalid_token"; a malformed Authorization header is a 400. The API document states an
 // http bearer scheme on the route. To rotate a token without downtime, give the new one and the
 // old one, bites.BearerToken(next, previous), and drop the old one once the caller sends the new:
-// a request is allowed when its token equals any of them. It panics when a token is empty.
+// a request is allowed when its token equals any of them. It panics when a token is empty, or has
+// a character no Bearer token carries (a space, a quote, a trailing newline): no request could
+// match it. A Bearer token is letters, digits and -._~+/ with any number of = at the end.
 func BearerToken(token Secret, more ...Secret) Policy {
 	where := callerWhere()
 	want := hashSecrets("BearerToken", where, "token", token, more)
+	for i, s := range append([]Secret{token}, more...) {
+		if !isB64Token(s.Reveal()) {
+			which := ""
+			if i > 0 {
+				which = fmt.Sprintf(" (the %d of those given)", i+1)
+			}
+			panic(refusePolicy("BearerToken", where, "the token%s has a character a Bearer token cannot carry, so no request could match it: a token is letters, digits and -._~+/ with = at the end; look for a space, a quote or a trailing newline in the setting, or encode the secret with base64", which))
+		}
+	}
 	spec := &credSpec{kind: credBearer}
 	return newRequestPolicy("bites.BearerToken", where, spec.credential(), nil, func(f *provFrame, req Request) error {
 		v, n := req.uniqueHeader("Authorization")
@@ -475,25 +517,29 @@ func (n *anyOfNode) run(f *provFrame, k int) {
 	f.answer(withChallenges(first, challenges), n.def.alts[0].label)
 }
 
-// withChallenges gives the 401 err every challenge in challenges it does not carry already.
+// withChallenges gives the 401 err every challenge in challenges it does not carry already,
+// whatever the type of err: the framework's own, a Provider's wrapped one or a HasStatus.
 func withChallenges(err error, challenges []string) error {
-	ce, ok := err.(*credentialError)
-	if !ok {
+	se := findStatus(err)
+	if se == nil || se.Status != 401 {
 		return err
 	}
-	se := ce.se
+	out := se
 	for _, c := range challenges {
 		have := false
-		for _, h := range se.headers {
+		for _, h := range out.headers {
 			if foldEq(h.name, "WWW-Authenticate") && h.value == c {
 				have = true
 			}
 		}
 		if !have {
-			se = se.WithHeader("WWW-Authenticate", c)
+			out = out.WithHeader("WWW-Authenticate", c)
 		}
 	}
-	return newCredentialError(se)
+	if out == se {
+		return err
+	}
+	return restated(out, err)
 }
 
 // guardTail is the rest of a route that has no Input (Static, OpenAPI, ServeMetrics) once its

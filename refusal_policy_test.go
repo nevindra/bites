@@ -58,6 +58,12 @@ func needsB(context.Context, struct{ B PB }) (PA, error) { return PA{}, nil }
 func needsA(context.Context, struct{ A PA }) (PB, error) { return PB{}, nil }
 func selfA(context.Context, struct{ A PA }) (PA, error)  { return PA{}, nil }
 func intDeps(context.Context, int) (PA, error)           { return PA{}, nil }
+func pathKeyDep(context.Context, struct {
+	Key bites.APIKeyCredential `path:"key"`
+}) (PA, error) {
+	return PA{}, nil
+}
+
 func queryDep(context.Context, struct {
 	Tenant string `query:"tenant"`
 }) (PA, error) {
@@ -166,7 +172,9 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 		{"a Provider that asks for an API key with no tag", func(a *bites.App) { here(); a.Provide(untaggedKeyDep) },
 			"app: Provide[PA]: the dependency Key is an APIKeyCredential with no tag to say where the key is sent: write `header:\"X-API-Key\"` or `cookie:\"sid\"` on it", false},
 		{"a Provider that asks for an API key from the query", func(a *bites.App) { here(); a.Provide(queryKeyDep) },
-			"app: Provide[PA]: the dependency Key is an APIKeyCredential read from a header or a cookie, `header:\"X-API-Key\"` or `cookie:\"sid\"`; a query is kept in logs and histories, so a key is not read from one", false},
+			"app: Provide[PA]: the dependency Key is an APIKeyCredential read from a header or a cookie, `header:\"X-API-Key\"` or `cookie:\"sid\"`; a path or a query is kept in logs and histories, so a key is not read from one", false},
+		{"a Provider that asks for an API key from the path", func(a *bites.App) { here(); a.Provide(pathKeyDep) },
+			"app: Provide[PA]: the dependency Key is an APIKeyCredential read from a header or a cookie, `header:\"X-API-Key\"` or `cookie:\"sid\"`; a path or a query is kept in logs and histories, so a key is not read from one", false},
 		{"a Provider that asks for an API key in Authorization", func(a *bites.App) { here(); a.Provide(authKeyDep) },
 			"app: Provide[PA]: the dependency Key reads the header Authorization, whose value is not a bare key: ask for BearerCredential for a token in Authorization, or name a header of the key's own (X-API-Key)", false},
 		{"a Provider whose whole dependency is an API key", func(a *bites.App) { here(); a.Provide(wholeKeyDep) },
@@ -214,6 +222,30 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			"APIKey: the key (the 2 of those given) is empty, which would be a key anyone can send (an unset setting): give the Secret the application keeps outside its source", false},
 		{"BearerToken with an empty token is refused at construction", func(*bites.App) { here(); bites.BearerToken(bites.Secret{}) },
 			"BearerToken: the token is empty, which would be a token anyone can send (an unset setting): give the Secret the application keeps outside its source", false},
+		{"BearerToken with a token no header can carry is refused at construction", func(*bites.App) { here(); bites.BearerToken(bites.NewSecret("s3cret\n")) },
+			"BearerToken: the token has a character a Bearer token cannot carry, so no request could match it: a token is letters, digits and -._~+/ with = at the end; look for a space, a quote or a trailing newline in the setting, or encode the secret with base64", false},
+		{"BearerToken with such a second token is refused at construction", func(*bites.App) {
+			here()
+			bites.BearerToken(bites.NewSecret("new"), bites.NewSecret("the old one"))
+		},
+			"BearerToken: the token (the 2 of those given) has a character a Bearer token cannot carry, so no request could match it: a token is letters, digits and -._~+/ with = at the end; look for a space, a quote or a trailing newline in the setting, or encode the secret with base64", false},
+		{"Authenticated of an Opt is refused at construction", func(*bites.App) { here(); bites.Authenticated[bites.Opt[PA]]() },
+			"Authenticated: T is Opt[PA], which is absent, not refused, without a credential, so every request would pass: write bites.Authenticated[PA]()", false},
+		{"Authenticated of Request is refused at construction", func(*bites.App) { here(); bites.Authenticated[bites.Request]() },
+			"Authenticated: T is Request, the request view, which is always there, so every request would pass: name the type a Provider makes of the caller, as bites.Authenticated[User](), or check the request in bites.Allow", false},
+		{"Authenticated of a pointer to Request is refused at construction", func(*bites.App) { here(); bites.Authenticated[*bites.Request]() },
+			"Authenticated: T is Request, the request view, which is always there, so every request would pass: name the type a Provider makes of the caller, as bites.Authenticated[User](), or check the request in bites.Allow", false},
+		{"Authenticated of struct{} is refused at construction", func(*bites.App) { here(); bites.Authenticated[struct{}]() },
+			"Authenticated: T is struct {}, which needs nothing, so every request would pass: name the type a Provider makes of the caller, as bites.Authenticated[User](), or use app.Public() if anyone may call the routes", false},
+		{"Authenticated of a credential is refused at construction", func(*bites.App) { here(); bites.Authenticated[bites.BearerCredential]() },
+			"Authenticated: T is BearerCredential, which is read from the request and verified by nobody, so any value would pass: name the type a Provider makes of the caller, as bites.Authenticated[User](), or compare a shared secret with bites.BearerToken or bites.APIKey", false},
+		{"Authenticated of an Opt of a credential is refused as the credential is", func(*bites.App) { here(); bites.Authenticated[bites.Opt[bites.BasicCredential]]() },
+			"Authenticated: T is BasicCredential, which is read from the request and verified by nobody, so any value would pass: name the type a Provider makes of the caller, as bites.Authenticated[User](), or compare a shared secret with bites.BearerToken or bites.APIKey", false},
+		{"Authenticated of a bundle is refused at construction", func(*bites.App) {
+			here()
+			bites.Authenticated[struct{ U bites.Opt[PA] }]()
+		},
+			"Authenticated: T is an unnamed struct, which is a bundle and not a provided type: give Require one policy for each type, as app.Require(bites.Authenticated[User](), bites.Authenticated[Tenant]()), or write the check with bites.Allow", false},
 		{"SignedURL with a nil Signer is refused at construction", func(*bites.App) { here(); seal.SignedURL(nil) },
 			"SignedURL: the Signer has no key: make one with seal.NewSigner(key) and give it here", false},
 		{"SignedURL with a Signer that has no key is refused at construction", func(*bites.App) { here(); seal.SignedURL(&seal.Signer{}) },
