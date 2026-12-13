@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// Isolation is the isolation level of a transaction pg.Tx begins.
+// Isolation is the isolation level of a transaction pg.WithTx begins.
 type Isolation string
 
 // The isolation levels of Postgres. The zero Isolation is the database's default, read committed
@@ -22,7 +22,7 @@ const (
 	Serializable   Isolation = "serializable"
 )
 
-// TxOptions says what a transaction pg.Tx begins is. The zero TxOptions is a read-write
+// TxOptions says what a transaction pg.WithTx begins is. The zero TxOptions is a read-write
 // transaction at the database's default isolation, which is what most transactions are.
 type TxOptions struct {
 	// Isolation is the isolation level; the zero value is the database's default.
@@ -31,9 +31,24 @@ type TxOptions struct {
 	ReadOnly bool
 }
 
-// Tx runs fn in a transaction and commits it when fn returns nil:
+// Tx is a transaction in progress: what WithTx gives its function, and what Pool.Begin returns
+// (a pgx.Tx is one). It is a DB, so every declaration runs on it, pg/session's Store.On takes it
+// and a job is enqueued on it, and it is what pg/jobs' Job.Complete and Job.Fence take. A *Pool
+// and a *pgx.Conn have no Commit, so they are not one and do not compile there. Inside WithTx do
+// not call Commit or Rollback: WithTx does, and reports a function that did. Its zero value is nil,
+// which every function that takes a Tx refuses.
+type Tx interface {
+	DB
+	// Commit commits the transaction; call it only on a Tx you began with Pool.Begin.
+	Commit(ctx context.Context) error
+	// Rollback rolls the transaction back, and does nothing but return pgx.ErrTxClosed after it
+	// ended, so it is safe to defer; call it only on a Tx you began with Pool.Begin.
+	Rollback(ctx context.Context) error
+}
+
+// WithTx runs fn in a transaction and commits it when fn returns nil:
 //
-//	err := pg.Tx(ctx, h.db, pg.TxOptions{}, func(tx pg.DB) error {
+//	err := pg.WithTx(ctx, h.db, pg.TxOptions{}, func(tx pg.Tx) error {
 //		acct, err := lockAccount.One(ctx, tx, id) // SELECT ... FOR UPDATE
 //		if err != nil {
 //			return err
@@ -42,28 +57,28 @@ type TxOptions struct {
 //		return err
 //	})
 //
-// Every statement fn runs goes through tx. When db is already a transaction (a pg.Tx inside
-// another, or the transaction of pgtest.Begin), Tx makes a savepoint, so a failure of fn rolls
+// Every statement fn runs goes through tx. When db is already a transaction (the tx of an outer
+// WithTx, or the transaction of pgtest.Begin), WithTx makes a savepoint, so a failure of fn rolls
 // back fn's work alone. When fn returns an error or panics, the transaction is rolled back with a
 // context that is not cancelled (a client that left does not leave it open), and the error is
 // returned or the panic goes on. A commit that fails returns its error, translated as a
 // statement's: a deferred constraint is a *ConstraintError, a serialization failure ErrContention.
-// Tx never runs fn again: a contention is answered 503 with Retry-After, or run again by the
+// WithTx never runs fn again: a contention is answered 503 with Retry-After, or run again by the
 // caller that knows fn can be.
 //
 // Options other than the zero TxOptions on a db that is already a transaction are an error, since
 // a savepoint takes the transaction's own.
-func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) (err error) {
-	where := callerWhere() + " pg.Tx"
+func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (err error) {
+	where := callerWhere() + " pg.WithTx"
 	if db == nil {
-		return fmt.Errorf("pg: %s: the DB is nil: give the pool, or the transaction of pg.Tx", where)
+		return fmt.Errorf("pg: %s: the DB is nil: give the pool, or the tx of an outer pg.WithTx", where)
 	}
 	if fn == nil {
 		return fmt.Errorf("pg: %s: the function is nil: give the function whose statements run in the transaction", where)
 	}
-	if outer, nested := db.(pgx.Tx); nested {
+	if outer, nested := db.(Tx); nested {
 		if opts != (TxOptions{}) {
-			return fmt.Errorf("pg: %s: TxOptions %+v were given for a transaction inside a transaction, which is a savepoint and keeps the outer one's isolation and access: give pg.TxOptions{} here, and the options to the outer pg.Tx", where, opts)
+			return fmt.Errorf("pg: %s: TxOptions %+v were given for a transaction inside a transaction, which is a savepoint and keeps the outer one's isolation and access: give pg.TxOptions{} here, and the options to the outer pg.WithTx", where, opts)
 		}
 		return savepoint(ctx, outer, where, fn)
 	}
@@ -101,6 +116,9 @@ func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) (err e
 	}
 	if err := tx.Commit(ctx); err != nil {
 		rollback()
+		if errors.Is(err, pgx.ErrTxClosed) {
+			return endedByFn(where, err)
+		}
 		if errors.Is(err, pgx.ErrTxCommitRollback) {
 			return fmt.Errorf("pg: %s: the transaction was rolled back at commit, because a statement in it failed and fn returned nil: return the statement's error from fn: %w", where, err)
 		}
@@ -109,13 +127,18 @@ func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) (err e
 	return nil
 }
 
+// endedByFn is the error of a transaction that was no longer open when WithTx came to end it.
+func endedByFn(where string, err error) error {
+	return fmt.Errorf("pg: %s: the transaction was already ended when fn returned: fn must not call Commit or Rollback on tx, since WithTx commits when fn returns nil and rolls back when it returns an error: remove the call: %w", where, err)
+}
+
 var savepoints atomic.Uint64
 
 // savepoint runs fn inside a savepoint of the transaction outer, and gives fn outer itself, so the
 // statements of fn are the transaction's. pgx's own nested transaction is not used, because after
 // a RELEASE that fails it can no longer roll back to its savepoint, and the outer transaction
 // would stay aborted.
-func savepoint(ctx context.Context, outer pgx.Tx, where string, fn func(tx DB) error) error {
+func savepoint(ctx context.Context, outer Tx, where string, fn func(tx Tx) error) error {
 	name := "bites_pg_" + strconv.FormatUint(savepoints.Add(1), 10)
 	if _, err := outer.Exec(ctx, "SAVEPOINT "+name); err != nil {
 		return translate(err, where+": savepoint")
@@ -137,6 +160,9 @@ func savepoint(ctx context.Context, outer pgx.Tx, where string, fn func(tx DB) e
 	}
 	if _, err := outer.Exec(ctx, "RELEASE SAVEPOINT "+name); err != nil {
 		back()
+		if errors.Is(err, pgx.ErrTxClosed) {
+			return endedByFn(where, err)
+		}
 		var pe *pgconn.PgError
 		if errors.As(err, &pe) && pe.Code == "25P02" {
 			return fmt.Errorf("pg: %s: the savepoint was rolled back, because a statement in it failed and fn returned nil: return the statement's error from fn: %w", where, err)

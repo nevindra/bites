@@ -1135,7 +1135,7 @@ type orderedComponent struct {
 	checkErr error
 }
 
-func (c orderedComponent) Name() string { return c.name }
+func (c orderedComponent) ComponentName() string { return c.name }
 func (c orderedComponent) Migrate(context.Context, ...migrate.Set) error {
 	c.log.add(c.name + " migrate")
 	return nil
@@ -1157,7 +1157,7 @@ type checkedOnly struct {
 	err error
 }
 
-func (c checkedOnly) Name() string                { return "cache" }
+func (c checkedOnly) ComponentName() string       { return "cache" }
 func (c checkedOnly) Check(context.Context) error { c.log.add("cache check"); return c.err }
 
 func TestComponentsAreMigratedThenCheckedThenRunInTheOrderManageGaveThem(t *testing.T) {

@@ -26,7 +26,12 @@ const MinCompressSize
 const NoSameSite
 const NotOnApp
 const Strict
+embeds Checker Component
 embeds HasStatus error
+embeds MigrationSource Component
+embeds Migrator Component
+embeds Readier Component
+embeds Runner Component
 field Accepted.Body T
 field Accepted.Cookies []SetCookie
 field Accepted.ETag ETag
@@ -324,12 +329,11 @@ func UnsupportedMediaType(format string, args ...any) *StatusError
 func Use(mw ...Middleware) RouteOption
 func UseEach(build func(r RouteInfo) (Middleware, error)) RouteOption
 func WeakETagOf(version string) ETag
-func WithMembers[T any](e *StatusError, members T) *StatusError
 func Wrap(inner Middleware, fn func(ctx context.Context, req Request, next Next) (Response, error)) Middleware
 method App.Check func() error
 method App.Guard func(p Policy, more ...Policy) Guard
 method App.ListenAndServe func(ctx context.Context, addr string, opts ...ListenOption) error
-method App.Manage func(components ...any)
+method App.Manage func(components ...Component)
 method App.OpenAPIDocument func() ([]byte, error)
 method App.Provide func[T, D any](fn func(ctx context.Context, d D) (T, error))
 method App.Public func() *Router
@@ -347,6 +351,7 @@ method Checker.Check func(ctx context.Context) error
 method Clock.AfterFunc func(d time.Duration, f func()) Timer
 method Clock.Now func() time.Time
 method CloseError.Error func() string
+method Component.ComponentName func() string
 method Date.AddDays func(n int) (Date, error)
 method Date.After func(u Date) bool
 method Date.AppendText func(b []byte) []byte
@@ -490,6 +495,7 @@ method Secret.MarshalText func() ([]byte, error)
 method Secret.Reveal func() string
 method Secret.String func() string
 method Secret.UnmarshalText func(text []byte) error
+method Service.ComponentName func() string
 method Socket.Close func(status uint16, reason string) error
 method Socket.CloseAt func(t time.Time, status uint16, reason string) error
 method Socket.Context func() context.Context
@@ -502,6 +508,7 @@ method StatusError.Error func() string
 method StatusError.Member func(name string) (any, bool)
 method StatusError.WithCode func(code string) *StatusError
 method StatusError.WithHeader func(name, value string) *StatusError
+method StatusError.WithMembers func[T any](members T) *StatusError
 method ULID.AppendText func(b []byte) []byte
 method ULID.Compare func(v ULID) int
 method ULID.IsZero func() bool
@@ -525,6 +532,7 @@ type Clock interface
 type CloseCause = engine.WSCause
 type CloseError struct
 type CloseInfo = engine.WSCloseInfo
+type Component interface
 type Compression struct
 type Created[T any] struct
 type Date struct

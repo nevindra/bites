@@ -83,7 +83,7 @@ func TestDeclarationsThatCannotWorkPanicNamingTheLineAndTheFix(t *testing.T) {
 	}{
 		{"empty SQL", func() { NewQuery[User](" ") }, []string{"sqltext_test.go:", "the SQL is empty"}},
 		{"an open literal", func() { NewStatement(`UPDATE t SET a = 'x`) }, []string{"sqlite.NewStatement", "is never closed"}},
-		{"a row lock", func() { NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = $1 FOR UPDATE`) }, []string{"sqltext_test.go:", "takes a row lock (FOR UPDATE), which SQLite does not have", "inside sqlite.Tx"}},
+		{"a row lock", func() { NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = $1 FOR UPDATE`) }, []string{"sqltext_test.go:", "takes a row lock (FOR UPDATE), which SQLite does not have", "inside sqlite.WithTx"}},
 		{"a ? placeholder", func() { NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = ?`) }, []string{"the placeholder ?", "write $1, $2"}},
 		{"a second statement", func() { NewStatement(`DELETE FROM a; DELETE FROM b`) }, []string{"a second statement"}},
 		{"a pointer", func() { NewQuery[*User](`SELECT 1`) }, []string{"*sqlite.User is a pointer", "bites.Opt"}},

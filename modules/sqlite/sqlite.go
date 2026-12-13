@@ -26,7 +26,7 @@
 //
 // What differs from modules/pg is said on the name it touches, and is a refusal where it can be:
 //
-//   - SQLite has no row lock: FOR UPDATE is refused when declared, and a write is made in sqlite.Tx,
+//   - SQLite has no row lock: FOR UPDATE is refused when declared, and a write is made in sqlite.WithTx,
 //     which holds the database's one write lock from its BEGIN.
 //   - A time is stored as text, in UTC, to the millisecond (2026-12-06T03:11:12.123Z), the form
 //     strftime('%Y-%m-%dT%H:%M:%fZ','now') writes, so a time column is TEXT and sorts as time.
@@ -60,7 +60,7 @@ import (
 // signatures, so the module is a layer over the driver the application runs and nothing is
 // converted back from it. A handler's struct holds a DB (ADR 0014), so a test gives it the
 // transaction of sqlitetest.Begin and production the pool. A DB that is a *sql.Tx is a
-// transaction to sqlite: sqlite.Tx makes a savepoint in it.
+// transaction to sqlite: sqlite.WithTx makes a savepoint in it.
 type DB interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
@@ -238,14 +238,14 @@ func translate(err error, where, verb string) error {
 	case codeUnique, codePrimaryKey:
 		e.Kind = KindUnique
 		e.Table, e.Columns = failedColumns(msg)
-		e.st = bites.WithMembers(bites.Conflict("a record with these values already exists"), Violation{e.Constraint, e.Columns})
+		e.st = bites.Conflict("a record with these values already exists").WithMembers(Violation{e.Constraint, e.Columns})
 	case codeForeignKey:
 		if verb == "DELETE" {
 			e.Kind = KindReferenced
-			e.st = bites.WithMembers(bites.Conflict("other records still refer to this one"), Violation{e.Constraint, e.Columns})
+			e.st = bites.Conflict("other records still refer to this one").WithMembers(Violation{e.Constraint, e.Columns})
 		} else {
 			e.Kind = KindForeignKey
-			e.st = bites.WithMembers(bites.UnprocessableEntity("refers to a record that does not exist"), Violation{e.Constraint, e.Columns})
+			e.st = bites.UnprocessableEntity("refers to a record that does not exist").WithMembers(Violation{e.Constraint, e.Columns})
 		}
 	case codeNotNull:
 		e.Kind = KindNotNull

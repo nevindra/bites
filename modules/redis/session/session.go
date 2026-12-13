@@ -1,4 +1,4 @@
-// Package session is a session.OwnerSessionStore over Redis or Valkey: an application that runs
+// Package session is a session.SessionStore over Redis or Valkey: an application that runs
 // Redis keeps its sessions there, and ends every session of a User with Sessions.RevokeOwner,
 // without writing a store of its own (ADR 0093, ADR 0056).
 //
@@ -59,7 +59,7 @@ const batch = 500
 const touchTries = 3
 
 var (
-	_ session.OwnerSessionStore = (*Store)(nil)
+	_ session.SessionStore = (*Store)(nil)
 )
 
 // Options are the settings of NewWith. The zero Options is New's: the default prefix.
@@ -71,7 +71,7 @@ type Options struct {
 	Prefix string
 }
 
-// Store implements session.OwnerSessionStore over Redis or Valkey. Make one with New; the zero value
+// Store implements session.SessionStore over Redis or Valkey. Make one with New; the zero value
 // is not usable. It is safe for concurrent use, and any number of instances may share a Redis.
 type Store struct {
 	client redis.UniversalClient
@@ -196,7 +196,7 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 
 // Name is what the log and the errors of a failed start call the Store by: "redissession/<prefix>"
 // ("redissession/bites:session" by default).
-func (s *Store) Name() string { return "redissession/" + s.opt.Prefix }
+func (s *Store) ComponentName() string { return "redissession/" + s.opt.Prefix }
 
 // Check pings Redis. It is the Store's check at start, run by app.Manage before the app accepts
 // connections: an unreachable server, or a wrong password, stops the start naming the Store, and
@@ -252,17 +252,11 @@ func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
 	return []byte(d), true, nil
 }
 
-// Save keeps data for id until expires with no owner, replacing what id had, owner included. The
-// framework calls SaveOwned, not Save, for a session type that states an owner.
-func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
-	return s.SaveOwned(ctx, id, "", data, expires)
-}
-
-// SaveOwned is Save that also records owner for id, replacing the owner id had. An empty owner is
-// kept as an empty owner: the session is kept and DeleteOwner never finds it. It is one script, and
-// the key is given a TTL of expires minus bites.Now(ctx) so Redis deletes the session when it ends;
-// an expires that is not after now keeps nothing and deletes what id had.
-func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
+// Save keeps data for id until expires under owner, replacing what id had, owner included. An
+// empty owner is kept as an empty owner: the session is kept and DeleteOwner never finds it. It is
+// one script, and the key is given a TTL of expires minus bites.Now(ctx) so Redis deletes the
+// session when it ends; an expires that is not after now keeps nothing and deletes what id had.
+func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
 	now := bites.Now(ctx)
 	h, oh := hash(id), ""
 	ownerKey := s.idKey(h)
@@ -278,12 +272,12 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 	return nil
 }
 
-// Renew keeps data for id until expires under owner, as SaveOwned does, only when old holds a
+// Renew keeps data for id until expires under owner, as Save does, only when old holds a
 // session that has not expired on bites.Now(ctx), and says whether it did; it leaves old as it was.
 // It is one script, which Redis runs without running another, so the framework's Set from a loaded
 // session needs no Load of the old id after the save: a DeleteOwner or Delete of old before it is
-// seen and nothing is written, and one after it finds id in the owner's set. It is what makes the
-// Store a session.RenewSessionStore.
+// seen and nothing is written, and one after it finds id in the owner's set. It is the one atomic
+// step session.SessionStore asks for.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
 	now := bites.Now(ctx)
 	h, oh := hash(id), ""

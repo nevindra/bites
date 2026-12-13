@@ -41,7 +41,7 @@ CREATE TABLE users (
 
 | `pg` | `sqlite` | Why |
 |---|---|---|
-| `SELECT ... FOR UPDATE` in `pg.Tx` | refused when declared; read and write inside `sqlite.Tx` | SQLite has no row lock; its transaction holds the database's one write lock from `BEGIN IMMEDIATE` |
+| `SELECT ... FOR UPDATE` in `pg.WithTx` | refused when declared; read and write inside `sqlite.WithTx` | SQLite has no row lock; its transaction holds the database's one write lock from `BEGIN IMMEDIATE` |
 | `= ANY($1)` in `NewKeyed` | `IN (SELECT value FROM json_each($1))`, refused when missing | SQLite has no array; the keys are bound as one JSON array |
 | `timestamptz` | `TEXT` holding `2026-12-06T03:11:12.123Z` | `STRICT` has no date type; UTC text to the millisecond sorts as time |
 | `uuid` | `TEXT` holding the uuid's text | SQLite has no uuid type |
@@ -106,7 +106,7 @@ type DB interface {
 }
 ```
 
-DB is where a statement runs: a [`*sqlite.Pool`](#sqlitepool), a `*sql.Tx` or a `*sql.Conn` of it, with `database/sql`'s own signatures. A handler's struct holds one, so a test gives it the transaction of [`sqlitetest.Begin`](#sqlitetestbegin). A DB that is a `*sql.Tx` is a transaction to `sqlite`: [`sqlite.Tx`](#sqlitetx) makes a savepoint in it.
+DB is where a statement runs: a [`*sqlite.Pool`](#sqlitepool), a [`sqlite.Tx`](#sqlitetx) (every `*sql.Tx` is one) or a `*sql.Conn` of it, with `database/sql`'s own signatures. A handler's struct holds one, so a test gives it the transaction of [`sqlitetest.Begin`](#sqlitetestbegin). A DB that is a `sqlite.Tx` is a transaction to `sqlite`: [`sqlite.WithTx`](#sqlitewithtx) makes a savepoint in it.
 
 ### `sqlite.NewQuery`
 
@@ -125,7 +125,7 @@ It panics, naming the file and line, for:
 | a placeholder SQLite reads that is not `$n`: `?`, `?1`, `:name`, `@name`, `$name` | `the placeholder ? (write $1, $2 ..., as in modules/pg ...)` |
 | a Postgres cast | `a Postgres cast ::text, which SQLite does not have (write CAST(x AS TEXT) ...)` |
 | a second statement after a `;` | `a second statement after the ; (one declaration is one statement ...)` |
-| a row lock (`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`) | `the SQL takes a row lock (FOR UPDATE), which SQLite does not have: a transaction of sqlite.Tx holds the database's write lock from its BEGIN, so read the row and write it inside sqlite.Tx` |
+| a row lock (`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`) | `the SQL takes a row lock (FOR UPDATE), which SQLite does not have: a transaction of sqlite.WithTx holds the database's write lock from its BEGIN, so read the row and write it inside sqlite.WithTx` |
 | a `T` that is a pointer, an interface, a func or a channel | `is a pointer: give the type itself` |
 | a `T` that is one `bites.Opt` | `is one optional value: ... reads it into a struct with one bites.Opt field, or selects coalesce(...)` |
 | a struct with no exported field | `has no exported field` |
@@ -187,7 +187,7 @@ Exec runs the statement and returns the number of rows it changed. No row change
 func (s *Statement) ExecOne(ctx context.Context, db DB, args ...any) error
 ```
 
-ExecOne runs a statement that must change exactly one row, a `DELETE` or an `UPDATE` by its key. No row changed is `ErrNotFound` wrapped with the declaration (a 404 from a handler). More than one row changed is an error naming the declaration and the count (`changed 2 rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key ...`), and the rows stay changed: inside [`sqlite.Tx`](#sqlitetx) the error rolls the change back, outside one it cannot.
+ExecOne runs a statement that must change exactly one row, a `DELETE` or an `UPDATE` by its key. No row changed is `ErrNotFound` wrapped with the declaration (a 404 from a handler). More than one row changed is an error naming the declaration and the count (`changed 2 rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key ...`), and the rows stay changed: inside [`sqlite.WithTx`](#sqlitewithtx) the error rolls the change back, outside one it cannot.
 
 ### `sqlite.NewTable`
 
@@ -233,10 +233,10 @@ Insert writes `v` as a new row, `INSERT INTO "users" ("email", ...) VALUES ($1, 
 func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error)
 ```
 
-Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, sets each `updated` field to SQLite's clock, and returns the row as stored. A `default` field that is zero is left out. No row of that key is an error that `errors.Is(err, sqlite.ErrNotFound)`. A `T` whose fields are all key, `updated`, or `default` and zero has nothing to write and is an error. **Update writes every column but the key: the last write wins on all of them.** A change that depends on what the row holds reads it and writes it in one [`sqlite.Tx`](#sqlitetx), whose `BEGIN IMMEDIATE` keeps every other writer out until it ends:
+Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, sets each `updated` field to SQLite's clock, and returns the row as stored. A `default` field that is zero is left out. No row of that key is an error that `errors.Is(err, sqlite.ErrNotFound)`. A `T` whose fields are all key, `updated`, or `default` and zero has nothing to write and is an error. **Update writes every column but the key: the last write wins on all of them.** A change that depends on what the row holds reads it and writes it in one [`sqlite.WithTx`](#sqlitewithtx), whose `BEGIN IMMEDIATE` keeps every other writer out until it ends:
 
 ```go
-err := sqlite.Tx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+err := sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 	acct, err := findAccount.One(ctx, tx, id)
 	if err != nil {
 		return err
@@ -260,14 +260,28 @@ Delete removes the row whose key is `key`, `DELETE FROM "users" WHERE "id" = $1`
 ### `sqlite.Tx`
 
 ```go
-func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) error
+type Tx interface {
+	DB
+	Commit() error
+	Rollback() error
+}
 ```
 
-Tx runs fn in a transaction, committed when fn returns nil. When fn returns an error, Tx rolls back and returns that error as it is; when fn panics, Tx rolls back and the panic goes on. A commit that fails returns its error, translated as a statement's (a deferred foreign key is a `ConstraintError`).
+Tx is a transaction in progress: what [`WithTx`](#sqlitewithtx) gives its function, and what `Pool.BeginTx` returns, since a `*sql.Tx` is one, as is one wrapped by [`Observe`](#sqliteobserve). It is a [`DB`](#sqlitedb), so every declaration runs on it. [`jobs.Job.Complete` and `Job.Fence`](./sqlitejobs.md) take it. A `*sqlite.Pool` and a `*sql.Conn` have no `Commit`, so they are not one and do not compile there. Its zero value is nil, which every function that takes a Tx refuses.
+
+Inside `WithTx` do not call `Commit` or `Rollback`: `WithTx` does, and returns an error for a function that did. Call them only on a Tx you began with `Pool.BeginTx`.
+
+### `sqlite.WithTx`
+
+```go
+func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) error
+```
+
+WithTx runs fn in a transaction, committed when fn returns nil. When fn returns an error, WithTx rolls back and returns that error as it is; when fn panics, WithTx rolls back and the panic goes on. A commit that fails returns its error, translated as a statement's (a deferred foreign key is a `ConstraintError`). A fn that called `Commit` or `Rollback` is an error saying to remove the call.
 
 - **A read-write transaction begins `IMMEDIATE`**: it takes the database's one write lock at `BEGIN`, waiting up to `Options.BusyTimeout` (**5 seconds** by default) for another writer. What fn reads is then not changed by another connection before fn writes, which is what a row lock is for in `pg`, and the transaction never fails halfway for a lock: two deferred transactions that read and then write make the second fail with `SQLITE_BUSY`, measured in the probe.
-- **A lock not had in time** is [`ErrContention`](#sqliteerrcontention), a 503 with `Retry-After: 1`, before fn runs. Tx never runs fn again.
-- **When db is already a `*sql.Tx`** (a `sqlite.Tx` inside another, the transaction of `sqlitetest.Begin`), Tx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone. Options other than `TxOptions{}` there are an error.
+- **A lock not had in time** is [`ErrContention`](#sqliteerrcontention), a 503 with `Retry-After: 1`, before fn runs. WithTx never runs fn again.
+- **When db is already a `sqlite.Tx`** (the tx of an outer `WithTx`, the transaction of `sqlitetest.Begin`), WithTx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone. Options other than `TxOptions{}` there are an error.
 
 `db` is a `*sqlite.Pool`, a `*sql.Conn` of it, a `*sql.Tx`, or one of them wrapped by [`Observe`](#sqliteobserve); another DB is an error saying which to give. A nil DB or fn is an error.
 
@@ -676,13 +690,21 @@ Pool is the database of an application: a [`DB`](#sqlitedb) and a Component. Giv
 
 SQLite is a file on one machine: one instance of the application serves it, and a second instance on a network file system corrupts it. An application that grows to several instances moves to [`pg`](./pg.md).
 
+### `sqlite.Pool.ComponentName`
+
+```go
+func (p *Pool) ComponentName() string
+```
+
+ComponentName is `"sqlite"`, or `"sqlite "` and the name of its [Database](#sqlitedatabase) for a second pool; it makes the Pool a [`Component`](./app.md#component).
+
 ### `sqlite.Pool.BeginTx`
 
 ```go
 func (p *Pool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 ```
 
-BeginTx begins a transaction on a connection of the pool: `IMMEDIATE`, or with `opts.ReadOnly` a deferred one under `PRAGMA query_only` (see [`TxOptions`](#sqlitetxoptions)). `opts.Isolation` is ignored, since SQLite's transactions are serializable. [`sqlite.Tx`](#sqlitetx) calls it, and is what an application calls.
+BeginTx begins a transaction on a connection of the pool: `IMMEDIATE`, or with `opts.ReadOnly` a deferred one under `PRAGMA query_only` (see [`TxOptions`](#sqlitetxoptions)). `opts.Isolation` is ignored, since SQLite's transactions are serializable. [`sqlite.WithTx`](#sqlitewithtx) calls it, and is what an application calls.
 
 ### `sqlite.Pool.Check`
 
@@ -790,13 +812,13 @@ func (s *Secondary) Close() error
 
 Close is [`Pool.Close`](#sqlitepoolclose) of the pool, called after the drain.
 
-### `sqlite.Secondary.Name`
+### `sqlite.Secondary.ComponentName`
 
 ```go
-func (s *Secondary) Name() string
+func (s *Secondary) ComponentName() string
 ```
 
-Name is how the log and the errors of the app call the Component: `"sqlite analytics"` for the database named `analytics`.
+ComponentName is how the log and the errors of the app call the Component: `"sqlite analytics"` for the database named `analytics`.
 
 ### `sqlite.Pool.Close`
 
@@ -883,7 +905,7 @@ Event is one statement that ran, as an Observer sees it. `Where` is the declarat
 type Observer func(ctx context.Context, e Event)
 ```
 
-Observer is told of each statement after it ran, on the goroutine that ran it, with the context the statement was given. It must be quick, safe for concurrent use, and must not run statements through the DB it observes. `BEGIN`, `COMMIT`, `ROLLBACK` and the savepoints of `sqlite.Tx` are not told of, so the count of statements is the count the code wrote.
+Observer is told of each statement after it ran, on the goroutine that ran it, with the context the statement was given. It must be quick, safe for concurrent use, and must not run statements through the DB it observes. `BEGIN`, `COMMIT`, `ROLLBACK` and the savepoints of `sqlite.WithTx` are not told of, so the count of statements is the count the code wrote.
 
 ### `sqlite.Observe`
 
@@ -897,7 +919,7 @@ Observe returns a DB that runs every statement on `db` and tells `fn` of each af
 db := sqlite.Observe(pool, func(ctx context.Context, e sqlite.Event) { metrics.Observe(e.Where, e.Duration) })
 ```
 
-A transaction `sqlite.Tx` begins on the result, and the savepoints in it, are observed too, and the result is a transaction to `sqlite.Tx` exactly when `db` is one. A query is reported when its rows are returned, with `Rows` -1; the pool's `Options.Observers` count them. Observe adds no allocation to a statement (measured 0). The pool `Open` makes already reports to its `Options.Observers` and its log, so wrapping that pool for the same purpose reports each statement twice. It panics, naming the line, for a nil `db` or `fn`.
+A transaction `sqlite.WithTx` begins on the result, and the savepoints in it, are observed too, and the result is a transaction to `sqlite.WithTx` exactly when `db` is one. A query is reported when its rows are returned, with `Rows` -1; the pool's `Options.Observers` count them. Observe adds no allocation to a statement (measured 0). The pool `Open` makes already reports to its `Options.Observers` and its log, so wrapping that pool for the same purpose reports each statement twice. It panics, naming the line, for a nil `db` or `fn`.
 
 ### `sqlite.Seed`
 
@@ -988,7 +1010,7 @@ Migrate runs the migration sets on db and fails the test with the error of the o
 func Begin(t testing.TB, db sqlite.DB) sqlite.DB
 ```
 
-Begin begins a transaction on the pool db and rolls it back when the test ends, so what the test writes is never kept. The code under test gets it as its `sqlite.DB`; its `sqlite.Tx` makes a savepoint. **The transaction is `IMMEDIATE` and holds the database's one write lock until the test ends**: a write through the pool beside it, or a second `Begin`, waits for the lock and fails after the busy timeout (1 second for the pool of `Open`) with `sqlite.ErrContention`. So code under test is given the transaction, never the pool beside it; a test that needs several writers opens a database of its own. Unlike Postgres, a statement that fails does not abort the transaction. A db that cannot begin fails the test.
+Begin begins a transaction on the pool db and rolls it back when the test ends, so what the test writes is never kept. The code under test gets it as its `sqlite.DB`; its `sqlite.WithTx` makes a savepoint. **The transaction is `IMMEDIATE` and holds the database's one write lock until the test ends**: a write through the pool beside it, or a second `Begin`, waits for the lock and fails after the busy timeout (1 second for the pool of `Open`) with `sqlite.ErrContention`. So code under test is given the transaction, never the pool beside it; a test that needs several writers opens a database of its own. Unlike Postgres, a statement that fails does not abort the transaction. A db that cannot begin fails the test.
 
 ### `sqlitetest.Check`
 
@@ -1044,7 +1066,7 @@ sqlitetest.Statements: 11 statements ran, want 2
 	10 x users.go:12 sqlite.NewQuery[app.User] (4.8ms in all)
 ```
 
-It is the guard against a list that asks the database once for each row it shows. The count is of statements through the DB `fn` was given, including those of a transaction begun on it; the savepoints `sqlite.Tx` makes are not counted, and a statement run through another DB is not. `fn` may run requests concurrently.
+It is the guard against a list that asks the database once for each row it shows. The count is of statements through the DB `fn` was given, including those of a transaction begun on it; the savepoints `sqlite.WithTx` makes are not counted, and a statement run through another DB is not. `fn` may run requests concurrently.
 
 ### `sqlitetest.CheckSeed`
 

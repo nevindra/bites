@@ -4,6 +4,8 @@
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
+Read again for the working-tree change of 2026-12-13 that types the handler's transaction: `Job.Fence` and `Job.Complete` take a `sqlite.Tx` where they took a `*sql.Tx`, and every `*sql.Tx` is one. The statements they run and the claim they check did not change, so the model is unchanged.
+
 Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `jobs.go` gained `qPauseOf`, `qPause` became an upsert run after it, and `qCounts` reads `OldestDue`; the claim, the heartbeat, the rescue, the writes that end an attempt and `Cancel` did not change, so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06: in `jobs.go` only `qPause` (it returns whether it paused) and `qCounts` (the due jobs) changed, neither of which the model reads, so the model is unchanged. The times stay on the Queue's clock: sqlite/jobs runs on one file of one machine, whose processes share its clock.
@@ -15,7 +17,7 @@ Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.
 ## The protocol, read from the code
 
 - **One write lock.** SQLite has no row lock. Every read-write transaction of the pool begins `IMMEDIATE` and holds the database's one write lock from `BEGIN` to its end (`modules/sqlite` `Pool.BeginTx`, `sqlite.Tx`; the DSN's `_txlock=immediate` in `Open`). A write of another connection waits for it, up to the pool's busy timeout, and then reads the newest committed row. A read never waits (WAL).
-- **Claim** (`Queue.claim`): `qDue` reads, outside the lock, whether a job is due; `sqlite.Tx` then runs `qClaim`, which counts the attempt and writes a new claim token and a lease, and commits. Nothing writes between its `BEGIN` and `COMMIT`.
+- **Claim** (`Queue.claim`): `qDue` reads, outside the lock, whether a job is due; `sqlite.WithTx` then runs `qClaim`, which counts the attempt and writes a new claim token and a lease, and commits. Nothing writes between its `BEGIN` and `COMMIT`.
 - **Heartbeat** (`runner.beat`): `qHeartbeat` extends the lease of each running row that still carries its claim, on the Worker's connection, so it waits for any open transaction, the run's own included.
 - **Rescue** (`Queue.rescue`): `qExpired` reads whether a lease ran out, then `qRescue` makes each such running job available, or failed on its last attempt. It waits for the lock; it does not pass over a held row as pg/jobs' `SKIP LOCKED` does.
 - **Fence** (`Job.Fence`): `qFence`, a write that changes nothing, `WHERE id AND claim AND state = 'running'`, in the handler's transaction; no row is `ErrLost`, and the transaction stays open, holding the lock, until the handler rolls it back.

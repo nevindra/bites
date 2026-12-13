@@ -256,7 +256,7 @@ type memStore struct {
 	expires map[string]time.Time
 	deleted []string
 	touched []string          // ids Touch extended
-	owners  map[string]string // id to owner, for SaveOwned
+	owners  map[string]string // id to owner
 	calls   []string          // the methods called, in order
 }
 
@@ -270,14 +270,6 @@ func (m *memStore) Load(_ context.Context, id string) ([]byte, bool, error) {
 	m.calls = append(m.calls, "Load")
 	d, ok := m.data[id]
 	return d, ok, nil
-}
-
-func (m *memStore) Save(_ context.Context, id string, data []byte, exp time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.calls = append(m.calls, "Save")
-	m.data[id], m.expires[id] = data, exp
-	return nil
 }
 
 func (m *memStore) Touch(ctx context.Context, id string, exp time.Time) (bool, error) {
@@ -302,11 +294,10 @@ func (m *memStore) Delete(_ context.Context, id string) error {
 	return nil
 }
 
-// SaveOwned and DeleteOwner make memStore an OwnerSessionStore.
-func (m *memStore) SaveOwned(_ context.Context, id, owner string, data []byte, exp time.Time) error {
+func (m *memStore) Save(_ context.Context, id, owner string, data []byte, exp time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.calls = append(m.calls, "SaveOwned")
+	m.calls = append(m.calls, "Save")
 	m.data[id], m.expires[id] = data, exp
 	if m.owners == nil {
 		m.owners = map[string]string{}
@@ -352,13 +343,7 @@ func (m *memStore) callCount() int {
 	return len(m.calls)
 }
 
-// renewStore is a memStore that is a RenewSessionStore.
-type renewStore struct{ *memStore }
-
-func newRenewStore() renewStore { return renewStore{newMemStore()} }
-
-func (r renewStore) Renew(ctx context.Context, old, id, owner string, data []byte, exp time.Time) (bool, error) {
-	m := r.memStore
+func (m *memStore) Renew(ctx context.Context, old, id, owner string, data []byte, exp time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls = append(m.calls, "Renew")
@@ -373,44 +358,27 @@ func (r renewStore) Renew(ctx context.Context, old, id, owner string, data []byt
 	return true, nil
 }
 
-// sessionStores are the stores a Set is tested on: one that renews in one step and one that does not.
-var sessionStores = []struct {
-	name string
-	new  func() (session.SessionStore, *memStore)
-}{
-	{"a store without Renew", func() (session.SessionStore, *memStore) { m := newMemStore(); return m, m }},
-	{"a RenewSessionStore", func() (session.SessionStore, *memStore) { r := newRenewStore(); return r, r.memStore }},
-}
-
-func TestASetFromALoadedSessionIsOneRenewAndTheOldIdsDeleteOnARenewSessionStoreAndASaveALoadAndADeleteOnAnyOther(t *testing.T) {
-	want := map[string][]string{
-		"a store without Renew": {"Load", "SaveOwned", "Load", "Delete"},
-		"a RenewSessionStore":   {"Load", "Renew", "Delete"},
+func TestASetFromALoadedSessionIsOneRenewAndTheOldIdsDelete(t *testing.T) {
+	mem := newMemStore()
+	srv, _ := loginApp(t, mem)
+	c := loginAs(t, srv, "ana")
+	n := mem.callCount()
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/login/ana", Header: map[string][]string{"Cookie": {c}}})
+	fresh := sessionCookie(t, r)
+	if got, want := mem.callsSince(n), "[Load Renew Delete]"; fmt.Sprint(got) != want {
+		t.Fatalf("a Set from a loaded session called %q; want %s", got, want)
 	}
-	for _, s := range sessionStores {
-		st, mem := s.new()
-		srv, _ := loginApp(t, st)
-		c := loginAs(t, srv, "ana")
-		n := mem.callCount()
-		r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/login/ana", Header: map[string][]string{"Cookie": {c}}})
-		fresh := sessionCookie(t, r)
-		if got := mem.callsSince(n); fmt.Sprint(got) != fmt.Sprint(want[s.name]) {
-			t.Fatalf("%s: a Set from a loaded session called %q; want %q", s.name, got, want[s.name])
-		}
-		if whoAmI(srv, fresh) != "ana" || whoAmI(srv, c) != "anonymous" || len(mem.ids()) != 1 {
-			t.Fatalf("%s: the new cookie, the old one and the store %q after the Set", s.name, mem.ids())
-		}
+	if whoAmI(srv, fresh) != "ana" || whoAmI(srv, c) != "anonymous" || len(mem.ids()) != 1 {
+		t.Fatalf("the new cookie, the old one and the store %q after the Set", mem.ids())
 	}
 }
 
-func TestASetOnANewSessionIsOneSaveOnEveryStore(t *testing.T) {
-	for _, s := range sessionStores {
-		st, mem := s.new()
-		srv, _ := loginApp(t, st)
-		loginAs(t, srv, "ana")
-		if got := mem.callsSince(0); fmt.Sprint(got) != "[SaveOwned]" {
-			t.Fatalf("%s: a sign-in with no session called %q; want one SaveOwned", s.name, got)
-		}
+func TestASetOnANewSessionIsOneSave(t *testing.T) {
+	mem := newMemStore()
+	srv, _ := loginApp(t, mem)
+	loginAs(t, srv, "ana")
+	if got := mem.callsSince(0); fmt.Sprint(got) != "[Save]" {
+		t.Fatalf("a sign-in with no session called %q; want one Save", got)
 	}
 }
 
@@ -673,9 +641,9 @@ func TestRevokeOthersRefusesASessionItCannotKeepAndEndsNothing(t *testing.T) {
 }
 
 func TestRevokeOthersBeforeOrAfterASetLeavesTheSessionTheSetMadeAsTheOnlyOneOfItsOwner(t *testing.T) {
-	for i, target := range []string{"/set-then-revoke/ana", "/revoke-then-set/ana", "/set-then-revoke/ana", "/revoke-then-set/ana"} {
-		store, st := sessionStores[i/2].new() // the first two without Renew, the last two with
-		srv, _ := loginApp(t, store)
+	for _, target := range []string{"/set-then-revoke/ana", "/revoke-then-set/ana"} {
+		st := newMemStore()
+		srv, _ := loginApp(t, st)
 		laptop, phone, tablet := loginAs(t, srv, "ana"), loginAs(t, srv, "ana"), loginAs(t, srv, "ana")
 		r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: target, Header: map[string][]string{"Cookie": {phone}}})
 		fresh := sessionCookie(t, r)
@@ -711,12 +679,13 @@ func TestRevokeOwnerOnASessionTypeWithNoOwnerIsAnErrorThatSaysWhatToAdd(t *testi
 	}
 }
 
-func TestAnOwnerStoreIsNotToldAnOwnerForASessionTypeThatStatesNone(t *testing.T) {
+func TestAStoreIsToldAnEmptyOwnerForASessionTypeThatStatesNone(t *testing.T) {
 	st := newMemStore()
 	srv, _ := cartApp(t, session.SessionOptions{Keys: []bites.Key{key(1)}, Store: st})
 	srv.Fresh().Do(add("tea", ""))
-	if len(st.ids()) != 1 || len(st.owners) != 0 {
-		t.Fatalf("ids %q owners %v", st.ids(), st.owners)
+	ids := st.ids()
+	if len(ids) != 1 || st.owners[ids[0]] != "" {
+		t.Fatalf("ids %q owners %v", ids, st.owners)
 	}
 }
 
@@ -737,14 +706,6 @@ func TestRevokingWhileRequestsSetAtOnceIsSafeUnderRace(t *testing.T) {
 		t.Fatalf("%d sessions of ana survived the last revocation", n)
 	}
 }
-
-// plainStore is a SessionStore that keeps nothing and cannot keep owners.
-type plainStore struct{}
-
-func (plainStore) Load(context.Context, string) ([]byte, bool, error)     { return nil, false, nil }
-func (plainStore) Save(context.Context, string, []byte, time.Time) error  { return nil }
-func (plainStore) Delete(context.Context, string) error                   { return nil }
-func (plainStore) Touch(context.Context, string, time.Time) (bool, error) { return false, nil }
 
 type ptrOwner struct{ ID string }
 
@@ -783,46 +744,6 @@ func (e expiringStore) DeleteOwner(ctx context.Context, owner, keep string) (int
 
 func TestTheMemoryStoreOfTheTestsKeepsTheContractOfEverySessionStore(t *testing.T) {
 	bitetest.TestSessionStore(t, func(*testing.T) session.SessionStore { return expiringStore{newMemStore()} })
-	bitetest.TestOwnerSessionStore(t, func(*testing.T) session.OwnerSessionStore { return expiringStore{newMemStore()} })
-}
-
-// expiringRenewStore is expiringStore with renewStore's Renew.
-type expiringRenewStore struct {
-	expiringStore
-	renewStore
-}
-
-func (e expiringRenewStore) Load(ctx context.Context, id string) ([]byte, bool, error) {
-	return e.expiringStore.Load(ctx, id)
-}
-
-func (e expiringRenewStore) Save(ctx context.Context, id string, data []byte, exp time.Time) error {
-	return e.expiringStore.Save(ctx, id, data, exp)
-}
-
-func (e expiringRenewStore) SaveOwned(ctx context.Context, id, owner string, data []byte, exp time.Time) error {
-	return e.expiringStore.SaveOwned(ctx, id, owner, data, exp)
-}
-
-func (e expiringRenewStore) Touch(ctx context.Context, id string, exp time.Time) (bool, error) {
-	return e.expiringStore.Touch(ctx, id, exp)
-}
-
-func (e expiringRenewStore) Delete(ctx context.Context, id string) error {
-	return e.expiringStore.Delete(ctx, id)
-}
-
-func (e expiringRenewStore) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
-	return e.expiringStore.DeleteOwner(ctx, owner, keep)
-}
-
-func TestTheRenewingMemoryStoreOfTheTestsKeepsTheContractOfEverySessionStoreAndOfRenew(t *testing.T) {
-	newStore := func() expiringRenewStore {
-		m := newMemStore()
-		return expiringRenewStore{expiringStore{m}, renewStore{m}}
-	}
-	bitetest.TestSessionStore(t, func(*testing.T) session.SessionStore { return newStore() })
-	bitetest.TestOwnerSessionStore(t, func(*testing.T) session.OwnerSessionStore { return newStore() })
 }
 
 // revokeAfterLoad is a store whose Load, once armed, ends the owner's sessions right after it
@@ -936,11 +857,18 @@ func (f *failingStore) Load(ctx context.Context, id string) ([]byte, bool, error
 	return f.memStore.Load(ctx, id)
 }
 
-func (f *failingStore) Save(ctx context.Context, id string, d []byte, exp time.Time) error {
+func (f *failingStore) Save(ctx context.Context, id, owner string, d []byte, exp time.Time) error {
 	if f.save.Load() {
 		return errStoreDown
 	}
-	return f.memStore.Save(ctx, id, d, exp)
+	return f.memStore.Save(ctx, id, owner, d, exp)
+}
+
+func (f *failingStore) Renew(ctx context.Context, old, id, owner string, d []byte, exp time.Time) (bool, error) {
+	if f.save.Load() {
+		return false, errStoreDown
+	}
+	return f.memStore.Renew(ctx, old, id, owner, d, exp)
 }
 
 func (f *failingStore) Delete(ctx context.Context, id string) error {
@@ -1474,45 +1402,41 @@ func TestTwoCookiesSealedInTheSameHourShareAnEpochAndOneOfTheNextHourHasAnother(
 }
 
 func TestASetFromASessionThatWasRevokedWhileTheRequestRanIsA401AndSavesNothing(t *testing.T) {
-	for _, s := range sessionStores {
-		st, mem := s.new()
-		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-		logins := session.NewSessions[Login](app, session.SessionOptions{Keys: []bites.Key{key(1)}, Store: st})
-		app.Public().Post("/login/{user}", func(_ context.Context, in struct {
-			S    session.Session[Login]
-			User string `path:"user"`
-		}) (bites.NoContent, error) {
-			in.S.Set(Login{UserID: in.User})
-			return bites.NoContent{}, nil
-		})
-		app.Public().Post("/renew", func(ctx context.Context, in struct{ S session.Session[Login] }) (bites.NoContent, error) {
-			l, _ := in.S.Get()
-			in.S.Set(l)
-			// "Sign out everywhere" arrives while this request is between its load and its save.
-			_, err := logins.RevokeOwner(ctx, l.UserID)
-			return bites.NoContent{}, err
-		})
-		srv := bitetest.New(t, app)
-		c := loginAs(t, srv, "ana")
-		n := mem.callCount()
-		r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/renew", Header: map[string][]string{"Cookie": {c}}})
-		if r.Status != 401 || r.Get("set-cookie") != "" || !strings.Contains(r.Text(), "the session ended while this request ran") {
-			t.Fatalf("%s: %d %q %s", s.name, r.Status, r.Get("set-cookie"), r.Text())
-		}
-		if ids := mem.ids(); len(ids) != 0 {
-			t.Fatalf("%s: the Set brought a revoked session back: %q", s.name, ids)
-		}
-		if _, ok := st.(session.RenewSessionStore); ok {
-			// The renew saw the old id gone and wrote nothing, so there is no new row to delete.
-			if got := fmt.Sprint(mem.callsSince(n)); got != "[Load DeleteOwner Renew]" {
-				t.Fatalf("%s: the request called %s; want the load, the revoke and a Renew that wrote nothing", s.name, got)
-			}
-		}
+	mem := newMemStore()
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	logins := session.NewSessions[Login](app, session.SessionOptions{Keys: []bites.Key{key(1)}, Store: mem})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
+		S    session.Session[Login]
+		User string `path:"user"`
+	}) (bites.NoContent, error) {
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
+	})
+	app.Public().Post("/renew", func(ctx context.Context, in struct{ S session.Session[Login] }) (bites.NoContent, error) {
+		l, _ := in.S.Get()
+		in.S.Set(l)
+		// "Sign out everywhere" arrives while this request is between its load and its save.
+		_, err := logins.RevokeOwner(ctx, l.UserID)
+		return bites.NoContent{}, err
+	})
+	srv := bitetest.New(t, app)
+	c := loginAs(t, srv, "ana")
+	n := mem.callCount()
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/renew", Header: map[string][]string{"Cookie": {c}}})
+	if r.Status != 401 || r.Get("set-cookie") != "" || !strings.Contains(r.Text(), "the session ended while this request ran") {
+		t.Fatalf("%d %q %s", r.Status, r.Get("set-cookie"), r.Text())
+	}
+	if ids := mem.ids(); len(ids) != 0 {
+		t.Fatalf("the Set brought a revoked session back: %q", ids)
+	}
+	// The renew saw the old id gone and wrote nothing, so there is no new row to delete.
+	if got := fmt.Sprint(mem.callsSince(n)); got != "[Load DeleteOwner Renew]" {
+		t.Fatalf("the request called %s; want the load, the revoke and a Renew that wrote nothing", got)
 	}
 }
 
 func TestARevokeAfterARenewEndsTheNewSessionToo(t *testing.T) {
-	st := newRenewStore()
+	st := newMemStore()
 	srv, logins := loginApp(t, st)
 	c := loginAs(t, srv, "ana")
 	fresh := sessionCookie(t, srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/login/ana", Header: map[string][]string{"Cookie": {c}}}))

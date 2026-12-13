@@ -119,6 +119,8 @@ func databaseOf(db DB) (*Database, bool) {
 		return v.database, true
 	case *observed:
 		return databaseOf(v.DB)
+	case *observedTx:
+		return databaseOf(v.DB)
 	}
 	return nil, false
 }
@@ -196,8 +198,8 @@ func (p *Pool) Secondary() *Secondary {
 	return &Secondary{p: p}
 }
 
-// Name is how the log and the errors of the app call this Component.
-func (s *Secondary) Name() string { return "sqlite " + s.p.database.name }
+// ComponentName is how the log and the errors of the app call this Component.
+func (s *Secondary) ComponentName() string { return "sqlite " + s.p.database.name }
 
 // Check is Pool.Check of the pool.
 func (s *Secondary) Check(ctx context.Context) error { return s.p.Check(ctx) }

@@ -1,10 +1,10 @@
 # redis/session
 
-**The module that keeps sessions in Redis or Valkey as a `session.OwnerSessionStore`, so a session can be ended at once and every session of one User with `RevokeOwner`, with the session id and the owner stored only as SHA-256 hashes and expired sessions deleted by Redis.**
+**The module that keeps sessions in Redis or Valkey as a `session.SessionStore`, so a session can be ended at once and every session of one User with `RevokeOwner`, with the session id and the owner stored only as SHA-256 hashes and expired sessions deleted by Redis.**
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
-`github.com/nevindra/bites/modules/redis/session` is a package of the `modules/redis` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/redis/go-redis/v9` at v9.23.0 and works with Redis 4.0 or later and with Valkey. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/redis/session && go test ./...`, and the tests that need a server run when `BITES_REDIS_URL` names one (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suites against a cluster. The decision is [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md); the interfaces it implements are [`SessionStore`](./security.md#sessionsessionstore) and `OwnerSessionStore` ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)), and it passes [`bitetest.TestSessionStore`](./bitetest.md#bitetesttestsessionstore) and [`bitetest.TestOwnerSessionStore`](./bitetest.md#bitetesttestownersessionstore).
+`github.com/nevindra/bites/modules/redis/session` is a package of the `modules/redis` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/redis/go-redis/v9` at v9.23.0 and works with Redis 4.0 or later and with Valkey. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/redis/session && go test ./...`, and the tests that need a server run when `BITES_REDIS_URL` names one (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suites against a cluster. The decision is [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md); the interface it implements is [`SessionStore`](./security.md#sessionsessionstore) ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)), and it passes [`bitetest.TestSessionStore`](./bitetest.md#bitetesttestsessionstore).
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
@@ -22,7 +22,7 @@ There is no table to create and nothing to sweep: Redis deletes a session when i
 
 What to know before using it:
 
-- **One round trip** for `Load`, `Save`, `SaveOwned`, `Delete` and `DeleteOwner` of up to 500 sessions; **two for a `Touch`**, which happens only when a session slides ([`RefreshAfter`](./security.md#sessionsessionoptions)). A request that does not read the Session does not touch Redis.
+- **One round trip** for `Load`, `Save`, `Delete` and `DeleteOwner` of up to 500 sessions; **two for a `Touch`**, which happens only when a session slides ([`RefreshAfter`](./security.md#sessionsessionoptions)). A request that does not read the Session does not touch Redis.
 - **Expiry is judged on the application's clock**, `bites.Now(ctx)`, against the expiry kept in the session, never on Redis's. The TTL of the key only frees the space, so an application on a test clock and a server whose clock drifts do not disagree with the sealed cookie.
 - **The id and the owner are stored only as hashes**, so a dump of the keyspace holds no id a cookie could be forged from and no owner. The data is kept in the clear: a session that holds a secret should not hold it in the data.
 - **Every key starts with `{prefix}`, a Redis Cluster hash tag**, so a Store lives on one shard and its scripts run on a cluster. Sessions of one Store do not spread over a cluster's shards; give Stores different prefixes to spread them.
@@ -75,15 +75,15 @@ DefaultPrefix is the prefix used when `Options.Prefix` is empty. A session's key
 type Store struct { /* unexported */ }
 ```
 
-Store implements `session.OwnerSessionStore` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a Redis. A Redis error is returned wrapped, `redis/session: <operation>: <error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500.
+Store implements `session.SessionStore` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a Redis. A Redis error is returned wrapped, `redis/session: <operation>: <error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500.
 
-### `redis/session.Store.Name`
+### `redis/session.Store.ComponentName`
 
 ```go
-func (s *Store) Name() string
+func (s *Store) ComponentName() string
 ```
 
-Name is what the log and the errors of a failed start call the Store by: `redissession/<prefix>`, `redissession/bites:session` by default.
+ComponentName is what the log and the errors of a failed start call the Store by: `redissession/<prefix>`, `redissession/bites:session` by default.
 
 ### `redis/session.Store.Check`
 
@@ -104,18 +104,10 @@ Load returns the data saved for `id`, and false when there is none or it has exp
 ### `redis/session.Store.Save`
 
 ```go
-func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.Time) error
+func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 ```
 
-Save keeps `data` for `id` until `expires`, replacing what `id` had, its owner included, which becomes none. The framework calls `SaveOwned` instead for a session type with a `SessionOwner` method.
-
-### `redis/session.Store.SaveOwned`
-
-```go
-func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error
-```
-
-SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id` had. It is one script that writes the session and adds it to its owner's set, and the session's key gets a TTL of `expires` minus `bites.Now(ctx)`, rounded up to a millisecond. An `expires` that is not after now keeps nothing and deletes what `id` had. An empty owner is kept as none: the session is kept and `DeleteOwner` never finds it.
+Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` had, its owner included. It is one script that writes the session and adds it to its owner's set, and the session's key gets a TTL of `expires` minus `bites.Now(ctx)`, rounded up to a millisecond. An `expires` that is not after now keeps nothing and deletes what `id` had. An empty owner is kept as none: the session is kept and `DeleteOwner` never finds it.
 
 ### `redis/session.Store.Renew`
 
@@ -123,7 +115,7 @@ SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id`
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 ```
 
-Renew keeps `data` for `id` until `expires` under `owner`, as `SaveOwned` does, only when `old` holds a session that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one script, which Redis runs without running another, given the old id's key beside the new one's (both under the Store's prefix, so on one shard): a `Delete` or `DeleteOwner` of `old` before it is seen and nothing is written, and one after it finds `id` in the owner's set. It makes the Store a [`session.RenewSessionStore`](./security.md#sessionrenewsessionstore), so the framework's `Set` from a loaded session is three commands (the load, the script and the `DEL` of the old id) where it was four.
+Renew keeps `data` for `id` until `expires` under `owner`, as `Save` does, only when `old` holds a session that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one script, which Redis runs without running another, given the old id's key beside the new one's (both under the Store's prefix, so on one shard): a `Delete` or `DeleteOwner` of `old` before it is seen and nothing is written, and one after it finds `id` in the owner's set. It is the `Renew` of [`session.SessionStore`](./security.md#sessionsessionstore), so the framework's `Set` from a loaded session is three commands (the load, the script and the `DEL` of the old id) where it was four.
 
 ### `redis/session.Store.Touch`
 

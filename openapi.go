@@ -190,7 +190,7 @@ func ErrorStatuses(statuses ...int) RouteOption {
 //	bites.ErrorStatus[StaleBlocks](409)
 //
 // The document's response for that status is application/problem+json with the problem's members
-// and the fields of T. The handler sends the data with WithMembers(bites.Conflict("..."), StaleBlocks{...}),
+// and the fields of T. The handler sends the data with bites.Conflict("...").WithMembers(StaleBlocks{...}),
 // which writes T with the response codec. T is a struct whose wire names do not clash with the
 // problem's own (type, title, status, detail, instance, errors, truncated, request_id). It
 // replaces ErrorStatuses for its status: do not name the status in both on one route. It is

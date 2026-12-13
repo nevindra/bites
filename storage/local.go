@@ -99,6 +99,9 @@ type Local struct {
 	closed bool
 }
 
+// ComponentName is "storage", which makes it a Component of the app.
+func (l *Local) ComponentName() string { return "storage" }
+
 // NewLocal returns the disk that keeps its objects in dir, a directory that exists. Give it to
 // App.Manage: its Check fails the start when dir is missing or cannot be written, and its Close
 // lets go of the directory. NewLocal touches nothing on disk. It panics, "storage.NewLocal: reason"

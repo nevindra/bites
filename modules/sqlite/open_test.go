@@ -208,8 +208,8 @@ func TestAnAppWhoseFileCannotBeOpenedRefusesToStartNamingThePoolAndTheCause(t *t
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	err := app.ListenAndServe(ctx, "127.0.0.1:0")
-	if err == nil || !strings.Contains(err.Error(), "*sqlite.Pool") || !strings.Contains(err.Error(), "sqlite: cannot open the database") {
-		t.Fatalf("ListenAndServe = %v; want a refusal that names the *sqlite.Pool and that it cannot open the database", err)
+	if err == nil || !strings.Contains(err.Error(), `service "sqlite"`) || !strings.Contains(err.Error(), "sqlite: cannot open the database") {
+		t.Fatalf("ListenAndServe = %v; want a refusal that names the pool and that it cannot open the database", err)
 	}
 }
 

@@ -92,7 +92,7 @@ func TestExpectHeaderComparesTheFirstValueByAnyCaseOfTheNameAndFailsNamingTheFie
 
 func TestPostWritesItsBodyAsJSONAndRefusesAStringOrBytesThatWouldBeAJSONString(t *testing.T) {
 	c := bitetest.New(t, noteApp())
-	if got := bitetest.JSON[noteOut](c.Post("/notes", noteBody{Title: "tea"}).Expect(200)); got.Title != "tea" {
+	if got := c.Post("/notes", noteBody{Title: "tea"}).Expect(200).JSON[noteOut](); got.Title != "tea" {
 		t.Fatalf("%+v", got)
 	}
 	for _, body := range []any{`{"title":"tea"}`, []byte(`{"title":"tea"}`)} {
@@ -152,7 +152,7 @@ func TestADialSendsTheCookiesAndHeaderFieldsOfItsClient(t *testing.T) {
 	c := bitetest.New(t, app).WithHeader("X-Who", "ada")
 	ws := c.Dial("/ws")
 	ws.SendText(`{"text":"x"}`)
-	if got := bitetest.Read[out](ws); got.Text != "ada" {
+	if got := ws.Read[out](); got.Text != "ada" {
 		t.Fatalf("the handshake carried %q", got.Text)
 	}
 }

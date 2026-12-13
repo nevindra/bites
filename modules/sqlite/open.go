@@ -93,6 +93,15 @@ type Pool struct {
 	checked  bool      // its Check passed; held by pools.mu
 }
 
+// ComponentName is how the log and the errors of the app call the Pool, which makes it a Component:
+// "sqlite", or "sqlite " and the name of its Database for a second one.
+func (p *Pool) ComponentName() string {
+	if p == nil || p.database == nil {
+		return "sqlite"
+	}
+	return "sqlite " + p.database.name
+}
+
 var (
 	_ DB             = (*Pool)(nil)
 	_ bites.Checker  = (*Pool)(nil)
@@ -296,7 +305,7 @@ func (p *Pool) Close() error {
 
 // BeginTx begins a transaction on a connection of the pool: IMMEDIATE, or with opts.ReadOnly a
 // deferred one under PRAGMA query_only (see TxOptions); opts.Isolation is ignored, since SQLite's
-// transactions are serializable. sqlite.Tx calls it, and is what an application calls.
+// transactions are serializable. sqlite.WithTx calls it, and is what an application calls.
 func (p *Pool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
 	return p.db.BeginTx(ctx, opts)
 }

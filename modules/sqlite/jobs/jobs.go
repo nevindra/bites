@@ -7,11 +7,11 @@
 //
 // A kind is a Go type for the job's arguments and a handler, registered once with Queue.Kind; its
 // Kind is the only way to enqueue it, so the arguments are checked by the compiler. Enqueue takes
-// the caller's transaction (a *sql.Tx of the sqlite.Pool, or the sqlite.DB sqlite.Tx hands its
+// the caller's transaction (a *sql.Tx of the sqlite.Pool, or the sqlite.Tx sqlite.WithTx hands its
 // function), so a job is stored if and only if the caller's change commits, or the pool for a job
 // on its own. The Queue is a Component that brings its tables (Migrations) and checks them at
 // start; its Worker, another Component, claims due jobs with an UPDATE ... RETURNING inside
-// sqlite.Tx, whose BEGIN IMMEDIATE holds the database's one write lock, so two claims never take
+// sqlite.WithTx, whose BEGIN IMMEDIATE holds the database's one write lock, so two claims never take
 // one job. A claim holds its job under a lease that a running job extends by heartbeat, so a job
 // whose process died (a crash, a kill, a power cut) is taken back once the lease has run out by
 // the process that starts next. A failed attempt is tried again after an exponential back-off
@@ -35,7 +35,7 @@
 //     is made, every sqlite.Pool.Check and sqlitetest.Check of the process prepares them, so the
 //     pool is given the Queue's Migrations (app.Manage(pool, jobs, ...), sqlitetest.Migrate in a
 //     test); without them the check reports "no such table: bites_jobs" at this package's lines.
-//   - Enqueue takes a sqlite.DB, not a Querier; Job.Complete and Job.Fence take a *sql.Tx, not a
+//   - Enqueue takes a sqlite.DB, not a Querier; Job.Complete and Job.Fence take a sqlite.Tx, not a
 //     pgx.Tx.
 //   - Times are stored as sqlite binds them, UTC text to the millisecond, so a job's times are
 //     read back to the millisecond.
@@ -50,7 +50,7 @@
 //	app.Manage(pool, queue, queue.Worker()) // a process that only enqueues leaves the Worker out
 //
 //	// in a handler, in the transaction that creates the user:
-//	err = sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+//	err = sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 //		// ... insert the user ...
 //		_, err := welcome.Enqueue(ctx, tx, Welcome{Email: u.Email})
 //		return err
@@ -61,7 +61,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -426,7 +425,7 @@ RETURNING id`)
 			// a lease until $2 under the claim $3. $8 is the kinds of the queue limited per key, as
 			// [[kind, most], ...]: the running jobs of each limited key are counted, a key at its limit is
 			// left out, and the due jobs of the other keys are ranked within the first four times the batch
-			// of them, so a batch takes no more of a key than its free places. It runs inside sqlite.Tx,
+			// of them, so a batch takes no more of a key than its free places. It runs inside sqlite.WithTx,
 			// whose BEGIN IMMEDIATE holds the database's write lock, so no other claim reads between its
 			// count and its update: what FOR UPDATE SKIP LOCKED and an advisory lock do in pg/jobs.
 			qClaim = sqlite.NewQuery[jobRow](`WITH lim AS (
@@ -612,8 +611,8 @@ func (c *Queue) Migrations() migrate.Set {
 	return s
 }
 
-// Name is how the log and the errors of the app call the Queue: "sqlitejobs".
-func (c *Queue) Name() string { return "sqlitejobs" }
+// ComponentName is how the log and the errors of the app call the Queue: "sqlitejobs".
+func (c *Queue) ComponentName() string { return "sqlitejobs" }
 
 // Check is the Queue's start-up check, run by the app after it has run the migrations: it refuses
 // tables behind Migrations, saying to give the Queue to app.Manage beside the sqlite.Pool; it logs
@@ -710,13 +709,13 @@ func (c *Queue) poke() {
 }
 
 // committed reports whether a statement through db is committed when it returns: db is the pool,
-// or the Queue's own DB when that is not a transaction. Anything else (a *sql.Tx, the sqlite.DB of
-// sqlite.Tx, a *sql.Conn that may have begun one) may hold a transaction that has not committed.
+// or the Queue's own DB when that is not a transaction. Anything else (a sqlite.WithTx, a *sql.Conn
+// that may have begun one) may hold a transaction that has not committed.
 func (c *Queue) committed(db sqlite.DB) bool {
 	if _, ok := db.(*sqlite.Pool); ok {
 		return true
 	}
-	if _, tx := c.db.(*sql.Tx); tx {
+	if _, tx := c.db.(sqlite.Tx); tx {
 		return false
 	}
 	if r := reflect.TypeOf(db); r != nil && r.Comparable() && reflect.TypeOf(c.db) == r {

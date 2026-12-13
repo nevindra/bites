@@ -202,7 +202,7 @@ A Registration mistake answered with an exact message naming the route, the fiel
 _Avoid_: validation error (that is a client's 400), startup check
 
 **Problem+json**:
-The shape of every error answer, `application/problem+json` with `title`, `status`, an optional `detail`, the request ID, for a 400 `errors`, and for an error that carries data the fields of a struct given with `WithMembers` ([ADR 0012](docs/adr/0012-client-errors-are-400-problem-json.md), [ADR 0088](docs/adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md)).
+The shape of every error answer, `application/problem+json` with `title`, `status`, an optional `detail`, the request ID, for a 400 `errors`, and for an error that carries data the fields of a struct given with `StatusError.WithMembers` ([ADR 0012](docs/adr/0012-client-errors-are-400-problem-json.md), [ADR 0088](docs/adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md)).
 _Avoid_: error envelope, error JSON
 
 **Rule method**:
@@ -326,7 +326,7 @@ The name of an operation in the API document, which a client generator turns int
 _Avoid_: route name, handler name, operation name
 
 **Component name**:
-The name of a schema under `components.schemas` in the API document, which a client generator turns into the name of a type: the Go type's name, qualified by package only when two types share it, with `.Request`, `.RequestOpen` or `.Response` after it when the schemas of one type differ by mode, or the name `Info.SchemaName` gives the type ([ADR 0020](docs/adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)).
+The name of a schema under `components.schemas` in the API document, which a client generator turns into the name of a type: the Go type's name, qualified by package only when two types share it, with `.Request`, `.RequestOpen` or `.Response` after it when the schemas of one type differ by mode, or the name `Info.SchemaName` gives the type ([ADR 0020](docs/adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md)). Not the `ComponentName` method of a Component.
 _Avoid_: model name, schema id, definition name
 
 **Descriptions**:
@@ -410,15 +410,15 @@ The typed handle a WebSocket route is given for sending to one client; it is nev
 _Avoid_: conn, peer, client
 
 **Owner**:
-The string that names whose a Session or a Socket is, usually the User's id: a session type states it with a `SessionOwner` method and a store that implements `OwnerSessionStore` finds every session of one, and a `realtime.SocketOwners` closes every Socket of one, on every instance its Broker reaches ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
+The string that names whose a Session or a Socket is, usually the User's id: a session type states it with a `SessionOwner` method, every `session.SessionStore` records it beside the session and finds every session of one with `DeleteOwner`, and a `realtime.SocketOwners` closes every Socket of one, on every instance its Broker reaches ([ADR 0056](docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0047](docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md)).
 _Avoid_: principal, subject, user key
 
 **Component**:
-A value given to `app.Manage` that lives as long as the app, recognised by its methods: `Run(ctx) error` (run on its own goroutine; one that returns before the app stops stops it), `Check(ctx) error` (a start-up check), `Ready() bool` (`/readyz` is the AND of them), `Migrate(ctx, ...migrate.Set) error` (the one Migrator), `Migrations() migrate.Set` and `Close() error`. Migrated, checked and started in `Manage` order after the listener is bound and before the first connection is accepted, and stopped in reverse after the drain; a `Task` from `Every`, `Cron` or `Worker` is one ([ADR 0079](docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
-_Avoid_: service (for this; a `Service` is one transitional shape of it), lifecycle hook, plugin, dependency, bean
+A value that lives as long as the app and is given to `app.Manage`: a `bites.Component`, which has `ComponentName() string`, the word the log and the errors call it by, so a value without it does not compile there. What the app does with it is decided by its other methods: `Run(ctx) error` (run on its own goroutine; one that returns before the app stops stops it), `Check(ctx) error` (a start-up check), `Ready() bool` (`/readyz` is the AND of them), `Migrate(ctx, ...migrate.Set) error` (the one Migrator), `Migrations() migrate.Set` and `Close() error`, at least one of them. Migrated, checked and started in `Manage` order after the listener is bound and before the first connection is accepted, and stopped in reverse after the drain; a `Task` from `Every`, `Cron` or `Worker` is one ([ADR 0079](docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
+_Avoid_: service (for this; a `Service` is the function form of one), lifecycle hook, plugin, dependency, bean
 
 **Service**:
-The struct shape of a Component that the first version had and that `app.Manage` still accepts: a name and up to three functions (`Start`, `BeforeShutdown`, `Stop`), started in `Manage` order after the listener is bound and stopped in reverse after the drain. Until 2026-12-04 it was the only shape, given to `app.Service`, which is gone ([ADR 0079](docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
+The Component made of functions, for what has no type of its own: a name and up to three functions (`Start`, `BeforeShutdown`, `Stop`), started in `Manage` order after the listener is bound and stopped in reverse after the drain. Until 2026-12-04 it was the only shape, given to `app.Service`, which is gone ([ADR 0079](docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
 _Avoid_: lifecycle hook, plugin, daemon
 
 **Worker**:
@@ -497,8 +497,12 @@ _Avoid_: OnGap (removed), resync callback
 What carries the messages of a Topics or a SocketOwners between the instances of an application ([ADR 0081](docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)): the interface `realtime.Broker`, implemented by LocalBroker for one process, by a module for several (`pg/notify` for Postgres `LISTEN`/`NOTIFY`, `natsbroker` for core NATS, [ADR 0094](docs/adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md), `redis/broker` for Redis or Valkey publish and subscribe, [ADR 0117](docs/adr/0117-a-redis-broker-is-a-module-over-publish-and-subscribe-with-one-pattern-subscription-an-instance.md)), and by `bitetest.Broker` in tests. It delivers a message to every instance, the publisher's included.
 _Avoid_: bus, pubsub, message queue, hub
 
+**Tx**:
+A database transaction as a value: `pg.Tx` or `sqlite.Tx`, the DB that also has Commit and Rollback, so a pool is not one and a function that needs a transaction says so in its parameter. `pg.WithTx` and `sqlite.WithTx` run a function in one and own its Commit and Rollback.
+_Avoid_: `pg.Tx` as the name of the function (it is `WithTx`), unit of work, session (for this)
+
 **Conformance suite**:
-A function of `bitetest` (`TestRateLimitStore`, `TestSessionStore`, `TestOwnerSessionStore`, `TestIdempotencyStore`, `TestBroker`) that a store's or a Broker's own test calls to hold it to the promises of its interface's doc comment, one subtest each ([ADR 0086](docs/adr/0086-a-store-is-held-to-its-interface-by-a-conformance-suite-in-bitetest.md)).
+A function of `bitetest` (`TestRateLimitStore`, `TestSessionStore`, `TestIdempotencyStore`, `TestBroker`) that a store's or a Broker's own test calls to hold it to the promises of its interface's doc comment, one subtest each ([ADR 0086](docs/adr/0086-a-store-is-held-to-its-interface-by-a-conformance-suite-in-bitetest.md)).
 _Avoid_: contract test, compliance test, TCK
 
 **Gap**:
@@ -796,11 +800,11 @@ _Avoid_: real IP middleware, proxy headers, proxy depth, trusted hops
 _Avoid_: external host, real host, base path (for the prefix)
 
 **Client (of a test app)**:
-`bitetest.Client`, made by `bitetest.New(t, app)`, `Client.Fresh`, `Client.WithHeader` or `bitetest.ActingAs`: a browser of the app a test started that keeps the cookies the app sets, sends them back by a browser's rules and follows redirects when the Request says `Follow` ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). Not the outbound `httpclient` module, and not a Client address.
+`bitetest.Client`, made by `bitetest.New(t, app)`, `Client.Fresh`, `Client.WithHeader` or `Client.ActingAs`: a browser of the app a test started that keeps the cookies the app sets, sends them back by a browser's rules and follows redirects when the Request says `Follow` ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). Not the outbound `httpclient` module, and not a Client address.
 _Avoid_: cookie jar (for the type), test browser, session helper
 
 **Acting as**:
-`bitetest.ActingAs(c, sessions, value)`: a Client signed in as `value` with no sign-in request, by saving the session the sign-in handler would save, through the application's own `Sessions`, so every Provider and Policy still runs ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). It is a function of `bitetest` and nothing in the core turns a Policy off for it.
+`c.ActingAs(sessions, value)`: a Client signed in as `value` with no sign-in request, by saving the session the sign-in handler would save, through the application's own `Sessions`, so every Provider and Policy still runs ([ADR 0027](docs/adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). It is a function of `bitetest` and nothing in the core turns a Policy off for it.
 _Avoid_: login helper, force login, impersonate, test user, auth bypass
 
 **Client address**:

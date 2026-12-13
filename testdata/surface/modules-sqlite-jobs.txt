@@ -94,8 +94,8 @@ func Fail(err error) error
 func New(db sqlite.DB) *Queue
 func NewWith(db sqlite.DB, o Options) *Queue
 func Snooze(d time.Duration) error
-method Job.Complete func(ctx context.Context, tx *sql.Tx) error
-method Job.Fence func(ctx context.Context, tx *sql.Tx) error
+method Job.Complete func(ctx context.Context, tx sqlite.Tx) error
+method Job.Fence func(ctx context.Context, tx sqlite.Tx) error
 method Kind.Cron func(spec string, args T, opts ...ScheduleOptions)
 method Kind.Enqueue func(ctx context.Context, db sqlite.DB, args T, opts ...EnqueueOptions) (Enqueued, error)
 method Kind.Every func(interval time.Duration, args T, opts ...ScheduleOptions)
@@ -105,12 +105,12 @@ method Observer.End func(ctx context.Context, job Record, out Outcome)
 method Observer.Start func(ctx context.Context, job Record) context.Context
 method Queue.Cancel func(ctx context.Context, id uuid.UUID) error
 method Queue.Check func(ctx context.Context) error
+method Queue.ComponentName func() string
 method Queue.Counts func(ctx context.Context) ([]Count, error)
 method Queue.Get func(ctx context.Context, id uuid.UUID) (Record, error)
 method Queue.Kind func[T any](name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T]
 method Queue.List func(ctx context.Context, o ListOptions) ([]Record, error)
 method Queue.Migrations func() migrate.Set
-method Queue.Name func() string
 method Queue.Named func(name string) NamedQueue
 method Queue.Pause func(ctx context.Context, db sqlite.DB, queue, reason string) (wasPaused bool, err error)
 method Queue.PauseOf func(ctx context.Context, db sqlite.DB, queue string) (p Paused, paused bool, err error)
@@ -121,7 +121,7 @@ method Queue.Retry func(ctx context.Context, id uuid.UUID) error
 method Queue.Work func(ctx context.Context) (int, error)
 method Queue.Worker func() *Worker
 method Worker.Check func(ctx context.Context) error
-method Worker.Name func() string
+method Worker.ComponentName func() string
 method Worker.Run func(ctx context.Context) error
 type Count struct
 type EnqueueOptions struct

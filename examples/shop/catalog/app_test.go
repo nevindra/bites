@@ -38,7 +38,7 @@ func product(name, sku string, price float64) ProductBody {
 func TestCreatingAProductAnswers201WithALocation(t *testing.T) {
 	c := newWriter(t)
 	r := c.Post("/products", product("Lamp", "LMP-0001", 19.5)).Expect(201).ExpectHeader("Location", "/products/1")
-	if got := bitetest.JSON[Product](r); got.ID != 1 || got.SKU != "LMP-0001" {
+	if got := r.JSON[Product](); got.ID != 1 || got.SKU != "LMP-0001" {
 		t.Fatalf("%+v", got)
 	}
 	c.Get("/products/1").Expect(200)
@@ -96,11 +96,11 @@ func TestListingPagesAndFiltersByName(t *testing.T) {
 	} {
 		c.Post("/products", p).Expect(201)
 	}
-	list := bitetest.JSON[ProductList](c.Get("/products?per_page=1&page=2").Expect(200))
+	list := c.Get("/products?per_page=1&page=2").Expect(200).JSON[ProductList]()
 	if list.Total != 3 || len(list.Items) != 1 || list.Items[0].SKU != "LMP-0002" {
 		t.Fatalf("%+v", list)
 	}
-	if list := bitetest.JSON[ProductList](c.Get("/products?name=lamp").Expect(200)); list.Total != 2 || list.PerPage != 20 {
+	if list := c.Get("/products?name=lamp").Expect(200).JSON[ProductList](); list.Total != 2 || list.PerPage != 20 {
 		t.Fatalf("an absent per_page is 20: %+v", list)
 	}
 	c.Get("/products?page=0").ExpectInvalid("query.page")
@@ -112,7 +112,7 @@ func TestUpdatingAndDeletingAProduct(t *testing.T) {
 	c.Post("/products", product("Lamp", "LMP-0001", 19.5)).Expect(201)
 	c.Post("/products", product("Chair", "CHR-0001", 30)).Expect(201)
 
-	if got := bitetest.JSON[Product](c.Put("/products/1", product("Lamp 2", "LMP-0001", 25)).Expect(200)); got.Name != "Lamp 2" {
+	if got := c.Put("/products/1", product("Lamp 2", "LMP-0001", 25)).Expect(200).JSON[Product](); got.Name != "Lamp 2" {
 		t.Fatalf("%+v", got)
 	}
 	c.Put("/products/1", product("Lamp 2", "CHR-0001", 25)).Expect(409)

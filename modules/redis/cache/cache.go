@@ -64,8 +64,8 @@ func New(client redis.UniversalClient) *Store {
 	return &Store{c: client}
 }
 
-// Name is how the log and the errors of the app call the Store: "rediscache".
-func (s *Store) Name() string { return "rediscache" }
+// ComponentName is how the log and the errors of the app call the Store: "rediscache".
+func (s *Store) ComponentName() string { return "rediscache" }
 
 // Check pings the server and returns its error, naming the Store. The app calls it at start when
 // the Store is given to Manage.

@@ -260,8 +260,8 @@ func TestAnAppWhoseDatabaseIsDownRefusesToStartNamingThePoolAndTheCause(t *testi
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	err := app.ListenAndServe(ctx, "127.0.0.1:0")
-	if err == nil || !strings.Contains(err.Error(), "*pg.Pool") || !strings.Contains(err.Error(), "Migrate") || !strings.Contains(err.Error(), "pg: cannot reach the database") {
-		t.Fatalf("ListenAndServe = %v; want a refusal that names the *pg.Pool, its Migrate and that it cannot reach the database", err)
+	if err == nil || !strings.Contains(err.Error(), `service "pg"`) || !strings.Contains(err.Error(), "Migrate") || !strings.Contains(err.Error(), "pg: cannot reach the database") {
+		t.Fatalf("ListenAndServe = %v; want a refusal that names the pool, its Migrate and that it cannot reach the database", err)
 	}
 }
 

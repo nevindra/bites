@@ -55,13 +55,13 @@ func status(s Status) any {
 
 func newOrder(t *testing.T, c *bitetest.Client) Order {
 	t.Helper()
-	return bitetest.JSON[Order](c.Post("/orders", order("Ada", Item{ProductID: 1, Qty: 2})).Expect(201))
+	return c.Post("/orders", order("Ada", Item{ProductID: 1, Qty: 2})).Expect(201).JSON[Order]()
 }
 
 func TestCreatingAnOrderChecksEachProductWithCatalog(t *testing.T) {
 	c := newClient(t)
 	r := c.Post("/orders", order("Ada", Item{ProductID: 1, Qty: 2})).Expect(201).ExpectHeader("Location", "/orders/1")
-	o := bitetest.JSON[Order](r)
+	o := r.JSON[Order]()
 	if o.ID != 1 || o.Status != "pending" || len(o.Lines) != 1 || o.Lines[0].Price != 19.5 {
 		t.Fatalf("%+v", o)
 	}
@@ -105,7 +105,7 @@ func TestAStatusChangeReachesTheSocketsWatchingTheOrder(t *testing.T) {
 
 	c.Put("/orders/1/status", status("paid")).Expect(200)
 	for _, w := range []*bitetest.WS{ws, other} {
-		if got := bitetest.Read[StatusChange](w); got.OrderID != 1 || got.Status != "paid" {
+		if got := w.Read[StatusChange](); got.OrderID != 1 || got.Status != "paid" {
 			t.Fatalf("%+v", got)
 		}
 	}
@@ -151,7 +151,7 @@ func TestAnInvoiceCanBeUploadedAndDownloadedAgain(t *testing.T) {
 	if string(r.Body) != string(pdf) || !strings.Contains(r.Get("Content-Disposition"), "invoice-1.pdf") {
 		t.Fatalf("%v %q", r.Header, r.Body)
 	}
-	if got := bitetest.JSON[Order](c.Get("/orders/1").Expect(200)); got.Invoice != "invoice-1.pdf" {
+	if got := c.Get("/orders/1").Expect(200).JSON[Order](); got.Invoice != "invoice-1.pdf" {
 		t.Fatalf("the order does not name its invoice: %+v", got)
 	}
 }

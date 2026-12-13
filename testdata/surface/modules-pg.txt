@@ -8,6 +8,7 @@ const MaxKeys
 const ReadCommitted Isolation
 const RepeatableRead Isolation
 const Serializable Isolation
+embeds Tx DB
 field ConstraintError.Columns []string
 field ConstraintError.Constraint string
 field ConstraintError.Kind ConstraintKind
@@ -100,7 +101,7 @@ func On(db *Database) DeclOption
 func Open(url bites.Secret, o Options) *Pool
 func ReadSchema(ctx context.Context, db DB) (Schema, error)
 func Seed(ctx context.Context, db DB, seeds ...SeedFunc) error
-func Tx(ctx context.Context, db DB, opts TxOptions, fn func(tx DB) error) (err error)
+func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (err error)
 method ConstraintError.Error func() string
 method ConstraintError.Unwrap func() []error
 method DB.Begin func(ctx context.Context) (pgx.Tx, error)
@@ -117,6 +118,7 @@ method Pool.Begin func(ctx context.Context) (pgx.Tx, error)
 method Pool.BeginTx func(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
 method Pool.Check func(ctx context.Context) error
 method Pool.Close func() error
+method Pool.ComponentName func() string
 method Pool.ConnConfig func() *pgx.ConnConfig
 method Pool.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 method Pool.Migrate func(ctx context.Context, sets ...migrate.Set) error
@@ -128,7 +130,7 @@ method Query.All func(ctx context.Context, db DB, args ...any) ([]T, error)
 method Query.One func(ctx context.Context, db DB, args ...any) (T, error)
 method Secondary.Check func(ctx context.Context) error
 method Secondary.Close func() error
-method Secondary.Name func() string
+method Secondary.ComponentName func() string
 method Secondary.Ready func() bool
 method Sort.Values func() []Sort[P]
 method SortSpec.SortBy func() SortBy
@@ -139,6 +141,8 @@ method Statement.ExecOne func(ctx context.Context, db DB, args ...any) error
 method Table.Delete func(ctx context.Context, db DB, key ...any) error
 method Table.Insert func(ctx context.Context, db DB, v T) (T, error)
 method Table.Update func(ctx context.Context, db DB, v T) (T, error)
+method Tx.Commit func(ctx context.Context) error
+method Tx.Rollback func(ctx context.Context) error
 type ConstraintError struct
 type ConstraintKind string
 type Cursor string
@@ -178,6 +182,7 @@ type SortedFeed[T any, P SortSpec] struct
 type SortedPage[T any, P SortSpec] struct
 type Statement struct
 type Table[T any] struct
+type Tx interface
 type TxOptions struct
 type Violation struct
 var ErrBusy error

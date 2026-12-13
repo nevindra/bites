@@ -4,9 +4,9 @@ go 1.27
 
 require (
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/nevindra/bites v0.0.0-20261213041407-e1cd55d95cbf
-	github.com/nevindra/bites/modules/otel v0.0.0-20261213041407-e1cd55d95cbf
-	github.com/nevindra/bites/modules/pg v0.0.0-20261213041407-e1cd55d95cbf
+	github.com/nevindra/bites v0.0.0-20261213053044-ada530f5a29c
+	github.com/nevindra/bites/modules/otel v0.0.0-20261213053044-ada530f5a29c
+	github.com/nevindra/bites/modules/pg v0.0.0-20261213053044-ada530f5a29c
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0

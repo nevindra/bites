@@ -1,6 +1,6 @@
 # sqlite/session
 
-**The module that keeps sessions in a SQLite file as a `session.OwnerSessionStore`, the counterpart of [`pg/session`](./pgsession.md) on [`sqlite`](./sqlite.md): a session can be ended at once and every session of one User with `RevokeOwner`, with the session id stored only as its SHA-256 and expired rows swept.**
+**The module that keeps sessions in a SQLite file as a `session.SessionStore`, the counterpart of [`pg/session`](./pgsession.md) on [`sqlite`](./sqlite.md): a session can be ended at once and every session of one User with `RevokeOwner`, with the session id stored only as its SHA-256 and expired rows swept.**
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
@@ -33,7 +33,7 @@ CREATE INDEX IF NOT EXISTS bites_sessions_expires_idx ON bites_sessions (expires
 | `Options.Table`, default `bites_sessions` | no `Table`: the table is always `bites_sessions` | every statement is a `sqlite` declaration that `Pool.Check` prepares, and a declaration's SQL is fixed text |
 | `pg/session.DB`, an interface of pgx's two methods | `sqlite.DB` itself | `sqlite.DB` is already what a pool, a `*sql.Tx` and a `*sql.Conn` share; a second name would be a second spelling |
 | `expires timestamptz`, to the microsecond | `expires TEXT`, UTC to the millisecond (`2030-05-06T07:07:08.123Z`) | STRICT has no date type; `modules/sqlite` binds every `time.Time` in this form, so an expiry is truncated to the millisecond |
-| a write is one statement; the sweep takes its rows `FOR UPDATE SKIP LOCKED` | every write, and each sweep batch, runs in a `sqlite.Tx`, which holds the database's one write lock from its `BEGIN IMMEDIATE` (a savepoint on a `Bound`) | SQLite has no row lock; sweeps on several Stores run in turn |
+| a write is one statement; the sweep takes its rows `FOR UPDATE SKIP LOCKED` | every write, and each sweep batch, runs in a `sqlite.WithTx`, which holds the database's one write lock from its `BEGIN IMMEDIATE` (a savepoint on a `Bound`) | SQLite has no row lock; sweeps on several Stores run in turn |
 | an ended transaction is `pgx.ErrTxClosed` | `sql.ErrTxDone` | `database/sql`'s error |
 | an owner with a NUL byte or invalid UTF-8 is a database error | stored as given, and found by the same bytes | SQLite stores any text |
 
@@ -45,7 +45,7 @@ CREATE INDEX IF NOT EXISTS bites_sessions_expires_idx ON bites_sessions (expires
 func New(db sqlite.DB) *Store
 ```
 
-New returns a Store on `db`, the application's pool (the `*sqlite.Pool` of `sqlite.Open`, or that pool wrapped by `sqlite.Observe`; each write runs in a `sqlite.Tx` on it, and a DB `sqlite.Tx` cannot begin on is that write's error), with the default sweep and logger; it opens nothing and creates nothing. [`NewWith`](#sqlitesessionnewwith) takes the settings. It panics for each row of the table below, `sqlite/session.New: <reason>` (`sqlite/session.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line.
+New returns a Store on `db`, the application's pool (the `*sqlite.Pool` of `sqlite.Open`, or that pool wrapped by `sqlite.Observe`; each write runs in a `sqlite.WithTx` on it, and a DB `sqlite.WithTx` cannot begin on is that write's error), with the default sweep and logger; it opens nothing and creates nothing. [`NewWith`](#sqlitesessionnewwith) takes the settings. It panics for each row of the table below, `sqlite/session.New: <reason>` (`sqlite/session.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line.
 
 | Mistake | Message begins |
 |---|---|
@@ -81,7 +81,7 @@ type Options struct {
 type Store struct { /* unexported */ }
 ```
 
-Store implements `session.OwnerSessionStore` over SQLite. Make one with `New`; the zero value is not usable. It is safe for concurrent use. An error is returned wrapped, `sqlite/session: <operation>: <sqlite error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500. A write waits for another writer up to the pool's busy timeout, then fails with `sqlite.ErrContention`.
+Store implements `session.SessionStore` over SQLite. Make one with `New`; the zero value is not usable. It is safe for concurrent use. An error is returned wrapped, `sqlite/session: <operation>: <sqlite error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500. A write waits for another writer up to the pool's busy timeout, then fails with `sqlite.ErrContention`.
 
 ### `sqlite/session.Store.Migrations`
 
@@ -91,13 +91,13 @@ func (s *Store) Migrations() migrate.Set
 
 Migrations is the schema of the table as the [`migrate.Set`](./migrate.md#migrateset) named `sqlitesession/bites_sessions`: version 1 is the SQL above, the `STRICT` table and its two indexes, each statement with `IF NOT EXISTS`. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `sqlite.Pool`, which applies it at start beside the application's own set ([`Pool.Migrate`](./sqlite.md)); a test applies it with `sqlitetest.Migrate(t, pool, store.Migrations())`. `Check` refuses to start on a table behind it.
 
-### `sqlite/session.Store.Name`
+### `sqlite/session.Store.ComponentName`
 
 ```go
-func (s *Store) Name() string
+func (s *Store) ComponentName() string
 ```
 
-Name is what the log and the errors of a failed start call the Store by: `sqlitesession/bites_sessions`, in `pg/session`'s form `<module>/<table>`.
+ComponentName is what the log and the errors of a failed start call the Store by: `sqlitesession/bites_sessions`, in `pg/session`'s form `<module>/<table>`.
 
 ### `sqlite/session.Store.Check`
 
@@ -118,18 +118,10 @@ Load returns the data saved for `id`, and false when there is none or it has exp
 ### `sqlite/session.Store.Save`
 
 ```go
-func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.Time) error
+func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 ```
 
-Save keeps `data` for `id` until `expires`, replacing what `id` had, its owner included, which becomes none. It is an upsert on the hash of `id` (`INSERT ... ON CONFLICT (id_hash) DO UPDATE`). `expires` is stored in UTC, truncated to the millisecond. Nil `data` is stored as the empty BLOB. The framework calls `SaveOwned` instead for a session type with a `SessionOwner` method.
-
-### `sqlite/session.Store.SaveOwned`
-
-```go
-func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error
-```
-
-SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id` had. An empty owner is stored as NULL: the session is kept, and `DeleteOwner` never finds it. SQLite stores any owner text as it is given, a NUL byte and invalid UTF-8 included, and `DeleteOwner` finds it by the same bytes.
+Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` had, its owner included. It is an upsert on the hash of `id` (`INSERT ... ON CONFLICT (id_hash) DO UPDATE`). `expires` is stored in UTC, truncated to the millisecond. Nil `data` is stored as the empty BLOB. An empty owner is stored as NULL: the session is kept, and `DeleteOwner` never finds it. SQLite stores any owner text as it is given, a NUL byte and invalid UTF-8 included, and `DeleteOwner` finds it by the same bytes.
 
 ### `sqlite/session.Store.Renew`
 
@@ -137,7 +129,7 @@ SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id`
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 ```
 
-Renew keeps `data` for `id` until `expires` under `owner`, as `SaveOwned` does (an empty owner is `Save`'s NULL), only when `old` has a row that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one `INSERT ... SELECT ... WHERE EXISTS` in one write transaction, which holds the database's write lock. A `Delete` or `DeleteOwner` of `old` that committed first is seen and nothing is written; one after it finds `id` under the owner. `expires` is stored to the millisecond, truncated. It makes the Store a [`session.RenewSessionStore`](./security.md#sessionrenewsessionstore), so the framework's `Set` from a loaded session is the `Renew` and the `Delete` of the old id, with no `Load` of it after the save.
+Renew keeps `data` for `id` until `expires` under `owner`, as `Save` does, only when `old` has a row that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one `INSERT ... SELECT ... WHERE EXISTS` in one write transaction, which holds the database's write lock. A `Delete` or `DeleteOwner` of `old` that committed first is seen and nothing is written; one after it finds `id` under the owner. `expires` is stored to the millisecond, truncated. It is the `Renew` of [`session.SessionStore`](./security.md#sessionsessionstore), so the framework's `Set` from a loaded session is the `Renew` and the `Delete` of the old id, with no `Load` of it after the save.
 
 ### `sqlite/session.Store.Touch`
 
@@ -172,16 +164,16 @@ func (s *Store) On(db sqlite.DB) *Bound
 On returns the Store bound to `db`, usually the application's transaction: every call of the result runs on `db` and nowhere else, so a session change commits or rolls back with the application's own statements. A password change sets the hash and ends the other sessions of the owner in one transaction, keeping the caller's by its `Session.StoreID`:
 
 ```go
-err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+err := sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 	// UPDATE users SET password_hash = ... run on tx
 	_, err := store.On(tx).DeleteOwner(ctx, owner, in.S.StoreID())
 	return err
 })
 ```
 
-Each write of the `Bound` is a savepoint of `db`, so a write that fails leaves the transaction as it was. The binding is a value, not a ctx: a call made on the Store itself runs on the pool, one made on the `Bound` runs on `db`, so nothing runs outside the transaction in silence. The Store does not begin, commit or roll back `db`. A `db` whose transaction has ended makes each call return `database/sql`'s error (`sql.ErrTxDone`), wrapped as `sqlite/session: <operation>: ...`, and does not fall back to the pool. A nil `db` panics at once, `sqlite/session.Store.On: db is nil: give the application's transaction, the tx that sqlite.Tx gives its function`.
+Each write of the `Bound` is a savepoint of `db`, so a write that fails leaves the transaction as it was. The binding is a value, not a ctx: a call made on the Store itself runs on the pool, one made on the `Bound` runs on `db`, so nothing runs outside the transaction in silence. The Store does not begin, commit or roll back `db`. A `db` whose transaction has ended makes each call return `database/sql`'s error (`sql.ErrTxDone`), wrapped as `sqlite/session: <operation>: ...`, and does not fall back to the pool. A nil `db` panics at once, `sqlite/session.Store.On: db is nil: give the application's transaction, the tx that sqlite.WithTx gives its function`.
 
-SQLite has one writer, which Postgres does not make a trap of: a read-write `sqlite.Tx` holds the database's write lock from its `BEGIN`, so a write made on the Store itself while that transaction is open waits for it and, past the pool's busy timeout, fails with `sqlite.ErrContention`. Inside the transaction, make every session change on the `Bound`.
+SQLite has one writer, which Postgres does not make a trap of: a read-write `sqlite.WithTx` holds the database's write lock from its `BEGIN`, so a write made on the Store itself while that transaction is open waits for it and, past the pool's busy timeout, fails with `sqlite.ErrContention`. Inside the transaction, make every session change on the `Bound`.
 
 ### `sqlite/session.Bound`
 
@@ -189,7 +181,7 @@ SQLite has one writer, which Postgres does not make a trap of: a read-write `sql
 type Bound struct { /* unexported */ }
 ```
 
-Bound is a Store bound to one `sqlite.DB`, made by [`Store.On`](#sqlitesessionstoreon). It has `Load`, `Save`, `SaveOwned`, `Renew`, `Touch`, `Delete` and `DeleteOwner` with the signatures and the behaviour of the Store's, on the bound DB, and implements `session.OwnerSessionStore`; it has no `Sweep`, `Run`, `Check` or `Migrations`, which are the Store's and always run on the pool. Its zero value is not usable.
+Bound is a Store bound to one `sqlite.DB`, made by [`Store.On`](#sqlitesessionstoreon). It has `Load`, `Save`, `Renew`, `Touch`, `Delete` and `DeleteOwner` with the signatures and the behaviour of the Store's, on the bound DB, and implements `session.SessionStore`; it has no `Sweep`, `Run`, `Check` or `Migrations`, which are the Store's and always run on the pool. Its zero value is not usable.
 
 ### `sqlite/session.Store.Sweep`
 
@@ -197,7 +189,7 @@ Bound is a Store bound to one `sqlite.DB`, made by [`Store.On`](#sqlitesessionst
 func (s *Store) Sweep(ctx context.Context) (int, error)
 ```
 
-Sweep deletes the rows whose `expires` has passed on `bites.Now(ctx)` (`Run`'s ctx carries the app's clock; any other ctx reads `time.Now()`), always on the pool and never on a `Bound`, in batches of 1000, and returns how many. Each batch is one `DELETE` in a `sqlite.Tx` of its own, which holds the database's one write lock from its `BEGIN IMMEDIATE` and commits, so a request's write waits for one batch at most, never for the whole sweep. `Run` calls it every `SweepEvery`; call it directly to sweep at another moment. SQLite has no row lock and no `SKIP LOCKED`: several Stores that sweep at once take the lock in turn, so each row is deleted once, and a batch that waits past the pool's busy timeout fails the sweep with `sqlite.ErrContention`, tried again at the next tick.
+Sweep deletes the rows whose `expires` has passed on `bites.Now(ctx)` (`Run`'s ctx carries the app's clock; any other ctx reads `time.Now()`), always on the pool and never on a `Bound`, in batches of 1000, and returns how many. Each batch is one `DELETE` in a `sqlite.WithTx` of its own, which holds the database's one write lock from its `BEGIN IMMEDIATE` and commits, so a request's write waits for one batch at most, never for the whole sweep. `Run` calls it every `SweepEvery`; call it directly to sweep at another moment. SQLite has no row lock and no `SKIP LOCKED`: several Stores that sweep at once take the lock in turn, so each row is deleted once, and a batch that waits past the pool's busy timeout fails the sweep with `sqlite.ErrContention`, tried again at the next tick.
 
 ### `sqlite/session.Store.Run`
 
@@ -215,12 +207,11 @@ func (b *Bound) Renew(ctx context.Context, old, id, owner string, data []byte, e
 
 Renew is [`Store.Renew`](#sqlitesessionstorerenew) run on the DB the [`Bound`](#sqlitesessionbound) was made for by [`Store.On`](#sqlitesessionstoreon).
 
-### `sqlite/session.Bound.Load`, `sqlite/session.Bound.Save`, `sqlite/session.Bound.SaveOwned`, `sqlite/session.Bound.Touch`, `sqlite/session.Bound.Delete`, `sqlite/session.Bound.DeleteOwner`
+### `sqlite/session.Bound.Load`, `sqlite/session.Bound.Save`, `sqlite/session.Bound.Touch`, `sqlite/session.Bound.Delete`, `sqlite/session.Bound.DeleteOwner`
 
 ```go
 func (b *Bound) Load(ctx context.Context, id string) ([]byte, bool, error)
-func (b *Bound) Save(ctx context.Context, id string, data []byte, expires time.Time) error
-func (b *Bound) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error
+func (b *Bound) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 func (b *Bound) Touch(ctx context.Context, id string, expires time.Time) (bool, error)
 func (b *Bound) Delete(ctx context.Context, id string) error
 func (b *Bound) DeleteOwner(ctx context.Context, owner, keep string) (int, error)

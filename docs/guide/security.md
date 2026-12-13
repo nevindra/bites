@@ -707,10 +707,10 @@ A Provider that reads the session cookie by hand, from a `Request`, states no sc
 
 ### Ending every session of one user
 
-State the owner and use a store that can find it.
+State the owner and give a store.
 
 1. Give the session type a `SessionOwner` method on the value receiver.
-2. Use a [`Store`](../reference/security.md#sessionownersessionstore) that implements `OwnerSessionStore`: `SaveOwned` records the owner, `DeleteOwner` forgets every session of one.
+2. Give a [`Store`](../reference/security.md#sessionsessionstore): `Save` records the owner, `DeleteOwner` forgets every session of one.
 3. Call [`RevokeOwner`](../reference/security.md#sessionsessionsrevokeowner). It ends them all and returns how many.
 
 <!-- compiles: decls -->
@@ -722,7 +722,7 @@ func revoke(ctx context.Context, logins *session.Sessions[Login], userID int64) 
 }
 ```
 
-`NewSessions` refuses a type that states an owner with no store, since a cookie sealed with no store cannot be revoked. It refuses a store that cannot keep owners too. So the revocation never silently reaches nothing.
+`NewSessions` refuses a type that states an owner with no store, since a cookie sealed with no store cannot be revoked. Every `SessionStore` keeps owners, so the revocation never silently reaches nothing.
 
 Disable the user in your own database first, and make the `User` Provider refuse a disabled user on every request. A request that was already running can save its session back after the revocation, and the Provider is what refuses it.
 
@@ -741,7 +741,7 @@ Do not end all and save again: between the two the browser's id is gone and its 
 
 ### Session stores
 
-With Postgres, the store is the module [`pg/session`](../reference/pgsession.md). It is an `OwnerSessionStore` over the application's `*pg.Pool` that keeps only the SHA-256 of each id. It is a Component: `app.Manage(db, store)` has the pool make its table at start and the store delete expired rows while the app serves.
+With Postgres, the store is the module [`pg/session`](../reference/pgsession.md). It is a `session.SessionStore` over the application's `*pg.Pool` that keeps only the SHA-256 of each id. It is a Component: `app.Manage(db, store)` has the pool make its table at start and the store delete expired rows while the app serves.
 
 ```go
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
@@ -750,7 +750,7 @@ app.Manage(db, store)
 session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
-With Redis or Valkey, the store is the module [`redis/session`](../reference/redissession.md). It is an `OwnerSessionStore` over the application's `redis.UniversalClient` that keeps only the SHA-256 of each id and of each owner. It gives each session a TTL, so Redis deletes it when it ends and nothing is created or swept.
+With Redis or Valkey, the store is the module [`redis/session`](../reference/redissession.md). It is a `session.SessionStore` over the application's `redis.UniversalClient` that keeps only the SHA-256 of each id and of each owner. It gives each session a TTL, so Redis deletes it when it ends and nothing is created or swept.
 
 `app.Manage(store)` is optional. It makes a Redis that does not answer stop the start.
 
@@ -775,7 +775,7 @@ Pass the caller's own id as `keep`, from `Session.StoreID`, so every other sessi
 
 ```go
 login, _ := in.S.Get()
-err := pg.Tx(ctx, pool, pg.TxOptions{}, func(tx pg.DB) error {
+err := pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
 	// UPDATE users SET password_hash = $1 WHERE id = $2, run on tx
 	_, err := store.On(tx).DeleteOwner(ctx, login.SessionOwner(), in.S.StoreID())
 	return err
@@ -809,7 +809,7 @@ session.NewSessions[Cart](app, session.SessionOptions{
 - A refresh that fails is logged at Warn and the request goes on.
 - `NewSessions` refuses a value that is negative or not under `MaxAge`. Zero (the default) never refreshes.
 - A `Set` from a session loaded from a store is kept only if its id still exists. A `RevokeOwner` that ran first makes the `Set` a 401, so it cannot bring the session back. Keep the `User` Provider refusing a disabled user on every request anyway.
-- A store that implements [`RenewSessionStore`](../reference/security.md#sessionrenewsessionstore) checks the old id in the save itself: a `Set` is then two store calls, not three. `pg/session`, `redis/session` and `sqlite/session` implement it.
+- The store checks the old id in the save itself, with [`SessionStore.Renew`](../reference/security.md#sessionsessionstore): a `Set` from a loaded session is two store calls.
 
 Set `MaxLifetime` to end a sliding session at a fixed time after sign-in:
 

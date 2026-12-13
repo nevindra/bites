@@ -63,11 +63,15 @@ func ExampleApp_Require() {
 // Pool is a Component: it checks its database at start and closes it at stop.
 type Pool struct{ closed atomic.Bool }
 
+func (p *Pool) ComponentName() string { return "pool" }
+
 func (p *Pool) Check(ctx context.Context) error { return nil }
 func (p *Pool) Close() error                    { p.closed.Store(true); return nil }
 
 // Consumer runs until the app stops, and says when it is not ready to take traffic.
 type Consumer struct{ connected atomic.Bool }
+
+func (c *Consumer) ComponentName() string { return "consumer" }
 
 func (c *Consumer) Run(ctx context.Context) error {
 	c.connected.Store(true)
@@ -78,7 +82,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 func (c *Consumer) Ready() bool { return c.connected.Load() }
 
-// A Component is any value with Migrate, Check, Run, Ready or Close methods. The app runs them
+// A Component has a ComponentName and Migrate, Check, Run, Ready or Close methods. The app runs them
 // before any route is served, in the order given, and stops them in reverse after the drain.
 func ExampleApp_Manage() {
 	app := bites.New(bites.Options{})

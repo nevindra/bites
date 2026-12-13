@@ -1,4 +1,4 @@
-// Package sessionhook is the one door bitetest.ActingAs uses to make the cookie of a session
+// Package sessionhook is the one door bitetest's Client.ActingAs uses to make the cookie of a session
 // without a request (ADR 0027). bites sets Issue when it is imported. It is internal so that no
 // application can reach it: bitetest is the only caller, and it needs the Sessions the app
 // itself loads, whose keys are what seal the cookie.

@@ -79,7 +79,7 @@ func newDecl(kind, sql string, db *Database) decl {
 		panic(fmt.Errorf("%s: %s in the SQL (%s): change it", d.where, d.facts.problem, short(sql)))
 	}
 	if d.facts.lock != "" {
-		panic(fmt.Errorf("%s: the SQL takes a row lock (%s), which SQLite does not have: a transaction of sqlite.Tx holds the database's write lock from its BEGIN, so read the row and write it inside sqlite.Tx without the %s (%s)", d.where, d.facts.lock, d.facts.lock, short(sql)))
+		panic(fmt.Errorf("%s: the SQL takes a row lock (%s), which SQLite does not have: a transaction of sqlite.WithTx holds the database's write lock from its BEGIN, so read the row and write it inside sqlite.WithTx without the %s (%s)", d.where, d.facts.lock, d.facts.lock, short(sql)))
 	}
 	return d
 }
@@ -104,7 +104,7 @@ func (d *decl) named() string { return d.where + " (" + short(d.sql) + ")" }
 // word.
 func (d *decl) before(db DB, n int) error {
 	if db == nil {
-		return fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.Tx", d.named())
+		return fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.WithTx", d.named())
 	}
 	if got, wrong := wrongPool(d.database, db); wrong {
 		return poolError(d.named(), d.database, got)
@@ -134,7 +134,7 @@ type Query[T any] struct {
 // NewQuery panics, naming the line that declared it, for empty SQL, an unterminated literal,
 // quoted name or comment, a placeholder SQLite reads that is not $n (?, ?1, :name, @name,
 // $name), a second statement after a semicolon, a row lock (FOR UPDATE, which SQLite does not
-// have: write inside sqlite.Tx), and a T that cannot be a row (a pointer, an interface, a struct
+// have: write inside sqlite.WithTx), and a T that cannot be a row (a pointer, an interface, a struct
 // with no exported field, two fields of one column, a db tag that is not a lower-case name or has
 // an unknown option). The option sqlite.On binds it to a database other than the default (see
 // Database).
@@ -287,8 +287,8 @@ func (s *Statement) Exec(ctx context.Context, db DB, args ...any) (int64, error)
 //	}
 //
 // A statement that changed more than one row is an error naming the declaration and the count, and
-// the rows stay changed: inside sqlite.Tx the error rolls the transaction back, outside one it
-// cannot, so a statement whose WHERE may match many rows is run in sqlite.Tx or narrowed to a key.
+// the rows stay changed: inside sqlite.WithTx the error rolls the transaction back, outside one it
+// cannot, so a statement whose WHERE may match many rows is run in sqlite.WithTx or narrowed to a key.
 // The arguments are as for Query.All.
 func (s *Statement) ExecOne(ctx context.Context, db DB, args ...any) error {
 	n, err := s.Exec(ctx, db, args...)
@@ -299,7 +299,7 @@ func (s *Statement) ExecOne(ctx context.Context, db DB, args ...any) error {
 	case n == 0:
 		return fmt.Errorf("sqlite: %s: no row was changed: %w", s.named(), ErrNotFound)
 	case n > 1:
-		return fmt.Errorf("sqlite: %s: changed %d rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key, or use Exec when many rows are meant; inside sqlite.Tx this error rolls the change back", s.named(), n)
+		return fmt.Errorf("sqlite: %s: changed %d rows, and ExecOne is for a statement that changes one: narrow its WHERE to a key, or use Exec when many rows are meant; inside sqlite.WithTx this error rolls the change back", s.named(), n)
 	}
 	return nil
 }

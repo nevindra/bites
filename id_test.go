@@ -51,7 +51,7 @@ func TestAnIDMadeInAHandlerCarriesTheMillisecondOfTheAppsClockAndSortsAfterTheEa
 		if r.Status != 201 {
 			t.Fatalf("status %d: %s", r.Status, r.Body)
 		}
-		return bitetest.JSON[idNote](r)
+		return r.JSON[idNote]()
 	}
 	a, b := create(), create()
 	clk.Advance(time.Hour)

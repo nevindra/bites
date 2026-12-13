@@ -116,6 +116,9 @@ type S3 struct {
 	clock  bites.Clock
 }
 
+// ComponentName is "s3storage", which makes it a Component of the app.
+func (s *S3) ComponentName() string { return "s3storage" }
+
 // NewS3 returns the S3 disk. It panics, "storage.NewS3: reason" and "registered at file.go:N" on
 // the next line, when Region or Bucket is empty, Credentials is nil, the Endpoint is not an
 // http or https address without a path, the Bucket has a character a path-style address cannot

@@ -42,7 +42,7 @@ func (m *memStore) Load(ctx context.Context, id string) ([]byte, bool, error) {
 	return r.data, true, nil
 }
 
-func (m *memStore) Save(_ context.Context, id string, data []byte, expires time.Time) error {
+func (m *memStore) Save(_ context.Context, id, _ string, data []byte, expires time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.rows == nil {
@@ -69,6 +69,19 @@ func (m *memStore) Delete(_ context.Context, id string) error {
 	delete(m.rows, id)
 	return nil
 }
+
+func (m *memStore) Renew(ctx context.Context, old, id, _ string, data []byte, expires time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r, ok := m.rows[old]; !ok || !r.expires.After(bites.Now(ctx)) {
+		return false, nil
+	}
+	m.rows[id] = memRow{data, expires}
+	return true, nil
+}
+
+// DeleteOwner forgets nothing: the sessions of these tests state no owner.
+func (m *memStore) DeleteOwner(context.Context, string, string) (int, error) { return 0, nil }
 
 func (m *memStore) count() int {
 	m.mu.Lock()
@@ -187,7 +200,7 @@ func TestAClientSendsBackTheSessionCookieTheAppSetAtSignIn(t *testing.T) {
 		t.Fatalf("sign-in: %d %s", r.Status, r.Text())
 	}
 	r := get(c, "/me")
-	if got := bitetest.JSON[who](r); r.Status != 200 || got.ID != 7 {
+	if got := r.JSON[who](); r.Status != 200 || got.ID != 7 {
 		t.Fatalf("after sign-in: %d %s", r.Status, r.Text())
 	}
 	ck, ok := c.Cookie("__Host-session")
@@ -204,13 +217,13 @@ func TestActingAsSignsInWithNoSignInRequestAndTheAppsPolicyStillRuns(t *testing.
 	store := &memStore{}
 	app, sessions := clientApp(bitetest.NewClock(), 1, store)
 	srv := bitetest.New(t, app)
-	one := bitetest.ActingAs(srv, sessions, login{UserID: 1})
-	two := bitetest.ActingAs(srv, sessions, login{UserID: 2})
+	one := srv.ActingAs(sessions, login{UserID: 1})
+	two := srv.ActingAs(sessions, login{UserID: 2})
 
-	if r := get(one, "/me"); bitetest.JSON[who](r).ID != 1 || r.Status != 200 {
+	if r := get(one, "/me"); r.JSON[who]().ID != 1 || r.Status != 200 {
 		t.Fatalf("user 1: %d %s", r.Status, r.Text())
 	}
-	if r := get(two, "/me"); bitetest.JSON[who](r).ID != 2 || r.Status != 200 {
+	if r := get(two, "/me"); r.JSON[who]().ID != 2 || r.Status != 200 {
 		t.Fatalf("user 2: %d %s", r.Status, r.Text())
 	}
 	if r := get(one, "/admin"); r.Status != 200 {
@@ -231,7 +244,7 @@ func TestActingAsClientSignsOutThroughTheAppAndLosesTheCookie(t *testing.T) {
 	t.Parallel()
 	app, sessions := clientApp(bitetest.NewClock(), 1, &memStore{})
 	srv := bitetest.New(t, app)
-	c := bitetest.ActingAs(srv, sessions, login{UserID: 1})
+	c := srv.ActingAs(sessions, login{UserID: 1})
 	if r := c.Do(bitetest.Request{Method: "POST", Target: "/sign-out"}); r.Status != 204 {
 		t.Fatalf("sign-out: %d %s", r.Status, r.Text())
 	}
@@ -248,7 +261,7 @@ func TestActingAsWithSessionsOfOtherKeysIsASignedOutBrowser(t *testing.T) {
 	app, _ := clientApp(bitetest.NewClock(), 1, &memStore{})
 	_, other := clientApp(bitetest.NewClock(), 2, &memStore{})
 	srv := bitetest.New(t, app)
-	if r := get(bitetest.ActingAs(srv, other, login{UserID: 1}), "/me"); r.Status != 401 {
+	if r := get(srv.ActingAs(other, login{UserID: 1}), "/me"); r.Status != 401 {
 		t.Fatalf("a cookie sealed with another key: %d %s", r.Status, r.Text())
 	}
 }
@@ -258,7 +271,7 @@ func TestActingAsExpiresWhenTheClockPassesTheSessionsMaxAge(t *testing.T) {
 	clk := bitetest.NewClock()
 	app, sessions := clientApp(clk, 1, &memStore{})
 	srv := bitetest.New(t, app)
-	c := bitetest.ActingAs(srv, sessions, login{UserID: 1})
+	c := srv.ActingAs(sessions, login{UserID: 1})
 	clk.Advance(59 * time.Minute)
 	if r := get(c, "/me"); r.Status != 200 {
 		t.Fatalf("inside MaxAge: %d %s", r.Status, r.Text())
@@ -280,7 +293,7 @@ func TestActingAsWithNoSessionsFailsTheTestSayingWhatToGive(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		bitetest.ActingAs[login](srv, nil, login{})
+		srv.ActingAs[login](nil, login{})
 	}()
 	<-done
 	if !strings.Contains(tb.msg, "sessions is nil: give the *session.Sessions the app loads") {

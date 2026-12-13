@@ -68,7 +68,7 @@ type Client struct {
 }
 ```
 
-Client is a browser of the App `New` started, bound to the test that made it. It keeps the cookies the app sets and sends them back with the next request, sends the header fields given to `WithHeader` on every request, can follow redirects (`Request.Follow`), and fails the test, with what it expected and what came, when a request cannot be sent or an `Expect` does not hold. A `Client` may be used from several goroutines. `New` makes the first one; [`WithHeader`](#bitetestclientwithheader), [`Fresh`](#bitetestclientfresh), [`For`](#bitetestclientfor) and [`ActingAs`](#bitetestactingas) make others. It sends `Sec-Fetch-Site: same-origin` unless told otherwise, as a page's own fetch does, so a CSRF check is met as a browser meets it.
+Client is a browser of the App `New` started, bound to the test that made it. It keeps the cookies the app sets and sends them back with the next request, sends the header fields given to `WithHeader` on every request, can follow redirects (`Request.Follow`), and fails the test, with what it expected and what came, when a request cannot be sent or an `Expect` does not hold. A `Client` may be used from several goroutines. `New` makes the first one; [`WithHeader`](#bitetestclientwithheader), [`Fresh`](#bitetestclientfresh), [`For`](#bitetestclientfor) and [`ActingAs`](#bitetestclientactingas) make others. It sends `Sec-Fetch-Site: same-origin` unless told otherwise, as a page's own fetch does, so a CSRF check is met as a browser meets it.
 
 ### `bitetest.Client.Get`
 
@@ -103,7 +103,7 @@ func (c *Client) Post(target string, body any) *Response
 Post sends `body` as JSON, written as the app writes JSON ([`Request.JSON`](#bitetestrequest)): the route's own `Body` type, with no `json` tags, arrives under the wire names the route reads. A nil `body` sends none. A `string` or a `[]byte` is refused with a failure that says it would be sent as a JSON string; send the bytes themselves with `Do` and a `Request`'s `Body`.
 
 ```go
-created := bitetest.JSON[Note](c.Post("/notes", NoteBody{Title: "milk"}).Expect(201))
+created := c.Post("/notes", NoteBody{Title: "milk"}).Expect(201).JSON[Note]()
 ```
 
 ### `bitetest.Client.Put`
@@ -284,10 +284,10 @@ type Cookie struct {
 
 Cookie is a cookie a Client keeps. `Domain` is the host that set it, or its `Domain` attribute, and `HostOnly` says it had none. `Expires` is the zero time for a cookie with neither `Max-Age` nor `Expires`.
 
-### `bitetest.ActingAs`
+### `bitetest.Client.ActingAs`
 
 ```go
-func ActingAs[T any](c *Client, sessions *session.Sessions[T], value T) *Client
+func (c *Client) ActingAs[T any](sessions *session.Sessions[T], value T) *Client
 ```
 
 ActingAs returns a Client that is signed in as `value`, with no sign-in request. It makes the cookie a sign-in handler's `Set` of `value` on `sessions` makes, so the cookie is sealed with the app's keys and a `SessionStore` holds a real row; the app then opens it with the Providers `NewSessions` registered, and every Provider, Policy and middleware runs on it. A route whose Policy refuses that user answers 403, and one that needs a user the Provider cannot find answers as it does for a deleted one. It skips the sign-in and nothing after it.
@@ -300,8 +300,8 @@ ActingAs returns a Client that is signed in as `value`, with no sign-in request.
 - A Bearer token or an API key is not a session: send one the app's own code minted, with `WithHeader` or in `Request.Header`.
 
 ```go
-ada := bitetest.ActingAs(c, sessions, Login{UserID: 1})
-bob := bitetest.ActingAs(c, sessions, Login{UserID: 2})
+ada := c.ActingAs(sessions, Login{UserID: 1})
+bob := c.ActingAs(sessions, Login{UserID: 2})
 ada.Get("/admin").Expect(200)
 bob.Get("/admin").Expect(403)
 ```
@@ -393,7 +393,7 @@ func (r *Response) Expect(status int) *Response
 Expect fails the test unless the status is `status`, naming the request, the status it got, the header and the body, and returns `r`, so a check chains onto the next.
 
 ```go
-got := bitetest.JSON[User](c.Get("/users/7").Expect(200))
+got := c.Get("/users/7").Expect(200).JSON[User]()
 ```
 
 ### `bitetest.Response.ExpectInvalid`
@@ -416,16 +416,16 @@ func (r *Response) ExpectHeader(name, value string) *Response
 
 ExpectHeader fails the test unless the header field `name`, by any case, has `value` as its first value; an empty `value` requires the field to be absent or empty. It returns `r`.
 
-### `bitetest.JSON`
+### `bitetest.Response.JSON`
 
 ```go
-func JSON[T any](r *Response) T
+func (r *Response) JSON[T any]() T
 ```
 
 JSON decodes the body of `r` as a `T` and returns it, as a client of the app reads it: with the app's own codec and naming policy ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)), so an answer fills the handler's own output type, an `Opt`, a `Null`, a `Date` and a tagged union included (`created_at` fills `CreatedAt` under `SnakeCase`, a union's variant is chosen by its discriminator). The read is lenient where a request is strict: a member `T` has no field for is skipped, and a member the answer left out leaves its field zero, even one a request would require. A member of the wrong type, or a body that is not JSON, fails the test with the status, the type, the error and the body. For a type the app's codec has no plan for (`map[string]any`, `any`, a type with a channel field) the body is read with `encoding/json/v2` instead, matching a member to a field ignoring case, underscores and dashes. It does not look at the status: `Expect` it first, since a problem+json answer decoded as a success type gives the fields it shares and zero for the rest. A test of the exact wire names compares `Text`.
 
 ```go
-got := bitetest.JSON[User](c.Get("/users/7").Expect(200))
+got := c.Get("/users/7").Expect(200).JSON[User]()
 ```
 
 ### `bitetest.Response.Text`
@@ -564,16 +564,16 @@ func (w *WS) TryRead(d time.Duration) (Frame, error)
 
 TryRead returns the next frame the server sent, pings and pongs included, or the error that ended the connection (`io.EOF` when the server closed it), or a timeout error when nothing came in `d` of real time (the socket's `ReadTimeout` when `d` is zero). After the connection ended every call returns the same error. It is how a test reads a binary frame or a ping with its `Kind`.
 
-### `bitetest.Read`
+### `bitetest.WS.Read`
 
 ```go
-func Read[T any](ws *WS) T
+func (ws *WS) Read[T any]() T
 ```
 
-Read decodes the next text message of `ws` as a `T` and returns it, skipping pings and pongs (a heartbeat that fell due while the test moved the clock). It decodes as the app's clients do, with its codec and naming policy, so `bitetest.Read[ServerFrame](ws).Activity.Get()` works on the route's own types, an `Opt`, a `Null` and a tagged union included, with the leniency and the fallback of [`JSON`](#bitetestjson). It fails the test when the next frame is a Close or a binary frame, the connection ended, nothing came in time, or the message is not a `T`.
+Read decodes the next text message of `ws` as a `T` and returns it, skipping pings and pongs (a heartbeat that fell due while the test moved the clock). It decodes as the app's clients do, with its codec and naming policy, so `ws.Read[ServerFrame]().Activity.Get()` works on the route's own types, an `Opt`, a `Null` and a tagged union included, with the leniency and the fallback of [`JSON`](#bitetestresponsejson). It fails the test when the next frame is a Close or a binary frame, the connection ended, nothing came in time, or the message is not a `T`.
 
 ```go
-line := bitetest.Read[Line](ws)
+line := ws.Read[Line]()
 ```
 
 ### `bitetest.WS.ReadText`
@@ -991,6 +991,14 @@ func (b *Broker) Ready() bool
 
 Ready reports true: a `Broker` has no connection to lose, so it is ready from the moment it exists. It is what lets `app.Manage(bitetest.NewBroker())` take the `Broker` as a Component, as it takes a `realtime.LocalBroker`, and feed `/readyz` with it.
 
+### `bitetest.Broker.ComponentName`
+
+```go
+func (b *Broker) ComponentName() string
+```
+
+ComponentName is `"bitetest-broker"`, what the log and the errors of the app call it by; it makes the value a [`Component`](./app.md#component).
+
 ### `bitetest.Broker.Publish`
 
 ```go
@@ -1046,37 +1054,41 @@ TestIdempotencyStore checks an [`idempotency.Store`](./idempotency.md#idempotenc
 ### `bitetest.TestSessionStore`
 
 ```go
-func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionStore)
+func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionStore, suite ...SessionSuite)
 ```
 
-TestSessionStore checks a [`session.SessionStore`](./security.md#sessionsessionstore): `Load` of an id never saved, deleted or expired is not found and not an error, `Save` keeps data byte for byte (binary, empty and 1 MiB) and replaces data and expiry, `Delete` of an id with nothing is not an error, ids that differ in a character do not share a session, and concurrent saves, loads and deletes are safe. Expiry is judged on `bites.Now(ctx)`: the suite gives every call a context of an app on a `bitetest.Clock`, expiries relative to that clock, and moves it with `Advance` instead of sleeping, so a store that reads `time.Now()` or a database's clock fails. It calls `Save`, so a store written only for owned types calls `TestOwnerSessionStore` alone.
+TestSessionStore checks every promise of a [`session.SessionStore`](./security.md#sessionsessionstore):
 
-### `bitetest.TestOwnerSessionStore`
+- `Load` of an id never saved, deleted or expired is not found and not an error.
+- `Save` keeps data byte for byte (binary, empty and 1 MiB), records the owner and replaces data, expiry and owner.
+- `Renew` writes the new id only while the old one holds a live session, in one step against a concurrent `Delete`.
+- `Touch` moves an expiry, changes nothing else and never creates a session.
+- `Delete` of an id with nothing is not an error, and ids that differ in a character do not share a session.
+- `DeleteOwner` with `keep` empty, of the owner, of another owner or unknown returns the count forgotten and touches no other owner's sessions. An empty owner is kept and never found.
+- Concurrent saves, loads and deletes are safe.
+
+Expiry is judged on `bites.Now(ctx)`. The suite gives every call a context of an app on a `bitetest.Clock`, expiries relative to that clock, and moves it with `Advance`, so a store that reads `time.Now()` or a database's clock fails. An owner is a User's id: one with a NUL byte is not tested.
+
+With no third argument the suite names the owners itself ("alice", "bob" and six more) and saves an empty one. A store whose owner column refers to a users table passes one [`SessionSuite`](#bitetestsessionsuite). More than one fails the test with `2 SessionSuite values given: give one, with the Owner and NoEmptyOwner the store needs`.
+
+### `bitetest.SessionSuite`
 
 ```go
-func TestOwnerSessionStore(t *testing.T, newStore func(t *testing.T) session.OwnerSessionStore, suite ...OwnerSessionSuite)
-```
-
-TestOwnerSessionStore checks the owner half of a [`session.OwnerSessionStore`](./security.md#sessionownersessionstore): `SaveOwned` keeps data and replaces the owner an id had, an empty owner is a session that is kept and that `DeleteOwner` never finds, and `DeleteOwner` with `keep` empty, `keep` a session of the owner, `keep` a session of another owner, an unknown `keep` and an unknown owner returns the count of sessions forgotten and touches no other owner's. A store calls `TestSessionStore` as well. An owner is a User's id: one with a NUL byte is not tested. With no third argument the suite saves sessions for owners it names itself ("alice", "bob" and six more) and for an empty owner; a store whose owner column refers to a users table passes one [`OwnerSessionSuite`](#bitetestownersessionsuite). More than one fails the test with `2 OwnerSessionSuite values given: give one, with the Owner and NoEmptyOwner the store needs`.
-
-### `bitetest.OwnerSessionSuite`
-
-```go
-type OwnerSessionSuite struct {
-	Owner        func(t *testing.T, s session.OwnerSessionStore, name string) string
+type SessionSuite struct {
+	Owner        func(t *testing.T, s session.SessionStore, name string) string
 	NoEmptyOwner bool
 }
 ```
 
-OwnerSessionSuite is what `TestOwnerSessionStore` needs when the store cannot take the owners the suite would choose; its zero value is the default.
+SessionSuite is what `TestSessionStore` needs when the store cannot take the owners the suite would choose; its zero value is the default.
 
-`Owner` returns the owner the suite saves sessions under for `name`, one of "alice", "bob", "nobody", "Alice", "alice ", "ali", "alice@example.com" and "café". It is called in each subtest, after `newStore`, with that subtest's store and at most once for a name, so it can create the real row the owner column refers to and remove it with `t.Cleanup`. It must return a non-empty owner and a different one for each name: otherwise the test fails with `OwnerSessionSuite.Owner returned an empty owner for "alice": return the id of a real owner, and set NoEmptyOwner if the store refuses an empty one`, or `OwnerSessionSuite.Owner returned "x" for both "alice" and "bob": return a different owner for each name`. Returning `name` is right for a text column; for an id that cannot be spelled like the names (a UUID) return one for each name, and the subtest about owners that differ in case, space or prefix then holds the ids apart and no more. Nil means the names as they are.
+`Owner` returns the owner the suite saves sessions under for `name`, one of "alice", "bob", "nobody", "Alice", "alice ", "ali", "alice@example.com" and "café". It is called in each subtest, after `newStore`, with that subtest's store and at most once for a name, so it can create the real row the owner column refers to and remove it with `t.Cleanup`. It must return a non-empty owner and a different one for each name: otherwise the test fails with `SessionSuite.Owner returned an empty owner for "alice": return the id of a real owner, and set NoEmptyOwner if the store refuses an empty one`, or `SessionSuite.Owner returned "x" for both "alice" and "bob": return a different owner for each name`. Returning `name` is right for a text column; for an id that cannot be spelled like the names (a UUID) return one for each name. Nil means the names as they are.
 
-`NoEmptyOwner` is true for a store that refuses an empty owner, as a foreign key does. The subtest about a session saved with an empty owner is skipped, and the skip says why in the test output. The store then cannot keep an anonymous session: the session type's `SessionOwner` must never return "". `bites` cannot refuse that when the app is built, because `SessionOwner` is read from each session value at `Save` and `Renew` and `NewSessions` sees only the type, so a session with an empty owner is the store's error at the request that saves it. Give a visitor who is not signed in a session type with no `SessionOwner`. False means the store keeps a session with an empty owner that `DeleteOwner` never finds, as the interface says.
+`NoEmptyOwner` is true for a store that refuses an empty owner, as a foreign key does. The subtest about an empty owner is skipped, the skip says why, and the other subtests save under the owner of "nobody". The store then cannot keep an anonymous session: the session type's `SessionOwner` must never return "". `bites` cannot refuse that when the app is built, since `SessionOwner` is read from each value at `Save` and `Renew`. Give a visitor who is not signed in a session type with no `SessionOwner`.
 
 ```go
-bitetest.TestOwnerSessionStore(t, newSessions, bitetest.OwnerSessionSuite{
-	Owner: func(t *testing.T, s session.OwnerSessionStore, name string) string {
+bitetest.TestSessionStore(t, newSessions, bitetest.SessionSuite{
+	Owner: func(t *testing.T, s session.SessionStore, name string) string {
 		return insertUser(t, s.(*mySessions).db, name) // a users row, removed by ON DELETE CASCADE or t.Cleanup
 	},
 	NoEmptyOwner: true,

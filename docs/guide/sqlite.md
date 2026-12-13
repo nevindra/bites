@@ -77,7 +77,7 @@ Placeholders are `$1`, `$2`, as in `pg`. SQLite's other spellings (`?`, `:name`,
 
 | | `pg` | `sqlite` |
 |---|---|---|
-| row lock | `FOR UPDATE` inside `pg.Tx` | refused: `sqlite.Tx` holds the database's write lock from its start |
+| row lock | `FOR UPDATE` inside `pg.WithTx` | refused: `sqlite.WithTx` holds the database's write lock from its start |
 | isolation | `TxOptions.Isolation` | none: every transaction is serializable |
 | keys of a `NewKeyed` | `WHERE order_id = ANY($1)` | `WHERE order_id IN (SELECT value FROM json_each($1))` |
 | time | `timestamptz`, microseconds | `TEXT`, UTC, milliseconds |
@@ -90,7 +90,7 @@ A foreign key violation on a `DELETE` is a 409. On an insert or update it is a 4
 ## Transactions
 
 ```go
-err := sqlite.Tx(ctx, h.db, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+err := sqlite.WithTx(ctx, h.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 	n, err := findNote.One(ctx, tx, id)
 	if err != nil {
 		return err
@@ -117,7 +117,7 @@ They have the names of [`pg/session`](../reference/pgsession.md) and [`pg/jobs`]
 - Their tables are fixed: `bites_sessions` and `bites_jobs`.
 - Linking either package adds its statements to every `Check`, so give the pool its migrations through `app.Manage`.
 - A job enqueued in a transaction runs at the Worker's next poll, within **1 second**. One enqueued on the pool wakes the Worker at once.
-- `Job.Complete` and `Job.Fence` take a `*sql.Tx` begun with `pool.BeginTx(ctx, nil)`.
+- `Job.Complete` and `Job.Fence` take a [`sqlite.Tx`](../reference/sqlite.md#sqlitetx): the `tx` of `sqlite.WithTx`, or of `pool.BeginTx(ctx, nil)`. A pool does not compile.
 
 A rate limit, a cache and an idempotency key on one instance need no table: use the core's in-memory stores.
 

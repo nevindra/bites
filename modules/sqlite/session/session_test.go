@@ -70,9 +70,9 @@ func count(t *testing.T, db sqlite.DB) int {
 // saveMany saves n sessions in one transaction, so a test of the sweep does not pay a commit each.
 func saveMany(t *testing.T, st *session.Store, pool *sqlite.Pool, prefix, owner string, n int, expires time.Time) {
 	t.Helper()
-	err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	err := sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		for i := range n {
-			if err := st.On(tx).SaveOwned(ctx, fmt.Sprint(prefix, i), owner, []byte("x"), expires); err != nil {
+			if err := st.On(tx).Save(ctx, fmt.Sprint(prefix, i), owner, []byte("x"), expires); err != nil {
 				return err
 			}
 		}
@@ -103,7 +103,7 @@ func TestAProgramThatLinksThePackageButMakesNoStorePassesCheckOnADatabaseWithout
 func TestASavedSessionIsLoadedWithItsData(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
-	if err := st.Save(ctx, "id-1", []byte(`{"a":1}`), time.Now().Add(time.Hour)); err != nil {
+	if err := st.Save(ctx, "id-1", "", []byte(`{"a":1}`), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	data, found, err := st.Load(ctx, "id-1")
@@ -113,7 +113,7 @@ func TestASavedSessionIsLoadedWithItsData(t *testing.T) {
 	if _, found, _ := st.Load(ctx, "other"); found {
 		t.Fatal("an id that was never saved was found")
 	}
-	if err := st.Save(ctx, "id-1", []byte("v2"), time.Now().Add(time.Hour)); err != nil {
+	if err := st.Save(ctx, "id-1", "", []byte("v2"), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if data, _, _ := st.Load(ctx, "id-1"); string(data) != "v2" {
@@ -125,7 +125,7 @@ func TestASessionSavedWithNoDataIsLoadedAsEmptyData(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
 	for _, data := range [][]byte{nil, {}} {
-		if err := st.Save(ctx, "empty", data, time.Now().Add(time.Hour)); err != nil {
+		if err := st.Save(ctx, "empty", "", data, time.Now().Add(time.Hour)); err != nil {
 			t.Fatalf("Save of %#v: %v", data, err)
 		}
 		got, found, err := st.Load(ctx, "empty")
@@ -138,7 +138,7 @@ func TestASessionSavedWithNoDataIsLoadedAsEmptyData(t *testing.T) {
 func TestAnExpiredSessionIsNotLoaded(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
-	if err := st.Save(ctx, "old", []byte("x"), time.Now().Add(-time.Minute)); err != nil {
+	if err := st.Save(ctx, "old", "", []byte("x"), time.Now().Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := st.Load(ctx, "old"); found || err != nil {
@@ -150,7 +150,7 @@ func TestTheExpiryIsStoredAsUTCTextToTheMillisecond(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
 	at := time.Date(2030, 5, 6, 14, 7, 8, 123456789, time.FixedZone("WIB", 7*3600))
-	if err := st.Save(ctx, "a", []byte("x"), at); err != nil {
+	if err := st.Save(ctx, "a", "", []byte("x"), at); err != nil {
 		t.Fatal(err)
 	}
 	got, err := tq().storedExpiry.One(ctx, pool)
@@ -165,7 +165,7 @@ func TestDeletingASessionThatIsNotThereIsNotAnError(t *testing.T) {
 	if err := st.Delete(ctx, "nothing"); err != nil {
 		t.Fatalf("Delete of nothing: %v", err)
 	}
-	st.Save(ctx, "a", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a", "", []byte("x"), time.Now().Add(time.Hour))
 	if err := st.Delete(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
@@ -174,20 +174,20 @@ func TestDeletingASessionThatIsNotThereIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestSaveOwnedReplacesTheOwnerTheIdHad(t *testing.T) {
+func TestSaveReplacesTheOwnerTheIdHad(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
-	st.SaveOwned(ctx, "s", "ana", []byte("1"), exp)
-	st.SaveOwned(ctx, "s", "budi", []byte("2"), exp)
+	st.Save(ctx, "s", "ana", []byte("1"), exp)
+	st.Save(ctx, "s", "budi", []byte("2"), exp)
 	if n, err := st.DeleteOwner(ctx, "ana", ""); n != 0 || err != nil {
 		t.Fatalf("the old owner still found it: %d, %v", n, err)
 	}
 	if n, err := st.DeleteOwner(ctx, "budi", ""); n != 1 || err != nil {
 		t.Fatalf("the new owner did not find it: %d, %v", n, err)
 	}
-	st.SaveOwned(ctx, "s", "ana", []byte("1"), exp)
-	st.Save(ctx, "s", []byte("3"), exp)
+	st.Save(ctx, "s", "ana", []byte("1"), exp)
+	st.Save(ctx, "s", "", []byte("3"), exp)
 	if n, _ := st.DeleteOwner(ctx, "ana", ""); n != 0 {
 		t.Fatal("a plain Save left the owner on the session")
 	}
@@ -198,8 +198,8 @@ func TestAnOwnerWithANulByteOrInvalidUTF8IsStoredAsGivenAndFoundByTheSameBytes(t
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
 	for _, owner := range []string{"a\x00b", "\xff\xfe"} {
-		if err := st.SaveOwned(ctx, "s-"+owner, owner, []byte("x"), exp); err != nil {
-			t.Fatalf("SaveOwned with owner %q: %v", owner, err)
+		if err := st.Save(ctx, "s-"+owner, owner, []byte("x"), exp); err != nil {
+			t.Fatalf("Save with owner %q: %v", owner, err)
 		}
 	}
 	if n, err := st.DeleteOwner(ctx, "a", ""); n != 0 || err != nil {
@@ -217,9 +217,9 @@ func TestDeleteOwnerDeletesOnlyThatOwnersSessionsAndReturnsTheCount(t *testing.T
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
 	for _, id := range []string{"a1", "a2", "a3"} {
-		st.SaveOwned(ctx, id, "ana", []byte(id), exp)
+		st.Save(ctx, id, "ana", []byte(id), exp)
 	}
-	st.SaveOwned(ctx, "b1", "budi", []byte("b1"), exp)
+	st.Save(ctx, "b1", "budi", []byte("b1"), exp)
 	n, err := st.DeleteOwner(ctx, "ana", "")
 	if err != nil || n != 3 {
 		t.Fatalf("DeleteOwner = %d, %v; want 3", n, err)
@@ -242,7 +242,7 @@ func TestDeleteOwnerKeepsTheSessionItIsToldToKeep(t *testing.T) {
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
 	for _, id := range []string{"a1", "a2", "a3"} {
-		st.SaveOwned(ctx, id, "ana", []byte(id), exp)
+		st.Save(ctx, id, "ana", []byte(id), exp)
 	}
 	if n, err := st.DeleteOwner(ctx, "ana", "a2"); n != 2 || err != nil {
 		t.Fatalf("DeleteOwner keeping a2 = %d, %v; want 2", n, err)
@@ -259,8 +259,8 @@ func TestAnEmptyOwnerIsNeverFoundByDeleteOwner(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
-	st.SaveOwned(ctx, "anon1", "", []byte("x"), exp)
-	st.Save(ctx, "anon2", []byte("y"), exp)
+	st.Save(ctx, "anon1", "", []byte("x"), exp)
+	st.Save(ctx, "anon2", "", []byte("y"), exp)
 	if n, err := st.DeleteOwner(ctx, "", ""); n != 0 || err != nil {
 		t.Fatalf("DeleteOwner(\"\") = %d, %v", n, err)
 	}
@@ -275,8 +275,8 @@ func TestTheSweepDeletesExpiredRowsAndKeepsLiveOnes(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
 	saveMany(t, st, pool, "dead", "ana", 2500, time.Now().Add(-time.Minute))
-	st.Save(ctx, "live1", []byte("x"), time.Now().Add(time.Hour))
-	st.SaveOwned(ctx, "live2", "ana", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "live1", "", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "live2", "ana", []byte("x"), time.Now().Add(time.Hour))
 	n, err := st.Sweep(ctx)
 	if err != nil || n != 2500 {
 		t.Fatalf("Sweep = %d, %v; want 2500 (more than one batch)", n, err)
@@ -289,7 +289,7 @@ func TestTheSweepDeletesExpiredRowsAndKeepsLiveOnes(t *testing.T) {
 func TestRunSweepsOnItsIntervalUntilItsContextEndsAndRunsOnlyOnce(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{SweepEvery: 20 * time.Millisecond})
-	st.Save(ctx, "dead", []byte("x"), time.Now().Add(-time.Minute))
+	st.Save(ctx, "dead", "", []byte("x"), time.Now().Add(-time.Minute))
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan error, 1)
@@ -339,7 +339,7 @@ func TestSweepsOfSeveralStoresAtOnceTakeTheWriteLockInTurnAndDeleteEachRowOnce(t
 func TestTheSessionIdIsNotStoredInTheClear(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
-	st.Save(ctx, "secret-session-id", []byte("payload"), time.Now().Add(time.Hour))
+	st.Save(ctx, "secret-session-id", "", []byte("payload"), time.Now().Add(time.Hour))
 	if n, err := tq().countByHash.One(ctx, pool, []byte("secret-session-id")); err != nil || n != 0 {
 		t.Fatalf("the raw id is a key in the table: %d, %v", n, err)
 	}
@@ -407,7 +407,7 @@ func TestAStoreGivenToManageBesideItsPoolHasItsTableMadeAndIsSwept(t *testing.T)
 	app.Manage(pool, st)
 	bitetest.New(t, app)
 	// Expired for the app's clock after two minutes, live for the machine's for years.
-	if err := st.Save(ctx, "a", []byte("x"), clk.Now().Add(90*time.Second)); err != nil {
+	if err := st.Save(ctx, "a", "", []byte("x"), clk.Now().Add(90*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	for range 100 {
@@ -427,7 +427,7 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	if err == nil || !strings.HasPrefix(err.Error(), "sqlite/session: load: ") {
 		t.Fatalf("Load on a missing table = %v", err)
 	}
-	if err := st.Save(ctx, "x", nil, time.Now()); err == nil || !strings.HasPrefix(err.Error(), "sqlite/session: save: ") {
+	if err := st.Save(ctx, "x", "", nil, time.Now()); err == nil || !strings.HasPrefix(err.Error(), "sqlite/session: save: ") {
 		t.Fatalf("Save = %v", err)
 	}
 	if _, err := st.Touch(ctx, "x", time.Now()); err == nil || !strings.HasPrefix(err.Error(), "sqlite/session: touch: ") {
@@ -543,13 +543,12 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	}
 }
 
-func TestTheStoreKeepsTheContractOfEverySessionStoreAndOwnerSessionStore(t *testing.T) {
-	newOwned := func(t *testing.T) coresession.OwnerSessionStore {
+func TestTheStoreKeepsTheContractOfEverySessionStore(t *testing.T) {
+	newStoreOf := func(t *testing.T) coresession.SessionStore {
 		st, _ := newStore(t, session.Options{})
 		return st
 	}
-	bitetest.TestSessionStore(t, func(t *testing.T) coresession.SessionStore { return newOwned(t) })
-	bitetest.TestOwnerSessionStore(t, newOwned)
+	bitetest.TestSessionStore(t, newStoreOf)
 }
 
 // appCtx returns a ctx that bites.Now reads as clk: the ctx of a Worker in an app on a
@@ -574,7 +573,7 @@ func TestExpiryIsJudgedOnTheAppClockNotSQLitesClock(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
 	actx, clk := appCtx(t) // 2026-01-01: long before the machine's now
-	if err := st.Save(actx, "a", []byte("x"), clk.Now().Add(time.Hour)); err != nil {
+	if err := st.Save(actx, "a", "", []byte("x"), clk.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := st.Load(actx, "a"); err != nil || !found {
@@ -603,9 +602,9 @@ func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testin
 	st, pool := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
 	for _, id := range []string{"a1", "a2", "a3"} {
-		st.SaveOwned(ctx, id, "ana", []byte(id), exp)
+		st.Save(ctx, id, "ana", []byte(id), exp)
 	}
-	st.SaveOwned(ctx, "b1", "budi", []byte("b1"), exp)
+	st.Save(ctx, "b1", "budi", []byte("b1"), exp)
 
 	tx, err := pool.BeginTx(ctx, nil)
 	if err != nil {
@@ -615,7 +614,7 @@ func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testin
 	if n, err := bound.DeleteOwner(ctx, "ana", "a1"); err != nil || n != 2 {
 		t.Fatalf("DeleteOwner in the transaction = %d, %v", n, err)
 	}
-	if err := bound.SaveOwned(ctx, "a4", "ana", []byte("a4"), exp); err != nil {
+	if err := bound.Save(ctx, "a4", "ana", []byte("a4"), exp); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, _ := bound.Load(ctx, "a2"); found {
@@ -642,7 +641,7 @@ func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testin
 		t.Fatal("a rolled-back save is in the table")
 	}
 
-	err = sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	err = sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		if n, err := st.On(tx).DeleteOwner(ctx, "ana", "a1"); err != nil || n != 2 {
 			return fmt.Errorf("DeleteOwner = %d, %v", n, err)
 		}
@@ -667,7 +666,7 @@ func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testin
 func TestACallOnAStoreBoundToAnEndedTransactionIsTheWrappedErrTxDoneAndNeverFallsBackToThePool(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
-	st.SaveOwned(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
 	tx, err := pool.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -677,7 +676,7 @@ func TestACallOnAStoreBoundToAnEndedTransactionIsTheWrappedErrTxDoneAndNeverFall
 	if _, _, err := bound.Load(ctx, "a1"); !errors.Is(err, sql.ErrTxDone) || !strings.HasPrefix(err.Error(), "sqlite/session: load: ") {
 		t.Fatalf("Load = %v", err)
 	}
-	if err := bound.Save(ctx, "a2", nil, time.Now()); !errors.Is(err, sql.ErrTxDone) {
+	if err := bound.Save(ctx, "a2", "", nil, time.Now()); !errors.Is(err, sql.ErrTxDone) {
 		t.Fatalf("Save = %v", err)
 	}
 	if _, err := bound.DeleteOwner(ctx, "ana", ""); !errors.Is(err, sql.ErrTxDone) {
@@ -696,10 +695,10 @@ func TestAWriteOnThePoolWhileABoundTransactionIsOpenWaitsAndFailsWithContention(
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := st.On(tx).Save(ctx, "in-tx", []byte("x"), time.Now().Add(time.Hour)); err != nil {
+	if err := st.On(tx).Save(ctx, "in-tx", "", []byte("x"), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	err = st.Save(ctx, "on-pool", []byte("x"), time.Now().Add(time.Hour))
+	err = st.Save(ctx, "on-pool", "", []byte("x"), time.Now().Add(time.Hour))
 	if !errors.Is(err, sqlite.ErrContention) || !strings.HasPrefix(err.Error(), "sqlite/session: save: ") {
 		t.Fatalf("a write on the pool beside an open transaction = %v; want sqlite.ErrContention", err)
 	}
@@ -738,7 +737,7 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 		Outcome string `path:"outcome"`
 	}) (bites.NoContent, error) {
 		login, _ := in.S.Get()
-		err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+		err := sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 			// every other session of the owner ends in the transaction; this one is kept by its id,
 			// and the Set once the transaction has committed gives it a new id
 			if _, err := st.On(tx).DeleteOwner(ctx, login.UserID, in.S.StoreID()); err != nil {
@@ -793,7 +792,7 @@ func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCaller
 
 func TestTheStoreIsNamedByItsModuleAndTable(t *testing.T) {
 	t.Parallel()
-	if got := session.New(sqlitetest.Open(t)).Name(); got != "sqlitesession/bites_sessions" {
+	if got := session.New(sqlitetest.Open(t)).ComponentName(); got != "sqlitesession/bites_sessions" {
 		t.Fatalf("the Store is named %q", got)
 	}
 }

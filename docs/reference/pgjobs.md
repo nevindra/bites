@@ -147,13 +147,13 @@ func (c *Queue) Check(ctx context.Context) error
 
 Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pg/jobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`, logs tables ahead of this pg/jobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait.
 
-### `pg/jobs.Queue.Name`
+### `pg/jobs.Queue.ComponentName`
 
 ```go
-func (c *Queue) Name() string
+func (c *Queue) ComponentName() string
 ```
 
-Name is how the app's log and errors call the Queue: `pg/jobs` for the default table, `pgjobs/<table>` for another.
+ComponentName is how the app's log and errors call the Queue: `pg/jobs` for the default table, `pgjobs/<table>` for another.
 
 ### `pg/jobs.Queue.Worker`
 
@@ -167,12 +167,12 @@ Worker returns the [`pg/jobs.Worker`](#pgjobsworker) of the Queue, the Component
 
 ```go
 type Worker struct { /* unexported */ }
-func (w *Worker) Name() string
+func (w *Worker) ComponentName() string
 func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
-Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#pgjobskindevery) and [`Kind.Cron`](#pgjobskindcron)) on this instance: give it to `app.Manage` after the Queue. An instance that only enqueues does not give it, so it runs no job and no schedule. `Name` is `pg/jobs worker` (`pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules and closes registration; from then on it claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute. Its start-up line is `pg/jobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`. When the app ends `Run`'s context, after its drain, `Run` stops claiming, waits for the running jobs up to `Options.StopWait`, cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn. Unlike a `bites.Service`'s `BeforeShutdown`, a `Runner` is not told when the drain starts, so the claiming goes on until it is over.
+Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#pgjobskindevery) and [`Kind.Cron`](#pgjobskindcron)) on this instance: give it to `app.Manage` after the Queue. An instance that only enqueues does not give it, so it runs no job and no schedule. `ComponentName` is `pg/jobs worker` (`pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules and closes registration; from then on it claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute. Its start-up line is `pg/jobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`. When the app ends `Run`'s context, after its drain, `Run` stops claiming, waits for the running jobs up to `Options.StopWait`, cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn. Unlike a `bites.Service`'s `BeforeShutdown`, a `Runner` is not told when the drain starts, so the claiming goes on until it is over.
 
 ### `pg/jobs.Queue.Work`
 
@@ -238,7 +238,7 @@ func (c *Queue) Pause(ctx context.Context, q Querier, queue, reason string) (was
 
 Pause stops every instance from claiming the jobs of `queue` until `Resume`, and records `reason` and the time, through `q`: the pool, or the caller's transaction, so the pause commits or rolls back with the caller's own write. It returns `wasPaused` true for a queue already paused, and then replaces the reason and keeps the time (`Paused.Since`): the last Pause says why the queue waits, so an operator's Pause replaces an automatic one. A caller that must not replace a reason reads it first with [`PauseOf`](#pgjobsqueuepauseof) in the same transaction. Pause is `PauseOf`'s lock and an upsert in one transaction begun on `q` (a savepoint in the caller's). Once the pause has committed no claim of the queue takes a job: through the pool that is when Pause returns, the claims already under way having committed; through a transaction the queue's claims wait from Pause until it ends, so keep it short. Jobs already running go on; Enqueue still stores jobs, which wait. It returns an error for a queue not in `Options.Queues`, an empty reason and a nil `q`.
 
-Through the Queue's own DB, a `*pg.Pool` or a `*pgx.Conn`, whose statements commit as they run, a pause it makes is logged at Warn with the reason, and a reason it replaces at Warn with the old one and `since`. Through any other `Querier` (a `pgx.Tx`, a `pg.Tx`'s DB, a wrapper), taken as the caller's transaction, it logs nothing, since the commit is not known when Pause returns: the caller logs or audits the pause after its commit.
+Through the Queue's own DB, a `*pg.Pool` or a `*pgx.Conn`, whose statements commit as they run, a pause it makes is logged at Warn with the reason, and a reason it replaces at Warn with the old one and `since`. Through any other `Querier` (a `pg.WithTx`, a wrapper), taken as the caller's transaction, it logs nothing, since the commit is not known when Pause returns: the caller logs or audits the pause after its commit.
 
 ### `pg/jobs.Queue.PauseOf`
 
@@ -411,18 +411,18 @@ Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a rele
 ### `pg/jobs.Job.Fence`
 
 ```go
-func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error
+func (j Job[T]) Fence(ctx context.Context, tx pg.Tx) error
 ```
 
-Fence makes `tx`'s writes count only while this attempt still holds the job: it checks in `tx` that the job runs under this attempt's claim and keeps a `FOR KEY SHARE` lock on its row until `tx` ends, which the rescue passes over and the heartbeat does not wait for. So a run whose lease ran out and whose job was taken back cannot commit a write after the second run started. It returns an error wrapping `ErrLost` when the job is no longer this attempt's: roll `tx` back and return. It refuses a `Job` a test made and a nil `tx`. Begin `tx`, call Fence, write, commit. `tx` is a `pgx.Tx`, so a pool given by mistake does not compile: begin it with `Pool.Begin`, since `pg.Tx` hands its function a `pg.DB`, which is not one.
+Fence makes `tx`'s writes count only while this attempt still holds the job: it checks in `tx` that the job runs under this attempt's claim and keeps a `FOR KEY SHARE` lock on its row until `tx` ends, which the rescue passes over and the heartbeat does not wait for. So a run whose lease ran out and whose job was taken back cannot commit a write after the second run started. It returns an error wrapping `ErrLost` when the job is no longer this attempt's: roll `tx` back and return. It refuses a `Job` a test made and a nil `tx`. Begin `tx`, call Fence, write, commit. `tx` is a [`pg.Tx`](./pg.md#pgtx), so a pool given by mistake does not compile: give the `tx` of [`pg.WithTx`](./pg.md#pgwithtx), or one you began with `Pool.Begin`.
 
 ### `pg/jobs.Job.Complete`
 
 ```go
-func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error
+func (j Job[T]) Complete(ctx context.Context, tx pg.Tx) error
 ```
 
-Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`: its `UPDATE` holds the row, and the heartbeat, one statement for every job of the instance, waits for it, so while `tx` stays open after Complete no job of the instance has its lease extended. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded. `tx` is a `pgx.Tx`, so a pool given by mistake does not compile: begin it with `Pool.Begin` (`tx, err := pool.Begin(ctx)`, then `defer tx.Rollback(ctx)`), since `pg.Tx` hands its function a `pg.DB`, which is not one.
+Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`: its `UPDATE` holds the row, and the heartbeat, one statement for every job of the instance, waits for it, so while `tx` stays open after Complete no job of the instance has its lease extended. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded. `tx` is a [`pg.Tx`](./pg.md#pgtx), so a pool given by mistake does not compile: give the `tx` of [`pg.WithTx`](./pg.md#pgwithtx), or one you began with `Pool.Begin`. Inside `WithTx`, call it last and return its error.
 
 ### `pg/jobs.EnqueueOptions`
 
@@ -790,12 +790,12 @@ func NewWith(db pg.DB, o Options) *Queue
 
 NewWith is [`New`](#pgjobsnew) with the knobs of [`Options`](#pgjobsoptions). It panics, naming the line that called it, when `db` is nil, Table is not a plain identifier of at most 40 bytes, a queue name is not a plain name or runs fewer than one job at once, a duration is negative, `PollEvery` is under 10ms, `Lease` is under a second, or an `Observer` is nil.
 
-### `pg/jobs.Worker.Name`, `pg/jobs.Worker.Check`, `pg/jobs.Worker.Run`
+### `pg/jobs.Worker.ComponentName`, `pg/jobs.Worker.Check`, `pg/jobs.Worker.Run`
 
 ```go
-func (w *Worker) Name() string
+func (w *Worker) ComponentName() string
 func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
-The methods that make a [`Worker`](#pgjobsworker) a Component. `Name` is how the log and the errors of the app call it (`pg/jobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.
+The methods that make a [`Worker`](#pgjobsworker) a Component. `ComponentName` is how the log and the errors of the app call it (`pg/jobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.

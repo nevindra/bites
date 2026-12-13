@@ -150,8 +150,8 @@
 // application's. /livez and /readyz are answered with no setting.
 //
 // A database pool, a queue consumer or a scheduler is a Component, given to app.Manage in the order
-// it must start: any value with Migrate, Migrations, Check, Run, Ready or Close methods, which the
-// app runs before any route is served and stops, in reverse, after the drain. job.Every and job.Cron
+// it must start: a value with ComponentName and Migrate, Migrations, Check, Run, Ready or Close
+// methods, which the app runs before any route is served and stops, in reverse, after the drain. job.Every and job.Cron
 // run a function on a schedule, and job.Worker runs one until the app stops, each as a Component.
 //
 // # Around the handler
@@ -182,7 +182,7 @@
 //		c.Get("/notes/1").Expect(200)
 //		c.Get("/notes/abc").Expect(400).ExpectInvalid("path.id")
 //		c.Post("/notes", map[string]any{"title": ""}).Expect(400).ExpectInvalid("body.title")
-//		note := bitetest.JSON[Note](c.Get("/notes/1").Expect(200))
+//		note := c.Get("/notes/1").Expect(200).JSON[Note]()
 //		_ = note
 //	}
 //

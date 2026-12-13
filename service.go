@@ -17,44 +17,65 @@ import (
 	"github.com/nevindra/bites/migrate"
 )
 
-// Components (ADR 0079, decisions D9). A Component is any value given to App.Manage with one or
-// more of the methods below, found by assertion as io.WriterTo is. At start the app runs, in Manage
-// order: the Migrator's Migrate with every set of every MigrationSource, every Check, then every
-// Run in its own goroutine; then it accepts connections. /readyz is the AND of every Ready. At
-// stop it drains, cancels the Run contexts in reverse, waits for them, then calls every Close in
-// reverse.
+// Components (ADR 0079, decisions D9). A Component is what App.Manage takes: a value with a name
+// and a lifetime. What the app does with one is decided by the methods it has besides
+// ComponentName, each found by assertion as io.WriterTo is. At start the app runs, in Manage order:
+// the Migrator's Migrate with every set of every MigrationSource, every Check, then every Run in
+// its own goroutine; then it accepts connections. /readyz is the AND of every Ready. At stop it
+// drains, cancels the Run contexts in reverse, waits for them, then calls every Close in reverse.
+
+// Component is a value whose lifetime the app manages, given to App.Manage. A Service, a job.Task,
+// a migrate.Set, a database pool, a store and a broker are Components. A type of your own is one by
+// adding ComponentName and one or more of Run(ctx) error (Runner), Check(ctx) error (Checker),
+// Ready() bool (Readier), Migrate(ctx, ...migrate.Set) error (Migrator), Migrations() migrate.Set
+// (MigrationSource) and Close() error (io.Closer). A value that is not a Component does not compile
+// as an argument of Manage; one with a ComponentName and none of those methods is refused there.
+// Without a type of your own, give a Service.
+type Component interface {
+	// ComponentName is the word the log and the errors of the app call this Component by. It must
+	// not be empty.
+	ComponentName() string
+}
 
 // Runner is a Component that runs until its ctx ends: a queue consumer, a broker's receive loop.
 // An error, or a nil, before ctx ends stops the app, and ListenAndServe returns it with the
 // Component's name.
 type Runner interface {
+	Component
 	Run(ctx context.Context) error
 }
 
 // Checker is a Component with a start-up check: a database reachable, every declared statement
 // fits the schema, a storage directory writable. An error stops the start, naming the Component.
 type Checker interface {
+	Component
 	Check(ctx context.Context) error
 }
 
 // Readier is a Component that says whether the app wants traffic: /readyz answers 503 while one
 // returns false (a cache warming, a broker disconnected). It is called on every probe, so it reads
 // a flag and does no I/O.
-type Readier interface{ Ready() bool }
+type Readier interface {
+	Component
+	Ready() bool
+}
 
 // Migrator is the Component that runs the migration sets of the app (a database pool). An app has
 // one; Check refuses a second, and a MigrationSource without one.
 type Migrator interface {
+	Component
 	Migrate(ctx context.Context, sets ...migrate.Set) error
 }
 
 // MigrationSource is a Component that brings a set of migrations: a store's tables, the app's own
 // set. A migrate.Set given to Manage is one itself.
-type MigrationSource interface{ Migrations() migrate.Set }
+type MigrationSource interface {
+	Component
+	Migrations() migrate.Set
+}
 
-// Service is the Component shape of the modules that still return one in this release (a pool's
-// Stop, a store's sweep, a pg/jobs Worker): a name and up to three functions, given to Manage. Every
-// function is optional but at least one must be set.
+// Service is the Component made of functions, for what has no type of its own: a name and up to
+// three functions, given to Manage. Every function is optional but at least one must be set.
 //
 // Start runs before the app accepts its first connection, one Component at a time in Manage order.
 // It returns when the service is running and does not block: a worker starts its goroutine and
@@ -85,6 +106,9 @@ type Service struct {
 	Stop func(ctx context.Context) error
 }
 
+// ComponentName is s.Name, which makes a Service a Component.
+func (s Service) ComponentName() string { return s.Name }
+
 // defaultServiceTimeout is how long the app waits for one Start, Check or Migrate, and for a
 // function called with a context that is already done, when Options.ComponentTimeout is zero.
 const defaultServiceTimeout = 30 * time.Second
@@ -103,14 +127,13 @@ func withComponentTimeout(d time.Duration, where string) option {
 	}
 }
 
-// Manage gives the app what has a lifetime (decisions D9): each component is migrated, checked and
+// Manage gives the app what has a lifetime (decisions D9): each Component is migrated, checked and
 // run before the app accepts connections, in the order given across every call, and stopped after
-// the drain in the reverse order. A component is any value with one or more of Run, Check, Ready,
-// Migrate, Migrations and Close (see Runner, Checker, Readier, Migrator, MigrationSource and
-// io.Closer), a job.Task, a Service or a migrate.Set. A nil value, a value with none of them, a zero
-// Task, a Service with no name or no function, two Services or Tasks with one name, and a call
-// after Check panic, naming the argument.
-func (a *App) Manage(components ...any) {
+// the drain in the reverse order. What the app does with a Component is decided by its methods (see
+// Component). A nil value or nil pointer, a Component with no method of a lifetime, an empty
+// ComponentName, the zero Task, a Service with no name or no function, two Services or Tasks with
+// one name, and a call after Check panic, naming the argument.
+func (a *App) Manage(components ...Component) {
 	where := callerWhere()
 	a.refuseLate("Manage", where)
 	entries := make([]serviceEntry, 0, len(components))
@@ -144,19 +167,20 @@ func (a *App) Manage(components ...any) {
 }
 
 // componentEntry finds the facets of c.
-func componentEntry(c any) (serviceEntry, error) {
-	switch v := c.(type) {
-	case nil:
+func componentEntry(c Component) (serviceEntry, error) {
+	if c == nil {
 		return serviceEntry{}, errors.New("is nil: give the value whose life the app manages")
+	}
+	if v := reflect.ValueOf(c); v.Kind() == reflect.Pointer && v.IsNil() {
+		return serviceEntry{}, fmt.Errorf("is a nil %T: give the value whose life the app manages", c)
+	}
+	switch v := c.(type) {
 	case Service:
 		return serviceOf(v, "a Service")
 	case *Service:
-		if v == nil {
-			return serviceEntry{}, errors.New("is a nil *Service")
-		}
 		return serviceOf(*v, "a Service")
 	case migrate.Set:
-		return serviceEntry{Service: Service{Name: "migrations " + v.Name}, sets: []migrate.Set{v}}, nil
+		return serviceEntry{Service: Service{Name: v.ComponentName()}, sets: []migrate.Set{v}}, nil
 	}
 	if t, ok := jobhook.Of(c); ok {
 		if t.Start == nil {
@@ -164,7 +188,10 @@ func componentEntry(c any) (serviceEntry, error) {
 		}
 		return serviceOf(Service{Name: t.Name, Start: t.Start, Stop: t.Stop}, "a Task")
 	}
-	e := serviceEntry{Service: Service{Name: componentName(c)}}
+	e := serviceEntry{Service: Service{Name: c.ComponentName()}}
+	if e.Name == "" {
+		return serviceEntry{}, fmt.Errorf("is a %T whose ComponentName is empty: return the word the log and the errors call it by", c)
+	}
 	found := false
 	if r, ok := c.(Runner); ok {
 		e.runner, found = r, true
@@ -188,17 +215,18 @@ func componentEntry(c any) (serviceEntry, error) {
 		}
 	}
 	if !found {
-		return serviceEntry{}, fmt.Errorf("is a %T, which has none of the methods a Component has: Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set, Close() error", c)
+		return serviceEntry{}, fmt.Errorf("is a %T, which has a ComponentName and none of the methods a lifetime has: add Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set or Close() error", c)
 	}
 	return e, nil
 }
 
-// componentName is the name a Component is logged by: its Name() when it has one, else its type.
-func componentName(c any) string {
-	if n, ok := c.(interface{ Name() string }); ok && n.Name() != "" {
-		return n.Name()
+// componentName is how a message names a value that was or was not given to Manage: its
+// ComponentName when it is a Component with one, else its type.
+func componentName(v any) string {
+	if c, ok := v.(Component); ok && c.ComponentName() != "" {
+		return c.ComponentName()
 	}
-	return fmt.Sprintf("%T", c)
+	return fmt.Sprintf("%T", v)
 }
 
 // serviceOf checks a Service given to Manage.
@@ -263,7 +291,7 @@ type usedValue struct {
 // is the start of a real server's and a deployment's check; bitetest.New does not make it, since a
 // test makes the tables by hand with pgtest.Migrate and has no database pool to give Manage.
 func (a *App) uses(v any, what, where string) {
-	src, ok := v.(MigrationSource)
+	src, ok := v.(interface{ Migrations() migrate.Set })
 	if !ok || v == nil {
 		return
 	}

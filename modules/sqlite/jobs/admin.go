@@ -286,7 +286,7 @@ type Paused struct {
 }
 
 // Pause stops the Worker from claiming jobs of queue until Resume, and records why, through db: the
-// pool, or the caller's transaction (begun with pool.BeginTx or sqlite.Tx), so that the pause commits
+// pool, or the caller's transaction (begun with pool.BeginTx or sqlite.WithTx), so that the pause commits
 // with what the caller writes beside it, as Enqueue's does. It reports whether the queue was paused
 // already, in which case reason replaces the reason recorded and the pause keeps its time (Since):
 // the last Pause says why the queue waits, so an operator's Pause replaces an automatic one. A
@@ -298,11 +298,11 @@ type Paused struct {
 // claims wait for it and take nothing once it has committed; one that rolls back leaves the queue as
 // it was. Jobs already running go on to their end, Enqueue still stores jobs on the queue, and they
 // wait. The pause is in the database, so it holds across a restart. Pause is a read and a write in
-// one sqlite.Tx on db (a savepoint in the caller's transaction), so wasPaused is the state it
+// one sqlite.WithTx on db (a savepoint in the caller's transaction), so wasPaused is the state it
 // replaced.
 //
 // It returns an error for a queue that is not one of Options.Queues, an empty reason, a nil db, a db
-// sqlite.Tx cannot begin on, and an error of the database. Through the pool, whose statements
+// sqlite.WithTx cannot begin on, and an error of the database. Through the pool, whose statements
 // commit as they run, a pause it makes is logged at Warn with the reason, and a reason it replaces
 // at Warn with both. Through anything else, which it takes as the caller's transaction, it logs
 // nothing, since the commit is not known when Pause returns: the caller logs or audits the pause
@@ -318,7 +318,7 @@ func (c *Queue) Pause(ctx context.Context, db sqlite.DB, queue, reason string) (
 		return false, fmt.Errorf("sqlite/jobs: Pause(%q): db is nil: give the transaction the pause belongs to, or the pool", queue)
 	}
 	var old Paused
-	err = sqlite.Tx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+	err = sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 		var err error
 		if old, wasPaused, err = c.pauseOf(ctx, tx, queue); err != nil {
 			return err
@@ -342,7 +342,7 @@ func (c *Queue) Pause(ctx context.Context, db sqlite.DB, queue, reason string) (
 // PauseOf reports whether queue is paused, and if so why and since when, through db. Read it in the
 // caller's transaction before a Pause or a Resume that depends on it (a probe that resumes only its
 // own automatic pause, never an operator's). SQLite has no row lock, and PauseOf takes none: a
-// read-write transaction of pool.BeginTx or sqlite.Tx begins IMMEDIATE and holds the database's one
+// read-write transaction of pool.BeginTx or sqlite.WithTx begins IMMEDIATE and holds the database's one
 // write lock from its BEGIN until it ends, so what PauseOf read in it holds against every other
 // Pause, Resume and claim, of this process and of every other on the file, a queue that has no row
 // yet included. Keep that transaction short, since every writer waits for it.

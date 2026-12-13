@@ -3,6 +3,7 @@ func Cron(name, spec string, fn func(ctx context.Context) error) Task
 func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task
 func ScheduledAt(ctx context.Context) time.Time
 func Worker(name string, run func(ctx context.Context) error) Task
+method Task.ComponentName func() string
 method Task.Run func(ctx context.Context) error
 type EveryOptions struct
 type Task struct

@@ -183,7 +183,7 @@ Content-Type: application/problem+json
 
 ## Data the client reads
 
-When the client needs data to recover, send it as a struct with [`WithMembers`](../reference/errors.md#withmembers) and state the type with [`ErrorStatus[T]`](../reference/openapi.md#errorstatus). A stale batch of edits answers 409 with the blocks as they are now, so the editor rebases without another request.
+When the client needs data to recover, send it as a struct with [`StatusError.WithMembers`](../reference/errors.md#statuserrorwithmembers) and state the type with [`ErrorStatus[T]`](../reference/openapi.md#errorstatus). A stale batch of edits answers 409 with the blocks as they are now, so the editor rebases without another request.
 
 The fields of the struct become members of the problem, written with wire names and `Opt` as in any answer. The API document, and the client types generated from it, say what they are.
 
@@ -200,7 +200,7 @@ type StaleBatch struct {
 
 func registerOps(app *bites.App) {
 	app.Public().Post("/docs/{id}/ops", func(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.NoContent, error) {
-		return bites.NoContent{}, bites.WithMembers(bites.Conflict("the batch is stale"), StaleBatch{
+		return bites.NoContent{}, bites.Conflict("the batch is stale").WithMembers(StaleBatch{
 			Conflicts: []Conflict{{ID: "b1", Reason: "version"}},
 		})
 	}, bites.ErrorStatus[StaleBatch](409))

@@ -81,12 +81,12 @@ func TestADeclarationRunOnThePoolOfAnotherDatabaseIsAnErrorNamingBoth(t *testing
 	if _, err := countVisits.One(ctx, tx); err == nil || !strings.Contains(err.Error(), `"analytics"`) {
 		t.Fatalf("Query in a transaction of the default pool: %v", err)
 	}
-	err = pg.Tx(ctx, observed(main), pg.TxOptions{}, func(tx pg.DB) error {
+	err = pg.WithTx(ctx, observed(main), pg.TxOptions{}, func(tx pg.Tx) error {
 		_, err := countVisits.One(ctx, tx)
 		return err
 	})
 	if err == nil || !strings.Contains(err.Error(), `"analytics"`) {
-		t.Fatalf("Query in a pg.Tx of an observed default pool: %v", err)
+		t.Fatalf("Query in a pg.WithTx of an observed default pool: %v", err)
 	}
 }
 
@@ -168,8 +168,8 @@ func TestAPoolOfASecondDatabaseIsManagedAsASecondaryThatHasNoMigrate(t *testing.
 	if _, ok := any(s).(bites.Migrator); ok {
 		t.Fatal("a Secondary is a Migrator, so app.Manage would refuse it as a second one")
 	}
-	if err := s.Check(ctx); err != nil || !s.Ready() || s.Name() != "pg analytics" {
-		t.Fatalf("Check %v, Ready %v, Name %q", err, s.Ready(), s.Name())
+	if err := s.Check(ctx); err != nil || !s.Ready() || s.ComponentName() != "pg analytics" {
+		t.Fatalf("Check %v, Ready %v, Name %q", err, s.Ready(), s.ComponentName())
 	}
 	func() {
 		defer func() {

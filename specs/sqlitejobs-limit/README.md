@@ -16,7 +16,7 @@ Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.
 
 - **A claim asks for a batch** (`runner.claimAll`): as many jobs as the queue has free workers, at most 100; `Queue.Work` asks for one.
 - **It reads first** (`Queue.claim`): `qDue`, outside the write lock, says whether any job of the queue is due. It does not count the key.
-- **Then one statement in one transaction**: `sqlite.Tx` begins `IMMEDIATE`, which holds the database's one write lock, and `qClaim` counts the running jobs of each limited key (its CTE `running`), leaves a key at its limit out (`coalesce(r.n, 0) < l.most`), ranks each key's due jobs (`row_number() OVER (PARTITION BY kind, limit_key ...)`) within the first four times the batch, takes those whose rank fits the key's free places (`n + place <= most`) up to the batch, and commits. No other claim, of this process or another on the file, writes between its count and its update: what pg/jobs' advisory lock (`queries.claimLock`) is for.
+- **Then one statement in one transaction**: `sqlite.WithTx` begins `IMMEDIATE`, which holds the database's one write lock, and `qClaim` counts the running jobs of each limited key (its CTE `running`), leaves a key at its limit out (`coalesce(r.n, 0) < l.most`), ranks each key's due jobs (`row_number() OVER (PARTITION BY kind, limit_key ...)`) within the first four times the batch, takes those whose rank fits the key's free places (`n + place <= most`) up to the batch, and commits. No other claim, of this process or another on the file, writes between its count and its update: what pg/jobs' advisory lock (`queries.claimLock`) is for.
 
 ## What it models
 

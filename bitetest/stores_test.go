@@ -15,7 +15,7 @@ import (
 	"github.com/nevindra/bites/session"
 )
 
-// fkStore is an OwnerSessionStore that behaves like a sessions table whose owner column refers to
+// fkStore is a session.SessionStore that behaves like a sessions table whose owner column refers to
 // a users table: it refuses an owner that is not in users, and an empty one.
 type fkStore struct {
 	mu      sync.Mutex
@@ -41,14 +41,6 @@ func (f *fkStore) Load(ctx context.Context, id string) ([]byte, bool, error) {
 	return d, true, nil
 }
 
-func (f *fkStore) Save(ctx context.Context, id string, data []byte, expires time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.data[id], f.expires[id] = data, expires
-	delete(f.owner, id)
-	return nil
-}
-
 func (f *fkStore) Touch(ctx context.Context, id string, expires time.Time) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -67,7 +59,7 @@ func (f *fkStore) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-func (f *fkStore) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
+func (f *fkStore) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.users[owner] {
@@ -75,6 +67,19 @@ func (f *fkStore) SaveOwned(ctx context.Context, id, owner string, data []byte, 
 	}
 	f.data[id], f.expires[id], f.owner[id] = data, expires, owner
 	return nil
+}
+
+func (f *fkStore) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.users[owner] {
+		return false, errors.New("foreign key violation: no user " + owner)
+	}
+	if _, ok := f.data[old]; !ok || !f.expires[old].After(bites.Now(ctx)) {
+		return false, nil
+	}
+	f.data[id], f.expires[id], f.owner[id] = data, expires, owner
+	return true, nil
 }
 
 func (f *fkStore) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
@@ -91,10 +96,10 @@ func (f *fkStore) DeleteOwner(ctx context.Context, owner, keep string) (int, err
 	return n, nil
 }
 
-func TestAnOwnerSessionStoreWhoseOwnersAreRealRowsPassesWhenTheSuiteCreatesThem(t *testing.T) {
+func TestASessionStoreWhoseOwnersAreRealRowsPassesWhenTheSuiteCreatesThem(t *testing.T) {
 	var asked sync.Map
-	bitetest.TestOwnerSessionStore(t, func(t *testing.T) session.OwnerSessionStore { return newFKStore() }, bitetest.OwnerSessionSuite{
-		Owner: func(t *testing.T, s session.OwnerSessionStore, name string) string {
+	bitetest.TestSessionStore(t, func(t *testing.T) session.SessionStore { return newFKStore() }, bitetest.SessionSuite{
+		Owner: func(t *testing.T, s session.SessionStore, name string) string {
 			asked.Store(name, true)
 			s.(*fkStore).addUser("user:" + name)
 			return "user:" + name
@@ -119,8 +124,8 @@ func TestChildFKStoreSuite(t *testing.T) {
 	if os.Getenv("BITETEST_CHILD") == "" {
 		t.Skip("run by its parent")
 	}
-	bitetest.TestOwnerSessionStore(t, func(t *testing.T) session.OwnerSessionStore { return newFKStore() }, bitetest.OwnerSessionSuite{
-		Owner: func(t *testing.T, s session.OwnerSessionStore, name string) string {
+	bitetest.TestSessionStore(t, func(t *testing.T) session.SessionStore { return newFKStore() }, bitetest.SessionSuite{
+		Owner: func(t *testing.T, s session.SessionStore, name string) string {
 			s.(*fkStore).addUser(name)
 			return name
 		},
@@ -128,7 +133,7 @@ func TestChildFKStoreSuite(t *testing.T) {
 	})
 }
 
-func TestAnOwnerSessionStoreThatRefusesOwnersFailsTheSuiteWithoutOwnerOrWithEmptyOwners(t *testing.T) {
+func TestASessionStoreThatRefusesOwnersFailsTheSuiteWithoutOwnerOrWithEmptyOwners(t *testing.T) {
 	out := runChild(t, "TestChildFKStoreWithoutOwner")
 	if !strings.Contains(out, "FAIL") || !strings.Contains(out, "foreign key violation") {
 		t.Fatalf("a store that refuses unknown owners did not fail the default suite:\n%s", out)
@@ -139,14 +144,14 @@ func TestChildFKStoreWithoutOwner(t *testing.T) {
 	if os.Getenv("BITETEST_CHILD") == "" {
 		t.Skip("run by its parent")
 	}
-	bitetest.TestOwnerSessionStore(t, func(t *testing.T) session.OwnerSessionStore { return newFKStore() })
+	bitetest.TestSessionStore(t, func(t *testing.T) session.SessionStore { return newFKStore() })
 }
 
 func TestAnOwnerThatIsEmptyOrNotDistinctFailsTheSuiteSayingWhatToChange(t *testing.T) {
 	for _, tc := range []struct{ child, want string }{
 		{"TestChildEmptyOwner", `returned an empty owner for "alice": return the id of a real owner`},
 		{"TestChildSameOwner", `returned "x" for both "alice" and "bob": return a different owner for each name`},
-		{"TestChildTwoSuites", `2 OwnerSessionSuite values given: give one`},
+		{"TestChildTwoSuites", `2 SessionSuite values given: give one`},
 	} {
 		out := runChild(t, tc.child)
 		if !strings.Contains(out, tc.want) {
@@ -155,14 +160,14 @@ func TestAnOwnerThatIsEmptyOrNotDistinctFailsTheSuiteSayingWhatToChange(t *testi
 	}
 }
 
-func okStore(t *testing.T) session.OwnerSessionStore { return newFKStore() }
+func okStore(t *testing.T) session.SessionStore { return newFKStore() }
 
 func TestChildEmptyOwner(t *testing.T) {
 	if os.Getenv("BITETEST_CHILD") == "" {
 		t.Skip("run by its parent")
 	}
-	bitetest.TestOwnerSessionStore(t, okStore, bitetest.OwnerSessionSuite{
-		Owner: func(*testing.T, session.OwnerSessionStore, string) string { return "" },
+	bitetest.TestSessionStore(t, okStore, bitetest.SessionSuite{
+		Owner: func(*testing.T, session.SessionStore, string) string { return "" },
 	})
 }
 
@@ -170,8 +175,8 @@ func TestChildSameOwner(t *testing.T) {
 	if os.Getenv("BITETEST_CHILD") == "" {
 		t.Skip("run by its parent")
 	}
-	bitetest.TestOwnerSessionStore(t, okStore, bitetest.OwnerSessionSuite{
-		Owner: func(_ *testing.T, s session.OwnerSessionStore, _ string) string {
+	bitetest.TestSessionStore(t, okStore, bitetest.SessionSuite{
+		Owner: func(_ *testing.T, s session.SessionStore, _ string) string {
 			s.(*fkStore).addUser("x")
 			return "x"
 		},
@@ -182,7 +187,7 @@ func TestChildTwoSuites(t *testing.T) {
 	if os.Getenv("BITETEST_CHILD") == "" {
 		t.Skip("run by its parent")
 	}
-	bitetest.TestOwnerSessionStore(t, okStore, bitetest.OwnerSessionSuite{}, bitetest.OwnerSessionSuite{})
+	bitetest.TestSessionStore(t, okStore, bitetest.SessionSuite{}, bitetest.SessionSuite{})
 }
 
 // runChild runs one test of this package in a new process, whose failure or skip is the thing

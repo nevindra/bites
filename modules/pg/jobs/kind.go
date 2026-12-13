@@ -68,9 +68,9 @@ type owned struct {
 // waits, so a lease that runs out while tx is open takes the job back once tx has ended. Fence
 // does not complete the job; Complete does both.
 //
-// tx is a pgx.Tx, so a pool given by mistake does not compile: begin it with Pool.Begin. pg.Tx
-// hands its function a pg.DB, which is not one.
-func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error {
+// tx is a pg.Tx, so a pool given by mistake does not compile: give the one pg.WithTx hands its
+// function, or one you began with Pool.Begin.
+func (j Job[T]) Fence(ctx context.Context, tx pg.Tx) error {
 	if err := j.own.check("Fence", tx); err != nil {
 		return err
 	}
@@ -90,16 +90,20 @@ func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error {
 // again, and a rollback leaves it running as if Complete had not been called. It is a Fence too:
 // an error wrapping ErrLost means the job is no longer this attempt's, and tx must be rolled back.
 //
-// Call it last, just before tx.Commit: it holds the job's row until tx ends, and the heartbeat,
-// one statement for every job the instance runs, waits for that row, so while tx stays open after
-// Complete no job of the instance has its lease extended. After a commit the handler returns nil;
-// an error it returns then is logged and not recorded, since the job has completed. A job
-// completed this way is counted, observed and pruned as any completed job.
+// Call it last, just before the commit (the return of pg.WithTx's function): it holds the job's
+// row until tx ends, and the heartbeat, one statement for every job the instance runs, waits for
+// that row, so while tx stays open after Complete no job of the instance has its lease extended.
+// After a commit the handler returns nil; an error it returns then is logged and not recorded,
+// since the job has completed. A job completed this way is counted, observed and pruned as any
+// completed job.
 //
-// tx is a pgx.Tx, so a pool given by mistake does not compile: begin it with Pool.Begin, as in
-// tx, err := pool.Begin(ctx); defer tx.Rollback(ctx). pg.Tx hands its function a pg.DB, which is
-// not one.
-func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error {
+// tx is a pg.Tx, so a pool given by mistake does not compile:
+//
+//	return pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
+//		// the job's writes, on tx
+//		return job.Complete(ctx, tx)
+//	})
+func (j Job[T]) Complete(ctx context.Context, tx pg.Tx) error {
 	if err := j.own.check("Complete", tx); err != nil {
 		return err
 	}
@@ -114,7 +118,7 @@ func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error {
 }
 
 // check refuses a Job that was not given to a handler by pg/jobs, and a nil tx.
-func (o *owned) check(method string, tx pgx.Tx) error {
+func (o *owned) check(method string, tx pg.Tx) error {
 	if o == nil {
 		return fmt.Errorf("pg/jobs: Job.%s: this Job was not given to a handler by pg/jobs, so it holds no claim to check; call it on the Job the handler received", method)
 	}

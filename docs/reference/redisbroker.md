@@ -69,6 +69,14 @@ type Broker struct { /* unexported */ }
 
 Broker implements [`realtime.Broker`](./realtime.md#realtimebroker). Make one with `New` or `NewWith`; the zero value is not usable. It is safe for concurrent use.
 
+### `redis/broker.Broker.ComponentName`
+
+```go
+func (b *Broker) ComponentName() string
+```
+
+ComponentName is `"redisbroker"`, what the log and the errors of the app call it by; it makes the value a [`Component`](./app.md#component).
+
 ### `redis/broker.Broker.Run`
 
 ```go

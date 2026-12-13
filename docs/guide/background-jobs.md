@@ -139,7 +139,7 @@ type Users struct {
 }
 
 // SignUp writes the user and enqueues what must follow, all in tx. The caller commits.
-func (u *Users) SignUp(ctx context.Context, tx pgx.Tx, email string) (User, error) {
+func (u *Users) SignUp(ctx context.Context, tx pg.Tx, email string) (User, error) {
 	user, err := insertUser(ctx, tx, email) // the change
 	if err != nil {
 		return User{}, err
@@ -212,18 +212,12 @@ A handler that writes to the jobs' database completes its job in the same transa
 
 ```go
 enroll := queue.Kind("enroll", func(ctx context.Context, job jobs.Job[Enroll]) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `UPDATE enrollments SET state = 'enrolled' WHERE id = $1`, job.Args.ID); err != nil {
-		return err
-	}
-	if err := job.Complete(ctx, tx); err != nil { // last, just before the commit
-		return err
-	}
-	return tx.Commit(ctx)
+	return pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE enrollments SET state = 'enrolled' WHERE id = $1`, job.Args.ID); err != nil {
+			return err
+		}
+		return job.Complete(ctx, tx) // last: the commit follows when fn returns
+	})
 })
 ```
 

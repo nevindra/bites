@@ -479,10 +479,10 @@ func TestTheStoreIsNamedByItsTableSoTwoTablesAreTwoComponents(t *testing.T) {
 	t.Parallel()
 	pool := lazyPool()
 	defer pool.Close()
-	if got := ratelimit.New(pool).Name(); got != "pgratelimit/bites_ratelimit" {
+	if got := ratelimit.New(pool).ComponentName(); got != "pgratelimit/bites_ratelimit" {
 		t.Fatalf("the default table's Store is named %q", got)
 	}
-	if got := ratelimit.NewWith(pool, ratelimit.Options{Table: "t_a"}).Name(); got != "pgratelimit/t_a" {
+	if got := ratelimit.NewWith(pool, ratelimit.Options{Table: "t_a"}).ComponentName(); got != "pgratelimit/t_a" {
 		t.Fatalf("a Store on t_a is named %q", got)
 	}
 }

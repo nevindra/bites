@@ -75,7 +75,7 @@ func Migrate(t testing.TB, db sqlite.DB, sets ...migrate.Set) {
 }
 
 // Begin begins a transaction on db and rolls it back when the test ends, so what the test writes
-// is never kept. Give the result to the code under test as its sqlite.DB; a sqlite.Tx in that code
+// is never kept. Give the result to the code under test as its sqlite.DB; a sqlite.WithTx in that code
 // makes a savepoint in it. db is the pool of Open.
 //
 // The transaction is IMMEDIATE, as every read-write transaction of the pool is: it holds the

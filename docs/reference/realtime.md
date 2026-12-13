@@ -299,6 +299,14 @@ type LocalBroker struct {
 
 LocalBroker is the Broker of one process (a Component that is ready at once, so `app.Manage(broker)` takes it as it takes a broker with a connection): what is published is delivered to the subscriptions of this process only, at once, on the publisher's goroutine. It is how a Topics or a SocketOwners of an application that runs as one instance is made, and the Broker of a test that needs no second instance (`bitetest.NewBroker` is the one that has a peer). A Topics or a SocketOwners given a LocalBroker does not encode its messages at all: `Publish` hands the value to the Sockets, the readers and the functions of the key as it was published (`Resolve` still runs on it), so `MaxPayload` is not checked and a message costs what a frame costs. Its `Publish` and `Subscribe` also carry bytes, for a program that calls them itself. The zero value is not usable: make one with `NewLocalBroker`. It is safe for concurrent use.
 
+### `realtime.LocalBroker.ComponentName`
+
+```go
+func (b *LocalBroker) ComponentName() string
+```
+
+ComponentName is `"localbroker"`, what the log and the errors of the app call it by; it makes the value a [`Component`](./app.md#component).
+
 ### `realtime.NewLocalBroker`
 
 ```go

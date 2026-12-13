@@ -11,6 +11,7 @@ field Options.URL bites.Secret
 func New(o Options) *Broker
 method Broker.Accepts func(name string) error
 method Broker.Close func() error
+method Broker.ComponentName func() string
 method Broker.Publish func(ctx context.Context, name string, payload []byte) error
 method Broker.PublishTx func(ctx context.Context, tx Execer, name string, payload []byte) error
 method Broker.Ready func() bool

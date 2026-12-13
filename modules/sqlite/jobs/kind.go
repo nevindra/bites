@@ -2,7 +2,6 @@ package jobs
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -70,11 +69,10 @@ type owned struct {
 // open every other write waits for it, the heartbeat of the running jobs and the taking back
 // included, so keep tx short. Fence does not complete the job; Complete does both.
 //
-// tx is a *sql.Tx, so a pool given by mistake does not compile. Begin it read-write on the
-// application's pool, tx, err := pool.BeginTx(ctx, nil), where pool is the *sqlite.Pool, which
-// begins it IMMEDIATE; then defer tx.Rollback(). sqlite.Tx hands its function a sqlite.DB, which
-// is not one. A read-only transaction is refused by SQLite, since Fence writes.
-func (j Job[T]) Fence(ctx context.Context, tx *sql.Tx) error {
+// tx is a sqlite.Tx, so a pool given by mistake does not compile: give the one sqlite.WithTx hands
+// its function, or one you began with Pool.BeginTx. Either is read-write on the application's pool
+// and begun IMMEDIATE. A read-only transaction is refused by SQLite, since Fence writes.
+func (j Job[T]) Fence(ctx context.Context, tx sqlite.Tx) error {
 	if err := j.own.check("Fence", tx); err != nil {
 		return err
 	}
@@ -93,16 +91,19 @@ func (j Job[T]) Fence(ctx context.Context, tx *sql.Tx) error {
 // again, and a rollback leaves it running as if Complete had not been called. It is a Fence too:
 // an error wrapping ErrLost means the job is no longer this attempt's, and tx must be rolled back.
 //
-// Call it last, just before tx.Commit(): tx holds the database's one write lock, and every other
+// Call it last, just before the commit (the return of sqlite.WithTx's function): tx holds the database's one write lock, and every other
 // write (the heartbeat that extends the lease of every running job, the other jobs' own writes)
 // waits for it. After a commit the handler returns nil; an error it returns then is logged and not
 // recorded, since the job has completed. A job completed this way is counted, observed and pruned
 // as any completed job.
 //
-// tx is a *sql.Tx, so a pool given by mistake does not compile. Begin it on the application's pool,
-// as in tx, err := pool.BeginTx(ctx, nil); defer tx.Rollback(), where pool is the *sqlite.Pool,
-// which begins it IMMEDIATE. sqlite.Tx hands its function a sqlite.DB, which is not one.
-func (j Job[T]) Complete(ctx context.Context, tx *sql.Tx) error {
+// tx is a sqlite.Tx, so a pool given by mistake does not compile:
+//
+//	return sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+//		// the job's writes, on tx
+//		return job.Complete(ctx, tx)
+//	})
+func (j Job[T]) Complete(ctx context.Context, tx sqlite.Tx) error {
 	if err := j.own.check("Complete", tx); err != nil {
 		return err
 	}
@@ -117,7 +118,7 @@ func (j Job[T]) Complete(ctx context.Context, tx *sql.Tx) error {
 }
 
 // check refuses a Job that was not given to a handler by sqlite/jobs, and a nil tx.
-func (o *owned) check(method string, tx *sql.Tx) error {
+func (o *owned) check(method string, tx sqlite.Tx) error {
 	if o == nil {
 		return fmt.Errorf("sqlite/jobs: Job.%s: this Job was not given to a handler by sqlite/jobs, so it holds no claim to check; call it on the Job the handler received", method)
 	}
@@ -342,7 +343,7 @@ func (c *Queue) Kind[T any](name string, handle func(ctx context.Context, job Jo
 func (k *Kind[T]) Name() string { return k.k.name }
 
 // Enqueue stores a job of the kind with args, through db. Give the caller's transaction (the
-// sqlite.DB sqlite.Tx hands its function, or a *sql.Tx of the pool) so the job is stored if and
+// sqlite.Tx sqlite.WithTx hands its function, or one Pool.BeginTx returned) so the job is stored if and
 // only if the transaction commits (a job enqueued in a transaction that rolls back never runs), or
 // the pool for a job on its own.
 //

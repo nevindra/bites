@@ -70,7 +70,7 @@ var ctx = context.Background()
 func TestASavedSessionIsLoadedWithItsData(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
-	if err := st.Save(ctx, "id-1", []byte(`{"a":1}`), time.Now().Add(time.Hour)); err != nil {
+	if err := st.Save(ctx, "id-1", "", []byte(`{"a":1}`), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	data, found, err := st.Load(ctx, "id-1")
@@ -80,7 +80,7 @@ func TestASavedSessionIsLoadedWithItsData(t *testing.T) {
 	if _, found, _ := st.Load(ctx, "other"); found {
 		t.Fatal("an id that was never saved was found")
 	}
-	if err := st.Save(ctx, "id-1", []byte("v2"), time.Now().Add(time.Hour)); err != nil {
+	if err := st.Save(ctx, "id-1", "", []byte("v2"), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if data, _, _ := st.Load(ctx, "id-1"); string(data) != "v2" {
@@ -91,7 +91,7 @@ func TestASavedSessionIsLoadedWithItsData(t *testing.T) {
 func TestAnExpiredSessionIsNotLoaded(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
-	if err := st.Save(ctx, "old", []byte("x"), time.Now().Add(-time.Minute)); err != nil {
+	if err := st.Save(ctx, "old", "", []byte("x"), time.Now().Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := st.Load(ctx, "old"); found || err != nil {
@@ -105,7 +105,7 @@ func TestDeletingASessionThatIsNotThereIsNotAnError(t *testing.T) {
 	if err := st.Delete(ctx, "nothing"); err != nil {
 		t.Fatalf("Delete of nothing: %v", err)
 	}
-	st.Save(ctx, "a", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a", "", []byte("x"), time.Now().Add(time.Hour))
 	if err := st.Delete(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
@@ -114,20 +114,20 @@ func TestDeletingASessionThatIsNotThereIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestSaveOwnedReplacesTheOwnerTheIdHad(t *testing.T) {
+func TestSaveReplacesTheOwnerTheIdHad(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
-	st.SaveOwned(ctx, "s", "ana", []byte("1"), exp)
-	st.SaveOwned(ctx, "s", "budi", []byte("2"), exp)
+	st.Save(ctx, "s", "ana", []byte("1"), exp)
+	st.Save(ctx, "s", "budi", []byte("2"), exp)
 	if n, err := st.DeleteOwner(ctx, "ana", ""); n != 0 || err != nil {
 		t.Fatalf("the old owner still found it: %d, %v", n, err)
 	}
 	if n, err := st.DeleteOwner(ctx, "budi", ""); n != 1 || err != nil {
 		t.Fatalf("the new owner did not find it: %d, %v", n, err)
 	}
-	st.SaveOwned(ctx, "s", "ana", []byte("1"), exp)
-	st.Save(ctx, "s", []byte("3"), exp)
+	st.Save(ctx, "s", "ana", []byte("1"), exp)
+	st.Save(ctx, "s", "", []byte("3"), exp)
 	if n, _ := st.DeleteOwner(ctx, "ana", ""); n != 0 {
 		t.Fatal("a plain Save left the owner on the session")
 	}
@@ -138,9 +138,9 @@ func TestDeleteOwnerDeletesOnlyThatOwnersSessionsAndReturnsTheCount(t *testing.T
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
 	for _, id := range []string{"a1", "a2", "a3"} {
-		st.SaveOwned(ctx, id, "ana", []byte(id), exp)
+		st.Save(ctx, id, "ana", []byte(id), exp)
 	}
-	st.SaveOwned(ctx, "b1", "budi", []byte("b1"), exp)
+	st.Save(ctx, "b1", "budi", []byte("b1"), exp)
 	n, err := st.DeleteOwner(ctx, "ana", "")
 	if err != nil || n != 3 {
 		t.Fatalf("DeleteOwner = %d, %v; want 3", n, err)
@@ -163,7 +163,7 @@ func TestDeleteOwnerKeepsTheSessionItIsToldToKeep(t *testing.T) {
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
 	for _, id := range []string{"a1", "a2", "a3"} {
-		st.SaveOwned(ctx, id, "ana", []byte(id), exp)
+		st.Save(ctx, id, "ana", []byte(id), exp)
 	}
 	if n, err := st.DeleteOwner(ctx, "ana", "a2"); n != 2 || err != nil {
 		t.Fatalf("DeleteOwner keeping a2 = %d, %v; want 2", n, err)
@@ -180,8 +180,8 @@ func TestAnEmptyOwnerIsNeverFoundByDeleteOwner(t *testing.T) {
 	t.Parallel()
 	st, _ := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
-	st.SaveOwned(ctx, "anon1", "", []byte("x"), exp)
-	st.Save(ctx, "anon2", []byte("y"), exp)
+	st.Save(ctx, "anon1", "", []byte("x"), exp)
+	st.Save(ctx, "anon2", "", []byte("y"), exp)
 	if n, err := st.DeleteOwner(ctx, "", ""); n != 0 || err != nil {
 		t.Fatalf("DeleteOwner(\"\") = %d, %v", n, err)
 	}
@@ -196,10 +196,10 @@ func TestTheSweepDeletesExpiredRowsAndKeepsLiveOnes(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
 	for i := range 2500 {
-		st.SaveOwned(ctx, fmt.Sprint("dead", i), "ana", []byte("x"), time.Now().Add(-time.Minute))
+		st.Save(ctx, fmt.Sprint("dead", i), "ana", []byte("x"), time.Now().Add(-time.Minute))
 	}
-	st.Save(ctx, "live1", []byte("x"), time.Now().Add(time.Hour))
-	st.SaveOwned(ctx, "live2", "ana", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "live1", "", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "live2", "ana", []byte("x"), time.Now().Add(time.Hour))
 	n, err := st.Sweep(ctx)
 	if err != nil || n != 2500 {
 		t.Fatalf("Sweep = %d, %v; want 2500 (more than one batch)", n, err)
@@ -221,7 +221,7 @@ func tableOf(st *session.Store) string {
 func TestRunSweepsOnItsIntervalUntilItsContextEndsAndRunsOnlyOnce(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{SweepEvery: 20 * time.Millisecond})
-	st.Save(ctx, "dead", []byte("x"), time.Now().Add(-time.Minute))
+	st.Save(ctx, "dead", "", []byte("x"), time.Now().Add(-time.Minute))
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan error, 1)
@@ -256,7 +256,7 @@ func TestSweepsOnSeveralInstancesAtOnceDeleteEachRowOnce(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
 	for i := range 3000 {
-		st.Save(ctx, fmt.Sprint("dead", i), []byte("x"), time.Now().Add(-time.Minute))
+		st.Save(ctx, fmt.Sprint("dead", i), "", []byte("x"), time.Now().Add(-time.Minute))
 	}
 	var wg sync.WaitGroup
 	var total atomic.Int32
@@ -282,7 +282,7 @@ func tableName(st *session.Store) string { return strings.Trim(tableOf(st), `"`)
 func TestTheSessionIdIsNotStoredInTheClear(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
-	st.Save(ctx, "secret-session-id", []byte("payload"), time.Now().Add(time.Hour))
+	st.Save(ctx, "secret-session-id", "", []byte("payload"), time.Now().Add(time.Hour))
 	var n int
 	pool.QueryRow(ctx, `SELECT count(*) FROM `+tableOf(st)+` WHERE id_hash = $1`, []byte("secret-session-id")).Scan(&n)
 	if n != 0 {
@@ -351,7 +351,7 @@ func TestAStoreGivenToManageBesideItsPoolHasItsTableMadeAndIsSwept(t *testing.T)
 	app.Manage(pool, st)
 	bitetest.New(t, app)
 	// Expired for the app's clock after two minutes, live for the database's for years.
-	if err := st.Save(ctx, "a", []byte("x"), clk.Now().Add(90*time.Second)); err != nil {
+	if err := st.Save(ctx, "a", "", []byte("x"), clk.Now().Add(90*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	for range 100 {
@@ -371,7 +371,7 @@ func TestAStoreErrorIsWrappedWithTheOperation(t *testing.T) {
 	if err == nil || !strings.HasPrefix(err.Error(), "pg/session: load: ") {
 		t.Fatalf("Load on a missing table = %v", err)
 	}
-	if err := st.Save(ctx, "x", nil, time.Now()); err == nil || !strings.HasPrefix(err.Error(), "pg/session: save: ") {
+	if err := st.Save(ctx, "x", "", nil, time.Now()); err == nil || !strings.HasPrefix(err.Error(), "pg/session: save: ") {
 		t.Fatalf("Save = %v", err)
 	}
 	if _, err := st.DeleteOwner(ctx, "o", ""); err == nil || !strings.HasPrefix(err.Error(), "pg/session: delete owner: ") {
@@ -508,7 +508,7 @@ func TestASetFromALoadedSessionIsThreeStatementsTheLoadTheRenewAndTheDeleteOfThe
 func TestARenewWaitingOnARevokeThatHoldsTheOldRowSeesItGoneAndWritesNothing(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
-	if err := st.SaveOwned(ctx, "old-id", "ana", []byte("x"), time.Now().Add(time.Hour)); err != nil {
+	if err := st.Save(ctx, "old-id", "ana", []byte("x"), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := pool.Begin(ctx)
@@ -539,13 +539,12 @@ func TestARenewWaitingOnARevokeThatHoldsTheOldRowSeesItGoneAndWritesNothing(t *t
 	}
 }
 
-func TestTheStoreKeepsTheContractOfEverySessionStoreAndOwnerSessionStore(t *testing.T) {
-	newOwned := func(t *testing.T) coresession.OwnerSessionStore {
+func TestTheStoreKeepsTheContractOfEverySessionStore(t *testing.T) {
+	newStoreOf := func(t *testing.T) coresession.SessionStore {
 		st, _ := newStore(t, session.Options{})
 		return st
 	}
-	bitetest.TestSessionStore(t, func(t *testing.T) coresession.SessionStore { return newOwned(t) })
-	bitetest.TestOwnerSessionStore(t, newOwned)
+	bitetest.TestSessionStore(t, newStoreOf)
 }
 
 // appCtx returns a ctx that bites.Now reads as clk: the ctx of a Worker in an app on a
@@ -570,7 +569,7 @@ func TestExpiryIsJudgedOnTheAppClockNotPostgresClock(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
 	actx, clk := appCtx(t) // 2026-01-01: long before the database's now()
-	if err := st.Save(actx, "a", []byte("x"), clk.Now().Add(time.Hour)); err != nil {
+	if err := st.Save(actx, "a", "", []byte("x"), clk.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := st.Load(actx, "a"); err != nil || !found {
@@ -596,9 +595,9 @@ func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testin
 	st, pool := newStore(t, session.Options{})
 	exp := time.Now().Add(time.Hour)
 	for _, id := range []string{"a1", "a2", "a3"} {
-		st.SaveOwned(ctx, id, "ana", []byte(id), exp)
+		st.Save(ctx, id, "ana", []byte(id), exp)
 	}
-	st.SaveOwned(ctx, "b1", "budi", []byte("b1"), exp)
+	st.Save(ctx, "b1", "budi", []byte("b1"), exp)
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -608,7 +607,7 @@ func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testin
 	if n, err := bound.DeleteOwner(ctx, "ana", "a1"); err != nil || n != 2 {
 		t.Fatalf("DeleteOwner in the transaction = %d, %v", n, err)
 	}
-	if err := bound.SaveOwned(ctx, "a4", "ana", []byte("a4"), exp); err != nil {
+	if err := bound.Save(ctx, "a4", "ana", []byte("a4"), exp); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, _ := bound.Load(ctx, "a2"); found {
@@ -658,14 +657,14 @@ func TestAStoreBoundToATransactionHoldsTheSessionChangesUntilItCommits(t *testin
 func TestACallOnAStoreBoundToAnEndedTransactionIsTheWrappedPgxErrorAndNeverFallsBackToThePool(t *testing.T) {
 	t.Parallel()
 	st, pool := newStore(t, session.Options{})
-	st.SaveOwned(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
+	st.Save(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
 	tx, _ := pool.Begin(ctx)
 	bound := st.On(tx)
 	tx.Rollback(ctx)
 	if _, _, err := bound.Load(ctx, "a1"); !errors.Is(err, pgx.ErrTxClosed) || !strings.HasPrefix(err.Error(), "pg/session: load: ") {
 		t.Fatalf("Load = %v", err)
 	}
-	if err := bound.Save(ctx, "a2", nil, time.Now()); !errors.Is(err, pgx.ErrTxClosed) {
+	if err := bound.Save(ctx, "a2", "", nil, time.Now()); !errors.Is(err, pgx.ErrTxClosed) {
 		t.Fatalf("Save = %v", err)
 	}
 	if _, err := bound.DeleteOwner(ctx, "ana", ""); !errors.Is(err, pgx.ErrTxClosed) {
@@ -685,7 +684,7 @@ func TestAStoreCanBeBoundToAConnectionInsteadOfATransaction(t *testing.T) {
 	}
 	defer conn.Close(ctx)
 	bound := st.On(conn)
-	if err := bound.Save(ctx, "a", []byte("x"), time.Now().Add(time.Hour)); err != nil {
+	if err := bound.Save(ctx, "a", "", []byte("x"), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := bound.Load(ctx, "a"); err != nil || !found {
@@ -780,11 +779,11 @@ func TestTheStoreIsNamedByItsTableSoTwoTablesAreTwoComponents(t *testing.T) {
 	t.Parallel()
 	pool := lazyPool()
 	defer pool.Close()
-	if got := session.New(pool).Name(); got != "pgsession/bites_sessions" {
+	if got := session.New(pool).ComponentName(); got != "pgsession/bites_sessions" {
 		t.Fatalf("the default table's Store is named %q", got)
 	}
-	a := session.NewWith(pool, session.Options{Table: "t_a"}).Name()
-	b := session.NewWith(pool, session.Options{Table: "t_b"}).Name()
+	a := session.NewWith(pool, session.Options{Table: "t_a"}).ComponentName()
+	b := session.NewWith(pool, session.Options{Table: "t_b"}).ComponentName()
 	if a != "pgsession/t_a" || b != "pgsession/t_b" {
 		t.Fatalf("Stores are named %q and %q, want pgsession/t_a and pgsession/t_b", a, b)
 	}

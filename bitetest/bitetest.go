@@ -11,7 +11,7 @@
 //
 //	c.Get("/users/7").Expect(200)                                       // fails the test on another status
 //	c.Get("/users/abc").Expect(400).ExpectInvalid("path.id")            // the 400 names the field
-//	user := bitetest.JSON[User](c.Get("/users/7").Expect(200))          // decoded as a client would
+//	user := c.Get("/users/7").Expect(200).JSON[User]()                 // decoded as a client would
 //	c.WithHeader("X-Token", "t").Post("/users", map[string]any{"name": "Ada"}).Expect(201)
 //	clk.Advance(time.Minute)                                            // time moves only when told to
 //
@@ -164,7 +164,7 @@ func (st *stopper) close() {
 // Client fails t, with what it expected and what came, so a test reads as a list of sentences:
 //
 //	c := bitetest.New(t, app)
-//	created := bitetest.JSON[Note](c.Post("/notes", NoteBody{Title: "milk"}).Expect(201))
+//	created := c.Post("/notes", NoteBody{Title: "milk"}).Expect(201).JSON[Note]()
 //	c.Post("/notes", NoteBody{}).ExpectInvalid("body.title")
 //
 // The app's clock is the one its connections measure their deadlines on, so give the App a Clock
@@ -366,7 +366,7 @@ type Response struct {
 // Expect fails the test unless the status is status, naming the request, the status it got and
 // the body. It returns r, so a check chains onto the next:
 //
-//	got := bitetest.JSON[User](c.Get("/users/7").Expect(200))
+//	got := c.Get("/users/7").Expect(200).JSON[User]()
 func (r *Response) Expect(status int) *Response {
 	r.fail().Helper()
 	if r.Status != status {
@@ -455,8 +455,8 @@ func (r *Response) fail() testing.TB {
 // field) the body is read with encoding/json instead, matching a field name without case,
 // underscores and dashes.
 //
-//	got := bitetest.JSON[User](c.Get("/users/7").Expect(200))
-func JSON[T any](r *Response) T {
+//	got := c.Get("/users/7").Expect(200).JSON[User]()
+func (r *Response) JSON[T any]() T {
 	r.fail().Helper()
 	var v T
 	if err := decodeJSON(r.app, r.Body, &v); err != nil {

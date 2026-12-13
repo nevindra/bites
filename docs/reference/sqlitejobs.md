@@ -13,7 +13,7 @@ welcome := queue.Kind("welcome-mail", sendWelcome)
 app.Manage(pool, queue, queue.Worker()) // the pool migrates the Queue's tables at start; a process that only enqueues leaves the Worker out
 
 // in a handler, in the transaction that creates the user:
-err = sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+err = sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 	// ... insert the user ...
 	_, err := welcome.Enqueue(ctx, tx, Welcome{UserID: id})
 	return err
@@ -28,9 +28,9 @@ err = sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
 |---|---|---|
 | `Options.Notify`, `Notifier` | none: an `Enqueue` through the pool wakes this process's Worker; one in a transaction is found at the next poll (`PollEvery`, **1 second**) | SQLite has no LISTEN/NOTIFY and there is no other instance; `database/sql` tells nobody when a transaction commits |
 | `Options.Table`, `DefaultTable` | [`sqlite/jobs.Table`](#sqlitejobstable), fixed: `bites_jobs`, `bites_jobs_periodic`, `bites_jobs_queues` | every statement is a `sqlite` declaration that `Pool.Check` prepares, made once by the first `New` |
-| `FOR UPDATE SKIP LOCKED`, an advisory lock for `MaxRunningPerKey` | an `UPDATE ... RETURNING` inside `sqlite.Tx`, whose `BEGIN IMMEDIATE` holds the write lock | SQLite has no row lock; it has one writer |
+| `FOR UPDATE SKIP LOCKED`, an advisory lock for `MaxRunningPerKey` | an `UPDATE ... RETURNING` inside `sqlite.WithTx`, whose `BEGIN IMMEDIATE` holds the write lock | SQLite has no row lock; it has one writer |
 | `Querier` (pgx) | [`sqlite.DB`](./sqlite.md) | the database/sql surface `sqlite` shares |
-| `Job.Fence`, `Job.Complete` take a `pgx.Tx` | they take a `*sql.Tx` | the transaction of a `*sqlite.Pool` |
+| `Job.Fence`, `Job.Complete` take a `pg.Tx` | they take a `sqlite.Tx` | the transaction of a `*sqlite.Pool` |
 | `Fence` keeps a `FOR KEY SHARE` lock on the row | `Fence` is a write, so its transaction holds the database's write lock | the only lock SQLite has |
 | times to the microsecond | times to the millisecond, UTC text | what `sqlite` binds and reads |
 
@@ -160,13 +160,13 @@ func (c *Queue) Check(ctx context.Context) error
 
 Check is the Queue's start-up check, which the app runs after the migrations: it refuses tables behind `Migrations` with `sqlite/jobs: the tables of set "sqlitejobs" are at version 0 and this code needs version 1: give the Queue to app.Manage beside the sqlite.Pool, which applies versions 1 to 1 when the app starts (a test runs sqlitetest.Migrate(t, pool, jobs.Migrations()))`, logs tables ahead of this sqlite/jobs at Info (after a rollback to an older binary), and logs each paused queue at Warn with its reason.
 
-### `sqlite/jobs.Queue.Name`
+### `sqlite/jobs.Queue.ComponentName`
 
 ```go
-func (c *Queue) Name() string
+func (c *Queue) ComponentName() string
 ```
 
-Name is how the app's log and errors call the Queue: `sqlite/jobs`.
+ComponentName is how the app's log and errors call the Queue: `sqlite/jobs`.
 
 ### `sqlite/jobs.Queue.Worker`
 
@@ -180,14 +180,14 @@ Worker returns the [`sqlite/jobs.Worker`](#sqlitejobsworker) of the Queue, the C
 
 ```go
 type Worker struct { /* unexported */ }
-func (w *Worker) Name() string
+func (w *Worker) ComponentName() string
 func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
 Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#sqlitejobskindevery) and [`Kind.Cron`](#sqlitejobskindcron)) in this process: give it to `app.Manage` after the Queue. A process that only enqueues does not give it.
 
-- `Name` is `sqlite/jobs worker`.
+- `ComponentName` is `sqlite/jobs worker`.
 - `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`.
 - `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and closes registration. Its start-up line is `sqlite/jobs: working`, with the queues, the kinds, `poll` and `lease`.
 - It claims due jobs at once after an `Enqueue` through the pool and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute.
@@ -258,7 +258,7 @@ Cancel makes a job cancelled so it never runs again: an available one at once; a
 func (c *Queue) Pause(ctx context.Context, db sqlite.DB, queue, reason string) (wasPaused bool, err error)
 ```
 
-Pause stops the Worker from claiming the jobs of `queue` until `Resume`, and records `reason` and the time, through `db`: the pool, or the caller's transaction (`pool.BeginTx`), so the pause commits or rolls back with the caller's own write. It returns `wasPaused` true for a queue already paused, and then replaces the reason and keeps the time (`Paused.Since`): the last Pause says why the queue waits, so an operator's Pause replaces an automatic one. A caller that must not replace a reason reads it first with [`PauseOf`](#sqlitejobsqueuepauseof) in the same transaction. Pause is a read and an upsert in one [`sqlite.Tx`](./sqlite.md#sqlitetx) on `db` (a savepoint in the caller's transaction). Once the pause has committed no claim of the queue takes a job: through the pool that is when Pause returns; a transaction holds the write lock from Pause until it ends, and the claims wait for it. Jobs already running go on; Enqueue still stores jobs, which wait. The pause is in the database, so it holds across a restart. It returns an error for a queue not in `Options.Queues`, an empty reason, a nil `db` and a `db` `sqlite.Tx` cannot begin on.
+Pause stops the Worker from claiming the jobs of `queue` until `Resume`, and records `reason` and the time, through `db`: the pool, or the caller's transaction (`pool.BeginTx`), so the pause commits or rolls back with the caller's own write. It returns `wasPaused` true for a queue already paused, and then replaces the reason and keeps the time (`Paused.Since`): the last Pause says why the queue waits, so an operator's Pause replaces an automatic one. A caller that must not replace a reason reads it first with [`PauseOf`](#sqlitejobsqueuepauseof) in the same transaction. Pause is a read and an upsert in one [`sqlite.WithTx`](./sqlite.md#sqlitetx) on `db` (a savepoint in the caller's transaction). Once the pause has committed no claim of the queue takes a job: through the pool that is when Pause returns; a transaction holds the write lock from Pause until it ends, and the claims wait for it. Jobs already running go on; Enqueue still stores jobs, which wait. The pause is in the database, so it holds across a restart. It returns an error for a queue not in `Options.Queues`, an empty reason, a nil `db` and a `db` `sqlite.WithTx` cannot begin on.
 
 Through the pool, whose statements commit as they run, a pause it makes is logged at Warn with the reason, and a reason it replaces at Warn with the old one and `since`. Through anything else, taken as the caller's transaction, it logs nothing, since the commit is not known when Pause returns: the caller logs or audits the pause after its commit.
 
@@ -271,7 +271,7 @@ func (c *Queue) PauseOf(ctx context.Context, db sqlite.DB, queue string) (p Paus
 PauseOf reports whether `queue` is paused, and the reason and time when it is, through `db`. Read it in the caller's transaction before a Pause or a Resume that depends on it, as a probe that resumes only its own automatic pause does:
 
 ```go
-err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
+err := sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 	p, paused, err := queue.PauseOf(ctx, tx, "mail")
 	if err != nil || !paused || p.Reason != probeReason {
 		return err
@@ -280,7 +280,7 @@ err := sqlite.Tx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.DB) error {
 })
 ```
 
-SQLite has no row lock, and PauseOf takes none. A read-write transaction of `sqlite.Tx` or `pool.BeginTx` begins IMMEDIATE and holds the database's one write lock from its BEGIN to its end. So what PauseOf read in it holds against every other Pause, Resume and claim, of every process on the file, a queue with no row yet included. Keep the transaction short: every writer waits for it. Through the pool the read is a statement of its own, so the answer is only a read; use `Pauses` for an operator page. Not paused is the zero `Paused` and `paused` false. It returns an error for a queue not in `Options.Queues` and a nil `db`.
+SQLite has no row lock, and PauseOf takes none. A read-write transaction of `sqlite.WithTx` or `pool.BeginTx` begins IMMEDIATE and holds the database's one write lock from its BEGIN to its end. So what PauseOf read in it holds against every other Pause, Resume and claim, of every process on the file, a queue with no row yet included. Keep the transaction short: every writer waits for it. Through the pool the read is a statement of its own, so the answer is only a read; use `Pauses` for an operator page. Not paused is the zero `Paused` and `paused` false. It returns an error for a queue not in `Options.Queues` and a nil `db`.
 
 ### `sqlite/jobs.Queue.Resume`
 
@@ -386,7 +386,7 @@ Name is the name the kind was registered with, for `ListOptions.Kind`.
 func (k *Kind[T]) Enqueue(ctx context.Context, db sqlite.DB, args T, opts ...EnqueueOptions) (Enqueued, error)
 ```
 
-Enqueue stores a job of the kind through `db`: the caller's transaction (the `sqlite.DB` that `sqlite.Tx` hands its function, or a `*sql.Tx` of the pool), so it is stored if and only if the transaction commits, or the pool for a job on its own.
+Enqueue stores a job of the kind through `db`: the caller's transaction (the `sqlite.Tx` that `sqlite.WithTx` hands its function, or a `*sql.Tx` of the pool), so it is stored if and only if the transaction commits, or the pool for a job on its own.
 
 - **Through the pool** the job is committed when Enqueue returns, and a job due now wakes this process's running Worker at once.
 - **In a transaction** the job is found at the Worker's next poll, never before the commit: `database/sql` tells nobody when a transaction commits, and SQLite has no LISTEN/NOTIFY.
@@ -444,12 +444,12 @@ Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a rele
 ### `sqlite/jobs.Job.Fence`
 
 ```go
-func (j Job[T]) Fence(ctx context.Context, tx *sql.Tx) error
+func (j Job[T]) Fence(ctx context.Context, tx sqlite.Tx) error
 ```
 
 Fence makes `tx`'s writes count only while this attempt still holds the job: it checks in `tx` that the job runs under this attempt's claim, with a statement that writes, so `tx` holds the database's write lock until it ends and the job cannot be taken back meanwhile. It returns an error wrapping `ErrLost` when the job is no longer this attempt's: roll `tx` back and return. While `tx` is open every other write waits, the heartbeat and the taking back included, so keep it short. It refuses a `Job` a test made and a nil `tx`; SQLite refuses it in a read-only transaction.
 
-`tx` is a `*sql.Tx`, so a pool given by mistake does not compile. Begin it with the pool's `BeginTx`, which begins it `IMMEDIATE`:
+`tx` is a [`sqlite.Tx`](./sqlite.md#sqlitetx), so a pool given by mistake does not compile. Give the `tx` of [`sqlite.WithTx`](./sqlite.md#sqlitewithtx), or one you began with the pool's `BeginTx`, which begins it `IMMEDIATE`:
 
 ```go
 tx, err := pool.BeginTx(ctx, nil) // pool is the *sqlite.Pool
@@ -459,12 +459,10 @@ if err != nil {
 defer tx.Rollback()
 ```
 
-`sqlite.Tx` hands its function a `sqlite.DB`, which is not one.
-
 ### `sqlite/jobs.Job.Complete`
 
 ```go
-func (j Job[T]) Complete(ctx context.Context, tx *sql.Tx) error
+func (j Job[T]) Complete(ctx context.Context, tx sqlite.Tx) error
 ```
 
 Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again, and a rollback leaves it running. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit()`. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded. Begin `tx` as for [`Job.Fence`](#sqlitejobsjobfence).
@@ -832,12 +830,12 @@ func NewWith(db sqlite.DB, o Options) *Queue
 
 NewWith is [`New`](#sqlitejobsnew) with the knobs of [`Options`](#sqlitejobsoptions). It panics, naming the line that called it, when `db` is nil, a queue name is not a plain name or runs fewer than one job at once, a duration is negative, `PollEvery` is under 10ms, `Lease` is under a second, or an `Observer` is nil.
 
-### `sqlite/jobs.Worker.Name`, `sqlite/jobs.Worker.Check`, `sqlite/jobs.Worker.Run`
+### `sqlite/jobs.Worker.ComponentName`, `sqlite/jobs.Worker.Check`, `sqlite/jobs.Worker.Run`
 
 ```go
-func (w *Worker) Name() string
+func (w *Worker) ComponentName() string
 func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
-The methods that make a [`Worker`](#sqlitejobsworker) a Component. `Name` is how the log and the errors of the app call it (`sqlite/jobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.
+The methods that make a [`Worker`](#sqlitejobsworker) a Component. `ComponentName` is how the log and the errors of the app call it (`sqlite/jobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.

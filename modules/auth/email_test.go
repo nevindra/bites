@@ -33,7 +33,7 @@ func emailApp(t *testing.T) *bitetest.Client {
 func TestAnEmailIsTrimmedAndLowerCasedAsItIsDecoded(t *testing.T) {
 	c := emailApp(t)
 	r := c.Post("/mine", map[string]string{"email": "  Ada.Lovelace@Example.COM\t"}).Expect(200)
-	if got := bitetest.JSON[string](r); got != "ada.lovelace@example.com" {
+	if got := r.JSON[string](); got != "ada.lovelace@example.com" {
 		t.Errorf("decoded %q; want ada.lovelace@example.com", got)
 	}
 }
@@ -113,7 +113,7 @@ func TestAnEmailInAQueryParameterIsDecodedAndDocumentedLikeOneInABody(t *testing
 	app.Public().Get("/q", func(_ context.Context, in in) (string, error) { return string(in.Email), nil })
 	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "email", Version: "0.1.0"})
 	c := bitetest.New(t, app)
-	if got := bitetest.JSON[string](c.Get("/q?email=%20Ada@Example.COM").Expect(200)); got != "ada@example.com" {
+	if got := c.Get("/q?email=%20Ada@Example.COM").Expect(200).JSON[string](); got != "ada@example.com" {
 		t.Errorf("decoded %q; want ada@example.com", got)
 	}
 	c.Get("/q?email=nope").ExpectInvalid("query.email")

@@ -81,7 +81,7 @@ func TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem(t *testing.T) {
 		next++
 	})
 	empty := testing.AllocsPerRun(50, func() {
-		if err := Tx(ctx, db, TxOptions{}, func(tx DB) error { return nil }); err != nil {
+		if err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -90,7 +90,7 @@ func TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	savepoint := testing.AllocsPerRun(50, func() {
-		if err := Tx(ctx, tx, TxOptions{}, func(tx DB) error { return nil }); err != nil {
+		if err := WithTx(ctx, tx, TxOptions{}, func(tx Tx) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -112,7 +112,7 @@ func TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem(t *testing.T) {
 	loadKey := (loadAll - loadOne) / 100
 	t.Logf("Keyed.Load of User by id: %.0f allocations for one key, %.1f a further key with its row", loadOne, loadKey)
 	t.Logf("All of User: %.0f allocations for a call of one row, %.1f a further row with the plan kept; %.0f and %.1f with a plan built for each call", oneCall, rowCached, oneUncached, rowUncached)
-	t.Logf("All of int64: %.1f a further row; One with no row: %.0f; Insert of a User: %.0f; an empty sqlite.Tx: %.0f, as a savepoint: %.0f", rowScalar, one, insert, empty, savepoint)
+	t.Logf("All of int64: %.1f a further row; One with no row: %.0f; Insert of a User: %.0f; an empty sqlite.WithTx: %.0f, as a savepoint: %.0f", rowScalar, one, insert, empty, savepoint)
 	for _, c := range []struct {
 		name     string
 		got, max float64
@@ -122,8 +122,8 @@ func TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem(t *testing.T) {
 		{"a call of All of one User", oneCall, maxAllOfOneUser},
 		{"One with no row", one, maxOneNoRow},
 		{"Insert of a User", insert, maxInsertUser},
-		{"an empty sqlite.Tx", empty, maxEmptyTx},
-		{"an empty sqlite.Tx as a savepoint", savepoint, maxEmptySavepoint},
+		{"an empty sqlite.WithTx", empty, maxEmptyTx},
+		{"an empty sqlite.WithTx as a savepoint", savepoint, maxEmptySavepoint},
 		{"a Keyed.Load of one key", loadOne, maxLoadOne},
 		{"a further key of a Keyed.Load", loadKey, maxFurtherKey},
 	} {

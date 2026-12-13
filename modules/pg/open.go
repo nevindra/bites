@@ -93,6 +93,15 @@ type Pool struct {
 	checked  bool      // its Check passed; held by pools.mu
 }
 
+// ComponentName is how the log and the errors of the app call the Pool, which makes it a Component:
+// "pg", or "pg " and the name of its Database for a second one.
+func (p *Pool) ComponentName() string {
+	if p == nil || p.database == nil {
+		return "pg"
+	}
+	return "pg " + p.database.name
+}
+
 var (
 	_ DB             = (*Pool)(nil)
 	_ pgmigrate.DB   = (*Pool)(nil)
@@ -382,7 +391,7 @@ func (p *Pool) Begin(ctx context.Context) (pgx.Tx, error) {
 	return p.BeginTx(ctx, pgx.TxOptions{})
 }
 
-// BeginTx starts a transaction with the isolation level and access mode of opts; pg.Tx calls it.
+// BeginTx starts a transaction with the isolation level and access mode of opts; pg.WithTx calls it.
 func (p *Pool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
 	c, err := p.conn(ctx)
 	if err != nil {

@@ -295,6 +295,14 @@ type LocalOptions struct {
 
 A disk that keeps objects as files in one directory: the key `a/b.png` is the file `b.png` in the folder `a`. It opens the directory as an `os.Root`, so a name that leaves it, a symbolic link that points out included, is refused by the operating system. `Put` writes a temporary file in the target's folder (named `.put-...`), writes it to disk and renames it over the key; a crash leaves a `.put-` file that no listing shows. Files are created `0640`, folders `0750`. A key that is also a folder is `ErrConflict`. `Delete` leaves an emptied folder. `List` is in the order of the keys as bytes whatever the file system's order is, and holds one folder's listing for each level of depth. It implements `Store`, `Presigner` (with `GetLink` and `PutLink`), `bites.Checker` and `io.Closer`. The content type, Cache-Control and metadata of an object are kept in a JSON sidecar at `.meta/<dir>/.<name>.json` (no key can name it), which records the ETag of the object it describes: `Stat` ignores a sidecar that does not match (a crash between two renames, a file replaced by hand), and the object then has no stored type and `File` sends the extension's. `Delete` removes both. `IfNoneMatch` hard-links the new file to the key, so it needs a file system with hard links.
 
+### `storage.Local.ComponentName`
+
+```go
+func (l *Local) ComponentName() string
+```
+
+ComponentName is `"storage"`, what the log and the errors of the app call it by; it makes the value a [`Component`](./app.md#component).
+
 ### `storage.Local.Check`
 
 `Check(ctx)` is the start-up check `App.Manage` runs: it opens the directory and creates a file in it, which it removes, and returns an error that names the directory and says why when it does not exist (`mkdir -p` it) or cannot be written. It creates no directory.
@@ -384,6 +392,14 @@ type S3Options struct {
 ### `storage.S3`
 
 A disk that keeps objects in a bucket of an S3-compatible store (AWS S3, Cloudflare R2, MinIO), speaking the S3 REST API with its own request signer. A body of known size is one request and is streamed; a body of unknown size is a multipart upload in parts of 8 MiB that is aborted when it fails. The payload is sent as `UNSIGNED-PAYLOAD`: use `https` to a store you do not own. It does not retry: an `*Error` says whether the request was sent. It implements `Store` and `Presigner`.
+
+### `storage.S3.ComponentName`
+
+```go
+func (s *S3) ComponentName() string
+```
+
+ComponentName is `"s3storage"`, what the log and the errors of the app call it by; it makes the value a [`Component`](./app.md#component).
 
 ### `storage.S3.Check`
 

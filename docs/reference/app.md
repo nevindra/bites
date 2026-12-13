@@ -69,7 +69,7 @@ A mistake that depends on nothing but its own call (a nil handler, a pattern tha
 | a limit option that cannot work | `MaxBody(0) is not a limit: it must be a positive number of bytes` (and the same for `BodyTimeout`, `MaxInFlight`, `MaxParts`, `MaxMessage`) |
 | a nil option | `an option is nil` |
 | a setting of `Options` that cannot work | the message starts with `Options.<Field>:` and says what to give instead; see [`Options`](#options) |
-| a Component with no method, a nil one, a zero `Task`, a name given twice, or `Manage` after `Check` | see [`App.Manage`](#appmanage) |
+| a Component with no method of a lifetime or no name, a nil one, a zero `Task`, a name given twice, or `Manage` after `Check` | see [`App.Manage`](#appmanage) |
 | a route added after `Check` | `route GET /late registered at file.go:N after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.New` |
 | `Use`, `UseEach`, `Provide` or `Manage` after `Check` | `app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New` (`group "/g": Use ...` on a Router) |
 | a zero `Policy`, a nil `Allow` function, a route on a nil `*Router` | see [`Allow`](./policies.md#allow), [`App.Require`](./policies.md#apprequire) and [`Router`](#router) |
@@ -701,17 +701,27 @@ Guide: [deploying](../guide/deploying.md#the-proxy-protocol). Decision: [ADR 005
 
 ## Components
 
-A Component is anything with a life of the app's: a database pool, a queue consumer, a scheduler, a registration in a service registry. It is any value given to [`App.Manage`](#appmanage) that has one or more of the methods of [`Runner`](#runner), [`Checker`](#checker), [`Readier`](#readier), [`Migrator`](#migrator), [`MigrationSource`](#migrationsource) and `io.Closer`, found by assertion as `io.WriterTo` is. Nothing is registered by name and nothing is wrapped. At start the app runs, in `Manage` order, the `Migrate` of the Migrator with every set of every MigrationSource, then every `Check`, then every `Run` in a goroutine of its own, and only then accepts a connection. `/readyz` is the AND of every `Ready`. At stop the app drains, cancels the contexts of the `Run`s in reverse, waits for them, then calls every `Close` in reverse ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
+A Component is anything with a life of the app's: a database pool, a queue consumer, a scheduler, a registration in a service registry. It is a [`Component`](#component): a value with a `ComponentName` and one or more of the methods of [`Runner`](#runner), [`Checker`](#checker), [`Readier`](#readier), [`Migrator`](#migrator), [`MigrationSource`](#migrationsource) and `io.Closer`, found by assertion as `io.WriterTo` is. Nothing is registered and nothing is wrapped. At start the app runs, in `Manage` order, the `Migrate` of the Migrator with every set of every MigrationSource, then every `Check`, then every `Run` in a goroutine of its own, and only then accepts a connection. `/readyz` is the AND of every `Ready`. At stop the app drains, cancels the contexts of the `Run`s in reverse, waits for them, then calls every `Close` in reverse ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
 
 Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app), [testing](../guide/testing.md#testing-a-component).
+
+### `Component`
+
+```go
+type Component interface {
+	ComponentName() string
+}
+```
+
+Component is what [`Manage`](#appmanage) takes. `ComponentName` is the word the log and the errors call it by, and must not be empty. A [`Service`](#service), a [`job.Task`](#jobtask), a [`migrate.Set`](./migrate.md), a database pool, a store and a broker are Components. A type of your own is one by adding `ComponentName` and a method of a lifetime. A value that is not a Component does not compile as an argument of `Manage`.
 
 ### `App.Manage`
 
 ```go
-func (a *App) Manage(components ...any)
+func (a *App) Manage(components ...Component)
 ```
 
-Manage gives the app what has a lifetime: each component is migrated, checked and run before the app accepts connections, in the order given across every call, and stopped after the drain in the reverse order, so register the pool before the worker that uses it. A component is any value with one or more of `Run`, `Check`, `Ready`, `Migrate`, `Migrations` and `Close`, a [`Task`](#jobtask) made by `Every`, `Cron` or `Worker`, a [`migrate.Set`](./migrate.md), or a [`Service`](#service). It panics, naming the argument and the line, for a nil value, a value with none of the methods, a zero `Task`, a `Service` with no name or no function, two Services or Tasks with one name (`app: Manage: "queue" is given twice, first at file.go:N: a name is one Component; give the second its own name`), and a call after `Check`. A second [`Migrator`](#migrator), and a [`MigrationSource`](#migrationsource) with no Migrator, are refused by `Check`.
+Manage gives the app what has a lifetime: each [Component](#component) is migrated, checked and run before the app accepts connections, in the order given across every call, and stopped after the drain in the reverse order, so register the pool before the worker that uses it. A value that is not a Component does not compile. It panics, naming the argument and the line, for a nil value or nil pointer, a Component with none of the methods of a lifetime, an empty `ComponentName`, a zero `Task`, a `Service` with no name or no function, two Services or Tasks with one name (`app: Manage: "queue" is given twice, first at file.go:N: a name is one Component; give the second its own name`), and a call after `Check`. A second [`Migrator`](#migrator), and a [`MigrationSource`](#migrationsource) with no Migrator, are refused by `Check`.
 
 A `Run` that returns before its context ends, with an error or nil, stops the app, and `ListenAndServe` returns the error naming the Component. A function that has not returned within `Options.ComponentTimeout` (or when its context is already done) is abandoned, logged by name, and the next one goes on; Go cannot kill its goroutine, so it leaks until the process ends. A panic in one is recovered, logged with its stack and treated as an error. `bites.Now(ctx)` and `bites.Logger(ctx)` work on the `ctx` of `Run`: the app's clock and logger.
 
@@ -722,6 +732,8 @@ Allocations: none on the request path; a typed POST beside a Component is still 
 ```go
 // Pool is a Component: it checks its database at start and closes at stop.
 type Pool struct{ db *sql.DB }
+
+func (p *Pool) ComponentName() string { return "pool" }
 
 func (p *Pool) Check(ctx context.Context) error { return p.db.PingContext(ctx) }
 
@@ -738,6 +750,7 @@ Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app).
 
 ```go
 type Runner interface {
+	Component
 	Run(ctx context.Context) error
 }
 ```
@@ -748,6 +761,7 @@ A Runner is a Component that runs until its `ctx` ends: a queue consumer, a brok
 
 ```go
 type Checker interface {
+	Component
 	Check(ctx context.Context) error
 }
 ```
@@ -757,7 +771,10 @@ A Checker is a Component with a start-up check: a database reachable, every decl
 ### `Readier`
 
 ```go
-type Readier interface{ Ready() bool }
+type Readier interface {
+	Component
+	Ready() bool
+}
 ```
 
 A Readier is a Component that says whether the app wants traffic: `/readyz` answers 503 while one returns false (a cache warming, a broker disconnected). It is called on every probe, so it reads a flag and does no I/O. Readiness is the AND of every Readier and fails from the moment the drain starts.
@@ -766,6 +783,7 @@ A Readier is a Component that says whether the app wants traffic: `/readyz` answ
 
 ```go
 type Migrator interface {
+	Component
 	Migrate(ctx context.Context, sets ...migrate.Set) error
 }
 ```
@@ -775,7 +793,10 @@ A Migrator is the Component that runs the migration sets of the app, a database 
 ### `MigrationSource`
 
 ```go
-type MigrationSource interface{ Migrations() migrate.Set }
+type MigrationSource interface {
+	Component
+	Migrations() migrate.Set
+}
 ```
 
 A MigrationSource is a Component that brings a set of migrations: a store's tables, the app's own set. A `migrate.Set` given to `Manage` is one itself. An app with a MigrationSource and no Migrator is refused by `Check`, naming the source.
@@ -791,13 +812,21 @@ type Service struct {
 }
 ```
 
-Service is the Component shape of the modules that still return one in this release (a pool's `Stop`, a store's sweep, a pg/jobs `Worker`): a name and up to three functions, given to `Manage`. A nil function means there is nothing to do at that moment, and at least one must be set. `Name` is required, unique in the app, and has no space, quote or control character. A new Component is a type with the methods above, not a `Service`.
+Service is the [Component](#component) made of functions, for what has no type of its own: a name and up to three functions, given to `Manage`. A nil function means there is nothing to do at that moment, and at least one must be set. `Name` is required, unique in the app, and has no space, quote or control character. A type of your own has a `ComponentName` and the methods above, and is not wrapped in a `Service`.
 
 - `Start` runs before the app accepts its first connection, one at a time in `Manage` order. It returns when the service is running and does not block. Its `ctx` is the service's life, not the start's: it has no deadline and is cancelled just before `Stop` is called with the cause `ErrServerClosed`, so `go run(ctx)` is the correct body of a worker. An error or panic refuses the start: the Components already started are stopped in reverse and `ListenAndServe` returns `bites: service "queue": Start: <error>`, which wraps the cause for `errors.Is` and `errors.As`.
 - `BeforeShutdown` runs when the drain starts, in reverse order, after readiness has failed and before the shutdown delay and the listener closing, while the app still serves.
 - `Stop` runs once the drain is over, in reverse order, with the drain's context. It is called for a service whose `Start` returned nil or that has none, never for one whose `Start` failed, and every `Stop` runs even when an earlier one failed. It must work when `BeforeShutdown` never ran.
 
 Each function logs one line when it ends: `bites: service started`, `bites: service left` or `bites: service stopped`, with `service` and `took`, at Error with `err` when it failed.
+
+### `Service.ComponentName`
+
+```go
+func (s Service) ComponentName() string
+```
+
+ComponentName is `Name`, which makes a Service a Component.
 
 ### `job.Task`
 
@@ -808,6 +837,14 @@ type Task struct {
 ```
 
 A Task is a Component made by [`Every`](#jobevery), [`Cron`](#jobcron) and [`Worker`](#jobworker): in-process work that lives as long as the app, run by `Manage`. The zero Task is refused by `Manage`.
+
+### `job.Task.ComponentName`
+
+```go
+func (t Task) ComponentName() string
+```
+
+ComponentName is the name `Every`, `Cron` or `Worker` was given, and empty for the zero Task.
 
 ### `job.Task.Run`
 

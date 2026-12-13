@@ -85,11 +85,11 @@ func siteOf(sql string) string {
 	return ""
 }
 
-// savepointPrefix begins the name of every savepoint sqlite.Tx makes.
+// savepointPrefix begins the name of every savepoint sqlite.WithTx makes.
 const savepointPrefix = "bites_sqlite_"
 
 // ours reports whether the SQL is one this package sends for a transaction: the savepoints
-// sqlite.Tx makes. No Observer is told of them, so the count of statements a function ran is the
+// sqlite.WithTx makes. No Observer is told of them, so the count of statements a function ran is the
 // count its code wrote. BEGIN, COMMIT and ROLLBACK are run by the driver itself and never reach
 // an Observer.
 func ours(sql string) bool {
@@ -131,9 +131,9 @@ func eventOf(sql string, nargs int, d time.Duration, rows int64, err error) Even
 //
 //	db := sqlite.Observe(pool, func(ctx context.Context, e sqlite.Event) { metrics.Observe(e.Where, e.Duration) })
 //
-// A transaction sqlite.Tx begins on the result, and a savepoint in it, are observed too, and the
-// result is a transaction exactly when db is one, so sqlite.Tx makes a savepoint in it. The
-// savepoints sqlite.Tx makes are not reported. database/sql's *sql.Rows is a struct, not an
+// A transaction sqlite.WithTx begins on the result, and a savepoint in it, are observed too, and
+// the result is a Tx exactly when db is one, so sqlite.WithTx makes a savepoint in it. The
+// savepoints sqlite.WithTx makes are not reported. database/sql's *sql.Rows is a struct, not an
 // interface, so a query seen here is reported when database/sql returns its rows, with Rows -1;
 // the Pool's Options.Observers see each statement at the driver and count its rows. It panics,
 // naming the line, for a nil db or fn, since both are a mistake of the wiring. The pool Open
@@ -143,7 +143,27 @@ func Observe(db DB, fn Observer) DB {
 	if db == nil || fn == nil {
 		panic("sqlite.Observe: " + callerWhere() + ": give the DB to observe and the function that is told of each statement")
 	}
+	if tx, ok := db.(Tx); ok {
+		return &observedTx{observed{DB: tx, fn: fn}}
+	}
 	return &observed{DB: db, fn: fn}
+}
+
+// observedTx is an observed Tx, which keeps its Commit and Rollback.
+type observedTx struct{ observed }
+
+func (o *observedTx) Commit() error   { return o.DB.(Tx).Commit() }
+func (o *observedTx) Rollback() error { return o.DB.(Tx).Rollback() }
+
+// observedOf is the wrapper Observe made of db, and whether db is one.
+func observedOf(db DB) (*observed, bool) {
+	switch v := db.(type) {
+	case *observed:
+		return v, true
+	case *observedTx:
+		return &v.observed, true
+	}
+	return nil, false
 }
 
 // observed is a DB that tells fn of each statement.

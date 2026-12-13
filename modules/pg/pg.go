@@ -47,7 +47,7 @@ import (
 	"github.com/nevindra/bites"
 )
 
-// DB is where a statement runs: a *pg.Pool, a pgx.Tx or a *pgx.Conn. A handler's struct holds
+// DB is where a statement runs: a *pg.Pool, a Tx (every pgx.Tx is one) or a *pgx.Conn. A handler's struct holds
 // a DB (ADR 0014), so a test gives it the transaction of pgtest.Begin and production the pool.
 //
 // Exec, Query and QueryRow take SQL as a string at the call. They are what the declarations
@@ -80,7 +80,7 @@ func (notFound) HTTPError() *bites.StatusError { return bites.NotFound("not foun
 // could not take (55P03). The transaction was rolled back and running it again may succeed. pg
 // does not run it again by itself: returned from a handler it is a 503 problem+json with
 // Retry-After: 1, so the client retries the whole request. errors.Is(err, pg.ErrContention) finds
-// it, for a handler that would rather run pg.Tx again itself.
+// it, for a handler that would rather run pg.WithTx again itself.
 var ErrContention error = contention{}
 
 type contention struct{}
@@ -231,17 +231,17 @@ func translate(err error, where string, sql ...string) error {
 	switch pe.Code {
 	case "23505":
 		e.Kind = KindUnique
-		e.st = bites.WithMembers(bites.Conflict("a record with these values already exists"), Violation{e.Constraint, e.Columns})
+		e.st = bites.Conflict("a record with these values already exists").WithMembers(Violation{e.Constraint, e.Columns})
 	case "23P01":
 		e.Kind = KindExclusion
-		e.st = bites.WithMembers(bites.Conflict("conflicts with an existing record"), Violation{e.Constraint, e.Columns})
+		e.st = bites.Conflict("conflicts with an existing record").WithMembers(Violation{e.Constraint, e.Columns})
 	case "23503":
 		if referenced(pe, sql...) {
 			e.Kind = KindReferenced
-			e.st = bites.WithMembers(bites.Conflict("other records still refer to this one"), Violation{e.Constraint, e.Columns})
+			e.st = bites.Conflict("other records still refer to this one").WithMembers(Violation{e.Constraint, e.Columns})
 		} else {
 			e.Kind = KindForeignKey
-			e.st = bites.WithMembers(bites.UnprocessableEntity("refers to a record that does not exist"), Violation{e.Constraint, e.Columns})
+			e.st = bites.UnprocessableEntity("refers to a record that does not exist").WithMembers(Violation{e.Constraint, e.Columns})
 		}
 	case "23502":
 		e.Kind = KindNotNull

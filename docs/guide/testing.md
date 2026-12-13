@@ -57,7 +57,7 @@ func TestGetUserAnswersTheUser(t *testing.T) {
 
 	resp := c.Get("/users/7").Expect(200).ExpectHeader("Content-Type", "application/json")
 
-	got := bitetest.JSON[User](resp)
+	got := resp.JSON[User]()
 	if got.ID != 7 || got.Name != "Ada" {
 		t.Fatalf("got %+v", got)
 	}
@@ -88,7 +88,7 @@ The three `Expect` methods return the response, so they chain.
 
 ### Decoding the body
 
-[`bitetest.JSON[T](resp)`](../reference/bitetest.md#bitetestjson) decodes the body as a `T`. It fails the test, with the status and the body, when it does not decode.
+[`resp.JSON[T]()`](../reference/bitetest.md#bitetestresponsejson) decodes the body as a `T`. It fails the test, with the status and the body, when it does not decode.
 
 - It decodes with the app's own codec and [naming policy](./requests.md#wire-names), as a client of the app reads the answer. `User` needs no `json` tags to read back the `id` and `name` the app wrote.
 - An `Opt`, a `Null` or a tagged union the handler returns reads into the handler's own type, with no second copy of it for the test.
@@ -260,7 +260,7 @@ func TestAnUnknownUserIsA404(t *testing.T) {
 	app.Public().Get("/missing", func(context.Context, struct{}) (User, error) { return User{}, bites.NotFound("no such user") })
 	c := bitetest.New(t, app)
 
-	problem := bitetest.JSON[struct{ Status int }](c.Get("/missing").Expect(404).ExpectHeader("Content-Type", "application/problem+json"))
+	problem := c.Get("/missing").Expect(404).ExpectHeader("Content-Type", "application/problem+json").JSON[struct{ Status int }]()
 	if problem.Status != 404 {
 		t.Fatalf("%+v", problem)
 	}
@@ -283,7 +283,7 @@ Name tests as sentences about behaviour, as above. They read as the specificatio
 
 ## Testing as a signed-in user, with cookies and redirects
 
-A test about a route, not about signing in, acts as a user. [`bitetest.ActingAs`](../reference/bitetest.md#bitetestactingas) returns a [`Client`](../reference/bitetest.md#bitetestclient) that is already signed in. Every request it sends runs the app's own Providers and Policies.
+A test about a route, not about signing in, acts as a user. [`Client.ActingAs`](../reference/bitetest.md#bitetestclientactingas) returns a [`Client`](../reference/bitetest.md#bitetestclient) that is already signed in. Every request it sends runs the app's own Providers and Policies.
 
 The Client `New` returns is a browser: it keeps the cookies the app sets and sends them back. `ActingAs` makes another browser of the same app, signed in. One test can hold a signed-out Client and the Clients of several users.
 
@@ -325,8 +325,8 @@ func newApp() (*bites.App, *session.Sessions[Login]) {
 func TestOnlyTheAdminReachesTheAdminPage(t *testing.T) {
 	app, sessions := newApp()
 	c := bitetest.New(t, app)
-	admin := bitetest.ActingAs(c, sessions, Login{UserID: 1})
-	member := bitetest.ActingAs(c, sessions, Login{UserID: 2})
+	admin := c.ActingAs(sessions, Login{UserID: 1})
+	member := c.ActingAs(sessions, Login{UserID: 2})
 
 	admin.Get("/admin").Expect(200)
 	member.Get("/admin").Expect(403)
@@ -335,7 +335,7 @@ func TestOnlyTheAdminReachesTheAdminPage(t *testing.T) {
 
 func TestAFollowedRedirectKeepsTheSession(t *testing.T) {
 	app, sessions := newApp()
-	admin := bitetest.ActingAs(bitetest.New(t, app), sessions, Login{UserID: 1})
+	admin := bitetest.New(t, app).ActingAs(sessions, Login{UserID: 1})
 
 	r := admin.Do(bitetest.Request{Method: "GET", Target: "/old", Follow: true}).Expect(200)
 
@@ -478,7 +478,7 @@ func TestAWebSocketEchoesAMessageAndAnswersAClose(t *testing.T) {
 	ws := bitetest.New(t, app).Dial("/echo")
 
 	ws.Send(Echo{Text: "hello"})
-	if got := bitetest.Read[Echo](ws); got.Text != "hello" {
+	if got := ws.Read[Echo](); got.Text != "hello" {
 		t.Fatalf("got %q", got.Text)
 	}
 
@@ -502,7 +502,7 @@ A refused handshake is tested with `TryDial`, which returns the HTTP answer and 
 
 `ExpectNothing` is the one way to say that something did not arrive. It sends a ping with a payload of its own and reads up to the pong that answers it. The engine queues that pong behind every frame already queued, so it waits for exactly what the server had for the socket, with no real interval.
 
-A frame that arrived fails the test and is named. To check what did arrive, read it: `Read[T]` for a message, `TryRead` for a frame of any kind.
+A frame that arrived fails the test and is named. To check what did arrive, read it: `ws.Read[T]()` for a message, `TryRead` for a frame of any kind.
 
 ### Methods
 
@@ -520,7 +520,7 @@ The client's methods, each linked to its reference entry:
 | [`func (w *WS) Pong(payload string)`](../reference/bitetest.md#bitetestwspong) | an unsolicited pong |
 | [`func (w *WS) Close(code uint16, reason string)`](../reference/bitetest.md#bitetestwsclose) | a Close frame |
 | [`func (w *WS) Leave()`](../reference/bitetest.md#bitetestwsleave) | drops the connection with no Close frame |
-| [`func Read[T any](ws *WS) T`](../reference/bitetest.md#bitetestread) | the next text message decoded as a `T` with the app's codec, so an `Opt` or a union fills; skips pings and pongs |
+| [`func (ws *WS) Read[T any]() T`](../reference/bitetest.md#bitetestwsread) | the next text message decoded as a `T` with the app's codec, so an `Opt` or a union fills; skips pings and pongs |
 | [`func (w *WS) TryRead(d time.Duration) (Frame, error)`](../reference/bitetest.md#bitetestwstryread) | the next frame of any kind, or the error that ended the connection (`io.EOF`), or a timeout error after `d` |
 | [`func (w *WS) ReadText() string`](../reference/bitetest.md#bitetestwsreadtext) | the next text message |
 | [`func (w *WS) ReadPing() string`](../reference/bitetest.md#bitetestwsreadping) | the next ping's payload |
@@ -647,6 +647,8 @@ import (
 
 // worker is a Component with a Run: it runs while the app serves and ends with it.
 type worker struct{ running, ended chan struct{} }
+
+func (w *worker) ComponentName() string { return "worker" }
 
 func (w *worker) Run(ctx context.Context) error {
 	close(w.running)
@@ -791,7 +793,6 @@ A store or a `Broker` of your own is held to the promises of its interface by a 
 
 - [`TestRateLimitStore`](../reference/bitetest.md#bitetesttestratelimitstore)
 - [`TestSessionStore`](../reference/bitetest.md#bitetesttestsessionstore)
-- [`TestOwnerSessionStore`](../reference/bitetest.md#bitetesttestownersessionstore)
 - [`TestIdempotencyStore`](../reference/bitetest.md#bitetesttestidempotencystore)
 - [`TestBroker`](../reference/bitetest.md#bitetesttestbroker)
 
@@ -801,7 +802,6 @@ Each takes a function that returns a new store for each subtest (a new table, a 
 func TestMyStoreKeepsTheContract(t *testing.T) {
 	bitetest.TestRateLimitStore(t, func(t *testing.T) limit.Store { return newMyStore(t) })
 	bitetest.TestSessionStore(t, func(t *testing.T) session.SessionStore { return newMySessions(t) })
-	bitetest.TestOwnerSessionStore(t, func(t *testing.T) session.OwnerSessionStore { return newMySessions(t) })
 	bitetest.TestBroker(t, bitetest.BrokerSuite{
 		New: func(t *testing.T) (realtime.Broker, realtime.Broker) { return newMyBroker(t), newMyBroker(t) }, // two instances that reach each other
 	})
@@ -828,15 +828,13 @@ Run `TestBroker` against the Broker in both modes if your own Broker's tests use
 
 ### Owner sessions
 
-A store whose owner column is a foreign key to a users table cannot be saved under the owners the suite names ("alice", "bob"), and it refuses an empty owner. So `TestOwnerSessionStore` takes a third argument, a [`bitetest.OwnerSessionSuite`](../reference/bitetest.md#bitetestownersessionsuite):
+A store whose owner column is a foreign key to a users table cannot be saved under the owners the suite names ("alice", "bob"), and it refuses an empty owner. So `TestSessionStore` takes a third argument, a [`bitetest.SessionSuite`](../reference/bitetest.md#bitetestsessionsuite):
 
 - Its `Owner` creates the real row for each name the suite asks for, after `newStore`, with that subtest's store. It returns the owner to save under.
 - `NoEmptyOwner: true` skips the subtest about an empty owner and says so. That switch means the session type's `SessionOwner` must never return "", which `NewSessions` cannot check because the owner is read from each value at run time.
 
-A store that implements `OwnerSessionStore` calls both session suites. One whose `Save` returns an error (written only for owned types) calls only `TestOwnerSessionStore`.
-
 ### What the suites hold
 
 - The rate limit suite moves the `now` it gives `Take`, so it proves the store decides with that time and not its own clock.
-- The session suites give every call a context of an app on a `bitetest.Clock` and move that clock instead of sleeping. A session store judges expiry with `bites.Now(ctx)`. One that reads `time.Now()` finds the sessions of the suite expired at once and fails.
+- The session suite gives every call a context of an app on a `bitetest.Clock` and move that clock instead of sleeping. A session store judges expiry with `bites.Now(ctx)`. One that reads `time.Now()` finds the sessions of the suite expired at once and fails.
 - A store that hands the expiry to a server, such as a Redis TTL, computes it as `expires` minus `bites.Now(ctx)`.

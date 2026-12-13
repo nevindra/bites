@@ -445,8 +445,8 @@ func (w *WS) ReadText() string {
 // union included), and with the leniency and the fallback of JSON. It fails the test when
 // the next frame is a Close, the connection ended, nothing came in time, or the message is not a T.
 //
-//	line := bitetest.Read[Line](ws)
-func Read[T any](ws *WS) T {
+//	line := ws.Read[Line]()
+func (ws *WS) Read[T any]() T {
 	ws.tb.Helper()
 	m := ws.data()
 	var v T

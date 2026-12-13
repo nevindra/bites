@@ -24,13 +24,13 @@ func TestANoteIsCreatedReadUpdatedAndDeleted(t *testing.T) {
 	c := startNotes(t)
 
 	r := c.Post("/notes", NoteBody{Title: "milk", Body: "buy two"}).Expect(201)
-	path := "/notes/" + strconv.FormatInt(bitetest.JSON[Note](r).ID, 10)
+	path := "/notes/" + strconv.FormatInt(r.JSON[Note]().ID, 10)
 	r.ExpectHeader("Location", path)
 
-	if got := bitetest.JSON[Note](c.Get(path).Expect(200)); got.Title != "milk" || got.Body != "buy two" {
+	if got := c.Get(path).Expect(200).JSON[Note](); got.Title != "milk" || got.Body != "buy two" {
 		t.Errorf("read %+v", got)
 	}
-	if got := bitetest.JSON[Note](c.Put(path, NoteBody{Title: "milk", Body: "buy three"}).Expect(200)); got.Body != "buy three" {
+	if got := c.Put(path, NoteBody{Title: "milk", Body: "buy three"}).Expect(200).JSON[Note](); got.Body != "buy three" {
 		t.Errorf("update %+v", got)
 	}
 	c.Delete(path).Expect(204)
@@ -45,12 +45,12 @@ func TestNotesArePagedNewestFirstWithTheCursorOfTheNextPage(t *testing.T) {
 		c.Post("/notes", NoteBody{Title: title}).Expect(201)
 	}
 
-	first := bitetest.JSON[pg.FeedPage[Note]](c.Get("/notes?limit=2").Expect(200))
+	first := c.Get("/notes?limit=2").Expect(200).JSON[pg.FeedPage[Note]]()
 	next, ok := first.Next.Get()
 	if len(first.Items) != 2 || first.Items[0].Title != "three" || !ok {
 		t.Fatalf("the first page: %+v", first)
 	}
-	second := bitetest.JSON[pg.FeedPage[Note]](c.Get("/notes?limit=2&after=" + string(next)).Expect(200))
+	second := c.Get("/notes?limit=2&after=" + string(next)).Expect(200).JSON[pg.FeedPage[Note]]()
 	if len(second.Items) != 1 || second.Items[0].Title != "one" || second.Next.IsSet() {
 		t.Fatalf("the last page: %+v", second)
 	}
@@ -74,11 +74,11 @@ func TestNotesAreForASignedInUserAndAnotherUsersNoteIsA404(t *testing.T) {
 	ada, bob := actingAs(t, srv, d, "ada@example.com"), actingAs(t, srv, d, "bob@example.com")
 
 	srv.Fresh().Get("/notes").Expect(401) // no session
-	note := bitetest.JSON[Note](ada.Post("/notes", NoteBody{Title: "ada's"}).Expect(201))
+	note := ada.Post("/notes", NoteBody{Title: "ada's"}).Expect(201).JSON[Note]()
 	path := "/notes/" + strconv.FormatInt(note.ID, 10)
 	bob.Get(path).Expect(404)
 	bob.Delete(path).Expect(404)
-	if list := bitetest.JSON[pg.FeedPage[Note]](bob.Get("/notes").Expect(200)); len(list.Items) != 0 {
+	if list := bob.Get("/notes").Expect(200).JSON[pg.FeedPage[Note]](); len(list.Items) != 0 {
 		t.Errorf("bob's list holds ada's note: %+v", list)
 	}
 }

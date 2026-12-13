@@ -76,7 +76,7 @@ func TestStatementsFailsTheTestListingEachDeclarationThatRanAndHowManyTimes(t *t
 	ctx := context.Background()
 	sqlitetest.Statements(t, db, 2, func(db sqlite.DB) {
 		allNotes.All(ctx, db)
-		sqlite.Tx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.DB) error { _, err := allNotes.All(ctx, tx); return err })
+		sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error { _, err := allNotes.All(ctx, tx); return err })
 	})
 	msg := failed(t, func(tb testing.TB) {
 		sqlitetest.Statements(tb, db, 1, func(db sqlite.DB) {
