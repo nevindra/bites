@@ -150,8 +150,8 @@ An anonymous `Body struct{...}` is a component named after its Input: `CreateUse
 **Success statuses**, by the output type:
 
 - A plain value is a 200 with its JSON schema.
-- `Created[T]` is a 201 with a required `Location` header. A `Created` with an empty one is a logged 500.
-- `OK`, `Created` and `Accepted` state an optional `ETag`. A GET that may answer an `OK` also states a 304. `Accepted` states an optional `Location`.
+- `Created[T]` is a 201 with an optional `Location` header. A `Created` with an empty one sends no header.
+- `OK`, `Created` and `Accepted` state an optional `ETag`. A GET that may answer an `OK` also states a 304. `Created` and `Accepted` state an optional `Location`.
 - `NoContent`, `NotModified`, `Redirect` (307), `RedirectPermanent` (308), `SeeOther` (303) and the rest each carry their own status and media type.
 - A `File` is a 200 and a 206 with the headers `File` sends (`ETag`, `Last-Modified`, `Accept-Ranges`, `Content-Disposition`, and `Content-Range` on the 206), a 304, and the 412 and 416 it refuses with.
 - `Bytes`, `File` and `Stream` set their content type at run time, so they are `*/*` unless the route states it with `MediaType` ([below](#media-types-and-headers-the-handler-sets)).

@@ -142,6 +142,7 @@ type inputPlan struct {
 	inT                         reflect.Type   // the Input type
 	spots                       []fieldSpot    // the fields Invalid may point to, when the Input has a Validate
 	needsSlab                   bool           // some text of the request outlives decoding (a string, a list, a header, a body, a Provider): false lets a request skip the slab's allocation
+	reqOffs                     []uintptr      // the fields of type Request, filled with the request view; nil when none
 }
 
 // ifMatchField is where an IfMatch sits in the Input, and its name for a message.
@@ -219,6 +220,9 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 		return nil, refusalf("the handler's input must be a struct whose fields say where each value comes from (a path, query, header or cookie tag, a field named Body or Form, or a provided type), not %s", t)
 	}
 	c.inName = typeLabel(t)
+	if t == requestType {
+		return nil, refusalf("the handler takes bites.Request as its Input, which is a field of an Input, not the Input: take struct{ Request bites.Request }, or a named struct with that field")
+	}
 	if err := refuseRetiredInputMethods(t, c.inName); err != nil {
 		return nil, err
 	}
@@ -253,6 +257,13 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 			if !f.IsExported() {
 				return refusalf("%s is unexported, so nothing can fill it", where)
 			}
+			if isRequestField(f.Type) {
+				if err := refuseRequestField(where, f); err != nil {
+					return err
+				}
+				p.reqOffs = append(p.reqOffs, off)
+				continue
+			}
 			src, err := inputTag(where, f)
 			if err != nil {
 				return err
@@ -281,6 +292,9 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 					return refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, bodyAt, where)
 				}
 				bodyAt = where
+				if holdsRequest(f.Type, map[reflect.Type]bool{}) {
+					return refusalf("%s holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside %s", where, f.Name)
+				}
 				if bodyless[c.method] {
 					return refusalf("%s is the request body, but a %s route has no request body", where, c.method)
 				}
@@ -396,6 +410,66 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	return p, nil
 }
 
+// isRequestField reports whether t is Request, or a pointer to it or an Opt of it, which
+// refuseRequestField refuses.
+func isRequestField(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	} else if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
+		t = elem
+	}
+	return t == requestType
+}
+
+// holdsRequest reports whether a value of t read from a body could hold a Request: t is one, or
+// an exported or embedded part of it is.
+func holdsRequest(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if t == requestType {
+		return true
+	}
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
+		return holdsRequest(elem, seen)
+	}
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return holdsRequest(t.Elem(), seen)
+	case reflect.Map:
+		return holdsRequest(t.Key(), seen) || holdsRequest(t.Elem(), seen)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if f := t.Field(i); (f.IsExported() || f.Anonymous) && holdsRequest(f.Type, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// refuseRequestField refuses every way to write a field of the request view but the one the
+// framework fills: an exported field of type Request, named neither Body nor Form, with no tag.
+func refuseRequestField(where string, f reflect.StructField) error {
+	switch {
+	case f.Type != requestType:
+		return refusalf("%s is %s, but the request view is always there and is taken by value: write %s bites.Request", where, sourceType(f.Type), f.Name)
+	case f.Name == "Body" || f.Name == "Form":
+		return refusalf("%s is bites.Request, but a field named %s is the request body: name the field Request", where, f.Name)
+	case f.Tag != "":
+		return refusalf("%s is bites.Request, the request view the framework fills, so its tag %s is read by nothing: drop it, and read a header, a cookie or a query value through a field of its own with that tag", where, "`"+string(f.Tag)+"`")
+	}
+	return nil
+}
+
+// fillRequest writes the request view into the Input's Request fields.
+func (p *inputPlan) fillRequest(in unsafe.Pointer, req *Request) {
+	for _, off := range p.reqOffs {
+		*(*Request)(unsafe.Add(in, off)) = *req
+	}
+}
+
 // optOfProvided reports whether t is an Opt of a type a Provider covers, which planProviders
 // answers with its own sentence.
 func (c *compiler) optOfProvided(t reflect.Type) bool {
@@ -464,7 +538,7 @@ func holdsSources(t reflect.Type) bool {
 	}
 	for i := range t.NumField() {
 		f := t.Field(i)
-		if f.Name == "Body" || f.Name == "Form" || isRetiredSection(f) {
+		if f.Name == "Body" || f.Name == "Form" || isRetiredSection(f) || (f.IsExported() && isRequestField(f.Type)) {
 			return true
 		}
 		for _, k := range sourceKeys {

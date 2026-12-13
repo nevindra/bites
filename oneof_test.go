@@ -129,7 +129,7 @@ func TestAOneOfIsDescribedInTheDocumentExactlyAsReturnsDescribesTheSameTypes(t *
 	if a == nil || jsonOf(a) != jsonOf(b) {
 		t.Fatalf("OneOf: %s\nReturns: %s", jsonOf(a), jsonOf(b))
 	}
-	if dig(a, "201", "headers", "Location", "required") != true || dig(a, "200", "content", "application/json") == nil {
+	if dig(a, "201", "headers", "Location") == nil || dig(a, "201", "headers", "Location", "required") != nil || dig(a, "200", "content", "application/json") == nil {
 		t.Errorf("%s", jsonOf(a))
 	}
 }

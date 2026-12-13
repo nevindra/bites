@@ -910,7 +910,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 		fail(err)
 	}
 	a.useOn(rt, cfg.mw)
-	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0
+	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0 || in.reqOffs != nil
 	a.wsRoutes++
 	return Route[In]{p: newRoutePlan("GET", full, where, in, reflect.TypeFor[In](), cfg.signer)}
 }
@@ -1042,6 +1042,11 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 		return
 	}
 	var in In
+	// Through &in itself, never noescapeP: the compiler cannot tell that in changed behind a
+	// hidden pointer, and the race detector's build then handed on the zero value.
+	if rt.in.reqOffs != nil {
+		rt.in.fillRequest(unsafe.Pointer(&in), req)
+	}
 	if steps := rt.in.provs; steps != nil {
 		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: noescapeP(unsafe.Pointer(&in)), steps: steps, tail: rt}
 		f.key = key

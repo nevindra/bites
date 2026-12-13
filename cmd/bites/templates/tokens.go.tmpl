@@ -200,7 +200,7 @@ func (a *Auth) CreateToken(ctx context.Context, in CreateToken) (bites.Created[I
 	if err != nil {
 		return bites.Created[IssuedToken]{}, err
 	}
-	return bites.Created[IssuedToken]{Body: IssuedToken{Token: token, Details: t}, Location: "/auth/tokens"}, nil
+	return bites.NewCreated(IssuedToken{Token: token, Details: t}, "/auth/tokens"), nil
 }
 
 // ListTokens answers the signed-in user's tokens, newest first: at most maxTokens, so no page.

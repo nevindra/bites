@@ -479,19 +479,12 @@ func (a *Auth) SignUp(ctx context.Context, in struct{ Body Credentials }) (bites
 	return bites.Created[User]{Body: acct.User(), Location: "/me"}, nil
 }
 
-// Client is the Provider of the address the request came from.
-type Client struct{ Addr netip.Addr }
-
-func clientOf(ctx context.Context, req bites.Request) (Client, error) {
-	return Client{Addr: req.ClientAddr()}, nil
-}
-
 func (a *Auth) LogIn(ctx context.Context, in struct {
-	Client  Client
+	Request bites.Request
 	Session session.Session[Login]
 	Body    Credentials
 }) (User, error) {
-	acct, err := a.accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password)
+	acct, err := a.accounts.Attempt(ctx, in.Request.ClientAddr(), in.Body.Email, in.Body.Password)
 	if err != nil {
 		return User{}, err // a 401 (auth.ErrInvalidCredentials) or a 429 with Retry-After
 	}
@@ -501,7 +494,7 @@ func (a *Auth) LogIn(ctx context.Context, in struct {
 ```
 
 - **Give the route `bites.ErrorStatuses(401, 429)`**, since the API document cannot see inside the handler.
-- **Register `clientOf` with `Provide`** on the sign-in route's Router. `Attempt` takes the address from the handler because only the request has it; the zero `netip.Addr` is one shared bucket for every request with no address.
+- **`Attempt` takes the address from the handler,** because only the request has it. The zero `netip.Addr` is one shared bucket for every request with no address.
 - **`PerClient` is keyed on email and address.** A guesser is stopped at its own address, so it cannot lock the owner out from another. An IPv6 address counts as its `/64`. Its limit is **5 tries a minute** here.
 - **`PerEmail` is the looser cap behind it**, keyed on the email alone: **50 tries a minute** here. It bounds guesses spread over many addresses. Every attempt counts against it, the owner's too, so a botnet that spends the 50 still locks the owner out until the minute ends.
 - **A guesser is also slowed by address across accounts.** Put a `limit.Rate` keyed by the client address on the route as well, as [Limiting requests](#limiting-requests) shows.

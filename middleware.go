@@ -61,6 +61,11 @@ func (n Next) Call(ctx context.Context) Response {
 // for this request, never the engine's read buffer (ADR 0008), so a middleware that keeps one
 // keeps that request's own bytes and no other request's. The body is not part of the view.
 //
+// A handler gets the view as a field of its Input, `Request bites.Request`, with no tag and no
+// Provider; the API document says nothing of it. A Provider and a policy ask for it in their
+// dependencies. Read a header, a cookie or a query value through a tagged Input field instead,
+// which is checked and documented.
+//
 // The methods that reach the request itself (RemoteAddr, RequestID, SetRequestID) check that the
 // request is still the one running and do nothing, or answer with a zero value, after it has been
 // answered: a Request kept past the call holds no pooled object it can read. The time on the

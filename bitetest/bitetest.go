@@ -183,7 +183,7 @@ func (st *stopper) close() {
 //
 // When bitetest installed that log, the test also fails at its end for each framework mistake the
 // app logged, a line with mistake=true: a OneOf with no variant chosen, a Bytes with a content type
-// that is not type/subtype, a Created with an empty Location, or a handler that panicked on a
+// that is not type/subtype, or a handler that panicked on a
 // *bites.LinkError from Route.URL, an InvalidAt location the route's Input does not have, or an
 // Invalid whose pointer is not into the Input (a handler holds a copy). The first four were a 500
 // or a panic after the handler had written, and a client that retries repeats the write. A test that provokes one on purpose says so with

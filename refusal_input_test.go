@@ -1,6 +1,7 @@
 package bites_test
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -25,6 +26,19 @@ type DurBody struct {
 // The rows of the refusal table of ADR 0007 for the Input: its sections, their fields and types,
 // forms, files and uploads, defaults and wire names. The harness (here, at, the runner and the
 // shared fixtures) is refusal_test.go.
+
+// The Inputs of the request view rows.
+type (
+	ViewJSONTag struct {
+		Request bites.Request `json:"r"`
+	}
+	ViewPtr  struct{ Request *bites.Request }
+	ViewOpt  struct{ Request bites.Opt[bites.Request] }
+	ViewBody struct{ Body bites.Request }
+	ViewForm struct {
+		Form struct{ R bites.Opt[bites.Request] }
+	}
+)
 
 // The Inputs of the foreign tag rows (ADR 0021): tags another framework reads and bites does not.
 type (
@@ -594,6 +608,31 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 			"POST /x: DefBodyIn.Body: defBodyType has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query", false},
 		{"a Defaults method on a type nested in a JSON Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[DefNestedIn]) },
 			"POST /x: DefNestedIn.Body: defInnerBody has a Defaults method, but a JSON Body does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query", false},
+		{"the request view with a source tag", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", ok[struct {
+				Request bites.Request `header:"X-A"`
+			}])
+		},
+			"GET /x: struct { Request bites.Request \"header:\\\"X-A\\\"\" }.Request is bites.Request, the request view the framework fills, so its tag `header:\"X-A\"` is read by nothing: drop it, and read a header, a cookie or a query value through a field of its own with that tag", false},
+		{"the request view with a json tag", func(a *bites.App) { here(); a.Public().Get("/x", ok[ViewJSONTag]) },
+			"GET /x: ViewJSONTag.Request is bites.Request, the request view the framework fills, so its tag `json:\"r\"` is read by nothing: drop it, and read a header, a cookie or a query value through a field of its own with that tag", false},
+		{"a pointer to the request view", func(a *bites.App) { here(); a.Public().Get("/x", ok[ViewPtr]) },
+			"GET /x: ViewPtr.Request is *bites.Request, but the request view is always there and is taken by value: write Request bites.Request", false},
+		{"an Opt of the request view", func(a *bites.App) { here(); a.Public().Get("/x", ok[ViewOpt]) },
+			"GET /x: ViewOpt.Request is bites.Opt[bites.Request], but the request view is always there and is taken by value: write Request bites.Request", false},
+		{"the request view named Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[ViewBody]) },
+			"POST /x: ViewBody.Body is bites.Request, but a field named Body is the request body: name the field Request", false},
+		{"the request view inside a Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[struct{ Body []bites.Request }]) },
+			"POST /x: struct { Body []bites.Request }.Body holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside Body", false},
+		{"the request view inside a Form", func(a *bites.App) { here(); a.Public().Post("/x", ok[ViewForm]) },
+			"POST /x: ViewForm.Form holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside Form", false},
+		{"the request view as the whole Input", func(a *bites.App) { here(); a.Public().Get("/x", ok[bites.Request]) },
+			"GET /x: the handler takes bites.Request as its Input, which is a field of an Input, not the Input: take struct{ Request bites.Request }, or a named struct with that field", false},
+		{"a Provider of a pointer to the request view", func(a *bites.App) {
+			here()
+			a.Provide(func(context.Context, struct{}) (*bites.Request, error) { return nil, nil })
+		}, "app: Provide[*bites.Request]: Request is the request view, which the framework gives to an Input field, a Provider or a policy that asks for it; provide a type of your own", false},
 	})
 }
 

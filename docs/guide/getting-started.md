@@ -50,7 +50,7 @@ func (*Notes) Get(ctx context.Context, in GetNote) (Note, error) {
 
 func (n *Notes) Create(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
 	note := Note{ID: 1, Title: in.Body.Title}
-	return bites.Created[Note]{Body: note, Location: n.show.URL(GetNote{ID: note.ID})}, nil
+	return bites.NewCreated(note, n.show.URL(GetNote{ID: note.ID})), nil
 }
 
 func newApp() *bites.App {
@@ -75,7 +75,7 @@ A handler is `func(ctx context.Context, in In) (Out, error)`. `In` is a struct w
 
 A plain field is required. `Opt[T]` may be absent. `validate:"min=1"` rejects an empty string.
 
-To answer with a status other than 200, return a wrapper. `Created[T]` answers 201 with a `Location` header; `Route.URL` builds it from the route `Get` returned.
+To answer with a status other than 200, return a wrapper. `NewCreated` answers 201 with a `Location` header; `Route.URL` builds it from the route `Get` returned.
 
 ---
 

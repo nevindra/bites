@@ -189,19 +189,33 @@ type OK[T any] struct {
 	Cookies []SetCookie
 }
 
-// Created is a 201 with a JSON body and the Location of what was made, which is required: a
-// Created with an empty Location is a logged 500 naming the route, and the API document states
-// the header as required on every route that may answer one (ADR 0013). Build the Location with
-// Route.URL, from the typed Route of the record, so it cannot drift from the pattern:
+// NewOK is an OK of body: the answer of a 200 whose ETag, Header and Cookies are left unset. Set
+// them on the value it returns, or write the OK[T] literal. The type argument is inferred from
+// body.
 //
-//	return bites.Created[Note]{Body: n, Location: h.show.URL(NoteID{ID: n.ID})}, nil
+//	return bites.NewOK(doc), nil
+func NewOK[T any](body T) OK[T] { return OK[T]{Body: body} }
+
+// Created is a 201 with a JSON body and, when there is one, the Location of what was made. A
+// record that a GET route shows has a Location, built with Route.URL from the typed Route of the
+// record, so it cannot drift from the pattern. A record with no route of its own has none, and the
+// 201 is sent without the header (ADR 0013).
+//
+// Return the error before building the Location: Route.URL panics on a value it cannot write, as
+// an empty string ID, which is what a failed insert leaves.
+//
+//	n, err := h.store.Insert(ctx, note)
+//	if err != nil {
+//		return bites.Created[Note]{}, err
+//	}
+//	return bites.NewCreated(n, h.show.URL(NoteID{ID: n.ID})), nil
 //
 // A PUT that creates the record at its own URL gives that URL. ETag, when not zero, is sent in the
 // ETag header, never with a 304, since a 201 is the answer to a write.
 type Created[T any] struct {
 	// Body is the value written as JSON.
 	Body T
-	// Location is the URL sent in the Location header; empty is a logged 500 naming the route.
+	// Location is the URL sent in the Location header; empty sends none.
 	Location string
 	// ETag is the validator of Body, sent in the ETag header; the zero ETag sends none.
 	ETag ETag
@@ -210,6 +224,16 @@ type Created[T any] struct {
 	Header Header
 	// Cookies are the cookies the response sets.
 	Cookies []SetCookie
+}
+
+// NewCreated is a Created of body whose Location header is location; "" sends no header. ETag,
+// Header and Cookies are left unset: set them on the value it returns, or write the Created[T]
+// literal. The type argument is inferred from body. location is evaluated before the handler
+// returns, so return an error first when building it needs a record the error did not make.
+//
+//	return bites.NewCreated(n, h.show.URL(NoteID{ID: n.ID})), nil
+func NewCreated[T any](body T, location string) Created[T] {
+	return Created[T]{Body: body, Location: location}
 }
 
 // Accepted is a 202 with a JSON body: the work was taken and is not done. Location, when not
@@ -228,6 +252,12 @@ type Accepted[T any] struct {
 	// Cookies are the cookies the response sets.
 	Cookies []SetCookie
 }
+
+// NewAccepted is an Accepted of body with no Location, ETag, Header or Cookies: set them on the
+// value it returns, or write the Accepted[T] literal. The type argument is inferred from body.
+//
+//	return bites.NewAccepted(job), nil
+func NewAccepted[T any](body T) Accepted[T] { return Accepted[T]{Body: body} }
 
 // NoContent is a 204 with no body.
 type NoContent struct {

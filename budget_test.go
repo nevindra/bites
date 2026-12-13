@@ -1998,3 +1998,53 @@ func TestAJSONStringWithEscapesBehindMiddlewareStillAllocatesTwice(t *testing.T)
 		t.Fatalf("allocs/request = %v, want exactly 2 (ADR 0003: the slab and the context)", got)
 	}
 }
+
+type budgetViewIn struct {
+	ID      int64     `path:"id"`
+	Expand  Opt[bool] `query:"expand"`
+	Page    int       `query:"page"`
+	Request Request
+	Body    struct {
+		Name  string
+		Email string
+		Age   int
+	}
+}
+
+func TestARequestFieldOfTheInputAddsNoAllocationToATypedJSONPOST(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	c := memRig(t, func(a *App) {
+		a.Public().Post("/users/{id}", func(ctx context.Context, in budgetViewIn) (budgetOut, error) {
+			if in.Request.Method() != "POST" || in.Request.Header("host") == "" || !in.Request.ClientAddr().IsValid() {
+				return budgetOut{}, errors.New("no request view")
+			}
+			return budgetHandler(ctx, budgetIn{ID: in.ID, Expand: in.Expand, Page: in.Page, Body: in.Body})
+		})
+	})
+	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
+	if got != 2 {
+		t.Fatalf("allocs/request = %v, want exactly 2: the request view is copied into the slab the request already makes", got)
+	}
+}
+
+// A route whose Input holds no text makes no slab, and one with a Request field does: the view is
+// a copy of the head (ADR 0008), so it is the plain GET's 2 and not the 1 of a number alone.
+func TestARequestFieldOnAGETCostsTheSlabThatHoldsTheCopyOfTheHead(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	c := memRig(t, func(a *App) {
+		a.Public().Get("/users/{id}", func(_ context.Context, in struct {
+			ID      int64 `path:"id"`
+			Request Request
+		}) (budgetOut, error) {
+			return budgetOut{ID: in.ID}, nil
+		})
+	})
+	got := keepAlive(t, c, []byte("GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
+	if got != 2 {
+		t.Fatalf("allocs/request = %v, want exactly 2 (the slab holds the copy of the head, and the context)", got)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1152,5 +1153,129 @@ func TestWithDecompressionGivesEveryRouteTheDecodersAndARoutesOwnDecompressWinsA
 			}()
 			f()
 		}()
+	}
+}
+
+// ---- the request view as a field of the Input (ADR 0010) ----
+
+type viewIn struct {
+	ID      int64  `path:"id"`
+	A       int    `query:"a"`
+	Trace   string `header:"X-Trace"`
+	Request bites.Request
+}
+
+type viewBase struct{ Request bites.Request }
+
+type viewEmbedded struct{ viewBase }
+
+func seeView(r bites.Request) string {
+	sid, _ := r.Cookie("sid")
+	return strings.Join([]string{r.Method(), r.Path(), r.RawQuery(), r.Host(), r.Header("x-trace"), sid, r.ClientAddr().String()}, "|")
+}
+
+func TestARequestFieldOfTheInputIsFilledWithTheRequestViewWithoutAProvider(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Get("/items/{id}", func(_ context.Context, in viewIn) (bites.Text, error) {
+			return bites.Text{Body: strconv.FormatInt(in.ID, 10) + " " + in.Trace + " " + seeView(in.Request)}, nil
+		})
+		app.Public().Get("/alone", func(_ context.Context, in struct{ Request bites.Request }) (bites.Text, error) {
+			return bites.Text{Body: in.Request.Method() + " " + in.Request.Path()}, nil
+		})
+		app.Public().Get("/embedded", func(_ context.Context, in viewEmbedded) (bites.Text, error) {
+			return bites.Text{Body: in.Request.Path()}, nil
+		})
+		app.Public().Get("/both", func(_ context.Context, in struct {
+			A bites.Request
+			B bites.Request
+		}) (bites.Text, error) {
+			return bites.Text{Body: in.A.Path() + " " + in.B.Path()}, nil
+		})
+	})
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/items/7?a=1", Header: map[string][]string{"X-Trace": {"t1"}, "Cookie": {"sid=s9"}}})
+	if want := "7 t1 GET|/items/7|a=1|"; r.Status != 200 || !strings.HasPrefix(r.Text(), want) || !strings.Contains(r.Text(), "|t1|s9|") {
+		t.Fatalf("%d %q, want it to start %q", r.Status, r.Text(), want)
+	}
+	if got := srv.Do(req("GET", "/alone")).Text(); got != "GET /alone" {
+		t.Fatalf("alone: %q", got)
+	}
+	if got := srv.Do(req("GET", "/embedded")).Text(); got != "/embedded" {
+		t.Fatalf("embedded: %q", got)
+	}
+	if got := srv.Do(req("GET", "/both")).Text(); got != "/both /both" {
+		t.Fatalf("both: %q", got)
+	}
+}
+
+type viewMiddleware struct{}
+
+func (viewMiddleware) Serve(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+	return next.Call(ctx), nil
+}
+
+func TestARequestFieldIsFilledBesideProvidersValidateAndAppMiddleware(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Use(viewMiddleware{})
+		app.Provide(func(_ context.Context, r bites.Request) (viewTenant, error) {
+			return viewTenant(r.Header("x-tenant")), nil
+		})
+		app.Public().Post("/x", func(_ context.Context, in viewChecked) (bites.Text, error) {
+			return bites.Text{Body: in.Request.Method() + " " + string(in.Tenant) + " " + in.Body.Name}, nil
+		})
+	})
+	r := srv.Do(bitetest.Request{Method: "POST", Target: "/x", Body: []byte(`{"name":"ada"}`), Header: map[string][]string{"Content-Type": {"application/json"}, "X-Tenant": {"acme"}}})
+	if r.Status != 200 || r.Text() != "POST acme ada" {
+		t.Fatalf("%d %q", r.Status, r.Text())
+	}
+}
+
+type viewTenant string
+
+type viewChecked struct {
+	Request bites.Request
+	Tenant  viewTenant
+	Body    struct{ Name string }
+}
+
+// Validate sees the view too, since it is filled before the Input is checked.
+func (v *viewChecked) Validate() error {
+	if v.Request.Method() != "POST" {
+		return bites.InvalidAt("body.name", "the request view is empty")
+	}
+	return nil
+}
+
+func TestTheAPIDocumentSaysNothingOfARequestField(t *testing.T) {
+	doc := docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Get("/x/{id}", func(context.Context, viewIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
+		app.Public().Get("/alone", func(context.Context, struct{ Request bites.Request }) (bites.NoContent, error) {
+			return bites.NoContent{}, nil
+		})
+		app.Public().Get("/empty", func(context.Context, struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	})
+	if got := jsonOf(dig(doc, "paths")); strings.Contains(got, "Request") || strings.Contains(got, "request\"") {
+		t.Fatalf("the document names the request view: %s", got)
+	}
+	if p := dig(doc, "paths", "/alone", "get", "parameters"); p != nil {
+		t.Fatalf("a Request field is no parameter: %s", jsonOf(p))
+	}
+	if got, want := jsonOf(dig(doc, "paths", "/alone", "get", "responses")), jsonOf(dig(doc, "paths", "/empty", "get", "responses")); got != want {
+		t.Fatalf("a Request field alone states the answers of an empty Input:\n%s\n%s", got, want)
+	}
+}
+
+func TestAWebSocketInputsRequestFieldIsFilledAtTheHandshake(t *testing.T) {
+	seen := make(chan string, 1)
+	srv := start(t, func(app *bites.App) {
+		app.Public().WebSocket("/ws", func(_ context.Context, in struct{ Request bites.Request }, s *bites.Socket[string]) (bites.SendOnly, error) {
+			seen <- in.Request.Path() + " " + in.Request.Header("x-trace")
+			return bites.SendOnly{}, nil
+		})
+	})
+	ws := srv.WithHeader("X-Trace", "t1").Dial("/ws")
+	defer ws.Close(1000, "")
+	if got := <-seen; got != "/ws t1" {
+		t.Fatalf("%q", got)
 	}
 }

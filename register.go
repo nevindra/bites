@@ -514,9 +514,9 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 		fail(err)
 	}
 	a.useOn(rt, cfg.mw)
-	// A Provider and a policy receive the request view, which the chain builds; a route with
-	// either takes the chain's path even with no middleware.
-	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0
+	// A Provider, a policy and a Request field receive the request view, which the chain builds; a
+	// route with any takes the chain's path even with no middleware.
+	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0 || in.reqOffs != nil
 	*plan = *newRoutePlan(method, full, where, in, reflect.TypeFor[In](), cfg.signer)
 	plan.signerOptional = cfg.signerOptional
 	plan.opID = info.OperationID
@@ -524,10 +524,15 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 
 // serve is the hot path of a typed route: run its Providers, decode the Input in place, call the
 // handler, write the answer. The Input and the Output stay on this frame; nothing in it is pooled
-// (ADR 0008). req is the chain's request view, nil on a route with neither middleware nor
-// Providers.
+// (ADR 0008). req is the chain's request view, nil on a route with no middleware, Provider,
+// policy or Request field.
 func (rt *typedRoute[In, Out]) serve(a *App, ex *engine.Exchange, ps *router.Params, ctx context.Context, req *Request) {
 	var in In
+	// Through &in itself, never noescapeP: the compiler cannot tell that in changed behind a
+	// hidden pointer, and the race detector's build then handed on the zero value.
+	if rt.in.reqOffs != nil {
+		rt.in.fillRequest(unsafe.Pointer(&in), req)
+	}
 	if steps := rt.in.provs; steps != nil {
 		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: noescapeP(unsafe.Pointer(&in)), steps: steps, tail: rt}
 		steps[0].node.run(noescape(&f), 0)

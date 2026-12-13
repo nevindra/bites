@@ -34,7 +34,7 @@
 //	}
 //
 //	func createNote(ctx context.Context, in CreateNote) (bites.Created[Note], error) {
-//		return bites.Created[Note]{Body: Note{ID: 2, Title: in.Body.Title}, Location: "/notes/2"}, nil
+//		return bites.NewCreated(Note{ID: 2, Title: in.Body.Title}, "/notes/2"), nil
 //	}
 //
 //	func main() {
@@ -82,6 +82,8 @@
 //     member is a FormFile.
 //   - a value some Provider makes (App.Provide, Router.Provide): a signed-in User, a database
 //     handle. It carries no tag.
+//   - a field of type Request, the read-only view of the request head (ClientAddr, Method, Header),
+//     for what has no field of its own. It carries no tag and needs no Provider.
 //
 // A tag key that is not one of those is refused with the one to write instead, so a habit from
 // another framework (json on an Input field, binding:"required") stops at Registration. The rules

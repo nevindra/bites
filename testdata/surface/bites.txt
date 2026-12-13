@@ -287,9 +287,12 @@ func MaxParts(n int) RouteOption
 func MediaType(media string) RouteOption
 func MethodNotAllowed(format string, args ...any) *StatusError
 func New(opts ...Options) *App
+func NewAccepted[T any](body T) Accepted[T]
+func NewCreated[T any](body T, location string) Created[T]
 func NewDate(year int, month time.Month, day int) (Date, error)
 func NewError(status int, format string, args ...any) *StatusError
 func NewID(ctx context.Context) uuid.UUID
+func NewOK[T any](body T) OK[T]
 func NewResponse(status int) Response
 func NewSecret(s string) Secret
 func NewULID(ctx context.Context) ULID

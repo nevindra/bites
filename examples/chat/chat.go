@@ -70,7 +70,7 @@ func (c *Chat) CreateRoom(ctx context.Context, in CreateRoom) (bites.Created[Roo
 // the route that serves it, with no ?limit= since a limit left at zero is the route's own default. The Location is a path the client follows, so it carries the prefix a
 // proxy in front strips (ADR 0025): the app is told it by CHAT_PUBLIC_URL rather than by a header.
 func createdIn[T any](c *Chat, room int64, body T) bites.Created[T] {
-	return bites.Created[T]{Body: body, Location: c.prefix + c.history.URL(ReadHistory{ID: room})}
+	return bites.NewCreated(body, c.prefix+c.history.URL(ReadHistory{ID: room}))
 }
 
 // ListRooms is the Input of GET /rooms: ?after= is the next of the page before, and ?limit= is
@@ -101,7 +101,10 @@ type PostMessage struct {
 
 func (c *Chat) PostMessage(ctx context.Context, in PostMessage) (bites.Created[Message], error) {
 	m, err := c.post(ctx, in.ID, in.User.Name, in.Body)
-	return createdIn(c, in.ID, m), err
+	if err != nil {
+		return bites.Created[Message]{}, err
+	}
+	return createdIn(c, in.ID, m), nil
 }
 
 // post stores a message and announces it to its room, on every instance. The sockets get it

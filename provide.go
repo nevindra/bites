@@ -201,8 +201,8 @@ func newProvider[T, D any](fn func(context.Context, D) (T, error), where string,
 // shapes an Input or a dependency would read differently.
 func checkProvided(verb string, t reflect.Type) error {
 	switch {
-	case t == requestType:
-		return refusalf("%s: Request is the request view, which a Provider or a policy asks for and the framework gives; provide a type of your own", verb)
+	case t == requestType || (t.Kind() == reflect.Pointer && t.Elem() == requestType):
+		return refusalf("%s: Request is the request view, which the framework gives to an Input field, a Provider or a policy that asks for it; provide a type of your own", verb)
 	case t == bearerType || t == basicType || t == apiKeyType:
 		return refusalf("%s: %s is a credential the framework reads from the request: ask for it in the dependencies of a Provider of the value it stands for, as func(ctx, tok bites.BearerCredential) (User, error)", verb, typeLabel(t))
 	case t.Kind() == reflect.Struct && t.Name() == "":

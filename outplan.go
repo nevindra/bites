@@ -62,7 +62,7 @@ type outPlan struct {
 	ctOff    uintptr // Bytes, File, Stream: where the content type is
 	hasLoc   bool
 	hasETag  bool
-	mustLoc  bool    // Created and the redirects: an empty Location is a logged 500
+	mustLoc  bool    // the redirects: an empty Location is a logged 500
 	route    string  // the route's label, "POST /notes", for the message of such a 500
 	funcOff  uintptr // a stream's function
 	liveOff  uintptr // a Stream's Live flag
@@ -144,7 +144,7 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 			}
 			if f, ok := t.FieldByName("Location"); ok {
 				p.locOff, p.hasLoc = f.Offset, true
-				p.mustLoc = w.kind != wrapAccepted
+				p.mustLoc = w.kind != wrapAccepted && w.kind != wrapCreated
 			}
 			if f, ok := t.FieldByName("Status"); ok {
 				p.statOff = f.Offset
@@ -445,26 +445,14 @@ func (p *outPlan) writeXML(a *App, ex *engine.Exchange, r *engine.Response, src 
 	*body = nb
 }
 
-// locationOK checks the Location of a Created or a redirect before anything is written. A redirect
-// with an empty Location is a logged 500 naming the route, since it names where to go; a Created
-// with one is sent as a 201 without a Location and logged at Error, since the record is made. It
-// reports whether the answer may go on.
+// locationOK checks the Location of a redirect before anything is written: an empty one is a
+// logged 500 naming the route, since a redirect names where to go. A Created and an Accepted send
+// their Location only when they have one (ADR 0013). It reports whether the answer may go on.
 func (p *outPlan) locationOK(a *App, ex *engine.Exchange, src unsafe.Pointer) bool {
-	if !p.mustLoc {
+	if !p.mustLoc || *(*string)(unsafe.Add(src, p.locOff)) != "" {
 		return true
 	}
-	if *(*string)(unsafe.Add(src, p.locOff)) != "" {
-		return true
-	}
-	if p.wk == wrapCreated {
-		// The handler has made the record by now, and a 500 would have the client repeat the
-		// write: the 201 goes without its Location and the mistake is logged (design review
-		// 2026-12-06 item 21, ADR 0013).
-		a.log.Error("bites: "+refusalf("%s: a Created has an empty Location: a 201 names what it made, so set Location to the URL of the record, as route.URL(in) builds it; the 201 was sent without it", p.route).Error(), "route", p.route, "mistake", true)
-		return true
-	} else {
-		a.internalError(ex, refusalf("%s: %s has an empty Location: a redirect names where to go, so set Location", p.route, aWrap(p.wk)))
-	}
+	a.internalError(ex, refusalf("%s: %s has an empty Location: a redirect names where to go, so set Location", p.route, aWrap(p.wk)))
 	return false
 }
 

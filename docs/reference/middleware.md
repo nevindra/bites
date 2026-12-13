@@ -226,7 +226,11 @@ type Request struct {
 }
 ```
 
-Request is a read-only view of the request head. Every string in it is a copy made for this request, never the engine's read buffer, so a middleware that keeps one keeps that request's own bytes and no other request's ([ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)). The methods that reach the request itself (`RemoteAddr`, `RequestID`, `SetRequestID`, `AddLogAttrs`, `AppendLogAttrs`) check that the request is still the one running and do nothing, or answer with a zero value, after it has been answered, so a Request kept past the call holds no pooled object it can read. The time on the app's clock is read from the context beside it, with [`Now(ctx)`](./app.md#now).
+Request is a read-only view of the request head. Every string in it is a copy made for this request, never the engine's read buffer, so a middleware that keeps one keeps that request's own bytes and no other request's ([ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)). The methods that reach the request itself (`RemoteAddr`, `RequestID`, `SetRequestID`, `AddLogAttrs`, `AppendLogAttrs`) check that the request is still the one running and do nothing, or answer with a zero value, after it has been answered, so a Request kept past the call holds no pooled object it can read.
+
+A handler reads the view through a field of its Input, `Request bites.Request` (or any exported name), with no Provider and no tag; the API document says nothing of it. A route with one costs what a route with a Provider costs, and no allocation more than a typed request that reads any text. Read a header, a cookie or a query value through a tagged field instead, which is checked and documented; the view is for what has no field, as `ClientAddr`, `Method` or `PublicURL`.
+
+The time on the app's clock is read from the context beside it, with [`Now(ctx)`](./app.md#now).
 
 ### `Request.Method`
 
