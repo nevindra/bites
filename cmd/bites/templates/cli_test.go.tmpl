@@ -12,7 +12,7 @@ import (
 
 	"[[.Core]]/bitetest"
 	"[[.Core]]/modules/pg"
-	"[[.Core]]/modules/pgjobs"
+	"[[.Core]]/modules/pg/jobs"
 )
 
 // oneCommand keeps the commands these tests run one at a time, as one process runs one command: a
@@ -135,7 +135,7 @@ func TestServeAndWorkRunTheJobsOfTheQueueAndWebLeavesThemWaiting(t *testing.T) {
 			t.Parallel()
 			d := testDeps(t)
 			done := make(chan struct{})
-			kind := d.Jobs.Queue.Kind("probe", func(context.Context, pgjobs.Job[probe]) error { close(done); return nil })
+			kind := d.Jobs.Queue.Kind("probe", func(context.Context, jobs.Job[probe]) error { close(done); return nil })
 			bitetest.New(t, roleApp(c.role, d)) // the queue's tables exist once the app has started
 			if _, err := kind.Enqueue(context.Background(), d.DB, probe{}); err != nil {
 				t.Fatal(err)

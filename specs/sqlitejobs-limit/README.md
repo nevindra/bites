@@ -1,31 +1,31 @@
-# The jobs of one limit key of sqlitejobs
+# The jobs of one limit key of sqlite/jobs
 
 **SqliteKeyLimit.tla models the claims of the Workers of every process on a SQLite file taking the jobs of one limit key, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
-Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `sqlitejobs.go` gained `qPauseOf`, `qPause` became an upsert run after it, and `qCounts` reads `OldestDue`; `qClaim` and the claims of `runner.claimAll` did not change, so the model is unchanged.
+Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `jobs.go` gained `qPauseOf`, `qPause` became an upsert run after it, and `qCounts` reads `OldestDue`; `qClaim` and the claims of `runner.claimAll` did not change, so the model is unchanged.
 
-Verified against the working-tree change of 2026-12-06: in `sqlitejobs.go` only `qPause` and `qCounts` changed, neither of which the claim reads, so the model is unchanged.
+Verified against the working-tree change of 2026-12-06: in `jobs.go` only `qPause` and `qCounts` changed, neither of which the claim reads, so the model is unchanged.
 
-Sources: `modules/sqlitejobs/sqlitejobs.go`, `modules/sqlitejobs/service.go` (Queue.claim, runner.claimAll)
+Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.claim, runner.claimAll)
 
-`sqlitejobs.go` is named whole: its statements (`qDue`, `qClaim`) are package-level declarations, not a function.
+`jobs.go` is named whole: its statements (`qDue`, `qClaim`) are package-level declarations, not a function.
 
 ## The protocol, read from the code
 
 - **A claim asks for a batch** (`runner.claimAll`): as many jobs as the queue has free workers, at most 100; `Queue.Work` asks for one.
 - **It reads first** (`Queue.claim`): `qDue`, outside the write lock, says whether any job of the queue is due. It does not count the key.
-- **Then one statement in one transaction**: `sqlite.Tx` begins `IMMEDIATE`, which holds the database's one write lock, and `qClaim` counts the running jobs of each limited key (its CTE `running`), leaves a key at its limit out (`coalesce(r.n, 0) < l.most`), ranks each key's due jobs (`row_number() OVER (PARTITION BY kind, limit_key ...)`) within the first four times the batch, takes those whose rank fits the key's free places (`n + place <= most`) up to the batch, and commits. No other claim, of this process or another on the file, writes between its count and its update: what pgjobs' advisory lock (`queries.claimLock`) is for.
+- **Then one statement in one transaction**: `sqlite.Tx` begins `IMMEDIATE`, which holds the database's one write lock, and `qClaim` counts the running jobs of each limited key (its CTE `running`), leaves a key at its limit out (`coalesce(r.n, 0) < l.most`), ranks each key's due jobs (`row_number() OVER (PARTITION BY kind, limit_key ...)`) within the first four times the batch, takes those whose rank fits the key's free places (`n + place <= most`) up to the batch, and commits. No other claim, of this process or another on the file, writes between its count and its update: what pg/jobs' advisory lock (`queries.claimLock`) is for.
 
 ## What it models
 
-The key's jobs (`available`, `running`, `done`, as committed), the handlers still at work, and claims, each one claim of a Worker in any process on the file, asking for `Batch`. A claim is `Read` (`qDue`: it ends when nothing is due) then `Claim` (the transaction, one step: count, take, commit). `End(j)` ends a running job's row, with its handler returned or still at work (Cancel from another process, `Job.Complete` committed, the lease taken back); `Return(j)` is that handler returning later. The property is `AtMostLimitRunning`, pgjobs' property unchanged.
+The key's jobs (`available`, `running`, `done`, as committed), the handlers still at work, and claims, each one claim of a Worker in any process on the file, asking for `Batch`. A claim is `Read` (`qDue`: it ends when nothing is due) then `Claim` (the transaction, one step: count, take, commit). `End(j)` ends a running job's row, with its handler returned or still at work (Cancel from another process, `Job.Complete` committed, the lease taken back); `Return(j)` is that handler returning later. The property is `AtMostLimitRunning`, pg/jobs' property unchanged.
 
 ## What changes against pgjobs-limit, and why
 
-- **`SerializeClaims` is not a plant here, and `LockInStatement.cfg` has no counterpart.** pgjobs takes an advisory lock as a statement of its own so a claim's snapshot is taken after the claim before it committed. SQLite's claim is one statement inside a transaction that holds the database's write lock from `BEGIN`, so its count is always taken after every earlier claim committed; no statement of sqlitejobs can be taken out to change that. The read before it, `qDue`, counts nothing.
-- **The guards of sqlitejobs are in `qClaim`**, and are the plants: the count of the key's running jobs (`CountsRunning`) and the rank that keeps a batch within the key's free places (`RanksBatch`). pgjobs' model has no batch size: its `Take` takes up to the free places the snapshot counts. Here a claim asks for `Batch`, two, as a Worker with two free workers does, so the rank that bounds a batch by the free places is a guard of its own.
+- **`SerializeClaims` is not a plant here, and `LockInStatement.cfg` has no counterpart.** pg/jobs takes an advisory lock as a statement of its own so a claim's snapshot is taken after the claim before it committed. SQLite's claim is one statement inside a transaction that holds the database's write lock from `BEGIN`, so its count is always taken after every earlier claim committed; no statement of sqlite/jobs can be taken out to change that. The read before it, `qDue`, counts nothing.
+- **The guards of sqlite/jobs are in `qClaim`**, and are the plants: the count of the key's running jobs (`CountsRunning`) and the rank that keeps a batch within the key's free places (`RanksBatch`). pg/jobs' model has no batch size: its `Take` takes up to the free places the snapshot counts. Here a claim asks for `Batch`, two, as a Worker with two free workers does, so the rank that bounds a batch by the free places is a guard of its own.
 - **The filter `coalesce(r.n, 0) < l.most` is not a plant.** Without it the rank still takes nothing of a full key (`n + place <= most` with `n >= most`); it keeps a full key's jobs out of the window of four times the batch, which decides which jobs are taken, not how many.
 - **The accepted race is a configuration** (`RowsNotHandlers.cfg`): the limit counts rows, not handlers, which `KindOptions.MaxRunningPerKey` says and pgjobs-limit names only in its README.
 

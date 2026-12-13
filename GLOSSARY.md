@@ -274,7 +274,7 @@ The OpenTelemetry client span `modules/otelpg` records for one statement of `mod
 _Avoid_: query span, SQL span, db span
 
 **Job span**:
-The OpenTelemetry consumer span `modules/otelpg` records for one attempt of a job of `modules/pgjobs`, the child of the span that enqueued the job and linked to it, or a root when none did ([ADR 0116](docs/adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)).
+The OpenTelemetry consumer span `modules/otelpg` records for one attempt of a job of `modules/pg/jobs`, the child of the span that enqueued the job and linked to it, or a root when none did ([ADR 0116](docs/adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)).
 _Avoid_: worker span, task span
 
 **SocketObserver**:
@@ -370,7 +370,7 @@ Serving a plain `http.Handler` on a Router with `stdhttp.Handle(router, pattern,
 _Avoid_: bridge, adapter, wrap, `stdhttp.Mount`, `MountGroup` and `MountMethods` (gone, `Handle` takes a Router and a pattern with an optional method)
 
 **Module**:
-A feature with a third-party dependency, or one most applications do not need, kept in its own Go module under `modules/` so the core never imports it ([ADR 0070](docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)).
+A Go module under `modules/` holding every package that shares one third-party dependency (`modules/pg`, `modules/redis`, `modules/sqlite`), so the core never imports it; a feature with no dependency is a package of the core module, not a Module ([ADR 0070](docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)).
 _Avoid_: plugin, extension, contrib
 
 **Pin**:
@@ -426,7 +426,7 @@ A Task that runs one function on its own goroutine for the life of the app, made
 _Avoid_: daemon, background job
 
 **Cron job**:
-A Task made with `bites.Cron` that calls a function at the times of a cron spec read in the time zone the spec starts with (`"CRON_TZ=Asia/Jakarta 0 2 * * *"`, required, never the machine's), on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pgjobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
+A Task made with `bites.Cron` that calls a function at the times of a cron spec read in the time zone the spec starts with (`"CRON_TZ=Asia/Jakarta 0 2 * * *"`, required, never the machine's), on the app's clock; `bites.Every` is the one for an interval. A time of day is run once through the nights the zone's offset changes, and a run that is still going or a time that passed in a pause is skipped and logged; it runs on every instance that registers it, and a schedule that must run once across instances is a `pg/jobs` Kind.Cron ([ADR 0092](docs/adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)).
 _Avoid_: scheduler, timer, task
 
 **Occurrence**:
@@ -434,7 +434,7 @@ One time a Cron job is due, named by its due instant: `ScheduledAt(ctx)` inside 
 _Avoid_: tick, firing, execution
 
 **Job**:
-One piece of work kept in Postgres by the `pgjobs` module until it has run: a row with its Job kind, its arguments as JSON, its state (available, running, completed, failed, cancelled), its attempts and its last error. It is enqueued in the transaction of the write it belongs to, so it exists exactly when that write does, and it runs at least once ([ADR 0095](docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). A Cron job keeps nothing; a Job is kept. A test reads the Jobs a handler enqueued and runs them on the real table with `pgjobstest.Enqueued` and `pgjobstest.RunDue`; there is no in-memory queue.
+One piece of work kept in Postgres by the `pg/jobs` module until it has run: a row with its Job kind, its arguments as JSON, its state (available, running, completed, failed, cancelled), its attempts and its last error. It is enqueued in the transaction of the write it belongs to, so it exists exactly when that write does, and it runs at least once ([ADR 0095](docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). A Cron job keeps nothing; a Job is kept. A test reads the Jobs a handler enqueued and runs them on the real table with `pg/jobs/jobstest.Enqueued` and `pg/jobs/jobstest.RunDue`; there is no in-memory queue.
 _Avoid_: task, message, background job (a Worker is not one)
 
 **Job kind**:
@@ -442,11 +442,11 @@ A name registered with `queue.Kind` (a generic method of the Job queue) with the
 _Avoid_: job type, handler name, task name, event, domain event, listener (a reaction to a change is one Job kind, enqueued in the change's transaction, [ADR 0112](docs/adr/0112-a-domain-event-is-a-function-that-enqueues-in-the-changes-transaction-and-the-framework-has-no-event-bus.md))
 
 **Job queue**:
-A `pgjobs.Queue`: the Job kinds registered on one table, `Enqueue`, the Job worker that runs the Jobs and the schedules of their kinds (`queue.Worker()`, a `*pgjobs.Worker`), and what an operator reads and changes. It is a Component that brings its tables and checks them. An application has one (`pgjobs.New(db)`, `NewWith(db, Options)` for the knobs), in every role that enqueues or runs a Job; only the roles that run them give `Manage` its Worker. It was a `Client` until the API redesign of 2026-12-03.
+A `pg/jobs.Queue`: the Job kinds registered on one table, `Enqueue`, the Job worker that runs the Jobs and the schedules of their kinds (`queue.Worker()`, a `*pg/jobs.Worker`), and what an operator reads and changes. It is a Component that brings its tables and checks them. An application has one (`pg/jobs.New(db)`, `NewWith(db, Options)` for the knobs), in every role that enqueues or runs a Job; only the roles that run them give `Manage` its Worker. It was a `Client` until the API redesign of 2026-12-03.
 _Avoid_: client, channel, topic, pool, broker (that carries Topics)
 
 **Named queue**:
-A name in `pgjobs.Options.Queues` with how many of its Jobs one instance runs at once, as a `pgjobs.NamedQueue` (`queue.Named("mail")`, refused at Registration when it is not declared). A Job kind belongs to one, and an enqueue may name another. It is a limit on workers, not a separate table.
+A name in `pg/jobs.Options.Queues` with how many of its Jobs one instance runs at once, as a `pg/jobs.NamedQueue` (`queue.Named("mail")`, refused at Registration when it is not declared). A Job kind belongs to one, and an enqueue may name another. It is a limit on workers, not a separate table.
 _Avoid_: channel, topic, pool, lane
 
 **Lease**:
@@ -466,7 +466,7 @@ _Avoid_: suspend, disable, freeze
 _Avoid_: concurrency key (Concurrency is the word for requests in flight, the Concurrency limiter, and for nothing else), group, partition, mutex key, unique key (that is the other one)
 
 **Snooze**:
-What a Job's function returns with `pgjobs.Snooze(d)` to run the Job again after `d` without counting the attempt: a wait for something outside, not a failure.
+What a Job's function returns with `pg/jobs.Snooze(d)` to run the Job again after `d` without counting the attempt: a wait for something outside, not a failure.
 _Avoid_: defer, postpone, retry (a retry counts the attempt)
 
 **Periodic job**:
@@ -494,7 +494,7 @@ The message of type `Out` that a family sends, from `TopicsOptions.GapNotice(key
 _Avoid_: OnGap (removed), resync callback
 
 **Broker**:
-What carries the messages of a Topics or a SocketOwners between the instances of an application ([ADR 0081](docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)): the interface `realtime.Broker`, implemented by LocalBroker for one process, by a module for several (`pgnotify` for Postgres `LISTEN`/`NOTIFY`, `natsbroker` for core NATS, [ADR 0094](docs/adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md), `redisbroker` for Redis or Valkey publish and subscribe, [ADR 0117](docs/adr/0117-a-redis-broker-is-a-module-over-publish-and-subscribe-with-one-pattern-subscription-an-instance.md)), and by `bitetest.Broker` in tests. It delivers a message to every instance, the publisher's included.
+What carries the messages of a Topics or a SocketOwners between the instances of an application ([ADR 0081](docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md)): the interface `realtime.Broker`, implemented by LocalBroker for one process, by a module for several (`pg/notify` for Postgres `LISTEN`/`NOTIFY`, `natsbroker` for core NATS, [ADR 0094](docs/adr/0094-a-nats-broker-is-a-module-with-at-most-once-delivery-and-a-name-is-its-subject.md), `redis/broker` for Redis or Valkey publish and subscribe, [ADR 0117](docs/adr/0117-a-redis-broker-is-a-module-over-publish-and-subscribe-with-one-pattern-subscription-an-instance.md)), and by `bitetest.Broker` in tests. It delivers a message to every instance, the publisher's included.
 _Avoid_: bus, pubsub, message queue, hub
 
 **Conformance suite**:
@@ -724,7 +724,7 @@ The short name of what a sealed value is for, given to `NewSealer`; a value seal
 _Avoid_: context, scope, salt, audience
 
 **Verifier**:
-The value of `modules/jwt` whose `Verify` method checks a token's algorithm, signature and claims and decodes the claims into the application's type; a Provider that asks for a `BearerCredential` calls it with the token ([ADR 0062](docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md)).
+The value of `bites/jwt` whose `Verify` method checks a token's algorithm, signature and claims and decodes the claims into the application's type; a Provider that asks for a `BearerCredential` calls it with the token ([ADR 0062](docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md)).
 _Avoid_: token parser, validator (a token that fails is an invalid credential, not invalid input)
 
 **Key source**:
@@ -740,7 +740,7 @@ An Input field or bundle field `Opt[T]` whose Provider of `T` answers an error t
 _Avoid_: anonymous auth, soft auth, guest mode
 
 **Password hash**:
-The PHC string `Hasher.Hash` of `modules/password` returns, `$argon2id$v=19$m=65536,t=3,p=1$salt$key`, stored whole in one column: the algorithm, its parameters, the salt and the key travel together, so `Hasher.Check` reads them from it and hands back a `Result.NewHash` when they are weaker than the current ones.
+The PHC string `Hasher.Hash` of `modules/auth/password` returns, `$argon2id$v=19$m=65536,t=3,p=1$salt$key`, stored whole in one column: the algorithm, its parameters, the salt and the key travel together, so `Hasher.Check` reads them from it and hands back a `Result.NewHash` when they are weaker than the current ones.
 _Avoid_: password digest, encrypted password, bcrypt hash
 
 **Scopes**:
@@ -756,7 +756,7 @@ A stored password hash that is not argon2id, read through `Hasher.Legacy` and al
 _Avoid_: old hash, imported hash, bcrypt hash (that is one kind)
 
 **Rate limiter**:
-`limit.Rate`: a token bucket per key (the client address by default, or a user's id through `Allow` in a Provider), held in a bounded in-memory store or a shared `limit.Store`, which for Postgres is the module `pgratelimit` and for Redis or Valkey the module `redisratelimit`. Each has a `Name`, which its `RateLimit` headers carry and a shared store keeps its buckets under; two different ones of one Name given to the app are refused at Registration ([ADR 0055](docs/adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md), [ADR 0085](docs/adr/0085-a-postgres-rate-limit-store-is-a-module.md), [ADR 0093](docs/adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md)).
+`limit.Rate`: a token bucket per key (the client address by default, or a user's id through `Allow` in a Provider), held in a bounded in-memory store or a shared `limit.Store`, which for Postgres is the module `pg/ratelimit` and for Redis or Valkey the module `redis/ratelimit`. Each has a `Name`, which its `RateLimit` headers carry and a shared store keeps its buckets under; two different ones of one Name given to the app are refused at Registration ([ADR 0055](docs/adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md), [ADR 0085](docs/adr/0085-a-postgres-rate-limit-store-is-a-module.md), [ADR 0093](docs/adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md)).
 _Avoid_: throttle, quota manager
 
 **Take**:
@@ -764,7 +764,7 @@ _Avoid_: throttle, quota manager
 _Avoid_: hit, increment, consume
 
 **Idempotency key**:
-The value of the `Idempotency-Key` header with which a client marks a write it may send again (a retry after a timeout, a redelivered webhook); the middleware of `bites/idempotency` claims it in an `idempotency.Store` before the handler runs, keeps the answer of a request that did its work, and answers the same request sent again with that answer and `Idempotent-Replayed: true`. A key belongs to the credentials that sent it, or to what `idempotency.Options.Scope` returns, and to one route ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)). Instances behind one balancer share their claims and answers through `pgidempotency` or `redisidempotency` ([ADR 0118](docs/adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md)).
+The value of the `Idempotency-Key` header with which a client marks a write it may send again (a retry after a timeout, a redelivered webhook); the middleware of `bites/idempotency` claims it in an `idempotency.Store` before the handler runs, keeps the answer of a request that did its work, and answers the same request sent again with that answer and `Idempotent-Replayed: true`. A key belongs to the credentials that sent it, or to what `idempotency.Options.Scope` returns, and to one route ([ADR 0090](docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)). Instances behind one balancer share their claims and answers through `pg/idempotency` or `redis/idempotency` ([ADR 0118](docs/adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md)).
 _Avoid_: request id, dedupe key, replay token, nonce
 
 **Claim**:
@@ -830,11 +830,11 @@ _Avoid_: benchmark, use case
 ## Caching
 
 **Cache**:
-`cache.Cache`, typed JSON values with a lifetime, counters and locks over a Store, from the module `modules/cache`; every entry has a positive ttl and every limit is on by default ([ADR 0105](docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)).
+`cache.Cache`, typed JSON values with a lifetime, counters and locks over a Store, from the package `bites/cache`; every entry has a positive ttl and every limit is on by default ([ADR 0105](docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)).
 _Avoid_: cache store (that is the Store), memoizer, KV
 
 **Cache Store**:
-`cache.Store`, the seven methods (`Get`, `Set`, `Add`, `Delete`, `DeleteIf`, `ExtendIf`, `Increment`) a Cache keeps its bytes with, implemented by `cache.NewMemory`, `pgcache` and `rediscache` and held to its contract by `cachetest.TestStore`; it knows keys, bytes and time on the app's clock, and no types.
+`cache.Store`, the seven methods (`Get`, `Set`, `Add`, `Delete`, `DeleteIf`, `ExtendIf`, `Increment`) a Cache keeps its bytes with, implemented by `cache.NewMemory`, `pg/cache` and `redis/cache` and held to its contract by `cachetest.TestStore`; it knows keys, bytes and time on the app's clock, and no types.
 _Avoid_: cache driver, backend, adapter
 
 **Remember**:
@@ -896,7 +896,7 @@ _Avoid_: connection pool in prose about the Pool of bites (pgx's own pool is ins
 _Avoid_: `pg.Limit` and `pg.Offset` as types, passing the cursor and the limit to `Fetch` apart
 
 **Job worker**:
-`pgjobs.Worker`, the Component `queue.Worker()` returns: its `Run` claims the due Jobs of the Job queue, extends their leases, takes back the ones whose lease ran out and runs the schedules of the Job kinds, until the app stops it; then it waits `Options.StopWait` for the running Jobs and puts back the ones it could not wait for. Giving `Manage` the Job queue and not its Job worker migrates the tables and runs nothing.
+`pg/jobs.Worker`, the Component `queue.Worker()` returns: its `Run` claims the due Jobs of the Job queue, extends their leases, takes back the ones whose lease ran out and runs the schedules of the Job kinds, until the app stops it; then it waits `Options.StopWait` for the running Jobs and puts back the ones it could not wait for. Giving `Manage` the Job queue and not its Job worker migrates the tables and runs nothing.
 _Avoid_: Worker alone for it (a `bites.Worker` is a Task that runs one function), service, consumer, runner
 
 **TryLock**:

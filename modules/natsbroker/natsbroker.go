@@ -15,7 +15,7 @@
 // A Topic's name becomes the NATS subject Prefix + "." + name, unchanged, so "room.7" under the
 // default prefix is the subject "bites.room.7" and nats sub "bites.>" shows an application's
 // traffic. Each instance holds one subscription to "bites.>" and keeps the names with a Topic
-// listening, as pgnotify holds one LISTEN, so a Topic that starts listening hears the next message
+// listening, as pg/notify holds one LISTEN, so a Topic that starts listening hears the next message
 // with no round trip to wait for; the price is that an instance is sent the messages of the
 // names it has no Socket for, and drops them. A name NATS would read differently, one with a wildcard ("*" or ">"), a space or an
 // empty part ("a..b"), is refused by Accepts and not escaped, so a key from data cannot reach

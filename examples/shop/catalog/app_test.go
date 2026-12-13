@@ -7,7 +7,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
-	"github.com/nevindra/bites/modules/jwt/jwttest"
+	"github.com/nevindra/bites/jwt/jwttest"
 )
 
 var secret = []byte("0123456789abcdef0123456789abcdef")

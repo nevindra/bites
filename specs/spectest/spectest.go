@@ -14,7 +14,7 @@
 // functions it follows:
 //
 //	Last verified against the code: <commit> (<date>)
-//	Sources: `modules/pgjobs/service.go` (Client.record, Client.rescue), `modules/pgjobs/kind.go` (Job.Fence)
+//	Sources: `modules/pg/jobs/service.go` (Client.record, Client.rescue), `modules/pg/jobs/kind.go` (Job.Fence)
 //
 // The model checker is everystate, pinned in specs/package.json; install it with npm ci in specs/.
 package spectest
@@ -83,7 +83,7 @@ type Source struct {
 type Mutation struct {
 	Plant string `json:"plant"`
 	Test  struct {
-		Dir string `json:"dir"` // the package's folder, from the repository's root: "specs/pgjobs-lease", "modules/pgjobs"
+		Dir string `json:"dir"` // the package's folder, from the repository's root: "specs/pgjobs-lease", "modules/pg/jobs"
 		Run string `json:"run"` // the -run pattern
 	} `json:"test"`
 	Edits []Edit `json:"edits"`

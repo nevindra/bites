@@ -2,11 +2,11 @@
 
 **Keep the schema as numbered SQL files and give them to `app.Manage` with the pool: they are applied, with the tables of the modules you use, before the app serves.**
 
-**Reference:** [`migrate`](../reference/migrate.md), [`pg`](../reference/pg.md#pgpoolmigrate), [`pgmigrate`](../reference/pgmigrate.md) · **Design:** [Migrations](../design/migrations.md)
+**Reference:** [`migrate`](../reference/migrate.md), [`pg`](../reference/pg.md#pgpoolmigrate), [`pg/migrate`](../reference/pgmigrate.md) · **Design:** [Migrations](../design/migrations.md)
 
-The core describes a migration ([`migrate`](../reference/migrate.md)). The `pg.Pool` applies migrations on Postgres at start. The module `github.com/nevindra/bites/modules/pgmigrate` is the runner behind it.
+The core describes a migration ([`migrate`](../reference/migrate.md)). The `pg.Pool` applies migrations on Postgres at start. The module `github.com/nevindra/bites/modules/pg/migrate` is the runner behind it.
 
-The modules that keep tables bring theirs: `pgjobs`, `pgsession` and `pgratelimit` each give a set when you `Manage` them.
+The modules that keep tables bring theirs: `pg/jobs`, `pg/session` and `pg/ratelimit` each give a set when you `Manage` them.
 
 ## Your own tables
 
@@ -35,7 +35,7 @@ Give the set to `app.Manage` after the pool.
 
 ```go
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
-app.Manage(db, migrations, pgjobs.New(db), pgsession.New(db))
+app.Manage(db, migrations, jobs.New(db), session.New(db))
 ```
 
 The pool applies every set the app is given, yours and the modules', before any `Check` and before the first connection is accepted.
@@ -55,7 +55,7 @@ In a test, `pgtest.Open(t)` makes a pool on a fresh schema. `pgtest.Migrate(t, p
 
 A program that is not an app, such as a migration tool a deploy runs before the instances start, calls `pgmigrate.Run(ctx, pool, migrations)` itself.
 
-An app that runs `pgmigrate.Run` itself still gives `Manage` a `Migrator`. A store that brings a set, such as `pgsession.Store`, needs one. Without it `app.Check` refuses with `no Component is a Migrator to run them: give Manage the database pool that runs them`. The Migrator then finds the sets already applied and writes nothing.
+An app that runs `pg/migrate.Run` itself still gives `Manage` a `Migrator`. A store that brings a set, such as `pg/session.Store`, needs one. Without it `app.Check` refuses with `no Component is a Migrator to run them: give Manage the database pool that runs them`. The Migrator then finds the sets already applied and writes nothing.
 
 ### A plain pgxpool
 
@@ -63,7 +63,7 @@ An app that holds a `*pgxpool.Pool` and not a `pg.Pool` gives `Manage` [`pgmigra
 
 ```go
 pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-app.Manage(pgmigrate.Migrator(pool), migrations, pgsession.New(db))
+app.Manage(pgmigrate.Migrator(pool), migrations, session.New(db))
 ```
 
 It behaves as the `pg.Pool` does.
@@ -95,7 +95,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_created_at_id_idx ON orders (crea
 - It runs alone, on one connection, under a lock, then it is recorded. A crash between the two runs it again, so write it to be repeated.
 - An invalid index that a failed build left is dropped before the next try.
 - More than one statement fails: Postgres runs them in a transaction.
-- `pgmigrate.Run` needs a `*pgx.Conn` or a `*pgxpool.Pool` for it. `pgtest.Check` and the `check` command advise exactly this file for a Feed with no index.
+- `pg/migrate.Run` needs a `*pgx.Conn` or a `*pgxpool.Pool` for it. `pgtest.Check` and the `check` command advise exactly this file for a Feed with no index.
 
 ## What it does not do
 

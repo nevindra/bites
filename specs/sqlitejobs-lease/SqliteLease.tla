@@ -1,12 +1,12 @@
 ---- MODULE SqliteLease ----
-\* One job of modules/sqlitejobs, claimed by successive runs under a lease (ADR 0095, ADR 0122).
+\* One job of modules/sqlite/jobs, claimed by successive runs under a lease (ADR 0095, ADR 0122).
 \* A run is one claim: the worker that took the job, ran its handler and recorded what came of it,
 \* in this process or in another on the same file (the next release starting while the last stops).
 \* The handler writes to the application's own tables in its own transaction, begun IMMEDIATE by the
 \* pool, fenced by Job.Fence or completed with Job.Complete. Time is abstract: a lease is live or has
 \* run out.
 \*
-\* What SQLite changes against JobLease.tla of pgjobs: there is no row lock, only the database's one
+\* What SQLite changes against JobLease.tla of pg/jobs: there is no row lock, only the database's one
 \* write lock (writer). The handler's transaction takes it at BEGIN (sqlite.Pool.BeginTx begins
 \* IMMEDIATE) and holds it until it commits, rolls back or its process dies; every other write (a
 \* claim, the rescue, Cancel, the heartbeat, the record of an attempt, another run's transaction)

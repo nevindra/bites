@@ -1,14 +1,14 @@
 # Calling other services
 
-**Call another service over HTTP with the `httpclient` module, which says on every failure whether the request was sent, retries only what is safe to repeat, and logs each retry.**
+**Call another service over HTTP with the `httpclient` package, which says on every failure whether the request was sent, retries only what is safe to repeat, and logs each retry.**
 
 **Reference:** [`httpclient`](../reference/httpclient.md) · **Design:** [HTTP client](../design/http-client.md)
 
 ```sh
-go get github.com/nevindra/bites/modules/httpclient
+go get github.com/nevindra/bites/httpclient
 ```
 
-It is a module because it needs `net/http`, which the core never imports.
+It is a package of its own because it needs `net/http`, which the `bites` package never imports.
 
 A call that fails before its request was written (the name did not resolve, the connection was refused) is safe to repeat. A call that fails after (the connection was lost, the response did not come) is not. The server may have done the work, and sending a `POST` that charges a card again can charge it twice.
 

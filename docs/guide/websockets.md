@@ -392,10 +392,10 @@ func joinSpace(spaces *realtime.Topics[SpaceMsg], space string, s *bites.Socket[
 
 To reach the sockets and event streams of every instance, give `NewTopics` a [`realtime.Broker`](../reference/realtime.md#realtimebroker) every instance shares, in place of the `LocalBroker`.
 
-**Postgres:** the broker is the module [`pgnotify`](../reference/pgnotify.md), which uses the database the application already has.
+**Postgres:** the broker is the module [`pg/notify`](../reference/pgnotify.md), which uses the database the application already has.
 
 ```go
-broker := pgnotify.New(pgnotify.Options{
+broker := notify.New(notify.Options{
 	URL: cfg.DatabaseURL, Pool: db, // a bites.Secret; db is the app's *pg.Pool, which Publish uses (nil opens one from URL)
 })
 // Run holds the one LISTEN connection and reopens it when it drops; Close ends it, after the drain
@@ -421,14 +421,14 @@ app.Manage(broker)
 - A `Publish` made while the connection is down returns `natsbroker.ErrNotConnected`, which is a [`realtime.ErrBrokerDown`](../reference/realtime.md#realtimeerrbrokerdown), and sends nothing. So the same "treat a failed publish as a log line" applies.
 - A key with a space, a `*` or `>`, or an empty part between dots is refused, because NATS would read it as something else. Encode a key that comes from data (hex, or `base64.RawURLEncoding`) before it is given to a `Topics`.
 
-**Redis or Valkey:** where the instances share one, the broker is the module [`redisbroker`](../reference/redisbroker.md). It takes the application's go-redis client, as the Redis cache and session stores do, and has the same lifecycle and suite.
+**Redis or Valkey:** where the instances share one, the broker is the module [`redis/broker`](../reference/redisbroker.md). It takes the application's go-redis client, as the Redis cache and session stores do, and has the same lifecycle and suite.
 
 ```go
-client := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}) // the app's client; the broker never closes it
-broker := redisbroker.NewWith(client, redisbroker.Options{
+client := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}) // the app's client; the events never closes it
+events := broker.NewWith(client, broker.Options{
 	Prefix: "myapp", // the channel of "room.7" is "myapp:room.7"; applications on one server use different prefixes
 })
-app.Manage(broker)
+app.Manage(events)
 ```
 
 - It delivers at most once, as NATS does, with the gap of the third point [below](#what-holds-across-instances) when its subscription connection was lost.

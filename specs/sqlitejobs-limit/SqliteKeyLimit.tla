@@ -1,5 +1,5 @@
 ---- MODULE SqliteKeyLimit ----
-\* The jobs of one limit key of a sqlitejobs kind, claimed by the Workers of the processes on the
+\* The jobs of one limit key of a sqlite/jobs kind, claimed by the Workers of the processes on the
 \* SQLite file (ADR 0095, "Jobs of one key run at most so many at once", ADR 0122). A claim
 \* (Queue.claim) is qDue, a read outside the write lock that says whether any job is due, then a
 \* transaction begun IMMEDIATE whose one statement, qClaim, counts the key's running jobs, leaves the

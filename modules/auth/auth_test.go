@@ -20,7 +20,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/modules/auth"
-	"github.com/nevindra/bites/modules/password"
+	"github.com/nevindra/bites/modules/auth/password"
 )
 
 // account is the application's own row: the module never sees its fields.

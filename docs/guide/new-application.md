@@ -109,7 +109,7 @@ Run it with the production settings before each deploy. [`bites new` in the refe
 
 ## Background jobs
 
-The skeleton has a job queue ([`pgjobs`](./background-jobs.md)) and registers no kind. With `-auth` it registers two, `send-reset` and `send-verification`, which deliver the password reset and the email verification links.
+The skeleton has a job queue ([`pg/jobs`](./background-jobs.md)) and registers no kind. With `-auth` it registers two, `send-reset` and `send-verification`, which deliver the password reset and the email verification links.
 
 - `jobs.go` is where a kind is registered (`registerJobs`) and from where `Deps.Jobs` hands it to a handler.
 - A handler enqueues with the `DB` of its change, so the job exists if and only if the change committed.
@@ -170,8 +170,8 @@ Copy the shape of the notes, in four steps. Each is done when its check passes. 
 | `GET /auth/tokens` | signed in by the session | the user's tokens, newest first, never a token or its hash |
 | `DELETE /auth/tokens/{id}` | signed in by the session | revokes a token (204); one revoked already, or another user's, is a 404 |
 
-- The session is a [cookie kept in Postgres](./security.md#keeping-a-session) by `pgsession`, for **30 days** from its last use and **90 days** from the sign-in at most. `CSRF` admits it only from the origins in `APP_ORIGINS`.
-- The routes for callers with no session are limited to **20** a minute per client address. `pgratelimit` keeps the limits in Postgres, so they hold for every instance.
+- The session is a [cookie kept in Postgres](./security.md#keeping-a-session) by `pg/session`, for **30 days** from its last use and **90 days** from the sign-in at most. `CSRF` admits it only from the origins in `APP_ORIGINS`.
+- The routes for callers with no session are limited to **20** a minute per client address. `pg/ratelimit` keeps the limits in Postgres, so they hold for every instance.
 - The keys are `APP_SESSION_KEY` and `APP_SIGN_KEY`, 64 hexadecimal characters each (`openssl rand -hex 32`).
 
 ### API tokens

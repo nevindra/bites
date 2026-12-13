@@ -1,4 +1,4 @@
-// Package sqlitejobslimit checks modules/sqlitejobs against SqliteKeyLimit.tla (ADR 0096): it drives
+// Package sqlitejobslimit checks modules/sqlite/jobs against SqliteKeyLimit.tla (ADR 0096): it drives
 // the real claims of Workers on a SQLite file through every run the model gives for a planted bug,
 // and through seeded random orders, and checks that what the database went through is a behaviour
 // of the spec.
@@ -36,8 +36,8 @@ import (
 
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/modules/sqlite/jobs"
 	"github.com/nevindra/bites/modules/sqlite/sqlitetest"
-	"github.com/nevindra/bites/modules/sqlitejobs"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -69,10 +69,10 @@ func constant(t *testing.T, c spectest.Config, name string) int {
 	return n
 }
 
-// declaredAt is the Where an Event gives for the package-level statement of sqlitejobs.go whose
-// declaration contains decl, as "sqlitejobs.go:<line> ".
+// declaredAt is the Where an Event gives for the package-level statement of jobs.go whose
+// declaration contains decl, as "jobs.go:<line> ".
 func declaredAt(t *testing.T, decl string) string {
-	f, err := os.Open(filepath.Join(spectest.Root(), "modules", "sqlitejobs", "sqlitejobs.go"))
+	f, err := os.Open(filepath.Join(spectest.Root(), "modules", "sqlite", "jobs", "jobs.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,10 +81,10 @@ func declaredAt(t *testing.T, decl string) string {
 	sc.Buffer(nil, 1<<20)
 	for line := 1; sc.Scan(); line++ {
 		if strings.Contains(sc.Text(), decl) {
-			return fmt.Sprintf("sqlitejobs.go:%d ", line)
+			return fmt.Sprintf("jobs.go:%d ", line)
 		}
 	}
-	t.Fatalf("modules/sqlitejobs/sqlitejobs.go declares no %q: the test holds the claim at that statement; move it with the code", decl)
+	t.Fatalf("modules/sqlite/jobs/jobs.go declares no %q: the test holds the claim at that statement; move it with the code", decl)
 	return ""
 }
 
@@ -103,8 +103,8 @@ type rig struct {
 	ctx    context.Context
 	path   string
 	clk    *bitetest.Clock
-	pool   *sqlite.Pool      // the operator's pool, which the test reads the rows on
-	admin  *sqlitejobs.Queue // the operator's Cancel
+	pool   *sqlite.Pool // the operator's pool, which the test reads the rows on
+	admin  *jobs.Queue  // the operator's Cancel
 	ids    map[string]uuid.UUID
 	claims map[string]*claim
 	batch  int
@@ -121,11 +121,11 @@ func newRig(t *testing.T, batch, limit int) *rig {
 	r.due = declaredAt(t, "qDue = sqlite.NewQuery")
 	r.took = declaredAt(t, "qClaim = sqlite.NewQuery")
 	r.pool = open(t, r.path, nil)
-	r.admin = sqlitejobs.NewWith(r.pool, sqlitejobs.Options{Clock: r.clk, Log: discard()})
+	r.admin = jobs.NewWith(r.pool, jobs.Options{Clock: r.clk, Log: discard()})
 	k := r.kind(r.admin)
 	sqlitetest.Migrate(t, r.pool, r.admin.Migrations())
 	for _, j := range jobNames {
-		e, err := k.Enqueue(ctx, r.pool, struct{}{}, sqlitejobs.EnqueueOptions{LimitKey: "alice"})
+		e, err := k.Enqueue(ctx, r.pool, struct{}{}, jobs.EnqueueOptions{LimitKey: "alice"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,11 +156,11 @@ func newRig(t *testing.T, batch, limit int) *rig {
 }
 
 // kind registers the limited kind on q: its handler holds its job until the job's ctx ends.
-func (r *rig) kind(q *sqlitejobs.Queue) *sqlitejobs.Kind[struct{}] {
-	return q.Kind("upload", func(ctx context.Context, job sqlitejobs.Job[struct{}]) error {
+func (r *rig) kind(q *jobs.Queue) *jobs.Kind[struct{}] {
+	return q.Kind("upload", func(ctx context.Context, job jobs.Job[struct{}]) error {
 		<-ctx.Done()
 		return ctx.Err()
-	}, sqlitejobs.KindOptions{MaxRunningPerKey: r.limit})
+	}, jobs.KindOptions{MaxRunningPerKey: r.limit})
 }
 
 func open(t *testing.T, path string, ob sqlite.Observer) *sqlite.Pool {
@@ -181,7 +181,7 @@ func (r *rig) state() map[string]any {
 			r.t.Fatal(err)
 		}
 		switch rec.State {
-		case sqlitejobs.StateAvailable, sqlitejobs.StateRunning:
+		case jobs.StateAvailable, jobs.StateRunning:
 			status[j] = string(rec.State)
 		default:
 			status[j] = "done"
@@ -217,8 +217,8 @@ func (r *rig) start(k string) {
 			}
 		}
 	}
-	q := sqlitejobs.NewWith(open(r.t, r.path, hold), sqlitejobs.Options{
-		Queues: map[string]int{sqlitejobs.DefaultQueue: r.batch}, Clock: r.clk, StopWait: 10 * time.Millisecond, Log: discard(),
+	q := jobs.NewWith(open(r.t, r.path, hold), jobs.Options{
+		Queues: map[string]int{jobs.DefaultQueue: r.batch}, Clock: r.clk, StopWait: 10 * time.Millisecond, Log: discard(),
 	})
 	r.kind(q)
 	r.wg.Add(1)

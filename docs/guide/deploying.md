@@ -441,7 +441,7 @@ func sendDigest(context.Context) error             { return nil }
 - **A time that passed while the machine was suspended or the clock stepped forward** is skipped and logged too, never made up in a burst or run late. A clock set back never repeats a run.
 - **An error is logged at Warn and a panic at Error**, and the schedule goes on.
 - **It runs on every instance that registers it, and there is no lock.** Three instances run the job three times each time, and an instance that is down misses it. That is right for what each instance does for itself (a sweep of what is expired, a cache refreshed in memory).
-- **A schedule that must run once across instances** is a [`Kind.Cron`](../reference/pgjobs.md#pgjobskindcron) of `pgjobs`. It enqueues one job for each time, a worker claims it under a lease, and a failed run is retried.
+- **A schedule that must run once across instances** is a [`Kind.Cron`](../reference/pgjobs.md#pgjobskindcron) of `pg/jobs`. It enqueues one job for each time, a worker claims it under a lease, and a failed run is retried.
 - **A job that runs on several instances is made safe to run twice.** Key the write on `bites.ScheduledAt(ctx)`, the time the run was due (an `INSERT ... ON CONFLICT DO NOTHING` of it, or a row lock). It is the same value on every instance and on a retry, whatever the clock says.
 - **Test it with `bitetest.Clock`.** Start the app with `bitetest.New`, advance the clock to the time and wait for the job. `bitetest.NewClock` reads 2026-01-01 00:00 UTC, and a job set for a later time is reached by `Advance`.
 

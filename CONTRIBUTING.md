@@ -10,14 +10,14 @@ go test -race ./...                   # and with the race detector
 cd specs && npm ci && go test ./...   # the TLA+ specs (needs Node.js)
 ```
 
-Each module under `modules/` is its own Go module, tested from its folder (`cd modules/pg && go test ./...`); `go.work` joins them to the core, and `GOWORK=off go test ./...` in a module tests that its pin of the core is enough.
+Each module under `modules/` is its own Go module holding the packages that share a third-party dependency, tested from its folder (`cd modules/pg && go test ./...`); `go.work` joins them to the core, and `GOWORK=off go test ./...` in a module tests that its pin of the core is enough. A feature with no dependency is a package of the core module.
 
 Tests that need a store read its URL from the environment and are skipped, saying so, without it:
 
 | variable | read by |
 |---|---|
-| `BITES_PG_URL` | the specs' conformance, `pg`, `pgcache`, `pgidempotency`, `pgsession`, `pgjobs`, `pgmigrate`, `pgnotify`, `pgratelimit`, `otelpg`, `examples/chat` |
-| `BITES_REDIS_URL` | the `cache-lock` and `idempotency` conformance, `rediscache`, `redisbroker`, `redisidempotency`, `redisratelimit`, `redissession` |
+| `BITES_PG_URL` | the specs' conformance, `pg`, `pg/cache`, `pg/idempotency`, `pg/session`, `pg/jobs`, `pg/migrate`, `pg/notify`, `pg/ratelimit`, `otelpg`, `examples/chat` |
+| `BITES_REDIS_URL` | the `cache-lock` and `idempotency` conformance, `redis/cache`, `redis/broker`, `redis/idempotency`, `redis/ratelimit`, `redis/session` |
 | `BITES_NATS_URL` | `natsbroker` |
 
 [`specs/README.md`](specs/README.md) has the one-line containers to run.

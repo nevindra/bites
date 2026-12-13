@@ -1,5 +1,5 @@
 ---- MODULE SqlitePause ----
-\* Pause and Resume of a sqlitejobs queue against the claims of every process on the file (ADR 0095,
+\* Pause and Resume of a sqlite/jobs queue against the claims of every process on the file (ADR 0095,
 \* "A queue is paused and resumed", ADR 0122). A claim (Queue.claim) is two steps: qDue reads, outside
 \* the write lock, whether a job of the queue is due and the queue is not paused; when one is, the
 \* claim's transaction, begun IMMEDIATE, runs qClaim, which reads the pause again inside the lock and

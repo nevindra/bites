@@ -106,13 +106,13 @@ A `Tx` inside a `Tx` is a savepoint. `TxOptions{ReadOnly: true}` never waits for
 
 ```go
 db := sqlite.Open("data/app.db", sqlite.Options{})
-store := sqlitesession.New(db) // a session a sign-out revokes
-jobs := sqlitejobs.New(db)     // jobs that survive a restart
-app.Manage(db, migrations, store, jobs, jobs.Worker())
+store := session.New(db) // a session a sign-out revokes
+queue := jobs.New(db)     // queue that survive a restart
+app.Manage(db, migrations, store, queue, queue.Worker())
 bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 ```
 
-They have the names of [`pgsession`](../reference/pgsession.md) and [`pgjobs`](./background-jobs.md). The differences:
+They have the names of [`pg/session`](../reference/pgsession.md) and [`pg/jobs`](./background-jobs.md). The differences:
 
 - Their tables are fixed: `bites_sessions` and `bites_jobs`.
 - Linking either package adds its statements to every `Check`, so give the pool its migrations through `app.Manage`.

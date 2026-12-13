@@ -13,7 +13,7 @@ import (
 // share one bus, in one process. A test makes one with NewBroker, gives it to the realtime.Topics
 // of one instance, and gives Peer() to the Topics of another; a Publish on either reaches the
 // Sockets and readers of both, in the order of the calls, on the publisher's goroutine, so the test needs no sleep. Async
-// makes each subscription deliver on a goroutine of its own instead, as modules/pgnotify does: use
+// makes each subscription deliver on a goroutine of its own instead, as modules/pg/notify does: use
 // it for a test of a path that production reaches through such a Broker. The zero value is not
 // usable.
 type Broker struct {
@@ -126,7 +126,7 @@ func NewBroker() *Broker {
 func (b *Broker) Peer() *Broker { return &Broker{bus: b.bus} }
 
 // Async makes every subscription on the bus deliver on a goroutine of its own, in the order of the
-// Publish calls for that subscription, as modules/pgnotify does: Publish returns before the
+// Publish calls for that subscription, as modules/pg/notify does: Publish returns before the
 // Sockets have the message, so a test reads the frame it expects (or waits with WS.Pending after
 // a ping of the receiving socket) instead of assuming it arrived. Without it, the state of a new
 // bus, Publish delivers on the calling goroutine and the test needs no wait. Call it before the

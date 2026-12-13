@@ -6,7 +6,7 @@
 // event stream fed by a key, Listen hears a key in the server's own code, and Publish reaches all
 // of them. A SocketOwners closes every Socket of one owner, as when the User is signed out. Both
 // carry their messages through a Broker: NewLocalBroker for one process, a module
-// (modules/pgnotify, modules/natsbroker, modules/redisbroker) for several instances, bitetest.NewBroker in a test.
+// (modules/pg/notify, modules/natsbroker, modules/redis/broker) for several instances, bitetest.NewBroker in a test.
 //
 //	rooms := realtime.NewTopics[Line]("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[Line]{})
 //
@@ -41,8 +41,8 @@ import (
 // application (ADR 0081). A Topics publishes through its Broker and delivers to its own Sockets
 // and readers only what the Broker hands back, so a message reaches every instance by one path,
 // the publishing instance's included. NewLocalBroker is the Broker of one process; a module is the
-// Broker of several (modules/pgnotify for Postgres LISTEN/NOTIFY, modules/natsbroker for NATS,
-// modules/redisbroker for Redis or Valkey publish and subscribe). A Broker is implemented by
+// Broker of several (modules/pg/notify for Postgres LISTEN/NOTIFY, modules/natsbroker for NATS,
+// modules/redis/broker for Redis or Valkey publish and subscribe). A Broker is implemented by
 // modules and by tests, not called by an application: the server's own
 // code hears a key with Topics.Listen, which brings MaxPayload, decoding, the gap notice and the
 // log with it.
@@ -111,7 +111,7 @@ type Subscriber struct {
 }
 
 // BrokerReadiness is the optional capability of a Broker that knows whether it can deliver now,
-// found by a type assertion on the Broker: modules/pgnotify, modules/natsbroker and modules/redisbroker have it, and a
+// found by a type assertion on the Broker: modules/pg/notify, modules/natsbroker and modules/redis/broker have it, and a
 // Broker that has no connection to keep (LocalBroker, bitetest.Broker) need not. Listening reports
 // whether the connection that carries the subscriptions is live. It is how a Topics tells
 // ErrBrokerDown from another failure when a Publish fails with an error that does not say; a
@@ -128,7 +128,7 @@ type BrokerReadiness interface {
 // after the drain. There is no Run to start with a go statement and no state callback to wire
 // into the app's readiness:
 //
-//	broker := pgnotify.New(pgnotify.Options{URL: dsn})
+//	broker := notify.New(notify.Options{URL: dsn})
 //	rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Line]{})
 //	app.Manage(broker)
 //

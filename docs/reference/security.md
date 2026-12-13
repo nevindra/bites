@@ -201,7 +201,7 @@ IsNew reports whether the request came with no session: no cookie, one that did 
 func (s Session[T]) StoreID() string
 ```
 
-StoreID is the id the session has in its `Store`: the 22 characters the store was given by `Load`, `Save`, `SaveOwned`, `Touch` and `Delete`. It is what an application keys a row on when something should live and die with a browser's session, such as a push subscription, a list of "your sessions" with this one marked, or a lock or a draft per session. It is empty for a session with no `Store` (the cookie holds the whole value), for a new session, and for a zero `Session`. It is the id the request came with: a `Set` gives the session a new id after the handler returns, which the handler does not learn, and the old id goes with it, so a row hung off the old id goes with it. The id is a secret of the same kind as the cookie that names it: do not log it or send it to the browser; key rows on a hash of it, as `pgsession` does.
+StoreID is the id the session has in its `Store`: the 22 characters the store was given by `Load`, `Save`, `SaveOwned`, `Touch` and `Delete`. It is what an application keys a row on when something should live and die with a browser's session, such as a push subscription, a list of "your sessions" with this one marked, or a lock or a draft per session. It is empty for a session with no `Store` (the cookie holds the whole value), for a new session, and for a zero `Session`. It is the id the request came with: a `Set` gives the session a new id after the handler returns, which the handler does not learn, and the old id goes with it, so a row hung off the old id goes with it. The id is a secret of the same kind as the cookie that names it: do not log it or send it to the browser; key rows on a hash of it, as `pg/session` does.
 
 ### `Session.RevokeOthers`
 
@@ -302,7 +302,7 @@ RenewSessionStore is a `SessionStore` that saves a session's new id only while i
 - It leaves `old` as it was: the framework deletes it once the answer carries the new cookie.
 - A `Set` after `RevokeOthers` in the same request, and a `Set` on a new session, call `SaveOwned` or `Save`: there is no old id to look at.
 
-`pgsession`, `redissession` and `sqlitesession` implement it. `bitetest.TestSessionStore` and `TestOwnerSessionStore` hold a store that implements it to it, and skip those subtests, saying so, for one that does not.
+`pg/session`, `redis/session` and `sqlite/session` implement it. `bitetest.TestSessionStore` and `TestOwnerSessionStore` hold a store that implements it to it, and skip those subtests, saying so, for one that does not.
 
 Decision: [ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md).
 

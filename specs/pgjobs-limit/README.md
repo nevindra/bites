@@ -1,4 +1,4 @@
-# The jobs of one limit key of pgjobs
+# The jobs of one limit key of pg/jobs
 
 **KeyLimit.tla models the claims of several instances taking the jobs of one limit key, under READ COMMITTED, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
@@ -8,13 +8,13 @@ Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` a
 
 Verified against the working-tree change of 2026-12-06 that reads job times on the database. The claim statements take their time and lease as `coalesce($1, statement_timestamp())` and a lease in microseconds instead of two times of the instance's clock; the lock, the statements' order and what they count did not change, so the model is unchanged.
 
-Read again for the readable API: `pgjobs.New(db)` and `NewWith(db, Options)` take the `pg.DB` that `Options.DB` was, the Queue keeps it as `c.db`, and the Worker is a Component whose `Run` does what the Service's `Start` and `Stop` did; the statements, their order and the claim, the fence, the record and the rescue are the same, so the model is unchanged.
+Read again for the readable API: `pg/jobs.New(db)` and `NewWith(db, Options)` take the `pg.DB` that `Options.DB` was, the Queue keeps it as `c.db`, and the Worker is a Component whose `Run` does what the Service's `Start` and `Stop` did; the statements, their order and the claim, the fence, the record and the rescue are the same, so the model is unchanged.
 
 The word for the key is now "limit key" (`EnqueueOptions.LimitKey`, the column `limit_key`, renamed from the concurrency key) and the queue type is Queue, not Client; `Queue.claim` and its two statements are the same SQL under the new column name.
 
 Read again after `Options.Pool` became `Options.DB`, a field renamed and typed as an interface: `claim` and `Pause` run the same statements in the same order, so the model is unchanged.
 
-Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/service.go` (Queue.claim)
+Sources: `modules/pg/jobs/jobs.go` (buildQueries), `modules/pg/jobs/service.go` (Queue.claim)
 
 ## What it models
 
@@ -22,7 +22,7 @@ The key's jobs (`available`, `running`, `done`, as committed, and which uncommit
 
 ## What it leaves out
 
-Other keys and kinds (their jobs pass through the same claims and do not count against this key), priorities and the order of a batch, the lease and the rescue (a rescued job is available again, as at the start), and the queue's pause. The column `limit_key` and the index of running keys are taken as made: version 3 of `Queue.Migrations`, which `pgmigrate.Run` applies before the app starts ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Take` takes any free place's worth of jobs; which ones the code takes is the ranking's, argued rather than modelled: a job's rank in a prefix of the claim's order is its rank among all the key's due jobs, since the rank follows the same order. In the code the ranking alone keeps two claims of the same rows apart (each ranks the job the other took, uncommitted, first, and `SKIP LOCKED` passes over it); the model's run without the lock happens in the code when a job of the key that ranks higher arrives, or a job is reordered, between the two snapshots, which is the run the conformance test plays.
+Other keys and kinds (their jobs pass through the same claims and do not count against this key), priorities and the order of a batch, the lease and the rescue (a rescued job is available again, as at the start), and the queue's pause. The column `limit_key` and the index of running keys are taken as made: version 3 of `Queue.Migrations`, which `pg/migrate.Run` applies before the app starts ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Take` takes any free place's worth of jobs; which ones the code takes is the ranking's, argued rather than modelled: a job's rank in a prefix of the claim's order is its rank among all the key's due jobs, since the rank follows the same order. In the code the ranking alone keeps two claims of the same rows apart (each ranks the job the other took, uncommitted, first, and `SKIP LOCKED` passes over it); the model's run without the lock happens in the code when a job of the key that ranks higher arrives, or a job is reordered, between the two snapshots, which is the run the conformance test plays.
 
 The model counts rows, as the code does, and not handlers: a handler that goes on after its row stopped running (cancelled from another instance, completed with `Job.Complete`, taken back after its lease) frees its place early, a race ADR 0095 accepts under "The limit counts rows, not handlers".
 
@@ -41,7 +41,7 @@ The model counts rows, as the code does, and not handlers: a handler that goes o
 
 ## Conformance
 
-The steps are inside SQL statements, so the planted run is played with a transaction the test holds open: `TestAClaimThatWaitsForAnotherClaimOfTheQueueCountsTheJobsItTook` (`modules/pgjobs/limit_internal_test.go`) takes the lock and claims alice's first job uncommitted, enqueues a second job of alice at a higher priority, then runs `Queue.claim`, and asserts that it waits and, once the first claim commits, takes no job of alice. Without the lock the second claim's snapshot sees no job of alice running and the new one ranked first, and it takes it: the count alone fails, without relying on how long the claim waited. `TestJobsOfOneKeyRunAtMostTheKindsLimitAtOnceAcrossInstances` runs two Services and records the most jobs of a key that ran at once. The mutation in `mutations.json` takes the lock out and makes the first test fail.
+The steps are inside SQL statements, so the planted run is played with a transaction the test holds open: `TestAClaimThatWaitsForAnotherClaimOfTheQueueCountsTheJobsItTook` (`modules/pg/jobs/limit_internal_test.go`) takes the lock and claims alice's first job uncommitted, enqueues a second job of alice at a higher priority, then runs `Queue.claim`, and asserts that it waits and, once the first claim commits, takes no job of alice. Without the lock the second claim's snapshot sees no job of alice running and the new one ranked first, and it takes it: the count alone fails, without relying on how long the claim waited. `TestJobsOfOneKeyRunAtMostTheKindsLimitAtOnceAcrossInstances` runs two Services and records the most jobs of a key that ran at once. The mutation in `mutations.json` takes the lock out and makes the first test fail.
 
 ## How to run it
 

@@ -8,14 +8,14 @@ import (
 	"strings"
 	"testing"
 
-	"[[.Core]]/modules/pgjobs"
+	"[[.Core]]/modules/pg/jobs"
 )
 
 func TestTheSendResetJobHandsTheLinkToDeliverAndFailsTheAttemptWhenItFails(t *testing.T) {
 	t.Parallel()
 	var email, link string
 	handle := sendReset(func(_ context.Context, e, l string) error { email, link = e, l; return nil })
-	job := pgjobs.Job[ResetMail]{Args: ResetMail{Email: "a@example.com", Link: "https://app.example.com/reset?x=1"}}
+	job := jobs.Job[ResetMail]{Args: ResetMail{Email: "a@example.com", Link: "https://app.example.com/reset?x=1"}}
 	if err := handle(context.Background(), job); err != nil || email != "a@example.com" || link != job.Args.Link {
 		t.Fatalf("delivered %q %q, error %v", email, link, err)
 	}
@@ -41,7 +41,7 @@ func TestTheSendVerificationJobHandsTheLinkToDeliverAndFailsTheAttemptWhenItFail
 	t.Parallel()
 	var email, link string
 	handle := sendVerification(func(_ context.Context, e, l string) error { email, link = e, l; return nil })
-	job := pgjobs.Job[VerificationMail]{Args: VerificationMail{Email: "a@example.com", Link: "https://app.example.com/verify-email?x=1"}}
+	job := jobs.Job[VerificationMail]{Args: VerificationMail{Email: "a@example.com", Link: "https://app.example.com/verify-email?x=1"}}
 	if err := handle(context.Background(), job); err != nil || email != "a@example.com" || link != job.Args.Link {
 		t.Fatalf("delivered %q %q, error %v", email, link, err)
 	}

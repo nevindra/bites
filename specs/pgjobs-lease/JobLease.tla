@@ -1,5 +1,5 @@
 ---- MODULE JobLease ----
-\* One job of modules/pgjobs, claimed by successive runs under a lease (ADR 0095).
+\* One job of modules/pg/jobs, claimed by successive runs under a lease (ADR 0095).
 \* A run is one claim: the worker that took the job, ran its handler and recorded what came of it.
 \* The handler writes to the application's own tables in its own transaction, fenced by
 \* Job.Fence or completed with Job.Complete. Time is abstract: a lease is live or has run out.

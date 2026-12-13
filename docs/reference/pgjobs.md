@@ -1,28 +1,28 @@
-# pgjobs
+# pg/jobs
 
 **The module that keeps an application's background jobs in Postgres: typed kinds, enqueued in the caller's transaction, claimed under a lease a heartbeat extends, retried with back-off, unique while waiting or running, periodic once per period across instances, and run at least once.**
 
 **Guide:** [Background jobs](../guide/background-jobs.md) · **Design:** [Background work](../design/background-work.md)
 
-`github.com/nevindra/bites/modules/pgjobs` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on [`modules/pg`](./pg.md), whose `pg.DB` is what the Queue runs its statements on and whose `*pg.Pool` is the Component that migrates its tables; its `Notify` is an interface ([`pgjobs.Notifier`](#pgjobsnotifier)) that `modules/pgnotify`'s Broker satisfies, and the module imports neither. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgjobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
+`github.com/nevindra/bites/modules/pg/jobs` is a package of the `modules/pg` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0 and on [`modules/pg`](./pg.md), whose `pg.DB` is what the Queue runs its statements on and whose `*pg.Pool` is the Component that migrates its tables; its `Notify` is an interface ([`pg/jobs.Notifier`](#pgjobsnotifier)) that `modules/pg/notify`'s Broker satisfies, and the module imports neither. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pg/jobs && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md).
 
 ```go
 pool := pg.Open(url, pg.Options{})
-jobs := pgjobs.NewWith(pool, pgjobs.Options{Notify: broker}) // pgjobs.New(pool) for the defaults
-welcome := jobs.Kind("welcome-mail", sendWelcome)
-app.Manage(pool, jobs, jobs.Worker()) // the pool migrates the Queue's tables at start; a process that only enqueues leaves the Worker out
+queue := jobs.NewWith(pool, jobs.Options{Notify: broker}) // jobs.New(pool) for the defaults
+welcome := queue.Kind("welcome-mail", sendWelcome)
+app.Manage(pool, queue, queue.Worker()) // the pool migrates the Queue's tables at start; a process that only enqueues leaves the Worker out
 
 // in a handler, in the transaction that creates the user:
 _, err = welcome.Enqueue(ctx, tx, Welcome{UserID: id})
 ```
 
-**Every call is a method.** `Kind` is a generic method of the Queue, called as `jobs.Kind(name, handle)`, never `pgjobs.Kind(jobs, ...)`: `pgjobs.Kind` is the type it returns. `Enqueue`, `Cron` and the rest are methods of that `*Kind[T]`, called as `welcome.Cron(spec, args)`.
+**Every call is a method.** `Kind` is a generic method of the Queue, called as `queue.Kind(name, handle)`, never `jobs.Kind(jobs, ...)`: `pg/jobs.Kind` is the type it returns. `Enqueue`, `Cron` and the rest are methods of that `*Kind[T]`, called as `welcome.Cron(spec, args)`.
 
 **Delivery is at least once.** A job runs again when its instance dies mid-run, when the statement that records its success fails, and when a stop could not wait for it, so a handler must be idempotent: key what it writes on `Job.ID` or `Job.ScheduledAt`. A write to this database keyed on `Job.ID` (a unique column, `ON CONFLICT DO NOTHING`) happens once; an effect outside it (a mail, a call to another service) cannot be made to happen once by the queue, since an instance that dies after the effect and before the job is marked done runs it again. Pass `job.ID.String()` as the other service's idempotency key when it takes one (most mail and payment APIs do), so the second call is a no-op there; without such a key, a claim row written before the effect (`INSERT ... ON CONFLICT DO NOTHING` on the id) narrows the window to a death between the claim and the effect and does not close it.
 
 **The Postgres floor** is the oldest version the community supports, as for pgx (15 when this was written). The SQL uses nothing newer than Postgres 9.5; the module is tested on 18.7. Ids are `uuid.UUID` (the standard library's) of version 7 made in Go on the Queue's clock, to a 244 ns fraction of a millisecond and 62 random bits, so they sort by enqueue time and, within one process, in the order made; not `uuidv7()`, which needs 18. A route takes one as a path parameter and `uuid.Parse` reads one.
 
-The tables are made and moved by the versions of `Migrations`, which the app applies at start when the Queue and the `*pg.Pool` are given to `Manage` ([`pg.Pool.Migrate`](./pg.md)), recording them in `bites_migrations`; a tool outside an app runs the set with [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun). Version 1, for the default name:
+The tables are made and moved by the versions of `Migrations`, which the app applies at start when the Queue and the `*pg.Pool` are given to `Manage` ([`pg.Pool.Migrate`](./pg.md)), recording them in `bites_migrations`; a tool outside an app runs the set with [`pg/migrate.Run`](./pgmigrate.md#pgmigraterun). Version 1, for the default name:
 
 ```sql
 CREATE TABLE IF NOT EXISTS "bites_jobs" (
@@ -70,14 +70,14 @@ CREATE INDEX IF NOT EXISTS "bites_jobs_limit_idx" ON "bites_jobs" (kind, limit_k
 
 The indexes are partial on the live states, so the claim stays an index scan however many completed jobs the table keeps: on 1,000,000 completed and 1,000 available jobs a claim of ten read 16 buffers in 0.18 to 0.24 ms ([ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). An application may read the table with its own SQL (a page that shows the jobs of a File, by `args->>'file_id'`) and add its own indexes; it changes the rows only through the Queue.
 
-### `pgjobs.New`
+### `pg/jobs.New`
 
 ```go
 func New(db pg.DB) *Queue
 func NewWith(db pg.DB, o Options) *Queue
 ```
 
-New returns a Queue on `db` with the defaults of [`pgjobs.Options`](#pgjobsoptions); NewWith takes the knobs. Neither connects anything: the tables are made and checked at start, when the Queue is given to `app.Manage` beside the pool. `db` is the application's pool (a `*pg.Pool`), or anything with the four methods of [`pg.DB`](./pg.md); it is never closed by the Queue. The Queue claims jobs, records attempts and runs its housekeeping on it from several goroutines and begins its own transactions, so give a pool and not a single transaction. Both panic, `pgjobs.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
+New returns a Queue on `db` with the defaults of [`pg/jobs.Options`](#pgjobsoptions); NewWith takes the knobs. Neither connects anything: the tables are made and checked at start, when the Queue is given to `app.Manage` beside the pool. `db` is the application's pool (a `*pg.Pool`), or anything with the four methods of [`pg.DB`](./pg.md); it is never closed by the Queue. The Queue claims jobs, records attempts and runs its housekeeping on it from several goroutines and begins its own transactions, so give a pool and not a single transaction. Both panic, `pg/jobs.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
 
 | Mistake | Message begins |
 |---|---|
@@ -90,7 +90,7 @@ New returns a Queue on `db` with the defaults of [`pgjobs.Options`](#pgjobsoptio
 | `Lease` under one second | `Lease is <d>: give at least one second` |
 | an Observer is nil | `Observers[<i>] is nil` |
 
-### `pgjobs.Options`
+### `pg/jobs.Options`
 
 ```go
 type Options struct {
@@ -108,9 +108,9 @@ type Options struct {
 }
 ```
 
-`Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pgjobs.Notifier`](#pgjobsnotifier), which a `*pgnotify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Worker hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Worker logs it at Error and goes on polling. `Clock` is the clock the Queue's times are read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`. Nil is the database's time (`statement_timestamp()`) for every time a statement stores in a job's row or compares with one, so instances whose clocks differ agree on leases and run times, and the machine's clock for the timers, a period's start and a job's id. With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Worker claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Worker extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `StopWait` (20 seconds, [`pgjobs.DefaultStopWait`](#pgjobsdefaultstopwait)) is how long the Worker lets running jobs finish once the app stops it before it cancels them with `ErrStopping`; it and the second the Worker allows after cancelling must stay under the app's `ComponentTimeout` (30 seconds) or the app abandons the Worker with its jobs held to their lease; negative is refused. `Log` receives the Queue's lines; nil is the app's logger once the Worker started, else `slog.Default()`.
+`Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pg/jobs.Notifier`](#pgjobsnotifier), which a `*notify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Worker hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Worker logs it at Error and goes on polling. `Clock` is the clock the Queue's times are read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`. Nil is the database's time (`statement_timestamp()`) for every time a statement stores in a job's row or compares with one, so instances whose clocks differ agree on leases and run times, and the machine's clock for the timers, a period's start and a job's id. With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Worker claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Worker extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `StopWait` (20 seconds, [`pg/jobs.DefaultStopWait`](#pgjobsdefaultstopwait)) is how long the Worker lets running jobs finish once the app stops it before it cancels them with `ErrStopping`; it and the second the Worker allows after cancelling must stay under the app's `ComponentTimeout` (30 seconds) or the app abandons the Worker with its jobs held to their lease; negative is refused. `Log` receives the Queue's lines; nil is the app's logger once the Worker started, else `slog.Default()`.
 
-### `pgjobs.Notifier`
+### `pg/jobs.Notifier`
 
 ```go
 type Notifier interface {
@@ -121,9 +121,9 @@ type Notifier interface {
 }
 ```
 
-Notifier is what `Options.Notify` needs of a broker: send a notification in the caller's transaction, which Postgres delivers when it commits, and hear the notifications of a name. A `*pgnotify.Broker` satisfies it (pgnotify's tests hold the method set), and pgjobs does not import it, so a breaking change to pgnotify does not need a pgjobs tag. `modules/natsbroker` is not a Notifier: NATS cannot send in a Postgres transaction, so the compiler refuses it and the workers poll. The `tx` parameter is the interface written out, because a named interface in a method signature is a different type from the one another package declares; `pgnotify.Execer` is an alias for the same reason. The Worker answers `Gap` by looking for due jobs and `Fail` by logging at Error.
+Notifier is what `Options.Notify` needs of a broker: send a notification in the caller's transaction, which Postgres delivers when it commits, and hear the notifications of a name. A `*notify.Broker` satisfies it (pg/notify's tests hold the method set), and pg/jobs does not import it, so a breaking change to pg/notify does not need a pg/jobs tag. `modules/natsbroker` is not a Notifier: NATS cannot send in a Postgres transaction, so the compiler refuses it and the workers poll. The `tx` parameter is the interface written out, because a named interface in a method signature is a different type from the one another package declares; `pg/notify.Execer` is an alias for the same reason. The Worker answers `Gap` by looking for due jobs and `Fail` by logging at Error.
 
-### `pgjobs.Queue`
+### `pg/jobs.Queue`
 
 ```go
 type Queue struct { /* unexported */ }
@@ -131,7 +131,7 @@ type Queue struct { /* unexported */ }
 
 Queue is the job queue of one application on one table: its kinds, Enqueue, its Worker, `Work`, and what an operator page reads and changes. It is a Component with `Migrations`, `Check` and `Name`: give it to `app.Manage` beside the pool. Make one with `New` or `NewWith`; the zero value is not usable. Safe for concurrent use; any number of instances may share a table.
 
-### `pgjobs.Queue.Migrations`
+### `pg/jobs.Queue.Migrations`
 
 ```go
 func (c *Queue) Migrations() migrate.Set
@@ -139,31 +139,31 @@ func (c *Queue) Migrations() migrate.Set
 
 Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the limit key. Versions 2 and 3 run again on tables they already changed. The app applies it at start when the Queue is given to `Manage` beside the pool; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
-### `pgjobs.Queue.Check`
+### `pg/jobs.Queue.Check`
 
 ```go
 func (c *Queue) Check(ctx context.Context) error
 ```
 
-Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pgjobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pgmigrate.Run with it)`, logs tables ahead of this pgjobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait.
+Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pg/jobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`, logs tables ahead of this pg/jobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait.
 
-### `pgjobs.Queue.Name`
+### `pg/jobs.Queue.Name`
 
 ```go
 func (c *Queue) Name() string
 ```
 
-Name is how the app's log and errors call the Queue: `pgjobs` for the default table, `pgjobs/<table>` for another.
+Name is how the app's log and errors call the Queue: `pg/jobs` for the default table, `pgjobs/<table>` for another.
 
-### `pgjobs.Queue.Worker`
+### `pg/jobs.Queue.Worker`
 
 ```go
 func (c *Queue) Worker() *Worker
 ```
 
-Worker returns the [`pgjobs.Worker`](#pgjobsworker) of the Queue, the Component that claims and runs its jobs. Managing the Queue alone runs nothing. The Queue serves one running Worker at a time.
+Worker returns the [`pg/jobs.Worker`](#pgjobsworker) of the Queue, the Component that claims and runs its jobs. Managing the Queue alone runs nothing. The Queue serves one running Worker at a time.
 
-### `pgjobs.Worker`
+### `pg/jobs.Worker`
 
 ```go
 type Worker struct { /* unexported */ }
@@ -172,17 +172,17 @@ func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
-Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#pgjobskindevery) and [`Kind.Cron`](#pgjobskindcron)) on this instance: give it to `app.Manage` after the Queue. An instance that only enqueues does not give it, so it runs no job and no schedule. `Name` is `pgjobs worker` (`pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules and closes registration; from then on it claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute. Its start-up line is `pgjobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`. When the app ends `Run`'s context, after its drain, `Run` stops claiming, waits for the running jobs up to `Options.StopWait`, cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn. Unlike a `bites.Service`'s `BeforeShutdown`, a `Runner` is not told when the drain starts, so the claiming goes on until it is over.
+Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#pgjobskindevery) and [`Kind.Cron`](#pgjobskindcron)) on this instance: give it to `app.Manage` after the Queue. An instance that only enqueues does not give it, so it runs no job and no schedule. `Name` is `pg/jobs worker` (`pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules and closes registration; from then on it claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute. Its start-up line is `pg/jobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`. When the app ends `Run`'s context, after its drain, `Run` stops claiming, waits for the running jobs up to `Options.StopWait`, cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn. Unlike a `bites.Service`'s `BeforeShutdown`, a `Runner` is not told when the drain starts, so the claiming goes on until it is over.
 
-### `pgjobs.Queue.Work`
+### `pg/jobs.Queue.Work`
 
 ```go
 func (c *Queue) Work(ctx context.Context) (int, error)
 ```
 
-Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`pgjobstest.RunDue`](#pgjobstestrundue), which a test that expects success calls instead (with `bitetest.Clock`, `Advance` reaches a delay or a back-off); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
+Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`pg/jobs/jobstest.RunDue`](#pgjobsjobstestrundue), which a test that expects success calls instead (with `bitetest.Clock`, `Advance` reaches a delay or a back-off); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
 
-### `pgjobs.Queue.Prune`
+### `pg/jobs.Queue.Prune`
 
 ```go
 func (c *Queue) Prune(ctx context.Context) (int, error)
@@ -190,7 +190,7 @@ func (c *Queue) Prune(ctx context.Context) (int, error)
 
 Prune deletes the completed jobs that finished more than `KeepCompleted` ago and the failed and cancelled ones past `KeepFailed`, on the database's time (the Clock's when one is given), 1,000 rows a statement, and returns how many. The Service runs it once a minute; several instances may prune at once.
 
-### `pgjobs.Queue.Counts`
+### `pg/jobs.Queue.Counts`
 
 ```go
 func (c *Queue) Counts(ctx context.Context) ([]Count, error)
@@ -198,7 +198,7 @@ func (c *Queue) Counts(ctx context.Context) ([]Count, error)
 
 Counts returns how many jobs each queue has in each state, sorted by queue and state, pairs with none left out, and of the available jobs how many are due now on the database's time (`Count.Due`) and the run time of the one that has waited longest (`Count.OldestDue`), in one statement. It reads the whole table: 41 to 45 ms for a million rows in [the measurement](../research/pgjobs/README.md).
 
-### `pgjobs.Queue.List`
+### `pg/jobs.Queue.List`
 
 ```go
 func (c *Queue) List(ctx context.Context, o ListOptions) ([]Record, error)
@@ -206,7 +206,7 @@ func (c *Queue) List(ctx context.Context, o ListOptions) ([]Record, error)
 
 List returns jobs newest first, as `ListOptions` selects them. A limit outside 0 to 1000 is an error.
 
-### `pgjobs.Queue.Get`
+### `pg/jobs.Queue.Get`
 
 ```go
 func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error)
@@ -214,15 +214,15 @@ func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error)
 
 Get returns one job, or `ErrNotFound`.
 
-### `pgjobs.Queue.Retry`
+### `pg/jobs.Queue.Retry`
 
 ```go
 func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error
 ```
 
-Retry makes a job due now with a fresh set of attempts: a failed or cancelled job runs again, a completed one runs once more, an available one stops waiting. Its last error stays until an attempt replaces it. It returns `ErrNotFound`, `ErrRunning`, or `pgjobs: retry <id>: another available or running job of its kind holds its unique key; ...`.
+Retry makes a job due now with a fresh set of attempts: a failed or cancelled job runs again, a completed one runs once more, an available one stops waiting. Its last error stays until an attempt replaces it. It returns `ErrNotFound`, `ErrRunning`, or `pg/jobs: retry <id>: another available or running job of its kind holds its unique key; ...`.
 
-### `pgjobs.Queue.Cancel`
+### `pg/jobs.Queue.Cancel`
 
 ```go
 func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error
@@ -230,7 +230,7 @@ func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error
 
 Cancel makes a job cancelled so it never runs again: an available one at once; a running one is told through its `ctx`, cause `ErrLost`, at once on this instance and at the next heartbeat on another, and what its handler returns afterwards is not recorded. A handler's transaction that holds `Job.Fence` or `Job.Complete` is waited for, so a fenced write never commits after Cancel has returned; when that transaction completed the job, Cancel returns `ErrFinished`. It returns `ErrNotFound`, and `ErrFinished` for a job that has completed, failed or been cancelled.
 
-### `pgjobs.Queue.Pause`
+### `pg/jobs.Queue.Pause`
 
 ```go
 func (c *Queue) Pause(ctx context.Context, q Querier, queue, reason string) (wasPaused bool, err error)
@@ -240,7 +240,7 @@ Pause stops every instance from claiming the jobs of `queue` until `Resume`, and
 
 Through the Queue's own DB, a `*pg.Pool` or a `*pgx.Conn`, whose statements commit as they run, a pause it makes is logged at Warn with the reason, and a reason it replaces at Warn with the old one and `since`. Through any other `Querier` (a `pgx.Tx`, a `pg.Tx`'s DB, a wrapper), taken as the caller's transaction, it logs nothing, since the commit is not known when Pause returns: the caller logs or audits the pause after its commit.
 
-### `pgjobs.Queue.PauseOf`
+### `pg/jobs.Queue.PauseOf`
 
 ```go
 func (c *Queue) PauseOf(ctx context.Context, q Querier, queue string) (p Paused, paused bool, err error)
@@ -251,16 +251,16 @@ PauseOf reports whether `queue` is paused, and the reason and time when it is, t
 ```go
 tx, err := pool.Begin(ctx)
 defer tx.Rollback(ctx)
-p, paused, err := jobs.PauseOf(ctx, tx, "mail")
+p, paused, err := queue.PauseOf(ctx, tx, "mail")
 if paused && p.Reason == probeReason {
-	err = jobs.Resume(ctx, tx, "mail")
+	err = queue.Resume(ctx, tx, "mail")
 }
 err = tx.Commit(ctx)
 ```
 
 The lock waits for a Pause, a Resume or a PauseOf that holds the row, and holds off every other one, and the queue's claims, until the commit or rollback. A queue with no row yet (no instance has claimed it, none paused it) gets one, not paused, which holds off another Pause the same way, so a read of "not paused" holds too. Keep the transaction short. Through the pool the lock ends with the statement, so the answer is only a read; use `Pauses` for an operator page. Not paused is the zero `Paused` and `paused` false. Under REPEATABLE READ a row changed since the snapshot is a serialization error to retry on. It returns an error for a queue not in `Options.Queues` and a nil `q`. The rule is held by [`specs/pgjobs-pause-of`](../../specs/pgjobs-pause-of/README.md).
 
-### `pgjobs.Queue.Resume`
+### `pg/jobs.Queue.Resume`
 
 ```go
 func (c *Queue) Resume(ctx context.Context, q Querier, queue string) error
@@ -268,7 +268,7 @@ func (c *Queue) Resume(ctx context.Context, q Querier, queue string) error
 
 Resume lets the instances claim the queue's jobs again, through `q`: the pool, or the caller's transaction. They claim at their next poll, or at once with `Options.Notify`, whose wake-up goes through `q` and is delivered when its transaction commits. No claim sees the queue resumed before that commit. Resuming a queue that is not paused changes nothing; a Resume that depends on why the queue is paused reads it first with `PauseOf` in the same transaction. It returns an error for a queue not in `Options.Queues`, a nil `q`, and in a transaction a wake-up that failed, which aborts it. It logs at Info through the Queue's own DB, a `*pg.Pool` or a `*pgx.Conn`, and logs nothing through the caller's transaction, as Pause.
 
-### `pgjobs.Queue.Pauses`
+### `pg/jobs.Queue.Pauses`
 
 ```go
 func (c *Queue) Pauses(ctx context.Context, q Querier) ([]Paused, error)
@@ -276,7 +276,7 @@ func (c *Queue) Pauses(ctx context.Context, q Querier) ([]Paused, error)
 
 Pauses lists the paused queues by name, through `q`: the pool, for an operator page beside `Counts`, or the caller's transaction, which sees its own Pause and Resume before they commit. It takes no lock; a decision on one queue's pause reads it with `PauseOf`. It returns an error for a nil `q`.
 
-### `pgjobs.Paused`
+### `pg/jobs.Paused`
 
 ```go
 type Paused struct {
@@ -288,23 +288,23 @@ type Paused struct {
 
 Paused is a paused queue, from `Pauses` and `PauseOf`: its name, the reason the last Pause was given, and when it was first paused, on the database's time. A Pause of a queue paused already replaces `Reason` and keeps `Since`.
 
-### `pgjobs.Queue.Kind`
+### `pg/jobs.Queue.Kind`
 
 ```go
 func (c *Queue) Kind[T any](name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T]
 ```
 
-Kind adds a kind whose jobs carry arguments of type `T` (inferred from `handle`), run by `handle`, and returns the `Kind` to enqueue them with: the only way to. `handle` returns nil when done; any other error is a failed attempt, tried again after the kind's back-off until its attempts are spent, and then the job is kept as failed with that error. `Fail(err)` fails it at once; `Snooze(d)` runs it again after `d` without counting an attempt; a panic is a failed attempt, logged with its stack. Arguments are JSON (`encoding/json/v2`); a job whose arguments do not decode into `T` fails at once. Register every kind in every process that enqueues or runs it: a web process registers the kinds it enqueues and does not add the Worker. It panics, `pgjobs.Queue.Kind("<name>"): <reason>` and the line, for a name that is not a plain name (letters, digits, `.`, `_`, `:`, `-`, at most 100 bytes), a kind of that name already registered, a nil `handle`, a `T` whose zero value does not encode, a queue not in `Options.Queues` (or `DefaultQueue` when `KindOptions.Queue` is zero and it is not declared), a `NamedQueue` made by another `Queue`, a negative `MaxAttempts` or `Timeout`, two options values, and a `Kind` after the Worker started.
+Kind adds a kind whose jobs carry arguments of type `T` (inferred from `handle`), run by `handle`, and returns the `Kind` to enqueue them with: the only way to. `handle` returns nil when done; any other error is a failed attempt, tried again after the kind's back-off until its attempts are spent, and then the job is kept as failed with that error. `Fail(err)` fails it at once; `Snooze(d)` runs it again after `d` without counting an attempt; a panic is a failed attempt, logged with its stack. Arguments are JSON (`encoding/json/v2`); a job whose arguments do not decode into `T` fails at once. Register every kind in every process that enqueues or runs it: a web process registers the kinds it enqueues and does not add the Worker. It panics, `pg/jobs.Queue.Kind("<name>"): <reason>` and the line, for a name that is not a plain name (letters, digits, `.`, `_`, `:`, `-`, at most 100 bytes), a kind of that name already registered, a nil `handle`, a `T` whose zero value does not encode, a queue not in `Options.Queues` (or `DefaultQueue` when `KindOptions.Queue` is zero and it is not declared), a `NamedQueue` made by another `Queue`, a negative `MaxAttempts` or `Timeout`, two options values, and a `Kind` after the Worker started.
 
-### `pgjobs.Queue.Named`
+### `pg/jobs.Queue.Named`
 
 ```go
 func (c *Queue) Named(name string) NamedQueue
 ```
 
-Named returns the queue called `name`, one of the keys of `Options.Queues`, to give to `KindOptions.Queue` and `EnqueueOptions.Queue`. Call it where the kinds are registered and keep the value. It panics, `pgjobs.Queue.Named("<name>"): the queue is not one of Options.Queues (<declared>): add it there, as Queues: map[string]int{"<name>": <workers>}, or name one of them` and the line, for a name that is not declared: a misspelt queue is refused at start, not by the `Enqueue` of a request.
+Named returns the queue called `name`, one of the keys of `Options.Queues`, to give to `KindOptions.Queue` and `EnqueueOptions.Queue`. Call it where the kinds are registered and keep the value. It panics, `pg/jobs.Queue.Named("<name>"): the queue is not one of Options.Queues (<declared>): add it there, as Queues: map[string]int{"<name>": <workers>}, or name one of them` and the line, for a name that is not declared: a misspelt queue is refused at start, not by the `Enqueue` of a request.
 
-### `pgjobs.NamedQueue`
+### `pg/jobs.NamedQueue`
 
 ```go
 type NamedQueue struct { /* unexported */ }
@@ -312,7 +312,7 @@ type NamedQueue struct { /* unexported */ }
 
 NamedQueue is one of the queues the `Queue` was declared with. `KindOptions.Queue` and `EnqueueOptions.Queue` take it and not a string, so a name that is not declared cannot reach an `Enqueue`. The zero value means "none given": the kind's own queue for an enqueue, `DefaultQueue` for a kind. A `NamedQueue` of another `Queue` is refused by `Kind` and returned as an error by `Enqueue`.
 
-### `pgjobs.NamedQueue.String`
+### `pg/jobs.NamedQueue.String`
 
 ```go
 func (n NamedQueue) String() string
@@ -320,7 +320,7 @@ func (n NamedQueue) String() string
 
 String is the queue's name, such as `mail`; empty for the zero value.
 
-### `pgjobs.KindOptions`
+### `pg/jobs.KindOptions`
 
 ```go
 type KindOptions struct {
@@ -336,7 +336,7 @@ type KindOptions struct {
 
 `Queue` is where the kind's jobs go unless an enqueue says (`DefaultQueue` when empty). `MaxAttempts` is the attempts a job has unless its enqueue says (20 when zero; 1 is never retried). `Timeout` bounds one attempt (one minute when zero): its `ctx` is cancelled then with `context.DeadlineExceeded` as the cause, and an error after it is a failed attempt whose error begins `the attempt ran past its timeout of <d>`. `Backoff` is the wait after failed attempt n (`DefaultBackoff` when nil; a negative result is zero).
 
-### `pgjobs.Kind`
+### `pg/jobs.Kind`
 
 ```go
 type Kind[T any] struct { /* unexported */ }
@@ -344,7 +344,7 @@ type Kind[T any] struct { /* unexported */ }
 
 Kind is a registered kind with arguments of type `T`. Make one with `Queue.Kind`.
 
-### `pgjobs.Kind.Name`
+### `pg/jobs.Kind.Name`
 
 ```go
 func (k *Kind[T]) Name() string
@@ -352,23 +352,23 @@ func (k *Kind[T]) Name() string
 
 Name is the name the kind was registered with, for `ListOptions.Kind`.
 
-### `pgjobs.Kind.Enqueue`
+### `pg/jobs.Kind.Enqueue`
 
 ```go
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error)
 ```
 
-Enqueue stores a job of the kind through `q`: the caller's `pgx.Tx`, so it is stored if and only if the transaction commits, or the pool. With `Options.Notify` a job due now also sends its wake-up through `q`. With a `UniqueKey` that an available or running job of the kind holds, nothing is stored and the result names that job with `Duplicate` set. The trace of `ctx` (`bites.TraceFrom`) is stored with the job. It returns an error beginning `pgjobs: enqueue <kind>: `, and stores nothing, for a nil `q`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, two options values, and the database's error (which, in a transaction, has aborted it); an error naming a column or table the tables lack (42703, 42P01) adds that the tables may be behind the code and to give the Queue to `app.Manage` beside the pool, as `Work`'s does. A wake-up that fails through a pool or a `*pgx.Conn` is logged and the job is found by polling; in a transaction it is returned.
+Enqueue stores a job of the kind through `q`: the caller's `pgx.Tx`, so it is stored if and only if the transaction commits, or the pool. With `Options.Notify` a job due now also sends its wake-up through `q`. With a `UniqueKey` that an available or running job of the kind holds, nothing is stored and the result names that job with `Duplicate` set. The trace of `ctx` (`bites.TraceFrom`) is stored with the job. It returns an error beginning `pg/jobs: enqueue <kind>: `, and stores nothing, for a nil `q`, arguments that do not encode or are over `MaxArgs`, `RunAt` and `Delay` both set, a negative `Delay` or `MaxAttempts`, a priority outside -100 to 100, a queue not in `Options.Queues`, a unique key over `MaxUniqueKey` or not UTF-8 with no NUL, two options values, and the database's error (which, in a transaction, has aborted it); an error naming a column or table the tables lack (42703, 42P01) adds that the tables may be behind the code and to give the Queue to `app.Manage` beside the pool, as `Work`'s does. A wake-up that fails through a pool or a `*pgx.Conn` is logged and the job is found by polling; in a transaction it is returned.
 
-### `pgjobs.Kind.Every`
+### `pg/jobs.Kind.Every`
 
 ```go
 func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 ```
 
-Every enqueues a job of the kind with `args` once in every period of `interval`, across every instance, with no leader: periods count from the zero time in UTC (24 hours is a UTC day), and the instance that first sees a period records it in the periodic table in the transaction that enqueues the job. The schedule is named by its kind: the job's `UniqueKey` is `<kind>@<Unix seconds>` unless `ScheduleOptions.Name` gives another name, which a second schedule of the same kind needs. The job's `ScheduledAt` is the period's start. A period is seen at the Worker's poll and by `Work`; a period every instance missed while stopped is enqueued once when the first starts, and the ones before it are not; a new schedule's current period runs at once. It panics, `pgjobs: Kind("<kind>").Every("<name>"): <reason>` and the line, for an interval under `PollEvery`, a name that is not plain or is another schedule's (`a schedule is named by its kind, so a second schedule of the kind needs its own name: pass ScheduleOptions{Name: "..."}`), arguments that do not encode, two options values, and a call after the Worker started.
+Every enqueues a job of the kind with `args` once in every period of `interval`, across every instance, with no leader: periods count from the zero time in UTC (24 hours is a UTC day), and the instance that first sees a period records it in the periodic table in the transaction that enqueues the job. The schedule is named by its kind: the job's `UniqueKey` is `<kind>@<Unix seconds>` unless `ScheduleOptions.Name` gives another name, which a second schedule of the same kind needs. The job's `ScheduledAt` is the period's start. A period is seen at the Worker's poll and by `Work`; a period every instance missed while stopped is enqueued once when the first starts, and the ones before it are not; a new schedule's current period runs at once. It panics, `pg/jobs: Kind("<kind>").Every("<name>"): <reason>` and the line, for an interval under `PollEvery`, a name that is not plain or is another schedule's (`a schedule is named by its kind, so a second schedule of the kind needs its own name: pass ScheduleOptions{Name: "..."}`), arguments that do not encode, two options values, and a call after the Worker started.
 
-### `pgjobs.Kind.Cron`
+### `pg/jobs.Kind.Cron`
 
 ```go
 func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions)
@@ -376,7 +376,7 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions)
 
 Cron enqueues a job of the kind with `args` at each time of `spec`, across every instance, with no leader. `spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 0 2 * * *"` (`TZ=` is read too), required and never `Local`, as [`bites.Cron`](./app.md#cron) reads it: a binary on an image with no zoneinfo imports `time/tzdata`. Each instance runs a `bites.Cron` named `pgjobs-<schedule>` (its fields, zone and daylight-saving rules, [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md)) on the app's clock, started and stopped with the Queue's Worker, and the instance that first records an occurrence in the periodic table enqueues it. A process that registers the kind and does not add the Worker runs no schedule. The schedule is named by its kind (`ScheduleOptions.Name` for a second one); the job's `ScheduledAt` is the occurrence and its `UniqueKey` is `<schedule>@<Unix seconds>`. It panics with `bites.Cron`'s message for a spec, zone or missing zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
 
-### `pgjobs.ScheduleOptions`
+### `pg/jobs.ScheduleOptions`
 
 ```go
 type ScheduleOptions struct {
@@ -386,7 +386,7 @@ type ScheduleOptions struct {
 
 `Name` names the schedule in the periodic table, in the unique key of its jobs and in the logs. Empty means the kind's name, which a kind with one schedule uses. A second schedule of the kind is refused without a `Name`. Changing a `Name` makes a new schedule whose current period runs at once.
 
-### `pgjobs.Job`
+### `pg/jobs.Job`
 
 ```go
 type Job[T any] struct {
@@ -408,7 +408,7 @@ type Job[T any] struct {
 
 Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does, and the job then waits `2^(attempt-1) - 1` seconds, at most an hour, before it is claimed again (the first rescue is due at once), so a job that kills its process does not run its attempts one after another. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start) and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own (`bites.TraceFrom(ctx)`).
 
-### `pgjobs.Job.Fence`
+### `pg/jobs.Job.Fence`
 
 ```go
 func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error
@@ -416,7 +416,7 @@ func (j Job[T]) Fence(ctx context.Context, tx pgx.Tx) error
 
 Fence makes `tx`'s writes count only while this attempt still holds the job: it checks in `tx` that the job runs under this attempt's claim and keeps a `FOR KEY SHARE` lock on its row until `tx` ends, which the rescue passes over and the heartbeat does not wait for. So a run whose lease ran out and whose job was taken back cannot commit a write after the second run started. It returns an error wrapping `ErrLost` when the job is no longer this attempt's: roll `tx` back and return. It refuses a `Job` a test made and a nil `tx`. Begin `tx`, call Fence, write, commit. `tx` is a `pgx.Tx`, so a pool given by mistake does not compile: begin it with `Pool.Begin`, since `pg.Tx` hands its function a `pg.DB`, which is not one.
 
-### `pgjobs.Job.Complete`
+### `pg/jobs.Job.Complete`
 
 ```go
 func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error
@@ -424,7 +424,7 @@ func (j Job[T]) Complete(ctx context.Context, tx pgx.Tx) error
 
 Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`: its `UPDATE` holds the row, and the heartbeat, one statement for every job of the instance, waits for it, so while `tx` stays open after Complete no job of the instance has its lease extended. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded. `tx` is a `pgx.Tx`, so a pool given by mistake does not compile: begin it with `Pool.Begin` (`tx, err := pool.Begin(ctx)`, then `defer tx.Rollback(ctx)`), since `pg.Tx` hands its function a `pg.DB`, which is not one.
 
-### `pgjobs.EnqueueOptions`
+### `pg/jobs.EnqueueOptions`
 
 ```go
 type EnqueueOptions struct {
@@ -442,7 +442,7 @@ type EnqueueOptions struct {
 
 The zero value is due now, on the kind's queue, priority 0, the kind's attempts and no unique key. `RunAt` is when it becomes due; `Delay` is that long from now on the database's time (the Clock's when one is given); give one. `Queue` overrides the kind's. `Priority` orders the due jobs of a queue, higher first, then by run time and id; -100 to 100. `MaxAttempts` overrides the kind's. `UniqueKey` makes the enqueue store nothing while a job of the same kind with that key is available (due, or waiting for its time or a back-off) or running; completed, failed and cancelled jobs do not hold it. At most 512 bytes.
 
-### `pgjobs.Enqueued`
+### `pg/jobs.Enqueued`
 
 ```go
 type Enqueued struct {
@@ -453,7 +453,7 @@ type Enqueued struct {
 
 Enqueued is what Enqueue did: `ID` is the job stored, or with `Duplicate` the job that holds the key.
 
-### `pgjobs.Querier`
+### `pg/jobs.Querier`
 
 ```go
 type Querier interface {
@@ -464,23 +464,23 @@ type Querier interface {
 
 Querier is what Enqueue writes through. A `pgx.Tx`, a `*pg.Pool`, a `pg.DB` and a `*pgx.Conn` satisfy it.
 
-### `pgjobs.Snooze`
+### `pg/jobs.Snooze`
 
 ```go
 func Snooze(d time.Duration) error
 ```
 
-Snooze is what a handler returns to run its job again after `d` without counting the attempt. A negative `d` is a failed attempt whose error says `pgjobs.Snooze(-1s): a snooze is a time to wait; give zero or more`.
+Snooze is what a handler returns to run its job again after `d` without counting the attempt. A negative `d` is a failed attempt whose error says `jobs.Snooze(-1s): a snooze is a time to wait; give zero or more`.
 
-### `pgjobs.Fail`
+### `pg/jobs.Fail`
 
 ```go
 func Fail(err error) error
 ```
 
-Fail is what a handler returns when its job can never succeed: the job fails at once with `err` as its last error. It may be wrapped (`fmt.Errorf("...: %w", pgjobs.Fail(err))`); `Fail(nil)` fails it with an error saying no error was given.
+Fail is what a handler returns when its job can never succeed: the job fails at once with `err` as its last error. It may be wrapped (`fmt.Errorf("...: %w", jobs.Fail(err))`); `Fail(nil)` fails it with an error saying no error was given.
 
-### `pgjobs.DefaultBackoff`
+### `pg/jobs.DefaultBackoff`
 
 ```go
 func DefaultBackoff(attempt int) time.Duration
@@ -488,7 +488,7 @@ func DefaultBackoff(attempt int) time.Duration
 
 DefaultBackoff is the wait after failed attempt n when a kind gives none: one second after the first, doubling up to one hour (from attempt 13), plus up to a fifth more at random.
 
-### `pgjobs.State`
+### `pg/jobs.State`
 
 ```go
 type State string
@@ -496,7 +496,7 @@ type State string
 
 State is where a job stands: `StateAvailable`, `StateRunning`, `StateCompleted`, `StateFailed`, `StateCancelled`.
 
-### `pgjobs.StateAvailable`
+### `pg/jobs.StateAvailable`
 
 ```go
 const StateAvailable State = "available"
@@ -504,7 +504,7 @@ const StateAvailable State = "available"
 
 A job waiting to run: due, or waiting for its time, a back-off or a snooze.
 
-### `pgjobs.StateRunning`
+### `pg/jobs.StateRunning`
 
 ```go
 const StateRunning State = "running"
@@ -512,7 +512,7 @@ const StateRunning State = "running"
 
 A job a worker holds under a lease.
 
-### `pgjobs.StateCompleted`
+### `pg/jobs.StateCompleted`
 
 ```go
 const StateCompleted State = "completed"
@@ -520,7 +520,7 @@ const StateCompleted State = "completed"
 
 A job whose handler returned nil, kept for `KeepCompleted`.
 
-### `pgjobs.StateFailed`
+### `pg/jobs.StateFailed`
 
 ```go
 const StateFailed State = "failed"
@@ -528,7 +528,7 @@ const StateFailed State = "failed"
 
 A job that spent its attempts or was failed with `Fail`, kept with its last error for `KeepFailed`.
 
-### `pgjobs.StateCancelled`
+### `pg/jobs.StateCancelled`
 
 ```go
 const StateCancelled State = "cancelled"
@@ -536,7 +536,7 @@ const StateCancelled State = "cancelled"
 
 A job cancelled with `Cancel`, kept for `KeepFailed`.
 
-### `pgjobs.Record`
+### `pg/jobs.Record`
 
 ```go
 type Record struct {
@@ -563,7 +563,7 @@ type Record struct {
 
 Record is a job of any kind as stored, its arguments as raw JSON: what `List` and `Get` return and what an Observer sees. `Attempt` counts the attempts so far, the running one included. `AttemptedAt`, `FinishedAt` and `LeaseUntil` are zero when they do not apply. `Trace` is the trace context of the request that enqueued it as `bites.ParseTraceparent` reads it (the enqueuing request's span as `Parent`); the zero Trace when none, and the tracestate is not kept.
 
-### `pgjobs.Observer`
+### `pg/jobs.Observer`
 
 ```go
 type Observer interface {
@@ -574,7 +574,7 @@ type Observer interface {
 
 Observer sees each attempt, as a `bites.Observer` sees a request: `Start` before the handler, returning the `ctx` the handler runs with, and `End` with that `ctx` after the attempt was recorded. The first of `Options.Observers` is the outermost. A panic in either is recovered and logged. A tracing Observer starts its span in `Start` from `bites.TraceFrom(ctx)`, whose `Parent` is the enqueuing request's span, as the otel module does for a request; [`otelpg.Jobs`](./otelpg.md#otelpgjobs) is that Observer for OpenTelemetry.
 
-### `pgjobs.Outcome`
+### `pg/jobs.Outcome`
 
 ```go
 type Outcome struct {
@@ -591,7 +591,7 @@ type Outcome struct {
 
 Outcome is what an attempt came to. `State` is the state it left the job in (empty when `Lost` and unreadable, `StateRunning` when the record could not be written). `Released` is a job put back at shutdown; `Lost` is a job that was no longer this worker's, so nothing was recorded. `Next` is when an available job is due again. `Took` is the handler's real time.
 
-### `pgjobs.Count`
+### `pg/jobs.Count`
 
 ```go
 type Count struct {
@@ -605,7 +605,7 @@ type Count struct {
 
 Count is the jobs of one queue in one state. `Due` is how many of them are due now on the database's time, for `StateAvailable`: the jobs a claim may take, where `Jobs - Due` wait for their `RunAt`, a back-off or a snooze. `OldestDue` is the `RunAt` of the due job that has waited longest, so now minus it is how far the queue is behind; it is the zero time when none is due. Both are zero for every other state.
 
-### `pgjobs.ListOptions`
+### `pg/jobs.ListOptions`
 
 ```go
 type ListOptions struct {
@@ -619,7 +619,7 @@ type ListOptions struct {
 
 `State`, `Queue` and `Kind` keep only matching jobs when not empty. `Before` keeps the jobs enqueued before that id: give the last id of a page for the next. `Limit` is 100 when zero, at most 1000.
 
-### `pgjobs.ErrNotFound`
+### `pg/jobs.ErrNotFound`
 
 ```go
 var ErrNotFound = errors.New("pgjobs: no job has this id")
@@ -627,7 +627,7 @@ var ErrNotFound = errors.New("pgjobs: no job has this id")
 
 Returned by `Get`, `Retry` and `Cancel` for an id with no job: never stored, or pruned.
 
-### `pgjobs.ErrRunning`
+### `pg/jobs.ErrRunning`
 
 ```go
 var ErrRunning = errors.New("pgjobs: the job is running; wait for it to end, or Cancel it first")
@@ -635,7 +635,7 @@ var ErrRunning = errors.New("pgjobs: the job is running; wait for it to end, or 
 
 Returned by `Retry` for a running job.
 
-### `pgjobs.ErrFinished`
+### `pg/jobs.ErrFinished`
 
 ```go
 var ErrFinished = errors.New("pgjobs: the job has already finished (completed, failed or cancelled)")
@@ -643,7 +643,7 @@ var ErrFinished = errors.New("pgjobs: the job has already finished (completed, f
 
 Returned by `Cancel` for a job that has finished.
 
-### `pgjobs.ErrStopping`
+### `pg/jobs.ErrStopping`
 
 ```go
 var ErrStopping = errors.New("pgjobs: the Worker is stopping and could not wait for this job any longer")
@@ -651,7 +651,7 @@ var ErrStopping = errors.New("pgjobs: the Worker is stopping and could not wait 
 
 The cause of a running job's `ctx` (`context.Cause`) when the Worker stops and cannot wait for it. A handler that returns after it is put back without counting the attempt.
 
-### `pgjobs.ErrLost`
+### `pg/jobs.ErrLost`
 
 ```go
 var ErrLost = errors.New("pgjobs: the job is no longer this worker's: it was cancelled, or its lease ran out")
@@ -659,7 +659,7 @@ var ErrLost = errors.New("pgjobs: the job is no longer this worker's: it was can
 
 The cause of a running job's `ctx` when it was cancelled, or when its lease could not be extended before it ran out and another worker may take it. What the handler returns afterwards is not recorded.
 
-### `pgjobs.DefaultTable`
+### `pg/jobs.DefaultTable`
 
 ```go
 const DefaultTable = "bites_jobs"
@@ -667,7 +667,7 @@ const DefaultTable = "bites_jobs"
 
 The table when `Options.Table` is empty.
 
-### `pgjobs.DefaultQueue`
+### `pg/jobs.DefaultQueue`
 
 ```go
 const DefaultQueue = "default"
@@ -675,7 +675,7 @@ const DefaultQueue = "default"
 
 A kind's queue when `KindOptions.Queue` is empty, and the one queue when `Options.Queues` is.
 
-### `pgjobs.DefaultWorkers`
+### `pg/jobs.DefaultWorkers`
 
 ```go
 const DefaultWorkers = 10
@@ -683,7 +683,7 @@ const DefaultWorkers = 10
 
 The jobs of `DefaultQueue` an instance runs at once when `Options.Queues` is empty.
 
-### `pgjobs.DefaultMaxAttempts`
+### `pg/jobs.DefaultMaxAttempts`
 
 ```go
 const DefaultMaxAttempts = 20
@@ -691,7 +691,7 @@ const DefaultMaxAttempts = 20
 
 The attempts of a job when neither its kind nor its enqueue says.
 
-### `pgjobs.DefaultTimeout`
+### `pg/jobs.DefaultTimeout`
 
 ```go
 const DefaultTimeout = time.Minute
@@ -699,7 +699,7 @@ const DefaultTimeout = time.Minute
 
 An attempt's timeout when `KindOptions.Timeout` is zero.
 
-### `pgjobs.DefaultLease`
+### `pg/jobs.DefaultLease`
 
 ```go
 const DefaultLease = 30 * time.Second
@@ -707,7 +707,7 @@ const DefaultLease = 30 * time.Second
 
 The lease when `Options.Lease` is zero.
 
-### `pgjobs.DefaultPollEvery`
+### `pg/jobs.DefaultPollEvery`
 
 ```go
 const DefaultPollEvery = time.Second
@@ -715,7 +715,7 @@ const DefaultPollEvery = time.Second
 
 The poll when `Options.PollEvery` is zero.
 
-### `pgjobs.DefaultKeepCompleted`
+### `pg/jobs.DefaultKeepCompleted`
 
 ```go
 const DefaultKeepCompleted = 24 * time.Hour
@@ -723,7 +723,7 @@ const DefaultKeepCompleted = 24 * time.Hour
 
 How long a completed job is kept when `Options.KeepCompleted` is zero.
 
-### `pgjobs.DefaultStopWait`
+### `pg/jobs.DefaultStopWait`
 
 ```go
 const DefaultStopWait = 20 * time.Second
@@ -731,7 +731,7 @@ const DefaultStopWait = 20 * time.Second
 
 How long the Worker waits for running jobs when it stops, when `Options.StopWait` is zero.
 
-### `pgjobs.DefaultKeepFailed`
+### `pg/jobs.DefaultKeepFailed`
 
 ```go
 const DefaultKeepFailed = 7 * 24 * time.Hour
@@ -739,7 +739,7 @@ const DefaultKeepFailed = 7 * 24 * time.Hour
 
 How long a failed or cancelled job is kept when `Options.KeepFailed` is zero.
 
-### `pgjobs.MaxArgs`
+### `pg/jobs.MaxArgs`
 
 ```go
 const MaxArgs = 1 << 20
@@ -747,7 +747,7 @@ const MaxArgs = 1 << 20
 
 The largest a job's arguments may be as JSON, in bytes. A job carries the ids of what it works on, not the data.
 
-### `pgjobs.MaxUniqueKey`
+### `pg/jobs.MaxUniqueKey`
 
 ```go
 const MaxUniqueKey = 512
@@ -755,34 +755,34 @@ const MaxUniqueKey = 512
 
 The longest a unique key may be, in bytes.
 
-### `pgjobstest.Entry`
+### `pg/jobs/jobstest.Entry`
 
 ```go
 type Entry[A any] struct {
-	Record pgjobs.Record
+	Record jobs.Record
 	Args   A
 }
 ```
 
-Entry is one job of a kind as the table holds it: `Record` is the job as `List` returns it (state, attempt, run time, last error, the arguments as the stored JSON) and `Args` is those arguments decoded to the kind's argument type. It is in the package `github.com/nevindra/bites/modules/pgjobs/pgjobstest`, which is part of the module `pgjobs` and imports `testing`, so an application imports it from its test files only.
+Entry is one job of a kind as the table holds it: `Record` is the job as `List` returns it (state, attempt, run time, last error, the arguments as the stored JSON) and `Args` is those arguments decoded to the kind's argument type. It is in the package `github.com/nevindra/bites/modules/pg/jobs/jobstest`, which is part of the module `pg/jobs` and imports `testing`, so an application imports it from its test files only.
 
-### `pgjobstest.Enqueued`
+### `pg/jobs/jobstest.Enqueued`
 
 ```go
-func Enqueued[A any](t testing.TB, c *pgjobs.Queue, k *pgjobs.Kind[A]) []Entry[A]
+func Enqueued[A any](t testing.TB, c *jobs.Queue, k *jobs.Kind[A]) []Entry[A]
 ```
 
 Enqueued returns every job of kind `k` that `c`'s table holds, oldest first, whatever its state, so a job that has already run is still one the handler enqueued. Nothing enqueued is an empty slice: a test that expects no job asserts `len(...) == 0`. It reads committed rows through `Queue.List`, so a job enqueued in a transaction that has not committed is not seen, and it lists the whole table's jobs of the kind, so the Queue needs a table of the test's own (`Options.Table`). It fails the test, saying what to change, when the table cannot be read (the usual cause is that `Queue.Migrations` was not run) or a stored argument does not decode to `A` (the kind's arguments changed since the job was stored).
 
-### `pgjobstest.RunDue`
+### `pg/jobs/jobstest.RunDue`
 
 ```go
-func RunDue(t testing.TB, c *pgjobs.Queue) int
+func RunDue(t testing.TB, c *jobs.Queue) int
 ```
 
 RunDue runs every job of `c` that is due on its clock, on the test's goroutine, as [`Queue.Work`](#pgjobsqueuework) does, and returns how many attempts ran. Unlike `Work` it fails the test when an attempt it ran ended in an error (a handler's error, a panic, a timeout), naming the kind, the job id, the attempt and the error, since `Work` leaves the job to its back-off and the test would otherwise pass with the job's work undone. A job that failed in an earlier call and succeeds in this one does not fail it. A test that expects a failure calls `Work` and reads the job with [`Queue.Get`](#pgjobsqueueget). Give the Queue a `bitetest.Clock` and `Advance` it to reach a delay or a back-off.
 
-### `pgjobs.NewWith`
+### `pg/jobs.NewWith`
 
 ```go
 func NewWith(db pg.DB, o Options) *Queue
@@ -790,7 +790,7 @@ func NewWith(db pg.DB, o Options) *Queue
 
 NewWith is [`New`](#pgjobsnew) with the knobs of [`Options`](#pgjobsoptions). It panics, naming the line that called it, when `db` is nil, Table is not a plain identifier of at most 40 bytes, a queue name is not a plain name or runs fewer than one job at once, a duration is negative, `PollEvery` is under 10ms, `Lease` is under a second, or an `Observer` is nil.
 
-### `pgjobs.Worker.Name`, `pgjobs.Worker.Check`, `pgjobs.Worker.Run`
+### `pg/jobs.Worker.Name`, `pg/jobs.Worker.Check`, `pg/jobs.Worker.Run`
 
 ```go
 func (w *Worker) Name() string
@@ -798,4 +798,4 @@ func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
-The methods that make a [`Worker`](#pgjobsworker) a Component. `Name` is how the log and the errors of the app call it (`pgjobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.
+The methods that make a [`Worker`](#pgjobsworker) a Component. `Name` is how the log and the errors of the app call it (`pg/jobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.

@@ -1,12 +1,12 @@
 # HTTP client
 
-**How an application calls another service: a module over `net/http` whose every failure says whether the request was sent, with retries that are opt-in, bounded and never a blind repeat of a write.**
+**How an application calls another service: a package over `net/http` whose every failure says whether the request was sent, with retries that are opt-in, bounded and never a blind repeat of a write.**
 
 **Guide:** [Calling other services](../guide/http-client.md) · **Reference:** [`httpclient`](../reference/httpclient.md)
 
 ## Overview
 
-bites' server side is built so that a mistake is refused before the first request and a failure says what failed. The client side has the same problem in the other direction: a call that fails leaves the application not knowing whether the other service did the work. `modules/httpclient` answers that one question first, and builds the rest (retries, back-off, limits) on the answer.
+bites' server side is built so that a mistake is refused before the first request and a failure says what failed. The client side has the same problem in the other direction: a call that fails leaves the application not knowing whether the other service did the work. `bites/httpclient` answers that one question first, and builds the rest (retries, back-off, limits) on the answer.
 
 ```text
 Do(req)
@@ -23,7 +23,7 @@ Do(req)
     idempotent -> let it, and log it      not idempotent -> cancel and close before the flush, Sent true
 ```
 
-It is a module because it needs `net/http` and the core never imports it, and it depends on the core only for the logger, the trace and the clock.
+It is a package of its own because it needs `net/http` and the `bites` package never imports it, and it imports the core only for the logger, the trace and the clock.
 
 ## Rules
 
@@ -41,9 +41,9 @@ It is a module because it needs `net/http` and the core never imports it, and it
 
 | ADR | What it decides |
 |---|---|
-| [0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md) | `modules/httpclient`: `Sent` on every error, opt-in bounded retries, the idempotent set, the statuses, the limits, the log, the trace, the `httpclienttest` double, and what was left out |
+| [0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md) | `bites/httpclient`: `Sent` on every error, opt-in bounded retries, the idempotent set, the statuses, the limits, the log, the trace, the `httpclienttest` double, and what was left out |
 | [0090](../adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md) | the `Idempotency-Key` header the client treats as making a write repeatable, as the server side answers a repeat with the first answer |
-| [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why it is a module with its own `go.mod` |
+| [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why it is a package of the core module |
 
 ## Open questions
 

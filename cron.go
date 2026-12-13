@@ -67,7 +67,7 @@ func ScheduledAt(ctx context.Context) time.Time {
 // was run: the next is the first one after the last that ran.
 //
 // The job runs on every instance of the application that registers it: a schedule that must run
-// once across instances is a pgjobs Kind.Cron, which enqueues one job for each time (ADR 0092).
+// once across instances is a pg/jobs Kind.Cron, which enqueues one job for each time (ADR 0092).
 // An error from fn is logged at Warn, a panic is recovered and logged at Error with its stack, and the schedule goes on.
 // fn's ctx is the Task's life, with ScheduledAt; the app's stop cancels it and waits for a run in
 // progress, bounded by the grace.

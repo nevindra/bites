@@ -1,4 +1,4 @@
-# A pause of a pgjobs queue
+# A pause of a pg/jobs queue
 
 **QueuePause.tla models a `Queue.Pause` of a queue racing the claim statements of every instance, under READ COMMITTED, so that once the Pause has committed (through the pool when it returns, through the caller's transaction when that commits) no claim of the queue commits a job ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
@@ -8,13 +8,13 @@ Verified against the working-tree change of 2026-12-06 that adds `Queue.PauseOf`
 
 Verified against the working-tree change of 2026-12-06 that reads job times on the database. `Queue.Pause` and `Queue.Resume` now take a `Querier`, the pool or the caller's transaction, and `Pause` reports whether the queue was paused already, keeping that pause's time and reason (`queries.pause` is `ON CONFLICT ... DO UPDATE ... WHERE paused_at IS NULL RETURNING true`, which still locks the conflicting row). The model gained `PauseRollback`, and its promise is read from the Pause's commit rather than its return: through a transaction, Pause returns while its statement holds the row, the claims wait from then until the transaction ends, and none commits a job once it has committed. The configuration has 147 distinct states (122 before).
 
-Read again for the readable API: `pgjobs.New(db)` and `NewWith(db, Options)` take the `pg.DB` that `Options.DB` was, the Queue keeps it as `c.db`, and the Worker is a Component whose `Run` does what the Service's `Start` and `Stop` did; the statements, their order and the claim, the fence, the record and the rescue are the same, so the model is unchanged.
+Read again for the readable API: `pg/jobs.New(db)` and `NewWith(db, Options)` take the `pg.DB` that `Options.DB` was, the Queue keeps it as `c.db`, and the Worker is a Component whose `Run` does what the Service's `Start` and `Stop` did; the statements, their order and the claim, the fence, the record and the rescue are the same, so the model is unchanged.
 
 The queue type was renamed from Client to Queue (and its Service to Worker); `Pause`, `queries.pause`, `Queue.claim` and version 2 of the migrations did not change.
 
 Read again after `Options.Pool` became `Options.DB`, a field renamed and typed as an interface: `claim` and `Pause` run the same statements in the same order, so the model is unchanged.
 
-Sources: `modules/pgjobs/pgjobs.go` (buildQueries), `modules/pgjobs/service.go` (Queue.claim), `modules/pgjobs/admin.go` (Queue.Pause, Queue.pauseOf)
+Sources: `modules/pg/jobs/jobs.go` (buildQueries), `modules/pg/jobs/service.go` (Queue.claim), `modules/pg/jobs/admin.go` (Queue.Pause, Queue.pauseOf)
 
 ## What it models
 
@@ -39,7 +39,7 @@ The jobs themselves (a claim that may take a job is the worst case), `Resume`, s
 
 ## Conformance
 
-The steps happen inside SQL statements, where a test cannot stop the code, so each planted run is played with a transaction the test holds open: the Pause's own statements (`queries.pauseOf`, `queries.pause`) uncommitted while `Queue.Work` claims beside it. `TestAClaimThatMeetsAPauseInFlightWaitsForItAndClaimsNothing` plays the run of `ClaimLocksQueue` and `TestAClaimOfAQueueWhoseRowAPauseIsMakingWaitsForThePause` that of `EnsureRows`, in `modules/pgjobs/pause_internal_test.go`; each asserts that the claim waits for the Pause and claims nothing once it commits. Each plant's mutation in `mutations.json` makes its test fail.
+The steps happen inside SQL statements, where a test cannot stop the code, so each planted run is played with a transaction the test holds open: the Pause's own statements (`queries.pauseOf`, `queries.pause`) uncommitted while `Queue.Work` claims beside it. `TestAClaimThatMeetsAPauseInFlightWaitsForItAndClaimsNothing` plays the run of `ClaimLocksQueue` and `TestAClaimOfAQueueWhoseRowAPauseIsMakingWaitsForThePause` that of `EnsureRows`, in `modules/pg/jobs/pause_internal_test.go`; each asserts that the claim waits for the Pause and claims nothing once it commits. Each plant's mutation in `mutations.json` makes its test fail.
 
 ## How to run it
 

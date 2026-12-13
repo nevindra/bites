@@ -1,13 +1,13 @@
 # Storing files
 
-**Keep uploaded files with the `storage` module: one interface over a directory, an S3-compatible store and a memory disk, with safe keys, a default size limit, ranged serving and temporary URLs.**
+**Keep uploaded files with the `storage` package: one interface over a directory, an S3-compatible store and a memory disk, with safe keys, a default size limit, ranged serving and temporary URLs.**
 
 **Reference:** [`storage`](../reference/storage.md) · **Design:** [File storage](../design/storage.md)
 
 A file a user uploads has to live somewhere that is not the process: a directory in development, S3 or R2 in production, memory in a test. `storage.Store` is that place. Your handlers hold it as a field, so the same handler runs on all three.
 
 ```sh
-go get github.com/nevindra/bites/modules/storage
+go get github.com/nevindra/bites/storage
 ```
 
 ## Choosing a disk

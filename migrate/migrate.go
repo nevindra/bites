@@ -2,9 +2,9 @@
 // (ADR 0098): a Set of numbered Migrations that a module or an application gives, read from SQL
 // files with FS, and the table a runner records them in. A Set is a Component: give it to
 // app.Manage and the app's Migrator, the pg.Pool, applies it at start, in the order given and
-// before any Check. The runner is a module, since it needs a driver: modules/pgmigrate runs Sets
-// on Postgres, and a tool that is not an app calls pgmigrate.Run itself. The modules that keep
-// tables (pgjobs, pgsession, pgratelimit) bring their Set from a Migrations method and refuse to
+// before any Check. The runner is a module, since it needs a driver: modules/pg/migrate runs Sets
+// on Postgres, and a tool that is not an app calls pg/migrate.Run itself. The modules that keep
+// tables (pg/jobs, pg/session, pg/ratelimit) bring their Set from a Migrations method and refuse to
 // start on tables behind it, with the error of Set.Behind.
 //
 // A migration only goes forward: there is no down migration, and a migration that was applied
@@ -97,7 +97,7 @@ func (s Set) Behind(at int) error {
 	if at >= s.Version() {
 		return nil
 	}
-	return fmt.Errorf("the tables of set %q are at version %d and this code needs version %d: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions %d to %d when the app starts (on Postgres, a tool runs pgmigrate.Run with it)", s.Name, at, s.Version(), at+1, s.Version())
+	return fmt.Errorf("the tables of set %q are at version %d and this code needs version %d: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions %d to %d when the app starts (on Postgres, a tool runs pg/migrate.Run with it)", s.Name, at, s.Version(), at+1, s.Version())
 }
 
 var fileRe = regexp.MustCompile(`^(\d+)_[a-z0-9_]+\.sql$`)

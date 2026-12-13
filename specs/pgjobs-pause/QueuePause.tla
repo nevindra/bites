@@ -1,5 +1,5 @@
 ---- MODULE QueuePause ----
-\* A Pause of a pgjobs queue against the claims of every instance (ADR 0095, "A queue is paused and
+\* A Pause of a pg/jobs queue against the claims of every instance (ADR 0095, "A queue is paused and
 \* resumed"). A claim is one statement under READ COMMITTED: it reads the queue's row in the snapshot
 \* taken when it starts, and its FOR SHARE then waits for a Pause that holds the row and reads the
 \* row's newest version. Each claimer makes the queue's row before its first claim. Pause runs

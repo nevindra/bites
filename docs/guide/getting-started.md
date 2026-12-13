@@ -201,10 +201,10 @@ func TestGettingANote(t *testing.T) {
 
 ## Modules
 
-Optional features live in modules under `modules/`. Until the first tag, fetch a module and the core at the same commit:
+A feature with no third-party dependency is a package of the core module: `go get github.com/nevindra/bites` brings `cache`, `jwt`, `httpclient`, `storage` and `docsui`. A feature with one is in a module under `modules/`, one for each dependency: `modules/pg` holds `pg/jobs`, `pg/session` and the other Postgres packages. Until the first tag, fetch a module and the core at the same commit:
 
 ```sh
-go get github.com/nevindra/bites/modules/pgjobs@<commit>
+go get github.com/nevindra/bites/modules/pg@<commit>
 go get github.com/nevindra/bites@<commit>
 ```
 

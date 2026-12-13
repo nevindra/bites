@@ -304,10 +304,10 @@ A Provider that is the only way in answers it as a 401 anyway.
 
 ### Verifying a JWT
 
-The core parses no token. The [`jwt` module](../reference/jwt.md) is a verifier whose `Verify` method your Provider of the user calls with the token:
+The core parses no token. The [`jwt` package](../reference/jwt.md) is a verifier whose `Verify` method your Provider of the user calls with the token:
 
 ```go
-import "github.com/nevindra/bites/modules/jwt"
+import "github.com/nevindra/bites/jwt"
 
 type Claims struct {
 	Subject string     `json:"sub"`
@@ -327,14 +327,14 @@ app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Claims, error
 - **The key decides the algorithm.** A key is made with `jwt.HS256`, `jwt.RS256` or `jwt.ES256`. A token whose header names another algorithm, `none` included, is refused before its signature is read.
 - **Keys rotate by `kid`.** `jwt.Keys(old, new)` holds a fixed set, and a token must name its key when there are several. `jwt.JWKS` fetches your identity provider's set on the first token, again after an hour, and when a token names a key it lacks, at most once a minute whatever clients send.
 - **The claims.** `exp` is required. `exp`, `nbf` and `iat` are checked on the app's clock with 30 seconds of leeway (`Leeway`). `aud` is always checked: `Audiences` is required, and the token's `aud` must hold one of them. `iss` is checked when `Issuers` is not empty: give it whenever the key set is shared with other services. A key private to your app may set `AnyAudience: true` instead of `Audiences`. The payload is then decoded into your type.
-- **Scopes.** Give the claim the type `jwt.Scopes` and a Policy asks `c.Scope.Has("orders:write")`, whether the provider sends `scope` as a string or `scp` as an array. Roles in a nested object (Keycloak's `realm_access.roles`) are a field of your own type. The module verifies tokens and does not issue them. A browser's sign-in is a session.
+- **Scopes.** Give the claim the type `jwt.Scopes` and a Policy asks `c.Scope.Has("orders:write")`, whether the provider sends `scope` as a string or `scp` as an array. Roles in a nested object (Keycloak's `realm_access.roles`) are a field of your own type. The package verifies tokens and does not issue them. A browser's sign-in is a session.
 - **The answers.** A bad, expired or foreign token is a 401 with `error="invalid_token"`. Its detail says which check failed (`the token has expired`, `the signature is not valid`, `the issuer is not the expected one`), and never the token or what was expected. A key set endpoint that is down is a 500, logged, and clients keep their tokens. Return the error `Verify` gave, as in the snippet: it already is the 401.
 - **No token.** A request with no Bearer header is the framework's own 401 and never reaches your Provider. For a token you read from somewhere else (a cookie) and find empty, `v.Verify(ctx, "")` is `jwt.ErrNoToken`. That is an absent credential that `AnyOf` passes to the next policy. A token that is there and not good stops at once.
-- **The client for the key set** is any [`httpclient.Doer`](../reference/httpclient.md#httpclientdoer). `JWKSOptions{Client: c}` takes the `httpclient` module's `*Client` (retries of a fetch that was not sent, a cap on the document, the trace) or an `*http.Client`.
+- **The client for the key set** is any [`httpclient.Doer`](../reference/httpclient.md#httpclientdoer). `JWKSOptions{Client: c}` takes an `httpclient` `*Client` (retries of a fetch that was not sent, a cap on the document, the trace) or an `*http.Client`.
 
-The `jwt` module uses the standard library's crypto and, for `JWKS`, `net/http`. It requires the `httpclient` module for the `Doer` its key-set client is, and `go get` brings it.
+The `jwt` package uses the standard library's crypto and, for `JWKS`, `net/http`. It imports `httpclient` for the `Doer` its key-set client is.
 
-Add it with `go get github.com/nevindra/bites/modules/jwt`. Until the first release tags the modules, do it from inside the repository. See [the API documentation UI](./api-docs-ui.md) for the same caveat.
+It is part of the core module, so `go get github.com/nevindra/bites` brings it.
 
 ### The code of a 401
 
@@ -390,7 +390,7 @@ The [`password` module](../reference/password.md) hashes with argon2id and check
 The Input bounds the field with a type of yours. A password too long for the module is a 400 naming the field and never reaches it:
 
 ```go
-import "github.com/nevindra/bites/modules/password"
+import "github.com/nevindra/bites/modules/auth/password"
 
 var passwords password.Hasher // one for the program: it holds the bound on memory
 
@@ -505,7 +505,7 @@ func (a *Auth) LogIn(ctx context.Context, in struct {
 - **`PerClient` is keyed on email and address.** A guesser is stopped at its own address, so it cannot lock the owner out from another. An IPv6 address counts as its `/64`. Its limit is **5 tries a minute** here.
 - **`PerEmail` is the looser cap behind it**, keyed on the email alone: **50 tries a minute** here. It bounds guesses spread over many addresses. Every attempt counts against it, the owner's too, so a botnet that spends the 50 still locks the owner out until the minute ends.
 - **A guesser is also slowed by address across accounts.** Put a `limit.Rate` keyed by the client address on the route as well, as [Limiting requests](#limiting-requests) shows.
-- **Give both a shared store** (`pgratelimit` or `redisratelimit`) when the application runs more than one instance, or each instance counts its own.
+- **Give both a shared store** (`pg/ratelimit` or `redis/ratelimit`) when the application runs more than one instance, or each instance counts its own.
 - **A store that fails is a 500, not an open door.** When the limit's store cannot be reached the sign-in is refused.
 - **A stored hash that cannot be read is a 500 that names the cause**, not a wrong password. A damaged row is for the application to see.
 - **A failure to store a stronger hash is a logged warning and the sign-in succeeds**, since the password was right. The hash is tried again at the next sign-in.
@@ -600,11 +600,11 @@ One store serves every limiter. Each `limit.Rate` gives the store its `Name` wit
 
 Two limiters of one `Name` that the app is given are refused at Registration, naming both places. A limiter used only through `Allow` runs inside a handler, which Registration cannot see, so give it a `Name` no other limiter has.
 
-With Postgres, use the module [`pgratelimit`](../reference/pgratelimit.md). It is one table, one statement and one round trip for each limited request, with the key kept only as a hash.
+With Postgres, use the module [`pg/ratelimit`](../reference/pgratelimit.md). It is one table, one statement and one round trip for each limited request, with the key kept only as a hash.
 
 ```go
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
-store := pgratelimit.New(db)
+store := ratelimit.New(db)
 app.Manage(db, store) // the pool makes the table at start; the store deletes the rows of buckets that have been full for a while
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store, OnStoreError: limit.FailClosed})
@@ -617,13 +617,13 @@ The store is a Component that brings its own table. `app.Manage(db, store)` has 
 - The table is `UNLOGGED`, so a crash or failover of Postgres resets every limit once.
 - `OnStoreError` is required with a `Store`: `limit.FailClosed` answers every request the limit covers with a 500 while the database is down, `limit.FailOpen` lets them through and logs a Warn on each. Pick `FailClosed` for a sign-in limit and `FailOpen` for one that only smooths load.
 
-With Redis or Valkey, use the module [`redisratelimit`](../reference/redisratelimit.md). It takes the application's `redis.UniversalClient` and needs no table and no sweep, because Redis deletes a bucket when its TTL ends. A limit is one Lua script and one round trip, with the key kept only as a hash. One store serves every limiter as above.
+With Redis or Valkey, use the module [`redis/ratelimit`](../reference/redisratelimit.md). It takes the application's `redis.UniversalClient` and needs no table and no sweep, because Redis deletes a bucket when its TTL ends. A limit is one Lua script and one round trip, with the key kept only as a hash. One store serves every limiter as above.
 
 Give it to `app.Manage`, and an unreachable Redis stops the start instead of failing the first limited request.
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-store := redisratelimit.New(client)
+store := ratelimit.New(client)
 app.Manage(store) // optional: a Redis that does not answer PING stops the start
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 ```
@@ -741,22 +741,22 @@ Do not end all and save again: between the two the browser's id is gone and its 
 
 ### Session stores
 
-With Postgres, the store is the module [`pgsession`](../reference/pgsession.md). It is an `OwnerSessionStore` over the application's `*pg.Pool` that keeps only the SHA-256 of each id. It is a Component: `app.Manage(db, store)` has the pool make its table at start and the store delete expired rows while the app serves.
+With Postgres, the store is the module [`pg/session`](../reference/pgsession.md). It is an `OwnerSessionStore` over the application's `*pg.Pool` that keeps only the SHA-256 of each id. It is a Component: `app.Manage(db, store)` has the pool make its table at start and the store delete expired rows while the app serves.
 
 ```go
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
-store := pgsession.New(db)
+store := session.New(db)
 app.Manage(db, store)
 bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 ```
 
-With Redis or Valkey, the store is the module [`redissession`](../reference/redissession.md). It is an `OwnerSessionStore` over the application's `redis.UniversalClient` that keeps only the SHA-256 of each id and of each owner. It gives each session a TTL, so Redis deletes it when it ends and nothing is created or swept.
+With Redis or Valkey, the store is the module [`redis/session`](../reference/redissession.md). It is an `OwnerSessionStore` over the application's `redis.UniversalClient` that keeps only the SHA-256 of each id and of each owner. It gives each session a TTL, so Redis deletes it when it ends and nothing is created or swept.
 
 `app.Manage(store)` is optional. It makes a Redis that does not answer stop the start.
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-store := redissession.New(client)
+store := session.New(client)
 app.Manage(store)
 bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 ```
@@ -809,7 +809,7 @@ bites.NewSessions[Cart](app, bites.SessionOptions{
 - A refresh that fails is logged at Warn and the request goes on.
 - `NewSessions` refuses a value that is negative or not under `MaxAge`. Zero (the default) never refreshes.
 - A `Set` from a session loaded from a store is kept only if its id still exists. A `RevokeOwner` that ran first makes the `Set` a 401, so it cannot bring the session back. Keep the `User` Provider refusing a disabled user on every request anyway.
-- A store that implements [`RenewSessionStore`](../reference/security.md#renewsessionstore) checks the old id in the save itself: a `Set` is then two store calls, not three. `pgsession`, `redissession` and `sqlitesession` implement it.
+- A store that implements [`RenewSessionStore`](../reference/security.md#renewsessionstore) checks the old id in the save itself: a `Set` is then two store calls, not three. `pg/session`, `redis/session` and `sqlite/session` implement it.
 
 Set `MaxLifetime` to end a sliding session at a fixed time after sign-in:
 

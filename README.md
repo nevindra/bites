@@ -96,23 +96,23 @@ GET /users/{id}: the pattern has {id}, but GetUser has no field tagged path:"id"
 |---|---|---|
 | Typed routes, and errors that name the field | [handlers](docs/guide/handlers.md), [errors](docs/guide/errors.md) | core |
 | Validation as tags on the field | [validation](docs/guide/validation.md) | core |
-| OpenAPI 3.1, a TypeScript client, a docs page | [openapi](docs/guide/openapi.md), [docs page](docs/guide/api-docs-ui.md) | core, `cmd/bites`, `modules/docsui` |
+| OpenAPI 3.1, a TypeScript client, a docs page | [openapi](docs/guide/openapi.md), [docs page](docs/guide/api-docs-ui.md) | core, `cmd/bites`, `docsui` |
 | Who may call a route, denied by default | [policies](docs/guide/policies.md) | core |
 | Middleware, and Providers checked at Registration | [middleware](docs/guide/middleware.md), [providers](docs/guide/providers.md) | core |
 | JSON and XML bodies, forms, uploads | [requests](docs/guide/requests.md), [forms and uploads](docs/guide/forms-and-uploads.md) | core |
 | Files, static serving, ETags and Range | [files](docs/guide/files.md), [conditional requests](docs/guide/conditional-requests.md) | core |
 | Compressed answers | [responses](docs/guide/responses.md#compressing-responses) | core (gzip), `modules/zstd`, `modules/brotli` |
-| WebSockets, streams, server-sent events, Topics across instances | [websockets](docs/guide/websockets.md), [streaming](docs/guide/streaming.md) | core, `modules/pgnotify`, `modules/redisbroker`, `modules/natsbroker` |
-| Limits on by default, rate limits, a concurrency limiter, timeouts | [limits](docs/guide/limits.md) | core, `modules/pgratelimit`, `modules/redisratelimit` |
-| Idempotent writes: sent twice, done once | [idempotency](docs/guide/idempotency.md) | core, `modules/pgidempotency`, `modules/redisidempotency` |
+| WebSockets, streams, server-sent events, Topics across instances | [websockets](docs/guide/websockets.md), [streaming](docs/guide/streaming.md) | core, `modules/pg/notify`, `modules/redis/broker`, `modules/natsbroker` |
+| Limits on by default, rate limits, a concurrency limiter, timeouts | [limits](docs/guide/limits.md) | core, `modules/pg/ratelimit`, `modules/redis/ratelimit` |
+| Idempotent writes: sent twice, done once | [idempotency](docs/guide/idempotency.md) | core, `modules/pg/idempotency`, `modules/redis/idempotency` |
 | SQL written by hand, checked before the first request | [database](docs/guide/database.md), [SQLite](docs/guide/sqlite.md) | `modules/pg`, `modules/sqlite` |
-| Migrations applied once for every instance | [migrations](docs/guide/migrations.md) | `migrate`, `modules/pgmigrate` |
-| Background jobs that commit with your data, cron schedules | [background jobs](docs/guide/background-jobs.md) | core, `modules/pgjobs`, `modules/sqlitejobs` |
-| Cache and locks shared by every instance | [caching](docs/guide/caching.md) | `modules/cache`, `modules/pgcache`, `modules/rediscache` |
-| File storage with links that sign themselves and expire | [storage](docs/guide/storage.md) | `modules/storage` |
-| Sign-in, sessions, argon2id, JWT, signed URLs | [security](docs/guide/security.md) | core, `modules/auth`, `modules/password`, `modules/jwt`, `modules/pgsession`, `modules/redissession`, `modules/sqlitesession` |
+| Migrations applied once for every instance | [migrations](docs/guide/migrations.md) | `migrate`, `modules/pg/migrate` |
+| Background jobs that commit with your data, cron schedules | [background jobs](docs/guide/background-jobs.md) | core, `modules/pg/jobs`, `modules/sqlite/jobs` |
+| Cache and locks shared by every instance | [caching](docs/guide/caching.md) | `cache`, `modules/pg/cache`, `modules/redis/cache` |
+| File storage with links that sign themselves and expire | [storage](docs/guide/storage.md) | `storage` |
+| Sign-in, sessions, argon2id, JWT, signed URLs | [security](docs/guide/security.md) | core, `modules/auth`, `modules/auth/password`, `jwt`, `modules/pg/session`, `modules/redis/session`, `modules/sqlite/session` |
 | Typed settings from flags, environment and files | [configuration](docs/guide/configuration.md) | `modules/config` |
-| Outbound HTTP that says whether a request was sent | [HTTP client](docs/guide/http-client.md) | `modules/httpclient` |
+| Outbound HTTP that says whether a request was sent | [HTTP client](docs/guide/http-client.md) | `httpclient` |
 | gRPC services beside the routes, under the same policies | [gRPC](docs/guide/grpc.md) | `modules/grpcbites` |
 | Access log, metrics, traces, health and readiness | [observability](docs/guide/observability.md) | core, `modules/otel`, `modules/otelpg` |
 | A `net/http` handler mounted, or the app served as one | [mounting net/http](docs/guide/mounting-net-http.md) | `stdhttp` |
@@ -153,7 +153,7 @@ Four, in the order they win when they pull apart ([ADR 0077](docs/adr/0077-four-
 
 1. **AI agent first, human second.** One way to do each thing, a signature that is the whole contract, a doc comment on every exported name, and refusals that say what to change. What an agent gets right on the first try, a person does too.
 2. **Safe to use and to debug.** Nothing happens in silence: what the framework does that the code did not say, it says in the refusal, the problem+json, the log or the span.
-3. **Covers a lot.** What applications commonly need goes into the core or into a module under `modules/`, so an application is built fast without a second framework beside it.
+3. **Covers a lot.** What applications commonly need goes into the core module or, when it has a third-party dependency, into a module under `modules/`, so an application is built fast without a second framework beside it.
 4. **Fast and low memory, without chasing the last percent.** The budgets are held by tests and never rise unstated; a workload that needs the limit is nilo's, in Zig.
 
 ## Documentation

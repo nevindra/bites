@@ -23,7 +23,7 @@ A design page is where a reader starts and an ADR is where the evidence is. Ever
 | [OpenAPI](openapi.md) | the API document, built at Registration and served as fixed bytes, its prose generated from comments, its documentation UI | 0020, 0071, 0072, 0076 |
 | [Testing](testing.md) | in-memory connections, a manual clock and a WebSocket client, a snapshot of the API document | 0027, 0074, 0075, 0086 |
 | [HTTP client](http-client.md) | outbound calls whose every failure says whether the request was sent, opt-in bounded retries, idempotent requests, limits and the log | 0097, 0090, 0070 |
-| [Migrations](migrations.md) | numbered Sets the core describes, the `pgmigrate` runner, the record and its checksums, the modules' Sets and their check at start | 0098, 0095, 0082, 0085, 0070 |
+| [Migrations](migrations.md) | numbered Sets the core describes, the `pg/migrate` runner, the record and its checksums, the modules' Sets and their check at start | 0098, 0095, 0082, 0085, 0070 |
 | [File storage](storage.md) | one interface over a directory, an S3-compatible store and memory, the key rules, the limits, temporary URLs for download and direct upload | 0106, 0064, 0044, 0101, 0070 |
 | [Database](database.md) | handlers' statements declared at package level and checked against the database, rows read by name, writes from the struct, transactions, constraint and contention errors, keyset and offset pages, the pool | 0099, 0014, 0098, 0049, 0088, 0070, 0109, 0115, 0122 |
 | [New applications](new-application.md) | `bites new`: the skeleton an application owns, held to building and passing its own tests, `AGENTS.md` and the skills, and sign-in written by `-auth` | 0103, 0104 |

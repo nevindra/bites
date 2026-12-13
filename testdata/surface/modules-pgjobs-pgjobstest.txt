@@ -1,5 +1,0 @@
-field Entry.Args A
-field Entry.Record pgjobs.Record
-func Enqueued[A any](t testing.TB, c *pgjobs.Queue, k *pgjobs.Kind[A]) []Entry[A]
-func RunDue(t testing.TB, c *pgjobs.Queue) int
-type Entry[A any] struct

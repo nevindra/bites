@@ -6,7 +6,7 @@
 
 ## Overview
 
-A file has to live outside the process, and where depends on the machine: a directory in development, S3 or R2 in production, memory in a test. `modules/storage` is the interface the handlers hold and three disks that keep the same promises, so what a test shows is what production does. It is a module because the S3 disk needs `net/http` and the core never imports it ([ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md)); it depends on the core only for `bites.File`, the signed URL and the clock.
+A file has to live outside the process, and where depends on the machine: a directory in development, S3 or R2 in production, memory in a test. `bites/storage` is the interface the handlers hold and three disks that keep the same promises, so what a test shows is what production does. It is a module because the S3 disk needs `net/http` and the core never imports it ([ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md)); it depends on the core only for `bites.File`, the signed URL and the clock.
 
 ```text
 upload   route(MaxBody) -> BodyReader -> Store.Put(ctx, key, body, PutOptions{Size, ContentType, ...})
@@ -38,11 +38,11 @@ direct   Presigner.PresignGet / PresignPut -> Signed{URL, Header, Expires}
 
 | ADR | What it decides |
 |---|---|
-| [0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md) | `modules/storage`: the interface, the key rules, the three disks, `PutFile`, Local as a Component, the S3 signer and why not an SDK, the size and the limits, the temporary URLs, the errors, and what was left out |
+| [0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md) | `bites/storage`: the interface, the key rules, the three disks, `PutFile`, Local as a Component, the S3 signer and why not an SDK, the size and the limits, the temporary URLs, the errors, and what was left out |
 | [0064](../adr/0064-a-file-answers-its-own-conditional-and-range-requests.md) | the `bites.File` the module returns, whose ranges and validators the core answers |
 | [0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md) | the `BodyReader` a handler passes to `Put` |
 | [0101](../adr/0101-a-signed-url-carries-an-expiry-and-a-signature-and-is-checked-before-the-input-is-decoded.md) | the signed URL Local's `GetLink` and `PutLink` are made of |
-| [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why it is a module with its own `go.mod` |
+| [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why it is a package of the core module |
 
 ## Open questions
 

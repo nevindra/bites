@@ -1,10 +1,10 @@
-# pgcache
+# pg/cache
 
 **The module that keeps a Cache in Postgres as a `cache.Store`: one row a key in an UNLOGGED table made by a `Migrations()` Set, one statement and one round trip for each change, atomic across every instance, with a `Run` that deletes expired rows.**
 
 **Guide:** [Caching and locks](../guide/caching.md) · **Design:** [Caching](../design/caching.md)
 
-`github.com/nevindra/bites/modules/pgcache` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that depends on `github.com/jackc/pgx/v5`, on [`modules/pg`](./pg.md) (the `pg.DB` the Store runs on) and on [`cache`](./cache.md). Its tests run when `BITES_PG_URL` names a Postgres (`postgres://postgres:pg@127.0.0.1:55433/postgres`) and are skipped, with a message naming it, otherwise. The decision is [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md). It passes [`cachetest.TestStore`](./cache.md#cachetestteststore) and [`cachetest.TestLock`](./cache.md#cachetesttestlock).
+`github.com/nevindra/bites/modules/pg/cache` is a package of the `modules/pg` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that depends on `github.com/jackc/pgx/v5`, on [`modules/pg`](./pg.md) (the `pg.DB` the Store runs on) and on [`cache`](./cache.md). Its tests run when `BITES_PG_URL` names a Postgres (`postgres://postgres:pg@127.0.0.1:55433/postgres`) and are skipped, with a message naming it, otherwise. The decision is [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md). It passes [`cachetest.TestStore`](./cache.md#cachetestteststore) and [`cachetest.TestLock`](./cache.md#cachetesttestlock).
 
 ```go
 pool := pg.Open(url, pg.Options{})
@@ -34,14 +34,14 @@ What to know before using it:
 - **Give `Manage` one Store for each table**: the sweep deletes the expired rows of every Cache in the table. Several Caches on one table keep apart by their `Prefix`.
 - **Keys are not hashed**: a dump of the table shows them. Never put an email or a secret in a key.
 
-### `pgcache.New`
+### `pg/cache.New`
 
 ```go
 func New(db pg.DB) *Store
 func NewWith(db pg.DB, o Options) *Store
 ```
 
-New returns a Store on `db` with the defaults of [`pgcache.Options`](#pgcacheoptions); NewWith takes the knobs. Neither connects anything nor creates anything: the table is made and checked at start, when the Store is given to `app.Manage` beside the pool. `db` is the application's `*pg.Pool`, or any [`pg.DB`](./pg.md#pgdb) (the transaction of `pgtest.Begin`, an observed pool); never closed by the Store (the app closes the pool after the Store's `Run` has returned). Both panic, `pgcache.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
+New returns a Store on `db` with the defaults of [`pg/cache.Options`](#pgcacheoptions); NewWith takes the knobs. Neither connects anything nor creates anything: the table is made and checked at start, when the Store is given to `app.Manage` beside the pool. `db` is the application's `*pg.Pool`, or any [`pg.DB`](./pg.md#pgdb) (the transaction of `pgtest.Begin`, an observed pool); never closed by the Store (the app closes the pool after the Store's `Run` has returned). Both panic, `pg/cache.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
 
 | Mistake | Message begins |
 |---|---|
@@ -49,7 +49,7 @@ New returns a Store on `db` with the defaults of [`pgcache.Options`](#pgcacheopt
 | `Table` is not a plain identifier of at most 50 bytes | `Table "<t>" is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most 50 bytes, or leave it empty for "bites_cache"` |
 | `SweepEvery` is negative | `SweepEvery is -1s, which is not a time: give a positive duration, or zero for 10m0s` |
 
-### `pgcache.Options`
+### `pg/cache.Options`
 
 ```go
 type Options struct {
@@ -61,7 +61,7 @@ type Options struct {
 
 `Table` is the table the entries are kept in, `bites_cache` when empty. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never read, so the sweep only frees space. `Log` receives each failed sweep and each sweep that deleted rows; nil means `slog.Default()`.
 
-### `pgcache.DefaultTable`
+### `pg/cache.DefaultTable`
 
 ```go
 const DefaultTable = "bites_cache"
@@ -69,7 +69,7 @@ const DefaultTable = "bites_cache"
 
 DefaultTable is the table used when `Options.Table` is empty.
 
-### `pgcache.DefaultSweepEvery`
+### `pg/cache.DefaultSweepEvery`
 
 ```go
 const DefaultSweepEvery = 10 * time.Minute
@@ -77,15 +77,15 @@ const DefaultSweepEvery = 10 * time.Minute
 
 DefaultSweepEvery is how often expired rows are deleted when `Options.SweepEvery` is zero.
 
-### `pgcache.Store`
+### `pg/cache.Store`
 
 ```go
 type Store struct { /* unexported */ }
 ```
 
-Store implements `cache.Store` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a table. A database error is returned wrapped, `pgcache: <operation>: <error>`. The methods are those of [`cache.Store`](./cache.md#cachestore): `Add` is one `INSERT ... ON CONFLICT DO UPDATE` that replaces only an expired row, `DeleteIf` a `DELETE` that names the value, and `Increment` one statement that restarts an expired counter and adds to a live one.
+Store implements `cache.Store` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a table. A database error is returned wrapped, `pg/cache: <operation>: <error>`. The methods are those of [`cache.Store`](./cache.md#cachestore): `Add` is one `INSERT ... ON CONFLICT DO UPDATE` that replaces only an expired row, `DeleteIf` a `DELETE` that names the value, and `Increment` one statement that restarts an expired counter and adds to a live one.
 
-### `pgcache.Store.Migrations`
+### `pg/cache.Store.Migrations`
 
 ```go
 func (s *Store) Migrations() migrate.Set
@@ -93,7 +93,7 @@ func (s *Store) Migrations() migrate.Set
 
 Migrations is the schema of the Store's table as a `migrate.Set` named `pgcache/<table>`: version 1 creates the table and its index, each statement with `IF NOT EXISTS`. The app applies it at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
-### `pgcache.Store.Name`
+### `pg/cache.Store.Name`
 
 ```go
 func (s *Store) Name() string
@@ -101,15 +101,15 @@ func (s *Store) Name() string
 
 Name is how the app's log and errors call the Store: `pgcache/<table>` (`pgcache/bites_cache` by default), so Stores on different tables are different Components.
 
-### `pgcache.Store.Check`
+### `pg/cache.Store.Check`
 
 ```go
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's start-up check, which the app runs after it has run the migrations: it reads the table's schema version once and refuses a table behind `Migrations` with `pgcache: the tables of set "pgcache/bites_cache" are at version 0 and this code needs version 1: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 1 to 1 when the app starts (on Postgres, a tool runs pgmigrate.Run with it)`.
+Check is the Store's start-up check, which the app runs after it has run the migrations: it reads the table's schema version once and refuses a table behind `Migrations` with `pg/cache: the tables of set "pgcache/bites_cache" are at version 0 and this code needs version 1: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 1 to 1 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`.
 
-### `pgcache.Store.Sweep`
+### `pg/cache.Store.Sweep`
 
 ```go
 func (s *Store) Sweep(ctx context.Context) (int, error)
@@ -117,15 +117,15 @@ func (s *Store) Sweep(ctx context.Context) (int, error)
 
 Sweep deletes the rows whose entry has ended, in batches of 1000, and returns how many. It is what `Run` does every `SweepEvery`. Several instances may sweep at once: a row being deleted by one is skipped by the others. It decides with `bites.Now(ctx)`.
 
-### `pgcache.Store.Run`
+### `pg/cache.Store.Run`
 
 ```go
 func (s *Store) Run(ctx context.Context) error
 ```
 
-Run deletes the expired rows every `SweepEvery` until `ctx` ends and returns nil once a sweep in progress has returned; the app calls it, on its own goroutine, when the Store is given to `Manage`. It sweeps first after one `SweepEvery`, on the app's clock (a `bitetest.Clock` moves it); a failed sweep is logged and tried again at the next tick. A sweep deletes the expired rows of every Cache in the table, so give `Manage` one Store for a table; a second `Run` while one goes on returns `pgcache: the Store is already running: give Manage one Store for a table, not two, and not the same Store twice`.
+Run deletes the expired rows every `SweepEvery` until `ctx` ends and returns nil once a sweep in progress has returned; the app calls it, on its own goroutine, when the Store is given to `Manage`. It sweeps first after one `SweepEvery`, on the app's clock (a `bitetest.Clock` moves it); a failed sweep is logged and tried again at the next tick. A sweep deletes the expired rows of every Cache in the table, so give `Manage` one Store for a table; a second `Run` while one goes on returns `pg/cache: the Store is already running: give Manage one Store for a table, not two, and not the same Store twice`.
 
-### `pgcache.Store.Get`, `pgcache.Store.Set`, `pgcache.Store.Add`, `pgcache.Store.Delete`, `pgcache.Store.DeleteIf`, `pgcache.Store.ExtendIf`, `pgcache.Store.Increment`
+### `pg/cache.Store.Get`, `pg/cache.Store.Set`, `pg/cache.Store.Add`, `pg/cache.Store.Delete`, `pg/cache.Store.DeleteIf`, `pg/cache.Store.ExtendIf`, `pg/cache.Store.Increment`
 
 ```go
 func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error)
@@ -139,7 +139,7 @@ func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time
 
 The seven methods of [`cache.Store`](./cache.md#cachestore) on a table, with the behaviour the Store documents, each one statement: `Add` is an `INSERT ... ON CONFLICT` whose conflicting row's lock decides who wins, `Increment` one `INSERT ... ON CONFLICT` that restarts an expired counter and adds to a live one, and `DeleteIf` and `ExtendIf` name the value and `expires > now`. Time is the app's clock (`bites.Now(ctx)`), never the database's.
 
-### `pgcache.NewWith`
+### `pg/cache.NewWith`
 
 ```go
 func NewWith(db pg.DB, o Options) *Store

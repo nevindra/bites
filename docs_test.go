@@ -441,7 +441,7 @@ func referenceHeadings(t *testing.T) (map[string]string, []string) {
 
 func TestEveryExportedNameHasItsReferenceHeading(t *testing.T) {
 	where, _ := referenceHeadings(t)
-	for _, pkg := range []struct{ dir, prefix string }{{".", ""}, {"bitetest", "bitetest."}, {"stdhttp", "stdhttp."}, {"migrate", "migrate."}, {"idempotency", "idempotency."}, {"limit", "limit."}, {"realtime", "realtime."}} {
+	for _, pkg := range []struct{ dir, prefix string }{{".", ""}, {"bitetest", "bitetest."}, {"stdhttp", "stdhttp."}, {"migrate", "migrate."}, {"idempotency", "idempotency."}, {"limit", "limit."}, {"realtime", "realtime."}, {"cache", "cache."}, {"cache/cachetest", "cachetest."}, {"docsui", "docsui."}, {"httpclient", "httpclient."}, {"httpclient/httpclienttest", "httpclienttest."}, {"jwt", "jwt."}, {"jwt/jwttest", "jwttest."}, {"storage", "storage."}, {"storage/storagetest", "storagetest."}} {
 		for _, name := range exported(t, pkg.dir) {
 			if where[pkg.prefix+name] == "" {
 				t.Errorf("no heading \"### `%s`\" in docs/reference for the exported %s%s", pkg.prefix+name, pkg.prefix, name)
@@ -451,7 +451,10 @@ func TestEveryExportedNameHasItsReferenceHeading(t *testing.T) {
 }
 
 // Every package of every module under modules/ is held the same way, its headings named after the
-// package ("cache.Cache.Forget", "pg.Pool.Exec", "pgtest.Open").
+// package ("pg.Pool.Exec", "pgtest.Open", "password.Hasher"). A package under modules/pg,
+// modules/redis or modules/sqlite shares its name with a package of another backend or of the core
+// (session, cache, jobs), so its headings carry its path under modules/ ("pg/session.Store"); the
+// test packages, whose names already say the backend, keep their names.
 func TestEveryExportedNameOfEveryModuleHasItsReferenceHeading(t *testing.T) {
 	where, _ := referenceHeadings(t)
 	n := 0
@@ -464,9 +467,14 @@ func TestEveryExportedNameOfEveryModuleHasItsReferenceHeading(t *testing.T) {
 			t.Fatal(err)
 		}
 		n++
+		prefix := p.Name
+		family, rest, nested := strings.Cut(strings.TrimPrefix(dir, "modules/"), "/")
+		if nested && rest != "" && family != "auth" && !strings.HasPrefix(p.Name, family) {
+			prefix = family + "/" + rest
+		}
 		for _, name := range exported(t, dir) {
-			if where[p.Name+"."+name] == "" {
-				t.Errorf("no heading \"### `%s.%s`\" in docs/reference for the exported %s.%s of %s", p.Name, name, p.Name, name, dir)
+			if where[prefix+"."+name] == "" {
+				t.Errorf("no heading \"### `%s.%s`\" in docs/reference for the exported %s.%s of %s", prefix, name, p.Name, name, dir)
 			}
 		}
 	}

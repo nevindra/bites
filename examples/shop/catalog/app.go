@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/docsui"
+	"github.com/nevindra/bites/jwt"
 	"github.com/nevindra/bites/limit"
-	"github.com/nevindra/bites/modules/docsui"
-	"github.com/nevindra/bites/modules/jwt"
 )
 
 // Settings is what the catalog reads from its environment, once, in main.

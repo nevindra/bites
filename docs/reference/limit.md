@@ -137,7 +137,7 @@ type Store interface {
 }
 ```
 
-`Reset` forgets the bucket of `key` for `limiter`, so the key's next `Take` finds a full one; a key with no bucket is not an error and no other key or limiter is touched. Store keeps buckets outside the process, so several instances share them; one store serves every limiter, each under its `Take.Limiter`. `Take` spends `t.Cost` requests of the bucket of `t.Key` at `bites.Now(ctx)`, atomically for a limiter and a key. Its error is the answer (a 500): the limiter fails closed, and a store that should fail open returns `Allowed` and swallows its error. The key `Serve` gives is the address as text, or its `/64` prefix for IPv6. [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore) holds a store to this contract; [`pgratelimit`](./pgratelimit.md) and [`redisratelimit`](./redisratelimit.md) are the first-party ones.
+`Reset` forgets the bucket of `key` for `limiter`, so the key's next `Take` finds a full one; a key with no bucket is not an error and no other key or limiter is touched. Store keeps buckets outside the process, so several instances share them; one store serves every limiter, each under its `Take.Limiter`. `Take` spends `t.Cost` requests of the bucket of `t.Key` at `bites.Now(ctx)`, atomically for a limiter and a key. Its error is the answer (a 500): the limiter fails closed, and a store that should fail open returns `Allowed` and swallows its error. The key `Serve` gives is the address as text, or its `/64` prefix for IPv6. [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore) holds a store to this contract; [`pg/ratelimit`](./pgratelimit.md) and [`redis/ratelimit`](./redisratelimit.md) are the first-party ones.
 
 ### `limit.Take`
 

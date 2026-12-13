@@ -1,10 +1,10 @@
-// Package sqlitejobslease checks modules/sqlitejobs against SqliteLease.tla (ADR 0096): it drives
+// Package sqlitejobslease checks modules/sqlite/jobs against SqliteLease.tla (ADR 0096): it drives
 // the real queue on a real SQLite file through every run the model gives for a planted bug, and
 // through seeded random orders, and checks that what the database went through is a behaviour of
 // the spec.
 //
-// It drives the queue only through what sqlitejobs exports, the way an application's own
-// conformance test can put sqlitejobs into its model as an actor: Queue.Work on goroutines claims
+// It drives the queue only through what sqlite/jobs exports, the way an application's own
+// conformance test can put sqlite/jobs into its model as an actor: Queue.Work on goroutines claims
 // and runs, a handler held on a channel takes each step when told, Options.Clock makes a lease run
 // out, and a second Queue with no kinds, on a second pool opened on the same file as another
 // process would, is a rescue alone (its Work takes back expired leases and claims nothing).
@@ -27,8 +27,8 @@ import (
 
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/modules/sqlite/jobs"
 	"github.com/nevindra/bites/modules/sqlite/sqlitetest"
-	"github.com/nevindra/bites/modules/sqlitejobs"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -58,8 +58,8 @@ type rig struct {
 	t      *testing.T
 	pool   *sqlite.Pool // the process that runs the kind
 	clk    *bitetest.Clock
-	c      *sqlitejobs.Queue // runs the kind
-	rescue *sqlitejobs.Queue // another process on the file, no kinds: its Work only takes back expired leases
+	c      *jobs.Queue // runs the kind
+	rescue *jobs.Queue // another process on the file, no kinds: its Work only takes back expired leases
 	id     uuid.UUID
 	ctx    context.Context
 
@@ -92,13 +92,13 @@ func newRig(t *testing.T) *rig {
 		r.ops[i] = make(chan op)
 		r.worked[i] = make(chan struct{})
 	}
-	r.c = sqlitejobs.NewWith(pool, sqlitejobs.Options{Clock: r.clk, Lease: lease, Log: discard()})
-	r.rescue = sqlitejobs.NewWith(other, sqlitejobs.Options{Clock: r.clk, Lease: lease, Log: discard()})
+	r.c = jobs.NewWith(pool, jobs.Options{Clock: r.clk, Lease: lease, Log: discard()})
+	r.rescue = jobs.NewWith(other, jobs.Options{Clock: r.clk, Lease: lease, Log: discard()})
 	sqlitetest.Migrate(t, pool, r.c.Migrations())
 	if _, err := pool.ExecContext(ctx, `CREATE TABLE effects (job TEXT NOT NULL, run INTEGER NOT NULL) STRICT`); err != nil {
 		t.Fatal(err)
 	}
-	k := r.c.Kind("held", r.handle, sqlitejobs.KindOptions{MaxAttempts: maxAttempts, Backoff: func(int) time.Duration { return 0 }})
+	k := r.c.Kind("held", r.handle, jobs.KindOptions{MaxAttempts: maxAttempts, Backoff: func(int) time.Duration { return 0 }})
 	e, err := k.Enqueue(ctx, pool, struct{}{})
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func newRig(t *testing.T) *rig {
 }
 
 // handle is the kind's handler: each run takes the next number and does what it is told.
-func (r *rig) handle(ctx context.Context, job sqlitejobs.Job[struct{}]) error {
+func (r *rig) handle(ctx context.Context, job jobs.Job[struct{}]) error {
 	n := int(r.runs.Add(1))
 	r.started <- n
 	var tx *sql.Tx
@@ -159,7 +159,7 @@ func (r *rig) handle(ctx context.Context, job sqlitejobs.Job[struct{}]) error {
 			case "return-nil":
 				return nil
 			case "return-snooze":
-				return sqlitejobs.Snooze(0)
+				return jobs.Snooze(0)
 			}
 			return errors.New("the run failed, as the model's step said")
 		case "crash":
@@ -219,7 +219,7 @@ func (r *rig) read() map[string]any {
 		}
 		st["claim"] = n
 	}
-	if rec.State == sqlitejobs.StateRunning && !rec.LeaseUntil.IsZero() {
+	if rec.State == jobs.StateRunning && !rec.LeaseUntil.IsZero() {
 		st["expired"] = rec.LeaseUntil.Before(r.clk.Now())
 	}
 	return st
@@ -299,7 +299,7 @@ func (r *rig) runStep(action string, n int) {
 	case "Fence", "Complete":
 		err := r.tell(n, strings.ToLower(action))
 		switch {
-		case errors.Is(err, sqlitejobs.ErrLost):
+		case errors.Is(err, jobs.ErrLost):
 			r.phase[n] = "lost"
 		case err != nil:
 			r.t.Fatal(err)
@@ -335,7 +335,7 @@ func (r *rig) cancel() {
 	select {
 	case err := <-done:
 		switch {
-		case errors.Is(err, sqlitejobs.ErrFinished):
+		case errors.Is(err, jobs.ErrFinished):
 			// The job had already finished: Cancel changed nothing, so no step of the model.
 		case err != nil:
 			r.t.Fatal(err)

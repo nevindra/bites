@@ -42,7 +42,7 @@ Two complete programs show the pieces together, each its own Go module with its 
 26. [The API documentation UI](./api-docs-ui.md): Swagger UI or Scalar from the `docsui` module.
 27. [Writing descriptions as doc comments](./doc-comments.md): doc comments become the API document's descriptions and deprecations.
 28. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
-29. [Background jobs](./background-jobs.md): work a request starts but does not wait for, with `pgjobs`.
+29. [Background jobs](./background-jobs.md): work a request starts but does not wait for, with `pg/jobs`.
 30. [Calling other services](./http-client.md): outbound calls with the `httpclient` module.
 31. [Migrating the database](./migrations.md): numbered SQL files applied at start, once for all instances.
 32. [Using the database](./database.md): declared statements checked before the first request, rows into structs, transactions, pages, with `pg`.

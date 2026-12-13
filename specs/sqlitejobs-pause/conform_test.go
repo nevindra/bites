@@ -1,4 +1,4 @@
-// Package sqlitejobspause checks modules/sqlitejobs against SqlitePause.tla (ADR 0096): it drives
+// Package sqlitejobspause checks modules/sqlite/jobs against SqlitePause.tla (ADR 0096): it drives
 // the real claims, Pause and Resume on a SQLite file through the run the model gives for the planted
 // bug, and through seeded random orders, and checks that what the database went through is a
 // behaviour of the spec.
@@ -28,8 +28,8 @@ import (
 
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/sqlite"
+	sqlitejobs "github.com/nevindra/bites/modules/sqlite/jobs"
 	"github.com/nevindra/bites/modules/sqlite/sqlitetest"
-	"github.com/nevindra/bites/modules/sqlitejobs"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -48,10 +48,10 @@ func folder(t *testing.T) spectest.Folder {
 	return f
 }
 
-// declaredAt is the Where an Event gives for the package-level statement of sqlitejobs.go whose
-// declaration starts with decl ("qDue = sqlite.NewQuery"), as "sqlitejobs.go:<line> ".
+// declaredAt is the Where an Event gives for the package-level statement of jobs.go whose
+// declaration starts with decl ("qDue = sqlite.NewQuery"), as "jobs.go:<line> ".
 func declaredAt(t *testing.T, decl string) string {
-	path := filepath.Join(spectest.Root(), "modules", "sqlitejobs", "sqlitejobs.go")
+	path := filepath.Join(spectest.Root(), "modules", "sqlite", "jobs", "jobs.go")
 	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -61,10 +61,10 @@ func declaredAt(t *testing.T, decl string) string {
 	sc.Buffer(nil, 1<<20)
 	for line := 1; sc.Scan(); line++ {
 		if strings.Contains(sc.Text(), decl) {
-			return fmt.Sprintf("sqlitejobs.go:%d ", line)
+			return fmt.Sprintf("jobs.go:%d ", line)
 		}
 	}
-	t.Fatalf("modules/sqlitejobs/sqlitejobs.go declares no %q: the test holds the claim at that statement; move it with the code", decl)
+	t.Fatalf("modules/sqlite/jobs/jobs.go declares no %q: the test holds the claim at that statement; move it with the code", decl)
 	return ""
 }
 

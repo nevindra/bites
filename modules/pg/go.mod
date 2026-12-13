@@ -5,7 +5,6 @@ go 1.27
 require (
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/nevindra/bites v0.0.0-20261206152411-8b62d2a2e5dc
-	github.com/nevindra/bites/modules/pgmigrate v0.0.0-20261206152411-8b62d2a2e5dc
 )
 
 require (

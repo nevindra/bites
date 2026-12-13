@@ -1,0 +1,5 @@
+field Entry.Args A
+field Entry.Record jobs.Record
+func Enqueued[A any](t testing.TB, c *jobs.Queue, k *jobs.Kind[A]) []Entry[A]
+func RunDue(t testing.TB, c *jobs.Queue) int
+type Entry[A any] struct

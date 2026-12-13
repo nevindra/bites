@@ -8,9 +8,9 @@ import (
 	"sync"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/modules/httpclient"
-	"github.com/nevindra/bites/modules/storage"
+	"github.com/nevindra/bites/httpclient"
 	"github.com/nevindra/bites/realtime"
+	"github.com/nevindra/bites/storage"
 )
 
 // Settings is what the orders service reads from its environment, once, in main.

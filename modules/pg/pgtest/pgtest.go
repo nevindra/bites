@@ -32,7 +32,7 @@ import (
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/internal/checkhook"
-	"github.com/nevindra/bites/modules/pgmigrate"
+	pgmigrate "github.com/nevindra/bites/modules/pg/migrate"
 )
 
 // Open makes a pool on a schema of its own in the database BITES_PG_URL names, so tests that each
