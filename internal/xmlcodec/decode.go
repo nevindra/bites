@@ -31,6 +31,20 @@ const (
 	maxEchoed   = 64
 )
 
+// What a pooled state may keep between requests: a buffer or a stack that one large body grew
+// past these is dropped, not pooled, as the engine does with its own buffers.
+const (
+	maxPooled      = 64 << 10 // bytes of text and of a location
+	maxPooledItems = 1024     // entries of the element, namespace and path stacks
+)
+
+// xmlNS is the namespace the prefix xml is bound to by definition, and xmlnsNS the one of
+// namespace declarations themselves (XML Namespaces 1.0 §3).
+const (
+	xmlNS   = "http://www.w3.org/XML/1998/namespace"
+	xmlnsNS = "http://www.w3.org/2000/xmlns/"
+)
+
 // xsiNS is the namespace of xsi:type, xsi:nil and xsi:schemaLocation, which a client's tooling
 // adds and which say nothing a member reads; they are not counted as unknown.
 const xsiNS = "http://www.w3.org/2001/XMLSchema-instance"
@@ -92,10 +106,25 @@ func (s *state) reset() {
 	s.d, s.plan, s.slab, s.errs = nil, nil, nil, nil
 	s.rd.Reset(nil) // the body is the request's; the pool keeps no reference to it
 	s.depth, s.charset = 0, ""
-	clear(s.open)
-	clear(s.ns)
-	clear(s.path)
-	s.open, s.marks, s.ns, s.path, s.text = s.open[:0], s.marks[:0], s.ns[:0], s.path[:0], s.text[:0]
+	s.open, s.marks = emptied(s.open), emptied(s.marks)
+	s.ns, s.path = emptied(s.ns), emptied(s.path)
+	if cap(s.text) > maxPooled {
+		s.text = nil
+	}
+	if cap(s.locBuf) > maxPooled {
+		s.locBuf = nil
+	}
+	s.text, s.locBuf = s.text[:0], s.locBuf[:0]
+}
+
+// emptied is s with no entries, its popped ones cleared too, or nil when a body grew it past what
+// the pool keeps.
+func emptied[T any](s []T) []T {
+	if cap(s) > maxPooledItems {
+		return nil
+	}
+	clear(s[:cap(s)])
+	return s[:0]
 }
 
 var bom = []byte("\xef\xbb\xbf")
@@ -205,11 +234,21 @@ func (s *state) next() (xml.Token, error) {
 			case a.Name.Space == "" && a.Name.Local == "xmlns":
 				s.ns = append(s.ns, binding{"", a.Value})
 			case a.Name.Space == "xmlns":
+				if a.Value == "" {
+					// XML Namespaces 1.0 has no way to undeclare a prefix.
+					return nil, s.syntax(errors.New("a namespace prefix bound to nothing"))
+				}
 				s.ns = append(s.ns, binding{a.Name.Local, a.Value})
 			}
 		}
-		if t.Name.Space != "" && t.Name.Space != "xml" && s.lookup(t.Name.Space) == nil {
+		// Checked once every declaration of the element is in scope, since they cover it too.
+		if !s.declared(t.Name.Space) {
 			return nil, s.syntax(errors.New("an undeclared namespace prefix"))
+		}
+		for _, a := range t.Attr {
+			if a.Name.Space != "xmlns" && !s.declared(a.Name.Space) {
+				return nil, s.syntax(errors.New("an undeclared namespace prefix"))
+			}
 		}
 	case xml.EndElement:
 		top := len(s.open) - 1
@@ -243,11 +282,17 @@ func (s *state) lookup(prefix string) *binding {
 	return nil
 }
 
+// declared reports whether a name with this prefix may be written here: it has none, it is xml,
+// or a declaration in scope binds it.
+func (s *state) declared(prefix string) bool {
+	return prefix == "" || prefix == "xml" || s.lookup(prefix) != nil
+}
+
 // elemSpace is the namespace of an element's name: its prefix's, or the default namespace in
 // scope when it has none.
 func (s *state) elemSpace(n xml.Name) string {
 	if n.Space == "xml" {
-		return "http://www.w3.org/XML/1998/namespace"
+		return xmlNS
 	}
 	if b := s.lookup(n.Space); b != nil {
 		return b.uri
@@ -383,8 +428,9 @@ func (s *state) skip() error {
 }
 
 // leafText reads the text of the element whose start was just read, up to its end: the text is
-// s.text[from:]. A child element is a mistake at the element, and is skipped.
-func (s *state) leafText(start *xml.StartElement) (from int, err error) {
+// s.text[from:]. A child element is a mistake at the element, and is skipped; mixed reports one,
+// and then the text is not the element's value and is not to be decoded.
+func (s *state) leafText(start *xml.StartElement) (from int, mixed bool, err error) {
 	if !s.plan.o.AllowUnknown {
 		for _, a := range start.Attr {
 			if !s.ignored(a) {
@@ -393,25 +439,24 @@ func (s *state) leafText(start *xml.StartElement) (from int, err error) {
 		}
 	}
 	from = len(s.text)
-	told := false
 	for {
 		tok, err := s.next()
 		if err != nil {
-			return from, err
+			return from, mixed, err
 		}
 		switch t := tok.(type) {
 		case xml.CharData:
 			s.text = append(s.text, t...)
 		case xml.StartElement:
-			if !told {
+			if !mixed {
 				s.fail("", msgNotText, wire.RuleType)
-				told = true
+				mixed = true
 			}
 			if err := s.skip(); err != nil {
-				return from, err
+				return from, mixed, err
 			}
 		case xml.EndElement:
-			return from, nil
+			return from, mixed, nil
 		}
 	}
 }
@@ -549,11 +594,13 @@ func (s *state) member(m *member, base unsafe.Pointer, start *xml.StartElement) 
 	switch m.kind {
 	case mLeaf:
 		s.path = append(s.path, seg{name: m.loc})
-		from, err := s.leafText(start)
+		from, mixed, err := s.leafText(start)
 		if err != nil {
 			return err
 		}
-		s.decodeText(m, p, s.text[from:], "")
+		if !mixed {
+			s.decodeText(m, p, s.text[from:], "")
+		}
 		s.text = s.text[:from]
 		s.path = s.path[:len(s.path)-1]
 	case mStruct:
@@ -578,11 +625,13 @@ func (s *state) member(m *member, base unsafe.Pointer, start *xml.StartElement) 
 		elem := grow(m, p)
 		s.path = append(s.path, seg{name: m.loc}, seg{idx: idx, isIdx: true})
 		if m.kind == mList {
-			from, err := s.leafText(start)
+			from, mixed, err := s.leafText(start)
 			if err != nil {
 				return err
 			}
-			s.decodeText(m, elem, s.text[from:], "")
+			if !mixed {
+				s.decodeText(m, elem, s.text[from:], "")
+			}
 			s.text = s.text[:from]
 		} else {
 			s.setName(m.sub, elem)

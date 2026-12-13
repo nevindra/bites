@@ -535,7 +535,7 @@ Every member has an `xml` tag naming the element as the integration's schema doe
 |---|---|
 | `xml:"Qty"` | the element `Qty` |
 | `xml:"urn:shop Qty"` | the element with a namespace |
-| `xml:"id,attr"` | an attribute |
+| `xml:"id,attr"` | an attribute with no prefix |
 | `xml:",chardata"` | the element's text |
 | `xml:"Tags>Tag"` | elements inside an element with no field of its own |
 
@@ -573,7 +573,8 @@ Other refusals:
 
 - A body in another media type, or in a charset other than UTF-8, is a 415.
 - A `<!DOCTYPE`, nesting past **64** elements, or anything after the root element is a 400 at `body`.
-- A member with no `xml` tag, `,omitempty` (use `Opt`), `,innerxml`, `,any`, a pointer, a map or `Null[T]` is refused at Registration with what to write.
+- A namespace prefix that nothing declares is a 400 at `body`.
+- A member with no `xml` tag, a name XML does not allow, `,omitempty` (use `Opt`), `,innerxml`, `,any`, a pointer, a map or `Null[T]` is refused at Registration with what to write.
 
 `Raw[PurchaseOrder]` keeps the exact bytes for a signed webhook, as for JSON. Errors stay problem+json. There is no `Accept` negotiation: a route answers in one format. bites is not a SOAP server, so an envelope is a struct you write.
 

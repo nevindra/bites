@@ -32,7 +32,8 @@ type Member struct {
 	// Attr is an attribute; Text is the element's text (,chardata); Group is the a of a>b, whose
 	// members are in Struct; List is repeated elements.
 	Attr, Text, Group, List bool
-	// Optional is an Opt member, which may be absent; a list may be empty, so it is Optional too.
+	// Optional is an Opt or a readonly member, which may be absent; a list may be empty, so it is
+	// Optional too. A group is Optional when nothing in it must be sent.
 	Optional bool
 	// ReadOnly is a member only the server sends (validate:"readonly").
 	ReadOnly bool
@@ -45,10 +46,11 @@ type Member struct {
 	Struct *Shape
 }
 
-// Describe returns the shape of t, an XML struct, as a decoder for it is compiled: the error is
-// the decoder's refusal.
+// Describe returns the shape of t, an XML struct, as a decoder for it is compiled, except that a
+// type which only writes itself as text is the scalar an encoder writes: the error is the
+// decoder's refusal.
 func Describe(t reflect.Type, o Options) (*Shape, error) {
-	d, err := CompileDecoder(t, o)
+	d, err := compileDecoder(t, &compiler{o: o.withDefaults(), building: map[reflect.Type]bool{}, describing: true})
 	if err != nil {
 		return nil, err
 	}
@@ -64,9 +66,6 @@ func shapeOf(n *node) *Shape {
 			Optional: !m.required || m.kind == mList || m.kind == mStructList, ReadOnly: m.readOnly,
 			Field: m.ft, Value: m.vt, Rules: m.rules,
 		}
-		if m.text {
-			mb.Optional = m.opt
-		}
 		if m.sub != nil {
 			mb.Struct = shapeOf(m.sub)
 		}
@@ -78,10 +77,11 @@ func shapeOf(n *node) *Shape {
 	return sh
 }
 
-// groupRequired reports whether a group holds a member that must be sent.
+// groupRequired reports whether a group holds a member that must be sent, a list with a minimum
+// count among them: finish refuses the group's absence for any of them.
 func groupRequired(n *node) bool {
 	for _, m := range n.all {
-		if m.required || (m.kind == mGroup && groupRequired(m.sub)) {
+		if m.required || (m.items != nil && m.items.Min > 0 && !m.readOnly) || (m.kind == mGroup && groupRequired(m.sub)) {
 			return true
 		}
 	}

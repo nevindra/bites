@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -354,5 +356,47 @@ func TestTheWireTableListsAnXMLBodyByItsXMLLocations(t *testing.T) {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("the table lacks %q:\n%s", want, b.String())
 		}
+	}
+}
+
+// xmlMoney only writes itself: an answer holds it as text.
+type xmlMoney struct{ cents int }
+
+func (m xmlMoney) MarshalText() ([]byte, error) { return []byte(strconv.Itoa(m.cents)), nil }
+
+type xmlReceipt struct {
+	XMLName xml.Name `xml:"Receipt"`
+	Total   xmlMoney `xml:"total,attr"`
+	Tax     xmlMoney `xml:"Tax"`
+	Rate    float64  `xml:"Rate"`
+}
+
+func TestAnXMLAnswerWithATypeThatOnlyWritesItselfIsTextInTheAnswerAndTheDocument(t *testing.T) {
+	app := bites.New(bites.Options{})
+	app.Public().Get("/r", func(context.Context, Empty) (xmlReceipt, error) {
+		return xmlReceipt{Total: xmlMoney{120}, Tax: xmlMoney{20}, Rate: 0.5}, nil
+	})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	c := bitetest.New(t, app)
+	if got, want := c.Get("/r").Expect(200).Text(), `<Receipt total="120"><Tax>20</Tax><Rate>0.5</Rate></Receipt>`; got != want {
+		t.Fatalf("answered %s, want %s", got, want)
+	}
+	doc, err := app.OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), `"Tax"`) || strings.Contains(string(doc), `"cents"`) {
+		t.Fatalf("document: %s", doc)
+	}
+}
+
+func TestAnXMLAnswerThatCannotBeWrittenIsA500NotHalfADocument(t *testing.T) {
+	app := bites.New(bites.Options{})
+	app.Public().Get("/r", func(context.Context, Empty) (xmlReceipt, error) {
+		return xmlReceipt{Rate: math.NaN()}, nil
+	})
+	r := bitetest.New(t, app).Get("/r").Expect(500).ExpectHeader("Content-Type", "application/problem+json")
+	if strings.Contains(r.Text(), "<Receipt") {
+		t.Fatalf("answered %s", r.Text())
 	}
 }

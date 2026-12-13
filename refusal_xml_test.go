@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/xml"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 )
@@ -195,6 +196,39 @@ type (
 		B       int      `xml:"V>W"`
 		A       int      `xml:"V"`
 	}
+	xPrefixed struct {
+		XMLName xml.Name `xml:"R"`
+		V       string   `xml:"xml:lang,attr"`
+	}
+	xBadName struct {
+		XMLName xml.Name `xml:"R"`
+		V       string   `xml:"a<b"`
+	}
+	xXmlnsAttr struct {
+		XMLName xml.Name `xml:"R"`
+		V       string   `xml:"xmlns,attr"`
+	}
+	xXmlnsSpace struct {
+		XMLName xml.Name `xml:"http://www.w3.org/2000/xmlns/ R"`
+		V       int      `xml:"V"`
+	}
+	xXmlSpaceElem struct {
+		XMLName xml.Name `xml:"R"`
+		V       int      `xml:"http://www.w3.org/XML/1998/namespace V"`
+	}
+	xAttrGroup struct {
+		XMLName xml.Name `xml:"R"`
+		A       string   `xml:"Items,attr"`
+		B       []string `xml:"Items>Item"`
+	}
+	xDuration struct {
+		XMLName xml.Name      `xml:"R"`
+		V       time.Duration `xml:"V"`
+	}
+	xUintptr struct {
+		XMLName xml.Name `xml:"R"`
+		V       uintptr  `xml:"V"`
+	}
 	xRec struct {
 		XMLName xml.Name `xml:"R"`
 		Kids    []xRec   `xml:"R"`
@@ -287,6 +321,12 @@ type (
 	XMLGroupClashIn struct{ Body xGroupClash }
 	XMLClashGroupIn struct{ Body xClashGroup }
 	XMLRecIn        struct{ Body xRec }
+	XMLPrefixedIn   struct{ Body xPrefixed }
+	XMLBadNameIn    struct{ Body xBadName }
+	XMLNSAttrIn     struct{ Body xXmlnsAttr }
+	XMLNSSpaceIn    struct{ Body xXmlnsSpace }
+	XMLXMLSpaceIn   struct{ Body xXmlSpaceElem }
+	XMLAttrGroupIn  struct{ Body xAttrGroup }
 	XMLNestedNameIn struct{ Body xNestedName }
 	XMLDefaultsIn   struct{ Body xDefaults }
 	XMLRuleIn       struct{ Body xRule }
@@ -385,6 +425,18 @@ func TestEveryMistakeInAnXMLBodyIsRefusedAtRegistrationWithTheMessageWrittenForI
 			`POST /x: XMLGroupClashIn.Body.B is tagged with a path through "V", but XMLGroupClashIn.Body.A is the element "V" itself: an element is a value or a group of members, so move XMLGroupClashIn.Body.B into the struct of XMLGroupClashIn.Body.A`, false},
 		{"an XML value named as an a>b group", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLClashGroupIn]) },
 			`POST /x: XMLClashGroupIn.Body.A is the element "V", but XMLClashGroupIn.Body.B reads elements inside "V" with an a>b path: an element is a value or a group of members, so move them into a struct`, false},
+		{"an XML tag with a prefix", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLPrefixedIn]) },
+			`POST /x: XMLPrefixedIn.Body.V has the name "xml:lang": a tag takes no prefix, so give the namespace itself, as xml:"http://www.w3.org/XML/1998/namespace lang,attr"`, false},
+		{"an XML tag that is not an XML name", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLBadNameIn]) },
+			`POST /x: XMLBadNameIn.Body.V has the name "a<b", which is not an XML name: it starts with a letter or _ and holds letters, digits, _, - and . only, so write the name the integration's schema gives`, false},
+		{"an XML attribute named xmlns", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLNSAttrIn]) },
+			`POST /x: XMLNSAttrIn.Body.V is the attribute xmlns, which declares a namespace and carries no value: give the namespace in the tag of the XMLName or of the element, as xml:"urn:example Name"`, false},
+		{"the namespace of namespace declarations", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLNSSpaceIn]) },
+			`POST /x: XMLNSSpaceIn.Body.XMLName has the namespace "http://www.w3.org/2000/xmlns/", which is the one of namespace declarations and names nothing a document holds: give the namespace the integration's schema declares, or none`, false},
+		{"an XML element in the xml namespace", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLXMLSpaceIn]) },
+			`POST /x: XMLXMLSpaceIn.Body.V has the namespace "http://www.w3.org/XML/1998/namespace", which holds only the attributes xml:lang, xml:space, xml:base and xml:id, never an element: tag an attribute with it, or give the element the namespace its schema declares`, false},
+		{"an a>b path through an XML attribute", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLAttrGroupIn]) },
+			`POST /x: XMLAttrGroupIn.Body.B is tagged with a path through "Items", but XMLAttrGroupIn.Body.A is the attribute "Items"; the API document names a member once, so rename one of them`, false},
 		{"a recursive XML type", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLRecIn]) },
 			`POST /x: XMLRecIn.Body.Kids[] holds xRec again inside itself; a recursive XML type is not read: give the inner element a type of its own`, false},
 		{"a nested XMLName that disagrees with its tag", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLNestedNameIn]) },
@@ -412,6 +464,10 @@ func TestEveryMistakeInAnXMLAnswerIsRefusedAtRegistrationWithTheMessageWrittenFo
 			`GET /x: the output type cannot be written as XML: xFunc.F is func(), which XML has no form for`, false},
 		{"an XML answer member that reads text but cannot write it", func(a *bites.App) { here(); a.Public().Get("/x", xmlOut[xNoMarshal]) },
 			`GET /x: the output type cannot be written as XML: xNoMarshal.T: bites_test.xmlTextOnly cannot be written as XML text: give it a MarshalText method`, false},
+		{"a time.Duration in an XML answer", func(a *bites.App) { here(); a.Public().Get("/x", xmlOut[xDuration]) },
+			`GET /x: the output type cannot be written as XML: xDuration.V: time.Duration is read as an integer of nanoseconds from every source, so ?timeout=30 would be 30ns and 5s would be refused: take an int field named for its unit (TimeoutSeconds int) and convert it in the handler, or a type of your own with UnmarshalText`, false},
+		{"a uintptr in an XML answer", func(a *bites.App) { here(); a.Public().Get("/x", xmlOut[xUintptr]) },
+			`GET /x: the output type cannot be written as XML: xUintptr.V: uintptr cannot be written as XML text: give it a MarshalText method`, false},
 		{"an XML struct inside a JSON answer", func(a *bites.App) { here(); a.Public().Get("/x", xmlOut[[]xmlEvent]) },
 			`GET /x: the output type cannot be written as JSON: []bites_test.xmlEvent[]: xmlEvent is an XML struct (it has XMLName), which is read and written as XML only as a whole Body or the Body of an answer, never inside JSON: make it the Body itself, or give the JSON shape a type of its own without XMLName`, false},
 		{"an XML struct as an event", func(a *bites.App) { here(); a.Public().Get("/x", eventsOut[xmlEvent]) },
