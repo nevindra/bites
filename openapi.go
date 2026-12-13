@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"mime"
 	"reflect"
 	"slices"
@@ -193,7 +194,8 @@ func ErrorStatuses(statuses ...int) RouteOption {
 // replaces ErrorStatuses for its status: do not name the status in both on one route. It is
 // refused for 400, 401 and 429, which the framework answers in a shape of its own, for a status the
 // framework already answers on the route (for example 413 on a route with a body), for a T that
-// is not a struct or cannot be written as JSON, for a status named twice on a route and its groups,
+// is not a struct, cannot be written as JSON or is not written as an object with members of its own
+// (a time.Time, an Opt, a union), for 503 on a route with a limit.Concurrency, for a status named twice on a route and its groups,
 // and on an Undocumented or static route. It states and does not check: an error returned with
 // other members is still sent, and logged as one the document does not describe.
 func ErrorStatus[T any](status int) RouteOption {
@@ -239,8 +241,12 @@ func (a *App) typedErrorResponse(reg *openapi.Registry, te typedError) (map[stri
 	if err != nil {
 		return nil, refusalf("ErrorStatus[%s](%d): the type cannot be written as JSON: %v", typeLabel(te.typ), te.status, err)
 	}
+	names, err := a.memberNames(te.typ, mp)
+	if err != nil {
+		return nil, refusalf("ErrorStatus[%s](%d): %v", typeLabel(te.typ), te.status, err)
+	}
 	for _, n := range problemMembers {
-		if _, ok := mp.names[n]; ok {
+		if _, ok := names[n]; ok {
 			return nil, refusalf("ErrorStatus[%s](%d): a field of %s is written as %q, a member the problem body already has (%s): give the field another wire name with a json tag", typeLabel(te.typ), te.status, typeLabel(te.typ), n, strings.Join(problemMembers, ", "))
 		}
 	}
@@ -260,11 +266,38 @@ func (a *App) typedErrorResponse(reg *openapi.Registry, te typedError) (map[stri
 	}, nil
 }
 
+// memberNames are the wire names of the members t adds to a problem body. A t that is not written
+// as an object with members of its own (a time, an Opt, a Null, a RawJSON, a union, a type with a
+// JSON method that writes a string) is an error, since the document's allOf could never hold and
+// the body could not take it. A type whose JSONSchema states a closed object is one too: the
+// problem's own members would break it.
+func (a *App) memberNames(t reflect.Type, mp *memberPlan) (map[string]struct{}, error) {
+	sh, err := jsoncodec.Describe(t, jsoncodec.Options{Names: a.naming, Formats: a.formats, JSONSchemas: a.jsonSchemas}, jsoncodec.Encoding)
+	if err != nil {
+		return nil, fmt.Errorf("the type cannot be written as JSON: %v", err)
+	}
+	const fix = "give a struct of exported fields, as ErrorStatus[StaleBlocks]"
+	switch {
+	case sh.Kind == jsoncodec.KindStruct:
+		return mp.names, nil
+	case sh.Kind == jsoncodec.KindDeclared && sh.Declared.Type == "object" && (sh.Declared.Open || len(sh.Declared.Properties) == 0):
+		names := map[string]struct{}{}
+		for _, p := range sh.Declared.Properties {
+			names[p.Name] = struct{}{}
+		}
+		return names, nil
+	case sh.Kind == jsoncodec.KindDeclared && sh.Declared.Type == "object":
+		return nil, fmt.Errorf("the JSONSchema of %s states an object with no other members, which the problem's own would break: set Open, or %s", typeLabel(t), fix)
+	}
+	return nil, fmt.Errorf("%s is not written as an object with members of its own, so it cannot add members to a problem: %s", typeLabel(t), fix)
+}
+
 // MediaType states the media type of what a Bytes, File or Stream answer of this route sends, so
 // the API document says "application/x-ndjson" where it would say any type ("*/*"): the
 // handler sets the type at run time, where Registration cannot see it. It is for a route, not a
 // group, and is refused on a route whose answers all have a media type the document already
-// states (JSON, text, an event stream), and on a media type that is not type/subtype or has a
+// states (JSON, text, an event stream), when another answer of the same status already has the
+// media type given, and on a media type that is not type/subtype or has a
 // wildcard. It states and does not check: an answer of another type is still sent as it is.
 func MediaType(media string) RouteOption {
 	return func(c *routeConfig) {
@@ -342,6 +375,9 @@ func (a *App) statedAnswers(reg *openapi.Registry, responses map[string]any, cfg
 		}
 		if content, ok := rm["content"].(map[string]any); ok && cfg.mediaType != "" {
 			if v, ok := content["*/*"]; ok {
+				if _, taken := content[cfg.mediaType]; taken {
+					return refusalf("MediaType(%q) is given, but an answer of status %s already has the media type %q with a schema of its own, which this would replace: give the Bytes, File or Stream answer another media type", cfg.mediaType, status, cfg.mediaType)
+				}
 				delete(content, "*/*")
 				content[cfg.mediaType] = v
 				anyType = true
@@ -378,6 +414,20 @@ type routeDoc struct {
 	op      map[string]any
 	tags    []string
 	answers []docAnswer // what the route's middleware declared they may answer (ADR 0022, ADR 0069)
+	// shedConflict is the type ErrorStatus gave this route's 503, nil when none: a
+	// limit.Concurrency given to App.Use, which may come after the route, would replace it.
+	shedConflict reflect.Type
+}
+
+// sheds reports whether one of answers is a concurrency limit's 503 on an operation of method.
+func sheds(answers []docAnswer, method string) bool {
+	return slices.ContainsFunc(answers, func(an docAnswer) bool {
+		return an.shed && !(an.writesOnly && safeMethod(method)) && (an.methods == nil || slices.Contains(an.methods, method))
+	})
+}
+
+func shedError(t reflect.Type) error {
+	return refusalf("ErrorStatus[%s](503): a limit.Concurrency of the route answers 503 itself, so the document cannot state members for it: use a status the handler decides, such as 409 or 422", typeLabel(t))
 }
 
 // OperationID sets the operationId of the route's operation in the API document, which a client
@@ -730,7 +780,7 @@ func (a *App) registry() *openapi.Registry {
 				}
 				return nil, false
 			},
-			Descriptions: fileDescriptions,
+			Descriptions: structDescriptions,
 			DeprecatedFields: func(t reflect.Type) []string {
 				return slices.Sorted(maps.Keys(structFieldMap(t, fieldDeprecated)))
 			},
@@ -798,7 +848,11 @@ func structFieldMap(t reflect.Type, get func(reflect.Type) map[string]string) ma
 			if merged == nil {
 				merged = map[string]string{}
 			}
-			maps.Copy(merged, sub)
+			// Filed behind the embedded struct's name, so two structs with a field of one Go name
+			// each describe their own.
+			for k, v := range sub {
+				merged[f.Name+"."+k] = v
+			}
 		}
 	}
 	own := declaredMap(t, get)
@@ -815,18 +869,19 @@ func sectionDescriptions(s *textSection) (map[string]string, error) {
 }
 
 // sectionFieldMap is the field descriptions (or, with fieldDeprecated, the deprecated fields) of a
-// Path, Query, Header or Cookie section, read from the per-field method named method (ADR 0020). Each embedded struct's own Descriptions describes its own fields, and the section
+// Path, Query, Header or Cookie section, keyed by the field's Go path, read from the per-field
+// method named method (ADR 0020). Each embedded struct's own Descriptions describes its own fields, and the section
 // struct's own Descriptions is its view of the whole and wins over an embedded entry for the same
 // field. A name that is not a field of the struct whose method names it is refused.
 func sectionFieldMap(s *textSection, get func(reflect.Type) map[string]string, method string) (map[string]string, error) {
 	var collect func(t reflect.Type, prefix string, label string) (map[string]string, error)
 	collect = func(t reflect.Type, prefix, label string) (map[string]string, error) {
-		fields := map[string]bool{}
+		fields := map[string][]string{} // the Go paths of the fields of each name under prefix
 		var names []string
 		for _, f := range s.fields {
 			if rest, ok := strings.CutPrefix(f.goPath, prefix+"."); ok {
 				n := lastName(rest)
-				fields[n] = true
+				fields[n] = append(fields[n], f.goPath)
 				names = append(names, n)
 			}
 		}
@@ -846,16 +901,14 @@ func sectionFieldMap(s *textSection, get func(reflect.Type) map[string]string, m
 			if err != nil {
 				return nil, err
 			}
-			// Two siblings cannot describe one field: a field of the same name in both is already
-			// two parameters with one wire name, which the compiler refused.
-			maps.Copy(merged, sub)
+			maps.Copy(merged, sub) // keyed by Go path, so two siblings never describe one field
 		}
 		var own map[string]string
 		if t.Kind() == reflect.Struct {
 			own = declaredMap(t, get)
 		}
 		for _, k := range sortedKeys(own) {
-			if !fields[k] {
+			if len(fields[k]) == 0 {
 				if _, other := t.FieldByName(k); other {
 					continue // a field of the Input read from another source, or its Body
 				}
@@ -868,7 +921,9 @@ func sectionFieldMap(s *textSection, get func(reflect.Type) map[string]string, m
 				}
 				return nil, refusalf("%s.%s names %s, which is not a field of %s (its fields: %s)%s", label, method, k, typeLabel(t), strings.Join(names, ", "), hint)
 			}
-			merged[k] = own[k]
+			for _, p := range fields[k] {
+				merged[p] = own[k]
+			}
 		}
 		return merged, nil
 	}
@@ -1019,15 +1074,18 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		return nil, err
 	}
 	if in.body != nil {
-		bt, ok := inT.FieldByName("Body")
-		docs := bodyDocs
-		if !ok {
-			bt, _ = inT.FieldByName("Form")
-			docs = formDocs
+		section, docs := "Body", bodyDocs
+		if in.body.kind == bodyForm || in.body.kind == bodyMultipart {
+			section, docs = "Form", formDocs
 		}
+		bt, _ := inT.FieldByName(section)
 		rb, err := a.requestBody(reg, in.body, bodyValueType(bt.Type), inT, cfg.unknown, docs)
 		if err != nil {
 			return nil, err
+		}
+		// The comment of the Body or Form field itself, which bites-doc writes under its name.
+		if text := declaredMap(inT, fieldDescriptions)[section]; text != "" {
+			rb["description"] = text
 		}
 		op["requestBody"] = rb
 	}
@@ -1051,9 +1109,9 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 	if hasInput {
 		responses["400"] = map[string]any{"$ref": "#/components/responses/InvalidInput"}
 	}
-	if in.body != nil && in.body.kind != bodyBytes {
+	if in.body != nil {
 		responses["413"] = map[string]any{"$ref": "#/components/responses/Error"}
-		if in.body.kind != bodyReader {
+		if in.body.kind != bodyReader && in.body.kind != bodyBytes {
 			responses["415"] = map[string]any{"$ref": "#/components/responses/Error"}
 		}
 	}
@@ -1078,6 +1136,9 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		key := strconv.Itoa(te.status)
 		if _, ok := responses[key]; ok {
 			return nil, refusalf("ErrorStatus[%s](%d): the framework already answers %d on this route with a shape of its own, so the document cannot state members for it: use a status the handler decides, such as 409 or 422", typeLabel(te.typ), te.status, te.status)
+		}
+		if te.status == 503 && sheds(declaredAnswers(cfg.mw), method) {
+			return nil, shedError(te.typ)
 		}
 		r, err := a.typedErrorResponse(reg, te)
 		if err != nil {
@@ -1106,6 +1167,11 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 	responses["default"] = map[string]any{"$ref": "#/components/responses/Error"}
 	op["responses"] = responses
 	rd := &routeDoc{method: method, path: template, op: op, tags: cfg.tags}
+	for _, te := range cfg.typedErrors {
+		if te.status == 503 {
+			rd.shedConflict = te.typ
+		}
+	}
 	rd.answers = declaredAnswers(cfg.mw)
 	return rd, nil
 }
@@ -1114,7 +1180,13 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 func sameParameter(params []any, p any) map[string]any {
 	pm, _ := p.(map[string]any)
 	for _, q := range params {
-		if qm, _ := q.(map[string]any); qm != nil && pm != nil && qm["in"] == pm["in"] && strings.EqualFold(fmt.Sprint(qm["name"]), fmt.Sprint(pm["name"])) {
+		qm, _ := q.(map[string]any)
+		if qm == nil || pm == nil || qm["in"] != pm["in"] {
+			continue
+		}
+		// Only a header's name ignores case; {id} and {ID}, sid and SID are two parameters.
+		have, want := fmt.Sprint(qm["name"]), fmt.Sprint(pm["name"])
+		if have == want || pm["in"] == "header" && strings.EqualFold(have, want) {
 			return qm
 		}
 	}
@@ -1195,10 +1267,10 @@ func (a *App) parameters(reg *openapi.Registry, s *textSection, in string) ([]an
 		if f.ifMatch {
 			p["description"] = "The ETag of the version the change is made to: * or entity-tags separated by commas. The change is refused with a 428 when it is missing and a 412 when the record is no longer that version."
 		}
-		if d, ok := descs[lastName(f.goPath)]; ok {
+		if d, ok := descs[f.goPath]; ok {
 			p["description"] = d
 		}
-		if _, ok := deprecated[lastName(f.goPath)]; ok {
+		if _, ok := deprecated[f.goPath]; ok {
 			p["deprecated"] = true
 		}
 		out = append(out, p)
@@ -1240,7 +1312,9 @@ func (a *App) mapSchema(reg *openapi.Registry, f *textField) (map[string]any, er
 	if f.members.Min > 0 {
 		s["minProperties"] = f.members.Min
 	}
-	s["maxProperties"] = f.members.Max
+	if f.members.Max != math.MaxInt {
+		s["maxProperties"] = f.members.Max
+	}
 	return s, nil
 }
 
@@ -1328,7 +1402,7 @@ func (a *App) requestBody(reg *openapi.Registry, b *bodyPlan, t, input reflect.T
 		if isOwn(xt, "Raw[") {
 			xt = xt.Field(0).Type
 		}
-		s, err := reg.XMLSchema(xt, mode)
+		s, err := reg.XMLBodySchema(xt, mode, docs)
 		if err != nil {
 			return nil, sectionRefusal("Body", input, err)
 		}
@@ -1613,6 +1687,9 @@ func (a *App) responses(reg *openapi.Registry, t reflect.Type, p *outPlan) (map[
 					// A Created always carries a Location: an empty one is a logged 500 (ADR 0013).
 					hd["description"] = "The URL of the created resource."
 					hd["required"] = true
+				case (status == 303 || status == 307 || status == 308) && h == "Location":
+					// A redirect with no Location is a logged 500, as a Created's is.
+					hd["required"] = true
 				case status == 202 && h == "Location":
 					// An Accepted sends Location when the handler gives one.
 					hd["description"] = "Where to ask how the accepted work is going, when the answer says."
@@ -1648,6 +1725,12 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 			return nil, refusalf("the API description cannot describe the response %s: %v", typeLabel(bt), err)
 		}
 		return s, nil
+	}
+	if p.wk == wrapNone && t.Kind() == reflect.Pointer {
+		// A handler's nil pointer is a 500, so the answer is never null (outplan.write).
+		if _, ok := a.jsonSchemas[t]; !ok {
+			t = t.Elem()
+		}
 	}
 	wrapped := func(status int, headers ...string) ([]answer, error) {
 		f, _ := t.FieldByName("Body")
@@ -1771,6 +1854,9 @@ func (a *App) marshalDocument() ([]byte, error) {
 	appAnswers := declaredAnswers(a.mw)
 	used := map[string]bool{}
 	for _, d := range a.docs {
+		if d.shedConflict != nil && sheds(appAnswers, d.method) {
+			return nil, fmt.Errorf("%s %s: %w", d.method, d.path, shedError(d.shedConflict))
+		}
 		rs := d.op["responses"].(map[string]any)
 		addAnswers(rs, d.method, d.answers)
 		addAnswers(rs, d.method, appAnswers)
@@ -1947,41 +2033,4 @@ func errorResponses() map[string]any {
 			"content": content(problem),
 		},
 	}
-}
-
-// fileDescriptions is structDescriptions with one more sentence for a file field whose validate
-// tag states maxsize: OpenAPI 3.1 has no keyword for the bytes of a binary string, so the field's
-// description says it (ADR 0044).
-func fileDescriptions(t reflect.Type) map[string]string {
-	d := structDescriptions(t)
-	if t.Kind() != reflect.Struct {
-		return d
-	}
-	for i := range t.NumField() {
-		f := t.Field(i)
-		ft := f.Type
-		if k, elem, _, _ := wire.PresenceOf(ft); k == wire.Optional {
-			ft = elem
-		} else if ft.Kind() == reflect.Slice {
-			ft = ft.Elem()
-		}
-		if !isFormFileType(ft) || !f.IsExported() {
-			continue
-		}
-		r, err := wire.ParseFieldRules(f, wire.PlaceFile)
-		if err != nil || r.File == nil || r.File.MaxSize <= 0 {
-			continue
-		}
-		note := "At most " + strconv.FormatInt(r.File.MaxSize, 10) + " bytes."
-		if d == nil {
-			d = map[string]string{}
-		} else {
-			d = maps.Clone(d)
-		}
-		if prev := d[f.Name]; prev != "" {
-			note = prev + " " + note
-		}
-		d[f.Name] = note
-	}
-	return d
 }

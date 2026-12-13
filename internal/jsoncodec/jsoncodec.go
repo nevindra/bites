@@ -242,6 +242,11 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 			f := t.Field(i)
 			fpath := joinPath(path, f.Name)
 			tag := f.Tag.Get("json")
+			if o.Form {
+				// A Form member is named by its form tag or the policy; a json tag is read in a
+				// JSON Body only (the root refuses one that disagrees).
+				tag = f.Tag.Get("form")
+			}
 			if tag == "-" {
 				continue
 			}
@@ -257,6 +262,15 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 					default:
 						return refusal(fpath, "json tag option %q is not supported (only omitempty and omitzero)", opt)
 					}
+				}
+			}
+			if o.Form && f.Anonymous && f.Type.Kind() == reflect.Struct && !o.holdsBinary(f.Type) {
+				// A Form inlines every embedded struct, whatever its tag (compile.go section).
+				if k, _, _, _ := wire.PresenceOf(f.Type); k == wire.None {
+					if err := walk(f.Type, base+f.Offset, fpath); err != nil {
+						return err
+					}
+					continue
 				}
 			}
 			if f.Anonymous && name == "" {

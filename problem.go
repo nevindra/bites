@@ -482,18 +482,23 @@ func (a *App) statusAnswer(ex *engine.Exchange, se *StatusError) {
 type memberPlan struct {
 	enc   *jsoncodec.Encoder
 	names map[string]struct{}
+	err   error // why the codec refused the type; enc is nil then
 }
 
 // memberPlanOf returns the plan for t, compiled once and kept; a type the codec refuses has a nil
-// plan, with the reason in err the first time.
+// plan and the same reason in err on every call.
 func (a *App) memberPlanOf(t reflect.Type) (*memberPlan, error) {
 	if c, ok := a.memberPlans.Load(t); ok {
-		return c.(*memberPlan), nil
+		if mp := c.(*memberPlan); mp.err == nil {
+			return mp, nil
+		} else {
+			return nil, mp.err
+		}
 	}
 	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, JSONSchemas: a.jsonSchemas}
 	enc, err := jsoncodec.CompileEncoder(t, opts)
 	if err != nil {
-		a.memberPlans.Store(t, (*memberPlan)(nil))
+		a.memberPlans.Store(t, &memberPlan{err: err})
 		return nil, err
 	}
 	mp := &memberPlan{enc: enc}
@@ -556,6 +561,11 @@ func (a *App) appendTyped(b *[]byte, se *StatusError) map[string]struct{} {
 	out, err := mp.enc.Append(*b, p.UnsafePointer())
 	if err != nil {
 		a.log.Error("bites: the members given to WithMembers could not be written, so they are left out", "type", t.String(), "status", se.Status, "err", err)
+		return nil
+	}
+	if out[start] != '{' {
+		a.log.Error("bites: the type given to WithMembers is not written as a JSON object, so its members are left out: give a struct of fields", "type", t.String(), "status", se.Status)
+		*b = out[:start]
 		return nil
 	}
 	if len(out)-start <= 2 { // {}: no member to write

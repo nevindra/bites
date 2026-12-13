@@ -11,6 +11,8 @@ import (
 type Shape struct {
 	// Type is the struct, nil for the group of an a>b path.
 	Type reflect.Type
+	// GoPath is what the GoPath of each member of the struct, and of its groups, starts with.
+	GoPath string
 	// Space and Local are the element's name from its XMLName; empty for a group and for a
 	// struct with no XMLName, which the member that holds it names.
 	Space, Local string
@@ -50,7 +52,21 @@ type Member struct {
 // type which only writes itself as text is the scalar an encoder writes: the error is the
 // decoder's refusal.
 func Describe(t reflect.Type, o Options) (*Shape, error) {
-	d, err := compileDecoder(t, &compiler{o: o.withDefaults(), building: map[reflect.Type]bool{}, describing: true})
+	return describe(t, &compiler{o: o.withDefaults(), building: map[reflect.Type]bool{}, describing: true})
+}
+
+// DescribeAnswer is Describe for a value that is only written: the shape is the encoder's, so a
+// member whose type writes itself as text is that text, whatever fields it also has.
+func DescribeAnswer(t reflect.Type, o Options) (*Shape, error) {
+	// The names and refusals are Describe's, so a type Check refuses is refused here the same way.
+	if _, err := Describe(t, o); err != nil {
+		return nil, err
+	}
+	return describe(t, &compiler{o: o.withDefaults(), building: map[reflect.Type]bool{}, encoding: true})
+}
+
+func describe(t reflect.Type, c *compiler) (*Shape, error) {
+	d, err := compileDecoder(t, c)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +74,7 @@ func Describe(t reflect.Type, o Options) (*Shape, error) {
 }
 
 func shapeOf(n *node) *Shape {
-	sh := &Shape{Type: n.typ, Space: n.space, Local: n.local}
+	sh := &Shape{Type: n.typ, GoPath: n.goPath, Space: n.space, Local: n.local}
 	for _, m := range n.all {
 		mb := Member{
 			GoPath: m.goPath, Space: m.space, Local: m.local, Loc: m.loc, Offset: m.off,

@@ -53,7 +53,7 @@ func create(ctx context.Context, in CreateOrder) (bites.Created[Order], error)
 - **An answer type that only writes itself and also has `xml`-tagged exported members** is written as text and described as an element with those members: the plan the API document reads is not told whether a type is read or written.
 - **A tag with no namespace matches an element of any namespace**, as `encoding/xml` does: a client that sends `<Qty xmlns="urn:other">` where the schema means `urn:shop` is not told. A member that must be in its namespace says it in its tag.
 - **An XML struct is never JSON.** A struct with an `XMLName` of type `xml.Name`, its own or promoted from an embedded struct, is refused by the JSON codec even when the field is tagged `json:"-"`; a type that must travel both ways is two types.
-- **The Input's own document keys do not reach an XML Body**: `Descriptions` and `DeprecatedFields` keys of the form `Body.X` describe an anonymous JSON Body only; an XML struct is named and describes its fields with its own `Descriptions` method.
+- **The Input's own document keys reach an anonymous XML Body** as they do a JSON one (revised 2026-12-13: they were dropped in silence): `Body.X` describes a member of a `Body` that is an unnamed struct with an `XMLName`. A named XML struct describes its fields with its own `Descriptions` method, whose keys, and `DeprecatedFields`' names, are checked against its members.
 - **31 allocations against JSON's 2.** The tokenizer allocates for each token; a tokenizer of our own could do better, and is not written until an XML application's load asks (principle 4).
 
 **What was rejected.**

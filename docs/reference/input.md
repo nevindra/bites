@@ -672,7 +672,7 @@ type PagedQuery struct {
 
 ### example tag
 
-`example:"ada@example.com"` is the value the API document shows beside the field, as `examples: [...]`. It is checked at Registration as a request's value would be, so an example its own rules refuse is refused: a text field's example is decoded as a client would send it, and a `Body` member's is JSON (a number, `true`, an object), or the text itself for a member written as a JSON string. A file has no example.
+`example:"ada@example.com"` is the value the API document shows beside the field, as `examples: [...]`. It is checked at Registration as a request's value would be, so an example its own rules refuse is refused: a text field's example is decoded as a client would send it, and a `Body` member's is JSON (a number, `true`, an object), or the text itself for a member written as a JSON string. A file has no example. A list written as text (a `path`, `query`, `header`, `cookie` or `Form` value, an XML element) takes its elements separated by commas, `example:"1,2"`.
 
 ```text
 GET /x: the API description cannot describe TagExampleQuery.H: example:"ab" is refused by the field's own type or rules: must be between 3 and 12 characters: change the example so the field accepts it

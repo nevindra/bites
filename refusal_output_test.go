@@ -4,8 +4,10 @@ import (
 	"context"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/limit"
 )
 
 // The rows of the refusal table of ADR 0007 for what a handler returns: streams, Events, Files,
@@ -154,6 +156,20 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			"GET /x: ErrorStatus[staleBlocks] is given 302, which is not an error status: give a status from 400 to 599 the handler returns", false},
 		{"ErrorStatus given a type that is not a struct", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[string](409)) },
 			"GET /x: ErrorStatus[string](409): the members of an error are the fields of a struct, so T must be a struct type, as ErrorStatus[StaleBlocks](409)", false},
+		{"ErrorStatus given a struct that is written as a string", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[time.Time](409)) },
+			"GET /x: ErrorStatus[Time](409): Time is not written as an object with members of its own, so it cannot add members to a problem: give a struct of exported fields, as ErrorStatus[StaleBlocks]", false},
+		{"ErrorStatus given a struct that states a closed object", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[closedObject](409)) },
+			"GET /x: ErrorStatus[closedObject](409): the JSONSchema of closedObject states an object with no other members, which the problem's own would break: set Open, or give a struct of exported fields, as ErrorStatus[StaleBlocks]", false},
+		{"ErrorStatus for the 503 a concurrency limit answers", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", ok[Empty], bites.ErrorStatus[staleBlocks](503), bites.Use(limit.NewConcurrency(limit.ConcurrencyOptions{Name: "x", Limit: 1})))
+		},
+			"GET /x: ErrorStatus[staleBlocks](503): a limit.Concurrency of the route answers 503 itself, so the document cannot state members for it: use a status the handler decides, such as 409 or 422", false},
+		{"MediaType that another answer of the route already has", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", outOf[bites.OneOf2[bites.Text, bites.Bytes]], bites.MediaType("text/plain"))
+		},
+			`GET /x: MediaType("text/plain") is given, but an answer of status 200 already has the media type "text/plain" with a schema of its own, which this would replace: give the Bytes, File or Stream answer another media type`, false},
 		{"ErrorStatus given one status twice", func(a *bites.App) {
 			a.Public().Group("/g").Get(at("/x"), ok[Empty], bites.ErrorStatus[staleBlocks](409), bites.ErrorStatus[staleBlocks](409))
 		},
@@ -214,3 +230,11 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 
 // clashingMembers has a field written as "title", which the problem body already has.
 type clashingMembers struct{ Title string }
+
+type closedObject struct{ raw []byte }
+
+func (c closedObject) MarshalJSON() ([]byte, error) { return c.raw, nil }
+
+func (closedObject) JSONSchema() bites.JSONSchema {
+	return bites.JSONSchema{Type: "object", Properties: []bites.JSONProperty{{Name: "id", Schema: bites.JSONSchema{Type: "string"}}}}
+}

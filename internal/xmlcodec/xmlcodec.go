@@ -130,6 +130,7 @@ type member struct {
 // node is a struct, or the group of the a of a>b, whose members share one base.
 type node struct {
 	typ          reflect.Type // nil for a group
+	goPath       string       // the Go path its members' paths start with; "" for a group
 	space, local string       // the XMLName of a struct type; "" for a group
 	nameOff      uintptr      // where XMLName is
 	hasName      bool
@@ -371,7 +372,7 @@ func (c *compiler) compileStruct(t reflect.Type, goPath string) (*node, error) {
 	if err := wire.RuleMethodRefusal(t); err != nil {
 		return nil, refusal(goPath+":", "%v", err)
 	}
-	n := &node{typ: t}
+	n := &node{typ: t, goPath: goPath}
 	if _, ok := t.FieldByName("XMLName"); ok {
 		sp, l, off, err := rootName(t, goPath)
 		if err != nil {
@@ -411,7 +412,8 @@ func (c *compiler) fields(n *node, t reflect.Type, base uintptr, goPath string) 
 					if _, named := ft.FieldByName("XMLName"); named {
 						return refusal(fpath, "is an embedded struct with an XMLName, which would be ignored: the outer struct names the element, so drop XMLName from %s, or make it a named field tagged with its element", typeName(ft))
 					}
-					if err := c.fields(n, ft, base+f.Offset, goPath); err != nil {
+					// The embedded struct stays in the path, which tells two of its fields apart.
+					if err := c.fields(n, ft, base+f.Offset, fpath); err != nil {
 						return err
 					}
 					continue

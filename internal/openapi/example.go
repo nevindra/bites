@@ -1,12 +1,15 @@
 package openapi
 
 import (
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
+	"unsafe"
 
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/wire"
@@ -54,7 +57,7 @@ func (r *Registry) WithRules(s Schema, goPath string, t reflect.Type, rules *wir
 		out["readOnly"] = true
 	}
 	if rules.HasExample {
-		v, err := r.exampleValue(goPath, t, rules, text)
+		v, err := r.exampleValue(goPath, t, rules, m, text)
 		if err != nil {
 			return nil, err
 		}
@@ -128,9 +131,9 @@ func (r *Registry) addRules(s Schema, t reflect.Type, rules *wire.FieldRules, m 
 func addConstraint(s Schema, c wire.Constraint) {
 	switch c.Kind {
 	case wire.ConMin:
-		if c.NoMin {
-			delete(s, "minimum")
-		} else {
+		// NoMin says the rule adds no lower bound: the type's own (int8's -128, PositiveInt's 1)
+		// stays.
+		if !c.NoMin {
 			s["minimum"] = c.MinInt
 		}
 		if c.HasMax {
@@ -171,68 +174,157 @@ func addConstraint(s Schema, c wire.Constraint) {
 }
 
 // exampleValue is the JSON value of a field's example tag, checked against the field's type and
-// rules as a request's value would be.
-func (r *Registry) exampleValue(goPath string, t reflect.Type, rules *wire.FieldRules, text bool) (any, error) {
+// rules as a request's value would be. A response value the codec can only write (a pointer, an
+// interface, a type with a JSON or text method and no way to read it) has nothing to check it
+// against, so its example only has to be JSON where the wire is not a string.
+func (r *Registry) exampleValue(goPath string, t reflect.Type, rules *wire.FieldRules, m Mode, text bool) (any, error) {
 	ex := rules.Example
 	fail := func(format string, args ...any) (any, error) {
 		return nil, &ExampleError{Field: goPath, Text: ex, Reason: fmt.Sprintf(format, args...)}
 	}
-	if text && t.Kind() != reflect.Slice && t.Kind() != reflect.Map {
-		dec, err := wire.CompileTextRules(t, r.opt.Formats, rules)
-		if err != nil {
-			return fail("cannot be checked: %v", err)
+	if text {
+		inner := unwrapPresence(t)
+		if inner.Kind() == reflect.Slice && !readsText(inner) {
+			// A list is written as its elements separated by commas, as compile.go reads it.
+			var items []any
+			for part := range strings.SplitSeq(ex, ",") {
+				v, err := r.textExample(inner.Elem(), rules.Elem, strings.TrimSpace(part), m)
+				if err != nil {
+					return fail("%v", err)
+				}
+				items = append(items, v)
+			}
+			return items, nil
 		}
-		v := reflect.New(t)
-		if err := dec(v.UnsafePointer(), ex); err != nil {
-			return fail("is refused by the field's own type or rules: %v: change the example so the field accepts it", err)
+		if inner.Kind() != reflect.Map || readsText(inner) {
+			v, err := r.textExample(t, rules, ex, m)
+			if err != nil {
+				return fail("%v", err)
+			}
+			return v, nil
 		}
-		if raw, ok := jsonScalar(ex, t); ok {
-			return raw, nil
+	}
+	if m == Response {
+		// A pointer is written as what it points to, and the decoder that checks a value reads none.
+		for {
+			inner := unwrapPresence(t)
+			if inner.Kind() != reflect.Pointer {
+				break
+			}
+			t = inner.Elem()
 		}
-		return ex, nil
 	}
 	raw := []byte(ex)
-	if r.stringish(t) {
+	if r.stringish(t, m) {
 		raw, _ = json.Marshal(ex)
 	} else if !json.Valid(raw) {
 		return fail("is not JSON, and a Body member that is not a string has its example written as JSON (a number, true, an object or a list)")
 	}
 	o := r.codecOptions(Request)
 	if err := jsoncodec.CheckValue(t, rules, raw, o); err != nil {
+		if m == Response && (writesOnly(unwrapPresence(t)) || !r.readable(t)) {
+			return json.RawMessage(raw), nil
+		}
 		return fail("is refused by the field's own type or rules: %v: change the example so the field accepts it", err)
 	}
 	return json.RawMessage(raw), nil
 }
 
-// jsonScalar is the text of a number or a boolean field's example as the JSON value it is, so
-// the document states 20 and not "20".
-func jsonScalar(text string, t reflect.Type) (json.RawMessage, bool) {
+// textExample is the JSON value of one value written as text: what a path, query, header, cookie
+// or Form field, or an XML member, holds after its decoder has accepted text.
+func (r *Registry) textExample(t reflect.Type, rules *wire.FieldRules, text string, m Mode) (any, error) {
+	dec, err := wire.CompileTextRules(t, r.opt.Formats, rules)
+	if err != nil {
+		if m == Response {
+			return text, nil // a value only written, so nothing reads its example back
+		}
+		return nil, fmt.Errorf("cannot be checked: %v", err)
+	}
+	v := reflect.New(t)
+	if err := dec(v.UnsafePointer(), text); err != nil {
+		return nil, fmt.Errorf("is refused by the field's own type or rules: %v: change the example so the field accepts it", err)
+	}
+	val := v.Elem()
 	for {
-		k, elem, _, _ := wire.PresenceOf(t)
+		k, elem, off, _ := wire.PresenceOf(val.Type())
 		if k == wire.None {
 			break
 		}
-		t = elem
+		val = reflect.NewAt(elem, unsafe.Add(val.Addr().UnsafePointer(), off)).Elem()
 	}
-	switch k := t.Kind(); {
-	case k == reflect.Bool, k >= reflect.Int && k <= reflect.Uint64, k == reflect.Float32, k == reflect.Float64:
-		if json.Valid([]byte(text)) {
-			return json.RawMessage(text), true
+	return JSONOfText(val, text), nil
+}
+
+// JSONOfText is the JSON value the document states for v, decoded from text: a number or a
+// boolean is the value it read as ("+5" is 5, "1" is true), so the document's type matches the
+// schema's; a type that reads itself from text, and every other value, is the string it was.
+func JSONOfText(v reflect.Value, text string) any {
+	if !readsText(v.Type()) {
+		switch k := v.Kind(); {
+		case k == reflect.Bool:
+			return v.Bool()
+		case k >= reflect.Int && k <= reflect.Int64:
+			return v.Int()
+		case k >= reflect.Uint && k <= reflect.Uint64:
+			return v.Uint()
+		case k == reflect.Float32, k == reflect.Float64:
+			if f := v.Float(); !math.IsInf(f, 0) && !math.IsNaN(f) {
+				return json.Number(strconv.FormatFloat(f, 'g', -1, v.Type().Bits()))
+			}
 		}
 	}
-	return nil, false
+	return text
+}
+
+var (
+	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+	textMarshalerType   = reflect.TypeFor[encoding.TextMarshaler]()
+	textAppenderType    = reflect.TypeFor[encoding.TextAppender]()
+	jsonMarshalerType   = reflect.TypeFor[json.Marshaler]()
+	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+)
+
+// readsText reports whether t has an UnmarshalText of its own.
+func readsText(t reflect.Type) bool {
+	return t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(textUnmarshalerType)
+}
+
+// writesOnly reports whether t writes its own JSON or text and has no way to read it.
+func writesOnly(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface {
+		return false
+	}
+	p := reflect.PointerTo(t)
+	writes := p.Implements(jsonMarshalerType) || p.Implements(textMarshalerType) || p.Implements(textAppenderType)
+	return writes && !p.Implements(jsonUnmarshalerType) && !p.Implements(textUnmarshalerType)
+}
+
+// readable reports whether the codec can read a t at all.
+func (r *Registry) readable(t reflect.Type) bool {
+	_, err := jsoncodec.CompileDecoder(t, r.codecOptions(Request))
+	return err == nil
+}
+
+func unwrapPresence(t reflect.Type) reflect.Type {
+	for {
+		k, elem, _, _ := wire.PresenceOf(t)
+		if k == wire.None {
+			return t
+		}
+		t = elem
+	}
 }
 
 // stringish reports whether a value of t (an Opt's or a Null's T) is a JSON string on the wire.
-func (r *Registry) stringish(t reflect.Type) bool {
-	o := r.codecOptions(Request)
+func (r *Registry) stringish(t reflect.Type, m Mode) bool {
+	o := r.codecOptions(m)
 	for {
-		sh, err := jsoncodec.Describe(t, o, jsoncodec.Decoding)
+		sh, err := jsoncodec.Describe(t, o, m.dir())
 		if err != nil {
 			return false
 		}
 		switch sh.Kind {
-		case jsoncodec.KindOpt, jsoncodec.KindNull:
+		case jsoncodec.KindOpt, jsoncodec.KindNull, jsoncodec.KindPtr:
 			t = sh.Elem
 			continue
 		case jsoncodec.KindString, jsoncodec.KindEnum, jsoncodec.KindUUID, jsoncodec.KindULID, jsoncodec.KindTime,

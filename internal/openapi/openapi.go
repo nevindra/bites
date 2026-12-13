@@ -21,7 +21,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -195,7 +194,7 @@ func (e *DocKeyError) Error() string {
 
 func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suffix string, docs *SectionDocs) (Schema, error) {
 	if t.Kind() == reflect.Struct && t.Name() == "" && input != nil && input.Name() != "" {
-		id := ident{pkg: input.PkgPath(), name: shortName(input) + suffix}
+		id := ident{pkg: input.PkgPath(), name: shortName(input) + suffix, input: input, suffix: suffix}
 		prev, ok := r.anon[t]
 		if ok && prev != id {
 			r.shared[t] = true
@@ -206,7 +205,11 @@ func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suf
 			r.final = nil
 		}
 	}
-	s, err := r.schema(t, m, suffix == "Form", docs)
+	var section reflect.Type
+	if _, ok := r.anon[t]; ok && input != nil && input.Name() != "" {
+		section = t
+	}
+	s, err := r.schema(t, m, suffix == "Form", docs, section)
 	var ee *ExampleError
 	if err != nil && t.Name() == "" && input != nil && input.Name() != "" && errors.As(err, &ee) && strings.HasPrefix(ee.Field, t.String()+".") {
 		// An anonymous section's member is named from the Input, as every other refusal names it.
@@ -222,12 +225,12 @@ type key struct {
 	m Mode
 	v string
 	d string // the fingerprint of the SectionDocs an anonymous Body or Form was described with
+	f bool   // described as a Form, whose member names are form tags and not json tags
 }
 
 type entry struct {
 	k      key
 	schema Schema
-	forced bool // a named non-struct type that refers to itself
 	done   bool
 }
 
@@ -257,12 +260,13 @@ func (r *Registry) codecOptions(m Mode) jsoncodec.Options {
 // Schema returns the schema of t for mode m. The codec compiles t first: whatever it refuses
 // is returned as its error, unchanged. Components the schema needs are added to the Registry.
 func (r *Registry) Schema(t reflect.Type, m Mode) (Schema, error) {
-	return r.schema(t, m, false, nil)
+	return r.schema(t, m, false, nil, nil)
 }
 
 // schema is Schema for a Body (form false) or a Form (form true), whose members' rule tags are
-// read as a Form member's.
-func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs) (Schema, error) {
+// read as a Form member's. section is the anonymous struct that is a component named after an
+// Input, when t is one.
+func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, section reflect.Type) (Schema, error) {
 	if r.opt.Body != nil {
 		if bt, ok := r.opt.Body(t); ok {
 			t = bt
@@ -280,7 +284,7 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs) 
 		return nil, err
 	}
 	r.final = nil
-	g := &gen{r: r, m: m, o: o, building: map[key]*entry{}}
+	g := &gen{r: r, m: m, o: o, section: section}
 	if !docs.empty() {
 		g.docs, g.docRoot, g.docUsed = docs, t, map[string]bool{}
 	}
@@ -297,10 +301,10 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs) 
 }
 
 type gen struct {
-	r        *Registry
-	m        Mode
-	o        jsoncodec.Options
-	building map[key]*entry
+	r       *Registry
+	m       Mode
+	o       jsoncodec.Options
+	section reflect.Type // an anonymous struct that is a component here, or nil
 
 	// docs are the descriptions of the fields of the unnamed structs of a Body or Form (SectionDocs);
 	// path is the dotted name of the struct being described from the section's, and docSeen the dotted
@@ -310,11 +314,12 @@ type gen struct {
 	path    string
 	docUsed map[string]bool
 	docSeen []string
+	walked  bool // an unnamed struct of the section was described here, so its keys can be checked
 }
 
 // unusedDocs is the refusal of the first key of the docs that named no wire field of an unnamed struct.
 func (g *gen) unusedDocs() error {
-	if len(g.docSeen) == 0 {
+	if !g.walked {
 		return nil // the section's component was built by an earlier route of the same Input, which checked the keys
 	}
 	for _, c := range []struct {
@@ -341,12 +346,11 @@ func (g *gen) schema(t reflect.Type) (Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	k := key{t: t, m: g.m}
+	k := key{t: t, m: g.m, f: g.o.Form}
 	if g.docs != nil && t == g.docRoot {
 		k.d = g.docs.fingerprint()
 	}
-	_, isAnon := g.r.anon[t]
-	named := t.Name() != "" || isAnon
+	named := t.Name() != "" || t == g.section
 	switch sh.Kind {
 	case jsoncodec.KindOpt, jsoncodec.KindNull, jsoncodec.KindPtr:
 		inner, err := g.schema(sh.Elem)
@@ -370,28 +374,44 @@ func (g *gen) schema(t reflect.Type) (Schema, error) {
 		}
 		return g.component(k, t, sh)
 	case jsoncodec.KindSlice, jsoncodec.KindArray, jsoncodec.KindMap:
-		if !named {
+		if !named || !g.recursive(t) {
 			return g.build(t, sh)
 		}
-		if e, ok := g.building[k]; ok {
-			e.forced = true
-			return g.ref(k), nil
-		}
-		e := &entry{k: k}
-		g.building[k] = e
-		s, err := g.build(t, sh)
-		delete(g.building, k)
-		if err != nil {
-			return nil, err
-		}
-		if !e.forced {
-			return s, nil
-		}
-		e.schema, e.done = s, true
-		g.r.entries[k], g.r.named[k] = e, e
-		return g.ref(k), nil
+		return g.component(k, t, sh)
 	}
 	return g.build(t, sh)
+}
+
+// recursive reports whether a value of t can hold a value of t, by the shapes the codec reads.
+func (g *gen) recursive(t reflect.Type) bool {
+	seen := map[reflect.Type]bool{}
+	var reaches func(u reflect.Type) bool
+	reaches = func(u reflect.Type) bool {
+		sh, err := jsoncodec.Describe(u, g.o, g.m.dir())
+		if err != nil {
+			return false // the build of u reports it
+		}
+		var next []reflect.Type
+		if sh.Elem != nil {
+			next = append(next, sh.Elem)
+		}
+		for _, f := range sh.Fields {
+			next = append(next, f.Type)
+		}
+		for _, n := range next {
+			if n == t {
+				return true
+			}
+			if !seen[n] {
+				seen[n] = true
+				if reaches(n) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return reaches(t)
 }
 
 // component builds a named type once per mode and returns a reference to it.
@@ -464,7 +484,7 @@ func (g *gen) buildKind(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 	case jsoncodec.KindAny:
 		return Schema{}, nil
 	case jsoncodec.KindDeclared:
-		return declaredSchema(sh.Declared, g.m == Response), nil
+		return declaredSchema(sh.Declared, g.m == Response, false), nil
 	case jsoncodec.KindSlice, jsoncodec.KindArray:
 		items, err := g.schema(sh.Elem)
 		if err != nil {
@@ -499,6 +519,16 @@ func (g *gen) buildKind(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 func (g *gen) union(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 	variants := make([]any, 0, len(sh.Fields))
 	mapping := Schema{}
+	var added []key
+	done := false
+	defer func() {
+		if !done {
+			for _, k := range added {
+				delete(g.r.entries, k)
+				delete(g.r.named, k)
+			}
+		}
+	}()
 	for _, f := range sh.Fields {
 		vsh, err := jsoncodec.Describe(f.Type, g.o, g.m.dir())
 		if err != nil {
@@ -520,14 +550,16 @@ func (g *gen) union(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		req, _ := v["required"].([]any)
 		v["required"] = append([]any{sh.Tag}, req...)
 		v["title"] = f.Name
-		vk := key{t: t, m: g.m, v: f.Name}
+		vk := key{t: t, m: g.m, v: f.Name, f: g.o.Form}
 		if _, ok := g.r.named[vk]; !ok {
 			e := &entry{k: vk, schema: v, done: true}
 			g.r.entries[vk], g.r.named[vk] = e, e
+			added = append(added, vk)
 		}
 		variants = append(variants, g.ref(vk))
 		mapping[f.Name] = refTo{vk}
 	}
+	done = true
 	return Schema{"oneOf": variants, "discriminator": Schema{"propertyName": sh.Tag, "mapping": mapping}}, nil
 }
 
@@ -548,6 +580,9 @@ func (g *gen) object(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 	docs, path := g.docs, g.path
 	if docs != nil && t.Name() != "" {
 		g.docs = nil
+	}
+	if g.docs != nil {
+		g.walked = true
 	}
 	defer func() { g.docs, g.path = docs, path }()
 	for _, f := range sh.Fields {
@@ -578,10 +613,30 @@ func (g *gen) object(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		if fs, err = g.r.WithRules(fs, f.GoPath, f.Type, &f.Rules, g.m, g.o.Form); err != nil {
 			return nil, err
 		}
-		if d, ok := descs[goName(f.GoPath)]; ok {
+		formDefault := g.o.Form && f.Rules.HasDefault
+		if formDefault {
+			v, err := g.r.textExample(f.Type, &f.Rules, f.Rules.Default, g.m)
+			if err != nil {
+				return nil, fmt.Errorf("openapi: %s: default:%q %v", f.GoPath, f.Rules.Default, err)
+			}
+			fs = maps.Clone(fs)
+			fs["default"] = v
+		}
+		rel := relPath(t, f.GoPath)
+		if d, ok := lookup(descs, rel); ok {
 			fs["description"] = d
 		}
-		if deprecated[goName(f.GoPath)] {
+		if fr := f.Rules.File; fr != nil && fr.MaxSize > 0 {
+			// OpenAPI 3.1 has no keyword for the bytes of a binary string, so the description
+			// says it (ADR 0044), after whatever else it says.
+			note := "At most " + strconv.FormatInt(fr.MaxSize, 10) + " bytes."
+			if prev, _ := fs["description"].(string); prev != "" {
+				note = prev + " " + note
+			}
+			fs = maps.Clone(fs)
+			fs["description"] = note
+		}
+		if _, ok := lookup(deprecated, rel); ok {
 			fs["deprecated"] = true
 		}
 		props[f.Name] = fs
@@ -594,12 +649,17 @@ func (g *gen) object(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		if fsh.Kind == jsoncodec.KindOpt {
 			continue
 		}
+		// A Form field with a default is optional: the framework fills it (ADR 0041).
+		if formDefault {
+			continue
+		}
 		// A readonly member is the server's: a request leaves it out (ADR 0083).
 		if f.Rules.ReadOnly && g.m != Response {
 			continue
 		}
-		// A list of files may be empty (ADR 0044), unlike a list of text, which a form requires.
-		if fsh.Kind == jsoncodec.KindSlice && g.o.Binary != nil && g.o.Binary(fsh.Elem) {
+		// A list of files may be empty (ADR 0044) unless its count rule asks for one, unlike a
+		// list of text, which a form requires.
+		if fsh.Kind == jsoncodec.KindSlice && g.o.Binary != nil && g.o.Binary(fsh.Elem) && (f.Rules.Items == nil || f.Rules.Items.Min == 0) {
 			continue
 		}
 		if g.m == Response && (f.OmitEmpty || f.OmitZero) {
@@ -628,27 +688,74 @@ func (g *gen) descriptions(t reflect.Type, sh jsoncodec.Shape) (map[string]strin
 	if len(descs) == 0 {
 		return nil, nil
 	}
-	names := make([]string, len(sh.Fields))
-	have := map[string]bool{}
+	rels := make([]string, len(sh.Fields))
 	for i, f := range sh.Fields {
-		names[i] = goName(f.GoPath)
-		have[names[i]] = true
+		rels[i] = relPath(t, f.GoPath)
 	}
-	keys := make([]string, 0, len(descs))
-	for k := range descs {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if !have[k] {
-			return nil, &DescriptionError{Type: t, Name: k, Fields: names}
-		}
+	if err := checkDocKeys(t, "", slices.Sorted(maps.Keys(descs)), rels); err != nil {
+		return nil, err
 	}
 	return descs, nil
 }
 
-// deprecated returns the Go names of t's deprecated fields, after checking that every name is a
-// wire field.
+// relPath is a field's Go path from its struct t: its name, after the names of the embedded
+// structs it comes through (A.Name), which tell two fields of one name apart.
+func relPath(t reflect.Type, goPath string) string {
+	name := t.Name()
+	if name == "" {
+		name = t.String()
+	}
+	if rest, ok := strings.CutPrefix(goPath, name+"."); ok {
+		return rest
+	}
+	return goName(goPath)
+}
+
+// candidates are the keys a per-field method may name the field at rel by, the outer struct's
+// own first: its Go name, then behind each embedded struct it comes through, which is where a
+// method of that struct files it.
+func candidates(rel string) []string {
+	parts := strings.Split(rel, ".")
+	last := parts[len(parts)-1]
+	out := []string{last}
+	for i := 1; i < len(parts); i++ {
+		out = append(out, strings.Join(parts[:i], ".")+"."+last)
+	}
+	return out
+}
+
+// lookup is what m says of the field at rel.
+func lookup[V any](m map[string]V, rel string) (V, bool) {
+	for _, k := range candidates(rel) {
+		if v, ok := m[k]; ok {
+			return v, true
+		}
+	}
+	var zero V
+	return zero, false
+}
+
+// checkDocKeys refuses the first key, of those a per-field method (Descriptions, or method when
+// set) gave for t, that names none of the fields at rels.
+func checkDocKeys(t reflect.Type, method string, keys, rels []string) error {
+	have := map[string]bool{}
+	names := make([]string, len(rels))
+	for i, rel := range rels {
+		names[i] = goName(rel)
+		for _, c := range candidates(rel) {
+			have[c] = true
+		}
+	}
+	for _, k := range keys {
+		if !have[k] {
+			return &DescriptionError{Type: t, Method: method, Name: goName(k), Fields: names}
+		}
+	}
+	return nil
+}
+
+// deprecated returns the keys of t's deprecated fields (relPath), after checking that every name
+// is a wire field.
 func (g *gen) deprecated(t reflect.Type, sh jsoncodec.Shape) (map[string]bool, error) {
 	if g.r.opt.DeprecatedFields == nil {
 		return nil, nil
@@ -657,17 +764,16 @@ func (g *gen) deprecated(t reflect.Type, sh jsoncodec.Shape) (map[string]bool, e
 	if len(names) == 0 {
 		return nil, nil
 	}
-	fields := make([]string, len(sh.Fields))
-	have := map[string]bool{}
+	rels := make([]string, len(sh.Fields))
 	for i, f := range sh.Fields {
-		fields[i] = goName(f.GoPath)
-		have[fields[i]] = true
+		rels[i] = relPath(t, f.GoPath)
+	}
+	sorted := slices.Sorted(slices.Values(names))
+	if err := checkDocKeys(t, "DeprecatedFields", sorted, rels); err != nil {
+		return nil, err
 	}
 	out := map[string]bool{}
-	for _, n := range slices.Sorted(slices.Values(names)) {
-		if !have[n] {
-			return nil, &DescriptionError{Type: t, Method: "DeprecatedFields", Name: n, Fields: fields}
-		}
+	for _, n := range sorted {
 		out[n] = true
 	}
 	return out, nil
@@ -732,9 +838,10 @@ func nullable(s Schema) Schema {
 }
 
 // declaredSchema is the schema of what the app declared for a type that writes or reads itself
-// (ADR 0076). Only a response can carry a null: the decoder refuses a null for a field that is not
-// a Null, before the type's own method is asked, so a request that sent it would be a 400.
-func declaredSchema(d wire.JSONSchema, response bool) Schema {
+// (ADR 0076). The decoder refuses a null for a field that is not a Null before the type's own
+// method is asked, so a request's value is never null; a member or an element inside it (nested)
+// is read by the method, which may well accept one.
+func declaredSchema(d wire.JSONSchema, response, nested bool) Schema {
 	if d.Type == "any" {
 		return Schema{}
 	}
@@ -746,7 +853,7 @@ func declaredSchema(d wire.JSONSchema, response bool) Schema {
 		props := make(Schema, len(d.Properties))
 		var required []any
 		for _, p := range d.Properties {
-			props[p.Name] = declaredSchema(p.Schema, response)
+			props[p.Name] = declaredSchema(p.Schema, response, true)
 			if p.Required {
 				required = append(required, p.Name)
 			}
@@ -758,9 +865,9 @@ func declaredSchema(d wire.JSONSchema, response bool) Schema {
 		}
 	}
 	if d.Items != nil {
-		s["items"] = declaredSchema(*d.Items, response)
+		s["items"] = declaredSchema(*d.Items, response, true)
 	}
-	if d.Nullable && response {
+	if d.Nullable && (response || nested) {
 		return nullable(s)
 	}
 	return s
