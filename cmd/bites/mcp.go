@@ -25,6 +25,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/nevindra/bites/internal/vet"
 )
 
 // protocolVersion is the MCP revision this server speaks.
@@ -34,8 +36,8 @@ const mcpUsage = `usage: bites mcp [-dir path]
 
   -dir path  the application's directory (default: the current directory)
 
-An MCP server over stdio for a coding agent: routes, the database schema, deployment readiness and
-the bites documentation of the version the application requires. Register it with a .mcp.json.
+An MCP server over stdio for a coding agent: routes, the database schema, deployment readiness,
+the findings of bites vet and the bites documentation of the version the application requires. Register it with a .mcp.json.
 `
 
 // runner runs a command in a directory, so a test answers for it. A command that cannot start or
@@ -172,7 +174,7 @@ func (s *mcpServer) handle(line []byte) *rpcResponse {
 			"protocolVersion": protocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "bites", "version": mcpVersion()},
-			"instructions":    "Tools for the bites application in the server's directory: routes and route (the API), schema (the database), sql_describe (what a SQL statement answers, before it is declared), check (deployment readiness), docs_search and docs_read (the bites documentation of the version the application requires). Search the docs before guessing an API.",
+			"instructions":    "Tools for the bites application in the server's directory: routes and route (the API), schema (the database), sql_describe (what a SQL statement answers, before it is declared), check (deployment readiness), vet (static mistakes in the source), docs_search and docs_read (the bites documentation of the version the application requires). Search the docs before guessing an API.",
 		})
 	case "ping":
 		return reply(map[string]any{})
@@ -235,6 +237,8 @@ var mcpTools = []tool{
 		obj([]string{"sql"}, map[string]any{"sql": str("one SQL statement with $1, $2 ... placeholders, as it will be declared")})},
 	{"check", "Run the deployment readiness check (go run . check): one finding a line, or one line saying ready. Use it before calling a change done, and after a change to settings, migrations or the Dockerfile. A finding says what to change.",
 		obj(nil, map[string]any{})},
+	{"vet", "Check the application's Go source for mistakes the compiler and app.Check do not find before the first request: a {name} that does not pair with a path field, a wrong InvalidAt location, a OneOf returned with no variant, an error status the route does not state for the API document, a File or Bytes built without what the answer needs. It returns one file:line:col: check: message line a finding, or says there are none. Use it after writing or changing a handler or route, before running the tests.",
+		obj(nil, map[string]any{"packages": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "package patterns (default ./...)"}})},
 	{"docs_search", "Search the bites documentation (guide, reference, design, ADRs and the glossary) of the exact bites version this application requires. Use it before writing code against a bites name, and when a Registration refusal says to change something. It returns the best sections, each with its file, heading and anchor; open one with docs_read.",
 		obj([]string{"query"}, map[string]any{
 			"query": str("words to look for, such as \"cursor pagination\" or \"Policy Public\""),
@@ -250,14 +254,15 @@ var mcpTools = []tool{
 // call runs one tool and returns its text, or an error whose text the agent reads.
 func (s *mcpServer) call(name string, raw json.RawMessage) (string, error) {
 	var a struct {
-		Filter      string `json:"filter"`
-		OperationID string `json:"operationId"`
-		Table       string `json:"table"`
-		Query       string `json:"query"`
-		Count       int    `json:"count"`
-		Path        string `json:"path"`
-		Heading     string `json:"heading"`
-		SQL         string `json:"sql"`
+		Filter      string   `json:"filter"`
+		OperationID string   `json:"operationId"`
+		Table       string   `json:"table"`
+		Query       string   `json:"query"`
+		Count       int      `json:"count"`
+		Path        string   `json:"path"`
+		Heading     string   `json:"heading"`
+		SQL         string   `json:"sql"`
+		Packages    []string `json:"packages"`
 	}
 	known := false
 	for _, t := range mcpTools {
@@ -307,6 +312,8 @@ func (s *mcpServer) call(name string, raw json.RawMessage) (string, error) {
 		return s.describeCommand(ctx, a.SQL)
 	case "check":
 		return s.checkCommand(ctx)
+	case "vet":
+		return s.vetCommand(ctx, a.Packages)
 	case "docs_search":
 		if strings.TrimSpace(a.Query) == "" {
 			return "", errors.New("docs_search needs a query")
@@ -326,6 +333,29 @@ func (s *mcpServer) call(name string, raw json.RawMessage) (string, error) {
 		}
 		return docsRead(root, a.Path, a.Heading)
 	}
+}
+
+// vetCommand runs the analyzer in this process, on the application's directory: it needs no
+// built command and no settings. A finding is an answer, not a failed tool.
+func (s *mcpServer) vetCommand(ctx context.Context, packages []string) (string, error) {
+	for _, p := range packages {
+		if strings.HasPrefix(p, "-") {
+			return "", fmt.Errorf("%q is a flag, not a package pattern: give patterns such as ./... or ./orders", p)
+		}
+	}
+	findings, err := vet.Run(ctx, s.dir, packages)
+	if err != nil {
+		return "", fmt.Errorf("vet could not read the packages: %v", err)
+	}
+	if len(findings) == 0 {
+		return "no findings", nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d findings (fix each, then run vet again):\n", len(findings))
+	for _, f := range findings {
+		fmt.Fprintln(&b, f)
+	}
+	return strings.TrimSpace(b.String()), nil
 }
 
 // appCommand runs a built-in command of the application, `go run . <cmd>`, and returns its

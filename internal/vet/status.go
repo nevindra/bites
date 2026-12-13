@@ -1,0 +1,233 @@
+package vet
+
+import (
+	"go/ast"
+	"go/types"
+	"net/http"
+	"slices"
+	"strconv"
+)
+
+// constructors are the functions of bites that make an error of a status.
+var constructors = map[string]int{
+	"BadRequest": 400, "Unauthorized": 401, "Forbidden": 403, "NotFound": 404, "MethodNotAllowed": 405,
+	"RequestTimeout": 408, "Conflict": 409, "Gone": 410, "PreconditionFailed": 412, "PayloadTooLarge": 413,
+	"UnsupportedMediaType": 415, "UnprocessableEntity": 422, "PreconditionRequired": 428,
+	"TooManyRequests": 429, "InternalServerError": 500, "NotImplemented": 501, "BadGateway": 502,
+	"ServiceUnavailable": 503, "GatewayTimeout": 504, "NewError": 0,
+}
+
+// documented are the statuses a route's document lists without the route saying so, as far as the
+// source can tell (ADR 0069). The framework answers 400, 401 and 500 itself (a 500 is never
+// listed); every typed route has a 503 from Limits.HandlerTimeout; a body brings 413 and 415, a
+// policy 403, a File 412 and 416, and a middleware that may declare answers hides 403, 409, 422
+// and 429.
+func (a *analysis) documented(in *input, r router, out types.Type, mw bool) map[int]bool {
+	set := map[int]bool{400: true, 401: true, 500: true, 503: true}
+	if in.body != nil || in.form != nil {
+		set[413], set[415] = true, true
+	}
+	if r.policy {
+		set[403] = true
+	}
+	if answersFile(out) {
+		set[412], set[416] = true, true
+	}
+	if mw || a.anyMW {
+		set[403], set[409], set[422], set[429] = true, true, true, true
+	}
+	return set
+}
+
+func answersFile(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	name := bitesNamed(t)
+	if name == "File" {
+		return true
+	}
+	if n, ok := types.Unalias(t).(*types.Named); ok && isOneOfName(name) {
+		for i := range n.TypeArgs().Len() {
+			if answersFile(n.TypeArgs().At(i)) {
+				return true
+			}
+		}
+	}
+	return types.IsInterface(t)
+}
+
+// stated is what the options of a route say about its document.
+type stated struct {
+	statuses []int
+	mw       bool // a middleware of the route may declare answers
+	unknown  bool // an option could not be read, so the statuses are unknown
+	hidden   bool // the route is Undocumented
+}
+
+// options reads the RouteOptions e of a route into s.
+func (a *analysis) options(p *pkg, e ast.Expr, s *stated, depth int) {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.CallExpr:
+		fn, _ := a.callee(p, x)
+		if fn == nil || !isBites(fn.Pkg()) || fn.Signature().Recv() != nil {
+			s.unknown = true
+			return
+		}
+		switch fn.Name() {
+		case "ErrorStatuses":
+			if x.Ellipsis.IsValid() {
+				s.unknown = true
+				return
+			}
+			for _, arg := range x.Args {
+				n, ok := constInt(p, arg)
+				if !ok {
+					s.unknown = true
+					return
+				}
+				s.statuses = append(s.statuses, n)
+			}
+		case "ErrorStatus":
+			if len(x.Args) == 1 {
+				if n, ok := constInt(p, x.Args[0]); ok {
+					s.statuses = append(s.statuses, n)
+					return
+				}
+			}
+			s.unknown = true
+		case "Use":
+			if x.Ellipsis.IsValid() {
+				s.mw = true
+			}
+			for _, arg := range x.Args {
+				s.mw = s.mw || mayAnswer(p.info.TypeOf(arg))
+			}
+		case "UseEach":
+			s.mw = true
+		case "Undocumented":
+			s.hidden = true
+		}
+	case *ast.Ident:
+		obj, _ := p.info.Uses[x].(*types.Var)
+		if in, ok := a.inits[obj]; ok && !a.written[obj] && depth < 8 {
+			a.options(in.p, in.expr, s, depth+1)
+			return
+		}
+		s.unknown = true
+	case *ast.CompositeLit:
+		for _, el := range x.Elts {
+			a.options(p, el, s, depth+1)
+		}
+	default:
+		s.unknown = true
+	}
+}
+
+// errorStatus reports each error status the handler returns that the route's API document does
+// not list (ADR 0069), which the app would otherwise only warn of when it is first returned.
+func (a *analysis) errorStatus(c *ast.CallExpr, p *pkg, method, pattern string, r router, h handler, in *input, sig *types.Signature, opts []ast.Expr) {
+	if h.body == nil || !documentedMethods[method] {
+		return
+	}
+	var s stated
+	for _, o := range opts {
+		a.options(p, o, &s, 0)
+	}
+	if s.unknown || s.hidden {
+		return
+	}
+	var out types.Type
+	if sig.Results().Len() == 2 {
+		out = sig.Results().At(0).Type()
+	}
+	known := a.documented(in, r, out, s.mw)
+	ast.Inspect(h.body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false // a closure's returns are not the handler's
+		case *ast.ReturnStmt:
+			if len(n.Results) == 0 {
+				return true
+			}
+			err := n.Results[len(n.Results)-1]
+			for _, st := range a.statusOf(h.p, err, 0) {
+				if known[st.status] || slices.Contains(s.statuses, st.status) {
+					continue
+				}
+				a.report(err.Pos(), CheckErrorStatus, "%s returns %s (%d %s), but the route %s %q does not state that status, so the API document and the clients generated from it lack it: add bites.ErrorStatuses(%s) to the route, or bites.ErrorStatus[T](%s) when the error has members",
+					h.name, st.what, st.status, http.StatusText(st.status), method, pattern, strconv.Itoa(st.status), strconv.Itoa(st.status))
+			}
+		}
+		return true
+	})
+}
+
+var documentedMethods = map[string]bool{"GET": true, "PUT": true, "POST": true, "DELETE": true, "OPTIONS": true, "HEAD": true, "PATCH": true, "TRACE": true}
+
+type returned struct {
+	status int
+	what   string
+}
+
+// statusOf is the statuses the error expression e is known to carry.
+func (a *analysis) statusOf(p *pkg, e ast.Expr, depth int) []returned {
+	if depth > 8 {
+		return nil
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.CallExpr:
+		fn, _ := a.callee(p, x)
+		if fn == nil {
+			return nil
+		}
+		if isBites(fn.Pkg()) && fn.Signature().Recv() == nil {
+			status, ok := constructors[fn.Name()]
+			if !ok {
+				return nil
+			}
+			if fn.Name() == "NewError" {
+				if len(x.Args) == 0 {
+					return nil
+				}
+				if status, ok = constInt(p, x.Args[0]); !ok || status < 400 || status > 599 {
+					return nil
+				}
+			}
+			return []returned{{status, "bites." + fn.Name()}}
+		}
+		if isBites(fn.Pkg()) && isNamed(fn.Signature().Recv().Type(), "StatusError") {
+			if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
+				return a.statusOf(p, sel.X, depth+1)
+			}
+			if ix, ok := ast.Unparen(x.Fun).(*ast.IndexExpr); ok {
+				if sel, ok := ix.X.(*ast.SelectorExpr); ok {
+					return a.statusOf(p, sel.X, depth+1)
+				}
+			}
+			return nil
+		}
+		// fmt.Errorf("...: %w", bites.NotFound(...)) carries the status through.
+		if fn.Pkg() != nil && fn.Pkg().Path() == "fmt" && fn.Name() == "Errorf" {
+			var out []returned
+			for _, arg := range x.Args {
+				out = append(out, a.statusOf(p, arg, depth+1)...)
+			}
+			return out
+		}
+	case *ast.Ident, *ast.SelectorExpr:
+		// A package-level error such as var errGone = bites.Gone("...").
+		id := funcIdent(x)
+		if id == nil {
+			return nil
+		}
+		obj, _ := p.info.Uses[id].(*types.Var)
+		if obj == nil || obj.Parent() != obj.Pkg().Scope() || a.written[obj] {
+			return nil
+		}
+		if in, ok := a.inits[obj]; ok {
+			return a.statusOf(in.p, in.expr, depth+1)
+		}
+	}
+	return nil
+}

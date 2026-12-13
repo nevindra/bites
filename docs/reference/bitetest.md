@@ -46,6 +46,17 @@ func New(t testing.TB, app *bites.App) *Client
 
 New runs the app's `Check` and fails `t` with every mistake it returns, starts the app's Components, serves `app` on an in-memory listener and stops it when the test ends (it registers with `t.Cleanup` a function that does what `Client.Close` does and then lets go of the App, since `testing` keeps a finished parallel test's cleanups until its parent test ends). Before it returns it waits, on real time, until every Component with a `Ready` answers true, which is when `/readyz` answers 200 and a deployment starts to send traffic ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)): a socket that joins right after `New` meets a broker that is listening, and a test of a cache does not read it cold. A Component still not ready when the wait ends (`BITETEST_WAIT`, or two seconds when that is longer) is named in the test's log and the test goes on, as the app does: it serves while its `Ready` returns false and `/readyz` answers 503, which a test of that answer relies on (`bitetest.New: *notify.Broker not ready after 2s: the test goes on, ...`). It returns the [`Client`](#bitetestclient) a test sends requests with, bound to `t`. The app's clock is the one its connections measure their deadlines on, so give the App a Clock with `bites.Options.Clock` to control them. The app's server is built before `New` returns, so a Registration mistake fails the test there, and a `Shutdown` called right after `New` stops a server that is serving rather than finding none. An App that was not given a logger with `bites.Options.Logger` logs into `t.Log`, as text with no time stamp, instead of to the process's default logger: the start-up settings, a handler's error and a recovered panic then show only when the test fails or runs with `-v`. An App given a logger keeps it, and a line logged after `Close` is dropped, so nothing reaches `t` once the test is over. When it installed that log, the test also fails at its end for each framework mistake the app logged, unless [`ExpectMistake`](#bitetestclientexpectmistake) covers it. A Component whose start fails fails the test with its error; the cleanup stops the Components with a context already done and waits for them ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). A failure to dial fails the test, and once the app was shut down the message says so and names `Options.ShutdownDelay`.
 
+**The contract check:** every answer a Client reads from a route the API document describes is held to that document, and one that is not fails the test, naming the route, the status, the JSON path, what was expected and what came ([ADR 0126](../adr/0126-bitetest-holds-every-answer-to-the-api-document.md)). There is nothing to turn on; [`WithoutContractCheck`](#bitetestclientwithoutcontractcheck) turns it off.
+
+| Held | Rule |
+| --- | --- |
+| Status | a status the operation lists. A status of **400 or more** that it does not list is held to its `default` response. An unlisted **2xx** passes when the listed success body is not JSON, since a `Stream`, `Bytes` or `File` states its own status. A **304** to a conditional request passes. |
+| Headers | a header the response requires (`Location` of a `Created`, say) is there, and each listed header matches its schema |
+| Body | a media type the response lists; a `+json` type is held to the `application/json` entry. A JSON body is validated against its schema: required members, types, `enum`, `format`, bounds, lengths, `pattern`, `oneOf`, `anyOf`, `allOf`, `additionalProperties`. A `gzip` body is decoded first; another coding is logged and not checked. |
+| Events | the `data` of each event of an `Events[T]`, when every variant states a schema |
+
+Not checked: a route the document does not list (an `Undocumented`, static or mounted route, an unmatched path), a `HEAD` body, WebSocket frames, and answers read with `ReadResponse` or over `Conn`. It runs in the test only, so the app pays nothing for it. An app whose document cannot be built logs why once and is not checked.
+
 ### `bitetest.Key`
 
 ```go
@@ -190,6 +201,18 @@ t.Run("a note is created", func(t *testing.T) {
 	c := c.For(t)
 	c.Post("/notes", body).Expect(201)
 })
+```
+
+### `bitetest.Client.WithoutContractCheck`
+
+```go
+func (c *Client) WithoutContractCheck() *Client
+```
+
+WithoutContractCheck returns a Client that does not hold answers to the app's API document (see [`New`](#bitetestnew)), and shares this Client's cookies, header fields and test. The Clients made from it (`WithHeader`, `Fresh`, `For`, `ActingAs`) do not check either. Use it where a test provokes an answer the document does not describe on purpose, such as a middleware that rewrites a body or a status the route does not state. The Client it was called on still checks.
+
+```go
+c.WithoutContractCheck().Get("/legacy").Expect(299)
 ```
 
 ### `bitetest.Client.ExpectMistake`

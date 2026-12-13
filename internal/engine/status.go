@@ -139,6 +139,9 @@ func appendProblem(b []byte, code int, id string) []byte {
 	b = append(b, statusText(code)...)
 	b = append(b, `","status":`...)
 	b = strconv.AppendInt(b, int64(code), 10)
+	if code == 400 {
+		b = append(b, `,"errors":[]`...)
+	}
 	if id != "" {
 		b = append(b, `,"request_id":"`...)
 		for i := 0; i < len(id); i++ {

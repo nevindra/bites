@@ -156,7 +156,7 @@ func TestEveryToolIsListedWithAnInputSchemaThatIsAJSONSchemaObject(t *testing.T)
 			}
 		}
 	}
-	if got, want := strings.Join(names, ","), "routes,route,schema,sql_describe,check,docs_search,docs_read"; got != want {
+	if got, want := strings.Join(names, ","), "routes,route,schema,sql_describe,check,vet,docs_search,docs_read"; got != want {
 		t.Fatalf("tools %s, want %s", got, want)
 	}
 }
@@ -447,5 +447,24 @@ func TestBitesMCPRefusesADirectoryThatIsNotAnApplicationAndWritesNothingToStdout
 	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n")
 	if code := runMCP([]string{"-dir", dir}, in, &out, &errOut); code != 0 || strings.TrimSpace(out.String()) != `{"jsonrpc":"2.0","id":1,"result":{}}` {
 		t.Fatalf("exit %d: %q", code, out.String())
+	}
+}
+
+func TestTheVetToolAnswersTheFindingsOfTheApplicationsSourceAndSaysWhenThereAreNone(t *testing.T) {
+	s, _ := newTestServer(t)
+	s.dir = filepath.Join(repoRoot(t), "internal", "vet", "testdata", "bad")
+	text, isErr := callTool(t, s, "vet", `{"packages":["."]}`)
+	if isErr || !strings.Contains(text, "findings") || !strings.Contains(text, "returns.go:") || !strings.Contains(text, "content-type: ") {
+		t.Fatalf("%v: %s", isErr, text)
+	}
+	s.dir = filepath.Join(repoRoot(t), "internal", "vet", "testdata", "clean")
+	if text, isErr := callTool(t, s, "vet", `{"packages":["."]}`); isErr || text != "no findings" {
+		t.Fatalf("%v: %s", isErr, text)
+	}
+	if text, isErr := callTool(t, s, "vet", `{"packages":["-overlay=x"]}`); !isErr || !strings.Contains(text, "is a flag") {
+		t.Fatalf("%v: %s", isErr, text)
+	}
+	if text, isErr := callTool(t, s, "vet", `{"packages":["./nothing"]}`); !isErr || !strings.Contains(text, "could not read") {
+		t.Fatalf("%v: %s", isErr, text)
 	}
 }

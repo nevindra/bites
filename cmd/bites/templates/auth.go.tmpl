@@ -139,7 +139,7 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	confirm := app.Require(seal.SignedURL(a.signer)).Group("/auth")
 	confirm.Use(perAddress)
 	a.resetRoute = confirm.Post("/password-reset/confirm", a.ConfirmReset)
-	a.verifyRoute = confirm.Post("/verify-email/confirm", a.ConfirmVerification)
+	a.verifyRoute = confirm.Post("/verify-email/confirm", a.ConfirmVerification, bites.ErrorStatuses(410))
 
 	// A signed-in user, by the session or by an API token (tokens.go).
 	account := app.Require(signedIn()).Group("/auth")

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/schemacheck"
 )
 
 // Event is one thing a Server-Sent Events answer sent: an event, or a comment line. It is
@@ -44,6 +45,11 @@ type EventStream struct {
 	c     io.Closer
 	in    chan eventOrEnd
 	ended error
+
+	req  string // "GET /orders/7/events", for a failure's words
+	n    int    // events read, which a failure names
+	doc  *schemacheck.Document
+	data map[string]any // the schema of each event's data, nil when none is stated (contract.go)
 }
 
 type eventOrEnd struct {
@@ -102,7 +108,11 @@ func (c *Client) Events(target string) *EventStream {
 		conn.Close()
 		c.tb.Fatalf("bitetest: %s answered %d %s, not a stream of events: %s", target, head.Status, ct, resp.Body)
 	}
-	e := &EventStream{Status: head.Status, Header: head.Header, tb: c.tb, c: conn, in: make(chan eventOrEnd, 64)}
+	e := &EventStream{Status: head.Status, Header: head.Header, tb: c.tb, c: conn, in: make(chan eventOrEnd, 64), req: "GET " + target}
+	if doc, op := c.operationOf("GET", target); op != nil {
+		e.doc = doc
+		e.data = eventDataOf(doc, op)
+	}
 	var body io.Reader = br
 	if te := head.Header["transfer-encoding"]; len(te) > 0 && strings.EqualFold(te[0], "chunked") {
 		body = &chunked{br: br}
@@ -147,6 +157,7 @@ func (e *EventStream) TryNext(d time.Duration) (Event, error) {
 			e.ended = x.err
 			return Event{}, x.err
 		}
+		e.checkEvent(x.ev)
 		return x.ev, nil
 	case <-time.After(d):
 		return Event{}, errTimeout

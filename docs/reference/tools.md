@@ -1,6 +1,6 @@
 # Tools
 
-**The programs of the repository: `bites new`, which writes a new application, `bites ts`, which writes a TypeScript client from its API document, `bites mcp`, which serves it to an agent, `bites-doc` for the API document's prose, `bites-site` for the static site and `release`, which tags a version, with their flags and what they refuse.**
+**The programs of the repository: `bites new`, which writes a new application, `bites ts`, which writes a TypeScript client from its API document, `bites mcp`, which serves it to an agent, `bites vet`, which checks its source, `bites-doc` for the API document's prose, `bites-site` for the static site and `release`, which tags a version, with their flags and what they refuse.**
 
 **Guide:** [a new application](../guide/new-application.md), [doc comments](../guide/doc-comments.md) and [the documentation site](../guide/documentation-site.md) and [releasing](../guide/releasing.md) · **Design:** [New applications](../design/new-application.md), [Documentation tooling](../design/docs-tooling.md)
 
@@ -51,10 +51,30 @@ Writes one TypeScript client from the API document ([ADR 0114](../adr/0114-bites
 bites mcp [-dir path]
 ```
 
-Serves the Model Context Protocol over stdio (JSON-RPC 2.0, a message a line, version `2025-06-18`) for the application in `-dir`, the current directory by default ([ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). Its tools are `routes` (`filter`), `route` (`operationId`), `schema` (`table`), `sql_describe` (`sql`), `check`, `docs_search` (`query`, `count`) and `docs_read` (`path`, `heading`); the first five run `go run . openapi`, `schema`, `describe <sql>` and `check` in the application (a statement Postgres refuses is `sql_describe`'s error result in Postgres's words alone), and the last two read the documentation of the bites version `go list -m -json` finds.
+Serves the Model Context Protocol over stdio (JSON-RPC 2.0, a message a line, version `2025-06-18`) for the application in `-dir`, the current directory by default ([ADR 0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)). Its tools are `routes` (`filter`), `route` (`operationId`), `schema` (`table`), `sql_describe` (`sql`), `check`, `vet` (`packages`, the findings of [`bites vet`](#bites-vet)), `docs_search` (`query`, `count`) and `docs_read` (`path`, `heading`); the first five run `go run . openapi`, `schema`, `describe <sql>` and `check` in the application (a statement Postgres refuses is `sql_describe`'s error result in Postgres's words alone), and the last two read the documentation of the bites version `go list -m -json` finds.
 
 - A failing command, an unknown tool and a bad argument are results with `isError` true that say what failed and what to change; an unknown method is the JSON-RPC method-not-found error and a line that is not JSON a parse error.
 - Logs go to stderr. It exits 1 at start for a directory with no `go.mod`, and 2 for an unknown flag.
+
+### `bites vet`
+
+```text
+bites vet [-json] [-dir path] [packages...]
+```
+
+Reads the source of an application and reports the mistakes the compiler and `app.Check` do not find before the first request ([ADR 0125](../adr/0125-bites-vet-reads-the-source-for-the-mistakes-the-compiler-and-app-check-cannot-see.md)). The packages are `./...` by default, of the module or workspace in `-dir`. Each finding is a line `file:line:col: check: message` that says what to change; `-json` prints an array of `{file, line, column, check, message}`.
+
+| Check | Reports |
+| --- | --- |
+| `path-params` | a `{name}` of a route's pattern and a `path:"name"` field that do not pair up, the Router's prefix included |
+| `invalid-at` | a constant [`InvalidAt`](./errors.md#invalidat) location the route's Input does not have |
+| `oneof-zero` | a `OneOf` returned with no variant chosen and a nil error |
+| `error-status` | an error status a handler returns that its route does not state with [`ErrorStatuses`](./openapi.md#errorstatuses) or `ErrorStatus[T]`; the statuses the framework states itself are never reported |
+| `content-type` | a `File` literal, which names no file, and a `Bytes` literal with no `ContentType` |
+
+- It exits 0 with no finding, 1 with findings and 2 when the packages cannot be read, one that does not compile included.
+- What it cannot read for certain it does not report: a route whose prefix or options are built at run time, a status from an error it cannot trace, a location built from strings.
+- Test files are not read. It is not a `go vet` analyzer; run it beside `go vet`.
 
 ### `bites-doc`
 

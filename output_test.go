@@ -181,7 +181,7 @@ func TestTextIsPlainUTF8TextAndBytesIsAnyContentTypeWrittenAsTheyAre(t *testing.
 	if r := srv.Do(req("GET", "/e")); r.Status != 200 || r.Get("content-type") != "text/plain; charset=utf-8" || len(r.Body) != 0 {
 		t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
 	}
-	if r := srv.Do(req("GET", "/o")); r.Get("content-type") != "text/markdown" || r.Text() != "x" {
+	if r := srv.WithoutContractCheck().Do(req("GET", "/o")); r.Get("content-type") != "text/markdown" || r.Text() != "x" {
 		t.Fatalf("%v", r.Header)
 	}
 	if r := srv.Do(req("GET", "/d")); r.Get("content-type") != "image/png" || string(r.Body) != "\x89P" {

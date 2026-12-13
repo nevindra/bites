@@ -121,7 +121,7 @@ func TestAMiddlewareThatDoesNotCallNextAnswersAndTheHandlerNeverRuns(t *testing.
 	srv := start(t, func(app *bites.App) {
 		app.Public().Get("/x/{id}", func(ctx context.Context, in GetUser) (User, error) { ran = true; return getUser(ctx, in) }, bites.Use(deny))
 	})
-	r := srv.Do(req("GET", "/x/1"))
+	r := srv.WithoutContractCheck().Do(req("GET", "/x/1"))
 	if r.Status != 401 || r.Text() != "no" || r.Get("content-type") != "text/plain" || r.Get("www-authenticate") != "Bearer" {
 		t.Fatalf("%d %v %q", r.Status, r.Header, r.Text())
 	}
@@ -151,7 +151,7 @@ func TestAMiddlewareCanChangeTheStatusAndAddHeadersToTheInnerAnswer(t *testing.T
 		return res, nil
 	})
 	srv := start(t, func(app *bites.App) { app.Use(decorate); app.Public().Get("/users/{id}", getUser) })
-	r := srv.Do(req("GET", "/users/9"))
+	r := srv.WithoutContractCheck().Do(req("GET", "/users/9"))
 	if r.Status != 203 || r.Get("x-one") != "1" || r.Get("x-two") != "b" || len(r.Header["x-two"]) != 1 || r.Get("x-extra-7") != "e" || r.Get("content-type") != "application/json" {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
@@ -212,7 +212,7 @@ func TestTheRequestIDIsInEveryProblemJSONAnswer(t *testing.T) {
 		{"404", req("GET", "/nope"), `{"title":"Not Found","status":404,"request_id":"req-1"}`},
 		{"405", req("POST", "/users/1"), `{"title":"Method Not Allowed","status":405,"request_id":"req-1"}`},
 		{"the 400 listing errors", req("GET", "/users/x"), `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}],"request_id":"req-1"}`},
-		{"a 400 for a path that is not normalised", req("GET", "//x"), `{"title":"Bad Request","status":400,"detail":"the path is not normalised","request_id":"req-1"}`},
+		{"a 400 for a path that is not normalised", req("GET", "//x"), `{"title":"Bad Request","status":400,"detail":"the path is not normalised","errors":[],"request_id":"req-1"}`},
 		{"a handler's plain error", req("GET", "/boom/1"), `{"title":"Internal Server Error","status":500,"request_id":"req-1"}`},
 		{"a StatusError with a member", req("GET", "/gone/1"), `{"title":"Not Found","status":404,"detail":"no such user","code":"u1","request_id":"req-1"}`},
 		{"a Problem from a middleware", req("GET", "/mw"), `{"title":"Forbidden","status":403,"detail":"not you","request_id":"req-1"}`},

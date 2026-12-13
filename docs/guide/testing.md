@@ -127,6 +127,36 @@ func TestUsersAreAnswered(t *testing.T) {
 }
 ```
 
+## Holding answers to the API document
+
+Every answer a Client reads is checked against the app's [API document](./openapi.md). There is nothing to turn on.
+
+```text
+bitetest: GET /users/7 answered 404, which the app's API document does not describe (contract drift):
+```
+
+The message goes on to name each difference, with its place in the body. These are checked:
+
+| Part | Fails when |
+|---|---|
+| Status | the route does not list it. A status of **400 or more** falls under the document's `default` |
+| Headers | a required one is missing, or one does not match its schema |
+| Body | the media type or a JSON value does not match the schema, an `enum` or a `format` included |
+| Events | the data of an event does not match the event type |
+
+Fix the handler, its types or its options. To provoke an undescribed answer on purpose, send that request from [`c.WithoutContractCheck()`](../reference/bitetest.md#bitetestclientwithoutcontractcheck):
+
+<!-- compiles: decls -->
+```go
+func TestALegacyClientGetsTheRewrittenBody(t *testing.T) {
+	c := bitetest.New(t, newApp())
+
+	c.WithoutContractCheck().Get("/users/7").Expect(200)
+}
+```
+
+To find the unstated statuses without a test, run [`bites vet`](../reference/tools.md#bites-vet).
+
 ## Sending a JSON body
 
 Give the body as a Go value, usually the value of the route's own Body field. `Post` writes it as a client of the app writes it: with the app's codec and [naming policy](./requests.md#wire-names), and `Content-Type: application/json`.

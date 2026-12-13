@@ -80,7 +80,7 @@ func newApp() *bites.App {
 
 	users := &Users{byID: map[int64]User{1: {ID: 1, Name: "Ada"}}}
 
-	users.show = public.Get("/users/{id}", users.Get)
+	users.show = public.Get("/users/{id}", users.Get, bites.ErrorStatuses(404))
 	public.Post("/users", users.Create)
 	return app
 }

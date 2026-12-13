@@ -511,10 +511,6 @@
                 "x-itemSchema": {
                   "properties": {
                     "data": {
-                      "contentMediaType": "application/json",
-                      "contentSchema": {
-                        "type": "string"
-                      },
                       "type": "string"
                     },
                     "event": {

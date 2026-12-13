@@ -31,6 +31,7 @@ Get, Post and the other route methods are generic methods of `Router` (Go 1.27),
 
 4. **In the `path`, `query`, `header` and `cookie` fields an unknown query parameter is a 400 unless a route, a group or the app accepts it (`AcceptUnknownQueryKeys`), and a non-list field sent twice is a 400.** A misspelled filter that is ignored returns every row and looks like a filter that worked, and bites serves no page that a tracking tag would decorate, so an ambiguous or unknown request is refused. [ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)
 5. **A handler reaches Postgres and other services through the struct it is a method of.** The application builds and owns the struct and registers its method value; the framework has no container, no injection, no registry of services and no global state for them. Values that depend on the request, such as the authenticated user, are Providers (`app.Provide(fn)` with `fn(ctx, d D) (T, error)`), a separate decision, and who may call a route is the Router it is added to, never a field of the Input. [ADR 0014](../adr/0014-services-are-plain-go-values.md)
+6. **What only a function body shows is found by `bites vet`.** A location written for `InvalidAt`, a `OneOf` with no variant, a status the route does not state and a `Bytes` with no `ContentType` are read from the source, and a finding is made only when it is certain. [ADR 0125](../adr/0125-bites-vet-reads-the-source-for-the-mistakes-the-compiler-and-app-check-cannot-see.md)
 
 ## Decisions
 
@@ -40,6 +41,7 @@ Get, Post and the other route methods are generic methods of `Router` (Go 1.27),
 | [0009](../adr/0009-the-response-comes-only-from-the-return-value.md) | a typed handler holds no writer; the response is the return value, written once |
 | [0010](../adr/0010-one-input-struct-with-sections-by-field-name.md) | one flat Input struct whose fields say where they come from |
 | [0014](../adr/0014-services-are-plain-go-values.md) | what a handler uses (a pool, a client, a store) is a field of the struct the handler is a method of; the framework owns no container |
+| [0125](../adr/0125-bites-vet-reads-the-source-for-the-mistakes-the-compiler-and-app-check-cannot-see.md) | `bites vet` reads the source for the mistakes the compiler and `app.Check` cannot see |
 
 ## Open questions
 

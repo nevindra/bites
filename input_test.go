@@ -534,7 +534,7 @@ const sampleHexID = "000102030405060708090a0b0c0d0e0f"
 
 func TestATypeRegisteredWithATextFormatIsReadFromPathQueryAndBodyAndWrittenAsText(t *testing.T) {
 	srv := startWith(t, func(app *bites.App) { app.Public().Post("/things/{id}", idHandler) }, func(o *bites.Options) { o.Types = []bites.TypeInfo{bites.TextFormat[thirdPartyID]("uuid")} })
-	r := srv.Do(jsonReq("POST", "/things/"+sampleHexID+"?parent="+sampleHexID, `{"owner":"`+sampleHexID+`"}`))
+	r := srv.WithoutContractCheck().Do(jsonReq("POST", "/things/"+sampleHexID+"?parent="+sampleHexID, `{"owner":"`+sampleHexID+`"}`))
 	if want := `{"id":"` + sampleHexID + `","owner":"` + sampleHexID + `"}`; r.Status != 200 || r.Text() != want {
 		t.Fatalf("%d %s\nwant %s", r.Status, r.Text(), want)
 	}

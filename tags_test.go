@@ -42,7 +42,7 @@ func TestTagsAnotherReaderUsesAndTheFieldsOfATypeThatDecodesItselfAreLetThroughO
 		o.Types = []bites.TypeInfo{bites.JSONSchemaOf[tagSelfDecoding](bites.JSONSchema{Type: "string"})}
 	}
 	srv := startWith(t, func(app *bites.App) { app.Public().Post("/o", echo[tagOtherReaders]) }, schema)
-	if r := srv.Do(jsonReq("POST", "/o", `{"name":"Ada","owner":"x"}`)); r.Status != 200 {
+	if r := srv.WithoutContractCheck().Do(jsonReq("POST", "/o", `{"name":"Ada","owner":"x"}`)); r.Status != 200 {
 		t.Fatalf("status %d: %s", r.Status, r.Body)
 	}
 }

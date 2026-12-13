@@ -332,6 +332,10 @@ func problem(ex *engine.Exchange, status int, detail string) *engine.Response {
 	r.Header("Content-Type", problemType)
 	b := r.Body()
 	*b = appendProblemHead(*b, status, detail)
+	if status == 400 {
+		// The document's 400 requires errors (InvalidInput): a 400 with nothing to locate lists none.
+		*b = append(*b, `,"errors":[]`...)
+	}
 	*b = appendRequestID(*b, ex.RequestID())
 	*b = append(*b, '}')
 	return r

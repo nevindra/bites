@@ -41,3 +41,12 @@ var ByHand func(app any)
 // on a mounted http.Handler, whose work is not bounded by a typed handler's 30 s (pprof's default
 // CPU profile, a reverse proxy). An explicit Timeout on the route still applies.
 var NoDefaultTimeout func() any
+
+// Document is the API document of app as bitetest holds answers to it (ADR 0126): the one
+// OpenAPI serves, or, for an app that never calls it, the one that would be served. It returns an
+// error when the set of types has no document. It builds it once per call, so a caller keeps it.
+var Document func(app any) ([]byte, error)
+
+// Operation is the path template, as the document writes it, of the route of app that answers
+// method and path, and whether a route does. path is a request target's path, without its query.
+var Operation func(app any, method, path string) (template string, ok bool)

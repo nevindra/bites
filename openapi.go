@@ -1783,9 +1783,14 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 	case wrapEvents:
 		// OpenAPI 3.1 has no keyword for the items of a stream; 3.2's itemSchema is stated under
 		// the extension x-itemSchema, in the shape 3.2 gives an event, with T's JSON as its data.
-		s, err := body(p.events.eventType())
-		if err != nil {
-			return nil, err
+		// An Events[string] sends each string as the text it is, so its data is no JSON document.
+		data := map[string]any{"type": "string"}
+		if et := p.events.eventType(); et != reflect.TypeFor[string]() {
+			s, err := body(et)
+			if err != nil {
+				return nil, err
+			}
+			data["contentMediaType"], data["contentSchema"] = openapi.MediaJSON, s
 		}
 		item := map[string]any{
 			"type": "object",
@@ -1793,7 +1798,7 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 				"id":    map[string]any{"type": "string"},
 				"event": map[string]any{"type": "string"},
 				"retry": map[string]any{"type": "integer", "minimum": 0},
-				"data":  map[string]any{"type": "string", "contentMediaType": openapi.MediaJSON, "contentSchema": s},
+				"data":  data,
 			},
 			"required": []any{"data"},
 		}
@@ -1846,8 +1851,34 @@ func (a *App) checkDocument() []*RegistrationError {
 	return nil
 }
 
+// contractDocument is the bytes of the document bitetest holds answers to (ADR 0126), for an app
+// that serves one and for one that does not. It runs after Check, never on a request.
+func (a *App) contractDocument() ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.doc != nil {
+		return a.doc, nil
+	}
+	return a.marshalDocument()
+}
+
+// operation is the path template of the route that answers method and path, for bitetest.
+func (a *App) operation(method, path string) (string, bool) {
+	var ps router.Params
+	rt, res, _ := a.router.Lookup([]byte(method), []byte(path), &ps)
+	if res != router.Found {
+		return "", false
+	}
+	template, _ := docPath(rt.pattern)
+	return template, true
+}
+
 func (a *App) marshalDocument() ([]byte, error) {
 	reg := a.registry()
+	about := a.docInfo
+	if about == nil {
+		about = &Info{Title: "bites", Version: "0"} // an app that serves none still has one to be held to
+	}
 	paths := map[string]any{}
 	var tags []string
 	// App middleware runs for every request, so what the middleware given to App.Use declared,
@@ -1879,14 +1910,14 @@ func (a *App) marshalDocument() ([]byte, error) {
 			}
 		}
 	}
-	info := map[string]any{"title": a.docInfo.Title, "version": a.docInfo.Version}
-	if a.docInfo.Description != "" {
-		info["description"] = a.docInfo.Description
+	info := map[string]any{"title": about.Title, "version": about.Version}
+	if about.Description != "" {
+		info["description"] = about.Description
 	}
 	doc := map[string]any{"openapi": "3.1.0", "info": info, "paths": paths}
-	if len(a.docInfo.Servers) > 0 {
-		ss := make([]any, len(a.docInfo.Servers))
-		for i, sv := range a.docInfo.Servers {
+	if len(about.Servers) > 0 {
+		ss := make([]any, len(about.Servers))
+		for i, sv := range about.Servers {
 			m := map[string]any{"url": sv.URL}
 			if sv.Description != "" {
 				m["description"] = sv.Description

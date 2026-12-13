@@ -21,6 +21,10 @@
 //	bites ts [-o path] [document.json]
 //
 // writes a typed TypeScript client from the application's OpenAPI document (ADR 0114).
+//
+//	bites vet [-json] [-dir path] [packages...]
+//
+// reports the mistakes of an application the compiler and app.Check do not find (ADR 0125).
 package main
 
 import (
@@ -56,6 +60,7 @@ func main() {
 const usage = `usage: bites new [-auth] [-local path] <module-path> [dir]
        bites ts [-o path] [document.json]
        bites mcp [-dir path]
+       bites vet [-json] [-dir path] [packages...]
 
   -auth        also write sign-up, sign-in, sign-out, a password reset, email verification
                and personal API tokens
@@ -63,6 +68,7 @@ const usage = `usage: bites new [-auth] [-local path] <module-path> [dir]
 
 The application is written into dir, the last element of the module path when dir is not given.
 bites mcp serves an application's routes, schema, readiness and docs to an agent (ADR 0115).
+bites vet reports mistakes app.Check cannot see, such as a location InvalidAt names wrongly.
 `
 
 // run is the command, apart from the process, so a test calls it.
@@ -73,9 +79,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "mcp" {
 		return runMCP(args[1:], os.Stdin, stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "vet" {
+		return runVet(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "new" {
 		if len(args) > 0 && args[0] != "-h" && args[0] != "-help" && args[0] != "--help" && args[0] != "help" {
-			fmt.Fprintf(stderr, "bites: unknown command %q; the commands are new, ts and mcp\n", args[0])
+			fmt.Fprintf(stderr, "bites: unknown command %q; the commands are new, ts, mcp and vet\n", args[0])
 		}
 		fmt.Fprint(stderr, usage)
 		return 2
