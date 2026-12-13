@@ -135,6 +135,9 @@ func (ex *Exchange) begin(headLen int) {
 // headers of ADR 0032). The line is copied into the scratch, cleaned as Header cleans, and kept
 // until the next request begins; it is never on an answer the chain returned.
 func (ex *Exchange) AddFaultHeader(name, value string) {
+	if !headerName(name) {
+		return
+	}
 	r := &ex.c.sc.resp
 	r.fault = appendClean(r.fault, name)
 	r.fault = append(r.fault, ':', ' ')
@@ -484,6 +487,8 @@ type Response struct {
 	// after a panic. Kept across Respond and reset, and emptied when a request begins; its buffer
 	// stays with the scratch, so recording costs no allocation once it has grown.
 	fault []byte
+
+	dropped string // the first name Header refused, quoted, until it is logged
 }
 
 func (r *Response) reset() {
@@ -491,6 +496,7 @@ func (r *Response) reset() {
 	r.set, r.status, r.head, r.body, r.ctype = false, 0, r.head[:0], r.body[:0], ""
 	r.stream, r.live, r.sized, r.length = nil, false, false, 0
 	r.upgrade = nil
+	r.dropped = ""
 }
 
 func (r *Response) start(status int) *Response {
@@ -503,10 +509,58 @@ func (r *Response) start(status int) *Response {
 // Respond begins the response with status, discarding any earlier call's headers and body.
 func (ex *Exchange) Respond(status int) *Response { return ex.c.sc.resp.start(status) }
 
-// Header appends a header line. A CR, LF or NUL in the name or value is replaced by a space,
-// because a value that reached here from a client would otherwise split the response. The
-// engine adds Date, Content-Length and Connection itself.
+// Header appends a header line. A CR, LF or NUL in the value is replaced by a space, because a
+// value that reached here from a client would otherwise split the response. A name that is not
+// an HTTP token, or one that frames the response and so is the engine's alone (Content-Length,
+// Transfer-Encoding, Connection, Date), is left out, and logged at Error when the answer is
+// written: two framing lines are read differently by a client and a proxy.
 func (r *Response) Header(name, value string) {
+	if !headerName(name) {
+		if r.dropped == "" {
+			r.dropped = strconv.Quote(name)
+		}
+		return
+	}
+	r.line(name, value)
+}
+
+// headerName reports whether a header called name may be written by anyone but the engine.
+func headerName(name string) bool {
+	switch len(name) {
+	case 4:
+		if strings.EqualFold(name, "date") {
+			return false
+		}
+	case 10:
+		if strings.EqualFold(name, "connection") {
+			return false
+		}
+	case 14:
+		if strings.EqualFold(name, "content-length") {
+			return false
+		}
+	case 17:
+		if strings.EqualFold(name, "transfer-encoding") {
+			return false
+		}
+	}
+	return h1.IsToken(name)
+}
+
+// logDropped reports the header Header left out of the answer being written, if any.
+func (c *conn) logDropped() {
+	name := c.sc.resp.dropped
+	if name == "" {
+		return
+	}
+	c.sc.resp.dropped = ""
+	req := &c.sc.req
+	c.srv.o.Logger.Error("bites: a response header was left out: its name is not an HTTP token, or the engine writes it itself (Content-Length, Transfer-Encoding, Connection, Date); remove it or correct the name",
+		"header", name, "method", string(req.Method), "path", string(req.Path))
+}
+
+// line appends a header line whose name is known to be good.
+func (r *Response) line(name, value string) {
 	if len(name) == 12 && strings.EqualFold(name, "content-type") {
 		r.ctype = value
 	}

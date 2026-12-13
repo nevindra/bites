@@ -122,7 +122,7 @@ Content-Type: application/json
 {"id":42,"title":"Plan"}
 ```
 
-- The framework owns `Date`, `Content-Length`, `Connection` and `Transfer-Encoding` and ignores them if you set them, because two of them would make the response unparseable.
+- The framework owns `Date`, `Content-Length`, `Connection` and `Transfer-Encoding`. One you set is left out and logged, because two would make the response unparseable.
 - A `Content-Type` here replaces the default ([`Header`](../reference/responses.md#header)).
 - A header whose name is chosen at run time cannot appear in the API description. A route that sends one declares it as a registration option.
 

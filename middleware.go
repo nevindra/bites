@@ -70,6 +70,7 @@ type Request struct {
 	gen                 uint64
 	method, path, query string
 	headers             string // the header lines as received, "Name: value\r\n" each, copied
+	host                string // an absolute-form or CONNECT target's authority; "" when the Host header says it
 }
 
 // Method is the request method, an interned constant for the nine standard ones.
@@ -81,8 +82,15 @@ func (r Request) Path() string { return r.path }
 // RawQuery is the query after the '?', still percent-encoded; empty when there is none.
 func (r Request) RawQuery() string { return r.query }
 
-// Host is the Host header.
-func (r Request) Host() string { return r.Header("host") }
+// Host is the host the request was sent to: the Host header, or the authority of an
+// absolute-form target ("GET http://host/path"), which replaces the header (RFC 9112 section
+// 3.2.2). It is what Options.Hosts and a WebSocket's Origin check read.
+func (r Request) Host() string {
+	if r.host != "" {
+		return r.host
+	}
+	return r.Header("host")
+}
 
 // Header returns the first value of the header called name (matched without regard to case), or
 // "" when the request has none. It scans the copy of the head line by line without allocating:
@@ -408,7 +416,9 @@ func (r *Response) HeaderValues(name string) []string {
 	return vs
 }
 
-// AddHeader adds a header line, after any with the same name.
+// AddHeader adds a header line, after any with the same name. A name that is not an HTTP token,
+// and Content-Length, Transfer-Encoding, Connection or Date, which the engine writes itself, are
+// left out of the answer and logged at Error.
 func (r *Response) AddHeader(name, value string) {
 	p := headerPair{name, value}
 	if run := r.live(); run != nil {
@@ -745,6 +755,10 @@ func (r *chainRun) buildRequest() {
 		path:    slab.Copy(h.Path),
 		query:   slab.Copy(h.RawQuery),
 		headers: headers,
+	}
+	// An origin-form target, the usual one, leaves the Host header to say it.
+	if t := h.Target; len(t) > 0 && t[0] != '/' && !h.Asterisk {
+		r.req.host = slab.Copy(h.Host)
 	}
 }
 

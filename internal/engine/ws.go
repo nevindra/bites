@@ -320,7 +320,7 @@ func (ex *Exchange) Upgrade(w *WS, key []byte, h WSHandler) {
 	w.h = h
 	r := ex.Respond(101)
 	r.Header("Upgrade", "websocket")
-	r.Header("Connection", "Upgrade")
+	r.line("Connection", "Upgrade") // the engine's own, which Header refuses
 	var acc [32]byte
 	r.Header("Sec-WebSocket-Accept", string(ws.AppendAccept(acc[:0], key)))
 	if ex.c.srv.o.WS.Deflate.On && negotiateDeflate(ex.Head()) {

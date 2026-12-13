@@ -505,7 +505,8 @@ func (p *outPlan) noteSize(n int) {
 	}
 }
 
-// writeHeaders writes a wrapper's Header in name order. Names the engine owns are skipped, and a
+// writeHeaders writes a wrapper's Header in name order. The engine leaves out, and logs, the
+// names it owns and those that are not tokens (engine.Response.Header), and a
 // Content-Type of the handler's replaces the JSON one (jsonType is then cleared).
 func writeHeaders(r *engine.Response, h Header, jsonType *bool) error {
 	if len(h) == 0 {
@@ -517,10 +518,7 @@ func writeHeaders(r *engine.Response, h Header, jsonType *bool) error {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		switch strings.ToLower(n) {
-		case "content-length", "transfer-encoding", "connection", "date":
-			continue
-		case "content-type":
+		if strings.EqualFold(n, "content-type") {
 			*jsonType = false
 		}
 		for _, v := range h[n] {

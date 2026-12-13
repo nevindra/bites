@@ -888,3 +888,49 @@ func TestRequestCookieAgreesWithTheCookieFieldsOnTheSameHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestAMiddlewareCannotAddFramingHeadersOrANameThatIsNotAToken(t *testing.T) {
+	app := bites.New(bites.Options{})
+	app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		res := next.Call(ctx)
+		res.SetHeader("Transfer-Encoding", "chunked")
+		res.SetHeader("Content-Length", "999")
+		res.SetHeader("Connection", "close")
+		res.AddHeader("Date", "yesterday")
+		res.AddHeader("X Bad", "1")
+		res.AddHeader("X-Bad:", "1")
+		res.AddHeader("X-Good", "1")
+		return res, nil
+	}))
+	app.Public().Get("/x", func(context.Context, struct{}) (bites.Text, error) {
+		return bites.Text{Body: "ok"}, nil
+	})
+	r := bitetest.New(t, app).Get("/x").Expect(200)
+	for name, want := range map[string]string{"Transfer-Encoding": "", "Content-Length": "2", "Connection": "", "X Bad": "", "X-Bad:": "", "X-Good": "1"} {
+		if got := r.Get(name); got != want {
+			t.Errorf("%s: %q, want %q (%v)", name, got, want, r.Header)
+		}
+	}
+	for name, values := range r.Header {
+		if strings.EqualFold(name, "date") && (len(values) != 1 || values[0] == "yesterday") {
+			t.Errorf("Date: %q", values)
+		}
+	}
+}
+
+func TestRequestHostIsTheAuthorityOfAnAbsoluteFormTargetAsTheEngineReadsIt(t *testing.T) {
+	app := bites.New(bites.Options{})
+	var seen []string
+	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		seen = append(seen, req.Host(), req.PublicHost(), req.Header("host"))
+		return next.Call(ctx), nil
+	}))
+	app.Public().Get("/x", func(context.Context, struct{}) (bites.Text, error) { return bites.Text{}, nil })
+	c := bitetest.New(t, app)
+	c.Do(bitetest.Request{Method: "GET", Target: "http://target.example/x", Header: map[string][]string{"Host": {"header.example"}}}).Expect(200)
+	c.Do(bitetest.Request{Method: "GET", Target: "/x", Header: map[string][]string{"Host": {"header.example"}}}).Expect(200)
+	want := []string{"target.example", "target.example", "header.example", "header.example", "header.example", "header.example"}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("%q, want %q", seen, want)
+	}
+}

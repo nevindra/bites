@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 	"runtime/debug"
-	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -82,7 +82,11 @@ func (ex *Exchange) Stream(live bool, run StreamRunner) {
 // the function wrote exactly n bytes. A function that writes more is refused with
 // ErrStreamOverrun, and one that writes fewer closes the connection, as a cut stream does. A HEAD
 // request gets the head with the same Content-Length and no body, and the function does not run.
+// It panics for a negative n.
 func (ex *Exchange) StreamSized(n int64, run StreamRunner) {
+	if n < 0 {
+		panic("bites: a sized stream of " + strconv.FormatInt(n, 10) + " bytes: give the length of the body, or call Stream when it is not known")
+	}
 	r := &ex.c.sc.resp
 	r.stream, r.live, r.sized, r.length = run, false, true, n
 }
@@ -173,10 +177,39 @@ func (w *StreamWriter) WriteString(s string) (int, error) {
 	return n, nil
 }
 
-// ReadFrom reads r into the writer's buffer until r ends, so io.Copy into a StreamWriter does not
-// copy twice. On a sized stream it reads at most what is left of the declared length and then
-// returns, without waiting to see r end.
+// ReadFrom reads r until it ends and writes what it read, so io.Copy into a StreamWriter needs no
+// buffer of its own. The writer is not locked while r is read: a Write or a Flush from another
+// goroutine goes ahead, between two pieces of r. On a sized stream it reads at most what is left
+// of the declared length and then returns, without waiting to see r end; if another goroutine
+// wrote while r was read and the piece no longer fits, it returns ErrStreamOverrun.
 func (w *StreamWriter) ReadFrom(r io.Reader) (int64, error) {
+	bp := readBufs.Get().(*[]byte)
+	defer readBufs.Put(bp)
+	var total int64
+	for {
+		space, err := w.room(len(*bp))
+		if err != nil || space == 0 {
+			return total, err
+		}
+		n, rerr := r.Read((*bp)[:space])
+		if n > 0 {
+			m, werr := w.Write((*bp)[:n])
+			total += int64(m)
+			if werr != nil {
+				return total, werr
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
+	}
+}
+
+// room is how many bytes, at most limit, ReadFrom may read next: 0 when a sized stream is full.
+func (w *StreamWriter) room(limit int) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.c == nil {
@@ -185,34 +218,14 @@ func (w *StreamWriter) ReadFrom(r io.Reader) (int64, error) {
 	if w.err != nil {
 		return 0, w.err
 	}
-	var total int64
-	for {
-		space := StreamChunk - (len(w.buf) - streamReserve)
-		if w.sized {
-			rest := w.length - w.accepted
-			if rest <= 0 {
-				return total, nil
-			}
-			space = int(min(int64(space), rest))
-		}
-		w.buf = slices.Grow(w.buf, space)
-		n, err := r.Read(w.buf[len(w.buf) : len(w.buf)+space])
-		w.buf = w.buf[:len(w.buf)+n]
-		total += int64(n)
-		w.accepted += int64(n)
-		if len(w.buf)-streamReserve >= StreamChunk {
-			if serr := w.sendLocked(false); serr != nil {
-				return total, serr
-			}
-		}
-		if err == io.EOF {
-			return total, nil
-		}
-		if err != nil {
-			return total, err
-		}
+	if w.sized {
+		return int(min(int64(limit), max(w.length-w.accepted, 0))), nil
 	}
+	return limit, nil
 }
+
+// readBufs holds what ReadFrom reads into, outside the writer's lock.
+var readBufs = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
 
 // Flush sends what is buffered, and the headers if nothing has been sent yet. It is how a
 // stream puts an event on the wire.
@@ -299,6 +312,7 @@ func (w *StreamWriter) sendLocked(final bool) error {
 // streamHead completes the head of a stream's response (the status line and headers the
 // framework and the middleware built) and returns it, to be sent with the first chunk.
 func (c *conn) streamHead(chunked, keep, sized bool, length int64) []byte {
+	c.logDropped()
 	head := c.sc.resp.head
 	if len(c.srv.coders) > 0 && !scanHead(head).varyCovers {
 		head = append(head, varyLine...) // a stream is never compressed, and a cache must still know the choice was made (ADR 0031)
@@ -310,7 +324,7 @@ func (c *conn) streamHead(chunked, keep, sized bool, length int64) []byte {
 	}
 	if sized {
 		head = append(head, "Content-Length: "...)
-		head = appendInt(head, int(length))
+		head = strconv.AppendInt(head, length, 10)
 		head = append(head, '\r', '\n')
 	}
 	if !keep {

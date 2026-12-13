@@ -278,14 +278,26 @@ func Of(ctx context.Context) *Ctx {
 // that. A cancelled parent is noticed here too, so Err and Done agree even before the parent link
 // exists.
 func (c *Ctx) Err() error {
-	if err := c.stateErr(); err != nil || !c.parentRun {
+	if err := c.stateErr(); err != nil {
+		c.awaitDone()
 		return err
 	}
-	if perr := c.parent.Err(); perr != nil {
+	if c.parentRun && c.parent.Err() != nil {
 		c.Cancel(context.Cause(c.parent))
-		return c.stateErr()
+		err := c.stateErr()
+		c.awaitDone()
+		return err
 	}
 	return nil
+}
+
+// awaitDone returns once the done channel, if one was made, is closed. It is called after state
+// says cancelled, which Cancel stores just before it closes the channel: Err must not answer
+// non-nil while Done is still open.
+func (c *Ctx) awaitDone() {
+	if d := c.loadDone(); d != nil {
+		<-d
+	}
 }
 
 func (c *Ctx) stateErr() error {
@@ -308,6 +320,7 @@ func (c *Ctx) Cause() error {
 		}
 		s = c.state.Load()
 	}
+	c.awaitDone()
 	if s&stDone == stFinished {
 		return context.Canceled
 	}
@@ -320,6 +333,7 @@ func (c *Ctx) Done() <-chan struct{} {
 	if d := c.loadDone(); d != nil {
 		return d
 	}
+	c.noticeParent()
 	c.mu.Lock()
 	d := c.loadDone()
 	if d == nil {
@@ -338,6 +352,7 @@ func (c *Ctx) Done() <-chan struct{} {
 // AfterFunc arranges for f to run in its own goroutine once c is cancelled, as context.AfterFunc
 // does; if c is already cancelled f runs at once. stop reports whether it prevented f from running.
 func (c *Ctx) AfterFunc(f func()) (stop func() bool) {
+	c.noticeParent()
 	c.mu.Lock()
 	if !c.look() {
 		c.mu.Unlock()
@@ -357,6 +372,14 @@ func (c *Ctx) AfterFunc(f func()) (stop func() bool) {
 	c.mu.Unlock()
 	c.arm()
 	return func() bool { return c.stopNode(n) }
+}
+
+// noticeParent cancels c now when its parent is cancelled already, before Done or AfterFunc
+// would hand out an open channel or queue f behind a parent link that answers later.
+func (c *Ctx) noticeParent() {
+	if c.parentRun {
+		c.Err()
+	}
 }
 
 // look marks c as looked at (stLooked), so Finish takes its slow path, which closes the done
@@ -382,6 +405,7 @@ func (c *Ctx) stopNode(n *afterNode) bool {
 		return false
 	}
 	n.settled = true
+	n.f = nil  // let go of what f holds: the node may live as long as c
 	e := c.ext // not nil: n is in it
 	if n == &e.first {
 		return true
@@ -480,7 +504,7 @@ func (c *Ctx) Cancel(cause error) {
 	if e := c.ext; e != nil {
 		if e.firstUsed && !e.first.settled {
 			e.first.settled = true
-			first = e.first.f
+			first, e.first.f = e.first.f, nil
 		}
 		cbs, e.callbacks = e.callbacks, nil
 		for _, n := range cbs {

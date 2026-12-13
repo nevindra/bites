@@ -3,6 +3,7 @@ package h1
 import (
 	"bytes"
 	"errors"
+	"net/netip"
 )
 
 // Limits are the head limits of ADR 0024.
@@ -32,8 +33,8 @@ type Request struct {
 	KeepAlive     bool // the connection may serve another request after this one
 	Expect100     bool
 	Asterisk      bool // OPTIONS *
-	// ContentType is the value of the first Content-Type field line, and HasContentType says
-	// there was one (its value may be empty). Both are read as the head is parsed, so a
+	// ContentType is the value of the Content-Type field line (a head with two is refused), and
+	// HasContentType says there was one (its value may be empty). Both are read as the head is parsed, so a
 	// request with a body does not scan its headers again for it.
 	ContentType    []byte
 	HasContentType bool
@@ -75,6 +76,7 @@ var (
 	errFieldValue   = refuse(400, true, "control character in a header value")
 	errBadCL        = refuse(400, true, "invalid Content-Length")
 	errDupCL        = refuse(400, true, "more than one Content-Length")
+	errDupCT        = refuse(400, true, "more than one Content-Type")
 	errTEandCL      = refuse(400, true, "both Transfer-Encoding and Content-Length")
 	errTE10         = refuse(400, true, "Transfer-Encoding in an HTTP/1.0 request")
 	errTEUnsup      = refuse(501, true, "unsupported Transfer-Encoding")
@@ -145,8 +147,8 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 		hostVal     []byte
 		connClose   bool
 		connKeep    bool
-		expectValue []byte
-		haveExpect  bool
+		expect100   bool
+		expectOther bool
 	)
 	for {
 		line, pos, e = readLine(buf, pos, lim.MaxHead)
@@ -194,8 +196,12 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 			}
 		case 6:
 			if foldEq(name, "expect") {
-				haveExpect = true
-				expectValue = val
+				// Every line counts: one server reads the first and another the last.
+				if foldEq(val, "100-continue") {
+					expect100 = true
+				} else {
+					expectOther = true
+				}
 			}
 		case 10:
 			if foldEq(name, "connection") {
@@ -213,7 +219,10 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 				}
 			}
 		case 12:
-			if !req.HasContentType && foldEq(name, "content-type") {
+			if foldEq(name, "content-type") {
+				if req.HasContentType {
+					return 0, errDupCT
+				}
 				req.ContentType, req.HasContentType = val, true
 			}
 		case 16:
@@ -267,12 +276,11 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 		req.ContentLength = -1
 	}
 
-	if haveExpect && req.Minor == 1 {
-		if foldEq(expectValue, "100-continue") {
-			req.Expect100 = true
-		} else {
+	if req.Minor == 1 {
+		if expectOther {
 			return 0, errExpect
 		}
+		req.Expect100 = expect100
 	}
 
 	if req.Minor == 1 {
@@ -288,12 +296,9 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 	// Host checks come last, so a head refused for its Host still reports
 	// its full length and framing. The connection closes all the same,
 	// like every refusal (ADR 0045).
-	if nHost > 0 {
-		for _, b := range hostVal {
-			if !hostChar[b] {
-				return 0, errBadHost
-			}
-		}
+	// An empty value is let through in HTTP/1.0 only, which does not ask for a Host.
+	if nHost > 0 && (len(hostVal) > 0 || req.Minor == 1) && !validAuthority(hostVal) {
+		return 0, errBadHost
 	}
 	if req.Host == nil {
 		req.Host = hostVal
@@ -440,8 +445,9 @@ func splitPathQuery(req *Request, pq []byte) {
 	req.Path = pq
 }
 
-// validAuthority accepts a non-empty host[:port] with no userinfo (RFC 9110
-// 4.2.1 says to treat one as an error).
+// validAuthority accepts host[:port] with a non-empty host and no userinfo (RFC 9110 4.2.1 says
+// to treat one as an error). The host is a name or IPv4 address, with no colon or bracket, or an
+// IPv6 address in brackets; a port is digits, at most 65535, and may be empty (RFC 3986 3.2.3).
 func validAuthority(a []byte) bool {
 	if len(a) == 0 {
 		return false
@@ -451,7 +457,52 @@ func validAuthority(a []byte) bool {
 			return false
 		}
 	}
+	var port []byte
+	if a[0] == '[' {
+		end := bytes.IndexByte(a, ']')
+		if end < 0 {
+			return false
+		}
+		ip, err := netip.ParseAddr(string(a[1:end])) // no allocation: the string does not escape
+		if err != nil || !ip.Is6() {
+			return false
+		}
+		port = a[end+1:]
+	} else {
+		host := a
+		if i := bytes.IndexByte(a, ':'); i >= 0 {
+			host, port = a[:i], a[i:]
+		}
+		if len(host) == 0 || bytes.IndexByte(host, '[') >= 0 || bytes.IndexByte(host, ']') >= 0 {
+			return false
+		}
+	}
+	if len(port) == 0 {
+		return true
+	}
+	if port[0] != ':' {
+		return false
+	}
+	n := 0
+	for _, c := range port[1:] {
+		if !isDigit(c) {
+			return false
+		}
+		if n = n*10 + int(c-'0'); n > 65535 {
+			return false
+		}
+	}
 	return true
+}
+
+// IsToken reports whether s is an RFC 9110 token, which a field name must be.
+func IsToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !tchar[s[i]] {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func parseCL(v []byte) (int64, bool) {

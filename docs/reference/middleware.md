@@ -258,7 +258,7 @@ RawQuery is the query after the `?`, still percent-encoded; empty when there is 
 func (r Request) Host() string
 ```
 
-Host is the `Host` header, what this hop was sent. Behind a proxy that rewrites it, the host the client asked for is [`Request.PublicHost`](#requestpublichost).
+Host is the host this hop was sent: the `Host` header, or the authority of an absolute-form target (`GET http://host/path`), which replaces the header. Behind a proxy that rewrites it, the host the client asked for is [`Request.PublicHost`](#requestpublichost).
 
 ### `Request.Header`
 
@@ -458,7 +458,7 @@ SetHeader sets a header: it replaces the value of one this Response already carr
 func (r *Response) AddHeader(name, value string)
 ```
 
-AddHeader adds a header line, after any with the same name.
+AddHeader adds a header line, after any with the same name. A name that is not an HTTP token, and `Content-Length`, `Transfer-Encoding`, `Connection` or `Date`, which the engine writes itself, are left out of the answer and logged at Error.
 
 ### `Response.SetBody`
 

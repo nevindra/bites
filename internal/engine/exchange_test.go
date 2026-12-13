@@ -3,7 +3,9 @@ package engine
 import (
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestTheEightByteHeaderScanCleansWhatTheByteLoopCleans(t *testing.T) {
@@ -45,5 +47,72 @@ func BenchmarkAppendClean(b *testing.B) {
 				buf = appendClean(buf[:0], s)
 			}
 		})
+	}
+}
+
+func TestAHeaderThatFramesTheAnswerOrHasNoTokenForANameIsLeftOutAndLogged(t *testing.T) {
+	var log lockedBuf
+	r := newRig(t, func(ex *Exchange) {
+		w := ex.Respond(200)
+		for _, n := range []string{"Content-Length", "transfer-ENCODING", "Connection", "DATE", "", "X A", "X:A", "X\r\nInjected", "X\u00e9"} {
+			w.Header(n, "chunked")
+		}
+		w.Header("X-Ok", "yes")
+		*w.Body() = append(*w.Body(), "ok"...)
+	}, func(o *Options) { o.Logger = slogTo(&log) })
+	c := r.dial()
+	c.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+	var head []string
+	for {
+		l, err := c.br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l == "\r\n" {
+			break
+		}
+		name, _, _ := strings.Cut(strings.TrimRight(l, "\r\n"), ":")
+		head = append(head, name)
+	}
+	if got, want := strings.Join(head, ","), "HTTP/1.1 200 OK,X-Ok,Date,Content-Length"; got != want {
+		t.Fatalf("head %q, want %q", got, want)
+	}
+	waitFor(t, func() bool { return strings.Contains(log.String(), "a response header was left out") }, "the log")
+	if !strings.Contains(log.String(), "Content-Length") || !strings.Contains(log.String(), "level=ERROR") {
+		t.Fatal(log.String())
+	}
+}
+
+func TestAStatusThatIsNotThreeDigitsIsA500AndNotAStatusLine(t *testing.T) {
+	for _, code := range []int{-1, 0, 99, 1000} {
+		r := newRig(t, func(ex *Exchange) { ex.Respond(code) }, nil)
+		c := r.dial()
+		c.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		if rp := c.read(); rp.status != 500 {
+			t.Fatalf("%d: %d", code, rp.status)
+		}
+	}
+}
+
+func TestADeadlineStillFiresOnTimeAfterTheWatchdogSleptThirteenDays(t *testing.T) {
+	set := make(chan struct{})
+	r := newRig(t, func(ex *Exchange) {
+		ex.SetDue(1000)
+		set <- struct{}{}
+		<-ex.Context().Done()
+		if late, _ := ex.EndDue(); late {
+			ex.Respond(503)
+		}
+	}, nil)
+	for i := range 2 {
+		c := r.dial()
+		c.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		<-set
+		r.clk.Advance(2 * time.Second)
+		if rp := c.read(); rp.status != 503 {
+			t.Fatalf("request %d: %d", i, rp.status)
+		}
+		c.c.Close()
+		r.clk.Advance(13 * 24 * time.Hour)
 	}
 }

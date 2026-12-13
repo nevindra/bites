@@ -63,6 +63,11 @@ func FuzzParseHead(f *testing.F) {
 		"GET /%zz HTTP/1.1\r\nHost: a\r\n\r\n",
 		"GET /#frag HTTP/1.1\r\nHost: a\r\n\r\n",
 		"GET / HTTP/1.1\r\nHost: a b\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost:\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: ::::\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: [::1\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: a\r\nContent-Type: a/b\r\nContent-Type: a/b\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nExpect: x\r\nExpect: 100-continue\r\n\r\n",
 		// more smuggling vectors: casing, parameters, empty and odd values
 		"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n",
 		"POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding: chunked\r\n\r\n",
@@ -141,6 +146,8 @@ func allowed(data []byte, req *Request, ours error, theirs *http.Request, terr e
 			return "version: net/http's ReadRequest accepts any HTTP/x.y; the server answers 505 (ADR 0045 does not list versions, ADR 0024 neighbours)"
 		case strings.Contains(he.Reason, "more than one Content-Length"):
 			return "ADR 0045 row 2: duplicate Content-Length refused even when equal"
+		case he == errDupCT:
+			return "ADR 0045: a second Content-Type is refused (net/http keeps both and reads the first)"
 		case strings.Contains(he.Reason, "Transfer-Encoding"):
 			return "ADR 0045 rows 1 and 3: Transfer-Encoding with Content-Length, other codings, or in HTTP/1.0"
 		case strings.Contains(he.Reason, "bare LF"), strings.Contains(he.Reason, "bare CR"):
@@ -375,7 +382,7 @@ func allowedChunked(body []byte, ours error, theirs []byte, terr error) string {
 		case bytes.Contains(body, []byte("\n")) && !bytes.Contains(body, []byte("\r\n")):
 			return "ADR 0045 row 4: bare LF as a line end"
 		case he != nil && he == errChunkSyntax:
-			return "ADR 0045 row 4: bare LF, bare CR, NUL or obs-fold in the framing"
+			return "ADR 0045 rows 4 and chunk: bare LF, bare CR, NUL or obs-fold in the framing, BWS with no ';' after a size, a trailer with no field name"
 		case he != nil && he == errChunkSize:
 			return "ADR 0045: a chunk size is bare hex digits, at most 16 of them"
 		}
@@ -392,7 +399,7 @@ func allowedChunked(body []byte, ours error, theirs []byte, terr error) string {
 			return "ADR 0045 chunk row: trailers have a budget of their own (the head limit by default), not net/http's fixed 10 KiB"
 		}
 		if strings.Contains(terr.Error(), "MIME header") {
-			return "ADR 0045 chunk row: trailers are discarded, not parsed, so a malformed trailer is accepted"
+			return "ADR 0045 chunk row: of a discarded trailer only the field name and the control characters are checked"
 		}
 	}
 	return ""
