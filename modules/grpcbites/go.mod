@@ -3,7 +3,7 @@ module github.com/nevindra/bites/modules/grpcbites
 go 1.27
 
 require (
-	github.com/nevindra/bites v0.0.0-20261206152411-8b62d2a2e5dc
+	github.com/nevindra/bites v0.0.0-20261213025730-9a472ee8a133
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12

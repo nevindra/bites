@@ -32,7 +32,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/limit"
-	"github.com/nevindra/bites/modules/password"
+	"github.com/nevindra/bites/modules/auth/password"
 )
 
 // invalidMessage is the detail of the 401 a failed attempt answers: the same words for a wrong
@@ -84,7 +84,7 @@ type Options[A any] struct {
 	// and an email with no account spends tries as one with an account does, so the 429 does not
 	// say which emails exist. An IPv4 address counts as itself and an IPv6 one as its /64. Make it
 	// with limit.NewRate and a Name of its own, such as "login-client", 5 tries a Minute; give it a
-	// Store (pgratelimit, redisratelimit) when the application runs more than one instance, so the
+	// Store (pg/ratelimit, redis/ratelimit) when the application runs more than one instance, so the
 	// limit holds across them. Required.
 	PerClient *limit.Rate
 

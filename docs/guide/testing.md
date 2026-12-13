@@ -813,7 +813,7 @@ The suites need nothing but the standard library and `bites`.
 
 A test of a `realtime.Topics` across instances uses [`bitetest.NewBroker`](../reference/bitetest.md#bitetestnewbroker). `app.Manage` takes it as a Component ([`Ready`](../reference/bitetest.md#bitetestbrokerready)). It delivers on the publisher's goroutine: a Publish has reached every Socket's queue when it returns, so `ExpectNothing` and a read need no wait.
 
-`modules/pgnotify` and `modules/natsbroker` deliver on a goroutine of their own, and the order of events differs there. Call [`Async`](../reference/bitetest.md#bitetestbrokerasync) on the Broker for a test of a path that production reaches that way.
+`modules/pg/notify` and `modules/natsbroker` deliver on a goroutine of their own, and the order of events differs there. Call [`Async`](../reference/bitetest.md#bitetestbrokerasync) on the Broker for a test of a path that production reaches that way.
 
 Call [`Settle`](../reference/bitetest.md#bitetestbrokersettle) on the Broker before asserting that a frame did not arrive. `ExpectNothing` alone passes before an asynchronous frame is queued.
 

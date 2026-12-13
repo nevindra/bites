@@ -7,10 +7,10 @@ import (
 	"[[.Core]]"
 	"[[.Core]]/limit"
 	"[[.Core]]/modules/pg"
-	"[[.Core]]/modules/pgjobs"
+	"[[.Core]]/modules/pg/jobs"
 [[- if .Auth]]
-	"[[.Core]]/modules/pgratelimit"
-	"[[.Core]]/modules/pgsession"
+	"[[.Core]]/modules/pg/ratelimit"
+	"[[.Core]]/modules/pg/session"
 [[- end]]
 )
 
@@ -32,9 +32,9 @@ type Deps struct {
 [[- if .Auth]]
 	// Sessions keeps the sessions on the server, so a sign-out ends one at once and a password
 	// change ends them all.
-	Sessions *pgsession.Store
+	Sessions *session.Store
 	// Limits keeps the sign-in limits for every instance together, each under its Name.
-	Limits *pgratelimit.Store
+	Limits *ratelimit.Store
 	// SessionKey seals the session cookies.
 	SessionKey bites.Key
 	// SignKey signs the reset and verification links; it is not SessionKey.
@@ -54,12 +54,12 @@ type Deps struct {
 func newDeps(db *pg.Pool, s Settings) Deps {
 	return Deps{
 		DB:             db,
-		Jobs:           registerJobs(pgjobs.New(db)),
+		Jobs:           registerJobs(jobs.New(db)),
 		TrustedProxies: s.TrustedProxies.Or(nil),
 		ShutdownDelay:  s.ShutdownDelay,
 [[- if .Auth]]
-		Sessions:       pgsession.New(db),
-		Limits:         pgratelimit.New(db),
+		Sessions:       session.New(db),
+		Limits:         ratelimit.New(db),
 		SessionKey:     s.SessionKey,
 		SignKey:        s.SignKey,
 		Origins:        s.Origins,

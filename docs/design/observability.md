@@ -21,7 +21,7 @@ AccessLog()   one slog record at End
 NewMetrics()  counters and a histogram by method, route pattern and code; Router.ServeMetrics writes them
 otelbites.Tracing  (modules/otel, package otelbites) a server span from Start to End, named to the core with Request.SetTrace
 otelpg.Statements  (modules/otelpg) a client span for each pg statement inside a span, set back by its duration
-otelpg.Jobs        (modules/otelpg) a consumer span for each pgjobs attempt, child of the span that enqueued it
+otelpg.Jobs        (modules/otelpg) a consumer span for each pg/jobs attempt, child of the span that enqueued it
 ```
 
 The engine's part is one hook: the framework hands the request's chain state to the Exchange before anything can panic, the engine counts the bytes read and written and calls End from the place each request ends. Health and readiness are answered before all of it, and readiness turns to 503 the moment the drain starts, which with a shutdown delay is before the listener closes.
@@ -39,7 +39,7 @@ The engine's part is one hook: the framework hands the request's chain state to 
 
 8. **A socket's life is told to an Observer that implements `SocketObserver`.** Open, close with a fixed cause (`client`, `server`, `handler_error`, `queue_full`, `pong_timeout`, `shutdown`, `client_fault`, `lost`) and a missed pong, by route, from the engine to the framework with no new field on a socket and nothing on the HTTP request path. `Metrics` records the gauge and the counters; `modules/otel` does not ([ADR 0051](../adr/0051-a-request-is-observed-when-it-starts-and-when-it-has-really-ended.md), [ADR 0060](../adr/0060-metrics-are-an-observer-in-the-prometheus-text-format-labelled-by-what-the-app-bounds.md), [ADR 0063](../adr/0063-opentelemetry-is-a-module-whose-observer-records-the-server-span-and-names-it-to-the-core.md)).
 
-9. **Statements and job attempts are spans of a module of their own, and the pool's log stays.** `otelpg.Statements` is a `pg.Observer` told beside the pool's slow-statement log (`pg.Options.Observers`); it records a client span for a statement inside a span, set back by the statement's duration, and none outside one. `otelpg.Jobs` is a `pgjobs.Observer` whose span of an attempt is the child of the span that enqueued the job, linked to it, and named to `TraceFrom`. Neither span, nor the server span for a database's error, holds an argument or an error's text: a failure is its SQLSTATE or a fixed word. [ADR 0116](../adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)
+9. **Statements and job attempts are spans of a module of their own, and the pool's log stays.** `otelpg.Statements` is a `pg.Observer` told beside the pool's slow-statement log (`pg.Options.Observers`); it records a client span for a statement inside a span, set back by the statement's duration, and none outside one. `otelpg.Jobs` is a `pg/jobs.Observer` whose span of an attempt is the child of the span that enqueued the job, linked to it, and named to `TraceFrom`. Neither span, nor the server span for a database's error, holds an argument or an error's text: a failure is its SQLSTATE or a fixed word. [ADR 0116](../adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)
 
 ## Decisions
 

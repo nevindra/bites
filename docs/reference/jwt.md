@@ -1,12 +1,12 @@
 # jwt
 
-**The module that verifies JSON Web Tokens for a Provider that asks for a `bites.BearerCredential`, with the standard library's crypto, where the key fixes the algorithm and a token's header never chooses it.**
+**The package that verifies JSON Web Tokens for a Provider that asks for a `bites.BearerCredential`, with the standard library's crypto, where the key fixes the algorithm and a token's header never chooses it.**
 
 **Guide:** [security](../guide/security.md) · **Design:** [security](../design/security.md)
 
-`github.com/nevindra/bites/modules/jwt` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/jwt && go test ./...`. The decision is [ADR 0062](../adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md).
+`github.com/nevindra/bites/jwt` is a package of the core module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so an application that does not import it does not link it. Its tests are run with `go test ./jwt/...` from the root. The decision is [ADR 0062](../adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md).
 
-It depends on the core of bites and on the [`httpclient`](./httpclient.md) module, for the one interface `httpclient.Doer` that `JWKSOptions.Client` is.
+It imports the `bites` package and [`httpclient`](./httpclient.md), for the one interface `httpclient.Doer` that `JWKSOptions.Client` is.
 
 ```go
 v := jwt.New[Claims](jwt.Config{Keys: jwt.Keys(jwt.HS256("2026-11", secret)), Issuers: []string{"https://id.example.com"}, Audiences: []string{"api"}, Clock: clock})
@@ -191,7 +191,7 @@ type JWKSOptions struct {
 }
 ```
 
-JWKSOptions configures `JWKS`. `Client` fetches the document: an [`httpclient.Doer`](./httpclient.md#httpclientdoer), which an `*http.Client` and the `httpclient` module's `*Client` both are; nil is an `*http.Client` with a 10 second timeout that follows at most 5 redirects, and only to https. A client given has the same responsibility: one that follows a redirect to http would fetch keys in the clear. `MinRefresh` is the shortest time between two fetches, 1 minute when zero. `MaxAge` is how long a set is used, 1 hour when zero. `MaxSize` is the largest document read, 1 MiB when zero. `Clock` is the real clock when nil.
+JWKSOptions configures `JWKS`. `Client` fetches the document: an [`httpclient.Doer`](./httpclient.md#httpclientdoer), which an `*http.Client` and an `httpclient` `*Client` both are; nil is an `*http.Client` with a 10 second timeout that follows at most 5 redirects, and only to https. A client given has the same responsibility: one that follows a redirect to http would fetch keys in the clear. `MinRefresh` is the shortest time between two fetches, 1 minute when zero. `MaxAge` is how long a set is used, 1 hour when zero. `MaxSize` is the largest document read, 1 MiB when zero. `Clock` is the real clock when nil.
 
 ### `jwt.ErrNoToken`
 
@@ -275,7 +275,7 @@ A token without `exp`, which is refused.
 
 ## Tokens for tests
 
-`github.com/nevindra/bites/modules/jwt/jwttest` is a package of the same module that makes tokens for tests. It signs HS256 only and fails the test rather than return an error; the module verifies tokens and does not issue them in production.
+`github.com/nevindra/bites/jwt/jwttest` is a package beside it that makes tokens for tests. It signs HS256 only and fails the test rather than return an error; the package verifies tokens and does not issue them in production.
 
 ### `jwttest.Token`
 

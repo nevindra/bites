@@ -1,5 +1,5 @@
 ---- MODULE MigrateRun ----
-\* Instances of an application that start together and each call pgmigrate.Run on one database
+\* Instances of an application that start together and each call pg/migrate.Run on one database
 \* (ADR 0098). Run applies a set's versions one transaction at a time: it takes the advisory lock,
 \* reads the versions recorded in bites_migrations, applies the next one and records it, and
 \* commits. Under READ COMMITTED each statement reads what is committed when it starts. The record

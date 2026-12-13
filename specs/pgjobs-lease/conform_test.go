@@ -1,9 +1,9 @@
-// Package pgjobslease checks modules/pgjobs against JobLease.tla (ADR 0096): it drives the real
+// Package pgjobslease checks modules/pg/jobs against JobLease.tla (ADR 0096): it drives the real
 // queue on a real Postgres through every run the model gives for a planted bug, and through seeded
 // random orders, and checks that what the database went through is a behaviour of the spec.
 //
-// It drives the queue only through what pgjobs exports, the way an application's own conformance
-// test can put pgjobs into its model as an actor: Queue.Work on goroutines claims and runs, a
+// It drives the queue only through what pg/jobs exports, the way an application's own conformance
+// test can put pg/jobs into its model as an actor: Queue.Work on goroutines claims and runs, a
 // handler held on a channel takes each step when told, Options.Clock makes a lease run out, and a
 // second Queue with no kinds is a rescue alone (its Work takes back expired leases and claims
 // nothing).
@@ -27,8 +27,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/jobs"
 	"github.com/nevindra/bites/modules/pg/pgtest"
-	"github.com/nevindra/bites/modules/pgjobs"
 	"github.com/nevindra/bites/specs/spectest"
 )
 
@@ -51,9 +51,9 @@ func pgURL(t *testing.T) string {
 	u := os.Getenv("BITES_PG_URL")
 	if u == "" {
 		if os.Getenv("CI") != "" {
-			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_PG_URL names no Postgres, so the conformance of pgjobs to JobLease.tla is not checked; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_PG_URL names no Postgres, so the conformance of pg/jobs to JobLease.tla is not checked; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
 		}
-		t.Skip("BITES_PG_URL names no Postgres, so the conformance of pgjobs to JobLease.tla is not checked; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
+		t.Skip("BITES_PG_URL names no Postgres, so the conformance of pg/jobs to JobLease.tla is not checked; for example BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres")
 	}
 	return u
 }
@@ -73,8 +73,8 @@ type rig struct {
 	table  string
 	fx     string
 	clk    *bitetest.Clock
-	c      *pgjobs.Queue // runs the kind
-	rescue *pgjobs.Queue // no kinds: its Work only takes back expired leases
+	c      *jobs.Queue // runs the kind
+	rescue *jobs.Queue // no kinds: its Work only takes back expired leases
 	id     uuid.UUID
 	ctx    context.Context
 
@@ -101,13 +101,13 @@ func newRig(t *testing.T) *rig {
 		r.ops[i] = make(chan op)
 		r.worked[i] = make(chan struct{})
 	}
-	r.c = pgjobs.NewWith(pool, pgjobs.Options{Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
-	r.rescue = pgjobs.NewWith(pool, pgjobs.Options{Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
+	r.c = jobs.NewWith(pool, jobs.Options{Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
+	r.rescue = jobs.NewWith(pool, jobs.Options{Table: r.table, Clock: r.clk, Lease: lease, Log: discard()})
 	pgtest.Migrate(t, pool, r.c.Migrations())
 	if _, err := pool.Exec(ctx, `CREATE TABLE "`+r.fx+`" (job uuid NOT NULL, run int NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	k := r.c.Kind("held", r.handle, pgjobs.KindOptions{MaxAttempts: maxAttempts, Backoff: func(int) time.Duration { return 0 }})
+	k := r.c.Kind("held", r.handle, jobs.KindOptions{MaxAttempts: maxAttempts, Backoff: func(int) time.Duration { return 0 }})
 	e, err := k.Enqueue(ctx, pool, struct{}{})
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +129,7 @@ func newRig(t *testing.T) *rig {
 }
 
 // handle is the kind's handler: each run takes the next number and does what it is told.
-func (r *rig) handle(ctx context.Context, job pgjobs.Job[struct{}]) error {
+func (r *rig) handle(ctx context.Context, job jobs.Job[struct{}]) error {
 	n := int(r.runs.Add(1))
 	r.started <- n
 	var tx pgx.Tx
@@ -167,7 +167,7 @@ func (r *rig) handle(ctx context.Context, job pgjobs.Job[struct{}]) error {
 			case "return-nil":
 				return nil
 			case "return-snooze":
-				return pgjobs.Snooze(0)
+				return jobs.Snooze(0)
 			}
 			return errors.New("the run failed, as the model's step said")
 		case "crash":
@@ -306,7 +306,7 @@ func (r *rig) runStep(action string, n int) {
 	case "Fence", "Complete":
 		err := r.tell(n, strings.ToLower(action))
 		switch {
-		case errors.Is(err, pgjobs.ErrLost):
+		case errors.Is(err, jobs.ErrLost):
 			r.phase[n] = "lost"
 		case err != nil:
 			r.t.Fatal(err)
@@ -368,7 +368,7 @@ func (r *rig) settle() {
 
 func (r *rig) cancelled(err error) {
 	switch {
-	case errors.Is(err, pgjobs.ErrFinished):
+	case errors.Is(err, jobs.ErrFinished):
 		// The transaction it waited for completed the job: no step of the model.
 	case err != nil:
 		r.t.Fatal(err)

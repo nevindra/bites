@@ -7,7 +7,7 @@
     },
     "edits": [
       {
-        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "file": "modules/sqlite/jobs/jobs.go",
         "find": "WHERE state = 'running' AND limit_key IS NOT NULL AND kind IN (SELECT kind FROM lim)",
         "replace": "WHERE state = 'counted-nowhere' AND limit_key IS NOT NULL AND kind IN (SELECT kind FROM lim)"
       }
@@ -21,7 +21,7 @@
     },
     "edits": [
       {
-        "file": "modules/sqlitejobs/sqlitejobs.go",
+        "file": "modules/sqlite/jobs/jobs.go",
         "find": "SELECT id FROM ranked WHERE most IS NULL OR n + place <= most",
         "replace": "SELECT id FROM ranked WHERE most IS NULL OR n < most"
       }

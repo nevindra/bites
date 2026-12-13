@@ -7,8 +7,8 @@ import (
 
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/notify"
 	"github.com/nevindra/bites/modules/pg/pgtest"
-	"github.com/nevindra/bites/modules/pgnotify"
 )
 
 // This test runs against a real Postgres, and only when BITES_PG_URL names one (the tests that
@@ -24,7 +24,7 @@ func TestAMessagePostedOnOneInstanceReachesTheSocketsOfBothThroughTheBroker(t *t
 	channel := fmt.Sprintf("chat_it_%d", time.Now().UnixNano())
 	instance := func() *bitetest.Client {
 		// The broker is a Component: bitetest.New starts it, and stops it with the app.
-		broker := pgnotify.New(pgnotify.Options{Config: db.ConnConfig(), Channel: channel, Pool: db})
+		broker := notify.New(notify.Options{Config: db.ConnConfig(), Channel: channel, Pool: db})
 		app := newApp(settings(t), db, broker)
 		app.Manage(broker)
 		c := bitetest.New(t, app)

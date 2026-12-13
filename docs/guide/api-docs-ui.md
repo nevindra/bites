@@ -1,14 +1,14 @@
 # The API documentation UI
 
-**Serve Swagger UI or Scalar for your OpenAPI document with the `docsui` module: a small page from your app, the interface loaded from a CDN at a pinned version.**
+**Serve Swagger UI or Scalar for your OpenAPI document with the `docsui` package: a small page from your app, the interface loaded from a CDN at a pinned version.**
 
 **Reference:** [`docsui`](../reference/docsui.md) · **Design:** [OpenAPI](../design/openapi.md)
 
 ```sh
-go get github.com/nevindra/bites/modules/docsui
+go get github.com/nevindra/bites/docsui
 ```
 
-`docsui` is a module of its own, so an app that does not want it neither downloads nor links it. Until the first release tags the modules, fetch it by commit: `go get github.com/nevindra/bites/modules/docsui@<commit>`, with no `replace` of your own. See [Getting started](./getting-started.md).
+`docsui` is a package of the core module, so an app that does not import it does not link it. See [Getting started](./getting-started.md) for fetching bites before the first release.
 
 [The OpenAPI document](./openapi.md) says what the API is. This page is the browsable version of it.
 

@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
-	"github.com/nevindra/bites/modules/pgmigrate"
+	pgmigrate "github.com/nevindra/bites/modules/pg/migrate"
 )
 
 // Options are the limits of the Pool Open makes, and what it reports of the statements it runs. The zero Options is the safe default: a connect
@@ -260,7 +260,7 @@ func (p *Pool) warnMaxConns(ctx context.Context) {
 func (p *Pool) Ready() bool { return p != nil && p.ready.Load() }
 
 // Migrate applies the migration sets in order, each version in a transaction of its own under an
-// advisory lock, so instances that start together apply it once (see pgmigrate.Run, which it
+// advisory lock, so instances that start together apply it once (see pg/migrate.Run, which it
 // runs): the app calls it with every set the Components of Manage bring, before any Check. The
 // pool is the one Migrator of an app: a second is refused by app.Check.
 //
@@ -268,9 +268,9 @@ func (p *Pool) Ready() bool { return p != nil && p.ready.Load() }
 // statement_timeout, so a statement that takes minutes is not stopped by the 30 seconds of the
 // pool, and the waits of the lock of another instance do not use a connection the app needs. What
 // bounds it is the context the app gives, whose limit is Options.ComponentTimeout (30 seconds
-// unless set): a migration that needs longer is run before the deploy by pgmigrate.Run in a job, or
+// unless set): a migration that needs longer is run before the deploy by pg/migrate.Run in a job, or
 // the option is raised, and the error says so. When every set is already applied it reads
-// bites_migrations and writes nothing. A version marked pgmigrate.NoTransaction (CREATE INDEX
+// bites_migrations and writes nothing. A version marked pg/migrate.NoTransaction (CREATE INDEX
 // CONCURRENTLY) runs alone on that connection.
 func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error {
 	if err := p.ping(ctx); err != nil {
@@ -286,7 +286,7 @@ func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error {
 	defer conn.Close(context.WithoutCancel(ctx))
 	err = pgmigrate.Run(ctx, conn, sets...)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("pg: the migrations did not finish in the time the app gives a Component to migrate (Options.ComponentTimeout, 30 seconds unless set): raise it for a migration that takes longer, or apply the migrations before the deploy with pgmigrate.Run in a job, and the app finds them applied: %w", err)
+		return fmt.Errorf("pg: the migrations did not finish in the time the app gives a Component to migrate (Options.ComponentTimeout, 30 seconds unless set): raise it for a migration that takes longer, or apply the migrations before the deploy with pg/migrate.Run in a job, and the app finds them applied: %w", err)
 	}
 	return err
 }

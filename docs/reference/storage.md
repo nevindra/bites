@@ -1,10 +1,10 @@
 # storage
 
-**The module that keeps files behind one interface with three disks (a directory, an S3-compatible store, memory), keys that cannot leave the store, a size limit on by default, an answer for a handler that serves an object, and temporary URLs for download and direct upload.**
+**The package that keeps files behind one interface with three disks (a directory, an S3-compatible store, memory), keys that cannot leave the store, a size limit on by default, an answer for a handler that serves an object, and temporary URLs for download and direct upload.**
 
 **Guide:** [Storing files](../guide/storage.md) · **Design:** [File storage](../design/storage.md)
 
-`github.com/nevindra/bites/modules/storage` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on the core of bites and on the [`httpclient`](./httpclient.md) module, for the one interface `httpclient.Doer` that `S3Options.HTTPClient` is; the S3 disk signs its own requests. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/storage && go test ./...`, and the S3 ones read `BITES_S3_URL` (`http://access:secret@host:port`) and are skipped, saying so, without it. The decision is [ADR 0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md).
+`github.com/nevindra/bites/storage` is a package of the core module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so an application that does not import it does not link it. It imports the `bites` package and [`httpclient`](./httpclient.md), for the one interface `httpclient.Doer` that `S3Options.HTTPClient` is; the S3 disk signs its own requests. Its tests are run with `go test ./storage/...` from the root, and the S3 ones read `BITES_S3_URL` (`http://access:secret@host:port`) and are skipped, saying so, without it. The decision is [ADR 0106](../adr/0106-file-storage-is-a-module-with-one-interface-three-disks-and-keys-that-cannot-leave-it.md).
 
 ```go
 store := storage.NewLocal("var/uploads")
@@ -395,7 +395,7 @@ A disk that keeps objects in a bucket of an S3-compatible store (AWS S3, Cloudfl
 func TestStore(t *testing.T, newStore func(t *testing.T) storage.Store, opts ...Options)
 ```
 
-Runs one subtest for each promise of `storage.Store`, named as a sentence about behaviour, from the package `modules/storage/storagetest`. `newStore` is called once for each subtest and must return a disk with no object in it (a new directory, a new bucket), built with the `MaxSize` given in `Options`. Give at most one `Options`; a nil factory fails the test with what to give.
+Runs one subtest for each promise of `storage.Store`, named as a sentence about behaviour, from the package `bites/storage/storagetest`. `newStore` is called once for each subtest and must return a disk with no object in it (a new directory, a new bucket), built with the `MaxSize` given in `Options`. Give at most one `Options`; a nil factory fails the test with what to give.
 
 ### `storagetest.TestPutFile`
 

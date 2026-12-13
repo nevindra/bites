@@ -39,7 +39,7 @@ type Options struct {
 	// Durable makes a commit reach the disk before it is acknowledged: synchronous FULL, where the
 	// zero value is NORMAL. With NORMAL in WAL mode a power loss or an operating-system crash can lose
 	// the last commits that were acknowledged (the file stays consistent, and a process crash loses
-	// nothing), which can drop an enqueued sqlitejobs job or a session just written. Set it when
+	// nothing), which can drop an enqueued sqlite/jobs job or a session just written. Set it when
 	// losing an acknowledged commit is worse than an fsync on every commit.
 	Durable bool
 	// SlowQuery is how long a statement may take before Open's pool logs it at Warn, with its

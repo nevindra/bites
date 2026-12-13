@@ -1,5 +1,5 @@
 ---- MODULE CacheLock ----
-\* The lock of modules/cache (ADR 0105): a key in a Store that every instance shares, taken with
+\* The lock of bites/cache (ADR 0105): a key in a Store that every instance shares, taken with
 \* Add (set only when no live entry holds the key, one atomic step for the key) and given back with
 \* DeleteIf (remove the key only while it holds the token that took it, one atomic step), and extended
 \* with ExtendIf (move the end of the key to ttl from now only while its live entry holds the token,

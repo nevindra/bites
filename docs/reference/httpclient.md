@@ -1,10 +1,10 @@
 # httpclient
 
-**The module that makes outbound HTTP calls over `net/http` whose every failure says whether the request was sent, with opt-in bounded retries that never repeat a sent request that is not idempotent, a timeout and a body cap on by default, and every retry in the log.**
+**The package that makes outbound HTTP calls over `net/http` whose every failure says whether the request was sent, with opt-in bounded retries that never repeat a sent request that is not idempotent, a timeout and a body cap on by default, and every retry in the log.**
 
 **Guide:** [Calling other services](../guide/http-client.md) · **Design:** [HTTP client](../design/http-client.md)
 
-`github.com/nevindra/bites/modules/httpclient` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on the core of bites, for its logger, its trace and its `Clock`, and on nothing else. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/httpclient && go test ./...`. The decision is [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md).
+`github.com/nevindra/bites/httpclient` is a package of the core module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so an application that does not import it does not link it. It imports the `bites` package, for its logger, its trace and its `Clock`, and on nothing else. Its tests are run with `go test ./httpclient/...` from the root. The decision is [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md).
 
 ```go
 c := httpclient.New(httpclient.Options{Retry: httpclient.Retry{MaxAttempts: 3}})
@@ -121,7 +121,7 @@ type Doer interface {
 }
 ```
 
-Doer is the one interface of the modules that make an HTTP request: what `JSON` calls, what [`jwt.JWKSOptions.Client`](./jwt.md#jwtjwksoptions) fetches a key set with and what [`storage.S3Options.HTTPClient`](./storage.md#storages3options) talks to the store with. It is the one method of `*Client` and of `*http.Client`, so both fit, and so does a fake in a test. It is defined here, where `*Client` is, so that `jwt` and `storage` name no interface of their own (they require this module for it, and it requires the core only). Its `Do` has the contract of `Client.Do`.
+Doer is the one interface of the packages that make an HTTP request: what `JSON` calls, what [`jwt.JWKSOptions.Client`](./jwt.md#jwtjwksoptions) fetches a key set with and what [`storage.S3Options.HTTPClient`](./storage.md#storages3options) talks to the store with. It is the one method of `*Client` and of `*http.Client`, so both fit, and so does a fake in a test. It is defined here, where `*Client` is, so that `jwt` and `storage` name no interface of their own (they require this module for it, and it requires the core only). Its `Do` has the contract of `Client.Do`.
 
 ### `httpclient.StatusError`
 
@@ -266,7 +266,7 @@ Wrapped by the error that reading a response body returns when the body is large
 
 ## The test double
 
-`github.com/nevindra/bites/modules/httpclient/httpclienttest` is a package of the same module, so it adds no dependency. It is the one way to test code that calls another service: a `http.RoundTripper` that answers from routes the test declared, so the real `Client` runs over it, with its retries and its `Sent`. It fails the test, with `t.Errorf`, for a call no route matches, for a call after a route's last reply, and, when the test ends, for a reply never used. It never passes a call to the network. The decision is in [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md), and the way to use it in the [guide](../guide/http-client.md#testing-code-that-calls-another-service).
+`github.com/nevindra/bites/httpclient/httpclienttest` is a package beside it, so it adds no dependency. It is the one way to test code that calls another service: a `http.RoundTripper` that answers from routes the test declared, so the real `Client` runs over it, with its retries and its `Sent`. It fails the test, with `t.Errorf`, for a call no route matches, for a call after a route's last reply, and, when the test ends, for a reply never used. It never passes a call to the network. The decision is in [ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md), and the way to use it in the [guide](../guide/http-client.md#testing-code-that-calls-another-service).
 
 ```go
 fake := httpclienttest.New(t)

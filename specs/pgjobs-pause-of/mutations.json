@@ -2,12 +2,12 @@
   {
     "plant": "PauseOfLocks",
     "test": {
-      "dir": "modules/pgjobs",
+      "dir": "modules/pg/jobs",
       "run": "TestAPauseOfInATransactionHoldsOffAConcurrentPauseUntilCommit"
     },
     "edits": [
       {
-        "file": "modules/pgjobs/pgjobs.go",
+        "file": "modules/pg/jobs/jobs.go",
         "find": "WHERE queue = $1 FOR UPDATE`",
         "replace": "WHERE queue = $1`"
       }
@@ -16,12 +16,12 @@
   {
     "plant": "PauseOfMakesRow",
     "test": {
-      "dir": "modules/pgjobs",
+      "dir": "modules/pg/jobs",
       "run": "TestAPauseOfAQueueWithNoRowYetHoldsOffAConcurrentPauseUntilCommit"
     },
     "edits": [
       {
-        "file": "modules/pgjobs/admin.go",
+        "file": "modules/pg/jobs/admin.go",
         "find": "tag, err := q.Exec(ctx, c.q.makeQueue, queue)",
         "replace": "tag, err := q.Exec(ctx, `SELECT 1`)"
       }

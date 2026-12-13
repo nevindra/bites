@@ -6,7 +6,7 @@
 
 ## Overview
 
-The core holds no driver ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)); a handler holds the database in the struct it is a method of ([ADR 0014](../adr/0014-services-are-plain-go-values.md)). The module `modules/pg`, on pgx v5, gives that field a type and the statements a shape: SQL written by hand, declared once at package level, held to the database by the pool's `Check` and to the Go types by name. The tables those statements read are made by `pgmigrate` ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+The core holds no driver ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)); a handler holds the database in the struct it is a method of ([ADR 0014](../adr/0014-services-are-plain-go-values.md)). The module `modules/pg`, on pgx v5, gives that field a type and the statements a shape: SQL written by hand, declared once at package level, held to the database by the pool's `Check` and to the Go types by name. The tables those statements read are made by `pg/migrate` ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
 ```text
 package level
@@ -56,7 +56,7 @@ a request
 | [0014](../adr/0014-services-are-plain-go-values.md) | a handler reaches the database through the struct it is a method of, with no container |
 | [0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md) | how the tables the statements read are made and changed |
 | [0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md), [0088](../adr/0088-an-error-that-carries-data-states-its-type-with-error-status-and-sends-it-with-members.md) | how an error states its status and its members, which `pg`'s errors use |
-| [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why `pg` is a module with its own `go.mod` |
+| [0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md) | why `pg` and its packages are one module |
 | [0122](../adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md) | `modules/sqlite`: `pg`'s shape on SQLite, what `Open` turns on, `$n` only, `STRICT` tables, time as text, and why a module per database and not a layer shared by all |
 | [0109](../adr/0109-a-public-id-is-a-uuid-version-7-or-a-ulid-made-on-the-apps-clock-and-ordered-by-when-it-was-made.md) | a key made by `bites.NewID` or `bites.NewULID` is a `uuid` column that is appended to and ordered by creation |
 | [0115](../adr/0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md) | `bites mcp`'s `sql_describe` and the `describe` command read what a statement answers from the database |

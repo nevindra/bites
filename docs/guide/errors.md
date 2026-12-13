@@ -263,7 +263,7 @@ func showDeal(ctx context.Context, in struct{}) (bites.NoContent, error) {
 - A nil return says this error has no answer of its own, so the walk goes on to the error it wraps.
 - An error with neither is still a 500 with no message.
 
-A module's error that blames the client states its status the same way, so return it as it is: `pg.ErrNotFound` is a 404, `storage.ErrTooLarge` a 413, `pgjobs.ErrNotFound` a 404. An error that means your own code was wrong is a 500 and a log line. `password.ErrTooLong` reaching `Hash` is one, because the Input should have bounded the field and named it in a 400.
+A module's error that blames the client states its status the same way, so return it as it is: `pg.ErrNotFound` is a 404, `storage.ErrTooLarge` a 413, `pg/jobs.ErrNotFound` a 404. An error that means your own code was wrong is a 500 and a log line. `password.ErrTooLong` reaching `Hash` is one, because the Input should have bounded the field and named it in a 400.
 
 The framework maps no driver's errors, because that would mean importing the driver. Turning `pgx.ErrNoRows` or `sql.ErrNoRows` into a 404 is yours. Do it in the handler, as `pay` does above, or once for the whole app in [`Options.ErrorMapper`](#mapping-errors-you-do-not-own).
 

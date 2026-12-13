@@ -1,10 +1,10 @@
 # docsui
 
-**The module that serves an interactive page for the app's OpenAPI document, Swagger UI or Scalar, loaded from a CDN at a pinned version, with a Content-Security-Policy that needs no inline script.**
+**The package that serves an interactive page for the app's OpenAPI document, Swagger UI or Scalar, loaded from a CDN at a pinned version, with a Content-Security-Policy that needs no inline script.**
 
 **Guide:** [the API documentation UI](../guide/api-docs-ui.md) · **Design:** [OpenAPI](../design/openapi.md)
 
-`github.com/nevindra/bites/modules/docsui` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/docsui && go test ./...`. The decision is [ADR 0071](../adr/0071-the-api-documentation-ui-is-a-module-that-loads-a-pinned-cdn-version.md).
+`github.com/nevindra/bites/docsui` is a package of the core module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so an application that does not import it does not link it. Its tests are run with `go test ./docsui/...` from the root. The decision is [ADR 0071](../adr/0071-the-api-documentation-ui-is-a-module-that-loads-a-pinned-cdn-version.md).
 
 ### `docsui.Mount`
 

@@ -2,12 +2,12 @@
   {
     "plant": "LockFirst",
     "test": {
-      "dir": "modules/pgmigrate",
+      "dir": "modules/pg/migrate",
       "run": "TestARunThatMeetsAnotherInstancesVersionInFlightWaitsAndSucceeds"
     },
     "edits": [
       {
-        "file": "modules/pgmigrate/pgmigrate.go",
+        "file": "modules/pg/migrate/migrate.go",
         "find": "\t\tif got {\n\t\t\treturn tx, nil\n\t\t}\n",
         "replace": "\t\t_ = got\n\t\treturn tx, nil\n"
       }

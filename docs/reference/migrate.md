@@ -4,7 +4,7 @@
 
 **Guide:** [Migrating the database](../guide/migrations.md) · **Design:** [Migrations](../design/migrations.md)
 
-`github.com/nevindra/bites/migrate` is part of the core and imports only the standard library. It runs nothing: an application gives its sets to `app.Manage` and the `pg.Pool` it manages applies them at start ([`pg`](./pg.md#pgpoolmigrate)); the module [`pgmigrate`](./pgmigrate.md) is the runner it uses, and a tool that is not an app calls it. The modules that keep tables ([`pgjobs`](./pgjobs.md), [`pgsession`](./pgsession.md), [`pgratelimit`](./pgratelimit.md)) bring their schema as a `Set` from a `Migrations` method. A `Set` is a Component: `app.Manage(set)` is all it takes, and `Set` has no `Migrations()` method of its own, since its field of that name holds the versions. The decision is [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md).
+`github.com/nevindra/bites/migrate` is part of the core and imports only the standard library. It runs nothing: an application gives its sets to `app.Manage` and the `pg.Pool` it manages applies them at start ([`pg`](./pg.md#pgpoolmigrate)); the module [`pg/migrate`](./pgmigrate.md) is the runner it uses, and a tool that is not an app calls it. The modules that keep tables ([`pg/jobs`](./pgjobs.md), [`pg/session`](./pgsession.md), [`pg/ratelimit`](./pgratelimit.md)) bring their schema as a `Set` from a `Migrations` method. A `Set` is a Component: `app.Manage(set)` is all it takes, and `Set` has no `Migrations()` method of its own, since its field of that name holds the versions. The decision is [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md).
 
 ```go
 //go:embed migrations/*.sql
@@ -84,7 +84,7 @@ Check returns what is wrong with the set, or nil: a `Name` that is not 1 to 100 
 func (s Set) Behind(at int) error
 ```
 
-Behind is the error a module returns when its tables are at version `at` and its code needs `Version()`: `the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pgmigrate.Run with it)`. It is nil when `at` is `Version()` or higher, since an instance of older code during a rolling deploy reads a higher version and goes on.
+Behind is the error a module returns when its tables are at version `at` and its code needs `Version()`: `the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`. It is nil when `at` is `Version()` or higher, since an instance of older code during a rolling deploy reads a higher version and goes on.
 
 ### `migrate.FS`
 

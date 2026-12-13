@@ -21,7 +21,7 @@ import (
 	"[[.Core]]/limit"
 	"[[.Core]]/modules/auth"
 	"[[.Core]]/modules/pg"
-	"[[.Core]]/modules/pgsession"
+	"[[.Core]]/modules/pg/session"
 )
 
 // User is the signed-in user as handlers and clients see it: never the password hash.
@@ -84,7 +84,7 @@ type Auth struct {
 	db          pg.DB
 	accounts    *auth.Accounts[Account]
 	sessions    *bites.Sessions[Login]
-	store       *pgsession.Store // the sessions' store, bound to a transaction with On
+	store       *session.Store // the sessions' store, bound to a transaction with On
 	signer      *bites.Signer
 	perAccount  *limit.Rate // reset and verification requests per account; the sign-in has its own, inside accounts
 	limits      limit.Store

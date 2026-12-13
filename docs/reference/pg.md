@@ -807,9 +807,9 @@ Ready is true once `Check` has passed and until `Close`: what `/readyz` reads. I
 func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error
 ```
 
-Migrate applies the migration sets in order, each version in a transaction of its own under an advisory lock, recorded with its checksum in `bites_migrations`, so instances that start together apply it once: it is [`pgmigrate.Run`](./pgmigrate.md) on the pool. The app calls it once at start with every set its Components brought (the sets given to `app.Manage`, and each `Migrations()` of a store), before any `Check`; `app.Check` refuses an app with a set and no Migrator, and one with two. The errors are `Run`'s, naming the set and the version.
+Migrate applies the migration sets in order, each version in a transaction of its own under an advisory lock, recorded with its checksum in `bites_migrations`, so instances that start together apply it once: it is [`pg/migrate.Run`](./pgmigrate.md) on the pool. The app calls it once at start with every set its Components brought (the sets given to `app.Manage`, and each `Migrations()` of a store), before any `Check`; `app.Check` refuses an app with a set and no Migrator, and one with two. The errors are `Run`'s, naming the set and the version.
 
-It runs on a connection of its own, opened for the run and closed after it, with no `statement_timeout` (the pool's 30 seconds would stop a statement that needs longer). What bounds the run is the context the app gives, whose limit is `Options.ComponentTimeout` (30 seconds unless set); an error that ended on it says to raise it, or to apply the migrations before the deploy with `pgmigrate.Run` in a job, after which the app finds them applied and writes nothing. A version whose file starts with [`pgmigrate.NoTransaction`](./pgmigrate.md#pgmigratenotransaction) runs on that connection.
+It runs on a connection of its own, opened for the run and closed after it, with no `statement_timeout` (the pool's 30 seconds would stop a statement that needs longer). What bounds the run is the context the app gives, whose limit is `Options.ComponentTimeout` (30 seconds unless set); an error that ended on it says to raise it, or to apply the migrations before the deploy with `pg/migrate.Run` in a job, after which the app finds them applied and writes nothing. A version whose file starts with [`pg/migrate.NoTransaction`](./pgmigrate.md#pgmigratenotransaction) runs on that connection.
 
 ### `pg.Pool.Close`
 
@@ -1018,7 +1018,7 @@ OpenDatabase is [`pgtest.Open`](#pgtestopen) for the pool of a database other th
 func Migrate(t testing.TB, db pg.DB, sets ...migrate.Set) 
 ```
 
-Migrate runs the migration sets on db and fails the test with the error of the one that does not apply, naming its set and version (`pgmigrate: set "app" version 2 failed and was rolled back ...`). It is what the app does at start for the sets given to `app.Manage`, so a test sees the tables the app has: `pgtest.Migrate(t, pool, migrate.FS("app", migrations, "migrations"))`, where `migrate` is the core's package `github.com/nevindra/bites/migrate`.
+Migrate runs the migration sets on db and fails the test with the error of the one that does not apply, naming its set and version (`pg/migrate: set "app" version 2 failed and was rolled back ...`). It is what the app does at start for the sets given to `app.Manage`, so a test sees the tables the app has: `pgtest.Migrate(t, pool, migrate.FS("app", migrations, "migrations"))`, where `migrate` is the core's package `github.com/nevindra/bites/migrate`.
 
 ### `pgtest.Begin`
 

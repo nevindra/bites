@@ -50,7 +50,7 @@ CREATE TABLE users (
 | `KindExclusion` | none | SQLite has no exclusion constraint |
 | a foreign key error names its constraint | names nothing | SQLite's message is `FOREIGN KEY constraint failed` |
 | `Describe`, `ReadSchema` | not in this module | left until an application on SQLite asks |
-| `pgmigrate` | [`Pool.Migrate`](#sqlitepoolmigrate), in this module | no program runs migrations without the pool yet |
+| `pg/migrate` | [`Pool.Migrate`](#sqlitepoolmigrate), in this module | no program runs migrations without the pool yet |
 | `pgtest.Open` needs `BITES_PG_URL` | [`sqlitetest.Open`](#sqlitetestopen) makes a file, never skips | SQLite is a file |
 
 **Rows and fields.** A result's columns fill the exported fields of `T` by name: a field's column is its name in snake_case (`bites.SnakeCase`: `CreatedAt` is `created_at`, `UserID` is `user_id`), or the name its `db` tag gives (`` `db:"mail"` ``). `db:"-"` leaves a field out; unexported fields are not columns; an embedded struct's fields are the row's. The tag's options are `key`, `default` and `updated` (see [`sqlite.NewTable`](#sqlitenewtable)). A field that may be NULL is a `bites.Opt` (absent for NULL). `T` may instead be one scalar (`int64`, `string`, `bool`, `time.Time`, `uuid.UUID`, a `sql.Scanner`) for a statement of one column. A field is read by `database/sql`, but for:
@@ -849,7 +849,7 @@ Options are the limits of the [`Pool`](#sqlitepool) `Open` makes and what it rep
 | Option | Default | What it is |
 |---|---|---|
 | `MaxConns` | twice the CPUs, at least **4**; all kept open when idle | the most connections. SQLite serves readers beside its one writer, each on a connection of its own, and a read waits in part on the file system, so reads gain past the CPUs: on 4 CPUs, 1, 2, 4, 8 and 16 connections read about 23k, 37k, 71k, 94k and 99k rows a second, the last within the spread of 8 (`TestThePoolSizeIsTwiceTheCPUs`). Negative is refused by `Open`. |
-| `Durable` | `false` (`synchronous=NORMAL`) | `true` sets `synchronous=FULL`: a commit is on the disk before it is acknowledged, at the cost of an fsync on each commit. With `false`, a power loss or an operating-system crash can lose the last acknowledged commits, such as an enqueued `sqlitejobs` job or a session just written, against its at-least-once promise |
+| `Durable` | `false` (`synchronous=NORMAL`) | `true` sets `synchronous=FULL`: a commit is on the disk before it is acknowledged, at the cost of an fsync on each commit. With `false`, a power loss or an operating-system crash can lose the last acknowledged commits, such as an enqueued `sqlite/jobs` job or a session just written, against its at-least-once promise |
 | `BusyTimeout` | **5 s** | how long a statement or a `BEGIN` waits for a lock another connection holds before it is `ErrContention`; negative is none, so a second writer fails at once |
 | `SlowQuery` | **500 ms** | how long a statement may take before the pool logs it at Warn; negative is none |
 | `Log` | nil | the logger of the pool's lines (see below) |

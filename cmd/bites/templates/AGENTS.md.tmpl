@@ -21,7 +21,7 @@ The migrations run when a role starts, before it serves: there is no separate mi
 | `main.go` | `Settings` (read by `config.Load` from `APP_*` variables and flags), the migrations, and `main` with its signal |
 | `cli.go` | `run`: the first argument, a `switch` over the roles (`serve`, `web`, `work`) and the commands, and the list `help` prints |
 | `check.go` | the `check` command: the findings of a deploy, one line each in `deployFindings`, and `app.Check` |
-| `jobs.go` | the job queue (`pgjobs`): `registerJobs` lists the kinds |
+| `jobs.go` | the job queue (`pg/jobs`): `registerJobs` lists the kinds |
 | `commands.go` | the application's own commands, one function each |
 | `app.go` | `Deps`, `newDeps` (Settings to Deps), `roleApp` and `newApp`: the middleware and **every route, with its policy**, in one function, and the Components the app manages |
 | `notes.go` | the example resource: its row type, its declared statements, its Inputs and its handlers |
@@ -53,7 +53,7 @@ A command of the app is a function in `commands.go` (`notesCount(ctx, out, db)`)
 
 ## Background work
 
-A job is the work a request starts but does not wait for, or a task on a schedule. The queue is `pgjobs`, in Postgres: a handler enqueues in the `DB` of its change, so the job exists if and only if the change committed, and `serve` or `work` runs it, at least once. The skill `.agents/skills/add-a-job` has the steps; `jobs.go` is where a kind is registered.[[if .Auth]] The two jobs there are deliver a link: `send-reset`, which calls `deliverReset`, and `send-verification`, which calls `deliverVerification`.[[else]] The app registers no kind yet.[[end]]
+A job is the work a request starts but does not wait for, or a task on a schedule. The queue is `pg/jobs`, in Postgres: a handler enqueues in the `DB` of its change, so the job exists if and only if the change committed, and `serve` or `work` runs it, at least once. The skill `.agents/skills/add-a-job` has the steps; `jobs.go` is where a kind is registered.[[if .Auth]] The two jobs there are deliver a link: `send-reset`, which calls `deliverReset`, and `send-verification`, which calls `deliverVerification`.[[else]] The app registers no kind yet.[[end]]
 
 ## The rules a change keeps
 
@@ -76,7 +76,7 @@ The skill `.agents/skills/add-a-resource` has the steps. In short: a migration, 
 
 ## Signing in
 
-`auth.go` is the application's code, changed like any other file. A session is a cookie (`__Host-session`) for 30 days from its last use and 90 days from the sign-in at most, kept in Postgres by `pgsession`, so a sign-out ends it at once; `CSRF` refuses the cookie from any origin not in `APP_ORIGINS`. `Attempt` of the `auth` module checks a sign-in: 5 tries a minute per email and client address, and 50 per email whatever the address (a 429 after that), one 401 for a wrong password and for an email with no account, and a stronger hash stored when the old one is weak; the route adds 20 a minute per client address. Both limits are kept in Postgres for every instance.
+`auth.go` is the application's code, changed like any other file. A session is a cookie (`__Host-session`) for 30 days from its last use and 90 days from the sign-in at most, kept in Postgres by `pg/session`, so a sign-out ends it at once; `CSRF` refuses the cookie from any origin not in `APP_ORIGINS`. `Attempt` of the `auth` module checks a sign-in: 5 tries a minute per email and client address, and 50 per email whatever the address (a 429 after that), one 401 for a wrong password and for an email with no account, and a stronger hash stored when the old one is weak; the route adds 20 a minute per client address. Both limits are kept in Postgres for every instance.
 
 - **The reset link is logged, not sent**: replace `deliverReset` in `jobs.go` with your mail provider (bites sends no mail); the `send-reset` job calls it, so a failed mail is tried again, and `check` reports the placeholder until you delete the line that marks it. The link opens `APP_RESET_PAGE` with a signed query; that page posts `{"password": ...}` to `/auth/password-reset/confirm` with the same query. It works for 30 minutes and dies when the password changes.
 - **The verification link is logged, not sent**: replace `deliverVerification` in `jobs.go` with your mail provider, as for the reset; the `send-verification` job calls it, and `check` reports the placeholder. Sign-up queues the job in the transaction of the insert. The link opens `APP_VERIFY_PAGE` with a signed query; that page posts it, with no body, to `POST /auth/verify-email/confirm` (204, and the same 204 when used again). It works for 48 hours and is signed for that path only, so a reset link verifies nothing and the reverse. `POST /auth/verify-email` (signed in, 5 a minute, always 202) queues a new link while the email is not verified. `User.EmailVerified` (`email_verified` on the wire) is for a banner. Changing a user's email is not written: when you add it, set `email_verified_at` to NULL, queue a new link, and the stamp of the old one stops it working.
@@ -97,7 +97,7 @@ The version in `go.mod` is the one to read, not the latest one on the web:
 
 ```sh
 go doc github.com/nevindra/bites                # every name of the core; go doc github.com/nevindra/bites.Router.Get for one
-go doc github.com/nevindra/bites/modules/pg     # and modules/config, modules/pgjobs[[if .Auth]], modules/auth, modules/pgsession[[end]]
+go doc github.com/nevindra/bites/modules/pg     # and modules/config, modules/pg/jobs[[if .Auth]], modules/auth, modules/pg/session[[end]]
 ls "$(go list -m -f '{{.Dir}}' github.com/nevindra/bites)/docs/guide"   # the guides: one task each
 ```
 

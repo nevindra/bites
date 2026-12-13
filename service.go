@@ -55,7 +55,7 @@ type Migrator interface {
 type MigrationSource interface{ Migrations() migrate.Set }
 
 // Service is the Component shape of the modules that still return one in this release (a pool's
-// Stop, a store's sweep, a pgjobs Worker): a name and up to three functions, given to Manage. Every
+// Stop, a store's sweep, a pg/jobs Worker): a name and up to three functions, given to Manage. Every
 // function is optional but at least one must be set.
 //
 // Start runs before the app accepts its first connection, one Component at a time in Manage order.

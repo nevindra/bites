@@ -1,14 +1,14 @@
-# pgratelimit
+# pg/ratelimit
 
 **The module that keeps the buckets of every `limit.Rate` of an application in Postgres as a `limit.Store`, so a limit holds across every instance of an application with one statement and one round trip for each limited request, the key stored only as its SHA-256 and idle rows swept.**
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
-`github.com/nevindra/bites/modules/pgratelimit` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `limit`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pgratelimit && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0085](../adr/0085-a-postgres-rate-limit-store-is-a-module.md); the interface it implements is [`limit.Store`](./limit.md#limitstore) ([ADR 0055](../adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md)), and it passes [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore).
+`github.com/nevindra/bites/modules/pg/ratelimit` is a package of the `modules/pg` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `limit`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pg/ratelimit && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0085](../adr/0085-a-postgres-rate-limit-store-is-a-module.md); the interface it implements is [`limit.Store`](./limit.md#limitstore) ([ADR 0055](../adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md)), and it passes [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore).
 
 ```go
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
-store := pgratelimit.New(db)
+store := ratelimit.New(db)
 app.Manage(db, store) // the pool makes the table at start; the store checks it and sweeps it
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store, OnStoreError: limit.FailClosed})
@@ -33,13 +33,13 @@ What to know before using it:
 - **One Store serves every limiter.** Each `limit.Rate` gives its `Name` in `Take.Limiter`, hashed in front of the key, so an email limited for sign-in and for invitations is two buckets; two limiters the app is given with one `Name` are refused at Registration ([`limit`](./limit.md)). The hash is the one the Store wrote when the `Name` was an option of the Store, so a table from then keeps its buckets.
 - **One Component for each table.** The sweep deletes the idle rows of every limiter in the table, and the Store is named `pgratelimit/<table>`, so two Stores on two tables are two Components, and a table is given to one Store: two Stores on one table sweep the same rows, which is harmless and wasteful.
 
-### `pgratelimit.New`
+### `pg/ratelimit.New`
 
 ```go
 func New(db DB) *Store
 ```
 
-New returns a Store on `db`, the application's pool (the `*pg.Pool` of `pg.Open`, or any [`DB`](#pgratelimitdb)), with the default table, sweep and logger; it connects nothing and creates nothing. [`NewWith`](#pgratelimitnewwith) takes the settings. It panics for each row of the table below, `pgratelimit.New: <reason>` (`pgratelimit.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line.
+New returns a Store on `db`, the application's pool (the `*pg.Pool` of `pg.Open`, or any [`DB`](#pgratelimitdb)), with the default table, sweep and logger; it connects nothing and creates nothing. [`NewWith`](#pgratelimitnewwith) takes the settings. It panics for each row of the table below, `pg/ratelimit.New: <reason>` (`pg/ratelimit.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line.
 
 | Mistake | Message begins |
 |---|---|
@@ -51,7 +51,7 @@ Not refused here: two limiters of one `Name` the app is given are refused at Reg
 
 A Store is a [Component](./app.md#appmanage): `app.Manage(db, store)` is all the wiring. The app's pool applies the store's [`Migrations`](#pgratelimitstoremigrations) at start, the store's [`Check`](#pgratelimitstorecheck) refuses a table behind them, and its [`Run`](#pgratelimitstorerun) sweeps idle rows for the life of the app. Give the store to `Manage` after the pool, so it stops first.
 
-### `pgratelimit.NewWith`
+### `pg/ratelimit.NewWith`
 
 ```go
 func NewWith(db DB, o Options) *Store
@@ -59,7 +59,7 @@ func NewWith(db DB, o Options) *Store
 
 NewWith is `New` with the settings of `o`; the rows above are its refusals.
 
-### `pgratelimit.Options`
+### `pg/ratelimit.Options`
 
 ```go
 type Options struct {
@@ -71,7 +71,7 @@ type Options struct {
 
 `Table` is the table the buckets are kept in, `bites_ratelimit` when empty: a plain identifier, at most 50 bytes so the index name fits Postgres's 63. `SweepEvery` is how often `Run` deletes idle rows, 10 minutes when zero; a row that is idle is the same as no row. `Log` receives each failed sweep (Warn) and each sweep that deleted rows (Info); `slog.Default()` when nil. The database is not an option: it is the first argument, the Store never closes it, and the sweep and the schema check run on it too, so give a pool or a connection, not a transaction that ends before the app does.
 
-### `pgratelimit.DB`
+### `pg/ratelimit.DB`
 
 ```go
 type DB interface {
@@ -82,23 +82,23 @@ type DB interface {
 
 DB is the two methods of pgx the Store calls, so the `*pg.Pool` of `pg.Open`, a `*pgxpool.Pool`, a `*pgx.Conn` and a `pg.DB` all satisfy it with nothing to wrap; the module does not import `modules/pg`, and its tests assert the four at compile time.
 
-### `pgratelimit.Store`
+### `pg/ratelimit.Store`
 
 ```go
 type Store struct { /* unexported */ }
 ```
 
-Store implements `limit.Store` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, any number of limiters may share it, and any number of instances may share a table. A Postgres error is returned wrapped, `pgratelimit: <operation>: <pgx error>`, with `errors.Is` and `errors.As` working through it; a limiter answers a store error with a 500 and so fails closed.
+Store implements `limit.Store` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, any number of limiters may share it, and any number of instances may share a table. A Postgres error is returned wrapped, `pg/ratelimit: <operation>: <pgx error>`, with `errors.Is` and `errors.As` working through it; a limiter answers a store error with a 500 and so fails closed.
 
-### `pgratelimit.Store.Migrations`
+### `pg/ratelimit.Store.Migrations`
 
 ```go
 func (s *Store) Migrations() migrate.Set
 ```
 
-Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgratelimit/<table>`: version 1 is the SQL above, the unlogged table and its index, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. `IF NOT EXISTS` never converts a table that exists to or from `UNLOGGED`. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `pg.Pool`, which applies it at start beside the application's own set; a tool that is not an app runs it with [`pgmigrate.Run`](./pgmigrate.md#pgmigraterun) ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Check` refuses to start on a table behind it.
+Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgratelimit/<table>`: version 1 is the SQL above, the unlogged table and its index, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. `IF NOT EXISTS` never converts a table that exists to or from `UNLOGGED`. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `pg.Pool`, which applies it at start beside the application's own set; a tool that is not an app runs it with [`pg/migrate.Run`](./pgmigrate.md#pgmigraterun) ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Check` refuses to start on a table behind it.
 
-### `pgratelimit.Store.Name`
+### `pg/ratelimit.Store.Name`
 
 ```go
 func (s *Store) Name() string
@@ -106,7 +106,7 @@ func (s *Store) Name() string
 
 Name is what the log and the errors of a failed start call the Store by: `pgratelimit/<table>`, `pgratelimit/bites_ratelimit` by default.
 
-### `pgratelimit.Store.Check`
+### `pg/ratelimit.Store.Check`
 
 ```go
 func (s *Store) Check(ctx context.Context) error
@@ -114,7 +114,7 @@ func (s *Store) Check(ctx context.Context) error
 
 Check is the Store's check at start, run by `app.Manage` after the pool has migrated: it reads the table's version in `bites_migrations` once and returns an error that names the set and says `give the set to app.Manage beside the database pool` for a table behind `Migrations`, and nil otherwise. The start stops with that error, naming the Store.
 
-### `pgratelimit.Store.Take`
+### `pg/ratelimit.Store.Take`
 
 ```go
 func (s *Store) Take(ctx context.Context, t limit.Take) (limit.Decision, error)
@@ -122,7 +122,7 @@ func (s *Store) Take(ctx context.Context, t limit.Take) (limit.Decision, error)
 
 Take spends `t.Cost` requests (one when zero) of the bucket of `t.Key` for the limiter `t.Limiter` at `bites.Now(ctx)`, for a bucket of `t.Burst` requests that earns one back every `t.Interval`, and says what is left, as [`limit.Store`](./limit.md#limitstore) defines. It is one statement (`INSERT ... ON CONFLICT DO UPDATE ... WHERE ... RETURNING`), atomic for a limiter and a key across every instance that shares the table, so two callers never both get the last request. A refused request writes no new version of the row, so a client that keeps trying does not push its own `RetryAfter` away; its `RetryAfter` and `Reset` are read from the row as the statement began, so under heavy contention on one key `RetryAfter` can be a little early and is never negative. A `Burst` under one, an `Interval` that is not positive, a `Cost` that is negative or above `Burst`, or a `Burst` and `Interval` whose bucket does not fit in an int64 of nanoseconds is an error that says what to change, as is a failure of the database. You do not call it: the `limit.Rate` does.
 
-### `pgratelimit.Store.Reset`
+### `pg/ratelimit.Store.Reset`
 
 ```go
 func (s *Store) Reset(ctx context.Context, limiter, key string) error
@@ -130,7 +130,7 @@ func (s *Store) Reset(ctx context.Context, limiter, key string) error
 
 Reset deletes the row of the bucket of `key` for `limiter`, so the key's next `Take` finds a full bucket, as [`limit.Store`](./limit.md#limitstore) defines. A key with no row is not an error. You do not call it: [`limit.Rate.Reset`](./limit.md#limitratereset) does.
 
-### `pgratelimit.Store.Sweep`
+### `pg/ratelimit.Store.Sweep`
 
 ```go
 func (s *Store) Sweep(ctx context.Context) (int, error)
@@ -138,10 +138,10 @@ func (s *Store) Sweep(ctx context.Context) (int, error)
 
 Sweep deletes the rows whose bucket has been full for longer than its grace of one minute, in batches of 1000 so no sweep holds a long transaction, and returns how many. It decides with `bites.Now(ctx)`, the application's clock (`Run`'s ctx carries it; any other ctx reads `time.Now()`), the clock `Take` reads. `Run` calls it every `SweepEvery`; call it directly to sweep at another moment. Several instances may sweep at once: each batch takes its rows with `FOR UPDATE SKIP LOCKED`, so a row one is deleting is skipped by the others and none waits.
 
-### `pgratelimit.Store.Run`
+### `pg/ratelimit.Store.Run`
 
 ```go
 func (s *Store) Run(ctx context.Context) error
 ```
 
-Run deletes idle rows every `SweepEvery` until `ctx` ends and returns once a sweep in progress has ended, nil when `ctx` ended: it makes the Store a `bites.Runner`, which `app.Manage` runs on its own goroutine for the life of the app. It is built on [`bites.Every`](./app.md#every) named `pgratelimit/<table>`, so the first sweep is after one `SweepEvery`, not at start, and it runs on the app's clock. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. A second `Run` on a Store that has run returns the error `pgratelimit: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once`. The sweep is of the whole table, every limiter in it, so one Store on a table, serving every limiter, is given to `Manage` once; a Store on another table sweeps that one.
+Run deletes idle rows every `SweepEvery` until `ctx` ends and returns once a sweep in progress has ended, nil when `ctx` ended: it makes the Store a `bites.Runner`, which `app.Manage` runs on its own goroutine for the life of the app. It is built on [`bites.Every`](./app.md#every) named `pgratelimit/<table>`, so the first sweep is after one `SweepEvery`, not at start, and it runs on the app's clock. A failed sweep is logged at Warn by `Every`, with the app's logger, and tried again at the next tick. A second `Run` on a Store that has run returns the error `pg/ratelimit: Run is already running, or has run: a Store has one sweep, so give it to app.Manage once`. The sweep is of the whole table, every limiter in it, so one Store on a table, serving every limiter, is given to `Manage` once; a Store on another table sweeps that one.

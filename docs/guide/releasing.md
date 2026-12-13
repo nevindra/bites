@@ -12,7 +12,7 @@ The `go.work` at the root lists the core, every folder under `modules/`, `exampl
 
 ```text
 go test ./...                        the core only: a nested module is not entered
-cd modules/pgjobs && go test ./...   the module, against the core and pg beside it
+cd modules/pg && go test ./...       the module, against the core beside it
 ```
 
 A probe under `docs/research/` is a module of its own and is not in the workspace, so `go test ./...` at the root never builds it.
@@ -24,7 +24,7 @@ Do not run `go work sync`. It raises the requirements of every module to the hig
 A module's `go.mod` requires the core at a pushed commit and has no `replace`. The workspace ignores that pin, so a module can pass in it and fail for an application that gets the pinned core. Turn the workspace off to see what the application sees:
 
 ```text
-cd modules/pgjobs && GOWORK=off go test ./...
+cd modules/pg && GOWORK=off go test ./...
 ```
 
 A failure there means the module uses something the pinned core lacks. To fix it:
@@ -67,12 +67,7 @@ A release is one version for the core and every module, on one commit. State the
 
 4. Push the tags in the order the command printed, the core first. Nothing is pushed for you.
 
-The tag order puts these first:
-
-- `pgmigrate` before `pg`.
-- `pg` before `pgjobs`, `pgcache`, `pgsession` and `pgratelimit`.
-- `cache` before `pgcache` and `rediscache`.
-- `password` before `auth`.
+The one order among modules is `pg` and `otel` before `otelpg`, which requires both.
 
 The command refuses:
 

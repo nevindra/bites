@@ -350,12 +350,12 @@ It costs **7 allocations** a request with a no-op provider and **16** when sampl
 
 ### Statements and jobs
 
-[`modules/otelpg`](../reference/otelpg.md) records a span for each statement of `modules/pg` and each attempt of a `modules/pgjobs` job. The trace of a request then shows the SQL it ran, the jobs it enqueued, and the SQL each attempt ran. Give the same provider to all three:
+[`modules/otelpg`](../reference/otelpg.md) records a span for each statement of `modules/pg` and each attempt of a `modules/pg/jobs` job. The trace of a request then shows the SQL it ran, the jobs it enqueued, and the SQL each attempt ran. Give the same provider to all three:
 
 ```go
 spans := otelpg.Config{TracerProvider: tp}
 pool := pg.Open(settings.DatabaseURL, pg.Options{Observers: []pg.Observer{otelpg.Statements(spans)}})
-jobs := pgjobs.NewWith(pool, pgjobs.Options{Observers: []pgjobs.Observer{otelpg.Jobs(spans)}})
+queue := jobs.NewWith(pool, jobs.Options{Observers: []jobs.Observer{otelpg.Jobs(spans)}})
 ```
 
 - **The slow-statement log stays.** `pg.Options.Observers` are told beside the pool's log, so `SlowQuery` and `Log` work as before. Turn the log off with `SlowQuery: -1`.

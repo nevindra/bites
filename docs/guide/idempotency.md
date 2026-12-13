@@ -2,7 +2,7 @@
 
 **Answer a write that a client sends again, after a timeout or a redelivery, with the answer of the first one, so a payment is made once.**
 
-**Reference:** [Idempotency](../reference/idempotency.md), [`pgidempotency`](../reference/pgidempotency.md), [`redisidempotency`](../reference/redisidempotency.md) · **Design:** [Middleware and Providers](../design/middleware-and-providers.md)
+**Reference:** [Idempotency](../reference/idempotency.md), [`pg/idempotency`](../reference/pgidempotency.md), [`redis/idempotency`](../reference/redisidempotency.md) · **Design:** [Middleware and Providers](../design/middleware-and-providers.md)
 
 A client that times out on a `POST` does not know whether the server did the work. It sends the request again with the same `Idempotency-Key`. The key is a value it made up (a UUID) and keeps for every attempt at that one request.
 
@@ -99,8 +99,8 @@ The in-memory store is per instance. Behind a balancer, a retry that lands on an
 
 Give `Store` a store all instances share:
 
-- [`pgidempotency`](../reference/pgidempotency.md) keeps the keys in the Postgres you have.
-- [`redisidempotency`](../reference/redisidempotency.md) keeps them in Redis or Valkey.
+- [`pg/idempotency`](../reference/pgidempotency.md) keeps the keys in the Postgres you have.
+- [`redis/idempotency`](../reference/redisidempotency.md) keeps them in Redis or Valkey.
 
 Each claims a key in one atomic step across instances, so the handler runs once for the application. A retry on the other instance gets the 409 or the replay.
 

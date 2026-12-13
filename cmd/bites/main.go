@@ -109,12 +109,11 @@ type options struct {
 	Version string // the core's version, when Local is empty
 }
 
-// modules are the modules of the repository a generated application imports.
+// Modules are the modules of the repository a generated application imports.
 func (o options) Modules() []string {
-	// pgnotify is pgjobs's own requirement; a -local checkout needs its replace line too.
-	m := []string{"config", "pg", "pgjobs", "pgmigrate", "pgnotify"}
+	m := []string{"config", "pg"}
 	if o.Auth {
-		m = append(m, "auth", "password", "pgratelimit", "pgsession")
+		m = append(m, "auth")
 	}
 	return m
 }

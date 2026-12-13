@@ -1,14 +1,14 @@
-# redissession
+# redis/session
 
 **The module that keeps sessions in Redis or Valkey as a `bites.OwnerSessionStore`, so a session can be ended at once and every session of one User with `RevokeOwner`, with the session id and the owner stored only as SHA-256 hashes and expired sessions deleted by Redis.**
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
-`github.com/nevindra/bites/modules/redissession` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/redis/go-redis/v9` at v9.23.0 and works with Redis 4.0 or later and with Valkey. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/redissession && go test ./...`, and the tests that need a server run when `BITES_REDIS_URL` names one (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suites against a cluster. The decision is [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md); the interfaces it implements are [`SessionStore`](./security.md#sessionstore) and `OwnerSessionStore` ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)), and it passes [`bitetest.TestSessionStore`](./bitetest.md#bitetesttestsessionstore) and [`bitetest.TestOwnerSessionStore`](./bitetest.md#bitetesttestownersessionstore).
+`github.com/nevindra/bites/modules/redis/session` is a package of the `modules/redis` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/redis/go-redis/v9` at v9.23.0 and works with Redis 4.0 or later and with Valkey. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/redis/session && go test ./...`, and the tests that need a server run when `BITES_REDIS_URL` names one (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suites against a cluster. The decision is [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md); the interfaces it implements are [`SessionStore`](./security.md#sessionstore) and `OwnerSessionStore` ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)), and it passes [`bitetest.TestSessionStore`](./bitetest.md#bitetesttestsessionstore) and [`bitetest.TestOwnerSessionStore`](./bitetest.md#bitetesttestownersessionstore).
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
-store := redissession.New(client)
+store := session.New(client)
 app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
 logins := bites.NewSessions[Login](app, bites.SessionOptions{Keys: keys, Store: store})
 ```
@@ -30,20 +30,20 @@ What to know before using it:
 - **Do not read sessions from replicas.** A client configured to (`ReadOnly`, `RouteByLatency` on a cluster, `ReplicaOnly`) would load a session a revoke has already ended.
 - **Two `Sessions` types over one prefix share owners** ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)): give each its own `Prefix`.
 
-### `redissession.New`
+### `redis/session.New`
 
 ```go
 func New(client redis.UniversalClient) *Store
 ```
 
-New returns a Store on `client`, the application's: any `redis.UniversalClient`, a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`. It uses the default prefix and connects nothing. The Store never closes the client; the application closes it after the app has stopped. [`NewWith`](#redissessionnewwith) takes the settings. It panics, `redissession.New: <reason>` (`redissession.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line, for each row of this table:
+New returns a Store on `client`, the application's: any `redis.UniversalClient`, a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`. It uses the default prefix and connects nothing. The Store never closes the client; the application closes it after the app has stopped. [`NewWith`](#redissessionnewwith) takes the settings. It panics, `redis/session.New: <reason>` (`redis/session.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line, for each row of this table:
 
 | Mistake | Message begins |
 |---|---|
 | `client` is nil | `client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})` |
 | `Prefix` contains `{` or `}` | `Prefix "<p>" contains a brace: the Store puts the prefix inside braces, a Redis Cluster hash tag, so give a prefix such as "<p without braces>" without '{' or '}', or leave it empty for "bites:session"` |
 
-### `redissession.NewWith`
+### `redis/session.NewWith`
 
 ```go
 func NewWith(client redis.UniversalClient, o Options) *Store
@@ -51,7 +51,7 @@ func NewWith(client redis.UniversalClient, o Options) *Store
 
 NewWith is `New` with the settings of `o`; the rows above are its refusals.
 
-### `redissession.Options`
+### `redis/session.Options`
 
 ```go
 type Options struct {
@@ -61,7 +61,7 @@ type Options struct {
 
 `Prefix` is what every key starts with, inside braces, `bites:session` when empty; it must not contain `{` or `}`. Applications that share a Redis and want separate sessions use different prefixes. The client is not an option: it is the first argument of `New` and `NewWith`.
 
-### `redissession.DefaultPrefix`
+### `redis/session.DefaultPrefix`
 
 ```go
 const DefaultPrefix = "bites:session"
@@ -69,15 +69,15 @@ const DefaultPrefix = "bites:session"
 
 DefaultPrefix is the prefix used when `Options.Prefix` is empty. A session's key is `{bites:session}:id:` and the base64url of a SHA-256.
 
-### `redissession.Store`
+### `redis/session.Store`
 
 ```go
 type Store struct { /* unexported */ }
 ```
 
-Store implements `bites.OwnerSessionStore` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a Redis. A Redis error is returned wrapped, `redissession: <operation>: <error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500.
+Store implements `bites.OwnerSessionStore` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a Redis. A Redis error is returned wrapped, `redis/session: <operation>: <error>`, with `errors.Is` and `errors.As` working through it; the framework answers a store error with a 500.
 
-### `redissession.Store.Name`
+### `redis/session.Store.Name`
 
 ```go
 func (s *Store) Name() string
@@ -85,15 +85,15 @@ func (s *Store) Name() string
 
 Name is what the log and the errors of a failed start call the Store by: `redissession/<prefix>`, `redissession/bites:session` by default.
 
-### `redissession.Store.Check`
+### `redis/session.Store.Check`
 
 ```go
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redissession: Redis does not answer PING: <error>: check the address and the credentials of the client given to redissession.New`, naming the Store.
+Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redis/session: Redis does not answer PING: <error>: check the address and the credentials of the client given to redis/session.New`, naming the Store.
 
-### `redissession.Store.Load`
+### `redis/session.Store.Load`
 
 ```go
 func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error)
@@ -101,7 +101,7 @@ func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error)
 
 Load returns the data saved for `id`, and false when there is none or it has expired. A session has expired when its expiry is not after `bites.Now(ctx)`, the application's clock (`Options.Clock`, `bitetest.Clock`): the clock that computed the expiry and that checks the one sealed in the cookie ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)) decides, never Redis's. A ctx that carries no app reads `time.Now()`.
 
-### `redissession.Store.Save`
+### `redis/session.Store.Save`
 
 ```go
 func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.Time) error
@@ -109,7 +109,7 @@ func (s *Store) Save(ctx context.Context, id string, data []byte, expires time.T
 
 Save keeps `data` for `id` until `expires`, replacing what `id` had, its owner included, which becomes none. The framework calls `SaveOwned` instead for a session type with a `SessionOwner` method.
 
-### `redissession.Store.SaveOwned`
+### `redis/session.Store.SaveOwned`
 
 ```go
 func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, expires time.Time) error
@@ -117,7 +117,7 @@ func (s *Store) SaveOwned(ctx context.Context, id, owner string, data []byte, ex
 
 SaveOwned is `Save` that also records `owner` for `id`, replacing the owner `id` had. It is one script that writes the session and adds it to its owner's set, and the session's key gets a TTL of `expires` minus `bites.Now(ctx)`, rounded up to a millisecond. An `expires` that is not after now keeps nothing and deletes what `id` had. An empty owner is kept as none: the session is kept and `DeleteOwner` never finds it.
 
-### `redissession.Store.Renew`
+### `redis/session.Store.Renew`
 
 ```go
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
@@ -125,7 +125,7 @@ func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, e
 
 Renew keeps `data` for `id` until `expires` under `owner`, as `SaveOwned` does, only when `old` holds a session that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one script, which Redis runs without running another, given the old id's key beside the new one's (both under the Store's prefix, so on one shard): a `Delete` or `DeleteOwner` of `old` before it is seen and nothing is written, and one after it finds `id` in the owner's set. It makes the Store a [`bites.RenewSessionStore`](./security.md#renewsessionstore), so the framework's `Set` from a loaded session is three commands (the load, the script and the `DEL` of the old id) where it was four.
 
-### `redissession.Store.Touch`
+### `redis/session.Store.Touch`
 
 ```go
 func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, error)
@@ -133,7 +133,7 @@ func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, 
 
 Touch moves the expiry of `id` to `expires`, and the TTL of its key with it, and changes nothing else, owner and data included. It writes only to a session that is live on `bites.Now(ctx)` and never creates one, so a session that was deleted, ended by `RevokeOwner` or has expired stays gone and Touch returns false: the framework calls it to slide a session ([`RefreshAfter`](./security.md#sessionoptions)), so a slide that races `Sessions.RevokeOwner` cannot bring the session back. It is two round trips, one to read the session's owner and one script that moves the expiry only if the owner is still that one (it reads again, three times at most, when another call changed it in between).
 
-### `redissession.Store.Delete`
+### `redis/session.Store.Delete`
 
 ```go
 func (s *Store) Delete(ctx context.Context, id string) error
@@ -141,7 +141,7 @@ func (s *Store) Delete(ctx context.Context, id string) error
 
 Delete forgets `id`. Deleting an id that has nothing is not an error. The session stays in its owner's set until the set is trimmed or `DeleteOwner` passes it, and is never counted there.
 
-### `redissession.Store.DeleteOwner`
+### `redis/session.Store.DeleteOwner`
 
 ```go
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error)

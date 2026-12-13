@@ -1,6 +1,6 @@
 // Command chat is the reference workload of bites (ADR 0002) as a program: a JSON API over
 // Postgres with long-lived WebSockets. A message posted by HTTP or by a socket is inserted and
-// published to the room's topic, whose Broker (modules/pgnotify, Postgres LISTEN/NOTIFY) carries it
+// published to the room's topic, whose Broker (modules/pg/notify, Postgres LISTEN/NOTIFY) carries it
 // to every instance, and each instance sends it to the sockets and event streams in the room. See
 // README.md for how to run it.
 package main
@@ -16,7 +16,7 @@ import (
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/config"
 	"github.com/nevindra/bites/modules/pg"
-	"github.com/nevindra/bites/modules/pgnotify"
+	"github.com/nevindra/bites/modules/pg/notify"
 )
 
 //go:embed migrations/*.sql
@@ -34,7 +34,7 @@ func main() {
 	}
 	db := pg.Open(s.DatabaseURL, pg.Options{})
 	// The broker publishes on the pool and holds one more connection for LISTEN.
-	broker := pgnotify.New(pgnotify.Options{URL: s.DatabaseURL, Channel: "chat", Pool: db})
+	broker := notify.New(notify.Options{URL: s.DatabaseURL, Channel: "chat", Pool: db})
 	app := newApp(s, db, broker)
 	// The app starts these in this order before it listens: the pool connects and the migrations
 	// run through it, then the broker starts listening, and /readyz answers 503 while its

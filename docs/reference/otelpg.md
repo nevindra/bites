@@ -1,16 +1,16 @@
 # otelpg
 
-**The module whose Observers record an OpenTelemetry span for each statement of `modules/pg` run inside a span and for each attempt of a job of `modules/pgjobs`, the child of the span that enqueued it, with no argument and no error's text on either.**
+**The module whose Observers record an OpenTelemetry span for each statement of `modules/pg` run inside a span and for each attempt of a job of `modules/pg/jobs`, the child of the span that enqueued it, with no argument and no error's text on either.**
 
 **Guide:** [observability](../guide/observability.md#opentelemetry) · **Design:** [observability](../design/observability.md)
 
-`github.com/nevindra/bites/modules/otelpg` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so `modules/otel` carries no pgx and `modules/pg` and `modules/pgjobs` carry no OpenTelemetry. It depends on the core, `modules/pg`, `modules/pgjobs`, pgx and `go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/trace` at v1.47.0, the version `modules/otel` pins; the SDK that samples and exports is the application's. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/otelpg && go test ./...`, with `BITES_PG_URL` set. The decision is [ADR 0116](../adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md).
+`github.com/nevindra/bites/modules/otelpg` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so `modules/otel` carries no pgx and `modules/pg` carries no OpenTelemetry. It depends on the core, `modules/pg`, `modules/pg/jobs`, pgx and `go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/trace` at v1.47.0, the version `modules/otel` pins; the SDK that samples and exports is the application's. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/otelpg && go test ./...`, with `BITES_PG_URL` set. The decision is [ADR 0116](../adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md).
 
 ```go
 cfg := otelpg.Config{TracerProvider: tp}
 app := bites.New(bites.Options{Observers: []bites.Observer{otelbites.Tracing(otelbites.Config{TracerProvider: tp}), bites.AccessLog()}})
 pool := pg.Open(url, pg.Options{Observers: []pg.Observer{otelpg.Statements(cfg)}})
-jobs := pgjobs.NewWith(pool, pgjobs.Options{Observers: []pgjobs.Observer{otelpg.Jobs(cfg)}})
+queue := jobs.NewWith(pool, jobs.Options{Observers: []jobs.Observer{otelpg.Jobs(cfg)}})
 ```
 
 ### `otelpg.Statements`
@@ -28,12 +28,12 @@ Allocations a statement inside a span: 5 with the no-op provider, 5 with the SDK
 ### `otelpg.Jobs`
 
 ```go
-func Jobs(cfg Config) pgjobs.Observer
+func Jobs(cfg Config) jobs.Observer
 ```
 
-Jobs returns the [`pgjobs.Observer`](./pgjobs.md#pgjobsobserver) that records a span of kind consumer for each attempt of a job. Give it to `pgjobs.Options.Observers`. A job enqueued inside a span (`Record.Trace`, read from `bites.TraceFrom` at `Enqueue`) has its attempts' spans as children of that span, each with a link to it, the creation context of the OpenTelemetry messaging conventions; a job enqueued outside any span is the root of a trace of its own. The context `Start` returns holds the span, so the handler's statements are its children, and [`bites.TraceFrom`](./observability.md#tracefrom) in the handler names it. With a no-op provider no span is made and the attempt keeps the trace `pgjobs` gave it.
+Jobs returns the [`pg/jobs.Observer`](./pgjobs.md#pgjobsobserver) that records a span of kind consumer for each attempt of a job. Give it to `pg/jobs.Options.Observers`. A job enqueued inside a span (`Record.Trace`, read from `bites.TraceFrom` at `Enqueue`) has its attempts' spans as children of that span, each with a link to it, the creation context of the OpenTelemetry messaging conventions; a job enqueued outside any span is the root of a trace of its own. The context `Start` returns holds the span, so the handler's statements are its children, and [`bites.TraceFrom`](./observability.md#tracefrom) in the handler names it. With a no-op provider no span is made and the attempt keeps the trace `pg/jobs` gave it.
 
-The span is named `job <kind>`, with `messaging.system` `pgjobs`, `messaging.operation.type` and `messaging.operation.name` `process`, `messaging.destination.name` the queue, `messaging.message.id` the job's id, `bites.job.kind`, `bites.job.attempt`, `bites.job.max_attempts`, and at the end `bites.job.state` and, for an attempt that left the job available, `bites.job.next`. A panic is status Error with `error.type` `panic`; a returned error is status Error with `error.type` the SQLSTATE of a Postgres error in its chain, `timeout`, `canceled` or `_OTHER`, and a description that names `Queue.Get` and the job's id, where its text is kept: the text is not on the span. A snooze (`bites.job.snoozed`), a release at shutdown (`bites.job.released`) and a job no longer this worker's when the attempt ended (`bites.job.lost` and an event `lost`) are not errors.
+The span is named `job <kind>`, with `messaging.system` `pg/jobs`, `messaging.operation.type` and `messaging.operation.name` `process`, `messaging.destination.name` the queue, `messaging.message.id` the job's id, `bites.job.kind`, `bites.job.attempt`, `bites.job.max_attempts`, and at the end `bites.job.state` and, for an attempt that left the job available, `bites.job.next`. A panic is status Error with `error.type` `panic`; a returned error is status Error with `error.type` the SQLSTATE of a Postgres error in its chain, `timeout`, `canceled` or `_OTHER`, and a description that names `Queue.Get` and the job's id, where its text is kept: the text is not on the span. A snooze (`bites.job.snoozed`), a release at shutdown (`bites.job.released`) and a job no longer this worker's when the attempt ended (`bites.job.lost` and an event `lost`) are not errors.
 
 Allocations an attempt, Start and End: 11 with the no-op provider, 17 with the SDK sampling nothing, 26 with the SDK sampling and recording. It refuses nothing.
 

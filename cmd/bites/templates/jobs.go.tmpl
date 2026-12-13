@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 [[- end]]
 
-	"[[.Core]]/modules/pgjobs"
+	"[[.Core]]/modules/pg/jobs"
 )
 
 // Jobs is the application's job queue: the Queue, and the kind of each job the app enqueues. A
@@ -16,12 +16,12 @@ import (
 // (a process that only enqueues needs them too); only serve and work run them (roleApp in app.go).
 type Jobs struct {
 	// Queue is the job queue, on the table bites_jobs, with the one named queue "default".
-	Queue *pgjobs.Queue
+	Queue *jobs.Queue
 [[- if .Auth]]
 	// SendReset delivers a password reset link, by deliverReset.
-	SendReset *pgjobs.Kind[ResetMail]
+	SendReset *jobs.Kind[ResetMail]
 	// SendVerification delivers an email verification link, by deliverVerification.
-	SendVerification *pgjobs.Kind[VerificationMail]
+	SendVerification *jobs.Kind[VerificationMail]
 [[- end]]
 }
 
@@ -31,13 +31,13 @@ type Jobs struct {
 // the function that runs one job; it is added here and its type and function go beside it
 // (AGENTS.md, skill add-a-job). A job is run at least once, so its function keys what it writes on
 // job.ID and is safe to run twice.
-func registerJobs(q *pgjobs.Queue) *Jobs {
+func registerJobs(q *jobs.Queue) *Jobs {
 [[- if .Auth]]
 	log := slog.Default()
 	return &Jobs{
 		Queue:            q,
-		SendReset:        q.Kind("send-reset", sendReset(deliverReset(log)), pgjobs.KindOptions{MaxAttempts: 5}),
-		SendVerification: q.Kind("send-verification", sendVerification(deliverVerification(log)), pgjobs.KindOptions{MaxAttempts: 5}),
+		SendReset:        q.Kind("send-reset", sendReset(deliverReset(log)), jobs.KindOptions{MaxAttempts: 5}),
+		SendVerification: q.Kind("send-verification", sendVerification(deliverVerification(log)), jobs.KindOptions{MaxAttempts: 5}),
 	}
 [[- else]]
 	// No kind is registered yet: this app enqueues nothing. A kind is added as
@@ -45,10 +45,10 @@ func registerJobs(q *pgjobs.Queue) *Jobs {
 	//	SendWelcome: q.Kind("send-welcome", sendWelcome),
 	//
 	// in the literal below, with a field of Jobs for it and a function sendWelcome(ctx,
-	// pgjobs.Job[Welcome]) error. A schedule is named by its kind: k.Every(time.Hour, args) or
+	// jobs.Job[Welcome]) error. A schedule is named by its kind: k.Every(time.Hour, args) or
 	// k.Cron("CRON_TZ=Asia/Jakarta 0 3 * * *", args) on the Kind (the zone is part of the spec and
 	// required; a binary on an image with no zoneinfo imports time/tzdata). A second schedule of one
-	// kind takes pgjobs.ScheduleOptions{Name: "..."}. It runs only where the Worker runs: serve and work.
+	// kind takes jobs.ScheduleOptions{Name: "..."}. It runs only where the Worker runs: serve and work.
 	return &Jobs{Queue: q}
 [[- end]]
 }
@@ -62,8 +62,8 @@ type ResetMail struct {
 
 // sendReset is the function that runs a send-reset job: it hands the link to deliver, which fails
 // the attempt when the mail was not sent, so the queue tries it again after a back-off.
-func sendReset(deliver func(ctx context.Context, email, link string) error) func(context.Context, pgjobs.Job[ResetMail]) error {
-	return func(ctx context.Context, job pgjobs.Job[ResetMail]) error {
+func sendReset(deliver func(ctx context.Context, email, link string) error) func(context.Context, jobs.Job[ResetMail]) error {
+	return func(ctx context.Context, job jobs.Job[ResetMail]) error {
 		return deliver(ctx, job.Args.Email, job.Args.Link)
 	}
 }
@@ -98,8 +98,8 @@ type VerificationMail struct {
 
 // sendVerification is the function that runs a send-verification job: it hands the link to
 // deliver, which fails the attempt when the mail was not sent, so the queue tries it again.
-func sendVerification(deliver func(ctx context.Context, email, link string) error) func(context.Context, pgjobs.Job[VerificationMail]) error {
-	return func(ctx context.Context, job pgjobs.Job[VerificationMail]) error {
+func sendVerification(deliver func(ctx context.Context, email, link string) error) func(context.Context, jobs.Job[VerificationMail]) error {
+	return func(ctx context.Context, job jobs.Job[VerificationMail]) error {
 		return deliver(ctx, job.Args.Email, job.Args.Link)
 	}
 }

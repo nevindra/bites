@@ -8,20 +8,20 @@ import (
 	"testing"
 
 	idem "github.com/nevindra/bites/idempotency"
+	pgidempotency "github.com/nevindra/bites/modules/pg/idempotency"
 	"github.com/nevindra/bites/modules/pg/pgtest"
-	"github.com/nevindra/bites/modules/pgidempotency"
-	"github.com/nevindra/bites/modules/redisidempotency"
+	redisidempotency "github.com/nevindra/bites/modules/redis/idempotency"
 	"github.com/nevindra/bites/specs/spectest"
 	"github.com/redis/go-redis/v9"
 )
 
-// The stores shared by instances, pgidempotency and redisidempotency, are held to the same model as
+// The stores shared by instances, pg/idempotency and redis/idempotency, are held to the same model as
 // the in-memory one: each run is played against two instances of the app behind a balancer that
 // share the store (request n goes to instance n%2), so a claim taken on one instance is what the
 // other meets. The configurations that drop answers to make room (Evicts) are the in-memory store's
 // only: a shared store never drops an entry to make room.
 
-// postgres is a pgidempotency.Store on a schema of the test's own (pgtest.Open: dropped at the end,
+// postgres is a pg/idempotency.Store on a schema of the test's own (pgtest.Open: dropped at the end,
 // and the test skipped, saying so, without BITES_PG_URL).
 func postgres(t *testing.T) idem.Store {
 	pool := pgtest.Open(t)
@@ -32,15 +32,15 @@ func postgres(t *testing.T) idem.Store {
 
 var prefixes atomic.Int32
 
-// redisStore is a redisidempotency.Store under a prefix of the test's own, whose keys are deleted at
+// redisStore is a redis/idempotency.Store under a prefix of the test's own, whose keys are deleted at
 // the end; the test is skipped, saying so, without BITES_REDIS_URL.
 func redisStore(t *testing.T) idem.Store {
 	u := os.Getenv("BITES_REDIS_URL")
 	if u == "" {
 		if os.Getenv("CI") != "" {
-			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_REDIS_URL names no Redis or Valkey, so the conformance of redisidempotency to Idempotency.tla is not checked; for example BITES_REDIS_URL=redis://127.0.0.1:56379")
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + "BITES_REDIS_URL names no Redis or Valkey, so the conformance of redis/idempotency to Idempotency.tla is not checked; for example BITES_REDIS_URL=redis://127.0.0.1:56379")
 		}
-		t.Skip("BITES_REDIS_URL names no Redis or Valkey, so the conformance of redisidempotency to Idempotency.tla is not checked; for example BITES_REDIS_URL=redis://127.0.0.1:56379")
+		t.Skip("BITES_REDIS_URL names no Redis or Valkey, so the conformance of redis/idempotency to Idempotency.tla is not checked; for example BITES_REDIS_URL=redis://127.0.0.1:56379")
 	}
 	o, err := redis.ParseURL(u)
 	if err != nil {

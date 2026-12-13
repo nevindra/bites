@@ -20,7 +20,7 @@ type sessionChan chan int
 // sessionIface is a named interface, which no cookie can be decoded into.
 type sessionIface interface{ Name() string }
 
-// migratingStore is a session store that, like pgsession's, brings the migrations of its table.
+// migratingStore is a session store that, like pg/session's, brings the migrations of its table.
 type migratingStore struct{ *memStore }
 
 func (migratingStore) Name() string { return "fake/sessions" }

@@ -1,16 +1,16 @@
-# A pause of a sqlitejobs queue
+# A pause of a sqlite/jobs queue
 
 **SqlitePause.tla models `Queue.Pause` and `Queue.Resume` of a queue racing the claims of every process on the SQLite file, so that once Pause has returned no claim of the queue commits a job until Resume ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
-Verified against the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace the reason of a queue paused already, keeping its time. `Pause` is now `qPauseOf`, a read, and the upsert `qPause` in one `sqlite.Tx` on its `DB` (a savepoint in the caller's transaction); a transaction holds the write lock from its `BEGIN IMMEDIATE`, so `Pause` is still one step against the claims, and the model is unchanged. `PauseOf` takes no lock of its own: in the caller's read-write transaction the write lock it already holds keeps what it read until the commit, against every Pause, Resume and claim of every process. That is why `pgjobs-pause-of` has no counterpart here: no statement of sqlitejobs does the holding, so there is no guard to plant, and `TestAPauseOfInATransactionHoldsOffAConcurrentPauseUntilCommit` in `modules/sqlitejobs/admin_test.go` shows the wait.
+Verified against the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace the reason of a queue paused already, keeping its time. `Pause` is now `qPauseOf`, a read, and the upsert `qPause` in one `sqlite.Tx` on its `DB` (a savepoint in the caller's transaction); a transaction holds the write lock from its `BEGIN IMMEDIATE`, so `Pause` is still one step against the claims, and the model is unchanged. `PauseOf` takes no lock of its own: in the caller's read-write transaction the write lock it already holds keeps what it read until the commit, against every Pause, Resume and claim of every process. That is why `pgjobs-pause-of` has no counterpart here: no statement of sqlite/jobs does the holding, so there is no guard to plant, and `TestAPauseOfInATransactionHoldsOffAConcurrentPauseUntilCommit` in `modules/sqlite/jobs/admin_test.go` shows the wait.
 
 Verified against the working-tree change of 2026-12-06. `Queue.Pause` and `Queue.Resume` take a `sqlite.DB`, the pool or the caller's transaction, and `Pause` reports whether the queue was paused already, keeping that pause's time and reason (`qPause` gained `WHERE paused_at IS NULL RETURNING 1`); `qCounts` counts the due jobs. The model's `Pause` and `Resume` are each one step, which is the commit of the statement's transaction: a transaction of the caller's holds the write lock from the statement to its end, so the claims are serialized with its commit as with the pool's. The conformance test now pauses and resumes in a transaction of the operator's and commits it. The model is unchanged.
 
-Sources: `modules/sqlitejobs/sqlitejobs.go`, `modules/sqlitejobs/service.go` (Queue.claim), `modules/sqlitejobs/admin.go` (Queue.Pause, Queue.PauseOf, Queue.Resume)
+Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.claim), `modules/sqlite/jobs/admin.go` (Queue.Pause, Queue.PauseOf, Queue.Resume)
 
-`sqlitejobs.go` is named whole: its statements (`qDue`, `qClaim`, `qPause`, `qResume`) are package-level declarations, not a function.
+`jobs.go` is named whole: its statements (`qDue`, `qClaim`, `qPause`, `qResume`) are package-level declarations, not a function.
 
 ## The protocol, read from the code
 
@@ -25,7 +25,7 @@ The queue's due and taken jobs (`available`, `running`), whether its row is paus
 ## What changes against pgjobs-pause, and why
 
 - **The property also covers Resume**: `pgjobs-pause` leaves `Resume` out; here the queue is paused and resumed up to twice, and "after Pause" is "while paused".
-- **`ClaimLocksQueue` and `EnsureRows` are not plants here.** In pgjobs the claim's `FOR SHARE` on the queue's row waits for a Pause in flight and reads its newest version, and the rows made before a claim give it a row to lock. SQLite has no row lock: the claim's transaction holds the database's write lock, which a Pause waits for and which waits for a Pause, so no statement of sqlitejobs makes the claim wait and none can be taken out. The guard of sqlitejobs is where the pause is read: inside the claim's transaction (`qClaim`), not only by the read before it (`qDue`). That is the plant `ClaimChecksPause`.
+- **`ClaimLocksQueue` and `EnsureRows` are not plants here.** In pg/jobs the claim's `FOR SHARE` on the queue's row waits for a Pause in flight and reads its newest version, and the rows made before a claim give it a row to lock. SQLite has no row lock: the claim's transaction holds the database's write lock, which a Pause waits for and which waits for a Pause, so no statement of sqlite/jobs makes the claim wait and none can be taken out. The guard of sqlite/jobs is where the pause is read: inside the claim's transaction (`qClaim`), not only by the read before it (`qDue`). That is the plant `ClaimChecksPause`.
 
 ## What it leaves out
 

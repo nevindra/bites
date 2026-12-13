@@ -44,7 +44,7 @@ cannot use srv (variable of type *grpcbites.Server) as grpc.ServiceRegistrar val
 
 `Require` takes the same `bites.Policy` values a Router takes. They run with the Providers you gave `app.Provide`.
 
-A service behind `bites.Authenticated[User]()` is decided by the same Provider that decides `app.Require(bites.Authenticated[User]())` on an HTTP route. A JWT verified in that Provider (with `modules/jwt`) protects both.
+A service behind `bites.Authenticated[User]()` is decided by the same Provider that decides `app.Require(bites.Authenticated[User]())` on an HTTP route. A JWT verified in that Provider (with `bites/jwt`) protects both.
 
 ### Reading the call in a policy
 
@@ -125,7 +125,7 @@ The limits are on by default. `New` refuses a negative one.
 
 Each call is one record, `grpc`, through the app's logger. It has `method`, `code`, `duration` and `peer`. It has `request_id`, `trace_id` and `span_id` when the caller sent `x-request-id` and `traceparent`.
 
-In the method, `bites.Logger(ctx)`, `bites.Now(ctx)` and `bites.TraceFrom(ctx)` work as in an HTTP handler. An outgoing call with `modules/httpclient` carries the trace on.
+In the method, `bites.Logger(ctx)`, `bites.Now(ctx)` and `bites.TraceFrom(ctx)` work as in an HTTP handler. An outgoing call with `bites/httpclient` carries the trace on.
 
 For metrics and spans, give otelgrpc's handler:
 

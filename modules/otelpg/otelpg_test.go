@@ -21,8 +21,8 @@ import (
 	otelbites "github.com/nevindra/bites/modules/otel"
 	"github.com/nevindra/bites/modules/otelpg"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/jobs"
 	"github.com/nevindra/bites/modules/pg/pgtest"
-	"github.com/nevindra/bites/modules/pgjobs"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -229,9 +229,9 @@ func TestAStatementThatFindsNoRowOrIsCancelledByItsCallerIsNotAnErrorAndEachVerb
 type jobWorld struct {
 	rec  *tracetest.SpanRecorder
 	srv  *bitetest.Client
-	q    *pgjobs.Queue
+	q    *jobs.Queue
 	db   pg.DB
-	kind *pgjobs.Kind[mail]
+	kind *jobs.Kind[mail]
 	seen chan bites.Trace
 }
 
@@ -246,9 +246,9 @@ func newJobWorld(t *testing.T, handle func(ctx context.Context, db pg.DB) error)
 	pool := pgtest.Open(t)
 	db := pg.Observe(pool, otelpg.Statements(cfg))
 	w := &jobWorld{rec: rec, db: db, seen: make(chan bites.Trace, 4)}
-	w.q = pgjobs.NewWith(db, pgjobs.Options{Table: "t_otelpg_jobs", Log: quiet(), Observers: []pgjobs.Observer{otelpg.Jobs(cfg)}})
+	w.q = jobs.NewWith(db, jobs.Options{Table: "t_otelpg_jobs", Log: quiet(), Observers: []jobs.Observer{otelpg.Jobs(cfg)}})
 	pgtest.Migrate(t, pool, w.q.Migrations())
-	w.kind = w.q.Kind("send-mail", func(ctx context.Context, job pgjobs.Job[mail]) error {
+	w.kind = w.q.Kind("send-mail", func(ctx context.Context, job jobs.Job[mail]) error {
 		tr, _ := bites.TraceFrom(ctx)
 		w.seen <- tr
 		return handle(ctx, db)
@@ -331,7 +331,7 @@ func TestAnAttemptThatFailsOrPanicsIsAnErrorByTypeAndASnoozeIsNot(t *testing.T) 
 		{"a Postgres error", func(ctx context.Context, db pg.DB) error { _, err := asInt.One(ctx, db, secret); return err }, codes.Error, "22P02", ""},
 		{"an error of the application", func(context.Context, pg.DB) error { return errors.New("the mail server said no to " + secret) }, codes.Error, "_OTHER", ""},
 		{"a panic", func(context.Context, pg.DB) error { panic("boom " + secret) }, codes.Error, "panic", ""},
-		{"a snooze", func(context.Context, pg.DB) error { return pgjobs.Snooze(time.Hour) }, codes.Unset, "", "bites.job.snoozed"},
+		{"a snooze", func(context.Context, pg.DB) error { return jobs.Snooze(time.Hour) }, codes.Unset, "", "bites.job.snoozed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newJobWorld(t, c.handle)
@@ -354,9 +354,9 @@ func TestAnAttemptThatFailsOrPanicsIsAnErrorByTypeAndASnoozeIsNot(t *testing.T) 
 func TestALostJobIsAnEventAndNotAnError(t *testing.T) {
 	rec, tp := recorder()
 	ob := otelpg.Jobs(otelpg.Config{TracerProvider: tp})
-	r := pgjobs.Record{Kind: "k", Queue: "default", Attempt: 2, MaxAttempts: 5}
+	r := jobs.Record{Kind: "k", Queue: "default", Attempt: 2, MaxAttempts: 5}
 	ctx := ob.Start(context.Background(), r)
-	ob.End(ctx, r, pgjobs.Outcome{Lost: true, Err: context.Canceled})
+	ob.End(ctx, r, jobs.Outcome{Lost: true, Err: context.Canceled})
 	s := rec.Ended()[0]
 	if s.Status().Code == codes.Error || !attrs(s)["bites.job.lost"].AsBool() || len(s.Events()) != 1 || s.Events()[0].Name != "lost" {
 		t.Errorf("status %v attributes %v events %v", s.Status(), attrs(s), s.Events())
@@ -367,7 +367,7 @@ func TestANoOpProviderLeavesTheAttemptsTraceAsPgjobsGaveIt(t *testing.T) {
 	ob := otelpg.Jobs(otelpg.Config{TracerProvider: noop.NewTracerProvider()})
 	given := bites.Trace{ID: bites.TraceID{1}, Span: bites.SpanID{2}, Parent: bites.SpanID{3}, Flags: 1}
 	ctx := bites.ContextWithTrace(context.Background(), given)
-	r := pgjobs.Record{Kind: "k", Trace: bites.Trace{ID: given.ID, Parent: given.Parent, Flags: 1}}
+	r := jobs.Record{Kind: "k", Trace: bites.Trace{ID: given.ID, Parent: given.Parent, Flags: 1}}
 	got, _ := bites.TraceFrom(ob.Start(ctx, r))
 	if got != given {
 		t.Errorf("TraceFrom is %+v, want %+v", got, given)
@@ -388,7 +388,7 @@ func TestTheModuleImportsOnlyTheCoresExportedAPI(t *testing.T) {
 
 // ADR 0116, What it costs: what Statements adds to a statement and Jobs to an attempt, measured
 // on the Observers themselves, since the statement's and the attempt's own costs are pg's and
-// pgjobs's, stated in ADR 0099 and ADR 0095.
+// pg/jobs's, stated in ADR 0099 and ADR 0095.
 func TestTheAllocationsOfAStatementSpanAndAJobSpanAreMeasured(t *testing.T) {
 	if testing.Short() || raceEnabled {
 		t.Skip("measures allocations, which the race detector adds to")
@@ -396,7 +396,7 @@ func TestTheAllocationsOfAStatementSpanAndAJobSpanAreMeasured(t *testing.T) {
 	_, sampled := recorder()
 	dropped := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
 	e := pg.Event{Where: "users.go:12 pg.NewQuery[app.User]", Verb: "SELECT", Duration: time.Millisecond, Rows: 1}
-	r := pgjobs.Record{Kind: "send-mail", Queue: "default", Attempt: 1, MaxAttempts: 20, Trace: bites.Trace{ID: bites.TraceID{1}, Parent: bites.SpanID{2}, Flags: 1}}
+	r := jobs.Record{Kind: "send-mail", Queue: "default", Attempt: 1, MaxAttempts: 20, Trace: bites.Trace{ID: bites.TraceID{1}, Parent: bites.SpanID{2}, Flags: 1}}
 	for _, c := range []struct {
 		name      string
 		tp        trace.TracerProvider
@@ -407,14 +407,14 @@ func TestTheAllocationsOfAStatementSpanAndAJobSpanAreMeasured(t *testing.T) {
 		{"SDK, sampled, recorded", sampled, 10, 26},
 	} {
 		stmts := otelpg.Statements(otelpg.Config{TracerProvider: c.tp})
-		jobs := otelpg.Jobs(otelpg.Config{TracerProvider: c.tp})
+		obs := otelpg.Jobs(otelpg.Config{TracerProvider: c.tp})
 		ctx, span := sampled.Tracer("parent").Start(context.Background(), "request")
 		stmts(ctx, e)
 		st := testing.AllocsPerRun(1000, func() { stmts(ctx, e) })
 		span.End()
 		jb := testing.AllocsPerRun(1000, func() {
-			jctx := jobs.Start(context.Background(), r)
-			jobs.End(jctx, r, pgjobs.Outcome{State: pgjobs.StateCompleted})
+			jctx := obs.Start(context.Background(), r)
+			obs.End(jctx, r, jobs.Outcome{State: jobs.StateCompleted})
 		})
 		none := testing.AllocsPerRun(1000, func() { stmts(context.Background(), e) })
 		t.Logf("%s: %.0f allocations a statement inside a span, %.0f outside any, %.0f a job attempt", c.name, st, none, jb)

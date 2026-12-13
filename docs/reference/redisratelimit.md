@@ -1,14 +1,14 @@
-# redisratelimit
+# redis/ratelimit
 
 **The module that keeps the buckets of every `limit.Rate` of an application in Redis or Valkey as a `limit.Store`, so a limit holds across every instance of an application with one Lua script and one round trip for each limited request, the key stored only as its SHA-256 and idle buckets deleted by Redis.**
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
-`github.com/nevindra/bites/modules/redisratelimit` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/redis/go-redis/v9` at v9.23.0 and works with Redis 4.0 or later and with Valkey. Its names are not checked by the documentation tests, which read the root, `bitetest`, `limit`, `stdhttp` and `migrate`; its own tests are run with `cd modules/redisratelimit && go test ./...`, and the tests that need a server run when `BITES_REDIS_URL` names one (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suite against a cluster. The decision is [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md); the interface it implements is [`limit.Store`](./limit.md#limitstore) ([ADR 0055](../adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md)), and it passes [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore).
+`github.com/nevindra/bites/modules/redis/ratelimit` is a package of the `modules/redis` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/redis/go-redis/v9` at v9.23.0 and works with Redis 4.0 or later and with Valkey. Its names are not checked by the documentation tests, which read the root, `bitetest`, `limit`, `stdhttp` and `migrate`; its own tests are run with `cd modules/redis/ratelimit && go test ./...`, and the tests that need a server run when `BITES_REDIS_URL` names one (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suite against a cluster. The decision is [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md); the interface it implements is [`limit.Store`](./limit.md#limitstore) ([ADR 0055](../adr/0055-rate-limiting-is-a-token-bucket-per-key-with-a-bounded-store.md)), and it passes [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore).
 
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
-store := redisratelimit.New(client)
+store := ratelimit.New(client)
 app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 ```
@@ -26,13 +26,13 @@ What to know before using it:
 - **One Store serves every limiter.** Each `limit.Rate` gives its `Name` in `Take.Limiter`, hashed in front of the key, so an email limited for sign-in and for invitations is two buckets; two limiters the app is given with one `Name` are refused at Registration ([`limit`](./limit.md)). The hash is the one the Store wrote when the `Name` was an option of the Store, so the buckets from then are kept.
 - **A cluster spreads the buckets**, one key each. A client that reads from replicas is no problem for this store: it writes every take.
 
-### `redisratelimit.New`
+### `redis/ratelimit.New`
 
 ```go
 func New(client redis.UniversalClient) *Store
 ```
 
-New returns a Store on `client`, the application's: any `redis.UniversalClient`, a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`; a bucket is one key, so a cluster spreads buckets over its shards. It uses the default prefix and connects nothing. The Store never closes the client. [`NewWith`](#redisratelimitnewwith) takes the settings. It panics, `redisratelimit.New: <reason>` (`redisratelimit.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line, for each row of this table:
+New returns a Store on `client`, the application's: any `redis.UniversalClient`, a `*redis.Client` for one server (Redis or Valkey), a Sentinel client from `redis.NewFailoverClient`, a `*redis.ClusterClient` or a `*redis.Ring`; a bucket is one key, so a cluster spreads buckets over its shards. It uses the default prefix and connects nothing. The Store never closes the client. [`NewWith`](#redisratelimitnewwith) takes the settings. It panics, `redis/ratelimit.New: <reason>` (`redis/ratelimit.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line, for each row of this table:
 
 | Mistake | Message begins |
 |---|---|
@@ -40,7 +40,7 @@ New returns a Store on `client`, the application's: any `redis.UniversalClient`,
 
 Not refused here: two limiters of one `Name` the app is given are refused at Registration by the core, and a limiter used only through `Allow` cannot be seen ([`limit`](./limit.md)); nor can a Redis that evicts keys, before a request.
 
-### `redisratelimit.NewWith`
+### `redis/ratelimit.NewWith`
 
 ```go
 func NewWith(client redis.UniversalClient, o Options) *Store
@@ -48,7 +48,7 @@ func NewWith(client redis.UniversalClient, o Options) *Store
 
 NewWith is `New` with the settings of `o`; the row above is its refusal.
 
-### `redisratelimit.Options`
+### `redis/ratelimit.Options`
 
 ```go
 type Options struct {
@@ -58,7 +58,7 @@ type Options struct {
 
 `Prefix` is what every key starts with, before a colon, `bites:ratelimit` when empty; applications that share a Redis and want separate buckets use different prefixes. The client is not an option: it is the first argument of `New` and `NewWith`.
 
-### `redisratelimit.Store.Name`
+### `redis/ratelimit.Store.Name`
 
 ```go
 func (s *Store) Name() string
@@ -66,15 +66,15 @@ func (s *Store) Name() string
 
 Name is what the log and the errors of a failed start call the Store by: `redisratelimit/<prefix>`, `redisratelimit/bites:ratelimit` by default.
 
-### `redisratelimit.Store.Check`
+### `redis/ratelimit.Store.Check`
 
 ```go
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redisratelimit: Redis does not answer PING: <error>: check the address and the credentials of the client given to redisratelimit.New`, naming the Store.
+Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redis/ratelimit: Redis does not answer PING: <error>: check the address and the credentials of the client given to redis/ratelimit.New`, naming the Store.
 
-### `redisratelimit.DefaultPrefix`
+### `redis/ratelimit.DefaultPrefix`
 
 ```go
 const DefaultPrefix = "bites:ratelimit"
@@ -82,15 +82,15 @@ const DefaultPrefix = "bites:ratelimit"
 
 DefaultPrefix is the key prefix used when `Options.Prefix` is empty. A bucket's key is the prefix, a colon and the base64url of a SHA-256.
 
-### `redisratelimit.Store`
+### `redis/ratelimit.Store`
 
 ```go
 type Store struct { /* unexported */ }
 ```
 
-Store implements `limit.Store` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, any number of limiters may share it, and any number of instances may share a Redis. A Redis error is returned wrapped, `redisratelimit: <operation>: <error>`, with `errors.Is` and `errors.As` working through it; a limiter answers a store error with a 500 and so fails closed.
+Store implements `limit.Store` over Redis or Valkey. Make one with `New`; the zero value is not usable. It is safe for concurrent use, any number of limiters may share it, and any number of instances may share a Redis. A Redis error is returned wrapped, `redis/ratelimit: <operation>: <error>`, with `errors.Is` and `errors.As` working through it; a limiter answers a store error with a 500 and so fails closed.
 
-### `redisratelimit.Store.Reset`
+### `redis/ratelimit.Store.Reset`
 
 ```go
 func (s *Store) Reset(ctx context.Context, limiter, key string) error
@@ -98,7 +98,7 @@ func (s *Store) Reset(ctx context.Context, limiter, key string) error
 
 Reset deletes the key of the bucket of `key` for `limiter`, so the key's next `Take` finds a full bucket, as [`limit.Store`](./limit.md#limitstore) defines. A key with no bucket is not an error. You do not call it: [`limit.Rate.Reset`](./limit.md#limitratereset) does.
 
-### `redisratelimit.Store.Take`
+### `redis/ratelimit.Store.Take`
 
 ```go
 func (s *Store) Take(ctx context.Context, t limit.Take) (limit.Decision, error)

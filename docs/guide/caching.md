@@ -1,10 +1,10 @@
 # Caching and locks
 
-**Cache a computed value, compute it once across requests or instances, serve a stale one while it refreshes, count in a window and hold a lock with the `cache` module over memory, Postgres or Redis.**
+**Cache a computed value, compute it once across requests or instances, serve a stale one while it refreshes, count in a window and hold a lock with the `cache` package over memory, Postgres or Redis.**
 
-**Reference:** [`cache`](../reference/cache.md), [`pgcache`](../reference/pgcache.md), [`rediscache`](../reference/rediscache.md) · **Design:** [Caching](../design/caching.md)
+**Reference:** [`cache`](../reference/cache.md), [`pg/cache`](../reference/pgcache.md), [`redis/cache`](../reference/rediscache.md) · **Design:** [Caching](../design/caching.md)
 
-The module `github.com/nevindra/bites/modules/cache` keeps typed values with a lifetime in a Store. Make one Cache when the app starts and give it to the handlers that need it, as any service.
+The package `github.com/nevindra/bites/cache` keeps typed values with a lifetime in a Store. Make one Cache when the app starts and give it to the handlers that need it, as any service.
 
 ## Choose where it lives
 
@@ -16,8 +16,8 @@ A memory store is private to one process, so two instances each have their own. 
 
 When the cache must be one for the application, use one of two stores:
 
-- `pgcache`: Postgres. The app makes the table at start and `Run` sweeps it.
-- `rediscache`: Redis or Valkey. Nothing to create.
+- `pg/cache`: Postgres. The app makes the table at start and `Run` sweeps it.
+- `redis/cache`: Redis or Valkey. Nothing to create.
 
 ```go
 pool := pg.Open(url, pg.Options{})
@@ -33,7 +33,7 @@ app.Manage(store) // optional: its Check pings the server before the app accepts
 c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
 
-`pgcache.New` takes the pool or any `pg.DB`, so a test can give it the transaction of `pgtest.Begin`.
+`pg/cache.New` takes the pool or any `pg.DB`, so a test can give it the transaction of `pgtest.Begin`.
 
 The Store is named `pgcache/<table>`:
 

@@ -1,10 +1,10 @@
 # cache
 
-**The module that keeps typed values with a lifetime, counters and atomic locks in a Store (memory, Postgres or Redis), with a `Remember` that runs its function once per key at a time (across instances with `Exclusive`), serves a stale value while it refreshes, locks a holder can extend, and bounds keys, values and time by default.**
+**The package that keeps typed values with a lifetime, counters and atomic locks in a Store (memory, Postgres or Redis), with a `Remember` that runs its function once per key at a time (across instances with `Exclusive`), serves a stale value while it refreshes, locks a holder can extend, and bounds keys, values and time by default.**
 
 **Guide:** [Caching and locks](../guide/caching.md) · **Design:** [Caching](../design/caching.md)
 
-`github.com/nevindra/bites/modules/cache` is a module of its own ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that imports the core only. Its names are not checked by the documentation tests; its own tests are run with `cd modules/cache && go test ./...` and need no server. The decision is [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md); the stores are [`pgcache`](./pgcache.md) and [`rediscache`](./rediscache.md), and the lock is held to the spec `specs/cache-lock`.
+`github.com/nevindra/bites/cache` is a package of the core module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that imports the core only. Its tests are run with `go test ./cache/...` from the root and need no server. The decision is [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md); the stores are [`pg/cache`](./pgcache.md) and [`redis/cache`](./rediscache.md), and the lock is held to the spec `specs/cache-lock`.
 
 ```go
 c := cache.New(cache.Options{Store: cache.NewMemory(cache.MemoryOptions{})})
@@ -33,7 +33,7 @@ New returns a Cache and connects nothing. It panics, `cache.New: <reason>` and `
 
 | Mistake | Message begins |
 |---|---|
-| `Store` is nil | `Store is nil: give a store, such as cache.NewMemory(cache.MemoryOptions{}), or the one of modules/pgcache or modules/rediscache` |
+| `Store` is nil | `Store is nil: give a store, such as cache.NewMemory(cache.MemoryOptions{}), or the one of modules/pg/cache or modules/redis/cache` |
 | `Prefix` over 100 bytes or with a NUL byte | `Prefix "<p>" is not usable: give at most 100 bytes without a NUL byte, or leave it empty for "bites:cache"` |
 | `MaxKeyBytes` negative | `MaxKeyBytes is -1: give a positive number of bytes, or zero for 250` |
 | `MaxValueBytes` negative | `MaxValueBytes is -1: give a positive number of bytes, or zero for 1048576` |
@@ -277,7 +277,7 @@ NewMemory returns a Memory. It panics, `cache.NewMemory: <reason>` and `register
 type Memory struct { /* unexported */ }
 ```
 
-Memory is a Store in the process's memory, bounded by entries and bytes, dropping the least recently used. It is private to one process: two instances do not share it, so use it for a cache that may differ between instances and for tests, and a [`pgcache`](./pgcache.md) or [`rediscache`](./rediscache.md) store for one that must not. It starts no goroutine: an expired entry is dropped when it is read, written over, or reached by an eviction. A `Set` of an entry larger than `MaxBytes` is an error: `an entry of N bytes (...) is larger than the memory store's MaxBytes of M: cache a smaller value or raise MaxBytes`.
+Memory is a Store in the process's memory, bounded by entries and bytes, dropping the least recently used. It is private to one process: two instances do not share it, so use it for a cache that may differ between instances and for tests, and a [`pg/cache`](./pgcache.md) or [`redis/cache`](./rediscache.md) store for one that must not. It starts no goroutine: an expired entry is dropped when it is read, written over, or reached by an eviction. A `Set` of an entry larger than `MaxBytes` is an error: `an entry of N bytes (...) is larger than the memory store's MaxBytes of M: cache a smaller value or raise MaxBytes`.
 
 ### `cache.Memory.Stats`
 
@@ -332,7 +332,7 @@ DefaultMemoryBytes is the most bytes a Memory holds when `MemoryOptions.MaxBytes
 func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store)
 ```
 
-TestStore checks a `cache.Store` against the contract of its doc comment, one subtest a promise, named as a sentence about behaviour. `newStore` is called once for each subtest and must return a store with no state of any earlier one. Each subtest hands the store a context that carries a `bitetest.Clock` and moves it, so the suite never sleeps and a store that reads its own clock fails at once. The suite lives in `modules/cache/cachetest` and not in [`bitetest`](./bitetest.md) because the interface is the module's ([ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)).
+TestStore checks a `cache.Store` against the contract of its doc comment, one subtest a promise, named as a sentence about behaviour. `newStore` is called once for each subtest and must return a store with no state of any earlier one. Each subtest hands the store a context that carries a `bitetest.Clock` and moves it, so the suite never sleeps and a store that reads its own clock fails at once. The suite lives in `bites/cache/cachetest` and not in [`bitetest`](./bitetest.md) because the interface is the module's ([ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)).
 
 ### `cachetest.TestLock`
 
