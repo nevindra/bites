@@ -97,9 +97,10 @@ type Options struct {
 	// Log receives each lost connection and each retry. Nil means slog.Default().
 	Log *slog.Logger
 	// MinBackoff and MaxBackoff bound the pause before the subscription connection is made again:
-	// it starts at MinBackoff, doubles with each failed attempt up to MaxBackoff, and has 20% of
-	// jitter so instances that lost the server together do not return together. Zero means 100ms
-	// and 10s.
+	// it starts at MinBackoff, doubles with each attempt up to MaxBackoff, and has 20% of
+	// jitter so instances that lost the server together do not return together. It starts over
+	// at MinBackoff only once a subscription has stayed up for MaxBackoff, so one that drops as
+	// soon as it is confirmed is not retried ten times a second. Zero means 100ms and 10s.
 	MinBackoff, MaxBackoff time.Duration
 	// PublishTimeout bounds one Publish: the round trip in which Redis runs the PUBLISH. Zero
 	// means 5s.
@@ -274,20 +275,17 @@ func (b *Broker) Accepts(name string) error {
 // A failure to reach Redis, or an answer that says the server cannot take writes now (LOADING,
 // READONLY, MASTERDOWN, TRYAGAIN, CLUSTERDOWN), wraps realtime.ErrBrokerDown; any other answer of
 // the server (NOPERM) is an error of its own, and a caller whose context ended gets that context's
-// error. After Close it returns ErrClosed. Messages of one publisher that waits for each Publish
+// error. After Close it returns ErrClosed, whatever the payload. Messages of one publisher that waits for each Publish
 // arrive in its order; on one server every instance hears one order for a name.
 func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error {
 	if err := b.Accepts(name); err != nil {
 		return fmt.Errorf("redis/broker: %w", err)
 	}
+	if b.isClosed() {
+		return ErrClosed
+	}
 	if len(payload) > b.opt.MaxPayload {
 		return &realtime.PayloadError{Name: name, Size: len(payload), Limit: b.opt.MaxPayload}
-	}
-	b.mu.RLock()
-	closed := b.closed
-	b.mu.RUnlock()
-	if closed {
-		return ErrClosed
 	}
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, b.opt.PublishTimeout)
@@ -331,7 +329,8 @@ func unavailable(err error) bool {
 // Accepts refuses delivers nothing, is logged at Error and ends the subscription with sub.Fail,
 // since a Topic never asks for one. A Broker that is closed, or whose Run ended, ends it with
 // sub.Fail(ErrClosed), which wraps realtime.ErrBrokerClosed; a lost connection is never a
-// failure, since Run makes it again until Close.
+// failure, since Run makes it again until it ends. Neither a Deliver nor a Gap may call Close,
+// which waits for Run to return.
 func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 	if err := b.Accepts(name); err != nil {
 		b.opt.Log.Error("redis/broker: Subscribe for a name Accepts refuses, which delivers nothing; call Accepts first, as realtime.Topics does", "name", name, "err", err)
@@ -412,8 +411,9 @@ func (b *Broker) Ready() bool {
 // MaxBackoff, each failure logged at Warn with the error and retry_in, and each confirmed
 // subscription at Info; Run does not wait for the first one, so a program that must not serve
 // before it hears reads Ready, which app.Manage feeds to /readyz. It returns an error when called
-// twice, and when the application closed the client (redis.ErrClosed), which no retry mends. When
-// it returns, the Broker is closed: every subscription's Fail is called with ErrClosed. It is the
+// twice, when the application closed the client (redis.ErrClosed), which no retry mends, and
+// ErrClosed when Close came first, without connecting. When it returns, the Broker is closed:
+// every subscription's Fail is called with ErrClosed. It is the
 // Broker's Run facet: app.Manage runs it on its own goroutine for the life of the app, so an
 // application does not call it.
 func (b *Broker) Run(ctx context.Context) error {
@@ -434,16 +434,19 @@ func (b *Broker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 		stop()
-		b.mu.Lock()
-		if b.ps != nil {
-			_ = b.ps.Close()
+		// Closed outside the lock: go-redis may be dialing again inside the PubSub, and a
+		// Subscribe must not wait for that.
+		b.mu.RLock()
+		ps := b.ps
+		b.mu.RUnlock()
+		if ps != nil {
+			_ = ps.Close()
 		}
-		b.mu.Unlock()
 	}()
 	defer b.shutdown()
 	pause := b.opt.MinBackoff
 	for ctx.Err() == nil {
-		heard, err := b.listen(ctx)
+		since, err := b.listen(ctx)
 		b.setUp(false)
 		if ctx.Err() != nil {
 			return nil
@@ -451,7 +454,7 @@ func (b *Broker) Run(ctx context.Context) error {
 		if errors.Is(err, redis.ErrClosed) {
 			return fmt.Errorf("redis/broker: the application's Redis client is closed, so this instance hears nothing: close the client after the app has stopped, which closes the Broker first: %w", err)
 		}
-		if heard {
+		if !since.IsZero() && time.Since(since) >= b.opt.MaxBackoff {
 			pause = b.opt.MinBackoff
 		}
 		wait := pause + time.Duration(rand.Int64N(int64(pause)/5+1))
@@ -466,15 +469,15 @@ func (b *Broker) Run(ctx context.Context) error {
 	return nil
 }
 
-// listen holds one subscription connection until it fails; heard says the subscription was
-// confirmed at some point.
-func (b *Broker) listen(ctx context.Context) (heard bool, err error) {
+// listen holds one subscription connection until it fails; since is when the subscription was
+// confirmed, zero if it never was.
+func (b *Broker) listen(ctx context.Context) (since time.Time, err error) {
 	ps := b.c.PSubscribe(ctx, b.pattern) // the error of the write is the error of the first Receive
 	b.mu.Lock()
 	if ctx.Err() != nil {
 		b.mu.Unlock()
 		_ = ps.Close()
-		return false, ctx.Err()
+		return since, ctx.Err()
 	}
 	b.ps = ps
 	b.mu.Unlock()
@@ -490,14 +493,15 @@ func (b *Broker) listen(ctx context.Context) (heard bool, err error) {
 		msg, err := ps.ReceiveTimeout(ctx, b.opt.KeepAlive)
 		if err != nil {
 			if timeout(err) {
-				return false, fmt.Errorf("Redis did not confirm PSUBSCRIBE %s within %v: %w", b.pattern, b.opt.KeepAlive, err)
+				return since, fmt.Errorf("Redis did not confirm PSUBSCRIBE %s within %v: %w", b.pattern, b.opt.KeepAlive, err)
 			}
-			return false, err
+			return since, err
 		}
 		if s, ok := msg.(*redis.Subscription); ok && s.Kind == "psubscribe" && s.Channel == b.pattern {
 			break
 		}
 	}
+	since = time.Now()
 	b.setUp(true)
 	b.opt.Log.Info("redis/broker: subscribed", "pattern", b.pattern)
 	// The read waits with no deadline: a deadline that ends inside a message would cut it. A
@@ -537,9 +541,9 @@ func (b *Broker) listen(ctx context.Context) (heard bool, err error) {
 		reads.Add(1)
 		if err != nil {
 			if silent.Load() {
-				return true, fmt.Errorf("Redis did not answer a PING on the subscription connection within %v, so the connection is taken as lost: %w", b.opt.KeepAlive, err)
+				return since, fmt.Errorf("Redis did not answer a PING on the subscription connection within %v, so the connection is taken as lost: %w", b.opt.KeepAlive, err)
 			}
-			return true, err
+			return since, err
 		}
 		if m, ok := msg.(*redis.Message); ok {
 			delivering.Store(true)
@@ -616,15 +620,17 @@ func (b *Broker) endSubscriptions() (failed []func(error)) {
 
 // Close stops Run and waits for it to return, which closes the subscription connection and ends
 // every subscription (each one's Fail is called with ErrClosed). Publish returns ErrClosed
-// afterwards and Subscribe ends its subscription with Fail. The client is the application's and
-// stays open. It is safe to call more than once, and returns nil.
+// afterwards, Subscribe ends its subscription with Fail, and a Run that has not started returns
+// ErrClosed without connecting. The client is the application's and stays open. It is safe to
+// call more than once, and returns nil. A Deliver or a Gap must not call it.
 func (b *Broker) Close() error {
 	b.closeOnce.Do(func() {
+		// closed is set before running is read, so a Run this does not wait for sees it.
+		b.mu.Lock()
+		b.closed = true
+		b.mu.Unlock()
 		b.cancel()
 		if b.running.Load() {
-			b.mu.Lock()
-			b.closed = true
-			b.mu.Unlock()
 			<-b.done
 		}
 		// Run's shutdown ended the subscriptions it knew; this ends any left (Run never started, or

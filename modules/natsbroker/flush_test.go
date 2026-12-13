@@ -142,7 +142,8 @@ func TestACloseWakesEveryWaiterWithErrClosedAndLeavesNoGoroutine(t *testing.T) {
 	waitRounds(t, rounds, 1)
 	c := publishAsync(b, context.Background())
 	time.Sleep(50 * time.Millisecond)
-	b.Close()
+	closed := make(chan struct{})
+	go func() { b.Close(); close(closed) }()
 	for _, ch := range []<-chan error{a, c} {
 		select {
 		case err := <-ch:
@@ -153,7 +154,17 @@ func TestACloseWakesEveryWaiterWithErrClosedAndLeavesNoGoroutine(t *testing.T) {
 			t.Fatal("a waiter was not woken by Close")
 		}
 	}
+	select {
+	case <-closed:
+		t.Fatal("Close returned while the goroutine that runs the rounds was still in one")
+	case <-time.After(200 * time.Millisecond):
+	}
 	close(gate) // frees the held round, which then sees the Broker closed
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return once the round was done")
+	}
 	for end := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > before; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatalf("%d goroutines after Close, %d before", runtime.NumGoroutine(), before)

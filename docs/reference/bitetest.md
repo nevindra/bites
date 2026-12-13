@@ -1044,7 +1044,7 @@ Settle returns once the bus is idle: no payload is queued and none is being deli
 func (b *Broker) FailSubscriptions(err error)
 ```
 
-FailSubscriptions tells every live subscription on the bus that the Broker can no longer deliver it, as a real broker does when it is closed or its credential is revoked: each subscription's `Fail` runs once with `err`, on the calling goroutine, and the subscription delivers nothing more (its `stop` stays safe to call). A nil `err` is `realtime.ErrBrokerClosed`. A Topics closes the Sockets of the key with [`CloseInternalError`](./websocket.md#closeinternalerror) (1011) and ends its event readers in answer, and the next Socket to join subscribes again, which is what a test of that path asserts. Subscriptions made afterwards are live.
+FailSubscriptions tells every live subscription on the bus that the Broker can no longer deliver it, as a real broker does when it is closed or its credential is revoked: each subscription's `Fail` runs once with `err`, on the calling goroutine, and the subscription delivers nothing more (its `stop` stays safe to call). A subscription whose `Deliver` is running is told when that call returns, on the goroutine that made it, so `Fail` never runs beside a `Deliver`; under [`Async`](#bitetestbrokerasync), [`Settle`](#bitetestbrokersettle) waits for it. A nil `err` is `realtime.ErrBrokerClosed`. A Topics closes the Sockets of the key with [`CloseInternalError`](./websocket.md#closeinternalerror) (1011) and ends its event readers in answer, and the next Socket to join subscribes again, which is what a test of that path asserts. Subscriptions made afterwards are live.
 
 ### `bitetest.Broker.Subscribe`
 
@@ -1127,10 +1127,11 @@ type BrokerSuite struct {
 	Refused    []string
 	MaxPayload int
 	Wait       time.Duration
+	Unstarted  func(t *testing.T) realtime.Broker
 }
 ```
 
-BrokerSuite is what `TestBroker` needs. `New` is required: it returns two Brokers that reach each other (the instances of one application on one bus, channel or database), started, and ends them with `t.Cleanup`. `Name` is the name every subtest uses, `conformance.topic` when empty, and must be one the Brokers accept. `Refused` lists names whose `Accepts` must be an error, and the subtest is skipped when it is empty. `MaxPayload` is the largest payload in bytes a Publish to `Name` carries; the suite publishes one of that size, which must be delivered whole, and one a byte larger, which must be a [`*realtime.PayloadError`](./realtime.md#realtimepayloaderror) (found with `errors.As`) whose `Name` is `Name`, `Size` the larger payload and `Limit` exactly `MaxPayload`, and must deliver nothing; zero skips both subtests. `Wait` is how long a delivery is waited for before the test fails, five seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) when zero, and a fiftieth of it is how long the suite listens for a delivery that must not come.
+BrokerSuite is what `TestBroker` needs. `New` is required: it returns two Brokers that reach each other (the instances of one application on one bus, channel or database), started, and ends them with `t.Cleanup`. `Name` is the name every subtest uses, `conformance.topic` when empty, and must be one the Brokers accept. `Refused` lists names whose `Accepts` must be an error, and the subtest is skipped when it is empty. `MaxPayload` is the largest payload in bytes a Publish to `Name` carries; the suite publishes one of that size, which must be delivered whole, and one a byte larger, which must be a [`*realtime.PayloadError`](./realtime.md#realtimepayloaderror) (found with `errors.As`) whose `Name` is `Name`, `Size` the larger payload and `Limit` exactly `MaxPayload`, and must deliver nothing; zero skips both subtests. `Wait` is how long a delivery is waited for before the test fails, five seconds (or the wait [`WaitEnv`](#bitetestwaitenv) sets) when zero, and a fiftieth of it is how long the suite listens for a delivery that must not come. `Unstarted` returns a Broker of the kind `New` returns whose `Run` has not been called, and closes it with `t.Cleanup`; set it for a Broker with a `Run` and a `Close`. Nil skips the subtests of `Run`, saying so for a Broker that has one.
 
 ### `bitetest.TestBroker`
 
@@ -1138,5 +1139,12 @@ BrokerSuite is what `TestBroker` needs. `New` is required: it returns two Broker
 func TestBroker(t *testing.T, s BrokerSuite)
 ```
 
-TestBroker checks a [`realtime.Broker`](./realtime.md#realtimebroker): `Accepts` is nil for a name it carries and an error for one it cannot; a Publish reaches a subscription on a peer and on the publishing Broker, every subscription exactly once; one publisher's payloads arrive in the order of its calls, and two publishers at once lose nothing; names are separate streams; each payload given to `deliver` is its own bytes, unchanged when the publisher reuses its slice, when a subscriber writes on its copy and when later payloads arrive; `stop` ends its subscription and no other; and the payload limit is an error that names it and sends nothing. The payloads are JSON, as a Topics' are, so a Broker that carries only text is checked fairly. A `gap` is not tested, since the suite cannot make a Broker lose its connection.
+TestBroker checks a [`realtime.Broker`](./realtime.md#realtimebroker): `Accepts` is nil for a name it carries and an error for one it cannot; a Publish reaches a subscription on a peer and on the publishing Broker, every subscription exactly once; one publisher's payloads arrive in the order of its calls, and two publishers at once lose nothing; names are separate streams; each payload given to `deliver` is its own bytes, unchanged when the publisher reuses its slice, when a subscriber writes on its copy and when later payloads arrive; `stop` ends its subscription and no other; a `Deliver` may stop its subscription and subscribe again; and the payload limit is an error that names it and sends nothing. A Broker with a `Close` is also held to these:
+
+- After `Close`, `Publish` returns an error that wraps [`realtime.ErrBrokerClosed`](./realtime.md#realtimeerrbrokerclosed), whatever the payload.
+- After `Close`, each subscription's `Fail` has run once with that error, and a later `Subscribe` fails at once.
+- No `Deliver` is running when `Fail` is called, and none starts after it.
+- A `Fail` may stop its subscription and subscribe again.
+
+With `Unstarted`, `Run` returns nil when its context ends or `Close` is called, the Broker is closed once it has returned, and a `Run` after `Close` returns an error that wraps `realtime.ErrBrokerClosed`. The payloads are JSON, as a Topics' are, so a Broker that carries only text is checked fairly. A `gap` is not tested, since the suite cannot make a Broker lose its connection.
 

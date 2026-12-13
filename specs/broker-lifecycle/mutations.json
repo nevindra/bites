@@ -1,0 +1,58 @@
+[
+  {
+    "plant": "ShutdownOnReturn",
+    "test": {
+      "dir": "specs/broker-lifecycle",
+      "run": "TestARunWhoseContextEndsClosesTheBrokerAfterADeliveryAndAGap"
+    },
+    "edits": [
+      {
+        "file": "modules/pg/notify/notify.go",
+        "find": "\tdefer b.shutdown()\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "RefuseAfterClose",
+    "test": {
+      "dir": "specs/broker-lifecycle",
+      "run": "TestARunAfterCloseMakesNoConnection"
+    },
+    "edits": [
+      {
+        "file": "modules/pg/notify/notify.go",
+        "find": "\tif b.isClosed() {\n\t\treturn ErrClosed\n\t}\n\tctx, stop := context.WithCancel(ctx)",
+        "replace": "\tctx, stop := context.WithCancel(ctx)"
+      }
+    ]
+  },
+  {
+    "plant": "FailWaitsForDeliver",
+    "test": {
+      "dir": "modules/natsbroker",
+      "run": "TestTheBrokerKeepsTheContractOfEveryBroker/no_Deliver_runs_during_or_after_Fail"
+    },
+    "edits": [
+      {
+        "file": "modules/natsbroker/natsbroker.go",
+        "find": "\tb.life.Lock()\n\tdefer b.life.Unlock()\n\tb.mu.Lock()",
+        "replace": "\tb.mu.Lock()"
+      }
+    ]
+  },
+  {
+    "plant": "GapFirst",
+    "test": {
+      "dir": "modules/natsbroker",
+      "run": "TestAMessageAfterAReconnectIsNeverDeliveredBeforeTheGapEvenWhenTheClientReportsTheReconnectLate"
+    },
+    "edits": [
+      {
+        "file": "modules/natsbroker/natsbroker.go",
+        "find": "\tif owed || nc.Stats().Reconnects != b.told.Load() {\n\t\tb.catchUp(nc)\n\t}\n",
+        "replace": "\t_ = owed\n"
+      }
+    ]
+  }
+]

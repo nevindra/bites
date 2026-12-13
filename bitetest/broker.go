@@ -60,11 +60,41 @@ type subscription struct {
 	fail    func(error)
 	live    bool
 
-	// qmu guards queue and running, used only under Async. A worker goroutine runs while queue is
-	// not empty and then ends, so a subscription holds no goroutine at rest.
+	// qmu guards the fields below. queue and running are used only under Async: a worker goroutine
+	// runs while queue is not empty and then ends, so a subscription holds no goroutine at rest.
 	qmu     sync.Mutex
 	queue   [][]byte
 	running bool
+
+	// busy counts the Deliver calls running, and failed is the error of a FailSubscriptions that
+	// found one, which the last to return gives to fail: Fail does not run beside a Deliver.
+	busy   int
+	failed error
+}
+
+// give delivers p unless the subscription ended, and then runs the Fail that waited for it.
+func (s *subscription) give(b *bus, p []byte) {
+	s.qmu.Lock()
+	s.busy++
+	s.qmu.Unlock()
+	defer func() {
+		s.qmu.Lock()
+		s.busy--
+		var err error
+		if s.busy == 0 {
+			err, s.failed = s.failed, nil
+		}
+		s.qmu.Unlock()
+		if err != nil && s.fail != nil {
+			s.fail(err)
+		}
+	}()
+	b.mu.Lock()
+	live := s.live
+	b.mu.Unlock()
+	if live { // a stopped subscription is delivered nothing more
+		s.deliver(p)
+	}
 }
 
 // enqueue appends p and starts the worker if none runs, so one goroutine at a time delivers a
@@ -103,12 +133,7 @@ func (s *subscription) drain(b *bus) {
 		p := s.queue[0]
 		s.queue = s.queue[1:]
 		s.qmu.Unlock()
-		b.mu.Lock()
-		live := s.live
-		b.mu.Unlock()
-		if live { // a stopped subscription is delivered nothing more
-			s.deliver(p)
-		}
+		s.give(b, p)
 		b.mu.Lock()
 		b.pending--
 		if b.pending == 0 {
@@ -206,7 +231,9 @@ func (b *Broker) Gap() {
 // FailSubscriptions tells every live subscription on the bus that the Broker can no longer deliver
 // it, as a real broker does when it is closed or its credential is revoked: each subscription's
 // Fail runs once with err, on the calling goroutine, and the subscription delivers nothing more
-// (its stop stays safe to call). A Topics closes the Sockets of the key with 1011 and ends its readers in answer. A nil err is
+// (its stop stays safe to call). A subscription whose Deliver is running is told when that call
+// returns, on the goroutine that made it, so Fail never runs beside a Deliver; under Async, Settle
+// waits for it. A Topics closes the Sockets of the key with 1011 and ends its readers in answer. A nil err is
 // realtime.ErrBrokerClosed. Subscriptions made afterwards are live again.
 func (b *Broker) FailSubscriptions(err error) {
 	if err == nil {
@@ -224,7 +251,13 @@ func (b *Broker) FailSubscriptions(err error) {
 	}
 	b.bus.mu.Unlock()
 	for _, s := range dead {
-		if s.fail != nil {
+		s.qmu.Lock()
+		busy := s.busy > 0
+		if busy {
+			s.failed = err
+		}
+		s.qmu.Unlock()
+		if !busy && s.fail != nil {
 			s.fail(err)
 		}
 	}
@@ -279,7 +312,7 @@ func (b *Broker) Publish(_ context.Context, name string, payload []byte) error {
 		if async {
 			s.enqueue(b.bus, bytes.Clone(payload))
 		} else {
-			s.deliver(bytes.Clone(payload))
+			s.give(b.bus, bytes.Clone(payload))
 		}
 	}
 	return nil

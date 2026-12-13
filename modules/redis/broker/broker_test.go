@@ -440,6 +440,9 @@ func TestTheBrokerKeepsTheContractOfEveryBroker(t *testing.T) {
 		Name:       "conformance.topic",
 		Refused:    []string{"", "a\nb", "a\x00b", strings.Repeat("n", 256), "bad\xffname"},
 		MaxPayload: broker.DefaultMaxPayload,
+		Unstarted: func(t *testing.T) realtime.Broker {
+			return broker.NewWith(c, broker.Options{Prefix: prefixFor(t), Log: quiet})
+		},
 	})
 }
 
@@ -977,3 +980,128 @@ const (
 	publishBound = 24
 	deliverBound = 12
 )
+
+func TestACloseThatRacesRunLeavesNoDialAfterItReturned(t *testing.T) {
+	for i := range 500 {
+		var closed atomic.Bool
+		var late atomic.Int32
+		c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, Dialer: func(context.Context, string, string) (net.Conn, error) {
+			if closed.Load() {
+				late.Add(1)
+			}
+			return nil, errors.New("no server in this test")
+		}})
+		b := broker.NewWith(c, broker.Options{Log: quiet})
+		ran := make(chan error, 1)
+		go func() { ran <- b.Run(context.Background()) }()
+		if i%2 == 0 {
+			runtime.Gosched()
+		}
+		b.Close()
+		closed.Store(true)
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not return after Close")
+		}
+		c.Close()
+		if n := late.Load(); n > 0 {
+			t.Fatalf("run %d: the Broker dialed %d times after Close had returned", i, n)
+		}
+	}
+}
+
+// cutter forwards to the test server and, while cutting is on, closes a connection as soon as the
+// server has confirmed its PSUBSCRIBE.
+type cutter struct {
+	ln      net.Listener
+	cutting atomic.Bool
+	subs    atomic.Int32
+	mu      sync.Mutex
+	conns   []net.Conn
+}
+
+func newCutter(t *testing.T) *cutter {
+	t.Helper()
+	o, err := redis.ParseURL(redisURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &cutter{ln: ln}
+	t.Cleanup(func() { ln.Close(); c.cut() })
+	go func() {
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", o.Addr)
+			if err != nil {
+				in.Close()
+				continue
+			}
+			c.mu.Lock()
+			c.conns = append(c.conns, in, out)
+			c.mu.Unlock()
+			go func() { io.Copy(out, in); out.Close(); in.Close() }()
+			go func() {
+				buf := make([]byte, 32<<10)
+				for {
+					n, err := out.Read(buf)
+					if n > 0 {
+						in.Write(buf[:n])
+						if bytes.Contains(buf[:n], []byte("psubscribe")) {
+							c.subs.Add(1)
+							if c.cutting.Load() {
+								break
+							}
+						}
+					}
+					if err != nil {
+						break
+					}
+				}
+				out.Close()
+				in.Close()
+			}()
+		}
+	}()
+	return c
+}
+
+func (c *cutter) cut() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, conn := range c.conns {
+		conn.Close()
+	}
+	c.conns = nil
+}
+
+func TestAConnectionThatDiesAsSoonAsItSubscribesIsRetriedWithAGrowingPauseThatStartsOverOnceOneHolds(t *testing.T) {
+	proxy := newCutter(t)
+	proxy.cutting.Store(true)
+	logs := &logBuf{}
+	b := broker.NewWith(newClient(t, proxy.ln.Addr().String()), broker.Options{Prefix: prefixFor(t), Log: logs.logger(), MinBackoff: 20 * time.Millisecond, MaxBackoff: time.Second})
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+	time.Sleep(1500 * time.Millisecond)
+	// 20, 40, 80, 160, 320 and 640 ms are 1.26 s; a pause that starts over each time subscribes dozens of times.
+	// go-redis subscribes again by itself once for each connection that drops, so each attempt of the Broker counts twice.
+	if n := proxy.subs.Load(); n < 3 || n > 20 {
+		t.Fatalf("%d subscriptions in 1.5s: a connection that does not hold must be retried with a growing pause", n)
+	}
+	proxy.cutting.Store(false)
+	waitFor(t, "a connection that holds", b.Ready)
+	time.Sleep(1200 * time.Millisecond) // longer than MaxBackoff
+	before := len(logs.String())
+	proxy.cut()
+	waitFor(t, "the next retry", func() bool { return strings.Contains(logs.String()[before:], "retry_in=") })
+	if line := logs.String()[before:]; !strings.Contains(line, "retry_in=2") {
+		t.Fatalf("after a connection that held for MaxBackoff the pause did not start over at MinBackoff: %s", line)
+	}
+}

@@ -144,3 +144,4 @@ jobs:
           go run ./cmd/mutate concurrency-limiter
           go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run
           go run ./cmd/mutate idempotency
+          go run ./cmd/mutate broker-lifecycle

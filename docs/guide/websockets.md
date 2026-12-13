@@ -420,6 +420,7 @@ app.Manage(broker)
 - It delivers at most once. The gap of the third point [below](#what-holds-across-instances) is how an application learns it missed a message.
 - A `Publish` made while the connection is down returns `natsbroker.ErrNotConnected`, which is a [`realtime.ErrBrokerDown`](../reference/realtime.md#realtimeerrbrokerdown), and sends nothing. So the same "treat a failed publish as a log line" applies.
 - A key with a space, a `*` or `>`, or an empty part between dots is refused, because NATS would read it as something else. Encode a key that comes from data (hex, or `base64.RawURLEncoding`) before it is given to a `Topics`.
+- A server that refuses the Broker's subscription (a permission, a limit) makes `/readyz` answer 503 and closes the Sockets of every key with 1011. The Broker [tries again](../reference/natsbroker.md#natsbrokerbrokerrun).
 
 **Redis or Valkey:** where the instances share one, the broker is the module [`redis/broker`](../reference/redisbroker.md). It takes the application's go-redis client, as the Redis cache and session stores do, and has the same lifecycle and suite.
 

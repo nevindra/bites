@@ -1,6 +1,7 @@
 package natsbroker_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -339,6 +341,9 @@ func TestTheBrokerKeepsTheContractOfEveryBroker(t *testing.T) {
 		Name:       "conformance.topic",
 		Refused:    []string{"", "a b", "a.*", "a.>", "a..b", ".a", "a.", "a\nb", strings.Repeat("n", 256), "bad\xffname"},
 		MaxPayload: max,
+		Unstarted: func(t *testing.T) realtime.Broker {
+			return natsbroker.New(natsbroker.Options{URL: bites.NewSecret(url), Prefix: prefixFor(t), Log: slog.New(slog.DiscardHandler)})
+		},
 	})
 }
 
@@ -806,4 +811,362 @@ func TestABrokerGivenToManageIsRunByTheAppAndFeedsReadyzWithItsConnection(t *tes
 	down := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1"), MinBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	app.Manage(down)
 	bitetest.New(t, app).Get("/readyz").Expect(503)
+}
+
+func TestACloseThatRacesRunLeavesNoDialAfterItReturned(t *testing.T) {
+	for i := range 300 {
+		d := &lateDialer{}
+		b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1"), Log: slog.New(slog.DiscardHandler), ConnectOptions: []nats.Option{nats.SetCustomDialer(d)}})
+		ran := make(chan error, 1)
+		go func() { ran <- b.Run(context.Background()) }()
+		if i%2 == 0 {
+			runtime.Gosched()
+		}
+		b.Close()
+		d.closed.Store(true)
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not return after Close")
+		}
+		if n := d.late.Load(); n > 0 {
+			t.Fatalf("run %d: the Broker dialed %d times after Close had returned", i, n)
+		}
+	}
+}
+
+// lateDialer counts the dials made once closed is set, and connects nowhere.
+type lateDialer struct {
+	closed atomic.Bool
+	late   atomic.Int32
+}
+
+func (d *lateDialer) Dial(string, string) (net.Conn, error) {
+	if d.closed.Load() {
+		d.late.Add(1)
+	}
+	return nil, errors.New("no server in this test")
+}
+
+// failures records what one subscription's Fail was given.
+type failures struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func (f *failures) add(err error) { f.mu.Lock(); f.errs = append(f.errs, err); f.mu.Unlock() }
+func (f *failures) all() []error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]error(nil), f.errs...)
+}
+
+func TestARunThatCannotStartTheClientLeavesTheBrokerClosedAndItsSubscriptionsFailed(t *testing.T) {
+	bad := func(*nats.Options) error { return errors.New("a bad option") }
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1"), ConnectOptions: []nats.Option{bad}})
+	defer b.Close()
+	f := &failures{}
+	b.Subscribe("a", realtime.Subscriber{Fail: f.add})
+	err := b.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "a bad option") {
+		t.Fatalf("Run returned %v", err)
+	}
+	if got := f.all(); len(got) != 1 || !errors.Is(got[0], realtime.ErrBrokerClosed) {
+		t.Fatalf("Fail was given %v, want one error that wraps ErrBrokerClosed", got)
+	}
+	if err := b.Publish(context.Background(), "a", nil); !errors.Is(err, natsbroker.ErrClosed) {
+		t.Fatalf("Publish returned %v, want ErrClosed", err)
+	}
+}
+
+func TestAPublishWhoseContextIsAlreadyDoneSendsNothing(t *testing.T) {
+	b := newBroker(t, natsURL(t), prefixFor(t), natsbroker.Options{})
+	got := make(chan string, 4)
+	b.Subscribe("a", realtime.Subscriber{Deliver: func(p []byte) { got <- string(p) }})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := b.Publish(ctx, "a", []byte("given up")); !errors.Is(err, context.Canceled) || errors.Is(err, realtime.ErrBrokerDown) {
+		t.Fatalf("Publish returned %v, want context.Canceled and not ErrBrokerDown", err)
+	}
+	if err := b.Publish(context.Background(), "a", []byte("sent")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-got:
+		if p != "sent" {
+			t.Fatalf("%q was delivered: a Publish whose context is done sent its message", p)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing was delivered")
+	}
+}
+
+// holdLog holds the client's callback goroutine in the second "connected" line, the one of the first
+// reconnect, until release is closed, so the callback runs late as it can under load.
+type holdLog struct {
+	slog.Handler
+	connected *atomic.Int32
+	release   chan struct{}
+}
+
+func (h holdLog) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "natsbroker: connected" && h.connected.Add(1) == 2 {
+		<-h.release
+	}
+	return nil
+}
+func (h holdLog) Enabled(context.Context, slog.Level) bool { return true }
+
+func TestAMessageAfterAReconnectIsNeverDeliveredBeforeTheGapEvenWhenTheClientReportsTheReconnectLate(t *testing.T) {
+	url, prefix := natsURL(t), prefixFor(t)
+	px := newProxy(t, url)
+	h := holdLog{Handler: slog.DiscardHandler, connected: new(atomic.Int32), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(h.release) })
+	b := newBroker(t, px.URL(), prefix, natsbroker.Options{Log: slog.New(h)})
+	t.Cleanup(release)
+	var mu sync.Mutex
+	var events []string
+	record := func(e string) { mu.Lock(); events = append(events, e); mu.Unlock() }
+	snapshot := func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), events...) }
+	b.Subscribe("a", realtime.Subscriber{Deliver: func([]byte) { record("deliver") }, Gap: func() { record("gap") }})
+	peer, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	px.cut(false)
+	waitFor(t, "a delivery after the reconnect", func() bool {
+		if err := peer.Publish(prefix+".a", []byte("after")); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(strings.Join(snapshot(), " "), "deliver")
+	})
+	if got := snapshot(); got[0] != "gap" {
+		t.Fatalf("events %.3v: a payload from after the reconnect was delivered before the gap", got)
+	}
+	release()
+	time.Sleep(200 * time.Millisecond)
+	if n := strings.Count(strings.Join(snapshot(), " "), "gap"); n != 1 {
+		t.Fatalf("%d gaps for one lost connection, want 1", n)
+	}
+}
+
+// fakeServer speaks enough of the NATS protocol to refuse a subscription as a server with a
+// permission or a subscription limit does, which the test server has neither of.
+type fakeServer struct {
+	ln     net.Listener
+	mu     sync.Mutex
+	refuse string              // the text of the -ERR that answers a SUB, empty to accept it
+	conns  map[net.Conn]string // the sid of the connection's subscription, empty when it has none
+	drop   bool                // close each connection once its subscription has been confirmed
+	subs   int                 // SUB lines read
+}
+
+func newFakeServer(t *testing.T) *fakeServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeServer{ln: ln, conns: map[net.Conn]string{}}
+	t.Cleanup(func() {
+		ln.Close()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for c := range s.conns {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.serve(c)
+		}
+	}()
+	return s
+}
+
+func (s *fakeServer) serve(c net.Conn) {
+	s.write(c, `INFO {"server_id":"fake","version":"2.11.0","proto":1,"max_payload":1048576}`)
+	s.mu.Lock()
+	s.conns[c] = ""
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); delete(s.conns, c); s.mu.Unlock(); c.Close() }()
+	r := bufio.NewReader(c)
+	subscribed := false
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		f := strings.Fields(line)
+		switch {
+		case len(f) == 0:
+		case f[0] == "PING":
+			s.write(c, "PONG")
+			s.mu.Lock()
+			drop := s.drop && subscribed
+			s.mu.Unlock()
+			if drop {
+				return
+			}
+		case f[0] == "SUB":
+			subscribed = true
+			s.mu.Lock()
+			s.subs++
+			refuse := s.refuse
+			if refuse == "" {
+				s.conns[c] = f[len(f)-1]
+			}
+			s.mu.Unlock()
+			if refuse != "" {
+				s.write(c, "-ERR '"+refuse+"'")
+			}
+		}
+	}
+}
+
+func (s *fakeServer) write(c net.Conn, line string) { io.WriteString(c, line+"\r\n") }
+
+func (s *fakeServer) set(refuse string) { s.mu.Lock(); s.refuse = refuse; s.mu.Unlock() }
+
+// send writes line to every connection.
+func (s *fakeServer) send(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c := range s.conns {
+		s.write(c, line)
+	}
+}
+
+// deliver sends a message on every subscription.
+func (s *fakeServer) deliver(subject, payload string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c, sid := range s.conns {
+		if sid != "" {
+			s.write(c, fmt.Sprintf("MSG %s %s %d\r\n%s", subject, sid, len(payload), payload))
+		}
+	}
+}
+
+func TestASubscriptionTheServerRefusesMakesTheBrokerNotReadyAndFailsItsSubscriptionsUntilItIsAccepted(t *testing.T) {
+	for name, refusal := range map[string]string{
+		"a permission violation": `Permissions Violation for Subscription to "app.>"`,
+		"the subscription limit": "Maximum Subscriptions Exceeded",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newFakeServer(t)
+			srv.set(refusal)
+			logs := &logBuf{}
+			b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://" + srv.ln.Addr().String()), Prefix: "app", Log: logs.logger(), MinBackoff: 20 * time.Millisecond, MaxBackoff: 100 * time.Millisecond})
+			early := &failures{}
+			b.Subscribe("a", realtime.Subscriber{Fail: early.add})
+			go b.Run(context.Background())
+			t.Cleanup(func() { b.Close() })
+			waitFor(t, "the subscription to fail", func() bool { return len(early.all()) > 0 })
+			err := early.all()[0]
+			if !errors.Is(err, realtime.ErrBrokerDown) || !strings.Contains(err.Error(), "refused the subscription") {
+				t.Fatalf("Fail was given %v", err)
+			}
+			if b.Ready() {
+				t.Fatal("Ready is true for a Broker whose subscription the server refused: it hears nothing")
+			}
+			// A Fail may stop and subscribe again: the new one fails at once, and nothing deadlocks.
+			again := &failures{}
+			var stop func()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				stop = b.Subscribe("c", realtime.Subscriber{Fail: func(error) {
+					if stop != nil {
+						stop()
+					}
+					b.Subscribe("c", realtime.Subscriber{Fail: again.add})()
+				}})
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("a Subscribe from a Fail did not return")
+			}
+			if len(again.all()) != 1 {
+				t.Fatalf("a Subscribe made by a Fail called Fail %d times, want once, at once", len(again.all()))
+			}
+			late := &failures{}
+			b.Subscribe("b", realtime.Subscriber{Fail: late.add})()
+			if len(late.all()) != 1 {
+				t.Fatalf("a Subscribe while the server refuses called Fail %d times, want once, at once", len(late.all()))
+			}
+			if !strings.Contains(logs.String(), "retry_in=") {
+				t.Fatalf("the refusal was not logged with the pause before the next attempt: %s", logs.String())
+			}
+			srv.set("")
+			waitFor(t, "the subscription to be accepted", b.Ready)
+			got := make(chan string, 1)
+			b.Subscribe("a", realtime.Subscriber{Deliver: func(p []byte) { got <- string(p) }})
+			srv.deliver("app.a", "heard")
+			select {
+			case p := <-got:
+				if p != "heard" {
+					t.Fatalf("delivered %q", p)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("nothing was delivered after the server accepted the subscription")
+			}
+			if n := len(early.all()); n != 1 {
+				t.Fatalf("Fail was called %d times for one subscription, want once", n)
+			}
+		})
+	}
+}
+
+func TestAPermissionTakenAwayFailsTheSubscriptionsAndAPublishViolationDoesNot(t *testing.T) {
+	srv := newFakeServer(t)
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://" + srv.ln.Addr().String()), Prefix: "app", Log: slog.New(slog.DiscardHandler), MinBackoff: 20 * time.Millisecond, MaxBackoff: 100 * time.Millisecond})
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+	waitFor(t, "the broker to listen", b.Ready)
+	f := &failures{}
+	b.Subscribe("a", realtime.Subscriber{Fail: f.add})
+	srv.send(`-ERR 'Permissions Violation for Publish to "app.a"'`)
+	time.Sleep(200 * time.Millisecond)
+	if !b.Ready() || len(f.all()) != 0 {
+		t.Fatalf("a violation of a publish ended the subscriptions: Ready=%v, Fail=%v", b.Ready(), f.all())
+	}
+	srv.set(`Permissions Violation for Subscription to "app.>"`)
+	srv.send(`-ERR 'Permissions Violation for Subscription to "app.>"'`)
+	waitFor(t, "the subscription to fail", func() bool { return len(f.all()) == 1 && !b.Ready() })
+}
+
+func TestAConnectionThatDiesAsSoonAsItSubscribesIsRetriedWithAGrowingPauseThatStartsOverOnceOneHolds(t *testing.T) {
+	srv := newFakeServer(t)
+	dropping := func(v bool) { srv.mu.Lock(); srv.drop = v; srv.mu.Unlock() }
+	subs := func() int { srv.mu.Lock(); defer srv.mu.Unlock(); return srv.subs }
+	dropping(true)
+	logs := &logBuf{}
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://" + srv.ln.Addr().String()), Prefix: "app", Log: logs.logger(), MinBackoff: 20 * time.Millisecond, MaxBackoff: time.Second})
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+	time.Sleep(1500 * time.Millisecond)
+	// 20, 40, 80, 160, 320 and 640 ms are 1.26 s; a pause that starts over at each connection subscribes dozens of times.
+	if n := subs(); n < 3 || n > 12 {
+		t.Fatalf("%d subscriptions in 1.5s: a connection that does not hold must be retried with a growing pause", n)
+	}
+	dropping(false)
+	waitFor(t, "a connection that holds", b.Ready)
+	time.Sleep(1200 * time.Millisecond) // longer than MaxBackoff
+	before := len(logs.String())
+	srv.mu.Lock()
+	for c := range srv.conns {
+		c.Close()
+	}
+	srv.mu.Unlock()
+	waitFor(t, "the next retry", func() bool { return strings.Contains(logs.String()[before:], "retry_in=") })
+	if line := logs.String()[before:]; !strings.Contains(line, "retry_in=2") {
+		t.Fatalf("after a connection that held for MaxBackoff the pause did not start over at MinBackoff: %s", line)
+	}
 }

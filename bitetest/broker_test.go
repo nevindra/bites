@@ -1,9 +1,11 @@
 package bitetest_test
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -138,5 +140,44 @@ func TestSettleCalledFromInsideAnAsyncCallbackPanicsNamingTheFix(t *testing.T) {
 	got, _ := (<-msg).(string)
 	if !strings.Contains(got, "from inside a subscription's callback") || !strings.Contains(got, "test's goroutine") {
 		t.Fatalf("Settle in a callback panicked with %q, want a message naming the callback and the fix", got)
+	}
+}
+
+func TestFailSubscriptionsDuringADeliverRunsFailOnceThatDeliverReturns(t *testing.T) {
+	for name, async := range map[string]bool{"sync": false, "async": true} {
+		t.Run(name, func(t *testing.T) {
+			b := bitetest.NewBroker()
+			if async {
+				b.Async()
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var returned atomic.Bool
+			failed := make(chan bool, 2)
+			b.Subscribe("a", realtime.Subscriber{
+				Deliver: func([]byte) {
+					close(entered)
+					<-release
+					returned.Store(true)
+				},
+				Fail: func(error) { failed <- returned.Load() },
+			})
+			published := make(chan error, 1)
+			go func() { published <- b.Publish(context.Background(), "a", []byte(`1`)) }()
+			<-entered
+			b.FailSubscriptions(nil) // does not wait for the Deliver
+			select {
+			case <-failed:
+				t.Fatal("Fail ran while a Deliver was running")
+			default:
+			}
+			close(release)
+			if err := <-published; err != nil {
+				t.Fatal(err)
+			}
+			b.Settle()
+			if after := <-failed; !after {
+				t.Fatal("Fail ran before the Deliver returned")
+			}
+		})
 	}
 }

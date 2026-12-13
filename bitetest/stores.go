@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1034,6 +1036,11 @@ type BrokerSuite struct {
 	// for one that must not come. Zero means five seconds (or the wait WaitEnv sets) to wait and
 	// 100 milliseconds to listen.
 	Wait time.Duration
+	// Unstarted returns a Broker of the kind New returns whose Run has not been called, for the
+	// subtests of Run and Close: the suite calls both itself, and closes it with t.Cleanup. Set it
+	// for a Broker with a Run (a bites.Runner with a Close); nil skips those subtests, saying so
+	// for a Broker that has a Run.
+	Unstarted func(t *testing.T) realtime.Broker
 }
 
 // TestBroker checks a realtime.Broker against the contract of its doc comment, one subtest a promise:
@@ -1045,8 +1052,12 @@ type BrokerSuite struct {
 // delivery to one subscription and no other, and may be called twice; a Subscriber with only
 // Deliver set works; and a Broker with the BrokerReadiness capability says it is listening once
 // it carries a payload. The payloads the suite publishes are JSON, as a
-// Topic's are, so a Broker that carries only text is checked fairly. See BrokerSuite for what the
-// suite needs.
+// Topic's are, so a Broker that carries only text is checked fairly. A Broker with a Close is
+// also held to what follows it: Publish wraps realtime.ErrBrokerClosed, whatever the payload,
+// each subscription's Fail runs once with it, a later Subscribe fails at once, and no Deliver
+// runs during or after a Fail. With Unstarted, Run is held too: it returns nil when its context
+// ends or Close is called, the Broker is closed when it has returned, and a Run after Close
+// returns an error that wraps realtime.ErrBrokerClosed. See BrokerSuite for what the suite needs.
 func TestBroker(t *testing.T, s BrokerSuite) {
 	t.Helper()
 	if s.New == nil {
@@ -1297,6 +1308,39 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}
 		}
 	})
+	run("a subscriber that writes on its payload while it is delivered changes no other's", func(t *testing.T, a, b realtime.Broker) {
+		var mu sync.Mutex
+		var got []string
+		done := make(chan struct{}, 16)
+		scribble := func(p []byte) {
+			mu.Lock()
+			got = append(got, string(p))
+			mu.Unlock()
+			for i := range p {
+				p[i] = 'Z'
+			}
+			done <- struct{}{}
+		}
+		for range 3 {
+			defer b.Subscribe(name, realtime.Subscriber{Deliver: scribble})()
+		}
+		publish(t, a, name, json("shared by none"))
+		deadline := time.After(limit)
+		for range 3 {
+			select {
+			case <-done:
+			case <-deadline:
+				t.Fatalf("waited %v for three deliveries", limit)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, p := range got {
+			if p != json("shared by none") {
+				t.Fatalf("a subscription was delivered %q after another wrote on its own payload: each Deliver must be given bytes of its own", p)
+			}
+		}
+	})
 	run("stop ends delivery to its subscription and to no other", func(t *testing.T, a, b realtime.Broker) {
 		stopped, kept := newSink(), newSink()
 		stop := b.Subscribe(name, sub(stopped))
@@ -1348,6 +1392,270 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		time.Sleep(quiet)
 		if got := snapshot(first); len(got) != 0 {
 			t.Fatalf("a subscription stopped at once was delivered %q", got)
+		}
+	})
+	// fails records the calls of one subscription's Fail.
+	type fails struct {
+		mu   sync.Mutex
+		errs []error
+		ch   chan struct{}
+	}
+	newFails := func() *fails { return &fails{ch: make(chan struct{}, 16)} }
+	fail := func(f *fails) func(error) {
+		return func(err error) {
+			f.mu.Lock()
+			f.errs = append(f.errs, err)
+			f.mu.Unlock()
+			select {
+			case f.ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	// failedOnce waits for the Fail, listens for a second one, and checks what it was given.
+	failedOnce := func(t *testing.T, f *fails, what string) {
+		t.Helper()
+		select {
+		case <-f.ch:
+		case <-time.After(limit):
+			t.Fatalf("%s: Fail was not called within %v: a subscription of a closed Broker must not be left waiting", what, limit)
+		}
+		time.Sleep(quiet)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.errs) != 1 {
+			t.Fatalf("%s: Fail was called %d times (%v), want once", what, len(f.errs), f.errs)
+		}
+		if !errors.Is(f.errs[0], realtime.ErrBrokerClosed) {
+			t.Errorf("%s: Fail was given %v, which does not wrap realtime.ErrBrokerClosed", what, f.errs[0])
+		}
+	}
+	// refused checks what a closed Broker answers.
+	refused := func(t *testing.T, br realtime.Broker) {
+		t.Helper()
+		if err := br.Publish(ctx, name, []byte(json("after"))); !errors.Is(err, realtime.ErrBrokerClosed) {
+			t.Errorf("Publish on a closed Broker returned %v, want an error that wraps realtime.ErrBrokerClosed", err)
+		}
+		if s.MaxPayload > 0 {
+			if err := br.Publish(ctx, name, []byte(`"`+strings.Repeat("p", s.MaxPayload)+`"`)); !errors.Is(err, realtime.ErrBrokerClosed) {
+				t.Errorf("Publish of a payload over the limit on a closed Broker returned %v, want an error that wraps realtime.ErrBrokerClosed: that the Broker is closed comes first", err)
+			}
+		}
+		late := newFails()
+		br.Subscribe(name, realtime.Subscriber{Deliver: func([]byte) {}, Fail: fail(late)})()
+		failedOnce(t, late, "a Subscribe on a closed Broker")
+	}
+
+	run("after Close every subscription has had one Fail, and Publish and Subscribe are refused", func(t *testing.T, a, b realtime.Broker) {
+		c, ok := a.(io.Closer)
+		if !ok {
+			t.Skipf("%T has no Close", a)
+		}
+		f, k := newFails(), newSink()
+		defer a.Subscribe(name, realtime.Subscriber{Deliver: deliver(k), Fail: fail(f)})()
+		publish(t, b, name, json("before"))
+		awaitCount(t, k, 1)
+		for range 2 {
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close returned %v", err)
+			}
+		}
+		failedOnce(t, f, "a subscription open at Close")
+		refused(t, a)
+		publish(t, b, name, json("from the peer, after"))
+		time.Sleep(quiet)
+		if got := snapshot(k); len(got) != 1 {
+			t.Fatalf("a closed Broker delivered %q", got)
+		}
+	})
+	run("no Deliver runs during or after Fail", func(t *testing.T, a, b realtime.Broker) {
+		c, ok := a.(io.Closer)
+		if !ok {
+			t.Skipf("%T has no Close", a)
+		}
+		var failed atomic.Bool
+		var during, after atomic.Int32
+		entered := make(chan struct{}, 16)
+		closed := make(chan struct{}, 1)
+		defer a.Subscribe(name, realtime.Subscriber{
+			Deliver: func([]byte) {
+				if failed.Load() {
+					after.Add(1)
+				}
+				entered <- struct{}{}
+				time.Sleep(quiet)
+				if failed.Load() {
+					during.Add(1)
+				}
+			},
+			Fail: func(error) {
+				failed.Store(true)
+				closed <- struct{}{}
+			},
+		})()
+		for range 3 {
+			publish(t, b, name, json("while closing"))
+		}
+		select {
+		case <-entered:
+		case <-time.After(limit):
+			t.Fatalf("nothing was delivered within %v", limit)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close returned %v", err)
+		}
+		select {
+		case <-closed:
+		case <-time.After(limit):
+			t.Fatalf("Fail was not called within %v of Close", limit)
+		}
+		time.Sleep(3 * quiet)
+		if during.Load() > 0 || after.Load() > 0 {
+			t.Fatalf("Fail ran while a Deliver was running %d times, and %d Deliver calls began after it: after Fail the subscription delivers nothing more", during.Load(), after.Load())
+		}
+	})
+
+	run("a Deliver may stop its subscription and subscribe again", func(t *testing.T, a, b realtime.Broker) {
+		next := newSink()
+		stops := make(chan func(), 1)
+		done := make(chan struct{})
+		var once sync.Once
+		stops <- b.Subscribe(name, realtime.Subscriber{Deliver: func([]byte) {
+			once.Do(func() {
+				(<-stops)()
+				b.Subscribe(name, sub(next))
+				close(done)
+			})
+		}})
+		publish(t, a, name, json("first"))
+		select {
+		case <-done:
+		case <-time.After(limit):
+			t.Fatalf("a Deliver that calls stop and Subscribe did not return within %v", limit)
+		}
+		publish(t, a, name, json("second"))
+		deadline := time.After(limit)
+		for !slices.Contains(snapshot(next), json("second")) {
+			select {
+			case <-next.ch:
+			case <-deadline:
+				t.Fatalf("a subscription made inside a Deliver was not delivered the next payload within %v: %q", limit, snapshot(next))
+			}
+		}
+	})
+	run("a Fail may stop its subscription and subscribe again", func(t *testing.T, a, b realtime.Broker) {
+		c, ok := a.(io.Closer)
+		if !ok {
+			t.Skipf("%T has no Close", a)
+		}
+		late := newFails()
+		stops := make(chan func(), 1)
+		stops <- a.Subscribe(name, realtime.Subscriber{Fail: func(error) {
+			(<-stops)()
+			a.Subscribe(name, realtime.Subscriber{Fail: fail(late)})
+		}})
+		closed := make(chan error, 1)
+		go func() { closed <- c.Close() }()
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("Close returned %v", err)
+			}
+		case <-time.After(limit):
+			t.Fatalf("Close did not return within %v: a Fail that calls stop and Subscribe must not deadlock it", limit)
+		}
+		failedOnce(t, late, "a Subscribe made by a Fail")
+	})
+
+	// The subtests of Run start the Broker themselves.
+	lifecycle := func(label string, f func(t *testing.T, br realtime.Broker, run func(context.Context) <-chan error)) {
+		t.Run(label, func(t *testing.T) {
+			if s.Unstarted == nil {
+				a, _ := s.New(t)
+				if _, ok := a.(bites.Runner); ok {
+					t.Skipf("%T has a Run and BrokerSuite.Unstarted is nil: give a function that returns a Broker whose Run has not been called", a)
+				}
+				return
+			}
+			br := s.Unstarted(t)
+			r, ok := br.(bites.Runner)
+			c, closes := br.(io.Closer)
+			if !ok || !closes {
+				t.Fatalf("BrokerSuite.Unstarted returned a %T, which needs a Run(ctx) error and a Close() error: leave Unstarted nil for a Broker with neither", br)
+			}
+			t.Cleanup(func() { c.Close() })
+			f(t, br, func(ctx context.Context) <-chan error {
+				done := make(chan error, 1)
+				go func() { done <- r.Run(ctx) }()
+				return done
+			})
+		})
+	}
+	returned := func(t *testing.T, done <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(limit):
+			t.Fatalf("Run did not return within %v", limit)
+			return nil
+		}
+	}
+	// live starts br and returns once it delivers what it publishes.
+	live := func(t *testing.T, br realtime.Broker, done <-chan error, f *fails) {
+		t.Helper()
+		k := newSink()
+		br.Subscribe(name, realtime.Subscriber{Deliver: deliver(k), Fail: fail(f)})
+		deadline := time.Now().Add(limit)
+		for {
+			if r, ok := br.(bites.Readier); !ok || r.Ready() {
+				if err := br.Publish(ctx, name, []byte(json("live"))); err == nil {
+					break
+				}
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("Run returned %v before the Broker was ready", err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the Broker was not ready within %v of Run", limit)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		awaitCount(t, k, 1)
+	}
+	lifecycle("when the context of Run ends, Run returns nil and the Broker is closed", func(t *testing.T, br realtime.Broker, run func(context.Context) <-chan error) {
+		rctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := run(rctx)
+		f := newFails()
+		live(t, br, done, f)
+		cancel()
+		if err := returned(t, done); err != nil {
+			t.Errorf("Run returned %v when its context ended, want nil", err)
+		}
+		failedOnce(t, f, "a subscription open when Run ended")
+		refused(t, br)
+	})
+	lifecycle("a Close ends Run, which returns nil", func(t *testing.T, br realtime.Broker, run func(context.Context) <-chan error) {
+		done := run(ctx)
+		f := newFails()
+		live(t, br, done, f)
+		if err := br.(io.Closer).Close(); err != nil {
+			t.Fatalf("Close returned %v", err)
+		}
+		if err := returned(t, done); err != nil {
+			t.Errorf("Run returned %v after Close, want nil", err)
+		}
+		failedOnce(t, f, "a subscription open at Close")
+	})
+	lifecycle("a Run after Close returns ErrBrokerClosed", func(t *testing.T, br realtime.Broker, run func(context.Context) <-chan error) {
+		if err := br.(io.Closer).Close(); err != nil {
+			t.Fatalf("Close returned %v", err)
+		}
+		if err := returned(t, run(ctx)); !errors.Is(err, realtime.ErrBrokerClosed) {
+			t.Fatalf("Run after Close returned %v, want an error that wraps realtime.ErrBrokerClosed", err)
 		}
 	})
 	if s.MaxPayload > 0 {

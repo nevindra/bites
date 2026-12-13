@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,6 +135,7 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 		"a bad url":      {notify.Options{URL: bites.NewSecret("postgres://ana:hunter2@h:port/d")}, "URL is not a Postgres connection string: give postgres://user:password@host:5432/database"},
 		"url and config": {notify.Options{URL: bites.NewSecret("postgres://h/d"), Config: mustConfig(t, "postgres://h/e")}, "URL and Config are both given: give one"},
 		"long channel":   {notify.Options{URL: bites.NewSecret("postgres://h/d"), Channel: strings.Repeat("c", 64)}, "is not a Postgres identifier: give at most 63 bytes"},
+		"channel bytes":  {notify.Options{URL: bites.NewSecret("postgres://h/d"), Channel: "bad\xffname"}, "is not a Postgres identifier: give at most 63 bytes of valid UTF-8"},
 		"backoff":        {notify.Options{URL: bites.NewSecret("postgres://h/d"), MinBackoff: time.Second, MaxBackoff: time.Millisecond}, "MaxBackoff 1ms is below MinBackoff 1s"},
 		"negative":       {notify.Options{URL: bites.NewSecret("postgres://h/d"), KeepAlive: -1}, "a duration is negative"},
 	} {
@@ -470,6 +474,9 @@ func TestTheBrokerKeepsTheContractOfEveryBroker(t *testing.T) {
 		Name:       name,
 		Refused:    []string{"", "a\nb", strings.Repeat("n", 256), "bad\xffname"},
 		MaxPayload: notify.MaxNotification - len(name) - 1,
+		Unstarted: func(t *testing.T) realtime.Broker {
+			return notify.New(notify.Options{URL: bites.NewSecret(url), Channel: channelName(t), Log: slog.New(slog.DiscardHandler)})
+		},
 	})
 }
 
@@ -638,3 +645,162 @@ type pgjobsNotifier interface {
 }
 
 var _ pgjobsNotifier = (*notify.Broker)(nil)
+
+func TestASubscribeOfANameAcceptsRefusesFailsAtOnceAndRegistersNothing(t *testing.T) {
+	b := notify.New(notify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none"), Log: slog.New(slog.DiscardHandler)})
+	defer b.Close()
+	for name, want := range map[string]string{"": "the name is empty", "a\nb": "newline", strings.Repeat("n", 256): "over 255"} {
+		var got []error
+		b.Subscribe(name, realtime.Subscriber{Fail: func(err error) { got = append(got, err) }})()
+		if len(got) != 1 || !strings.Contains(got[0].Error(), want) {
+			t.Errorf("Subscribe(%.20q) called Fail with %v, want one error that says %q", name, got, want)
+		}
+	}
+}
+
+// execFunc is the Pool of a test that decides what a statement does.
+type execFunc func() error
+
+func (f execFunc) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, f()
+}
+
+func TestAPublishThatLosesItsPoolToACloseIsErrClosedAndNotABrokerThatIsDown(t *testing.T) {
+	var b *notify.Broker
+	b = notify.New(notify.Options{
+		URL:  bites.NewSecret("postgres://nobody@127.0.0.1:1/none"),
+		Pool: execFunc(func() error { b.Close(); return errors.New("closed pool") }),
+	})
+	err := b.Publish(context.Background(), "a", []byte("x"))
+	if !errors.Is(err, notify.ErrClosed) || errors.Is(err, realtime.ErrBrokerDown) {
+		t.Fatalf("Publish returned %v, want ErrClosed and not ErrBrokerDown", err)
+	}
+}
+
+func TestACloseThatRacesRunLeavesNoDialAfterItReturned(t *testing.T) {
+	for i := range 500 {
+		var closed atomic.Bool
+		var late atomic.Int32
+		cfg, err := pgx.ParseConfig("postgres://nobody@127.0.0.1:1/none?sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			if closed.Load() {
+				late.Add(1)
+			}
+			return nil, errors.New("no server in this test")
+		}
+		b := notify.New(notify.Options{Config: cfg, Log: slog.New(slog.DiscardHandler)})
+		ran := make(chan error, 1)
+		go func() { ran <- b.Run(context.Background()) }()
+		if i%2 == 0 {
+			runtime.Gosched()
+		}
+		b.Close()
+		closed.Store(true)
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not return after Close")
+		}
+		if n := late.Load(); n > 0 {
+			t.Fatalf("run %d: the Broker dialed %d times after Close had returned", i, n)
+		}
+	}
+}
+
+// cutter forwards to the test Postgres and, while cutting is on, closes a connection as soon as the
+// server has confirmed its LISTEN: the shape of a proxy that does not keep a session.
+type cutter struct {
+	ln      net.Listener
+	cutting atomic.Bool
+	mu      sync.Mutex
+	conns   []net.Conn
+}
+
+func newCutter(t *testing.T) (*cutter, string) {
+	t.Helper()
+	u, err := url.Parse(pgURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, target := &cutter{ln: ln}, u.Host
+	t.Cleanup(func() { ln.Close(); c.cut() })
+	go func() {
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", target)
+			if err != nil {
+				in.Close()
+				continue
+			}
+			c.mu.Lock()
+			c.conns = append(c.conns, in, out)
+			c.mu.Unlock()
+			go func() { io.Copy(out, in); out.Close(); in.Close() }()
+			go func() {
+				buf := make([]byte, 32<<10)
+				for {
+					n, err := out.Read(buf)
+					if n > 0 {
+						in.Write(buf[:n])
+						if c.cutting.Load() && bytes.Contains(buf[:n], []byte("LISTEN\x00")) {
+							break
+						}
+					}
+					if err != nil {
+						break
+					}
+				}
+				out.Close()
+				in.Close()
+			}()
+		}
+	}()
+	u.Host = ln.Addr().String()
+	q := u.Query()
+	q.Set("sslmode", "disable")
+	u.RawQuery = q.Encode()
+	return c, u.String()
+}
+
+func (c *cutter) cut() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, conn := range c.conns {
+		conn.Close()
+	}
+	c.conns = nil
+}
+
+func TestAConnectionThatDiesAsSoonAsItListensIsRetriedWithAGrowingPauseThatStartsOverOnceOneHolds(t *testing.T) {
+	proxy, url := newCutter(t)
+	proxy.cutting.Store(true)
+	logs := &logBuf{}
+	b := notify.New(notify.Options{URL: bites.NewSecret(url), Channel: channelName(t), Log: logs.logger(), MinBackoff: 20 * time.Millisecond, MaxBackoff: time.Second})
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+	time.Sleep(1500 * time.Millisecond)
+	// 20, 40, 80, 160, 320 and 640 ms are 1.26 s; a pause that starts over each time listens dozens of
+	// times. The attempts are counted from the log, since pgx dials once more to cancel on a broken one.
+	if n := strings.Count(logs.String(), "pg/notify: listening"); n < 3 || n > 10 {
+		t.Fatalf("listened %d times in 1.5s: a connection that does not hold must be retried with a growing pause", n)
+	}
+	proxy.cutting.Store(false)
+	waitFor(t, "a connection that holds", b.Ready)
+	time.Sleep(1200 * time.Millisecond) // longer than MaxBackoff
+	before := len(logs.String())
+	proxy.cut()
+	waitFor(t, "the next retry", func() bool { return strings.Contains(logs.String()[before:], "retry_in=") })
+	if line := logs.String()[before:]; !strings.Contains(line, "retry_in=2") {
+		t.Fatalf("after a connection that held for MaxBackoff the pause did not start over at MinBackoff: %s", line)
+	}
+}

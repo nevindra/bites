@@ -46,8 +46,9 @@ const MaxNotification = 7999
 // maxName is the longest Topic name carried, so a name cannot take the notification's room.
 const maxName = 255
 
-// ErrClosed is returned by Publish after Close, and is what the Fail of a subscription receives
-// when Close ends it. It wraps realtime.ErrBrokerClosed, so errors.Is finds either.
+// ErrClosed is returned by Publish after Close, or after Run ended, and is what the Fail of a
+// subscription receives when the Broker ends under it. It wraps realtime.ErrBrokerClosed, so
+// errors.Is finds either.
 var ErrClosed = fmt.Errorf("pg/notify: the Broker is closed: %w", realtime.ErrBrokerClosed)
 
 // Options are the settings of New.
@@ -73,8 +74,10 @@ type Options struct {
 	// Log receives each lost connection and each retry. Nil means slog.Default().
 	Log *slog.Logger
 	// MinBackoff and MaxBackoff bound the pause before a reconnect: it starts at MinBackoff,
-	// doubles with each failed attempt up to MaxBackoff, and has 20% of jitter so instances
-	// that lost the database together do not return together. Zero means 100ms and 10s.
+	// doubles with each attempt up to MaxBackoff, and has 20% of jitter so instances
+	// that lost the database together do not return together. It starts over at MinBackoff
+	// only once a connection has listened for MaxBackoff, so one that drops as soon as it
+	// listens is not retried ten times a second. Zero means 100ms and 10s.
 	MinBackoff, MaxBackoff time.Duration
 	// PublishTimeout bounds one Publish, the wait for the pool and the round trip. Zero means 5s.
 	PublishTimeout time.Duration
@@ -112,8 +115,8 @@ type subscriber struct {
 }
 
 // New returns a Broker; it connects nothing until Run. It panics, naming the line that called it,
-// when URL is empty or does not parse, Channel is over 63 bytes or holds a NUL, or a duration is
-// negative.
+// when URL is empty or does not parse, Channel is over 63 bytes, is not valid UTF-8 or holds a
+// NUL, or a duration is negative.
 func New(o Options) *Broker {
 	_, file, line, _ := runtime.Caller(1)
 	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
@@ -146,8 +149,8 @@ func New(o Options) *Broker {
 	if o.Channel == "" {
 		o.Channel = "bites"
 	}
-	if len(o.Channel) > 63 || bytes.IndexByte([]byte(o.Channel), 0) >= 0 {
-		fail("Channel %q is not a Postgres identifier: give at most 63 bytes and no NUL", o.Channel)
+	if len(o.Channel) > 63 || !utf8.ValidString(o.Channel) || bytes.IndexByte([]byte(o.Channel), 0) >= 0 {
+		fail("Channel %q is not a Postgres identifier: give at most 63 bytes of valid UTF-8 and no NUL", o.Channel)
 	}
 	if o.MinBackoff < 0 || o.MaxBackoff < 0 || o.PublishTimeout < 0 || o.KeepAlive < 0 {
 		fail("a duration is negative: give a positive time, or zero for the default")
@@ -204,14 +207,18 @@ func (b *Broker) Accepts(name string) error {
 // most MaxNotification bytes: a larger one is a *realtime.PayloadError whose Limit is what the name
 // leaves the payload (MaxNotification less the name and the newline), and nothing is sent. It
 // returns when Postgres has accepted the notification; delivery follows when the listeners read it. Notifications of one publisher that wait for each Publish arrive in order.
+// Once the Broker is closed it returns ErrClosed, whatever the payload.
 func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error {
 	if err := b.Accepts(name); err != nil {
 		return fmt.Errorf("pg/notify: %w", err)
 	}
+	if b.isClosed() {
+		return ErrClosed
+	}
 	if n := len(name) + 1 + len(payload); n > MaxNotification {
 		return &realtime.PayloadError{Name: name, Size: len(payload), Limit: MaxNotification - len(name) - 1}
 	}
-	if err := b.check(name, payload); err != nil {
+	if err := checkText(name, payload); err != nil {
 		return err
 	}
 	parent := ctx
@@ -219,6 +226,9 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 	defer cancel()
 	if _, err := b.pool.Exec(ctx, "SELECT pg_notify($1, $2)", b.opt.Channel, name+"\n"+string(payload)); err != nil {
 		if unreachable(parent, err) {
+			if b.isClosed() { // Close closed the pool under this Publish
+				return fmt.Errorf("pg/notify: NOTIFY %q: %w: %w", name, ErrClosed, err)
+			}
 			return fmt.Errorf("pg/notify: NOTIFY %q: %w: %w", name, realtime.ErrBrokerDown, err)
 		}
 		return fmt.Errorf("pg/notify: NOTIFY %q: %w", name, err)
@@ -234,18 +244,18 @@ func unreachable(caller context.Context, err error) bool {
 	return !errors.As(err, &pg) && caller.Err() == nil
 }
 
-// check refuses a notification Postgres cannot carry and a Broker that is closed.
-func (b *Broker) check(name string, payload []byte) error {
+// checkText refuses a payload Postgres cannot carry.
+func checkText(name string, payload []byte) error {
 	if !utf8.Valid(payload) || bytes.IndexByte(payload, 0) >= 0 {
 		return fmt.Errorf("pg/notify: the payload for %q is not text Postgres can carry (invalid UTF-8 or a NUL): send JSON", name)
 	}
-	b.mu.RLock()
-	closed := b.closed
-	b.mu.RUnlock()
-	if closed {
-		return ErrClosed
-	}
 	return nil
+}
+
+func (b *Broker) isClosed() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.closed
 }
 
 // Execer is what PublishTx sends its notification through: the Exec of a pgx connection. A pgx.Tx,
@@ -272,10 +282,13 @@ func (b *Broker) PublishTx(ctx context.Context, tx Execer, name string, payload 
 	if err := b.Accepts(name); err != nil {
 		return fmt.Errorf("pg/notify: %w", err)
 	}
+	if b.isClosed() {
+		return ErrClosed
+	}
 	if n := len(name) + 1 + len(payload); n > MaxNotification {
 		return &realtime.PayloadError{Name: name, Size: len(payload), Limit: MaxNotification - len(name) - 1}
 	}
-	if err := b.check(name, payload); err != nil {
+	if err := checkText(name, payload); err != nil {
 		return err
 	}
 	if tx == nil {
@@ -290,10 +303,20 @@ func (b *Broker) PublishTx(ctx context.Context, tx Execer, name string, payload 
 // Subscribe registers sub for name. Nothing is sent to Postgres: the one LISTEN connection
 // already carries every name and the Broker keeps the ones with a subscriber. A subscription
 // made while the connection is down, or that the connection was lost under, is told by sub.Gap
-// once the connection is back and listening. A Broker that is closed, or closed under a
-// subscription, ends it with sub.Fail(ErrClosed), which wraps realtime.ErrBrokerClosed: a lost
-// connection is never a failure, since Run opens it again until Close.
+// once the connection is back and listening. A name Accepts refuses delivers nothing, is logged
+// at Error and ends the subscription with sub.Fail, since a Topic never asks for one. A Broker
+// that is closed, or whose Run ended, ends it with sub.Fail(ErrClosed), which wraps
+// realtime.ErrBrokerClosed: a lost connection is never a failure, since Run opens it again until
+// it ends. Deliveries and gaps run on Run's goroutine, so neither may call Close, which waits for
+// Run to return.
 func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
+	if err := b.Accepts(name); err != nil {
+		b.opt.Log.Error("pg/notify: Subscribe for a name Accepts refuses, which delivers nothing; call Accepts first, as realtime.Topics does", "name", name, "err", err)
+		if sub.Fail != nil {
+			sub.Fail(fmt.Errorf("pg/notify: the name %q is not carried: %w", name, err))
+		}
+		return func() {}
+	}
 	s := &subscriber{deliver: sub.Deliver, gap: sub.Gap, fail: sub.Fail}
 	if s.deliver == nil {
 		s.deliver = func([]byte) {}
@@ -336,13 +359,18 @@ func (b *Broker) Ready() bool {
 // Run keeps the LISTEN connection until ctx is done or Close is called, and then returns nil. A
 // connection that cannot be made or that drops is retried after a pause that grows from MinBackoff
 // to MaxBackoff, each failure logged at Warn with the error and the pause, and each success at
-// Info. It returns an error only when called twice. It is the Broker's Run facet: app.Manage runs
-// it on its own goroutine for the life of the app, so an application does not call it.
+// Info. It returns an error only when called twice, and ErrClosed when Close came first, without
+// connecting. When it returns, the Broker is closed: every subscription's Fail is called with
+// ErrClosed, and Publish returns ErrClosed. It is the Broker's Run facet: app.Manage runs it on
+// its own goroutine for the life of the app, so an application does not call it.
 func (b *Broker) Run(ctx context.Context) error {
 	if !b.running.CompareAndSwap(false, true) {
 		return errors.New("pg/notify: Run is already running, or has run: one Broker has one LISTEN loop")
 	}
 	defer close(b.done)
+	if b.isClosed() {
+		return ErrClosed
+	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	go func() {
@@ -352,14 +380,15 @@ func (b *Broker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}()
+	defer b.shutdown()
 	pause := b.opt.MinBackoff
 	for ctx.Err() == nil {
-		heard, err := b.listen(ctx)
+		since, err := b.listen(ctx)
 		b.setListening(false)
 		if ctx.Err() != nil {
 			return nil
 		}
-		if heard {
+		if !since.IsZero() && time.Since(since) >= b.opt.MaxBackoff {
 			pause = b.opt.MinBackoff
 		}
 		wait := pause + time.Duration(rand.Int64N(int64(pause)/5+1))
@@ -372,6 +401,28 @@ func (b *Broker) Run(ctx context.Context) error {
 		pause = min(pause*2, b.opt.MaxBackoff)
 	}
 	return nil
+}
+
+// shutdown closes the Broker: Publish and Subscribe are refused from now on, Ready is false and
+// every subscription's Fail is called, once. Run calls it as it returns, on the goroutine that
+// delivers, so no Deliver or Gap runs while or after a Fail does.
+func (b *Broker) shutdown() {
+	b.mu.Lock()
+	b.closed = true
+	b.listening = false
+	var failed []func(error)
+	for _, set := range b.subs {
+		for s := range set {
+			if s.fail != nil {
+				failed = append(failed, s.fail)
+			}
+		}
+	}
+	b.subs = map[string]map[*subscriber]struct{}{}
+	b.mu.Unlock()
+	for _, f := range failed {
+		f(ErrClosed)
+	}
 }
 
 func (b *Broker) setListening(up bool) {
@@ -402,16 +453,18 @@ func (b *Broker) setListening(up bool) {
 	}
 }
 
-// listen holds one connection until it fails; heard says it was listening at some point.
-func (b *Broker) listen(ctx context.Context) (heard bool, err error) {
+// listen holds one connection until it fails; since is when it began to listen, zero if it never
+// did.
+func (b *Broker) listen(ctx context.Context) (since time.Time, err error) {
 	conn, err := pgx.ConnectConfig(ctx, b.opt.Config.Copy())
 	if err != nil {
-		return false, err
+		return since, err
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
 	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{b.opt.Channel}.Sanitize()); err != nil {
-		return false, err
+		return since, err
 	}
+	since = time.Now()
 	b.setListening(true)
 	b.opt.Log.Info("pg/notify: listening", "channel", b.opt.Channel, "database", b.opt.Config.Database, "host", b.opt.Config.Host)
 	for {
@@ -422,7 +475,7 @@ func (b *Broker) listen(ctx context.Context) (heard bool, err error) {
 		case err == nil:
 			b.dispatch(n.Payload)
 		case ctx.Err() != nil:
-			return true, ctx.Err()
+			return since, ctx.Err()
 		case errors.Is(err, context.DeadlineExceeded):
 			// Idle for KeepAlive: a query tells a live connection from one that was dropped
 			// without a reset.
@@ -430,10 +483,10 @@ func (b *Broker) listen(ctx context.Context) (heard bool, err error) {
 			_, err := conn.Exec(pctx, "SELECT 1")
 			cancel()
 			if err != nil {
-				return true, fmt.Errorf("the keep-alive query failed: %w", err)
+				return since, fmt.Errorf("the keep-alive query failed: %w", err)
 			}
 		default:
-			return true, err
+			return since, err
 		}
 	}
 }
@@ -469,28 +522,19 @@ func splitNotification(p string) (name, data string, ok bool) {
 
 // Close stops Run, waits for it to return, ends every subscription's delivery (each one's Fail is
 // called with ErrClosed) and closes the pool if the Broker opened it. Publish returns ErrClosed
-// afterwards. It is safe to call more than once.
+// afterwards, and a Run that has not started returns ErrClosed without connecting. It is safe to
+// call more than once. A Deliver or a Gap must not call it.
 func (b *Broker) Close() error {
 	b.closeOnce.Do(func() {
+		// closed is set before running is read, so a Run this does not wait for sees it.
 		b.mu.Lock()
 		b.closed = true
-		var failed []func(error)
-		for _, set := range b.subs {
-			for s := range set {
-				if s.fail != nil {
-					failed = append(failed, s.fail)
-				}
-			}
-		}
-		b.subs = map[string]map[*subscriber]struct{}{}
 		b.mu.Unlock()
 		b.cancel()
 		if b.running.Load() {
 			<-b.done
 		}
-		for _, f := range failed {
-			f(ErrClosed)
-		}
+		b.shutdown() // the subscriptions of a Broker that no Run ended
 		if b.ownPool != nil {
 			b.ownPool.Close()
 		}

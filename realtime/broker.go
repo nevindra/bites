@@ -87,7 +87,8 @@ type Broker interface {
 // Subscriber is what Broker.Subscribe is given: the functions a Broker calls for one subscription.
 // A Topics sets all three. A program that calls Subscribe itself (a Broker's own test, a module)
 // may leave Gap and Fail nil, which means the Broker ignores that event for this subscription (a
-// Broker may still log it). The zero value delivers nothing.
+// Broker may still log it). The zero value delivers nothing. None of the three may call the
+// Broker's Close, which waits for them.
 type Subscriber struct {
 	// Deliver is called with every payload published to the name, one call at a time for one
 	// subscription, in the Broker's order. Each payload is Deliver's to keep: the Broker gives
@@ -95,14 +96,16 @@ type Subscriber struct {
 	// subscription that hears nothing.
 	Deliver func(payload []byte)
 	// Gap is called when the Broker may have lost payloads for this subscription (a connection
-	// that dropped and came back), once it is delivering again. It may be called from any
-	// goroutine and must not block. Nil means the event is ignored.
+	// that dropped and came back), once it is delivering again and, for a connection that came back,
+	// before the first payload of the new one. It may be called from any goroutine and must not
+	// block. Nil means the event is ignored.
 	Gap func()
 	// Fail is called at most once, from any goroutine (the one of Subscribe included, when the
 	// Broker is already closed), when the Broker can no longer deliver this subscription and will
 	// not by itself: Close was called, the credential was revoked, the server removed the
-	// subscription for good. After it the subscription delivers nothing more, and the Broker
-	// does not resubscribe it. The error says why, and wraps ErrBrokerClosed when the Broker was
+	// subscription for good. No Deliver of the subscription is running when it is called, and none
+	// starts after: the subscription delivers nothing more, and the Broker does not resubscribe
+	// it. The error says why, and wraps ErrBrokerClosed when the Broker was
 	// closed. It must not block. A Topics answers it by logging the error at Error, closing the
 	// Sockets of the key with bites.CloseInternalError (1011) and ending its event readers; the
 	// next Socket or reader to join subscribes again. Nil means the failure is ignored and the
@@ -125,8 +128,10 @@ type BrokerReadiness interface {
 // a connection to keep has Run(ctx) error, which connects and runs until ctx ends, Ready() bool,
 // true while the connection is live, and Close() error, and the application gives it to
 // app.Manage, which starts it before the app listens, feeds /readyz with its Ready, and stops it
-// after the drain. There is no Run to start with a go statement and no state callback to wire
-// into the app's readiness:
+// after the drain. When Run returns, for any reason, the Broker is closed: every subscription has
+// had its Fail and Publish returns an error that wraps ErrBrokerClosed. A Run that starts after
+// Close returns such an error and connects nothing. There is no Run to start with a go statement
+// and no state callback to wire into the app's readiness:
 //
 //	broker := notify.New(notify.Options{URL: dsn})
 //	rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Line]{})

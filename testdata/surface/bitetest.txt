@@ -9,6 +9,7 @@ field BrokerSuite.MaxPayload int
 field BrokerSuite.Name string
 field BrokerSuite.New func(t *testing.T) (a, b realtime.Broker)
 field BrokerSuite.Refused []string
+field BrokerSuite.Unstarted func(t *testing.T) realtime.Broker
 field BrokerSuite.Wait time.Duration
 field Cookie.Domain string
 field Cookie.Expires time.Time
