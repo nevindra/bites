@@ -332,6 +332,7 @@ func (h *Orders) List(ctx context.Context, in struct {
 The answer is `{"items": [...], "next": "..."}`. The client sends `next` back as `?after=`. The last page has no `next`.
 
 - Write the SQL without `ORDER BY` or `LIMIT`.
+- Order by `NOT NULL` columns. The start refuses a column the table allows to be `NULL`, unless the SQL holds `column IS NOT NULL`.
 - Give it an index that ends with the order's columns, `(user_id, created_at, id)`, and every page costs what the first does.
 - `pg.FeedQuery` holds the paging parameters and their rules as tags: `limit` is 1 to 100 and **50** when absent, and `after` is a cursor. Anything else is a 400 naming `query.limit` or `query.after`, with the bounds in the API document.
 - Pass the struct the request decoded. A `pg.FeedQuery{}` built by hand has no limit, and `Fetch` refuses it.

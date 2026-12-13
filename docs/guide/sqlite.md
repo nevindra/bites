@@ -78,6 +78,7 @@ Placeholders are `$1`, `$2`, as in `pg`. SQLite's other spellings (`?`, `:name`,
 | | `pg` | `sqlite` |
 |---|---|---|
 | row lock | `FOR UPDATE` inside `pg.WithTx` | refused: `sqlite.WithTx` holds the database's write lock from its start |
+| `ORDER BY` or `LIMIT` in a Feed or a Page | not checked: leave them out | refused when declared |
 | isolation | `TxOptions.Isolation` | none: every transaction is serializable |
 | keys of a `NewKeyed` | `WHERE order_id = ANY($1)` | `WHERE order_id IN (SELECT value FROM json_each($1))` |
 | time | `timestamptz`, microseconds | `TEXT`, UTC, milliseconds |

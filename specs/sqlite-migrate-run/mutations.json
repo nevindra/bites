@@ -40,5 +40,19 @@
         "replace": "\tq.Set(\"_txlock\", \"deferred\")\n"
       }
     ]
+  },
+  {
+    "plant": "ChecksVersions",
+    "test": {
+      "dir": "specs/sqlite-migrate-run",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug/SqliteMigrateRun.cfg/ChecksVersions"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/migrate.go",
+        "find": "\tif err != nil || at < s.Version() {\n",
+        "replace": "\tif err != nil || false && at < s.Version() {\n"
+      }
+    ]
   }
 ]

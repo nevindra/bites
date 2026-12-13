@@ -259,3 +259,53 @@ func TestThePoolSizeIsTwiceTheCPUs(t *testing.T) {
 	}
 	t.Logf("GOMAXPROCS %d, NumCPU %d: %s", runtime.GOMAXPROCS(0), runtime.NumCPU(), strings.Join(lines, "; "))
 }
+
+func TestMigrateOfAnUpToDateDatabaseDoesNotWaitForAWriter(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	if err := WithTx(ctx, db, TxOptions{}, func(Tx) error {
+		c, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return db.Migrate(c, schema)
+	}); err != nil {
+		t.Fatalf("Migrate beside a writer = %v; want nil, since every version is recorded", err)
+	}
+}
+
+func TestOfTwoPoolsOfOneDatabaseCheckedAtOnceOnlyOnePasses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "twin.db")
+	for range 5 {
+		a, b := Open(path, Options{}), Open(path, Options{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for _, p := range []*Pool{a, b} { // open the file one after the other, so neither finds it locked
+			if _, err := p.ExecContext(ctx, `PRAGMA user_version`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		withOnly(t, nil, func() {
+			// Declarations to prepare, so that one Check is still checking when the other asks.
+			for i := range 50 {
+				NewQuery[int64](fmt.Sprintf(`SELECT %d AS twin_check`, i))
+			}
+			for i, p := range []*Pool{a, b} {
+				wg.Add(1)
+				go func() { defer wg.Done(); errs[i] = p.Check(ctx) }()
+			}
+			wg.Wait()
+		})
+		a.Close()
+		b.Close()
+		passed := 0
+		for _, err := range errs {
+			if err == nil {
+				passed++
+			} else if !strings.Contains(err.Error(), "two pools are open") {
+				t.Fatalf("Check = %v", err)
+			}
+		}
+		if passed > 1 {
+			t.Fatal("both pools of one database passed Check")
+		}
+	}
+}

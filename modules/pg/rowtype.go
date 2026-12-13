@@ -57,6 +57,7 @@ var (
 	scannerType = reflect.TypeFor[sql.Scanner]()
 	timeType    = reflect.TypeFor[time.Time]()
 	typeMap     = pgtype.NewMap()
+	optPkg      = reflect.TypeFor[bites.Opt[int]]().PkgPath()
 )
 
 // isValue reports whether a struct type is read as one column, not as a row: time.Time, a type pgx
@@ -73,9 +74,9 @@ func isValue(t reflect.Type) bool {
 }
 
 // isOpt reports whether t is an instance of bites.Opt. Opt is an alias of a type in the core's
-// internal package, so it is known by its methods and its name.
+// internal package, so it is known by its package, its name and its methods.
 func isOpt(t reflect.Type) bool {
-	if t.Kind() != reflect.Struct || !strings.HasPrefix(t.Name(), "Opt[") {
+	if t.Kind() != reflect.Struct || t.PkgPath() != optPkg || !strings.HasPrefix(t.Name(), "Opt[") {
 		return false
 	}
 	_, get := t.MethodByName("Get")
@@ -94,6 +95,9 @@ func buildRowType(t reflect.Type) (*rowType, error) {
 	rt := &rowType{t: t, byCol: map[string]int{}}
 	if isValue(t) {
 		rt.scalar = true
+		if isOpt(t) {
+			return nil, fmt.Errorf("%s is one optional value: a query of one column that may be NULL reads it into a struct with one bites.Opt field, or selects coalesce(...)", t)
+		}
 		return rt, nil
 	}
 	if err := rt.addFields(t, nil); err != nil {

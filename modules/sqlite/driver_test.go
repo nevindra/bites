@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"database/sql"
+	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -132,5 +134,53 @@ func TestADescribeThroughAConnectionAnswersTheColumnsOfAStatementWithoutRunningI
 	_, problem, _ = describe(ctx, c, `SELECT nope FROM users`)
 	if !strings.Contains(problem, "no such column: nope") || strings.Contains(problem, "(1)") {
 		t.Fatalf("problem = %q; want SQLite's words alone", problem)
+	}
+}
+
+type ownOpt[T any] struct {
+	Value T
+	Valid bool
+}
+
+type Opt[T any] struct{ ownOpt[T] }
+
+func (o Opt[T]) Get() (T, bool) { return o.Value, o.Valid }
+func (o Opt[T]) IsSet() bool    { return o.Valid }
+func (o *Opt[T]) Set(v T)       { o.Value, o.Valid = v, true }
+
+func TestOnlyBitesOptIsReadAsAnOptionalColumn(t *testing.T) {
+	if isOpt(reflect.TypeFor[Opt[int]]()) || !isOpt(reflect.TypeFor[bites.Opt[int]]()) {
+		t.Fatal("a type of the application named Opt is read as bites.Opt, or bites.Opt is not")
+	}
+}
+
+func TestAPointerIsBoundAsItsValueAndANilPointerAsNull(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	at := time.Date(2026, 1, 2, 3, 4, 5, 678_900_000, time.FixedZone("wib", 7*3600))
+	var stored string
+	if err := db.QueryRowContext(ctx, `SELECT $1`, &at).Scan(&stored); err != nil || stored != "2026-01-01T20:04:05.678Z" {
+		t.Errorf("*time.Time is bound as %q, %v; want the stored form of a time", stored, err)
+	}
+	for _, nilPointer := range []any{(*time.Time)(nil), (*bites.Date)(nil), (*int)(nil)} {
+		var null bool
+		if err := db.QueryRowContext(ctx, `SELECT $1 IS NULL`, nilPointer).Scan(&null); err != nil || !null {
+			t.Errorf("%T(nil): %v, %v; want NULL", nilPointer, null, err)
+		}
+	}
+}
+
+func TestADuplicateRowidIsAUniqueViolation(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bare (x INTEGER) STRICT; INSERT INTO bare (rowid, x) VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	var insert *Statement
+	withOnly(t, nil, func() { insert = NewStatement(`INSERT INTO bare (rowid, x) VALUES ($1, 2)`) })
+	_, err := insert.Exec(ctx, db, 1)
+	var ce *ConstraintError
+	if !errors.As(err, &ce) || ce.Kind != KindUnique || !strings.Contains(err.Error(), "bare") {
+		t.Fatalf("err = %v; want a unique violation, a 409", err)
 	}
 }

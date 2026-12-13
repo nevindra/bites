@@ -111,6 +111,9 @@ const (
 	lockTimeout = "3s"
 	// lockAttempts is how many times a version is tried when its statement hits lockTimeout.
 	lockAttempts = 5
+	// recordTimeout bounds the record of a version that ran outside a transaction, which is written
+	// even when the caller's context has ended: the statement is done and only the row says so.
+	recordTimeout = 10 * time.Second
 )
 
 // lockKey is the advisory lock every Run takes, whatever its Sets: migrations of one database are
@@ -159,8 +162,9 @@ const (
 //
 // A file whose first line is NoTransaction runs outside a transaction, alone on one connection
 // under a session advisory lock; it needs db to be a *pgx.Conn or to have the Acquire method of a
-// *pgxpool.Pool, and Run refuses it for any other DB. Before it runs, an invalid index left by a
-// build that failed, whose name the file's SQL holds, is dropped.
+// *pgxpool.Pool, and Run refuses it for any other DB. Before a CREATE INDEX CONCURRENTLY runs, an
+// invalid index left by a build of it that failed, of the name and on the table the statement
+// gives, is dropped.
 func Run(ctx context.Context, db DB, sets ...migrate.Set) error {
 	seen := map[string]bool{}
 	for _, s := range sets {
@@ -379,7 +383,9 @@ func outsideTransaction(ctx context.Context, db DB, s migrate.Set, m migrate.Mig
 	if _, err := c.Exec(ctx, m.SQL); err != nil {
 		return fmt.Errorf("pg/migrate: set %q version %d failed outside a transaction, so nothing of it was rolled back and an index it left half built is dropped when it runs again: %w", s.Name, m.Version, err)
 	}
-	if _, err := c.Exec(ctx, qRecord, s.Name, m.Version, m.Checksum()); err != nil {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
+	if _, err := c.Exec(rctx, qRecord, s.Name, m.Version, m.Checksum()); err != nil {
 		return fmt.Errorf("pg/migrate: set %q version %d: recording it: %w", s.Name, m.Version, err)
 	}
 	bites.Logger(ctx).Info("pg/migrate: applied", "set", s.Name, "version", m.Version, "transaction", false)
@@ -389,9 +395,9 @@ func outsideTransaction(ctx context.Context, db DB, s migrate.Set, m migrate.Mig
 const (
 	qSessionLock   = `SELECT pg_advisory_lock(hashtextextended($1, 0))`
 	qSessionUnlock = `SELECT pg_advisory_unlock(hashtextextended($1, 0))`
-	qInvalid       = `SELECT format('%I.%I', n.nspname, c.relname), c.relname
+	qInvalid       = `SELECT format('%I.%I', n.nspname, c.relname)
 		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE NOT i.indisvalid AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'`
+		WHERE NOT i.indisvalid AND i.indrelid = to_regclass($1::text) AND c.relname = $2::text::name`
 )
 
 // connOf is the one connection a version outside a transaction runs on, and what gives it back.
@@ -411,35 +417,25 @@ func connOf(ctx context.Context, db DB) (*pgx.Conn, func(), error) {
 	return nil, nil, fmt.Errorf("the DB given to Run is a %T, which is not one connection, and a session lock needs one: give Run a *pgx.Conn (pgx.Connect) or a *pgxpool.Pool, or let pg.Pool.Migrate run it", db)
 }
 
-// dropInvalidIndexes drops each invalid index whose name the SQL of the version holds: what a
-// CREATE INDEX CONCURRENTLY that failed leaves behind, which IF NOT EXISTS would take for the
-// index. An invalid index the SQL does not name is not touched, since it may be another build still
-// running.
+// dropInvalidIndexes drops what a CREATE INDEX CONCURRENTLY that failed leaves behind, which IF
+// NOT EXISTS would take for the index: the invalid index of the name the statement gives, on the
+// table it names, resolved on the search_path as the statement resolves it. No other index is
+// touched, since it may be another build still running.
 func dropInvalidIndexes(ctx context.Context, c *pgx.Conn, sql string) error {
-	rows, err := c.Query(ctx, qInvalid)
-	if err != nil {
+	name, table, ok := concurrentIndex(sql)
+	if !ok {
+		return nil
+	}
+	var index string
+	switch err := c.QueryRow(ctx, qInvalid, table, name).Scan(&index); {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil
+	case err != nil:
 		return fmt.Errorf("looking for an invalid index: %w", err)
 	}
-	var drop []string
-	for rows.Next() {
-		var qualified, name string
-		if err := rows.Scan(&qualified, &name); err != nil {
-			rows.Close()
-			return err
-		}
-		if strings.Contains(sql, name) {
-			drop = append(drop, qualified)
-		}
+	if _, err := c.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+index); err != nil {
+		return fmt.Errorf("dropping the invalid index %s left by a build that failed: %w", index, err)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, q := range drop {
-		if _, err := c.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+q); err != nil {
-			return fmt.Errorf("dropping the invalid index %s left by a build that failed: %w", q, err)
-		}
-		bites.Logger(ctx).Warn("pg/migrate: dropped an invalid index a failed build left, before it is built again", "index", q)
-	}
+	bites.Logger(ctx).Warn("pg/migrate: dropped an invalid index a failed build left, before it is built again", "index", index)
 	return nil
 }

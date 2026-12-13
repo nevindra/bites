@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -122,7 +123,45 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 	if s.table != nil {
 		problems = append(problems, checkTable(ctx, sub, tm, s.table, desc.ParamOIDs)...)
 	}
+	for _, c := range s.order {
+		for _, f := range fields {
+			if f.Name != c || f.TableOID == 0 {
+				continue // an expression or a compound query: its NULLs cannot be told
+			}
+			p, err := checkOrderColumn(ctx, sub, s.sql, c, f.TableOID, f.TableAttributeNumber)
+			if err != nil {
+				return nil, err
+			}
+			if p != "" {
+				problems = append(problems, p)
+			}
+		}
+	}
 	return problems, nil
+}
+
+// checkOrderColumn refuses a Feed's order column that its table allows to be NULL: the next page
+// starts where (columns) > (the last row's), which is not true of a row with a NULL, so such a row
+// is skipped with no word. A view and a foreign table say nothing of their columns, and a SQL that
+// holds "column IS NOT NULL" keeps the NULLs out itself.
+func checkOrderColumn(ctx context.Context, tx pgx.Tx, sql, column string, table uint32, att uint16) (string, error) {
+	var notNull bool
+	var kind, name, attname string
+	err := tx.QueryRow(ctx, `SELECT a.attnotnull OR t.typnotnull, c.relkind::text, c.oid::regclass::text, a.attname::text
+		FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_type t ON t.oid = a.atttypid
+		WHERE a.attrelid = $1 AND a.attnum = $2`, table, int16(att)).Scan(&notNull, &kind, &name, &attname)
+	if err != nil {
+		return "", fmt.Errorf("reading the order's column %q: %w", column, err)
+	}
+	if notNull || kind != "r" && kind != "p" || saysNotNull(sql, attname) || saysNotNull(sql, column) {
+		return "", nil
+	}
+	return fmt.Sprintf("the order's column %q is %s.%s, which may be NULL, and a row with NULL there is never paged past: make it NOT NULL in a migration (ALTER TABLE %s ALTER COLUMN %s SET NOT NULL), add %s IS NOT NULL to the WHERE, or order by a NOT NULL column", column, name, attname, name, attname, attname), nil
+}
+
+// saysNotNull reports whether sql holds "column IS NOT NULL", the column quoted or not.
+func saysNotNull(sql, column string) bool {
+	return regexp.MustCompile(`(?i)(^|[^a-z0-9_$])"?` + regexp.QuoteMeta(column) + `"?\s+is\s+not\s+null\b`).MatchString(sql)
 }
 
 // checkKeys holds the $1 of a Keyed to an array whose element is the keys' type, so Load's keys

@@ -221,3 +221,27 @@ func TestAWrongTypeIntoAStrictColumnIsAnErrorOfTheStatement(t *testing.T) {
 	_, err := setAge.Exec(ctx, db, "forty", u.ID)
 	mustContain(t, err, "table_test.go:", "cannot store TEXT value in INTEGER column users.age")
 }
+
+type manyDefaults struct {
+	ID                                                         int64
+	C00, C01, C02, C03, C04, C05, C06, C07, C08, C09           int64 `db:",default"`
+	C10, C11, C12, C13, C14, C15, C16, C17, C18, C19           int64 `db:",default"`
+	C20, C21, C22, C23, C24, C25, C26, C27, C28, C29           int64 `db:",default"`
+	C30, C31, C32, C33, C34, C35, C36, C37, C38, C39           int64 `db:",default"`
+	C40, C41, C42, C43, C44, C45, C46, C47, C48, C49           int64 `db:",default"`
+	C50, C51, C52, C53, C54, C55, C56, C57, C58, C59, C60, C61 int64 `db:",default"`
+}
+
+func TestTheSQLOfAnInsertIsNeverThatOfADeleteHoweverManyDefaultFieldsAreLeftOut(t *testing.T) {
+	var table *Table[manyDefaults]
+	withOnly(t, nil, func() { table = NewTable[manyDefaults]("many_defaults") })
+	del := table.deleteSQL()
+	// Fields 56, 58 and 59 left out: the verb and this mask were one number with the delete's.
+	ins := table.insertSQL(0x0d << 56)
+	if ins == del || !strings.HasPrefix(ins, "INSERT ") || !strings.HasPrefix(del, "DELETE ") {
+		t.Fatalf("insert = %q\ndelete = %q", ins, del)
+	}
+	if up := table.updateSQL(0x1c << 56); !strings.HasPrefix(up, "UPDATE ") {
+		t.Fatalf("update = %q", up)
+	}
+}

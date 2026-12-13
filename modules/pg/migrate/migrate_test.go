@@ -2,6 +2,7 @@ package migrate_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -358,4 +359,112 @@ func TestMigratorWithNoDBPanicsAtTheCallNamingWhatToGive(t *testing.T) {
 		}
 	}()
 	pgmigrate.Migrator(nil)
+}
+
+// invalidIndex leaves an invalid index behind, as a CREATE INDEX CONCURRENTLY that fails does.
+func (w *world) invalidIndex(table, name string) {
+	w.t.Helper()
+	if _, err := w.pool.Exec(ctx, `INSERT INTO `+table+` VALUES (1), (1)`); err != nil {
+		w.t.Fatal(err)
+	}
+	if _, err := w.pool.Exec(ctx, `CREATE UNIQUE INDEX CONCURRENTLY `+name+` ON `+table+` (n)`); err == nil {
+		w.t.Fatal("a unique index over two equal rows was built")
+	}
+}
+
+// indexState is "valid", "invalid" or "" for no index of the name in the schema.
+func (w *world) indexState(schema, name string) string {
+	w.t.Helper()
+	var valid bool
+	err := w.pool.QueryRow(ctx, `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, name).Scan(&valid)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ""
+	case err != nil:
+		w.t.Fatal(err)
+	case valid:
+		return "valid"
+	}
+	return "invalid"
+}
+
+func TestOnlyTheInvalidIndexThatTheStatementBuildsIsDropped(t *testing.T) {
+	// Not parallel: CREATE INDEX CONCURRENTLY waits for every open transaction, and a parallel
+	// test may hold one while it waits for the migration lock.
+	w := newWorld(t)
+	other := w.name + "_other"
+	if _, err := w.pool.Exec(ctx, `CREATE SCHEMA `+other+`; CREATE TABLE `+other+`.t (n int); CREATE TABLE `+w.name+`_a (n int); CREATE TABLE `+w.name+`_b (n int)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.pool.Exec(context.Background(), `DROP SCHEMA `+other+` CASCADE`) })
+	idx := w.name + "_a_n_idx"
+	w.invalidIndex(other+".t", idx)     // the same name, in another schema
+	w.invalidIndex(w.name+"_b", w.name) // a name that is part of the statement's text
+	w.invalidIndex(w.name+"_a", idx)    // the statement's own
+	if _, err := w.pool.Exec(ctx, `DELETE FROM `+w.name+`_a`); err != nil {
+		t.Fatal(err)
+	}
+	s := migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: pgmigrate.NoTransaction + "\nCREATE INDEX CONCURRENTLY IF NOT EXISTS " + idx + ` ON ` + w.name + `_a (n)`},
+	}}
+	if err := pgmigrate.Run(ctx, w.pool, s); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ schema, name, want string }{
+		{"public", idx, "valid"},
+		{"public", w.name, "invalid"},
+		{other, idx, "invalid"},
+	} {
+		if got := w.indexState(c.schema, c.name); got != c.want {
+			t.Errorf("index %s.%s is %q; want %q", c.schema, c.name, got, c.want)
+		}
+	}
+}
+
+// cancelAfter cancels a context when a statement holding match has ended.
+type cancelAfter struct {
+	match  string
+	cancel context.CancelFunc
+}
+
+type sqlOf struct{}
+
+func (c cancelAfter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return context.WithValue(ctx, sqlOf{}, d.SQL)
+}
+
+func (c cancelAfter) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if sql, _ := ctx.Value(sqlOf{}).(string); strings.Contains(sql, c.match) {
+		c.cancel()
+	}
+}
+
+func TestAVersionMarkedNoTransactionThatRanIsRecordedThoughTheContextEndsAfterIt(t *testing.T) {
+	// Not parallel, as TestOnlyTheInvalidIndexThatTheStatementBuildsIsDropped is not.
+	w := newWorld(t)
+	if _, err := w.pool.Exec(ctx, `CREATE TABLE `+w.name+`_a (n int)`); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgx.ParseConfig(os.Getenv("BITES_PG_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cfg.Tracer = cancelAfter{match: "CREATE INDEX CONCURRENTLY IF NOT EXISTS " + w.name, cancel: cancel}
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	s := migrate.Set{Name: "test/" + w.name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: pgmigrate.NoTransaction + "\nCREATE INDEX CONCURRENTLY IF NOT EXISTS " + w.name + `_a_n_idx ON ` + w.name + `_a (n)`},
+	}}
+	err = pgmigrate.Run(c, conn, s)
+	if c.Err() == nil {
+		t.Fatalf("the context was not cancelled by the index's statement: %v", err)
+	}
+	if got := w.recorded(s.Name); len(got) != 1 {
+		t.Fatalf("recorded %v after the version ran (Run = %v); want version 1", got, err)
+	}
 }

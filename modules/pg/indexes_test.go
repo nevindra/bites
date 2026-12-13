@@ -116,3 +116,34 @@ func TestCheckIndexesLeavesAFeedThatDoesNotPrepareToCheckAndRefusesANilDB(t *tes
 		t.Errorf("a nil DB: %v", err)
 	}
 }
+
+func TestAnIndexInAnotherNullsOrderOperatorClassOrCollationDoesNotServeAFeed(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `CREATE TABLE idx_nulls (id bigint PRIMARY KEY, user_id bigint NOT NULL, name text NOT NULL, created_at timestamptz NOT NULL);
+CREATE INDEX ON idx_nulls (created_at ASC NULLS FIRST, id);
+CREATE TABLE idx_pattern (id bigint PRIMARY KEY, user_id bigint NOT NULL, name text NOT NULL, created_at timestamptz NOT NULL);
+CREATE INDEX ON idx_pattern (name text_pattern_ops, id);
+CREATE TABLE idx_last (id bigint PRIMARY KEY, user_id bigint NOT NULL, name text NOT NULL, created_at timestamptz NOT NULL);
+CREATE INDEX ON idx_last (created_at DESC NULLS LAST, id DESC);
+CREATE TABLE idx_collate (id bigint PRIMARY KEY, user_id bigint NOT NULL, name text NOT NULL, created_at timestamptz NOT NULL);
+CREATE INDEX ON idx_collate (name COLLATE "C", id);
+CREATE TABLE idx_desc (id bigint PRIMARY KEY, user_id bigint NOT NULL, name text NOT NULL, created_at timestamptz NOT NULL);
+CREATE INDEX ON idx_desc (created_at DESC, id DESC)`); err != nil {
+		t.Fatal(err)
+	}
+	msg := checkIndexesOf(t, db, func() {
+		NewFeed[idxRow](`SELECT id, user_id, name, created_at FROM idx_nulls`, Asc("created_at", "id"))
+		NewFeed[idxRow](`SELECT id, user_id, name, created_at FROM idx_pattern`, Asc("name", "id"))
+		NewFeed[idxRow](`SELECT id, user_id, name, created_at FROM idx_last`, Desc("created_at", "id"))
+		NewFeed[idxRow](`SELECT id, user_id, name, created_at FROM idx_collate`, Asc("name", "id"))
+		NewFeed[idxRow](`SELECT id, user_id, name, created_at FROM idx_desc`, Asc("created_at", "id"))
+	})
+	for _, want := range []string{"4 Feeds have no index that serve", "rows of idx_nulls", "rows of idx_pattern", "rows of idx_last", "rows of idx_collate"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the error lacks %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "idx_desc") {
+		t.Errorf("an index of the default NULLS order, read either way, serves:\n%s", msg)
+	}
+}

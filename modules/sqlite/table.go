@@ -130,8 +130,15 @@ func (t *Table[T]) skipped(m uint64, i int) bool {
 	return false
 }
 
+// sqlKey is one SQL text of a Table: the verb and the mask of the default fields left out. They are
+// two fields, not one number, since the mask uses all 64 bits.
+type sqlKey struct {
+	kind byte
+	mask uint64
+}
+
 func (t *Table[T]) cached(kind byte, m uint64, build func() string) string {
-	key := uint64(kind)<<56 ^ m
+	key := sqlKey{kind, m}
 	if s, ok := t.sqls.Load(key); ok {
 		return s.(string)
 	}

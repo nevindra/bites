@@ -220,6 +220,15 @@ func bindValue(a any) (v any, ok bool, err error) {
 		v, err := driver.DefaultParameterConverter.ConvertValue(inner)
 		return v, true, err
 	}
+	if p := reflect.ValueOf(a); p.Kind() == reflect.Pointer {
+		if p.IsNil() {
+			return nil, true, nil // MarshalText of a value receiver would panic on it
+		}
+		// A *time.Time is stored as a time.Time is, not in its text form.
+		if t := p.Type().Elem(); t == timeType || t.Implements(marshalType) {
+			return bindValue(p.Elem().Interface())
+		}
+	}
 	if m, ok := a.(encoding.TextMarshaler); ok {
 		b, err := m.MarshalText()
 		return string(b), true, err
@@ -280,6 +289,9 @@ func (r *obsRows) Close() error {
 	err := r.inner.Close()
 	if !r.done {
 		r.done = true
+		if r.err == nil {
+			r.err = err // an autocommit statement's RETURNING rows report a constraint or busy here
+		}
 		r.fn(r.ctx, eventOf(r.sql, r.nargs, time.Since(r.start), r.n, r.err))
 	}
 	return err

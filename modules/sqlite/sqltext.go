@@ -12,6 +12,7 @@ type sqlFacts struct {
 	lock     string // "FOR UPDATE" and the like, as written; "" when the statement asks for none
 	verb     string // the statement's verb in upper case, after a WITH clause: SELECT, INSERT, UPDATE, DELETE ...
 	jsonEach bool   // json_each($1) appears in the SQL, which is how a Keyed reads its keys
+	tail     string // "ORDER BY" or "LIMIT" when the statement itself has one, outside parentheses
 	problem  string // an unterminated literal, quoted name or comment, a placeholder that is not $n, a second statement
 }
 
@@ -104,16 +105,19 @@ func readSQL(sql string) sqlFacts {
 				if v == 1 && inJSONEach(sql, i, j) {
 					f.jsonEach = true
 				}
-				i = j
-				words = words[:0]
-				continue
+				if j == n || !isWordByte(sql[j]) {
+					i = j
+					words = words[:0]
+					continue
+				}
+				// $1foo is one name to SQLite, not $1 and a word.
 			}
 			f.problem = "a named placeholder " + placeholderAt(sql, i) + " (write $1, $2 ... and give the arguments in that order)"
 			return f
 		case c == ':' && i+1 < n && sql[i+1] == ':':
 			f.problem = "a Postgres cast ::" + placeholderAt(sql, i+1)[1:] + ", which SQLite does not have (write CAST(x AS TEXT), or leave the cast out: a STRICT column holds its type)"
 			return f
-		case c == '?' || ((c == ':' || c == '@') && i+1 < n && isWordStart(sql[i+1])):
+		case c == '?' || ((c == ':' || c == '@') && i+1 < n && isWordByte(sql[i+1])):
 			f.problem = "the placeholder " + placeholderAt(sql, i) + " (write $1, $2 ..., as in modules/pg, and give the arguments in that order)"
 			return f
 		case isWordStart(c):
@@ -128,6 +132,14 @@ func readSQL(sql string) sqlFacts {
 				}
 			}
 			first = false
+			if depth == 0 {
+				switch {
+				case w == "LIMIT":
+					f.tail = "LIMIT"
+				case w == "BY" && len(words) > 0 && words[len(words)-1] == "ORDER" && f.tail == "":
+					f.tail = "ORDER BY"
+				}
+			}
 			words = append(words, w)
 			if len(words) > 4 {
 				words = words[1:]

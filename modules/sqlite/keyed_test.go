@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/nevindra/bites"
@@ -196,5 +197,36 @@ func TestLoadTakesTheKeysAnApplicationMakesForAUUIDColumn(t *testing.T) {
 	withOnly(t, []declared{notesByIDOnly, notesByULID}, func() { cerr = checkDecls(ctx, db) })
 	if cerr != nil {
 		t.Errorf("Check of uuid and ULID keys: %v", cerr)
+	}
+}
+
+type meeting struct {
+	At   time.Time
+	Name string
+}
+
+func TestLoadGivesTheRowsOfATimeKeyToTheTimeThatWasGiven(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE meetings (at TEXT NOT NULL, name TEXT NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	var meetings *Keyed[time.Time, meeting]
+	withOnly(t, nil, func() {
+		meetings = NewKeyed[time.Time, meeting](`SELECT at, name FROM meetings WHERE at IN (SELECT value FROM json_each($1))`, "at")
+	})
+	// The clock's reading, below a millisecond and in a zone of its own.
+	now := time.Now().In(time.FixedZone("wib", 7*3600)).Truncate(time.Second).Add(123456789)
+	utc := now.UTC()
+	absent := now.Add(time.Hour)
+	if _, err := db.ExecContext(ctx, `INSERT INTO meetings VALUES ($1, 'standup')`, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := meetings.Load(ctx, db, []time.Time{now, utc, absent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || len(got[now]) != 1 || len(got[utc]) != 1 || got[absent] == nil || len(got[absent]) != 0 {
+		t.Fatalf("got %v; want the meeting under both forms of its instant and an empty slice for the other", got)
 	}
 }

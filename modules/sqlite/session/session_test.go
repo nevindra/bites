@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -803,5 +805,70 @@ func TestAStoreNeverGivenToManageFailsItsFirstUseSayingToGiveItToManage(t *testi
 	_, _, err := st.Load(ctx, "an-id")
 	if err == nil || !strings.Contains(err.Error(), "sqlite/session: load:") || !strings.Contains(err.Error(), "give the Store to app.Manage beside the pool, as app.Manage(db, store)") {
 		t.Fatalf("%v", err)
+	}
+}
+
+var analytics = sqlite.NewDatabase("analytics")
+
+// keepPools opens a pool for each database and leaves it open: a Check refuses a declaration whose
+// database has no pool, and the statements of a Store stay declared for the rest of the binary.
+// Neither connects, so neither makes a file.
+var keepPools = sync.OnceFunc(func() {
+	path := filepath.Join(os.TempDir(), "bites-never-opened.db")
+	sqlite.Open(path, sqlite.Options{})
+	sqlite.Open(path, sqlite.Options{Database: analytics})
+})
+
+func TestAStoreOnThePoolOfASecondDatabaseKeepsItsSessionsThere(t *testing.T) {
+	keepPools()
+	pool := sqlite.Open(filepath.Join(t.TempDir(), "analytics.db"), sqlite.Options{Database: analytics})
+	t.Cleanup(func() { pool.Close() })
+	st := session.New(pool)
+	if err := pool.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Check(ctx); err == nil || !strings.Contains(err.Error(), `in the database "analytics"`) || !strings.Contains(err.Error(), "pool.Migrate(ctx, store.Migrations())") {
+		t.Fatalf("Check of a table not made = %v; want how to make it on a second database", err)
+	}
+	if err := pool.Migrate(ctx, st.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Check(ctx); err != nil {
+		t.Fatalf("the pool's Check of the Store's statements: %v", err)
+	}
+	if err := st.Save(ctx, "id", "ann", []byte("d"), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if data, ok, err := st.Load(ctx, "id"); err != nil || !ok || string(data) != "d" {
+		t.Fatalf("Load = %q, %v, %v", data, ok, err)
+	}
+	if n, err := st.DeleteOwner(ctx, "ann", ""); err != nil || n != 1 {
+		t.Fatalf("DeleteOwner = %d, %v", n, err)
+	}
+}
+
+func TestAnExpiryPastTheYear9999DoesNotReadAsExpired(t *testing.T) {
+	t.Parallel()
+	st, _ := newStore(t, session.Options{})
+	far := time.Date(12000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := st.Save(ctx, "id", "ann", []byte("d"), far); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.Touch(ctx, "id", far); err != nil || !ok {
+		t.Fatalf("Touch = %v, %v", ok, err)
+	}
+	if ok, err := st.Renew(ctx, "id", "id2", "ann", []byte("d"), far); err != nil || !ok {
+		t.Fatalf("Renew = %v, %v", ok, err)
+	}
+	for _, id := range []string{"id", "id2"} {
+		if _, ok, err := st.Load(ctx, id); err != nil || !ok {
+			t.Errorf("Load(%s) = %v, %v; want the session", id, ok, err)
+		}
+	}
+	if n, err := st.Sweep(ctx); err != nil || n != 0 {
+		t.Errorf("Sweep = %d, %v; want nothing expired", n, err)
 	}
 }

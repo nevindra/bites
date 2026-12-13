@@ -40,7 +40,10 @@
 //     FOR UPDATE SKIP LOCKED lets them.
 //
 // The statements are declared by the first New or NewWith, not when the package is linked, so a
-// program that imports the package and makes no Store has nothing of it checked. Once a Store is
+// program that imports the package and makes no Store has nothing of it checked. A Store on the pool
+// of a second database (sqlite.Options.Database) declares them on that database; app.Manage applies
+// migrations on the default database's pool only, so apply the Store's with pool.Migrate on the
+// second pool before the app starts. Once a Store is
 // made, Pool.Check and sqlitetest.Check prepare its statements (a declaration made after a Check is
 // checked by the next), and fail with "no such table: bites_sessions" on a database that has not
 // applied the Store's Migrations. The app applies them when the Store is given to app.Manage; a test
@@ -66,6 +69,7 @@ import (
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/modules/sqlite/internal/hook"
 	"github.com/nevindra/bites/session"
 )
 
@@ -91,11 +95,10 @@ CREATE INDEX IF NOT EXISTS bites_sessions_owner_idx ON bites_sessions (owner) WH
 CREATE INDEX IF NOT EXISTS bites_sessions_expires_idx ON bites_sessions (expires);
 `
 
-// The statements of the Store, declared once by the first New or NewWith (declare), so Pool.Check
-// prepares each against the database only in a program that makes a Store, never in one that only
-// links the package.
-var (
-	declareOnce  sync.Once
+// statements are the statements of the Stores on one database, declared once by the first New or
+// NewWith of a Store on it (declare), so Pool.Check prepares each against that database, only in a
+// program that makes a Store, never in one that only links the package.
+type statements struct {
 	loadQuery    *sqlite.Query[[]byte]
 	saveStmt     *sqlite.Statement
 	renewStmt    *sqlite.Statement
@@ -105,24 +108,43 @@ var (
 	sweepStmt    *sqlite.Statement
 	hasMigrated  *sqlite.Query[int64]
 	versionQuery *sqlite.Query[int64]
-)
+}
 
-// declare declares the statements of the Store, the first time it is called.
-func declare() {
-	declareOnce.Do(func() {
-		loadQuery = sqlite.NewQuery[[]byte](`SELECT data FROM bites_sessions WHERE id_hash = $1 AND expires > $2`)
-		saveStmt = sqlite.NewStatement(`INSERT INTO bites_sessions (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4)
-	ON CONFLICT (id_hash) DO UPDATE SET owner = excluded.owner, data = excluded.data, expires = excluded.expires`)
-		renewStmt = sqlite.NewStatement(`INSERT INTO bites_sessions (id_hash, owner, data, expires) SELECT $1, NULLIF($2, ''), $3, $4
+var declared struct {
+	mu sync.Mutex
+	by map[*sqlite.Database]*statements // nil is the default database
+}
+
+// declare is the statements on the database at, declaring them the first time.
+func declare(at *sqlite.Database) *statements {
+	declared.mu.Lock()
+	defer declared.mu.Unlock()
+	if s := declared.by[at]; s != nil {
+		return s
+	}
+	var on []sqlite.DeclOption
+	if at != nil {
+		on = []sqlite.DeclOption{sqlite.On(at)}
+	}
+	s := &statements{
+		loadQuery: sqlite.NewQuery[[]byte](`SELECT data FROM bites_sessions WHERE id_hash = $1 AND expires > $2`, on...),
+		saveStmt: sqlite.NewStatement(`INSERT INTO bites_sessions (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4)
+	ON CONFLICT (id_hash) DO UPDATE SET owner = excluded.owner, data = excluded.data, expires = excluded.expires`, on...),
+		renewStmt: sqlite.NewStatement(`INSERT INTO bites_sessions (id_hash, owner, data, expires) SELECT $1, NULLIF($2, ''), $3, $4
 	WHERE EXISTS (SELECT 1 FROM bites_sessions WHERE id_hash = $5 AND expires > $6)
-	ON CONFLICT (id_hash) DO UPDATE SET owner = excluded.owner, data = excluded.data, expires = excluded.expires`)
-		touchStmt = sqlite.NewStatement(`UPDATE bites_sessions SET expires = $3 WHERE id_hash = $1 AND expires > $2`)
-		deleteStmt = sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash = $1`)
-		ownerStmt = sqlite.NewStatement(`DELETE FROM bites_sessions WHERE owner = $1 AND id_hash <> $2`)
-		sweepStmt = sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash IN (SELECT id_hash FROM bites_sessions WHERE expires <= $1 LIMIT 1000)`)
-		hasMigrated = sqlite.NewQuery[int64](`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'bites_migrations'`)
-		versionQuery = sqlite.NewQuery[int64](`SELECT coalesce(max(version), 0) FROM bites_migrations WHERE set_name = $1`)
-	})
+	ON CONFLICT (id_hash) DO UPDATE SET owner = excluded.owner, data = excluded.data, expires = excluded.expires`, on...),
+		touchStmt:    sqlite.NewStatement(`UPDATE bites_sessions SET expires = $3 WHERE id_hash = $1 AND expires > $2`, on...),
+		deleteStmt:   sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash = $1`, on...),
+		ownerStmt:    sqlite.NewStatement(`DELETE FROM bites_sessions WHERE owner = $1 AND id_hash <> $2`, on...),
+		sweepStmt:    sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash IN (SELECT id_hash FROM bites_sessions WHERE expires <= $1 LIMIT 1000)`, on...),
+		hasMigrated:  sqlite.NewQuery[int64](`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'bites_migrations'`, on...),
+		versionQuery: sqlite.NewQuery[int64](`SELECT coalesce(max(version), 0) FROM bites_migrations WHERE set_name = $1`, on...),
+	}
+	if declared.by == nil {
+		declared.by = map[*sqlite.Database]*statements{}
+	}
+	declared.by[at] = s
+	return s
 }
 
 var (
@@ -147,14 +169,18 @@ type Options struct {
 type Store struct {
 	db  sqlite.DB
 	opt Options
+	at  *sqlite.Database // the database db reaches; nil is the default
+	q   *statements
 
 	sweeper job.Task
 	running atomic.Bool
 }
 
 // New returns a Store on db with the default sweep; it opens nothing and creates nothing. The first
-// New or NewWith of the program declares the Store's statements, which Pool.Check then prepares. db is the
-// application's pool, the *sqlite.Pool of sqlite.Open, or that pool wrapped by sqlite.Observe:
+// New or NewWith on a database declares the Store's statements on it, which the Check of its pool then
+// prepares. db is the application's pool, the *sqlite.Pool of sqlite.Open (of the default database or
+// of an Options.Database), or that pool wrapped by sqlite.Observe; a transaction does not say which
+// database it is in, so a Store on one is of the default database:
 // each write runs in a sqlite.WithTx on it, and a DB sqlite.WithTx cannot begin on is that write's error.
 // New panics, naming the line that called it, when db is nil.
 func New(db sqlite.DB) *Store { return newStore("New", db, Options{}) }
@@ -181,8 +207,8 @@ func newStore(fn string, db sqlite.DB, o Options) *Store {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	declare()
-	s := &Store{db: db, opt: o}
+	at, _ := hook.DatabaseOf(db).(*sqlite.Database)
+	s := &Store{db: db, opt: o, at: at, q: declare(at)}
 	s.sweeper = job.Every(s.ComponentName(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
@@ -218,16 +244,19 @@ func (s *Store) ComponentName() string { return "sqlitesession/" + table }
 func (s *Store) Check(ctx context.Context) error {
 	set := s.Migrations()
 	v := int64(0)
-	n, err := hasMigrated.One(ctx, s.db)
+	n, err := s.q.hasMigrated.One(ctx, s.db)
 	if err != nil {
 		return fmt.Errorf("sqlite/session: read the schema version of %s: %w", table, err)
 	}
 	if n > 0 {
-		if v, err = versionQuery.One(ctx, s.db, set.Name); err != nil {
+		if v, err = s.q.versionQuery.One(ctx, s.db, set.Name); err != nil {
 			return fmt.Errorf("sqlite/session: read the schema version of %s: %w", table, err)
 		}
 	}
 	if int(v) < set.Version() {
+		if s.at != nil {
+			return fmt.Errorf("sqlite/session: the table of set %q in the database %q is at version %d and this code needs version %d: app.Manage applies migrations on the default database's pool only, so run pool.Migrate(ctx, store.Migrations()) on the pool of this database before the app starts", set.Name, s.at.Name(), v, set.Version())
+		}
 		return fmt.Errorf("sqlite/session: the table of set %q is at version %d and this code needs version %d: give the Store to app.Manage beside the sqlite.Pool it runs on, as app.Manage(db, store), which applies the set when the app starts (a test runs sqlitetest.Migrate with store.Migrations())", set.Name, v, set.Version())
 	}
 	return nil
@@ -272,6 +301,18 @@ func (s *Store) On(db sqlite.DB) *Bound {
 	return &Bound{s: s, db: db}
 }
 
+// latest is the last instant the column orders: it holds the time as text, and a year of five
+// digits sorts before every year of four.
+var latest = time.Date(9999, time.December, 31, 23, 59, 59, 999_000_000, time.UTC)
+
+// stored is the expiry as it is saved: one past latest is latest, so it never reads as expired.
+func stored(expires time.Time) time.Time {
+	if expires.After(latest) {
+		return latest
+	}
+	return expires
+}
+
 // hash is the key a session is stored under: the id is never written to the table.
 func hash(id string) []byte { h := sha256.Sum256([]byte(id)); return h[:] }
 
@@ -285,7 +326,7 @@ func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
 }
 
 func (s *Store) load(ctx context.Context, db sqlite.DB, id string) ([]byte, bool, error) {
-	data, err := loadQuery.One(ctx, db, hash(id), bites.Now(ctx))
+	data, err := s.q.loadQuery.One(ctx, db, hash(id), bites.Now(ctx))
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return nil, false, nil
 	}
@@ -301,7 +342,8 @@ func (s *Store) load(ctx context.Context, db sqlite.DB, id string) ([]byte, bool
 // Save keeps data for id until expires under owner, replacing what id had, owner included. An
 // empty owner is stored as NULL: the session is kept and DeleteOwner never finds it. SQLite stores
 // any owner text as it is given, a NUL byte and invalid UTF-8 included, and DeleteOwner finds it by
-// the same bytes. expires is stored to the millisecond, truncated.
+// the same bytes. expires is stored to the millisecond, truncated, and one past the year 9999 as the
+// end of it.
 func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
 	return s.save(ctx, s.db, id, owner, data, expires)
 }
@@ -311,7 +353,7 @@ func (s *Store) save(ctx context.Context, db sqlite.DB, id, owner string, data [
 		data = []byte{} // the column is NOT NULL: no data is the empty BLOB, not NULL
 	}
 	err := write(ctx, db, func(tx sqlite.DB) error {
-		_, err := saveStmt.Exec(ctx, tx, hash(id), owner, data, expires)
+		_, err := s.q.saveStmt.Exec(ctx, tx, hash(id), owner, data, stored(expires))
 		return err
 	})
 	if err != nil {
@@ -325,7 +367,7 @@ func (s *Store) save(ctx context.Context, db sqlite.DB, id, owner string, data [
 // as it was. It is one INSERT ... SELECT ... WHERE EXISTS in one write transaction, which holds the
 // database's write lock, so it is the one atomic step session.SessionStore asks for: a DeleteOwner
 // or Delete of old that committed first is seen and nothing is written, and one after it finds id
-// under the owner. expires is stored to the millisecond, truncated.
+// under the owner. expires is stored as Save stores it.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
 	return s.renew(ctx, s.db, old, id, owner, data, expires)
 }
@@ -336,7 +378,7 @@ func (s *Store) renew(ctx context.Context, db sqlite.DB, old, id, owner string, 
 	}
 	var n int64
 	err := write(ctx, db, func(tx sqlite.DB) (err error) {
-		n, err = renewStmt.Exec(ctx, tx, hash(id), owner, data, expires, hash(old), bites.Now(ctx))
+		n, err = s.q.renewStmt.Exec(ctx, tx, hash(id), owner, data, stored(expires), hash(old), bites.Now(ctx))
 		return err
 	})
 	if err != nil {
@@ -356,7 +398,7 @@ func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, 
 func (s *Store) touch(ctx context.Context, db sqlite.DB, id string, expires time.Time) (bool, error) {
 	var n int64
 	err := write(ctx, db, func(tx sqlite.DB) (err error) {
-		n, err = touchStmt.Exec(ctx, tx, hash(id), bites.Now(ctx), expires)
+		n, err = s.q.touchStmt.Exec(ctx, tx, hash(id), bites.Now(ctx), stored(expires))
 		return err
 	})
 	if err != nil {
@@ -372,7 +414,7 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 
 func (s *Store) del(ctx context.Context, db sqlite.DB, id string) error {
 	err := write(ctx, db, func(tx sqlite.DB) error {
-		_, err := deleteStmt.Exec(ctx, tx, hash(id))
+		_, err := s.q.deleteStmt.Exec(ctx, tx, hash(id))
 		return err
 	})
 	if err != nil {
@@ -395,7 +437,7 @@ func (s *Store) deleteOwner(ctx context.Context, db sqlite.DB, owner, keep strin
 	}
 	var n int64
 	err := write(ctx, db, func(tx sqlite.DB) (err error) {
-		n, err = ownerStmt.Exec(ctx, tx, owner, hash(keep))
+		n, err = s.q.ownerStmt.Exec(ctx, tx, owner, hash(keep))
 		return err
 	})
 	if err != nil {
@@ -449,7 +491,7 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 	for {
 		var n int64
 		err := write(ctx, s.db, func(tx sqlite.DB) (err error) {
-			n, err = sweepStmt.Exec(ctx, tx, now)
+			n, err = s.q.sweepStmt.Exec(ctx, tx, now)
 			return err
 		})
 		if err != nil {

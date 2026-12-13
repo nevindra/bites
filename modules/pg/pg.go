@@ -253,6 +253,17 @@ func translate(err error, where string, sql ...string) error {
 	return e
 }
 
+// ended adds the context's error to err when the server cancelled the statement (57014) after the
+// caller's context had ended: a context watcher that sends a cancel request answers with the
+// server's error alone, which translate would take for statement_timeout.
+func ended(ctx context.Context, err error) error {
+	var pe *pgconn.PgError
+	if ctx.Err() == nil || !errors.As(err, &pe) || pe.Code != "57014" || errors.Is(err, ctx.Err()) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ctx.Err(), err)
+}
+
 // referenced says whether a foreign key violation (23503) is on the referred row, a delete or an
 // update that leaves rows pointing at it, and not on the referring row. It is read from the kind of
 // statement and its table, never from the text of Postgres's message, which lc_messages translates:
@@ -278,9 +289,14 @@ func referenced(pe *pgconn.PgError, sql ...string) bool {
 var statementRe = regexp.MustCompile(`(?is)^\s*(insert\s+into|update|delete\s+from)\s+(?:only\s+)?((?:"[^"]+"|\w+)(?:\.(?:"[^"]+"|\w+))?)`)
 
 // statementOf is the kind ("insert", "update", "delete", or "" for another) of a statement and its
-// table without schema or quotes.
+// table without schema or quotes, past leading comments and a WITH clause. A WITH clause that
+// writes too is "", since the violation may be its.
 func statementOf(sql string) (kind, table string) {
-	m := statementRe.FindStringSubmatch(sql)
+	at := readSQL(sql).main
+	if at < 0 {
+		return "", ""
+	}
+	m := statementRe.FindStringSubmatch(sql[at:])
 	if m == nil {
 		return "", ""
 	}

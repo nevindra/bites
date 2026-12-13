@@ -2,8 +2,11 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+
+	msqlite "modernc.org/sqlite"
 )
 
 // ordered is a declaration read in an order an index should serve: a Feed, and each sort of a
@@ -120,13 +123,14 @@ func indexName(table string) string {
 }
 
 // sortsInTemp reports whether SQLite's plan for sql sorts in a temporary b-tree for its ORDER BY;
-// ok is false when the statement does not prepare. Every placeholder is bound NULL, which the
-// plan does not depend on.
+// ok is false when the statement does not prepare, which is Pool.Check's to say. A database that
+// fails or a ctx that ends is err. Every placeholder is bound NULL, which the plan does not depend
+// on.
 func sortsInTemp(ctx context.Context, db DB, sql string) (sorts, ok bool, err error) {
 	args := make([]any, readSQL(sql).params)
 	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+sql, args...)
 	if err != nil {
-		return false, false, nil
+		return false, false, unlessRefused(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -140,7 +144,17 @@ func sortsInTemp(ctx context.Context, db DB, sql string) (sorts, ok bool, err er
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return false, false, nil
+		return false, false, unlessRefused(err)
 	}
 	return sorts, true, nil
+}
+
+// unlessRefused is nil for SQLite refusing a statement (SQLITE_ERROR: a table it does not have, a
+// syntax error), and err for anything else.
+func unlessRefused(err error) error {
+	var se *msqlite.Error
+	if errors.As(err, &se) && se.Code()&0xff == 1 {
+		return nil
+	}
+	return err
 }

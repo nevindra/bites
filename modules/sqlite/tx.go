@@ -53,8 +53,9 @@ type Tx interface {
 //
 // When db is already a transaction (the tx of an outer WithTx, or the transaction of
 // sqlitetest.Begin), WithTx makes a savepoint, so a failure of fn rolls back fn's work alone. When fn
-// returns an error or panics, the transaction is rolled back, and the error is returned or the
-// panic goes on. A commit that fails returns its error, translated as a statement's: a deferred
+// returns an error, panics or ends its goroutine with runtime.Goexit, the transaction is rolled
+// back, and the error is returned or the panic goes on. A ctx that ends rolls the transaction back
+// too (database/sql does), and the error then errors.Is ctx.Err(). A commit that fails returns its error, translated as a statement's: a deferred
 // foreign key is a *ConstraintError. WithTx never runs fn again.
 //
 // db is a *sqlite.Pool, a *sql.Conn of the pool, a *sql.Tx, or one of them wrapped by Observe;
@@ -87,19 +88,25 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (e
 	if err != nil {
 		return translate(err, where+": begin", "BEGIN")
 	}
+	// returned stays false when fn panics or calls runtime.Goexit; a deferred call runs for both.
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
+		if !returned {
 			tx.Rollback()
-			panic(p)
 		}
 	}()
-	if err := fn(wrap(tx)); err != nil {
+	err = fn(wrap(tx))
+	returned = true
+	if err != nil {
 		tx.Rollback()
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		tx.Rollback()
 		if errors.Is(err, sql.ErrTxDone) {
+			if ctx.Err() != nil {
+				return endedByContext(ctx, where)
+			}
 			return endedByFn(where, err)
 		}
 		return translate(err, where+": commit", "COMMIT")
@@ -127,6 +134,12 @@ func unwrap(db DB) (DB, func(Tx) Tx) {
 	}
 }
 
+// endedByContext is the error of a transaction database/sql rolled back because its context ended,
+// which it can do after fn has returned nil and before the commit.
+func endedByContext(ctx context.Context, where string) error {
+	return fmt.Errorf("sqlite: %s: the context ended before the commit, so database/sql rolled the transaction back: %w", where, ctx.Err())
+}
+
 // endedByFn is the error of a transaction that was no longer open when WithTx came to end it.
 func endedByFn(where string, err error) error {
 	return fmt.Errorf("sqlite: %s: the transaction was already ended when fn returned: fn must not call Commit or Rollback on tx, since WithTx commits when fn returns nil and rolls back when it returns an error: remove the call: %w", where, err)
@@ -146,19 +159,24 @@ func savepoint(ctx context.Context, outer Tx, where string, fn func(tx Tx) error
 		outer.ExecContext(c, "ROLLBACK TO SAVEPOINT "+name)
 		outer.ExecContext(c, "RELEASE SAVEPOINT "+name)
 	}
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
+		if !returned {
 			back()
-			panic(p)
 		}
 	}()
-	if err := fn(outer); err != nil {
+	err := fn(outer)
+	returned = true
+	if err != nil {
 		back()
 		return err
 	}
 	if _, err := outer.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
 		back()
 		if errors.Is(err, sql.ErrTxDone) {
+			if ctx.Err() != nil {
+				return endedByContext(ctx, where)
+			}
 			return endedByFn(where, err)
 		}
 		return translate(err, where+": release savepoint", "RELEASE")

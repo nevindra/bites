@@ -30,7 +30,9 @@ type Options struct {
 	// time in the file system, so reads in parallel gain past the CPUs: measured in the module's
 	// TestThePoolSizeIsTwiceTheCPUs on 4 CPUs, 1, 2, 4, 8 and 16 connections read about 23k, 37k,
 	// 71k, 94k and 99k rows a second, the last within the spread of 8. A negative value is refused
-	// by Open.
+	// by Open. A write waiting for the one writer holds its connection, so enough waiting writers
+	// make reads wait too, and a call on the pool from inside sqlite.WithTx needs a second
+	// connection, which MaxConns 1 never has: run it on the tx.
 	MaxConns int
 	// BusyTimeout is how long a statement or a BEGIN waits for a lock another connection holds
 	// (SQLite's busy_timeout) before it is ErrContention, a 503; 0 is 5 seconds, a negative value
@@ -231,16 +233,28 @@ func (p *Pool) Check(ctx context.Context) error {
 	if err := p.ping(ctx); err != nil {
 		return err
 	}
+	// refuseDatabases marks this pool checked, so a Check of a twin running beside this one sees it;
+	// a Check that fails takes the mark back.
+	pools.mu.Lock()
+	was, passed := p.checked, false
+	pools.mu.Unlock()
+	defer func() {
+		if !passed {
+			pools.mu.Lock()
+			p.checked = was
+			pools.mu.Unlock()
+		}
+	}()
 	if err := p.refuseDatabases(); err != nil {
 		return err
 	}
 	if err := checkDecls(ctx, p); err != nil {
 		return err
 	}
-	pools.mu.Lock()
-	p.checked = true
-	pools.mu.Unlock()
+	passed = true
+	pools.mu.Lock() // beside Close, which sets both under it
 	p.ready.Store(!p.closed.Load())
+	pools.mu.Unlock()
 	return nil
 }
 
@@ -292,9 +306,9 @@ func (p *Pool) ping(ctx context.Context) error {
 // Close closes the connections once the statements running on them have finished, after which
 // Ready is false. The app calls it last, once it has drained; calling it again is harmless.
 func (p *Pool) Close() error {
+	pools.mu.Lock()
 	p.closed.Store(true)
 	p.ready.Store(false)
-	pools.mu.Lock()
 	pools.live = slices.DeleteFunc(pools.live, func(o *Pool) bool { return o == p })
 	pools.mu.Unlock()
 	if p.db != nil {

@@ -27,7 +27,9 @@ func (f *Feed[T]) indexOrder() (string, Order) { return f.first, f.order }
 // columns next to each other, in the order's order and in one direction (an index can be read
 // backwards, so one index serves Asc and Desc): (created_at, id) is served by an index on
 // (created_at, id) and by one on (user_id, created_at, id), the second being the one a feed
-// WHERE user_id = $1 wants. A partial index counts. What cannot be checked is skipped: an order
+// WHERE user_id = $1 wants. A key column with NULLS FIRST while ascending (or NULLS LAST while
+// descending), an operator class other than the type's default (text_pattern_ops) or a collation
+// other than the column's does not count, since Postgres sorts past it. A partial index counts. What cannot be checked is skipped: an order
 // column that is an expression, comes from a view, or comes from another table than the rest of
 // the order. A Page is not checked, since its total counts every matching row whatever the index.
 //
@@ -108,7 +110,14 @@ func orderIndexProblem(ctx context.Context, db DB, sql string, o Order) (problem
 	if kind != "r" && kind != "p" {
 		return "", "", nil // a view has no index of its own
 	}
-	rows, err := tx.Query(ctx, `SELECT i.indkey::int2[], i.indoption::int2[], i.indnkeyatts
+	// A key column whose operator class is not the type's default (text_pattern_ops) or whose
+	// collation is not the column's does not hold the column's order, so it is read as 0, the number
+	// of an expression. oidvector and int2vector count from 0.
+	rows, err := tx.Query(ctx, `SELECT ARRAY(SELECT CASE WHEN oc.opcdefault AND i.indcollation[n-1] = a.attcollation THEN i.indkey[n-1] ELSE 0 END
+			FROM generate_series(1, i.indnkeyatts) n
+			JOIN pg_opclass oc ON oc.oid = i.indclass[n-1]
+			LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[n-1]
+			ORDER BY n)::int2[], i.indoption::int2[]
 		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam
 		WHERE i.indrelid = $1 AND i.indisvalid AND am.amname = 'btree'`, oid)
 	if err != nil {
@@ -117,11 +126,10 @@ func orderIndexProblem(ctx context.Context, db DB, sql string, o Order) (problem
 	defer rows.Close()
 	for rows.Next() {
 		var keys, opts []int16
-		var nkey int16
-		if err := rows.Scan(&keys, &opts, &nkey); err != nil {
+		if err := rows.Scan(&keys, &opts); err != nil {
 			return "", "", err
 		}
-		if serves(keys[:nkey], opts, atts) {
+		if serves(keys, opts, atts) {
 			return "", "", nil
 		}
 	}
@@ -137,14 +145,16 @@ func orderIndexProblem(ctx context.Context, db DB, sql string, o Order) (problem
 	return fmt.Sprintf("orders the rows of %s by (%s) %s, and no index of %s holds those columns in that order, so every page reads and sorts every row its WHERE matches: add a migration whose first line is -- bites:no-transaction and whose one statement is CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s (%s) (a plain CREATE INDEX blocks writes to the table while it builds), with first any column the WHERE compares with = to a parameter (ON %s (user_id, %s) for WHERE user_id = $1)", table, cols, dir, table, idx, table, cols, table, cols), table, nil
 }
 
-// serves reports whether an index whose key columns are keys (attribute numbers, 0 for an
-// expression) with the options opts (bit 1 DESC) holds atts next to each other in that order, all
-// in one direction.
+// serves reports whether an index whose key columns are keys (attribute numbers, 0 for one that
+// does not hold its column's order) with the options opts (bit 1 DESC, bit 2 NULLS FIRST) holds atts
+// next to each other in that order, all in one direction with the NULLS that direction has by
+// default: ascending NULLS LAST or descending NULLS FIRST, the two readings of one index. Postgres
+// sorts for any other, even over NOT NULL columns.
 func serves(keys, opts []int16, atts []int16) bool {
 	for start := 0; start+len(atts) <= len(keys); start++ {
 		ok := true
 		for i, a := range atts {
-			if keys[start+i] != a || opts[start+i]&1 != opts[start]&1 {
+			if keys[start+i] != a || opts[start+i]&3 != opts[start]&3 || opts[start]&3 != 0 && opts[start]&3 != 3 {
 				ok = false
 				break
 			}

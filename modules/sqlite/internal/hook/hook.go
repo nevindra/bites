@@ -23,3 +23,7 @@ var Isolate func(pool any)
 // Migrate applies sets on db (a sqlite.DB) as Pool.Migrate does, in savepoints when db is a
 // transaction.
 var Migrate func(ctx context.Context, db any, sets []migrate.Set) error
+
+// DatabaseOf is the *sqlite.Database a DB reaches, nil for the default database and for a DB that
+// does not say (a transaction). A store of this module declares its statements on it.
+var DatabaseOf func(db any) any

@@ -16,6 +16,11 @@ func init() {
 			pools.mu.Unlock()
 		}
 	}
+	hook.DatabaseOf = func(db any) any {
+		d, _ := db.(DB)
+		at, _ := databaseOf(d)
+		return at
+	}
 	hook.Decls = func(ctx context.Context, db any) error {
 		d, ok := db.(DB)
 		if !ok {

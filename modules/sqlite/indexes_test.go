@@ -1,6 +1,8 @@
 package sqlite
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -94,4 +96,15 @@ func TestCheckIndexesLeavesAFeedThatDoesNotPrepareToCheckAndRefusesANilDB(t *tes
 		t.Errorf("a Feed that does not prepare: %s", msg)
 	}
 	mustContain(t, CheckIndexes(ctx, nil), "the DB is nil")
+}
+
+func TestCheckIndexesWhoseContextEndedReturnsItsErrorAndNotNothingWrong(t *testing.T) {
+	db := open(t)
+	c, cancel := context.WithCancel(ctx)
+	cancel()
+	var err error
+	withOnly(t, []declared{ordersOf}, func() { err = CheckIndexes(c, db) })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CheckIndexes = %v; want context.Canceled", err)
+	}
 }

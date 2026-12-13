@@ -104,3 +104,16 @@ func TestDeclarationsThatCannotWorkPanicNamingTheLineAndTheFix(t *testing.T) {
 		withOnly(t, nil, func() { mustPanic(t, c.name, c.fn, c.want...) })
 	}
 }
+
+func TestANumberedNamedPlaceholderAndADollarNameAreRefused(t *testing.T) {
+	for sql, want := range map[string]string{
+		`SELECT :1`:          "the placeholder :1",
+		`SELECT @1`:          "the placeholder @1",
+		`SELECT $1foo`:       "a named placeholder $1foo",
+		`SELECT $1, $2 + $3`: "",
+	} {
+		if got := readSQL(sql).problem; (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("%q: problem %q; want %q", sql, got, want)
+		}
+	}
+}

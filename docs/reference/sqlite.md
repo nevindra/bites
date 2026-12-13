@@ -277,7 +277,7 @@ Inside `WithTx` do not call `Commit` or `Rollback`: `WithTx` does, and returns a
 func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) error
 ```
 
-WithTx runs fn in a transaction, committed when fn returns nil. When fn returns an error, WithTx rolls back and returns that error as it is; when fn panics, WithTx rolls back and the panic goes on. A commit that fails returns its error, translated as a statement's (a deferred foreign key is a `ConstraintError`). A fn that called `Commit` or `Rollback` is an error saying to remove the call.
+WithTx runs fn in a transaction, committed when fn returns nil. When fn returns an error, WithTx rolls back and returns that error as it is; when fn panics, WithTx rolls back and the panic goes on; when fn ends its goroutine with `runtime.Goexit` (a `t.FailNow` in a test), WithTx rolls back. A `ctx` that ends rolls the transaction back too, and the error then `errors.Is` `ctx.Err()`. A commit that fails returns its error, translated as a statement's (a deferred foreign key is a `ConstraintError`). A fn that called `Commit` or `Rollback` is an error saying to remove the call.
 
 - **A read-write transaction begins `IMMEDIATE`**: it takes the database's one write lock at `BEGIN`, waiting up to `Options.BusyTimeout` (**5 seconds** by default) for another writer. What fn reads is then not changed by another connection before fn writes, which is what a row lock is for in `pg`, and the transaction never fails halfway for a lock: two deferred transactions that read and then write make the second fail with `SQLITE_BUSY`, measured in the probe.
 - **A lock not had in time** is [`ErrContention`](#sqliteerrcontention), a 503 with `Retry-After: 1`, before fn runs. WithTx never runs fn again.
@@ -346,7 +346,7 @@ if errors.As(err, &ce) && ce.Kind == sqlite.KindUnique && slices.Equal(ce.Column
 type ConstraintKind string
 
 const (
-	KindUnique     ConstraintKind = "unique"      // 2067, 1555: 409
+	KindUnique     ConstraintKind = "unique"      // 2067, 1555, 2579: 409
 	KindForeignKey ConstraintKind = "foreign_key" // 787 on a statement that is not a DELETE: 422
 	KindReferenced ConstraintKind = "referenced"  // 787 on a DELETE: 409
 	KindNotNull    ConstraintKind = "not_null"    // 1299: 500
@@ -373,7 +373,7 @@ Violation is the members a 409 or 422 for a broken constraint carries, `{"constr
 type Order struct { /* unexported */ }
 ```
 
-Order is the order of a Feed or a Page: columns of `T`, all ascending or all descending, made by [`sqlite.Asc`](#sqliteasc) or [`sqlite.Desc`](#sqlitedesc). The zero Order has no column and is refused by `NewFeed` and `NewPage`, as is a column `T` has no field for and one whose field may be NULL.
+Order is the order of a Feed or a Page: columns of `T`, all ascending or all descending, made by [`sqlite.Asc`](#sqliteasc) or [`sqlite.Desc`](#sqlitedesc). The zero Order has no column and is refused by `NewFeed` and `NewPage`, as is a column `T` has no field for and one whose field may be NULL. [`Pool.Check`](#sqlitepoolcheck) refuses an order column that the table allows to be NULL.
 
 ### `sqlite.Asc`
 
@@ -398,6 +398,11 @@ func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T]
 ```
 
 NewFeed declares a query read a page at a time after a cursor, at package level so the pool's `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`; `sqlite` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which SQLite flattens, so an index on `(user_id, created_at, id)` serves each page without a sort (the module's test reads the plan). It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
+
+Two mistakes of the SQL are refused as well:
+
+- **An `ORDER BY` or a `LIMIT` of its own panics**, outside parentheses: the wrapping would drop the order in silence and the limit would cut the list short. Put such a part in a subquery. `pg.NewFeed` does not check this.
+- **A NULL in the order is never paged past.** [`Pool.Check`](#sqlitepoolcheck) refuses an order column of a table that allows NULL, unless the SQL holds `column IS NOT NULL`.
 
 ### `sqlite.Feed`
 
@@ -432,7 +437,7 @@ FeedPage is a page of a Feed, written as `{"items": [...], "next": "..."}`: the 
 type Cursor string
 ```
 
-Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter ([`FeedQuery.After`](#sqlitefeedquery)). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. A cursor is 1 to 1024 characters of the base64url alphabet, which the tags of `FeedQuery.After` state.
+Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter ([`FeedQuery.After`](#sqlitefeedquery)). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. A cursor is 1 to 1024 characters of the base64url alphabet, which the tags of `FeedQuery.After` state. A cursor holding a `null`, or a value of another type than its column's field, is a 400 naming `query.after`. A NULL in the last row of a page is an error, not a cursor.
 
 ### `sqlite.FeedQuery`
 
@@ -462,7 +467,7 @@ PageQuery is the paging of a list read by offset, embedded in an Input or used a
 func NewPage[T any](sql string, order Order, opts ...DeclOption) *Page[T]
 ```
 
-NewPage declares a query read in pages by offset with its total, at package level. The SQL is the query without `ORDER BY`, `LIMIT` or `OFFSET`; `sqlite` wraps it as `SELECT q.*, count(*) OVER () AS bites_total FROM (sql) AS q ORDER BY ... LIMIT $n OFFSET $m`, so the total and the page come from one statement. It panics as `NewFeed` does.
+NewPage declares a query read in pages by offset with its total, at package level. The SQL is the query without `ORDER BY`, `LIMIT` or `OFFSET`; `sqlite` wraps it as `SELECT q.*, count(*) OVER () AS bites_total FROM (sql) AS q ORDER BY ... LIMIT $n OFFSET $m`, so the total and the page come from one statement. It panics as `NewFeed` does, for SQL with an `ORDER BY` or a `LIMIT` of its own too.
 
 ### `sqlite.Page`
 
@@ -601,7 +606,7 @@ Keyed is a declared statement that reads the rows of many keys at once, made by 
 func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (map[K][]T, error)
 ```
 
-Load runs the statement once for all of `keys` and returns the rows of each key in the order the SQL gives them. Every key asked is in the map, with an empty slice (never nil) when it has no row. No key sends nothing and returns an empty map; a key given twice is sent once. `args` fill `$2`, `$3` ..., and a wrong number is an error before anything is sent. More keys than [`MaxKeys`](#sqlitemaxkeys) is an error before anything is sent. A row whose key was not asked is an error naming the declaration, never a row put under a key it does not belong to. It costs **61 allocations** for one key and **11.1** for each further key with its row (ADR 0122).
+Load runs the statement once for all of `keys` and returns the rows of each key in the order the SQL gives them. Every key asked is in the map, with an empty slice (never nil) when it has no row. No key sends nothing and returns an empty map; a key given twice is sent once. A `time.Time` key is matched as a time is stored, in UTC to the millisecond, and the map is keyed by the values given, so two keys that are one stored instant each get its rows. `args` fill `$2`, `$3` ..., and a wrong number is an error before anything is sent. More keys than [`MaxKeys`](#sqlitemaxkeys) is an error before anything is sent. A row whose key was not asked is an error naming the declaration, never a row put under a key it does not belong to. It costs **61 allocations** for one key and **11.1** for each further key with its row (ADR 0122).
 
 ### `sqlite.MaxKeys`
 
@@ -727,6 +732,7 @@ It prepares every declaration (query, statement, table, feed, page, keyed) linke
 - a column `T` has no field for, a field no column fills, and a field of a type no column reads into (a map, a struct);
 - a column of a table whose declared type stores another class than its field reads: an `INTEGER` column into a `string`, a `TEXT` one into an `int`, a `time.Time` or a `uuid.UUID` from anything but `TEXT`. An expression's type is known only when a row is read;
 - a `NewStatement` that answers rows and a `NewQuery` that answers none;
+- a Feed's order column that its table allows to be NULL (a primary key column never is);
 - for a table, from `PRAGMA table_xinfo`: a `NOT NULL` column with no default that `T` has no field for, a `default` tag on a column with no default (an `INTEGER PRIMARY KEY` has one, the next rowid), and an `updated` tag on a column with no default or a table with no trigger that sets it (see [`NewTable`](#sqlitenewtable));
 - every ordinary table of the database that is not `STRICT`, SQLite's own, virtual and shadow tables left out. Without `STRICT`, SQLite stores the text `'abc'` in an `INTEGER` column (the probe), a value a field then reads wrong or fails on at run time.
 
@@ -763,7 +769,7 @@ Ready is true once `Check` has passed and until `Close`: what `/readyz` reads. I
 func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error
 ```
 
-Migrate applies the migration sets in order, each version in one `IMMEDIATE` transaction with its row in `bites_migrations` (`set_name`, `version`, `checksum`, `applied_at`; a `STRICT` table), so a second process that starts on the same file waits for the first and finds the version applied. The app calls it once at start with every set its Components brought, before any `Check`; `app.Check` refuses an app with a set and no Migrator, and one with two.
+Migrate applies the migration sets in order, each version in one `IMMEDIATE` transaction with its row in `bites_migrations` (`set_name`, `version`, `checksum`, `applied_at`; a `STRICT` table), so a second process that starts on the same file waits for the first and finds the version applied. The app calls it once at start with every set its Components brought, before any `Check`; `app.Check` refuses an app with a set and no Migrator, and one with two. A set with every version recorded is found so by a read: it takes no write lock and writes nothing, so it does not wait for a writer.
 
 - **The wait for another process is not bounded by `BusyTimeout`**: a `BEGIN` that gets `SQLITE_BUSY`, and an open of a new file another process is making a WAL database, are tried again every **50 ms** until `ctx` ends.
 - **A version that fails** is rolled back alone, and the versions before it stay applied (`sqlite: migrate: set "app" version 2 failed and was rolled back, and the versions before it stay applied: ...`).
@@ -870,7 +876,7 @@ Options are the limits of the [`Pool`](#sqlitepool) `Open` makes and what it rep
 
 | Option | Default | What it is |
 |---|---|---|
-| `MaxConns` | twice the CPUs, at least **4**; all kept open when idle | the most connections. SQLite serves readers beside its one writer, each on a connection of its own, and a read waits in part on the file system, so reads gain past the CPUs: on 4 CPUs, 1, 2, 4, 8 and 16 connections read about 23k, 37k, 71k, 94k and 99k rows a second, the last within the spread of 8 (`TestThePoolSizeIsTwiceTheCPUs`). Negative is refused by `Open`. |
+| `MaxConns` | twice the CPUs, at least **4**; all kept open when idle | the most connections. SQLite serves readers beside its one writer, each on a connection of its own, and a read waits in part on the file system, so reads gain past the CPUs: on 4 CPUs, 1, 2, 4, 8 and 16 connections read about 23k, 37k, 71k, 94k and 99k rows a second, the last within the spread of 8 (`TestThePoolSizeIsTwiceTheCPUs`). Negative is refused by `Open`. A write waiting for the one writer holds its connection, so enough waiting writers make reads wait too. A call on the pool from inside `sqlite.WithTx` needs a second connection, which `MaxConns: 1` never has: run it on the `tx`. |
 | `Durable` | `false` (`synchronous=NORMAL`) | `true` sets `synchronous=FULL`: a commit is on the disk before it is acknowledged, at the cost of an fsync on each commit. With `false`, a power loss or an operating-system crash can lose the last acknowledged commits, such as an enqueued `sqlite/jobs` job or a session just written, against its at-least-once promise |
 | `BusyTimeout` | **5 s** | how long a statement or a `BEGIN` waits for a lock another connection holds before it is `ErrContention`; negative is none, so a second writer fails at once |
 | `SlowQuery` | **500 ms** | how long a statement may take before the pool logs it at Warn; negative is none |

@@ -149,7 +149,7 @@ func openPool(url bites.Secret, o Options, where string) *Pool {
 	switch {
 	case o.MaxConns > 0:
 		cfg.MaxConns = o.MaxConns
-	case !strings.Contains(url.Reveal(), "pool_max_conns"):
+	case !givesMaxConns(url.Reveal()):
 		cfg.MaxConns = defaultMaxConns
 	}
 	acquire := durationOr(o.AcquireTimeout, 5*time.Second)
@@ -178,6 +178,18 @@ func openPool(url bites.Secret, o Options, where string) *Pool {
 		return &Pool{err: fmt.Errorf("pg.Open: the pool could not be made from the database URL and Options given at %s: %v", where, err)}
 	}
 	return &Pool{pool: pool, acquire: acquire, max: cfg.MaxConns}
+}
+
+// givesMaxConns reports whether the URL has the setting pool_max_conns, as opposed to the text in
+// a password or a name. pgxpool.ParseConfig takes the setting out of what it returns, and pgx's
+// keeps it.
+func givesMaxConns(url string) bool {
+	cfg, err := pgconn.ParseConfig(url)
+	if err != nil {
+		return false
+	}
+	_, ok := cfg.RuntimeParams["pool_max_conns"]
+	return ok
 }
 
 // defaultMaxConns is the size of the pool when neither Options.MaxConns nor the URL says.
@@ -231,23 +243,40 @@ func setParam(cfg *pgxpool.Config, name string, opt, def time.Duration) {
 // database (pools opened by pgtest are not counted, so tests that each make a pool run side by
 // side).
 func (p *Pool) Check(ctx context.Context) error {
-	if p == nil || (p.pool == nil && p.err == nil) {
-		return errors.New("pg: the Pool is the zero value: make one with pg.Open")
-	}
 	if err := p.ping(ctx); err != nil {
 		return err
 	}
 	p.warnMaxConns(ctx)
+	// refuseDatabases marks this pool checked, so a Check of a twin running beside this one sees it;
+	// a Check that fails takes the mark back.
+	pools.mu.Lock()
+	was, passed := p.checked, false
+	pools.mu.Unlock()
+	defer func() {
+		if !passed {
+			pools.mu.Lock()
+			p.checked = was
+			pools.mu.Unlock()
+		}
+	}()
 	if err := p.refuseDatabases(); err != nil {
 		return err
 	}
 	if err := checkDecls(ctx, p); err != nil {
 		return err
 	}
-	pools.mu.Lock()
-	p.checked = true
-	pools.mu.Unlock()
+	passed = true
+	pools.mu.Lock() // beside Close, which sets both under it
 	p.ready.Store(!p.closed.Load())
+	pools.mu.Unlock()
+	return nil
+}
+
+// unopened is the error of a Pool that Open did not make.
+func (p *Pool) unopened() error {
+	if p == nil || (p.pool == nil && p.err == nil) {
+		return errors.New("pg: the Pool is nil or the zero value: make one with pg.Open")
+	}
 	return nil
 }
 
@@ -303,6 +332,9 @@ func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error {
 // ping is the error of a pool that has no database: the URL Open could not read, or a database
 // that does not answer. Migrate runs before Check, so it says what Check says.
 func (p *Pool) ping(ctx context.Context) error {
+	if err := p.unopened(); err != nil {
+		return err
+	}
 	if p.err != nil {
 		return p.err
 	}
@@ -327,9 +359,12 @@ func poolerHint(err error) string {
 // Ready is false. The app calls it last, once it has drained, so a statement still running at
 // shutdown finishes; calling it again is harmless.
 func (p *Pool) Close() error {
+	if p == nil {
+		return nil
+	}
+	pools.mu.Lock()
 	p.closed.Store(true)
 	p.ready.Store(false)
-	pools.mu.Lock()
 	pools.live = slices.DeleteFunc(pools.live, func(o *Pool) bool { return o == p })
 	pools.mu.Unlock()
 	if p.pool != nil {
@@ -357,6 +392,9 @@ func (busy) HTTPError() *bites.StatusError {
 // ErrBusy. Its release is the caller's, through p.release. The connections in use are counted here
 // with an atomic, because asking the pgxpool.Pool (Stat) allocates on every statement.
 func (p *Pool) conn(ctx context.Context) (*pgxpool.Conn, error) {
+	if err := p.unopened(); err != nil {
+		return nil, err
+	}
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -380,8 +418,21 @@ func (p *Pool) conn(ctx context.Context) (*pgxpool.Conn, error) {
 	return c, err
 }
 
-// release gives a connection taken with conn back to the pool.
+// release gives a connection taken with conn back to the pool. A connection pgxpool destroys (one a
+// cancelled statement closed, or one left in a transaction) keeps its place until pgx has cleaned
+// it up, which takes up to 15 seconds when the server does not answer, so it is counted as in use
+// until then and a statement that has to wait for the place waits under AcquireTimeout.
 func (p *Pool) release(c *pgxpool.Conn) {
+	conn := c.Conn().PgConn()
+	if conn.IsClosed() || conn.IsBusy() || conn.TxStatus() != 'I' {
+		done := conn.CleanupDone()
+		c.Release()
+		go func() {
+			<-done
+			p.inUse.Add(-1)
+		}()
+		return
+	}
 	c.Release()
 	p.inUse.Add(-1)
 }
@@ -523,9 +574,10 @@ func (r errRow) Scan(...any) error { return r.err }
 
 // ConnConfig is a copy of the configuration the pool connects with (host, user, the settings of
 // Options), for a connection made apart from the pool, such as the one that LISTENs. It carries
-// the password: do not log it. It is nil for a Pool whose URL could not be read.
+// the password: do not log it. It is nil for a Pool whose URL could not be read, and for a nil or zero
+// Pool.
 func (p *Pool) ConnConfig() *pgx.ConnConfig {
-	if p.pool == nil {
+	if p == nil || p.pool == nil {
 		return nil
 	}
 	return p.pool.Config().ConnConfig.Copy()

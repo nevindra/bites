@@ -70,7 +70,7 @@ NoTransaction is the first line of a migration file that runs outside a transact
 CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_created_at_id_idx ON orders (created_at, id)
 ```
 
-It runs alone on one connection under a session advisory lock, then its record is written. Before it runs, an invalid index a failed build left, whose name the file's SQL holds, is dropped (`DROP INDEX CONCURRENTLY IF EXISTS`, logged at Warn), since `IF NOT EXISTS` takes it for the index. A file with several statements runs them in the implicit transaction Postgres gives a multi-statement query, so `CONCURRENTLY` fails in it. `Run` needs one connection for it: a `*pgx.Conn`, or a DB with the `Acquire` method of a `*pgxpool.Pool`. Any other DB, a `*pg.Pool` or a transaction, is refused with `the DB given to Run is a ..., which is not one connection`; `Pool.Migrate` gives it its own.
+It runs alone on one connection under a session advisory lock, then its record is written. Before a `CREATE INDEX CONCURRENTLY` runs, an invalid index left by a failed build of it, of the name and on the table the statement gives, is dropped (`DROP INDEX CONCURRENTLY IF EXISTS`, logged at Warn), since `IF NOT EXISTS` takes it for the index. A file with several statements runs them in the implicit transaction Postgres gives a multi-statement query, so `CONCURRENTLY` fails in it. `Run` needs one connection for it: a `*pgx.Conn`, or a DB with the `Acquire` method of a `*pgxpool.Pool`. Any other DB, a `*pg.Pool` or a transaction, is refused with `the DB given to Run is a ..., which is not one connection`; `Pool.Migrate` gives it its own.
 
 ### `pg/migrate.DB`
 

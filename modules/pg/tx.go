@@ -67,7 +67,9 @@ type Tx interface {
 // caller that knows fn can be.
 //
 // Options other than the zero TxOptions on a db that is already a transaction are an error, since
-// a savepoint takes the transaction's own.
+// a savepoint takes the transaction's own. An Isolation that is not one of the three constants (or
+// empty) is an error before anything is sent. The transaction is rolled back as well when fn ends
+// its goroutine with runtime.Goexit (a t.FailNow in a test).
 func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (err error) {
 	where := callerWhere() + " pg.WithTx"
 	if db == nil {
@@ -75,6 +77,12 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (e
 	}
 	if fn == nil {
 		return fmt.Errorf("pg: %s: the function is nil: give the function whose statements run in the transaction", where)
+	}
+	switch opts.Isolation {
+	case "", ReadCommitted, RepeatableRead, Serializable:
+	default:
+		// pgx writes the level into the text of BEGIN as it is, so nothing but these is let through.
+		return fmt.Errorf("pg: %s: TxOptions.Isolation %q is not an isolation level: give pg.ReadCommitted, pg.RepeatableRead or pg.Serializable, or leave it empty for the database's default", where, string(opts.Isolation))
 	}
 	if outer, nested := db.(Tx); nested {
 		if opts != (TxOptions{}) {
@@ -104,13 +112,16 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (e
 	rollback := func() {
 		tx.Rollback(context.WithoutCancel(ctx))
 	}
+	// returned stays false when fn panics or calls runtime.Goexit; a deferred call runs for both.
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
+		if !returned {
 			rollback()
-			panic(p)
 		}
 	}()
-	if err := fn(tx); err != nil {
+	err = fn(tx)
+	returned = true
+	if err != nil {
 		rollback()
 		return err
 	}
@@ -148,13 +159,15 @@ func savepoint(ctx context.Context, outer Tx, where string, fn func(tx Tx) error
 		outer.Exec(c, "ROLLBACK TO SAVEPOINT "+name)
 		outer.Exec(c, "RELEASE SAVEPOINT "+name)
 	}
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
+		if !returned {
 			back()
-			panic(p)
 		}
 	}()
-	if err := fn(outer); err != nil {
+	err := fn(outer)
+	returned = true
+	if err != nil {
 		back()
 		return err
 	}

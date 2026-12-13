@@ -19,7 +19,7 @@ type Table[T any] struct {
 	rt       *rowType
 	keys     []int    // the key fields, in declaration order
 	defs     []int    // the fields tagged default, in declaration order
-	sqls     sync.Map // kind and mask -> SQL
+	sqls     sync.Map // sqlKey -> SQL
 	plans    planCache
 }
 
@@ -128,8 +128,15 @@ func (t *Table[T]) skipped(m uint64, i int) bool {
 	return false
 }
 
+// sqlKey is one SQL text of a Table: the verb and the mask of the default fields left out. They are
+// two fields, not one number, since the mask uses all 64 bits.
+type sqlKey struct {
+	kind byte
+	mask uint64
+}
+
 func (t *Table[T]) cached(kind byte, m uint64, build func() string) string {
-	key := uint64(kind)<<56 ^ m
+	key := sqlKey{kind, m}
 	if s, ok := t.sqls.Load(key); ok {
 		return s.(string)
 	}
@@ -221,7 +228,9 @@ func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error) {
 }
 
 // Update writes every field of v but the key to the row v's key finds, and returns the row as the
-// database stored it. A field tagged default is left out while zero, so the stored value stays, and
+// database stored it. A key that finds more than one row (a db:",key" column with no unique
+// constraint) is an error: the rows stay changed outside a transaction, and pg.WithTx rolls them
+// back. A field tagged default is left out while zero, so the stored value stays, and
 // one tagged updated always, so the trigger sets it. No row of that key is an error that errors.Is
 // ErrNotFound and answers 404. A T whose fields are all key, updated, or default and zero, has
 // nothing to write and is an error.
@@ -284,7 +293,7 @@ func (t *Table[T]) Delete(ctx context.Context, db DB, key ...any) error {
 	}
 	tag, err := db.Exec(ctx, t.deleteSQL(), pgArgs(key)...)
 	if err != nil {
-		return translate(err, where, t.deleteSQL())
+		return translate(ended(ctx, err), where, t.deleteSQL())
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("pg: %s: %w", where, ErrNotFound)
@@ -303,12 +312,12 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	}
 	rows, err := db.Query(ctx, sql, a...)
 	if err != nil {
-		return zero, translate(err, where, sql)
+		return zero, translate(ended(ctx, err), where, sql)
 	}
 	defer rows.Close()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
-			return zero, translate(err, where, sql)
+			return zero, translate(ended(ctx, err), where, sql)
 		}
 		return zero, fmt.Errorf("pg: %s: %w", where, ErrNotFound)
 	}
@@ -320,9 +329,12 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	if err := newScanner(t.rt, p, where).scan(rows, &out); err != nil {
 		return zero, err
 	}
+	if rows.Next() {
+		return zero, fmt.Errorf("pg: %s: the key of %s found more than one row, and %s changes one: make the key column unique in a migration, or write the statement that changes many rows with pg.NewStatement; inside pg.WithTx this error rolls the change back", where, t.name, verb)
+	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return zero, translate(err, where, sql)
+		return zero, translate(ended(ctx, err), where, sql)
 	}
 	return out, nil
 }

@@ -114,6 +114,9 @@ func databaseOpt(kind string, opts []DeclOption) *Database {
 func databaseOf(db DB) (*Database, bool) {
 	switch v := db.(type) {
 	case *Pool:
+		if v == nil {
+			return nil, false // its statement answers that the Pool is nil
+		}
 		return v.database, true
 	case *poolTx:
 		return v.p.database, true
@@ -161,6 +164,7 @@ func (p *Pool) refuseDatabases() error {
 			twin = true
 		}
 	}
+	p.checked = p.checked || !twin
 	pools.mu.Unlock()
 	if twin {
 		return fmt.Errorf("pg: two pools are open for %s: a database has one pool, so give each Options.Database its own, or close the other (a pool of pgtest.Open does not count)", p.database.label())
@@ -194,6 +198,9 @@ type Secondary struct{ p *Pool }
 // or a declaration bound to it with pg.On does not fit. It panics, naming the line, on the pool of
 // the default database, which is given to app.Manage itself.
 func (p *Pool) Secondary() *Secondary {
+	if err := p.unopened(); err != nil {
+		panic(fmt.Errorf("%s: Pool.Secondary: %w", callerWhere(), err))
+	}
 	if p.database == nil {
 		panic(fmt.Errorf("%s: Pool.Secondary: the pool is the default database's, which is the app's Migrator: give app.Manage the pool itself, and Secondary only for a pool opened with Options.Database", callerWhere()))
 	}

@@ -98,10 +98,13 @@ func isValue(t reflect.Type) bool {
 	return pt.Implements(scannerType) || pt.Implements(unmarshalType)
 }
 
+// optPkg is the package of bites.Opt, an alias of a type in the core's internal package.
+var optPkg = reflect.TypeFor[bites.Opt[int]]().PkgPath()
+
 // isOpt reports whether t is an instance of bites.Opt. Opt is an alias of a type in the core's
-// internal package, so it is known by its methods and its name.
+// internal package, so it is known by its package, its name and its methods.
 func isOpt(t reflect.Type) bool {
-	if t.Kind() != reflect.Struct || !strings.HasPrefix(t.Name(), "Opt[") {
+	if t.Kind() != reflect.Struct || t.PkgPath() != optPkg || !strings.HasPrefix(t.Name(), "Opt[") {
 		return false
 	}
 	_, get := t.MethodByName("Get")

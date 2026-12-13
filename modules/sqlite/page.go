@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -62,6 +63,16 @@ func (o Order) check(where string, rt *rowType) []int {
 		idx[i] = j
 	}
 	return idx
+}
+
+// refuseTail panics for SQL with an ORDER BY or a LIMIT of its own: what is declared wraps the SQL
+// in a query that orders and limits the rows, which drops the inner order in silence, and an inner
+// LIMIT cuts the list short.
+func refuseTail(where string, facts sqlFacts, what string) {
+	if facts.tail == "" {
+		return
+	}
+	panic(fmt.Errorf("%s: the SQL has its own %s, and a %s orders and limits the rows itself: leave it out, and give the order as sqlite.Asc or sqlite.Desc; to list only some rows of another order, put that part in a subquery, SELECT * FROM (SELECT ... ORDER BY ... LIMIT 100)", where, facts.tail, what))
 }
 
 // Cursor is where the next page of a Feed starts, as opaque text a client sends back in a query
@@ -169,6 +180,7 @@ func newFeed[T any](kind, sql string, order Order, db *Database) *Feed[T] {
 	f := &Feed[T]{decl: newDecl(kind, sql, db), order: order}
 	f.rt = rowTypeFor[T](f.where)
 	f.cols = order.check(f.where, f.rt)
+	refuseTail(f.where, f.facts, "Feed")
 	inner := "SELECT * FROM (\n" + trimSQL(sql) + "\n) AS q"
 	n := f.facts.params
 	keys := make([]string, len(order.cols))
@@ -191,7 +203,7 @@ func newFeed[T any](kind, sql string, order Order, db *Database) *Feed[T] {
 
 func (f *Feed[T]) declaredAt() string { return f.where }
 func (f *Feed[T]) statements() []stmt {
-	return []stmt{{sql: f.first, rt: f.rt}, {sql: f.after, rt: f.rt}}
+	return []stmt{{sql: f.first, rt: f.rt, order: f.order.cols}, {sql: f.after, rt: f.rt}}
 }
 
 // Fetch reads the page q asks for: the rows after q.After (absent: the first page), at most
@@ -238,8 +250,12 @@ func (f *Feed[T]) encode(last T) (Cursor, error) {
 	row := reflect.ValueOf(&last).Elem()
 	vals := make([]any, 0, 1+len(f.cols))
 	vals = append(vals, f.tag)
-	for _, i := range f.cols {
-		vals = append(vals, row.FieldByIndex(f.rt.fields[i].index).Interface())
+	for n, i := range f.cols {
+		v := row.FieldByIndex(f.rt.fields[i].index).Interface()
+		if isNull(v) {
+			return "", fmt.Errorf("sqlite: %s: the order's column %q is NULL in the last row of the page, and no cursor can start after a NULL: order by NOT NULL columns, or select coalesce(...) in the SQL", f.named(), f.order.cols[n])
+		}
+		vals = append(vals, v)
 	}
 	b, err := json.Marshal(vals)
 	if err != nil {
@@ -264,12 +280,26 @@ func (f *Feed[T]) decode(c Cursor) ([]any, error) {
 	vals := make([]any, len(f.cols))
 	for i, fi := range f.cols {
 		v := reflect.New(f.rt.fields[fi].typ)
-		if err := json.Unmarshal(parts[1+i], v.Interface()); err != nil {
+		// encoding/json reads null into any type and says nothing, leaving the zero value.
+		if err := json.Unmarshal(parts[1+i], v.Interface()); err != nil || string(parts[1+i]) == "null" || isNull(v.Elem().Interface()) {
 			return nil, fmt.Errorf("the cursor's value for %q is not a %s", f.order.cols[i], f.rt.fields[fi].typ)
 		}
 		vals[i] = v.Elem().Interface()
 	}
 	return vals, nil
+}
+
+// isNull reports whether v is bound as NULL: a nil slice, or a driver.Valuer with no value (an
+// invalid sql.Null type).
+func isNull(v any) bool {
+	if r := reflect.ValueOf(v); r.Kind() == reflect.Slice {
+		return r.IsNil()
+	}
+	if vr, ok := v.(driver.Valuer); ok {
+		x, err := vr.Value()
+		return err == nil && x == nil
+	}
+	return false
 }
 
 // OffsetPage is a page of a Page: the rows, how many rows the query has in all, and where the page
@@ -315,6 +345,7 @@ func newPage[T any](kind, sql string, order Order, db *Database) *Page[T] {
 	p := &Page[T]{decl: newDecl(kind, sql, db)}
 	p.rt = rowTypeFor[T](p.where)
 	order.check(p.where, p.rt)
+	refuseTail(p.where, p.facts, "Page")
 	n := p.facts.params
 	p.paged = "SELECT q.*, count(*) OVER () AS bites_total FROM (\n" + trimSQL(sql) + "\n) AS q ORDER BY " + order.by() + " LIMIT $" + strconv.Itoa(n+1) + " OFFSET $" + strconv.Itoa(n+2)
 	p.count = "SELECT count(*) FROM (\n" + trimSQL(sql) + "\n) AS q"

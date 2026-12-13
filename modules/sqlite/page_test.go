@@ -2,6 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -204,4 +207,44 @@ func TestTheFeedsWrappedQueryIsServedByTheIndexWithoutASort(t *testing.T) {
 			t.Fatalf("the plan of %s does not read the index in order:\n%s", sql, text)
 		}
 	}
+}
+
+type nullOrderRow struct {
+	ID int64
+	N  sql.NullInt64
+}
+
+func TestANullInACursorIsA400AndANullInTheLastRowOfAPageIsNoCursor(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	b, err := json.Marshal([]any{ordersOf.tag, nil, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ordersOf.Fetch(ctx, db, FeedQuery{Limit: 1, After: bites.Some(Cursor(base64.RawURLEncoding.EncodeToString(b)))}, int64(1))
+	mustContain(t, err, "query.after", `the cursor's value for "created_at"`)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE null_order (id INTEGER PRIMARY KEY, n INTEGER) STRICT; INSERT INTO null_order VALUES (1, NULL), (2, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	var feed *Feed[nullOrderRow]
+	withOnly(t, nil, func() { feed = NewFeed[nullOrderRow](`SELECT id, n FROM null_order`, Asc("n", "id")) })
+	got, err := feed.Fetch(ctx, db, FeedQuery{Limit: 1})
+	mustContain(t, err, `the order's column "n" is NULL in the last row of the page`, "NOT NULL")
+	if got.Next.IsSet() {
+		t.Errorf("a cursor was given: %+v", got)
+	}
+}
+
+func TestAFeedAndAPageRefuseSQLWithAnOrderByOrALimitOfItsOwn(t *testing.T) {
+	const cols = `SELECT id, user_id, total, note, created_at FROM orders`
+	withOnly(t, nil, func() {
+		mustPanic(t, "ORDER BY", func() { NewFeed[OrderRow](cols+` ORDER BY total`, Asc("id")) },
+			"page_test.go:", "sqlite.NewFeed[sqlite.OrderRow]", "its own ORDER BY", "sqlite.Asc or sqlite.Desc")
+		mustPanic(t, "LIMIT", func() { NewPage[OrderRow](cols+" WHERE total > 0\n\tlimit 10", Asc("id")) },
+			"sqlite.NewPage[sqlite.OrderRow]", "its own LIMIT", "in a subquery")
+		// Inside parentheses and comments it is another query's order.
+		NewFeed[OrderRow](`SELECT * FROM (`+cols+` ORDER BY total LIMIT 10) -- ORDER BY`, Asc("id"))
+		NewFeed[OrderRow](cols+` WHERE total IN (SELECT total FROM orders ORDER BY total LIMIT 1)`, Asc("id"))
+	})
 }

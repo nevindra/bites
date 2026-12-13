@@ -330,3 +330,66 @@ func TestTheAllocationsOfObservingAStatementStayWhereTheADRStatesThem(t *testing
 		t.Error("Observe or Options.Observers told its function of nothing")
 	}
 }
+
+func TestAnObserverThatRunsAStatementOnAnotherObservedPoolDoesNotMakeThatPoolReportIt(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	url := bites.NewSecret(os.Getenv("BITES_PG_URL"))
+	var rec recorder
+	b := Open(url, Options{Observers: []Observer{rec.observe}})
+	defer b.Close()
+	var told int
+	a := Open(url, Options{Observers: []Observer{func(ctx context.Context, _ Event) {
+		told++
+		// begin and rollback are the framework's own, so b reports neither, and the context it is
+		// given holds a's record of the statement, which b must not take for its own.
+		tx, err := b.Begin(ctx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		tx.Rollback(ctx)
+	}}})
+	defer a.Close()
+	for range 3 {
+		if _, err := a.Exec(ctx, `SELECT 1`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ev := rec.take(); told != 3 || len(ev) != 0 {
+		t.Fatalf("a told %d, b reported %+v; want 3 and nothing", told, ev)
+	}
+}
+
+func TestRowsReadToTheEndAreReportedWithoutAClose(t *testing.T) {
+	t.Parallel()
+	db := begin(t)
+	var rec recorder
+	rows, err := Observe(db, rec.observe).Query(ctx, `SELECT generate_series(1, 3)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+	}
+	if ev := rec.take(); len(ev) != 1 || ev[0].Rows != 3 {
+		t.Fatalf("events after the last row = %+v; want one of 3 rows", ev)
+	}
+	rows.Close()
+	if ev := rec.take(); len(ev) != 0 {
+		t.Fatalf("Close reported the rows again: %+v", ev)
+	}
+}
+
+func TestAStatementThatOnlyStartsWithBeginIsNotTakenForTheFrameworks(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"begin":                              true,
+		"begin isolation level serializable": true,
+		"begin; DELETE FROM users":           false,
+		"beginners()":                        false,
+	} {
+		if got := ours(sql); got != want {
+			t.Errorf("ours(%q) = %v; want %v", sql, got, want)
+		}
+	}
+}

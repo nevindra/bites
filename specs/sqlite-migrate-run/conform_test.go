@@ -6,7 +6,8 @@
 // It reaches the code only through what sqlite exports. Each pool's Options.Observers holds a gate:
 // the Observer is told of each statement of Migrate on the goroutine that ran it, inside the
 // version's transaction, and blocks there until the test lets it go. So a process is held after
-// CREATE TABLE IF NOT EXISTS (its BEGIN has taken the write lock: the model's Begin), after the
+// each read of the check it makes before any lock (the model's Check: it stays at the last one
+// until the model's Begin), after CREATE TABLE IF NOT EXISTS (its BEGIN has taken the write lock: the model's Begin), after the
 // read of bites_migrations (Read) and after the record (Apply), and its COMMIT is the release of
 // the last. A conversion to WAL is a step inside the driver's open that no Observer sees, so the
 // model's OpenConvert is played by a connection the test holds on the new file with BEGIN
@@ -85,7 +86,9 @@ type proc struct {
 	release chan struct{}
 	ret     chan error // Migrate's result, once started
 	started bool
-	events  int    // statements of Migrate its Observer was told of
+	passed  bool   // its check is done, so what its Observer is told of now are a step's statements
+	parked  bool   // held at the last read of its check, not yet at BEGIN
+	events  int    // statements of a step its Observer was told of
 	at      int    // the ordinal (events-1)%4 of the statement it is held at, or -1
 	pc      string // the model's pc, "" when the code does not tell it yet
 }
@@ -330,35 +333,115 @@ func (r *rig) holder() int {
 	return -1
 }
 
-// waiting is whether a process's Migrate runs and can go on: none holds the write lock, and no
-// conversion holds the file.
+// waiting is whether a process's Migrate runs and can go on: it is not held at its check, none
+// holds the write lock, and no conversion holds the file.
 func (r *rig) waiting() bool {
 	if r.holder() >= 0 {
 		return false
 	}
 	for _, p := range r.procs {
-		if p.started && (r.conv == nil || p.pc != "open") {
+		if p.started && !p.parked && (r.conv == nil || p.pc != "open") {
 			return true
 		}
 	}
 	return false
 }
 
-// settle records what the code does on its own once a step lets it: a waiting process that takes
-// the write lock (Begin, after its OpenWal if its open was waiting for a conversion), and a
-// Migrate that returns.
+// settle records what the code does on its own once a step lets it: a process whose open was
+// waiting for a conversion and now checks, a waiting process that takes the write lock (Begin),
+// and a Migrate that returns.
 func (r *rig) settle() {
 	for r.waiting() {
-		a, i, err, ret := r.next("a waiting process to take the write lock")
+		a, i, err, ret := r.next("a waiting process to check or take the write lock")
 		if ret {
 			r.returned(i, err)
 			r.observe("")
 			r.t.Fatalf("%s: Migrate returned while waiting for the lock", r.procs[i].name)
 		}
-		if a.p >= 0 {
+		switch {
+		case a.p < 0:
+		case r.procs[a.p].passed:
 			r.begun(a)
+		default:
+			r.checking(a)
 		}
 	}
+}
+
+// from waits for the next statement process i's Observer holds, keeping the other processes' for
+// later.
+func (r *rig) from(i int, what string) arrival {
+	var earlier, later []arrival
+	earlier, r.stash = r.stash, nil
+	for k, a := range earlier {
+		if a.p == i {
+			r.stash = append(earlier[:k:k], earlier[k+1:]...)
+			return a
+		}
+	}
+	for {
+		a, j, err, ret := r.held(what)
+		if ret {
+			r.returned(j, err)
+			r.t.Fatalf("%s: Migrate returned while the test waited for %s", r.procs[j].name, what)
+		}
+		if a.p == i {
+			r.stash = append(earlier, later...)
+			return a
+		}
+		later = append(later, a)
+	}
+}
+
+// finishes waits for process i's Migrate to return, keeping other processes' statements for later.
+func (r *rig) finishes(i int) {
+	var earlier, later []arrival
+	earlier, r.stash = r.stash, nil
+	for {
+		a, j, err, ret := r.held(r.procs[i].name + "'s return")
+		if ret && j == i {
+			r.returned(i, err)
+			break
+		}
+		if ret {
+			r.returned(j, err)
+			r.t.Fatalf("%s: Migrate returned while waiting", r.procs[j].name)
+		}
+		later = append(later, a)
+	}
+	r.stash = append(earlier, later...)
+}
+
+// checking takes a process through the check Migrate makes before it takes the write lock, from
+// its first read: the read of sqlite_schema and, with the table there, of the versions. A process
+// with every version of its code recorded returns; any other is held at its last read, parked,
+// until the model's Begin lets it go on to BEGIN.
+func (r *rig) checking(a arrival) {
+	i := a.p
+	p := r.procs[i]
+	if p.pc == "open" {
+		p.pc = "check"
+		r.observe("OpenWal")
+	}
+	read := func(a arrival) {
+		if a.err != nil || a.verb != "SELECT" {
+			r.t.Fatalf("%s: the check ran %s, answering %v; want its reads", p.name, a.verb, a.err)
+		}
+	}
+	read(a)
+	st := r.read()
+	if st["table"].(bool) {
+		r.let(i)
+		read(r.from(i, p.name+"'s read of the versions"))
+		if st["recorded"].(int) >= p.target {
+			r.let(i)
+			r.finishes(i)
+			r.observe("Check")
+			return
+		}
+	}
+	p.passed, p.parked, p.pc = true, true, "begin"
+	r.observe("Check")
 }
 
 // begun records a process's first statement of a step: its BEGIN took the write lock.
@@ -368,15 +451,19 @@ func (r *rig) begun(a arrival) {
 	if p.at != 0 {
 		r.t.Fatalf("%s: arrived at statement %d with no step begun", p.name, p.at)
 	}
-	if p.pc == "open" {
-		p.pc = "begin"
-		r.observe("OpenWal")
-	}
 	p.pc = "read"
 	r.observe("Begin")
 }
 
 func (r *rig) let(i int) { r.procs[i].release <- struct{}{} }
+
+// unpark lets a process held at its check go on to BEGIN.
+func (r *rig) unpark(i int) {
+	if p := r.procs[i]; p.parked {
+		p.parked = false
+		r.let(i)
+	}
+}
 
 // step drives the code through the model's action for process i.
 func (r *rig) step(action string, i int) {
@@ -409,18 +496,23 @@ func (r *rig) step(action string, i int) {
 		if !r.wal() {
 			r.t.Fatal("the pool's open did not turn the file to WAL")
 		}
-		p.pc = "begin"
+		p.pc = "check"
 		r.observe("ConvertDone")
 		r.settle()
 	case "OpenWal":
 		if _, err := p.pool.ExecContext(r.ctx, `SELECT 1`); err != nil {
 			r.t.Fatalf("%s: opening the WAL file: %v", p.name, err)
 		}
-		p.pc = "begin"
+		p.pc = "check"
 		r.observe("OpenWal")
+	case "Check":
+		r.start(i)
+		r.checking(r.from(i, p.name+"'s check"))
+		r.settle()
 	case "OpenBusy", "BeginBusy":
 		// The planted model fails this process on the lock another holds; the code waits for it.
 		r.start(i)
+		r.unpark(i)
 		select {
 		case err := <-p.ret:
 			r.returned(i, err)
@@ -430,7 +522,7 @@ func (r *rig) step(action string, i int) {
 		case <-time.After(refused):
 		}
 	case "Begin":
-		r.start(i)
+		r.unpark(i)
 		r.settle()
 		if r.holder() < 0 {
 			r.t.Fatalf("%s: the model begins here and the code took no write lock", p.name)
@@ -536,15 +628,19 @@ func (r *rig) finish() {
 		}
 		moved := false
 		for i, p := range r.procs {
+			if p.parked {
+				r.step("Begin", i)
+				moved = true
+				break
+			}
 			if !p.started && p.pc != "done" {
-				if p.pc == "open" {
-					if r.wal() {
-						r.step("OpenWal", i)
-					} else {
-						r.step("OpenConvert", i)
-					}
-				} else {
-					r.step("Begin", i)
+				switch {
+				case p.pc == "check":
+					r.step("Check", i)
+				case r.wal():
+					r.step("OpenWal", i)
+				default:
+					r.step("OpenConvert", i)
 				}
 				moved = true
 				break
@@ -642,8 +738,8 @@ func TestTheCodeFollowsTheModelInSeededRandomOrders(t *testing.T) {
 }
 
 // randomStep takes one step the code can take now, chosen by rnd: a process opens (converting the
-// new file, or waiting on its conversion), begins (taking the write lock, or waiting for it), or
-// the holder of the lock goes on.
+// new file, or waiting on its conversion), checks, begins (taking the write lock, or waiting for
+// it), or the holder of the lock goes on.
 func (r *rig) randomStep(rnd *rand.Rand) {
 	r.collect()
 	type choice struct {
@@ -659,12 +755,14 @@ func (r *rig) randomStep(rnd *rand.Rand) {
 		case p.pc == "converting":
 			cs = append(cs, choice{"ConvertDone", i})
 		case p.pc == "open" && !p.started && r.wal():
-			cs = append(cs, choice{"OpenWal", i}, choice{"Begin", i})
+			cs = append(cs, choice{"OpenWal", i}, choice{"Check", i})
 		case p.pc == "open" && !p.started && r.conv == nil:
 			cs = append(cs, choice{"OpenConvert", i})
 		case p.pc == "open" && !p.started:
 			cs = append(cs, choice{"OpenWaits", i}) // its open waits for the conversion
-		case p.pc == "begin" && !p.started:
+		case p.pc == "check" && !p.started:
+			cs = append(cs, choice{"Check", i})
+		case p.parked:
 			cs = append(cs, choice{"Begin", i})
 		}
 	}
@@ -675,11 +773,8 @@ func (r *rig) randomStep(rnd *rand.Rand) {
 	switch {
 	case ch.action == "OpenWaits":
 		r.step("OpenBusy", ch.p) // the code waits on the lock; no step of the model
-	case ch.action == "Begin" && r.procs[ch.p].pc == "open":
-		r.start(ch.p) // Migrate opens the file itself, then begins
-		r.settle()
 	case ch.action == "Begin" && r.holder() >= 0:
-		r.start(ch.p) // it waits for the holder's commit; no step of the model yet
+		r.unpark(ch.p) // it waits for the holder's commit; no step of the model yet
 	default:
 		r.step(ch.action, ch.p)
 	}

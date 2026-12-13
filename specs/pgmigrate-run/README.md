@@ -2,7 +2,9 @@
 
 **MigrateRun.tla models the instances of an application that start together and each call `pg/migrate.Run` on one database (an app calls it through `Pool.Migrate` of its `pg.Pool`, which opens a connection of its own with no statement_timeout and runs `Run` on it), under READ COMMITTED, so that none fails on another's work ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 8b62d2a (2026-12-06)
+Last verified against the code: f9737d4 (2026-12-13)
+
+Read again for the change of 2026-12-13 (issue #37), made on top of that commit. A no-transaction version's record is now written with a context of its own, so it is written though the caller's context ended after the statement ran, and the invalid index dropped before a `CREATE INDEX CONCURRENTLY` is the one of the name and table the statement gives, where it was any whose name the SQL held. Neither changes which instance holds the lock, what it reads or what it applies, and the model has no index and no context that ends between a statement and its record, so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06 that logs through the app's logger. Every `slog.Default()` in `modules/pg/migrate/migrate.go` became `bites.Logger(ctx)`, which is the app's logger on a Service's life context and `slog.Default` elsewhere. It changes where a line is written and nothing about which instance holds the lock, what it reads or what it applies, so the model is unchanged.
 

@@ -12,6 +12,9 @@ type sqlFacts struct {
 	outer   bool   // a LEFT, RIGHT or FULL join, after which a NOT NULL column may be NULL
 	sets    bool   // ROLLUP, CUBE or GROUPING SETS, whose subtotal rows hold NULL in a NOT NULL column
 	problem string // an unterminated literal, quoted name, comment or dollar-quoted string
+	// main is where the statement's own verb begins, past comments and a WITH clause; -1 when a
+	// WITH clause writes too, or there is no word.
+	main int
 }
 
 // readSQL walks a statement the way Postgres's lexer splits it, far enough to find placeholders and
@@ -19,8 +22,11 @@ type sqlFacts struct {
 // backslash escapes), "..." names, -- and nested /* */ comments, or $tag$...$tag$ strings. A $
 // that follows a letter, digit or _ is part of a name (a$1), as in Postgres.
 func readSQL(sql string) sqlFacts {
-	var f sqlFacts
+	f := sqlFacts{main: -1}
 	var words []string // the last few keywords, upper-cased, to find FOR UPDATE and the like
+	var depth int      // of parentheses
+	var first string   // the first word
+	var writes bool    // a WITH clause holds a data-modifying statement
 	n := len(sql)
 	for i := 0; i < n; {
 		c := sql[i]
@@ -133,7 +139,21 @@ func readSQL(sql string) sqlFacts {
 			for j < n && isWordByte(sql[j]) {
 				j++
 			}
-			words = append(words, strings.ToUpper(sql[i:j]))
+			w := strings.ToUpper(sql[i:j])
+			verb := w == "INSERT" || w == "UPDATE" || w == "DELETE"
+			switch {
+			case first == "":
+				first = w
+				if w != "WITH" {
+					f.main = i
+				}
+			case first != "WITH":
+			case depth == 0 && f.main < 0 && (verb || w == "SELECT" || w == "MERGE") && !writes:
+				f.main = i
+			case depth > 0 && verb && !(len(words) > 0 && words[len(words)-1] == "FOR") && !(len(words) > 1 && words[len(words)-2] == "NO"):
+				writes, f.main = true, -1
+			}
+			words = append(words, w)
 			if len(words) > 4 {
 				words = words[1:]
 			}
@@ -150,6 +170,12 @@ func readSQL(sql string) sqlFacts {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
 		default:
+			switch c {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
 			words = words[:0]
 			i++
 		}

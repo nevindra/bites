@@ -3,14 +3,18 @@ package pg
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 )
 
@@ -156,7 +160,8 @@ type Feed[T any] struct {
 // SELECT * FROM (sql) AS q WHERE (q.created_at, q.id) < ($2, $3) ORDER BY q.created_at DESC,
 // q.id DESC LIMIT $4, which Postgres flattens, so an index on (user_id, created_at, id) serves it.
 // NewFeed panics, naming the line, for what NewQuery panics for, an order with no column, an
-// order column T has no field for, and one whose field may be NULL. The option pg.On binds it to a
+// order column T has no field for, and one whose field may be NULL. Pool.Check refuses an order
+// column that the table allows to be NULL, unless the SQL holds "column IS NOT NULL". The option pg.On binds it to a
 // database other than the default (see Database).
 func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T] {
 	kind := "pg.NewFeed[" + typeName[T]() + "]"
@@ -191,7 +196,7 @@ func newFeed[T any](kind, sql string, order Order, db *Database) *Feed[T] {
 
 func (f *Feed[T]) declaredAt() string { return f.where }
 func (f *Feed[T]) statements() []stmt {
-	return []stmt{{sql: f.first, rt: f.rt}, {sql: f.after, rt: f.rt}}
+	return []stmt{{sql: f.first, rt: f.rt, order: f.order.cols}, {sql: f.after, rt: f.rt}}
 }
 
 // Fetch reads the page q asks for: the rows after q.After (absent: the first page), at most
@@ -220,6 +225,10 @@ func (f *Feed[T]) Fetch(ctx context.Context, db DB, q FeedQuery, args ...any) (F
 	send = append(send[:len(send):len(send)], int64(limit)+1)
 	items, err := readAll[T](ctx, db, &f.decl, f.rt, &f.plans, sql, send, 0, nil)
 	if err != nil {
+		// Only the first page has no cursor, so there a value refused is the arguments'.
+		if f.badCursorValue(err) && q.After.IsSet() {
+			return out, fmt.Errorf("pg: %s: %w: %w", f.named(), bites.InvalidAt("query.after", "is not a cursor this list gave (a value in it is not one its column takes): send the next cursor of an answer of this list unchanged, or none to start from the first page"), err)
+		}
 		return out, err
 	}
 	if len(items) > limit {
@@ -238,8 +247,12 @@ func (f *Feed[T]) encode(last T) (Cursor, error) {
 	row := reflect.ValueOf(&last).Elem()
 	vals := make([]any, 0, 1+len(f.cols))
 	vals = append(vals, f.tag)
-	for _, i := range f.cols {
-		vals = append(vals, row.FieldByIndex(f.rt.fields[i].index).Interface())
+	for n, i := range f.cols {
+		v := row.FieldByIndex(f.rt.fields[i].index).Interface()
+		if isNull(v) {
+			return "", fmt.Errorf("pg: %s: the order's column %q is NULL in the last row of the page, and no cursor can start after a NULL: order by NOT NULL columns, or select coalesce(...) in the SQL", f.named(), f.order.cols[n])
+		}
+		vals = append(vals, v)
 	}
 	b, err := json.Marshal(vals)
 	if err != nil {
@@ -264,12 +277,55 @@ func (f *Feed[T]) decode(c Cursor) ([]any, error) {
 	vals := make([]any, len(f.cols))
 	for i, fi := range f.cols {
 		v := reflect.New(f.rt.fields[fi].typ)
-		if err := json.Unmarshal(parts[1+i], v.Interface()); err != nil {
+		// encoding/json reads null into any type and says nothing, leaving the zero value.
+		if err := json.Unmarshal(parts[1+i], v.Interface()); err != nil || string(parts[1+i]) == "null" || isNull(v.Elem().Interface()) {
 			return nil, fmt.Errorf("the cursor's value for %q is not a %s", f.order.cols[i], f.rt.fields[fi].typ)
+		}
+		// Postgres takes no NUL byte in text.
+		if e := v.Elem(); e.Kind() == reflect.String && strings.IndexByte(e.String(), 0) >= 0 {
+			return nil, fmt.Errorf("the cursor's value for %q holds a NUL byte", f.order.cols[i])
 		}
 		vals[i] = v.Elem().Interface()
 	}
 	return vals, nil
+}
+
+// isNull reports whether v is bound as NULL: a nil slice, or a driver.Valuer with no value (an
+// invalid pgtype or sql.Null type).
+func isNull(v any) bool {
+	if r := reflect.ValueOf(v); r.Kind() == reflect.Slice {
+		return r.IsNil()
+	}
+	if vr, ok := v.(driver.Valuer); ok {
+		x, err := vr.Value()
+		return err == nil && x == nil
+	}
+	return false
+}
+
+var bindParam = regexp.MustCompile(`\$(\d+)`)
+
+// badCursorValue reports whether err is Postgres or pgx refusing one of the cursor's values as it
+// was bound: a data exception (class 22) in the context of one of the cursor's parameters, or a
+// value pgx cannot encode for one. The cursor's parameters follow the declaration's own.
+func (f *Feed[T]) badCursorValue(err error) bool {
+	first, last := f.facts.params+1, f.facts.params+len(f.cols)
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		m := bindParam.FindStringSubmatch(pe.Where)
+		if m == nil || !strings.HasPrefix(pe.Code, "22") {
+			return false
+		}
+		n, _ := strconv.Atoi(m[1])
+		return n >= first && n <= last
+	}
+	_, after, ok := strings.Cut(err.Error(), "failed to encode args[")
+	if !ok {
+		return false
+	}
+	digits, _, _ := strings.Cut(after, "]")
+	n, aerr := strconv.Atoi(digits) // counts from 0
+	return aerr == nil && n+1 >= first && n+1 <= last
 }
 
 // OffsetPage is a page of a Page: the rows, how many rows the query has in all, and where the page

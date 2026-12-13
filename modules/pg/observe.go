@@ -92,7 +92,8 @@ func ours(sql string) bool {
 	case 'R':
 		return strings.HasPrefix(sql, "ROLLBACK TO SAVEPOINT bites_pg_") || strings.HasPrefix(sql, "RELEASE SAVEPOINT bites_pg_") || sql == "ROLLBACK"
 	case 'b':
-		return strings.HasPrefix(sql, "begin")
+		// pgx's BEGIN and its options, one statement: a user's "begin; delete ..." is told.
+		return (sql == "begin" || strings.HasPrefix(sql, "begin ")) && !strings.Contains(sql, ";")
 	case 'c':
 		return sql == "commit"
 	case 'r':
@@ -260,16 +261,23 @@ type obsRows struct {
 	done  bool
 }
 
+// Next reports the statement when it answers false, since pgx closes the rows itself then and a
+// caller that read them all need not call Close.
 func (r *obsRows) Next() bool {
-	ok := r.Rows.Next()
-	if ok {
+	if r.Rows.Next() {
 		r.n++
+		return true
 	}
-	return ok
+	r.report()
+	return false
 }
 
 func (r *obsRows) Close() {
 	r.Rows.Close()
+	r.report()
+}
+
+func (r *obsRows) report() {
 	if r.done {
 		return
 	}
@@ -313,6 +321,11 @@ var traceStarts = sync.Pool{New: func() any { return new(traceStart) }}
 
 func (t *tracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	if ours(d.SQL) {
+		// An Observer that runs a statement on another observed pool gives it the context of its own,
+		// whose traceStart is back in the pool: hide it, so TraceQueryEnd does not read it.
+		if ctx.Value(traceKey{}) != nil {
+			return context.WithValue(ctx, traceKey{}, nil)
+		}
 		return ctx
 	}
 	s := traceStarts.Get().(*traceStart)

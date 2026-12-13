@@ -145,3 +145,33 @@ func TestCheckRefusesADBItCannotDescribeAStatementThrough(t *testing.T) {
 		t.Fatalf("an observed pool: %v", err)
 	}
 }
+
+type nullableEvent struct {
+	ID int64
+	At time.Time
+}
+
+func TestCheckRefusesAFeedOrderedByAColumnThatMayBeNull(t *testing.T) {
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nullable_events (id INTEGER PRIMARY KEY, at TEXT) STRICT;
+CREATE TABLE keyed_events (id TEXT, at TEXT NOT NULL, PRIMARY KEY (at, id)) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	withOnly(t, nil, func() {
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events`, Desc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, `the order's column "at" is nullable_events.at, which may be NULL`, "rebuild the table", "at IS NOT NULL")
+	withOnly(t, nil, func() {
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE at IS NOT NULL`, Desc("at", "id"))
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE "at"  is not null`, Asc("at", "id"))
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events`, Asc("id"))
+		NewFeed[Note](`SELECT id, body, day, ref FROM notes`, Asc("id"))
+		NewFeed[nullableEvent](`SELECT 1 AS id, at FROM keyed_events`, Asc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("a NOT NULL order, a primary key and a SQL that keeps the NULLs out are accepted: %v", err)
+	}
+}

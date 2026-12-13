@@ -45,7 +45,7 @@ CREATE INDEX IF NOT EXISTS bites_sessions_expires_idx ON bites_sessions (expires
 func New(db sqlite.DB) *Store
 ```
 
-New returns a Store on `db`, the application's pool (the `*sqlite.Pool` of `sqlite.Open`, or that pool wrapped by `sqlite.Observe`; each write runs in a `sqlite.WithTx` on it, and a DB `sqlite.WithTx` cannot begin on is that write's error), with the default sweep and logger; it opens nothing and creates nothing. [`NewWith`](#sqlitesessionnewwith) takes the settings. It panics for each row of the table below, `sqlite/session.New: <reason>` (`sqlite/session.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line.
+New returns a Store on `db`, the application's pool (the `*sqlite.Pool` of `sqlite.Open`, or that pool wrapped by `sqlite.Observe`; each write runs in a `sqlite.WithTx` on it, and a DB `sqlite.WithTx` cannot begin on is that write's error), with the default sweep and logger; it opens nothing and creates nothing. The pool may be of a second database (`sqlite.Options.Database`): the Store declares its statements on it. A transaction does not say which database it is in, so a Store on one is of the default database. [`NewWith`](#sqlitesessionnewwith) takes the settings. It panics for each row of the table below, `sqlite/session.New: <reason>` (`sqlite/session.NewWith: <reason>` from `NewWith`) and `registered at file.go:N` on the next line.
 
 | Mistake | Message begins |
 |---|---|
@@ -55,6 +55,8 @@ New returns a Store on `db`, the application's pool (the `*sqlite.Pool` of `sqli
 A Store is a [Component](./app.md#appmanage): `app.Manage(db, store)` is all the wiring. The app's pool applies the store's [`Migrations`](#sqlitesessionstoremigrations) at start, the pool's own `Check` prepares every statement of the store against the table, the store's [`Check`](#sqlitesessionstorecheck) refuses a table behind its migrations, and its [`Run`](#sqlitesessionstorerun) sweeps expired rows for the life of the app. Give the store to `Manage` after the pool, so it stops first.
 
 The statements are declared by the first `New` or `NewWith` of the program, not when the package is linked, so a program that imports sqlite/session and makes no Store has nothing of it checked. Once a Store is made, `Pool.Check` and `sqlitetest.Check` prepare its statements (a declaration made after a Check is checked by the next): a database that has not applied `Migrations` fails that check with `no such table: bites_sessions`, naming the declaration in `session.go`. A test applies the set beside its own: `sqlitetest.Migrate(t, pool, appSet, store.Migrations())`.
+
+**A Store of a second database** applies its set itself. `app.Manage` migrates the default database's pool only, so run `pool.Migrate(ctx, store.Migrations())` on the second pool before the app starts.
 
 ### `sqlite/session.NewWith`
 
@@ -121,7 +123,7 @@ Load returns the data saved for `id`, and false when there is none or it has exp
 func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 ```
 
-Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` had, its owner included. It is an upsert on the hash of `id` (`INSERT ... ON CONFLICT (id_hash) DO UPDATE`). `expires` is stored in UTC, truncated to the millisecond. Nil `data` is stored as the empty BLOB. An empty owner is stored as NULL: the session is kept, and `DeleteOwner` never finds it. SQLite stores any owner text as it is given, a NUL byte and invalid UTF-8 included, and `DeleteOwner` finds it by the same bytes.
+Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` had, its owner included. It is an upsert on the hash of `id` (`INSERT ... ON CONFLICT (id_hash) DO UPDATE`). `expires` is stored in UTC, truncated to the millisecond; one past the year 9999 is stored as the end of it, since the column orders the text and a longer year sorts first. Nil `data` is stored as the empty BLOB. An empty owner is stored as NULL: the session is kept, and `DeleteOwner` never finds it. SQLite stores any owner text as it is given, a NUL byte and invalid UTF-8 included, and `DeleteOwner` finds it by the same bytes.
 
 ### `sqlite/session.Store.Renew`
 

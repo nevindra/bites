@@ -18,12 +18,14 @@ const (
 	applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
 	PRIMARY KEY (set_name, version)
 ) STRICT`
-	qApplied = `SELECT version, checksum FROM ` + migrate.Table + ` WHERE set_name = $1 ORDER BY version`
-	qRecord  = `INSERT INTO ` + migrate.Table + ` (set_name, version, checksum) VALUES ($1, $2, $3)`
+	qHasTable = `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = $1`
+	qApplied  = `SELECT version, checksum FROM ` + migrate.Table + ` WHERE set_name = $1 ORDER BY version`
+	qRecord   = `INSERT INTO ` + migrate.Table + ` (set_name, version, checksum) VALUES ($1, $2, $3)`
 )
 
 // runMigrations applies, set by set in the order given, every migration of sets the database has
-// not recorded (the rule of Pool.Migrate). Each version is one sqlite.WithTx: IMMEDIATE on a pool, so
+// not recorded (the rule of Pool.Migrate). A set with every version recorded is found so by a read
+// (upToDate), with no write lock and nothing written. Each version is one sqlite.WithTx: IMMEDIATE on a pool, so
 // a second process waits at its BEGIN and then finds the version applied; a savepoint when db is
 // a transaction (sqlitetest.Migrate on the transaction of sqlitetest.Begin). A BEGIN that waited
 // past the busy timeout is tried again until ctx ends, since another process's migration can take
@@ -40,6 +42,9 @@ func runMigrations(ctx context.Context, db DB, sets []migrate.Set) error {
 		seen[s.Name] = true
 	}
 	for _, s := range sets {
+		if upToDate(ctx, db, s) {
+			continue
+		}
 		for {
 			done, err := migrateStep(ctx, db, s)
 			if errors.Is(err, ErrContention) {
@@ -61,6 +66,30 @@ func runMigrations(ctx context.Context, db DB, sets []migrate.Set) error {
 	return nil
 }
 
+// upToDate reports whether every version of s is recorded, reading without the write lock, so a
+// database that needs nothing is not waited for behind a writer and is not written to. Anything
+// else (no table yet, a version missing, a version that was changed, a read that fails) is false,
+// and migrateStep finds it under the lock and says what is wrong.
+func upToDate(ctx context.Context, db DB, s migrate.Set) bool {
+	var tables int
+	if err := db.QueryRowContext(ctx, qHasTable, migrate.Table).Scan(&tables); err != nil || tables == 0 {
+		return false
+	}
+	at, err := appliedVersion(ctx, db, s)
+	if err != nil || at < s.Version() {
+		return false
+	}
+	noteNewer(ctx, s, at)
+	return true
+}
+
+// noteNewer logs a database that is past what this code knows of the set.
+func noteNewer(ctx context.Context, s migrate.Set, at int) {
+	if at > s.Version() {
+		bites.Logger(ctx).Info("sqlite: migrate: the database is at a higher version of the set than this code (an older binary?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
+	}
+}
+
 // migrateStep applies the next version of s in one transaction; done is true when there is none.
 func migrateStep(ctx context.Context, db DB, s migrate.Set) (done bool, err error) {
 	var applied int
@@ -73,9 +102,7 @@ func migrateStep(ctx context.Context, db DB, s migrate.Set) (done bool, err erro
 			return err
 		}
 		if at >= s.Version() {
-			if at > s.Version() {
-				bites.Logger(ctx).Info("sqlite: migrate: the database is at a higher version of the set than this code (an older binary?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
-			}
+			noteNewer(ctx, s, at)
 			done = true
 			return nil
 		}

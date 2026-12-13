@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 
 	msqlite "modernc.org/sqlite"
@@ -191,6 +192,20 @@ func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems 
 		}
 		problems = append(problems, ps...)
 	}
+	for _, name := range s.order {
+		for _, c := range cols {
+			if c.name != name || c.table == "" {
+				continue
+			}
+			p, err := checkOrderColumn(ctx, db, tables, s.sql, c)
+			if err != nil {
+				return nil, err
+			}
+			if p != "" {
+				problems = append(problems, p)
+			}
+		}
+	}
 	return problems, nil
 }
 
@@ -256,6 +271,30 @@ func fieldClass(t reflect.Type, kind destKind) class {
 		}
 	}
 	return classNone
+}
+
+// checkOrderColumn refuses a Feed's order column that its table allows to be NULL: the next page
+// starts where (columns) > (the last row's), which is not true of a row with a NULL, so such a row
+// is skipped with no word. A SQL that holds "column IS NOT NULL" keeps the NULLs out itself. A
+// primary key column is never NULL: the rowid cannot be, and a STRICT table holds every other one
+// NOT NULL.
+func checkOrderColumn(ctx context.Context, db DB, tables tableCache, sql string, c column) (string, error) {
+	cols, err := tables.columns(ctx, db, c.table)
+	if err != nil {
+		return "", fmt.Errorf("reading the order's column %q: %w", c.name, err)
+	}
+	for _, tc := range cols {
+		if tc.name != c.origin || tc.notNull || tc.pk > 0 || saysNotNull(sql, c.origin) || saysNotNull(sql, c.name) {
+			continue
+		}
+		return fmt.Sprintf("the order's column %q is %s.%s, which may be NULL, and a row with NULL there is never paged past: make it NOT NULL in a migration (SQLite has no ALTER COLUMN, so rebuild the table), add %s IS NOT NULL to the WHERE, or order by a NOT NULL column", c.name, c.table, c.origin, c.origin), nil
+	}
+	return "", nil
+}
+
+// saysNotNull reports whether sql holds "column IS NOT NULL", the column quoted or not.
+func saysNotNull(sql, column string) bool {
+	return regexp.MustCompile(`(?i)(^|[^a-z0-9_$])"?` + regexp.QuoteMeta(column) + `"?\s+is\s+not\s+null\b`).MatchString(sql)
 }
 
 // fitType says what is wrong with reading the column c into a value of t, or "": a type no column

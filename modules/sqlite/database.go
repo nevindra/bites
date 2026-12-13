@@ -159,6 +159,7 @@ func (p *Pool) refuseDatabases() error {
 			twin = true
 		}
 	}
+	p.checked = p.checked || !twin
 	pools.mu.Unlock()
 	if twin {
 		return fmt.Errorf("sqlite: two pools are open for %s: a database has one pool, so give each Options.Database its own, or close the other (a pool of sqlitetest.Open does not count)", p.database.label())

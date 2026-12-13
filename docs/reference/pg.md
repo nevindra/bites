@@ -74,7 +74,7 @@ func NewQuery[T any](sql string, opts ...DeclOption) *Query[T]
 
 NewQuery declares a statement whose rows fill `T`. It is called at package level (`var findUser = pg.NewQuery[User](...)`), so [`Pool.Check`](#pgpoolcheck) prepares it before the first request; a declaration inside a function works and is checked by the next `Check`. It records the file and line it was called from, which every error of the statement begins with (`users.go:12 pg.NewQuery[app.User] (SELECT id, email ...)`).
 
-It panics, naming the file and line, for: empty SQL (`the SQL is empty`); an unterminated literal, quoted name, comment or dollar-quoted string (`a string literal ' is never closed in the SQL`); a `T` that is a pointer (`is a pointer: give the type itself`), an interface, a func or a channel; a struct with no exported field; two fields of one column (`User.UserID and User.User are both the column "user_id"`); a `db` tag whose name is not a lower-case SQL name or whose option is not `key` or `default`; a field tagged both `key` and `default`.
+It panics, naming the file and line, for: empty SQL (`the SQL is empty`); an unterminated literal, quoted name, comment or dollar-quoted string (`a string literal ' is never closed in the SQL`); a `T` that is a pointer (`is a pointer: give the type itself`), an interface, a func or a channel; a `T` that is one `bites.Opt` (read a column that may be NULL into a struct with one `Opt` field, or select `coalesce(...)`); a struct with no exported field; two fields of one column (`User.UserID and User.User are both the column "user_id"`); a `db` tag whose name is not a lower-case SQL name or whose option is not `key` or `default`; a field tagged both `key` and `default`.
 
 ### `pg.Query`
 
@@ -168,7 +168,7 @@ Insert writes `v` as a new row, `INSERT INTO "users" ("email", ...) VALUES ($1, 
 func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error)
 ```
 
-Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, and returns the row as stored. A `default` field that is zero is left out, so the stored value stays. No row of that key is an error that `errors.Is(err, pg.ErrNotFound)`. A `T` whose fields are all key, or `default` and zero, has nothing to write and is an error. **Update writes every column but the key, the ones the caller did not change included: the last write wins on all of them**, so a `v` read earlier and written now undoes what another request changed in between, with no error. A change that depends on what the row holds reads it with `SELECT ... FOR UPDATE` inside [`pg.WithTx`](#pgtx) and updates through that transaction:
+Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, and returns the row as stored. A `default` field that is zero is left out, so the stored value stays. No row of that key is an error that `errors.Is(err, pg.ErrNotFound)`. A key that finds more than one row (a `db:",key"` column with no unique constraint) is an error too: the rows stay changed outside a transaction, and `pg.WithTx` rolls them back. A `T` whose fields are all key, or `default` and zero, has nothing to write and is an error. **Update writes every column but the key, the ones the caller did not change included: the last write wins on all of them**, so a `v` read earlier and written now undoes what another request changed in between, with no error. A change that depends on what the row holds reads it with `SELECT ... FOR UPDATE` inside [`pg.WithTx`](#pgtx) and updates through that transaction:
 
 ```go
 err := pg.WithTx(ctx, db, pg.TxOptions{}, func(tx pg.Tx) error {
@@ -214,7 +214,7 @@ Inside `WithTx` do not call `Commit` or `Rollback`: `WithTx` does, and returns a
 func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) error
 ```
 
-WithTx runs fn in a transaction, committed when fn returns nil. When fn returns an error, WithTx rolls back and returns that error as it is; when fn panics, WithTx rolls back and the panic goes on. The rollback uses a context that is not cancelled, so a client that left does not leave the transaction open. A commit that fails returns its error, translated as a statement's (a deferred constraint is a `ConstraintError`); a transaction one of whose statements failed while fn returned nil is an error saying to return the statement's error. A fn that called `Commit` or `Rollback` is an error saying to remove the call.
+WithTx runs fn in a transaction, committed when fn returns nil. When fn returns an error, WithTx rolls back and returns that error as it is; when fn panics, WithTx rolls back and the panic goes on; when fn ends its goroutine with `runtime.Goexit` (a `t.FailNow` in a test), WithTx rolls back. The rollback uses a context that is not cancelled, so a client that left does not leave the transaction open. A commit that fails returns its error, translated as a statement's (a deferred constraint is a `ConstraintError`); a transaction one of whose statements failed while fn returned nil is an error saying to return the statement's error. A fn that called `Commit` or `Rollback` is an error saying to remove the call.
 
 When db is already a transaction (the tx of an outer `WithTx`, the transaction of `pgtest.Begin`), WithTx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone and the outer transaction goes on. Options other than `TxOptions{}` there are an error, since a savepoint keeps the outer transaction's. WithTx never runs fn again: a contention is `ErrContention`. A nil DB or fn is an error.
 
@@ -227,7 +227,7 @@ type TxOptions struct {
 }
 ```
 
-TxOptions says what the transaction is. `Isolation` is its level; the zero value is the database's default (read committed unless the server says otherwise). `ReadOnly` makes it refuse every write. The zero TxOptions is a read-write transaction at the default level. A pool or a `*pgx.Conn` begins a transaction with options; another DB is an error.
+TxOptions says what the transaction is. `Isolation` is its level; the zero value is the database's default (read committed unless the server says otherwise). Any value but the three constants and empty is an error before anything is sent, since pgx writes it into the `BEGIN`. `ReadOnly` makes it refuse every write. The zero TxOptions is a read-write transaction at the default level. A pool or a `*pgx.Conn` begins a transaction with options; another DB is an error.
 
 ### `pg.Isolation`
 
@@ -458,7 +458,7 @@ Violation is the members a 409 or 422 for a broken constraint carries, `{"constr
 type Order struct { /* unexported */ }
 ```
 
-Order is the order of a Feed or a Page: columns of `T`, all ascending or all descending, made by [`pg.Asc`](#pgasc) or [`pg.Desc`](#pgdesc). The zero Order has no column and is refused by `NewFeed` and `NewPage`, as is a column `T` has no field for and one whose field may be NULL (an `Opt` or a pointer).
+Order is the order of a Feed or a Page: columns of `T`, all ascending or all descending, made by [`pg.Asc`](#pgasc) or [`pg.Desc`](#pgdesc). The zero Order has no column and is refused by `NewFeed` and `NewPage`, as is a column `T` has no field for and one whose field may be NULL (an `Opt` or a pointer). [`Pool.Check`](#pgpoolcheck) refuses an order column that the table allows to be NULL.
 
 ### `pg.Asc`
 
@@ -483,6 +483,8 @@ func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T]
 ```
 
 NewFeed declares a query read a page at a time after a cursor, at package level so the pool's `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`; `pg` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which Postgres flattens, so an index whose columns end with the order's serves each page in what the first costs. It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
+
+**A NULL in the order is never paged past**, so it is refused. [`Pool.Check`](#pgpoolcheck) refuses an order column of a table that allows NULL, unless the SQL holds `column IS NOT NULL`. A view says nothing of its columns: there a NULL in the last row of a page is an error from `Fetch`, not a cursor.
 
 ### `pg.Feed`
 
@@ -517,7 +519,7 @@ FeedPage is a page of a Feed, written as `{"items": [...], "next": "..."}`: the 
 type Cursor string
 ```
 
-Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter ([`FeedQuery.After`](#pgfeedquery)). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. A cursor is 1 to 1024 characters of the base64url alphabet, which the tags of `FeedQuery.After` state, so other text is a 400 naming `query.after` ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)).
+Cursor is where the next page of a Feed starts, opaque text a client sends back in a query parameter ([`FeedQuery.After`](#pgfeedquery)). It holds the last row's order values as base64url of JSON, readable by anyone who decodes it and not signed: a changed cursor can only start the list somewhere else the declared query allows. A cursor is 1 to 1024 characters of the base64url alphabet, which the tags of `FeedQuery.After` state, so other text is a 400 naming `query.after` ([ADR 0021](../adr/0021-validation-is-a-method-and-a-few-constraint-types.md)). A cursor holding a value its column does not take (a `null`, a number too big for it, a string Postgres refuses) is the same 400.
 
 ### `pg.FeedQuery`
 
@@ -794,7 +796,7 @@ pg: 2 of 31 declarations do not fit the database:
 	users.go:20 pg.NewQuery[app.Stats]: the column "total" is text and cannot be read into Stats.Total (int64): change the field's type, or cast the column in the SQL
 ```
 
-It prepares every declaration (query, statement, table, feed, page, keyed) linked into the program: Postgres's parse and describe of an unnamed statement in a transaction rolled back after it, so no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, and a `default` tag on a column with no default. A declaration made after `Check` ran is usable and is checked by the next `Check`. A test runs the same check with [`pgtest.Check`](#pgtestcheck). `Check` does not hold a Feed to an index; [`CheckIndexes`](#pgcheckindexes) does, in `pgtest.Check` and the `check` command, so a missing index never stops the start.
+It prepares every declaration (query, statement, table, feed, page, keyed) linked into the program: Postgres's parse and describe of an unnamed statement in a transaction rolled back after it, so no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, a `default` tag on a column with no default, and a Feed's order column that its table allows to be NULL (make it `NOT NULL`, or add `column IS NOT NULL` to the SQL). A declaration made after `Check` ran is usable and is checked by the next `Check`. A test runs the same check with [`pgtest.Check`](#pgtestcheck). `Check` does not hold a Feed to an index; [`CheckIndexes`](#pgcheckindexes) does, in `pgtest.Check` and the `check` command, so a missing index never stops the start.
 
 ### `pg.CheckIndexes`
 
@@ -809,7 +811,7 @@ pg: 1 Feed has no index that serves its order:
 	orders.go:14 pg.NewFeed[app.Order]: orders the rows of orders by (created_at, id) descending, and no index of orders holds those columns in that order, so every page reads and sorts every row its WHERE matches: add a migration whose first line is -- bites:no-transaction and whose one statement is CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_created_at_id_idx ON orders (created_at, id) (a plain CREATE INDEX blocks writes to the table while it builds), with first any column the WHERE compares with = to a parameter (ON orders (user_id, created_at, id) for WHERE user_id = $1)
 ```
 
-An order is served by a valid btree index of its table whose key columns hold the order's columns next to each other, in that order and in one direction, since an index is read backwards as well: `(created_at, id)` is served by an index on `(created_at, id)`, on `(user_id, created_at, id)` and on `(created_at DESC, id DESC)`, and not by one on `(created_at DESC, id ASC)`, on `(created_at, user_id, id)` or on an expression. A partial index counts. What cannot be checked is skipped, not reported: an order column that is an expression, comes from a view, or comes from another table than the rest of the order. A `SortedFeed`'s `name` and `-name` want one index and are reported once. A `Page` is not checked, since its total counts every matching row whatever the index. Each Feed is prepared in a transaction rolled back after it; one that does not prepare is left to `Check`, which reports it.
+An order is served by a valid btree index of its table whose key columns hold the order's columns next to each other, in that order and in one direction, since an index is read backwards as well: `(created_at, id)` is served by an index on `(created_at, id)`, on `(user_id, created_at, id)` and on `(created_at DESC, id DESC)`, and not by one on `(created_at DESC, id ASC)`, on `(created_at, user_id, id)` or on an expression. The index also orders its columns as the query does: the default NULLS placement of each direction, the default operator class of the type and the column's own collation. A partial index counts. What cannot be checked is skipped, not reported: an order column that is an expression, comes from a view, or comes from another table than the rest of the order. A `SortedFeed`'s `name` and `-name` want one index and are reported once. A `Page` is not checked, since its total counts every matching row whatever the index. Each Feed is prepared in a transaction rolled back after it; one that does not prepare is left to `Check`, which reports it.
 
 It is a finding, not a refusal at start: [`pgtest.Check`](#pgtestcheck) runs it, so `go test` fails on a feed with no index, and the generated application's `check` command lists it before a deploy, while [`Pool.Check`](#pgpoolcheck) does not, so an app that lacks an index still starts. A nil `db` is an error saying to give the pool.
 

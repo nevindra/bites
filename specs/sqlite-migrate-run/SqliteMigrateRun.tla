@@ -7,6 +7,10 @@
 \* the file's exclusive lock; a process that opens meanwhile waits for it up to the busy timeout and
 \* then gets SQLITE_BUSY, which Pool.Migrate tries again every 50 ms until its context ends.
 \*
+\* The check: before it takes any lock, Migrate reads whether bites_migrations exists and which
+\* versions it records (upToDate); with every version of its code recorded it returns, having
+\* written nothing. A WAL reader waits for no writer and sees what is committed.
+\*
 \* A version is one sqlite.Tx: BEGIN, which with _txlock=immediate takes the database's one write
 \* lock (waiting up to the busy timeout, then SQLITE_BUSY, which runMigrations tries again every
 \* 50 ms until its context ends); CREATE TABLE IF NOT EXISTS bites_migrations; the read of the
@@ -29,7 +33,8 @@ CONSTANTS
   \* Plants: TRUE in the code; FALSE brings back the bug each guards.
   RetryOpen,   \* Pool.Migrate tries an open that got SQLITE_BUSY again every 50 ms
   RetryBusy,   \* runMigrations tries a step that got ErrContention again every 50 ms
-  Immediate    \* a read-write sqlite.Tx begins IMMEDIATE (dsn's _txlock), taking the write lock at BEGIN
+  Immediate,   \* a read-write sqlite.Tx begins IMMEDIATE (dsn's _txlock), taking the write lock at BEGIN
+  ChecksVersions \* upToDate ends Migrate only when every version of this code is recorded
 
 None == 0
 
@@ -44,7 +49,7 @@ VARIABLES
   recorded,   \* the highest version committed in bites_migrations
   applied,    \* applied[v]: how many times version v's SQL was committed
   seen,       \* seen[p]: the version p's transaction read as recorded
-  pc          \* pc[p]: "open", "converting", "begin", "read", "apply", "commit", "done", "failed"
+  pc          \* pc[p]: "open", "converting", "check", "begin", "read", "apply", "commit", "done", "failed"
 
 vars == <<wal, converter, writer, table, recorded, applied, seen, pc>>
 
@@ -64,13 +69,13 @@ OpenConvert(p) ==
 
 ConvertDone(p) ==
   /\ pc[p] = "converting"
-  /\ wal' = TRUE /\ converter' = None /\ Go(p, "begin")
+  /\ wal' = TRUE /\ converter' = None /\ Go(p, "check")
   /\ UNCHANGED <<writer, table, recorded, applied, seen>>
 
 \* A file that is already WAL opens with no lock: setting WAL again changes nothing.
 OpenWal(p) ==
   /\ pc[p] = "open" /\ wal
-  /\ Go(p, "begin")
+  /\ Go(p, "check")
   /\ UNCHANGED <<wal, converter, writer, table, recorded, applied, seen>>
 
 \* An open that waited past the busy timeout for another's conversion: SQLITE_BUSY. Tried again
@@ -79,6 +84,16 @@ OpenBusy(p) ==
   /\ pc[p] = "open" /\ converter # None /\ converter # p
   /\ ~RetryOpen
   /\ Go(p, "failed")
+  /\ UNCHANGED <<wal, converter, writer, table, recorded, applied, seen>>
+
+\* upToDate: the read of sqlite_schema and, with the table there, of the versions recorded. Both
+\* only see what is committed, and recorded only grows, so the two reads are one step. With nothing
+\* to apply Migrate returns here; else it goes on to BEGIN.
+Check(p) ==
+  /\ pc[p] = "check"
+  /\ IF table /\ (recorded >= Target(p) \/ ~ChecksVersions)
+       THEN Go(p, "done")
+       ELSE Go(p, "begin")
   /\ UNCHANGED <<wal, converter, writer, table, recorded, applied, seen>>
 
 \* BEGIN and CREATE TABLE IF NOT EXISTS bites_migrations. IMMEDIATE takes the write lock at BEGIN.
@@ -152,7 +167,7 @@ Commit(p) ==
 
 Next == \E p \in Processes :
   \/ OpenConvert(p) \/ ConvertDone(p) \/ OpenWal(p) \/ OpenBusy(p)
-  \/ Begin(p) \/ BeginBusy(p) \/ GiveUp(p) \/ Read(p) \/ Apply(p) \/ Commit(p)
+  \/ Check(p) \/ Begin(p) \/ BeginBusy(p) \/ GiveUp(p) \/ Read(p) \/ Apply(p) \/ Commit(p)
 
 Spec == Init /\ [][Next]_vars
 
@@ -163,7 +178,7 @@ TypeOK ==
   /\ recorded \in 0..Versions
   /\ applied \in [1..Versions -> Nat]
   /\ seen \in [Processes -> 0..Versions]
-  /\ pc \in [Processes -> {"open", "converting", "begin", "read", "apply", "commit", "done", "failed"}]
+  /\ pc \in [Processes -> {"open", "converting", "check", "begin", "read", "apply", "commit", "done", "failed"}]
 
 NoRunFails == \A p \in Processes : pc[p] # "failed"
 

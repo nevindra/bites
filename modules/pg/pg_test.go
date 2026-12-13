@@ -2,6 +2,9 @@ package pg
 
 import (
 	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/parser"
@@ -10,13 +13,17 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -1120,7 +1127,8 @@ func TestAForeignKeyViolationIsToldFromTheStatementNotTheLanguageOfTheMessage(t 
 		{`INSERT INTO orders (user_id) VALUES ($1)`, KindForeignKey},
 		{`UPDATE users SET id = $1 WHERE id = $2`, KindReferenced},
 		{`UPDATE "orders" SET user_id = $1 WHERE id = $2`, KindForeignKey},
-		{`WITH x AS (SELECT 1) DELETE FROM users`, KindForeignKey}, // unknown statement: the English detail decides, and this one is not English
+		{"-- old ones\nWITH x AS (SELECT 1) DELETE FROM users", KindReferenced},
+		{`WITH x AS (DELETE FROM orders RETURNING id) DELETE FROM users`, KindForeignKey}, // two writes, so an unknown statement: the English detail decides, and this one is not English
 	} {
 		var ce *ConstraintError
 		if err := translate(pe, "test", tc.sql); !errors.As(err, &ce) || ce.Kind != tc.want {
@@ -1153,5 +1161,276 @@ func TestStatementTimeoutIsANamedServiceUnavailableThatNamesTheDeclaration(t *te
 	cancelled := translate(fmt.Errorf("%w: %w", context.Canceled, pe), "users.go:12 pg.NewQuery[User]")
 	if errors.Is(cancelled, ErrStatementTimeout) || !errors.Is(cancelled, context.Canceled) {
 		t.Errorf("a statement cancelled with the caller's context = %v; want the context's error, not a timeout", cancelled)
+	}
+}
+
+// ---- transactions, statements and cursors
+
+func TestAnIsolationThatIsNotOneOfTheThreeLevelsIsRefusedBeforeAnythingIsSent(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	for _, level := range []Isolation{"serializable; CREATE TABLE injected_by_isolation (x int); --", "SERIALIZABLE", "read uncommitted"} {
+		ran := false
+		err := WithTx(ctx, pool, TxOptions{Isolation: level}, func(Tx) error { ran = true; return nil })
+		mustContain(t, err, "is not an isolation level", "pg.ReadCommitted, pg.RepeatableRead or pg.Serializable")
+		if ran {
+			t.Errorf("%q: the function ran", level)
+		}
+	}
+	var made bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('injected_by_isolation') IS NOT NULL`).Scan(&made); err != nil || made {
+		t.Fatalf("the statement in the isolation level ran: %v, %v", made, err)
+	}
+}
+
+func TestAFunctionThatEndsItsGoroutineRollsBackItsTransactionAndItsSavepoint(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	goexit := func(db DB, email string) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+				if _, err := users.Insert(ctx, tx, User{Email: email, Name: "goexit"}); err != nil {
+					t.Error(err)
+				}
+				runtime.Goexit()
+				return nil
+			})
+		}()
+		<-done
+	}
+	email := "goexit" + strconv.Itoa(os.Getpid()) + "@tx"
+	goexit(pool, email)
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE email = $1`, email).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows of the ended transaction, %v", n, err)
+	}
+	// The transaction is over, so its lock on the email is gone and the same insert does not wait.
+	if err := WithTx(ctx, pool, TxOptions{}, func(tx Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+			return err
+		}
+		_, err := users.Insert(ctx, tx, User{Email: email, Name: "after"})
+		if err != nil {
+			return err
+		}
+		return errors.New("undo")
+	}); err == nil || err.Error() != "undo" {
+		t.Fatalf("an insert after the ended transaction = %v", err)
+	}
+	db := begin(t)
+	goexit(db, "goexit-savepoint@x")
+	found, err := usersNamed.All(ctx, db, "goexit")
+	if err != nil || len(found) != 0 {
+		t.Fatalf("the savepoint's insert was kept: %v, %v", found, err)
+	}
+}
+
+type manyDefaults struct {
+	ID                                                         int64
+	C00, C01, C02, C03, C04, C05, C06, C07, C08, C09           int64 `db:",default"`
+	C10, C11, C12, C13, C14, C15, C16, C17, C18, C19           int64 `db:",default"`
+	C20, C21, C22, C23, C24, C25, C26, C27, C28, C29           int64 `db:",default"`
+	C30, C31, C32, C33, C34, C35, C36, C37, C38, C39           int64 `db:",default"`
+	C40, C41, C42, C43, C44, C45, C46, C47, C48, C49           int64 `db:",default"`
+	C50, C51, C52, C53, C54, C55, C56, C57, C58, C59, C60, C61 int64 `db:",default"`
+}
+
+func TestTheSQLOfAnInsertIsNeverThatOfADeleteHoweverManyDefaultFieldsAreLeftOut(t *testing.T) {
+	var table *Table[manyDefaults]
+	withOnly(t, nil, func() { table = NewTable[manyDefaults]("many_defaults") })
+	del := table.deleteSQL()
+	// Fields 56, 58 and 59 left out: the verb and this mask were one number with the delete's.
+	ins := table.insertSQL(0x0d << 56)
+	if ins == del || !strings.HasPrefix(ins, "INSERT ") || !strings.HasPrefix(del, "DELETE ") {
+		t.Fatalf("insert = %q\ndelete = %q", ins, del)
+	}
+	if up := table.updateSQL(0x1c << 56); !strings.HasPrefix(up, "UPDATE ") {
+		t.Fatalf("update = %q", up)
+	}
+}
+
+type dupRow struct {
+	ID   int64
+	Name string
+}
+
+func TestUpdateOfAKeyThatFindsMoreThanOneRowIsAnError(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `CREATE TABLE dup_rows (id bigint NOT NULL, name text NOT NULL); INSERT INTO dup_rows VALUES (1, 'a'), (1, 'b')`); err != nil {
+		t.Fatal(err)
+	}
+	var table *Table[dupRow]
+	withOnly(t, nil, func() { table = NewTable[dupRow]("dup_rows") })
+	_, err := table.Update(ctx, db, dupRow{ID: 1, Name: "c"})
+	mustContain(t, err, "pg.NewTable[pg.dupRow]", "found more than one row")
+}
+
+type curRow struct {
+	ID   string
+	N    int64
+	Name string
+}
+
+func TestACursorHoldingAValueItsColumnDoesNotTakeIsA400AndNeverA500(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	if _, err := pool.Exec(ctx, `CREATE TABLE cur_rows (id uuid PRIMARY KEY, n integer NOT NULL, name text NOT NULL);
+INSERT INTO cur_rows VALUES ('00000000-0000-0000-0000-000000000001', 1, 'a'), ('00000000-0000-0000-0000-000000000002', 2, 'b')`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), `DROP TABLE cur_rows`) })
+	var feed *Feed[curRow]
+	withOnly(t, nil, func() { feed = NewFeed[curRow](`SELECT id, n, name FROM cur_rows`, Asc("n", "name", "id")) })
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public().Get("/rows", func(ctx context.Context, in FeedQuery) (FeedPage[curRow], error) {
+		return feed.Fetch(ctx, pool, in)
+	})
+	srv := bitetest.New(t, app)
+	first := srv.Get("/rows?limit=1").Expect(200).JSON[FeedPage[curRow]]()
+	second := srv.Get("/rows?limit=1&after=" + string(first.Next.Or(""))).Expect(200).JSON[FeedPage[curRow]]()
+	if len(second.Items) != 1 || second.Items[0].N != 2 {
+		t.Fatalf("second page = %+v", second)
+	}
+	const id = "00000000-0000-0000-0000-000000000001"
+	for name, vals := range map[string][]any{
+		"a null":                       {nil, "a", id},
+		"a number too big for int4":    {int64(1) << 40, "a", id},
+		"a string with a NUL byte":     {1, "a\x00b", id},
+		"a string that is not a uuid":  {1, "a", "junk"},
+		"a string where a number goes": {"one", "a", id},
+	} {
+		b, err := json.Marshal(append([]any{feed.tag}, vals...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := srv.Get("/rows?limit=1&after=" + base64.RawURLEncoding.EncodeToString(b))
+		if r.Status != 400 || !strings.Contains(r.Text(), "query.after") {
+			t.Errorf("%s: %d %s; want a 400 naming query.after", name, r.Status, r.Text())
+		}
+	}
+}
+
+type nullOrderRow struct {
+	ID int64
+	N  sql.NullInt64
+}
+
+func TestANullInTheOrderOfTheLastRowOfAPageIsAnErrorAndNotACursor(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `CREATE TABLE null_order (id bigint PRIMARY KEY, n bigint); INSERT INTO null_order VALUES (1, NULL), (2, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	var feed *Feed[nullOrderRow]
+	withOnly(t, nil, func() { feed = NewFeed[nullOrderRow](`SELECT id, n FROM null_order`, Desc("n", "id")) })
+	got, err := feed.Fetch(ctx, db, FeedQuery{Limit: 1})
+	mustContain(t, err, `the order's column "n" is NULL in the last row of the page`, "NOT NULL")
+	if got.Next.IsSet() {
+		t.Errorf("a cursor was given: %+v", got)
+	}
+}
+
+type nullableEvent struct {
+	ID int64
+	At time.Time
+}
+
+func TestCheckRefusesAFeedOrderedByAColumnThatMayBeNull(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `CREATE TABLE nullable_events (id bigint PRIMARY KEY, at timestamptz);
+CREATE VIEW nullable_events_view AS SELECT id, at FROM nullable_events`); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	withOnly(t, nil, func() {
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events`, Desc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, `the order's column "at" is nullable_events.at, which may be NULL`, "SET NOT NULL", "at IS NOT NULL")
+	withOnly(t, nil, func() {
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE at IS NOT NULL`, Desc("at", "id"))
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE "at"  is not null`, Asc("at", "id"))
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events_view`, Asc("at", "id"))
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events`, Asc("id"))
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("a NOT NULL order, one the SQL keeps the NULLs out of and a view are accepted: %v", err)
+	}
+}
+
+type ownOpt[T any] struct {
+	Value T
+	Valid bool
+}
+
+type Opt[T any] struct{ ownOpt[T] }
+
+func (o Opt[T]) Get() (T, bool) { return o.Value, o.Valid }
+func (o Opt[T]) IsSet() bool    { return o.Valid }
+func (o *Opt[T]) Set(v T)       { o.Value, o.Valid = v, true }
+
+func TestOnlyBitesOptIsReadAsAnOptionalColumnAndOneAloneIsRefusedAsTheRow(t *testing.T) {
+	if isOpt(reflect.TypeFor[Opt[int]]()) || !isOpt(reflect.TypeFor[bites.Opt[int]]()) {
+		t.Fatal("a type of the application named Opt is read as bites.Opt, or bites.Opt is not")
+	}
+	defer func() {
+		p := fmt.Sprint(recover())
+		for _, want := range []string{"is one optional value", "a struct with one bites.Opt field", "coalesce"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("the panic %q lacks %q", p, want)
+			}
+		}
+	}()
+	withOnly(t, nil, func() { NewQuery[bites.Opt[int]](`SELECT max(id) FROM users`) })
+}
+
+func TestTheKindAndTableOfAStatementAreReadPastCommentsAndAWithClause(t *testing.T) {
+	for _, c := range []struct{ sql, kind, table string }{
+		{"-- what it does\nDELETE FROM users WHERE id = $1", "delete", "users"},
+		{"/* a */ UPDATE ONLY app.users SET name = $1", "update", "users"},
+		{`WITH old AS (SELECT id FROM users WHERE name = $1) DELETE FROM "orders" WHERE user_id IN (SELECT id FROM old)`, "delete", "orders"},
+		{"WITH RECURSIVE t(n) AS (VALUES (1)) INSERT INTO ledger (amount) SELECT n FROM t", "insert", "ledger"},
+		{"WITH gone AS (DELETE FROM orders RETURNING user_id) UPDATE users SET name = 'x'", "", ""},
+		{"SELECT 1", "", ""},
+	} {
+		if kind, table := statementOf(c.sql); kind != c.kind || table != c.table {
+			t.Errorf("%q: (%q, %q); want (%q, %q)", c.sql, kind, table, c.kind, c.table)
+		}
+	}
+}
+
+func TestAStatementCancelledBecauseItsContextEndedIsTheContextsErrorAndNotStatementTimeout(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	cfg, err := pgx.ParseConfig(os.Getenv("BITES_PG_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With this handler the server cancels the statement and its error is what pgx returns.
+	cfg.BuildContextWatcherHandler = func(c *pgconn.PgConn) ctxwatch.Handler {
+		return &pgconn.CancelRequestContextWatcherHandler{Conn: c, DeadlineDelay: 3 * time.Second}
+	}
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var slow *Query[int64]
+	withOnly(t, nil, func() { slow = NewQuery[int64](`SELECT count(*) FROM pg_sleep(3)`) })
+	c, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	_, err = slow.One(c, conn)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrStatementTimeout) {
+		t.Fatalf("err = %v; want context.DeadlineExceeded and not ErrStatementTimeout", err)
 	}
 }

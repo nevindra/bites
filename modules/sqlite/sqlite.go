@@ -113,7 +113,7 @@ type ConstraintKind string
 // The kinds of a ConstraintError, with the answer of each when a handler returns it. SQLite has no
 // exclusion constraint, so the kinds are modules/pg's but its KindExclusion.
 const (
-	// KindUnique is a unique or primary key violation (SQLite's 2067 and 1555): 409.
+	// KindUnique is a unique or primary key violation (SQLite's 2067, 1555 and 2579): 409.
 	KindUnique ConstraintKind = "unique"
 	// KindForeignKey is a row that refers to a row that does not exist (787 on a statement that is
 	// not a DELETE): 422.
@@ -209,6 +209,7 @@ const (
 	codeNotNull    = 1299
 	codePrimaryKey = 1555
 	codeUnique     = 2067
+	codeRowID      = 2579
 )
 
 // translate turns an error of a statement into what sqlite answers: a ConstraintError, a
@@ -235,7 +236,7 @@ func translate(err error, where, verb string) error {
 	msg := sqliteMessage(se)
 	e := &ConstraintError{where: where, err: se}
 	switch code {
-	case codeUnique, codePrimaryKey:
+	case codeUnique, codePrimaryKey, codeRowID:
 		e.Kind = KindUnique
 		e.Table, e.Columns = failedColumns(msg)
 		e.st = bites.Conflict("a record with these values already exists").WithMembers(Violation{e.Constraint, e.Columns})

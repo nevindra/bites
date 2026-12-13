@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -228,5 +229,72 @@ func TestAReadOnlyTransactionDoesNotWaitForAWriterRefusesAWriteAndLeavesItsConne
 	}
 	for _, c := range conns {
 		c.Close()
+	}
+}
+
+func TestAFunctionThatEndsItsGoroutineRollsBackItsTransactionAndItsSavepoint(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	goexit := func(db DB, id int64) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+				if _, err := accounts.Insert(ctx, tx, Account{ID: id}); err != nil {
+					t.Error(err)
+				}
+				runtime.Goexit()
+				return nil
+			})
+		}()
+		<-done
+	}
+	goexit(db, 1)
+	// The write lock is free again, or this waits for it past the busy timeout.
+	if err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+		goexit(tx, 2)
+		_, err := accounts.Insert(ctx, tx, Account{ID: 3})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[int64]bool{1: false, 2: false, 3: true} {
+		if _, err := findAccount.One(ctx, db, id); (err == nil) != want {
+			t.Errorf("account %d: %v; committed should be %v", id, err, want)
+		}
+	}
+}
+
+func TestATransactionWhoseContextEndsBeforeTheCommitSaysSoAndNotThatFnEndedIt(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	// rolledBack waits until database/sql has ended the transaction of a cancelled context.
+	rolledBack := func(tx Tx) {
+		for {
+			if _, err := tx.ExecContext(context.Background(), `SELECT 1`); errors.Is(err, sql.ErrTxDone) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	for _, nested := range []bool{false, true} {
+		c, cancel := context.WithCancel(ctx)
+		fn := func(tx Tx) error {
+			cancel()
+			rolledBack(tx)
+			return nil
+		}
+		var err error
+		if nested {
+			WithTx(c, db, TxOptions{}, func(tx Tx) error {
+				err = WithTx(c, tx, TxOptions{}, fn)
+				return err
+			})
+		} else {
+			err = WithTx(c, db, TxOptions{}, fn)
+		}
+		if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "must not call Commit") {
+			t.Errorf("nested %v: err = %v; want context.Canceled", nested, err)
+		}
 	}
 }

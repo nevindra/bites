@@ -228,3 +228,36 @@ func TestAPoolWithObserversStillLogsASlowStatementAndTellsEachObserverInOrder(t 
 		t.Errorf("the Observers were told %q, want each once in the order given", order)
 	}
 }
+
+func TestAnErrorThatClosingTheRowsGivesIsInTheStatementsEvent(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var events []Event
+	db := openWith(t, Options{BusyTimeout: time.Second, Observers: []Observer{func(_ context.Context, e Event) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}}})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE later (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users (id) DEFERRABLE INITIALLY DEFERRED) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	rows, err := db.QueryContext(ctx, `INSERT INTO later (user_id) VALUES (99) RETURNING id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatal(rows.Err())
+	}
+	// Autocommit commits, and finds the foreign key broken, when the statement is closed.
+	if err := rows.Close(); err == nil {
+		t.Fatal("the insert of a user that does not exist committed")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 || events[0].Err == nil {
+		t.Fatalf("events = %+v; want one with the error", events)
+	}
+}

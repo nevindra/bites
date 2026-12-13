@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"time"
 )
 
 // MaxKeys is the most keys one Keyed.Load takes. The keys of a load are the rows of a page, which
@@ -97,7 +98,9 @@ func (q *Keyed[K, T]) statements() []stmt {
 // Load runs the statement once for every key and returns the rows of each key, in the order the
 // SQL gives them: every key asked is in the map, with an empty slice, never nil, when it has no
 // row, so out[k] is read without a check. No key sends nothing and returns an empty map. A key
-// given twice is sent once. The arguments after keys fill $2, $3 ... as for Query.All. More keys
+// given twice is sent once. A time.Time key is matched as a time is stored, in UTC to the
+// millisecond, and the map is keyed by the values given, so two keys that are one stored instant
+// (two zones, a difference below a millisecond) each get its rows. The arguments after keys fill $2, $3 ... as for Query.All. More keys
 // than MaxKeys is an error before anything is sent, and a row whose key was not asked is an error
 // naming the declaration (a WHERE that does not hold the key column to $1 reads other keys' rows).
 func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (map[K][]T, error) {
@@ -112,11 +115,25 @@ func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (m
 		return out, nil
 	}
 	send := make([]K, 0, len(keys))
+	// A time is stored in one form and compares in another, so a row is matched to the keys given
+	// by the stored form; nil for keys that are not times.
+	var instants map[string][]K
+	if q.key.typ == timeType {
+		instants = make(map[string][]K, len(keys))
+	}
 	for _, k := range keys {
-		if _, seen := out[k]; !seen {
-			out[k] = []T{}
-			send = append(send, k)
+		if _, seen := out[k]; seen {
+			continue
 		}
+		out[k] = []T{}
+		if instants != nil {
+			at := writeTime(any(k).(time.Time))
+			instants[at] = append(instants[at], k)
+			if len(instants[at]) > 1 {
+				continue
+			}
+		}
+		send = append(send, k)
 	}
 	var array []byte
 	var err error
@@ -141,11 +158,18 @@ func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (m
 	for i := range rows {
 		// The field's address, not its value, so reading the key boxes nothing.
 		k := *reflect.ValueOf(&rows[i]).Elem().FieldByIndex(q.key.index).Addr().Interface().(*K)
-		list, asked := out[k]
-		if !asked {
-			return nil, fmt.Errorf("sqlite: %s: read a row whose %s is %v, which was not among the keys: hold the key column to the keys in the WHERE (%s IN (SELECT value FROM json_each($1)))", q.named(), q.key.column, k, q.key.column)
+		if instants == nil {
+			if list, asked := out[k]; asked {
+				out[k] = append(list, rows[i])
+				continue
+			}
+		} else if asked := instants[writeTime(any(k).(time.Time))]; asked != nil {
+			for _, k := range asked {
+				out[k] = append(out[k], rows[i])
+			}
+			continue
 		}
-		out[k] = append(list, rows[i])
+		return nil, fmt.Errorf("sqlite: %s: read a row whose %s is %v, which was not among the keys: hold the key column to the keys in the WHERE (%s IN (SELECT value FROM json_each($1)))", q.named(), q.key.column, k, q.key.column)
 	}
 	return out, nil
 }

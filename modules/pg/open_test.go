@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -275,5 +278,174 @@ func TestAPoolersRefusalOfAStartupParameterSaysWhatToChange(t *testing.T) {
 	}
 	if poolerHint(errors.New("connection refused")) != "" || poolerHint(nil) != "" {
 		t.Error("a hint was given for an error that is not a pooler's refusal")
+	}
+}
+
+func TestTheNilAndTheZeroPoolAnswerAnErrorAndDoNotPanic(t *testing.T) {
+	t.Parallel()
+	var none *Pool
+	for _, p := range []*Pool{none, {}} {
+		errs := []error{p.Check(ctx), p.Migrate(ctx, notesSet("x"))}
+		_, err := p.Exec(ctx, `SELECT 1`)
+		errs = append(errs, err)
+		_, err = p.Query(ctx, `SELECT 1`)
+		errs = append(errs, err)
+		_, err = p.Begin(ctx)
+		errs = append(errs, err, p.QueryRow(ctx, `SELECT 1`).Scan(new(int)))
+		for _, err := range errs {
+			mustContain(t, err, "make one with pg.Open")
+		}
+		if err := p.Close(); err != nil {
+			t.Errorf("Close = %v", err)
+		}
+		if p.Ready() || p.ConnConfig() != nil || p.ComponentName() != "pg" {
+			t.Errorf("ready %v, config %v, name %q", p.Ready(), p.ConnConfig(), p.ComponentName())
+		}
+		func() {
+			defer func() {
+				if r := fmt.Sprint(recover()); !strings.Contains(r, "make one with pg.Open") {
+					t.Errorf("Secondary panicked with %q", r)
+				}
+			}()
+			p.Secondary()
+		}()
+	}
+}
+
+func TestAPasswordThatReadsPoolMaxConnsDoesNotTurnTheDefaultSizeOff(t *testing.T) {
+	t.Parallel()
+	for url, want := range map[string]int32{
+		"postgres://u:pool_max_conns@db.example:5432/app":           defaultMaxConns,
+		"host=db.example user=u password=pool_max_conns dbname=app": defaultMaxConns,
+		"postgres://u:p@db.example:5432/app?pool_max_conns=3":       3,
+		"host=db.example user=u dbname=app pool_max_conns=3":        3,
+	} {
+		p := Open(bites.NewSecret(url), Options{})
+		if p.max != want {
+			t.Errorf("%s: MaxConns %d; want %d", url, p.max, want)
+		}
+		p.Close()
+	}
+}
+
+// stallProxy forwards to the server until stall, and from then on holds every connection open and
+// passes nothing either way, as a network that drops packets does.
+func stallProxy(t *testing.T, server string) (addr string, stall func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stalled atomic.Bool
+	var mu sync.Mutex
+	var open []net.Conn
+	keep := func(c net.Conn) {
+		mu.Lock()
+		open = append(open, c)
+		mu.Unlock()
+	}
+	forward := func(to, from net.Conn) {
+		b := make([]byte, 8192)
+		for {
+			n, err := from.Read(b)
+			if err != nil {
+				return
+			}
+			if !stalled.Load() {
+				to.Write(b[:n])
+			}
+		}
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			keep(c)
+			s, err := net.Dial("tcp", server)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			keep(s)
+			go forward(s, c)
+			go forward(c, s)
+		}
+	}()
+	t.Cleanup(func() {
+		l.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range open {
+			c.Close()
+		}
+	})
+	return l.Addr().String(), func() { stalled.Store(true) }
+}
+
+func TestAConnectionStillBeingClosedIsStillCountedSoTheNextStatementAnswersErrBusy(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	t.Parallel()
+	u, err := url.Parse(os.Getenv("BITES_PG_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p *Pool
+	t.Cleanup(func() { p.Close() }) // runs after the proxy's, which lets the closing connection end
+	addr, stall := stallProxy(t, u.Host)
+	u.Host = addr
+	p = Open(bites.NewSecret(u.String()), Options{MaxConns: 1, AcquireTimeout: 100 * time.Millisecond})
+	if _, err := p.Exec(ctx, `SELECT 1`); err != nil {
+		t.Fatal(err)
+	}
+	c, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	stall()
+	if _, err := p.Exec(c, `SELECT pg_sleep(1)`); err == nil {
+		t.Fatal("a statement through a stalled network succeeded")
+	}
+	c, cancel = context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if _, err := p.Exec(c, `SELECT 1`); !errors.Is(err, ErrBusy) {
+		t.Fatalf("err = %v; want pg.ErrBusy, since the one connection is still being closed", err)
+	}
+}
+
+func TestOfTwoPoolsOfOneDatabaseCheckedAtOnceOnlyOnePasses(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	u := bites.NewSecret(os.Getenv("BITES_PG_URL"))
+	for range 5 {
+		a, b := Open(u, Options{}), Open(u, Options{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		withOnly(t, nil, func() {
+			// Declarations to prepare, so that one Check is still checking when the other asks.
+			for i := range 50 {
+				NewQuery[int64](fmt.Sprintf(`SELECT %d::bigint AS twin_check`, i))
+			}
+			for i, p := range []*Pool{a, b} {
+				wg.Add(1)
+				go func() { defer wg.Done(); errs[i] = p.Check(ctx) }()
+			}
+			wg.Wait()
+		})
+		a.Close()
+		b.Close()
+		passed := 0
+		for _, err := range errs {
+			if err == nil {
+				passed++
+			} else if !strings.Contains(err.Error(), "database") {
+				t.Fatalf("Check = %v", err)
+			}
+		}
+		if passed > 1 {
+			t.Fatalf("both pools of one database passed Check")
+		}
 	}
 }
