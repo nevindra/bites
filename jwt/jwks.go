@@ -64,10 +64,10 @@ type jwks struct {
 
 // JWKS returns a KeySource that fetches a JSON Web Key Set (RFC 7517) from url. The first lookup
 // fetches; lookups are safe for concurrent use and one fetch serves all that wait for it. A set
-// older than MaxAge that holds the kid is used at once and refreshed once in the background (a
-// failure is logged at Warn and the old set stays), so no lookup waits for the endpoint. A kid
-// the cached set does not hold causes a fetch only when the last attempt ended more than
-// MinRefresh ago, so a client sending random kids causes at most one fetch per MinRefresh. A
+// older than MaxAge that holds the kid is used at once and refreshed once in the background, but
+// not within MinRefresh of the last attempt (a failure is logged at Warn and the old set stays),
+// so no lookup waits for the endpoint. A kid the cached set does not hold causes a fetch only
+// when the last attempt ended more than MinRefresh ago, so a client sending random kids causes at most one fetch per MinRefresh. A
 // lookup waiting for another's fetch gives up when its context ends, with an error that wraps
 // ctx.Err(); a fetch itself does not take the request's cancellation and is given 10 seconds.
 // A failed fetch keeps the old set. A lookup whose own fetch failed, or that follows a failed first
@@ -152,7 +152,7 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 		// The set is stale but holds the kid: answer with it now and refresh once in the
 		// background, so no lookup waits for the endpoint.
 		if canFetch {
-			j.refreshInBackground(ctx, now)
+			j.refreshInBackground(ctx)
 		}
 		return k, nil
 	}
@@ -208,12 +208,23 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 const refreshTimeout = 10 * time.Second
 
 // refreshInBackground fetches the set once, on a goroutine of its own, unless a fetch is already
-// running. A failure keeps the old set, is remembered as the last error and is logged at Warn
-// with the logger of the request that started it.
-func (j *jwks) refreshInBackground(ctx context.Context, now time.Time) {
+// running or one has ended since the caller read the state. A failure keeps the old set, is
+// remembered as the last error and is logged at Warn with the logger of the request that started
+// it.
+func (j *jwks) refreshInBackground(ctx context.Context) {
 	select {
 	case j.fetching <- struct{}{}:
 	default:
+		return
+	}
+	// The caller read the state before it had fetching, so a fetch may have ended in between:
+	// another one now would be inside MinRefresh of it.
+	now := j.now()
+	j.mu.RLock()
+	due := now.Sub(j.fetchedAt) >= j.maxAge && (!j.attempted || now.Sub(j.attempt) >= j.minRefresh)
+	j.mu.RUnlock()
+	if !due {
+		<-j.fetching
 		return
 	}
 	log := bites.Logger(ctx)

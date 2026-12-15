@@ -239,6 +239,14 @@ func TestABasicCredentialIsDecodedAndGivenToTheProvider(t *testing.T) {
 	}
 }
 
+func TestAnAPIKeyWithASpaceATabOrABytePastASCIIInsideItIsMatched(t *testing.T) {
+	app := bites.New()
+	const key = "a long\tkey of the caf\u00e9"
+	app.Require(bites.APIKey("X-API-Key", bites.NewSecret(key))).Get("/x", func(context.Context, struct{}) (string, error) { return "in", nil })
+	srv := bitetest.New(t, app)
+	srv.WithHeader("X-API-Key", key).Get("/x").Expect(200)
+}
+
 func TestAnAPIKeyCredentialIsReadFromTheHeaderOrTheCookieItsFieldNames(t *testing.T) {
 	verify := func(key bites.APIKeyCredential) (Principal, error) {
 		if key == "k_live_123" {

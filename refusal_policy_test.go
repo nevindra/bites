@@ -220,6 +220,15 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			bites.APIKey("X-API-Key", bites.NewSecret("k"), bites.Secret{})
 		},
 			"APIKey: the key (the 2 of those given) is empty, which would be a key anyone can send (an unset setting): give the Secret the application keeps outside its source", false},
+		{"APIKey with a key that ends in a newline is refused at construction", func(*bites.App) { here(); bites.APIKey("X-API-Key", bites.NewSecret("s3cret\n")) },
+			"APIKey: the key has a character no header value can carry, so no request could match it: a control character, or a space or tab at its start or end; look for a trailing newline in the environment variable or secret file it is read from", false},
+		{"APIKey with a key that ends in a space is refused at construction", func(*bites.App) { here(); bites.APIKey("X-API-Key", bites.NewSecret("s3cret ")) },
+			"APIKey: the key has a character no header value can carry, so no request could match it: a control character, or a space or tab at its start or end; look for a trailing newline in the environment variable or secret file it is read from", false},
+		{"APIKey with such a second key is refused at construction", func(*bites.App) {
+			here()
+			bites.APIKey("X-API-Key", bites.NewSecret("new"), bites.NewSecret("o\x00ld"))
+		},
+			"APIKey: the key (the 2 of those given) has a character no header value can carry, so no request could match it: a control character, or a space or tab at its start or end; look for a trailing newline in the environment variable or secret file it is read from", false},
 		{"BearerToken with an empty token is refused at construction", func(*bites.App) { here(); bites.BearerToken(bites.Secret{}) },
 			"BearerToken: the token is empty, which would be a token anyone can send (an unset setting): give the Secret the application keeps outside its source", false},
 		{"BearerToken with a token no header can carry is refused at construction", func(*bites.App) { here(); bites.BearerToken(bites.NewSecret("s3cret\n")) },

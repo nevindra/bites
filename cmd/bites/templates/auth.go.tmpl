@@ -107,8 +107,8 @@ func newAuth(app *bites.App, d Deps) *Auth {
 				a, err := accountByEmail.One(ctx, d.DB, string(email)) // pg.ErrNotFound is a 404: no such account
 				return a, a.PasswordHash, err
 			},
-			SetHash: func(ctx context.Context, a Account, hash string) error {
-				_, err := upgradeHash.Exec(ctx, d.DB, a.ID, a.PasswordHash, hash) // no row: the password changed
+			SetHash: func(ctx context.Context, a Account, oldHash, newHash string) error {
+				_, err := upgradeHash.Exec(ctx, d.DB, a.ID, oldHash, newHash) // no row: the password changed
 				return err
 			},
 			// PerClient is the strict limit, per email and client address: a guesser spends its own

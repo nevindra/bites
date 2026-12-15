@@ -242,6 +242,8 @@ func (a *Auth) Routes(app *bites.App, s Settings) {
 
 [`bites.APIKey(header, key)`](../reference/policies.md#apikey) and [`bites.BearerToken(token)`](../reference/policies.md#bearertoken) take a [`Secret`](../reference/security.md#secret). They compare in constant time, answer 401 with the challenge and state the scheme in the API document. No Provider and no `User` are involved.
 
+Both panic for a secret no request could match, such as one ending in the newline of a secret file.
+
 An empty `Secret` is refused when the policy is made: an unset setting would be a key anyone can send.
 
 ### Accepting a token or an API key
@@ -327,6 +329,7 @@ app.Provide(func(ctx context.Context, tok bites.BearerCredential) (Claims, error
 - **The key decides the algorithm.** A key is made with `jwt.HS256`, `jwt.RS256` or `jwt.ES256`. A token whose header names another algorithm, `none` included, is refused before its signature is read.
 - **Keys rotate by `kid`.** `jwt.Keys(old, new)` holds a fixed set, and a token must name its key when there are several. `jwt.JWKS` fetches your identity provider's set on the first token, again after an hour, and when a token names a key it lacks, at most once a minute whatever clients send.
 - **The claims.** `exp` is required. `exp`, `nbf` and `iat` are checked on the app's clock with 30 seconds of leeway (`Leeway`). `aud` is always checked: `Audiences` is required, and the token's `aud` must hold one of them. `iss` is checked when `Issuers` is not empty: give it whenever the key set is shared with other services. A key private to your app may set `AnyAudience: true` instead of `Audiences`. The payload is then decoded into your type.
+- **Name every claim.** A claim fills the field whose `json` tag spells it exactly, so `SUB` does not fill `json:"sub"`. `jwt.New` panics for an exported field with no name in its tag; write `json:"-"` for one no claim fills.
 - **Scopes.** Give the claim the type `jwt.Scopes` and a Policy asks `c.Scope.Has("orders:write")`, whether the provider sends `scope` as a string or `scp` as an array. Roles in a nested object (Keycloak's `realm_access.roles`) are a field of your own type. The package verifies tokens and does not issue them. A browser's sign-in is a session.
 - **The answers.** A bad, expired or foreign token is a 401 with `error="invalid_token"`. Its detail says which check failed (`the token has expired`, `the signature is not valid`, `the issuer is not the expected one`), and never the token or what was expected. A key set endpoint that is down is a 500, logged, and clients keep their tokens. Return the error `Verify` gave, as in the snippet: it already is the 401.
 - **No token.** A request with no Bearer header is the framework's own 401 and never reaches your Provider. For a token you read from somewhere else (a cookie) and find empty, `v.Verify(ctx, "")` is `jwt.ErrNoToken`. That is an absent credential that `AnyOf` passes to the next policy. A token that is there and not good stops at once.
@@ -455,9 +458,9 @@ accounts := auth.New(auth.Options[Account]{
 		a, err := accountByEmail.One(ctx, db, string(email)) // pg.ErrNotFound is a 404: no such account
 		return a, a.PasswordHash, err
 	},
-	SetHash: func(ctx context.Context, a Account, hash string) error {
+	SetHash: func(ctx context.Context, a Account, oldHash, newHash string) error {
 		// UPDATE users SET password_hash = $3 WHERE id = $1 AND password_hash = $2
-		_, err := upgradeHash.Exec(ctx, db, a.ID, a.PasswordHash, hash)
+		_, err := upgradeHash.Exec(ctx, db, a.ID, oldHash, newHash)
 		return err
 	},
 	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
@@ -495,12 +498,12 @@ func (a *Auth) LogIn(ctx context.Context, in struct {
 }
 ```
 
-- **`SetHash` writes only over the hash `Find` returned.** A password reset during the sign-in then wins.
+- **`SetHash` writes only over `oldHash`**, the hash `Find` returned. A password reset during the sign-in then wins.
 - **Give the route `bites.ErrorStatuses(401, 429)`**, since the API document cannot see inside the handler.
-- **`Attempt` takes the address from the handler,** because only the request has it. The zero `netip.Addr` is one shared bucket for every request with no address.
+- **`Attempt` takes the address from the handler,** because only the request has it. Every request with no address (the zero `netip.Addr`) is the client `unknown`, so those requests share the tries of each email.
 - **`PerClient` is keyed on email and address.** A guesser is stopped at its own address, so it cannot lock the owner out from another. An IPv6 address counts as its `/64`. Its limit is **5 tries a minute** here.
 - **`PerEmail` is the looser cap behind it**, keyed on the email alone: **50 tries a minute** here. It bounds guesses spread over many addresses. Every attempt counts against it, the owner's too, so a botnet that spends the 50 still locks the owner out until the minute ends.
-- **A guesser is also slowed by address across accounts.** Put a `limit.Rate` keyed by the client address on the route as well, as [Limiting requests](#limiting-requests) shows.
+- **A guesser is also slowed by address across accounts.** Put a `limit.Rate` keyed by the client address on the route as well, as [Limiting requests](#limiting-requests) shows. `bites new -auth` writes one, **20 a minute**.
 - **Give both a shared store** (`pg/ratelimit` or `redis/ratelimit`) when the application runs more than one instance, or each instance counts its own.
 - **A store that fails is a 500, not an open door.** When the limit's store cannot be reached the sign-in is refused.
 - **A stored hash that cannot be read is a 500 that names the cause**, not a wrong password. A damaged row is for the application to see.

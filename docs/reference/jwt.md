@@ -139,13 +139,24 @@ type Verifier[C any] struct { /* unexported */ }
 
 Verifier verifies tokens and decodes their claims into `C`. It is safe for concurrent use.
 
+`C` is decoded with `encoding/json/v2`: a claim fills the field whose `json` tag spells its name exactly, so `SUB` does not fill `json:"sub"`. Every exported field, at any depth, names its claim in a tag, or says `json:"-"`. An embedded struct needs no tag, since its fields are the claims. A type with an `UnmarshalJSON`, `UnmarshalJSONFrom` or `UnmarshalText` method decodes itself and is not looked into.
+
 ### `jwt.New`
 
 ```go
 func New[C any](cfg Config) *Verifier[C]
 ```
 
-New returns a `Verifier` of `C`. It panics, with a message starting `jwt.New: ` and ending with the file and line of the call, for a nil `Keys`, a `Leeway` out of range, a negative `MaxSize`, empty `Audiences` without `AnyAudience`, and `AnyAudience` with `Audiences`.
+New returns a `Verifier` of `C`. It panics, with a message starting `jwt.New: ` and ending with the file and line of the call, for a nil `Keys`, a `Leeway` out of range, a negative `MaxSize`, empty `Audiences` without `AnyAudience`, `AnyAudience` with `Audiences`, and these:
+
+| `New` panics for | Why | Change it to |
+|---|---|---|
+| `""` in `Audiences` or `Issuers` | an unset setting; a token with no `iss` would pass `""` | the real value, or leave `Issuers` nil |
+| a field with no name in its `json` tag | it would be read only as the Go name | `json:"claim_name"`, or `json:"-"` |
+| `case:ignore` | a claim's name is case-sensitive | the name as the issuer writes it |
+| `string` on a field that is not a number | every token with the claim would be a 401 | no `string` option |
+| a `time.Duration` | `encoding/json/v2` has no JSON form for it | an `int64` |
+| a struct with two fields of one name, or no exported field | every token would be a 401 | tags that differ, or an `UnmarshalJSON` |
 
 ### `jwt.Verifier.Verify`
 
@@ -155,7 +166,7 @@ func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error)
 
 Verify checks the token and decodes its claims into a `C`; call it from a Provider that asks for a `bites.BearerCredential`, with `string(tok)`, and return its error as it is. An empty token is `ErrNoToken`. It checks, in this order: the size, the three strict base64url parts and the header (`crit` is refused), the key the `kid` names, that the header's `alg` is the key's algorithm, the signature, and only then the claims: `exp` is required, then `exp`, `nbf` and `iat` against the clock and the leeway, `iss` and `aud`. Unknown claims are ignored.
 
-Names are case-sensitive and unique (RFC 7519 section 4). The header and the registered claims are read under their exact names, so `EXP` is not `exp`. One name twice in any object of the header or the payload is `ErrMalformed`, and so are two top-level claims whose names differ only in case, such as `sub` and `SUB`. The claims type `C` is decoded as `encoding/json` does, matching a field's name without regard to case.
+Names are case-sensitive and unique (RFC 7519 section 4). The header and the registered claims are read under their exact names, so `EXP` is not `exp`. One name twice in any object of the header or the payload is `ErrMalformed`, and so are two top-level claims whose names differ only in case, such as `sub` and `SUB`. The claims type `C` is decoded by exact name ([`jwt.Verifier`](#jwtverifier)). A JSON array of another length than a Go array field is `ErrMalformed`.
 
 ### `jwt.Expiry`
 
@@ -179,7 +190,7 @@ ExpiresAt is the time `exp` names, without the leeway `Verify` allows. It is the
 func JWKS(url string, o JWKSOptions) KeySource
 ```
 
-JWKS returns a `KeySource` that fetches a JSON Web Key Set (RFC 7517) from `url`, on the first lookup and then when `MaxAge` has passed or when a `kid` is not in the set and the last attempt ended more than `MinRefresh` ago. One fetch serves all concurrent lookups. A set older than `MaxAge` that holds the `kid` is used at once and refreshed once in the background (at most one refresh at a time, a failure logged at Warn with the old set kept), so no lookup waits for the endpoint; a `kid` the set lacks still waits for its fetch, which `MinRefresh` rate-limits. A lookup waiting for another's fetch gives up when its context ends, with an error that wraps `ctx.Err()`. The fetch itself does not take the request's cancellation, so a client that leaves does not fail it for the others, and every fetch's request carries a deadline of **10 seconds**, whatever the client. The default client follows a redirect only to https, at most five; an `http` url (the loopback) may also be redirected to `http` on the loopback. A failed fetch keeps the old set; a lookup whose own fetch failed returns that error, which is not an invalid credential. RSA keys of 2048 bits or more and EC P-256 keys are read; a key whose `use` is not `sig`, whose `alg` does not fit, a symmetric key and any other type are skipped. It panics for a `url` that is not https (http is allowed for `localhost`, `127.0.0.1` and `::1`) and for a negative option.
+JWKS returns a `KeySource` that fetches a JSON Web Key Set (RFC 7517) from `url`, on the first lookup and then when `MaxAge` has passed or when a `kid` is not in the set and the last attempt ended more than `MinRefresh` ago. One fetch serves all concurrent lookups. A set older than `MaxAge` that holds the `kid` is used at once and refreshed once in the background (at most one refresh at a time and none within `MinRefresh` of the last attempt, a failure logged at Warn with the old set kept), so no lookup waits for the endpoint; a `kid` the set lacks still waits for its fetch, which `MinRefresh` rate-limits. A lookup waiting for another's fetch gives up when its context ends, with an error that wraps `ctx.Err()`. The fetch itself does not take the request's cancellation, so a client that leaves does not fail it for the others, and every fetch's request carries a deadline of **10 seconds**, whatever the client. The default client follows a redirect only to https, at most five; an `http` url (the loopback) may also be redirected to `http` on the loopback. A failed fetch keeps the old set; a lookup whose own fetch failed returns that error, which is not an invalid credential. RSA keys of 2048 bits or more and EC P-256 keys are read; a key whose `use` is not `sig`, whose `alg` does not fit, a symmetric key and any other type are skipped. It panics for a `url` that is not https (http is allowed for `localhost`, `127.0.0.1` and `::1`) and for a negative option.
 
 ### `jwt.JWKSOptions`
 

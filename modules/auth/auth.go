@@ -4,7 +4,7 @@
 //
 //	accounts := auth.New(auth.Options[Account]{
 //		Find:     func(ctx context.Context, email auth.Email) (Account, string, error) { ... }, // the account and its hash
-//		SetHash:  func(ctx context.Context, a Account, hash string) error { ... },           // a stronger hash, after a sign-in
+//		SetHash:  func(ctx context.Context, a Account, oldHash, newHash string) error { ... }, // a stronger hash, after a sign-in
 //		PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute}),
 //		PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute}),
 //	})
@@ -71,18 +71,18 @@ type Options[A any] struct {
 	// answered ErrInvalidCredentials as an unknown email is. Required.
 	Find func(ctx context.Context, email Email) (A, string, error)
 
-	// SetHash stores hash, a PHC string, as the account's new hash: Attempt calls it after a sign-in
-	// whose stored hash was weaker than the current parameters (or read through
-	// Hasher.Legacy), so each account moves to the current parameters at its next sign-in. Its
-	// error does not fail the sign-in: Attempt logs it as a warning and signs the user in with
-	// the old hash kept. Required.
+	// SetHash replaces oldHash with newHash, both PHC strings, as the account's stored hash, only
+	// where the account still holds oldHash: Attempt calls it after a sign-in whose stored hash
+	// was weaker than the current parameters (or read through Hasher.Legacy), so each account
+	// moves to the current parameters at its next sign-in. Its error does not fail the sign-in:
+	// Attempt logs it as a warning and signs the user in with the old hash kept. Required.
 	//
-	// Store it only where the account still holds the hash Find returned: a is the account as Find
-	// returned it, so keep the hash in A and compare it in the write, such as UPDATE users SET
-	// password_hash = $3 WHERE id = $1 AND password_hash = $2. Attempt spends the time of two
-	// hashes between Find and SetHash, and a write by id alone puts the old password back over one
-	// that was changed or reset meanwhile. A write that found the hash changed returns nil.
-	SetHash func(ctx context.Context, a A, hash string) error
+	// Compare oldHash in the write itself, such as UPDATE users SET password_hash = $3 WHERE
+	// id = $1 AND password_hash = $2 with oldHash as $2 and newHash as $3. oldHash is the hash Find
+	// returned for this sign-in, and Attempt spends the time of two hashes between Find and
+	// SetHash, so a write by id alone puts the old password back over one that was changed or
+	// reset meanwhile. A write that found the hash changed returns nil.
+	SetHash func(ctx context.Context, a A, oldHash, newHash string) error
 
 	// PerClient is the strict limit of tries: Attempt takes one try from it for every attempt,
 	// keyed on the email and the client address together, before it looks the email up, so a
@@ -94,9 +94,12 @@ type Options[A any] struct {
 	// limit holds across them. Required.
 	//
 	// Neither limit stops one address trying a password on many accounts: put a limit.Rate keyed by
-	// the client address on the route as well (Rate.Serve). Every request with no address (the zero
-	// netip.Addr, as over a Unix socket) is one client, "unknown", so there the 5 tries of an email
-	// are shared by everyone who tries it.
+	// the client address on the route as well (Rate.Serve, or a Router's Use), as bites new -auth
+	// does. The module has no third limiter for it.
+	//
+	// The key is <email>|<client>. Every request with no address (the zero netip.Addr, as over a
+	// Unix socket) has the client "unknown", so its key is <email>|unknown: there the 5 tries of one
+	// email are shared by everyone who tries it, and another email has its own 5.
 	PerClient *limit.Rate
 
 	// PerEmail is the looser limit behind PerClient: Attempt takes one try from it, keyed on the
@@ -135,7 +138,7 @@ func New[A any](o Options[A]) *Accounts[A] {
 	case o.Find == nil:
 		fail("Find is nil: give the function that returns the account with the email and its stored hash (a 404 error when there is none), such as func(ctx context.Context, email auth.Email) (Account, string, error)")
 	case o.SetHash == nil:
-		fail("SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, hash string) error that updates the password column")
+		fail("SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, oldHash, newHash string) error that updates the password column only where it still holds oldHash")
 	case o.PerClient == nil:
 		fail("PerClient is nil: a sign-in without a limit of tries per email and client address can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-client\", Limit: 5, Period: time.Minute})")
 	case o.PerEmail == nil:
@@ -176,9 +179,14 @@ func New[A any](o Options[A]) *Accounts[A] {
 // taken in its canonical form: an Email made by a conversion and not by decoding (auth.Email(" A@B.co "))
 // is trimmed of ASCII white space and lower-cased (A to Z only) as the decoder does, so the limit and Find see one spelling of an address,
 // and one over 254 bytes is no account's, so it is ErrInvalidCredentials at once. The session is not
-// opened: the handler opens it, so the cookie is the visible part of the answer. Attempt does not
-// check that an Email made by a conversion is an address: it is looked up as it is. Take the
-// address as an auth.Email field of the Input, which refuses one that is not.
+// opened: the handler opens it, so the cookie is the visible part of the answer.
+//
+// Those two, the trimming and lower-casing and the 254 bytes, are all Attempt checks of the email.
+// It does not check that an Email made by a conversion is an address: auth.Email("admin@localhost"),
+// which decoding refuses, is looked up as it is, so an account that an older system or an operator
+// made still signs in. The limits and the constant-time check of the password apply to it as to any
+// other. Take a client's address as an auth.Email field of the Input, which refuses one that is
+// not an address with a 400.
 func (a *Accounts[A]) Attempt(ctx context.Context, client netip.Addr, email Email, plain string) (A, error) {
 	var zero A
 	email = canonical(email)
@@ -218,7 +226,7 @@ func (a *Accounts[A]) Attempt(ctx context.Context, client netip.Addr, email Emai
 			"error", err)
 	}
 	if res.NewHash != "" {
-		if err := a.o.SetHash(ctx, acct, res.NewHash); err != nil {
+		if err := a.o.SetHash(ctx, acct, hash, res.NewHash); err != nil {
 			bites.Logger(ctx).Warn("auth: a stronger password hash was not stored, so the sign-in goes on with the old one and it is tried again at the next sign-in",
 				"error", err)
 		}

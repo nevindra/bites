@@ -304,8 +304,10 @@ func newRequestPolicy(label, where string, cred *credential, signer any, fn func
 // key and the old one, bites.APIKey("X-API-Key", next, previous), and drop the old one once the
 // caller sends the new: a request is allowed when its key equals any of them, and every one is
 // compared, so the time taken does not say which. It panics when a key is empty (an unset
-// setting, which would otherwise be a key anyone could guess), or header is not a header name or
-// is Authorization or Cookie (use BearerToken for a token in Authorization).
+// setting, which would otherwise be a key anyone could guess), when a key has a byte no header
+// value carries (a control character such as a newline, or a space or tab at its start or end),
+// since no request could match it, and when header is not a header name or is Authorization or
+// Cookie (use BearerToken for a token in Authorization). A space or tab inside a key is carried.
 func APIKey(header string, key Secret, more ...Secret) Policy {
 	where := callerWhere()
 	switch {
@@ -315,6 +317,11 @@ func APIKey(header string, key Secret, more ...Secret) Policy {
 		panic(refusePolicy("APIKey", where, "the header is %s, whose value is not a bare key: use bites.BearerToken for a token in Authorization, or a header of the key's own (X-API-Key)", header))
 	}
 	want := hashSecrets("APIKey", where, "key", key, more)
+	for i, s := range append([]Secret{key}, more...) {
+		if !isHeaderValue(s.Reveal()) {
+			panic(refusePolicy("APIKey", where, "the key%s has a character no header value can carry, so no request could match it: a control character, or a space or tab at its start or end; look for a trailing newline in the environment variable or secret file it is read from", whichSecret(i)))
+		}
+	}
 	spec := &credSpec{kind: credAPIKey, in: "header", name: header}
 	return newRequestPolicy("bites.APIKey", where, spec.credential(), nil, func(f *provFrame, req Request) error {
 		v, n := req.uniqueHeader(header)
@@ -341,15 +348,30 @@ func hashSecrets(fn, where, noun string, first Secret, more []Secret) [][sha256.
 	out := make([][sha256.Size]byte, 0, 1+len(more))
 	for i, s := range append([]Secret{first}, more...) {
 		if s.Reveal() == "" {
-			which := ""
-			if i > 0 {
-				which = fmt.Sprintf(" (the %d of those given)", i+1)
-			}
-			panic(refusePolicy(fn, where, "the %s%s is empty, which would be a %s anyone can send (an unset setting): give the Secret the application keeps outside its source", noun, which, noun))
+			panic(refusePolicy(fn, where, "the %s%s is empty, which would be a %s anyone can send (an unset setting): give the Secret the application keeps outside its source", noun, whichSecret(i), noun))
 		}
 		out = append(out, sha256.Sum256([]byte(s.Reveal())))
 	}
 	return out
+}
+
+// whichSecret names the i-th secret of a policy that takes several, and is empty for the first.
+func whichSecret(i int) string {
+	if i == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (the %d of those given)", i+1)
+}
+
+// isHeaderValue reports whether a request header can hold s: the engine refuses a control byte
+// other than a tab (RFC 9110 field-value) and takes the space and tab off both ends.
+func isHeaderValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < ' ' && c != '\t' || c == 0x7f {
+			return false
+		}
+	}
+	return s == strings.Trim(s, " \t")
 }
 
 // matchesAny reports whether got is one of want. Every hash is compared, so the time does not
@@ -381,11 +403,7 @@ func BearerToken(token Secret, more ...Secret) Policy {
 	want := hashSecrets("BearerToken", where, "token", token, more)
 	for i, s := range append([]Secret{token}, more...) {
 		if !isB64Token(s.Reveal()) {
-			which := ""
-			if i > 0 {
-				which = fmt.Sprintf(" (the %d of those given)", i+1)
-			}
-			panic(refusePolicy("BearerToken", where, "the token%s has a character a Bearer token cannot carry, so no request could match it: a token is letters, digits and -._~+/ with = at the end; look for a space, a quote or a trailing newline in the setting, or encode the secret with base64", which))
+			panic(refusePolicy("BearerToken", where, "the token%s has a character a Bearer token cannot carry, so no request could match it: a token is letters, digits and -._~+/ with = at the end; look for a space, a quote or a trailing newline in the setting, or encode the secret with base64", whichSecret(i)))
 		}
 	}
 	spec := &credSpec{kind: credBearer}

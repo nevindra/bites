@@ -454,6 +454,24 @@ func TestConstructorsRefuseAMistakeAndNameTheCaller(t *testing.T) {
 	}
 }
 
+func TestNewRefusesAnEmptyAudienceOrIssuerNamingTheSettingAndTheLine(t *testing.T) {
+	k := jwt.Keys(jwt.HS256("a", secret))
+	for _, c := range []struct {
+		name, want string
+		cfg        jwt.Config
+	}{
+		{"the only audience", "Config.Audiences holds an empty string", jwt.Config{Keys: k, Audiences: []string{""}}},
+		{"one audience of two", "Config.Audiences holds an empty string", jwt.Config{Keys: k, Audiences: []string{"api", ""}}},
+		{"the only issuer", "Config.Issuers holds an empty string", jwt.Config{Keys: k, Audiences: []string{"api"}, Issuers: []string{""}}},
+		{"one issuer of two", "Config.Issuers holds an empty string", jwt.Config{Keys: k, AnyAudience: true, Issuers: []string{"https://id", ""}}},
+	} {
+		msg := recovered(func() { jwt.New[claims](c.cfg) })
+		if !strings.HasPrefix(msg, "jwt.New: "+c.want) || !strings.Contains(msg, "jwt_test.go:") {
+			t.Errorf("%s: panic = %q", c.name, msg)
+		}
+	}
+}
+
 func TestAKeyReportsItsIDAndAlgorithm(t *testing.T) {
 	rk := rsKey(t)
 	ek, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -754,7 +772,7 @@ func TestANullOrANonStringInTheAudienceArrayIsMalformed(t *testing.T) {
 		"a number":        []any{"api", 3},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := newHS(jwt.Config{Audiences: []string{"", "api"}}).Verify(context.Background(), hsToken(secret, hs(""), good(map[string]any{"aud": aud})))
+			_, err := newHS(jwt.Config{Audiences: []string{"api"}}).Verify(context.Background(), hsToken(secret, hs(""), good(map[string]any{"aud": aud})))
 			mustErr(t, err, jwt.ErrMalformed)
 		})
 	}

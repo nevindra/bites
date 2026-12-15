@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -153,6 +154,27 @@ func TestSignInIsLimitedPerAccountWithA429(t *testing.T) {
 	if r.Status != 429 || r.Get("Retry-After") == "" {
 		t.Fatalf("the sixth try in a minute: %d %s", r.Status, r.Text())
 	}
+}
+
+// One password tried on many accounts spends no account's tries: the limit of the address on the
+// route is what stops it.
+func TestOneAddressThatTriesOnePasswordOnManyAccountsGetsA429(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := startAuth(t)
+	b := srv.Fresh()
+	for i := range 20 {
+		r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(fmt.Sprintf("user%d@example.com", i)), Password: "one password"})
+		switch {
+		case r.Status == 429 && i > 0:
+			if r.Get("Retry-After") == "" {
+				t.Fatalf("the 429 has no Retry-After: %s", r.Text())
+			}
+			return
+		case r.Status != 401:
+			t.Fatalf("account %d: %d %s", i+1, r.Status, r.Text())
+		}
+	}
+	t.Fatal("20 accounts were tried from one address and none was a 429: the sign-in route has no limit of the address")
 }
 
 func TestSigningOutEndsTheSessionAndACopyOfItsCookieOpensNothing(t *testing.T) {

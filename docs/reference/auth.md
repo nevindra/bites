@@ -14,8 +14,10 @@ accounts := auth.New(auth.Options[Account]{
 		a, err := accountByEmail.One(ctx, db, string(email)) // pg.ErrNotFound is a 404: no such account
 		return a, a.PasswordHash, err
 	},
-	SetHash: func(ctx context.Context, a Account, hash string) error {
-		return setPassword.ExecOne(ctx, db, a.ID, hash)
+	SetHash: func(ctx context.Context, a Account, oldHash, newHash string) error {
+		// UPDATE users SET password_hash = $3 WHERE id = $1 AND password_hash = $2
+		_, err := upgradeHash.Exec(ctx, db, a.ID, oldHash, newHash) // no row: the password changed
+		return err
 	},
 	PerClient: limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
 	PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute, Store: limits, OnStoreError: limit.FailClosed}),
@@ -74,7 +76,7 @@ func (Email) JSONSchema() bites.JSONSchema
 ```go
 type Options[A any] struct {
 	Find      func(ctx context.Context, email Email) (A, string, error)
-	SetHash   func(ctx context.Context, a A, hash string) error
+	SetHash   func(ctx context.Context, a A, oldHash, newHash string) error
 	PerClient *limit.Rate
 	PerEmail  *limit.Rate
 	Hasher    *password.Hasher
@@ -84,10 +86,10 @@ type Options[A any] struct {
 `A` is the application's own account type: the module never reads its fields. `Find`, `SetHash`, `PerClient` and `PerEmail` are required, and `New` refuses a nil one.
 
 - **`Find`** returns the account with the email and its stored hash, the whole PHC string of the `password` module (`$argon2id$...`), as the account's column holds it. The email is in the canonical form of `Email`. An email with no account is an error that is a 404: `pg.ErrNotFound`, `bites.NotFound(...)`, or any error whose chain holds a `bites.HasStatus` or a `*bites.StatusError` of status 404. `Attempt` then checks the password against a decoy and answers `ErrInvalidCredentials`, and the account and the hash a 404 returned are not read. Any other error is a failure of the store: `Attempt` returns it wrapped, and it is a 500. An account that has no password (it signs in another way) returns its value and an empty hash, and is answered `ErrInvalidCredentials` as an unknown email is.
-- **`SetHash`** stores a stronger hash as the account's new hash. `Attempt` calls it after a sign-in whose stored hash was weaker than the `Hasher`'s parameters or was read through `Hasher.Legacy`, so each account moves to the current parameters at its next sign-in. Its error does not fail the sign-in. **Store the hash only where the account still holds the one `Find` returned**: `a` is the account as `Find` returned it, so keep the hash in `A` and compare it in the write (`UPDATE users SET password_hash = $3 WHERE id = $1 AND password_hash = $2`). Two hashes pass between `Find` and `SetHash`, and a write by id alone puts the old password back over one reset meanwhile.
-- **`PerClient`** is the strict limit of tries, keyed on the email and the client address together. Make it with `limit.NewRate` and a `Name` of its own, such as `login-client`, **5 tries a minute**. A guesser is stopped at its own address and cannot lock the owner out from another. An IPv4 address counts as itself and an IPv6 one as its `/64`; the zero `netip.Addr` is one shared value, `unknown`.
+- **`SetHash`** replaces `oldHash` with `newHash` as the account's stored hash, only where the account still holds `oldHash`. `Attempt` calls it after a sign-in whose stored hash was weaker than the `Hasher`'s parameters or was read through `Hasher.Legacy`, so each account moves to the current parameters at its next sign-in. Its error does not fail the sign-in. **Compare `oldHash` in the write itself** (`UPDATE users SET password_hash = $3 WHERE id = $1 AND password_hash = $2`): it is the hash `Find` returned for this sign-in, two hashes pass before `SetHash` runs, and a write by id alone puts the old password back over one reset meanwhile. A write that found the hash changed returns nil.
+- **`PerClient`** is the strict limit of tries, keyed on the email and the client address together. Make it with `limit.NewRate` and a `Name` of its own, such as `login-client`, **5 tries a minute**. A guesser is stopped at its own address and cannot lock the owner out from another. An IPv4 address counts as itself and an IPv6 one as its `/64`; the key is `<email>|<client>`. The zero `netip.Addr` (a Unix socket) is the client `unknown`, so `<email>|unknown`: every such caller shares the tries of one email, and another email has its own.
 - **`PerEmail`** is the looser cap behind it, keyed on the email alone, **50 tries a minute** in the example, so guesses spread over many addresses are still bounded for one account. Every attempt counts against it, the owner's too: an attacker who spends it from many addresses still locks the owner out until the minute ends, which is why it is ten times `PerClient`. Make it with `limit.NewRate` and a `Name` of its own, such as `login-email`.
-- **Both** take a `Store` ([`pg/ratelimit`](./pgratelimit.md), [`redis/ratelimit`](./redisratelimit.md)) when the application runs more than one instance, so the limits hold across them. There is no way to turn either off. Neither stops one address trying a password on many accounts: a limit by client address across all accounts is a middleware of the route (`Rate.Serve`).
+- **Both** take a `Store` ([`pg/ratelimit`](./pgratelimit.md), [`redis/ratelimit`](./redisratelimit.md)) when the application runs more than one instance, so the limits hold across them. There is no way to turn either off. Neither stops one address trying a password on many accounts: a limit by client address across all accounts is a middleware of the route (`Rate.Serve`, or a Router's `Use`), as `bites new -auth` writes it. The module has no third limiter for it.
 - **`Hasher`** hashes and checks. Nil is a `Hasher` the module makes: the `password` module's current parameters (argon2id, 64 MiB, 3 passes) and no `Legacy` reader. Give your own to read hashes of another algorithm through its `Legacy` field. A `Hasher` bounds how many hashes run at once, 4 at most, so share one between the `Accounts` that sign in the same users.
 
 ### `auth.New`
@@ -101,7 +103,7 @@ New returns the `Accounts` of `o`. It connects to nothing and reads no account. 
 | Mistake | Message begins |
 |---|---|
 | `Find` is nil | `Find is nil: give the function that returns the account with the email and its stored hash (a 404 error when there is none), such as func(ctx context.Context, email auth.Email) (Account, string, error)` |
-| `SetHash` is nil | `SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, hash string) error that updates the password column` |
+| `SetHash` is nil | `SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, oldHash, newHash string) error that updates the password column only where it still holds oldHash` |
 | `PerClient` is nil | `PerClient is nil: a sign-in without a limit of tries per email and client address can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: "login-client", Limit: 5, Period: time.Minute})` |
 | `PerEmail` is nil | `PerEmail is nil: a sign-in without a limit of tries per email can be guessed at from many addresses without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute})` |
 
@@ -131,7 +133,9 @@ Attempt signs an email and a password in against the accounts and returns the ac
 
 A stored hash that cannot be read (`password.ErrMalformed`, `password.ErrUnsupported`) is not a wrong password but a damaged row: it is returned wrapped, a 500 that names the cause.
 
-The email is taken in its canonical form. An `Email` made by a conversion and not by decoding (`auth.Email(" A@B.co ")`) is trimmed and lower-cased as the decoder does, so the limit and `Find` see one spelling of an address and the limit cannot be got round by case. One over 254 bytes is no account's: it is `ErrInvalidCredentials` at once, with no limit taken and no lookup. `Attempt` does not check that a converted value is an address: take it as an `auth.Email` field of the Input, which refuses one that is not.
+The email is taken in its canonical form. An `Email` made by a conversion and not by decoding (`auth.Email(" A@B.co ")`) is trimmed and lower-cased as the decoder does, so the limit and `Find` see one spelling of an address and the limit cannot be got round by case. One over 254 bytes is no account's: it is `ErrInvalidCredentials` at once, with no limit taken and no lookup.
+
+Those two, the canonical form and the 254 bytes, are all `Attempt` checks of the email. It does not check that a converted value is an address: `auth.Email("admin@localhost")`, which decoding refuses, is looked up as it is, so an account an older system or an operator made still signs in. The limits and the constant-time password check apply to it as to any other. Take a client's address as an `auth.Email` field of the Input, which refuses one that is not an address with a 400.
 
 The session is not opened: the handler opens it with `in.Session.Set`, so the cookie is the visible part of the answer.
 

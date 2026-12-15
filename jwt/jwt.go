@@ -15,7 +15,9 @@
 //
 // Names are case-sensitive and unique (RFC 7519 section 4): "EXP" is not exp, and a header or a
 // payload that holds one name twice, or a payload that holds two claims whose names differ only in
-// case, is malformed.
+// case, is malformed. C is decoded with encoding/json/v2, which matches names exactly, so every
+// exported field of C, and of the types inside it, names its claim in a json tag: New refuses one
+// that does not.
 //
 // Every failure of the token is one of the Err values below, which answer 401: a Provider that
 // returns it unchanged gives the client the challenge with error="invalid_token". A key source
@@ -61,6 +63,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -273,6 +276,12 @@ type Config struct {
 }
 
 // Verifier verifies tokens and decodes their claims into C. It is safe for concurrent use.
+//
+// C is decoded with encoding/json/v2: a claim fills the field whose json tag names it exactly, so
+// "SUB" does not fill `json:"sub"`. Every exported field names its claim in its tag (`json:"-"` for
+// one that is never read); an embedded struct needs none, since its fields are the claims. A type
+// with an UnmarshalJSON, UnmarshalJSONFrom or UnmarshalText method decodes itself and is not
+// looked into.
 type Verifier[C any] struct {
 	keys      KeySource
 	issuers   []string
@@ -285,7 +294,11 @@ type Verifier[C any] struct {
 
 // New returns a Verifier of C. It panics, naming the file and line of the call, for a nil Keys, a
 // Leeway that is negative or over 5 minutes, a negative MaxSize, empty Audiences without
-// AnyAudience, and AnyAudience with Audiences.
+// AnyAudience, AnyAudience with Audiences, and an empty string in Audiences or Issuers (an unset
+// setting: a token's missing iss reads as "" and would pass an empty issuer). It panics for a claims
+// type C that would not be read as written: an exported field whose json tag names no claim, a
+// case:ignore option, a string option on anything but a number, a time.Duration, and a struct
+// encoding/json/v2 refuses (two fields of one name, a struct with no exported field).
 func New[C any](cfg Config) *Verifier[C] {
 	where := caller()
 	switch {
@@ -299,6 +312,13 @@ func New[C any](cfg Config) *Verifier[C] {
 		fail("New", where, "Config.Audiences is empty, so no token's audience would be checked: give the identifier of this API (Audiences: []string{\"api\"}), or AnyAudience: true when the key is private to this application")
 	case len(cfg.Audiences) > 0 && cfg.AnyAudience:
 		fail("New", where, "Config.AnyAudience is true and Config.Audiences is set: drop one of them")
+	case slices.Contains(cfg.Audiences, ""):
+		fail("New", where, "Config.Audiences holds an empty string, which is not the identifier of any API: look for an unset environment variable or an empty list entry")
+	case slices.Contains(cfg.Issuers, ""):
+		fail("New", where, "Config.Issuers holds an empty string, which a token with no iss would pass: look for an unset environment variable or an empty list entry, or leave Issuers nil to check none")
+	}
+	if m := claimsMistake(reflect.TypeFor[C](), map[reflect.Type]bool{}); m != "" {
+		fail("New", where, "the claims type %s: %s", reflect.TypeFor[C](), m)
 	}
 	v := &Verifier[C]{keys: cfg.Keys, issuers: slices.Clone(cfg.Issuers), audiences: slices.Clone(cfg.Audiences), anyAud: cfg.AnyAudience, leeway: cfg.Leeway, now: time.Now, maxSize: cfg.MaxSize}
 	if v.leeway == 0 {
@@ -342,8 +362,7 @@ func (e Expiry) ExpiresAt() time.Time {
 	return t
 }
 
-// registered is the part of the claims Verify reads itself. encoding/json/v2 matches these names
-// exactly, where the claims type is matched without regard to case.
+// registered is the part of the claims Verify reads itself.
 type registered struct {
 	Exp *float64       `json:"exp"`
 	Nbf *float64       `json:"nbf"`
@@ -410,7 +429,8 @@ func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error) {
 		return zero, err
 	}
 	var c C
-	if err := json.Unmarshal(rawPayload, &c); err != nil {
+	// v2 matches a name exactly, so no claim fills a field tagged with another spelling.
+	if err := jsonv2.Unmarshal(rawPayload, &c, jsontext.AllowInvalidUTF8(true)); err != nil {
 		return zero, fmt.Errorf("the claims do not fit the claims type: %w", ErrMalformed)
 	}
 	return c, nil
@@ -473,8 +493,9 @@ func numericDate(f float64) (time.Time, bool) {
 }
 
 // namesDifferOnlyInCase reports whether two members of the top level of obj, a JSON object already
-// known to be valid and to hold each name once, have names that fold to one. The claims type is
-// matched without regard to case, so it could read the claim Verify did not check.
+// known to be valid and to hold each name once, have names that fold to one. A claims type that
+// decodes itself may match names without regard to case (encoding/json does), and would then read
+// the claim Verify did not check.
 func namesDifferOnlyInCase(obj []byte) bool {
 	var buf [16][]byte
 	names := buf[:0]

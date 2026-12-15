@@ -67,16 +67,19 @@ func (s *store) find(_ context.Context, email auth.Email) (account, string, erro
 	return a, a.Hash, nil
 }
 
-func (s *store) setHash(_ context.Context, a account, hash string) error {
+// setHash is the compare-and-swap an application writes: the new hash only over the old one.
+func (s *store) setHash(_ context.Context, a account, oldHash, newHash string) error {
 	s.sets.Add(1)
 	if s.setErr != nil {
 		return s.setErr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a.Hash = hash
-	s.byEmail[a.Email] = a
-	s.lastSet = hash
+	if cur := s.byEmail[a.Email]; cur.Hash == oldHash {
+		cur.Hash = newHash
+		s.byEmail[a.Email] = cur
+		s.lastSet = newHash
+	}
 	return nil
 }
 
@@ -566,7 +569,7 @@ func panicOf(f func()) (msg string) {
 func TestNewRefusesAMissingFindSetHashPerClientOrPerEmailNamingTheLineThatCalledIt(t *testing.T) {
 	ok := auth.Options[account]{
 		Find:      func(context.Context, auth.Email) (account, string, error) { return account{}, "", nil },
-		SetHash:   func(context.Context, account, string) error { return nil },
+		SetHash:   func(context.Context, account, string, string) error { return nil },
 		PerClient: clientRate(5),
 		PerEmail:  rate(5),
 	}
@@ -578,7 +581,7 @@ func TestNewRefusesAMissingFindSetHashPerClientOrPerEmailNamingTheLineThatCalled
 		{"Find", func(o *auth.Options[account]) { o.Find = nil },
 			"auth.New: Find is nil: give the function that returns the account with the email and its stored hash (a 404 error when there is none), such as func(ctx context.Context, email auth.Email) (Account, string, error)"},
 		{"SetHash", func(o *auth.Options[account]) { o.SetHash = nil },
-			"auth.New: SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, hash string) error that updates the password column"},
+			"auth.New: SetHash is nil: give the function that stores a stronger hash for an account after a sign-in, such as func(ctx context.Context, a Account, oldHash, newHash string) error that updates the password column only where it still holds oldHash"},
 		{"PerClient", func(o *auth.Options[account]) { o.PerClient = nil },
 			"auth.New: PerClient is nil: a sign-in without a limit of tries per email and client address can be guessed at without end, and there is no switch to turn it off: give limit.NewRate(limit.RateOptions{Name: \"login-client\", Limit: 5, Period: time.Minute})"},
 		{"PerEmail", func(o *auth.Options[account]) { o.PerEmail = nil },
@@ -651,34 +654,85 @@ func TestAnAnswerToAnAttemptIsPlain401JSONAProblemThatNamesNoEmail(t *testing.T)
 	}
 }
 
-// SetHash gets the account as Find returned it, old hash included, so its write can compare: a
-// password changed while Attempt hashed the new one is kept (issue 43).
-func TestASetHashThatComparesTheHashFindReturnedKeepsAPasswordChangedMeanwhile(t *testing.T) {
+// An account with an address the decoder refuses, such as one an operator made, signs in when the
+// caller converts the text itself, and is limited like any other (issue 48).
+func TestAnEmailMadeByAConversionThatIsNotAnAddressTheDecoderTakesStillSignsInAndIsLimited(t *testing.T) {
+	s := &store{}
+	s.add(account{ID: 1, Email: "admin@localhost", Hash: hashOfCorrect(t)})
+	a := newAccounts(t, s, auth.Options[account]{PerClient: clientRate(2)})
+	var decoded auth.Email
+	if err := decoded.UnmarshalText([]byte("admin@localhost")); err == nil {
+		t.Fatal("decoding takes admin@localhost, so this test shows nothing")
+	}
+	ctx := context.Background()
+	if got, err := a.Attempt(ctx, home, auth.Email(" Admin@LocalHost "), correct); err != nil || got.ID != 1 {
+		t.Fatalf("Attempt = %+v, %v; want account 1", got, err)
+	}
+	for range 2 {
+		if _, err := a.Attempt(ctx, home, "admin@localhost", "not it"); !errors.Is(err, auth.ErrInvalidCredentials) {
+			t.Fatalf("a wrong password = %v", err)
+		}
+	}
+	var se *bites.StatusError
+	if _, err := a.Attempt(ctx, home, "admin@localhost", correct); !errors.As(err, &se) || se.Status != 429 {
+		t.Fatalf("the third try = %v; want a 429", err)
+	}
+}
+
+// With no client address the key is <email>|unknown: one email's tries are shared by every such
+// caller, and another email has its own.
+func TestRequestsWithNoClientAddressShareTheTriesOfOneEmailAndNotOfTheOthers(t *testing.T) {
+	s := &store{}
+	a := newAccounts(t, s, auth.Options[account]{PerClient: clientRate(1)})
+	ctx := context.Background()
+	try := func(email auth.Email) int {
+		_, err := a.Attempt(ctx, netip.Addr{}, email, "not it")
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			return 401
+		}
+		var se *bites.StatusError
+		if errors.As(err, &se) {
+			return se.Status
+		}
+		t.Fatalf("Attempt: %v", err)
+		return 0
+	}
+	if got := try("ada@example.com"); got != 401 {
+		t.Fatalf("the first try = %d", got)
+	}
+	if got := try("ada@example.com"); got != 429 {
+		t.Fatalf("the second try of one email = %d; want 429", got)
+	}
+	if got := try("grace@example.com"); got != 401 {
+		t.Fatalf("the first try of another email = %d; want 401", got)
+	}
+}
+
+// SetHash is given the hash Find returned as the old one, so its write can compare: a password
+// changed while Attempt hashed the new one is kept (issue 43, issue 48).
+func TestASetHashThatComparesTheOldHashItIsGivenKeepsAPasswordChangedMeanwhile(t *testing.T) {
 	const changed = "$argon2id$v=19$m=65536,t=3,p=1$the-password-set-meanwhile"
 	weak := "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc" // "password"
 	s := &store{}
 	s.add(account{ID: 7, Email: "ada@example.com", Hash: weak})
 	var calls int
+	var old string
 	accounts := newAccounts(t, s, auth.Options[account]{
 		Find: func(ctx context.Context, email auth.Email) (account, string, error) {
 			a, hash, err := s.find(ctx, email)
 			s.add(account{ID: 7, Email: "ada@example.com", Hash: changed}) // a reset, after the row was read
+			a.Hash = ""                                                    // the account type need not keep the hash
 			return a, hash, err
 		},
-		SetHash: func(ctx context.Context, a account, hash string) error {
+		SetHash: func(ctx context.Context, a account, oldHash, newHash string) error {
 			calls++
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if cur := s.byEmail[a.Email]; cur.Hash == a.Hash { // WHERE password_hash = a.Hash
-				cur.Hash = hash
-				s.byEmail[a.Email] = cur
-			}
-			return nil
+			old = oldHash
+			return s.setHash(ctx, a, oldHash, newHash)
 		},
 	})
 	got, err := accounts.Attempt(context.Background(), home, "ada@example.com", "password")
-	if err != nil || got.ID != 7 || calls != 1 {
-		t.Fatalf("Attempt = %+v, %v with %d SetHash calls; want account 7 and one call", got, err, calls)
+	if err != nil || got.ID != 7 || calls != 1 || old != weak {
+		t.Fatalf("Attempt = %+v, %v with %d SetHash calls of old hash %q; want account 7 and one call with the hash Find returned", got, err, calls, old)
 	}
 	if got := s.byEmail["ada@example.com"].Hash; got != changed {
 		t.Fatalf("stored hash = %q, want the password set meanwhile", got)

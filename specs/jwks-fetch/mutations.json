@@ -1,0 +1,133 @@
+[
+  {
+    "plant": "SingleFlight",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestALookupThatWaitedForAFetchTakesWhatItBroughtAndDoesNotFetchAgain"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "fetching: make(chan struct{}, 1)",
+        "replace": "fetching: make(chan struct{}, 8)"
+      }
+    ]
+  },
+  {
+    "plant": "RereadSet",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestALookupThatWaitedForTheFetchOfItsOwnKidIsNotToldItIsUnknown"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "\tk, ok = pick(j.keys, j.byID, kid)\n\thaveSet := j.haveSet\n",
+        "replace": "\thaveSet := j.haveSet\n"
+      }
+    ]
+  },
+  {
+    "plant": "RereadUnderLock",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestALookupThatWaitedForAFetchTakesWhatItBroughtAndDoesNotFetchAgain"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "\tcanFetch = !j.attempted || now.Sub(j.attempt) >= j.minRefresh\n\tlastErr := j.lastErr\n",
+        "replace": "\tlastErr := j.lastErr\n"
+      }
+    ]
+  },
+  {
+    "plant": "Cooldown",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestAnUnknownKidInsideMinRefreshIsAnsweredWithoutAFetch"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "\tif !canFetch {\n",
+        "replace": "\tif false {\n"
+      }
+    ]
+  },
+  {
+    "plant": "RefreshRechecks",
+    "test": {
+      "dir": "jwt",
+      "run": "TestARefreshThatGetsTheLockAfterAnotherFetchEndedDoesNotFetchInsideMinRefresh"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "\tif !due {\n",
+        "replace": "\tif false && !due {\n"
+      }
+    ]
+  },
+  {
+    "plant": "KeepOnFailure",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestAFetchThatFailsKeepsTheCachedSet"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "\t\tj.lastErr = err\n\t\treturn err\n",
+        "replace": "\t\tj.lastErr = err\n\t\tj.haveSet, j.keys, j.byID = false, nil, nil\n\t\treturn err\n"
+      }
+    ]
+  },
+  {
+    "plant": "DetachedFetch",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestAFetchGoesOnWhenTheLookupThatStartedItLeaves"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)",
+        "replace": "context.WithTimeout(ctx, refreshTimeout)"
+      }
+    ]
+  },
+  {
+    "plant": "WaiterWatchesContext",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestAWaitingLookupWhoseContextEndsLeavesAndTheLockStaysWithTheFetch"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "\t\tcase <-ctx.Done():\n",
+        "replace": "\t\tcase <-func() <-chan struct{} { ctx.Done(); return nil }():\n"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseOnlyIfHeld",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestAWaitingLookupWhoseContextEndsLeavesAndTheLockStaysWithTheFetch"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "\tselect {\n\tcase j.fetching <- struct{}{}: // free",
+        "replace": "\tdefer func() { <-j.fetching }()\n\tselect {\n\tcase j.fetching <- struct{}{}: // free"
+      },
+      {
+        "file": "jwt/jwks.go",
+        "find": "\tdefer func() { <-j.fetching }()\n\tnow = j.now()\n",
+        "replace": "\tnow = j.now()\n"
+      }
+    ]
+  }
+]
