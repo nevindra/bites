@@ -151,7 +151,7 @@ type countRow struct {
 // table of millions of completed jobs it takes as long as a scan of them; KeepCompleted is what
 // keeps it short.
 func (c *Queue) Counts(ctx context.Context) ([]Count, error) {
-	rows, err := st.qCounts.All(ctx, c.db, c.now())
+	rows, err := c.st.qCounts.All(ctx, c.db, c.now())
 	if err != nil {
 		return nil, fmt.Errorf("sqlite/jobs: counts: %w", err)
 	}
@@ -187,7 +187,7 @@ func (c *Queue) List(ctx context.Context, o ListOptions) ([]Record, error) {
 	if o.Before != (uuid.UUID{}) {
 		before = o.Before.String()
 	}
-	rows, err := st.qList.All(ctx, c.db, string(o.State), o.Queue, o.Kind, before, o.Limit)
+	rows, err := c.st.qList.All(ctx, c.db, string(o.State), o.Queue, o.Kind, before, o.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite/jobs: list: %w", err)
 	}
@@ -200,7 +200,7 @@ func (c *Queue) List(ctx context.Context, o ListOptions) ([]Record, error) {
 
 // Get returns the job id names, or ErrNotFound.
 func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error) {
-	r, err := st.qGet.One(ctx, c.db, id)
+	r, err := c.st.qGet.One(ctx, c.db, id)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return Record{}, ErrNotFound
 	}
@@ -216,7 +216,7 @@ func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error) {
 // ErrNotFound, ErrRunning for a running job, and an error naming the key when the job has a unique
 // key that another available or running job of its kind now holds.
 func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error {
-	_, err := st.qRetryJob.One(ctx, c.db, id, c.now())
+	_, err := c.st.qRetryJob.One(ctx, c.db, id, c.now())
 	var ce *sqlite.ConstraintError
 	switch {
 	case err == nil:
@@ -247,7 +247,7 @@ func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error {
 // returns ErrNotFound, and ErrFinished for a job that has already completed, failed or been
 // cancelled.
 func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error {
-	_, err := st.qCancel.One(ctx, c.db, id, c.now())
+	_, err := c.st.qCancel.One(ctx, c.db, id, c.now())
 	if err == nil {
 		c.mu.Lock()
 		r := c.run
@@ -268,7 +268,7 @@ func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error {
 
 // stateOf is the state of the job id names, or ErrNotFound.
 func (c *Queue) stateOf(ctx context.Context, id uuid.UUID) (State, error) {
-	st, err := st.qState.One(ctx, c.db, id)
+	st, err := c.st.qState.One(ctx, c.db, id)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return "", ErrNotFound
 	}
@@ -328,7 +328,7 @@ func (c *Queue) Pause(ctx context.Context, db sqlite.DB, queue, reason string) (
 		if old, wasPaused, err = c.pauseOf(ctx, tx, queue); err != nil {
 			return err
 		}
-		_, err = st.qPause.Exec(ctx, tx, queue, c.now(), clean(reason))
+		_, err = c.st.qPause.Exec(ctx, tx, queue, c.now(), clean(reason))
 		return err
 	})
 	if err != nil {
@@ -371,7 +371,7 @@ func (c *Queue) PauseOf(ctx context.Context, db sqlite.DB, queue string) (p Paus
 }
 
 func (c *Queue) pauseOf(ctx context.Context, db sqlite.DB, queue string) (Paused, bool, error) {
-	p, err := st.qPauseOf.One(ctx, db, queue)
+	p, err := c.st.qPauseOf.One(ctx, db, queue)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return Paused{}, false, nil
 	}
@@ -399,7 +399,7 @@ func (c *Queue) Resume(ctx context.Context, db sqlite.DB, queue string) error {
 	if db == nil || nilPointer(db) {
 		return fmt.Errorf("sqlite/jobs: Resume(%q): db is nil: give the transaction the resume belongs to, or the pool", queue)
 	}
-	n, err := st.qResume.Exec(ctx, db, queue)
+	n, err := c.st.qResume.Exec(ctx, db, queue)
 	if err != nil {
 		return fmt.Errorf("sqlite/jobs: Resume(%q): %w", queue, err)
 	}
@@ -419,7 +419,7 @@ func (c *Queue) Pauses(ctx context.Context, db sqlite.DB) ([]Paused, error) {
 	if db == nil || nilPointer(db) {
 		return nil, errors.New("sqlite/jobs: Pauses: db is nil: give the pool, or the transaction to read in")
 	}
-	out, err := st.qPauses.All(ctx, db)
+	out, err := c.st.qPauses.All(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite/jobs: pauses: %w", schemaBehind(err))
 	}

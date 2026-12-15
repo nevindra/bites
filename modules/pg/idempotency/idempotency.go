@@ -51,6 +51,7 @@ import (
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 	"github.com/nevindra/bites/modules/pg/internal/store"
 )
 
@@ -95,10 +96,11 @@ type Options struct {
 // Store implements idempotency.Store over Postgres. Make one with New; the zero value is not usable.
 // It is safe for concurrent use, and any number of instances may share a table.
 type Store struct {
-	db    pg.DB
-	opt   Options
-	table string // quoted
-	q     queries
+	db     pg.DB
+	opt    Options
+	table  string // quoted
+	q      queries
+	target bites.Migrator // the pool of a second database, nil for the default one
 
 	mu      sync.Mutex
 	running bool
@@ -142,6 +144,7 @@ func newStore(fn string, db pg.DB, o Options) *Store {
 	}
 	t := `"` + o.Table + `"`
 	s := &Store{db: db, opt: o, table: t}
+	s.target = checkhook.Target(db)
 	s.q = queries{
 		// $1 key, $2 fingerprint, $3 token, $4 the claim's end, $5 now, in microseconds. The
 		// conflicting row is replaced only when its entry has ended; otherwise the statement holds
@@ -199,6 +202,12 @@ func (s *Store) Migrations() migrate.Set {
 		{Version: 2, SQL: s.q.rawAnswers},
 	}}
 }
+
+// MigrationTarget is the pool of the second database (pg.Options.Database) the Store was made on, and
+// nil for the default database's or a DB that is not a pg.Pool: what makes the Store a
+// bites.MigrationTarget, so app.Manage applies Migrations on that database. It needs the pool's
+// Secondary() given to Manage.
+func (s *Store) MigrationTarget() bites.Migrator { return s.target }
 
 // ComponentName is how the log and the errors of the app call the Store: "pgidempotency/<table>"
 // (Options.Table, so "pgidempotency/bites_idempotency" by default).

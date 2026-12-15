@@ -245,3 +245,27 @@ func TestTheSQLOfAnInsertIsNeverThatOfADeleteHoweverManyDefaultFieldsAreLeftOut(
 		t.Fatalf("update = %q", up)
 	}
 }
+
+type dupRow struct {
+	ID   int64
+	Name string
+}
+
+func TestUpdateOfAKeyThatFindsMoreThanOneRowIsAnErrorAndATransactionRollsItBack(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dup_rows (id INTEGER NOT NULL, name TEXT NOT NULL) STRICT; INSERT INTO dup_rows VALUES (1, 'a'), (1, 'b')`); err != nil {
+		t.Fatal(err)
+	}
+	var table *Table[dupRow]
+	withOnly(t, nil, func() { table = NewTable[dupRow]("dup_rows") })
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+		_, err := table.Update(ctx, tx, dupRow{ID: 1, Name: "c"})
+		return err
+	})
+	mustContain(t, err, "sqlite.NewTable[sqlite.dupRow]", "found more than one row", "make the key column unique")
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM dup_rows WHERE name = 'c'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("rows changed after the rollback: %d, %v", n, err)
+	}
+}

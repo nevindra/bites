@@ -80,6 +80,14 @@ func (s *Store) Migrations() migrate.Set
 
 Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgsession/<table>`: version 1 is the SQL above, the table and its two indexes, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `pg.Pool`, which applies it at start beside the application's own set; a tool that is not an app runs it with [`pg/migrate.Run`](./pgmigrate.md#pgmigraterun) ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Check` refuses to start on a table behind it.
 
+### `pg/session.Store.MigrationTarget`
+
+```go
+func (s *Store) MigrationTarget() bites.Migrator
+```
+
+MigrationTarget returns the pool of the second database (`pg.Options.Database`) the Store was made on, and nil on the default database's. It makes the Store a [`bites.MigrationTarget`](./app.md#migrationtarget): `app.Manage(db, analytics.Secondary(), store)` applies `Migrations` on the second database. A `DB` of your own, or a transaction, is taken as the default database.
+
 ### `pg/session.Store.ComponentName`
 
 ```go

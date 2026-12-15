@@ -256,3 +256,80 @@ func short(sql string) string {
 	}
 	return s
 }
+
+// readsOnly reports whether sql can run on a reader of the Pool: a SELECT, a VALUES, an EXPLAIN
+// (which never runs what it explains), a WITH that holds no INSERT, UPDATE, DELETE or REPLACE, or
+// a description of a statement, which only prepares it. Whatever it cannot tell is a write. A
+// reader has query_only on, so a write it were given would be refused, never made. It allocates
+// nothing, since it runs for every statement of the pool.
+func readsOnly(sql string) bool {
+	if strings.HasPrefix(sql, describePrefix) {
+		return true
+	}
+	first, with, ended := true, false, false
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f':
+			i++
+			continue
+		case c == '-' && strings.HasPrefix(sql[i:], "--"):
+			i += until(sql[i:], "\n")
+			continue
+		case c == '/' && strings.HasPrefix(sql[i:], "/*"):
+			i += 2 + until(sql[i+2:], "*/")
+			continue
+		}
+		if ended {
+			return false // a second statement
+		}
+		j := i
+		for j < len(sql) && isWord(sql[j]) {
+			j++
+		}
+		word := sql[i:j]
+		if first {
+			switch {
+			case strings.EqualFold(word, "SELECT"), strings.EqualFold(word, "VALUES"), strings.EqualFold(word, "EXPLAIN"):
+			case strings.EqualFold(word, "WITH"):
+				with = true
+			default:
+				return false
+			}
+			first = false
+			if !with && strings.IndexByte(sql[j:], ';') < 0 {
+				return true // nothing to read further for: there is no second statement
+			}
+		} else if with && writes(word) && !strings.HasPrefix(strings.TrimLeft(sql[j:], " \t\r\n"), "(") {
+			return false // replace(...) is a function
+		}
+		switch {
+		case j > i:
+			i = j
+		case c == '\'' || c == '"' || c == '`':
+			i += 1 + until(sql[i+1:], sql[i:i+1]) // a doubled quote is two literals side by side
+		case c == '[':
+			i += 1 + until(sql[i+1:], "]")
+		default:
+			ended = c == ';'
+			i++
+		}
+	}
+	return !first
+}
+
+func writes(word string) bool {
+	return strings.EqualFold(word, "INSERT") || strings.EqualFold(word, "UPDATE") || strings.EqualFold(word, "DELETE") || strings.EqualFold(word, "REPLACE")
+}
+
+// until is how much of s runs through the first end, and all of s when there is none.
+func until(s, end string) int {
+	if i := strings.Index(s, end); i >= 0 {
+		return i + len(end)
+	}
+	return len(s)
+}
+
+func isWord(c byte) bool {
+	return c == '_' || c == '$' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c >= 0x80
+}

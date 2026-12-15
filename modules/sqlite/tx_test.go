@@ -215,20 +215,12 @@ func TestAReadOnlyTransactionDoesNotWaitForAWriterRefusesAWriteAndLeavesItsConne
 		})
 	}
 	wg.Wait()
-	conns := make([]*sql.Conn, 2)
-	for i := range conns {
-		c, err := db.db.Conn(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conns[i] = c
+	// The writer can write, and the readers, where the read-only transactions ran, never can.
+	for handle, want := range map[*sql.DB]int{db.db: 0, db.rdb: 1} {
 		var on int
-		if err := c.QueryRowContext(ctx, `PRAGMA query_only`).Scan(&on); err != nil || on != 0 {
-			t.Errorf("connection %d has query_only %d (%v); want 0", i, on, err)
+		if err := handle.QueryRowContext(ctx, `PRAGMA query_only`).Scan(&on); err != nil || on != want {
+			t.Errorf("query_only %d (%v); want %d", on, err, want)
 		}
-	}
-	for _, c := range conns {
-		c.Close()
 	}
 }
 

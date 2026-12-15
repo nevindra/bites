@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/nevindra/bites"
 )
 
 // Database names one database file an app reaches. The default database needs no Database: a
@@ -180,8 +182,9 @@ func (p *Pool) refuseDatabases() error {
 
 // Secondary is what app.Manage is given for the pool of a database other than the default: it
 // checks, reports ready and closes the pool, and has no Migrate, since an app's one Migrator is the
-// pool of the default database; the app runs the migrations of a second database itself, with
-// Pool.Migrate on the pool, before it starts. Make one with Pool.Secondary.
+// pool of the default database. Given to Manage, it has the sets of the stores made on the pool
+// applied on it at start (SecondaryMigrator); an app's own migrate.Set for a second database is run
+// by the app, with Pool.Migrate on the pool, before it starts. Make one with Pool.Secondary.
 type Secondary struct{ p *Pool }
 
 // Secondary returns the Component that gives the pool of a second database to app.Manage:
@@ -198,6 +201,11 @@ func (p *Pool) Secondary() *Secondary {
 	}
 	return &Secondary{p: p}
 }
+
+// SecondaryMigrator is the pool, which makes the Secondary a bites.SecondaryDatabase: app.Manage
+// applies on it the migrations of every store made on the pool (a bites.MigrationTarget), and
+// never the app's own migrate.Sets or a store of another database.
+func (s *Secondary) SecondaryMigrator() bites.Migrator { return s.p }
 
 // ComponentName is how the log and the errors of the app call this Component.
 func (s *Secondary) ComponentName() string { return "sqlite " + s.p.database.name }

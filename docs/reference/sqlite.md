@@ -233,7 +233,7 @@ Insert writes `v` as a new row, `INSERT INTO "users" ("email", ...) VALUES ($1, 
 func (t *Table[T]) Update(ctx context.Context, db DB, v T) (T, error)
 ```
 
-Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, sets each `updated` field to SQLite's clock, and returns the row as stored. A `default` field that is zero is left out. No row of that key is an error that `errors.Is(err, sqlite.ErrNotFound)`. A `T` whose fields are all key, `updated`, or `default` and zero has nothing to write and is an error. **Update writes every column but the key: the last write wins on all of them.** A change that depends on what the row holds reads it and writes it in one [`sqlite.WithTx`](#sqlitewithtx), whose `BEGIN IMMEDIATE` keeps every other writer out until it ends:
+Update writes every field of `v` but the key to the row `v`'s key finds, `UPDATE "users" SET "email" = $1, ... WHERE "id" = $n RETURNING ...`, sets each `updated` field to SQLite's clock, and returns the row as stored. A `default` field that is zero is left out. No row of that key is an error that `errors.Is(err, sqlite.ErrNotFound)`. A key that finds more than one row is an error too (`the key of users found more than one row, and Update changes one`): outside a transaction those rows stay changed, and inside `sqlite.WithTx` the error rolls them back. A `T` whose fields are all key, `updated`, or `default` and zero has nothing to write and is an error. **Update writes every column but the key: the last write wins on all of them.** A change that depends on what the row holds reads it and writes it in one [`sqlite.WithTx`](#sqlitewithtx), whose `BEGIN IMMEDIATE` keeps every other writer out until it ends:
 
 ```go
 err := sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
@@ -293,7 +293,7 @@ type TxOptions struct {
 }
 ```
 
-TxOptions says what the transaction is. `ReadOnly` begins a deferred transaction under `PRAGMA query_only`: it never waits for a writer, reads one snapshot of the database, and a write in it is refused (`attempt to write a readonly database`). The pragma is turned off when the transaction ends, by commit, rollback, a panic of fn or a cancelled context, and a connection where that fails is discarded. modernc begins a `ReadOnly` transaction deferred but lets it write, which the module's tests measure, so the pragma is the pool's. The zero TxOptions is a read-write transaction, begun `IMMEDIATE`. There is no isolation level: every SQLite transaction is serializable.
+TxOptions says what the transaction is. `ReadOnly` begins a deferred transaction under `PRAGMA query_only`: it never waits for a writer, reads one snapshot of the database, and a write in it is refused (`attempt to write a readonly database`). It runs on a reading connection, which has the pragma on for good. modernc begins a `ReadOnly` transaction deferred but lets it write, which the module's tests measure, so the pragma is the pool's. The zero TxOptions is a read-write transaction, begun `IMMEDIATE`. There is no isolation level: every SQLite transaction is serializable.
 
 ### `sqlite.ErrNotFound`
 
@@ -309,7 +309,7 @@ ErrNotFound is what `One`, `Table.Update` and `Table.Delete` answer when no row 
 var ErrContention error
 ```
 
-ErrContention is what a statement, a `BEGIN` or a commit answers when another connection held the lock it needed for longer than `Options.BusyTimeout`: `SQLITE_BUSY` (5) or `SQLITE_LOCKED` (6), with any of their extended codes (517, 261 ...). With every read-write transaction begun `IMMEDIATE` it is a write that waited at `BEGIN`, so nothing of it was done, and running it again may succeed. Returned from a handler it is a 503 with `Retry-After: 1`; `errors.Is(err, sqlite.ErrContention)` finds it.
+ErrContention is what a statement, a `BEGIN` or a commit answers when another connection held the lock it needed for longer than `Options.BusyTimeout`: `SQLITE_BUSY` (5) or `SQLITE_LOCKED` (6), with any of their extended codes (517, 261 ...). It is also what a write answers when this pool's own writer was not free within the busy timeout, with no SQLite code under it. With every read-write transaction begun `IMMEDIATE` it is a write that waited at `BEGIN` or for its turn, so nothing of it was done, and running it again may succeed. Returned from a handler it is a 503 with `Retry-After: 1`; `errors.Is(err, sqlite.ErrContention)` finds it.
 
 ### `sqlite.ConstraintError`
 
@@ -401,7 +401,7 @@ NewFeed declares a query read a page at a time after a cursor, at package level 
 
 Two mistakes of the SQL are refused as well:
 
-- **An `ORDER BY` or a `LIMIT` of its own panics**, outside parentheses: the wrapping would drop the order in silence and the limit would cut the list short. Put such a part in a subquery. `pg.NewFeed` does not check this.
+- **An `ORDER BY` or a `LIMIT` of its own panics**, outside parentheses: the wrapping would drop the order in silence and the limit would cut the list short. Put such a part in a subquery. `pg.NewFeed` refuses it too.
 - **A NULL in the order is never paged past.** [`Pool.Check`](#sqlitepoolcheck) refuses an order column of a table that allows NULL, unless the SQL holds `column IS NOT NULL`.
 
 ### `sqlite.Feed`
@@ -631,6 +631,7 @@ Every connection is opened with what SQLite leaves off, each measured in [`docs/
 | `foreign_keys` | on | off: a foreign key is ignored |
 | `journal_mode` | `WAL`: readers go on beside the one writer | `delete`: readers wait for a writer |
 | `busy_timeout` | `Options.BusyTimeout`, **5 s** | 0: a second writer fails at once |
+| `query_only` | on, for the reading connections only | off |
 | `synchronous` | `NORMAL`; `FULL` with `Options.Durable`. In WAL mode NORMAL can lose acknowledged commits on power loss or an operating-system crash (the file stays consistent; a process crash loses nothing) | `FULL` |
 | read-write transactions | begun `IMMEDIATE` | deferred |
 | double-quoted string literals | off: a misspelled `"column"` is an error | on: it is read as the string `'column'` |
@@ -691,7 +692,13 @@ DeclOption is what a declaration constructor takes after its arguments. Make one
 type Pool struct { /* unexported */ }
 ```
 
-Pool is the database of an application: a [`DB`](#sqlitedb) and a Component. Give it to `app.Manage` before everything that uses it: it is the app's `Migrator` ([`Migrate`](#sqlitepoolmigrate) applies the migration sets the app brings, before any `Check`), checks the file and every declaration in its `Check`, feeds `/readyz` with `Ready`, and is closed after the drain. It has `ExecContext`, `QueryContext` and `QueryRowContext` as `DB` states, `BeginTx`, and the Component methods below. A `*Pool` is safe for use from many goroutines; its zero value is not usable. Make one with [`sqlite.Open`](#sqliteopen), or in a test with [`sqlitetest.Open`](#sqlitetestopen).
+Pool is the database of an application: a [`DB`](#sqlitedb) and a Component. Give it to `app.Manage` before everything that uses it: it is the app's `Migrator` ([`Migrate`](#sqlitepoolmigrate) applies the migration sets the app brings, before any `Check`), checks the file and every declaration in its `Check`, feeds `/readyz` with `Ready`, and is closed after the drain. It has `ExecContext`, `QueryContext` and `QueryRowContext` as `DB` states, `BeginTx`, and the Component methods below.
+
+**The pool writes on one connection and reads on others** (`Options.MaxConns`). A statement that only reads, and a read-only transaction, run on a reader, which has `PRAGMA query_only` on. A statement only reads when it is a `SELECT`, a `VALUES`, an `EXPLAIN`, or a `WITH` with no `INSERT`, `UPDATE`, `DELETE` or `REPLACE`. Every other statement and every read-write transaction take turns on the writer, each waiting up to `Options.BusyTimeout`. So:
+
+- Writers waiting for their turn never make reads wait.
+- A write on the pool from inside `sqlite.WithTx` waits for its own transaction and is [`ErrContention`](#sqliteerrcontention). Run it on the `tx`.
+- The rows of a write (`... RETURNING`) hold the writer until they are closed. A `*Pool` is safe for use from many goroutines; its zero value is not usable. Make one with [`sqlite.Open`](#sqliteopen), or in a test with [`sqlitetest.Open`](#sqlitetestopen).
 
 SQLite is a file on one machine: one instance of the application serves it, and a second instance on a network file system corrupts it. An application that grows to several instances moves to [`pg`](./pg.md).
 
@@ -709,7 +716,7 @@ ComponentName is `"sqlite"`, or `"sqlite "` and the name of its [Database](#sqli
 func (p *Pool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 ```
 
-BeginTx begins a transaction on a connection of the pool: `IMMEDIATE`, or with `opts.ReadOnly` a deferred one under `PRAGMA query_only` (see [`TxOptions`](#sqlitetxoptions)). `opts.Isolation` is ignored, since SQLite's transactions are serializable. [`sqlite.WithTx`](#sqlitewithtx) calls it, and is what an application calls.
+BeginTx begins a transaction on a connection of the pool: `IMMEDIATE` on the writer, waiting up to `Options.BusyTimeout` for its turn, or with `opts.ReadOnly` a deferred one on a reader, under `PRAGMA query_only` (see [`TxOptions`](#sqlitetxoptions)). `opts.Isolation` is ignored, since SQLite's transactions are serializable. [`sqlite.WithTx`](#sqlitewithtx) calls it, and is what an application calls.
 
 ### `sqlite.Pool.Check`
 
@@ -784,7 +791,7 @@ Each applied version is logged on the app's logger (`bites.Logger` of the ctx, `
 func (p *Pool) Secondary() *Secondary
 ```
 
-Secondary returns what `app.Manage` is given for the pool of a database other than the default (`app.Manage(db, analytics.Secondary())`): the pool is the app's [`Migrator`](./app.md#migrator) only for the default database, and `app.Check` refuses a second Migrator. The Secondary has `Check` (the pool's), `Ready`, `Close` and `Name` (`"sqlite analytics"`), and no `Migrate`: run the second database's migrations with `Pool.Migrate` before the app starts. It panics, naming the line, on the pool of the default database, which is given to `app.Manage` itself.
+Secondary returns what `app.Manage` is given for the pool of a database other than the default (`app.Manage(db, analytics.Secondary())`): the pool is the app's [`Migrator`](./app.md#migrator) only for the default database, and `app.Check` refuses a second Migrator. The Secondary has `Check` (the pool's), `Ready`, `Close` and `ComponentName` (`"sqlite analytics"`), and no `Migrate`. It is a [`bites.SecondaryDatabase`](./app.md#secondarydatabase): the app applies on it the sets of the stores made on the pool. An app's own `migrate.Set` for the second database is run with `Pool.Migrate` before the app starts. It panics, naming the line, on the pool of the default database, which is given to `app.Manage` itself.
 
 ### `sqlite.Secondary`
 
@@ -793,6 +800,14 @@ type Secondary struct { /* unexported */ }
 ```
 
 Secondary is the Component of a second database's pool, made by [`Pool.Secondary`](#sqlitepoolsecondary).
+
+### `sqlite.Secondary.SecondaryMigrator`
+
+```go
+func (s *Secondary) SecondaryMigrator() bites.Migrator
+```
+
+SecondaryMigrator returns the pool. It makes the Secondary a [`bites.SecondaryDatabase`](./app.md#secondarydatabase), so `app.Manage` applies on it the sets of the stores made on the pool, at start and before their `Check`.
 
 ### `sqlite.Secondary.Check`
 
@@ -840,7 +855,7 @@ Close closes the connections once the statements running on them have finished, 
 func (p *Pool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 ```
 
-ExecContext runs a statement that answers no rows on a connection of the pool, with the pool's binding of arguments. A statement declared with this package is run through its declaration instead, so `Check` sees it and its errors name it.
+ExecContext runs a statement that answers no rows on the pool's writer, with the pool's binding of arguments. A statement declared with this package is run through its declaration instead, so `Check` sees it and its errors name it.
 
 ### `sqlite.Pool.QueryContext`
 
@@ -848,7 +863,7 @@ ExecContext runs a statement that answers no rows on a connection of the pool, w
 func (p *Pool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 ```
 
-QueryContext runs a statement and answers its rows, as `ExecContext` does.
+QueryContext runs a statement and answers its rows: on a reader for a statement that only reads, and on the writer for every other (see [`Pool`](#sqlitepool)).
 
 ### `sqlite.Pool.QueryRowContext`
 
@@ -856,7 +871,7 @@ QueryContext runs a statement and answers its rows, as `ExecContext` does.
 func (p *Pool) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 ```
 
-QueryRowContext runs a statement and answers its first row, as `ExecContext` does.
+QueryRowContext runs a statement and answers its first row, on the connection `QueryContext` would use.
 
 ### `sqlite.Options`
 
@@ -876,9 +891,9 @@ Options are the limits of the [`Pool`](#sqlitepool) `Open` makes and what it rep
 
 | Option | Default | What it is |
 |---|---|---|
-| `MaxConns` | twice the CPUs, at least **4**; all kept open when idle | the most connections. SQLite serves readers beside its one writer, each on a connection of its own, and a read waits in part on the file system, so reads gain past the CPUs: on 4 CPUs, 1, 2, 4, 8 and 16 connections read about 23k, 37k, 71k, 94k and 99k rows a second, the last within the spread of 8 (`TestThePoolSizeIsTwiceTheCPUs`). Negative is refused by `Open`. A write waiting for the one writer holds its connection, so enough waiting writers make reads wait too. A call on the pool from inside `sqlite.WithTx` needs a second connection, which `MaxConns: 1` never has: run it on the `tx`. |
+| `MaxConns` | twice the CPUs, at least **4**; all kept open when idle | the most reading connections, beside the one the pool writes on. SQLite serves readers beside its one writer, each on a connection of its own, and a read waits in part on the file system, so reads gain past the CPUs: on 4 CPUs, 1, 2, 4, 8 and 16 connections read about 23k, 37k, 71k, 94k and 99k rows a second, the last within the spread of 8 (`TestThePoolSizeIsTwiceTheCPUs`). Negative is refused by `Open`. Writers wait for the one writer without holding a reader. A read on the pool from inside a read-only `sqlite.WithTx` needs a second reader, which `MaxConns: 1` never has: run it on the `tx`. |
 | `Durable` | `false` (`synchronous=NORMAL`) | `true` sets `synchronous=FULL`: a commit is on the disk before it is acknowledged, at the cost of an fsync on each commit. With `false`, a power loss or an operating-system crash can lose the last acknowledged commits, such as an enqueued `sqlite/jobs` job or a session just written, against its at-least-once promise |
-| `BusyTimeout` | **5 s** | how long a statement or a `BEGIN` waits for a lock another connection holds before it is `ErrContention`; negative is none, so a second writer fails at once |
+| `BusyTimeout` | **5 s** | how long a write waits for this pool's writer, and then how long a statement or a `BEGIN` waits for a lock another process holds, before it is `ErrContention`; negative is none, so a second writer fails at once |
 | `SlowQuery` | **500 ms** | how long a statement may take before the pool logs it at Warn; negative is none |
 | `Log` | nil | the logger of the pool's lines (see below) |
 | `Observers` | none | told of every statement, in the order given, after the log |

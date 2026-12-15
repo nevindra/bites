@@ -81,9 +81,10 @@ func (notFound) HTTPError() *bites.StatusError { return bites.NotFound("not foun
 
 // ErrContention is what a statement or a transaction answers when SQLite gave up on it because
 // another connection held the lock it needed past Options.BusyTimeout: SQLITE_BUSY or
-// SQLITE_LOCKED, with any of their extended codes. With every transaction begun IMMEDIATE this
-// is a write that waited at BEGIN for another writer, so nothing of it was done, and running it
-// again may succeed. sqlite does not run it again by itself: returned from a handler it is a 503
+// SQLITE_LOCKED, with any of their extended codes, or the pool's own writer not free within that
+// time, with no code of SQLite's under it. With every read-write transaction begun IMMEDIATE this
+// is a write that waited for its turn or at BEGIN for another writer, so nothing of it was done,
+// and running it again may succeed. sqlite does not run it again by itself: returned from a handler it is a 503
 // problem+json with Retry-After: 1, so the client retries the whole request.
 // errors.Is(err, sqlite.ErrContention) finds it.
 var ErrContention error = contention{}
@@ -97,12 +98,16 @@ func (contention) Error() string {
 // contentionError is a contention with the error of SQLite that said so and the 503 it answers.
 type contentionError struct {
 	where string
-	err   *msqlite.Error
+	err   error // SQLite's (*msqlite.Error), or errWriterHeld
 	st    *bites.StatusError
 }
 
 func (e *contentionError) Error() string {
-	return "sqlite: " + e.where + ": the database was locked by another connection for longer than the busy timeout (Options.BusyTimeout), run it again: " + e.err.Error()
+	at := ""
+	if e.where != "" {
+		at = e.where + ": "
+	}
+	return "sqlite: " + at + "the database was locked by another connection for longer than the busy timeout (Options.BusyTimeout), run it again: " + e.err.Error()
 }
 func (e *contentionError) Unwrap() []error      { return []error{e.err, e.st} }
 func (e *contentionError) Is(target error) bool { return target == ErrContention }
@@ -221,6 +226,9 @@ func translate(err error, where, verb string) error {
 	}
 	var ce *ConstraintError
 	var ct *contentionError
+	if errors.As(err, &ct) && ct.where == "" { // writerBusy, which names no statement
+		return &contentionError{where: where, err: ct.err, st: ct.st}
+	}
 	if errors.As(err, &ce) || errors.As(err, &ct) {
 		return err
 	}
@@ -231,7 +239,7 @@ func translate(err error, where, verb string) error {
 	code := se.Code()
 	switch code & 0xff {
 	case codeBusy, codeLocked:
-		return &contentionError{where: where, err: se, st: bites.ServiceUnavailable("the database was busy with other changes; send the request again").WithHeader("Retry-After", "1")}
+		return &contentionError{where: where, err: se, st: busyStatus()}
 	}
 	msg := sqliteMessage(se)
 	e := &ConstraintError{where: where, err: se}

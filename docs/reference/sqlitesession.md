@@ -56,7 +56,7 @@ A Store is a [Component](./app.md#appmanage): `app.Manage(db, store)` is all the
 
 The statements are declared by the first `New` or `NewWith` of the program, not when the package is linked, so a program that imports sqlite/session and makes no Store has nothing of it checked. Once a Store is made, `Pool.Check` and `sqlitetest.Check` prepare its statements (a declaration made after a Check is checked by the next): a database that has not applied `Migrations` fails that check with `no such table: bites_sessions`, naming the declaration in `session.go`. A test applies the set beside its own: `sqlitetest.Migrate(t, pool, appSet, store.Migrations())`.
 
-**A Store of a second database** applies its set itself. `app.Manage` migrates the default database's pool only, so run `pool.Migrate(ctx, store.Migrations())` on the second pool before the app starts.
+**A Store of a second database** is migrated there when the pool's `Secondary()` is given to Manage: `app.Manage(db, analytics.Secondary(), store)`. A test runs `sqlitetest.Migrate(t, analytics, store.Migrations())`.
 
 ### `sqlite/session.NewWith`
 
@@ -92,6 +92,14 @@ func (s *Store) Migrations() migrate.Set
 ```
 
 Migrations is the schema of the table as the [`migrate.Set`](./migrate.md#migrateset) named `sqlitesession/bites_sessions`: version 1 is the SQL above, the `STRICT` table and its two indexes, each statement with `IF NOT EXISTS`. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `sqlite.Pool`, which applies it at start beside the application's own set ([`Pool.Migrate`](./sqlite.md)); a test applies it with `sqlitetest.Migrate(t, pool, store.Migrations())`. `Check` refuses to start on a table behind it.
+
+### `sqlite/session.Store.MigrationTarget`
+
+```go
+func (s *Store) MigrationTarget() bites.Migrator
+```
+
+MigrationTarget returns the pool of the second database (`sqlite.Options.Database`) the Store was made on, and nil on the default database's. It makes the Store a [`bites.MigrationTarget`](./app.md#migrationtarget): `app.Manage(db, analytics.Secondary(), store)` applies `Migrations` on the second database.
 
 ### `sqlite/session.Store.ComponentName`
 

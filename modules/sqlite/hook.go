@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/sqlite/internal/hook"
 )
@@ -20,6 +21,20 @@ func init() {
 		d, _ := db.(DB)
 		at, _ := databaseOf(d)
 		return at
+	}
+	hook.Target = func(db any) bites.Migrator {
+		d, _ := db.(DB)
+		for {
+			o, ok := observedOf(d)
+			if !ok {
+				break
+			}
+			d = o.DB
+		}
+		if p, ok := d.(*Pool); ok && p != nil && p.database != nil {
+			return p
+		}
+		return nil
 	}
 	hook.Decls = func(ctx context.Context, db any) error {
 		d, ok := db.(DB)

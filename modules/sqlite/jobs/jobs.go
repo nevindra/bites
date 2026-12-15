@@ -32,9 +32,13 @@
 //     since every statement is a sqlite declaration that sqlite.Pool.Check prepares at start:
 //     there is no Options.Table. The statements are declared by the first New or NewWith, so a
 //     program that links the package and makes no Queue has nothing of it checked. Once a Queue
-//     is made, every sqlite.Pool.Check and sqlitetest.Check of the process prepares them, so the
-//     pool is given the Queue's Migrations (app.Manage(pool, jobs, ...), sqlitetest.Migrate in a
-//     test); without them the check reports "no such table: bites_jobs" at this package's lines.
+//     is made, every sqlite.Pool.Check and sqlitetest.Check of its database prepares them, so
+//     the pool is given the Queue's Migrations (app.Manage(pool, jobs, ...), sqlitetest.Migrate
+//     in a test); without them the check reports "no such table: bites_jobs" at this package's
+//     lines.
+//   - A Queue may be on the pool of a second database (sqlite.Options.Database): its statements
+//     are declared on that database, and app.Manage makes its tables there when the pool's
+//     Secondary() is given too: app.Manage(db, pool.Secondary(), queue, queue.Worker()).
 //   - Enqueue takes a sqlite.DB, not a Querier; Job.Complete and Job.Fence take a sqlite.Tx, not a
 //     pgx.Tx.
 //   - Times are stored as sqlite binds them, UTC text to the millisecond, so a job's times are
@@ -79,6 +83,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/modules/sqlite/internal/hook"
 )
 
 // Table is the table the jobs are kept in. The periodic jobs keep their last period in the table of
@@ -231,6 +236,8 @@ type Options struct {
 // from running a job twice at once.
 type Queue struct {
 	db     sqlite.DB
+	st     *statements    // the statements on the database db reaches
+	target bites.Migrator // the pool of a second database, nil for the default database's
 	opt    Options
 	clk    bites.Clock // nil is the machine's clock
 	queues []string    // sorted
@@ -326,8 +333,8 @@ func newQueue(db sqlite.DB, o Options, where string) *Queue {
 		}
 	}
 	o.Observers = slices.Clone(o.Observers)
-	declare()
-	return &Queue{db: db, opt: o, clk: o.Clock, queues: queues, kinds: map[string]*kind{}, schedules: map[string]*schedule{}}
+	at, _ := hook.DatabaseOf(db).(*sqlite.Database)
+	return &Queue{db: db, st: declare(at), target: hook.Target(db), opt: o, clk: o.Clock, queues: queues, kinds: map[string]*kind{}, schedules: map[string]*schedule{}}
 }
 
 // The columns of a job, in the order jobRow reads them.
@@ -370,16 +377,11 @@ type rescued struct {
 	Attempt int
 }
 
-// The statements of the Queue, declared by the first New or NewWith (declare), so sqlite.Pool.Check
-// prepares each one at start against the tables Migrations made, and a program that links the
-// package and makes no Queue has nothing of it checked. A list of values ($5 the kinds of a claim,
-// $7 the jobs a Work has run) is a JSON array read with json_each, since SQLite has no array.
-var (
-	declareOnce sync.Once
-	st          statements
-)
-
-// statements are the declarations of the Queue, which declare fills.
+// statements are the statements of the Queues on one database, declared once by the first New or
+// NewWith of a Queue on it (declare), so sqlite.Pool.Check prepares each one at start against that
+// database's tables, the ones Migrations made, and a program that links the package and makes no
+// Queue has nothing of it checked. A list of values ($5 the kinds of a claim, $7 the jobs a Work
+// has run) is a JSON array read with json_each, since SQLite has no array.
 type statements struct {
 	qInsert        *sqlite.Query[uuid.UUID]
 	qExisting      *sqlite.Query[uuid.UUID]
@@ -411,24 +413,38 @@ type statements struct {
 	qVersion       *sqlite.Query[int64]
 }
 
-// declare declares the statements of the Queue, the first time it is called.
-func declare() {
-	declareOnce.Do(func() {
-		var (
-			qInsert = sqlite.NewQuery[uuid.UUID](`INSERT INTO bites_jobs (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, limit_key)
+// declared are the statements on each database a Queue was made on; nil is the default database.
+var declared struct {
+	mu sync.Mutex
+	by map[*sqlite.Database]*statements
+}
+
+// declare is the statements on the database at, declaring them the first time.
+func declare(at *sqlite.Database) *statements {
+	declared.mu.Lock()
+	defer declared.mu.Unlock()
+	if s := declared.by[at]; s != nil {
+		return s
+	}
+	var on []sqlite.DeclOption
+	if at != nil {
+		on = []sqlite.DeclOption{sqlite.On(at)}
+	}
+	var (
+		qInsert = sqlite.NewQuery[uuid.UUID](`INSERT INTO bites_jobs (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, limit_key)
 VALUES ($1, $2, $3, 'available', $4, $5, 0, $6, $7, $8, $8, $9, $10, $11)
 ON CONFLICT (kind, unique_key) WHERE unique_key IS NOT NULL AND state IN ('available', 'running') DO NOTHING
-RETURNING id`)
-			qExisting = sqlite.NewQuery[uuid.UUID](`SELECT id FROM bites_jobs WHERE kind = $1 AND unique_key = $2 AND state IN ('available', 'running')`)
+RETURNING id`, on...)
+		qExisting = sqlite.NewQuery[uuid.UUID](`SELECT id FROM bites_jobs WHERE kind = $1 AND unique_key = $2 AND state IN ('available', 'running')`, on...)
 
-			// qClaim takes up to $6 due jobs of queue $4 whose kind is in $5 and whose id is not in $7, for
-			// a lease until $2 under the claim $3. $8 is the kinds of the queue limited per key, as
-			// [[kind, most], ...]: the running jobs of each limited key are counted, a key at its limit is
-			// left out, and the due jobs of the other keys are ranked within the first four times the batch
-			// of them, so a batch takes no more of a key than its free places. It runs inside sqlite.WithTx,
-			// whose BEGIN IMMEDIATE holds the database's write lock, so no other claim reads between its
-			// count and its update: what FOR UPDATE SKIP LOCKED and an advisory lock do in pg/jobs.
-			qClaim = sqlite.NewQuery[jobRow](`WITH lim AS (
+		// qClaim takes up to $6 due jobs of queue $4 whose kind is in $5 and whose id is not in $7, for
+		// a lease until $2 under the claim $3. $8 is the kinds of the queue limited per key, as
+		// [[kind, most], ...]: the running jobs of each limited key are counted, a key at its limit is
+		// left out, and the due jobs of the other keys are ranked within the first four times the batch
+		// of them, so a batch takes no more of a key than its free places. It runs inside sqlite.WithTx,
+		// whose BEGIN IMMEDIATE holds the database's write lock, so no other claim reads between its
+		// count and its update: what FOR UPDATE SKIP LOCKED and an advisory lock do in pg/jobs.
+		qClaim = sqlite.NewQuery[jobRow](`WITH lim AS (
 	SELECT json_extract(value, '$[0]') AS kind, json_extract(value, '$[1]') AS most FROM json_each($8)
 ), running AS (
 	SELECT kind, limit_key, count(*) AS n FROM bites_jobs
@@ -455,104 +471,108 @@ WHERE state = 'available' AND id IN (
 	SELECT id FROM ranked WHERE most IS NULL OR n + place <= most
 	ORDER BY priority DESC, run_at, id
 	LIMIT $6)
-RETURNING ` + cols)
+RETURNING `+cols, on...)
 
-			// qDue and qExpired are the reads a claim and a rescue begin with: a read never waits for the
-			// writer and never holds the write lock, so a poll that finds nothing to do (the most common
-			// poll) keeps the one write lock free for the application's own writes.
-			qDue = sqlite.NewQuery[int64](`SELECT count(*) FROM (SELECT 1 FROM bites_jobs
+		// qDue and qExpired are the reads a claim and a rescue begin with: a read never waits for the
+		// writer and never holds the write lock, so a poll that finds nothing to do (the most common
+		// poll) keeps the one write lock free for the application's own writes.
+		qDue = sqlite.NewQuery[int64](`SELECT count(*) FROM (SELECT 1 FROM bites_jobs
 	WHERE state = 'available' AND queue = $1 AND run_at <= $2
 	AND kind IN (SELECT value FROM json_each($3)) AND id NOT IN (SELECT value FROM json_each($4))
 	AND (SELECT paused_at FROM bites_jobs_queues WHERE queue = $1) IS NULL
-	LIMIT 1)`)
-			qExpired = sqlite.NewQuery[int64](`SELECT count(*) FROM (SELECT 1 FROM bites_jobs WHERE state = 'running' AND lease_until < $1 LIMIT 1)`)
+	LIMIT 1)`, on...)
+		qExpired = sqlite.NewQuery[int64](`SELECT count(*) FROM (SELECT 1 FROM bites_jobs WHERE state = 'running' AND lease_until < $1 LIMIT 1)`, on...)
 
-			// The writes that end an attempt are guarded by its claim. qComplete also ends an attempt whose
-			// handler completed it in its own transaction (qCompleteIn), which keeps the claim for this.
-			qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`)
-			qRetry    = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)
-			qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)
-			// qRelease puts a job back without counting its attempt: a snooze, and a release at shutdown.
-			qRelease = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)
-			// qFence is a write that changes nothing, so it takes the write lock in a transaction that was
-			// not begun IMMEDIATE and is refused in a read-only one: from then until the transaction ends no
-			// other connection writes, the rescue included.
-			qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING 1`)
-			qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)
+		// The writes that end an attempt are guarded by its claim. qComplete also ends an attempt whose
+		// handler completed it in its own transaction (qCompleteIn), which keeps the claim for this.
+		qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`, on...)
+		qRetry    = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)
+		qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)
+		// qRelease puts a job back without counting its attempt: a snooze, and a release at shutdown.
+		qRelease = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)
+		// qFence is a write that changes nothing, so it takes the write lock in a transaction that was
+		// not begun IMMEDIATE and is refused in a read-only one: from then until the transaction ends no
+		// other connection writes, the rescue included.
+		qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING 1`, on...)
+		qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)
 
-			// qPauseOf reads the queue's pause; no row is a queue that is not paused. SQLite has no row
-			// lock: in the caller's transaction, begun IMMEDIATE, the write lock it holds from its BEGIN
-			// keeps what qPauseOf read until it ends. qPause runs after it in one transaction: it
-			// replaces the reason and keeps the time of a pause already there.
-			qPauseOf = sqlite.NewQuery[Paused](`SELECT queue, reason, paused_at AS since FROM bites_jobs_queues WHERE queue = $1 AND paused_at IS NOT NULL`)
-			qPause   = sqlite.NewStatement(`INSERT INTO bites_jobs_queues (queue, paused_at, reason) VALUES ($1, $2, $3)
-ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(bites_jobs_queues.paused_at, excluded.paused_at), reason = excluded.reason`)
-			qResume = sqlite.NewStatement(`UPDATE bites_jobs_queues SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL`)
-			qPauses = sqlite.NewQuery[Paused](`SELECT queue, reason, paused_at AS since FROM bites_jobs_queues WHERE paused_at IS NOT NULL ORDER BY queue`)
+		// qPauseOf reads the queue's pause; no row is a queue that is not paused. SQLite has no row
+		// lock: in the caller's transaction, begun IMMEDIATE, the write lock it holds from its BEGIN
+		// keeps what qPauseOf read until it ends. qPause runs after it in one transaction: it
+		// replaces the reason and keeps the time of a pause already there.
+		qPauseOf = sqlite.NewQuery[Paused](`SELECT queue, reason, paused_at AS since FROM bites_jobs_queues WHERE queue = $1 AND paused_at IS NOT NULL`, on...)
+		qPause   = sqlite.NewStatement(`INSERT INTO bites_jobs_queues (queue, paused_at, reason) VALUES ($1, $2, $3)
+ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(bites_jobs_queues.paused_at, excluded.paused_at), reason = excluded.reason`, on...)
+		qResume = sqlite.NewStatement(`UPDATE bites_jobs_queues SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL`, on...)
+		qPauses = sqlite.NewQuery[Paused](`SELECT queue, reason, paused_at AS since FROM bites_jobs_queues WHERE paused_at IS NOT NULL ORDER BY queue`, on...)
 
-			// qHeartbeat extends the lease of each running job of $2, a JSON array of [id, claim] pairs, and
-			// returns the id of every pair the row still carries, a job completed by Job.Complete included.
-			qHeartbeat = sqlite.NewQuery[uuid.UUID](`UPDATE bites_jobs SET lease_until = CASE WHEN state = 'running' THEN $1 ELSE lease_until END
+		// qHeartbeat extends the lease of each running job of $2, a JSON array of [id, claim] pairs, and
+		// returns the id of every pair the row still carries, a job completed by Job.Complete included.
+		qHeartbeat = sqlite.NewQuery[uuid.UUID](`UPDATE bites_jobs SET lease_until = CASE WHEN state = 'running' THEN $1 ELSE lease_until END
 WHERE (id, claim) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each($2))
-RETURNING id`)
-			qRescue = sqlite.NewQuery[rescued](`UPDATE bites_jobs SET
+RETURNING id`, on...)
+		qRescue = sqlite.NewQuery[rescued](`UPDATE bites_jobs SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
 	finished_at = CASE WHEN attempt >= max_attempts THEN $1 END,
 	run_at = strftime('%Y-%m-%dT%H:%M:%fZ', $1, '+' || min((1 << min(attempt - 1, 12)) - 1, 3600) || ' seconds'), lease_until = NULL, claim = NULL,
 	last_error = 'the lease ran out during attempt ' || attempt || ': the process that ran it stopped without finishing it (a crash, a kill, or a stop that could not wait)'
 WHERE id IN (SELECT id FROM bites_jobs WHERE state = 'running' AND lease_until < $1 LIMIT 1000)
-RETURNING id, kind, queue, state, attempt`)
-			qPrune = sqlite.NewStatement(`DELETE FROM bites_jobs WHERE id IN (
-	SELECT id FROM bites_jobs WHERE state = $1 AND finished_at IS NOT NULL AND finished_at < $2 LIMIT 1000)`)
-			qPeriod = sqlite.NewQuery[int64](`INSERT INTO bites_jobs_periodic (name, period) VALUES ($1, $2)
+RETURNING id, kind, queue, state, attempt`, on...)
+		qPrune = sqlite.NewStatement(`DELETE FROM bites_jobs WHERE id IN (
+	SELECT id FROM bites_jobs WHERE state = $1 AND finished_at IS NOT NULL AND finished_at < $2 LIMIT 1000)`, on...)
+		qPeriod = sqlite.NewQuery[int64](`INSERT INTO bites_jobs_periodic (name, period) VALUES ($1, $2)
 ON CONFLICT (name) DO UPDATE SET period = excluded.period WHERE bites_jobs_periodic.period < excluded.period
-RETURNING 1`)
-			qGet      = sqlite.NewQuery[jobRow](`SELECT ` + cols + ` FROM bites_jobs WHERE id = $1`)
-			qState    = sqlite.NewQuery[string](`SELECT state FROM bites_jobs WHERE id = $1`)
-			qStateOwn = sqlite.NewQuery[stateOwn](`SELECT state, claim IS $2 AS ours FROM bites_jobs WHERE id = $1`)
-			qCounts   = sqlite.NewQuery[countRow](`SELECT queue, state, count(*) AS jobs, sum(state = 'available' AND run_at <= $1) AS due, min(CASE WHEN state = 'available' AND run_at <= $1 THEN run_at END) AS oldest_due FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`)
-			// qList keeps the jobs whose state, queue and kind are $1, $2 and $3 and whose id sorts before
-			// $4, each only when not empty.
-			qList = sqlite.NewQuery[jobRow](`SELECT ` + cols + ` FROM bites_jobs
+RETURNING 1`, on...)
+		qGet      = sqlite.NewQuery[jobRow](`SELECT `+cols+` FROM bites_jobs WHERE id = $1`, on...)
+		qState    = sqlite.NewQuery[string](`SELECT state FROM bites_jobs WHERE id = $1`, on...)
+		qStateOwn = sqlite.NewQuery[stateOwn](`SELECT state, claim IS $2 AS ours FROM bites_jobs WHERE id = $1`, on...)
+		qCounts   = sqlite.NewQuery[countRow](`SELECT queue, state, count(*) AS jobs, sum(state = 'available' AND run_at <= $1) AS due, min(CASE WHEN state = 'available' AND run_at <= $1 THEN run_at END) AS oldest_due FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`, on...)
+		// qList keeps the jobs whose state, queue and kind are $1, $2 and $3 and whose id sorts before
+		// $4, each only when not empty.
+		qList = sqlite.NewQuery[jobRow](`SELECT `+cols+` FROM bites_jobs
 WHERE ($1 = '' OR state = $1) AND ($2 = '' OR queue = $2) AND ($3 = '' OR kind = $3) AND ($4 = '' OR id < $4)
-ORDER BY id DESC LIMIT $5`)
-			qRetryJob = sqlite.NewQuery[string](`UPDATE bites_jobs SET state = 'available', attempt = 0, run_at = $2, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`)
-			qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING 1`)
+ORDER BY id DESC LIMIT $5`, on...)
+		qRetryJob = sqlite.NewQuery[string](`UPDATE bites_jobs SET state = 'available', attempt = 0, run_at = $2, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`, on...)
+		qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING 1`, on...)
 
-			qHasMigrations = sqlite.NewQuery[int64](`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'bites_migrations'`)
-			qVersion       = sqlite.NewQuery[int64](`SELECT coalesce(max(version), 0) FROM bites_migrations WHERE set_name = $1`)
-		)
-		st = statements{
-			qInsert:        qInsert,
-			qExisting:      qExisting,
-			qClaim:         qClaim,
-			qDue:           qDue,
-			qExpired:       qExpired,
-			qComplete:      qComplete,
-			qRetry:         qRetry,
-			qFail:          qFail,
-			qRelease:       qRelease,
-			qFence:         qFence,
-			qCompleteIn:    qCompleteIn,
-			qPauseOf:       qPauseOf,
-			qPause:         qPause,
-			qResume:        qResume,
-			qPauses:        qPauses,
-			qHeartbeat:     qHeartbeat,
-			qRescue:        qRescue,
-			qPrune:         qPrune,
-			qPeriod:        qPeriod,
-			qGet:           qGet,
-			qState:         qState,
-			qStateOwn:      qStateOwn,
-			qCounts:        qCounts,
-			qList:          qList,
-			qRetryJob:      qRetryJob,
-			qCancel:        qCancel,
-			qHasMigrations: qHasMigrations,
-			qVersion:       qVersion,
-		}
-	})
+		qHasMigrations = sqlite.NewQuery[int64](`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'bites_migrations'`, on...)
+		qVersion       = sqlite.NewQuery[int64](`SELECT coalesce(max(version), 0) FROM bites_migrations WHERE set_name = $1`, on...)
+	)
+	s := &statements{
+		qInsert:        qInsert,
+		qExisting:      qExisting,
+		qClaim:         qClaim,
+		qDue:           qDue,
+		qExpired:       qExpired,
+		qComplete:      qComplete,
+		qRetry:         qRetry,
+		qFail:          qFail,
+		qRelease:       qRelease,
+		qFence:         qFence,
+		qCompleteIn:    qCompleteIn,
+		qPauseOf:       qPauseOf,
+		qPause:         qPause,
+		qResume:        qResume,
+		qPauses:        qPauses,
+		qHeartbeat:     qHeartbeat,
+		qRescue:        qRescue,
+		qPrune:         qPrune,
+		qPeriod:        qPeriod,
+		qGet:           qGet,
+		qState:         qState,
+		qStateOwn:      qStateOwn,
+		qCounts:        qCounts,
+		qList:          qList,
+		qRetryJob:      qRetryJob,
+		qCancel:        qCancel,
+		qHasMigrations: qHasMigrations,
+		qVersion:       qVersion,
+	}
+	if declared.by == nil {
+		declared.by = map[*sqlite.Database]*statements{}
+	}
+	declared.by[at] = s
+	return s
 }
 
 // migrations is the SQL of version i+1 of the set. Every table is STRICT, as sqlite.Pool.Check
@@ -611,6 +631,11 @@ func (c *Queue) Migrations() migrate.Set {
 	return s
 }
 
+// MigrationTarget is the pool of the second database (sqlite.Options.Database) the Queue was made
+// on, and nil for the default database's: what makes the Queue a bites.MigrationTarget, so
+// app.Manage applies Migrations on that database. It needs the pool's Secondary() given to Manage.
+func (c *Queue) MigrationTarget() bites.Migrator { return c.target }
+
 // ComponentName is how the log and the errors of the app call the Queue: "sqlitejobs".
 func (c *Queue) ComponentName() string { return "sqlitejobs" }
 
@@ -639,18 +664,18 @@ func (c *Queue) Check(ctx context.Context) error {
 // checkVersion refuses tables behind the code, naming what to do, and logs tables ahead of it.
 func (c *Queue) checkVersion(ctx context.Context) error {
 	set := c.Migrations()
-	n, err := st.qHasMigrations.One(ctx, c.db)
+	n, err := c.st.qHasMigrations.One(ctx, c.db)
 	if err != nil {
 		return fmt.Errorf("sqlite/jobs: read the schema version: %w", err)
 	}
 	v := int64(0)
 	if n > 0 {
-		if v, err = st.qVersion.One(ctx, c.db, set.Name); err != nil {
+		if v, err = c.st.qVersion.One(ctx, c.db, set.Name); err != nil {
 			return fmt.Errorf("sqlite/jobs: read the schema version: %w", err)
 		}
 	}
 	if int(v) < set.Version() {
-		return fmt.Errorf("sqlite/jobs: the tables of set %q are at version %d and this code needs version %d: give the Queue to app.Manage beside the sqlite.Pool, which applies versions %d to %d when the app starts (a test runs sqlitetest.Migrate(t, pool, jobs.Migrations()))", set.Name, v, set.Version(), v+1, set.Version())
+		return fmt.Errorf("sqlite/jobs: the tables of set %q are at version %d and this code needs version %d: give the Queue to app.Manage beside the sqlite.Pool (the Secondary() of the pool of a second database), which applies versions %d to %d when the app starts (a test runs sqlitetest.Migrate(t, pool, jobs.Migrations()))", set.Name, v, set.Version(), v+1, set.Version())
 	}
 	if int(v) > set.Version() {
 		c.log().Info("sqlite/jobs: the tables are at a newer schema version than this sqlite/jobs knows, as after a rollback to an older binary; the columns it does not know are left alone", "set", set.Name, "version", v, "known", set.Version())

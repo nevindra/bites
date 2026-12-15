@@ -8,23 +8,23 @@
     "edits": [
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`)",
-        "replace": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL`)"
+        "find": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`, on...)",
+        "replace": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL`, on...)"
       },
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qRetry    = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)",
-        "replace": "qRetry    = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`)"
+        "find": "qRetry    = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)",
+        "replace": "qRetry    = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`, on...)"
       },
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)",
-        "replace": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`)"
+        "find": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)",
+        "replace": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`, on...)"
       },
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qRelease = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)",
-        "replace": "qRelease = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`)"
+        "find": "qRelease = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)",
+        "replace": "qRelease = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'available', run_at = $3, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`, on...)"
       }
     ]
   },
@@ -37,13 +37,13 @@
     "edits": [
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING 1`)",
-        "replace": "qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND $2 IS NOT NULL RETURNING 1`)"
+        "find": "qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING 1`, on...)",
+        "replace": "qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND $2 IS NOT NULL RETURNING 1`, on...)"
       },
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`)",
-        "replace": "qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND $2 IS NOT NULL`)"
+        "find": "qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)",
+        "replace": "qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND $2 IS NOT NULL`, on...)"
       }
     ]
   },
@@ -56,8 +56,8 @@
     "edits": [
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING 1`)",
-        "replace": "qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 RETURNING 1`)"
+        "find": "qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING 1`, on...)",
+        "replace": "qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 RETURNING 1`, on...)"
       }
     ]
   },

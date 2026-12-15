@@ -41,9 +41,9 @@
 //
 // The statements are declared by the first New or NewWith, not when the package is linked, so a
 // program that imports the package and makes no Store has nothing of it checked. A Store on the pool
-// of a second database (sqlite.Options.Database) declares them on that database; app.Manage applies
-// migrations on the default database's pool only, so apply the Store's with pool.Migrate on the
-// second pool before the app starts. Once a Store is
+// of a second database (sqlite.Options.Database) declares them on that database, and app.Manage
+// applies its Migrations there when the pool's Secondary() is given too:
+// app.Manage(db, analytics.Secondary(), store). Once a Store is
 // made, Pool.Check and sqlitetest.Check prepare its statements (a declaration made after a Check is
 // checked by the next), and fail with "no such table: bites_sessions" on a database that has not
 // applied the Store's Migrations. The app applies them when the Store is given to app.Manage; a test
@@ -167,10 +167,11 @@ type Options struct {
 // Store implements session.SessionStore over SQLite. Make one with New; the zero value is not
 // usable. It is safe for concurrent use.
 type Store struct {
-	db  sqlite.DB
-	opt Options
-	at  *sqlite.Database // the database db reaches; nil is the default
-	q   *statements
+	db     sqlite.DB
+	opt    Options
+	at     *sqlite.Database // the database db reaches; nil is the default
+	target bites.Migrator   // the pool of a second database, nil for the default database's
+	q      *statements
 
 	sweeper job.Task
 	running atomic.Bool
@@ -208,7 +209,7 @@ func newStore(fn string, db sqlite.DB, o Options) *Store {
 		o.Log = slog.Default()
 	}
 	at, _ := hook.DatabaseOf(db).(*sqlite.Database)
-	s := &Store{db: db, opt: o, at: at, q: declare(at)}
+	s := &Store{db: db, opt: o, at: at, target: hook.Target(db), q: declare(at)}
 	s.sweeper = job.Every(s.ComponentName(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
 		if err != nil {
@@ -231,6 +232,11 @@ func newStore(fn string, db sqlite.DB, o Options) *Store {
 func (s *Store) Migrations() migrate.Set {
 	return migrate.Set{Name: s.ComponentName(), Migrations: []migrate.Migration{{Version: 1, SQL: schema}}}
 }
+
+// MigrationTarget is the pool of the second database (sqlite.Options.Database) the Store was made
+// on, and nil for the default database's: what makes the Store a bites.MigrationTarget, so
+// app.Manage applies Migrations on that database. It needs the pool's Secondary() given to Manage.
+func (s *Store) MigrationTarget() bites.Migrator { return s.target }
 
 // Name is what the log and the errors of a failed start call the Store by:
 // "sqlitesession/bites_sessions", in pg/session's form "<module>/<table>".
@@ -255,7 +261,7 @@ func (s *Store) Check(ctx context.Context) error {
 	}
 	if int(v) < set.Version() {
 		if s.at != nil {
-			return fmt.Errorf("sqlite/session: the table of set %q in the database %q is at version %d and this code needs version %d: app.Manage applies migrations on the default database's pool only, so run pool.Migrate(ctx, store.Migrations()) on the pool of this database before the app starts", set.Name, s.at.Name(), v, set.Version())
+			return fmt.Errorf("sqlite/session: the table of set %q in the database %q is at version %d and this code needs version %d: give the Store to app.Manage beside that database's pool.Secondary(), which applies the set when the app starts (a test runs sqlitetest.Migrate on the pool with store.Migrations())", set.Name, s.at.Name(), v, set.Version())
 		}
 		return fmt.Errorf("sqlite/session: the table of set %q is at version %d and this code needs version %d: give the Store to app.Manage beside the sqlite.Pool it runs on, as app.Manage(db, store), which applies the set when the app starts (a test runs sqlitetest.Migrate with store.Migrations())", set.Name, v, set.Version())
 	}

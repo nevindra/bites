@@ -9,6 +9,7 @@ method Store.Check func(ctx context.Context) error
 method Store.Claim func(ctx context.Context, c idempotency.Claim) (idempotency.Entry, error)
 method Store.Complete func(ctx context.Context, c idempotency.Completion) error
 method Store.ComponentName func() string
+method Store.MigrationTarget func() bites.Migrator
 method Store.Migrations func() migrate.Set
 method Store.Release func(ctx context.Context, key string, token idempotency.Token) error
 method Store.Run func(ctx context.Context) error

@@ -53,6 +53,11 @@ func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWritt
 			"app: Manage: b is a second Migrator (the first is a, given at refusal_task_test.go:%[2]d): an app runs its migrations through one; give one\n\tregistered at refusal_task_test.go:%[1]d", true},
 		{"migrations with no Migrator are refused", func(a *bites.App) { here(); a.Manage(sourceOnly{}) },
 			"app: Manage: src brings migrations, but no Component is a Migrator to run them: give Manage the database pool that runs them", false},
+		{"a store on a second database that was not given to Manage is refused naming it", func(a *bites.App) {
+			here()
+			a.Manage(migratorA{}, targeted{to: migratorB{}})
+		},
+			"app: Manage: targeted keeps its tables in the database of b, which was not given to app.Manage, so its migrations would not run there and the first request that uses it fails on a missing table: give Manage that database too, as app.Manage(db, pool.Secondary(), store) with pool the one the store was made on", false},
 		{"a negative ComponentTimeout is refused", func(*bites.App) { here(); bites.New(bites.Options{ComponentTimeout: -time.Second}) },
 			"Options.ComponentTimeout: -1s is not a time to wait: give a positive duration, or zero for 30s", false},
 		{"a Worker with no name is refused", func(*bites.App) { here(); job.Worker("", svcNoop) },
@@ -131,6 +136,7 @@ type (
 	migratorA  struct{}
 	migratorB  struct{}
 	sourceOnly struct{}
+	targeted   struct{ to bites.Migrator }
 )
 
 func (migratorA) ComponentName() string                         { return "a" }
@@ -139,3 +145,6 @@ func (migratorB) ComponentName() string                         { return "b" }
 func (migratorB) Migrate(context.Context, ...migrate.Set) error { return nil }
 func (sourceOnly) ComponentName() string                        { return "src" }
 func (sourceOnly) Migrations() migrate.Set                      { return migrate.Set{} }
+func (targeted) ComponentName() string                          { return "targeted" }
+func (targeted) Migrations() migrate.Set                        { return migrate.Set{} }
+func (t targeted) MigrationTarget() bites.Migrator              { return t.to }

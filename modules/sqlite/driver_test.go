@@ -118,7 +118,7 @@ func TestATimeIsReadFromItsStoredFormRFC3339AndSQLitesOwnTextAsUTC(t *testing.T)
 func TestADescribeThroughAConnectionAnswersTheColumnsOfAStatementWithoutRunningIt(t *testing.T) {
 	t.Parallel()
 	db := open(t)
-	c, err := db.db.Conn(ctx)
+	c, err := db.rdb.Conn(ctx) // a reader, where Check describes
 	if err != nil {
 		t.Fatal(err)
 	}

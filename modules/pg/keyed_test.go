@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/nevindra/bites"
@@ -197,5 +198,82 @@ func TestLoadTakesTheKeysAnApplicationMakesForAUUIDColumn(t *testing.T) {
 	withOnly(t, []declared{notesByID, notesByULID}, func() { cerr = checkDecls(ctx, db) })
 	if cerr != nil {
 		t.Errorf("Check holds uuid and ULID keys to a uuid[] $1: %v", cerr)
+	}
+}
+
+type stampRow struct {
+	ID int64
+	At time.Time
+}
+
+var (
+	stampsAt   = NewKeyed[time.Time, stampRow](`SELECT id, at FROM stamps WHERE at = ANY($1) ORDER BY id`, "at")
+	stampsWall = NewKeyed[time.Time, stampRow](`SELECT id, wall AS at FROM stamps WHERE wall = ANY($1) ORDER BY id`, "at")
+	stampsDay  = NewKeyed[time.Time, stampRow](`SELECT id, day AS at FROM stamps WHERE day = ANY($1) ORDER BY id`, "at")
+)
+
+func addStamp(t *testing.T, db DB, id int64, at, wall, day time.Time) {
+	t.Helper()
+	if _, err := db.Exec(ctx, `INSERT INTO stamps (id, at, wall, day) VALUES ($1, $2, $3, $4)`, id, at, wall, day); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ids(rows []stampRow) []int64 {
+	out := []int64{}
+	for _, r := range rows {
+		out = append(out, r.ID)
+	}
+	return out
+}
+
+func TestATimeKeyOfATimestamptzColumnFindsItsRowsInWhateverZoneAndPrecisionItIsGiven(t *testing.T) {
+	db := begin(t)
+	zone := time.FixedZone("wib", 7*3600)
+	at := time.Date(2026, 3, 4, 5, 6, 7, 123456000, time.UTC)
+	now := time.Now() // carries a monotonic reading and, on Linux, nanoseconds
+	addStamp(t, db, 1, at, at, at)
+	addStamp(t, db, 2, now, at, at)
+	for name, key := range map[string]time.Time{
+		"a UTC key of the column's precision": at,
+		"a key in another zone":               at.In(zone),
+		"a key finer than a microsecond":      at.Add(400 * time.Nanosecond),
+	} {
+		got, err := stampsAt.Load(ctx, db, []time.Time{key})
+		if err != nil || !slices.Equal(ids(got[key]), []int64{1}) {
+			t.Errorf("%s: %v %v", name, got, err)
+		}
+	}
+	got, err := stampsAt.Load(ctx, db, []time.Time{now})
+	if err != nil || !slices.Equal(ids(got[now]), []int64{2}) {
+		t.Errorf("a key read from the clock: %v %v", got, err)
+	}
+	twins := []time.Time{at, at.In(zone), at.Add(400 * time.Nanosecond)}
+	got, err = stampsAt.Load(ctx, db, twins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range twins {
+		if !slices.Equal(ids(got[k]), []int64{1}) {
+			t.Errorf("keys that are one stored instant each get its rows: %v", got)
+		}
+	}
+}
+
+func TestATimeKeyOfATimestampOrDateColumnIsMatchedByTheWallClockPostgresStores(t *testing.T) {
+	db := begin(t)
+	zone := time.FixedZone("wib", 7*3600)
+	// 10:00 in wib is 03:00 UTC: a timestamp column keeps the 10:00, a date column the 4th.
+	a := time.Date(2026, 3, 4, 10, 0, 0, 400, zone)
+	b := time.Date(2026, 3, 4, 3, 0, 0, 0, time.UTC)
+	addStamp(t, db, 1, a, a, a)
+	addStamp(t, db, 2, b, b, b.AddDate(0, 0, 1))
+	got, err := stampsWall.Load(ctx, db, []time.Time{a, b})
+	if err != nil || !slices.Equal(ids(got[a]), []int64{1}) || !slices.Equal(ids(got[b]), []int64{2}) {
+		t.Errorf("a timestamp column, two zones of one instant are two stored values: %v %v", got, err)
+	}
+	got, err = stampsDay.Load(ctx, db, []time.Time{a})
+	if err != nil || !slices.Equal(ids(got[a]), []int64{1}) {
+		t.Errorf("a date column: %v %v", got, err)
 	}
 }

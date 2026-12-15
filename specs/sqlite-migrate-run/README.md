@@ -6,6 +6,8 @@ Last verified against the code: f9737d4 (2026-12-13)
 
 Changed for the change of 2026-12-13 (issue #39), made on top of that commit, that reads before it locks: `runMigrations` asks `upToDate` for each set, and a set with every version recorded takes no `BEGIN`. The model gained the step `Check`, the plant `ChecksVersions` and its mutation, and the conformance test holds a process at its check. The new plant also calibrates `DoneMeansApplied`, which held uncalibrated before.
 
+Read again for the working-tree change of 2026-12-15 (issue #49), which splits a `sqlite.Pool` into one writer connection, taken in turns, and `query_only` readers. `BEGIN IMMEDIATE`, the retry of `ErrContention` in `Pool.Migrate` and in `migrateStep`, and the check before the lock did not change. `upToDate` now reads on a reader, which sees what was committed, as any connection did. The turn orders the writers of one process, and the model's processes each have a pool of their own, so the model is unchanged.
+
 Read again for the working-tree change of 2026-12-13 that renames `sqlite.Tx` to `sqlite.WithTx` and hands its function a `sqlite.Tx` interface. The `BEGIN`, the savepoint inside a transaction, the commit and the rollback did not change (a function that ended the transaction itself now gets an error, which `migrateStep` does not do), so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06 that logs through the app's logger. Every `slog.Default()` in `modules/sqlite/migrate.go` became `bites.Logger(ctx)`, which is the app's logger on a Service's life context and `slog.Default` elsewhere. It changes where a line is written and nothing about which instance holds the lock, what it reads or what it applies, so the model is unchanged.

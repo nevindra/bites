@@ -1176,6 +1176,58 @@ func TestComponentsAreMigratedThenCheckedThenRunInTheOrderManageGaveThem(t *test
 	}
 }
 
+// setsDB is a database that records the names of the sets it was asked to run.
+type setsDB struct {
+	name string
+	got  *[]string
+}
+
+func (d *setsDB) ComponentName() string { return d.name }
+func (d *setsDB) Migrate(_ context.Context, sets ...migrate.Set) error {
+	for _, s := range sets {
+		*d.got = append(*d.got, d.name+" "+s.Name)
+	}
+	return nil
+}
+
+// secondDB is what app.Manage is given for a second database: no Migrate of its own.
+type secondDB struct{ db *setsDB }
+
+func (s secondDB) ComponentName() string             { return s.db.name }
+func (s secondDB) SecondaryMigrator() bites.Migrator { return s.db }
+
+// storeOn is a store whose table is in the database of to; nil is the app's own.
+type storeOn struct {
+	name string
+	to   bites.Migrator
+}
+
+func (s storeOn) ComponentName() string           { return s.name }
+func (s storeOn) Migrations() migrate.Set         { return migrate.Set{Name: s.name} }
+func (s storeOn) MigrationTarget() bites.Migrator { return s.to }
+
+func TestTheSetOfAStoreOnASecondDatabaseIsMigratedThereAndEveryOtherByTheAppsMigrator(t *testing.T) {
+	var got []string
+	main, other := &setsDB{"main", &got}, &setsDB{"other", &got}
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(main, secondDB{other}, storeOn{"a", other}, storeOn{"b", nil}, storeOn{"c", main}, migrate.Set{Name: "own"})
+	bitetest.New(t, app)
+	if want := []string{"main b", "main c", "main own", "other a"}; !slices.Equal(got, want) {
+		t.Fatalf("sets run %q, want %q", got, want)
+	}
+}
+
+func TestAnAppWhoseOnlySetsAreOnASecondDatabaseNeedsNoMigratorOfItsOwn(t *testing.T) {
+	var got []string
+	other := &setsDB{"other", &got}
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(secondDB{other}, storeOn{"a", other})
+	bitetest.New(t, app)
+	if want := []string{"other a"}; !slices.Equal(got, want) {
+		t.Fatalf("sets run %q, want %q", got, want)
+	}
+}
+
 func TestAFailingCheckStopsTheStartBeforeAnyRunAndServeReturnsItNamingTheComponent(t *testing.T) {
 	var e svcEvents
 	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})

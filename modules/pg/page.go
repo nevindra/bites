@@ -68,6 +68,16 @@ func (o Order) check(where string, rt *rowType) []int {
 	return idx
 }
 
+// refuseTail panics for SQL with an ORDER BY, a LIMIT, an OFFSET or a FETCH of its own: what is
+// declared wraps the SQL in a query that orders and limits the rows, which drops the inner order in
+// silence, and an inner limit cuts the list short.
+func refuseTail(where string, facts sqlFacts, what string) {
+	if facts.tail == "" {
+		return
+	}
+	panic(fmt.Errorf("%s: the SQL has its own %s, and a %s orders and limits the rows itself: leave it out, and give the order as pg.Asc or pg.Desc; to list only some rows of another order, put that part in a subquery, SELECT * FROM (SELECT ... ORDER BY ... LIMIT 100) AS t", where, facts.tail, what))
+}
+
 // Cursor is where the next page of a Feed starts, as opaque text a client sends back in a query
 // parameter: Items.Next of one answer is the After of the next request. It holds the values of
 // the order's columns in the last row, readable by anyone who decodes it, and is not signed: a
@@ -174,6 +184,7 @@ func newFeed[T any](kind, sql string, order Order, db *Database) *Feed[T] {
 	f := &Feed[T]{decl: newDecl(kind, sql, db), order: order}
 	f.rt = rowTypeFor[T](f.where)
 	f.cols = order.check(f.where, f.rt)
+	refuseTail(f.where, f.facts, "Feed")
 	inner := "SELECT * FROM (\n" + trimSQL(sql) + "\n) AS q"
 	n := f.facts.params
 	keys := make([]string, len(order.cols))
@@ -370,6 +381,7 @@ func newPage[T any](kind, sql string, order Order, db *Database) *Page[T] {
 	p := &Page[T]{decl: newDecl(kind, sql, db)}
 	p.rt = rowTypeFor[T](p.where)
 	order.check(p.where, p.rt)
+	refuseTail(p.where, p.facts, "Page")
 	n := p.facts.params
 	p.paged = "SELECT q.*, count(*) OVER () AS bites_total FROM (\n" + trimSQL(sql) + "\n) AS q ORDER BY " + order.by() + " LIMIT $" + strconv.Itoa(n+1) + " OFFSET $" + strconv.Itoa(n+2)
 	p.count = "SELECT count(*) FROM (\n" + trimSQL(sql) + "\n) AS q"

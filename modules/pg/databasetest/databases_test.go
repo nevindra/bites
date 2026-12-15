@@ -5,14 +5,21 @@ package databasetest
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/cache"
+	"github.com/nevindra/bites/modules/pg/idempotency"
+	"github.com/nevindra/bites/modules/pg/jobs"
 	"github.com/nevindra/bites/modules/pg/pgtest"
+	"github.com/nevindra/bites/modules/pg/ratelimit"
+	"github.com/nevindra/bites/modules/pg/session"
 )
 
 var Analytics = pg.NewDatabase("analytics")
@@ -206,5 +213,40 @@ func TestADatabaseNeedsAUniqueNameAndAnOptionNeedsADatabase(t *testing.T) {
 	}
 	if (*pg.Database)(nil).Name() != "default" || Analytics.Name() != "analytics" {
 		t.Error("Name of the default and of analytics")
+	}
+}
+
+func TestAStoreOnThePoolOfASecondDatabaseHasItsTablesMadeThereByManageAndNotInTheDefaultOne(t *testing.T) {
+	main, analytics := pgtest.Open(t), pgtest.OpenDatabase(t, Analytics)
+	migrateBoth(t, main, analytics)
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(main, analytics.Secondary(),
+		cache.New(analytics), idempotency.New(analytics), jobs.New(analytics),
+		ratelimit.New(analytics), session.New(observed(analytics)))
+	bitetest.New(t, app) // every store's Check has passed, so its tables are there
+	ctx := context.Background()
+	for _, table := range []string{cache.DefaultTable, idempotency.DefaultTable, jobs.DefaultTable, "bites_ratelimit", "bites_sessions"} {
+		for _, at := range []struct {
+			pool *pg.Pool
+			want bool
+		}{{analytics, true}, {main, false}} {
+			var there bool
+			if err := at.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&there); err != nil {
+				t.Fatal(err)
+			}
+			if there != at.want {
+				t.Errorf("%s in its own schema = %v, want %v", table, there, at.want)
+			}
+		}
+	}
+}
+
+func TestAStoreOnASecondDatabaseWhoseSecondaryIsNotManagedIsRefusedAtCheck(t *testing.T) {
+	main, analytics := pgtest.Open(t), pgtest.OpenDatabase(t, Analytics)
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(main, session.New(analytics))
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "pgsession/bites_sessions keeps its tables in the database of") || !strings.Contains(err.Error(), "pool.Secondary()") {
+		t.Fatalf("Check = %v; want the store and the Secondary() to give", err)
 	}
 }

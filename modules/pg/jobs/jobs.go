@@ -55,6 +55,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -244,6 +245,7 @@ type Queue struct {
 	topic  string
 	queues []string // sorted
 	q      queries
+	target bites.Migrator // the pool of a second database, nil for the default one
 
 	mu        sync.Mutex
 	kinds     map[string]*kind
@@ -343,6 +345,7 @@ func newQueue(db pg.DB, o Options, where string) *Queue {
 	}
 	o.Observers = slices.Clone(o.Observers)
 	c := &Queue{db: db, opt: o, clk: o.Clock, table: o.Table, queues: queues, kinds: map[string]*kind{}, schedules: map[string]*schedule{}}
+	c.target = checkhook.Target(db)
 	c.topic = "pgjobs:" + o.Table
 	c.q = buildQueries(o.Table)
 	return c
@@ -532,6 +535,12 @@ func (c *Queue) Migrations() migrate.Set {
 	}
 	return s
 }
+
+// MigrationTarget is the pool of the second database (pg.Options.Database) the Queue was made on, and
+// nil for the default database's or a DB that is not a pg.Pool: what makes the Queue a
+// bites.MigrationTarget, so app.Manage applies Migrations on that database. It needs the pool's
+// Secondary() given to Manage.
+func (c *Queue) MigrationTarget() bites.Migrator { return c.target }
 
 // ComponentName is how the log and the errors of the app call the Queue: "pgjobs" for the default table,
 // "pgjobs/<table>" for another.

@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"log/slog"
@@ -60,9 +61,11 @@ func TestOpenSetsWhatSQLiteLeavesOffOnEveryConnection(t *testing.T) {
 	t.Parallel()
 	p := openWith(t, Options{BusyTimeout: 1234 * time.Millisecond})
 	for pragma, want := range map[string]string{"foreign_keys": "1", "journal_mode": "wal", "busy_timeout": "1234", "synchronous": "1"} {
-		var got string
-		if err := p.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil || got != want {
-			t.Errorf("PRAGMA %s = %q, %v; want %q", pragma, got, err, want)
+		for _, handle := range []*sql.DB{p.db, p.rdb} {
+			var got string
+			if err := handle.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil || got != want {
+				t.Errorf("PRAGMA %s = %q, %v; want %q", pragma, got, err, want)
+			}
 		}
 	}
 	var s string
@@ -73,8 +76,9 @@ func TestOpenSetsWhatSQLiteLeavesOffOnEveryConnection(t *testing.T) {
 	if err := none.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busy); err != nil || busy != 0 {
 		t.Errorf("a negative BusyTimeout: busy_timeout %d, %v; want 0", busy, err)
 	}
-	if d := open(t).db.Stats().MaxOpenConnections; d != max(4, 2*runtime.NumCPU()) {
-		t.Errorf("the default pool opens %d connections; want twice the CPUs, at least 4", d)
+	def := open(t)
+	if w, r := def.db.Stats().MaxOpenConnections, def.rdb.Stats().MaxOpenConnections; w != 1 || r != max(4, 2*runtime.NumCPU()) {
+		t.Errorf("the default pool opens %d writers and %d readers; want 1, and twice the CPUs, at least 4", w, r)
 	}
 	path := filepath.Join(t.TempDir(), "a #b %20c.db")
 	odd := Open(path, Options{})

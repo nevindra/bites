@@ -22,8 +22,10 @@ import (
 
 // connector opens modernc's connections and wraps each.
 type connector struct {
-	inner driver.Connector
-	obs   Observer // nil: no Observer
+	inner    driver.Connector
+	obs      Observer   // nil: no Observer
+	gate     *writeGate // the writer's; nil for readers
+	readOnly bool       // the readers', opened with query_only on
 }
 
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -31,7 +33,7 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &conn{inner: dc.(innerConn), obs: c.obs}, nil
+	return &conn{inner: dc.(innerConn), obs: c.obs, gate: c.gate, readOnly: c.readOnly}, nil
 }
 
 func (c *connector) Driver() driver.Driver { return c.inner.Driver() }
@@ -57,9 +59,14 @@ type innerConn interface {
 
 // conn is one connection of the Pool.
 type conn struct {
-	inner innerConn
-	obs   Observer
-	bad   atomic.Bool // a read-only transaction's query_only could not be turned off: discard it
+	inner    innerConn
+	obs      Observer
+	gate     *writeGate  // given back when database/sql hands this connection back or closes it
+	readOnly bool        // query_only is on for good
+	bad      atomic.Bool // a read-only transaction's query_only could not be turned off: discard it
+	// discarded is set as IsValid answers false, after which database/sql closes the connection,
+	// whose turn IsValid gave back already. database/sql calls both under the connection's lock.
+	discarded bool
 }
 
 var (
@@ -81,7 +88,15 @@ func (c *conn) Prepare(query string) (driver.Stmt, error) { return c.inner.Prepa
 func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
 	return c.inner.PrepareContext(ctx, query)
 }
-func (c *conn) Close() error { return c.inner.Close() }
+
+// Close gives the writer's turn back for a connection database/sql discards without asking IsValid,
+// as it does one that answered driver.ErrBadConn.
+func (c *conn) Close() error {
+	if !c.discarded {
+		defer c.gate.release() // after the close, or a panic of it
+	}
+	return c.inner.Close()
+}
 
 // Begin is driver.Conn's; database/sql calls BeginTx.
 func (c *conn) Begin() (driver.Tx, error) { return c.BeginTx(context.Background(), driver.TxOptions{}) }
@@ -95,15 +110,23 @@ func (c *conn) ResetSession(ctx context.Context) error {
 	return c.inner.ResetSession(ctx)
 }
 
-func (c *conn) IsValid() bool { return !c.bad.Load() && c.inner.IsValid() }
+// IsValid is what database/sql calls as it hands a connection back to its pool, so it is where the
+// writer's turn is given back.
+func (c *conn) IsValid() bool {
+	c.gate.release()
+	ok := !c.bad.Load() && c.inner.IsValid()
+	c.discarded = !ok
+	return ok
+}
 
 // BeginTx begins IMMEDIATE (the DSN's _txlock), so a write transaction waits for the database's
 // write lock at BEGIN and never fails halfway with SQLITE_BUSY. A read-only one begins deferred,
 // which modernc does for ReadOnly whatever _txlock says, so it never waits for a writer, and it
 // runs with PRAGMA query_only, so a write in it is refused; the pragma is turned off when it ends,
-// and a connection where that fails is discarded.
+// and a connection where that fails is discarded. A reader of the Pool, where a read-only one runs,
+// has query_only on for good.
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if !opts.ReadOnly {
+	if !opts.ReadOnly || c.readOnly {
 		return c.inner.BeginTx(ctx, opts)
 	}
 	if _, err := c.inner.ExecContext(ctx, "PRAGMA query_only = 1", nil); err != nil {

@@ -4,6 +4,8 @@
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
+Read again for the working-tree change of 2026-12-15 (issue #46). `sqlite/jobs` declares its statements once per `sqlite.Database`, on the database its Queue was made on, so each is named `c.st.qName` where it was `st.qName`. No statement's SQL and no transaction changed, so the model is unchanged. In the same change (issue #49) the pool's writes take turns on one writer connection: that orders the writers of one process, which SQLite's write lock did already, and the model's statements stay atomic.
+
 Read again for the working-tree change of 2026-12-13 (issue #40): `Queue.claim` reads the clock for the lease inside its transaction. `qDue`, the transaction and `qClaim`'s reading of `paused_at` are the same, so the model is unchanged.
 
 Verified against the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace the reason of a queue paused already, keeping its time. `Pause` is now `qPauseOf`, a read, and the upsert `qPause` in one `sqlite.WithTx` on its `DB` (a savepoint in the caller's transaction); a transaction holds the write lock from its `BEGIN IMMEDIATE`, so `Pause` is still one step against the claims, and the model is unchanged. `PauseOf` takes no lock of its own: in the caller's read-write transaction the write lock it already holds keeps what it read until the commit, against every Pause, Resume and claim of every process. That is why `pgjobs-pause-of` has no counterpart here: no statement of sqlite/jobs does the holding, so there is no guard to plant, and `TestAPauseOfInATransactionHoldsOffAConcurrentPauseUntilCommit` in `modules/sqlite/jobs/admin_test.go` shows the wait.

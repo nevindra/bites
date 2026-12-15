@@ -139,6 +139,14 @@ func (c *Queue) Migrations() migrate.Set
 
 Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the limit key. Versions 2 and 3 run again on tables they already changed. The app applies it at start when the Queue is given to `Manage` beside the pool; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
+### `pg/jobs.Queue.MigrationTarget`
+
+```go
+func (c *Queue) MigrationTarget() bites.Migrator
+```
+
+MigrationTarget returns the pool of the second database (`pg.Options.Database`) the Queue was made on, and nil on the default database's. It makes the Queue a [`bites.MigrationTarget`](./app.md#migrationtarget): `app.Manage(db, analytics.Secondary(), queue)` applies `Migrations` on the second database. A `DB` of your own, or a transaction, is taken as the default database.
+
 ### `pg/jobs.Queue.Check`
 
 ```go

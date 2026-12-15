@@ -196,7 +196,7 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	var e Enqueued
 	var key string
 	err := sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
-		_, err := st.qPeriod.One(ctx, tx, s.name, period)
+		_, err := c.st.qPeriod.One(ctx, tx, s.name, period)
 		if errors.Is(err, sqlite.ErrNotFound) {
 			return nil
 		}

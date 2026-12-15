@@ -269,6 +269,8 @@ A Component is any value given to `App.Manage` with one or more of these methods
 - `type Readier interface{ Ready() bool }`: feeds `/readyz`. New (replaces `SetReady` and `OnState`).
 - `type Migrator interface{ Migrate(ctx context.Context, sets ...migrate.Set) error }`: runs the migration sets (a `*pg.Pool`). New.
 - `type MigrationSource interface{ Migrations() migrate.Set }`: a set to run (a store's tables, the app's own set). New.
+- `type MigrationTarget interface{ MigrationSource; MigrationTarget() Migrator }`: a store's tables are in a second database, whose pool it returns (nil is the app's own). New 2026-12-15.
+- `type SecondaryDatabase interface{ Component; SecondaryMigrator() Migrator }`: a second database (`pool.Secondary()`), which runs the sets of the targets that name it and is never the app's Migrator. New 2026-12-15.
 - `io.Closer`: closed after serving.
 - `type Task struct`, `Task.Run`: a Component made by the functions below. Changed from `Service`.
 - `func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task`: an in-process task on every instance, not durable; its errors are logged with its name. Shape: robfig/cron `@every`. Kept (returns `Task`).

@@ -276,7 +276,10 @@ func TestAModuleImportsOnlyTheExportedCore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(src), "bites/internal") || strings.Contains(string(src), "sqlite/internal") {
+		// internal/hook is the one door of the module itself that a Queue needs, as a session.Store
+		// does: the database a sqlite.DB reaches.
+		rest := strings.ReplaceAll(string(src), `"github.com/nevindra/bites/modules/sqlite/internal/hook"`, "")
+		if strings.Contains(rest, "bites/internal") || strings.Contains(rest, "sqlite/internal") {
 			t.Errorf("%s imports an internal package (ADR 0070)", f)
 		}
 	}
@@ -466,5 +469,42 @@ func TestAJobIDIsAUUIDv7StoredAsTextThatSortsAsItWasMade(t *testing.T) {
 		if list[i].ID != ids[len(ids)-1-i] {
 			t.Fatalf("List is not newest first: %v", list)
 		}
+	}
+}
+
+var analytics = sqlite.NewDatabase("analytics")
+
+// keepPools opens a pool for each database and leaves it open: a Check refuses a declaration whose
+// database has no pool, and the statements of a Queue stay declared for the rest of the binary.
+// Neither connects, so neither makes a file.
+var keepPools = sync.OnceFunc(func() {
+	path := filepath.Join(os.TempDir(), "bites-never-opened.db")
+	sqlite.Open(path, sqlite.Options{})
+	sqlite.Open(path, sqlite.Options{Database: analytics})
+})
+
+func TestAStoreOnThePoolOfASecondDatabaseKeepsItsJobsThereAndTheAppMakesItsTables(t *testing.T) {
+	keepPools()
+	other := sqlitetest.OpenDatabase(t, analytics)
+	q := jobs.New(other)
+	ran := make(chan uuid.UUID, 1)
+	welcome := q.Kind("welcome", func(_ context.Context, job jobs.Job[mail]) error {
+		ran <- job.ID
+		return nil
+	})
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(other.Secondary(), q, q.Worker())
+	bitetest.New(t, app)
+	e := enqueue(t, welcome, other, mail{To: "a@b"})
+	select {
+	case id := <-ran:
+		if id != e.ID {
+			t.Fatalf("ran %s, want %s", id, e.ID)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the job of the second database did not run")
+	}
+	if _, err := welcome.Enqueue(ctx, sqlitetest.Open(t), mail{To: "a@b"}); err == nil || !strings.Contains(err.Error(), `the database "analytics"`) {
+		t.Errorf("Enqueue on the default database's pool = %v; want an error naming the Queue's database", err)
 	}
 }

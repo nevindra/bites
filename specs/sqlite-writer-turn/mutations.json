@@ -1,0 +1,72 @@
+[
+  {
+    "plant": "ReturnGives",
+    "test": {
+      "dir": "specs/sqlite-writer-turn",
+      "run": "TestATransactionEndedByItsContextLeavesTheWriterFree"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/driver.go",
+        "find": "\tc.gate.release()\n\tok := !c.bad.Load() && c.inner.IsValid()\n",
+        "replace": "\tok := !c.bad.Load() && c.inner.IsValid()\n"
+      }
+    ]
+  },
+  {
+    "plant": "CloseGives",
+    "test": {
+      "dir": "modules/sqlite",
+      "run": "TestAWriterConnectionDiscardedAsBadGivesItsTurnBack"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/driver.go",
+        "find": "\t\tdefer c.gate.release() // after the close, or a panic of it\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "CallGives",
+    "test": {
+      "dir": "specs/sqlite-writer-turn",
+      "run": "TestACallWhoseContextHadEndedLeavesTheWriterFree"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/gate.go",
+        "find": "\tif g != nil && n != 0 && g.owner.CompareAndSwap(n, 0) {\n\t\t<-g.turn\n\t}\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "DoneChecksTake",
+    "test": {
+      "dir": "modules/sqlite",
+      "run": "TestACallGivesBackOnlyTheTurnItTook"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/gate.go",
+        "find": "g.owner.CompareAndSwap(n, 0)",
+        "replace": "g.owner.Swap(0) != 0"
+      }
+    ]
+  },
+  {
+    "plant": "DiscardGivesOnce",
+    "test": {
+      "dir": "modules/sqlite",
+      "run": "TestAWriterConnectionHandedBackAsInvalidGivesItsTurnBackOnce"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/driver.go",
+        "find": "\tif !c.discarded {\n",
+        "replace": "\tif true {\n"
+      }
+    ]
+  }
+]

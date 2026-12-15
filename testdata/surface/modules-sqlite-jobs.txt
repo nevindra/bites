@@ -110,6 +110,7 @@ method Queue.Counts func(ctx context.Context) ([]Count, error)
 method Queue.Get func(ctx context.Context, id uuid.UUID) (Record, error)
 method Queue.Kind func[T any](name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T]
 method Queue.List func(ctx context.Context, o ListOptions) ([]Record, error)
+method Queue.MigrationTarget func() bites.Migrator
 method Queue.Migrations func() migrate.Set
 method Queue.Named func(name string) NamedQueue
 method Queue.Pause func(ctx context.Context, db sqlite.DB, queue, reason string) (wasPaused bool, err error)

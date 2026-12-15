@@ -482,7 +482,7 @@ Desc orders by the columns, descending: `pg.Desc("created_at", "id")` is newest 
 func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T]
 ```
 
-NewFeed declares a query read a page at a time after a cursor, at package level so the pool's `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`; `pg` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which Postgres flattens, so an index whose columns end with the order's serves each page in what the first costs. It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
+NewFeed declares a query read a page at a time after a cursor, at package level so the pool's `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`, and one with its own `ORDER BY`, `LIMIT`, `OFFSET` or `FETCH` outside parentheses panics (put that part in a subquery); `pg` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which Postgres flattens, so an index whose columns end with the order's serves each page in what the first costs. It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
 
 **A NULL in the order is never paged past**, so it is refused. [`Pool.Check`](#pgpoolcheck) refuses an order column of a table that allows NULL, unless the SQL holds `column IS NOT NULL`. A view says nothing of its columns: there a NULL in the last row of a page is an error from `Fetch`, not a cursor.
 
@@ -706,7 +706,7 @@ Keyed is a declared statement that reads the rows of many keys at once, made by 
 func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (map[K][]T, error)
 ```
 
-Load runs the statement once for all of `keys` and returns the rows of each key in the order the SQL gives them. Every key asked is in the map, with an empty slice (never nil) when it has no row, so `out[k]` is read without a check. No key sends nothing and returns an empty map; a key given twice is sent once. `args` fill `$2`, `$3` ... as for `Query.All`, and a wrong number is an error before anything is sent. More keys than [`MaxKeys`](#pgmaxkeys) is an error before anything is sent, saying to load a page at a time. A row whose key was not asked is an error naming the declaration (`read a row whose user_id is 7, which was not among the keys: hold the key column to the keys in the WHERE`), never a row put under a key it does not belong to. It costs 30 allocations for one key and 5.2 for each further key with its row, against 4.1 a row of `Query.All` ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
+Load runs the statement once for all of `keys` and returns the rows of each key in the order the SQL gives them. Every key asked is in the map, with an empty slice (never nil) when it has no row, so `out[k]` is read without a check. No key sends nothing and returns an empty map; a key given twice is sent once. A `time.Time` key is matched as Postgres stores it in the key column, to the microsecond (the instant in a `timestamptz`, the wall clock of the key's own zone in a `timestamp`, the day of it in a `date`). The map is keyed by the values given, so keys that are one stored value each get its rows. `args` fill `$2`, `$3` ... as for `Query.All`, and a wrong number is an error before anything is sent. More keys than [`MaxKeys`](#pgmaxkeys) is an error before anything is sent, saying to load a page at a time. A row whose key was not asked is an error naming the declaration (`read a row whose user_id is 7, which was not among the keys: hold the key column to the keys in the WHERE`), never a row put under a key it does not belong to. It costs 30 allocations for one key and 5.2 for each further key with its row, against 4.1 a row of `Query.All` ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).
 
 ### `pg.MaxKeys`
 
@@ -849,7 +849,7 @@ Close closes the connections once the statements running on them have finished, 
 func (p *Pool) Secondary() *Secondary
 ```
 
-Secondary returns what `app.Manage` is given for the pool of a database other than the default (`app.Manage(db, analytics.Secondary())`): the pool is the app's [`Migrator`](./app.md#migrator) only for the default database, and `app.Check` refuses a second Migrator. The Secondary has `Check` (the pool's), `Ready`, `Close` and `Name` (`"pg analytics"`), and no `Migrate`: run the second database's migrations with `Pool.Migrate` before the app starts. It panics, naming the line, on the pool of the default database, which is given to `app.Manage` itself.
+Secondary returns what `app.Manage` is given for the pool of a database other than the default (`app.Manage(db, analytics.Secondary())`): the pool is the app's [`Migrator`](./app.md#migrator) only for the default database, and `app.Check` refuses a second Migrator. The Secondary has `Check` (the pool's), `Ready`, `Close` and `ComponentName` (`"pg analytics"`), and no `Migrate`. It is a [`bites.SecondaryDatabase`](./app.md#secondarydatabase): the app applies on it the sets of the stores made on the pool. An app's own `migrate.Set` for the second database is run with `Pool.Migrate` before the app starts. It panics, naming the line, on the pool of the default database, which is given to `app.Manage` itself.
 
 ### `pg.Secondary`
 
@@ -858,6 +858,14 @@ type Secondary struct { /* unexported */ }
 ```
 
 Secondary is the Component of a second database's pool, made by [`Pool.Secondary`](#pgpoolsecondary).
+
+### `pg.Secondary.SecondaryMigrator`
+
+```go
+func (s *Secondary) SecondaryMigrator() bites.Migrator
+```
+
+SecondaryMigrator returns the pool. It makes the Secondary a [`bites.SecondaryDatabase`](./app.md#secondarydatabase), so `app.Manage` applies on it the sets of the stores made on the pool, at start and before their `Check`.
 
 ### `pg.Secondary.Check`
 

@@ -12,6 +12,9 @@ type sqlFacts struct {
 	outer   bool   // a LEFT, RIGHT or FULL join, after which a NOT NULL column may be NULL
 	sets    bool   // ROLLUP, CUBE or GROUPING SETS, whose subtotal rows hold NULL in a NOT NULL column
 	problem string // an unterminated literal, quoted name, comment or dollar-quoted string
+	// tail is "ORDER BY", "LIMIT", "OFFSET" or "FETCH" when the statement itself has one, outside
+	// parentheses; "" when it has none.
+	tail string
 	// main is where the statement's own verb begins, past comments and a WITH clause; -1 when a
 	// WITH clause writes too, or there is no word.
 	main int
@@ -141,6 +144,16 @@ func readSQL(sql string) sqlFacts {
 			}
 			w := strings.ToUpper(sql[i:j])
 			verb := w == "INSERT" || w == "UPDATE" || w == "DELETE"
+			// The four are reserved words, so outside parentheses they are clauses unless they
+			// label a column (AS offset, t.limit).
+			if label := (i > 0 && sql[i-1] == '.') || (len(words) > 0 && words[len(words)-1] == "AS"); depth == 0 && !label {
+				switch {
+				case w == "LIMIT" || w == "OFFSET" || w == "FETCH":
+					f.tail = w
+				case w == "BY" && len(words) > 0 && words[len(words)-1] == "ORDER" && f.tail == "":
+					f.tail = "ORDER BY"
+				}
+			}
 			switch {
 			case first == "":
 				first = w

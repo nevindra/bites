@@ -76,7 +76,7 @@ func (j Job[T]) Fence(ctx context.Context, tx sqlite.Tx) error {
 	if err := j.own.check("Fence", tx); err != nil {
 		return err
 	}
-	_, err := st.qFence.One(ctx, tx, j.ID, j.own.claim)
+	_, err := j.own.c.st.qFence.One(ctx, tx, j.ID, j.own.claim)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return fmt.Errorf("sqlite/jobs: Job.Fence: job %s: %w", j.ID, ErrLost)
 	}
@@ -107,7 +107,7 @@ func (j Job[T]) Complete(ctx context.Context, tx sqlite.Tx) error {
 	if err := j.own.check("Complete", tx); err != nil {
 		return err
 	}
-	n, err := st.qCompleteIn.Exec(ctx, tx, j.ID, j.own.claim, j.own.c.now())
+	n, err := j.own.c.st.qCompleteIn.Exec(ctx, tx, j.ID, j.own.claim, j.own.c.now())
 	if err != nil {
 		return fmt.Errorf("sqlite/jobs: Job.Complete: job %s: %w", j.ID, err)
 	}
@@ -444,7 +444,7 @@ func (c *Queue) enqueue(ctx context.Context, db sqlite.DB, k *kind, args []byte,
 	due := !runAt.After(now)
 	id := newID(now)
 	for range 3 {
-		_, err := st.qInsert.One(ctx, db, id, k.name, queue, string(args), o.Priority, maxAttempts, key, runAt, now, trace, limitKey)
+		_, err := c.st.qInsert.One(ctx, db, id, k.name, queue, string(args), o.Priority, maxAttempts, key, runAt, now, trace, limitKey)
 		if err == nil {
 			return Enqueued{ID: id}, due, nil
 		}
@@ -453,7 +453,7 @@ func (c *Queue) enqueue(ctx context.Context, db sqlite.DB, k *kind, args []byte,
 		}
 		// The key is held. Find the job that holds it; one that finished in between frees the key,
 		// and the insert is tried again.
-		got, err := st.qExisting.One(ctx, db, k.name, o.UniqueKey)
+		got, err := c.st.qExisting.One(ctx, db, k.name, o.UniqueKey)
 		if err == nil {
 			return Enqueued{ID: got, Duplicate: true}, false, nil
 		}

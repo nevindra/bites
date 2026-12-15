@@ -4,6 +4,8 @@
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
+Read again for the working-tree change of 2026-12-15 (issue #46). `sqlite/jobs` declares its statements once per `sqlite.Database`, on the database its Queue was made on, so each is named `c.st.qName` where it was `st.qName`. No statement's SQL and no transaction changed, so the model is unchanged. In the same change (issue #49) the pool's writes take turns on one writer connection: that orders the writers of one process, which SQLite's write lock did already, and the model's statements stay atomic.
+
 Read again for the working-tree change of 2026-12-13 (issue #40). `runner.claimAll` claims again, at once, after a claim (`runner.claimOnce`) that came short and took a job with a limit key, since one key can fill the prefix a claim ranks and hide other keys' jobs, and `Queue.claim` reads the clock for the lease inside its transaction. A further claim is one more of the model's `Claims`, which start at any step, and `qClaim` is the same, so the model is unchanged. In the conformance test a Worker's second claim is held after its read and takes nothing.
 
 Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `jobs.go` gained `qPauseOf`, `qPause` became an upsert run after it, and `qCounts` reads `OldestDue`; `qClaim` and the claims of `runner.claimAll` did not change, so the model is unchanged.

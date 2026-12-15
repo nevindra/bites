@@ -51,7 +51,7 @@ func TestAClaimTakesNoMoreJobsOfAKeyThanItsKindsLimitLeavesFree(t *testing.T) {
 			u1 = r
 		}
 	}
-	if _, err := st.qComplete.Exec(ctx, pool, u1.ID, mustClaimOf(t, c, u1.ID), c.now()); err != nil {
+	if _, err := c.st.qComplete.Exec(ctx, pool, u1.ID, mustClaimOf(t, c, u1.ID), c.now()); err != nil {
 		t.Fatal(err)
 	}
 	third, _, err := c.claim(ctx, DefaultQueue, 10, kinds, nil)

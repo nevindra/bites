@@ -8,6 +8,7 @@ package hook
 import (
 	"context"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 )
 
@@ -27,3 +28,9 @@ var Migrate func(ctx context.Context, db any, sets []migrate.Set) error
 // DatabaseOf is the *sqlite.Database a DB reaches, nil for the default database and for a DB that
 // does not say (a transaction). A store of this module declares its statements on it.
 var DatabaseOf func(db any) any
+
+// Target is the *sqlite.Pool, as the Migrator its tables are migrated through, of the second
+// database a DB reaches (a Pool with an Options.Database, observed or not), and nil for the default
+// database's and for a DB that does not say. A store of this module is a bites.MigrationTarget
+// with it.
+var Target func(db any) bites.Migrator

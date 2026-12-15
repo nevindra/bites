@@ -236,7 +236,9 @@ func (t *Table[T]) Insert(ctx context.Context, db DB, v T) (T, error) {
 }
 
 // Update writes every field of v but the key to the row v's key finds, sets each field tagged
-// updated to SQLite's clock, and returns the row as the database stored it. A field tagged
+// updated to SQLite's clock, and returns the row as the database stored it. A key that finds more
+// than one row (a db:",key" column with no unique constraint) is an error: the rows stay changed
+// outside a transaction, and sqlite.WithTx rolls them back. A field tagged
 // default is left out while zero, so the stored value stays. No row of that key is an error that
 // errors.Is ErrNotFound and answers 404. A T whose fields are all key, updated, or default and
 // zero, has nothing to write and is an error.
@@ -339,6 +341,11 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	var out T
 	if err := newScanner(t.rt, p, where).scan(rows, &out); err != nil {
 		return zero, err
+	}
+	// Insert writes one row by construction, and asking it for a second would cost it an
+	// allocation (ADR 0122); Update finds its row by a key that may not be unique.
+	if verb == "Update" && rows.Next() {
+		return zero, fmt.Errorf("sqlite: %s: the key of %s found more than one row, and Update changes one: make the key column unique in a migration, or write the statement that changes many rows with sqlite.NewStatement; inside sqlite.WithTx this error rolls the change back", where, t.name)
 	}
 	if err := rows.Close(); err != nil {
 		return zero, translate(err, where, upper)

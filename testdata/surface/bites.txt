@@ -29,9 +29,11 @@ const Strict
 embeds Checker Component
 embeds HasStatus error
 embeds MigrationSource Component
+embeds MigrationTarget MigrationSource
 embeds Migrator Component
 embeds Readier Component
 embeds Runner Component
+embeds SecondaryDatabase Component
 field Accepted.Body T
 field Accepted.Cookies []SetCookie
 field Accepted.ETag ETag
@@ -407,6 +409,7 @@ method MalformedError.Is func(target error) bool
 method Middleware.Serve func(ctx context.Context, req Request, next Next) (Response, error)
 method MiddlewareFunc.Serve func(ctx context.Context, req Request, next Next) (Response, error)
 method MigrationSource.Migrations func() migrate.Set
+method MigrationTarget.MigrationTarget func() Migrator
 method Migrator.Migrate func(ctx context.Context, sets ...migrate.Set) error
 method Next.Call func(ctx context.Context) Response
 method Null.Get func() (T, bool)
@@ -490,6 +493,7 @@ method Router.Use func(mw ...Middleware)
 method Router.UseEach func(build func(r RouteInfo) (Middleware, error))
 method Router.WebSocket func[In, Out, Msg any](pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Msg], error), opts ...RouteOption) Route[In]
 method Runner.Run func(ctx context.Context) error
+method SecondaryDatabase.SecondaryMigrator func() Migrator
 method Secret.Format func(f fmt.State, verb rune)
 method Secret.GoString func() string
 method Secret.LogValue func() slog.Value
@@ -569,6 +573,7 @@ type Middleware interface
 type MiddlewareFunc func(ctx context.Context, req Request, next Next) (Response, error)
 type MiddlewareInfo struct
 type MigrationSource interface
+type MigrationTarget interface
 type Migrator interface
 type NamingPolicy func(goName string) string
 type Next struct
@@ -601,6 +606,7 @@ type Route[In any] struct
 type Router struct
 type Runner interface
 type SameSite uint8
+type SecondaryDatabase interface
 type Secret struct
 type SeeOther struct
 type SendOnly = Inbox[struct{}]

@@ -132,6 +132,7 @@ method Secondary.Check func(ctx context.Context) error
 method Secondary.Close func() error
 method Secondary.ComponentName func() string
 method Secondary.Ready func() bool
+method Secondary.SecondaryMigrator func() bites.Migrator
 method Sort.Values func() []Sort[P]
 method SortSpec.SortBy func() SortBy
 method SortedFeed.Fetch func(ctx context.Context, db DB, sort Sort[P], q FeedQuery, args ...any) (FeedPage[T], error)

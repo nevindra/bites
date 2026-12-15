@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // decl is what every declaration has: where it was declared, its SQL and what reading it told.
@@ -204,6 +205,12 @@ func pgArgs(in []any) []any { return args(in) }
 // readAll runs sql, checked by the caller, and appends every row to a slice of T. extra is 1 for
 // a Page, whose last column is its total, read into *total.
 func readAll[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *planCache, sql string, sendArgs []any, extra int, total *int64) ([]T, error) {
+	return readAllSeeing[T](ctx, db, d, rt, plans, sql, sendArgs, extra, total, nil)
+}
+
+// readAllSeeing is readAll that also gives see, when it is not nil, the columns of a result that
+// has a row.
+func readAllSeeing[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *planCache, sql string, sendArgs []any, extra int, total *int64, see func([]pgconn.FieldDescription)) ([]T, error) {
 	rows, err := db.Query(ctx, sql, sendArgs...)
 	if err != nil {
 		return nil, translate(ended(ctx, err), d.named(), sql)
@@ -218,6 +225,9 @@ func readAll[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *pla
 				return nil, err
 			}
 			s = newScanner(rt, p, d.named())
+			if see != nil {
+				see(rows.FieldDescriptions())
+			}
 		}
 		out = append(out, *new(T))
 		if err := s.scan(rows, &out[len(out)-1]); err != nil {

@@ -7,6 +7,7 @@ method DB.Exec func(ctx context.Context, sql string, args ...any) (pgconn.Comman
 method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Store.Check func(ctx context.Context) error
 method Store.ComponentName func() string
+method Store.MigrationTarget func() bites.Migrator
 method Store.Migrations func() migrate.Set
 method Store.Reset func(ctx context.Context, limiter, key string) error
 method Store.Run func(ctx context.Context) error

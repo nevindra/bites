@@ -5,12 +5,16 @@ package databasetest
 
 import (
 	"context"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/sqlite"
+	"github.com/nevindra/bites/modules/sqlite/jobs"
+	"github.com/nevindra/bites/modules/sqlite/session"
 	"github.com/nevindra/bites/modules/sqlite/sqlitetest"
 )
 
@@ -171,5 +175,31 @@ func TestADatabaseNeedsAUniqueNameAndAnOptionNeedsADatabase(t *testing.T) {
 	}
 	if (*sqlite.Database)(nil).Name() != "default" || Analytics.Name() != "analytics" {
 		t.Error("Name of the default and of analytics")
+	}
+}
+
+func TestAStoreOnThePoolOfASecondDatabaseHasItsTablesMadeThereByManageAndNotInTheDefaultOne(t *testing.T) {
+	main, analytics := sqlitetest.Open(t), sqlitetest.OpenDatabase(t, Analytics)
+	migrateBoth(t, main, analytics)
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(main, analytics.Secondary(), jobs.New(analytics), session.New(sqlite.Observe(analytics, func(context.Context, sqlite.Event) {})))
+	bitetest.New(t, app) // every store's Check has passed, so its tables are there
+	for _, table := range []string{"bites_jobs", "bites_sessions"} {
+		for pool, want := range map[*sqlite.Pool]int{analytics: 1, main: 0} {
+			var n int
+			if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&n); err != nil || n != want {
+				t.Errorf("tables named %s = %d (%v), want %d", table, n, err, want)
+			}
+		}
+	}
+}
+
+func TestAStoreOnASecondDatabaseWhoseSecondaryIsNotManagedIsRefusedAtCheck(t *testing.T) {
+	main, analytics := sqlitetest.Open(t), sqlitetest.OpenDatabase(t, Analytics)
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(main, session.New(analytics))
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "sqlitesession/bites_sessions keeps its tables in the database of") || !strings.Contains(err.Error(), "pool.Secondary()") {
+		t.Fatalf("Check = %v; want the store and the Secondary() to give", err)
 	}
 }

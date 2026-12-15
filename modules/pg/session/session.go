@@ -42,6 +42,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 	"github.com/nevindra/bites/modules/pg/internal/store"
 	"github.com/nevindra/bites/session"
 )
@@ -86,10 +87,11 @@ type Options struct {
 // Store implements session.SessionStore over Postgres. Make one with New; the zero value is
 // not usable. It is safe for concurrent use, and any number of instances may share a table.
 type Store struct {
-	db    DB
-	opt   Options
-	table string // quoted
-	q     queries
+	db     DB
+	opt    Options
+	table  string // quoted
+	q      queries
+	target bites.Migrator // the pool of a second database, nil for the default one
 
 	sweeper job.Task
 	running atomic.Bool
@@ -136,6 +138,7 @@ func newStore(fn string, db DB, o Options) *Store {
 	}
 	t := `"` + o.Table + `"`
 	s := &Store{db: db, opt: o, table: t}
+	s.target = checkhook.Target(db)
 	s.q = queries{
 		load: `SELECT data FROM ` + t + ` WHERE id_hash = $1 AND expires > $2`,
 		save: `INSERT INTO ` + t + ` (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4) ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
@@ -191,6 +194,12 @@ CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
 func (s *Store) Migrations() migrate.Set {
 	return migrate.Set{Name: "pgsession/" + s.opt.Table, Migrations: []migrate.Migration{{Version: 1, SQL: s.q.schema}}}
 }
+
+// MigrationTarget is the pool of the second database (pg.Options.Database) the Store was made on, and
+// nil for the default database's or a DB that is not a pg.Pool: what makes the Store a
+// bites.MigrationTarget, so app.Manage applies Migrations on that database. It needs the pool's
+// Secondary() given to Manage.
+func (s *Store) MigrationTarget() bites.Migrator { return s.target }
 
 // Name is what the log and the errors of a failed start call the Store by: "pgsession/<table>"
 // (Options.Table, so "pgsession/bites_sessions" by default).

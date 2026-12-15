@@ -95,6 +95,14 @@ func (s *Store) Migrations() migrate.Set
 
 Migrations is the schema of the Store's table as a `migrate.Set` named `pgcache/<table>`: version 1 creates the table and its index, each statement with `IF NOT EXISTS`. The app applies it at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
+### `pg/cache.Store.MigrationTarget`
+
+```go
+func (s *Store) MigrationTarget() bites.Migrator
+```
+
+MigrationTarget returns the pool of the second database (`pg.Options.Database`) the Store was made on, and nil on the default database's. It makes the Store a [`bites.MigrationTarget`](./app.md#migrationtarget): `app.Manage(db, analytics.Secondary(), store)` applies `Migrations` on the second database. A `DB` of your own, or a transaction, is taken as the default database.
+
 ### `pg/cache.Store.ComponentName`
 
 ```go

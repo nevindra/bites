@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // MaxKeys is the most keys one Keyed.Load takes. The keys of a load are the rows of a page, which
@@ -77,7 +81,11 @@ func (q *Keyed[K, T]) statements() []stmt {
 // Load runs the statement once for every key and returns the rows of each key, in the order the
 // SQL gives them: every key asked is in the map, with an empty slice, never nil, when it has no
 // row, so out[k] is read without a check. No key sends nothing and returns an empty map. A key
-// given twice is sent once. The arguments after keys fill $2, $3 ... as for Query.All. More keys
+// given twice is sent once. A time.Time key is matched as Postgres stores it in the key column, to
+// the microsecond (the instant in a timestamptz, the wall clock of the key's own zone in a
+// timestamp, the day of it in a date), and the map is keyed by the values given, so keys that are
+// one stored value (two zones, a difference below a microsecond) each get its rows. The arguments
+// after keys fill $2, $3 ... as for Query.All. More keys
 // than MaxKeys is an error before anything is sent, and a row whose key was not asked is an error
 // naming the declaration (a WHERE that does not hold the key column to $1 reads other keys' rows).
 func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (map[K][]T, error) {
@@ -98,18 +106,62 @@ func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (m
 			send = append(send, k)
 		}
 	}
-	rows, err := readAll[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, append([]any{send}, pgArgs(args)...), 0, nil)
+	// A time comes back in another form than it was given (another location, no monotonic reading,
+	// microseconds), so a row is matched to the keys by what the key column stores, which its type
+	// says: column is that type's OID.
+	var column uint32
+	var see func([]pgconn.FieldDescription)
+	isTime := q.key.typ == timeType
+	if isTime {
+		see = func(fds []pgconn.FieldDescription) {
+			for _, fd := range fds {
+				if fd.Name == q.key.column {
+					column = fd.DataTypeOID
+				}
+			}
+		}
+	}
+	rows, err := readAllSeeing[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, append([]any{send}, pgArgs(args)...), 0, nil, see)
 	if err != nil {
 		return nil, err
+	}
+	var stored map[time.Time][]K // the keys given that are one stored value; nil for keys that are not times
+	if isTime && len(rows) > 0 {
+		stored = make(map[time.Time][]K, len(send))
+		for _, k := range send {
+			at := storedTime(column, any(k).(time.Time))
+			stored[at] = append(stored[at], k)
+		}
 	}
 	for i := range rows {
 		// The field's address, not its value, so reading the key boxes nothing.
 		k := *reflect.ValueOf(&rows[i]).Elem().FieldByIndex(q.key.index).Addr().Interface().(*K)
-		list, asked := out[k]
-		if !asked {
-			return nil, fmt.Errorf("pg: %s: read a row whose %s is %v, which was not among the keys: hold the key column to the keys in the WHERE (%s = ANY($1))", q.named(), q.key.column, k, q.key.column)
+		if stored == nil {
+			if list, asked := out[k]; asked {
+				out[k] = append(list, rows[i])
+				continue
+			}
+		} else if asked := stored[storedTime(column, any(k).(time.Time))]; asked != nil {
+			for _, k := range asked {
+				out[k] = append(out[k], rows[i])
+			}
+			continue
 		}
-		out[k] = append(list, rows[i])
+		return nil, fmt.Errorf("pg: %s: read a row whose %s is %v, which was not among the keys: hold the key column to the keys in the WHERE (%s = ANY($1))", q.named(), q.key.column, k, q.key.column)
 	}
 	return out, nil
+}
+
+// storedTime is what a column of the type with the OID column keeps of t, in the form two equal
+// values compare equal: to the microsecond (pgx truncates a finer time), the instant for a
+// timestamptz, and, since pgx drops the zone and sends the digits, the wall clock for a timestamp
+// and the day for a date.
+func storedTime(column uint32, t time.Time) time.Time {
+	switch column {
+	case pgtype.TimestampOID:
+		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC).Truncate(time.Microsecond)
+	case pgtype.DateOID:
+		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	return t.UTC().Truncate(time.Microsecond)
 }

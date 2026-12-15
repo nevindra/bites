@@ -827,7 +827,7 @@ func TestAStoreOnThePoolOfASecondDatabaseKeepsItsSessionsThere(t *testing.T) {
 	if err := pool.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Check(ctx); err == nil || !strings.Contains(err.Error(), `in the database "analytics"`) || !strings.Contains(err.Error(), "pool.Migrate(ctx, store.Migrations())") {
+	if err := st.Check(ctx); err == nil || !strings.Contains(err.Error(), `in the database "analytics"`) || !strings.Contains(err.Error(), "pool.Secondary()") {
 		t.Fatalf("Check of a table not made = %v; want how to make it on a second database", err)
 	}
 	if err := pool.Migrate(ctx, st.Migrations()); err != nil {

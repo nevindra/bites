@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 )
 
@@ -315,6 +316,12 @@ func init() {
 			pools.mu.Unlock()
 		}
 	}
+	checkhook.Target = func(db any) bites.Migrator {
+		if p := poolOf(db); p != nil && p.database != nil {
+			return p
+		}
+		return nil // not a nil *Pool in the interface
+	}
 	checkhook.Decls = func(ctx context.Context, db any) error {
 		d, ok := db.(DB)
 		if !ok {
@@ -322,4 +329,17 @@ func init() {
 		}
 		return checkDecls(ctx, d)
 	}
+}
+
+// poolOf is the Pool db is, observed or not, and nil for any other DB.
+func poolOf(db any) *Pool {
+	switch v := db.(type) {
+	case *Pool:
+		return v
+	case *obsDB:
+		return poolOf(v.DB)
+	case *obsPool:
+		return poolOf(v.DB)
+	}
+	return nil
 }

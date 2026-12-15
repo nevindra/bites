@@ -28,9 +28,14 @@ app.Manage(db, migrations) // the pool is the Migrator, as pg's is
 | journal | WAL | readers go on while one connection writes |
 | synchronous | `NORMAL`; `FULL` with `Options.Durable` | NORMAL can lose acknowledged commits on power loss or an OS crash; a process crash loses nothing |
 | busy timeout | **5 seconds** (`Options.BusyTimeout`) | a second writer waits, then is a 503 |
-| connections | **twice the CPUs, at least 4** (`Options.MaxConns`) | reads run in parallel |
+| writing connections | **1** | SQLite has one writer, so writes take turns |
+| reading connections | **twice the CPUs, at least 4** (`Options.MaxConns`) | reads run in parallel and never wait for a write's turn |
 | transactions | `BEGIN IMMEDIATE` | a write transaction waits at its start, never halfway |
 | double-quoted strings | off | a misspelled `"column"` is an error, not a string |
+
+A statement that only reads runs on a reading connection. Every other statement and every read-write transaction take turns on the writer, up to the busy timeout.
+
+A write on the pool from inside `sqlite.WithTx` waits for its own transaction. It fails as `sqlite.ErrContention`, so run it on the `tx`.
 
 `":memory:"` is refused: each connection would get a database of its own. A test uses `sqlitetest.Open`.
 
@@ -78,7 +83,6 @@ Placeholders are `$1`, `$2`, as in `pg`. SQLite's other spellings (`?`, `:name`,
 | | `pg` | `sqlite` |
 |---|---|---|
 | row lock | `FOR UPDATE` inside `pg.WithTx` | refused: `sqlite.WithTx` holds the database's write lock from its start |
-| `ORDER BY` or `LIMIT` in a Feed or a Page | not checked: leave them out | refused when declared |
 | isolation | `TxOptions.Isolation` | none: every transaction is serializable |
 | keys of a `NewKeyed` | `WHERE order_id = ANY($1)` | `WHERE order_id IN (SELECT value FROM json_each($1))` |
 | time | `timestamptz`, microseconds | `TEXT`, UTC, milliseconds |

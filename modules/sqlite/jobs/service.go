@@ -390,7 +390,7 @@ func (r *runner) beat() {
 			// Read under the write lock: the lease counts from here, not from before the wait for it.
 			until = r.c.now().Add(r.c.opt.Lease)
 			var err error
-			kept, err = st.qHeartbeat.All(ctx, tx, until, jsonArray(pairs))
+			kept, err = r.c.st.qHeartbeat.All(ctx, tx, until, jsonArray(pairs))
 			return err
 		})
 	})
@@ -479,7 +479,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 	}
 	c.mu.Unlock()
 	kindsJSON, skipJSON := jsonArray(kinds), jsonArray(skipped)
-	due, err := st.qDue.One(ctx, c.db, queue, now, kindsJSON, skipJSON)
+	due, err := c.st.qDue.One(ctx, c.db, queue, now, kindsJSON, skipJSON)
 	if err != nil || due == 0 {
 		return nil, token, err
 	}
@@ -488,7 +488,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		var err error
 		// Read under the write lock: the lease counts from here, not from before the wait for it.
 		at := c.now()
-		rows, err = st.qClaim.All(ctx, tx, at, at.Add(c.opt.Lease), token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
+		rows, err = c.st.qClaim.All(ctx, tx, at, at.Add(c.opt.Lease), token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
 		return err
 	})
 	if err != nil {
@@ -600,32 +600,32 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	case err == nil:
 		out.State = StateCompleted
 		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
-			return st.qComplete.Exec(ctx, tx, rec.ID, claim, ended)
+			return c.st.qComplete.Exec(ctx, tx, rec.ID, claim, ended)
 		}
 	case stopping.Err() != nil && !failed:
 		out.State, out.Released = StateAvailable, true
 		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
 			out.Next = ended
-			return st.qRelease.Exec(ctx, tx, rec.ID, claim, out.Next)
+			return c.st.qRelease.Exec(ctx, tx, rec.ID, claim, out.Next)
 		}
 	case snz != nil:
 		out.State, out.Snoozed = StateAvailable, true
 		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
 			out.Next = ended.Add(snz.d)
-			return st.qRelease.Exec(ctx, tx, rec.ID, claim, out.Next)
+			return c.st.qRelease.Exec(ctx, tx, rec.ID, claim, out.Next)
 		}
 	case failed || rec.Attempt >= rec.MaxAttempts:
 		out.State = StateFailed
 		msg := clean(err.Error())
 		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
-			return st.qFail.Exec(ctx, tx, rec.ID, claim, ended, msg)
+			return c.st.qFail.Exec(ctx, tx, rec.ID, claim, ended, msg)
 		}
 	default:
 		out.State = StateAvailable
 		msg, wait := clean(err.Error()), max(k.backoff(rec.Attempt), 0)
 		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
 			out.Next = ended.Add(wait)
-			return st.qRetry.Exec(ctx, tx, rec.ID, claim, out.Next, msg)
+			return c.st.qRetry.Exec(ctx, tx, rec.ID, claim, out.Next, msg)
 		}
 	}
 	var n int64
@@ -649,7 +649,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		log.Error("sqlite/jobs: what the attempt came to could not be recorded; the job runs again once its lease has run out", "outcome", out.State, "err", werr, "handler_err", err)
 		out.State = StateRunning
 	case n == 0:
-		so, serr := st.qStateOwn.One(ctx, c.db, rec.ID, claim)
+		so, serr := c.st.qStateOwn.One(ctx, c.db, rec.ID, claim)
 		out.State = "" // stays empty when the row cannot be read
 		if serr == nil {
 			out.State = State(so.State)
@@ -697,11 +697,11 @@ func schemaBehindRescue(err error) error {
 func (c *Queue) rescue(ctx context.Context) (int, error) {
 	total := 0
 	for {
-		expired, err := st.qExpired.One(ctx, c.db, c.now())
+		expired, err := c.st.qExpired.One(ctx, c.db, c.now())
 		if err != nil || expired == 0 {
 			return total, schemaBehindRescue(err)
 		}
-		got, err := st.qRescue.All(ctx, c.db, c.now())
+		got, err := c.st.qRescue.All(ctx, c.db, c.now())
 		if err != nil {
 			return total, fmt.Errorf("sqlite/jobs: rescue: %w", schemaBehind(err))
 		}
@@ -727,7 +727,7 @@ func (c *Queue) Prune(ctx context.Context) (int, error) {
 		keep  time.Duration
 	}{{StateCompleted, c.opt.KeepCompleted}, {StateFailed, c.opt.KeepFailed}, {StateCancelled, c.opt.KeepFailed}} {
 		for {
-			n, err := st.qPrune.Exec(ctx, c.db, string(p.state), now.Add(-p.keep))
+			n, err := c.st.qPrune.Exec(ctx, c.db, string(p.state), now.Add(-p.keep))
 			if err != nil {
 				return total, fmt.Errorf("sqlite/jobs: prune %s jobs: %w (%d deleted before it failed)", p.state, err, total)
 			}

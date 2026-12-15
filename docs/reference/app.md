@@ -788,7 +788,7 @@ type Migrator interface {
 }
 ```
 
-A Migrator is the Component that runs the migration sets of the app, a database pool. An app has one: `Check` refuses a second. The app calls `Migrate` once at start with every [`migrate.Set`](./migrate.md) the [MigrationSources](#migrationsource) and the sets given to `Manage` brought, in order, before any `Check`.
+A Migrator is the Component that runs the migration sets of the app, a database pool. An app has one: `Check` refuses a second. The app calls `Migrate` once at start with every [`migrate.Set`](./migrate.md) the [MigrationSources](#migrationsource) and the sets given to `Manage` brought, in order, before any `Check`. The set of a [`MigrationTarget`](#migrationtarget) on a second database runs on that database instead.
 
 ### `MigrationSource`
 
@@ -800,6 +800,30 @@ type MigrationSource interface {
 ```
 
 A MigrationSource is a Component that brings a set of migrations: a store's tables, the app's own set. A `migrate.Set` given to `Manage` is one itself. An app with a MigrationSource and no Migrator is refused by `Check`, naming the source.
+
+### `MigrationTarget`
+
+```go
+type MigrationTarget interface {
+	MigrationSource
+	MigrationTarget() Migrator
+}
+```
+
+A MigrationTarget is a MigrationSource whose tables are in a second database: a store made on that database's pool. `MigrationTarget` returns the pool, and the app applies the source's set there and not on its own Migrator. Nil is the app's own database, which the stores of `modules/pg` and `modules/sqlite` return on the default database's pool.
+
+The database must be given to `Manage` as a [`SecondaryDatabase`](#secondarydatabase), as `app.Manage(db, pool.Secondary(), store)`. Otherwise `Check` refuses the app: `app: Manage: sqlitesession/bites_sessions keeps its tables in the database of sqlite analytics, which was not given to app.Manage, so its migrations would not run there and the first request that uses it fails on a missing table: give Manage that database too, as app.Manage(db, pool.Secondary(), store) with pool the one the store was made on`. An app whose only sets are for second databases needs no Migrator of its own.
+
+### `SecondaryDatabase`
+
+```go
+type SecondaryDatabase interface {
+	Component
+	SecondaryMigrator() Migrator
+}
+```
+
+A SecondaryDatabase is a database other than the app's own, given to [`Manage`](#appmanage): `pool.Secondary()` of `modules/pg` and `modules/sqlite`. It is not a [`Migrator`](#migrator), so it is never the app's. `SecondaryMigrator` returns what runs the sets of the [MigrationTargets](#migrationtarget) that name it. The app's own `migrate.Set`s never run there.
 
 ### `Service`
 

@@ -331,7 +331,7 @@ func (h *Orders) List(ctx context.Context, in struct {
 
 The answer is `{"items": [...], "next": "..."}`. The client sends `next` back as `?after=`. The last page has no `next`.
 
-- Write the SQL without `ORDER BY` or `LIMIT`.
+- Write the SQL without `ORDER BY` or `LIMIT`. `NewFeed` and `NewPage` panic on either, outside parentheses.
 - Order by `NOT NULL` columns. The start refuses a column the table allows to be `NULL`, unless the SQL holds `column IS NOT NULL`.
 - Give it an index that ends with the order's columns, `(user_id, created_at, id)`, and every page costs what the first does.
 - `pg.FeedQuery` holds the paging parameters and their rules as tags: `limit` is 1 to 100 and **50** when absent, and `after` is a cursor. Anything else is a 400 naming `query.limit` or `query.after`, with the bounds in the API document.
@@ -593,7 +593,15 @@ func main() {
 }
 ```
 
-The pool of the default database is the app's Migrator. The second pool is given as `Secondary()`, which checks, reports ready and closes it but has no `Migrate`. Run its migrations with `analytics.Migrate(ctx, sets...)` before the app starts.
+The pool of the default database is the app's Migrator. The second pool is given as `Secondary()`, which checks, reports ready and closes it.
+
+A store made on the second pool keeps its tables there. Give it to `Manage` beside `Secondary()`, and the app migrates it at start:
+
+```go
+app.Manage(db, analytics.Secondary(), migrations, pgsession.New(analytics))
+```
+
+Your own migration set for the second database is not applied by `Manage`. Run it with `analytics.Migrate(ctx, sets...)` before the app starts.
 
 - Each pool's `Check` prepares only the declarations of its own database.
 - A declaration with no `pg.On` belongs to the default database.
@@ -606,6 +614,7 @@ Mistakes are refused with the line that made them:
 | a declaration whose database has no pool | `Check`, naming the declaration and the database |
 | two pools opened for one database | `Check`, naming the database |
 | a declaration run on the pool of another database | the call, naming both databases |
+| a store on a second pool whose `Secondary()` is not given to `Manage` | `app.Check`, naming the store |
 | two `NewDatabase` of one name, `pg.On(nil)`, two `pg.On` in one call | a panic at the call |
 
 In a test, `pgtest.OpenDatabase(t, Analytics)` makes a pool for it on a schema of its own, and `pgtest.Check` on it prepares the declarations bound to it. The `sqlite` module has the same names (`sqlite.NewDatabase`, `sqlite.On`, `Options.Database`, `Secondary`, `sqlitetest.OpenDatabase`), with one difference: a SQLite transaction does not say which pool began it, so a call in one is not held to its pool.

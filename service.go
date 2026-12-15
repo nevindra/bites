@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +21,8 @@ import (
 // Components (ADR 0079, decisions D9). A Component is what App.Manage takes: a value with a name
 // and a lifetime. What the app does with one is decided by the methods it has besides
 // ComponentName, each found by assertion as io.WriterTo is. At start the app runs, in Manage order:
-// the Migrator's Migrate with every set of every MigrationSource, every Check, then every Run in
+// the Migrator's Migrate with every set of every MigrationSource (the sets of a MigrationTarget on
+// its own database), every Check, then every Run in
 // its own goroutine; then it accepts connections. /readyz is the AND of every Ready. At stop it
 // drains, cancels the Run contexts in reverse, waits for them, then calls every Close in reverse.
 
@@ -28,7 +30,8 @@ import (
 // a migrate.Set, a database pool, a store and a broker are Components. A type of your own is one by
 // adding ComponentName and one or more of Run(ctx) error (Runner), Check(ctx) error (Checker),
 // Ready() bool (Readier), Migrate(ctx, ...migrate.Set) error (Migrator), Migrations() migrate.Set
-// (MigrationSource) and Close() error (io.Closer). A value that is not a Component does not compile
+// (MigrationSource), SecondaryMigrator() Migrator (SecondaryDatabase) and Close() error
+// (io.Closer). A value that is not a Component does not compile
 // as an argument of Manage; one with a ComponentName and none of those methods is refused there.
 // Without a type of your own, give a Service.
 type Component interface {
@@ -61,7 +64,8 @@ type Readier interface {
 }
 
 // Migrator is the Component that runs the migration sets of the app (a database pool). An app has
-// one; Check refuses a second, and a MigrationSource without one.
+// one; Check refuses a second, and a MigrationSource without one. The database of a second pool is
+// not a Migrator given to Manage but a SecondaryDatabase.
 type Migrator interface {
 	Component
 	Migrate(ctx context.Context, sets ...migrate.Set) error
@@ -72,6 +76,29 @@ type Migrator interface {
 type MigrationSource interface {
 	Component
 	Migrations() migrate.Set
+}
+
+// MigrationTarget is a MigrationSource whose tables may be in a database other than the one of the
+// app's own Migrator: a store made on the pool of a second database (sqlite.Options.Database,
+// pg.Options.Database). The stores of modules/pg and modules/sqlite are one; a MigrationSource that
+// is not has its set run by the app's Migrator.
+type MigrationTarget interface {
+	MigrationSource
+	// MigrationTarget is the Migrator of the database the source's tables are in, or nil for the
+	// database of the app's own Migrator. A Migrator that is not nil must be the one the app was
+	// given, or the SecondaryMigrator of a Component it was given: Check refuses another, since its
+	// migrations would run nowhere. It returns the same value every time.
+	MigrationTarget() Migrator
+}
+
+// SecondaryDatabase is a Component that is a database other than the one of the app's Migrator, the
+// Secondary of a pg.Pool or a sqlite.Pool. It is not a Migrator, so it is not refused as a second
+// one; at start the app gives its SecondaryMigrator the sets of the MigrationTargets that name it,
+// and no others.
+type SecondaryDatabase interface {
+	Component
+	// SecondaryMigrator runs the sets of the sources whose MigrationTarget it is; nil runs none.
+	SecondaryMigrator() Migrator
 }
 
 // Service is the Component made of functions, for what has no type of its own: a name and up to
@@ -205,6 +232,9 @@ func componentEntry(c Component) (serviceEntry, error) {
 	if m, ok := c.(Migrator); ok {
 		e.migrator, found = m, true
 	}
+	if d, ok := c.(SecondaryDatabase); ok {
+		e.secondary, found = d, true
+	}
 	if s, ok := c.(MigrationSource); ok {
 		e.source, found = s, true
 	}
@@ -314,7 +344,6 @@ func (a *App) checkComponents() []*RegistrationError {
 	defer a.mu.Unlock()
 	var errs []*RegistrationError
 	var migrator *serviceEntry
-	var source *serviceEntry
 	for i := range a.life.services {
 		e := &a.life.services[i]
 		if e.readier != nil {
@@ -326,9 +355,6 @@ func (a *App) checkComponents() []*RegistrationError {
 				continue
 			}
 			migrator = e
-		}
-		if (e.source != nil || len(e.sets) > 0) && source == nil {
-			source = e
 		}
 	}
 	for _, u := range a.life.used {
@@ -346,10 +372,64 @@ func (a *App) checkComponents() []*RegistrationError {
 			errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: %s: %s brings migrations (the set %q) but was never given to app.Manage, so its table is not created and the first request that uses it fails with relation does not exist: give it to Manage beside the database pool, as app.Manage(db, store)\n\tregistered at %s", u.what, componentName(u.v), u.migrations.Name, u.where)})
 		}
 	}
-	if source != nil && migrator == nil {
-		errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: Manage: %s brings migrations, but no Component is a Migrator to run them: give Manage the database pool that runs them\n\tregistered at %s", source.Name, source.where)})
+	_, targets := migrationRuns(a.life.services)
+	return append(errs, targets...)
+}
+
+// migrationRun is the migration sets one database is given at start.
+type migrationRun struct {
+	name string // the Component whose database it is
+	m    Migrator
+	sets []migrate.Set
+}
+
+// migrationRuns sorts every set of services by the database that runs it, the databases in Manage
+// order: the set of a MigrationTarget that names a database goes to it, every other to the app's
+// Migrator. It returns a refusal for each source whose database was not given to Manage, and one
+// for sets that no Migrator runs.
+func migrationRuns(services []serviceEntry) ([]migrationRun, []*RegistrationError) {
+	var runs []migrationRun
+	own := -1 // the run of the app's Migrator
+	for _, e := range services {
+		switch {
+		case e.migrator != nil && own < 0:
+			own = len(runs)
+			runs = append(runs, migrationRun{name: e.Name, m: e.migrator})
+		case e.migrator == nil && e.secondary != nil:
+			if m := e.secondary.SecondaryMigrator(); m != nil {
+				runs = append(runs, migrationRun{name: e.Name, m: m})
+			}
+		}
 	}
-	return errs
+	var errs []*RegistrationError
+	orphan := false // the refusal of sets with no Migrator is made once
+	for _, e := range services {
+		if e.source == nil && len(e.sets) == 0 {
+			continue
+		}
+		sets := e.sets
+		var target Migrator
+		if e.source != nil {
+			sets = append(sets[:len(sets):len(sets)], e.source.Migrations())
+			if t, ok := e.source.(MigrationTarget); ok {
+				target = t.MigrationTarget()
+			}
+		}
+		at := own
+		if target != nil {
+			at = slices.IndexFunc(runs, func(r migrationRun) bool { return sameComponent(r.m, target) })
+		}
+		switch {
+		case at >= 0:
+			runs[at].sets = append(runs[at].sets, sets...)
+		case target != nil:
+			errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: Manage: %s keeps its tables in the database of %s, which was not given to app.Manage, so its migrations would not run there and the first request that uses it fails on a missing table: give Manage that database too, as app.Manage(db, pool.Secondary(), store) with pool the one the store was made on\n\tregistered at %s", e.Name, componentName(target), e.where)})
+		case !orphan:
+			orphan = true
+			errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: Manage: %s brings migrations, but no Component is a Migrator to run them: give Manage the database pool that runs them\n\tregistered at %s", e.Name, e.where)})
+		}
+	}
+	return runs, errs
 }
 
 // badServiceName is true for a name the log could not show whole: empty, or with a space, a
@@ -363,13 +443,14 @@ type serviceEntry struct {
 	where string
 	named bool // a Service or a Task: its name is unique in the app
 
-	runner   Runner
-	checker  Checker
-	readier  Readier
-	migrator Migrator
-	source   MigrationSource
-	sets     []migrate.Set
-	closer   io.Closer
+	runner    Runner
+	checker   Checker
+	readier   Readier
+	migrator  Migrator
+	secondary SecondaryDatabase
+	source    MigrationSource
+	sets      []migrate.Set
+	closer    io.Closer
 }
 
 // liveService is a service the start phase has begun: its life context, and whether Start returned
@@ -505,27 +586,19 @@ func (a *App) startingNow() string {
 	return a.life.current
 }
 
-// migrateAndCheck runs the migrations through the Migrator, then every Component's Check, in
-// order, each within the component timeout.
+// migrateAndCheck runs the migrations through the Migrator, and those of a second database through
+// its own (migrationRuns), then every Component's Check, in order, each within the component
+// timeout.
 func (a *App) migrateAndCheck() error {
 	lc := &a.life
 	ctx := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
-	var migrator *serviceEntry
-	var sets []migrate.Set
-	for i := range lc.services {
-		e := &lc.services[i]
-		if e.migrator != nil && migrator == nil {
-			migrator = e
+	runs, _ := migrationRuns(lc.services) // Check refused what has no database
+	for _, r := range runs {
+		if len(r.sets) == 0 {
+			continue
 		}
-		sets = append(sets, e.sets...)
-		if e.source != nil {
-			sets = append(sets, e.source.Migrations())
-		}
-	}
-	if migrator != nil && len(sets) > 0 {
-		a.setCurrent(migrator.Name)
-		m := migrator.migrator
-		if err := a.invoke(migrator.Name, "Migrate", func(ctx context.Context) error { return m.Migrate(ctx, sets...) }, ctx, true); err != nil {
+		a.setCurrent(r.name)
+		if err := a.invoke(r.name, "Migrate", func(ctx context.Context) error { return r.m.Migrate(ctx, r.sets...) }, ctx, true); err != nil {
 			return err
 		}
 	}

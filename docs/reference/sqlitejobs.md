@@ -152,6 +152,14 @@ func (c *Queue) Migrations() migrate.Set
 
 Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `sqlite/jobs`: version 1 makes the jobs table, its indexes, the periodic table and the table of queues, all `STRICT`. The app applies it at start when the Queue is given to `Manage` beside the `*sqlite.Pool`; `Enqueue` and `Work` add that advice to an error naming a table or column the database lacks. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
+### `sqlite/jobs.Queue.MigrationTarget`
+
+```go
+func (c *Queue) MigrationTarget() bites.Migrator
+```
+
+MigrationTarget returns the pool of the second database (`sqlite.Options.Database`) the Queue was made on, and nil on the default database's. It makes the Queue a [`bites.MigrationTarget`](./app.md#migrationtarget): `app.Manage(db, analytics.Secondary(), queue)` applies `Migrations` on the second database.
+
 ### `sqlite/jobs.Queue.Check`
 
 ```go

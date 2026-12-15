@@ -44,6 +44,7 @@ import (
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 	"github.com/nevindra/bites/modules/pg/internal/store"
 )
 
@@ -81,10 +82,11 @@ type Options struct {
 // Store implements cache.Store over Postgres. Make one with New; the zero value is not usable. It is
 // safe for concurrent use, and any number of instances may share a table.
 type Store struct {
-	db    pg.DB
-	opt   Options
-	table string // quoted
-	q     queries
+	db     pg.DB
+	opt    Options
+	table  string // quoted
+	q      queries
+	target bites.Migrator // the pool of a second database, nil for the default one
 
 	mu      sync.Mutex
 	running bool
@@ -136,6 +138,7 @@ func newStore(db pg.DB, o Options, where string) *Store {
 	}
 	t := `"` + o.Table + `"`
 	s := &Store{db: db, opt: o, table: t}
+	s.target = checkhook.Target(db)
 	s.q = queries{
 		// $1 key, $2 now, in microseconds; expires is a bigint of microseconds. A row is live
 		// while expires > now.
@@ -179,6 +182,12 @@ CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
 func (s *Store) Migrations() migrate.Set {
 	return migrate.Set{Name: "pgcache/" + s.opt.Table, Migrations: []migrate.Migration{{Version: 1, SQL: s.q.schema}}}
 }
+
+// MigrationTarget is the pool of the second database (pg.Options.Database) the Store was made on, and
+// nil for the default database's or a DB that is not a pg.Pool: what makes the Store a
+// bites.MigrationTarget, so app.Manage applies Migrations on that database. It needs the pool's
+// Secondary() given to Manage.
+func (s *Store) MigrationTarget() bites.Migrator { return s.target }
 
 // ComponentName is how the log and the errors of the app call the Store: "pgcache/<table>" (Options.Table,
 // so "pgcache/bites_cache" by default).

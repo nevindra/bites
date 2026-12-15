@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -22,21 +23,22 @@ import (
 
 // Options are the limits of the Pool Open makes, and what it reports of the statements it runs.
 // The zero Options is the safe default: a busy timeout, so a second writer waits for the first
-// rather than failing at once, and a pool of connections bounded by twice the number of CPUs.
+// rather than failing at once, one writer connection, and readers bounded by twice the number of
+// CPUs.
 type Options struct {
-	// MaxConns is the most connections the pool opens; 0 is twice the number of CPUs
-	// (runtime.NumCPU), at least 4, all kept open when idle. SQLite serves any number of readers
-	// beside its one writer (WAL), each on a connection of its own, and a read spends part of its
-	// time in the file system, so reads in parallel gain past the CPUs: measured in the module's
-	// TestThePoolSizeIsTwiceTheCPUs on 4 CPUs, 1, 2, 4, 8 and 16 connections read about 23k, 37k,
-	// 71k, 94k and 99k rows a second, the last within the spread of 8. A negative value is refused
-	// by Open. A write waiting for the one writer holds its connection, so enough waiting writers
-	// make reads wait too, and a call on the pool from inside sqlite.WithTx needs a second
-	// connection, which MaxConns 1 never has: run it on the tx.
+	// MaxConns is the most reading connections the pool opens, beside the one it writes on; 0 is
+	// twice the number of CPUs (runtime.NumCPU), at least 4, all kept open when idle. SQLite serves
+	// any number of readers beside its one writer (WAL), each on a connection of its own, and a read
+	// spends part of its time in the file system, so reads in parallel gain past the CPUs: measured
+	// in the module's TestThePoolSizeIsTwiceTheCPUs on 4 CPUs, 1, 2, 4, 8 and 16 connections read
+	// about 23k, 37k, 71k, 94k and 99k rows a second, the last within the spread of 8. A negative
+	// value is refused by Open. Writers wait for the one writer without holding a reader, so they
+	// never make reads wait. A read on the pool from inside a read-only sqlite.WithTx needs a second
+	// reader, which MaxConns 1 never has: run it on the tx.
 	MaxConns int
-	// BusyTimeout is how long a statement or a BEGIN waits for a lock another connection holds
-	// (SQLite's busy_timeout) before it is ErrContention, a 503; 0 is 5 seconds, a negative value
-	// none, so a second writer fails at once.
+	// BusyTimeout is how long a write waits for this pool's writer, and then how long a statement
+	// or a BEGIN waits for a lock another process holds (SQLite's busy_timeout), before it is
+	// ErrContention, a 503; 0 is 5 seconds, a negative value none, so a second writer fails at once.
 	BusyTimeout time.Duration
 	// Durable makes a commit reach the disk before it is acknowledged: synchronous FULL, where the
 	// zero value is NORMAL. With NORMAL in WAL mode a power loss or an operating-system crash can lose
@@ -79,13 +81,22 @@ type Options struct {
 // /readyz with Ready and is closed after the app has drained. The zero Pool is not usable: make
 // one with Open. A *Pool is safe for use from many goroutines.
 //
+// The pool writes on one connection and reads on others (Options.MaxConns). A read-only
+// sqlite.WithTx and a statement that only reads (a SELECT, a VALUES, an EXPLAIN, or a WITH with no
+// INSERT, UPDATE, DELETE or REPLACE) run on a reader, which has PRAGMA query_only on; every other
+// statement and every read-write transaction take turns on the writer. So a write on the pool from
+// inside sqlite.WithTx waits for its own transaction and is ErrContention: run it on the tx. A
+// write's rows hold the writer until they are closed.
+//
 // Each connection is opened with foreign_keys on (SQLite's default is off, which ignores a
 // foreign key), journal_mode WAL (readers go on beside the one writer), synchronous NORMAL (FULL
 // with Options.Durable: see there for what NORMAL can lose), busy_timeout of Options.BusyTimeout, SQLite's double-quoted string literals off (so a
 // misspelled "column" is an error, not a string), and every read-write transaction begun
 // IMMEDIATE (see Tx).
 type Pool struct {
-	db     *sql.DB
+	db     *sql.DB // the writer: one connection, taken in turns (gate)
+	rdb    *sql.DB // the readers; nil, as gate is, when Open refused the path
+	gate   *writeGate
 	path   string
 	ready  atomic.Bool
 	closed atomic.Bool
@@ -138,7 +149,7 @@ func openPool(path string, o Options, where string) *Pool {
 		panic(fmt.Errorf("%s: sqlite.Open: %q is an in-memory database, and each connection of the pool would open a database of its own: give the path of a file (\"data/app.db\"); a test uses sqlitetest.Open(t), a fresh file in t.TempDir()", where, path))
 	}
 	if o.MaxConns < 0 {
-		panic(fmt.Errorf("%s: sqlite.Open: Options.MaxConns is %d, which is not a number of connections: leave it 0 for the default (twice the number of CPUs, at least 4), or give the most the pool may open", where, o.MaxConns))
+		panic(fmt.Errorf("%s: sqlite.Open: Options.MaxConns is %d, which is not a number of connections: leave it 0 for the default (twice the number of CPUs, at least 4), or give the most reading connections the pool may open", where, o.MaxConns))
 	}
 	for i, ob := range o.Observers {
 		if ob == nil {
@@ -159,31 +170,45 @@ func openPool(path string, o Options, where string) *Pool {
 		p.db = sql.OpenDB(errConnector{fmt.Errorf("sqlite.Open: the path %q given at %s holds a query or is a URI, and the pool sets the connection's options itself: give the path of the file alone (\"data/app.db\")", path, where)})
 		return p
 	}
-	inner, err := msqlite.NewConnector(dsn(path, o))
+	inner, err := msqlite.NewConnector(dsn(path, o, false))
+	var readers driver.Connector
+	if err == nil {
+		readers, err = msqlite.NewConnector(dsn(path, o, true))
+	}
 	if err != nil {
 		p.db = sql.OpenDB(errConnector{fmt.Errorf("sqlite.Open: the path %q given at %s cannot be opened: %v", path, where, err)})
 		return p
 	}
-	p.db = sql.OpenDB(&connector{inner: inner, obs: observeAll(obs)})
+	told := observeAll(obs)
+	p.gate = newWriteGate(busyTimeout(o))
+	p.db = sql.OpenDB(&connector{inner: inner, obs: told, gate: p.gate})
+	p.db.SetMaxOpenConns(1)
+	p.db.SetMaxIdleConns(1)
 	n := o.MaxConns
 	if n == 0 {
 		n = max(4, 2*runtime.NumCPU())
 	}
-	p.db.SetMaxOpenConns(n)
-	p.db.SetMaxIdleConns(n)
+	p.rdb = sql.OpenDB(&connector{inner: readers, obs: told, readOnly: true})
+	p.rdb.SetMaxOpenConns(n)
+	p.rdb.SetMaxIdleConns(n)
 	return p
 }
 
-// dsn is the name modernc opens: the path as a file: URI (so a path with % or # is read as given)
-// with the options of the pool.
-func dsn(path string, o Options) string {
-	busy := o.BusyTimeout
+// busyTimeout is Options.BusyTimeout with its zero and negative values read.
+func busyTimeout(o Options) time.Duration {
 	switch {
-	case busy == 0:
-		busy = 5 * time.Second
-	case busy < 0:
-		busy = 0
+	case o.BusyTimeout == 0:
+		return 5 * time.Second
+	case o.BusyTimeout < 0:
+		return 0
 	}
+	return o.BusyTimeout
+}
+
+// dsn is the name modernc opens: the path as a file: URI (so a path with % or # is read as given)
+// with the options of the pool: the writer's, or with reader those of a reader.
+func dsn(path string, o Options, reader bool) string {
+	busy := busyTimeout(o)
 	u := url.URL{Scheme: "file", Opaque: (&url.URL{Path: path}).EscapedPath()}
 	q := url.Values{}
 	q.Set("_busy_timeout", strconv.FormatInt(busy.Milliseconds(), 10))
@@ -196,6 +221,10 @@ func dsn(path string, o Options) string {
 	}
 	q.Set("_txlock", "immediate")
 	q.Set("_dqs", "0")
+	if reader {
+		q.Del("_txlock")
+		q.Set("_query_only", "1") // applied last, after journal_mode: a misrouted write is refused
+	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -297,8 +326,19 @@ func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error {
 // ping is the error of a pool whose file cannot be opened. Migrate runs before Check, so it says
 // what Check says.
 func (p *Pool) ping(ctx context.Context) error {
-	if err := p.db.PingContext(ctx); err != nil {
-		return fmt.Errorf("sqlite: cannot open the database %s: %w", p.path, err)
+	// The writer first, so a new file is made a WAL database by the connection that writes. A turn
+	// that is taken means the writer is open and in use, so there is nothing to ping.
+	if turn, free := p.gate.try(); free {
+		err := p.db.PingContext(ctx)
+		p.gate.done(turn)
+		if err != nil {
+			return fmt.Errorf("sqlite: cannot open the database %s: %w", p.path, err)
+		}
+	}
+	if p.rdb != nil {
+		if err := p.rdb.PingContext(ctx); err != nil {
+			return fmt.Errorf("sqlite: cannot open the database %s: %w", p.path, err)
+		}
 	}
 	return nil
 }
@@ -311,30 +351,76 @@ func (p *Pool) Close() error {
 	p.ready.Store(false)
 	pools.live = slices.DeleteFunc(pools.live, func(o *Pool) bool { return o == p })
 	pools.mu.Unlock()
-	if p.db != nil {
-		return p.db.Close()
+	var errs []error
+	if p.rdb != nil {
+		errs = append(errs, p.rdb.Close()) // readers first: the last connection to close removes the WAL
 	}
-	return nil
+	if p.db != nil {
+		errs = append(errs, p.db.Close())
+	}
+	return errors.Join(errs...)
 }
 
-// BeginTx begins a transaction on a connection of the pool: IMMEDIATE, or with opts.ReadOnly a
-// deferred one under PRAGMA query_only (see TxOptions); opts.Isolation is ignored, since SQLite's
-// transactions are serializable. sqlite.WithTx calls it, and is what an application calls.
+// BeginTx begins a transaction on a connection of the pool: IMMEDIATE on the writer, or with
+// opts.ReadOnly a deferred one on a reader, where writes are refused (see TxOptions);
+// opts.Isolation is ignored, since SQLite's transactions are serializable. A read-write one waits
+// up to Options.BusyTimeout for the writer. sqlite.WithTx calls it, and is what an application
+// calls.
 func (p *Pool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
-	return p.db.BeginTx(ctx, opts)
+	if opts != nil && opts.ReadOnly && p.rdb != nil {
+		return p.rdb.BeginTx(ctx, opts)
+	}
+	turn, err := p.gate.take(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := p.db.BeginTx(ctx, opts)
+	if err != nil {
+		p.gate.done(turn)
+	}
+	return tx, err // the turn is given back when the transaction ends
 }
 
-// ExecContext runs a statement that answers no rows.
+// ExecContext runs a statement that answers no rows, on the writer.
 func (p *Pool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	turn, err := p.gate.take(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer p.gate.done(turn)
 	return p.db.ExecContext(ctx, query, args...)
 }
 
-// QueryContext runs a statement and answers its rows.
+// QueryContext runs a statement and answers its rows: on a reader for a statement that only
+// reads, and on the writer, which it holds until the rows are closed, for every other.
 func (p *Pool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return p.db.QueryContext(ctx, query, args...)
+	if p.rdb != nil && readsOnly(query) {
+		return p.rdb.QueryContext(ctx, query, args...)
+	}
+	turn, err := p.gate.take(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := p.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		p.gate.done(turn)
+	}
+	return rows, err
 }
 
-// QueryRowContext runs a statement and answers its first row.
+// QueryRowContext runs a statement and answers its first row, on the connection QueryContext
+// would.
 func (p *Pool) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	return p.db.QueryRowContext(ctx, query, args...)
+	if p.rdb != nil && readsOnly(query) {
+		return p.rdb.QueryRowContext(ctx, query, args...)
+	}
+	turn, err := p.gate.take(ctx)
+	if err != nil {
+		return turnedAway().QueryRowContext(ctx, query)
+	}
+	row := p.db.QueryRowContext(ctx, query, args...)
+	if row.Err() != nil {
+		p.gate.done(turn)
+	}
+	return row
 }

@@ -13,6 +13,7 @@ method Store.ComponentName func() string
 method Store.Delete func(ctx context.Context, id string) error
 method Store.DeleteOwner func(ctx context.Context, owner, keep string) (int, error)
 method Store.Load func(ctx context.Context, id string) ([]byte, bool, error)
+method Store.MigrationTarget func() bites.Migrator
 method Store.Migrations func() migrate.Set
 method Store.On func(db sqlite.DB) *Bound
 method Store.Renew func(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)

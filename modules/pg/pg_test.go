@@ -69,6 +69,12 @@ CREATE TABLE ledger (
 	id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	amount bigint NOT NULL
 );
+CREATE TABLE stamps (
+	id   bigint PRIMARY KEY,
+	at   timestamptz NOT NULL,
+	wall timestamp NOT NULL,
+	day  date NOT NULL
+);
 `
 
 func TestMain(m *testing.M) {
