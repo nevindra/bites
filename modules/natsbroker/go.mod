@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/nats-io/nats.go v1.53.1
-	github.com/nevindra/bites v0.0.0-20261213053044-ada530f5a29c
+	github.com/nevindra/bites v0.1.0
 )
 
 require (
