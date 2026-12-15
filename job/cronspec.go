@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // cronSpec is a parsed cron expression (ADR 0092): five fields as sets of bits, and the two
@@ -151,7 +152,7 @@ func parseCronField(field, label string, lo, hi int, names []string) (uint64, er
 	bad := func(format string, args ...any) (uint64, error) {
 		return 0, fmt.Errorf("%s %q: %s", label, field, fmt.Sprintf(format, args...))
 	}
-	number := func(word string) (int, error) {
+	number := func(word string, names []string) (int, error) {
 		if word == "" {
 			return 0, fmt.Errorf("an empty number")
 		}
@@ -190,12 +191,16 @@ func parseCronField(field, label string, lo, hi int, names []string) (uint64, er
 		rng, stepText, hasStep := strings.Cut(part, "/")
 		step := 1
 		if hasStep {
-			n, err := number(stepText)
-			if err != nil || n < 1 {
-				if err == nil {
-					err = fmt.Errorf("a step of %d does nothing: give 1 or more", n)
+			// A step is a count, so it takes no names: */feb is not a step of 2.
+			n, err := number(stepText, nil)
+			if err != nil {
+				if strings.IndexFunc(stepText, unicode.IsLetter) >= 0 {
+					return bad("the step: %v: a step is a count, not a name: write a number from 1 to %d after the slash, such as */2", err, hi-lo+1)
 				}
 				return bad("the step: %v", err)
+			}
+			if n < 1 {
+				return bad("the step: a step of %d does nothing: give 1 or more", n)
 			}
 			// A step past the field's size names only the range's first value (*/90 in the minute
 			// field is minute 0, not every 90 minutes), and one near the largest int overflows the loop.
@@ -212,11 +217,11 @@ func parseCronField(field, label string, lo, hi int, names []string) (uint64, er
 			}
 		case strings.Contains(rng, "-"):
 			a, b, _ := strings.Cut(rng, "-")
-			x, err := number(a)
+			x, err := number(a, names)
 			if err != nil {
 				return bad("%v", err)
 			}
-			y, err := number(b)
+			y, err := number(b, names)
 			if err != nil {
 				return bad("%v", err)
 			}
@@ -228,7 +233,7 @@ func parseCronField(field, label string, lo, hi int, names []string) (uint64, er
 			}
 			from, to = x, y
 		default:
-			n, err := number(rng)
+			n, err := number(rng, names)
 			if err != nil {
 				return bad("%v", err)
 			}

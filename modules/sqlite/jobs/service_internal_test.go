@@ -124,3 +124,75 @@ func TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited(t *t
 		t.Fatalf("the job whose lease still holds was cancelled: %v", context.Cause(holds))
 	}
 }
+
+// lastOutcome is an Observer that keeps the last Outcome it was given.
+type lastOutcome struct{ out Outcome }
+
+func (l *lastOutcome) Start(ctx context.Context, _ Record) context.Context { return ctx }
+func (l *lastOutcome) End(_ context.Context, _ Record, out Outcome)        { l.out = out }
+
+// ADR 0095 and issue #50: the times an attempt is recorded with are read once the write lock is
+// held, so a finished_at and a run_at do not count from before the wait for it.
+func TestAnAttemptRecordedAfterAWaitForTheWriteLockIsTimedFromWhenItGotIt(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		// end is what the handler returns; stop cancels the ctx given to Work.
+		end   func(stop context.CancelFunc) error
+		state State
+		// next is how long after the lock the job is due; a completed job has a finished_at instead.
+		next time.Duration
+		// busy is the pools' busy timeout: under the wait, the record's transaction is tried again.
+		busy time.Duration
+	}{
+		{"a completion", func(context.CancelFunc) error { return nil }, StateCompleted, 0, 10 * time.Second},
+		{"a failed attempt and its backoff", func(context.CancelFunc) error { return errors.New("no") }, StateAvailable, time.Minute, 10 * time.Second},
+		{"a snooze", func(context.CancelFunc) error { return Snooze(time.Hour) }, StateAvailable, time.Hour, 10 * time.Second},
+		{"a failure for good", func(context.CancelFunc) error { return Fail(errors.New("no")) }, StateFailed, 0, 10 * time.Second},
+		{"a release at shutdown", func(stop context.CancelFunc) error { stop(); return context.Canceled }, StateAvailable, 0, 10 * time.Second},
+		{"a snooze whose transaction is tried again past the busy timeout", func(context.CancelFunc) error { return Snooze(time.Hour) }, StateAvailable, time.Hour, 20 * time.Millisecond},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, pool, clk, lock := lockedWorld(t, time.Hour, row.busy)
+			var seen lastOutcome
+			c.opt.Observers = []Observer{&seen}
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			running, finish := make(chan struct{}), make(chan struct{})
+			k := c.Kind("send", func(context.Context, Job[struct{}]) error {
+				close(running)
+				<-finish
+				return row.end(stop)
+			}, KindOptions{Backoff: func(int) time.Duration { return time.Minute }})
+			e, err := k.Enqueue(context.Background(), pool, struct{}{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() { defer close(done); c.Work(ctx) }() // its error is that of the stop
+			<-running
+			unlock := lock()
+			close(finish)
+			time.Sleep(200 * time.Millisecond) // the record is waiting for the lock
+			clk.Advance(10 * time.Minute)
+			unlock()
+			<-done
+			rec, err := c.Get(context.Background(), e.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.State != row.state {
+				t.Fatalf("the job is %s, want %s", rec.State, row.state)
+			}
+			got, want := rec.RunAt, clk.Now().Add(row.next)
+			if row.state != StateAvailable {
+				got = rec.FinishedAt
+			}
+			if got.Sub(want).Abs() > time.Millisecond {
+				t.Fatalf("the recorded time is %v, want %v: it counts from when the record got the lock", got, want)
+			}
+			if row.state == StateAvailable && seen.out.Next.Sub(want).Abs() > time.Millisecond {
+				t.Fatalf("the Outcome's Next is %v, want %v", seen.out.Next, want)
+			}
+		})
+	}
+}

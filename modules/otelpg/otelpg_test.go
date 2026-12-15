@@ -352,6 +352,30 @@ func TestAnAttemptThatFailsOrPanicsIsAnErrorByTypeAndASnoozeIsNot(t *testing.T) 
 	}
 }
 
+// ADR 0095: the row of a job that completed, or of one whose write failed, holds no error, so the
+// span's description points at the log line instead of the job's LastError. The Outcome is built
+// here; pg/jobs' own tests hold that a Snooze after Job.Complete is recorded this way.
+func TestAnErrorTheJobsRowDoesNotHoldIsAnErrorSpanThatPointsAtTheLog(t *testing.T) {
+	for _, state := range []jobs.State{jobs.StateCompleted, jobs.StateRunning} {
+		t.Run(string(state), func(t *testing.T) {
+			rec, tp := recorder()
+			ob := otelpg.Jobs(otelpg.Config{TracerProvider: tp})
+			r := jobs.Record{Kind: "k", Queue: "default", Attempt: 1, MaxAttempts: 5}
+			ctx := ob.Start(context.Background(), r)
+			ob.End(ctx, r, jobs.Outcome{State: state, Err: errors.New("no " + secret)})
+			job := waitFor(t, rec, trace.SpanKindConsumer, "job k")
+			a := attrs(job)
+			if job.Status().Code != codes.Error || !strings.Contains(job.Status().Description, "log line") {
+				t.Errorf("status %v, want an error that points at the log", job.Status())
+			}
+			if a["error.type"].AsString() != "_OTHER" || a["bites.job.state"].AsString() != string(state) || a["bites.job.snoozed"].AsBool() || a["bites.job.lost"].AsBool() {
+				t.Errorf("attributes %v", job.Attributes())
+			}
+			noSecret(t, job)
+		})
+	}
+}
+
 func TestALostJobIsAnEventAndNotAnError(t *testing.T) {
 	rec, tp := recorder()
 	ob := otelpg.Jobs(otelpg.Config{TracerProvider: tp})

@@ -476,7 +476,7 @@ func (r *runner) houseLoop() {
 // under one claim token.
 func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, skip [][16]byte) ([]Record, [16]byte, error) {
 	token := [16]byte(newID(c.now()))
-	at, lease := c.at(), micros(c.opt.Lease)
+	lease := micros(c.opt.Lease)
 	if len(kinds) == 0 {
 		return nil, token, nil
 	}
@@ -501,7 +501,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 	c.mu.Unlock()
 	scan := func(row pgx.CollectableRow) (Record, error) { return scanRecord(row) }
 	if len(limited) == 0 {
-		rows, err := c.db.Query(ctx, c.q.claim, at, lease, token, queue, kinds, n, skip)
+		rows, err := c.db.Query(ctx, c.q.claim, c.at(), lease, token, queue, kinds, n, skip)
 		if err != nil {
 			return nil, token, err
 		}
@@ -515,7 +515,8 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+queue); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, c.q.claimLimited, at, lease, token, queue, kinds, n, skip, limited, most)
+		// c.at() is read here, under the lock, so a lease does not count from before the wait for it.
+		rows, err := tx.Query(ctx, c.q.claimLimited, c.at(), lease, token, queue, kinds, n, skip, limited, most)
 		if err != nil {
 			return err
 		}
@@ -657,7 +658,10 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
 	switch {
 	case werr != nil:
-		log.Error("pg/jobs: what the attempt came to could not be recorded; the job runs again once its lease has run out", "outcome", out.State, "err", werr)
+		if snz != nil {
+			out.Err = fmt.Errorf("pg/jobs: jobs.Snooze(%v) could not be recorded, so the job runs again once its lease has run out: %w", snz.d, werr)
+		}
+		log.Error("pg/jobs: what the attempt came to could not be recorded; the job runs again once its lease has run out", "outcome", out.State, "err", werr, "handler_err", err)
 		out.State = StateRunning
 	case !written:
 		var st string
@@ -671,6 +675,12 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		if ours && out.State == StateCompleted {
 			// The handler completed the job in its own transaction, which committed, and then
 			// returned an error: the job is done, and the error is said here rather than lost.
+			if snz != nil {
+				// A snooze is not a quiet no-op: the handler asked for another run that will not come.
+				out.Err = fmt.Errorf("pg/jobs: the handler completed the job with Job.Complete and then returned jobs.Snooze(%v): a completed job does not run again; return nil after Job.Complete, or call it only in the run that finishes the job", snz.d)
+				log.Warn("pg/jobs: the handler completed the job in its transaction and then returned a snooze, which is not recorded: a completed job does not run again", "err", out.Err)
+				break
+			}
 			log.Warn("pg/jobs: the handler completed the job in its transaction and then returned an error, which is not recorded", "handler_err", err)
 			break
 		}

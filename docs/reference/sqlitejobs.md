@@ -465,7 +465,7 @@ defer tx.Rollback()
 func (j Job[T]) Complete(ctx context.Context, tx sqlite.Tx) error
 ```
 
-Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again, and a rollback leaves it running. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit()`. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded. Begin `tx` as for [`Job.Fence`](#sqlitejobsjobfence).
+Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again, and a rollback leaves it running. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit()`. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded, and a [`Snooze`](#sqlitejobssnooze) returned then does not run the job again. Begin `tx` as for [`Job.Fence`](#sqlitejobsjobfence).
 
 ### `sqlite/jobs.EnqueueOptions`
 
@@ -511,6 +511,8 @@ func Snooze(d time.Duration) error
 ```
 
 Snooze is what a handler returns to run its job again after `d` without counting the attempt. A negative `d` is a failed attempt whose error says `jobs.Snooze(-1s): a snooze is a time to wait; give zero or more`.
+
+A run that completed its job with [`Job.Complete`](#sqlitejobsjobcomplete) and committed does not return `Snooze`. The job stays completed and does not run again. The attempt is logged at Warn, and its [`Outcome.Err`](#sqlitejobsoutcome) says `sqlite/jobs: the handler completed the job with Job.Complete and then returned jobs.Snooze(1m0s): a completed job does not run again; return nil after Job.Complete, or call it only in the run that finishes the job`. `Snoozed` and `Lost` are false. A run whose transaction rolled back snoozes as any other.
 
 ### `sqlite/jobs.Fail`
 
@@ -629,7 +631,7 @@ type Outcome struct {
 }
 ```
 
-Outcome is what an attempt came to. `State` is the state it left the job in (empty when `Lost` and unreadable, `StateRunning` when the record could not be written). `Snoozed` is a snooze that was recorded and `Released` a job put back at shutdown; `Lost` is a job that was no longer this worker's, so nothing was recorded. `Next` is when an available job is due again. When nothing was recorded (`Lost`, a failed write, or a job the handler had completed itself), `Snoozed` and `Released` are false and `Next` is the zero time. `Took` is the handler's real time.
+Outcome is what an attempt came to. `State` is the state it left the job in (empty when `Lost` and unreadable, `StateRunning` when the record could not be written). `Snoozed` is a snooze that was recorded and `Released` a job put back at shutdown; `Lost` is a job that was no longer this worker's, so nothing was recorded. `Next` is when an available job is due again. When nothing was recorded (`Lost`, a failed write, or a job the handler had completed itself), `Snoozed` and `Released` are false and `Next` is the zero time. `Err` is the handler's error, except for a `Snooze` that did not happen: after a committed `Job.Complete` it says so (see [`Snooze`](#sqlitejobssnooze)), and when its write failed it says `sqlite/jobs: jobs.Snooze(1m0s) could not be recorded, so the job runs again once its lease has run out: <the write's error>` and wraps that error. `Took` is the handler's real time.
 
 ### `sqlite/jobs.Count`
 

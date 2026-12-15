@@ -438,22 +438,27 @@ func TestAPutAndAnOpenOfALargeObjectHoldOnlyABuffer(t *testing.T) {
 	var peak uint64
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	// The heap is settled and base read before the poller starts, or peak holds what earlier tests
+	// left uncollected. Twice: a finalizer run by the first collection frees at the second.
+	runtime.GC()
+	runtime.GC()
+	var base runtime.MemStats
+	runtime.ReadMemStats(&base)
 	go func() {
 		defer close(done)
 		var m runtime.MemStats
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-stop:
 				return
-			case <-time.After(5 * time.Millisecond):
+			case <-ticker.C:
 				runtime.ReadMemStats(&m)
 				peak = max(peak, m.HeapAlloc)
 			}
 		}
 	}()
-	runtime.GC()
-	var base runtime.MemStats
-	runtime.ReadMemStats(&base)
 	if _, err := l.Put(ctx, "big.bin", io.LimitReader(patternReader{}, size), storage.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}

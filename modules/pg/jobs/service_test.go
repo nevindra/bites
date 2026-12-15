@@ -799,3 +799,71 @@ func TestAnOutcomeDoesNotSayAJobWasSnoozedOrPutBackWhenThatWasNotRecorded(t *tes
 		})
 	}
 }
+
+// ADR 0095: Job.Complete and then a Snooze is a mistake, not a quiet no-op: the job stays
+// completed, and the Outcome's error and a Warn say what to write instead.
+func TestASnoozeReturnedAfterJobCompleteLeavesTheJobCompletedAndIsAnErrorSayingWhatToWrite(t *testing.T) {
+	t.Parallel()
+	for name, atShutdown := range map[string]bool{"while the queue runs": false, "as the queue stops": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			w := newWorld(t)
+			var seen outcomes
+			c := w.client(jobs.Options{Observers: []jobs.Observer{&seen}})
+			workCtx, stop := context.WithCancel(ctx)
+			defer stop()
+			k := c.Kind("send", func(_ context.Context, job jobs.Job[mail]) error {
+				tx, err := w.pool.Begin(ctx)
+				if err != nil {
+					return err
+				}
+				if err := job.Complete(ctx, tx); err != nil {
+					return err
+				}
+				if err := tx.Commit(ctx); err != nil {
+					return err
+				}
+				if atShutdown {
+					stop()
+				}
+				return jobs.Snooze(time.Minute)
+			})
+			e := enqueue(t, k, w.pool, mail{})
+			c.Work(workCtx) // its error is that of the stop
+			out := seen.last
+			want := "pg/jobs: the handler completed the job with Job.Complete and then returned jobs.Snooze(1m0s): a completed job does not run again; return nil after Job.Complete, or call it only in the run that finishes the job"
+			if out.Err == nil || out.Err.Error() != want {
+				t.Fatalf("the Outcome's error is %v, want %q", out.Err, want)
+			}
+			if out.State != jobs.StateCompleted || out.Lost || out.Snoozed || out.Released || !out.Next.IsZero() {
+				t.Fatalf("outcome %+v, want completed and nothing lost, snoozed, released or due", out)
+			}
+			if r := get(t, c, e.ID); r.State != jobs.StateCompleted || r.Attempt != 1 || r.LastError != "" {
+				t.Fatalf("the job is %s, attempt %d, last error %q; want completed, attempt 1", r.State, r.Attempt, r.LastError)
+			}
+			if logs := w.logs.String(); !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "then returned a snooze, which is not recorded") {
+				t.Fatalf("no Warn of the snooze:\n%s", logs)
+			}
+		})
+	}
+}
+
+func TestASnoozeThatCannotBeWrittenIsAnErrorSayingTheJobRunsAgainAfterItsLease(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newWorld(t)
+	var seen outcomes
+	c := w.client(jobs.Options{Observers: []jobs.Observer{&seen}})
+	k := c.Kind("send", func(context.Context, jobs.Job[mail]) error {
+		if _, err := w.pool.Exec(context.Background(), `ALTER TABLE "`+w.table+`" RENAME TO "`+w.table+`_gone"`); err != nil {
+			return err
+		}
+		return jobs.Snooze(time.Minute)
+	})
+	enqueue(t, k, w.pool, mail{})
+	c.Work(ctx) // its error is that of the table that was taken away
+	want := "pg/jobs: jobs.Snooze(1m0s) could not be recorded, so the job runs again once its lease has run out: "
+	if out := seen.last; out.Err == nil || !strings.HasPrefix(out.Err.Error(), want) || errors.Unwrap(out.Err) == nil || out.Snoozed || out.State != jobs.StateRunning {
+		t.Fatalf("outcome %+v, want a running job and an error that starts %q and wraps the write's", out, want)
+	}
+}

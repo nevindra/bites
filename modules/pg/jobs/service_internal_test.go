@@ -3,7 +3,9 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"os"
 	"testing"
 	"time"
 	"uuid"
@@ -11,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/pgtest"
 )
 
 // lostBeatDB is a database whose heartbeat fails after during has run: a statement that hung and
@@ -40,5 +43,62 @@ func TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited(t *t
 	}
 	if holds.Err() != nil {
 		t.Fatalf("the job whose lease still holds was cancelled: %v", context.Cause(holds))
+	}
+}
+
+// ADR 0095 and issue #50: a claim of a limited queue waits for the queue's lock before it reads the
+// Queue's clock, so its lease does not count from before the wait.
+func TestAClaimThatWaitedForTheLimitsLockLeasesFromTheTimeItGotIt(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.Open(t)
+	clk := bitetest.NewClock()
+	c := NewWith(pool, Options{Table: fmt.Sprintf("t_jobs_lockclock_%d", os.Getpid()), Clock: clk, Lease: 2 * time.Second, Log: slog.New(slog.DiscardHandler)})
+	pgtest.Migrate(t, pool, c.Migrations())
+	k := c.Kind("send", func(context.Context, Job[struct{}]) error { return nil }, KindOptions{MaxRunningPerKey: 1})
+	if _, err := k.Enqueue(ctx, pool, struct{}{}, EnqueueOptions{LimitKey: "u1"}); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(ctx)
+	var pid int
+	if err := holder.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+DefaultQueue); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan []Record, 1)
+	go func() {
+		recs, _, err := c.claim(ctx, DefaultQueue, 1, []string{"send"}, nil)
+		if err != nil {
+			t.Error(err)
+		}
+		got <- recs
+	}()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var waiting int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the claim never waited for the lock")
+		}
+	}
+	clk.Advance(time.Hour) // longer than the lease
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recs := <-got
+	if len(recs) != 1 {
+		t.Fatalf("the claim took %d jobs, want 1", len(recs))
+	}
+	if want := clk.Now().Add(2 * time.Second); recs[0].LeaseUntil.Sub(want).Abs() > time.Millisecond || recs[0].AttemptedAt.Sub(clk.Now()).Abs() > time.Millisecond {
+		t.Fatalf("the claim is at %v with a lease until %v, want %v and %v: both count from when the claim got the lock", recs[0].AttemptedAt, recs[0].LeaseUntil, clk.Now(), want)
 	}
 }

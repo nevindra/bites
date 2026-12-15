@@ -85,7 +85,9 @@ type Outcome struct {
 	// could not be written. It is empty when the job was no longer this worker's (Lost) and could
 	// not be read.
 	State State
-	// Err is what the handler returned, a panic as an error, or nil when it completed.
+	// Err is what the handler returned, a panic as an error, or nil when it completed. Two returns of
+	// Snooze are replaced by an error saying what happened: one after a committed Job.Complete,
+	// which does not run the job again, and one whose write failed (it wraps the write's error).
 	Err error
 	// Panicked is true when the handler panicked.
 	Panicked bool

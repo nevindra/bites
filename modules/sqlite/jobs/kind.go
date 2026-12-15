@@ -94,8 +94,8 @@ func (j Job[T]) Fence(ctx context.Context, tx sqlite.Tx) error {
 // Call it last, just before the commit (the return of sqlite.WithTx's function): tx holds the database's one write lock, and every other
 // write (the heartbeat that extends the lease of every running job, the other jobs' own writes)
 // waits for it. After a commit the handler returns nil; an error it returns then is logged and not
-// recorded, since the job has completed. A job completed this way is counted, observed and pruned
-// as any completed job.
+// recorded, since the job has completed, and a Snooze returned then does not run it again. A job
+// completed this way is counted, observed and pruned as any completed job.
 //
 // tx is a sqlite.Tx, so a pool given by mistake does not compile:
 //
@@ -480,6 +480,10 @@ func DefaultBackoff(attempt int) time.Duration {
 // job is available again at d from now on the Queue's clock, with the attempt it had. Use it for
 // a job that waits for something (a file still being uploaded, a rate limit of another service). A
 // negative d is a failed attempt naming the mistake.
+//
+// A run that completed its job with Job.Complete and committed does not return Snooze: the job
+// stays completed and does not run again, and the attempt ends with an error saying so, logged at
+// Warn and given to the Observers. Return nil after Job.Complete.
 func Snooze(d time.Duration) error { return &snoozeError{d: d} }
 
 // Fail is what a handler returns when its job can never succeed (the thing it works on was

@@ -422,7 +422,7 @@ Fence makes `tx`'s writes count only while this attempt still holds the job: it 
 func (j Job[T]) Complete(ctx context.Context, tx pg.Tx) error
 ```
 
-Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`: its `UPDATE` holds the row, and the heartbeat, one statement for every job of the instance, waits for it, so while `tx` stays open after Complete no job of the instance has its lease extended. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded. `tx` is a [`pg.Tx`](./pg.md#pgtx), so a pool given by mistake does not compile: give the `tx` of [`pg.WithTx`](./pg.md#pgwithtx), or one you began with `Pool.Begin`. Inside `WithTx`, call it last and return its error.
+Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`: its `UPDATE` holds the row, and the heartbeat, one statement for every job of the instance, waits for it, so while `tx` stays open after Complete no job of the instance has its lease extended. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded, and a [`Snooze`](#pgjobssnooze) returned then does not run the job again. `tx` is a [`pg.Tx`](./pg.md#pgtx), so a pool given by mistake does not compile: give the `tx` of [`pg.WithTx`](./pg.md#pgwithtx), or one you began with `Pool.Begin`. Inside `WithTx`, call it last and return its error.
 
 ### `pg/jobs.EnqueueOptions`
 
@@ -471,6 +471,8 @@ func Snooze(d time.Duration) error
 ```
 
 Snooze is what a handler returns to run its job again after `d` without counting the attempt. A negative `d` is a failed attempt whose error says `jobs.Snooze(-1s): a snooze is a time to wait; give zero or more`.
+
+A run that completed its job with [`Job.Complete`](#pgjobsjobcomplete) and committed does not return `Snooze`. The job stays completed and does not run again. The attempt is logged at Warn, and its [`Outcome.Err`](#pgjobsoutcome) says `pg/jobs: the handler completed the job with Job.Complete and then returned jobs.Snooze(1m0s): a completed job does not run again; return nil after Job.Complete, or call it only in the run that finishes the job`. `Snoozed` and `Lost` are false. A run whose transaction rolled back snoozes as any other.
 
 ### `pg/jobs.Fail`
 
@@ -589,7 +591,7 @@ type Outcome struct {
 }
 ```
 
-Outcome is what an attempt came to. `State` is the state it left the job in (empty when `Lost` and unreadable, `StateRunning` when the record could not be written). `Snoozed` is a snooze that was recorded and `Released` a job put back at shutdown; `Lost` is a job that was no longer this worker's, so nothing was recorded. `Next` is when an available job is due again. When nothing was recorded (`Lost`, a failed write, or a job the handler had completed itself), `Snoozed` and `Released` are false and `Next` is the zero time. `Took` is the handler's real time.
+Outcome is what an attempt came to. `State` is the state it left the job in (empty when `Lost` and unreadable, `StateRunning` when the record could not be written). `Snoozed` is a snooze that was recorded and `Released` a job put back at shutdown; `Lost` is a job that was no longer this worker's, so nothing was recorded. `Next` is when an available job is due again. When nothing was recorded (`Lost`, a failed write, or a job the handler had completed itself), `Snoozed` and `Released` are false and `Next` is the zero time. `Err` is the handler's error, except for a `Snooze` that did not happen: after a committed `Job.Complete` it says so (see [`Snooze`](#pgjobssnooze)), and when its write failed it says `pg/jobs: jobs.Snooze(1m0s) could not be recorded, so the job runs again once its lease has run out: <the write's error>` and wraps that error. `Took` is the handler's real time.
 
 ### `pg/jobs.Count`
 

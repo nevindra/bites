@@ -282,7 +282,12 @@ func (j *jobsObserver) End(ctx context.Context, rec jobs.Record, out jobs.Outcom
 		attrs = append(attrs, attribute.Bool(keyJobSnoozed, true))
 	case out.Err != nil:
 		attrs = append(attrs, attribute.String(keyErrorType, errorType(out.Err)))
-		span.SetStatus(codes.Error, "the attempt failed: its error is the job's LastError (pg/jobs Queue.Get "+rec.ID.String()+"), kept off the span since it can quote a row's values")
+		where := "its error is the job's LastError (pg/jobs Queue.Get " + rec.ID.String() + ")"
+		if out.State == jobs.StateCompleted || out.State == jobs.StateRunning {
+			// Completed by the handler's own transaction, or the write failed: the row holds no error.
+			where = "its error is not on the job's row: see pg/jobs's log line for job " + rec.ID.String()
+		}
+		span.SetStatus(codes.Error, "the attempt failed: "+where+", kept off the span since it can quote a row's values")
 	}
 	span.SetAttributes(attrs...)
 	span.End()

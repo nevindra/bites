@@ -4,6 +4,8 @@
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
+Read again for the change of 2026-12-15 (issue #50). `Queue.record` runs its statement in a `sqlite.WithTx` and reads the clock once it holds the write lock, so `finished_at` and the back-off's `run_at` count from after the wait, where they counted from before it; neither is a lease, and the model has no run time. The write is still one statement under the lock, so `RecordDone`, `RecordError` and `RecordSnooze` are still one step each. It also replaces `Outcome.Err` for a `Snooze` after a committed `Job.Complete` and for a snooze whose write failed, which the model does not read. So the model is unchanged; `TestAnAttemptRecordedAfterAWaitForTheWriteLockIsTimedFromWhenItGotIt` in `modules/sqlite/jobs/service_internal_test.go` holds the times.
+
 Read again for the working-tree change of 2026-12-13 (issue #40). `Queue.claim` reads the clock for the lease inside its transaction, and `runner.beat` runs `qHeartbeat` in a `sqlite.WithTx` and reads it there, where both read it before they waited for the write lock, which shortened the lease by the wait (up to the busy timeout, so a claim could commit a lease already run out). `runner.beat`, when it fails, judges each lease on the clock read after the failure. The model gained the plants `ClaimReadsClockUnderLock`, `BeatReadsClockUnderLock` and `BeatReadsClockAfter`, the actions `BeatSend` and `BeatFail`, and the properties `AWrittenLeaseHolds` and `AFailedBeatCancelsALapsedRun`. In the same change `Queue.record` clears `Outcome.Snoozed`, `Released` and `Next` and empties `State` when it recorded nothing, which the model does not read.
 
 Read again for the working-tree change of 2026-12-13 that types the handler's transaction: `Job.Fence` and `Job.Complete` take a `sqlite.Tx` where they took a `*sql.Tx`, and every `*sql.Tx` is one. The statements they run and the claim they check did not change, so the model is unchanged.
@@ -24,7 +26,7 @@ Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.
 - **Rescue** (`Queue.rescue`): `qExpired` reads whether a lease ran out, then `qRescue` makes each such running job available, or failed on its last attempt. It waits for the lock; it does not pass over a held row as pg/jobs' `SKIP LOCKED` does.
 - **Fence** (`Job.Fence`): `qFence`, a write that changes nothing, `WHERE id AND claim AND state = 'running'`, in the handler's transaction; no row is `ErrLost`, and the transaction stays open, holding the lock, until the handler rolls it back.
 - **Complete** (`Job.Complete`): `qCompleteIn` sets `completed` under the same condition and keeps the claim, so `qComplete` of the record still matches it.
-- **Record** (`Queue.record`): `qComplete` (`WHERE id AND claim`), `qRetry`, `qFail`, `qRelease` (`WHERE id AND claim AND state = 'running'`), each retried while it waits for the lock.
+- **Record** (`Queue.record`): `qComplete` (`WHERE id AND claim`), `qRetry`, `qFail`, `qRelease` (`WHERE id AND claim AND state = 'running'`), each in a `sqlite.WithTx` that reads the clock once it holds the write lock, retried while it waits for it.
 - **Cancel** (`Queue.Cancel`): `qCancel`, `WHERE id AND state IN ('available', 'running')`, a write, so it waits for a handler's transaction.
 
 ## What it models

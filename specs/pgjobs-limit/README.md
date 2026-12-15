@@ -4,6 +4,8 @@
 
 Last verified against the code: 8b62d2a (2026-12-06)
 
+Read again for the change of 2026-12-15 (issue #50): `Queue.claim` reads `Options.Clock` for a limited claim after `claimLock`, in the same transaction, where it read it before. The lock, the statements, their order and what they count did not change, so the model is unchanged.
+
 Read again for the working-tree change of 2026-12-13 (issue #40): `runner.claimAll` claims again, at once, after a claim that came short and took a job with a limit key, since one key can fill the prefix a claim ranks and hide other keys' jobs. It is one more `Queue.claim`, the same transaction, and the model's claimers claim at any step, so the model is unchanged.
 
 Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` and makes `Pause` replace a reason. `buildQueries` gained `pauseOf` and `makeQueue`, and `pause`, `pauses` and `counts` changed; `claimLock`, `claimLimited` and the claim did not change, so the model is unchanged.

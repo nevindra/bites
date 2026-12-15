@@ -584,7 +584,6 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	claim := own.claim
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(stopping), writeWait)
 	defer cancel()
-	now := c.now()
 	out := Outcome{Err: err}
 	var snz *snoozeError
 	var fl *failError
@@ -593,31 +592,49 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		err = fmt.Errorf("sqlite/jobs.Snooze(%v): a snooze is a time to wait; give zero or more", snz.d)
 		out.Err, snz = err, nil
 	}
-	var write func() (int64, error)
+	// write ends the attempt on tx at the time ended. Every time it writes comes from ended, which
+	// is read once the write lock is held, not before the wait for it. What calls the handler's
+	// code (the error's text, the Backoff) is computed here, outside the lock.
+	var write func(tx sqlite.Tx, ended time.Time) (int64, error)
 	switch {
 	case err == nil:
 		out.State = StateCompleted
-		write = func() (int64, error) { return st.qComplete.Exec(ctx, c.db, rec.ID, claim, now) }
+		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
+			return st.qComplete.Exec(ctx, tx, rec.ID, claim, ended)
+		}
 	case stopping.Err() != nil && !failed:
-		out.State, out.Released, out.Next = StateAvailable, true, now
-		write = func() (int64, error) { return st.qRelease.Exec(ctx, c.db, rec.ID, claim, now) }
+		out.State, out.Released = StateAvailable, true
+		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
+			out.Next = ended
+			return st.qRelease.Exec(ctx, tx, rec.ID, claim, out.Next)
+		}
 	case snz != nil:
-		out.State, out.Snoozed, out.Next = StateAvailable, true, now.Add(snz.d)
-		write = func() (int64, error) { return st.qRelease.Exec(ctx, c.db, rec.ID, claim, out.Next) }
+		out.State, out.Snoozed = StateAvailable, true
+		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
+			out.Next = ended.Add(snz.d)
+			return st.qRelease.Exec(ctx, tx, rec.ID, claim, out.Next)
+		}
 	case failed || rec.Attempt >= rec.MaxAttempts:
 		out.State = StateFailed
 		msg := clean(err.Error())
-		write = func() (int64, error) { return st.qFail.Exec(ctx, c.db, rec.ID, claim, now, msg) }
+		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
+			return st.qFail.Exec(ctx, tx, rec.ID, claim, ended, msg)
+		}
 	default:
-		out.State, out.Next = StateAvailable, now.Add(max(k.backoff(rec.Attempt), 0))
-		msg := clean(err.Error())
-		write = func() (int64, error) { return st.qRetry.Exec(ctx, c.db, rec.ID, claim, out.Next, msg) }
+		out.State = StateAvailable
+		msg, wait := clean(err.Error()), max(k.backoff(rec.Attempt), 0)
+		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
+			out.Next = ended.Add(wait)
+			return st.qRetry.Exec(ctx, tx, rec.ID, claim, out.Next, msg)
+		}
 	}
 	var n int64
 	werr := busy(ctx, func() error {
-		var err error
-		n, err = write()
-		return err
+		return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			var err error
+			n, err = write(tx, c.now())
+			return err
+		})
 	})
 	if werr != nil || n == 0 {
 		// Nothing was recorded, so the Outcome does not say the job was snoozed, put back or due.
@@ -626,7 +643,10 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
 	switch {
 	case werr != nil:
-		log.Error("sqlite/jobs: what the attempt came to could not be recorded; the job runs again once its lease has run out", "outcome", out.State, "err", werr)
+		if snz != nil {
+			out.Err = fmt.Errorf("sqlite/jobs: jobs.Snooze(%v) could not be recorded, so the job runs again once its lease has run out: %w", snz.d, werr)
+		}
+		log.Error("sqlite/jobs: what the attempt came to could not be recorded; the job runs again once its lease has run out", "outcome", out.State, "err", werr, "handler_err", err)
 		out.State = StateRunning
 	case n == 0:
 		so, serr := st.qStateOwn.One(ctx, c.db, rec.ID, claim)
@@ -639,6 +659,12 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		if serr == nil && so.Ours && out.State == StateCompleted {
 			// The handler completed the job in its own transaction, which committed, and then
 			// returned an error: the job is done, and the error is said here rather than lost.
+			if snz != nil {
+				// A snooze is not a quiet no-op: the handler asked for another run that will not come.
+				out.Err = fmt.Errorf("sqlite/jobs: the handler completed the job with Job.Complete and then returned jobs.Snooze(%v): a completed job does not run again; return nil after Job.Complete, or call it only in the run that finishes the job", snz.d)
+				log.Warn("sqlite/jobs: the handler completed the job in its transaction and then returned a snooze, which is not recorded: a completed job does not run again", "err", out.Err)
+				break
+			}
 			log.Warn("sqlite/jobs: the handler completed the job in its transaction and then returned an error, which is not recorded", "handler_err", err)
 			break
 		}

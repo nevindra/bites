@@ -98,6 +98,8 @@ func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWritt
 			`job.Cron("report"): spec "CRON_TZ=UTC */0 * * * *" is not a schedule: minute "*/0": the step: a step of 0 does nothing: give 1 or more`, false},
 		{"a Cron with a step larger than its field is refused", func(*bites.App) { here(); job.Cron("report", "CRON_TZ=UTC */90 * * * *", svcNoop) },
 			`job.Cron("report"): spec "CRON_TZ=UTC */90 * * * *" is not a schedule: minute "*/90": the step: 90 is larger than the field 0-59, so it would name only the first value: give 60 or less, or list the values; a longer interval is job.Every`, false},
+		{"a Cron with a month name as a step is refused saying a step is a number", func(*bites.App) { here(); job.Cron("report", "CRON_TZ=UTC 0 9 1 */feb *", svcNoop) },
+			`job.Cron("report"): spec "CRON_TZ=UTC 0 9 1 */feb *" is not a schedule: month "*/feb": the step: "feb" is not a number: a step is a count, not a name: write a number from 1 to 12 after the slash, such as */2`, false},
 		{"a Cron with a step on a single number is refused with the range to write", func(*bites.App) { here(); job.Cron("report", "CRON_TZ=UTC 5/15 * * * *", svcNoop) },
 			`job.Cron("report"): spec "CRON_TZ=UTC 5/15 * * * *" is not a schedule: minute "5/15": a step needs a range or *: write 5-59/15`, false},
 		{"a Cron with a range that runs backwards is refused", func(*bites.App) { here(); job.Cron("report", "CRON_TZ=UTC 0 22-2 * * *", svcNoop) },

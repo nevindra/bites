@@ -221,6 +221,8 @@ enroll := queue.Kind("enroll", func(ctx context.Context, job jobs.Job[Enroll]) e
 })
 ```
 
+Return nil after a committed `Complete`. A `Snooze` then does not run the job again: it is logged at Warn as an error.
+
 A handler whose job must go on after its write (a snooze, a call made after) fences the write with `Job.Fence` instead. The transaction's writes commit only while this run holds the job, because the fence keeps the job from being taken back until the transaction ends. Without one, a run whose lease ran out while it was slow can write after the run that replaced it.
 
 ## Jobs of one key, one at a time
