@@ -288,7 +288,13 @@ func TestAHandlerThatReturnsTheOpenErrorAnswers403ForABadValueAnd410ForAnExpired
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/invite?token=" + good}); r.Status != 200 {
 		t.Fatalf("good: %d %s", r.Status, r.Body)
 	}
-	r := srv.Do(bitetest.Request{Method: "GET", Target: "/invite?token=" + good[:len(good)-2] + "AA"})
+	// The first character is changed to one it is not: a fixed replacement is, now and then, what the
+	// random token already holds there.
+	first := "A"
+	if good[0] == 'A' {
+		first = "B"
+	}
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/invite?token=" + first + good[1:]})
 	body := string(r.Body)
 	if r.Status != 403 || strings.Contains(body, "invite") || strings.Contains(body, "does not have") {
 		t.Fatalf("bad: %d %s", r.Status, body)

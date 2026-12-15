@@ -989,6 +989,20 @@ func TestTheAllocationsOfAPublishAndOfADeliveredMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	// The messages published above may still be on their way back, and one that arrived after the
+	// subscribers below were added would be counted as theirs. Messages arrive in order, so the last
+	// one's arrival says the rest are gone.
+	drained := make(chan struct{})
+	stop := b.Subscribe("drained", realtime.Subscriber{Deliver: func([]byte) { close(drained) }})
+	if err := b.Publish(ctx, "drained", payload); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-drained:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the messages published so far")
+	}
+	stop()
 
 	o, _ := redis.ParseURL(redisURL(t))
 	raw, err := net.Dial("tcp", o.Addr)

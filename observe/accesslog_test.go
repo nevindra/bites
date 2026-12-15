@@ -440,11 +440,14 @@ func TestASkippedRouteIsNotLoggedWhenItSucceedsOrTheClientErredAndIsLoggedWhenIt
 	conn := srv.Conn("203.0.113.9:4000") // the cut stream is no response to read
 	conn.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 	io.ReadAll(conn)
+	// The records may arrive in any order (a record is written after the client has its answer), so
+	// they are compared as a set.
 	var got []string
 	for _, m := range waitRecords(t, srv, lb, 5) {
 		got = append(got, fmt.Sprint(m["path"], " ", m["status"]))
 	}
-	if want := "/fail 500, /boom 500, /kept 200, /nope 404, /s 200"; strings.Join(got, ", ") != want {
+	slices.Sort(got)
+	if want := "/boom 500, /fail 500, /kept 200, /nope 404, /s 200"; strings.Join(got, ", ") != want {
 		t.Fatalf("logged %v, want %s", got, want)
 	}
 }
