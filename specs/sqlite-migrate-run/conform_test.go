@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -489,9 +490,19 @@ func (r *rig) step(action string, i int) {
 		}
 		r.conv.Close()
 		r.conv, r.convBy = nil, -1
-		// The pool's open sets journal_mode WAL; an open waiting on the lock may have done it first.
-		if _, err := p.pool.ExecContext(r.ctx, `SELECT 1`); err != nil {
-			r.t.Fatalf("%s: opening the file: %v", p.name, err)
+		// The pool's open sets journal_mode WAL; an open waiting on the lock may have done it first
+		// and race this open on SQLite's SHARED->EXCLUSIVE upgrade for PRAGMA journal_mode=WAL,
+		// which returns SQLITE_BUSY immediately without waiting for busy_timeout.
+		deadline := time.Now().Add(patience)
+		for {
+			_, err := p.pool.ExecContext(r.ctx, `SELECT 1`)
+			if err == nil {
+				break
+			}
+			if !strings.Contains(err.Error(), "SQLITE_BUSY") || time.Now().After(deadline) {
+				r.t.Fatalf("%s: opening the file: %v", p.name, err)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 		if !r.wal() {
 			r.t.Fatal("the pool's open did not turn the file to WAL")
