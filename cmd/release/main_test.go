@@ -163,3 +163,40 @@ func TestAVersionThatIsNotMajorMinorPatchIsRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestPinWritesTheVersionIntoAnExampleAndKeepsItsReplacesAndAnExampleIsNeverTagged(t *testing.T) {
+	root := fixture(t, "v1.0.0")
+	gm := filepath.Join(root, "examples", "shop", "go.mod")
+	if err := os.MkdirAll(filepath.Dir(gm), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := "module example.com/r/examples/shop\n\ngo 1.27\n\nrequire (\n\texample.com/other v1.2.3\n\texample.com/r v0.0.0\n\texample.com/r/modules/a v0.0.0\n)\n\nreplace (\n\texample.com/r => ../..\n\texample.com/r/modules/a => ../../modules/a\n)\n"
+	if err := os.WriteFile(gm, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commitAll(t, root, "example", false)
+
+	err := run(root, "v1.0.0", false, true, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "examples/shop requires example.com/r at v0.0.0, not v1.0.0") {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "replaces") {
+		t.Fatalf("an example's replace lines are refused: %v", err)
+	}
+	if err := run(root, "v1.0.0", true, false, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(gm)
+	for _, want := range []string{"example.com/other v1.2.3", "example.com/r v1.0.0", "example.com/r/modules/a v1.0.0", "example.com/r => ../..", "example.com/r/modules/a => ../../modules/a"} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("go.mod has no %q:\n%s", want, b)
+		}
+	}
+	commitAll(t, root, "pin", false)
+	if err := run(root, "v1.0.0", false, true, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tags(t, root); got != "modules/a/v1.0.0\nmodules/b/v1.0.0\nv1.0.0" {
+		t.Fatalf("tags: %q", got)
+	}
+}

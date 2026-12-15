@@ -53,7 +53,7 @@ A release is one version for the core and every module, on one commit. State the
    go run ./cmd/release v0.1.0
    ```
 
-2. Write the version into every module's requires and drop any `replace` of a module of the repository. Read the diff and commit it. The version does not exist yet, which `go.mod` allows:
+2. Write the version into the requires of every module and every example. A module loses any `replace` of a module of the repository; an example keeps its own. Read the diff and commit it. The version does not exist yet, which `go.mod` allows:
 
    ```text
    go run ./cmd/release -pin v0.1.0
@@ -74,7 +74,7 @@ The command refuses:
 - a working tree with uncommitted changes;
 - a version for which any of the tags exists;
 - a version not written `vMAJOR.MINOR.PATCH`;
-- a module whose go.mod requires the core or a module beside it at another version;
+- a module or an example whose go.mod requires the core or a module of the repository at another version;
 - a module that still replaces one of them.
 
 A tag is permanent once the Go module proxy has fetched it, so there is no command to move or delete one.

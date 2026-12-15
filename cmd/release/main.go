@@ -10,7 +10,8 @@
 // changes, a version that is not vMAJOR.MINOR.PATCH (a prerelease suffix is allowed), a version
 // for which any of the tags already exists, and a module whose go.mod does not require the
 // core and the modules beside it at exactly that version or still replaces one of them: -pin
-// writes those lines, and the change is committed by hand before -create. -pin changes go.mod
+// writes those lines, and the change is committed by hand before -create. A module under examples/
+// is pinned and checked the same way, is never tagged and keeps its replace lines. -pin changes go.mod
 // files and nothing else; -create changes the tags and nothing else; neither commits or pushes.
 // -create states the version and the commit before it tags and prints the push command after.
 package main
@@ -65,7 +66,7 @@ func run(root, version string, pin, create bool, out io.Writer) error {
 	if !versionRE.MatchString(version) {
 		return fmt.Errorf("%q is not a version: write it as vMAJOR.MINOR.PATCH, v0.1.0 for example", version)
 	}
-	mods, err := discover(root)
+	mods, examples, err := discover(root)
 	if err != nil {
 		return err
 	}
@@ -74,13 +75,13 @@ func run(root, version string, pin, create bool, out io.Writer) error {
 		return err
 	}
 	if pin {
-		return writePins(root, order, version, out)
+		return writePins(root, append(order, examples...), version, out)
 	}
 	var problems []error
 	for _, check := range []func() error{
 		func() error { return cleanTree(root) },
 		func() error { return freeTags(root, order, version) },
-		func() error { return checkPins(order, version) },
+		func() error { return checkPins(append(order, examples...), version) },
 	} {
 		if err := check(); err != nil {
 			problems = append(problems, err)
@@ -121,51 +122,64 @@ func run(root, version string, pin, create bool, out io.Writer) error {
 	return nil
 }
 
-// discover reads the core's go.mod and that of every folder under modules/.
-func discover(root string) ([]*module, error) {
+// discover reads the core's go.mod, that of every folder under modules/, and that of every folder
+// under examples/. An example is returned apart: it is built against the modules beside it, so its
+// requires follow the release, and it is never tagged.
+func discover(root string) (mods, examples []*module, err error) {
 	core, err := readModule(root, ".")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	core.Tag = ""
-	dirs, err := filepath.Glob(filepath.Join(root, "modules", "*", "go.mod"))
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(dirs)
-	mods := []*module{core}
-	for _, gm := range dirs {
-		rel, _ := filepath.Rel(root, filepath.Dir(gm))
-		m, err := readModule(root, filepath.ToSlash(rel))
+	mods = []*module{core}
+	for _, folder := range []string{"modules", "examples"} {
+		files, err := filepath.Glob(filepath.Join(root, folder, "*", "go.mod"))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		m.Tag = filepath.ToSlash(rel) + "/"
-		mods = append(mods, m)
+		sort.Strings(files)
+		for _, gm := range files {
+			rel, _ := filepath.Rel(root, filepath.Dir(gm))
+			m, err := readModule(root, filepath.ToSlash(rel))
+			if err != nil {
+				return nil, nil, err
+			}
+			if folder == "examples" {
+				examples = append(examples, m)
+				continue
+			}
+			m.Tag = filepath.ToSlash(rel) + "/"
+			mods = append(mods, m)
+		}
 	}
-	repo := core.Path
 	for _, m := range mods {
-		var deps, rep []string
-		for p := range m.Pinned {
-			if p == repo || strings.HasPrefix(p, repo+"/") {
-				deps = append(deps, p)
-			}
-		}
-		for _, p := range m.Replaced {
-			if p == repo || strings.HasPrefix(p, repo+"/") {
-				rep = append(rep, p)
-			}
-		}
-		sort.Strings(deps)
-		sort.Strings(rep)
-		m.Deps, m.Replaced = deps, rep
-		for p := range m.Pinned {
-			if !contains(deps, p) {
-				delete(m.Pinned, p)
-			}
+		m.keepOnly(core.Path)
+	}
+	for _, m := range examples {
+		m.keepOnly(core.Path)
+		m.Replaced = nil // an example builds against the checkout, so its replace lines stay
+	}
+	return mods, examples, nil
+}
+
+// keepOnly drops from m the requires and replaces of modules outside the repository repo.
+func (m *module) keepOnly(repo string) {
+	inRepo := func(p string) bool { return p == repo || strings.HasPrefix(p, repo+"/") }
+	var deps, rep []string
+	for p := range m.Pinned {
+		if inRepo(p) {
+			deps = append(deps, p)
+		} else {
+			delete(m.Pinned, p)
 		}
 	}
-	return mods, nil
+	for _, p := range m.Replaced {
+		if inRepo(p) {
+			rep = append(rep, p)
+		}
+	}
+	sort.Strings(deps)
+	sort.Strings(rep)
+	m.Deps, m.Replaced = deps, rep
 }
 
 func readModule(root, dir string) (*module, error) {
@@ -318,13 +332,4 @@ func git(root string, args ...string) (string, error) {
 		return string(b), fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(b)))
 	}
 	return string(b), nil
-}
-
-func contains(s []string, v string) bool {
-	for _, x := range s {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }
