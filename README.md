@@ -1,8 +1,5 @@
 <div align="center">
-<picture>
-<source media="(prefers-color-scheme: dark)" srcset="docs/assets/bites-logo-dark.svg">
-<img alt="bites" src="docs/assets/bites-logo-light.svg" width="310">
-</picture>
+<img alt="bites" src="docs/assets/bites-logo.svg" width="400">
 <p><strong>Go APIs your coding agent gets right on the first try.</strong></p>
 <p>
 <a href="https://github.com/nevindra/bites/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nevindra/bites/actions/workflows/ci.yml/badge.svg"></a>
