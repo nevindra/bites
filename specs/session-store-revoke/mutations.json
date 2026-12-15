@@ -54,5 +54,66 @@
         "replace": "`INSERT INTO ` + t + ` (id_hash, data, expires) SELECT $1::bytea, ''::bytea, $3::timestamptz WHERE $2::timestamptz IS NOT NULL ON CONFLICT (id_hash) DO UPDATE SET expires = EXCLUDED.expires`"
       }
     ]
+  },
+  {
+    "plant": "RenewLocks",
+    "test": {
+      "dir": "modules/redis/session",
+      "run": "TestARenewBetweenARevokesReadAndItsDeletesIsRefused"
+    },
+    "edits": [
+      {
+        "file": "modules/redis/session/session.go",
+        "find": "if oo ~= '' and (tonumber(old[3]) or 0) < (tonumber(redis.call('GET', KEYS[5])) or 0) then",
+        "replace": "if false then"
+      }
+    ]
+  },
+  {
+    "plant": "RevokeLocks",
+    "test": {
+      "dir": "modules/redis/session",
+      "run": "TestARenewBetweenARevokesReadAndItsDeletesIsRefused"
+    },
+    "edits": [
+      {
+        "file": "modules/redis/session/session.go",
+        "find": "local gen = redis.call('INCR', KEYS[2])",
+        "replace": "local gen = 0"
+      }
+    ]
+  },
+  {
+    "plant": "RenewChecksOld",
+    "test": {
+      "dir": "specs/session-store-revoke",
+      "run": "TestTheStoreFollowsTheModelInSeededOrders/redis"
+    },
+    "edits": [
+      {
+        "file": "modules/redis/session/session.go",
+        "find": "if not old[1] then\n\treturn 0\nend",
+        "replace": "if not old[1] then\n\told = {'9000000000000000', ARGV[7], '999999'}\nend"
+      }
+    ]
+  },
+  {
+    "plant": "TouchOnlyUpdates",
+    "test": {
+      "dir": "specs/session-store-revoke",
+      "run": "TestATouchAfterARevocationBringsNothingBack/redis"
+    },
+    "edits": [
+      {
+        "file": "modules/redis/session/session.go",
+        "find": "\t\tif !found {\n\t\t\treturn false, nil\n\t\t}\n\t\tset, gen := s.ownerKeys(oh, key)",
+        "replace": "\t\t_ = found\n\t\tset, gen := s.ownerKeys(oh, key)"
+      },
+      {
+        "file": "modules/redis/session/session.go",
+        "find": "if not cur[1] then\n\treturn 0\nend",
+        "replace": "if not cur[1] then\n\tcur = {'9000000000000000', ARGV[1], '999999'}\nend"
+      }
+    ]
   }
 ]

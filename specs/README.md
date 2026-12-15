@@ -13,6 +13,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`sqlitejobs-limit`](sqlitejobs-limit/README.md) | no more jobs of one limit key run than the kind's limit, a batch included | the claim transactions of every process on the file |
 | [`pgmigrate-run`](pgmigrate-run/README.md) | instances that start together apply each version once and none fails on another's work | the `pg/migrate.Run` of every instance |
 | [`sqlite-migrate-run`](sqlite-migrate-run/README.md) | processes that start together on one SQLite file apply each version once and none fails on another's work, a new file turned to WAL included | the `sqlite.Pool.Migrate` of every process, the database's one write lock, the file's lock while it becomes WAL |
+| [`sqlite-writer-turn`](sqlite-writer-turn/README.md) | one goroutine at a time holds the SQLite pool's writer connection, and the turn is always given back however the write ends | the callers of `sqlite.Pool` writes and transactions, their contexts, `BusyTimeout`, `Close` |
 | [`idempotency`](idempotency/README.md) | a write sent again with the same key is answered with the first answer and the handler's work is done once | the requests that carry one key, on one instance or on two sharing `pg/idempotency` or `redis/idempotency`, the store's entry and the token of its claim, time and eviction |
 | [`concurrency-limiter`](concurrency-limiter/README.md) | at most Limit requests run behind a `limit.Concurrency`, no slot is lost to a hand-off, a timer or a context that ends, and every request that arrived runs or ends | requests, the waiters' timers, a context that ends, a release, Shutdown |
 | [`jwks-fetch`](jwks-fetch/README.md) | one fetch of a JSON Web Key Set runs at a time and none inside `MinRefresh`, a waiting lookup leaves when its context ends, a cached set is never lost and no cached kid is answered unknown | the lookups of one `jwt.JWKS` source, its background refresh, the endpoint, time |
@@ -20,7 +21,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`topic-membership`](topic-membership/README.md) | a socket keeps an entry for a topic only while it is in it, an ended socket is in none, a socket that joined is in a topic that listens to the broker, and a key a `Listen` function holds is retried after its subscription ends | the callers of `Subscribe` and `Unsubscribe`, the socket's end, a `Listen` function, the broker ending the subscription, the retry's timer |
 | [`ws-upgrade-shutdown`](ws-upgrade-shutdown/README.md) | a socket whose client could read the 101 is in the count of a Shutdown, and every socket that opens is told to go | the goroutines of the handshakes, Shutdown's walk |
 | [`broker-lifecycle`](broker-lifecycle/README.md) | a Broker that ended or was refused holds no subscription open, no `Fail` runs beside a `Deliver`, a gap is told between the payloads of the two connections, and a refused publish neither returns success nor waits for a report already made | the goroutine of `Run`, a `Close`, the subscribers, the deliveries and gaps of one Broker, the server that may refuse |
-| [`session-store-revoke`](session-store-revoke/README.md) | a session renewed while its owner is revoked does not survive the revocation, a `Renew` from a revoked session writes nothing and a `Touch` brings nothing back | the requests of every instance sharing `pg/session` |
+| [`session-store-revoke`](session-store-revoke/README.md) | a session renewed while its owner is revoked does not survive the revocation, a `Renew` from a revoked session writes nothing and a `Touch` brings nothing back | the requests of every instance sharing `pg/session` or `redis/session` |
 | [`cache-lock`](cache-lock/README.md) | one instance is inside its lease on a cache lock, a Release never removes and an Extend never extends another holder's lock, an Extend never brings back a lock that ended, a lost lock is reported as `ErrLockLost` | the instances sharing a Store, the ttl, the clock |
 | [`session-revoke`](session-revoke/README.md) | once `RevokeOwner` returned no request that loaded a session before it leaves a row, and a refresh never sends the cookie of an ended session | a request that `Set`s and calls `RevokeOthers`, a request that only slides the session, `RevokeOwner`, the store |
 
@@ -32,10 +33,10 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 npm ci                                                   # once: everystate, pinned in package.json
 go test ./...                                            # folders, configurations, plants, drift
 BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
-BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run session-store-revoke   # every planted bug fails its test
+BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run   # every planted bug fails its test
 go run ./cmd/mutate concurrency-limiter ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch session-revoke   # the specs of the core, no Postgres needed
-go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run   # SQLite files in t.TempDir(), no server needed
-BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency   # the middleware, the memory store and both shared stores
+go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run sqlite-writer-turn   # SQLite files in t.TempDir(), no server needed
+BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency session-store-revoke   # shared stores on Postgres and Redis
 BITES_PG_URL=... BITES_NATS_URL=... go run ./cmd/mutate broker-lifecycle   # pg/notify and natsbroker
 go test -run Configuration . -specs.all                  # the configurations of tier full too
 ```

@@ -12,12 +12,15 @@ package sessionstorerevoke
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,8 +29,10 @@ import (
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/pgtest"
 	pgsession "github.com/nevindra/bites/modules/pg/session"
+	redissession "github.com/nevindra/bites/modules/redis/session"
 	coresession "github.com/nevindra/bites/session"
 	"github.com/nevindra/bites/specs/spectest"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 var ctx = context.Background()
@@ -149,7 +154,65 @@ func postgres(t *testing.T) instances {
 	}
 }
 
-var backends = map[string]backend{"postgres": postgres}
+var redisPrefixes atomic.Int32
+
+func redisHash(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return base64.RawURLEncoding.EncodeToString(h[:])
+}
+
+// redisBackend is redis/session: two Store instances sharing one prefix on the Redis or Valkey of
+// BITES_REDIS_URL (skipped, saying so, without it). Each call is atomic on the server, so gates is nil.
+func redisBackend(t *testing.T) instances {
+	u := os.Getenv("BITES_REDIS_URL")
+	if u == "" {
+		const why = "BITES_REDIS_URL names no Redis or Valkey, so the conformance of redis/session to SessionStoreRevoke.tla is not checked; for example BITES_REDIS_URL=redis://127.0.0.1:56379"
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + why)
+		}
+		t.Skip(why)
+	}
+	o, err := goredis.ParseURL(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := goredis.NewClient(o)
+	p := fmt.Sprintf("t_sess_spec_%d_%d", os.Getpid(), redisPrefixes.Add(1))
+	tag := "{" + p + "}:"
+	t.Cleanup(func() {
+		if keys, _ := c.Keys(context.Background(), tag+"*").Result(); len(keys) > 0 {
+			c.Del(context.Background(), keys...)
+		}
+		c.Close()
+	})
+	a := redissession.NewWith(c, redissession.Options{Prefix: p})
+	b := redissession.NewWith(c, redissession.Options{Prefix: p})
+	owners := map[string]string{
+		"":             "anon",
+		redisHash("a"): "a",
+		redisHash("b"): "b",
+	}
+	return instances{
+		a: a,
+		b: b,
+		owner: func(t *testing.T, id string) string {
+			oh, err := c.HGet(ctx, tag+"id:"+redisHash(id), "o").Result()
+			if errors.Is(err, goredis.Nil) {
+				return "none"
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, ok := owners[oh]
+			if !ok {
+				t.Fatalf("unexpected owner hash %q", oh)
+			}
+			return name
+		},
+	}
+}
+
+var backends = map[string]backend{"postgres": postgres, "redis": redisBackend}
 
 func folder(t *testing.T) spectest.Folder {
 	_, file, _, _ := runtime.Caller(0)

@@ -6,7 +6,7 @@ Last verified against the code: dbfc352 (2026-12-15)
 
 Verified against the working-tree change of 2026-12-15 (issue #38) that puts `Renew` and `DeleteOwner` under a per-owner advisory lock in a transaction. Before it, `DeleteOwner`'s `DELETE` took its snapshot while a `Renew` was uncommitted, waited for the old row's lock and never saw the new row, so the renewed session outlived the revocation; that is the run of `RenewLocks = FALSE`.
 
-Sources: `modules/pg/session/session.go` (Store.renew, Store.locked, begin, Store.deleteOwner, Store.save, Store.touch)
+Sources: `modules/pg/session/session.go` (Store.renew, Store.locked, begin, Store.deleteOwner, Store.save, Store.touch), `modules/redis/session/session.go` (Store.Renew, Store.DeleteOwner, Store.Save, Store.Touch)
 
 ## What it models
 
@@ -29,7 +29,7 @@ Two ids, `old` (owned by `a` at the start) and `new`, and two owners. Each row i
 - `Delete` and `Sweep`, which remove one row and need no lock.
 - A transaction given to `Store.On` under REPEATABLE READ or SERIALIZABLE: `Renew` and `DeleteOwner` refuse it, and `TestOnARepeatableReadTransactionRenewAndDeleteOwnerAreRefused` in `modules/pg/session` holds that.
 - A `Renew` with no owner, which is one statement with no lock, since no `DeleteOwner` finds its row.
-- `redis/session`, whose conformance plugs in as a `backend` of `conform_test.go` once its `DeleteOwner` holds the property (its calls are scripts, so its gates are nil).
+- `redis/session` runs the same model through `redisBackend` in `conform_test.go` (atomic Lua scripts, so gated middle-step subtests skip while whole-call seeded orders and `Touch` after revoke run on two instances, and its generation guards are held by `mutations.json`).
 
 ## Configurations
 
@@ -54,6 +54,6 @@ The properties are `NoRenewedSurvivor` (a committed `DeleteOwner` leaves no row 
 
 ```sh
 cd specs && go test -run Configuration .                         # the model and its plants
-cd specs && BITES_PG_URL=postgres://... go test ./session-store-revoke
-cd specs && BITES_PG_URL=postgres://... go run ./cmd/mutate session-store-revoke
+cd specs && BITES_PG_URL=postgres://... BITES_REDIS_URL=redis://... go test ./session-store-revoke
+cd specs && BITES_PG_URL=postgres://... BITES_REDIS_URL=redis://... go run ./cmd/mutate session-store-revoke
 ```
