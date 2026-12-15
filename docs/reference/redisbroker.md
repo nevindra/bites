@@ -85,6 +85,13 @@ func (b *Broker) Run(ctx context.Context) error
 
 Run holds the pattern subscription `PSUBSCRIBE Prefix:*` on a connection of its own until `ctx` is done or `Close` is called, and then returns nil. A connection that cannot be made, that drops, or that does not answer the watchdog's `PING` (see `KeepAlive`) is made again after the pause of `MinBackoff` and `MaxBackoff`; each failure is logged at Warn with the error and `retry_in`, each confirmed subscription at Info. `Run` does not wait for the first one: `Ready` is false until Redis has confirmed it, and `app.Manage` answers `/readyz` 503 meanwhile. When the subscription is confirmed again after it dropped, the subscriptions that were live, and those made while it was down or before the first confirmation, are told through their `gap` once, before any message of the new connection. `Run` returns an error when called twice and when the application closed the client (`redis.ErrClosed`, which no retry mends: close the client after the app has stopped); `ErrClosed` when called after `Close`, without connecting. When it returns, the Broker is closed and every subscription's `Fail` is called with `ErrClosed`. `app.Manage` runs it; an application does not.
 
+Redis can refuse the pattern subscription, with `NOPERM`, `NOAUTH` or `WRONGPASS`: an ACL that does not give the user the channel pattern (`+psubscribe &bites:*` under the default `Prefix`). The Broker then hears nothing, so:
+
+- `Ready` is false.
+- Every subscription's `Fail` is called, and a later `Subscribe` fails at once, with an error that wraps [`realtime.ErrBrokerDown`](./realtime.md#realtimeerrbrokerdown), names the pattern and holds the server's text.
+- `Run` asks again after the pause above, logged at Error with `retry_in`.
+- Once Redis confirms the subscription, `Ready` is true and new subscriptions are delivered.
+
 ### `redis/broker.Broker.Close`
 
 ```go
@@ -115,7 +122,15 @@ Publish sends `payload` to every instance subscribed to `name`, this one include
 func (b *Broker) Subscribe(name string, s realtime.Subscriber) (stop func())
 ```
 
-Subscribe registers `s` for `name`. Nothing is sent to Redis: the one pattern subscription is made by `Run`, so a subscription made while it is up hears the next message published to the name. Deliveries run one at a time on `Run`'s goroutine, in the order Redis sent them, and each payload is the subscriber's to keep; a `Deliver` that blocks holds every name of the instance, and past the server's output buffer Redis closes the connection, which is a gap. `s.Gap` is called once when the subscription is confirmed again after the connection was lost, and for a subscription made while it was down; it must not block. `s.Fail` is called with `ErrClosed` (which wraps `realtime.ErrBrokerClosed`) when the Broker is closed or `Run` ends under the subscription, and when `Subscribe` is called on a closed Broker; a lost connection is never a failure, since `Run` makes it again until `Close`. A name `Accepts` refuses delivers nothing, is logged at Error and ends the subscription with `Fail`. A Topic calls this; an application does not.
+Subscribe registers `s` for `name`. Nothing is sent to Redis: the one pattern subscription is made by `Run`, so a subscription made while it is up hears the next message published to the name. Deliveries run one at a time on `Run`'s goroutine, in the order Redis sent them, and each payload is the subscriber's to keep; a `Deliver` that blocks holds every name of the instance, and past the server's output buffer Redis closes the connection, which is a gap. `s.Gap` is called once when the subscription is confirmed again after the connection was lost, and for a subscription made while it was down; it must not block. `s.Fail` is called with `ErrClosed` (which wraps `realtime.ErrBrokerClosed`) when the Broker is closed or `Run` ends under the subscription, and when `Subscribe` is called on a closed Broker. While Redis refuses the pattern subscription (see [`Run`](#redisbrokerbrokerrun)) it is called with an error that wraps `realtime.ErrBrokerDown`. A lost connection is never a failure, since `Run` makes it again until `Close`. A name `Accepts` refuses delivers nothing, is logged at Error and ends the subscription with `Fail`. A Topic calls this; an application does not.
+
+### `redis/broker.Broker.ReservePrefix`
+
+```go
+func (b *Broker) ReservePrefix(prefix string) error
+```
+
+ReservePrefix is the Broker's [`realtime.PrefixRegistry`](./realtime.md#realtimeprefixregistry): `realtime.NewTopics` calls it and panics with its error, when `prefix` begins the prefix of another Topics made on this Broker or is begun by one. It cannot see the families of another process on the same `Options.Prefix`. An application does not call it.
 
 ### `redis/broker.Broker.Accepts`
 

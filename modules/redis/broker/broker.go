@@ -126,6 +126,12 @@ type Broker struct {
 	ps     *redis.PubSub // the subscription connection of the current attempt, which Close closes
 	up     bool          // the pattern subscription is confirmed on a live connection
 	closed bool
+	// refused is why Redis does not take the pattern subscription, nil while it does or has not
+	// said; a Subscribe made meanwhile fails with it.
+	refused  error
+	prefixes []string // of the Topics made on this Broker
+	// beforeSweep, when set by a test, runs in Close before it ends what Run did not.
+	beforeSweep func()
 
 	running   atomic.Bool
 	ctx       context.Context
@@ -265,6 +271,22 @@ func (b *Broker) Accepts(name string) error {
 	return nil
 }
 
+// ReservePrefix implements realtime.PrefixRegistry: it remembers the prefix of a Topics made on
+// this Broker for as long as the Broker lives, and refuses one that begins another's or is begun
+// by it, since a key of one family would be a name of the other. NewTopics calls it and panics with
+// the error. The families of another process on the same Options.Prefix cannot be seen.
+func (b *Broker) ReservePrefix(prefix string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range b.prefixes {
+		if strings.HasPrefix(p, prefix) || strings.HasPrefix(prefix, p) {
+			return fmt.Errorf("the prefix %q and the prefix %q of another Topics on this Broker begin one with the other, so a key of one family is a name of the other: give each family a prefix that no other family's prefix begins with, such as \"room.\" and \"lobby.\", or make the family once and share it", prefix, p)
+		}
+	}
+	b.prefixes = append(b.prefixes, prefix)
+	return nil
+}
+
 // Publish sends payload to every instance subscribed to name, this one included, with one PUBLISH
 // on the application's client, and returns once Redis has run it (a round trip, bounded by
 // PublishTimeout), or the reason it did not. Delivery is at most once: an instance whose
@@ -328,8 +350,9 @@ func unavailable(err error) bool {
 // instance and, past the server's output buffer, makes Redis close the connection (a gap). A name
 // Accepts refuses delivers nothing, is logged at Error and ends the subscription with sub.Fail,
 // since a Topic never asks for one. A Broker that is closed, or whose Run ended, ends it with
-// sub.Fail(ErrClosed), which wraps realtime.ErrBrokerClosed; a lost connection is never a
-// failure, since Run makes it again until it ends. Neither a Deliver nor a Gap may call Close,
+// sub.Fail(ErrClosed), which wraps realtime.ErrBrokerClosed. While Redis refuses the pattern
+// subscription (see Run) it ends it with sub.Fail and an error that wraps realtime.ErrBrokerDown. A
+// lost connection is never a failure, since Run makes it again until it ends. Neither a Deliver nor a Gap may call Close,
 // which waits for Run to return.
 func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 	if err := b.Accepts(name); err != nil {
@@ -348,6 +371,13 @@ func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 		b.mu.Unlock()
 		if s.fail != nil {
 			s.fail(ErrClosed)
+		}
+		return func() {}
+	}
+	if err := b.refused; err != nil {
+		b.mu.Unlock()
+		if s.fail != nil {
+			s.fail(err)
 		}
 		return func() {}
 	}
@@ -410,7 +440,11 @@ func (b *Broker) Ready() bool {
 // answer the watchdog's PING (see Options.KeepAlive) is made again after a pause that grows from MinBackoff to
 // MaxBackoff, each failure logged at Warn with the error and retry_in, and each confirmed
 // subscription at Info; Run does not wait for the first one, so a program that must not serve
-// before it hears reads Ready, which app.Manage feeds to /readyz. It returns an error when called
+// before it hears reads Ready, which app.Manage feeds to /readyz. When Redis refuses the
+// subscription (NOPERM, NOAUTH or WRONGPASS), every subscription's Fail is called with an error
+// that wraps realtime.ErrBrokerDown, a later Subscribe fails at once, Ready stays false, and Run
+// keeps asking after the same growing pause, logging each refusal at Error, so it recovers once the
+// user is permitted again. It returns an error when called
 // twice, when the application closed the client (redis.ErrClosed), which no retry mends, and
 // ErrClosed when Close came first, without connecting. When it returns, the Broker is closed:
 // every subscription's Fail is called with ErrClosed. It is the
@@ -458,7 +492,12 @@ func (b *Broker) Run(ctx context.Context) error {
 			pause = b.opt.MinBackoff
 		}
 		wait := pause + time.Duration(rand.Int64N(int64(pause)/5+1))
-		b.opt.Log.Warn("redis/broker: the subscription connection to Redis ended, retrying", "err", err, "pattern", b.pattern, "retry_in", wait)
+		if refusal(err) {
+			err = b.refuse(err)
+			b.opt.Log.Error("redis/broker: Redis refused the subscription, so this instance hears nothing; asking again", "err", err, "pattern", b.pattern, "retry_in", wait)
+		} else {
+			b.opt.Log.Warn("redis/broker: the subscription connection to Redis ended, retrying", "err", err, "pattern", b.pattern, "retry_in", wait)
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -467,6 +506,49 @@ func (b *Broker) Run(ctx context.Context) error {
 		pause = min(pause*2, b.opt.MaxBackoff)
 	}
 	return nil
+}
+
+// refusal reports whether Redis answered that this user may not have the subscription, which
+// asking again does not change until somebody changes the user.
+func refusal(err error) bool {
+	var re redis.Error
+	if !errors.As(err, &re) {
+		return false
+	}
+	msg := re.Error()
+	return strings.HasPrefix(msg, "NOPERM") || strings.HasPrefix(msg, "NOAUTH") || strings.HasPrefix(msg, "WRONGPASS")
+}
+
+// refuse ends every subscription because Redis refused the pattern subscription to every name, and
+// returns the error they were ended with, which a Subscribe fails with until one is confirmed. It
+// runs on Run's goroutine, between connections, so no Deliver runs beside a Fail.
+func (b *Broker) refuse(cause error) error {
+	err := fmt.Errorf("redis/broker: Redis refused the subscription to %q, so this instance hears nothing: give the user PSUBSCRIBE and the channel pattern (ACL: +psubscribe &%s): %w: %w", b.pattern, b.pattern, realtime.ErrBrokerDown, cause)
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return err
+	}
+	b.refused = err
+	failed := b.takeLocked()
+	b.mu.Unlock()
+	for _, f := range failed {
+		f(err)
+	}
+	return err
+}
+
+// takeLocked forgets every subscription and returns their Fail functions; the caller holds b.mu.
+func (b *Broker) takeLocked() (failed []func(error)) {
+	for _, e := range b.names {
+		for s := range e.subs {
+			if s.fail != nil {
+				failed = append(failed, s.fail)
+			}
+		}
+	}
+	b.names = map[string]*entry{}
+	return failed
 }
 
 // listen holds one subscription connection until it fails; since is when the subscription was
@@ -566,6 +648,9 @@ func timeout(err error) bool {
 func (b *Broker) setUp(up bool) {
 	b.mu.Lock()
 	b.up = up
+	if up {
+		b.refused = nil
+	}
 	var gaps []func()
 	for _, e := range b.names {
 		for s := range e.subs {
@@ -607,15 +692,7 @@ func (b *Broker) endSubscriptions() (failed []func(error)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.closed = true
-	for _, e := range b.names {
-		for s := range e.subs {
-			if s.fail != nil {
-				failed = append(failed, s.fail)
-			}
-		}
-	}
-	b.names = map[string]*entry{}
-	return failed
+	return b.takeLocked()
 }
 
 // Close stops Run and waits for it to return, which closes the subscription connection and ends
@@ -632,6 +709,9 @@ func (b *Broker) Close() error {
 		b.cancel()
 		if b.running.Load() {
 			<-b.done
+		}
+		if b.beforeSweep != nil {
+			b.beforeSweep()
 		}
 		// Run's shutdown ended the subscriptions it knew; this ends any left (Run never started, or
 		// returned early because the Broker was closed).

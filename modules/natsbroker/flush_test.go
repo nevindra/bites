@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/realtime"
 )
@@ -178,5 +179,23 @@ func TestARoundThatTheServerDoesNotConfirmFailsItsWaiterWithErrBrokerDown(t *tes
 	err := b.Publish(context.Background(), "x", []byte("m"))
 	if !errors.Is(err, realtime.ErrBrokerDown) {
 		t.Fatalf("a Publish with no time to get its PONG returned %v, want ErrBrokerDown", err)
+	}
+}
+
+func TestAConnectionThatIsGoneWhenItsHandlerRunsIsNotCountedAsOneThatHeld(t *testing.T) {
+	b := New(Options{URL: bites.NewSecret("nats://127.0.0.1:1"), Log: slog.New(slog.DiscardHandler)})
+	defer b.Close()
+	// The client reports a connection on a goroutine of its own, so the report can run after the
+	// connection is gone: here one that never was.
+	nc, err := nats.Connect("nats://127.0.0.1:1", nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	b.connected(nc)
+	b.paceMu.Lock()
+	defer b.paceMu.Unlock()
+	if !b.since.IsZero() {
+		t.Fatal("a connection that was not connected when its handler ran starts the pause over once MaxBackoff has passed")
 	}
 }

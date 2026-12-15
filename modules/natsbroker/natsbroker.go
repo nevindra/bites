@@ -38,10 +38,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -138,9 +141,30 @@ type Broker struct {
 	// subscriptions are ended, so neither runs while or after a Fail does.
 	life sync.RWMutex
 	evMu sync.Mutex // serializes the telling of the gaps after a lost connection
-	// told is the client's count of reconnects whose gap has been told; it is stored under evMu
-	// after the gaps ran, so a delivery that reads it equal is after them.
-	told atomic.Uint64
+	// gapMu guards losses and the two counts beside it. Nothing of the client is called under it,
+	// since the client calls lose with its own lock held.
+	gapMu   sync.Mutex
+	losses  []loss                            // lost connections whose gap has not been told, oldest first
+	lost    uint64                            // times a loss was recorded
+	telling int                               // how many of losses are being told
+	owing   atomic.Bool                       // len(losses) > 0; cleared only once the gaps have run
+	taken   uint64                            // messages the delivery goroutine has taken up; only it uses it
+	handed  atomic.Uint64                     // of those, the ones every Deliver has returned from
+	client  atomic.Pointer[nats.Conn]         // for lose, which the client may call before Run has it
+	ns      atomic.Pointer[nats.Subscription] // the one subscription
+	// beforeSweep, when set by a test, runs in Close before it ends what Run did not.
+	beforeSweep func()
+	// beforeReport, when set by a test, runs in the error handler before it records what the
+	// server refused.
+	beforeReport func()
+
+	// denyMu guards what the server refused. The error handler records it and a flush round reads it.
+	denyMu   sync.Mutex
+	reported error         // the last permission violation the error handler was given
+	awaited  error         // the one a flush round waits for the handler to be given, or nil
+	reportc  chan struct{} // closed when it is given awaited
+	denied   map[string]denial
+	denials  atomic.Uint64 // publishes refused so far; denied holds their order
 
 	paceMu sync.Mutex
 	pause  time.Duration // the next pause before an attempt; zero means MinBackoff
@@ -153,6 +177,7 @@ type Broker struct {
 	open     *flushRound    // the round that has not sent its PING yet; nil when none
 	flushing bool           // a goroutine is running rounds
 	rounds   sync.WaitGroup // that goroutine, which Close waits for
+	prefixes []string       // of the Topics made on this Broker, guarded by mu
 	// beforePing, when set by a test, runs in the round's goroutine after the round closed to
 	// joiners and before its PING is sent.
 	beforePing func()
@@ -171,6 +196,18 @@ func (b *Broker) ComponentName() string { return "natsbroker" }
 type entry struct {
 	name string
 	subs map[*subscriber]struct{}
+}
+
+// loss is a connection that was lost, whose gap is not told yet.
+type loss struct {
+	at   uint64 // the messages the client had queued for delivery when it was lost
+	back bool   // a connection was made again
+}
+
+// denial is a publish the server refused.
+type denial struct {
+	n   uint64 // its place in Broker.denials
+	err error
 }
 
 type subscriber struct {
@@ -290,13 +327,30 @@ func (b *Broker) Accepts(name string) error {
 
 func (b *Broker) subject(name string) string { return b.prefix + name }
 
+// ReservePrefix implements realtime.PrefixRegistry: it remembers the prefix of a Topics made on
+// this Broker for as long as the Broker lives, and refuses one that begins another's or is begun
+// by it, since a key of one family would be a name of the other. NewTopics calls it and panics with
+// the error. The families of another process on the same Options.Prefix cannot be seen.
+func (b *Broker) ReservePrefix(prefix string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range b.prefixes {
+		if strings.HasPrefix(p, prefix) || strings.HasPrefix(prefix, p) {
+			return fmt.Errorf("the prefix %q and the prefix %q of another Topics on this Broker begin one with the other, so a key of one family is a name of the other: give each family a prefix that no other family's prefix begins with, such as \"room.\" and \"lobby.\", or make the family once and share it", prefix, p)
+		}
+	}
+	b.prefixes = append(b.prefixes, prefix)
+	return nil
+}
+
 // Publish sends payload to every instance subscribed to name, this one included, and returns once
 // the NATS server has confirmed it holds the message (a round trip, bounded by PublishTimeout), or
 // the reason it did not. Delivery is at most once: an instance that is not subscribed and connected
 // when the server routes the message never gets it. A payload over the server's max_payload
 // (1 MiB unless the server is set otherwise) is a *realtime.PayloadError whose Limit is that number,
-// and nothing is sent. With no live connection it returns ErrNotConnected and sends nothing, and
-// after Close, ErrClosed, whatever the payload. A ctx that is already done sends nothing and
+// and nothing is sent. A subject the account may not publish to is an error that wraps
+// nats.ErrPermissionViolation: the server dropped the message. With no live connection it returns
+// ErrNotConnected and sends nothing, and after Close, ErrClosed, whatever the payload. A ctx that is already done sends nothing and
 // returns its error. Messages of one publisher to one name arrive in the order of its
 // Publish calls; on one server every instance hears one order, and in a cluster only a publisher's
 // own order is held.
@@ -332,7 +386,8 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 		b.flushMu.Unlock()
 		return ErrClosed
 	}
-	if err := nc.Publish(b.subject(name), payload); err != nil {
+	subject, mark := b.subject(name), b.denials.Load()
+	if err := nc.Publish(subject, payload); err != nil {
 		b.flushMu.Unlock()
 		if b.isClosed() {
 			return ErrClosed
@@ -360,6 +415,9 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 			}
 			return fmt.Errorf("natsbroker: publish %q: the server did not confirm the message, which may or may not have been routed: %w: %w", name, down(parent), r.err)
 		}
+		if d, ok := r.denied[subject]; ok && d.n > mark {
+			return fmt.Errorf("natsbroker: publish %q: the server refused the message, which reached no one: give the account permission to publish to %q: %w", name, subject, d.err)
+		}
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("natsbroker: publish %q: the server did not confirm the message, which may or may not have been routed: %w: %w", name, down(parent), ctx.Err())
@@ -369,10 +427,11 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 }
 
 // flushRound is one PING and its PONG, shared by every Publish that wrote its message before the
-// PING was sent. err is set before done is closed.
+// PING was sent. err and denied are set before done is closed.
 type flushRound struct {
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	err    error
+	denied map[string]denial // by subject, what the server had refused when it confirmed
 }
 
 // runRounds sends the PINGs, one round at a time, until no Publish is waiting for one; it is
@@ -389,15 +448,100 @@ func (b *Broker) runRounds(nc *nats.Conn) {
 			b.flushMu.Unlock()
 			return
 		}
+		before := b.denials.Load() // refusals of what was published before this round
 		b.flushMu.Unlock()
 		if b.beforePing != nil {
 			b.beforePing()
 		}
 		ctx, cancel := context.WithTimeout(b.ctx, b.opt.PublishTimeout)
 		r.err = nc.FlushWithContext(ctx)
+		if r.err == nil {
+			// The server answered the PING, so any refusal of this round's messages has been read.
+			// The error handler may not have run for it yet: wait until it has.
+			if errors.Is(nc.LastError(), nats.ErrPermissionViolation) {
+				r.err = b.awaitReport(ctx, nc)
+			}
+			r.denied = b.takeDenied(before)
+		}
 		cancel()
 		close(r.done)
 	}
+}
+
+// noteRefused records, from the error handler, a permission violation, and which subject it was
+// a publish to.
+func (b *Broker) noteRefused(err error) {
+	subject, published := refusedPublish(err)
+	b.denyMu.Lock()
+	defer b.denyMu.Unlock()
+	if published {
+		if b.denied == nil {
+			b.denied = map[string]denial{}
+		}
+		b.denied[subject] = denial{n: b.denials.Add(1), err: err}
+	}
+	b.reported = err
+	if err == b.awaited {
+		close(b.reportc)
+		b.awaited, b.reportc = nil, nil
+	}
+}
+
+// refusedPublish is the subject of a permission violation of a publish, as the server words it:
+// Permissions Violation for Publish to "subject".
+func refusedPublish(err error) (subject string, ok bool) {
+	msg := err.Error()
+	i := strings.Index(strings.ToLower(msg), "publish to ")
+	if i < 0 {
+		return "", false
+	}
+	rest := msg[i+len("publish to "):]
+	if q, err := strconv.QuotedPrefix(rest); err == nil {
+		if subject, err = strconv.Unquote(q); err == nil {
+			return subject, true
+		}
+	}
+	first, _, _ := strings.Cut(rest, " ")
+	return strings.Trim(first, `"`), true
+}
+
+// awaitReport waits until the error handler has been given the client's last error, when that is
+// a permission violation, or ctx ends. The client calls the handler on a goroutine of its own, in
+// the order of the errors, so once it has been given that one it has been given every refusal
+// before it. The last error is read and awaited under one lock: the handler may run past an error
+// read earlier, and would never be given it again. One flush round runs at a time.
+func (b *Broker) awaitReport(ctx context.Context, nc *nats.Conn) error {
+	b.denyMu.Lock()
+	last := nc.LastError()
+	if !errors.Is(last, nats.ErrPermissionViolation) || b.reported == last {
+		b.denyMu.Unlock()
+		return nil
+	}
+	c := make(chan struct{})
+	b.awaited, b.reportc = last, c
+	b.denyMu.Unlock()
+	select {
+	case <-c:
+		return nil
+	case <-ctx.Done():
+		b.denyMu.Lock()
+		b.awaited, b.reportc = nil, nil
+		b.denyMu.Unlock()
+		return fmt.Errorf("the server refused something and the client has not said what: %w", ctx.Err())
+	}
+}
+
+// takeDenied is what the server has refused, forgetting what was refused of earlier rounds; nil,
+// and no allocation, when nothing is.
+func (b *Broker) takeDenied(before uint64) map[string]denial {
+	b.denyMu.Lock()
+	defer b.denyMu.Unlock()
+	if len(b.denied) == 0 {
+		return nil
+	}
+	all := maps.Clone(b.denied)
+	maps.DeleteFunc(b.denied, func(_ string, d denial) bool { return d.n <= before })
+	return all
 }
 
 // down is the sentinel a failed Publish wraps: realtime.ErrBrokerDown, unless the caller's own
@@ -413,8 +557,9 @@ func down(caller context.Context) error {
 // of the Prefix is made when the connection is, and the Broker keeps the names with a subscriber,
 // so a subscription made while the connection is up hears the next message published to the name.
 // A subscription made while the connection is down, or that the connection was lost under, is told
-// by sub.Gap once the connection is live, and every subscription is told when NATS dropped messages
-// because the deliveries ran behind. Deliveries run one at a time on a goroutine of the NATS
+// by sub.Gap once the connection is live: once for a lost connection, after every message that had
+// arrived on it and before the first of the next. Every subscription is told when NATS dropped
+// messages because the deliveries ran behind. Deliveries run one at a time on a goroutine of the NATS
 // client, in the order the server sent them. A name Accepts refuses delivers nothing, is logged at
 // Error and ends the subscription with sub.Fail, since a Topic never asks for one. A Broker that
 // is closed, or that ends under a subscription (Close, or the NATS client closing the connection
@@ -474,13 +619,22 @@ func (b *Broker) stop(e *entry, s *subscriber) {
 	b.mu.Unlock()
 }
 
-// dispatch hands a message to the subscribers of its name; one nobody listens to is dropped. A gap
-// that is owed is told first: the client may hand over a message of a new connection before it
-// reports the reconnect, so the client's count of reconnects is read here. The list is copied and
-// the lock released before the calls, because a delivery can close a slow Socket, which leaves its
-// Topic, which calls stop. Each subscriber but the last gets a copy and the last gets the client's
-// own bytes, so no payload is changed before it is copied.
+// dispatch hands a message to the subscribers of its name; one nobody listens to is dropped. A
+// gap that is owed is told first: the client may hand over a message of a new connection before it
+// reports the reconnect, and a message past those queued when a connection was lost is one of the
+// next. The list is copied and the lock released before the calls, because a delivery can close a
+// slow Socket, which leaves its Topic, which calls stop. Each subscriber but the last gets a copy
+// and the last gets the client's own bytes, so no payload is changed before it is copied.
 func (b *Broker) dispatch(nc *nats.Conn, m *nats.Msg) {
+	b.taken++
+	seq := b.taken
+	// Runs after life is let go: the gap of a lost connection follows its last message.
+	defer func() {
+		b.handed.Store(seq)
+		if b.owing.Load() {
+			b.catchUp(nc)
+		}
+	}()
 	name, ok := strings.CutPrefix(m.Subject, b.prefix)
 	if !ok {
 		return
@@ -494,11 +648,14 @@ func (b *Broker) dispatch(nc *nats.Conn, m *nats.Msg) {
 		}
 	}
 	b.mu.RUnlock()
+	if b.owing.Load() {
+		b.arrived(seq)
+		b.catchUp(nc)
+	} else if owed {
+		b.catchUp(nc)
+	}
 	if e == nil {
 		return
-	}
-	if owed || nc.Stats().Reconnects != b.told.Load() {
-		b.catchUp(nc)
 	}
 	b.life.RLock()
 	defer b.life.RUnlock()
@@ -517,6 +674,62 @@ func (b *Broker) dispatch(nc *nats.Conn, m *nats.Msg) {
 			p = bytes.Clone(m.Data)
 		}
 		s.deliver(p)
+	}
+}
+
+// lose records that the connection was lost. The client calls it before each attempt to connect
+// again, with its lock held and after it has read all it will of the old connection, so its count
+// of messages, less those it dropped, is every message that is queued for dispatch or has been.
+// A loss with no message since the last one is the same gap.
+func (b *Broker) lose() {
+	var at uint64
+	if nc := b.client.Load(); nc != nil {
+		at = atomic.LoadUint64(&nc.InMsgs)
+		if ns := b.ns.Load(); ns != nil {
+			if dropped, err := ns.Dropped(); err == nil {
+				at -= uint64(dropped)
+			}
+		}
+	}
+	b.gapMu.Lock()
+	defer b.gapMu.Unlock()
+	b.lost++
+	if n := len(b.losses); n > b.telling && b.losses[n-1].at == at {
+		b.losses[n-1].back = false
+	} else {
+		b.losses = append(b.losses, loss{at: at})
+	}
+	b.owing.Store(true)
+}
+
+// lossCount is how many times a loss has been recorded.
+func (b *Broker) lossCount() uint64 {
+	b.gapMu.Lock()
+	defer b.gapMu.Unlock()
+	return b.lost
+}
+
+// confirm records that a connection was made again after every loss, unless one was recorded
+// since lossCount gave seen.
+func (b *Broker) confirm(seen uint64) {
+	b.gapMu.Lock()
+	defer b.gapMu.Unlock()
+	if b.lost == seen {
+		for i := range b.losses {
+			b.losses[i].back = true
+		}
+	}
+}
+
+// arrived records that the message seq was taken up: one past what was queued at a loss came on
+// a connection made after it.
+func (b *Broker) arrived(seq uint64) {
+	b.gapMu.Lock()
+	defer b.gapMu.Unlock()
+	for i := range b.losses {
+		if b.losses[i].at < seq {
+			b.losses[i].back = true
+		}
 	}
 }
 
@@ -559,12 +772,14 @@ func (b *Broker) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("natsbroker: the NATS client could not be started (check URL and ConnectOptions): %w", err)
 	}
+	b.client.Store(nc)
 	// The one subscription to every name is made before the connection counts as live, and the
 	// server is asked to confirm it, so a message published after Ready is true is heard.
 	ns, err := nc.Subscribe(b.prefix+">", func(m *nats.Msg) { b.dispatch(nc, m) })
 	if err != nil {
 		return fmt.Errorf("natsbroker: the subscription to %q could not be made: %w", b.prefix+">", err)
 	}
+	b.ns.Store(ns)
 	_ = ns.SetPendingLimits(pendingMsgs, pendingBytes)
 	if nc.Status() == nats.CONNECTED {
 		fctx, cancel := context.WithTimeout(ctx, b.opt.PublishTimeout)
@@ -598,6 +813,18 @@ func (b *Broker) options(closedc chan struct{}) []nats.Option {
 			log.Warn("natsbroker: no connection to a NATS server, retrying", "attempt", attempts, "retry_in", wait)
 			return wait
 		}),
+		func(o *nats.Options) error {
+			// The one call the client makes between reading a lost connection and reading the next.
+			theirs := o.ReconnectToServerCB
+			o.ReconnectToServerCB = func(servers []nats.Server, info nats.ServerInfo) (*nats.Server, time.Duration) {
+				b.lose()
+				if theirs != nil {
+					return theirs(servers, info)
+				}
+				return nil, 0
+			}
+			return nil
+		},
 		nats.ReconnectBufSize(-1),
 		nats.PingInterval(b.opt.KeepAlive),
 		func(o *nats.Options) error { o.NoEcho = false; return nil },
@@ -649,6 +876,7 @@ func (b *Broker) nextPause() time.Duration {
 // Broker has subscribed, the server is asked to confirm it before the connection counts as live,
 // so a refusal is known and a message published after Ready is true is heard.
 func (b *Broker) connected(nc *nats.Conn) {
+	seen := b.lossCount()
 	b.mu.RLock()
 	subscribed := b.conn != nil
 	b.mu.RUnlock()
@@ -679,6 +907,7 @@ func (b *Broker) connected(nc *nats.Conn) {
 			b.paceMu.Lock()
 			b.since = time.Now()
 			b.paceMu.Unlock()
+			b.confirm(seen)
 		}
 		if attached {
 			b.catchUp(nc)
@@ -747,9 +976,15 @@ func (b *Broker) retryLater(nc *nats.Conn) {
 
 // onError is the client's asynchronous error handler. A refused subscription ends every
 // subscription. NATS dropping messages because the deliveries ran behind is a gap for every
-// subscription, since one subscription carries every name. Any other error (a permission violation
-// of a publish, a bad message) is logged.
+// subscription, since one subscription carries every name. A permission violation of a publish is
+// given to that Publish and logged; any other error (a bad message) is logged.
 func (b *Broker) onError(nc *nats.Conn, ns *nats.Subscription, err error) {
+	if errors.Is(err, nats.ErrPermissionViolation) {
+		if b.beforeReport != nil {
+			b.beforeReport()
+		}
+		b.noteRefused(err)
+	}
 	if b.subscriptionRefused(err) {
 		b.refuse(nc, err)
 		return
@@ -794,17 +1029,32 @@ func (b *Broker) attach(nc *nats.Conn) {
 	}
 }
 
-// catchUp tells the gap that is owed: to every subscription when the client has reconnected since
-// the last telling, and to those made while the connection was down. It does nothing while the
-// connection is not live, since a gap is told once the Broker delivers again.
+// catchUp tells the gaps that are owed. A lost connection is told to every subscription, once a
+// connection was made again and every message that was queued when it was lost has been delivered,
+// so no payload from before a loss follows its Gap. With no loss to tell, those made while the
+// connection was not live are told, once it is. While a loss waits, nothing is told.
 func (b *Broker) catchUp(nc *nats.Conn) {
 	b.evMu.Lock()
 	defer b.evMu.Unlock()
-	if nc.Status() != nats.CONNECTED {
+	handed := b.handed.Load()
+	b.gapMu.Lock()
+	n := 0
+	for n < len(b.losses) && b.losses[n].back && b.losses[n].at <= handed {
+		n++
+	}
+	waiting := n < len(b.losses)
+	b.telling = n // a loss from here on is a gap of its own
+	b.gapMu.Unlock()
+	if n == 0 && (waiting || nc.Status() != nats.CONNECTED) {
 		return
 	}
-	n := nc.Stats().Reconnects
-	lost := n != b.told.Load()
+	defer func() {
+		b.gapMu.Lock()
+		defer b.gapMu.Unlock()
+		b.losses = slices.Delete(b.losses, 0, n)
+		b.telling = 0
+		b.owing.Store(len(b.losses) > 0)
+	}()
 	b.life.RLock()
 	defer b.life.RUnlock()
 	b.mu.Lock()
@@ -815,7 +1065,7 @@ func (b *Broker) catchUp(nc *nats.Conn) {
 	var gaps []func()
 	for _, e := range b.names {
 		for s := range e.subs {
-			if lost || s.missed {
+			if n > 0 || s.missed {
 				s.missed = false
 				if s.gap != nil {
 					gaps = append(gaps, s.gap)
@@ -827,7 +1077,6 @@ func (b *Broker) catchUp(nc *nats.Conn) {
 	for _, g := range gaps {
 		g()
 	}
-	b.told.Store(n)
 }
 
 func (b *Broker) isClosed() bool {
@@ -908,6 +1157,9 @@ func (b *Broker) Close() error {
 		b.rounds.Wait()
 		if b.running.Load() {
 			<-b.done
+		}
+		if b.beforeSweep != nil {
+			b.beforeSweep()
 		}
 		// Run's shutdown ended the subscriptions it knew; this ends any left (Run never started, or
 		// returned early because the Broker was closed).

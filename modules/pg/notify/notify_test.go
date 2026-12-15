@@ -804,3 +804,133 @@ func TestAConnectionThatDiesAsSoonAsItListensIsRetriedWithAGrowingPauseThatStart
 		t.Fatalf("after a connection that held for MaxBackoff the pause did not start over at MinBackoff: %s", line)
 	}
 }
+
+// listenProxy forwards to the test Postgres, keeps what each client sent first (the startup
+// message) and, for the first stall connections that send LISTEN, answers nothing from then on.
+type listenProxy struct {
+	stall   atomic.Int32
+	mu      sync.Mutex
+	startup []string
+}
+
+func newListenProxy(t *testing.T) (*listenProxy, string) {
+	t.Helper()
+	u, err := url.Parse(pgURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, target := &listenProxy{}, u.Host
+	var conns []net.Conn
+	t.Cleanup(func() {
+		ln.Close()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", target)
+			if err != nil {
+				in.Close()
+				continue
+			}
+			p.mu.Lock()
+			conns = append(conns, in, out)
+			p.mu.Unlock()
+			var silent atomic.Bool
+			go func() {
+				buf := make([]byte, 32<<10)
+				for first := true; ; first = false {
+					n, err := in.Read(buf)
+					if n > 0 {
+						if first {
+							p.mu.Lock()
+							p.startup = append(p.startup, string(buf[:n]))
+							p.mu.Unlock()
+						}
+						if bytes.Contains(buf[:n], []byte("LISTEN ")) && p.stall.Add(-1) >= 0 {
+							silent.Store(true)
+						}
+						out.Write(buf[:n])
+					}
+					if err != nil {
+						break
+					}
+				}
+				out.Close()
+				in.Close()
+			}()
+			go func() {
+				buf := make([]byte, 32<<10)
+				for {
+					n, err := out.Read(buf)
+					if n > 0 && !silent.Load() {
+						in.Write(buf[:n])
+					}
+					if err != nil {
+						break
+					}
+				}
+				out.Close()
+				in.Close()
+			}()
+		}
+	}()
+	u.Host = ln.Addr().String()
+	q := u.Query()
+	q.Set("sslmode", "disable")
+	u.RawQuery = q.Encode()
+	return p, u.String()
+}
+
+func TestTheListenConnectionTurnsOffTheStatementTimeoutTheURLSets(t *testing.T) {
+	proxy, listen := newListenProxy(t)
+	u, err := url.Parse(listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("statement_timeout", "1234")
+	u.RawQuery = q.Encode()
+	newBroker(t, u.String(), channelName(t), notify.Options{})
+	proxy.mu.Lock()
+	defer proxy.mu.Unlock()
+	if len(proxy.startup) == 0 || !strings.Contains(proxy.startup[0], "statement_timeout\x000\x00") {
+		t.Fatalf("the LISTEN connection started with %q, want statement_timeout 0", proxy.startup)
+	}
+}
+
+func TestAListenThatIsNeverAnsweredIsGivenUpAfterKeepAliveAndTriedAgain(t *testing.T) {
+	proxy, listen := newListenProxy(t)
+	proxy.stall.Store(1)
+	logs := &logBuf{}
+	// The first LISTEN gets no answer: newBroker returns only because a later one did.
+	newBroker(t, listen, channelName(t), notify.Options{KeepAlive: 200 * time.Millisecond, Log: logs.logger()})
+	if got := logs.String(); !strings.Contains(got, "LISTEN, which is given KeepAlive to answer") {
+		t.Fatalf("the log does not say the LISTEN timed out: %s", got)
+	}
+}
+
+func TestAFamilyWhosePrefixOverlapsAnotherOnTheSameBrokerIsRefused(t *testing.T) {
+	b := notify.New(notify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
+	defer b.Close()
+	realtime.NewTopics[line]("room.lobby.", b, realtime.TopicsOptions[line]{})
+	realtime.NewTopics[line]("chat.", b, realtime.TopicsOptions[line]{})
+	defer func() {
+		r, _ := recover().(*bites.RegistrationError)
+		if r == nil || !strings.Contains(r.Error(), `the prefix "room." and the prefix "room.lobby." of another Topics on this Broker`) {
+			t.Fatalf("panic %v, want a refusal naming both prefixes", r)
+		}
+	}()
+	realtime.NewTopics[line]("room.", b, realtime.TopicsOptions[line]{})
+}

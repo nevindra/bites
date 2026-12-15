@@ -443,7 +443,74 @@ func TestTheBrokerKeepsTheContractOfEveryBroker(t *testing.T) {
 		Unstarted: func(t *testing.T) realtime.Broker {
 			return broker.NewWith(c, broker.Options{Prefix: prefixFor(t), Log: quiet})
 		},
+		Deny: func(t *testing.T) (realtime.Broker, func(), func()) {
+			client, deny, allow := aclClient(t, c)
+			return newBroker(t, client, prefixFor(t), broker.Options{}), deny, allow
+		},
 	})
+}
+
+// aclClient returns a client of a Redis user of its own, made with admin and removed at the end of
+// the test, with deny, which takes every channel from it (Redis then closes its subscription and
+// refuses the next PSUBSCRIBE with NOPERM), and allow, which gives them back.
+func aclClient(t *testing.T, admin *redis.Client) (client *redis.Client, deny, allow func()) {
+	t.Helper()
+	ctx := context.Background()
+	user := prefixFor(t) + "_user"
+	acl := func(rules ...any) {
+		t.Helper()
+		if err := admin.Do(ctx, append([]any{"ACL", "SETUSER", user}, rules...)...).Err(); err != nil {
+			t.Fatalf("ACL SETUSER, which this test needs the user of BITES_REDIS_URL to be allowed: %v", err)
+		}
+	}
+	acl("reset", "on", ">pw", "~*", "&*", "+@all")
+	t.Cleanup(func() { admin.Do(ctx, "ACL", "DELUSER", user) })
+	o, err := redis.ParseURL(redisURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Username, o.Password = user, "pw"
+	client = redis.NewClient(o)
+	t.Cleanup(func() { client.Close() })
+	return client, func() { acl("resetchannels") }, func() { acl("&*") }
+}
+
+func TestARefusedSubscriptionIsLoggedAtErrorNamingThePatternAndWhatToGive(t *testing.T) {
+	client, deny, allow := aclClient(t, newClient(t, ""))
+	deny()
+	p := prefixFor(t)
+	logs := &logBuf{}
+	b := broker.NewWith(client, broker.Options{Prefix: p, Log: logs.logger(), MinBackoff: 20 * time.Millisecond, MaxBackoff: 100 * time.Millisecond})
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+	waitFor(t, "the refusal to be logged", func() bool {
+		got := logs.String()
+		return strings.Contains(got, "level=ERROR") && strings.Contains(got, "NOPERM")
+	})
+	if b.Ready() {
+		t.Fatal("Ready while Redis refuses the subscription")
+	}
+	var got error
+	b.Subscribe("room.1", realtime.Subscriber{Fail: func(err error) { got = err }})
+	if !errors.Is(got, realtime.ErrBrokerDown) || !strings.Contains(got.Error(), "&"+p+":*") {
+		t.Fatalf("Fail of a Subscribe on a refused Broker: %v, want ErrBrokerDown naming the pattern to permit", got)
+	}
+	allow()
+	waitFor(t, "the broker to subscribe once permitted", b.Ready)
+}
+
+func TestAFamilyWhosePrefixOverlapsAnotherOnTheSameBrokerIsRefused(t *testing.T) {
+	b := broker.New(unreachable(t))
+	defer b.Close()
+	realtime.NewTopics[string]("room.lobby.", b, realtime.TopicsOptions[string]{})
+	realtime.NewTopics[string]("chat.", b, realtime.TopicsOptions[string]{})
+	defer func() {
+		r, _ := recover().(*bites.RegistrationError)
+		if r == nil || !strings.Contains(r.Error(), `the prefix "room." and the prefix "room.lobby." of another Topics on this Broker`) {
+			t.Fatalf("panic %v, want a refusal naming both prefixes", r)
+		}
+	}()
+	realtime.NewTopics[string]("room.", b, realtime.TopicsOptions[string]{})
 }
 
 func TestANameIsTheChannelUnderThePrefixAndInstancesOfOtherPrefixesNeverHearIt(t *testing.T) {
@@ -982,32 +1049,22 @@ const (
 )
 
 func TestACloseThatRacesRunLeavesNoDialAfterItReturned(t *testing.T) {
-	for i := range 500 {
-		var closed atomic.Bool
-		var late atomic.Int32
-		c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, Dialer: func(context.Context, string, string) (net.Conn, error) {
-			if closed.Load() {
-				late.Add(1)
-			}
-			return nil, errors.New("no server in this test")
-		}})
-		b := broker.NewWith(c, broker.Options{Log: quiet})
-		ran := make(chan error, 1)
-		go func() { ran <- b.Run(context.Background()) }()
-		if i%2 == 0 {
-			runtime.Gosched()
-		}
-		b.Close()
-		closed.Store(true)
-		select {
-		case <-ran:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Run did not return after Close")
-		}
-		c.Close()
-		if n := late.Load(); n > 0 {
-			t.Fatalf("run %d: the Broker dialed %d times after Close had returned", i, n)
-		}
+	var dials atomic.Int32
+	c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, Dialer: func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("no server in this test")
+	}})
+	defer c.Close()
+	b := broker.NewWith(c, broker.Options{Log: quiet})
+	// Run starts at the one point where Close has found it not running and has not finished. A Run
+	// that does not see the Broker closed there would dial until ctx ends.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	ran := errors.New("Close did not reach the point")
+	broker.SetBeforeSweep(b, func() { ran = b.Run(ctx) })
+	b.Close()
+	if !errors.Is(ran, broker.ErrClosed) || dials.Load() > 0 {
+		t.Fatalf("a Run that began while Close was ending returned %v after %d dials, want ErrClosed and none", ran, dials.Load())
 	}
 }
 

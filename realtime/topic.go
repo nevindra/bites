@@ -38,7 +38,17 @@ type topic[Out any] struct {
 	lmu    sync.Mutex // guards stop and failed: the topic listens to the broker while it has a subscriber
 	stop   func()
 	failed *atomic.Bool // set by the Fail of the subscription stop ends
+
+	delay time.Duration // guarded by mu: the last wait before subscribing again for Listen, 0 at first
 }
+
+// The waits before a key that only Listen holds is subscribed again after its broker ended the
+// subscription: they double from the first to the most, and start over once a subscription has
+// lasted the most. Variables so a test need not wait.
+var (
+	resubscribeFirst = 100 * time.Millisecond
+	resubscribeMost  = 10 * time.Second
+)
 
 // listener is one function Listen added; its address is its identity, so the same function
 // listened to twice is two listeners, each stopped by its own stop.
@@ -327,7 +337,7 @@ func (t *topic[Out]) deliverValue(v Out) error {
 	if err != nil {
 		var so *jsoncodec.ServerOnlyError
 		if errors.As(err, &so) {
-			t.log().Warn("realtime: a message holding a server-only variant was not sent to the sockets and readers of this instance, which still pass it to Listen; give the Topics a Resolve that turns it into a variant a client is sent", "topic", t.name, "variant", so.Variant, "union", so.Union.String())
+			t.warnServerOnly(so)
 		} else {
 			t.log().Warn("realtime: a delivered message could not be encoded for the sockets and readers", "topic", t.name, "err", err)
 		}
@@ -335,13 +345,15 @@ func (t *topic[Out]) deliverValue(v Out) error {
 	return err
 }
 
+func (t *topic[Out]) warnServerOnly(so *jsoncodec.ServerOnlyError) {
+	t.log().Warn("realtime: a message holding a server-only variant was not sent to the sockets and readers of this instance, which still pass it to Listen; give the Topics a Resolve that turns it into a variant a client is sent", "topic", t.name, "variant", so.Variant, "union", so.Union.String())
+}
+
 // gap is the broker's word that payloads of this topic may have been lost.
 func (t *topic[Out]) gap() {
 	ts := t.ts
 	if ts.o.GapNotice == nil {
-		now := time.Now().UnixNano()
-		last := ts.gapLog.Load()
-		if now-last < int64(time.Second) || !ts.gapLog.CompareAndSwap(last, now) {
+		if !ts.logDue(&ts.gapLog) {
 			return
 		}
 		t.log().Warn("realtime: the broker may have lost messages; set TopicsOptions.GapNotice to tell clients to reload", "topics", ts.prefix)
@@ -371,17 +383,67 @@ func (t *topic[Out]) notice() (v Out, ok bool) {
 // the goroutine of Subscribe when the broker is already closed, which holds the topic's lmu, so the
 // sockets are closed on a goroutine of their own: closing one makes it leave, which takes that
 // lock. failed is that subscription's mark, set before the sockets and readers are listed, so one
-// that joins and is not listed finds it and subscribes anew.
-func (t *topic[Out]) fail(failed *atomic.Bool, err error) {
+// that joins and is not listed finds it and subscribes anew. born is when it was made.
+func (t *topic[Out]) fail(failed *atomic.Bool, born int64, err error) {
 	failed.Store(true)
-	t.log().Error("realtime: the broker ended this topic's subscription for good, so its sockets are closed with 1011, its event readers are ended, and the next one to join subscribes again; check the broker's own log and its credentials", "topic", t.name, "err", err)
+	retrying, again := t.retryListeners(failed, born, err)
+	// A retry that fails again says so once a second at most, whatever the number of keys.
+	if !again || t.ts.logDue(&t.ts.failLog) {
+		t.log().Error("realtime: the broker ended this topic's subscription for good, so its sockets are closed with 1011, its event readers are ended, and the next one to join subscribes again; the functions of Listen are subscribed again after a wait unless the broker was closed; check the broker's own log and its credentials", "topic", t.name, "listeners_resubscribe", retrying, "err", err)
+	}
 	t.closeAll()
+}
+
+// retryListeners arms the wait after which a subscription the broker ended is made again for the
+// functions of Listen, which nothing else would tell to join again. retrying reports that it did,
+// and again that the ended subscription was itself one of a retry.
+func (t *topic[Out]) retryListeners(failed *atomic.Bool, born int64, err error) (retrying, again bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if time.Duration(time.Now().UnixNano()-born) >= resubscribeMost {
+		t.delay = 0
+	}
+	again = t.delay > 0
+	if len(t.fns) == 0 || errors.Is(err, ErrBrokerClosed) {
+		return false, again
+	}
+	t.delay = min(max(2*t.delay, resubscribeFirst), resubscribeMost)
+	time.AfterFunc(t.delay+rand.N(t.delay/5+1), func() { t.resubscribe(failed) })
+	return true, again
+}
+
+// resubscribe replaces the ended subscription whose mark is failed, if no join has replaced it
+// already and a function of Listen still wants the key. The key missed what was published in
+// between, so it is told of a gap, unless the new subscription was ended as it was made.
+func (t *topic[Out]) resubscribe(failed *atomic.Bool) {
+	t.lmu.Lock()
+	t.mu.Lock()
+	wanted := len(t.fns) > 0
+	t.mu.Unlock()
+	if !wanted || t.failed != failed || t.stop == nil {
+		t.lmu.Unlock()
+		return
+	}
+	t.stop()
+	t.listenToBroker()
+	ended := t.failed.Load()
+	t.lmu.Unlock()
+	if !ended {
+		t.gap()
+	}
+}
+
+// listenToBroker makes the topic's subscription; the caller holds lmu.
+func (t *topic[Out]) listenToBroker() {
+	failed, born := new(atomic.Bool), time.Now().UnixNano()
+	t.failed = failed
+	t.stop = t.ts.broker.Subscribe(t.name, Subscriber{Deliver: t.deliver, Gap: t.gap, Fail: func(err error) { t.fail(failed, born, err) }})
 }
 
 // closeAll closes every Socket the topic has now with 1011, spread as a go-away is, and ends every
 // reader: the broker ended the subscription for good, so the topic can no longer deliver to them,
-// and a client that reconnects joins again, which subscribes anew. Functions of Listen are not
-// told; the Error log of the failure names the topic.
+// and a client that reconnects joins again, which subscribes anew. Functions of Listen have no
+// connection to close: retryListeners subscribes for them again.
 func (t *topic[Out]) closeAll() {
 	t.mu.Lock()
 	targets := make([]*engine.WS, 0, len(t.subs))
@@ -405,7 +467,7 @@ func (t *topic[Out]) closeAll() {
 // under lmu so a join and a leave that race end in the right state. joining is true when a Socket,
 // a reader or a function has just joined: it replaces a subscription the broker ended for good,
 // which a leave does not, so the sockets closed for the failure do not subscribe again on their way
-// out. A family on a LocalBroker subscribes to nothing: its Publish reaches the topic directly.
+// out. (retryListeners replaces it for the functions of Listen.) A family on a LocalBroker subscribes to nothing: its Publish reaches the topic directly.
 func (t *topic[Out]) sync(joining bool) {
 	if t.ts.local {
 		return
@@ -418,9 +480,7 @@ func (t *topic[Out]) sync(joining bool) {
 		t.stop = nil
 	}
 	if n > 0 && t.stop == nil {
-		failed := new(atomic.Bool)
-		t.failed = failed
-		t.stop = t.ts.broker.Subscribe(t.name, Subscriber{Deliver: t.deliver, Gap: t.gap, Fail: func(err error) { t.fail(failed, err) }})
+		t.listenToBroker()
 	}
 }
 

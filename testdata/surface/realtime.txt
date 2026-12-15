@@ -23,8 +23,10 @@ method LocalBroker.Accepts func(name string) error
 method LocalBroker.ComponentName func() string
 method LocalBroker.Publish func(_ context.Context, name string, payload []byte) error
 method LocalBroker.Ready func() bool
+method LocalBroker.ReservePrefix func(prefix string) error
 method LocalBroker.Subscribe func(name string, s Subscriber) (stop func())
 method PayloadError.Error func() string
+method PrefixRegistry.ReservePrefix func(prefix string) error
 method SocketOwners.Add func[Out any](owner string, s *bites.Socket[Out]) error
 method SocketOwners.Close func(owner string, status uint16, reason string) (int, error)
 method SocketOwners.Len func(owner string) int
@@ -41,6 +43,7 @@ type Broker interface
 type BrokerReadiness interface
 type LocalBroker struct
 type PayloadError struct
+type PrefixRegistry interface
 type SocketOwners struct
 type SocketOwnersOptions struct
 type Subscriber struct

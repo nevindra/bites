@@ -27,6 +27,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,8 +82,9 @@ type Options struct {
 	MinBackoff, MaxBackoff time.Duration
 	// PublishTimeout bounds one Publish, the wait for the pool and the round trip. Zero means 5s.
 	PublishTimeout time.Duration
-	// KeepAlive is how often an idle LISTEN connection is checked with a query, so a connection
-	// a firewall dropped without a reset is noticed. Zero means 30s.
+	// KeepAlive is how often an idle LISTEN connection is checked with a query, and how long that
+	// query and the LISTEN itself are given to answer, so a connection a firewall dropped without
+	// a reset is noticed. Zero means 30s.
 	KeepAlive time.Duration
 }
 
@@ -96,6 +98,7 @@ type Broker struct {
 	subs      map[string]map[*subscriber]struct{}
 	listening bool
 	closed    bool
+	prefixes  []string // of the Topics made on this Broker
 
 	running   atomic.Bool
 	ctx       context.Context
@@ -345,6 +348,22 @@ func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 	}
 }
 
+// ReservePrefix implements realtime.PrefixRegistry: it remembers the prefix of a Topics made on
+// this Broker for as long as the Broker lives, and refuses one that begins another's or is begun
+// by it, since a key of one family would be a name of the other. NewTopics calls it and panics with
+// the error. The families of another process on the same channel cannot be seen.
+func (b *Broker) ReservePrefix(prefix string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range b.prefixes {
+		if strings.HasPrefix(p, prefix) || strings.HasPrefix(prefix, p) {
+			return fmt.Errorf("the prefix %q and the prefix %q of another Topics on this Broker begin one with the other, so a key of one family is a name of the other: give each family a prefix that no other family's prefix begins with, such as \"room.\" and \"lobby.\", or make the family once and share it", prefix, p)
+		}
+	}
+	b.prefixes = append(b.prefixes, prefix)
+	return nil
+}
+
 // Ready reports whether the LISTEN connection is live: false before Run has connected and while the
 // connection is being re-made, true once it is listening. It is what makes the Broker a
 // bites.Readier, so an app that was given it with app.Manage fails /readyz while this instance
@@ -456,13 +475,23 @@ func (b *Broker) setListening(up bool) {
 // listen holds one connection until it fails; since is when it began to listen, zero if it never
 // did.
 func (b *Broker) listen(ctx context.Context) (since time.Time, err error) {
-	conn, err := pgx.ConnectConfig(ctx, b.opt.Config.Copy())
+	cfg := b.opt.Config.Copy()
+	if cfg.RuntimeParams == nil {
+		cfg.RuntimeParams = map[string]string{}
+	}
+	// A statement_timeout the database or the role sets is for queries. This connection only waits,
+	// and the context of each statement on it is what bounds it.
+	cfg.RuntimeParams["statement_timeout"] = "0"
+	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return since, err
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
-	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{b.opt.Channel}.Sanitize()); err != nil {
-		return since, err
+	lctx, lcancel := context.WithTimeout(ctx, b.opt.KeepAlive)
+	_, err = conn.Exec(lctx, "LISTEN "+pgx.Identifier{b.opt.Channel}.Sanitize())
+	lcancel()
+	if err != nil {
+		return since, fmt.Errorf("LISTEN, which is given KeepAlive to answer: %w", err)
 	}
 	since = time.Now()
 	b.setListening(true)

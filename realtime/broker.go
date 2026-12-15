@@ -32,6 +32,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/nevindra/bites"
@@ -54,7 +56,7 @@ import (
 //
 // The interface is the part every Broker has, and it does not grow: a feature only some Brokers
 // have is an optional interface, which a Topics finds with a type assertion on its Broker and which
-// a Broker that lacks it need not mention. The first is BrokerReadiness. Subscribe takes a
+// a Broker that lacks it need not mention: BrokerReadiness and PrefixRegistry. Subscribe takes a
 // Subscriber struct, and not function arguments, for the same reason: a new callback is a new
 // field, which a Broker already written ignores. Every capability is stated in this doc and in
 // ADR 0081, and a capability a Topics does not look for is one a Broker cannot rely on.
@@ -97,8 +99,9 @@ type Subscriber struct {
 	Deliver func(payload []byte)
 	// Gap is called when the Broker may have lost payloads for this subscription (a connection
 	// that dropped and came back), once it is delivering again and, for a connection that came back,
-	// before the first payload of the new one. It may be called from any goroutine and must not
-	// block. Nil means the event is ignored.
+	// after the payloads received on the old one and before the first of the new one, so a subscriber
+	// that reads its state again is not then given an older payload. It may be called from any
+	// goroutine and must not block. Nil means the event is ignored.
 	Gap func()
 	// Fail is called at most once, from any goroutine (the one of Subscribe included, when the
 	// Broker is already closed), when the Broker can no longer deliver this subscription and will
@@ -122,6 +125,21 @@ type Subscriber struct {
 // says it. It must be safe for concurrent use and must not block.
 type BrokerReadiness interface {
 	Listening() bool
+}
+
+// PrefixRegistry is the optional capability of a Broker that remembers the prefixes of the Topics
+// families made on it, found by a type assertion on the Broker: LocalBroker, modules/pg/notify,
+// modules/natsbroker and modules/redis/broker have it. NewTopics calls ReservePrefix once, after
+// every other check of the family, and panics with what it returns. A Broker without it, as
+// bitetest.Broker is, accepts any prefixes: a test that runs two instances in one process on one
+// value makes the same family twice.
+type PrefixRegistry interface {
+	// ReservePrefix remembers prefix for as long as the Broker lives, or returns why it cannot: an
+	// error that names both when prefix begins another family's prefix or is begun by one (equal
+	// prefixes included), since a key of one family would then be a name of the other. Only the
+	// families of this Broker value are compared: what another process or another Broker value
+	// publishes cannot be seen. It must be safe for concurrent use.
+	ReservePrefix(prefix string) error
 }
 
 // A Broker is also a Component when it has a lifetime of its own (ADR 0081, ADR 0079): a Broker with
@@ -197,20 +215,28 @@ func (e *PayloadError) Error() string {
 // Subscribe also carry bytes, for a program that calls them itself. The zero value is not usable:
 // make one with NewLocalBroker. It is safe for concurrent use.
 type LocalBroker struct {
-	mu   sync.Mutex
-	subs map[string]map[*localSub]struct{}
+	mu       sync.Mutex // guards what follows
+	subs     map[string]map[*localSub]struct{}
+	prefixes []string // of the Topics made on this Broker
 }
 
 // ComponentName is "localbroker", which makes it a Component of the app.
 func (b *LocalBroker) ComponentName() string { return "localbroker" }
 
+// localBacklog is the most payloads one subscription of a LocalBroker holds while its Deliver
+// runs, a judgement and not a measurement. Past it a payload is dropped and Gap is called.
+const localBacklog = 1024
+
 // localSub is one subscription of a LocalBroker, whose Deliver runs one call at a time.
 type localSub struct {
-	s Subscriber
+	s    Subscriber
+	name string
 
-	mu            sync.Mutex // guards what follows; never held while Deliver runs
-	waiting       [][]byte   // published while Deliver ran
+	mu            sync.Mutex // guards what follows; never held while Deliver or Gap runs
+	waiting       [][]byte   // published while Deliver ran, at most localBacklog
+	ahead         int        // while lost, how many of waiting were published before the first drop
 	busy, stopped bool
+	lost          bool // a payload was dropped and Gap has not been called for it
 }
 
 // deliver gives p to the subscription's Deliver, or leaves it for the goroutine already running
@@ -221,6 +247,16 @@ func (ls *localSub) deliver(p []byte) {
 	case ls.stopped:
 		ls.mu.Unlock()
 		return
+	case ls.busy && len(ls.waiting) >= localBacklog:
+		first := !ls.lost
+		if first {
+			ls.lost, ls.ahead = true, len(ls.waiting)
+		}
+		ls.mu.Unlock()
+		if first {
+			slog.Default().Warn("realtime: a subscription of a LocalBroker fell behind and lost messages: its Deliver is slower than what is published to it, so hand the work off there or publish less", "name", ls.name, "waiting", localBacklog)
+		}
+		return
 	case ls.busy:
 		ls.waiting = append(ls.waiting, p)
 		ls.mu.Unlock()
@@ -229,11 +265,11 @@ func (ls *localSub) deliver(p []byte) {
 	ls.busy = true
 	if len(ls.waiting) > 0 { // left by a Deliver that panicked
 		ls.waiting = append(ls.waiting, p)
-		p, ls.waiting = ls.waiting[0], ls.waiting[1:]
+		p = ls.next()
 	}
 	done := false
 	defer func() {
-		if !done { // Deliver panicked, which reaches this Publish; the next one goes on
+		if !done { // Deliver or Gap panicked, which reaches this Publish; the next one goes on
 			ls.mu.Lock()
 			ls.busy = false
 			ls.mu.Unlock()
@@ -243,16 +279,34 @@ func (ls *localSub) deliver(p []byte) {
 		ls.mu.Unlock()
 		ls.s.Deliver(p)
 		ls.mu.Lock()
+		// The Gap goes where the loss was: after what was queued before the first drop.
+		if ls.lost && ls.ahead == 0 && !ls.stopped {
+			ls.lost = false
+			if ls.s.Gap != nil {
+				ls.mu.Unlock()
+				ls.s.Gap()
+				ls.mu.Lock()
+			}
+		}
 		if ls.stopped || len(ls.waiting) == 0 {
 			break
 		}
-		p = ls.waiting[0]
-		ls.waiting[0] = nil
-		ls.waiting = ls.waiting[1:]
+		p = ls.next()
 	}
 	done = true
 	ls.busy, ls.waiting = false, nil
 	ls.mu.Unlock()
+}
+
+// next takes the oldest waiting payload; the caller holds ls.mu and has seen that there is one.
+func (ls *localSub) next() []byte {
+	p := ls.waiting[0]
+	ls.waiting[0] = nil
+	ls.waiting = ls.waiting[1:]
+	if ls.ahead > 0 {
+		ls.ahead--
+	}
+	return p
 }
 
 // NewLocalBroker returns a Broker of this process only.
@@ -272,7 +326,10 @@ func (b *LocalBroker) Accepts(name string) error {
 // another, on the calling goroutine, and returns nil, or Accepts' error for an empty name. A
 // subscription's Deliver runs one call at a time: while it runs, a Publish from another goroutine,
 // or from that Deliver itself, leaves the payload for it and returns, and the goroutine running
-// Deliver gives it next. A payload still waiting when stop is called is dropped.
+// Deliver gives it next. At most 1024 payloads wait for one subscription: a Publish past that
+// still returns nil, that subscription does not get the payload, a Warn says so, and its Gap is
+// called after the payloads that were already waiting, once however many were dropped until then.
+// A payload still waiting when stop is called is dropped.
 func (b *LocalBroker) Publish(_ context.Context, name string, payload []byte) error {
 	if err := b.Accepts(name); err != nil {
 		return err
@@ -291,10 +348,10 @@ func (b *LocalBroker) Publish(_ context.Context, name string, payload []byte) er
 	return nil
 }
 
-// Subscribe adds s to name until stop is called. A LocalBroker never loses a payload and never
-// fails, so Gap and Fail are never called.
+// Subscribe adds s to name until stop is called. A LocalBroker never fails, so Fail is never
+// called, and it loses a payload only when more than 1024 wait for s, which calls Gap.
 func (b *LocalBroker) Subscribe(name string, s Subscriber) (stop func()) {
-	ls := &localSub{s: s}
+	ls := &localSub{s: s, name: name}
 	b.mu.Lock()
 	if b.subs == nil {
 		b.subs = map[string]map[*localSub]struct{}{}
@@ -321,12 +378,27 @@ func (b *LocalBroker) Subscribe(name string, s Subscriber) (stop func()) {
 	}
 }
 
+// ReservePrefix implements PrefixRegistry: it remembers the prefix of a Topics made on this
+// Broker and refuses one that begins, or is begun by, the prefix of another.
+func (b *LocalBroker) ReservePrefix(prefix string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range b.prefixes {
+		if strings.HasPrefix(p, prefix) || strings.HasPrefix(prefix, p) {
+			return fmt.Errorf("the prefix %q and the prefix %q of another Topics on this Broker begin one with the other, so a key of one family is a name of the other: give each family a prefix that no other family's prefix begins with, such as \"room.\" and \"lobby.\", or make the family once and share it", prefix, p)
+		}
+	}
+	b.prefixes = append(b.prefixes, prefix)
+	return nil
+}
+
 // Ready reports true: a LocalBroker has no connection to lose, so it is ready from the moment it
 // is made. It is what lets app.Manage(broker) take a LocalBroker as it takes a Broker with a
 // connection, so the program does not change when the Broker does.
 func (b *LocalBroker) Ready() bool { return true }
 
 var (
-	_ Broker        = (*LocalBroker)(nil)
-	_ bites.Readier = (*LocalBroker)(nil)
+	_ Broker         = (*LocalBroker)(nil)
+	_ PrefixRegistry = (*LocalBroker)(nil)
+	_ bites.Readier  = (*LocalBroker)(nil)
 )

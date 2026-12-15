@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -645,5 +647,147 @@ func TestALocalBrokerStartsNoDeliveryOnceStopHasReturned(t *testing.T) {
 func TestALocalBrokerRefusesAPublishToAnEmptyName(t *testing.T) {
 	if err := realtime.NewLocalBroker().Publish(context.Background(), "", nil); err == nil {
 		t.Fatal("Publish to an empty name returned nil")
+	}
+}
+
+func TestALocalBrokerDropsWhatIsPublishedPast1024WaitingAndCallsGapAfterWhatWasAlreadyWaiting(t *testing.T) {
+	b := realtime.NewLocalBroker()
+	var events []string
+	entered, release := make(chan struct{}), make(chan struct{})
+	b.Subscribe("n", realtime.Subscriber{
+		Deliver: func(p []byte) {
+			if len(events) == 0 {
+				close(entered)
+				<-release
+			}
+			events = append(events, string(p))
+		},
+		Gap: func() { events = append(events, "gap") },
+	})
+	publish := func(v string) {
+		if err := b.Publish(context.Background(), "n", []byte(v)); err != nil {
+			t.Error(err)
+		}
+	}
+	done := make(chan struct{})
+	go func() { publish("first"); close(done) }()
+	<-entered
+	for i := range 1100 {
+		publish(strconv.Itoa(i))
+	}
+	close(release)
+	<-done
+	publish("after")
+	want := []string{"first"}
+	for i := range 1024 {
+		want = append(want, strconv.Itoa(i))
+	}
+	want = append(want, "gap", "after")
+	if !slices.Equal(events, want) {
+		t.Fatalf("%d events, the last %v: want first, 0 to 1023, one gap, after", len(events), events[max(0, len(events)-5):])
+	}
+}
+
+func TestALocalBrokerCallsGapBeforeWhatWasPublishedAfterTheLossAndAgainForALaterLoss(t *testing.T) {
+	b := realtime.NewLocalBroker()
+	var events []string
+	publish := func(v string) { b.Publish(context.Background(), "n", []byte(v)) }
+	full := func(prefix string) {
+		for i := range 1025 { // one more than may wait
+			publish(prefix + strconv.Itoa(i))
+		}
+	}
+	b.Subscribe("n", realtime.Subscriber{
+		Deliver: func(p []byte) {
+			events = append(events, string(p))
+			switch string(p) {
+			case "a": // publishing from Deliver only queues, so this fills the queue
+				full("x")
+			case "x0": // one has left the queue: this one is published after the loss
+				publish("late")
+			case "late":
+				full("y")
+			}
+		},
+		Gap: func() { events = append(events, "gap") },
+	})
+	publish("a")
+	var gaps []int
+	for i, e := range events {
+		if e == "gap" {
+			gaps = append(gaps, i)
+		}
+	}
+	if len(gaps) != 2 || events[gaps[0]-1] != "x1023" || events[gaps[0]+1] != "late" || events[len(events)-1] != "gap" {
+		t.Fatalf("gaps at %v of %d events: want one after x1023 and before late, and one last", gaps, len(events))
+	}
+}
+
+func TestALocalFamilyAnswersNilForAServerOnlyVariantAsEveryOtherBrokerDoesWithAWarnAndListenGetsIt(t *testing.T) {
+	var logs logBuf
+	rooms := realtime.NewTopics[RelayFrame]("relay.", realtime.NewLocalBroker(), realtime.TopicsOptions[RelayFrame]{Log: logTo(&logs)})
+	var heard []RelayFrame
+	stop, _ := rooms.Listen("2", func(f RelayFrame) { heard = append(heard, f) })
+	defer stop()
+	w := relayWS(t, rooms, "2")
+	var ref, ok RelayFrame
+	ref.Ref.Set(RefOnly{ID: "n1"})
+	ok.Said.Set(Said{Text: "next"})
+	if err := rooms.Publish("2", ref); err != nil {
+		t.Fatalf("Publish: %v, want nil as on a remote broker", err)
+	}
+	if err := rooms.Publish("2", ok); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.ReadText(); got != `{"type":"said","text":"next","by":""}` {
+		t.Fatalf("the first frame the socket got is %s: the reference must not reach it", got)
+	}
+	if _, held := heard[0].Ref.Get(); len(heard) != 2 || !held {
+		t.Fatalf("Listen heard %+v: want the reference too", heard)
+	}
+	for _, want := range []string{"level=WARN", "topic=relay.2", "variant=ref", "Resolve"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("the Warn lacks %q: %s", want, logs.String())
+		}
+	}
+	var so *bites.ServerOnlyError
+	if err := rooms.PublishLocal("2", ref); !errors.As(err, &so) {
+		t.Fatalf("PublishLocal: %v, want a *bites.ServerOnlyError", err)
+	}
+}
+
+func TestAFamilyWhosePrefixBeginsOrIsBegunByAnotherOnTheSameBrokerIsRefused(t *testing.T) {
+	refused := func(t *testing.T, b realtime.Broker, prefix string) (message string) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != nil {
+				message = r.(*bites.RegistrationError).Error()
+			}
+		}()
+		realtime.NewTopics[wsOut](prefix, b, realtime.TopicsOptions[wsOut]{})
+		return ""
+	}
+	b := realtime.NewLocalBroker()
+	realtime.NewTopics[wsOut]("room.lobby.", b, realtime.TopicsOptions[wsOut]{})
+	for _, prefix := range []string{"room.", "room.lobby.", "room.lobby.a.", "r"} {
+		if m := refused(t, b, prefix); !strings.Contains(m, fmt.Sprintf("%q and the prefix %q", prefix, "room.lobby.")) {
+			t.Errorf("prefix %q: %q, want a refusal naming both prefixes", prefix, m)
+		}
+	}
+	for _, prefix := range []string{"room.hall.", "chat.", "lobby."} {
+		if m := refused(t, b, prefix); m != "" {
+			t.Errorf("prefix %q overlaps none and was refused: %s", prefix, m)
+		}
+	}
+	if m := refused(t, realtime.NewLocalBroker(), "room."); m != "" {
+		t.Errorf("another Broker value holds none of the first one's prefixes: %s", m)
+	}
+	// A family refused for another reason holds no prefix.
+	func() {
+		defer func() { recover() }()
+		realtime.NewTopics[wsOut]("kept.", b, realtime.TopicsOptions[wsOut]{MaxKeys: -1})
+	}()
+	if m := refused(t, b, "kept."); m != "" {
+		t.Errorf("the prefix of a refused family was held: %s", m)
 	}
 }

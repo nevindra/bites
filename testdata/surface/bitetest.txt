@@ -5,6 +5,7 @@ const Pong
 const Text FrameKind
 const UpdateEnv
 const WaitEnv
+field BrokerSuite.Deny func(t *testing.T) (b realtime.Broker, deny, allow func())
 field BrokerSuite.MaxPayload int
 field BrokerSuite.Name string
 field BrokerSuite.New func(t *testing.T) (a, b realtime.Broker)

@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -343,6 +343,13 @@ func TestTheBrokerKeepsTheContractOfEveryBroker(t *testing.T) {
 		MaxPayload: max,
 		Unstarted: func(t *testing.T) realtime.Broker {
 			return natsbroker.New(natsbroker.Options{URL: bites.NewSecret(url), Prefix: prefixFor(t), Log: slog.New(slog.DiscardHandler)})
+		},
+		// The test server has no permissions to take away, so the fake one stands for it.
+		Deny: func(t *testing.T) (realtime.Broker, func(), func()) {
+			const refusal = `Permissions Violation for Subscription to "app.>"`
+			srv := newFakeServer(t)
+			deny := func() { srv.set(refusal); srv.send("-ERR '" + refusal + "'") }
+			return srv.broker(t, natsbroker.Options{}), deny, func() { srv.set("") }
 		},
 	})
 }
@@ -814,24 +821,15 @@ func TestABrokerGivenToManageIsRunByTheAppAndFeedsReadyzWithItsConnection(t *tes
 }
 
 func TestACloseThatRacesRunLeavesNoDialAfterItReturned(t *testing.T) {
-	for i := range 300 {
-		d := &lateDialer{}
-		b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1"), Log: slog.New(slog.DiscardHandler), ConnectOptions: []nats.Option{nats.SetCustomDialer(d)}})
-		ran := make(chan error, 1)
-		go func() { ran <- b.Run(context.Background()) }()
-		if i%2 == 0 {
-			runtime.Gosched()
-		}
-		b.Close()
-		d.closed.Store(true)
-		select {
-		case <-ran:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Run did not return after Close")
-		}
-		if n := d.late.Load(); n > 0 {
-			t.Fatalf("run %d: the Broker dialed %d times after Close had returned", i, n)
-		}
+	d := &lateDialer{}
+	d.closed.Store(true) // every dial is one too many
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1"), Log: slog.New(slog.DiscardHandler), ConnectOptions: []nats.Option{nats.SetCustomDialer(d)}})
+	// Run starts at the one point where Close has found it not running and has not finished.
+	ran := errors.New("Close did not reach the point")
+	natsbroker.SetBeforeSweep(b, func() { ran = b.Run(context.Background()) })
+	b.Close()
+	if !errors.Is(ran, natsbroker.ErrClosed) || d.late.Load() > 0 {
+		t.Fatalf("a Run that began while Close was ending returned %v after %d dials, want ErrClosed and none", ran, d.late.Load())
 	}
 }
 
@@ -960,6 +958,7 @@ type fakeServer struct {
 	conns  map[net.Conn]string // the sid of the connection's subscription, empty when it has none
 	drop   bool                // close each connection once its subscription has been confirmed
 	subs   int                 // SUB lines read
+	forbid string              // a subject a PUB to is refused with a permission violation
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -1013,6 +1012,20 @@ func (s *fakeServer) serve(c net.Conn) {
 			if drop {
 				return
 			}
+		case f[0] == "PUB":
+			n, _ := strconv.Atoi(f[len(f)-1])
+			p := make([]byte, n+2)
+			if _, err := io.ReadFull(r, p); err != nil {
+				return
+			}
+			s.mu.Lock()
+			forbidden := f[1] == s.forbid
+			s.mu.Unlock()
+			if forbidden {
+				s.write(c, fmt.Sprintf("-ERR 'Permissions Violation for Publish to %q'", f[1]))
+			} else {
+				s.deliver(f[1], string(p[:n]))
+			}
 		case f[0] == "SUB":
 			subscribed = true
 			s.mu.Lock()
@@ -1032,6 +1045,198 @@ func (s *fakeServer) serve(c net.Conn) {
 func (s *fakeServer) write(c net.Conn, line string) { io.WriteString(c, line+"\r\n") }
 
 func (s *fakeServer) set(refuse string) { s.mu.Lock(); s.refuse = refuse; s.mu.Unlock() }
+
+// cut closes every connection, after what was written to it.
+func (s *fakeServer) cut() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c := range s.conns {
+		c.Close()
+		delete(s.conns, c)
+	}
+}
+
+// subscriptions is how many SUB lines were read.
+func (s *fakeServer) subscriptions() int { s.mu.Lock(); defer s.mu.Unlock(); return s.subs }
+
+// broker returns a started Broker of the fake server with the prefix app, once it is ready.
+func (s *fakeServer) broker(t *testing.T, o natsbroker.Options) *natsbroker.Broker {
+	t.Helper()
+	o.URL, o.Prefix = bites.NewSecret("nats://"+s.ln.Addr().String()), "app"
+	o.MinBackoff, o.MaxBackoff = 20*time.Millisecond, 100*time.Millisecond
+	if o.Log == nil {
+		o.Log = slog.New(slog.DiscardHandler)
+	}
+	b := natsbroker.New(o)
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+	waitFor(t, "the broker to be ready", b.Ready)
+	return b
+}
+
+// held records the payloads and gaps of one subscription, whose first Deliver waits for release.
+type held struct {
+	mu      sync.Mutex
+	events  []string
+	entered chan struct{}
+	release func() // lets the first Deliver go on
+}
+
+func subscribeHeld(t *testing.T, b *natsbroker.Broker, name string) *held {
+	t.Helper()
+	gate := make(chan struct{})
+	h := &held{entered: make(chan struct{}), release: sync.OnceFunc(func() { close(gate) })}
+	t.Cleanup(h.release) // before the Broker's Close, which waits for the Deliver
+	var first sync.Once
+	b.Subscribe(name, realtime.Subscriber{
+		Deliver: func(p []byte) {
+			first.Do(func() { close(h.entered); <-gate })
+			h.record(string(p))
+		},
+		Gap: func() { h.record("gap") },
+	})
+	return h
+}
+
+func (h *held) record(e string) { h.mu.Lock(); defer h.mu.Unlock(); h.events = append(h.events, e) }
+func (h *held) all() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return strings.Join(h.events, " ")
+}
+
+// lose cuts every connection and waits until b is subscribed again, and a while more, in which a
+// Gap told as soon as the connection is back would run.
+func (s *fakeServer) lose(t *testing.T, b *natsbroker.Broker) {
+	t.Helper()
+	n := s.subscriptions()
+	s.cut()
+	waitFor(t, "the broker to subscribe again", func() bool { return s.subscriptions() > n && b.Ready() })
+	time.Sleep(100 * time.Millisecond)
+}
+
+func TestThePayloadsQueuedWhenAConnectionWasLostAreDeliveredBeforeItsGap(t *testing.T) {
+	srv := newFakeServer(t)
+	b := srv.broker(t, natsbroker.Options{})
+	h := subscribeHeld(t, b, "a")
+	for _, p := range []string{"1", "2", "3"} {
+		srv.deliver("app.a", p)
+	}
+	<-h.entered
+	srv.lose(t, b)
+	if got := h.all(); got != "" {
+		t.Fatalf("events %q while the first payload of the lost connection was still being delivered", got)
+	}
+	h.release()
+	waitFor(t, "the gap", func() bool { return h.all() == "1 2 3 gap" })
+	srv.deliver("app.a", "4")
+	waitFor(t, "the payload of the new connection", func() bool { return h.all() == "1 2 3 gap 4" })
+}
+
+func TestEveryLostConnectionHasItsOwnGapBetweenItsPayloadsAndTheNext(t *testing.T) {
+	srv := newFakeServer(t)
+	b := srv.broker(t, natsbroker.Options{})
+	h := subscribeHeld(t, b, "a")
+	srv.deliver("app.a", "1")
+	srv.deliver("app.a", "2")
+	<-h.entered
+	srv.lose(t, b)
+	srv.deliver("app.a", "3")
+	srv.lose(t, b)
+	h.release()
+	waitFor(t, "both gaps", func() bool { return h.all() == "1 2 gap 3 gap" })
+	srv.deliver("app.a", "4")
+	waitFor(t, "the payload after them", func() bool { return h.all() == "1 2 gap 3 gap 4" })
+}
+
+func TestConnectionsLostOneAfterAnotherWithNothingBetweenAreOneGap(t *testing.T) {
+	srv := newFakeServer(t)
+	b := srv.broker(t, natsbroker.Options{})
+	h := subscribeHeld(t, b, "a")
+	srv.deliver("app.a", "1")
+	<-h.entered
+	srv.lose(t, b)
+	srv.lose(t, b)
+	h.release()
+	waitFor(t, "the gap", func() bool { return h.all() == "1 gap" })
+	srv.deliver("app.a", "2")
+	waitFor(t, "the payload after it", func() bool { return h.all() == "1 gap 2" })
+}
+
+func TestAPublishToASubjectTheServerRefusesIsAnErrorThoughTheClientReportsItLate(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.mu.Lock()
+	srv.forbid = "app.room.1"
+	srv.mu.Unlock()
+	b := srv.broker(t, natsbroker.Options{})
+	// The server's PONG is read before the client's error handler has run: a Publish that does not
+	// wait for the handler returns nil.
+	natsbroker.SetBeforeReport(b, func() { time.Sleep(100 * time.Millisecond) })
+	ctx := context.Background()
+	for range 2 { // the client's last error still says it, so the second must not pass either
+		err := b.Publish(ctx, "room.1", []byte(`"x"`))
+		if !errors.Is(err, nats.ErrPermissionViolation) || errors.Is(err, realtime.ErrBrokerDown) || !strings.Contains(err.Error(), `permission to publish to "app.room.1"`) {
+			t.Fatalf("a publish the server refused returned %v", err)
+		}
+	}
+	if err := b.Publish(ctx, "room.2", []byte(`"x"`)); err != nil {
+		t.Fatalf("a publish the server took returned %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := range 40 {
+		wg.Go(func() {
+			name := []string{"room.1", "room.2"}[i%2]
+			if err := b.Publish(ctx, name, []byte(`"x"`)); (err != nil) != (name == "room.1") {
+				t.Errorf("publish %d to %s, among others: %v", i, name, err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestEveryOneOfManyRefusedPublishesAtOnceIsAnErrorAndNoneWaitsForARefusalAlreadyGiven(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.mu.Lock()
+	srv.forbid = "app.room.1"
+	srv.mu.Unlock()
+	b := srv.broker(t, natsbroker.Options{PublishTimeout: time.Second})
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	var wrong atomic.Int64
+	var first atomic.Pointer[error]
+	for i := range 4000 {
+		wg.Go(func() {
+			name := []string{"room.1", "room.2", "room.3"}[i%3]
+			err := b.Publish(ctx, name, []byte(`"x"`))
+			if errors.Is(err, nats.ErrPermissionViolation) != (name == "room.1") || (name != "room.1" && err != nil) {
+				wrong.Add(1)
+				err = fmt.Errorf("publish to %s: %w", name, err)
+				first.CompareAndSwap(nil, &err)
+			}
+		})
+		if i%50 == 0 {
+			time.Sleep(time.Millisecond) // rounds overlap with refusals still arriving
+		}
+	}
+	wg.Wait()
+	if n := wrong.Load(); n > 0 {
+		t.Fatalf("%d of 4000 publishes were answered wrongly, the first: %v", n, *first.Load())
+	}
+}
+
+func TestAFamilyWhosePrefixOverlapsAnotherOnTheSameBrokerIsRefused(t *testing.T) {
+	b := natsbroker.New(natsbroker.Options{URL: bites.NewSecret("nats://127.0.0.1:1")})
+	defer b.Close()
+	realtime.NewTopics[string]("room.lobby.", b, realtime.TopicsOptions[string]{})
+	realtime.NewTopics[string]("chat.", b, realtime.TopicsOptions[string]{})
+	defer func() {
+		r, _ := recover().(*bites.RegistrationError)
+		if r == nil || !strings.Contains(r.Error(), `the prefix "room." and the prefix "room.lobby." of another Topics on this Broker`) {
+			t.Fatalf("panic %v, want a refusal naming both prefixes", r)
+		}
+	}()
+	realtime.NewTopics[string]("room.", b, realtime.TopicsOptions[string]{})
+}
 
 // send writes line to every connection.
 func (s *fakeServer) send(line string) {

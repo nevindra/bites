@@ -78,7 +78,7 @@ Topics is a family of topics named by a key: a room per id, the frames of one Us
 func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Topics[Out]
 ```
 
-NewTopics returns a Topics whose key `k` is the broker name `prefix+k` on every instance, so every instance must use the same prefix and `Out` type, and the prefix must not begin another name the broker carries: give each family one of its own that ends in a separator, such as `"room."`. `Out` is carried as the JSON a Socket sends, with snake_case names whatever the app's naming, so an `Opt` and a `Null` cross the broker as they are; a member this instance's `Out` does not have is read past. `broker` is [`NewLocalBroker()`](#realtimenewlocalbroker) for an application of one process. It panics with a `*bites.RegistrationError` naming the line when `prefix` is empty, `broker` is nil, `Out` cannot be encoded as JSON, or `MaxPayload` is negative (rows above). A key the broker does not accept is the error of the `Subscribe`, `Events`, `Listen` or `Publish` that names it, not a panic, since a key comes from data. A program whose broker is optional (an App built only to write its API document) makes a `LocalBroker` and no more.
+NewTopics returns a Topics whose key `k` is the broker name `prefix+k` on every instance, so every instance must use the same prefix and `Out` type, and the prefix must not begin another name the broker carries: give each family one of its own that ends in a separator, such as `"room."`. On a broker that is a [`PrefixRegistry`](#realtimeprefixregistry), as every broker of bites is, a prefix that begins another family's on the same broker value, or is begun by it (the same prefix included), panics here, naming both: make each family once. What another process publishes cannot be checked. `Out` is carried as the JSON a Socket sends, with snake_case names whatever the app's naming, so an `Opt` and a `Null` cross the broker as they are; a member this instance's `Out` does not have is read past. `broker` is [`NewLocalBroker()`](#realtimenewlocalbroker) for an application of one process. It panics with a `*bites.RegistrationError` naming the line when `prefix` is empty, `broker` is nil, `Out` cannot be encoded as JSON, `MaxPayload`, `MaxKeys` or `MaxKeysPerSocket` is negative, or the prefix overlaps another family's. A key the broker does not accept is the error of the `Subscribe`, `Events`, `Listen` or `Publish` that names it, not a panic, since a key comes from data. A program whose broker is optional (an App built only to write its API document) makes a `LocalBroker` and no more.
 
 ### `realtime.TopicsOptions`
 
@@ -156,7 +156,7 @@ Listen calls `fn` with every message the topic of `key` delivers, until the `sto
 func (ts *Topics[Out]) Publish(key string, v Out) error
 ```
 
-Publish sends `v` to the Sockets, readers and functions of `key` on every instance, this one's included, whether or not any has one: through the broker, so it returns what the broker says (it may block for the broker's round trip, 5 s at most for `pg/notify`), and a message published here and by another instance arrives in one order everywhere, and never twice on the publisher's own sockets. A `Publish` that fails delivers nothing, locally either. On a `LocalBroker` it reaches this instance's Sockets of `key` at once, `Resolve` run on it, and never blocks: a Socket whose queue is full is closed ([ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md)) and does not hold the others. A key with none anywhere is no error. It returns an error for an empty key, for one the broker does not carry, on a Topics `NewTopics` did not make, and the encoding's: a [`*PayloadError`](#realtimepayloaderror) over `MaxPayload` or the broker's own limit, which a program finds with `errors.As` to publish a reference instead, and an error wrapping [`ErrBrokerDown`](#realtimeerrbrokerdown) or [`ErrBrokerClosed`](#realtimeerrbrokerclosed) that a handler returns as a 503. A value of a tagged union whose present variant its `ServerOnly` method names is a [`*bites.ServerOnlyError`](./websocket.md#serveronlyerror).
+Publish sends `v` to the Sockets, readers and functions of `key` on every instance, this one's included, whether or not any has one: through the broker, so it returns what the broker says (it may block for the broker's round trip, 5 s at most for `pg/notify`), and a message published here and by another instance arrives in one order everywhere, and never twice on the publisher's own sockets. A `Publish` that fails delivers nothing, locally either. On a `LocalBroker` it reaches this instance's Sockets of `key` at once, `Resolve` run on it, and never blocks: a Socket whose queue is full is closed ([ADR 0037](../adr/0037-a-slow-reader-is-closed-not-buffered-forever.md)) and does not hold the others. A key with none anywhere is no error. It returns an error for an empty key, for one the broker does not carry, on a Topics `NewTopics` did not make, and the encoding's: a [`*PayloadError`](#realtimepayloaderror) over `MaxPayload` or the broker's own limit, which a program finds with `errors.As` to publish a reference instead, and an error wrapping [`ErrBrokerDown`](#realtimeerrbrokerdown) or [`ErrBrokerClosed`](#realtimeerrbrokerclosed) that a handler returns as a 503. A value of a tagged union whose present variant is marked [`readonly`](input.md#a-variant-only-the-server-sends), and which `Resolve` leaves so, is not an error here, whichever the broker: no Socket or reader is sent it, a Warn names the topic and the variant, `Listen` functions get it, and `Publish` returns nil. [`PublishLocal`](#realtimetopicspublishlocal) returns the [`*bites.ServerOnlyError`](./websocket.md#serveronlyerror).
 
 ### `realtime.Topics.PublishLocal`
 
@@ -259,7 +259,7 @@ Broker carries the messages of a Topics or a SocketOwners between the instances 
 
 `Accepts` reports whether a name can be carried, so a name it cannot carry (too long, a character it refuses) is refused by `NewTopics` or `NewSocketOwners`, or is the error of the `Subscribe` or `Publish` of the key that makes it. `Publish` sends `payload` to every instance subscribed to `name`, this one included, returns once the broker has accepted it, and never truncates: a payload over the broker's own limit is a [`*PayloadError`](#realtimepayloaderror) whose `Limit` is what is left to the payload for `name`, with what the broker counts besides it (the name, a separator) already taken off, so a program never computes it; a failure because the broker cannot reach its server wraps [`ErrBrokerDown`](#realtimeerrbrokerdown), one after the broker was closed wraps [`ErrBrokerClosed`](#realtimeerrbrokerclosed), and any other failure is any other error. `Subscribe` starts delivering every payload published to `name`, in the order the broker received them, one at a time, and returns `stop`; the functions it calls are the [`Subscriber`](#realtimesubscriber). It never returns an error (a connection that dropped is not a failure: the broker delivers again when it is back and calls `Gap`), and neither `Subscribe` nor `stop` blocks on the network; a failure that will not mend is `Fail`. `stop` is safe to call more than once and after a `Fail`, and `Deliver` may call it synchronously, since a Topics calls `stop` from the goroutine of a closing Socket, so a broker must not hold a lock `stop` needs while it delivers. Each payload given to `Deliver` is the delivery's to keep: the broker gives every call bytes of its own and never changes them afterwards.
 
-The interface does not grow. What only some brokers have is an optional interface that a Topics finds with a type assertion on its broker, and a broker that lacks it need not mention it; the first is [`BrokerReadiness`](#realtimebrokerreadiness). A new callback of `Subscribe` is a new field of `Subscriber`, which a broker already written ignores. A broker that has a connection to keep is also a Component ([`Manage`](./app.md#appmanage)): `Run(ctx) error` connects and runs until `ctx` ends, `Ready() bool` is true while the connection is live, and `Close() error` ends it, so the application writes `app.Manage(broker)` and the app starts it before it listens, fails `/readyz` while it cannot hear and stops it after the drain; there is no `go broker.Run` and no state callback. When `Run` returns, for any reason, the broker is closed: every subscription has had its `Fail`, and `Publish` returns an error that wraps [`ErrBrokerClosed`](#realtimeerrbrokerclosed). A `Run` that starts after `Close` returns such an error and connects nothing. The Postgres broker is the module [`pg/notify`](./pgnotify.md), the NATS broker the module [`natsbroker`](./natsbroker.md), and [`bitetest.Broker`](./bitetest.md#bitetestbroker) is the in-memory one with a peer for tests.
+The interface does not grow. What only some brokers have is an optional interface that a Topics finds with a type assertion on its broker, and a broker that lacks it need not mention it; they are [`BrokerReadiness`](#realtimebrokerreadiness) and [`PrefixRegistry`](#realtimeprefixregistry). A new callback of `Subscribe` is a new field of `Subscriber`, which a broker already written ignores. A broker that has a connection to keep is also a Component ([`Manage`](./app.md#appmanage)): `Run(ctx) error` connects and runs until `ctx` ends, `Ready() bool` is true while the connection is live, and `Close() error` ends it, so the application writes `app.Manage(broker)` and the app starts it before it listens, fails `/readyz` while it cannot hear and stops it after the drain; there is no `go broker.Run` and no state callback. When `Run` returns, for any reason, the broker is closed: every subscription has had its `Fail`, and `Publish` returns an error that wraps [`ErrBrokerClosed`](#realtimeerrbrokerclosed). A `Run` that starts after `Close` returns such an error and connects nothing. The Postgres broker is the module [`pg/notify`](./pgnotify.md), the NATS broker the module [`natsbroker`](./natsbroker.md), and [`bitetest.Broker`](./bitetest.md#bitetestbroker) is the in-memory one with a peer for tests.
 
 ### `realtime.Subscriber`
 
@@ -274,12 +274,16 @@ type Subscriber struct {
 Subscriber is what `Broker.Subscribe` is given: the functions a broker calls for one subscription. The zero value delivers nothing.
 
 - `Deliver` is called with every payload published to the name, one call at a time for one subscription, in the broker's order, each payload its own bytes to keep. A nil `Deliver` is a subscription that hears nothing.
-- `Gap` is called when payloads may have been lost for this subscription (a connection that dropped and came back), once the broker is delivering again and, for a connection that came back, before the first payload of the new one; it may be called from any goroutine and must not block, and nil means the event is ignored.
+- `Gap` is called when payloads may have been lost for this subscription (a connection that dropped and came back), once the broker is delivering again and, for a connection that came back, after the payloads received on the old one and before the first of the new one, so a subscriber that reads its state again is not then given an older payload; it may be called from any goroutine and must not block, and nil means the event is ignored.
 - `Fail` is called at most once, from any goroutine (the one of `Subscribe` included, when the broker is already closed), when the broker can no longer deliver the subscription and will not by itself: `Close` was called, a credential was revoked, the server removed the subscription for good. No `Deliver` of the subscription is running when it is called and none starts after, and the subscription is not resubscribed. The error says why, and wraps [`ErrBrokerClosed`](#realtimeerrbrokerclosed) when the broker was closed. It must not block. Nil means the failure is ignored and the subscription is dead.
 
 None of the three may call the broker's `Close`, which waits for them.
 
-A Topics sets all three. On `Fail` it logs the error at Error with the topic's name, closes the Sockets of the key with [`CloseInternalError`](./websocket.md#closeinternalerror) (1011, reason "the broker failed"), spread as a go-away is, and ends its event readers; the next Socket, reader or function to join subscribes again. A SocketOwners closes every Socket it holds with `CloseInternalError`, as it does for a gap. Functions added with `Topics.Listen` are not told: the log line is where an agent reads it. A program that calls `Subscribe` itself (a broker's own test, a module) may leave `Gap` and `Fail` nil.
+A Topics sets all three. On `Fail` it logs the error at Error with the topic's name, closes the Sockets of the key with [`CloseInternalError`](./websocket.md#closeinternalerror) (1011, reason "the broker failed"), spread as a go-away is, and ends its event readers; the next Socket, reader or function to join subscribes again. A SocketOwners closes every Socket it holds with `CloseInternalError`, as it does for a gap.
+
+A function added with `Topics.Listen` has no connection to close, so a key that has one is subscribed again after a wait, unless the error wraps `ErrBrokerClosed`. The waits are **100 ms**, doubled to at most **10 s**, each with up to a fifth of itself added. They start over once a subscription has lasted 10 s. A key subscribed again is told of a gap (the `GapNotice`), since it missed what was published in between. A retry that fails again is logged at Error once a second at most for the family.
+
+A program that calls `Subscribe` itself (a broker's own test, a module) may leave `Gap` and `Fail` nil.
 
 ### `realtime.BrokerReadiness`
 
@@ -290,6 +294,16 @@ type BrokerReadiness interface {
 ```
 
 BrokerReadiness is the optional capability of a broker that knows whether it can deliver now, found by a type assertion on the `Broker`: `modules/pg/notify`, `modules/natsbroker` and `modules/redis/broker` have it, and a broker with no connection to keep (`LocalBroker`, `bitetest.Broker`) need not. `Listening` reports whether the connection that carries the subscriptions is live, and must be safe for concurrent use and not block. It is how a Topics tells a broker that is down from one that rejected a message: when a `Publish` through a broker that implements it fails with an error that does not wrap `ErrBrokerDown` or `ErrBrokerClosed` while `Listening` is false, the Topics wraps the error with `ErrBrokerDown`, so a third-party broker is told apart from an encoding failure without writing the sentinel. A broker that has `Ready` (see the Component below) and no `Listening` is asked `Ready` instead. Readiness of the app is not wired here: a broker with a connection is a Component, and `app.Manage(broker)` feeds `/readyz` with its `Ready`.
+
+### `realtime.PrefixRegistry`
+
+```go
+type PrefixRegistry interface {
+	ReservePrefix(prefix string) error
+}
+```
+
+PrefixRegistry is the optional capability of a broker that remembers the prefixes of the families made on it: `LocalBroker`, `pg/notify`, `natsbroker` and `redis/broker` have it. [`NewTopics`](#realtimenewtopics) calls `ReservePrefix` once, after its other checks, and panics with the error. `ReservePrefix` keeps the prefix for as long as the broker lives, or returns an error naming both prefixes when one begins the other (equal ones included). Only the families of one broker value are compared. It must be safe for concurrent use. A broker without it, as [`bitetest.Broker`](./bitetest.md#bitetestbroker) is, accepts any prefixes, so a test can run two instances on one value.
 
 ### `realtime.LocalBroker`
 
@@ -333,6 +347,8 @@ func (b *LocalBroker) Publish(_ context.Context, name string, payload []byte) er
 
 Publish delivers a copy of `payload` to every subscription of `name` in this process, one after another, on the calling goroutine, and returns nil, or `Accepts`' error for an empty name. A subscription's `Deliver` runs one call at a time. While it runs, a `Publish` from another goroutine, or from that `Deliver` itself, leaves the payload for it and returns, and the goroutine running `Deliver` gives it next. A payload still waiting when `stop` is called is dropped.
 
+At most **1024** payloads wait for one subscription. A `Publish` past that still returns nil: that subscription does not get the payload, a Warn says so, and its `Gap` is called after the payloads that were already waiting, once however many were dropped until then.
+
 ### `realtime.LocalBroker.Ready`
 
 ```go
@@ -347,7 +363,15 @@ Ready reports true: a LocalBroker has no connection to lose, so it is ready from
 func (b *LocalBroker) Subscribe(name string, s Subscriber) (stop func())
 ```
 
-Subscribe adds `s` to `name` until `stop` is called. A LocalBroker never loses a payload and never fails, so `Gap` and `Fail` are never called.
+Subscribe adds `s` to `name` until `stop` is called. A LocalBroker never fails, so `Fail` is never called, and it loses a payload only when more than 1024 wait for `s`, which calls `Gap`.
+
+### `realtime.LocalBroker.ReservePrefix`
+
+```go
+func (b *LocalBroker) ReservePrefix(prefix string) error
+```
+
+ReservePrefix is [`PrefixRegistry`](#realtimeprefixregistry): it keeps the prefix of a Topics made on this broker, and refuses one that begins another's or is begun by it.
 
 ### `realtime.PayloadError`
 

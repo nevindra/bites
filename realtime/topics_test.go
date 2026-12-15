@@ -588,3 +588,109 @@ func TestADeliveredPayloadIsReadWithoutWritingPastItsLength(t *testing.T) {
 		t.Fatalf("the bytes past the payload were written: %q", tail)
 	}
 }
+
+func TestAKeyThatOnlyListenHoldsIsSubscribedAgainAfterTheBrokerEndedItAndIsToldOfAGap(t *testing.T) {
+	bus := bitetest.NewBroker()
+	rooms := realtime.NewTopics[wsOut]("room.", bus, realtime.TopicsOptions[wsOut]{Log: quiet(),
+		GapNotice: func(key string) wsOut { return wsOut{Text: "gap " + key} }})
+	heard := make(chan wsOut, 8)
+	stop, err := rooms.Listen("1", func(v wsOut) { heard <- v })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	hear := func(want string) {
+		t.Helper()
+		select {
+		case v := <-heard:
+			if v.Text != want {
+				t.Fatalf("Listen heard %+v, want %q", v, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Listen heard nothing, want %q", want)
+		}
+	}
+	for range 2 { // a later failure is retried too
+		bus.FailSubscriptions(errors.New("authorization revoked"))
+		hear("gap 1")
+		if n := bus.Subscriptions("room.1"); n != 1 {
+			t.Fatalf("%d subscriptions after the gap notice", n)
+		}
+		if err := rooms.Publish("1", wsOut{Text: "back"}); err != nil {
+			t.Fatal(err)
+		}
+		hear("back")
+	}
+}
+
+func TestAKeyThatOnlyListenHoldsStaysUnsubscribedWhenTheBrokerWasClosedOrTheListenerStopped(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		stop bool
+	}{
+		{"the broker was closed", nil, false}, // FailSubscriptions(nil) is ErrBrokerClosed
+		{"the listener stopped during the wait", errors.New("revoked"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bus := bitetest.NewBroker()
+			rooms := realtime.NewTopics[wsOut]("room.", bus, realtime.TopicsOptions[wsOut]{Log: quiet()})
+			stop, err := rooms.Listen("1", func(wsOut) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			bus.FailSubscriptions(tc.err)
+			if tc.stop {
+				stop()
+			}
+			time.Sleep(300 * time.Millisecond) // past the first wait of 100 to 120 ms
+			if n := bus.Subscriptions("room.1"); n != 0 {
+				t.Fatalf("%d subscriptions, want none", n)
+			}
+		})
+	}
+}
+
+// deadBroker ends every subscription as it is made, with a failure that is not ErrBrokerClosed.
+type deadBroker struct {
+	refusalBroker
+	made *atomic.Int32
+}
+
+func (b deadBroker) Subscribe(_ string, s realtime.Subscriber) func() {
+	b.made.Add(1)
+	s.Fail(errors.New("permission denied"))
+	return func() {}
+}
+
+func TestAKeyThatOnlyListenHoldsOnABrokerThatKeepsRefusingIsRetriedEachTimeLaterAndSaysSoSparingly(t *testing.T) {
+	bus := deadBroker{made: new(atomic.Int32)}
+	var log logBuf
+	var notices atomic.Int32
+	rooms := realtime.NewTopics[wsOut]("room.", bus, realtime.TopicsOptions[wsOut]{Log: logTo(&log),
+		GapNotice: func(string) wsOut { notices.Add(1); return wsOut{} }})
+	stop, err := rooms.Listen("1", func(wsOut) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "two retries", func() bool { return bus.made.Load() >= 3 })
+	time.Sleep(200 * time.Millisecond)
+	// The waits double from 100 ms: the third retry is at least 700 ms after Listen.
+	if n := bus.made.Load(); n > 4 {
+		t.Fatalf("%d subscriptions in half a second, want the waits to grow", n)
+	}
+	stop()
+	if n := notices.Load(); n != 0 {
+		t.Fatalf("%d gap notices for subscriptions that were ended as they were made", n)
+	}
+	// The first failure, and the retries at one line a second.
+	if n := strings.Count(log.String(), "level=ERROR"); n > 2 {
+		t.Fatalf("%d Error lines:\n%s", n, log.String())
+	}
+	made := bus.made.Load()
+	time.Sleep(time.Second)
+	if n := bus.made.Load(); n != made {
+		t.Fatalf("still retried after the listener stopped: %d subscriptions, then %d", made, n)
+	}
+}

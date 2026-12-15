@@ -40,5 +40,19 @@
         "replace": "joining && t.failed.Load() && !joining"
       }
     ]
+  },
+  {
+    "plant": "RetryForListeners",
+    "test": {
+      "dir": "realtime",
+      "run": "TestAKeyThatOnlyListenHoldsIsSubscribedAgainAfterTheBrokerEndedItAndIsToldOfAGap"
+    },
+    "edits": [
+      {
+        "file": "realtime/topic.go",
+        "find": "if len(t.fns) == 0 || errors.Is(err, ErrBrokerClosed) {",
+        "replace": "if len(t.fns) >= 0 || errors.Is(err, ErrBrokerClosed) {"
+      }
+    ]
   }
 ]

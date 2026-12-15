@@ -135,6 +135,12 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 			realtime.NewTopics[User]("", at(refusalBroker{}), realtime.TopicsOptions[User]{})
 		},
 			`realtime.NewTopics: the prefix is empty: give the start every instance puts before a key, such as "room.", so the names of this family are not those of another`, false},
+		{"realtime.NewTopics with a prefix that begins another family's on the same broker is refused at construction", func(*bites.App) {
+			broker := realtime.NewLocalBroker()
+			realtime.NewTopics[User]("room.lobby.", broker, realtime.TopicsOptions[User]{})
+			realtime.NewTopics[User]("room.", at(broker), realtime.TopicsOptions[User]{})
+		},
+			`realtime.NewTopics "room.": the prefix "room." and the prefix "room.lobby." of another Topics on this Broker begin one with the other, so a key of one family is a name of the other: give each family a prefix that no other family's prefix begins with, such as "room." and "lobby.", or make the family once and share it`, false},
 		{"realtime.NewTopics with a nil broker is refused at construction", func(*bites.App) {
 			here()
 			realtime.NewTopics[User]("room.", nil, realtime.TopicsOptions[User]{})

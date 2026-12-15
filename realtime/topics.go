@@ -7,9 +7,11 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/realtimehook"
 )
 
@@ -38,6 +40,14 @@ type Topics[Out any] struct {
 	o      TopicsOptions[Out]
 	codec  *payloadCodec
 	gapLog atomic.Int64 // when a gap was last logged, in Unix nanoseconds, for a family with no GapNotice
+	// failLog is when a subscription ended again after a retry was last logged, as gapLog.
+	failLog atomic.Int64
+}
+
+// logDue reports whether a line kept to one a second may be written now, and takes the second.
+func (ts *Topics[Out]) logDue(last *atomic.Int64) bool {
+	now, then := time.Now().UnixNano(), last.Load()
+	return now-then >= int64(time.Second) && last.CompareAndSwap(then, now)
 }
 
 // topicEntry is one key of a Topics. pending counts the calls between taking the entry and adding
@@ -111,8 +121,10 @@ var ErrTooManyKeys = errors.New("realtime: too many topic keys")
 // instance must use the same prefix and Out type, and the prefix must not begin another name the
 // broker carries. broker is NewLocalBroker() for an application of one process. It panics with a
 // *bites.RegistrationError, naming the line, when prefix is empty, broker is nil, Out cannot be
-// encoded as JSON, or MaxPayload is negative; a key the broker does not accept is the error of the
-// Subscribe, Events, Listen or Publish that names it.
+// encoded as JSON, MaxPayload, MaxKeys or MaxKeysPerSocket is negative, or the broker is a
+// PrefixRegistry that already holds a prefix that begins prefix or is begun by it: make each
+// family once. A key the broker does not accept is the error of the Subscribe, Events, Listen or
+// Publish that names it.
 func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Topics[Out] {
 	label := "realtime.NewTopics"
 	if prefix != "" {
@@ -145,6 +157,12 @@ func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Top
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
+	}
+	// Last, so a family refused for another reason holds no prefix.
+	if r, ok := broker.(PrefixRegistry); ok {
+		if err := r.ReservePrefix(prefix); err != nil {
+			refuse(label, "%v", err)
+		}
 	}
 	_, local := broker.(*LocalBroker)
 	return &Topics[Out]{prefix: prefix, broker: broker, local: local, o: o, codec: pc}
@@ -323,7 +341,9 @@ func (ts *Topics[Out]) Listen(key string, fn func(Out)) (stop func(), err error)
 // published here and by another instance arrives in one order everywhere (ADR 0081). On a
 // LocalBroker it reaches this instance's Sockets of key at once, Resolve run on it, and never
 // blocks: a Socket whose queue is full is closed (ADR 0037) and does not hold the others. A key with
-// none anywhere is no error. It returns an error for an empty key, for one the broker does not
+// none anywhere is no error. Neither is a message that still holds a server-only variant after
+// Resolve, whichever the Broker: no Socket or reader is sent it, a Warn names the topic and the
+// variant, and the functions of Listen get it. It returns an error for an empty key, for one the broker does not
 // carry, on a Topics NewTopics did not make, and the encoding's: a *PayloadError over MaxPayload,
 // and an error wrapping ErrBrokerDown or ErrBrokerClosed that a handler returns as a 503.
 func (ts *Topics[Out]) Publish(key string, v Out) error {
@@ -343,7 +363,17 @@ func (ts *Topics[Out]) Publish(key string, v Out) error {
 		if !ok {
 			return nil
 		}
-		return t.publishLocal(v)
+		err := t.publishLocal(v)
+		if err != nil {
+			// Other Brokers answer nil for this and say it where they deliver (deliverValue), so
+			// development and production behave alike. errors.As only now: its target escapes.
+			var so *jsoncodec.ServerOnlyError
+			if errors.As(err, &so) {
+				t.warnServerOnly(so)
+				return nil
+			}
+		}
+		return err
 	}
 	var name string
 	if t != nil {

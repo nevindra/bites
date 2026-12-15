@@ -50,8 +50,64 @@
     "edits": [
       {
         "file": "modules/natsbroker/natsbroker.go",
-        "find": "\tif owed || nc.Stats().Reconnects != b.told.Load() {\n\t\tb.catchUp(nc)\n\t}\n",
+        "find": "\tif b.owing.Load() {\n\t\tb.arrived(seq)\n\t\tb.catchUp(nc)\n\t} else if owed {\n\t\tb.catchUp(nc)\n\t}\n",
         "replace": "\t_ = owed\n"
+      }
+    ]
+  },
+  {
+    "plant": "OldFirst",
+    "test": {
+      "dir": "modules/natsbroker",
+      "run": "TestThePayloadsQueuedWhenAConnectionWasLostAreDeliveredBeforeItsGap"
+    },
+    "edits": [
+      {
+        "file": "modules/natsbroker/natsbroker.go",
+        "find": "b.losses[n].at <= handed {",
+        "replace": "b.losses[n].at <= handed+1<<40 {"
+      }
+    ]
+  },
+  {
+    "plant": "RefuseFails",
+    "test": {
+      "dir": "specs/broker-lifecycle",
+      "run": "TestARefusedSubscriptionEndsEverySubscriptionAndTheBrokerRecovers"
+    },
+    "edits": [
+      {
+        "file": "modules/redis/broker/broker.go",
+        "find": "\t\t\terr = b.refuse(err)\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "AwaitUnderLock",
+    "test": {
+      "dir": "modules/natsbroker",
+      "run": "TestEveryOneOfManyRefusedPublishesAtOnceIsAnErrorAndNoneWaitsForARefusalAlreadyGiven"
+    },
+    "edits": [
+      {
+        "file": "modules/natsbroker/natsbroker.go",
+        "find": "\tb.denyMu.Lock()\n\tlast := nc.LastError()\n",
+        "replace": "\tlast := nc.LastError()\n\ttime.Sleep(time.Millisecond)\n\tb.denyMu.Lock()\n"
+      }
+    ]
+  },
+  {
+    "plant": "AwaitReport",
+    "test": {
+      "dir": "modules/natsbroker",
+      "run": "TestAPublishToASubjectTheServerRefusesIsAnErrorThoughTheClientReportsItLate"
+    },
+    "edits": [
+      {
+        "file": "modules/natsbroker/natsbroker.go",
+        "find": "r.err = b.awaitReport(ctx, nc)",
+        "replace": "_ = nc"
       }
     ]
   }

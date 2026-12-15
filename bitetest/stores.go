@@ -1041,6 +1041,14 @@ type BrokerSuite struct {
 	// for a Broker with a Run (a bites.Runner with a Close); nil skips those subtests, saying so
 	// for a Broker that has a Run.
 	Unstarted func(t *testing.T) realtime.Broker
+	// Deny returns a running Broker on a server that takes its subscription, with deny, which
+	// makes the server refuse it from then on (a permission taken away), and allow, which gives it
+	// back. The suite holds the Broker to what a refusal is: each subscription's Fail runs once
+	// with an error that wraps realtime.ErrBrokerDown, a bites.Readier answers false, a later
+	// Subscribe fails at once, and after allow the Broker recovers by itself and a new
+	// subscription hears. Set it for a Broker whose server can refuse a subscription; nil skips
+	// the subtest, saying so.
+	Deny func(t *testing.T) (b realtime.Broker, deny, allow func())
 }
 
 // TestBroker checks a realtime.Broker against the contract of its doc comment, one subtest a promise:
@@ -1057,7 +1065,9 @@ type BrokerSuite struct {
 // each subscription's Fail runs once with it, a later Subscribe fails at once, and no Deliver
 // runs during or after a Fail. With Unstarted, Run is held too: it returns nil when its context
 // ends or Close is called, the Broker is closed when it has returned, and a Run after Close
-// returns an error that wraps realtime.ErrBrokerClosed. See BrokerSuite for what the suite needs.
+// returns an error that wraps realtime.ErrBrokerClosed. With Deny, a subscription the server refuses
+// ends with realtime.ErrBrokerDown and the Broker recovers once the server takes it again. See
+// BrokerSuite for what the suite needs.
 func TestBroker(t *testing.T, s BrokerSuite) {
 	t.Helper()
 	if s.New == nil {
@@ -1656,6 +1666,69 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		}
 		if err := returned(t, run(ctx)); !errors.Is(err, realtime.ErrBrokerClosed) {
 			t.Fatalf("Run after Close returned %v, want an error that wraps realtime.ErrBrokerClosed", err)
+		}
+	})
+	t.Run("a subscription the server refuses fails with ErrBrokerDown, and the Broker recovers once the server takes it again", func(t *testing.T) {
+		if s.Deny == nil {
+			t.Skip("BrokerSuite.Deny is nil, so what the Broker does when its server refuses its subscription is not checked")
+		}
+		br, deny, allow := s.Deny(t)
+		ready := func() bool {
+			r, ok := br.(bites.Readier)
+			return !ok || r.Ready()
+		}
+		// hears waits until a new subscription is delivered what br publishes: publishing again is
+		// right, since a Broker that just recovered may not hear yet.
+		hears := func(k *sink, when string) {
+			t.Helper()
+			deadline := time.Now().Add(limit)
+			for len(snapshot(k)) == 0 {
+				if ready() {
+					_ = br.Publish(ctx, name, []byte(json(when)))
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("a subscription %s was delivered nothing within %v", when, limit)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		await := func(f chan error, what string) error {
+			t.Helper()
+			select {
+			case err := <-f:
+				if !errors.Is(err, realtime.ErrBrokerDown) || errors.Is(err, realtime.ErrBrokerClosed) {
+					t.Fatalf("Fail of %s was given %v, want an error that wraps realtime.ErrBrokerDown and not ErrBrokerClosed", what, err)
+				}
+				return err
+			case <-time.After(limit):
+				t.Fatalf("Fail of %s was not called within %v of the refusal", what, limit)
+				return nil
+			}
+		}
+		k, held := newSink(), make(chan error, 8)
+		defer br.Subscribe(name, realtime.Subscriber{Deliver: deliver(k), Fail: func(err error) { held <- err }})()
+		hears(k, "made before the refusal")
+		deny()
+		await(held, "a subscription open when the server refused")
+		if ready() {
+			t.Error("Ready is true while the server refuses the subscription, so /readyz would send this instance traffic it cannot hear")
+		}
+		late := make(chan error, 8)
+		defer br.Subscribe(name, realtime.Subscriber{Fail: func(err error) { late <- err }})()
+		await(late, "a Subscribe made while the server refuses")
+		allow()
+		deadline := time.Now().Add(limit)
+		for !ready() {
+			if time.Now().After(deadline) {
+				t.Fatalf("the Broker was not ready within %v of the server taking the subscription again: it must keep trying", limit)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		again := newSink()
+		defer br.Subscribe(name, realtime.Subscriber{Deliver: deliver(again), Fail: func(err error) { t.Errorf("Fail of a subscription made after the Broker recovered: %v", err) }})()
+		hears(again, "made after the recovery")
+		if n := len(held) + len(late); n > 0 {
+			t.Errorf("Fail was called %d more times than once a subscription", n)
 		}
 	})
 	if s.MaxPayload > 0 {

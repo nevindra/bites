@@ -293,7 +293,7 @@ A message for one user, or for the members of a private room only, goes on a key
 - Publish to the key whose subscribers are exactly the readers.
 - A socket of a non-member is then never in the topic, which is the check. A test proves it with [`ExpectNothing`](../reference/bitetest.md#bitetestwsexpectnothing) on that socket.
 
-**The prefix** is the start of every name of the family, the same on every instance. Key `7` is the broker name `room.7`, so the prefix must not begin another name the broker carries. Give each family a prefix of its own that ends in a separator.
+**The prefix** is the start of every name of the family, the same on every instance. Key `7` is the broker name `room.7`, so the prefix must not begin another name the broker carries. Give each family a prefix of its own that ends in a separator. On one broker, `NewTopics` panics when one family's prefix begins another's, so make each family once.
 
 `Publish(key, v)` goes straight to the broker whether or not this instance has a socket of that key, so the instance that handles a POST need not hold the room's sockets.
 
@@ -422,6 +422,7 @@ app.Manage(broker)
 - A `Publish` made while the connection is down returns `natsbroker.ErrNotConnected`, which is a [`realtime.ErrBrokerDown`](../reference/realtime.md#realtimeerrbrokerdown), and sends nothing. So the same "treat a failed publish as a log line" applies.
 - A key with a space, a `*` or `>`, or an empty part between dots is refused, because NATS would read it as something else. Encode a key that comes from data (hex, or `base64.RawURLEncoding`) before it is given to a `Topics`.
 - A server that refuses the Broker's subscription (a permission, a limit) makes `/readyz` answer 503 and closes the Sockets of every key with 1011. The Broker [tries again](../reference/natsbroker.md#natsbrokerbrokerrun).
+- A `Publish` to a subject the account may not publish to returns an error. Give the account publish permission under the prefix.
 
 **Redis or Valkey:** where the instances share one, the broker is the module [`redis/broker`](../reference/redisbroker.md). It takes the application's go-redis client, as the Redis cache and session stores do, and has the same lifecycle and suite.
 
@@ -435,6 +436,7 @@ app.Manage(events)
 
 - It delivers at most once, as NATS does, with the gap of the third point [below](#what-holds-across-instances) when its subscription connection was lost.
 - A `Publish` that cannot reach Redis wraps `realtime.ErrBrokerDown`.
+- A user refused the subscription makes `/readyz` answer 503 and closes the Sockets of every key with 1011. The Broker [asks again](../reference/redisbroker.md#redisbrokerbrokerrun).
 - It carries any key that is text.
 - A payload over `MaxPayload` (**1 MiB**) is a `*realtime.PayloadError`.
 - A `*redis.Ring` is refused at `NewWith`.
@@ -455,6 +457,8 @@ A broker that is closed or loses its credential ends its subscriptions, and the 
 - ends its event streams with a comment
 
 So a client reconnects and the next socket subscribes again, instead of every socket silently hearing nothing.
+
+A key with a `Listen` function has no client to reconnect. Unless the broker was closed, it is subscribed again after a wait (**100 ms**, growing to **10 s**) and told of a gap.
 
 - A `Publish` that fails because the broker is down wraps `realtime.ErrBrokerDown`. One after `Close` wraps `realtime.ErrBrokerClosed`.
 - A handler that returns either answers 503. `errors.Is` tells them from a message that is too large (`*realtime.PayloadError`).

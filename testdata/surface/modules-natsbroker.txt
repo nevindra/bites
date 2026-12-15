@@ -12,6 +12,7 @@ method Broker.Close func() error
 method Broker.ComponentName func() string
 method Broker.Publish func(ctx context.Context, name string, payload []byte) error
 method Broker.Ready func() bool
+method Broker.ReservePrefix func(prefix string) error
 method Broker.Run func(ctx context.Context) error
 method Broker.Subscribe func(name string, sub realtime.Subscriber) func()
 type Broker struct

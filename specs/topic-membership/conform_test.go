@@ -1,12 +1,14 @@
 // Package topicmembership checks a topic's joins, leaves and broker subscription against
 // TopicMembership.tla (ADR 0096): it drives the real app, over bitetest's in-memory connections and
-// its broker, through the run in which the broker ends the subscription and a second socket joins
-// while the first is still closing, and checks that what the sockets and the broker went through is
-// a behaviour of the spec.
+// its broker, through two runs, one in which the broker ends the subscription and a second socket
+// joins while the first is still closing, and one in which it ends the subscription of a key that
+// only a function of Listen holds, and checks that what the sockets, the function and the broker
+// went through is a behaviour of the spec.
 package topicmembership
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -63,7 +65,7 @@ func TestASocketThatJoinsWhileTheFirstIsClosedForABrokerFailureSubscribesAgain(t
 		for k, v := range st {
 			states[k] = v
 		}
-		rec.Observe("", map[string]any{"st": states, "sub": sub})
+		rec.Observe("", map[string]any{"st": states, "sub": sub, "heard": false})
 	}
 	waitFor := func(what string, cond func() bool) {
 		t.Helper()
@@ -100,6 +102,55 @@ func TestASocketThatJoinsWhileTheFirstIsClosedForABrokerFailureSubscribesAgain(t
 	end()
 	waitFor("the key to be left", func() bool { return rooms.Keys() == 0 && bus.Subscriptions("room.1") == 0 })
 	observe()
+
+	conform(t, f, f.ConfigNamed(t, "TopicMembership.cfg"), rec)
+}
+
+func TestAKeyThatOnlyAFunctionHoldsSubscribesAgainAfterTheBrokerEndsItForAReasonItMayOutlive(t *testing.T) {
+	_, file, _, _ := runtime.Caller(0)
+	f, err := spectest.Load(filepath.Dir(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := bitetest.NewBroker()
+	gaps := make(chan struct{}, 1)
+	rooms := realtime.NewTopics[out]("room.", bus, realtime.TopicsOptions[out]{Log: slog.New(slog.DiscardHandler),
+		GapNotice: func(string) out { gaps <- struct{}{}; return out{} }})
+	rec := &spectest.Recorder{}
+	heard := false
+	observe := func() {
+		sub := "none"
+		switch {
+		case bus.Subscriptions("room.1") > 0:
+			sub = "live"
+		case heard:
+			sub = "failed"
+		}
+		rec.Observe("", map[string]any{"st": map[string]any{"s1": "open", "s2": "open"}, "sub": sub, "heard": heard})
+	}
+	observe()
+	stop, err := rooms.Listen("1", func(out) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	heard = true
+	observe()
+	bus.FailSubscriptions(errors.New("authorization revoked"))
+	observe()
+	select {
+	case <-gaps: // told once the key is subscribed again
+	case <-time.After(5 * time.Second):
+		t.Fatal("the key was not subscribed again in 5 s")
+	}
+	observe()
+	bus.FailSubscriptions(nil) // the broker is closed: no retry
+	observe()
+	stop()
+	heard = false
+	observe()
+	if rooms.Keys() != 0 {
+		t.Fatalf("%d keys held after the function stopped", rooms.Keys())
+	}
 
 	conform(t, f, f.ConfigNamed(t, "TopicMembership.cfg"), rec)
 }
