@@ -51,13 +51,17 @@ type Options struct {
 
 	// Scope names who a key belongs to, so one client cannot replay another's key. It is called for
 	// each request that has a key; two requests with the same key and different scopes are two
-	// different keys. When nil the scope is what the request presents as credentials: its
-	// Authorization header and its Cookie header, so two clients with different tokens or sessions
-	// never share a key and the key is never visible to a client that does not hold the same
-	// credentials. A middleware runs before the Providers of ADR 0048, so it cannot know the user's
-	// id; a Scope that returns the id of a tenant header or the prefix of an API key replaces the
-	// default, and a Scope that returns "" gives every request the same scope, which is for a route
-	// whose callers are not authenticated (a webhook) and whose keys are unguessable.
+	// different keys. When nil the scope is what the request presents as credentials: every line of
+	// its Authorization header and of its Cookie header, so two clients with different tokens or
+	// sessions never share a key and the key is never visible to a client that does not hold the
+	// same credentials. The default does not cover a credential carried anywhere else, so a POST or
+	// PATCH route whose policy or Provider reads an API key from another header or from the query
+	// (bites.APIKey, bites.APIKeyCredential) is refused at Registration until Scope is set, for
+	// example func(req bites.Request) string { return req.Header("X-API-Key") }; what Scope returns
+	// is hashed and never stored. A check that reads such a header by hand declares nothing, so
+	// give it a Scope too. A middleware runs before the Providers of ADR 0048, so it cannot know
+	// the user's id. A Scope that returns "" gives every request the same scope, which is for a
+	// route whose callers are not authenticated (a webhook) and whose keys are unguessable.
 	Scope func(bites.Request) string
 
 	// TTL is how long an answer is kept after it was produced; 24 hours when zero, at least a
@@ -71,15 +75,19 @@ type Options struct {
 	// route).
 	InFlight time.Duration
 
-	// MaxAnswer is the largest answer body kept, in bytes; 64 KiB when zero. The answer of a
-	// request that did its work and is larger is not kept: the first request gets its answer, a
-	// duplicate gets a 409 that says the request was handled and its answer was too large to keep,
-	// and a line at Warn names the route and the size. The work is never run twice for it.
+	// MaxAnswer is the largest answer kept, in bytes, its Content-Type, the names and values of its
+	// headers and its body counted together; 64 KiB when zero. The answer of a request that did its
+	// work and is larger is not kept: the first request gets its answer, a duplicate gets a 409 that
+	// says the request was handled and its answer was too large to keep, and a line at Warn names
+	// the route and the size. The work is never run twice for it.
 	MaxAnswer int
 
 	// Store keeps the claims and the answers, so instances behind one balancer share them; the
 	// in-memory store of this process when nil, which is per instance (two instances behind a
-	// balancer each remember only what they served).
+	// balancer each remember only what they served) and for one tenant: MaxKeys and MaxBytes are
+	// shared by every route and scope of this middleware, so one caller sending enough new keys
+	// drops the answers kept for the others, whose retries then run again. Where callers must not
+	// affect each other, limit each with a limit.Rate in front or give a shared Store with room.
 	Store Store
 
 	// MaxKeys bounds the in-memory store: 10,000 keys when zero. It is refused together with Store.
@@ -290,7 +298,7 @@ func New(o Options) bites.Middleware {
 		refuse("InFlight is %v: give zero for a minute, or how long a claim holds while the handler runs, from a second to the TTL of %v", o.InFlight, o.TTL)
 	}
 	if o.MaxAnswer < 0 {
-		refuse("MaxAnswer is %d, which is not a size: give zero for 64 KiB, or the largest answer body kept in bytes", o.MaxAnswer)
+		refuse("MaxAnswer is %d, which is not a size: give zero for 64 KiB, or the largest answer kept in bytes, headers and body", o.MaxAnswer)
 	}
 	if o.MaxAnswer == 0 {
 		o.MaxAnswer = defaultAnswer
@@ -338,7 +346,7 @@ func (m *middleware) FirstParty() mwhook.Declaration {
 	return mwhook.Declaration{
 		Why:     "it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either",
 		Methods: []string{"POST", "PATCH"},
-		OnRoute: checkRoute,
+		OnRoute: m.checkRoute,
 	}
 }
 
@@ -522,7 +530,7 @@ func (m *middleware) storeKey(req bites.Request, route, key string) string {
 	if m.scope != nil {
 		b = appendField(b, m.scope(req))
 	} else {
-		b = appendField(b, req.Header("authorization"))
+		b = appendAuthorization(b, req)
 		b = appendJoinedHeader(b, req, "cookie")
 	}
 	b = appendField(b, key)
@@ -540,6 +548,17 @@ func hexOf(sum []byte) string {
 // appendField appends s, preceded by its length.
 func appendField(dst []byte, s string) []byte {
 	return append(binary.AppendUvarint(dst, uint64(len(s))), s...)
+}
+
+// appendAuthorization appends every Authorization line of the request. One line, or none, is
+// appended as the value itself, which is what the key of a kept answer was made of before the other
+// lines counted; two or more are appended joined, each followed by a newline, which no one line
+// holds, so the two forms never meet.
+func appendAuthorization(dst []byte, req bites.Request) []byte {
+	if countHeader(req, "authorization") > 1 {
+		return appendJoinedHeader(dst, req, "authorization")
+	}
+	return appendField(dst, req.Header("authorization"))
 }
 
 // appendJoinedHeader appends, as one field, every line of a header, each followed by a newline,
@@ -582,23 +601,17 @@ func (m *middleware) answerOf(res bites.Response) (ans Answer, keep bool, why st
 	if res.Streaming() {
 		return ans, false, "the answer is a stream"
 	}
-	var body []byte
-	switch kind, pending, lines, text := hooks.Answer(res); kind {
+	kind, pending, lines, text := hooks.Answer(res)
+	var size int
+	switch kind {
 	case mwhook.Pending:
-		if len(pending) > m.maxAnswer {
-			return Answer{TooLarge: true}, true, "the answer body is " + strconv.Itoa(len(pending)) + " bytes, over MaxAnswer"
-		}
-		body = bytes.Clone(pending)
+		size = len(pending)
 		ans.Headers = appendLines(ans.Headers, lines)
 	case mwhook.Fresh:
-		if len(text) > m.maxAnswer {
-			return Answer{TooLarge: true}, true, "the answer body is " + strconv.Itoa(len(text)) + " bytes, over MaxAnswer"
-		}
-		body = []byte(text)
+		size = len(text)
 	default:
 		return ans, false, "the answer is not one the chain produced"
 	}
-	ans.Status, ans.ContentType, ans.Body = st, res.ContentType(), body
 	for i := 0; ; i++ {
 		name, value, ok := hooks.Pair(res, i)
 		if !ok {
@@ -606,6 +619,20 @@ func (m *middleware) answerOf(res bites.Response) (ans Answer, keep bool, why st
 		}
 		ans.Headers = append(ans.Headers, Header{name, value})
 	}
+	ct := res.ContentType()
+	size += len(ct)
+	for _, h := range ans.Headers {
+		size += len(h.Name) + len(h.Value)
+	}
+	if size > m.maxAnswer {
+		return Answer{TooLarge: true}, true, "the answer is " + strconv.Itoa(size) + " bytes of Content-Type, headers and body, over MaxAnswer"
+	}
+	if kind == mwhook.Pending {
+		ans.Body = bytes.Clone(pending)
+	} else {
+		ans.Body = []byte(text)
+	}
+	ans.Status, ans.ContentType = st, ct
 	return ans, true, ""
 }
 
@@ -653,13 +680,25 @@ func (m *middleware) noteEvictions(ctx context.Context, log *slog.Logger) {
 
 // checkRoute refuses a route that cannot keep an answer or compare a body: one that returns a
 // File or a stream, whose answer is written after the chain has returned, and one whose body is an
-// Upload, a multipart form or a BodyReader, which is read part by part and never whole (ADR 0090).
-func checkRoute(r mwhook.Route) error {
+// Upload, a multipart form or a BodyReader, which is read part by part and never whole. With no
+// Scope it also refuses a POST or PATCH route that reads a credential the default scope does not
+// cover, since its callers would share their keys (ADR 0090).
+func (m *middleware) checkRoute(r mwhook.Route) error {
 	if r.WritesLater {
 		return errors.New("idempotency is on a route that returns a File or a stream, whose body is written after the middleware has returned, so there is no answer to keep: take idempotency off this route, or return the answer whole")
 	}
 	if r.BodyInParts {
 		return errors.New("idempotency is on a route whose body is an Upload, a multipart form or a BodyReader, which is read part by part and cannot be compared whole: take idempotency off this route, or have the client create the resource with a JSON request and send the file to it")
+	}
+	if m.scope == nil && r.KeyIn != "" && (r.Method == "POST" || r.Method == "PATCH") {
+		from, such := "a credential of type "+r.KeyIn, ""
+		switch r.KeyIn {
+		case "header":
+			from, such = "a credential from the header "+r.KeyName, ", such as func(req bites.Request) string { return req.Header("+strconv.Quote(r.KeyName)+") }, which is hashed and never stored"
+		case "query":
+			from = "a credential from the query parameter " + r.KeyName
+		}
+		return errors.New("idempotency is on a route that reads " + from + ", which the default scope (the Authorization and Cookie headers) does not cover, so callers with different credentials would share their " + m.header + " keys and one could be answered with another's answer: give this route an idempotency.New whose Options.Scope returns what names the caller" + such)
 	}
 	return nil
 }

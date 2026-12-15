@@ -43,6 +43,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nevindra/bites"
@@ -118,23 +119,50 @@ func (s *Store) ComponentName() string { return "redisidempotency/" + s.opt.Pref
 // then reads the server's maxmemory and maxmemory_policy from INFO
 // memory and logs at Warn when the server may evict a key (a maxmemory and a policy other than
 // noeviction), since an evicted claim lets a duplicate run beside the request it repeats, or when
-// INFO cannot be read and the policy is unknown. Neither stops the start.
+// INFO cannot be read and the policy is unknown. Neither stops the start. On a *redis.ClusterClient
+// it loads the scripts and reads the policy on every master, each with a memory and a policy of its
+// own, and a Warn names the master.
 func (s *Store) Check(ctx context.Context) error {
 	if err := s.client.Ping(ctx).Err(); err != nil {
 		return fmt.Errorf("redis/idempotency: Redis does not answer PING: %w: check the address and the credentials of the client given to redis/idempotency.New", err)
 	}
+	cluster, ok := s.client.(*redis.ClusterClient)
+	if !ok {
+		return s.checkServer(ctx, s.client)
+	}
+	// Each master has keys, scripts and a memory policy of its own. ForEachMaster asks them at once.
+	var mu sync.Mutex
+	var failed error
+	err := cluster.ForEachMaster(ctx, func(ctx context.Context, c *redis.Client) error {
+		if err := s.checkServer(ctx, c, "server", c.Options().Addr); err != nil {
+			mu.Lock()
+			failed = err
+			mu.Unlock()
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("redis/idempotency: could not list the masters of the cluster: %w: check the addresses and the credentials of the client given to redis/idempotency.New", err)
+	}
+	return failed
+}
+
+// checkServer loads the three scripts on the server c asks and warns, with attrs beside the
+// Store's name, when that server may evict a key.
+func (s *Store) checkServer(ctx context.Context, c redis.UniversalClient, attrs ...any) error {
 	for _, sc := range []*redis.Script{claimScript, completeScript, releaseScript} {
-		if err := sc.Load(ctx, s.client).Err(); err != nil {
+		if err := sc.Load(ctx, c).Err(); err != nil {
 			return fmt.Errorf("redis/idempotency: the server refused to load the store's Lua scripts: %w: they declare flags with a shebang, which needs Redis 7.0 or Valkey 7.2 or later, so upgrade the server or use pgidempotency", err)
 		}
 	}
-	info, err := s.client.Info(ctx, "memory").Result()
+	attrs = append([]any{"store", s.ComponentName()}, attrs...)
+	info, err := c.Info(ctx, "memory").Result()
 	if err != nil {
-		s.opt.Log.Warn("redis/idempotency: could not read the server's eviction policy from INFO memory; if the server has a maxmemory and a policy other than noeviction it may drop a claim while its request runs, and a request sent again then runs beside it: set maxmemory-policy noeviction", "store", s.ComponentName(), "error", err)
+		s.opt.Log.Warn("redis/idempotency: could not read the server's eviction policy from INFO memory; if the server has a maxmemory and a policy other than noeviction it may drop a claim while its request runs, and a request sent again then runs beside it: set maxmemory-policy noeviction", append(attrs, "error", err)...)
 		return nil
 	}
 	if limit, policy, evicts := memoryPolicy(info); evicts {
-		s.opt.Log.Warn("redis/idempotency: the server may evict keys under memory pressure, and every key of this store has a TTL, so a claim may be dropped while its request runs and a request sent again then runs beside it: set maxmemory-policy noeviction, or give this store a Redis of its own that has it", "store", s.ComponentName(), "maxmemory", limit, "maxmemory_policy", policy)
+		s.opt.Log.Warn("redis/idempotency: the server may evict keys under memory pressure, and every key of this store has a TTL, so a claim may be dropped while its request runs and a request sent again then runs beside it: set maxmemory-policy noeviction, or give this store a Redis of its own that has it", append(attrs, "maxmemory", limit, "maxmemory_policy", policy)...)
 	}
 	return nil
 }
@@ -228,9 +256,11 @@ func when(ctx context.Context, d time.Duration, what string) (now, end, ms int64
 }
 
 // full makes the refusal of a server out of memory under noeviction ("OOM command not allowed")
-// match idempotency.ErrStoreFull, which the middleware answers 503 with Retry-After.
+// match idempotency.ErrStoreFull, which the middleware answers 503 with Retry-After. A server that
+// refuses a command inside a script wraps the text ("ERR Error running script ...: OOM command not
+// allowed ..."), so it is looked for anywhere in the message.
 func full(err error) error {
-	if strings.HasPrefix(err.Error(), "OOM ") {
+	if strings.Contains(err.Error(), "OOM ") {
 		return fmt.Errorf("%w: %w", idempotency.ErrStoreFull, err)
 	}
 	return err

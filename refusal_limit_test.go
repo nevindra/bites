@@ -137,7 +137,7 @@ func TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageW
 		{"idempotency.New with a negative MaxAnswer is refused at construction", func(*bites.App) {
 			idempotency.New(at(idempotency.Options{MaxAnswer: -1}))
 		},
-			"idempotency.New: MaxAnswer is -1, which is not a size: give zero for 64 KiB, or the largest answer body kept in bytes", false},
+			"idempotency.New: MaxAnswer is -1, which is not a size: give zero for 64 KiB, or the largest answer kept in bytes, headers and body", false},
 		{"idempotency.New with a negative MaxKeys is refused at construction", func(*bites.App) {
 			idempotency.New(at(idempotency.Options{MaxKeys: -1}))
 		},
@@ -166,6 +166,16 @@ func TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageW
 			a.Public().Post("/x", ok[struct{ Body bites.Upload }], bites.MaxBody(1<<20), bites.Use(idempotency.New(idempotency.Options{})))
 		},
 			"POST /x: idempotency is on a route whose body is an Upload, a multipart form or a BodyReader, which is read part by part and cannot be compared whole: take idempotency off this route, or have the client create the resource with a JSON request and send the file to it", false},
+		{"idempotency with no Scope on a POST behind an API key policy is refused", func(a *bites.App) {
+			here()
+			a.Require(bites.APIKey("X-API-Key", bites.NewSecret("k"))).Post("/x", ok[struct{}], bites.Use(idempotency.New(idempotency.Options{})))
+		},
+			"POST /x: idempotency is on a route that reads a credential from the header X-API-Key, which the default scope (the Authorization and Cookie headers) does not cover, so callers with different credentials would share their Idempotency-Key keys and one could be answered with another's answer: give this route an idempotency.New whose Options.Scope returns what names the caller, such as func(req bites.Request) string { return req.Header(\"X-API-Key\") }, which is hashed and never stored", false},
+		{"idempotency with no Scope on a PATCH where an API key is one alternative of AnyOf is refused", func(a *bites.App) {
+			here()
+			a.Require(bites.AnyOf(bites.BearerToken(bites.NewSecret("t")), bites.APIKey("X-Partner", bites.NewSecret("k")))).Patch("/x", ok[struct{}], bites.Use(idempotency.New(idempotency.Options{})))
+		},
+			"PATCH /x: idempotency is on a route that reads a credential from the header X-Partner, which the default scope (the Authorization and Cookie headers) does not cover, so callers with different credentials would share their Idempotency-Key keys and one could be answered with another's answer: give this route an idempotency.New whose Options.Scope returns what names the caller, such as func(req bites.Request) string { return req.Header(\"X-Partner\") }, which is hashed and never stored", false},
 		{"limit.NewRate with a bucket that takes more than ten years to refill is refused at construction", func(*bites.App) {
 			limit.NewRate(at(limit.RateOptions{Name: "api", Limit: 1, Period: 365 * 24 * time.Hour, Burst: 11}))
 		},

@@ -63,13 +63,22 @@ func (s *memory) forget(e *entry) {
 	s.bytes -= e.size
 }
 
-// makeRoom drops answers, oldest first, until one more key of need bytes fits, and reports whether
-// it does. A claim is never dropped, except one past its InFlight, which no request holds any more.
-func (s *memory) makeRoom(need int, now time.Time) bool {
-	for len(s.m)+1 > s.maxKeys || s.bytes+need > s.maxBytes {
+// makeRoom drops answers, oldest first, until an entry of need bytes fits, and reports whether it
+// does. old is the entry the new one replaces, nil for a new key: its key and its bytes count as
+// free, and it is never dropped here, so a Complete that finds no room leaves it as it was. A claim
+// is never dropped, except one past its InFlight, which no request holds any more.
+func (s *memory) makeRoom(old *entry, need int, now time.Time) bool {
+	keys, freed := 1, 0
+	if old != nil {
+		keys, freed = 0, old.size
+	}
+	for len(s.m)+keys > s.maxKeys || s.bytes-freed+need > s.maxBytes {
 		front := s.done.Front()
+		if front != nil && front.Value.(*entry) == old {
+			front = front.Next()
+		}
 		if front == nil {
-			if !s.sweepClaims(now) {
+			if !s.sweepClaims(old, now) {
 				return false
 			}
 			continue
@@ -83,11 +92,11 @@ func (s *memory) makeRoom(need int, now time.Time) bool {
 	return true
 }
 
-// sweepClaims drops the claims whose time has passed, and reports whether it dropped any.
-func (s *memory) sweepClaims(now time.Time) bool {
+// sweepClaims drops the claims whose time has passed, but keep, and reports whether it dropped any.
+func (s *memory) sweepClaims(keep *entry, now time.Time) bool {
 	dropped := false
 	for _, e := range s.m {
-		if e.claim && !now.Before(e.expires) {
+		if e != keep && e.claim && !now.Before(e.expires) {
 			s.forget(e)
 			dropped = true
 		}
@@ -109,7 +118,7 @@ func (s *memory) Claim(ctx context.Context, c Claim) (Entry, error) {
 		s.forget(e)
 	}
 	need := overhead + len(c.Key) + len(c.Fingerprint)
-	if !s.makeRoom(need, now) {
+	if !s.makeRoom(nil, need, now) {
 		return Entry{}, ErrStoreFull
 	}
 	s.m[c.Key] = &entry{key: c.Key, fp: c.Fingerprint, token: c.Token, expires: now.Add(c.InFlight), claim: true, size: need}
@@ -121,9 +130,6 @@ func (s *memory) Complete(ctx context.Context, c Completion) error {
 	now := s.now(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e := s.m[c.Key]; e != nil {
-		s.forget(e)
-	}
 	ans := c.Answer
 	need := overhead + len(c.Key) + len(c.Fingerprint) + answerSize(ans)
 	if need > s.maxBytes {
@@ -131,8 +137,12 @@ func (s *memory) Complete(ctx context.Context, c Completion) error {
 		ans = Answer{TooLarge: true}
 		need = overhead + len(c.Key) + len(c.Fingerprint)
 	}
-	if !s.makeRoom(need, now) {
+	old := s.m[c.Key]
+	if !s.makeRoom(old, need, now) {
 		return ErrStoreFull
+	}
+	if old != nil {
+		s.forget(old)
 	}
 	e := &entry{key: c.Key, fp: c.Fingerprint, expires: now.Add(c.TTL), ans: ans, size: need}
 	e.el = s.done.PushBack(e)

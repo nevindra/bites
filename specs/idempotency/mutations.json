@@ -22,8 +22,8 @@
     "edits": [
       {
         "file": "idempotency/memory.go",
-        "find": "\tneed := overhead + len(c.Key) + len(c.Fingerprint)\n\tif !s.makeRoom(need, now) {\n\t\treturn Entry{}, ErrStoreFull\n",
-        "replace": "\ts.mu.Unlock() // the lookup and the write are two steps\n\ttime.Sleep(5 * time.Millisecond)\n\ts.mu.Lock()\n\tneed := overhead + len(c.Key) + len(c.Fingerprint)\n\tif !s.makeRoom(need, now) {\n\t\treturn Entry{}, ErrStoreFull\n"
+        "find": "\tneed := overhead + len(c.Key) + len(c.Fingerprint)\n\tif !s.makeRoom(nil, need, now) {\n\t\treturn Entry{}, ErrStoreFull\n",
+        "replace": "\ts.mu.Unlock() // the lookup and the write are two steps\n\ttime.Sleep(5 * time.Millisecond)\n\ts.mu.Lock()\n\tneed := overhead + len(c.Key) + len(c.Fingerprint)\n\tif !s.makeRoom(nil, need, now) {\n\t\treturn Entry{}, ErrStoreFull\n"
       }
     ]
   },
@@ -92,8 +92,8 @@
     "edits": [
       {
         "file": "idempotency/memory.go",
-        "find": "\tif e := s.m[c.Key]; e != nil {\n\t\ts.forget(e)\n\t}\n\tans := c.Answer\n",
-        "replace": "\told := s.m[c.Key]\n\tif old == nil || !old.claim {\n\t\treturn nil\n\t}\n\ts.forget(old)\n\tans := c.Answer\n"
+        "find": "\told := s.m[c.Key]\n",
+        "replace": "\told := s.m[c.Key]\n\tif old == nil || !old.claim {\n\t\treturn nil\n\t}\n"
       }
     ]
   },
@@ -106,8 +106,8 @@
     "edits": [
       {
         "file": "idempotency/memory.go",
-        "find": "if e.claim && !now.Before(e.expires) {",
-        "replace": "if e.claim {"
+        "find": "if e != keep && e.claim && !now.Before(e.expires) {",
+        "replace": "if e != keep && e.claim {"
       }
     ]
   },

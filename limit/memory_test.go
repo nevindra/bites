@@ -1,11 +1,14 @@
 package limit
 
 import (
+	"context"
 	"hash/maphash"
 	"runtime"
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/nevindra/bites"
 )
 
 // The in-memory store's bound under a client that rotates keys (ADR 0055).
@@ -63,6 +66,43 @@ func TestEvictionDropsTheKeysWhoseBucketIsFullBeforeAKeyThatIsStillLimited(t *te
 	}
 	if n := len(b.shards[shardOf(hot)].m); n != 2 {
 		t.Fatalf("the shard holds %d keys, want the hot key and the new one", n)
+	}
+}
+
+func TestAFloodOfFreshKeysDoesNotResetTheBucketOfAKeyThatIsBeingRefused(t *testing.T) {
+	b := newMemoryBuckets(8 * memShards) // 8 keys a shard
+	shardOf := func(k string) uint64 { return maphash.Bytes(b.seed, []byte(k)) % memShards }
+	t0 := time.Unix(1_700_000_000, 0)
+	for range 10 {
+		b.take([]byte("victim"), t0, 10, time.Second, 1)
+	}
+	flooded := 0
+	for i := 0; flooded < 10_000; i++ {
+		k := "k" + strconv.Itoa(i)
+		if shardOf(k) != shardOf("victim") {
+			continue
+		}
+		flooded++
+		b.take([]byte(k), t0, 10, time.Second, 1)
+		if d := b.take([]byte("victim"), t0, 10, time.Second, 1); d.Allowed {
+			t.Fatalf("after %d keys of the flood the refused key was let through again: %+v", flooded, d)
+		}
+	}
+	if n := len(b.shards[shardOf("victim")].m); n > b.cap {
+		t.Fatalf("the shard holds %d keys, over its %d", n, b.cap)
+	}
+}
+
+func TestARequestWithNoAddressDoesNotShareTheBucketOfTheLoopbackPrefix(t *testing.T) {
+	l := NewRate(RateOptions{Name: "api", Limit: 1, Period: time.Hour})
+	ctx := context.Background()
+	if d, err := l.takeAddr(ctx, bites.Request{}); err != nil || !d.Allowed {
+		t.Fatalf("%+v %v", d, err)
+	}
+	// ::1 is keyed by ::/64: the tag 0xff and eight zero bytes.
+	loopback := []byte{0xff, 0, 0, 0, 0, 0, 0, 0, 0}
+	if d := l.mem.take(loopback, time.Now(), 1, time.Hour, 1); !d.Allowed {
+		t.Fatalf("a request with no address spent the bucket of ::/64: %+v", d)
 	}
 }
 

@@ -17,12 +17,15 @@ There is no table to create and nothing to sweep: Redis deletes a session when i
 
 | Key | Type | Holds |
 |---|---|---|
-| `{bites:session}:id:<base64url SHA-256 of the id>` | hash | `e` the expiry in Unix microseconds, `o` the base64url SHA-256 of the owner (empty for none), `d` the data; the key has a TTL of the time to the expiry |
+| `{bites:session}:id:<base64url SHA-256 of the id>` | hash | `e` the expiry in Unix microseconds, `o` the base64url SHA-256 of the owner (empty for none), `g` the owner's generation when it was written, `d` the data; the key has a TTL of the time to the expiry |
 | `{bites:session}:owner:<base64url SHA-256 of the owner>` | sorted set | the hashes of the owner's sessions, each scored by its expiry in microseconds; the key has a TTL of its longest session |
+| `{bites:session}:rev:<base64url SHA-256 of the owner>` | string | the owner's revocation generation, a counter `DeleteOwner` raises; it exists once an owner was revoked, and lives at least as long as the owner's sessions |
 
 What to know before using it:
 
-- **One round trip** for `Load`, `Save`, `Delete` and `DeleteOwner` of up to 500 sessions; **two for a `Touch`**, which happens only when a session slides ([`RefreshAfter`](./security.md#sessionsessionoptions)). A request that does not read the Session does not touch Redis.
+- **One round trip** for `Load`, `Save` and `Renew`; **two** for `Delete`, and for a `Touch`, which happens only when a session slides ([`RefreshAfter`](./security.md#sessionsessionoptions)); **three** for a `DeleteOwner` of up to 500 sessions, and for a `Renew` to another owner. A request that does not read the Session does not touch Redis.
+- **A revoke holds from its first script.** `DeleteOwner` raises the owner's generation before it deletes, so no instance can `Renew` or `Touch` a session written before it, between its batches included. During a rolling deploy from a version without generations, an instance not yet replaced renews without the check.
+- **An expiry past the year 2255** is an error from `Save`, `Renew` and `Touch`: Lua holds microseconds exactly only up to there.
 - **Expiry is judged on the application's clock**, `bites.Now(ctx)`, against the expiry kept in the session, never on Redis's. The TTL of the key only frees the space, so an application on a test clock and a server whose clock drifts do not disagree with the sealed cookie.
 - **The id and the owner are stored only as hashes**, so a dump of the keyspace holds no id a cookie could be forged from and no owner. The data is kept in the clear: a session that holds a secret should not hold it in the data.
 - **Every key starts with `{prefix}`, a Redis Cluster hash tag**, so a Store lives on one shard and its scripts run on a cluster. Sessions of one Store do not spread over a cluster's shards; give Stores different prefixes to spread them.
@@ -107,7 +110,7 @@ Load returns the data saved for `id`, and false when there is none or it has exp
 func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 ```
 
-Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` had, its owner included. It is one script that writes the session and adds it to its owner's set, and the session's key gets a TTL of `expires` minus `bites.Now(ctx)`, rounded up to a millisecond. An `expires` that is not after now keeps nothing and deletes what `id` had. An empty owner is kept as none: the session is kept and `DeleteOwner` never finds it.
+Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` had, its owner included. It is one script that writes the session and adds it to its owner's set, and the session's key gets a TTL of `expires` minus `bites.Now(ctx)`, rounded up to a millisecond. An `expires` that is not after now keeps nothing and deletes what `id` had. The session is stamped with the owner's present generation. An empty owner is kept as none: the session is kept and `DeleteOwner` never finds it.
 
 ### `redis/session.Store.Renew`
 
@@ -115,7 +118,7 @@ Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` ha
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 ```
 
-Renew keeps `data` for `id` until `expires` under `owner`, as `Save` does, only when `old` holds a session that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one script, which Redis runs without running another, given the old id's key beside the new one's (both under the Store's prefix, so on one shard): a `Delete` or `DeleteOwner` of `old` before it is seen and nothing is written, and one after it finds `id` in the owner's set. It is the `Renew` of [`session.SessionStore`](./security.md#sessionsessionstore), so the framework's `Set` from a loaded session is three commands (the load, the script and the `DEL` of the old id) where it was four.
+Renew keeps `data` for `id` until `expires` under `owner`, as `Save` does, only when `old` holds a session that has not expired on `bites.Now(ctx)` and that no `DeleteOwner` of its owner has revoked, and says whether it did; it leaves `old` as it was. The check and the write are one script, which Redis runs without running another, so a `Delete` or `DeleteOwner` of `old` before it is seen and nothing is written, and one after it finds `id` in the owner's set. It is the `Renew` of [`session.SessionStore`](./security.md#sessionsessionstore). It is one round trip when `old` has the owner given, and three when it has another (a sign-in as someone else), since that owner's generation is a key the script must be given. The framework's `Set` from a loaded session is four commands: the load, the script, and the two of `Delete` on the old id.
 
 ### `redis/session.Store.Touch`
 
@@ -123,7 +126,7 @@ Renew keeps `data` for `id` until `expires` under `owner`, as `Save` does, only 
 func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, error)
 ```
 
-Touch moves the expiry of `id` to `expires`, and the TTL of its key with it, and changes nothing else, owner and data included. It writes only to a session that is live on `bites.Now(ctx)` and never creates one, so a session that was deleted, ended by `RevokeOwner` or has expired stays gone and Touch returns false: the framework calls it to slide a session ([`RefreshAfter`](./security.md#sessionsessionoptions)), so a slide that races `Sessions.RevokeOwner` cannot bring the session back. It is two round trips, one to read the session's owner and one script that moves the expiry only if the owner is still that one (it reads again, three times at most, when another call changed it in between).
+Touch moves the expiry of `id` to `expires`, and the TTL of its key with it, and changes nothing else, owner and data included. It writes only to a session that is live on `bites.Now(ctx)` and never creates one, so a session that was deleted, ended by `RevokeOwner` or has expired stays gone and Touch returns false. An `expires` that is not after now deletes the session and returns false: the framework calls it to slide a session ([`RefreshAfter`](./security.md#sessionsessionoptions)), so a slide that races `Sessions.RevokeOwner` cannot bring the session back. It is two round trips, one to read the session's owner and one script that moves the expiry only if the owner is still that one (it reads again, three times at most, when another call changed it in between). The script also trims the owner's set of expired sessions.
 
 ### `redis/session.Store.Delete`
 
@@ -131,7 +134,7 @@ Touch moves the expiry of `id` to `expires`, and the TTL of its key with it, and
 func (s *Store) Delete(ctx context.Context, id string) error
 ```
 
-Delete forgets `id`. Deleting an id that has nothing is not an error. The session stays in its owner's set until the set is trimmed or `DeleteOwner` passes it, and is never counted there.
+Delete forgets `id` and takes it out of its owner's set. Deleting an id that has nothing is not an error. It is two round trips, one to read the session's owner and one script.
 
 ### `redis/session.Store.DeleteOwner`
 
@@ -139,4 +142,4 @@ Delete forgets `id`. Deleting an id that has nothing is not an error. The sessio
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error)
 ```
 
-DeleteOwner forgets every session of `owner` but the one whose id is `keep` and returns how many it deleted, sessions that expired and that Redis had not yet deleted included. An empty `keep` keeps none (`Sessions.RevokeOwner`); a `keep` that is a session of `owner` is the one `Session.RevokeOthers` leaves. It counts a session only if its own owner is `owner`, so one that changed owner or was deleted, and is still a member of the set, is removed from the set and not counted. An owner with no session is `(0, nil)`. The empty owner names no one: it is `(0, nil)` without a call to Redis, and `Sessions.RevokeOwner` refuses it before it gets here. It reads the owner's set and ends the sessions in scripts of 500, so a session saved for the owner after the read is not seen by this call.
+DeleteOwner forgets every session of `owner` but the one whose id is `keep` and returns how many it deleted, sessions that expired and that Redis had not yet deleted included. An empty `keep` keeps none (`Sessions.RevokeOwner`); a `keep` that is a session of `owner` is the one `Session.RevokeOthers` leaves. It counts a session only if its own owner is `owner`, so one that changed owner and is still a member of the set is removed from the set and not counted. An owner with no session is `(0, nil)`. The empty owner names no one: it is `(0, nil)` without a call to Redis, and `Sessions.RevokeOwner` refuses it before it gets here. Its first script raises the owner's generation, which revokes every session saved for the owner before it. Then it reads the set and deletes them in scripts of 500, so a session saved for the owner after the first script is kept. An error after the first script leaves revoked sessions for `Load` to find until a second call deletes them; none of them can be renewed or touched.

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -200,7 +202,7 @@ func TestASharedStoreIsGivenTheLimitersNameAndTheKeyAndItsErrorIsA500(t *testing
 	})
 	srv.Do(req("GET", "/users/7"))
 	srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Remote: "[2001:db8:1:2::5]:1"})
-	if len(st.keys) != 2 || st.keys[0] != "default|203.0.113.9" || st.keys[1] != "default|2001:db8:1:2::/64" {
+	if len(st.keys) != 2 || st.keys[0] != "default|\x01addr:203.0.113.9" || st.keys[1] != "default|\x01addr:2001:db8:1:2::/64" {
 		t.Fatalf("keys %q", st.keys)
 	}
 	st.err = errors.New("redis: connection refused")
@@ -257,4 +259,57 @@ func TestARateUsedOnlyThroughAllowIsNotSeenByRegistrationSoItsNameIsNotChecked(t
 			return bites.NoContent{}, quiet.Allow(ctx, in.Body.Email)
 		})
 	})
+}
+
+func TestAKeyGivenToAllowIsNeverTheKeyOfAClientsAddressInASharedStore(t *testing.T) {
+	st := &fakeStore{}
+	o := perMinute(10)
+	o.Store, o.OnStoreError = st, limit.FailClosed
+	rate := limit.NewRate(o)
+	srv, _ := limited(t, func(app *bites.App) { app.Use(rate) })
+	srv.Do(req("GET", "/users/7"))
+	ctx := context.Background()
+	for _, key := range []string{"203.0.113.9", "\x01addr:203.0.113.9"} {
+		if err := rate.Allow(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+		if err := rate.Reset(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{
+		"default|\x01addr:203.0.113.9",
+		"default|203.0.113.9", "reset default|203.0.113.9",
+		"default|\x01\x01addr:203.0.113.9", "reset default|\x01\x01addr:203.0.113.9",
+	}
+	if !slices.Equal(st.keys, want) {
+		t.Fatalf("keys %q\nwant %q", st.keys, want)
+	}
+}
+
+// waitStore refuses every take with one RetryAfter.
+type waitStore struct {
+	fakeStore
+	retry time.Duration
+}
+
+func (s *waitStore) Take(context.Context, limit.Take) (limit.Decision, error) {
+	return limit.Decision{RetryAfter: s.retry, Reset: s.retry}, nil
+}
+
+func TestARefusalSaysAtLeastOneSecondAndTheLongestWaitDoesNotWrapAround(t *testing.T) {
+	for retry, want := range map[time.Duration]string{
+		0:                                   "1",
+		-time.Hour:                          "1",
+		time.Second + 1:                     "2",
+		math.MaxInt64:                       "9223372037",
+		math.MaxInt64 - time.Second + 1 + 1: "9223372036",
+	} {
+		o := perMinute(10)
+		o.Store, o.OnStoreError = &waitStore{retry: retry}, limit.FailClosed
+		srv, _ := limited(t, func(app *bites.App) { app.Use(limit.NewRate(o)) })
+		if r := srv.Do(req("GET", "/users/7")); r.Status != 429 || r.Get("retry-after") != want {
+			t.Errorf("a RetryAfter of %v: %d with Retry-After %q, want 429 with %s", retry, r.Status, r.Get("retry-after"), want)
+		}
+	}
 }

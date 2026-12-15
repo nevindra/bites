@@ -10,7 +10,7 @@ import (
 	"net"
 	"os"
 	"strings"
-
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -244,7 +244,7 @@ func TestEveryKeyOfAStoreSharesOneClusterHashTag(t *testing.T) {
 	}
 }
 
-func TestADeletedSessionIsNeverCountedByItsOwnersRevoke(t *testing.T) {
+func TestADeletedSessionLeavesItsOwnersSetAtOnceAndOneThatChangedHandsIsNotCounted(t *testing.T) {
 	t.Parallel()
 	st, c, prefix := newStore(t)
 	st.Save(ctx, "a1", "ana", []byte("x"), time.Now().Add(time.Hour))
@@ -255,12 +255,12 @@ func TestADeletedSessionIsNeverCountedByItsOwnersRevoke(t *testing.T) {
 	set := "{" + prefix + "}:owner:"
 	var ana string
 	for _, k := range keysOf(t, c, prefix) {
-		if strings.HasPrefix(k, set) && c.ZCard(ctx, k).Val() == 3 {
+		if strings.HasPrefix(k, set) && c.ZCard(ctx, k).Val() == 2 {
 			ana = k
 		}
 	}
 	if ana == "" {
-		t.Fatal("ana's set does not hold the three ids that were saved for her: a delete or a change of owner must be found lazily, not by a second write")
+		t.Fatal("ana's set does not hold two ids: Delete takes its id out at once, and a change of owner is found by the next DeleteOwner")
 	}
 	if n, err := st.DeleteOwner(ctx, "ana", ""); err != nil || n != 1 {
 		t.Fatalf("DeleteOwner(ana) = %d, %v, want 1: only a3 is still hers", n, err)
@@ -436,6 +436,8 @@ func TestNewAndNewWithRefuseABadArgumentAndSayWhatToChange(t *testing.T) {
 		want string
 	}{
 		{"a nil client", func() { session.New(nil) }, "redis/session.New: client is nil: give the application's client, such as redis.NewClient("},
+		{"a nil client of a client type", func() { session.New((*redis.Client)(nil)) }, "redis/session.New: client is nil"},
+		{"a nil cluster client", func() { session.New((*redis.ClusterClient)(nil)) }, "redis/session.New: client is nil"},
 		{"a nil client with options", func() { session.NewWith(nil, session.Options{}) }, "redis/session.NewWith: client is nil"},
 		{"a prefix with an opening brace", func() { session.NewWith(c, session.Options{Prefix: "my{app"}) }, `Prefix "my{app" contains a brace`},
 		{"a prefix with a closing brace", func() { session.NewWith(c, session.Options{Prefix: "{myapp}"}) }, `give a prefix such as "myapp" without '{' or '}'`},
@@ -494,7 +496,7 @@ type Login struct {
 
 func (l Login) SessionOwner() string { return l.UserID }
 
-func TestASetFromALoadedSessionIsThreeCommandsTheLoadTheRenewScriptAndTheDeleteOfTheOldId(t *testing.T) {
+func TestASetFromALoadedSessionIsFourCommandsTheLoadTheRenewScriptAndTheTwoOfTheDelete(t *testing.T) {
 	t.Parallel()
 	st, c, _ := newStore(t)
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
@@ -512,8 +514,8 @@ func TestASetFromALoadedSessionIsThreeCommandsTheLoadTheRenewScriptAndTheDeleteO
 	cmds := &commands{}
 	c.AddHook(cmds)
 	browser.Post("/login/ana", nil).Expect(204)
-	if n := cmds.n.Load(); n != 3 {
-		t.Fatalf("a Set from a loaded session sent %d commands; want 3: the load, the renew script and the delete of the old id (4 before: a save, a second load and the delete)", n)
+	if n := cmds.n.Load(); n != 4 {
+		t.Fatalf("a Set from a loaded session sent %d commands; want 4: the load, the renew script, and the delete of the old id, which reads its owner and runs its script", n)
 	}
 }
 
@@ -533,8 +535,9 @@ func TestARenewFromAnIdRevokedBeforeItWritesNothingAndOneAfterItIsFoundByTheRevo
 	if kept, err := st.Renew(ctx, "new-id", "newer-id", "ana", []byte("z"), exp); err != nil || kept {
 		t.Fatalf("Renew from a revoked id = (%v, %v); want nothing kept", kept, err)
 	}
-	if keys := keysOf(t, c, prefix); len(keys) != 0 {
-		t.Fatalf("keys left after the revoke and a late renew: %q", keys)
+	keys := keysOf(t, c, prefix)
+	if len(keys) != 1 || !strings.Contains(keys[0], ":rev:") || c.PTTL(ctx, keys[0]).Val() <= 0 {
+		t.Fatalf("keys left after the revoke and a late renew: %q, want only ana's generation, with a TTL", keys)
 	}
 }
 
@@ -594,7 +597,7 @@ func (c *commands) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.Pro
 	return func(ctx context.Context, cmds []redis.Cmder) error { c.n.Add(int32(len(cmds))); return next(ctx, cmds) }
 }
 
-func TestEachCallIsOneRoundTripRenewIncludedExceptATouchWhichIsTwo(t *testing.T) {
+func TestEachCallIsOneRoundTripExceptTouchAndDeleteWhichAreTwoAndDeleteOwner(t *testing.T) {
 	t.Parallel()
 	st, c, _ := newStore(t)
 	exp := time.Now().Add(time.Hour)
@@ -615,8 +618,9 @@ func TestEachCallIsOneRoundTripRenewIncludedExceptATouchWhichIsTwo(t *testing.T)
 		{"Renew", 1, func() error { _, err := st.Renew(ctx, "a", "a2", "ana", []byte("y"), exp); return err }},
 		{"Touch", 2, func() error { _, err := st.Touch(ctx, "a", exp); return err }},
 		{"Touch of an id with nothing", 1, func() error { _, err := st.Touch(ctx, "nothing", exp); return err }},
-		{"Delete", 1, func() error { return st.Delete(ctx, "b") }},
-		{"DeleteOwner of a few sessions", 2, func() error { _, err := st.DeleteOwner(ctx, "ana", ""); return err }},
+		{"Delete", 2, func() error { return st.Delete(ctx, "b") }},
+		{"DeleteOwner of a few sessions", 3, func() error { _, err := st.DeleteOwner(ctx, "ana", ""); return err }},
+		{"DeleteOwner of nobody's sessions", 1, func() error { _, err := st.DeleteOwner(ctx, "nobody", ""); return err }},
 	} {
 		before := cmds.n.Load()
 		if err := tc.do(); err != nil {
@@ -626,4 +630,316 @@ func TestEachCallIsOneRoundTripRenewIncludedExceptATouchWhichIsTwo(t *testing.T)
 			t.Errorf("%s sent %d commands, want %d", tc.name, n, tc.want)
 		}
 	}
+}
+
+// onCommand is a hook that runs a function around the commands of one name.
+type onCommand struct {
+	name          string
+	before, after func() error
+	done          atomic.Bool
+}
+
+func (h *onCommand) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *onCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(c context.Context, cmd redis.Cmder) error {
+		if cmd.Name() != h.name || !h.done.CompareAndSwap(false, true) {
+			return next(c, cmd)
+		}
+		if h.before != nil {
+			if err := h.before(); err != nil {
+				cmd.SetErr(err)
+				return err
+			}
+		}
+		err := next(c, cmd)
+		if h.after != nil {
+			h.after()
+		}
+		return err
+	}
+}
+func (h *onCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// The window DeleteOwner used to leave open: it has read the owner's set and not yet deleted what it
+// read. A Renew or a Touch in it must be refused, and a sign-in in it must be kept.
+func TestARenewBetweenARevokesReadAndItsDeletesIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, keep := range []string{"", "kept"} {
+		st, c, prefix := newStore(t)
+		other := session.NewWith(newClient(t), session.Options{Prefix: prefix})
+		exp := time.Now().Add(time.Hour)
+		for _, id := range []string{"stolen", "kept"} {
+			if err := st.Save(ctx, id, "ana", []byte("x"), exp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var renewed, renewedAsOther, touched bool
+		var errs []error
+		hook := &onCommand{name: "zrange", after: func() error {
+			var e1, e2, e3, e4 error
+			renewed, e1 = other.Renew(ctx, "stolen", "carried-on", "ana", []byte("y"), exp)
+			renewedAsOther, e2 = other.Renew(ctx, "stolen", "carried-off", "budi", []byte("y"), exp)
+			touched, e3 = other.Touch(ctx, "stolen", exp.Add(time.Hour))
+			e4 = other.Save(ctx, "signed-in-after", "ana", []byte("z"), exp)
+			errs = []error{e1, e2, e3, e4}
+			return nil
+		}}
+		c.AddHook(hook)
+		if _, err := st.DeleteOwner(ctx, "ana", keep); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(errs...); err != nil || !hook.done.Load() {
+			t.Fatalf("the calls in the window: %v", err)
+		}
+		if renewed || renewedAsOther || touched {
+			t.Fatalf("keep %q: a session revoked but not yet deleted was renewed (%v), renewed as another owner (%v) or touched (%v)", keep, renewed, renewedAsOther, touched)
+		}
+		for id, want := range map[string]bool{"stolen": false, "carried-on": false, "carried-off": false, "kept": keep == "kept", "signed-in-after": true} {
+			if _, found, _ := st.Load(ctx, id); found != want {
+				t.Errorf("keep %q: Load(%s) found %v, want %v", keep, id, found, want)
+			}
+		}
+		if keep == "" {
+			continue
+		}
+		if ok, err := st.Renew(ctx, "kept", "kept-2", "ana", []byte("y"), exp); err != nil || !ok {
+			t.Fatalf("the kept session cannot be renewed after the revoke that kept it: %v %v", ok, err)
+		}
+		if ok, err := st.Touch(ctx, "kept-2", exp.Add(time.Hour)); err != nil || !ok {
+			t.Fatalf("the session renewed from the kept one cannot be touched: %v %v", ok, err)
+		}
+	}
+}
+
+func TestARevokeThatFailsAfterItsFirstStepLeavesNothingThatCanBeRenewed(t *testing.T) {
+	t.Parallel()
+	st, c, _ := newStore(t)
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "a", "ana", []byte("x"), exp)
+	down := errors.New("the connection dropped")
+	c.AddHook(&onCommand{name: "zrange", before: func() error { return down }})
+	if _, err := st.DeleteOwner(ctx, "ana", ""); !errors.Is(err, down) {
+		t.Fatalf("DeleteOwner = %v", err)
+	}
+	if ok, err := st.Renew(ctx, "a", "a2", "ana", []byte("y"), exp); err != nil || ok {
+		t.Fatalf("Renew after a half-done revoke = %v, %v", ok, err)
+	}
+	if ok, err := st.Touch(ctx, "a", exp); err != nil || ok {
+		t.Fatalf("Touch after a half-done revoke = %v, %v", ok, err)
+	}
+	if n, err := st.DeleteOwner(ctx, "ana", ""); err != nil || n != 1 {
+		t.Fatalf("the second DeleteOwner = %d, %v, want the session the first left", n, err)
+	}
+}
+
+func TestNoSessionCarriedOnByConcurrentRenewsSurvivesARevoke(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	exp := time.Now().Add(time.Hour)
+	const chains = 8
+	for round := range 10 {
+		owner := fmt.Sprint("ana-", round)
+		for i := range 600 { // more than one batch, so renews run between the batches too
+			if err := st.Save(ctx, fmt.Sprint(owner, "-idle-", i), owner, []byte("x"), exp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var wg sync.WaitGroup
+		var renews atomic.Int64
+		started := make(chan struct{}, chains)
+		for ch := range chains {
+			id := fmt.Sprint(owner, "-chain-", ch)
+			if err := st.Save(ctx, id, owner, []byte("x"), exp); err != nil {
+				t.Fatal(err)
+			}
+			wg.Go(func() {
+				for n := 0; n < 3000; n++ { // bounded: a chain a revoke misses would never end
+					next := fmt.Sprint(owner, "-chain-", ch, "-", n)
+					kept, err := st.Renew(ctx, id, next, owner, []byte("x"), exp)
+					if n == 0 {
+						started <- struct{}{}
+					}
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if !kept { // the chain's session was revoked
+						return
+					}
+					renews.Add(1)
+					st.Touch(ctx, next, exp)
+					if err := st.Delete(ctx, id); err != nil {
+						t.Error(err)
+						return
+					}
+					id = next
+				}
+			})
+		}
+		for range chains {
+			<-started
+		}
+		if _, err := st.DeleteOwner(ctx, owner, ""); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+		for _, k := range keysOf(t, c, prefix) {
+			if strings.Contains(k, ":id:") || strings.Contains(k, ":owner:") {
+				t.Fatalf("round %d, after %d renews: the key %s outlived the revoke", round, renews.Load(), k)
+			}
+		}
+	}
+}
+
+func TestConcurrentSavesTouchesAndDeletesLeaveTheOwnersSetHoldingExactlyTheLiveSessions(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	exp := time.Now().Add(time.Hour)
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			for i := range 60 {
+				id := fmt.Sprint(w, "-", i)
+				if err := st.Save(ctx, id, "ana", []byte("x"), exp); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := st.Touch(ctx, id, exp.Add(time.Minute)); err != nil {
+					t.Error(err)
+				}
+				if i%3 != 0 {
+					if err := st.Delete(ctx, id); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var sessions, members int
+	for _, k := range keysOf(t, c, prefix) {
+		switch {
+		case strings.Contains(k, ":id:"):
+			sessions++
+		case strings.Contains(k, ":owner:"):
+			members = int(c.ZCard(ctx, k).Val())
+		}
+	}
+	if sessions != 8*20 || members != sessions {
+		t.Fatalf("%d sessions and %d members of the owner's set, want 160 of each", sessions, members)
+	}
+}
+
+func TestATouchTrimsItsOwnersSetOfExpiredSessions(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	actx, clk := appCtx(t)
+	st.Save(actx, "slides", "ana", []byte("x"), clk.Now().Add(time.Hour))
+	for i := range 5 {
+		st.Save(actx, fmt.Sprint("old-", i), "ana", []byte("x"), clk.Now().Add(time.Minute))
+	}
+	clk.Advance(2 * time.Minute)
+	if ok, err := st.Touch(actx, "slides", clk.Now().Add(time.Hour)); err != nil || !ok {
+		t.Fatalf("Touch = %v, %v", ok, err)
+	}
+	for _, k := range keysOf(t, c, prefix) {
+		if strings.Contains(k, ":owner:") {
+			if n := c.ZCard(ctx, k).Val(); n != 1 {
+				t.Fatalf("the owner's set holds %d ids after a slide, want only the live one", n)
+			}
+		}
+	}
+}
+
+func TestAnOwnersGenerationLivesAsLongAsItsSessionsAndALostOneStillEndsThemAll(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	short := time.Now().Add(time.Minute)
+	st.Save(ctx, "a", "ana", []byte("x"), short)
+	st.Save(ctx, "b", "ana", []byte("x"), short)
+	if _, err := st.DeleteOwner(ctx, "ana", "a"); err != nil {
+		t.Fatal(err)
+	}
+	var gen string
+	for _, k := range keysOf(t, c, prefix) {
+		if strings.Contains(k, ":rev:") {
+			gen = k
+		}
+	}
+	if ok, err := st.Touch(ctx, "a", time.Now().Add(time.Hour)); err != nil || !ok {
+		t.Fatalf("Touch = %v, %v", ok, err)
+	}
+	if d := c.PTTL(ctx, gen).Val(); d < 59*time.Minute {
+		t.Fatalf("the generation lives %v beside a session that lives an hour: it would start over", d)
+	}
+	st.Save(ctx, "c", "ana", []byte("x"), time.Now().Add(2*time.Hour))
+	if d := c.PTTL(ctx, gen).Val(); d < 119*time.Minute {
+		t.Fatalf("the generation lives %v beside a session that lives two hours", d)
+	}
+	st.DeleteOwner(ctx, "ana", "c") // generation 2
+	c.Del(ctx, gen)                 // an eviction
+	if n, err := st.DeleteOwner(ctx, "ana", ""); err != nil || n != 1 {
+		t.Fatalf("DeleteOwner after the generation was lost = %d, %v, want the session of generation 2 ended too", n, err)
+	}
+}
+
+func TestASessionWrittenWithNoGenerationIsEndedByARevoke(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "a", "ana", []byte("x"), exp)
+	for _, k := range keysOf(t, c, prefix) {
+		if strings.Contains(k, ":id:") {
+			c.HDel(ctx, k, "g") // as this Store wrote it before it kept generations
+		}
+	}
+	if ok, err := st.Touch(ctx, "a", exp); err != nil || !ok {
+		t.Fatalf("a session with no generation cannot be touched: %v %v", ok, err)
+	}
+	if n, err := st.DeleteOwner(ctx, "ana", ""); err != nil || n != 1 {
+		t.Fatalf("DeleteOwner = %d, %v", n, err)
+	}
+}
+
+func TestATouchToAnExpiryInThePastDeletesTheSessionAndSaysNotFound(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	st.Save(ctx, "a", "ana", []byte("x"), time.Now().Add(time.Hour))
+	if ok, err := st.Touch(ctx, "a", time.Now().Add(-time.Second)); err != nil || ok {
+		t.Fatalf("Touch to the past = %v, %v, want found false", ok, err)
+	}
+	if keys := keysOf(t, c, prefix); len(keys) != 0 {
+		t.Fatalf("keys %q remain", keys)
+	}
+}
+
+func TestAnExpiryLuaCannotHoldAndOneThatIsNotANumberAreErrorsThatSaySo(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	far := time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "a", "ana", []byte("x"), exp)
+	wantErr := func(op, want string, err error) {
+		t.Helper()
+		if err == nil || !strings.HasPrefix(err.Error(), "redis/session: "+op+": ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want redis/session: %s: ... %s", op, err, op, want)
+		}
+	}
+	wantErr("save", "past the year 2255", st.Save(ctx, "b", "ana", nil, far))
+	_, err := st.Renew(ctx, "a", "b", "ana", nil, far)
+	wantErr("renew", "past the year 2255", err)
+	_, err = st.Touch(ctx, "a", far)
+	wantErr("touch", "past the year 2255", err)
+
+	for _, k := range keysOf(t, c, prefix) {
+		if strings.Contains(k, ":id:") {
+			c.HSet(ctx, k, "e", "soon")
+		}
+	}
+	_, err = st.Renew(ctx, "a", "b", "ana", nil, exp)
+	wantErr("renew", "not a number", err)
+	_, err = st.Touch(ctx, "a", exp)
+	wantErr("touch", "not a number", err)
 }

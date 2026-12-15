@@ -72,6 +72,45 @@ func TestTheMemoryStoreNeverDropsAClaimToMakeRoomForAnother(t *testing.T) {
 	}
 }
 
+func TestACompleteThatFindsNoRoomLeavesTheCallersClaimAsItWas(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0)
+	s := frozen(10, 2*(overhead+3), &now) // room for the claims of "a" and "b" and no more
+	for _, k := range []string{"a", "b"} {
+		if e, err := s.Claim(ctx, claimOf(k, 1)); err != nil || e.State != Claimed {
+			t.Fatal(k, e.State, err)
+		}
+	}
+	held := s.bytes
+	ans := Answer{Status: 201, Body: []byte("x")}
+	if err := s.Complete(ctx, Completion{Key: "a", Fingerprint: "fp", Answer: ans, TTL: time.Hour}); err != ErrStoreFull {
+		t.Fatalf("got %v, want ErrStoreFull", err)
+	}
+	if e, _ := s.Claim(ctx, claimOf("a", 2)); e.State != Running {
+		t.Fatalf("the claim was lost: %v", e.State)
+	}
+	if s.bytes != held || len(s.m) != 2 {
+		t.Fatalf("the store holds %d keys and %d bytes, want 2 and %d", len(s.m), s.bytes, held)
+	}
+}
+
+func TestACompleteThatReplacesAnAnswerCountsItOnce(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0)
+	s := frozen(2, 1<<20, &now)
+	ans := Answer{Status: 201, Body: []byte("x")}
+	for range 3 {
+		for _, k := range []string{"a", "b"} { // a full store: each replaces its own entry
+			if err := s.Complete(ctx, Completion{Key: k, Fingerprint: "fp", Answer: ans, TTL: time.Hour}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if want := 2 * (overhead + 1 + 2 + 1); s.bytes != want || len(s.m) != 2 || s.done.Len() != 2 || s.takeEvicted() != 0 {
+		t.Fatalf("%d keys, %d in the list, %d bytes, want 2, 2 and %d", len(s.m), s.done.Len(), s.bytes, want)
+	}
+}
+
 func TestTheMemoryStoreHoldsAnAnswerOfAFewHundredBytesInUnderAKilobyte(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0)

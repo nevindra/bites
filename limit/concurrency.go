@@ -2,6 +2,7 @@ package limit
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -347,6 +348,9 @@ func (l *Concurrency) bind(a *bites.App) {
 
 func (l *Concurrency) serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	a := appOf(req)
+	if a == nil {
+		return bites.Response{}, errors.New("limit: the \"" + l.name + "\" Concurrency was run with a Request that no app is serving (the zero Request, or one kept after its request ended): a middleware that wraps it passes Serve the ctx, req and next it was itself given")
+	}
 	if l.bound.Load() != a {
 		l.bind(a)
 	}
@@ -374,16 +378,40 @@ func (l *Concurrency) tryAcquire() bool {
 	}
 }
 
-// wait is the slow path: no slot is free. It is called with l.mu held and returns without it. It
-// returns nil when the caller holds a slot, and the error to answer with when it does not.
+// wait is the slow path: no slot is free. It is called with l.mu held and returns without it, a
+// panic included (the app's clock is code of the application's in a test): otherwise one panic
+// would leave the limiter locked and every later request stuck. A panic after the request joined
+// the backlog also gives back its place, or the slot it was handed. It returns nil when the caller
+// holds a slot, and the error to answer with when it does not.
 func (l *Concurrency) wait(ctx context.Context, req bites.Request, a *bites.App) error {
-	clk := servehook.Clock(a).(bites.Clock)
+	locked, returned := true, false
 	var w *waiter
+	defer func() {
+		if returned {
+			return
+		}
+		if !locked {
+			l.mu.Lock()
+		}
+		if w != nil {
+			switch w.state {
+			case wWaiting:
+				l.unlink(w)
+				w.state = wGone
+			case wGranted:
+				l.handOnLocked()
+				w.state = wGone
+			}
+		}
+		l.mu.Unlock()
+	}()
+	clk := servehook.Clock(a).(bites.Clock)
 	for {
 		st := l.state.Load()
 		if st>>32 == 0 && int(uint32(st)) < l.limit { // a slot freed while the caller took the lock
 			if l.state.CompareAndSwap(st, st+1) {
 				l.mu.Unlock()
+				returned = true
 				return nil
 			}
 			continue
@@ -398,27 +426,31 @@ func (l *Concurrency) wait(ctx context.Context, req bites.Request, a *bites.App)
 			}
 			line, err := l.shedLocked(a, reason)
 			l.mu.Unlock()
+			returned = true
 			l.logShed(a, req, line)
 			return err
 		}
 		// Join the backlog. The count in state moves with the list, and only if the running half
 		// is as it was read: a request that gave its slot back in between would otherwise leave a
 		// waiter nobody hands a slot to.
+		at := clk.Now().UnixNano()
 		w = l.getWaiter()
 		w.state = wWaiting
-		w.at = clk.Now().UnixNano()
+		w.at = at
 		l.push(w) // adds one to the waiting half
 		if st2 := l.state.Load(); uint32(st2) < uint32(l.limit) {
 			// A slot was released between the read and the push: it has not been handed to the
 			// waiter, so take it back out and look again.
 			l.unlink(w)
 			l.pool.Put(w)
+			w = nil
 			continue
 		}
 		break
 	}
 	l.st.Queued++
 	l.mu.Unlock()
+	locked = false
 
 	w.arm(clk, l.maxWait)
 	select {
@@ -432,11 +464,12 @@ func (l *Concurrency) wait(ctx context.Context, req bites.Request, a *bites.App)
 		lag  time.Duration
 	)
 	l.mu.Lock()
+	locked = true
 	state := w.state
 	if state == wGranted && ctx.Err() != nil {
 		// A slot came as the request ended: hand it on rather than run a request nobody waits for.
 		l.handOnLocked()
-		state = wGone
+		w.state, state = wGone, wGone
 		l.st.Left++
 	}
 	switch state {
@@ -457,6 +490,7 @@ func (l *Concurrency) wait(ctx context.Context, req bites.Request, a *bites.App)
 		err = l.shedErrs[shedReasonLeft]
 	}
 	l.mu.Unlock()
+	returned = true
 	l.finish(w)
 	if err != nil {
 		l.logShed(a, req, line)

@@ -65,9 +65,14 @@ func TestAServerMayEvictAClaimOnlyWithAMaxmemoryAndAPolicyOtherThanNoeviction(t 
 }
 
 func TestAServerOutOfMemoryIsAStoreThatIsFullAndAnyOtherErrorIsNot(t *testing.T) {
-	oom := errors.New("OOM command not allowed when used memory > 'maxmemory'.")
-	if err := full(oom); !errors.Is(err, idempotency.ErrStoreFull) || !errors.Is(err, oom) {
-		t.Fatalf("full(OOM) = %v; want it to match ErrStoreFull and keep Redis's error", err)
+	for _, text := range []string{
+		"OOM command not allowed when used memory > 'maxmemory'.",
+		"ERR Error running script (call to f_abc): @user_script:1: OOM command not allowed when used memory > 'maxmemory'.",
+	} {
+		oom := errors.New(text)
+		if err := full(oom); !errors.Is(err, idempotency.ErrStoreFull) || !errors.Is(err, oom) {
+			t.Fatalf("full(%q) = %v; want it to match ErrStoreFull and keep Redis's error", text, err)
+		}
 	}
 	if err := full(errors.New("READONLY You can't write against a read only replica.")); errors.Is(err, idempotency.ErrStoreFull) {
 		t.Fatalf("full(READONLY) = %v; want an error that is not ErrStoreFull, which is a 500", err)

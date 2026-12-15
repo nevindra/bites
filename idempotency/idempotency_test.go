@@ -314,7 +314,7 @@ func TestAnAnswerOverMaxAnswerIsNotKeptAndADuplicateIsAConflictNotASecondRun(t *
 	if got.Status != 409 || !strings.Contains(got.Text(), "too large to keep") || calls.Load() != 1 {
 		t.Fatalf("duplicate: %d %s, ran %d times", got.Status, got.Text(), calls.Load())
 	}
-	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "the answer body is 502 bytes, over MaxAnswer") || !strings.Contains(l, "limit=100") {
+	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "the answer is 518 bytes of Content-Type, headers and body, over MaxAnswer") || !strings.Contains(l, "limit=100") {
 		t.Fatalf("log: %s", l)
 	}
 }
@@ -625,5 +625,101 @@ func TestTheAPIDocumentListsWhatIdempotencyMayAnswerOnEveryPostAndPatchRouteItIs
 				t.Errorf("%s %s lists %s, which idempotency never answers there: %v", op[1], op[0], s, got)
 			}
 		}
+	}
+}
+
+func TestEveryAuthorizationLineIsPartOfTheScopeOfAKey(t *testing.T) {
+	var calls atomic.Int64
+	idem := idempotency.New(idempotency.Options{})
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/x", func(context.Context, struct{}) (string, error) { return fmt.Sprint(calls.Add(1)), nil }, bites.Use(idem))
+	})
+	send := func(second string) string {
+		r := req("POST", "/x")
+		r.Header = map[string][]string{"Idempotency-Key": {"k"}, "Authorization": {"Bearer gateway", "Bearer " + second}}
+		return srv.Do(r).Text()
+	}
+	if a, b := send("ada"), send("bob"); a != `"1"` || b != `"2"` {
+		t.Fatalf("two callers who differ in their second Authorization line shared a key: %s %s", a, b)
+	}
+	if again := send("ada"); again != `"1"` {
+		t.Fatalf("the same two lines sent again were not replayed: %s", again)
+	}
+}
+
+type client struct{ name string }
+
+type chargeIn struct{ Client client }
+
+func TestARouteKeyedByAnAPIKeyNeedsAScopeOnPostAndPatchOnly(t *testing.T) {
+	var calls atomic.Int64
+	run := func(context.Context, chargeIn) (string, error) { return fmt.Sprint(calls.Add(1)), nil }
+	provide := func(app *bites.App) {
+		app.Provide(func(_ context.Context, d struct {
+			Key bites.APIKeyCredential `header:"X-API-Key"`
+		}) (client, error) {
+			return client{string(d.Key)}, nil
+		})
+	}
+
+	app := bites.New(bites.Options{})
+	provide(app)
+	app.Public().Post("/charges", run, bites.Use(idempotency.New(idempotency.Options{})))
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "from the header X-API-Key") || !strings.Contains(err.Error(), "Options.Scope") {
+		t.Fatalf("a Provider's API key with no Scope: %v", err)
+	}
+
+	// A GET under the same Router's Use is passed through, so it is not refused; and with a Scope
+	// each key has its own entries.
+	scoped := idempotency.New(idempotency.Options{Scope: func(r bites.Request) string { return r.Header("X-API-Key") }})
+	srv := start(t, func(app *bites.App) {
+		provide(app)
+		unscoped := app.Public().Group("/read")
+		unscoped.Use(idempotency.New(idempotency.Options{}))
+		unscoped.Get("/charges", run)
+		app.Public().Post("/charges", run, bites.Use(scoped))
+	})
+	send := func(key string) string {
+		r := req("POST", "/charges")
+		r.Header = map[string][]string{"Idempotency-Key": {"k"}, "X-API-Key": {key}}
+		return srv.Do(r).Text()
+	}
+	a, b, again := send("ada"), send("bob"), send("ada")
+	if a == b || a != again {
+		t.Fatalf("ada %s, bob %s, ada again %s", a, b, again)
+	}
+}
+
+func TestAKeyInACookieOrATokenInAuthorizationNeedsNoScope(t *testing.T) {
+	app := bites.New(bites.Options{})
+	app.Provide(func(_ context.Context, d struct {
+		Key bites.APIKeyCredential `cookie:"sid"`
+	}) (client, error) {
+		return client{string(d.Key)}, nil
+	})
+	run := func(context.Context, chargeIn) (string, error) { return "", nil }
+	app.Require(bites.BearerToken(bites.NewSecret("t"))).Post("/charges", run, bites.Use(idempotency.New(idempotency.Options{})))
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTheHeadersOfAnAnswerCountAgainstMaxAnswer(t *testing.T) {
+	var calls atomic.Int64
+	idem := idempotency.New(idempotency.Options{MaxAnswer: 100})
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/big", func(context.Context, struct{}) (bites.Created[string], error) {
+			calls.Add(1)
+			return bites.Created[string]{Body: "ok", Header: bites.Header{"X-Trace": {strings.Repeat("t", 200)}}}, nil
+		}, bites.Use(idem))
+	})
+	r := req("POST", "/big")
+	r.Header = map[string][]string{"Idempotency-Key": {"k"}}
+	if got := srv.Do(r); got.Status != 201 || len(got.Get("x-trace")) != 200 {
+		t.Fatalf("first: %d %q", got.Status, got.Get("x-trace"))
+	}
+	if got := srv.Do(r); got.Status != 409 || !strings.Contains(got.Text(), "too large to keep") || calls.Load() != 1 {
+		t.Fatalf("duplicate: %d %s, ran %d times", got.Status, got.Text(), calls.Load())
 	}
 }

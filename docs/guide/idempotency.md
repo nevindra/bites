@@ -67,6 +67,8 @@ A kept 4xx would turn away the corrected request that has the same key, so only 
 
 A key belongs to the credentials that sent it and to one route, so one client cannot read another's answer by guessing a key. By default that is the request's `Authorization` and `Cookie` headers.
 
+A route that reads a credential anywhere else, such as [`bites.APIKey`](../reference/policies.md#apikey) in `X-API-Key`, needs a `Scope`. `app.Check` refuses its `POST` and `PATCH` without one. A header a Provider reads by hand is not seen, so give that route a `Scope` too.
+
 A middleware runs before the Providers, so it cannot know the user's id. If your tokens are renewed between a request and its retry, the retry is a new key and runs again. Give `Scope` a value that stays the same for a client:
 
 <!-- compiles: body -->
@@ -85,11 +87,11 @@ A webhook has no credentials of its own, signed or not. Give its route `Scope` r
 |---|---|---|
 | `TTL` | how long an answer is kept | 24 hours |
 | `InFlight` | how long a claim holds while the handler runs | a minute |
-| `MaxAnswer` | the largest body kept | 64 KiB |
+| `MaxAnswer` | the largest answer kept: Content-Type, headers and body | 64 KiB |
 
 Set `InFlight` above the longest the route can take, and put a `Timeout` on the route. A handler that runs past it loses its claim, and a duplicate may run it again while the first still runs. The first one's failure never frees the duplicate's claim, since each claim is released by its own token. So a third request is a 409 while the duplicate runs.
 
-The in-memory store holds `MaxKeys` keys (**10,000**) and `MaxBytes` bytes (**16 MiB**) and never more, at about 575 B for a 200 B answer. When it is full it drops the oldest answers, never a request that is running, and says so in the log at Warn. A retry of a dropped key runs again.
+The in-memory store holds `MaxKeys` keys (**10,000**) and `MaxBytes` bytes (**16 MiB**) and never more, at about 575 B for a 200 B answer. When it is full it drops the oldest answers, never a request that is running, and says so in the log at Warn. A retry of a dropped key runs again. The bounds are shared by all clients, so one can push out another's answers.
 
 A client that sends a new key on every request is also a handler that runs on every request. Put a [rate limiter](./security.md#limiting-requests) in front. A store that holds only running requests answers a new key 503 with `Retry-After`.
 

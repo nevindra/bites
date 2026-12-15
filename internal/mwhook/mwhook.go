@@ -55,6 +55,13 @@ type Route struct {
 	// BodyInParts is true when the route's body is an Upload, a multipart form or a BodyReader,
 	// which is read part by part and never whole.
 	BodyInParts bool
+	// Method is the route's method.
+	Method string
+	// KeyIn and KeyName say where the route reads a credential that is in neither Authorization
+	// nor a cookie, as its policies and Providers declare it (the first such one): KeyIn is
+	// "header", "query" or, for one with no name, its type, and KeyName the header or the query
+	// parameter. Both are empty when the route declares none.
+	KeyIn, KeyName string
 }
 
 // Declarer is a Middleware that declares a Declaration. Only a package of this module can

@@ -91,7 +91,11 @@ type Store interface {
 type Take struct {
 	// Limiter is the Name of the Rate taking; the store keeps each Limiter's buckets apart.
 	Limiter string
-	// Key is the bucket's key within the limiter: a client's address, a user's id, an email.
+	// Key is the bucket's key within the limiter: a user's id or an email, as the application gave
+	// it to Allow or made it in RateOptions.Key, or a client's address. An address is written as
+	// "\x01addr:" and the address (an IPv6 client's /64, such as "\x01addr:2001:db8:1:2::/64"), and a
+	// given key that starts with the byte 0x01 has one more put before it, so the two never meet. A
+	// store treats Key as opaque.
 	Key string
 	// Burst is the size of the bucket, at least 1.
 	Burst int
@@ -275,7 +279,7 @@ func (l *Rate) Reset(ctx context.Context, key string) error {
 		l.mem.reset(unsafe.Slice(unsafe.StringData(key), len(key)))
 		return nil
 	}
-	if err := l.store.Reset(ctx, l.name, key); err != nil {
+	if err := l.store.Reset(ctx, l.name, storeKey(key)); err != nil {
 		if l.failOpen {
 			l.warnOpen(ctx, err)
 			return nil
@@ -292,7 +296,7 @@ func (l *Rate) warnOpen(ctx context.Context, err error) {
 }
 
 func (l *Rate) refusal(d Decision) error {
-	retry := ceilSeconds(d.RetryAfter)
+	retry := max(1, ceilSeconds(d.RetryAfter)) // "retry after 0 s" would invite the request straight back
 	return bites.TooManyRequests("the rate limit is reached; retry after %d s", retry).
 		WithHeader("Retry-After", strconv.FormatInt(retry, 10)).
 		WithHeader("RateLimit-Policy", l.policy).
@@ -304,11 +308,26 @@ func (l *Rate) take(ctx context.Context, now time.Time, key string) (Decision, e
 	if l.mem != nil {
 		return l.mem.take(unsafe.Slice(unsafe.StringData(key), len(key)), now, l.burst, l.interval, 1), nil
 	}
-	return l.store.Take(ctx, Take{Limiter: l.name, Key: key, Burst: l.burst, Interval: l.interval, Cost: 1})
+	return l.store.Take(ctx, Take{Limiter: l.name, Key: storeKey(key), Burst: l.burst, Interval: l.interval, Cost: 1})
+}
+
+// addrMark starts the Take.Key of a client's address. storeKey doubles the first byte of a key
+// given as a string that starts the same way, so no key of Allow or of a Key function is ever the
+// key of an address. It is a byte a text column keeps.
+const addrMark = "\x01addr:"
+
+// storeKey is what a Store is given for a key that is a string: the key itself, or the key behind
+// one more 0x01 when it starts with that byte, which is where the addresses are.
+func storeKey(key string) string {
+	if key != "" && key[0] == addrMark[0] {
+		return addrMark[:1] + key
+	}
+	return key
 }
 
 // takeAddr spends one request of the client address's bucket, the key built on the stack: a tag
-// byte, then 4 bytes for IPv4 or the 8 bytes of the /64 for IPv6.
+// byte, then 4 bytes for IPv4 or the 8 bytes of the /64 for IPv6. A request with no valid address
+// has a bucket of its own, not the one of ::/64, where the loopback address ::1 is.
 func (l *Rate) takeAddr(ctx context.Context, req bites.Request) (Decision, error) {
 	a := req.ClientAddr()
 	now := bites.Now(ctx)
@@ -317,7 +336,9 @@ func (l *Rate) takeAddr(ctx context.Context, req bites.Request) (Decision, error
 		// bucket with a key Allow or a Key function gave the same limiter.
 		var buf [9]byte
 		var k []byte
-		if a.Is4() {
+		if !a.IsValid() {
+			k = append(buf[:0], 0xfd)
+		} else if a.Is4() {
 			b := a.As4()
 			k = append(append(buf[:0], 0xfe), b[:]...)
 		} else {
@@ -326,9 +347,12 @@ func (l *Rate) takeAddr(ctx context.Context, req bites.Request) (Decision, error
 		}
 		return l.mem.take(k, now, l.burst, l.interval, 1), nil
 	}
-	key := a.String()
-	if a.Is6() {
-		key = netip.PrefixFrom(a, 64).Masked().String()
+	key := addrMark + "none"
+	switch {
+	case a.Is6():
+		key = addrMark + netip.PrefixFrom(a, 64).Masked().String()
+	case a.IsValid():
+		key = addrMark + a.String()
 	}
 	return l.store.Take(ctx, Take{Limiter: l.name, Key: key, Burst: l.burst, Interval: l.interval, Cost: 1})
 }
@@ -351,9 +375,15 @@ func rateLimitValue(req bites.Request, name string, remaining int, reset time.Du
 	return unsafe.String(&dst[0], len(dst))
 }
 
+// ceilSeconds is d in whole seconds, rounded up, and 0 when d is not positive. It does not add to
+// d before dividing, so the longest Duration a Store can answer does not wrap around.
 func ceilSeconds(d time.Duration) int64 {
 	if d <= 0 {
 		return 0
 	}
-	return int64((d + time.Second - 1) / time.Second)
+	s := int64(d / time.Second)
+	if d%time.Second != 0 {
+		s++
+	}
+	return s
 }

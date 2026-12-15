@@ -3,12 +3,13 @@
 **Idempotency.tla models the requests that carry one `Idempotency-Key`, the entry the in-memory store keeps for it, the token each claim is taken with, the time that ends an entry and the pressure that drops one, so that a write sent again is answered with the first answer and the handler's work is done once ([ADR 0090](../../docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
 Last verified against the code: dbfc352 (2026-12-15)
-
 Read again for the change of 2026-12-15 (issue #38): `pg/idempotency` keeps the Content-Type and the headers as bytes (migration version 2), and `Claim` reads the clock again on each of its three tries and rounds a time under a microsecond up to one. The statements and their order are the same, so the model is unchanged.
 
 Read again for the stores shared by instances, `modules/pg/idempotency` and `modules/redis/idempotency` ([ADR 0118](../../docs/adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md)): each `Claim` is one atomic step on the key (an `INSERT ... ON CONFLICT DO UPDATE ... WHERE expires <= now`, then a `SELECT` of the live row when the key is held; one Lua script), `Complete` replaces whatever the key holds, and `Release` removes only a claim holding the caller's token, which are the steps `Claim`, `Finish` and `Expire` as modelled; no store drops an entry to make room, so `Evict` is not theirs. The model is unchanged: the middleware keeps nothing of a key between its steps, so the requests of one key on two instances meeting one shared entry are the model's requests meeting one entry, and the conformance now plays the runs on two instances sharing each store.
 
 Read again for the change that moved the middleware to `bites/idempotency`, gave the store request and result structs with the clock from `bites.Now(ctx)`, and gave each claim a token that `Release` names: the token is modelled (`ReleaseChecksToken`), and the rest of the model was read against the new files and found unchanged.
+
+Read again for [#44](https://github.com/nevindra/bites/issues/44): the scope hashes every `Authorization` line, `middleware.answerOf` counts headers against `MaxAnswer` too, and `memory.Complete` makes room before it replaces the key's entry, so a `Complete` that finds none leaves the claim for the deferred `Release`, which is the `fail` step as before. `redis/idempotency` changed only how it reads an out-of-memory error and what `Check` asks. The model is unchanged.
 
 Sources: `idempotency/idempotency.go` (middleware.Serve, middleware.duplicate, middleware.answerOf, middleware.noteEvictions, newToken), `idempotency/memory.go` (memory.Claim, memory.Complete, memory.Release, memory.makeRoom, memory.sweepClaims), `modules/pg/idempotency/idempotency.go` (Store.Claim, Store.Complete, Store.Release), `modules/redis/idempotency/idempotency.go` (Store.Claim, Store.Complete, Store.Release)
 
@@ -42,7 +43,7 @@ Properties (ADR 0090):
 
 - Several keys, routes or scopes; the store's key, which `middleware.storeKey` cuts to 128 bits (a collision); two tokens that are equal (a 2^-128 chance).
 - A store whose `Claim` or `Complete` errors (a 500 that runs nothing, or a log line that a retry may run again); `ErrStoreFull` (a 503 that runs nothing).
-- Answer bytes and the byte bound (an answer over `MaxAnswer` is kept as `TooLarge` by `middleware.answerOf`, and one larger than the whole store by `memory.Complete`: both are the step `large`); the order `makeRoom` drops answers in (any may go).
+- Answer bytes and the byte bound (an answer whose headers and body are over `MaxAnswer` is kept as `TooLarge` by `middleware.answerOf`, and one larger than the whole store by `memory.Complete`: both are the step `large`); the order `makeRoom` drops answers in (any may go).
 - The replay's headers, `Idempotent-Replayed`, the access-log attribute, the `noteEvictions` log line; `Required` and the key's syntax (refused before the store); unclaimed methods.
 - Two instances behind a balancer with the in-memory store: each has its own store, so each is this model. With a shared store they are this model with the instances not told apart, which the conformance plays on two instances.
 - Clocks that differ between instances sharing a store: a claim taken on one ends earlier or later on another by the skew, as `InFlight` shorter or longer.

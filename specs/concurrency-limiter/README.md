@@ -2,9 +2,11 @@
 
 **ConcurrencyLimiter.tla models the requests of one `limit.Concurrency` taking a slot, waiting in its backlog, timing out, leaving, being handed a slot and being sent away by Shutdown, so that no more than `Limit` run, no slot is lost, no waiter is woken for what it did not wait for, and every request that arrived runs or ends ([ADR 0091](../../docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: e0aa12a (2026-12-03)
+Last verified against the code: dbfc352 (2026-12-15)
 
 The limiter moved from the root package to `bites/limit` with the API redesign (ADR 0091), renamed from `ConcurrencyLimiter` to `limit.Concurrency`, and the code was read again for that change against every step of the model: what moved is its reach to the app (the app of a request, its clock, its logger and Shutdown's drain, now through `internal/limithook`), not the slots, the backlog or their guards.
+
+Read again for [#44](https://github.com/nevindra/bites/issues/44): `serve` now answers an error, before touching the limiter, for a `Request` no app is serving, and `wait` unlocks `mu` in a `defer`, giving back a place or a granted slot, when a panic goes through it (the app's clock is the application's code in a test). The locked sections, the word and the guards are the same, so the model is unchanged.
 
 Sources: `limit/concurrency.go` (Concurrency.serve, Concurrency.tryAcquire, Concurrency.wait, Concurrency.finish, Concurrency.release, Concurrency.handOnLocked, Concurrency.drain, Concurrency.push, Concurrency.unlink, Concurrency.getWaiter, waiter.arm, waiter.expire)
 
@@ -50,6 +52,7 @@ First come first served holds by construction (`Push` appends, `HandOn` takes th
 - **Time as a number, `Retry-After`, the 503 bodies, `WaitTotal`, the log line of `shedLocked` and `logShed`, the access record attributes.** None changes who holds a slot.
 - **A limiter given to two apps** (`bind`, `others`, `limiterSet`), which the guide says not to do; the model has one app, and `drain` as one step.
 - **A request whose context ended before it joined.** It joins and its `select` returns at once: the `Cancel` right after `Push` and `Arm`.
+- **A panic inside `wait` itself.** The `defer` leaves the list or hands the slot on, as a request whose context ended does; `TestAClockThatPanicsInTheQueueLeavesTheLimiterUnlockedAndItsSlotsAndPlacesFree` holds it.
 - **A handler that panics or returns an error.** `release` runs in a `defer`, so it is the same `Release`; `TestAPanicInAHandlerReleasesItsSlot` holds it.
 - **The retry of a failed compare-and-swap.** It is a read again, not a step; each successful `ArriveFast` and fast `Release` is one step.
 - **The pool's dropping of an object.** `Push` may take a new waiter instead of a pooled one.

@@ -1,6 +1,7 @@
 package limit_test
 
 import (
+	"context"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -156,5 +157,50 @@ func TestARequestThatFindsItsSlotFreedBetweenItsLookAndItsJoinTakesTheSlotInstea
 	close(rig.release)
 	if r := wait(t, second); r.Status != 200 {
 		t.Fatalf("%d", r.Status)
+	}
+}
+
+func TestAClockThatPanicsInTheQueueLeavesTheLimiterUnlockedAndItsSlotsAndPlacesFree(t *testing.T) {
+	rig := newLimiterRig()
+	clk := &hookClock{Clock: bitetest.NewClock()}
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, Backlog: 1, MaxWait: time.Minute})
+	srv := startWith(t, func(app *bites.App) { app.Public().Get("/r", rig.handler, bites.Use(lim)) },
+		func(o *bites.Options) { o.Clock = clk })
+	boom := func() { panic("the clock failed") }
+
+	first := doAsync(srv, req("GET", "/r"))
+	limiterUntil(t, "one request running", func() bool { return lim.Stats().Running == 1 })
+
+	// Before the request joins the backlog: the lock is held.
+	clk.hook.Store(&boom)
+	if r := wait(t, doAsync(srv, req("GET", "/r"))); r.Status != 500 {
+		t.Fatalf("the request whose clock panicked: %d %s", r.Status, r.Text())
+	}
+	limiterUntil(t, "nobody waiting", func() bool { s := lim.Stats(); return s.Running == 1 && s.Waiting == 0 })
+
+	// After it was handed a slot: the slot goes back.
+	second := doAsync(srv, req("GET", "/r"))
+	limiterUntil(t, "the second request waiting", func() bool { return lim.Stats().Waiting == 1 })
+	clk.hook.Store(&boom)
+	rig.release <- struct{}{}
+	if r := wait(t, first); r.Status != 200 {
+		t.Fatalf("the first request: %d %s", r.Status, r.Text())
+	}
+	if r := wait(t, second); r.Status != 500 {
+		t.Fatalf("the request whose clock panicked: %d %s", r.Status, r.Text())
+	}
+	limiterUntil(t, "nothing running or waiting", func() bool { s := lim.Stats(); return s.Running == 0 && s.Waiting == 0 })
+}
+
+func TestAConcurrencyRunWithARequestNoAppIsServingAnswersAnErrorAndStaysUnlocked(t *testing.T) {
+	lim := limit.NewConcurrency(limit.ConcurrencyOptions{Name: "reports", Limit: 1, NoBacklog: true})
+	for range 2 {
+		_, err := lim.Serve(context.Background(), bites.Request{}, bites.Next{})
+		if err == nil || !strings.Contains(err.Error(), `"reports"`) || !strings.Contains(err.Error(), "no app is serving") {
+			t.Fatalf("got %v", err)
+		}
+	}
+	if s := lim.Stats(); s.Running != 0 || s.Waiting != 0 {
+		t.Fatalf("%+v", s)
 	}
 }

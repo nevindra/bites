@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -303,5 +304,71 @@ func BenchmarkComplete(b *testing.B) {
 	for b.Loop() {
 		i++
 		st.Complete(ctx, idempotency.Completion{Key: fmt.Sprint("k", i), Fingerprint: "fp", Answer: benchAnswer, TTL: time.Hour})
+	}
+}
+
+// onNode is a hook of one node's client: it counts the INFO commands sent to it and, when info is
+// set, answers them with it.
+type onNode struct {
+	infos *atomic.Int32
+	info  string
+}
+
+func (h onNode) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h onNode) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if cmd.Name() == "info" {
+			h.infos.Add(1)
+			if c, ok := cmd.(*redis.StringCmd); ok && h.info != "" {
+				c.SetVal(h.info)
+			}
+		}
+		return err
+	}
+}
+func (h onNode) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// The two masters are one server dialled under two names, told to a ClusterClient as its slots, so
+// the test needs no cluster: Check writes nothing that would need one.
+func TestCheckAsksEveryMasterOfAClusterAndNamesTheOneThatMayEvict(t *testing.T) {
+	_, one, _ := newStore(t)
+	real := one.Options()
+	const first, second = "master-a:6379", "master-b:6379"
+	infos := map[string]*atomic.Int32{first: {}, second: {}}
+	c := redis.NewClusterClient(&redis.ClusterOptions{
+		ClusterSlots: func(context.Context) ([]redis.ClusterSlot, error) {
+			return []redis.ClusterSlot{
+				{Start: 0, End: 8191, Nodes: []redis.ClusterNode{{Addr: first}}},
+				{Start: 8192, End: 16383, Nodes: []redis.ClusterNode{{Addr: second}}},
+			}, nil
+		},
+		NewClient: func(o *redis.Options) *redis.Client {
+			h := onNode{infos: infos[o.Addr]}
+			if o.Addr == second {
+				h.info = "maxmemory:1000\r\nmaxmemory_policy:allkeys-lru\r\n"
+			}
+			o.Username, o.Password = real.Username, real.Password
+			o.Dialer = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, network, real.Addr)
+			}
+			n := redis.NewClient(o)
+			n.AddHook(h)
+			return n
+		},
+	})
+	t.Cleanup(func() { c.Close() })
+	var log bytes.Buffer
+	st := redisidempotency.NewWith(c, redisidempotency.Options{Log: slog.New(slog.NewTextHandler(&log, nil))})
+	if err := st.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := infos[first].Load(), infos[second].Load(); a != 1 || b != 1 {
+		t.Fatalf("INFO was read %d times on the first master and %d on the second, want once on each", a, b)
+	}
+	if l := log.String(); !strings.Contains(l, "server="+second) || !strings.Contains(l, "maxmemory_policy=allkeys-lru") {
+		t.Fatalf("no Warn naming the master that may evict:\n%s", l)
 	}
 }

@@ -362,7 +362,7 @@ func TestAnIntervalThatIsNotWholeMicrosecondsStillLimitsToTheBurst(t *testing.T)
 	t.Parallel()
 	st, _, _ := newStore(t, ratelimit.Options{})
 	now := time.Unix(1_700_000_000, 0)
-	// 7 requests a minute: an interval of 8571428571 ns, which is kept as 8571428 µs.
+	// 7 requests a minute: an interval of 8571428571 ns, which is kept as 8571429 µs.
 	allowed := 0
 	for range 20 {
 		if d, err := take(st, now, limit.Take{Limiter: "login", Key: "k", Burst: 7, Interval: time.Minute / 7}); err != nil {
@@ -373,6 +373,21 @@ func TestAnIntervalThatIsNotWholeMicrosecondsStillLimitsToTheBurst(t *testing.T)
 	}
 	if allowed != 7 {
 		t.Fatalf("%d requests allowed of a burst of 7", allowed)
+	}
+}
+
+func TestAFractionOfAMicrosecondIsRoundedUpSoTheLimitIsNeverLooser(t *testing.T) {
+	t.Parallel()
+	st, _, _ := newStore(t, ratelimit.Options{})
+	at := time.Unix(1_700_000_000, 0)
+	tk := limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: 1500 * time.Nanosecond}
+	for _, c := range []struct {
+		after   time.Duration
+		allowed bool
+	}{{0, true}, {time.Microsecond, false}, {2 * time.Microsecond, true}} {
+		if d, err := take(st, at.Add(c.after), tk); err != nil || d.Allowed != c.allowed {
+			t.Fatalf("%v later: allowed %v, %v; want %v", c.after, d.Allowed, err, c.allowed)
+		}
 	}
 }
 
@@ -407,6 +422,7 @@ func TestNewAndNewWithRefuseANilClientAndSayWhatToGive(t *testing.T) {
 	}{
 		{"New", func() { ratelimit.New(nil) }, "redis/ratelimit.New: client is nil: give the application's client, such as redis.NewClient("},
 		{"NewWith", func() { ratelimit.NewWith(nil, ratelimit.Options{}) }, "redis/ratelimit.NewWith: client is nil"},
+		{"a nil pointer", func() { ratelimit.New((*redis.Client)(nil)) }, "redis/ratelimit.New: client is nil"},
 	} {
 		func() {
 			defer func() {

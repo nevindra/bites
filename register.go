@@ -497,7 +497,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	tr.validate = validatorOf[In](in)
 	rt.serve = tr.serve
 	rt.maxBody, rt.bodyTimeout = cfg.maxBody, cfg.bodyTimeout
-	if err := checkOnRoute(cfg.mw, in, out); err != nil {
+	if err := checkOnRoute(cfg.mw, method, in, out, c.provDefs); err != nil {
 		fail(err)
 	}
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {

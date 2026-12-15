@@ -2,6 +2,7 @@ package limit
 
 import (
 	"hash/maphash"
+	"slices"
 	"sync"
 	"time"
 )
@@ -70,9 +71,14 @@ func (b *memoryBuckets) reset(key []byte) {
 
 // evict makes room in a full shard. It drops every key whose bucket is full again, which loses
 // nothing; when that frees less than an eighth of the shard (a client rotating keys faster than
-// they refill), it also drops keys in the map's own random order until an eighth is free. A sweep
-// is one pass over the shard and frees at least an eighth of it, so it runs at most once every
-// cap/8 new keys: a constant cost a new key, amortized.
+// they refill), it also drops the keys whose buckets are closest to full (the lowest times) until
+// an eighth is free. A key that is being refused has a time far ahead, so a flood of fresh keys,
+// each a few requests into its bucket, is dropped before it: the flood cannot reset the limit of
+// the key it wants reset. What it can do is spend as much in each of its own keys as the victim
+// spent, which costs it a full burst for every key (a Burst of 1 gives no such margin, since
+// every bucket is then the same length). A sweep reads the shard, sorts its times in a slice it
+// drops afterwards (a bucket costs no memory for it) and frees at least an eighth, so it runs at
+// most once every cap/8 new keys.
 func (sh *memShard) evict(now int64, cap int) {
 	want := max(1, cap/8)
 	freed := 0
@@ -82,11 +88,29 @@ func (sh *memShard) evict(now int64, cap int) {
 			freed++
 		}
 	}
-	for k := range sh.m {
+	if freed >= want {
+		return
+	}
+	need := want - freed
+	times := make([]int64, 0, len(sh.m))
+	for _, c := range sh.m {
+		times = append(times, *c)
+	}
+	slices.Sort(times)
+	last := times[need-1] // the latest time that is dropped
+	for k, c := range sh.m {
+		if *c < last {
+			delete(sh.m, k)
+			freed++
+		}
+	}
+	for k, c := range sh.m { // keys that tie with last, as many as are still wanted
 		if freed >= want {
 			break
 		}
-		delete(sh.m, k)
-		freed++
+		if *c == last {
+			delete(sh.m, k)
+			freed++
+		}
 	}
 }

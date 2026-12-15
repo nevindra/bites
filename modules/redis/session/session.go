@@ -3,12 +3,17 @@
 // without writing a store of its own (ADR 0093, ADR 0056).
 //
 // The session id is kept only as its SHA-256, so a dump of the keyspace hands out no id that a
-// cookie could be forged from. A session is one hash key holding the data, the SHA-256 of its owner and
-// the expiry, and each owner has a sorted set of its session hashes, so ending an owner's sessions reads one set
-// and does not scan the keyspace. Each change is one Lua script, which Redis runs without running
-// anything else, so a session and its owner's set never disagree for the length of a request. Several
-// instances share one Redis without coordinating. The package depends on github.com/redis/go-redis/v9
-// and works with Valkey as it does with Redis.
+// cookie could be forged from. A session is one hash key holding the data, the SHA-256 of its owner, the
+// expiry and the generation it was written under, and each owner has a sorted set of its session hashes,
+// so ending an owner's sessions reads one set and does not scan the keyspace. Each change to a session
+// and its owner's set is one Lua script, which Redis runs without running anything else, so the two never
+// disagree for the length of a request. Several instances share one Redis without coordinating. The
+// package depends on github.com/redis/go-redis/v9 and works with Valkey as it does with Redis.
+//
+// An owner also has a revocation generation, a counter that DeleteOwner raises before it deletes
+// anything. A session written under an older generation is revoked from that step on: Renew and Touch
+// refuse it, so a request that loaded it cannot carry it on into a new session while DeleteOwner is
+// still deleting, on any instance.
 //
 // A session's key carries a TTL that Redis enforces, so an expired session is deleted by Redis and
 // nothing sweeps and nothing migrates. Whether a session has expired is judged on the
@@ -36,6 +41,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -54,9 +60,20 @@ const DefaultPrefix = "bites:session"
 // does not hold Redis for one long script.
 const batch = 500
 
-// touchTries is how many times Touch reads the session's owner and runs its script before it gives
-// up: the script refuses to run when another call changed the owner in between.
-const touchTries = 3
+// ownerTries is how many times Renew, Touch and Delete read a session's owner and run their script
+// before they give up: the script refuses to run when another call changed the owner in between,
+// since the owner's keys are keys a script must be given.
+const ownerTries = 3
+
+// maxExact is the largest integer a Lua number (a double) holds exactly, 2^53. Expiries are Unix
+// times in microseconds, which reach it in the year 2255.
+const maxExact = 1 << 53
+
+// What renew, touch and remove answer besides 0 (nothing to do) and 1 (done).
+const (
+	ownerChanged = -1
+	badExpiry    = -2
+)
 
 var (
 	_ session.SessionStore = (*Store)(nil)
@@ -79,11 +96,14 @@ type Store struct {
 	tag    string // "{prefix}:"
 }
 
-// save writes a session. KEYS: the session, the owner's set (the session again when the owner is
-// empty). ARGV: the owner's hash (empty for none), expiry in microseconds, TTL in milliseconds,
-// data, now in microseconds, the session's hash. A TTL that is not positive deletes the session,
-// which is what a Save with an expiry in the past means. The owner's set is a sorted set of session hashes scored by their expiry,
-// and it is trimmed of the sessions that have expired on every save of that owner. A session that
+// save writes a session. KEYS: the session, the owner's set and the owner's generation (both the
+// session again when the owner is empty). ARGV: the owner's hash (empty for none), expiry in
+// microseconds, TTL in milliseconds, data, now in microseconds, the session's hash. A TTL that is not
+// positive deletes the session, which is what a Save with an expiry in the past means. The session is
+// stamped with the owner's generation now (0 before the owner's first DeleteOwner). The owner's set is
+// a sorted set of session hashes scored by their expiry, and it is trimmed of the sessions that have
+// expired on every save of that owner. The set and the generation live at least as long as the session,
+// so a generation never starts over while a session stamped with an older one is alive. A session that
 // changed owner stays in the old owner's set until DeleteOwner or the trim finds it there: DeleteOwner
 // ends only the sessions whose own owner is the one it was given.
 var save = redis.NewScript(saveScript)
@@ -93,9 +113,16 @@ const saveScript = `
 local ttl = tonumber(ARGV[3])
 if ttl <= 0 then
 	redis.call('DEL', KEYS[1])
+	if ARGV[1] ~= '' then
+		redis.call('ZREM', KEYS[2], ARGV[6])
+	end
 	return 0
 end
-redis.call('HSET', KEYS[1], 'e', ARGV[2], 'o', ARGV[1], 'd', ARGV[4])
+local g = 0
+if ARGV[1] ~= '' then
+	g = tonumber(redis.call('GET', KEYS[3])) or 0
+end
+redis.call('HSET', KEYS[1], 'e', ARGV[2], 'o', ARGV[1], 'd', ARGV[4], 'g', g)
 redis.call('PEXPIRE', KEYS[1], ttl)
 if ARGV[1] ~= '' then
 	redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[5])
@@ -103,63 +130,156 @@ if ARGV[1] ~= '' then
 	if redis.call('PTTL', KEYS[2]) < ttl then
 		redis.call('PEXPIRE', KEYS[2], ttl)
 	end
+	local left = redis.call('PTTL', KEYS[3])
+	if left ~= -2 and left < ttl then
+		redis.call('PEXPIRE', KEYS[3], ttl)
+	end
 end
 return 1
 `
 
-// renew is save, run only when the old id still holds a live session. KEYS: as save's, then the old
-// id's session (the same prefix, so the same shard). ARGV: as save's. It answers 0 and writes
-// nothing when the old session has nothing or has expired on ARGV[5], and save's answer otherwise.
+// renew is save, run only when the old id still holds a live session that no DeleteOwner has
+// revoked. KEYS: as save's, then the old id's session and the generation of the old session's owner
+// (the same prefix, so the same shard). ARGV: as save's, then the hash of the owner the caller takes
+// the old session to have. It answers 0 and writes nothing when the old session has nothing, has
+// expired on ARGV[5] or is of an older generation than its owner's; ownerChanged when the old
+// session's owner is not the one given, badExpiry when its expiry is not a number, and save's answer
+// otherwise.
 var renew = redis.NewScript(`
-local oe = redis.call('HGET', KEYS[3], 'e')
-if not oe or tonumber(oe) <= tonumber(ARGV[5]) then
+local old = redis.call('HMGET', KEYS[4], 'e', 'o', 'g')
+if not old[1] then
+	return 0
+end
+local oe = tonumber(old[1])
+if not oe then
+	return -2
+end
+if oe <= tonumber(ARGV[5]) then
+	return 0
+end
+local oo = old[2] or ''
+if oo ~= ARGV[7] then
+	return -1
+end
+if oo ~= '' and (tonumber(old[3]) or 0) < (tonumber(redis.call('GET', KEYS[5])) or 0) then
 	return 0
 end
 ` + saveScript)
 
-// touch moves a live session's expiry and keeps its owner and data. KEYS as in save. ARGV: the owner's
-// hash the caller read, expiry in microseconds, TTL in milliseconds, now in microseconds, the session's
-// hash. It answers 0 when the session has nothing or has expired (it writes nothing, so it never
-// creates one), -1 when the session's owner is no longer the one the caller read (the caller reads
-// again, so the owner's set is the right one), and 1 when it moved the expiry.
+// touch moves a live session's expiry and keeps its owner, data and generation. KEYS as in save.
+// ARGV: the owner's hash the caller read, expiry in microseconds, TTL in milliseconds, now in
+// microseconds, the session's hash. It answers 0 when the session has nothing, has expired or is of an
+// older generation than its owner's (it writes nothing, so it never creates or revives one),
+// ownerChanged when the session's owner is no longer the one the caller read, badExpiry when the
+// expiry is not a number, and 1 when it moved the expiry. A TTL that is not positive deletes the
+// session and answers 0: nothing is left to slide. It trims the owner's set of the sessions that have
+// expired, as save does, so an owner whose sessions only slide does not grow without bound.
 var touch = redis.NewScript(`
-local e = redis.call('HGET', KEYS[1], 'e')
-if not e or tonumber(e) <= tonumber(ARGV[4]) then
+local cur = redis.call('HMGET', KEYS[1], 'e', 'o', 'g')
+if not cur[1] then
 	return 0
 end
-if redis.call('HGET', KEYS[1], 'o') ~= ARGV[1] then
+local e = tonumber(cur[1])
+if not e then
+	return -2
+end
+if e <= tonumber(ARGV[4]) then
+	return 0
+end
+if (cur[2] or '') ~= ARGV[1] then
 	return -1
+end
+if ARGV[1] ~= '' and (tonumber(cur[3]) or 0) < (tonumber(redis.call('GET', KEYS[3])) or 0) then
+	return 0
 end
 local ttl = tonumber(ARGV[3])
 if ttl <= 0 then
 	redis.call('DEL', KEYS[1])
-	return 1
+	if ARGV[1] ~= '' then
+		redis.call('ZREM', KEYS[2], ARGV[5])
+	end
+	return 0
 end
 redis.call('HSET', KEYS[1], 'e', ARGV[2])
 redis.call('PEXPIRE', KEYS[1], ttl)
 if ARGV[1] ~= '' then
+	redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[4])
 	redis.call('ZADD', KEYS[2], ARGV[2], ARGV[5])
 	if redis.call('PTTL', KEYS[2]) < ttl then
 		redis.call('PEXPIRE', KEYS[2], ttl)
+	end
+	local left = redis.call('PTTL', KEYS[3])
+	if left ~= -2 and left < ttl then
+		redis.call('PEXPIRE', KEYS[3], ttl)
 	end
 end
 return 1
 `)
 
-// deleteOwner ends the sessions of an owner among a batch of its set's members. KEYS: the owner's
-// set, then the session keys of the members. ARGV: the owner's hash, the key to keep (empty keeps none),
-// then the members' hashes in the order of the keys. A session whose own owner is another, or that
-// is gone, is a stale member: it is removed from the set and not counted. It answers how many
-// sessions it deleted.
+// remove deletes a session and takes it out of its owner's set. KEYS: the session, the owner's set
+// (the session again when the owner is empty). ARGV: the owner's hash the caller read, the session's
+// hash. It answers ownerChanged, deleting nothing, when the session is there with another owner.
+var remove = redis.NewScript(`
+local o = redis.call('HGET', KEYS[1], 'o')
+if o and o ~= ARGV[1] then
+	return -1
+end
+redis.call('DEL', KEYS[1])
+if ARGV[1] ~= '' then
+	redis.call('ZREM', KEYS[2], ARGV[2])
+end
+return 1
+`)
+
+// revoke is DeleteOwner's first step, the one that revokes: it raises the owner's generation, so from
+// here on every session written before it is refused by renew and touch. KEYS: the owner's set, the
+// owner's generation, the session to keep (the set again when none is kept). ARGV: the owner's hash,
+// "1" when a session is kept. The kept session is stamped with the new generation, unless an earlier
+// revoke that did not keep it has not yet deleted it. The generation lives at least as long as the
+// set, and so as every session in it. It answers the new generation, and 0, writing nothing, when the
+// owner has no session.
+var revoke = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 0 then
+	return 0
+end
+local gen = redis.call('INCR', KEYS[2])
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl > redis.call('PTTL', KEYS[2]) then
+	redis.call('PEXPIRE', KEYS[2], ttl)
+end
+if ARGV[2] == '1' then
+	local kept = redis.call('HMGET', KEYS[3], 'o', 'g')
+	if kept[1] == ARGV[1] and (tonumber(kept[2]) or 0) >= gen - 1 then
+		redis.call('HSET', KEYS[3], 'g', gen)
+	end
+end
+return gen
+`)
+
+// deleteOwner ends the revoked sessions of an owner among a batch of its set's members. KEYS: the
+// owner's set, the owner's generation, then the session keys of the members. ARGV: the owner's hash,
+// the key to keep (empty keeps none), the generation revoke answered, then the members' hashes in the
+// order of the keys. A session written since that revoke is left, and stays in the set. One stamped
+// with a generation above the owner's present one (the counter was lost, to an eviction) is ended with
+// the older ones. A member whose own owner is another, or that is gone, is stale: it is removed from
+// the set and not counted. It answers how many sessions it deleted.
 var deleteOwner = redis.NewScript(`
+local gen = tonumber(ARGV[3])
+local now = tonumber(redis.call('GET', KEYS[2])) or 0
 local n = 0
-for i = 2, #KEYS do
+for i = 3, #KEYS do
 	if KEYS[i] ~= ARGV[2] then
-		if redis.call('HGET', KEYS[i], 'o') == ARGV[1] then
-			redis.call('DEL', KEYS[i])
-			n = n + 1
+		local s = redis.call('HMGET', KEYS[i], 'o', 'g')
+		if s[1] ~= ARGV[1] then
+			redis.call('ZREM', KEYS[1], ARGV[i + 1])
+		else
+			local g = tonumber(s[2]) or 0
+			if g < gen or g > now then
+				redis.call('DEL', KEYS[i])
+				redis.call('ZREM', KEYS[1], ARGV[i + 1])
+				n = n + 1
+			end
 		end
-		redis.call('ZREM', KEYS[1], ARGV[i + 1])
 	end
 end
 return n
@@ -169,7 +289,7 @@ return n
 // client is the application's: any redis.UniversalClient, a *redis.Client for one server (Redis or
 // Valkey), a Sentinel client from redis.NewFailoverClient, a *redis.ClusterClient or a
 // *redis.Ring. The Store never closes it. New panics, naming the line that called it, when client
-// is nil.
+// is nil, a nil pointer of a client type included.
 func New(client redis.UniversalClient) *Store { return newStore("New", client, Options{}) }
 
 // NewWith is New with the settings of o. It panics, naming the line that called it, when client is
@@ -182,7 +302,7 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("redis/session.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
-	if client == nil {
+	if client == nil || nilPointer(client) {
 		fail("client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})")
 	}
 	if o.Prefix == "" {
@@ -214,9 +334,53 @@ func hash(s string) string {
 	return base64.RawURLEncoding.EncodeToString(h[:])
 }
 
-// idKey and ownerKey take the hashes of an id and of an owner.
+// nilPointer reports whether v is a nil pointer held in an interface, which is not == nil.
+func nilPointer(v any) bool {
+	r := reflect.ValueOf(v)
+	return r.Kind() == reflect.Pointer && r.IsNil()
+}
+
+// idKey takes the hash of an id; ownerKey and revKey that of an owner.
 func (s *Store) idKey(h string) string    { return s.tag + "id:" + h }
 func (s *Store) ownerKey(h string) string { return s.tag + "owner:" + h }
+func (s *Store) revKey(h string) string   { return s.tag + "rev:" + h }
+
+// ownerKeys are the keys of an owner's set and generation, given the hash of the owner; a script is
+// given the session's own key for each when there is no owner, and touches neither.
+func (s *Store) ownerKeys(oh, session string) (set, gen string) {
+	if oh == "" {
+		return session, session
+	}
+	return s.ownerKey(oh), s.revKey(oh)
+}
+
+// checkExpiry refuses an expiry Lua cannot hold exactly.
+func checkExpiry(op string, expires time.Time) error {
+	if expires.After(time.UnixMicro(maxExact)) {
+		return fmt.Errorf("redis/session: %s: the expiry %v is past the year 2255, which is as far as a Lua number holds microseconds exactly: give an earlier one", op, expires)
+	}
+	return nil
+}
+
+// errBadExpiry is what a script's badExpiry says.
+func errBadExpiry(op string) error {
+	return fmt.Errorf("redis/session: %s: the expiry of the session is not a number: was the key written by another program?", op)
+}
+
+// errOwnerMoving is what a call says when the owner of a session changed under every try.
+func errOwnerMoving(op string) error {
+	return fmt.Errorf("redis/session: %s: the owner of the session changed %d times during the call: is the same id saved by several requests at once?", op, ownerTries)
+}
+
+// ownerOf is the hash of the owner of the session under key, "" for none, and whether the key has
+// one to read.
+func (s *Store) ownerOf(ctx context.Context, key string) (string, bool, error) {
+	oh, err := s.client.HGet(ctx, key, "o").Result()
+	if errors.Is(err, redis.Nil) {
+		return "", false, nil
+	}
+	return oh, err == nil, err
+}
 
 // ttl is the milliseconds from now to expires, rounded up, and 0 when expires is not after now.
 func ttl(expires, now time.Time) int64 {
@@ -255,16 +419,20 @@ func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
 // Save keeps data for id until expires under owner, replacing what id had, owner included. An
 // empty owner is kept as an empty owner: the session is kept and DeleteOwner never finds it. It is
 // one script, and the key is given a TTL of expires minus bites.Now(ctx) so Redis deletes the
-// session when it ends; an expires that is not after now keeps nothing and deletes what id had.
+// session when it ends; an expires that is not after now keeps nothing and deletes what id had. An
+// expires past the year 2255 is an error.
 func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error {
+	if err := checkExpiry("save", expires); err != nil {
+		return err
+	}
 	now := bites.Now(ctx)
 	h, oh := hash(id), ""
-	ownerKey := s.idKey(h)
 	if owner != "" {
 		oh = hash(owner)
-		ownerKey = s.ownerKey(oh)
 	}
-	err := save.Run(ctx, s.client, []string{s.idKey(h), ownerKey},
+	key := s.idKey(h)
+	set, gen := s.ownerKeys(oh, key)
+	err := save.Run(ctx, s.client, []string{key, set, gen},
 		oh, expires.UnixMicro(), ttl(expires, now), data, now.UnixMicro(), h).Err()
 	if err != nil {
 		return fmt.Errorf("redis/session: save: %w", err)
@@ -273,96 +441,146 @@ func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires
 }
 
 // Renew keeps data for id until expires under owner, as Save does, only when old holds a
-// session that has not expired on bites.Now(ctx), and says whether it did; it leaves old as it was.
-// It is one script, which Redis runs without running another, so the framework's Set from a loaded
-// session needs no Load of the old id after the save: a DeleteOwner or Delete of old before it is
-// seen and nothing is written, and one after it finds id in the owner's set. It is the one atomic
-// step session.SessionStore asks for.
+// session that has not expired on bites.Now(ctx) and that no DeleteOwner of its owner has
+// revoked, and says whether it did; it leaves old as it was. The check and the write are one script,
+// which Redis runs without running another, so the framework's Set from a loaded session needs no
+// Load of the old id after the save: a DeleteOwner or Delete of old before it is seen and nothing is
+// written, and one after it finds id in the owner's set. It is the one atomic step
+// session.SessionStore asks for. It is one round trip when old has the owner given, and two more
+// when it has another (a sign-in as someone else), since that owner's generation is a key the script
+// must be given.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
+	if err := checkExpiry("renew", expires); err != nil {
+		return false, err
+	}
 	now := bites.Now(ctx)
 	h, oh := hash(id), ""
-	ownerKey := s.idKey(h)
 	if owner != "" {
 		oh = hash(owner)
-		ownerKey = s.ownerKey(oh)
 	}
-	r, err := renew.Run(ctx, s.client, []string{s.idKey(h), ownerKey, s.idKey(hash(old))},
-		oh, expires.UnixMicro(), ttl(expires, now), data, now.UnixMicro(), h).Int()
-	if err != nil {
-		return false, fmt.Errorf("redis/session: renew: %w", err)
+	key, oldKey := s.idKey(h), s.idKey(hash(old))
+	set, gen := s.ownerKeys(oh, key)
+	was := oh
+	for range ownerTries {
+		_, oldGen := s.ownerKeys(was, oldKey)
+		r, err := renew.Run(ctx, s.client, []string{key, set, gen, oldKey, oldGen},
+			oh, expires.UnixMicro(), ttl(expires, now), data, now.UnixMicro(), h, was).Int()
+		switch {
+		case err != nil:
+			return false, fmt.Errorf("redis/session: renew: %w", err)
+		case r == badExpiry:
+			return false, errBadExpiry("renew")
+		case r != ownerChanged:
+			return r == 1, nil
+		}
+		found := false
+		if was, found, err = s.ownerOf(ctx, oldKey); err != nil {
+			return false, fmt.Errorf("redis/session: renew: %w", err)
+		}
+		if !found {
+			return false, nil
+		}
 	}
-	return r == 1, nil
+	return false, errOwnerMoving("renew")
 }
 
 // Touch moves the expiry of id to expires and changes nothing else, owner and data included, and
-// the key's TTL with it. It writes only to a session that is live on bites.Now(ctx), never creates
-// one, so a session that was deleted or has expired stays gone and Touch returns false; the framework
-// calls it to slide a session, so a slide that races Sessions.RevokeOwner cannot bring the session
-// back. It is two round trips, one to read the session's owner and one script that moves the expiry
-// only if the owner is still that (and reads again when it is not), since the owner's set is a key
-// the script must be given.
+// the key's TTL with it. It writes only to a session that is live on bites.Now(ctx) and not revoked
+// by DeleteOwner, and never creates one, so a session that was deleted, revoked or has expired stays
+// gone and Touch returns false; the framework calls it to slide a session, so a slide that races
+// Sessions.RevokeOwner cannot bring the session back. An expires that is not after now deletes the
+// session and returns false. It is two round trips, one to read the session's owner and one script
+// that moves the expiry only if the owner is still that (and reads again when it is not), since the
+// owner's set is a key the script must be given.
 func (s *Store) Touch(ctx context.Context, id string, expires time.Time) (bool, error) {
+	if err := checkExpiry("touch", expires); err != nil {
+		return false, err
+	}
 	now := bites.Now(ctx)
 	h := hash(id)
 	key := s.idKey(h)
-	for range touchTries {
-		oh, err := s.client.HGet(ctx, key, "o").Result()
-		if errors.Is(err, redis.Nil) {
+	for range ownerTries {
+		oh, found, err := s.ownerOf(ctx, key)
+		if err != nil {
+			return false, fmt.Errorf("redis/session: touch: %w", err)
+		}
+		if !found {
 			return false, nil
 		}
-		if err != nil {
+		set, gen := s.ownerKeys(oh, key)
+		r, err := touch.Run(ctx, s.client, []string{key, set, gen}, oh, expires.UnixMicro(), ttl(expires, now), now.UnixMicro(), h).Int()
+		switch {
+		case err != nil:
 			return false, fmt.Errorf("redis/session: touch: %w", err)
-		}
-		ownerKey := key
-		if oh != "" {
-			ownerKey = s.ownerKey(oh)
-		}
-		r, err := touch.Run(ctx, s.client, []string{key, ownerKey}, oh, expires.UnixMicro(), ttl(expires, now), now.UnixMicro(), h).Int()
-		if err != nil {
-			return false, fmt.Errorf("redis/session: touch: %w", err)
-		}
-		if r >= 0 {
+		case r == badExpiry:
+			return false, errBadExpiry("touch")
+		case r != ownerChanged:
 			return r == 1, nil
 		}
 	}
-	return false, fmt.Errorf("redis/session: touch: the owner of the session changed %d times while it was being touched: is the same id saved by several requests at once?", touchTries)
+	return false, errOwnerMoving("touch")
 }
 
-// Delete forgets id. Deleting an id that has nothing is not an error. The id stays in its owner's set
-// until the set is trimmed or DeleteOwner passes it, and is never counted there.
+// Delete forgets id and takes it out of its owner's set. Deleting an id that has nothing is not an
+// error. It is two round trips, as Touch is.
 func (s *Store) Delete(ctx context.Context, id string) error {
-	if err := s.client.Del(ctx, s.idKey(hash(id))).Err(); err != nil {
-		return fmt.Errorf("redis/session: delete: %w", err)
+	h := hash(id)
+	key := s.idKey(h)
+	for range ownerTries {
+		oh, _, err := s.ownerOf(ctx, key)
+		if err != nil {
+			return fmt.Errorf("redis/session: delete: %w", err)
+		}
+		set, _ := s.ownerKeys(oh, key)
+		r, err := remove.Run(ctx, s.client, []string{key, set}, oh, h).Int()
+		if err != nil {
+			return fmt.Errorf("redis/session: delete: %w", err)
+		}
+		if r != ownerChanged {
+			return nil
+		}
 	}
-	return nil
+	return errOwnerMoving("delete")
 }
 
 // DeleteOwner forgets every session of owner but the one whose id is keep, expired sessions that
 // Redis has not yet deleted included, and returns how many it deleted. An empty keep keeps none. An
 // owner with no session, and the empty owner, which names no one, are (0, nil), the empty owner
-// without a call to Redis. It reads the owner's set and ends its sessions in scripts of 500, so a
-// session saved for the owner after the read is not seen by this call: the later of a revoke and a
-// save wins, as ADR 0056 says.
+// without a call to Redis. Its first script raises the owner's generation, which revokes every
+// session saved for the owner before it, on every instance: from then on Renew and Touch refuse
+// them. Then it reads the owner's set and deletes them in scripts of 500, so an owner with many
+// sessions does not hold Redis for one long script; a session saved for the owner after the first
+// script is kept, as ADR 0056 says. An error after that first script leaves some revoked sessions
+// for Load to find until a second call deletes them; none of them can be renewed or touched.
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
 	if owner == "" {
 		return 0, nil
 	}
 	oh := hash(owner)
-	ownerKey := s.ownerKey(oh)
-	members, err := s.client.ZRange(ctx, ownerKey, 0, -1).Result()
+	set, gen := s.ownerKey(oh), s.revKey(oh)
+	keepKey, keepArg, hasKeep := set, "", ""
+	if keep != "" {
+		keepKey = s.idKey(hash(keep))
+		keepArg, hasKeep = keepKey, "1"
+	}
+	g, err := revoke.Run(ctx, s.client, []string{set, gen, keepKey}, oh, hasKeep).Int64()
 	if err != nil {
 		return 0, fmt.Errorf("redis/session: delete owner: %w", err)
 	}
-	keepKey := ""
-	if keep != "" {
-		keepKey = s.idKey(hash(keep))
+	if g == 0 {
+		return 0, nil
+	}
+	members, err := s.client.ZRange(ctx, set, 0, -1).Result()
+	if err != nil {
+		return 0, fmt.Errorf("redis/session: delete owner: %w", err)
 	}
 	total := 0
 	for len(members) > 0 {
 		n := min(batch, len(members))
-		keys := make([]string, 1, n+1)
-		args := make([]any, 2, n+2)
-		keys[0], args[0], args[1] = ownerKey, oh, keepKey
+		keys := make([]string, 2, n+2)
+		args := make([]any, 3, n+3)
+		keys[0], keys[1] = set, gen
+		args[0], args[1], args[2] = oh, keepArg, g
 		for _, m := range members[:n] {
 			keys = append(keys, s.idKey(m))
 			args = append(args, m)

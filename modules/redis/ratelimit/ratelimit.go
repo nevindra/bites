@@ -27,6 +27,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"time"
@@ -90,7 +91,8 @@ return {0, string.format('%.0f', base)}
 // client is the application's: any redis.UniversalClient, a *redis.Client for one server (Redis or
 // Valkey), a Sentinel client from redis.NewFailoverClient, a *redis.ClusterClient or a
 // *redis.Ring; a bucket is one key, so a cluster spreads buckets over its shards. The Store never
-// closes it. New panics, naming the line that called it, when client is nil.
+// closes it. New panics, naming the line that called it, when client is nil, a nil pointer of a
+// client type included.
 func New(client redis.UniversalClient) *Store { return newStore("New", client, Options{}) }
 
 // NewWith is New with the settings of o. It panics, naming the line that called it, when client is
@@ -100,13 +102,19 @@ func NewWith(client redis.UniversalClient, o Options) *Store { return newStore("
 func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 	_, file, line, _ := runtime.Caller(2)
 	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
-	if client == nil {
+	if client == nil || nilPointer(client) {
 		panic(fmt.Sprintf("redis/ratelimit.%s: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})\n\tregistered at %s", fn, where))
 	}
 	if o.Prefix == "" {
 		o.Prefix = DefaultPrefix
 	}
 	return &Store{client: client, opt: o}
+}
+
+// nilPointer reports whether v is a nil pointer held in an interface, which is not == nil.
+func nilPointer(v any) bool {
+	r := reflect.ValueOf(v)
+	return r.Kind() == reflect.Pointer && r.IsNil()
 }
 
 // Name is what the log and the errors of a failed start call the Store by: "redisratelimit/<prefix>"
@@ -141,19 +149,23 @@ func (s *Store) key(limiter, key string) string {
 // when the script is sent whole), and says what is left (see limit.Store). It is atomic for a
 // limiter and a key across every instance that shares the Redis. A request that is refused changes
 // nothing. The time is the application's clock, never Redis's: see ADR 0093 for what a skew between
-// instances does. Time is kept in whole microseconds, so an interval under one microsecond is an
+// instances does. Time is kept in whole microseconds: an interval with a fraction of one is rounded
+// up, so a limit is never looser than asked, and an interval under one microsecond is an
 // error, as are a burst under one, an interval that is not positive, a cost that is negative or
 // above the burst and a bucket whose length does not fit (about 71 years of microseconds); so is
 // any failure of Redis, which a limit.Rate answers as a 500.
 func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error) {
 	burst, interval, cost := tk.Burst, tk.Interval, max(tk.Cost, 1)
 	iv := interval.Microseconds()
+	if interval%time.Microsecond > 0 {
+		iv++ // rounded up: truncating 1.5µs to 1µs would let half as many requests again through
+	}
 	switch {
 	case burst < 1:
 		return limit.Decision{}, fmt.Errorf("redis/ratelimit: burst is %d: a bucket holds at least one request", burst)
 	case interval <= 0:
 		return limit.Decision{}, fmt.Errorf("redis/ratelimit: interval is %v: a request must take a positive time to earn back", interval)
-	case iv < 1:
+	case interval < time.Microsecond:
 		return limit.Decision{}, fmt.Errorf("redis/ratelimit: interval is %v: time is kept in microseconds, so give an interval of at least 1µs", interval)
 	case tk.Cost < 0 || cost > burst:
 		return limit.Decision{}, fmt.Errorf("redis/ratelimit: a cost of %d from a bucket of %d can never be allowed: give a cost from 1 to the burst", tk.Cost, burst)

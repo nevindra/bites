@@ -252,8 +252,9 @@ func declaredAnswers(mw []Middleware) []docAnswer {
 }
 
 // checkOnRoute runs the checks the middleware among mw declared against a typed route's plans.
-func checkOnRoute(mw []Middleware, in *inputPlan, out *outPlan) error {
-	r := mwhook.Route{WritesLater: out.wk >= wrapFile}
+func checkOnRoute(mw []Middleware, method string, in *inputPlan, out *outPlan, provs []*providerDef) error {
+	r := mwhook.Route{WritesLater: out.wk >= wrapFile, Method: method}
+	r.KeyIn, r.KeyName = keyOutsideAuthorization(provs)
 	if in.body != nil {
 		switch in.body.kind {
 		case bodyUpload, bodyMultipart, bodyReader:
@@ -312,4 +313,29 @@ func (a *App) firstGiven(mw []Middleware, i int) string {
 		return n
 	}
 	return fmt.Sprintf("a middleware of type %T", m)
+}
+
+// keyOutsideAuthorization is where the first credential the route's Providers and policies declare
+// that is in neither Authorization nor a cookie is read from, or two empty strings. provs is what
+// the route compiled, the entry addAuthDoc appends among them.
+func keyOutsideAuthorization(provs []*providerDef) (in, name string) {
+	for _, p := range provs {
+		if p.auth == nil {
+			continue
+		}
+		for _, alt := range p.auth.alts {
+			for _, c := range alt.creds {
+				switch {
+				case c.typ == "http": // bearer and basic are read from Authorization
+				case c.typ != "apiKey":
+					return c.typ, ""
+				case c.in == "cookie":
+				case c.in == "header" && (foldEq(c.name, "Authorization") || foldEq(c.name, "Cookie")):
+				default:
+					return c.in, c.name
+				}
+			}
+		}
+	}
+	return "", ""
 }

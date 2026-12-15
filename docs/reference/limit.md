@@ -46,7 +46,7 @@ Rate limits requests by key: a key may make `Burst` requests at once and earns o
 func (l *Rate) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error)
 ```
 
-Serve limits the request by `RateOptions.Key`, or by `Request.ClientAddr` when that is nil, an IPv6 client keyed by its /64. An allowed answer carries `RateLimit-Policy: "api";q=600;w=60` and `RateLimit: "api";r=57;t=3`; a request over the limit is a 429 problem+json with `Retry-After` and the same two headers, and goes no further. On the app it also counts 404s. With the in-memory store and the default key it allocates nothing for a key it holds: the `RateLimit` header is written in room the app reserved in the request's slab at Registration. Every operation behind it, on the route, a group or the app, has a 429 in the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+Serve limits the request by `RateOptions.Key`, or by `Request.ClientAddr` when that is nil, an IPv6 client keyed by its /64, and a request with no valid address has a bucket of its own. An allowed answer carries `RateLimit-Policy: "api";q=600;w=60` and `RateLimit: "api";r=57;t=3`; a request over the limit is a 429 problem+json with `Retry-After` (at least 1 second) and the same two headers, and goes no further. On the app it also counts 404s. With the in-memory store and the default key it allocates nothing for a key it holds: the `RateLimit` header is written in room the app reserved in the request's slab at Registration. Every operation behind it, on the route, a group or the app, has a 429 in the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 
 ### `limit.Rate.Describe`
 
@@ -137,7 +137,7 @@ type Store interface {
 }
 ```
 
-`Reset` forgets the bucket of `key` for `limiter`, so the key's next `Take` finds a full one; a key with no bucket is not an error and no other key or limiter is touched. Store keeps buckets outside the process, so several instances share them; one store serves every limiter, each under its `Take.Limiter`. `Take` spends `t.Cost` requests of the bucket of `t.Key` at `bites.Now(ctx)`, atomically for a limiter and a key. Its error is the answer (a 500): the limiter fails closed, and a store that should fail open returns `Allowed` and swallows its error. The key `Serve` gives is the address as text, or its `/64` prefix for IPv6. [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore) holds a store to this contract; [`pg/ratelimit`](./pgratelimit.md) and [`redis/ratelimit`](./redisratelimit.md) are the first-party ones.
+`Reset` forgets the bucket of `key` for `limiter`, so the key's next `Take` finds a full one; a key with no bucket is not an error and no other key or limiter is touched. Store keeps buckets outside the process, so several instances share them; one store serves every limiter, each under its `Take.Limiter`. `Take` spends `t.Cost` requests of the bucket of `t.Key` at `bites.Now(ctx)`, atomically for a limiter and a key. Its error is the answer (a 500): the limiter fails closed, and a store that should fail open returns `Allowed` and swallows its error. The key `Serve` gives for the client's address is the byte `0x01`, `addr:` and the address as text, or its `/64` prefix for IPv6 (`addr:none` with no address). A key of `Allow`, `Key` or `Reset` is given as it is, except that a leading `0x01` is doubled, so it is never the key of an address. [`bitetest.TestRateLimitStore`](./bitetest.md#bitetesttestratelimitstore) holds a store to this contract; [`pg/ratelimit`](./pgratelimit.md) and [`redis/ratelimit`](./redisratelimit.md) are the first-party ones.
 
 ### `limit.Take`
 
@@ -151,7 +151,7 @@ type Take struct {
 }
 ```
 
-Take is one request to a `Store`. `Limiter` is the `Name` of the `Rate` taking, which the store mixes into the key's hash so two limiters never share a bucket; `Key` is the bucket within it; `Burst` is the bucket's size and `Interval` the time it takes to earn one request back. `Cost` is how many requests the take spends, 1 when zero; a `Rate` spends 1, and a store answers a negative cost or one above `Burst` with an error. The fields are a struct so a store gains a field without a new signature, and the time is not one of them: a store reads `bites.Now(ctx)`, the clock of the app whose request it serves.
+Take is one request to a `Store`. `Limiter` is the `Name` of the `Rate` taking, which the store mixes into the key's hash so two limiters never share a bucket; `Key` is the bucket within it, any bytes, the client's address starting with the byte `0x01` (see [`limit.Store`](#limitstore)); `Burst` is the bucket's size and `Interval` the time it takes to earn one request back. `Cost` is how many requests the take spends, 1 when zero; a `Rate` spends 1, and a store answers a negative cost or one above `Burst` with an error. The fields are a struct so a store gains a field without a new signature, and the time is not one of them: a store reads `bites.Now(ctx)`, the clock of the app whose request it serves.
 
 ### `limit.Decision`
 
@@ -194,7 +194,7 @@ The 503 is problem+json whose detail names the limiter and the reason, with `Ret
 func (l *Concurrency) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error)
 ```
 
-Serve runs the request when a slot is free, waits for one in the backlog when it has room, and answers 503 otherwise. Give the limiter to `app.Use` to bound every request, a 404 included, or with `Use` to a group or a route. Put a `Rate` outside it, since the limit shares capacity first come first served and so one client's burst fills the backlog unless something per client is outside.
+Serve runs the request when a slot is free, waits for one in the backlog when it has room, and answers 503 otherwise. A `Request` that no app is serving (the zero value, in a test that calls it by hand) is an error that says so. Give the limiter to `app.Use` to bound every request, a 404 included, or with `Use` to a group or a route. Put a `Rate` outside it, since the limit shares capacity first come first served and so one client's burst fills the backlog unless something per client is outside.
 
 ### `limit.Concurrency.Describe`
 

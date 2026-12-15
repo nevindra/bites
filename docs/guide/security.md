@@ -589,7 +589,7 @@ The API document lists the 429 of a limiter given with `Use` by itself. It canno
 
 ### Several instances
 
-The in-memory store holds at most `MaxKeys` keys (**100,000** by default, about 5 MB), so a client that rotates keys cannot grow it.
+The in-memory store holds at most `MaxKeys` keys (**100,000** by default, about 5 MB), so a client that rotates keys cannot grow it. When full, it drops the keys closest to a full bucket first.
 
 Several instances of the app each count on their own. With the in-memory store, N instances allow N times the limit. A sign-in, an emailed code or an invitation limit is a security control that should hold for the application.
 
@@ -764,7 +764,7 @@ app.Manage(store)
 session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
-Sessions are revoked at once, as with Postgres, so do not read them from replicas. Give the server `maxmemory-policy noeviction` (or room): a Redis that evicts signs users out.
+Sessions are revoked at once, as with Postgres, so do not read them from replicas. A request in flight on any instance cannot renew a session that is being revoked. Give the server `maxmemory-policy noeviction` (or room): a Redis that evicts signs users out.
 
 The application's own transaction cannot include a Redis write, so the atomic password change below is the Postgres store's.
 
