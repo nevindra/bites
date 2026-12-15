@@ -9,6 +9,7 @@ method Bound.Load func(ctx context.Context, id string) ([]byte, bool, error)
 method Bound.Renew func(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 method Bound.Save func(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 method Bound.Touch func(ctx context.Context, id string, expires time.Time) (bool, error)
+method DB.Begin func(ctx context.Context) (pgx.Tx, error)
 method DB.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 method DB.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
 method Store.Check func(ctx context.Context) error

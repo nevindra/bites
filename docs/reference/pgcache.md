@@ -59,7 +59,7 @@ type Options struct {
 }
 ```
 
-`Table` is the table the entries are kept in, `bites_cache` when empty. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never read, so the sweep only frees space. `Log` receives each failed sweep and each sweep that deleted rows; nil means `slog.Default()`.
+`Table` is the table the entries are kept in, `bites_cache` when empty. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never read, so the sweep only frees space. `Log` receives each sweep that deleted rows, at Info; nil means `slog.Default()`. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger.
 
 ### `pg/cache.DefaultTable`
 
@@ -85,6 +85,8 @@ type Store struct { /* unexported */ }
 
 Store implements `cache.Store` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, and any number of instances may share a table. A database error is returned wrapped, `pg/cache: <operation>: <error>`. The methods are those of [`cache.Store`](./cache.md#cachestore): `Add` is one `INSERT ... ON CONFLICT DO UPDATE` that replaces only an expired row, `DeleteIf` a `DELETE` that names the value, and `Increment` one statement that restarts an expired counter and adds to a live one.
 
+**`Increment` errors:** a value that is not an integer, or a sum past an int64, returns `pg/cache: increment: the entry is not an integer, or the sum overflows an int64, so nothing changed: ...`. Any other failure returns `pg/cache: increment: <error>`, as the other methods do.
+
 ### `pg/cache.Store.Migrations`
 
 ```go
@@ -107,7 +109,14 @@ ComponentName is how the app's log and errors call the Store: `pgcache/<table>` 
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's start-up check, which the app runs after it has run the migrations: it reads the table's schema version once and refuses a table behind `Migrations` with `pg/cache: the tables of set "pgcache/bites_cache" are at version 0 and this code needs version 1: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 1 to 1 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`.
+Check is the Store's start-up check, which the app runs after it has run the migrations. It looks for `bites_migrations` and for the Store's table in the current schema (`current_schema()`), then reads the set's version:
+
+| What is wrong | What the error says |
+|---|---|
+| the table is behind `Migrations` | `pg/cache: the tables of set "pgcache/bites_cache" are at version 0 and this code needs version 1: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 1 to 1 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)` |
+| the version is recorded but the table is not in the current schema: it was dropped, or the `search_path` changed | `pg/cache: the table bites_cache is not in the schema "<schema>", though ...`, and says how to fix it |
+
+A table of the same name in a schema further down the `search_path` does not count.
 
 ### `pg/cache.Store.Sweep`
 
@@ -137,7 +146,7 @@ func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time
 func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
 ```
 
-The seven methods of [`cache.Store`](./cache.md#cachestore) on a table, with the behaviour the Store documents, each one statement: `Add` is an `INSERT ... ON CONFLICT` whose conflicting row's lock decides who wins, `Increment` one `INSERT ... ON CONFLICT` that restarts an expired counter and adds to a live one, and `DeleteIf` and `ExtendIf` name the value and `expires > now`. Time is the app's clock (`bites.Now(ctx)`), never the database's.
+The seven methods of [`cache.Store`](./cache.md#cachestore) on a table, with the behaviour the Store documents, each one statement: `Add` is an `INSERT ... ON CONFLICT` whose conflicting row's lock decides who wins, `Increment` one `INSERT ... ON CONFLICT` that restarts an expired counter and adds to a live one, and `DeleteIf` and `ExtendIf` name the value and `expires > now`. Time is the app's clock (`bites.Now(ctx)`), never the database's. A ttl that is not positive is an error; one under a microsecond is one microsecond.
 
 ### `pg/cache.NewWith`
 

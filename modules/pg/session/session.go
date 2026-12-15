@@ -5,8 +5,10 @@
 // The session id is kept only as its SHA-256, so a dump of the table hands out no id that a
 // cookie could be forged from. One row holds the id's hash, the owner, the data and the expiry;
 // the owner and the expiry are indexed, so ending an owner's sessions and sweeping expired rows
-// do not scan the table. Several instances share one table without coordinating. The package
-// depends on github.com/jackc/pgx/v5.
+// do not scan the table. Several instances share one table. Renew and DeleteOwner of one owner take
+// turns under a Postgres advisory lock held to the end of their transaction, so a session renewed
+// while its owner is revoked does not survive the revocation. The package depends on
+// github.com/jackc/pgx/v5.
 //
 // Whether a session has expired is judged on the application's clock, bites.Now(ctx), never on
 // Postgres's. To end sessions in the same transaction as the application's own change, such as a
@@ -40,6 +42,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/modules/pg/internal/store"
 	"github.com/nevindra/bites/session"
 )
 
@@ -75,7 +78,8 @@ type Options struct {
 	// SweepEvery is how often Run deletes expired rows. Zero means 10 minutes. An expired row is
 	// never loaded whether or not it was swept; the sweep only frees the space.
 	SweepEvery time.Duration
-	// Log receives each failed sweep and each sweep that deleted rows. Nil means slog.Default().
+	// Log receives each sweep that deleted rows, at Info. A failed sweep is logged by job.Every at
+	// Warn on the app's logger, not here. Nil means slog.Default().
 	Log *slog.Logger
 }
 
@@ -91,7 +95,11 @@ type Store struct {
 	running atomic.Bool
 }
 
-type queries struct{ load, save, renew, touch, del, delOwner, sweep, schema string }
+type queries struct{ load, save, renew, lockRenew, lockOwner, touch, del, delOwner, sweep, schema string }
+
+// lockSpace keeps the advisory locks of one table apart from those of another and from the
+// application's own; the owner follows it.
+func (s *Store) lockSpace() string { return "pgsession/" + s.opt.Table + ":" }
 
 // New returns a Store on db with the default table and sweep; it connects nothing and creates
 // nothing. db is the application's pool, the *pg.Pool of pg.Open, or any DB. New panics, naming
@@ -108,7 +116,7 @@ func newStore(fn string, db DB, o Options) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pg/session.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
-	if db == nil {
+	if db == nil || store.NilPointer(db) {
 		fail("db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns, or any DB")
 	}
 	if o.Table == "" {
@@ -132,15 +140,25 @@ func newStore(fn string, db DB, o Options) *Store {
 		load: `SELECT data FROM ` + t + ` WHERE id_hash = $1 AND expires > $2`,
 		save: `INSERT INTO ` + t + ` (id_hash, owner, data, expires) VALUES ($1, NULLIF($2, ''), $3, $4) ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
 		// $1 to $4 as save, $5 the old id's hash, $6 now. The old row is read FOR SHARE: a DELETE
-		// that holds its lock makes this wait and then see it gone, and a DELETE that starts after
-		// this commits finds the new row under the owner too.
+		// of it that holds its lock makes this wait and then see it gone.
 		renew: `INSERT INTO ` + t + ` (id_hash, owner, data, expires) SELECT $1::bytea, NULLIF($2::text, ''), $3::bytea, $4::timestamptz
 	WHERE EXISTS (SELECT 1 FROM ` + t + ` WHERE id_hash = $5 AND expires > $6 FOR SHARE)
 	ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
-		touch:    `UPDATE ` + t + ` SET expires = $3 WHERE id_hash = $1 AND expires > $2`,
-		del:      `DELETE FROM ` + t + ` WHERE id_hash = $1`,
-		delOwner: `DELETE FROM ` + t + ` WHERE owner = $1 AND id_hash <> $2`,
-		sweep:    fmt.Sprintf(`DELETE FROM %[1]s WHERE id_hash IN (SELECT id_hash FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
+		// $1 the lock space, $2 the new owner, $3 the old id's hash. It locks the new owner and the
+		// owner the old row has, in the order of the lock keys, so two renewals never wait for each
+		// other in a circle. It is a statement of its own: the ones after it see what a transaction
+		// it waited for committed, which a statement that also waited would not.
+		lockRenew: `SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock(k) FROM (
+	SELECT DISTINCT hashtextextended($1::text || o, 0) AS k
+	FROM (VALUES ($2::text), ((SELECT owner FROM ` + t + ` WHERE id_hash = $3))) v(o)
+	WHERE o IS NOT NULL
+	ORDER BY k) l`,
+		// $1 the lock space, $2 the owner.
+		lockOwner: `SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))`,
+		touch:     `UPDATE ` + t + ` SET expires = $3 WHERE id_hash = $1 AND expires > $2`,
+		del:       `DELETE FROM ` + t + ` WHERE id_hash = $1`,
+		delOwner:  `DELETE FROM ` + t + ` WHERE owner = $1 AND ($2::bytea IS NULL OR id_hash <> $2)`,
+		sweep:     fmt.Sprintf(`DELETE FROM %[1]s WHERE id_hash IN (SELECT id_hash FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
 		schema: fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
 	id_hash bytea PRIMARY KEY,
 	owner   text,
@@ -179,32 +197,22 @@ func (s *Store) Migrations() migrate.Set {
 func (s *Store) ComponentName() string { return "pgsession/" + s.opt.Table }
 
 // Check is the Store's check at start, run by app.Manage after the pool has migrated: it reads the
-// schema version of the table once and fails the start, naming the Store, for a table behind
-// Migrations (the Store was not given to app.Manage beside the pool, or the pool is not the one the
-// Store runs on). It returns nil otherwise.
+// schema version of the table and looks for the table in the current schema, and fails the start,
+// naming the Store, for a table behind Migrations (the Store was not given to app.Manage beside the
+// pool, or the pool is not the one the Store runs on) or one that is not there. It returns nil
+// otherwise.
 func (s *Store) Check(ctx context.Context) error {
-	set := s.Migrations()
-	var exists bool
-	if err := s.db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
-		return fmt.Errorf("pg/session: read the schema version of %s: %w", s.opt.Table, err)
-	}
-	v := 0
-	if exists {
-		if err := s.db.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
-			return fmt.Errorf("pg/session: read the schema version of %s: %w", s.opt.Table, err)
-		}
-	}
-	if err := set.Behind(v); err != nil {
-		return fmt.Errorf("pg/session: %w", err)
-	}
-	return nil
+	return store.Check(ctx, s.db, "pg/session", s.Migrations(), s.opt.Table)
 }
 
-// DB is where the Store runs its statements, and what Store.On accepts: the two methods of pgx it
+// DB is where the Store runs its statements, and what Store.On accepts: the three methods of pgx it
 // calls, so the *pg.Pool of pg.Open, a *pgxpool.Pool, a pg.Tx (every pgx.Tx is one), a *pgx.Conn
-// and a pg.DB (the transaction of pgtest.Begin) all satisfy it, and nothing needs wrapping. The Store never closes
-// it: the app closes the pool after it has stopped the Store.
+// and a pg.DB (the transaction of pgtest.Begin) all satisfy it, and nothing needs wrapping. Begin is
+// what Renew and DeleteOwner make their transaction with; on a transaction it is a savepoint. A DB
+// that also has BeginTx (a pool or a connection) is asked for a READ COMMITTED transaction. The
+// Store never closes it: the app closes the pool after it has stopped the Store.
 type DB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
@@ -233,10 +241,15 @@ type Bound struct {
 // made on the Bound runs on db, so nothing runs outside the transaction without the code saying
 // which. The Store does not begin, commit or roll back db. A db whose transaction has ended makes
 // each call return the pgx error (pgx.ErrTxClosed), wrapped as "pg/session: <operation>: ...", and
-// does not fall back to the pool. It panics when db is nil, since a nil would fail only at the
+// does not fall back to the pool.
+//
+// Renew and DeleteOwner on the result hold the owner's lock until db commits or rolls back, so a
+// renewal of that owner waits for it. They need a READ COMMITTED transaction, Postgres's default:
+// in a REPEATABLE READ or SERIALIZABLE one a session renewed after the transaction began cannot be
+// seen, so both return an error that says so and change nothing. It panics when db is nil, since a nil would fail only at the
 // first call, far from the line that made it.
 func (s *Store) On(db DB) *Bound {
-	if db == nil {
+	if db == nil || store.NilPointer(db) {
 		panic("pg/session.Store.On: db is nil: give the application's transaction, such as the tx of pg.WithTx or the one pool.Begin(ctx) returned")
 	}
 	return &Bound{s: s, db: db}
@@ -276,6 +289,9 @@ func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires
 }
 
 func (s *Store) save(ctx context.Context, db DB, id, owner string, data []byte, expires time.Time) error {
+	if data == nil {
+		data = []byte{} // the column is NOT NULL and a nil slice is a NULL
+	}
 	if _, err := db.Exec(ctx, s.q.save, hash(id), owner, data, expires); err != nil {
 		return fmt.Errorf("pg/session: save: %w", s.unmanaged(err))
 	}
@@ -284,19 +300,74 @@ func (s *Store) save(ctx context.Context, db DB, id, owner string, data []byte, 
 
 // Renew keeps data for id until expires under owner, as Save does (an empty owner is NULL), only
 // when old has a row that has not expired on bites.Now(ctx), and says whether it did; it leaves old
-// as it was. It is one INSERT ... SELECT ... WHERE EXISTS that reads the old row FOR SHARE, one
-// round trip, so it is the one atomic step session.SessionStore asks for: a DeleteOwner or Delete
-// of old that committed first, or that held old's lock, is seen and nothing is written.
+// as it was. With an owner it is one transaction of four round trips: it takes the advisory lock of
+// owner and of the owner old has, then, in a later statement, reads old FOR SHARE and inserts id.
+// That is the one atomic step session.SessionStore asks for: a DeleteOwner of either owner runs
+// before it, and then old is seen gone and nothing is written, or after it, and then finds id. With
+// no owner, which no DeleteOwner finds, it is the one statement alone, one round trip.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
 	return s.renew(ctx, s.db, old, id, owner, data, expires)
 }
 
 func (s *Store) renew(ctx context.Context, db DB, old, id, owner string, data []byte, expires time.Time) (bool, error) {
-	tag, err := db.Exec(ctx, s.q.renew, hash(id), owner, data, expires, hash(old), bites.Now(ctx))
+	if data == nil {
+		data = []byte{}
+	}
+	args := []any{hash(id), owner, data, expires, hash(old), bites.Now(ctx)}
+	var kept bool
+	insert := func(run execer) error {
+		tag, err := run.Exec(ctx, s.q.renew, args...)
+		kept = err == nil && tag.RowsAffected() == 1
+		return err
+	}
+	var err error
+	if owner == "" {
+		err = insert(db)
+	} else {
+		err = s.locked(ctx, db, s.q.lockRenew, []any{s.lockSpace(), owner, hash(old)}, insert)
+	}
 	if err != nil {
 		return false, fmt.Errorf("pg/session: renew: %w", s.unmanaged(err))
 	}
-	return tag.RowsAffected() == 1, nil
+	return kept, nil
+}
+
+// execer is the one method the statements after a lock run on.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// locked runs fn in a transaction of db that first runs lock, a statement that takes advisory locks
+// held to the end of the transaction and answers its isolation level. On a db that is a transaction
+// this is a savepoint, and the locks last until the outer transaction ends.
+func (s *Store) locked(ctx context.Context, db DB, lock string, lockArgs []any, fn func(execer) error) error {
+	tx, err := begin(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	var isolation string
+	if err := tx.QueryRow(ctx, lock, lockArgs...).Scan(&isolation, nil); err != nil {
+		return err
+	}
+	if isolation != "read committed" && isolation != "read uncommitted" {
+		return fmt.Errorf("the transaction is %s, which cannot see a session saved after it began, so a revocation could miss a renewed one: give Store.On a READ COMMITTED transaction, as pg.WithTx with pg.TxOptions{} makes on a database whose default_transaction_isolation is read committed", isolation)
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// begin makes the transaction of locked: READ COMMITTED on a pool or a connection, whatever the
+// database's default is, and a savepoint on a transaction, which keeps the outer one's level.
+func begin(ctx context.Context, db DB) (pgx.Tx, error) {
+	if p, ok := db.(interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	}); ok {
+		return p.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	}
+	return db.Begin(ctx)
 }
 
 // Touch moves the expiry of id to expires and changes nothing else, owner and data included. It is
@@ -328,9 +399,10 @@ func (s *Store) del(ctx context.Context, db DB, id string) error {
 }
 
 // DeleteOwner forgets every session of owner but the one whose id is keep, expired rows not yet
-// swept included, and returns how many rows it deleted. An empty keep keeps none: no id hashes to
-// the digest of "". An owner with no session, and the empty owner, which names no one, are
-// (0, nil) without a query.
+// swept included, and returns how many rows it deleted. An empty keep keeps none, a session whose
+// id is "" included. It is one transaction of four round trips that takes owner's advisory lock
+// before it deletes, so a Renew of owner's that was under way has committed and its row is deleted
+// too. The empty owner, which names no one, is (0, nil) without a query.
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
 	return s.deleteOwner(ctx, s.db, owner, keep)
 }
@@ -339,11 +411,20 @@ func (s *Store) deleteOwner(ctx context.Context, db DB, owner, keep string) (int
 	if owner == "" {
 		return 0, nil
 	}
-	tag, err := db.Exec(ctx, s.q.delOwner, owner, hash(keep))
+	var kept []byte
+	if keep != "" {
+		kept = hash(keep)
+	}
+	n := 0
+	err := s.locked(ctx, db, s.q.lockOwner, []any{s.lockSpace(), owner}, func(run execer) error {
+		tag, err := run.Exec(ctx, s.q.delOwner, owner, kept)
+		n = int(tag.RowsAffected())
+		return err
+	})
 	if err != nil {
 		return 0, fmt.Errorf("pg/session: delete owner: %w", s.unmanaged(err))
 	}
-	return int(tag.RowsAffected()), nil
+	return n, nil
 }
 
 // Load is Store.Load on the bound DB.

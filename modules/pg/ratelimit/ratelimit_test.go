@@ -127,7 +127,7 @@ func TestTheStoreKeepsTheContractOfEveryRateLimitStore(t *testing.T) {
 	})
 }
 
-func TestATakeIsOneRoundTripWhetherItIsAllowedOrRefused(t *testing.T) {
+func TestAnAllowedTakeIsOneRoundTripAndARefusedOneIsTwo(t *testing.T) {
 	t.Parallel()
 	_, base := newStore(t, ratelimit.Options{})
 	var n atomic.Int32
@@ -142,9 +142,132 @@ func TestATakeIsOneRoundTripWhetherItIsAllowedOrRefused(t *testing.T) {
 		if err != nil || d.Allowed != want {
 			t.Fatalf("take %d: %+v, %v", i, d, err)
 		}
-		if got := n.Load() - before; got != 1 {
-			t.Fatalf("take %d (allowed %v) sent %d queries, want 1", i, d.Allowed, got)
+		queries := int32(2) // the take, then the read of what refused it
+		if want {
+			queries = 1
 		}
+		if got := n.Load() - before; got != queries {
+			t.Fatalf("take %d (allowed %v) sent %d queries, want %d", i, d.Allowed, got, queries)
+		}
+	}
+}
+
+// A refusal that waited for the take that spent the last request reports that take's bucket, not
+// the one it saw when its statement began.
+func TestARefusalThatWaitedForTheLastRequestSaysHowLongToWaitFromIt(t *testing.T) {
+	t.Parallel()
+	st, pool := newStore(t, ratelimit.Options{})
+	now := time.Unix(1_700_000_000, 0)
+	tk := limit.Take{Limiter: "login", Key: "k", Burst: 5, Interval: time.Hour}
+	for range 4 {
+		if d, err := take(st, now, tk); err != nil || !d.Allowed {
+			t.Fatalf("%+v, %v", d, err)
+		}
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var holder int
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := ratelimit.New(tx).Take(at(now), tk); err != nil || !d.Allowed {
+		t.Fatalf("the fifth: %+v, %v", d, err)
+	}
+	got := make(chan limit.Decision, 1)
+	go func() {
+		d, err := take(st, now, tk)
+		if err != nil {
+			t.Error(err)
+		}
+		got <- d
+	}()
+	for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+		var waiting bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, holder).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("the sixth take did not wait for the fifth")
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d := <-got
+	if d.Allowed || d.RetryAfter != time.Hour || d.Reset != 5*time.Hour {
+		t.Fatalf("the sixth = %+v; want refused, retry after 1h, full again in 5h", d)
+	}
+}
+
+// vanishing is a DB whose read of a refused bucket finds the row deleted, by Reset for the first
+// times reads.
+type vanishing struct {
+	ratelimit.DB
+	gone func()
+}
+
+func (v *vanishing) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if strings.HasPrefix(sql, "SELECT tat") && v.gone != nil {
+		v.gone()
+	}
+	return v.DB.QueryRow(ctx, sql, args...)
+}
+
+func TestATakeWhoseRowIsResetBeforeItCanBeReadIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	st, pool := newStore(t, ratelimit.Options{})
+	now := time.Unix(1_700_000_000, 0)
+	tk := limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Hour}
+	take(st, now, tk)
+	db := &vanishing{DB: pool}
+	db.gone = func() {
+		db.gone = nil
+		if err := st.Reset(ctx, "login", "k"); err != nil {
+			t.Error(err)
+		}
+	}
+	d, err := ratelimit.New(db).Take(at(now), tk)
+	if err != nil || !d.Allowed {
+		t.Fatalf("Take = %+v, %v; want allowed, the bucket was reset", d, err)
+	}
+}
+
+// emptied is a DB whose read of a refused bucket never finds it.
+type emptied struct{ ratelimit.DB }
+
+func (e emptied) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if strings.HasPrefix(sql, "SELECT tat") {
+		return e.DB.QueryRow(ctx, "SELECT 1 WHERE false")
+	}
+	return e.DB.QueryRow(ctx, sql, args...)
+}
+
+func TestATakeThatNeverFindsTheRowThatRefusedItIsAnErrorNotALoop(t *testing.T) {
+	t.Parallel()
+	st, pool := newStore(t, ratelimit.Options{})
+	now := time.Unix(1_700_000_000, 0)
+	tk := limit.Take{Limiter: "login", Key: "k", Burst: 1, Interval: time.Hour}
+	take(st, now, tk)
+	_, err := ratelimit.New(emptied{pool}).Take(at(now), tk)
+	if err == nil || !strings.Contains(err.Error(), "deleted 3 times") {
+		t.Fatalf("Take = %v; want the error that says the row kept vanishing", err)
+	}
+}
+
+func TestCheckRefusesAStoreWhoseTableIsNotInTheCurrentSchema(t *testing.T) {
+	t.Parallel()
+	st, pool := newStore(t, ratelimit.Options{})
+	if _, err := pool.Exec(ctx, `DROP TABLE bites_ratelimit`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/ratelimit: the table bites_ratelimit is not in the schema") {
+		t.Fatalf("Check = %v", err)
 	}
 }
 
@@ -456,6 +579,7 @@ func TestNewAndNewWithRefuseABadArgumentAndSayWhatToChange(t *testing.T) {
 	}{
 		{"a nil db", func() { ratelimit.New(nil) }, "pg/ratelimit.New: db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns"},
 		{"a nil db with options", func() { ratelimit.NewWith(nil, ratelimit.Options{}) }, "pg/ratelimit.NewWith: db is nil"},
+		{"a nil pointer in the interface", func() { ratelimit.New((*pg.Pool)(nil)) }, "pg/ratelimit.New: db is nil"},
 		{"a table with a dash", func() { ratelimit.NewWith(pool, ratelimit.Options{Table: "my-limits"}) }, `Table "my-limits" is not a plain identifier`},
 		{"a table with a quote", func() { ratelimit.NewWith(pool, ratelimit.Options{Table: `a"; drop table x; --`}) }, "is not a plain identifier"},
 		{"a table that starts with a digit", func() { ratelimit.NewWith(pool, ratelimit.Options{Table: "1st"}) }, "is not a plain identifier"},

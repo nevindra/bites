@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -390,6 +391,7 @@ func TestNewAndNewWithRefuseABadArgumentAndSayWhatToChange(t *testing.T) {
 	}{
 		{"a nil db", func() { session.New(nil) }, "pg/session.New: db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns"},
 		{"a nil db with options", func() { session.NewWith(nil, session.Options{}) }, "pg/session.NewWith: db is nil"},
+		{"a nil pointer in the interface", func() { session.New((*pg.Pool)(nil)) }, "pg/session.New: db is nil"},
 		{"a table with a dash", func() { session.NewWith(pool, session.Options{Table: "my-sessions"}) }, `Table "my-sessions" is not a plain identifier`},
 		{"a table with a quote", func() { session.NewWith(pool, session.Options{Table: `a"; drop table x; --`}) }, "is not a plain identifier"},
 		{"a table that starts with a digit", func() { session.NewWith(pool, session.Options{Table: "1st"}) }, "is not a plain identifier"},
@@ -461,7 +463,8 @@ func TestARevokedOwnerIsSignedOutOnTheNextRequestThroughBites(t *testing.T) {
 	}
 }
 
-// countingDB is a DB that counts the statements sent through it, each a round trip.
+// countingDB is a DB that counts the statements sent through it, each a round trip, the BEGIN
+// and COMMIT of the transactions it makes included.
 type countingDB struct {
 	session.DB
 	n atomic.Int32
@@ -477,7 +480,36 @@ func (d *countingDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.
 	return d.DB.QueryRow(ctx, sql, args...)
 }
 
-func TestASetFromALoadedSessionIsThreeStatementsTheLoadTheRenewAndTheDeleteOfTheOldId(t *testing.T) {
+func (d *countingDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	d.n.Add(1)
+	tx, err := d.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &countingTx{Tx: tx, n: &d.n}, nil
+}
+
+type countingTx struct {
+	pgx.Tx
+	n *atomic.Int32
+}
+
+func (t *countingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	t.n.Add(1)
+	return t.Tx.Exec(ctx, sql, args...)
+}
+
+func (t *countingTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	t.n.Add(1)
+	return t.Tx.QueryRow(ctx, sql, args...)
+}
+
+func (t *countingTx) Commit(ctx context.Context) error {
+	t.n.Add(1)
+	return t.Tx.Commit(ctx)
+}
+
+func TestASetFromALoadedSessionIsTheLoadTheRenewsTransactionAndTheDeleteOfTheOldId(t *testing.T) {
 	t.Parallel()
 	_, pool := newStore(t, session.Options{})
 	db := &countingDB{DB: pool}
@@ -497,8 +529,8 @@ func TestASetFromALoadedSessionIsThreeStatementsTheLoadTheRenewAndTheDeleteOfThe
 		t.Fatalf("a sign-in with no session made %d statements; want the one save", n)
 	}
 	browser.Post("/login/ana", nil).Expect(204)
-	if n := db.n.Load(); n != 3 {
-		t.Fatalf("a Set from a loaded session made %d statements; want 3: the load, the renew and the delete of the old id (4 with a save and a second load)", n)
+	if n := db.n.Load(); n != 6 {
+		t.Fatalf("a Set from a loaded session made %d statements; want 6: the load, the four of the renew and the delete of the old id", n)
 	}
 	if n := count(t, pool, "bites_sessions"); n != 1 {
 		t.Fatalf("%d rows after the renew; want only the new one", n)
@@ -703,6 +735,188 @@ func TestOnRefusesANilDBAndSaysWhatToGive(t *testing.T) {
 	}()
 	st.On(nil)
 	t.Fatal("On(nil) did not panic")
+}
+
+func TestOnRefusesANilPointerInTheInterface(t *testing.T) {
+	t.Parallel()
+	pool := lazyPool()
+	defer pool.Close()
+	defer func() {
+		if r := fmt.Sprint(recover()); !strings.Contains(r, "pg/session.Store.On: db is nil") {
+			t.Fatalf("panic = %q", r)
+		}
+	}()
+	session.New(pool).On((*pg.Pool)(nil))
+	t.Fatal("On of a nil pointer did not panic")
+}
+
+func TestASessionWithNoDataIsSavedAndRenewedAsEmpty(t *testing.T) {
+	t.Parallel()
+	st, _ := newStore(t, session.Options{})
+	exp := time.Now().Add(time.Hour)
+	for _, owner := range []string{"", "ana"} {
+		old, id := "old-"+owner, "new-"+owner
+		if err := st.Save(ctx, old, owner, nil, exp); err != nil {
+			t.Fatalf("Save of nil data: %v", err)
+		}
+		if ok, err := st.Renew(ctx, old, id, owner, nil, exp); !ok || err != nil {
+			t.Fatalf("Renew of nil data = %v, %v", ok, err)
+		}
+		data, found, err := st.Load(ctx, id)
+		if err != nil || !found || len(data) != 0 {
+			t.Fatalf("Load = %q, %v, %v; want empty data", data, found, err)
+		}
+	}
+}
+
+func TestDeleteOwnerWithNothingToKeepDeletesTheSessionWithTheEmptyID(t *testing.T) {
+	t.Parallel()
+	st, _ := newStore(t, session.Options{})
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "", "ana", []byte("x"), exp)
+	st.Save(ctx, "a1", "ana", []byte("y"), exp)
+	if n, err := st.DeleteOwner(ctx, "ana", ""); n != 2 || err != nil {
+		t.Fatalf("DeleteOwner(ana, \"\") = %d, %v; want 2", n, err)
+	}
+}
+
+// The advisory lock cannot make a statement see a row committed after the transaction's snapshot,
+// so a transaction that keeps one is refused.
+func TestOnARepeatableReadTransactionRenewAndDeleteOwnerAreRefused(t *testing.T) {
+	t.Parallel()
+	st, pool := newStore(t, session.Options{})
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "a1", "ana", []byte("x"), exp)
+	for _, level := range []pg.Isolation{pg.RepeatableRead, pg.Serializable} {
+		err := pg.WithTx(ctx, pool, pg.TxOptions{Isolation: level}, func(tx pg.Tx) error {
+			_, derr := st.On(tx).DeleteOwner(ctx, "ana", "")
+			_, rerr := st.On(tx).Renew(ctx, "a1", "a2", "ana", []byte("y"), exp)
+			for _, err := range []error{derr, rerr} {
+				if err == nil || !strings.Contains(err.Error(), "the transaction is "+string(level)) || !strings.Contains(err.Error(), "READ COMMITTED") {
+					t.Errorf("%s: err = %v; want it to name the level and READ COMMITTED", level, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", level, err)
+		}
+	}
+	if _, found, _ := st.Load(ctx, "a1"); !found {
+		t.Fatal("a refused call changed the table")
+	}
+}
+
+// A pool whose database defaults to REPEATABLE READ still renews and revokes, in a READ COMMITTED
+// transaction of the Store's own.
+func TestAPoolThatDefaultsToRepeatableReadStillRenewsAndRevokes(t *testing.T) {
+	t.Parallel()
+	_, pool := newStore(t, session.Options{})
+	u, err := url.Parse(pool.ConnConfig().ConnString())
+	if err != nil {
+		t.Skip("BITES_PG_URL is not a URL:", err)
+	}
+	q := u.Query()
+	q.Set("default_transaction_isolation", "repeatable read")
+	u.RawQuery = q.Encode()
+	strict := pg.Open(bites.NewSecret(u.String()), pg.Options{})
+	t.Cleanup(func() { strict.Close() })
+	st := session.New(strict)
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "a1", "ana", []byte("x"), exp)
+	if ok, err := st.Renew(ctx, "a1", "a2", "ana", []byte("y"), exp); !ok || err != nil {
+		t.Fatalf("Renew = %v, %v", ok, err)
+	}
+	if n, err := st.DeleteOwner(ctx, "ana", ""); n != 2 || err != nil {
+		t.Fatalf("DeleteOwner = %d, %v; want 2", n, err)
+	}
+}
+
+// A revocation committed in the application's transaction holds the owner until the commit, and a
+// renewal of that owner waits for it.
+func TestARenewalWaitsForTheApplicationsTransactionThatRevokedTheOwner(t *testing.T) {
+	t.Parallel()
+	st, pool := newStore(t, session.Options{})
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "a1", "ana", []byte("x"), exp)
+	st.Save(ctx, "b1", "budi", []byte("x"), exp)
+	renewed := make(chan bool, 1)
+	err := pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
+		if _, err := st.On(tx).DeleteOwner(ctx, "ana", ""); err != nil {
+			return err
+		}
+		// b1 is moved to ana: the owner a renewal locks is the new one too.
+		go func() {
+			ok, err := st.Renew(ctx, "b1", "b2", "ana", []byte("y"), exp)
+			if err != nil {
+				t.Error(err)
+			}
+			renewed <- ok
+		}()
+		select {
+		case ok := <-renewed:
+			t.Errorf("the renewal returned (%v) while the revocation was not committed", ok)
+		case <-time.After(200 * time.Millisecond):
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok := <-renewed; !ok {
+		t.Fatal("a renewal of a session the revocation did not end was not kept")
+	}
+}
+
+// ADR 0098: a table that was dropped, or a bites_migrations further down the search_path, does not
+// stand in for the store's own.
+func TestCheckRefusesAStoreWhoseTableIsNotInTheCurrentSchema(t *testing.T) {
+	t.Parallel()
+	st, pool := newStore(t, session.Options{})
+	if err := st.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TABLE bites_sessions`); err != nil {
+		t.Fatal(err)
+	}
+	err := st.Check(ctx)
+	if err == nil {
+		t.Fatal("Check passed with the store's table dropped")
+	}
+	for _, want := range []string{"the table bites_sessions is not in the schema", `set "pgsession/bites_sessions" at version 1`, "search_path", "bites_migrations"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q does not say %q", err, want)
+		}
+	}
+}
+
+func TestCheckDoesNotTakeTheMigrationsTableOfASchemaFurtherDownTheSearchPath(t *testing.T) {
+	t.Parallel()
+	_, pool := newStore(t, session.Options{})
+	var first string
+	if err := pool.QueryRow(ctx, `SELECT current_schema()`).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	// A schema ahead of the test's own, which has no tables of the store: the migrated ones stay
+	// reachable behind it on the search_path, and must not count.
+	ahead := first + "_ahead"
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA `+ahead); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), `DROP SCHEMA `+ahead+` CASCADE`) })
+	u, err := url.Parse(pool.ConnConfig().ConnString())
+	if err != nil {
+		t.Skip("BITES_PG_URL is not a URL:", err)
+	}
+	q := u.Query()
+	q.Set("search_path", ahead+","+first)
+	u.RawQuery = q.Encode()
+	other := pg.Open(bites.NewSecret(u.String()), pg.Options{})
+	t.Cleanup(func() { other.Close() })
+	err = session.New(other).Check(ctx)
+	if err == nil || !strings.Contains(err.Error(), "at version 0") {
+		t.Fatalf("Check = %v; want the table behind, since the current schema holds none", err)
+	}
 }
 
 func TestAPasswordChangeEndsTheSessionsOnlyWhenItsTransactionCommitsAndTheCallerStaysSignedIn(t *testing.T) {

@@ -7,7 +7,8 @@
 // A key is one row: the SHA-256 of the store's key, the fingerprint of the request, the claim's
 // token while a request runs (NULL once an answer is kept), the end of the entry in microseconds
 // on the app's clock (bites.Now(ctx), never Postgres's, so a test on a bitetest.Clock moves it),
-// and the answer's status, Content-Type, headers and body. Claim is one INSERT ... ON CONFLICT DO
+// and the answer's status, Content-Type, headers and body. The Content-Type and the headers are
+// kept as bytes, so any a handler wrote is replayed as it was. Claim is one INSERT ... ON CONFLICT DO
 // UPDATE that takes the row's lock and replaces the row only when its entry has ended, so of
 // several instances claiming one key at once exactly one is told Claimed; Complete is one upsert
 // that replaces whatever the key holds; Release is one DELETE that names the claim's token. The
@@ -33,11 +34,11 @@ package idempotency
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"runtime"
 	"sync"
@@ -50,6 +51,7 @@ import (
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/internal/store"
 )
 
 // DefaultTable is the table used when Options.Table is empty.
@@ -85,7 +87,8 @@ type Options struct {
 	// SweepEvery is how often Run deletes the rows whose entry has ended. Zero means 10 minutes. An
 	// ended row is never returned whether or not it was swept, so the sweep only frees space.
 	SweepEvery time.Duration
-	// Log receives each failed sweep and each sweep that deleted rows. Nil means slog.Default().
+	// Log receives each sweep that deleted rows, at Info. A failed sweep is logged by job.Every at
+	// Warn on the app's logger, not here. Nil means slog.Default().
 	Log *slog.Logger
 }
 
@@ -101,7 +104,7 @@ type Store struct {
 	running bool
 }
 
-type queries struct{ claim, read, complete, release, sweep, schema string }
+type queries struct{ claim, read, complete, release, sweep, schema, rawAnswers string }
 
 // New returns a Store on db with the defaults of Options: the table "bites_idempotency", a sweep
 // every ten minutes. It connects nothing and creates nothing: give the Store to app.Manage beside the
@@ -119,7 +122,7 @@ func newStore(fn string, db pg.DB, o Options) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pg/idempotency.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
-	if db == nil || nilPointer(db) {
+	if db == nil || store.NilPointer(db) {
 		fail("db is nil: give the application's pool, such as the *pg.Pool of pg.Open(url, pg.Options{}), or any pg.DB")
 	}
 	if o.Table == "" {
@@ -169,17 +172,32 @@ ON CONFLICT (key) DO UPDATE SET fingerprint = excluded.fingerprint, token = NULL
 );
 CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
 `, t, o.Table),
+		// Version 2: the Content-Type and the headers become bytes, as text refuses a NUL byte and
+		// bytes that are not UTF-8. A kept header list is rewritten in the encoding of
+		// appendHeaders (a 4-byte big-endian length, then the bytes, for each name and value), so
+		// no claim and no answer is lost.
+		rawAnswers: fmt.Sprintf(`ALTER TABLE %[1]s ADD COLUMN headers_raw bytea;
+UPDATE %[1]s AS r SET headers_raw = coalesce((SELECT string_agg(int4send(octet_length(convert_to(h.v, 'UTF8'))) || convert_to(h.v, 'UTF8'), ''::bytea ORDER BY h.n) FROM unnest(r.headers) WITH ORDINALITY AS h(v, n)), ''::bytea) WHERE headers IS NOT NULL;
+ALTER TABLE %[1]s DROP COLUMN headers;
+ALTER TABLE %[1]s RENAME COLUMN headers_raw TO headers;
+ALTER TABLE %[1]s ALTER COLUMN content_type DROP DEFAULT, ALTER COLUMN content_type TYPE bytea USING convert_to(content_type, 'UTF8'), ALTER COLUMN content_type SET DEFAULT ''::bytea;
+`, t),
 	}
 	return s
 }
 
 // Migrations is the schema of the Store's table as a migrate.Set named "pgidempotency/<table>":
 // version 1 creates the table (logged, so a crash or a failover keeps every claim) and its index on
-// the end of each entry, each statement with IF NOT EXISTS. The app runs it at start when the Store
-// is given to Manage beside the pool. A release that changes the table adds a version and never
-// changes one that was released.
+// the end of each entry, and version 2 makes the Content-Type and the headers of a kept answer
+// bytea, rewriting the rows that are there. An instance of code that knows only version 1 cannot
+// keep an answer in a table at version 2, so upgrade every instance together. The app runs the set
+// at start when the Store is given to Manage beside the pool. A release that changes the table adds
+// a version and never changes one that was released.
 func (s *Store) Migrations() migrate.Set {
-	return migrate.Set{Name: "pgidempotency/" + s.opt.Table, Migrations: []migrate.Migration{{Version: 1, SQL: s.q.schema}}}
+	return migrate.Set{Name: "pgidempotency/" + s.opt.Table, Migrations: []migrate.Migration{
+		{Version: 1, SQL: s.q.schema},
+		{Version: 2, SQL: s.q.rawAnswers},
+	}}
 }
 
 // ComponentName is how the log and the errors of the app call the Store: "pgidempotency/<table>"
@@ -187,25 +205,12 @@ func (s *Store) Migrations() migrate.Set {
 func (s *Store) ComponentName() string { return "pgidempotency/" + s.opt.Table }
 
 // Check is the Store's start-up check, run by the app after it has run the migrations: it reads the
-// table's schema version and refuses a table behind Migrations, with the error of migrate.Set.Behind,
-// which says to give the Store to app.Manage beside the pool. A Store that is not given to Manage at
-// all fails at its first call, saying so.
+// table's schema version and looks for the table in the current schema, and refuses a table behind
+// Migrations, with the error of migrate.Set.Behind, which says to give the Store to app.Manage
+// beside the pool, or one that is not there. A Store that is not given to Manage at all fails at its
+// first call, saying so.
 func (s *Store) Check(ctx context.Context) error {
-	set := s.Migrations()
-	var exists bool
-	if err := s.db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
-		return fmt.Errorf("pg/idempotency: read the schema version of %s: %w", s.opt.Table, err)
-	}
-	v := 0
-	if exists {
-		if err := s.db.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
-			return fmt.Errorf("pg/idempotency: read the schema version of %s: %w", s.opt.Table, err)
-		}
-	}
-	if err := set.Behind(v); err != nil {
-		return fmt.Errorf("pg/idempotency: %w", err)
-	}
-	return nil
+	return store.Check(ctx, s.db, "pg/idempotency", s.Migrations(), s.opt.Table)
 }
 
 // rowKey is what a key is stored as: its SHA-256, so a row has a fixed width whatever the key.
@@ -214,7 +219,8 @@ func rowKey(key string) []byte {
 	return h[:]
 }
 
-// ends returns bites.Now(ctx) and d after it, in microseconds, refusing a d that is not positive.
+// ends returns bites.Now(ctx) and d after it, in microseconds, refusing a d that is not positive. A
+// d under a microsecond is one, so the entry does not end as it is made.
 func ends(ctx context.Context, d time.Duration, what string) (now, end int64, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -222,6 +228,7 @@ func ends(ctx context.Context, d time.Duration, what string) (now, end int64, er
 	if d <= 0 {
 		return 0, 0, fmt.Errorf("pg/idempotency: %s is %v: an entry must live a positive time", what, d)
 	}
+	d = max(d, time.Microsecond)
 	t := bites.Now(ctx)
 	return t.UnixMicro(), t.Add(d).UnixMicro(), nil
 }
@@ -231,12 +238,14 @@ func ends(ctx context.Context, d time.Duration, what string) (now, end int64, er
 // INSERT when the key is free, and an INSERT and a SELECT when it is not. A database out of disk
 // space is an error that matches idempotency.ErrStoreFull, which the middleware answers 503.
 func (s *Store) Claim(ctx context.Context, c idempotency.Claim) (idempotency.Entry, error) {
-	now, end, err := ends(ctx, c.InFlight, "InFlight")
-	if err != nil {
-		return idempotency.Entry{}, err
-	}
 	key := rowKey(c.Key)
 	for range claimTries {
+		// Read the time again each try: a claim that waited for a row lock must end InFlight
+		// after it is made, and judge the live row by the time it is read.
+		now, end, err := ends(ctx, c.InFlight, "InFlight")
+		if err != nil {
+			return idempotency.Entry{}, err
+		}
 		tag, err := s.db.Exec(ctx, s.q.claim, key, c.Fingerprint, c.Token[:], end, now)
 		if err != nil {
 			return idempotency.Entry{}, fmt.Errorf("pg/idempotency: claim: %w", s.explain(err))
@@ -245,11 +254,11 @@ func (s *Store) Claim(ctx context.Context, c idempotency.Claim) (idempotency.Ent
 			return idempotency.Entry{State: idempotency.Claimed}, nil
 		}
 		var (
-			e       idempotency.Entry
-			done    bool
-			headers []string
+			e                    idempotency.Entry
+			done                 bool
+			contentType, headers []byte
 		)
-		err = s.db.QueryRow(ctx, s.q.read, key, now).Scan(&e.Fingerprint, &done, &e.Answer.Status, &e.Answer.ContentType, &headers, &e.Answer.Body, &e.Answer.TooLarge)
+		err = s.db.QueryRow(ctx, s.q.read, key, now).Scan(&e.Fingerprint, &done, &e.Answer.Status, &contentType, &headers, &e.Answer.Body, &e.Answer.TooLarge)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue // released or ended since the INSERT: the key is free again
 		}
@@ -259,19 +268,62 @@ func (s *Store) Claim(ctx context.Context, c idempotency.Claim) (idempotency.Ent
 		if !done {
 			return idempotency.Entry{State: idempotency.Running, Fingerprint: e.Fingerprint}, nil
 		}
-		if len(headers)%2 != 0 {
-			return idempotency.Entry{}, fmt.Errorf("pg/idempotency: claim: the answer kept for the key has %d header fields, not name and value pairs: the row was not written by this store", len(headers))
-		}
-		if headers != nil {
-			e.Answer.Headers = make([]idempotency.Header, len(headers)/2)
-			for i := range e.Answer.Headers {
-				e.Answer.Headers[i] = idempotency.Header{Name: headers[2*i], Value: headers[2*i+1]}
-			}
+		e.Answer.ContentType = string(contentType)
+		if e.Answer.Headers, err = readHeaders(headers); err != nil {
+			return idempotency.Entry{}, fmt.Errorf("pg/idempotency: claim: the answer kept for the key has headers that %w: the row was not written by this store", err)
 		}
 		e.State = idempotency.Done
 		return e, nil
 	}
 	return idempotency.Entry{}, fmt.Errorf("pg/idempotency: claim: the key was freed and taken again %d times while it was being claimed: are requests with this key being released in a loop?", claimTries)
+}
+
+// appendHeaders is the bytes a header list is kept as: each name and value in order, a 4-byte
+// big-endian length and then the bytes. A nil list is NULL and an empty one no bytes, so each comes
+// back as it went in. Version 2 of Migrations writes the same.
+func appendHeaders(headers []idempotency.Header) []byte {
+	if headers == nil {
+		return nil
+	}
+	b := []byte{}
+	for _, h := range headers {
+		for _, v := range [2]string{h.Name, h.Value} {
+			b = binary.BigEndian.AppendUint32(b, uint32(len(v)))
+			b = append(b, v...)
+		}
+	}
+	return b
+}
+
+var errHeaders = errors.New("end inside a field")
+
+// readHeaders is the list appendHeaders wrote.
+func readHeaders(b []byte) ([]idempotency.Header, error) {
+	if b == nil {
+		return nil, nil
+	}
+	next := func() (string, error) {
+		if len(b) < 4 || uint64(binary.BigEndian.Uint32(b)) > uint64(len(b)-4) {
+			return "", errHeaders
+		}
+		n := int(binary.BigEndian.Uint32(b))
+		v := string(b[4 : 4+n])
+		b = b[4+n:]
+		return v, nil
+	}
+	out := []idempotency.Header{}
+	for len(b) > 0 {
+		name, err := next()
+		if err != nil {
+			return nil, err
+		}
+		value, err := next()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, idempotency.Header{Name: name, Value: value})
+	}
+	return out, nil
 }
 
 // Complete keeps c.Answer for c.Key until c.TTL from bites.Now(ctx), replacing whatever the key
@@ -282,14 +334,7 @@ func (s *Store) Complete(ctx context.Context, c idempotency.Completion) error {
 		return err
 	}
 	a := c.Answer
-	var headers []string
-	if a.Headers != nil {
-		headers = make([]string, 0, 2*len(a.Headers))
-		for _, h := range a.Headers {
-			headers = append(headers, h.Name, h.Value)
-		}
-	}
-	if _, err := s.db.Exec(ctx, s.q.complete, rowKey(c.Key), c.Fingerprint, end, a.Status, a.ContentType, headers, a.Body, a.TooLarge); err != nil {
+	if _, err := s.db.Exec(ctx, s.q.complete, rowKey(c.Key), c.Fingerprint, end, a.Status, []byte(a.ContentType), appendHeaders(a.Headers), a.Body, a.TooLarge); err != nil {
 		return fmt.Errorf("pg/idempotency: complete: %w", s.explain(err))
 	}
 	return nil
@@ -349,12 +394,6 @@ func (s *Store) Run(ctx context.Context) error {
 		}
 		return nil
 	}).Run(ctx)
-}
-
-// nilPointer reports whether v is a nil pointer held in an interface, which is not == nil.
-func nilPointer(v any) bool {
-	r := reflect.ValueOf(v)
-	return r.Kind() == reflect.Pointer && r.IsNil()
 }
 
 // explain adds to an error what usually makes it: a table that does not exist (42P01) means the

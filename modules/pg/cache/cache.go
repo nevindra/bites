@@ -32,7 +32,6 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"runtime"
 	"sync"
@@ -45,6 +44,7 @@ import (
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/internal/store"
 )
 
 // DefaultTable is the table used when Options.Table is empty.
@@ -73,7 +73,8 @@ type Options struct {
 	// SweepEvery is how often Run deletes expired rows. Zero means 10 minutes. An expired
 	// row is never read, so the sweep only frees space.
 	SweepEvery time.Duration
-	// Log receives each failed sweep and each sweep that deleted rows. Nil means slog.Default().
+	// Log receives each sweep that deleted rows, at Info. A failed sweep is logged by job.Every at
+	// Warn on the app's logger, not here. Nil means slog.Default().
 	Log *slog.Logger
 }
 
@@ -115,7 +116,7 @@ func newStore(db pg.DB, o Options, where string) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pg/cache.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), where))
 	}
-	if db == nil || nilPointer(db) {
+	if db == nil || store.NilPointer(db) {
 		fail("db is nil: give the application's pool, such as the *pg.Pool of pg.Open(url, pg.Options{}), or any pg.DB")
 	}
 	if o.Table == "" {
@@ -184,32 +185,16 @@ func (s *Store) Migrations() migrate.Set {
 func (s *Store) ComponentName() string { return "pgcache/" + s.opt.Table }
 
 // Check is the Store's start-up check, run by the app after it has run the migrations: it reads the
-// table's schema version and refuses a table behind Migrations, with the error of migrate.Set.Behind,
-// which says to give the Store to app.Manage beside the pool. A Store that is not given to Manage
-// at all fails at its first call.
+// table's schema version and looks for the table in the current schema, and refuses a table behind
+// Migrations, with the error of migrate.Set.Behind, which says to give the Store to app.Manage
+// beside the pool, or one that is not there. A Store that is not given to Manage at all fails at its
+// first call.
 func (s *Store) Check(ctx context.Context) error {
-	return s.checkVersion(ctx)
+	return store.Check(ctx, s.db, "pg/cache", s.Migrations(), s.opt.Table)
 }
 
-func (s *Store) checkVersion(ctx context.Context) error {
-	set := s.Migrations()
-	var exists bool
-	if err := s.db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
-		return fmt.Errorf("pg/cache: read the schema version of %s: %w", s.opt.Table, err)
-	}
-	v := 0
-	if exists {
-		if err := s.db.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
-			return fmt.Errorf("pg/cache: read the schema version of %s: %w", s.opt.Table, err)
-		}
-	}
-	if err := set.Behind(v); err != nil {
-		return fmt.Errorf("pg/cache: %w", err)
-	}
-	return nil
-}
-
-// when checks the context and the ttl and returns now and the end in microseconds.
+// when checks the context and the ttl and returns now and the end in microseconds. A ttl under a
+// microsecond is one, so the entry does not end as it is made.
 func when(ctx context.Context, ttl time.Duration) (now, end int64, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -217,6 +202,7 @@ func when(ctx context.Context, ttl time.Duration) (now, end int64, err error) {
 	if ttl <= 0 {
 		return 0, 0, fmt.Errorf("pg/cache: ttl is %v: an entry must live a positive time", ttl)
 	}
+	ttl = max(ttl, time.Microsecond)
 	t := bites.Now(ctx)
 	return t.UnixMicro(), t.Add(ttl).UnixMicro(), nil
 }
@@ -322,7 +308,13 @@ func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time
 	}
 	var n int64
 	if err := s.db.QueryRow(ctx, s.q.incr, key, delta, now, end).Scan(&n); err != nil {
-		return 0, fmt.Errorf("pg/cache: increment: the entry is not an integer, or the sum overflows an int64, so nothing changed: increment only keys that Increment made (%w)", err)
+		// 22P02 is a value that is not a number, 22003 one past an int64 and 22021 one that is not
+		// text, each from the casts of queries.incr.
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && (pe.Code == "22P02" || pe.Code == "22003" || pe.Code == "22021") {
+			return 0, fmt.Errorf("pg/cache: increment: the entry is not an integer, or the sum overflows an int64, so nothing changed: increment only keys that Increment made (%w)", err)
+		}
+		return 0, fmt.Errorf("pg/cache: increment: %w", s.unmanaged(err))
 	}
 	return n, nil
 }
@@ -375,12 +367,6 @@ func (s *Store) Run(ctx context.Context) error {
 		}
 		return nil
 	}).Run(ctx)
-}
-
-// nilPointer reports whether v is a nil pointer held in an interface, which is not == nil.
-func nilPointer(v any) bool {
-	r := reflect.ValueOf(v)
-	return r.Kind() == reflect.Pointer && r.IsNil()
 }
 
 // unmanaged adds to the error of a table that does not exist (42P01) what usually makes it: the

@@ -38,7 +38,7 @@ New returns a Store on `db`, the application's pool (the `*pg.Pool` of `pg.Open`
 
 | Mistake | Message begins |
 |---|---|
-| `db` is nil | `db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns, or any DB` |
+| `db` is nil, or a nil pointer inside the interface | `db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns, or any DB` |
 | `Table` has a character other than letters, digits and underscore, starts with a digit, or is over 50 bytes | `Table "<name>" is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most 50 bytes, or leave it empty for "bites_sessions"` |
 | `SweepEvery` is negative | `SweepEvery is <d>, which is not a time: give a positive duration, or zero for 10m0s` |
 
@@ -62,7 +62,7 @@ type Options struct {
 }
 ```
 
-`Table` is the table the sessions are kept in, `bites_sessions` when empty: a plain identifier, at most 50 bytes so the index names fit Postgres's 63; applications that share a database and want separate sessions use different tables. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each failed sweep (Warn) and each sweep that deleted rows (Info); `slog.Default()` when nil. The database is not an option: it is the first argument of `New` and `NewWith`, and `Sweep` and the schema check always run on it, as does every other call of the Store itself; a call that must run on a transaction is made on [`Store.On(tx)`](#pgsessionstoreon).
+`Table` is the table the sessions are kept in, `bites_sessions` when empty: a plain identifier, at most 50 bytes so the index names fit Postgres's 63; applications that share a database and want separate sessions use different tables. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each sweep that deleted rows, at Info; `slog.Default()` when nil. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger. The database is not an option: it is the first argument of `New` and `NewWith`, and `Sweep` and the schema check always run on it, as does every other call of the Store itself; a call that must run on a transaction is made on [`Store.On(tx)`](#pgsessionstoreon).
 
 ### `pg/session.Store`
 
@@ -94,7 +94,14 @@ ComponentName is what the log and the errors of a failed start call the Store by
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's check at start, run by `app.Manage` after the pool has migrated: it reads the table's version in `bites_migrations` once and returns an error that names the set and says `give the set to app.Manage beside the database pool` for a table behind `Migrations` (the Store was not given to `Manage` beside the pool it runs on, or the pool is another one), and nil otherwise. The start stops with that error, naming the Store.
+Check is the Store's check at start, run by `app.Manage` after the pool has migrated. It looks for `bites_migrations` and for the Store's table in the current schema (`current_schema()`), then reads the set's version. The start stops with an error naming the Store, and Check returns nil otherwise:
+
+| What is wrong | What the error says |
+|---|---|
+| the table is behind `Migrations`: the Store was not given to `Manage` beside the pool it runs on, or the pool is another one | names the set and says `give the set to app.Manage beside the database pool` |
+| the version is recorded but the table is not in the current schema: it was dropped, or the `search_path` changed | `pg/session: the table bites_sessions is not in the schema "<schema>", though ...`, and says how to fix it |
+
+A table of the same name in a schema further down the `search_path` does not count.
 
 ### `pg/session.Store.Load`
 
@@ -110,7 +117,7 @@ Load returns the data saved for `id`, and false when there is none or it has exp
 func (s *Store) Save(ctx context.Context, id, owner string, data []byte, expires time.Time) error
 ```
 
-Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` had, its owner included. It is an upsert on the hash of `id`. An empty owner is stored as NULL: the session is kept, and `DeleteOwner` never finds it. An owner is text Postgres can store: one with a NUL byte or invalid UTF-8 is an error from the database, a 500; a User's id is neither.
+Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` had, its owner included. It is an upsert on the hash of `id`. A nil `data` is kept as empty data. An empty owner is stored as NULL: the session is kept, and `DeleteOwner` never finds it. An owner is text Postgres can store: one with a NUL byte or invalid UTF-8 is an error from the database, a 500; a User's id is neither.
 
 ### `pg/session.Store.Renew`
 
@@ -118,7 +125,11 @@ Save keeps `data` for `id` until `expires` under `owner`, replacing what `id` ha
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error)
 ```
 
-Renew keeps `data` for `id` until `expires` under `owner`, as `Save` does, only when `old` has a row that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. It is one `INSERT ... SELECT ... WHERE EXISTS` that reads the old row `FOR SHARE`, one round trip. A `Delete` or `DeleteOwner` of `old` that committed first, or that held its lock, is seen and nothing is written; one that starts after it commits finds `id` under the owner. It is the `Renew` of [`session.SessionStore`](./security.md#sessionsessionstore), so the framework's `Set` from a loaded session is the `Renew` and the `Delete` of the old id, with no `Load` of it after the save.
+Renew keeps `data` for `id` until `expires` under `owner`, as `Save` does, only when `old` has a row that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. A `Delete` or `DeleteOwner` of `old` that committed first is seen and nothing is written; one that starts after it finds `id` under the owner. It is the `Renew` of [`session.SessionStore`](./security.md#sessionsessionstore), so the framework's `Set` from a loaded session is the `Renew` and the `Delete` of the old id, with no `Load` of it after the save.
+
+- **With an owner** it is one transaction of **4 round trips**: it takes the advisory lock of `owner` and of the owner `old` has, then reads `old` `FOR SHARE` and inserts `id`.
+- **With no owner**, which no `DeleteOwner` finds, it is the one statement alone, **1 round trip**.
+- **On a transaction that is not `READ COMMITTED`** it returns `pg/session: renew: the transaction is <level>, which cannot see a session saved after it began, ...` and changes nothing. A pool or a connection is asked for `READ COMMITTED` whatever the database's default is.
 
 ### `pg/session.Store.Touch`
 
@@ -142,18 +153,21 @@ Delete forgets `id`. Deleting an id that has nothing is not an error.
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error)
 ```
 
-DeleteOwner forgets every session of `owner` but the one whose id is `keep` and returns how many rows it deleted, rows that expired and were not yet swept included. An empty `keep` keeps none (`Sessions.RevokeOwner`); a `keep` that is a session of `owner` is the one `Session.RevokeOthers` leaves. An owner with no session is `(0, nil)`. The empty owner names no one: it is `(0, nil)` with no query, and `Sessions.RevokeOwner` refuses it before it gets here.
+DeleteOwner forgets every session of `owner` but the one whose id is `keep` and returns how many rows it deleted, rows that expired and were not yet swept included. An empty `keep` keeps none (`Sessions.RevokeOwner`), a session whose id is `""` included; a `keep` that is a session of `owner` is the one `Session.RevokeOthers` leaves. An owner with no session is `(0, nil)`. The empty owner names no one: it is `(0, nil)` with no query, and `Sessions.RevokeOwner` refuses it before it gets here.
+
+It is one transaction of **4 round trips** that takes `owner`'s advisory lock before it deletes, so a `Renew` of that owner that was under way has committed and its row is deleted too. On a transaction that is not `READ COMMITTED` it returns `pg/session: delete owner: the transaction is <level>, ...` and deletes nothing.
 
 ### `pg/session.DB`
 
 ```go
 type DB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 ```
 
-DB is what `New`, `NewWith` and `Store.On` accept: the two methods a Store runs its statements with. The `*pg.Pool` of `pg.Open`, a `*pgxpool.Pool`, a `pgx.Tx`, a `*pgxpool.Conn`, a `*pgx.Conn` and a `pg.DB` all satisfy it, so nothing needs wrapping.
+DB is what `New`, `NewWith` and `Store.On` accept: the three methods a Store runs its statements with. The `*pg.Pool` of `pg.Open`, a `*pgxpool.Pool`, a `pgx.Tx`, a `*pgxpool.Conn`, a `*pgx.Conn` and a `pg.DB` all satisfy it, so nothing needs wrapping. `Begin` makes the transaction of `Renew` and `DeleteOwner`; on a transaction it is a savepoint. A DB that also has `BeginTx` is asked for `READ COMMITTED`.
 
 ### `pg/session.Store.On`
 
@@ -171,7 +185,9 @@ err := pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
 })
 ```
 
-The binding is a value, not a ctx: a call made on the Store itself runs on the pool, one made on the `Bound` runs on `db`, so nothing runs outside the transaction in silence. The Store does not begin, commit or roll back `db`. A `db` whose transaction has ended makes each call return the pgx error (`pgx.ErrTxClosed`), wrapped as `pg/session: <operation>: ...`, and does not fall back to the pool. A nil `db` panics at once, `pg/session.Store.On: db is nil: give the application's transaction, such as the tx of pg.Tx or the pgx.Tx that pool.Begin(ctx) returned`.
+**Locks:** `Renew` and `DeleteOwner` on the result hold the owner's lock until `db` commits or rolls back, so a renewal of that owner waits for it. They need a `READ COMMITTED` transaction, Postgres's default. A transaction that revokes several owners takes their locks in the order of its calls: revoke them in one order everywhere, or Postgres breaks the deadlock with an error.
+
+The binding is a value, not a ctx: a call made on the Store itself runs on the pool, one made on the `Bound` runs on `db`, so nothing runs outside the transaction in silence. The Store does not begin, commit or roll back `db`. A `db` whose transaction has ended makes each call return the pgx error (`pgx.ErrTxClosed`), wrapped as `pg/session: <operation>: ...`, and does not fall back to the pool. A nil `db`, or a nil pointer inside it, panics at once, `pg/session.Store.On: db is nil: give the application's transaction, such as the tx of pg.WithTx or the one pool.Begin(ctx) returned`.
 
 ### `pg/session.Bound`
 

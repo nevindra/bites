@@ -20,6 +20,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`topic-membership`](topic-membership/README.md) | a socket keeps an entry for a topic only while it is in it, an ended socket is in none, and a socket that joined is in a topic that listens to the broker | the callers of `Subscribe` and `Unsubscribe`, the socket's end, the broker ending the subscription |
 | [`ws-upgrade-shutdown`](ws-upgrade-shutdown/README.md) | a socket whose client could read the 101 is in the count of a Shutdown, and every socket that opens is told to go | the goroutines of the handshakes, Shutdown's walk |
 | [`broker-lifecycle`](broker-lifecycle/README.md) | a Broker that ended leaves no subscription waiting and no connection open, no `Fail` runs beside a `Deliver`, and a gap is told before the payloads that follow it | the goroutine of `Run`, a `Close`, the subscribers, the deliveries and gaps of one Broker |
+| [`session-store-revoke`](session-store-revoke/README.md) | a session renewed while its owner is revoked does not survive the revocation, a `Renew` from a revoked session writes nothing and a `Touch` brings nothing back | the requests of every instance sharing `pg/session` |
 | [`cache-lock`](cache-lock/README.md) | one instance is inside its lease on a cache lock, a Release never removes and an Extend never extends another holder's lock, an Extend never brings back a lock that ended, a lost lock is reported as `ErrLockLost` | the instances sharing a Store, the ttl, the clock |
 | [`session-revoke`](session-revoke/README.md) | once `RevokeOwner` returned no request that loaded a session before it leaves a row, and a refresh never sends the cookie of an ended session | a request that `Set`s and calls `RevokeOthers`, a request that only slides the session, `RevokeOwner`, the store |
 
@@ -31,7 +32,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 npm ci                                                   # once: everystate, pinned in package.json
 go test ./...                                            # folders, configurations, plants, drift
 BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
-BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run   # every planted bug fails its test
+BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run session-store-revoke   # every planted bug fails its test
 go run ./cmd/mutate concurrency-limiter ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch session-revoke   # the specs of the core, no Postgres needed
 go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run   # SQLite files in t.TempDir(), no server needed
 BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency   # the middleware, the memory store and both shared stores

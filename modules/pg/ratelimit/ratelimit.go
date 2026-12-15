@@ -4,7 +4,8 @@
 //
 // A bucket is one row: the SHA-256 of the limiter's Name and the key (keys hold emails and IP
 // addresses, which a dump of the table then does not hand out) and one number, the time the bucket is next full (GCRA, the
-// algorithm of the in-memory store). Take is one statement, and so one round trip, that spends a
+// algorithm of the in-memory store). Take is one statement, and so one round trip when it allows
+// (a refusal reads the row in a second one, for how long to wait), that spends a
 // request atomically with INSERT ... ON CONFLICT DO UPDATE: two instances taking at once cannot
 // both get the last request, with no lock held beyond the statement. The time is bites.Now(ctx),
 // the application's clock, not Postgres's, so instances whose clocks differ by a skew differ in
@@ -48,6 +49,7 @@ import (
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/modules/pg/internal/store"
 )
 
 // defaultTable is the table used when Options.Table is empty: "bites_ratelimit".
@@ -64,6 +66,10 @@ const sweepGrace = time.Minute
 // sweepBatch is how many idle rows one DELETE removes, so a sweep after a long outage holds no
 // lock on the whole table and no long transaction.
 const sweepBatch = 1000
+
+// takeTries is how many times Take runs its statement when the row it was refused by is deleted
+// before it can be read.
+const takeTries = 3
 
 // maxTable keeps the index name, which adds a suffix, inside Postgres's 63 bytes.
 const maxTable = 50
@@ -90,7 +96,8 @@ type Options struct {
 	// SweepEvery is how often Run deletes idle rows. Zero means 10 minutes. A row that is idle is
 	// the same as no row, so the sweep only frees space.
 	SweepEvery time.Duration
-	// Log receives each failed sweep and each sweep that deleted rows. Nil means slog.Default().
+	// Log receives each sweep that deleted rows, at Info. A failed sweep is logged by job.Every at
+	// Warn on the app's logger, not here. Nil means slog.Default().
 	Log *slog.Logger
 }
 
@@ -124,7 +131,7 @@ func newStore(fn string, db DB, o Options) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("pg/ratelimit.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
-	if db == nil {
+	if db == nil || store.NilPointer(db) {
 		fail("db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns, or any DB")
 	}
 	if o.Table == "" {
@@ -146,21 +153,15 @@ func newStore(fn string, db DB, o Options) *Store {
 	s := &Store{db: db, opt: o, table: t}
 	s.q = queries{
 		// $1 key hash, $2 now, $3 the spend (cost intervals), $4 the bucket's length (burst
-		// intervals), all in nanoseconds. up is the spend: the insert of a new key (always
-		// allowed, since a cost of at most the burst is checked before the call) or the update of
-		// a key whose bucket, after this spend, is at most the bucket's length ahead of now. When
-		// the WHERE is false the row is locked and left as it is (no new version is written),
-		// and up is empty; cur is the row as the statement began, which is what a refused
-		// request reports. cur is empty only when the key was created by another statement
-		// during this one, and Take then reads the row.
-		take: `WITH cur AS (SELECT tat FROM ` + t + ` WHERE key_hash = $1),
-up AS (
-	INSERT INTO ` + t + ` AS t (key_hash, tat) VALUES ($1, $2::bigint + $3::bigint)
+		// intervals), all in nanoseconds. The spend is the insert of a new key (always allowed,
+		// since a cost of at most the burst is checked before the call) or the update of a key
+		// whose bucket, after this spend, is at most the bucket's length ahead of now. When the
+		// WHERE is false the row is locked and left as it is (no new version is written) and the
+		// statement returns no row: the request is refused, and read asks what the row holds.
+		take: `INSERT INTO ` + t + ` AS t (key_hash, tat) VALUES ($1, $2::bigint + $3::bigint)
 	ON CONFLICT (key_hash) DO UPDATE SET tat = GREATEST(t.tat, $2::bigint) + $3::bigint
 	WHERE GREATEST(t.tat, $2::bigint) + $3::bigint - $2::bigint <= $4::bigint
-	RETURNING tat
-)
-SELECT (SELECT tat FROM up), (SELECT tat FROM cur)`,
+	RETURNING tat`,
 		read:  `SELECT tat FROM ` + t + ` WHERE key_hash = $1`,
 		reset: `DELETE FROM ` + t + ` WHERE key_hash = $1`,
 		sweep: fmt.Sprintf(`DELETE FROM %[1]s WHERE key_hash IN (SELECT key_hash FROM %[1]s WHERE tat < $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
@@ -199,25 +200,12 @@ func (s *Store) Migrations() migrate.Set {
 func (s *Store) ComponentName() string { return "pgratelimit/" + s.opt.Table }
 
 // Check is the Store's check at start, run by app.Manage after the pool has migrated: it reads the
-// schema version of the table once and fails the start, naming the Store, for a table behind
-// Migrations (the Store was not given to app.Manage beside the pool, or the pool is not the one the
-// Store runs on). It returns nil otherwise.
+// schema version of the table and looks for the table in the current schema, and fails the start,
+// naming the Store, for a table behind Migrations (the Store was not given to app.Manage beside the
+// pool, or the pool is not the one the Store runs on) or one that is not there. It returns nil
+// otherwise.
 func (s *Store) Check(ctx context.Context) error {
-	set := s.Migrations()
-	var exists bool
-	if err := s.db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {
-		return fmt.Errorf("pg/ratelimit: read the schema version of %s: %w", s.opt.Table, err)
-	}
-	v := 0
-	if exists {
-		if err := s.db.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM `+migrate.Table+` WHERE set_name = $1`, set.Name).Scan(&v); err != nil {
-			return fmt.Errorf("pg/ratelimit: read the schema version of %s: %w", s.opt.Table, err)
-		}
-	}
-	if err := set.Behind(v); err != nil {
-		return fmt.Errorf("pg/ratelimit: %w", err)
-	}
-	return nil
+	return store.Check(ctx, s.db, "pg/ratelimit", s.Migrations(), s.opt.Table)
 }
 
 // hash is the key a bucket is stored under: the key is never written to the table. The limiter's
@@ -234,8 +222,10 @@ func hash(limiter, key string) []byte {
 
 // Take spends t.Cost requests (one when 0) of the bucket of t.Key for the limiter t.Limiter at
 // bites.Now(ctx), for a bucket of t.Burst requests that earns one back every t.Interval, with one
-// statement and so one round trip (two in the instant two instances create the same key), and says
-// what is left (see limit.Store). It is atomic for a limiter and a key across every instance that
+// statement and so one round trip when it allows, and says what is left (see limit.Store). A
+// refusal reads the row in a second statement, after the one that refused it, so RetryAfter and
+// Reset are what the bucket holds then, not what it held before the takes it waited for; when a
+// Reset or a Sweep deleted the row between the two, the take is tried again, three times at most. It is atomic for a limiter and a key across every instance that
 // shares the table. A request that is refused changes nothing, so a client that keeps trying does
 // not push its own retry time away. The time is the application's clock, never Postgres's: see
 // ADR 0085 for what a skew between instances does. A burst under one, an interval that is not
@@ -257,38 +247,37 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 	t, iv, length := bites.Now(ctx).UnixNano(), int64(interval), int64(burst)*int64(interval)
 	spend := int64(cost) * iv
 	key := hash(tk.Limiter, tk.Key)
-	var up, cur *int64
-	if err := s.db.QueryRow(ctx, s.q.take, key, t, spend, length).Scan(&up, &cur); err != nil {
-		return limit.Decision{}, fmt.Errorf("pg/ratelimit: take: %w", s.unmanaged(err))
-	}
-	if up != nil {
-		return limit.Decision{
-			Allowed:   true,
-			Remaining: int((length - (*up - t)) / iv),
-			Reset:     time.Duration(*up - t),
-		}, nil
-	}
-	if cur == nil {
-		// Two instances created the key in the same instant: this statement lost the insert,
-		// so its snapshot has no row yet and the row it was refused by does. Read it once.
-		if err := s.db.QueryRow(ctx, s.q.read, key).Scan(&cur); err != nil {
+	for range takeTries {
+		var up int64
+		err := s.db.QueryRow(ctx, s.q.take, key, t, spend, length).Scan(&up)
+		if err == nil {
+			return limit.Decision{
+				Allowed:   true,
+				Remaining: int((length - (up - t)) / iv),
+				Reset:     time.Duration(up - t),
+			}, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
 			return limit.Decision{}, fmt.Errorf("pg/ratelimit: take: %w", s.unmanaged(err))
 		}
+		// Refused. A statement of its own sees every take that committed before it, the one that
+		// refused this request among them, which the statement that refused did not.
+		var tat int64
+		err = s.db.QueryRow(ctx, s.q.read, key).Scan(&tat)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // a Reset or a Sweep deleted the row since: the bucket is full again
+		}
+		if err != nil {
+			return limit.Decision{}, fmt.Errorf("pg/ratelimit: take: %w", s.unmanaged(err))
+		}
+		tat = max(tat, t)
+		// The row can change again between the two statements, never to make this negative.
+		return limit.Decision{
+			RetryAfter: time.Duration(max(tat+spend-t-length, 1)),
+			Reset:      time.Duration(tat - t),
+		}, nil
 	}
-	tat := *cur
-	if t > tat {
-		tat = t
-	}
-	// The row was read as the statement began; a request that changed it since can leave this
-	// a little early, never negative.
-	retry := tat + spend - t - length
-	if retry < 1 {
-		retry = 1
-	}
-	return limit.Decision{
-		RetryAfter: time.Duration(retry),
-		Reset:      time.Duration(tat - t),
-	}, nil
+	return limit.Decision{}, fmt.Errorf("pg/ratelimit: take: the bucket of the key was deleted %d times while it was being read: is its key being Reset in a loop?", takeTries)
 }
 
 // Reset deletes the bucket of key for limiter, so the key's next Take finds a full one (see

@@ -1,0 +1,59 @@
+# A session revoked while it is renewed
+
+**SessionStoreRevoke.tla models a `Renew` of a session beside a `DeleteOwner` that revokes its owner, a `Save` that moves the old id to another owner and a `Touch`, on one Postgres table shared by instances, under READ COMMITTED, so that a session renewed while its owner is revoked does not survive, a revoked session is never renewed, and nothing brings a revoked one back but a `Save` ([ADR 0056](../../docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0082](../../docs/adr/0082-a-postgres-session-store-is-a-module.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+
+Last verified against the code: dbfc352 (2026-12-15)
+
+Verified against the working-tree change of 2026-12-15 (issue #38) that puts `Renew` and `DeleteOwner` under a per-owner advisory lock in a transaction. Before it, `DeleteOwner`'s `DELETE` took its snapshot while a `Renew` was uncommitted, waited for the old row's lock and never saw the new row, so the renewed session outlived the revocation; that is the run of `RenewLocks = FALSE`.
+
+Sources: `modules/pg/session/session.go` (Store.renew, Store.locked, begin, Store.deleteOwner, Store.save, Store.touch)
+
+## What it models
+
+Two ids, `old` (owned by `a` at the start) and `new`, and two owners. Each row is its owner or nothing; its data and expiry are not modelled, so a session that has expired is a row that is not there. The committed table is `row`, and `by` says which call wrote a row.
+
+| Action | Code |
+|---|---|
+| `RenewRead`, `RenewLock` | `Store.renew` through `Store.locked`: one statement (`queries.lockRenew`) reads the old row's owner and then takes the advisory locks of it and of the new owner, in the order of the lock keys. The read happens before the wait, so the owner can be stale |
+| `RenewCheck` | the next statement (`queries.renew`): it reads `old` `FOR SHARE`, waiting for an uncommitted delete of it, and inserts `new` only when it is live |
+| `RenewCommit` | the commit, which releases the locks |
+| `RevokeLock` | `Store.deleteOwner` through `Store.locked` (`queries.lockOwner`) |
+| `RevokeStart`, `RevokeDelete`, `RevokeCommit` | `queries.delOwner`: the `DELETE` takes its snapshot as it starts, waits for the row locks of the rows in it, re-reads each, and commits |
+| `Save` | `Store.save` of `old`, one statement: it waits for a row lock, and writes the row again when it is gone |
+| `Touch` | `Store.touch` of either id, an `UPDATE` that never makes a row |
+
+## What it leaves out
+
+- The order in which a `Renew` takes two locks: the model takes both at once. The code takes them in the order of the lock keys, so two renewals never wait for each other in a circle.
+- A second `DeleteOwner` and a second `Renew`: with the lock they take turns as two of the same kind.
+- `Delete` and `Sweep`, which remove one row and need no lock.
+- A transaction given to `Store.On` under REPEATABLE READ or SERIALIZABLE: `Renew` and `DeleteOwner` refuse it, and `TestOnARepeatableReadTransactionRenewAndDeleteOwnerAreRefused` in `modules/pg/session` holds that.
+- A `Renew` with no owner, which is one statement with no lock, since no `DeleteOwner` finds its row.
+- `redis/session`, whose conformance plugs in as a `backend` of `conform_test.go` once its `DeleteOwner` holds the property (its calls are scripts, so its gates are nil).
+
+## Configurations
+
+| File | Expect | Tier | What it checks |
+|---|---|---|---|
+| `SessionStoreRevoke.cfg` | ok | quick | one `Renew`, `DeleteOwner`, `Save` and `Touch`; plants `RenewLocks`, `RevokeLocks`, `RenewChecksOld` and `TouchOnlyUpdates`; 1176 distinct states |
+
+The properties are `NoRenewedSurvivor` (a committed `DeleteOwner` leaves no row a `Renew` wrote for that owner, but `keep`), `NoRenewFromRevoked` (a `Renew` never commits a row made from a session a committed `DeleteOwner` ended) and `RevokedStaysRevoked` (what a `DeleteOwner` ended stays ended until a `Save` writes it).
+
+## Calibration
+
+- `RenewLocks = FALSE` fails `NoRenewedSurvivor`: the `DELETE` takes its snapshot while the `Renew` is uncommitted, waits for `old`, and `new` survives.
+- `RevokeLocks = FALSE` fails the same way: the lock a `Renew` holds stops nothing if the `DeleteOwner` does not ask for it.
+- `RenewChecksOld = FALSE` fails `NoRenewFromRevoked`: the revocation commits while the `Renew` waits for its lock, and it writes `new` anyway.
+- `TouchOnlyUpdates = FALSE` (an upsert) fails `RevokedStaysRevoked`.
+
+## Conformance
+
+`conform_test.go` drives the real `Store` on two instances sharing a table. The steps inside one call happen inside SQL, where a test cannot stop the code, so the runs are played with transactions the test holds open: an uncommitted row under the new id stops a `Renew` between its check and its commit, and `Store.On` leaves a `DeleteOwner` uncommitted. What the table holds is recorded after each run of steps and checked with `everystate conform`. 30 seeded orders of the four whole calls are checked the same way. Each plant's mutation in `mutations.json` makes its test fail.
+
+## How to run it
+
+```sh
+cd specs && go test -run Configuration .                         # the model and its plants
+cd specs && BITES_PG_URL=postgres://... go test ./session-store-revoke
+cd specs && BITES_PG_URL=postgres://... go run ./cmd/mutate session-store-revoke
+```

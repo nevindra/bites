@@ -2,6 +2,7 @@ package idempotency_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -167,6 +169,132 @@ func TestAnAnswerWithNoHeadersAndAnEmptyBodyComesBackAsItWasKept(t *testing.T) {
 	}
 }
 
+// Text columns refuse a NUL byte and bytes that are not UTF-8, which would fail Complete after the
+// handler ran and release the claim, so that a retry ran it again.
+func TestAnAnswerWhoseContentTypeAndHeadersAreNotTextIsKeptAsItWasWritten(t *testing.T) {
+	st, _ := newStore(t, pgidempotency.Options{})
+	c, _ := clockCtx(t)
+	a := idempotency.Answer{
+		Status:      200,
+		ContentType: "text/plain; a=\x00\xff",
+		Headers:     []idempotency.Header{{Name: "X-Bin", Value: "\x00\x01\xfe\xff"}, {Name: "X-\xc3\x28", Value: ""}},
+		Body:        []byte{0, 255},
+	}
+	if err := st.Complete(c, idempotency.Completion{Key: "k", Fingerprint: "fp", Answer: a, TTL: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := st.Claim(c, idempotency.Claim{Key: "k", Fingerprint: "fp", Token: idempotency.Token{0: 1}, InFlight: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.State != idempotency.Done || fmt.Sprintf("%#v", e.Answer) != fmt.Sprintf("%#v", a) {
+		t.Fatalf("came back as %v %#v; want %#v", e.State, e.Answer, a)
+	}
+}
+
+// Version 2 rewrites the rows version 1 wrote, so an upgrade loses no claim and no answer.
+func TestTheAnswersAndClaimsOfATableAtVersionOneAreKeptByVersionTwo(t *testing.T) {
+	pool := pgtest.Open(t)
+	st := pgidempotency.New(pool)
+	set := st.Migrations()
+	old := set
+	old.Migrations = set.Migrations[:1]
+	pgtest.Migrate(t, pool, old)
+	c, clk := clockCtx(t)
+	end := clk.Now().Add(time.Hour).UnixMicro()
+	for i, headers := range [][]string{{"Location", "/pay/1", "X-Name", "Zoë", "X-Empty", ""}, {}, nil} {
+		sum := sha256.Sum256(fmt.Appendf(nil, "k%d", i))
+		if _, err := pool.Exec(ctx, `INSERT INTO bites_idempotency (key, fingerprint, expires, status, content_type, headers, body) VALUES ($1, 'fp', $2, 201, 'text/plain; charset=utf-8', $3, 'ok')`, sum[:], end, headers); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim := sha256.Sum256([]byte("running"))
+	if _, err := pool.Exec(ctx, `INSERT INTO bites_idempotency (key, fingerprint, token, expires) VALUES ($1, 'fp', '\x01', $2)`, claim[:], end); err != nil {
+		t.Fatal(err)
+	}
+	pgtest.Migrate(t, pool, set)
+	if err := st.Check(c); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{
+		`[]idempotency.Header{idempotency.Header{Name:"Location", Value:"/pay/1"}, idempotency.Header{Name:"X-Name", Value:"Zoë"}, idempotency.Header{Name:"X-Empty", Value:""}}`,
+		`[]idempotency.Header{}`,
+		`[]idempotency.Header(nil)`,
+	} {
+		e, err := st.Claim(c, idempotency.Claim{Key: fmt.Sprintf("k%d", i), Fingerprint: "fp", Token: idempotency.Token{0: 1}, InFlight: time.Minute})
+		if err != nil || e.State != idempotency.Done {
+			t.Fatalf("k%d: %+v, %v", i, e, err)
+		}
+		if got := fmt.Sprintf("%#v", e.Answer.Headers); got != want || e.Answer.ContentType != "text/plain; charset=utf-8" || string(e.Answer.Body) != "ok" || e.Answer.Status != 201 {
+			t.Errorf("k%d came back as %#v with headers %s; want %s", i, e.Answer, got, want)
+		}
+	}
+	e, err := st.Claim(c, idempotency.Claim{Key: "running", Fingerprint: "fp", Token: idempotency.Token{0: 2}, InFlight: time.Minute})
+	if err != nil || e.State != idempotency.Running {
+		t.Fatalf("a claim made before the upgrade = %+v, %v; want Running", e, err)
+	}
+}
+
+func TestATimeUnderAMicrosecondIsOneAndNotNone(t *testing.T) {
+	st, pool := newStore(t, pgidempotency.Options{})
+	c, _ := clockCtx(t)
+	if _, err := st.Claim(c, idempotency.Claim{Key: "k", Fingerprint: "fp", Token: idempotency.Token{0: 1}, InFlight: 100 * time.Nanosecond}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := st.Claim(c, idempotency.Claim{Key: "k", Fingerprint: "fp", Token: idempotency.Token{0: 2}, InFlight: time.Minute})
+	if err != nil || e.State != idempotency.Running {
+		t.Fatalf("a claim for 100ns, asked again at the same time = %+v, %v; want Running", e, err)
+	}
+	if err := st.Complete(c, idempotency.Completion{Key: "k2", Fingerprint: "fp", TTL: time.Nanosecond}); err != nil {
+		t.Fatal(err)
+	}
+	var left int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM bites_idempotency WHERE expires > $1`, bites.Now(c).UnixMicro()).Scan(&left); err != nil || left != 2 {
+		t.Fatalf("%d rows outlive the moment they were made, %v; want 2", left, err)
+	}
+}
+
+// vanishing is a pg.DB whose INSERT claims nothing and whose read finds no live row: what a key
+// claimed and released in a loop looks like. It notes the end each INSERT asked for.
+type vanishing struct {
+	pg.DB
+	ends *[]int64
+	tick func()
+}
+
+func (v vanishing) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
+	*v.ends = append(*v.ends, args[3].(int64))
+	v.tick()
+	return pgconn.NewCommandTag("INSERT 0 0"), nil
+}
+
+func (v vanishing) QueryRow(ctx context.Context, _ string, _ ...any) pgx.Row {
+	return v.DB.QueryRow(ctx, "SELECT 1 WHERE false")
+}
+
+func TestAClaimTriedAgainEndsInFlightAfterTheTryAndGivesUpAfterThree(t *testing.T) {
+	c, clk := clockCtx(t)
+	var ends []int64
+	st := pgidempotency.New(vanishing{DB: pgtest.Open(t), ends: &ends, tick: func() { clk.Advance(time.Second) }})
+	_, err := st.Claim(c, idempotency.Claim{Key: "k", Fingerprint: "fp", Token: idempotency.Token{0: 1}, InFlight: time.Minute})
+	if err == nil || !strings.Contains(err.Error(), "3 times") {
+		t.Fatalf("Claim = %v; want the error after 3 tries", err)
+	}
+	if len(ends) != 3 || ends[1]-ends[0] != time.Second.Microseconds() || ends[2]-ends[1] != time.Second.Microseconds() {
+		t.Fatalf("the ends asked for were %v; want each one InFlight after its own try", ends)
+	}
+}
+
+func TestCheckRefusesAStoreWhoseTableIsNotInTheCurrentSchema(t *testing.T) {
+	st, pool := newStore(t, pgidempotency.Options{})
+	if _, err := pool.Exec(ctx, `DROP TABLE bites_idempotency`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/idempotency: the table bites_idempotency is not in the schema") {
+		t.Fatalf("Check = %v", err)
+	}
+}
+
 func TestTheKeyIsStoredOnlyAsItsHash(t *testing.T) {
 	st, pool := newStore(t, pgidempotency.Options{})
 	c, _ := clockCtx(t)
@@ -244,7 +372,7 @@ func TestCheckRefusesATableBehindItsMigrationsAndSaysToGiveTheStoreToManage(t *t
 	if err == nil {
 		t.Fatal("Check passed on a database without its table")
 	}
-	for _, want := range []string{`set "pgidempotency/t_behind_`, "are at version 0", "needs version 1", "give the set to app.Manage beside the database pool"} {
+	for _, want := range []string{`set "pgidempotency/t_behind_`, "are at version 0", "needs version 2", "give the set to app.Manage beside the database pool"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal %q does not say %q", err, want)
 		}

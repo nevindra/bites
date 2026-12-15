@@ -599,7 +599,7 @@ One store serves every limiter. Each `limit.Rate` gives the store its `Name` wit
 
 Two limiters of one `Name` that the app is given are refused at Registration, naming both places. A limiter used only through `Allow` runs inside a handler, which Registration cannot see, so give it a `Name` no other limiter has.
 
-With Postgres, use the module [`pg/ratelimit`](../reference/pgratelimit.md). It is one table, one statement and one round trip for each limited request, with the key kept only as a hash.
+With Postgres, use the module [`pg/ratelimit`](../reference/pgratelimit.md). It is one table, with the key kept only as a hash. A request it allows costs one round trip, and one it refuses two.
 
 ```go
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
@@ -771,6 +771,8 @@ The application's own transaction cannot include a Redis write, so the atomic pa
 ### Ending sessions in a transaction
 
 A password change that must end the sessions atomically runs `DeleteOwner` in the application's transaction. Run it on `store.On(tx)`, a store bound to the transaction as a value. The sessions end when the transaction commits and not before, so a rollback leaves them alive.
+
+The transaction must be `READ COMMITTED`, Postgres's default, or `DeleteOwner` returns an error. A `Set` of the same owner waits until the transaction ends.
 
 A call on `store` itself runs on the pool, so forgetting the binding is a call you can see.
 

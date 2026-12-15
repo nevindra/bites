@@ -205,3 +205,49 @@ func TestAStoreNeverGivenToManageFailsItsFirstUseSayingToGiveItToManage(t *testi
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestAnIncrementOfSomethingThatIsNotAnIntegerSaysSoAndOtherFailuresSayWhatFailed(t *testing.T) {
+	st, pool := newStore(t, pgcache.Options{})
+	for key, value := range map[string][]byte{"word": []byte("ten"), "bytes": {0xff, 0}, "full": []byte("9223372036854775807")} {
+		if err := st.Set(ctx, key, value, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Increment(ctx, key, 1, time.Hour); err == nil || !strings.Contains(err.Error(), "not an integer, or the sum overflows") {
+			t.Errorf("Increment of %s = %v; want it to say it is not an integer", key, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `DROP TABLE bites_cache`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := st.Increment(ctx, "n", 1, time.Hour)
+	if err == nil || strings.Contains(err.Error(), "not an integer") || !strings.Contains(err.Error(), "pg/cache: increment:") || !strings.Contains(err.Error(), "give the Store to app.Manage beside the pool") {
+		t.Fatalf("Increment on a missing table = %v; want the error of the database and what to do", err)
+	}
+}
+
+func TestATTLUnderAMicrosecondIsOneAndNotNone(t *testing.T) {
+	st, _ := newStore(t, pgcache.Options{})
+	c, _ := cachetest.Context(t)
+	if err := st.Set(c, "k", []byte("v"), time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := st.Get(c, "k"); err != nil || !found {
+		t.Fatalf("Get at the time of a 1ns Set = %v, %v; want the entry", found, err)
+	}
+	if n, err := st.Increment(c, "n", 1, time.Nanosecond); err != nil || n != 1 {
+		t.Fatalf("Increment = %d, %v", n, err)
+	}
+	if n, err := st.Increment(c, "n", 1, time.Hour); err != nil || n != 2 {
+		t.Fatalf("a second Increment at the same time = %d, %v; want 2", n, err)
+	}
+}
+
+func TestCheckRefusesAStoreWhoseTableIsNotInTheCurrentSchema(t *testing.T) {
+	st, pool := newStore(t, pgcache.Options{})
+	if _, err := pool.Exec(ctx, `DROP TABLE bites_cache`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/cache: the table bites_cache is not in the schema") {
+		t.Fatalf("Check = %v", err)
+	}
+}

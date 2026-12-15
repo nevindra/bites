@@ -31,7 +31,7 @@ CREATE INDEX IF NOT EXISTS bites_sessions_expires_idx ON bites_sessions (expires
 | pg/session | sqlite/session | Why |
 |---|---|---|
 | `Options.Table`, default `bites_sessions` | no `Table`: the table is always `bites_sessions` | every statement is a `sqlite` declaration that `Pool.Check` prepares, and a declaration's SQL is fixed text |
-| `pg/session.DB`, an interface of pgx's two methods | `sqlite.DB` itself | `sqlite.DB` is already what a pool, a `*sql.Tx` and a `*sql.Conn` share; a second name would be a second spelling |
+| `pg/session.DB`, an interface of pgx's three methods | `sqlite.DB` itself | `sqlite.DB` is already what a pool, a `*sql.Tx` and a `*sql.Conn` share; a second name would be a second spelling |
 | `expires timestamptz`, to the microsecond | `expires TEXT`, UTC to the millisecond (`2030-05-06T07:07:08.123Z`) | STRICT has no date type; `modules/sqlite` binds every `time.Time` in this form, so an expiry is truncated to the millisecond |
 | a write is one statement; the sweep takes its rows `FOR UPDATE SKIP LOCKED` | every write, and each sweep batch, runs in a `sqlite.WithTx`, which holds the database's one write lock from its `BEGIN IMMEDIATE` (a savepoint on a `Bound`) | SQLite has no row lock; sweeps on several Stores run in turn |
 | an ended transaction is `pgx.ErrTxClosed` | `sql.ErrTxDone` | `database/sql`'s error |

@@ -1,6 +1,6 @@
 # pg/ratelimit
 
-**The module that keeps the buckets of every `limit.Rate` of an application in Postgres as a `limit.Store`, so a limit holds across every instance of an application with one statement and one round trip for each limited request, the key stored only as its SHA-256 and idle rows swept.**
+**The module that keeps the buckets of every `limit.Rate` of an application in Postgres as a `limit.Store`, so a limit holds across every instance of an application with one statement and one round trip for each request it allows, the key stored only as its SHA-256 and idle rows swept.**
 
 **Guide:** [Security](../guide/security.md) · **Design:** [Security](../design/security.md)
 
@@ -26,7 +26,7 @@ CREATE INDEX IF NOT EXISTS "bites_ratelimit_tat_idx" ON "bites_ratelimit" (tat);
 
 What to know before using it:
 
-- **One round trip for each limited request** (two in the instant two instances create the same key). Measured against Postgres 17 over loopback, about 26 µs a `Take`; a network adds its round trip.
+- **One round trip for each request it allows, two for one it refuses:** the refusal reads the row again to say how long to wait. Measured against Postgres 17 over loopback, about 26 µs an allowed `Take`; a network adds its round trips.
 - **The time is the application's clock**, `bites.Now(ctx)` of the request a `Take` serves, not Postgres's. Instances whose clocks differ by `s` differ in their limits by at most `s` of bucket (`s/interval` requests): keep them within a second with NTP.
 - **The table is `UNLOGGED`**: a crash of Postgres or a failover to a replica empties it, which resets every limit once. A bucket is not worth a write-ahead log (a logged table measured about forty times slower a `Take`); an application that wants one alters the table in a migration of its own.
 - **The key is stored as a hash** of the limiter's `Name` (`Take.Limiter`) and the key, so a dump of the table shows no email or address. A key from a small space (an email) can still be tried against a list.
@@ -43,7 +43,7 @@ New returns a Store on `db`, the application's pool (the `*pg.Pool` of `pg.Open`
 
 | Mistake | Message begins |
 |---|---|
-| `db` is nil | `db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns, or any DB` |
+| `db` is nil, or a nil pointer inside the interface | `db is nil: give the application's pool, the *pg.Pool that pg.Open(url, pg.Options{}) returns, or any DB` |
 | `Table` has a character other than letters, digits and underscore, starts with a digit, or is over 50 bytes | `Table "<name>" is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most 50 bytes, or leave it empty for "bites_ratelimit"` |
 | `SweepEvery` is negative | `SweepEvery is <d>, which is not a time: give a positive duration, or zero for 10m0s` |
 
@@ -69,7 +69,7 @@ type Options struct {
 }
 ```
 
-`Table` is the table the buckets are kept in, `bites_ratelimit` when empty: a plain identifier, at most 50 bytes so the index name fits Postgres's 63. `SweepEvery` is how often `Run` deletes idle rows, 10 minutes when zero; a row that is idle is the same as no row. `Log` receives each failed sweep (Warn) and each sweep that deleted rows (Info); `slog.Default()` when nil. The database is not an option: it is the first argument, the Store never closes it, and the sweep and the schema check run on it too, so give a pool or a connection, not a transaction that ends before the app does.
+`Table` is the table the buckets are kept in, `bites_ratelimit` when empty: a plain identifier, at most 50 bytes so the index name fits Postgres's 63. `SweepEvery` is how often `Run` deletes idle rows, 10 minutes when zero; a row that is idle is the same as no row. `Log` receives each sweep that deleted rows, at Info; `slog.Default()` when nil. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger. The database is not an option: it is the first argument, the Store never closes it, and the sweep and the schema check run on it too, so give a pool or a connection, not a transaction that ends before the app does.
 
 ### `pg/ratelimit.DB`
 
@@ -112,7 +112,14 @@ ComponentName is what the log and the errors of a failed start call the Store by
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's check at start, run by `app.Manage` after the pool has migrated: it reads the table's version in `bites_migrations` once and returns an error that names the set and says `give the set to app.Manage beside the database pool` for a table behind `Migrations`, and nil otherwise. The start stops with that error, naming the Store.
+Check is the Store's check at start, run by `app.Manage` after the pool has migrated. It looks for `bites_migrations` and for the Store's table in the current schema (`current_schema()`), then reads the set's version. The start stops with an error naming the Store, and Check returns nil otherwise:
+
+| What is wrong | What the error says |
+|---|---|
+| the table is behind `Migrations` | names the set and says `give the set to app.Manage beside the database pool` |
+| the version is recorded but the table is not in the current schema: it was dropped, or the `search_path` changed | `pg/ratelimit: the table bites_ratelimit is not in the schema "<schema>", though ...`, and says how to fix it |
+
+A table of the same name in a schema further down the `search_path` does not count.
 
 ### `pg/ratelimit.Store.Take`
 
@@ -120,7 +127,13 @@ Check is the Store's check at start, run by `app.Manage` after the pool has migr
 func (s *Store) Take(ctx context.Context, t limit.Take) (limit.Decision, error)
 ```
 
-Take spends `t.Cost` requests (one when zero) of the bucket of `t.Key` for the limiter `t.Limiter` at `bites.Now(ctx)`, for a bucket of `t.Burst` requests that earns one back every `t.Interval`, and says what is left, as [`limit.Store`](./limit.md#limitstore) defines. It is one statement (`INSERT ... ON CONFLICT DO UPDATE ... WHERE ... RETURNING`), atomic for a limiter and a key across every instance that shares the table, so two callers never both get the last request. A refused request writes no new version of the row, so a client that keeps trying does not push its own `RetryAfter` away; its `RetryAfter` and `Reset` are read from the row as the statement began, so under heavy contention on one key `RetryAfter` can be a little early and is never negative. A `Burst` under one, an `Interval` that is not positive, a `Cost` that is negative or above `Burst`, or a `Burst` and `Interval` whose bucket does not fit in an int64 of nanoseconds is an error that says what to change, as is a failure of the database. You do not call it: the `limit.Rate` does.
+Take spends `t.Cost` requests (one when zero) of the bucket of `t.Key` for the limiter `t.Limiter` at `bites.Now(ctx)`, for a bucket of `t.Burst` requests that earns one back every `t.Interval`, and says what is left, as [`limit.Store`](./limit.md#limitstore) defines. It is one statement (`INSERT ... ON CONFLICT DO UPDATE ... WHERE ... RETURNING`), atomic for a limiter and a key across every instance that shares the table, so two callers never both get the last request.
+
+- **A refused request writes no new version of the row**, so a client that keeps trying does not push its own `RetryAfter` away.
+- **A refusal reads the row in a second statement**, so `RetryAfter` and `Reset` count every request that was allowed before it, the ones it waited for included.
+- **A row deleted between the two statements** (a `Reset` or a sweep) makes `Take` try again, **3 times** at most. Then it returns `pg/ratelimit: take: the bucket of the key was deleted 3 times while it was being read: is its key being Reset in a loop?`.
+
+ A `Burst` under one, an `Interval` that is not positive, a `Cost` that is negative or above `Burst`, or a `Burst` and `Interval` whose bucket does not fit in an int64 of nanoseconds is an error that says what to change, as is a failure of the database. You do not call it: the `limit.Rate` does.
 
 ### `pg/ratelimit.Store.Reset`
 

@@ -14,7 +14,7 @@ pay := idempotency.New(idempotency.Options{Required: true, Store: store})
 app.Public().Post("/payments", createPayment, bites.Use(pay))
 ```
 
-The table, as version 1 of `Migrations` makes it for the default name:
+The table, as versions 1 and 2 of `Migrations` leave it for the default name:
 
 ```sql
 CREATE TABLE IF NOT EXISTS "bites_idempotency" (
@@ -23,8 +23,8 @@ CREATE TABLE IF NOT EXISTS "bites_idempotency" (
 	token        bytea NULL,
 	expires      bigint NOT NULL,
 	status       integer NOT NULL DEFAULT 0,
-	content_type text NOT NULL DEFAULT '',
-	headers      text[] NULL,
+	content_type bytea NOT NULL DEFAULT ''::bytea,
+	headers      bytea NULL,
 	body         bytea NULL,
 	too_large    boolean NOT NULL DEFAULT false
 );
@@ -35,6 +35,7 @@ What to know before using it:
 
 - **A claim is one statement, atomic across instances.** `Claim` is an `INSERT ... ON CONFLICT (key) DO UPDATE ... WHERE expires <= now` that takes the row's lock: of several instances claiming one key at once exactly one is told `Claimed`. When the key is held it reads the live row with a second statement. `Complete` is one upsert that replaces whatever the key holds, and `Release` a `DELETE ... WHERE key = $1 AND token = $2`, which never removes an answer (it has no token) or a claim another request took after the caller's lapsed.
 - **The table is logged**, unlike `pg/cache`'s and `pg/ratelimit`'s: a crash or a failover to a replica keeps every claim, because a claim lost while its request runs lets a retry run beside it. Each `Claim` of a new key and each `Complete` pays a commit, and a `Claim` of a held key too, since it locks the row (see [ADR 0118](../adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md) for the measured cost).
+- **The `Content-Type` and the headers are bytes.** Any that a handler wrote is kept and replayed as it was, a NUL byte or bytes that are not UTF-8 included.
 - **The end is the application's clock**, in microseconds, never Postgres's: instances whose clocks differ by `s` differ in when a claim or an answer ends by `s`.
 - **The key is stored as its SHA-256**: the middleware's key is already a hash of the route, the scope and the client's key, and the row has a fixed width whatever a caller passes.
 - **The table has no limit on its rows.** It holds the keys written within one `TTL` (24 hours by default) and one sweep, about a row a key; a client that sends a new key on every request writes a row each, so put a [rate limiter](../guide/security.md#limiting-requests) in front.
@@ -73,7 +74,7 @@ type Options struct {
 }
 ```
 
-`Table` is the table the claims and answers are kept in, `bites_idempotency` when empty; two Stores on one table share their keys, which the middleware already keeps apart by route and scope. `SweepEvery` is how often `Run` deletes the rows whose entry has ended, 10 minutes when zero; an ended row is never returned, so the sweep only frees space. `Log` receives each failed sweep and each sweep that deleted rows; nil means `slog.Default()`.
+`Table` is the table the claims and answers are kept in, `bites_idempotency` when empty; two Stores on one table share their keys, which the middleware already keeps apart by route and scope. `SweepEvery` is how often `Run` deletes the rows whose entry has ended, 10 minutes when zero; an ended row is never returned, so the sweep only frees space. `Log` receives each sweep that deleted rows, at Info; nil means `slog.Default()`. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger.
 
 ### `pg/idempotency.DefaultTable`
 
@@ -105,7 +106,7 @@ Store implements [`idempotency.Store`](./idempotency.md#idempotencystore) over P
 func (s *Store) Claim(ctx context.Context, c idempotency.Claim) (idempotency.Entry, error)
 ```
 
-Claim records a claim of `c.Key` with `c.Fingerprint` and `c.Token` until `c.InFlight` from `bites.Now(ctx)`, when the key holds no live entry, and returns `Claimed`; otherwise it returns `Running` with the claim's fingerprint or `Done` with the first request's fingerprint and its answer, field for field. It is one statement for a free key and two for a held one; if the claim it lost to was released between the two, it tries again, up to three times. An `InFlight` that is not positive is an error and writes nothing.
+Claim records a claim of `c.Key` with `c.Fingerprint` and `c.Token` until `c.InFlight` from `bites.Now(ctx)`, when the key holds no live entry, and returns `Claimed`; otherwise it returns `Running` with the claim's fingerprint or `Done` with the first request's fingerprint and its answer, field for field. It is one statement for a free key and two for a held one; if the claim it lost to was released between the two, it tries again, up to three times, reading the clock each time. An `InFlight` that is not positive is an error and writes nothing; one under a microsecond is one microsecond.
 
 ### `pg/idempotency.Store.Complete`
 
@@ -113,7 +114,7 @@ Claim records a claim of `c.Key` with `c.Fingerprint` and `c.Token` until `c.InF
 func (s *Store) Complete(ctx context.Context, c idempotency.Completion) error
 ```
 
-Complete keeps `c.Answer` with `c.Fingerprint` for `c.Key` until `c.TTL` from `bites.Now(ctx)`, replacing whatever the key holds, a claim of another request included, since the work was done: one upsert. A `TTL` that is not positive is an error and writes nothing.
+Complete keeps `c.Answer` with `c.Fingerprint` for `c.Key` until `c.TTL` from `bites.Now(ctx)`, replacing whatever the key holds, a claim of another request included, since the work was done: one upsert. A `TTL` that is not positive is an error and writes nothing; one under a microsecond is one microsecond.
 
 ### `pg/idempotency.Store.Release`
 
@@ -129,7 +130,7 @@ Release removes the claim of `key` when it holds `token`, and nothing else: one 
 func (s *Store) Migrations() migrate.Set
 ```
 
-Migrations is the schema of the Store's table as a `migrate.Set` named `pgidempotency/<table>`: version 1 creates the table and its index on `expires`, each statement with `IF NOT EXISTS`. The app applies it at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+Migrations is the schema of the Store's table as a `migrate.Set` named `pgidempotency/<table>`: version 1 creates the table and its index on `expires`, each statement with `IF NOT EXISTS`, and version 2 makes `content_type` and `headers` `bytea`, rewriting the rows that are there, so no claim and no answer is lost. An instance of code that knows only version 1 cannot keep an answer in a table at version 2: upgrade every instance together. The app applies the set at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
 ### `pg/idempotency.Store.ComponentName`
 
@@ -145,7 +146,14 @@ ComponentName is how the app's log and errors call the Store: `pgidempotency/<ta
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check is the Store's start-up check, which the app runs after it has run the migrations: it reads the table's schema version once and refuses a table behind `Migrations` with `pg/idempotency: the tables of set "pgidempotency/bites_idempotency" are at version 0 and this code needs version 1: give the set to app.Manage beside the database pool, ...`.
+Check is the Store's start-up check, which the app runs after it has run the migrations. It looks for `bites_migrations` and for the Store's table in the current schema (`current_schema()`), then reads the set's version:
+
+| What is wrong | What the error says |
+|---|---|
+| the table is behind `Migrations` | `pg/idempotency: the tables of set "pgidempotency/bites_idempotency" are at version 0 and this code needs version 2: give the set to app.Manage beside the database pool, ...` |
+| the version is recorded but the table is not in the current schema: it was dropped, or the `search_path` changed | `pg/idempotency: the table bites_idempotency is not in the schema "<schema>", though ...`, and says how to fix it |
+
+A table of the same name in a schema further down the `search_path` does not count.
 
 ### `pg/idempotency.Store.Sweep`
 
