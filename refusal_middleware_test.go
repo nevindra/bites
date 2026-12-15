@@ -248,6 +248,14 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"GET", "PU T"}}))
 		},
 			`CORS: Methods[1] "PU T" is not an HTTP method`, false},
+		{"CORS with * and another method is refused at construction", func(*bites.App) {
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"*", "PUT"}}))
+		},
+			`CORS: Methods has "*" together with 1 other methods: "*" already allows every method, so list it alone`, false},
+		{"CORS with a method in lower case is refused at construction", func(*bites.App) {
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"GET", "delete"}}))
+		},
+			`CORS: Methods[1] "delete" has lower-case letters, and a browser matches methods exactly: write "DELETE"`, false},
 		{"CORS with * as a method and credentials is refused at construction", func(*bites.App) {
 			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"*"}, Credentials: true}))
 		},

@@ -125,7 +125,7 @@ func (ex *Exchange) begin(headLen int) {
 	}
 	ex.c.sc.resp.reset()
 	ex.c.sc.resp.lateName, ex.c.sc.resp.late, ex.c.sc.resp.lateSent = "", "", nil
-	ex.c.sc.resp.private = false
+	ex.c.sc.resp.private, ex.c.sc.resp.varyCookie = false, false
 	ex.c.sc.resp.fault = ex.c.sc.resp.fault[:0]
 }
 
@@ -163,9 +163,15 @@ func (ex *Exchange) SetLateCookie(name, value string, sent func(bool)) {
 // own. It costs one store, and a request that never calls it pays nothing.
 func (ex *Exchange) MarkPrivate() { ex.c.sc.resp.private = true }
 
+// VaryCookie says this request's answer was made from its Cookie header, or could have been (a
+// route that reads or writes a session, whether or not a cookie came): the head then lists Cookie
+// in Vary, unless a Vary it has lists Cookie or * already. It costs one store.
+func (ex *Exchange) VaryCookie() { ex.c.sc.resp.varyCookie = true }
+
 // appendLate adds the late Set-Cookie line to head when SetLateCookie's conditions hold, and tells
 // the sent function of SetLateCookie whether it did. An answer that carries a late cookie, or that
-// MarkPrivate marked, also gets Cache-Control: private, no-store when it has no Cache-Control.
+// MarkPrivate marked, also gets Cache-Control: private, no-store when it has no Cache-Control, and
+// one that VaryCookie marked gets Vary: Cookie.
 func (r *Response) appendLate(head []byte) []byte {
 	ok := r.lateName != "" && r.status < 400 && !setsCookie(head, r.lateName)
 	if f := r.lateSent; f != nil {
@@ -175,12 +181,39 @@ func (r *Response) appendLate(head []byte) []byte {
 	if (ok || r.private) && r.status >= 200 && !hasHeader(head, "cache-control:") {
 		head = append(head, "Cache-Control: private, no-store\r\n"...)
 	}
+	if r.varyCookie && r.status >= 200 && !variesOnCookie(head) {
+		head = append(head, "Vary: Cookie\r\n"...)
+	}
 	if !ok {
 		return head
 	}
 	head = append(head, "Set-Cookie: "...)
 	head = appendClean(head, r.late)
 	return append(head, '\r', '\n')
+}
+
+// variesOnCookie reports whether head has a Vary line that lists Cookie or *.
+func variesOnCookie(head []byte) bool {
+	const key = "vary:"
+	for len(head) > 0 {
+		i := bytes.IndexByte(head, '\n')
+		if i < 0 {
+			break
+		}
+		line := head[:i]
+		head = head[i+1:]
+		if len(line) < len(key) || !strings.EqualFold(string(line[:len(key)]), key) {
+			continue
+		}
+		for list := line[len(key):]; len(list) > 0; {
+			var name []byte
+			name, list, _ = bytes.Cut(list, []byte(","))
+			if name = bytes.TrimSpace(name); string(name) == "*" || strings.EqualFold(string(name), "cookie") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hasHeader reports whether head has a header line whose name and colon are key (lower case).
@@ -482,6 +515,10 @@ type Response struct {
 	// private is set by MarkPrivate: the answer is personal and gets Cache-Control: private,
 	// no-store when the handler set none. Cleared when a request begins.
 	private bool
+
+	// varyCookie is set by VaryCookie: the head lists Cookie in Vary. Cleared when a request
+	// begins.
+	varyCookie bool
 
 	// fault is the header lines AddFaultHeader recorded, added to the 500 the engine writes
 	// after a panic. Kept across Respond and reset, and emptied when a request begins; its buffer

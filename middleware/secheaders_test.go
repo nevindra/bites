@@ -123,6 +123,9 @@ func TestHSTSIsSentOnlyWhenTheSchemeIsHttpsFromATrustedProxy(t *testing.T) {
 func TestTheFrameOptionsFollowTheCSPsFrameAncestors(t *testing.T) {
 	for csp, want := range map[string]string{
 		"default-src 'self'; frame-ancestors 'self'":                  "SAMEORIGIN",
+		"default-src 'self'; frame-ancestors 'SELF'":                  "SAMEORIGIN",
+		"default-src 'self'; FRAME-ANCESTORS 'NONE'":                  "DENY",
+		"default-src 'self'; frame-ancestors;":                        "DENY",
 		"default-src 'self'; FRAME-ANCESTORS   'none'":                "DENY",
 		"default-src 'self'; frame-ancestors https://partner.example": "",
 	} {

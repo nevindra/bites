@@ -1,0 +1,49 @@
+[
+  {
+    "plant": "KeepsLoadedId",
+    "test": {
+      "dir": "specs/session-revoke",
+      "run": "TestASetAfterRevokeOthersBesideARevokeOwnerWritesNothing"
+    },
+    "edits": [
+      {
+        "file": "session/session.go",
+        "find": "\treturn ss.store.DeleteOwner(ctx, owner, keep)\n",
+        "replace": "\tif op == opSet {\n\t\tst.mu.Lock()\n\t\tst.id, keep = \"\", \"\"\n\t\tst.mu.Unlock()\n\t}\n\treturn ss.store.DeleteOwner(ctx, owner, keep)\n"
+      }
+    ]
+  },
+  {
+    "plant": "RenewChecks",
+    "test": {
+      "dir": "specs/session-revoke",
+      "run": "TestASetBesideARevokeOwnerWritesNothing"
+    },
+    "edits": [
+      {
+        "file": "session/session.go",
+        "find": "\tif old != \"\" {\n\t\tvar kept bool\n",
+        "replace": "\tif false {\n\t\tvar kept bool\n"
+      }
+    ]
+  },
+  {
+    "plant": "RefreshAfterHandler",
+    "test": {
+      "dir": "specs/session-revoke",
+      "run": "TestARefreshBesideARevokeOwnerSendsNoCookie"
+    },
+    "edits": [
+      {
+        "file": "session/session.go",
+        "find": "\t\t\t\t\tst.due = plain[sealHead:]\n",
+        "replace": "\t\t\t\t\tst.due = plain[sealHead:]\n\t\t\t\t\tif s.store != nil {\n\t\t\t\t\t\ts.store.Touch(ctx, st.id, now.Add(s.maxAge))\n\t\t\t\t\t}\n"
+      },
+      {
+        "file": "session/session.go",
+        "find": "\t\tif found, err = s.store.Touch(ctx, st.id, expires); err == nil && !found {\n",
+        "replace": "\t\tif found = true; !found {\n"
+      }
+    ]
+  }
+]

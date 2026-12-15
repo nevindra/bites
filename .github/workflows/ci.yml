@@ -145,4 +145,4 @@ jobs:
           go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run
           go run ./cmd/mutate idempotency
           go run ./cmd/mutate broker-lifecycle
-          go run ./cmd/mutate ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch
+          go run ./cmd/mutate ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch session-revoke

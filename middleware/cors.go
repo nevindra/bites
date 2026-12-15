@@ -40,7 +40,10 @@ type CORSOptions struct {
 	AllowOrigin func(origin string) bool
 
 	// Methods are the methods a preflight may ask for; GET, HEAD and POST when empty. Naming a
-	// method here allows the browser to send it; whether the route exists is the router's.
+	// method here allows the browser to send it; whether the route exists is the router's. Write
+	// them in upper case: a browser matches them exactly, so a lower-case letter is refused. The
+	// single entry "*" allows any method and is refused together with Credentials, because a
+	// browser reads "*" literally when credentials are sent.
 	Methods []string
 
 	// Headers are the request headers beyond the safelisted ones that a preflight may ask for
@@ -105,7 +108,8 @@ type CORSOptions struct {
 // It panics (a RegistrationError) when the options cannot work: no origin and no AllowOrigin, an
 // origin that is not a full origin, a "*" that is not the whole leftmost label or has fewer than
 // two labels after it, "*" with other origins, a wildcard subdomain, AllowOrigin or credentials,
-// a method or header that is not a token, a negative or sub-second MaxAge.
+// a method or header that is not a token, a method with a lower-case letter, "*" with other
+// methods or headers, a negative or sub-second MaxAge.
 //
 // A simple request from an allowed origin costs no allocation, listed or matched by a wildcard
 // subdomain: the headers are values already in the request's copy of the head and in strings
@@ -153,11 +157,21 @@ func CORS(o CORSOptions) bites.Middleware {
 	}
 	c.methods = make(map[string]struct{}, len(methods))
 	for i, m := range methods {
-		if m == "*" && o.Credentials {
-			refuse("CORS", `Methods[%d] is "*" with Credentials: a browser reads "*" literally when credentials are sent, so name the methods`, i)
+		if m == "*" {
+			if o.Credentials {
+				refuse("CORS", `Methods[%d] is "*" with Credentials: a browser reads "*" literally when credentials are sent, so name the methods`, i)
+			}
+			if len(methods) > 1 {
+				refuse("CORS", `Methods has "*" together with %d other methods: "*" already allows every method, so list it alone`, len(methods)-1)
+			}
+			c.anyMethod = true
+			continue
 		}
 		if !corehook.IsToken(m) {
 			refuse("CORS", "Methods[%d] %q is not an HTTP method", i, m)
+		}
+		if strings.IndexFunc(m, func(r rune) bool { return 'a' <= r && r <= 'z' }) >= 0 {
+			refuse("CORS", "Methods[%d] %q has lower-case letters, and a browser matches methods exactly: write %q", i, m, strings.ToUpper(m))
 		}
 		c.methods[m] = struct{}{}
 	}
@@ -332,6 +346,7 @@ type cors struct {
 	credentials bool
 
 	methods      map[string]struct{}
+	anyMethod    bool
 	allowMethods string
 	headers      map[string]struct{} // lower-case
 	anyHeader    bool
@@ -442,7 +457,7 @@ func (c *cors) preflight(req bites.Request, origin, method string) bites.Respons
 	if !c.allowed(origin) {
 		return res
 	}
-	if _, ok := c.methods[method]; !ok {
+	if _, ok := c.methods[method]; !ok && !c.anyMethod {
 		return res
 	}
 	if !c.headersAllowed(req.Header("Access-Control-Request-Headers")) {
@@ -481,7 +496,8 @@ func (c *cors) headersAllowed(list string) bool {
 func (c *cors) headerListed(h string) bool {
 	var buf [64]byte
 	if len(h) > len(buf) {
-		return false
+		_, ok := c.headers[strings.ToLower(h)] // rare, and worth its allocation on a preflight
+		return ok
 	}
 	for i := 0; i < len(h); i++ {
 		ch := h[i]

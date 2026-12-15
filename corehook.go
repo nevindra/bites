@@ -67,9 +67,9 @@ func init() {
 			req.run.ex.MarkPrivate()
 		}
 	}
-	corehook.SetLateCookie = func(req Request, name, text string) {
-		if req.live() {
-			req.run.ex.SetLateCookie(name, text, nil)
+	corehook.VaryCookie = func(req Request) {
+		if req.run != nil && req.run.ex != nil {
+			req.run.ex.VaryCookie()
 		}
 	}
 	corehook.SetTrace = func(req Request, encoded string) {

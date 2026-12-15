@@ -21,6 +21,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`ws-upgrade-shutdown`](ws-upgrade-shutdown/README.md) | a socket whose client could read the 101 is in the count of a Shutdown, and every socket that opens is told to go | the goroutines of the handshakes, Shutdown's walk |
 | [`broker-lifecycle`](broker-lifecycle/README.md) | a Broker that ended leaves no subscription waiting and no connection open, no `Fail` runs beside a `Deliver`, and a gap is told before the payloads that follow it | the goroutine of `Run`, a `Close`, the subscribers, the deliveries and gaps of one Broker |
 | [`cache-lock`](cache-lock/README.md) | one instance is inside its lease on a cache lock, a Release never removes and an Extend never extends another holder's lock, an Extend never brings back a lock that ended, a lost lock is reported as `ErrLockLost` | the instances sharing a Store, the ttl, the clock |
+| [`session-revoke`](session-revoke/README.md) | once `RevokeOwner` returned no request that loaded a session before it leaves a row, and a refresh never sends the cookie of an ended session | a request that `Set`s and calls `RevokeOthers`, a request that only slides the session, `RevokeOwner`, the store |
 
 `cron-joblock` is retired (2026-12-03): it modelled `job.Cron` against a shared `JobLock`, which was removed before the first tag. What is left of `Cron` is one job on one instance, held by its tests in `cron_test.go`, and a schedule shared by instances is `pg/jobs` `Kind.Cron`, held by the `pg/jobs` specs ([design](../docs/design/specs.md)).
 
@@ -31,7 +32,7 @@ npm ci                                                   # once: everystate, pin
 go test ./...                                            # folders, configurations, plants, drift
 BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
 BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run   # every planted bug fails its test
-go run ./cmd/mutate concurrency-limiter ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch   # the specs of the core, no Postgres needed
+go run ./cmd/mutate concurrency-limiter ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch session-revoke   # the specs of the core, no Postgres needed
 go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run   # SQLite files in t.TempDir(), no server needed
 BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency   # the middleware, the memory store and both shared stores
 BITES_PG_URL=... BITES_NATS_URL=... go run ./cmd/mutate broker-lifecycle   # pg/notify and natsbroker

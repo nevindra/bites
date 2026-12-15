@@ -49,7 +49,7 @@ func TestAStateChangingRequestFromAListedOriginOrTheSameOriginPasses(t *testing.
 		"same-site from a listed origin":     transfer("Sec-Fetch-Site", "same-site", "Origin", "https://app.example.com"),
 		"a listed Origin and no fetch data":  transfer("Origin", "https://app.example.com"),
 		"no Origin, the token sent back":     transfer("Cookie", "__Host-session=abc; __Host-csrf="+csrfTok, "X-CSRF-Token", csrfTok),
-		"no cookie at all, so no credential": transfer("Cookie", "", "Origin", "https://evil.example"),
+		"no cookie at all, so no credential": transfer("Cookie", "", "Origin", "https://evil.example", "Content-Type", "application/json"),
 	} {
 		if got := send(srv, r); got.Status != 200 {
 			t.Errorf("%s: %d %s", name, got.Status, got.Text())
@@ -268,5 +268,72 @@ func TestCORSOriginsAreNeverTakenFromTheAppsListAndCORSWithNoneIsStillRefused(t 
 	})
 	if !strings.Contains(got, "CORS:") || !strings.Contains(got, "Origins") {
 		t.Errorf("CORS with no origins on an app with a list: %q", got)
+	}
+}
+
+func TestACrossSiteRequestWithNoCookieAndNoContentTypeIsRefusedAsLoginCSRF(t *testing.T) {
+	srv := csrfApp(t, appOnly)
+	for name, r := range map[string]bitetest.Request{
+		"a no-cors fetch":    transfer("Cookie", "", "Sec-Fetch-Site", "cross-site", "Origin", "https://evil.example"),
+		"an unlisted Origin": transfer("Cookie", "", "Origin", "https://evil.example"),
+	} {
+		if got := send(srv, r); got.Status != 403 {
+			t.Errorf("%s: %d %s", name, got.Status, got.Text())
+		}
+	}
+	for name, r := range map[string]bitetest.Request{
+		"a client that says nothing of where it came from": transfer("Cookie", ""),
+		"a listed origin":                    transfer("Cookie", "", "Sec-Fetch-Site", "cross-site", "Origin", "https://app.example.com"),
+		"the same origin":                    transfer("Cookie", "", "Sec-Fetch-Site", "same-origin"),
+		"a JSON content type":                transfer("Cookie", "", "Origin", "https://evil.example", "Content-Type", "application/json"),
+		"an Authorization a form cannot set": transfer("Cookie", "", "Origin", "https://evil.example", "Authorization", "Bearer abc"),
+	} {
+		if got := send(srv, r); got.Status != 200 {
+			t.Errorf("%s: %d %s", name, got.Status, got.Text())
+		}
+	}
+}
+
+func TestAnOriginIsComparedWithTheListedOnesWithoutRegardToTheCaseOfASCIILetters(t *testing.T) {
+	for name, srv := range map[string]*bitetest.Client{
+		"CSRF's own list": csrfApp(t, appOnly),
+		"the app's list": startWith(t, func(app *bites.App) {
+			app.Use(middleware.CSRF(middleware.CSRFOptions{}))
+			app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
+		}, func(o *bites.Options) { o.Origins = []string{"https://app.example.com"} }),
+	} {
+		for what, r := range map[string]bitetest.Request{
+			"no fetch data": transfer("Origin", "HTTPS://App.Example.COM"),
+			"cross-site":    transfer("Sec-Fetch-Site", "cross-site", "Origin", "https://APP.example.com"),
+		} {
+			if got := send(srv, r); got.Status != 200 {
+				t.Errorf("%s, %s: %d %s", name, what, got.Status, got.Text())
+			}
+		}
+		if got := send(srv, transfer("Origin", "HTTPS://EVIL.EXAMPLE")); got.Status != 403 {
+			t.Errorf("%s: an unlisted origin in upper case: %d", name, got.Status)
+		}
+	}
+}
+
+func TestAnEmptyBearerCredentialDoesNotPassARequestThatCarriesCookies(t *testing.T) {
+	srv := csrfApp(t, appOnly)
+	for _, auth := range []string{"Bearer ", "Bearer    ", "Bearer"} {
+		if got := send(srv, transfer("Authorization", auth, "Origin", "https://evil.example")); got.Status != 403 {
+			t.Errorf("%q: %d %s", auth, got.Status, got.Text())
+		}
+	}
+}
+
+func TestTheTokenCookieDoesNotAddASecondCacheControlToOneTheHandlerSet(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Use(middleware.CSRF(appOnly))
+		app.Public().Get("/page", func(context.Context, Empty) (bites.OK[User], error) {
+			return bites.OK[User]{Header: bites.Header{"Cache-Control": {"max-age=60"}}}, nil
+		})
+	})
+	r := send(srv, req("GET", "/page"))
+	if got := r.Header["cache-control"]; len(got) != 1 || got[0] != "max-age=60" || r.Get("set-cookie") == "" {
+		t.Fatalf("cache-control %q, set-cookie %q", got, r.Get("set-cookie"))
 	}
 }

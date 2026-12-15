@@ -481,3 +481,27 @@ func TestAPanicOnARouteBehindALimiterAndIdempotencyCarriesTheCORSHeadersAndGives
 		t.Fatalf("the retry after the panic: %d %v %s", got.Status, got.Header, got.Text())
 	}
 }
+
+func TestACORSWithEveryMethodAllowsAPreflightForAnyMethodAndAnswersAStar(t *testing.T) {
+	srv := start(t, corsApp(middleware.CORSOptions{Origins: []string{"https://app.example.com"}, Methods: []string{"*"}}))
+	for _, m := range []string{"PUT", "DELETE", "PATCH", "PURGE"} {
+		r := srv.Do(from("https://app.example.com", "OPTIONS", "/users/7", "Access-Control-Request-Method", m))
+		if r.Status != 204 || r.Get("access-control-allow-origin") != "https://app.example.com" || r.Get("access-control-allow-methods") != "*" {
+			t.Errorf("%s: %d %v", m, r.Status, r.Header)
+		}
+	}
+}
+
+func TestACORSAllowedHeaderLongerThan64BytesIsAllowed(t *testing.T) {
+	long := "X-" + strings.Repeat("Long-", 20) + "Header"
+	srv := start(t, corsApp(middleware.CORSOptions{Origins: []string{"https://app.example.com"}, Headers: []string{long}}))
+	ask := func(h string) *bitetest.Response {
+		return srv.Do(from("https://app.example.com", "OPTIONS", "/users/7", "Access-Control-Request-Method", "GET", "Access-Control-Request-Headers", h))
+	}
+	if r := ask(strings.ToLower(long)); r.Get("access-control-allow-origin") == "" {
+		t.Fatalf("a listed header of %d bytes was refused: %v", len(long), r.Header)
+	}
+	if r := ask(strings.ToLower(long) + "-not"); r.Get("access-control-allow-origin") != "" {
+		t.Fatalf("an unlisted long header was allowed: %v", r.Header)
+	}
+}

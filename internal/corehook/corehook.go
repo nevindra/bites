@@ -70,9 +70,8 @@ var (
 	Reserve any
 	// MarkPrivate is func(bites.Request): no cache keeps the answer.
 	MarkPrivate any
-	// SetLateCookie is func(bites.Request, name, text string): a Set-Cookie added to the answer
-	// when its status is under 400 and the handler set no cookie of that name.
-	SetLateCookie any
+	// VaryCookie is func(bites.Request): the answer lists Cookie in Vary.
+	VaryCookie any
 	// SetTrace is func(bites.Request, encoded string): replaces the request's encoded trace
 	// context (internal/traceparent), "" removing it.
 	SetTrace any

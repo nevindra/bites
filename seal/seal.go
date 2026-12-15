@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/nevindra/bites"
@@ -262,12 +263,17 @@ func (s *Sealer[T]) Open(ctx context.Context, text string) (T, error) {
 		return zero, sealFail("version %d, which this Sealer does not know", raw[0])
 	}
 	named := false
-	for _, k := range s.keys {
+	for i, k := range s.keys {
 		if subtle.ConstantTimeCompare(raw[1:sealHeadLen], k.id[:]) != 1 {
 			continue
 		}
-		// Two keys may share an id (32 bits): the next one with it is tried before giving up.
-		plain, err := k.aead.Open(raw[sealHeadLen:sealHeadLen], nil, raw[sealHeadLen:], s.aad(raw[:sealHeadLen]))
+		// Two keys may share an id (32 bits): the next one with it is tried before giving up. A
+		// failed Open overwrites its destination, so only the last key with this id opens in place.
+		dst := raw[sealHeadLen:sealHeadLen]
+		if slices.ContainsFunc(s.keys[i+1:], func(o sealKey) bool { return o.id == k.id }) {
+			dst = nil
+		}
+		plain, err := k.aead.Open(dst, nil, raw[sealHeadLen:], s.aad(raw[:sealHeadLen]))
 		if err != nil {
 			named = true
 			continue

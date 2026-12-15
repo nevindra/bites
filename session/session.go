@@ -52,7 +52,7 @@ var (
 	cookieText      = corehook.CookieText.(func(bites.SetCookie) (string, error))
 	headersOf       = corehook.Headers.(func(bites.Request) string)
 	markPrivate     = corehook.MarkPrivate.(func(bites.Request))
-	setLateCookie   = corehook.SetLateCookie.(func(bites.Request, string, string))
+	varyCookie      = corehook.VaryCookie.(func(bites.Request))
 )
 
 // refuse panics with a *bites.RegistrationError for NewSessions given a configuration that cannot
@@ -103,14 +103,14 @@ type SessionOptions struct {
 
 	// RefreshAfter makes a session slide: a request whose session was saved more than RefreshAfter
 	// ago gets its expiry moved by the framework, so a session in use lives MaxAge from its last use
-	// and one left alone still expires. The Provider of Session[T] does it: with a Store by
+	// and one left alone still expires. It is done after the handler returns, and only when the
+	// answer's status is under 400 and the handler did not Set or Clear the session: with a Store by
 	// SessionStore.Touch, which changes the expiry and nothing else and never recreates a session
-	// that ended since the request loaded it, and with no Store by sealing the value again; the new
-	// cookie is added to the answer when the answer's status is under 400 and the handler did not
-	// Set or Clear the session itself, so a Set or Clear of the handler wins. Zero means never: a
+	// that ended meanwhile (no cookie is sent then), and with no Store by sealing the value as the
+	// request loaded it again. A WebSocket's handshake is not refreshed. Zero means never: a
 	// session lives MaxAge from the handler's last Set. It must be under MaxAge; MaxAge/2 saves a
 	// session at most twice a MaxAge. A refresh that fails (the Store's error) is logged at Warn
-	// and the request goes on with the session it loaded.
+	// and the answer goes out without a new cookie.
 	RefreshAfter time.Duration
 
 	// MaxLifetime is the longest a session lives from the Set that made it, however much it slides
@@ -229,14 +229,14 @@ type sessionState[T any] struct {
 	since time.Time // when the session was made by a Set, as its cookie says; zero for a new one
 	found bool      // the request came with a session
 	has   bool      // the session holds a value now (found, or Set since)
+	// due is what the cookie sealed (the JSON of T, or the store id) when the session is due for a
+	// refresh, and nil otherwise. It is kept so a refresh seals the value as the request loaded it,
+	// not one the handler changed in place and never Set.
+	due []byte
 
 	mu   sync.Mutex
 	op   sessionOp
 	done bool // the framework's step after the handler has run
-	// revokedOwn is set when RevokeOthers ran after a Set: it ended every row of the owner, this
-	// request's old id among them, on purpose, so a Set that finds that id gone is not a Set after a
-	// sign-out.
-	revokedOwn bool
 }
 
 // sessionOp is the change a handler asked for.
@@ -590,8 +590,9 @@ func ownerMethod[T any](fn string) (func(T) string, bool) {
 // without SessionOwner, and for an empty owner, which names no one. A browser that still holds
 // the cookie of an ended session is a new session on its next request. A request that
 // loaded the session before this call and slides it (RefreshAfter) after it does not put it back,
-// because Store.Touch creates nothing; one whose handler calls Set does, so the Provider of the
-// User must refuse a disabled User on every request (ADR 0056).
+// because Store.Touch creates nothing, and one whose handler calls Set on it is a 401, because
+// Store.Renew finds it gone. A sign-in that runs beside this call still makes a session, so the
+// Provider of the User must refuse a disabled User on every request (ADR 0056).
 func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error) {
 	if s.owner == nil {
 		return 0, fmt.Errorf("bites: RevokeOwner on the Sessions of %s, which has no SessionOwner method: add func (%[1]s) SessionOwner() string and give a Store", corehook.TypeLabel(reflect.TypeFor[T]()))
@@ -609,7 +610,8 @@ func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error
 	return n, nil
 }
 
-// load is the Provider of Session[T]. It opens the request's session cookie and answers its
+// load is the Provider of Session[T]. The answer of every route that runs it lists Cookie in
+// Vary, whether or not a cookie came. It opens the request's session cookie and answers its
 // value; a request with no cookie, one that does not open with any key (forged, sealed with a
 // key since dropped, cut short) or one past its MaxAge is a new session, IsNew true and Get
 // false, not an error. Requiring a session is the Provider of T, answering 401. A store's error
@@ -619,6 +621,7 @@ func (s *Sessions[T]) load(ctx context.Context, req bites.Request) (Session[T], 
 	st := &box.sessionState
 	st.s = s
 	out := Session[T]{st: st}
+	varyCookie(req)
 	now := appClock(s.a).Now()
 	cookies := headersOf(req)
 	for cookies != "" {
@@ -646,7 +649,7 @@ func (s *Sessions[T]) load(ctx context.Context, req bites.Request) (Session[T], 
 			if found {
 				markPrivate(req) // the answer is made for a session: no cache keeps it
 				if s.slide > 0 && now.Sub(sealedAt(plain)) >= s.slide {
-					s.refresh(ctx, req, st)
+					st.due = plain[sealHead:]
 				}
 				return out, nil
 			}
@@ -670,18 +673,19 @@ func sealedAt(plain []byte) time.Time {
 	return time.Unix(int64(binary.BigEndian.Uint64(plain[1:sealHead])), 0)
 }
 
-// refresh moves the expiry of st's session to a MaxAge from now and asks for the new cookie to be
-// added to the answer of req (SessionOptions.RefreshAfter). With a Store it is Store.Touch, which
-// writes no row, so a session another request ended since this one loaded it is not brought back,
-// and no data another request saved since is overwritten; a session the Store no longer has is
-// logged at Info and gets no cookie. A failure is logged and the request goes on.
-func (s *Sessions[T]) refresh(ctx context.Context, req bites.Request, st *sessionState[T]) {
+// refresh moves the expiry of st's session to a MaxAge from now and returns the Set-Cookie value
+// to add to the answer, "" when there is none (SessionOptions.RefreshAfter). It runs after the
+// handler, and only for a session it did not Set or Clear. With a Store it is Store.Touch, which
+// writes no row, so a session ended since this request loaded it (a Set elsewhere rotated its id,
+// RevokeOwner) is not brought back and gets no cookie, and no data another request saved is
+// overwritten. A failure is logged and the answer goes out as it is. The lock is held.
+func (s *Sessions[T]) refresh(ctx context.Context, st *sessionState[T]) string {
 	log := appLog(s.a)
 	var c bites.SetCookie
 	var err error
 	now := appClock(s.a).Now()
 	if s.store == nil {
-		c, _, _, err = s.save(ctx, now, "", st.val, false, st.since, false)
+		c, err = s.cookieFor(sealPlain(modeCookie, now, st.since, st.due), now)
 	} else {
 		var found bool
 		expires := now.Add(s.maxAge)
@@ -690,21 +694,20 @@ func (s *Sessions[T]) refresh(ctx context.Context, req bites.Request, st *sessio
 		}
 		if found, err = s.store.Touch(ctx, st.id, expires); err == nil && !found {
 			log.Info("bites: a session ended before it could be refreshed, so its cookie is not extended", "cookie", s.name)
-			return
+			return ""
 		}
 		if err == nil {
-			raw, _ := base64.RawURLEncoding.DecodeString(st.id)
-			c, err = s.cookieFor(sealPlain(modeStore, now, st.since, raw), now)
+			c, err = s.cookieFor(sealPlain(modeStore, now, st.since, st.due), now)
 		}
 	}
 	if err == nil {
 		var text string
 		if text, err = cookieText(c); err == nil {
-			setLateCookie(req, s.name, text)
-			return
+			return text
 		}
 	}
 	log.Warn("bites: a session was not refreshed; it keeps the expiry of its last Set", "cookie", s.name, "err", err)
+	return ""
 }
 
 // fill sets st from an opened cookie, and says whether it holds a session.
@@ -737,11 +740,11 @@ func (s *Sessions[T]) fill(ctx context.Context, st *sessionState[T], plain []byt
 	return false, nil
 }
 
-// after is the step that runs once the handler has returned, before its answer is written (the
-// AfterHandler of the Provider of Session[T]): it saves what the handler Set or deleted what it
-// Cleared, and returns the Set-Cookie to add to the answer. It does nothing for a session the
-// handler left alone, which costs a flag read. An error is the Store's, and turns the answer into
-// a 500 that names these sessions.
+// after is the step that runs once the handler has returned with a status under 400, before its
+// answer is written (the AfterHandler of the Provider of Session[T]): it saves what the handler Set
+// or deletes what it Cleared, and returns the Set-Cookie to add to the answer. A session the
+// handler left alone is refreshed when it is due, and otherwise costs two flag reads. An error is
+// the Store's, and turns the answer into a 500 that names these sessions.
 func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, func(bool), error) {
 	st := (*Session[T])(slot).st
 	st.mu.Lock()
@@ -754,11 +757,12 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 		return "", nil, nil
 	}
 	switch st.op {
+	case opNone:
+		if st.due != nil && !contract.CookieLost(ctx) {
+			return s.refresh(ctx, st), nil, nil
+		}
 	case opSet:
-		// The id the request loaded must still hold the session, unless RevokeOthers ended it on
-		// purpose: Store.Renew checks it in the step that saves the new id.
-		check := st.id != "" && !st.revokedOwn
-		c, id, old, err := s.save(ctx, appClock(s.a).Now(), st.id, st.val, true, time.Time{}, check)
+		c, id, err := s.save(ctx, appClock(s.a).Now(), st.id, st.val)
 		if errors.Is(err, errSessionEnded) {
 			return "", nil, s.ended()
 		}
@@ -769,7 +773,7 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 		if err != nil || s.store == nil {
 			return text, nil, err
 		}
-		return text, s.settle(ctx, id, old), nil
+		return text, s.settle(ctx, id, st.id), nil
 	case opClear:
 		if s.store != nil && st.id != "" {
 			if err := s.store.Delete(ctx, st.id); err != nil {
@@ -822,9 +826,12 @@ func (s *Sessions[T]) settle(ctx context.Context, id, old string) func(bool) {
 // SessionOwner method, and so a Store), and a session that is in the store or one the
 // handler has Set: it returns an error for a new session that was not Set (Set it first), for an
 // owner that is empty, and for a session the handler has Cleared, which leaves nothing to keep. It
-// ends the sessions now, and the Set saves its own after the handler returns, so calling it
-// before or after Set has the same effect: every other session of the owner Set names ends, and
-// the one the handler Set is the only one left.
+// ends the sessions now, and the Set saves its own after the handler returns; calling it before
+// or after Set keeps the session the request came with until that save, so a RevokeOwner in between
+// still makes the Set a 401. The owner is that of the value Get answers when it is called. After a
+// Set the count leaves out the session the request came with, which the save then replaces.
+//
+// It also returns an error once the handler has returned: call it inside the handler.
 func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 	st := s.st
 	if st == nil {
@@ -835,18 +842,14 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("bites: RevokeOthers on a Session of %s, which has no SessionOwner method: add func (%[1]s) SessionOwner() string and give a Store", corehook.TypeLabel(reflect.TypeFor[T]()))
 	}
 	st.mu.Lock()
-	op, val, id := st.op, st.val, st.id
+	op, val, keep, done := st.op, st.val, st.id, st.done
 	st.mu.Unlock()
-	keep := id
 	switch {
+	case done:
+		return 0, errors.New("bites: RevokeOthers was called on a Session after its handler returned, when the session is saved already: call it inside the handler, before it returns")
 	case op == opClear:
 		return 0, errors.New("bites: RevokeOthers on a session this request has Cleared, which leaves nothing to keep: call RevokeOthers before Clear, or end every session of the owner with Sessions.RevokeOwner")
-	case op == opSet:
-		keep = "" // the session Set saves is made after the handler returns, under an id no one holds yet
-		st.mu.Lock()
-		st.revokedOwn = true
-		st.mu.Unlock()
-	case id == "":
+	case op != opSet && keep == "":
 		return 0, errors.New("bites: RevokeOthers on a new session, which is not in the store, so it has nothing to keep: Set the session first, or end every session of the owner with Sessions.RevokeOwner")
 	}
 	owner := ss.owner(val)
@@ -863,58 +866,42 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 	return ss.store.DeleteOwner(ctx, owner, keep)
 }
 
-// save seals v into the session's cookie at now, and with a Store keeps it there under id, or
-// under a new id when id is empty or renew is true. It returns the id kept and, when renew made a
-// new one, the old id, which the caller deletes (Sessions.settle). With check, the old id must still
-// hold a live session: Store.Renew saves the new id only then, in one step, and save returns
-// errSessionEnded having written nothing otherwise.
-func (ss *Sessions[T]) save(ctx context.Context, now time.Time, id string, v T, renew bool, since time.Time, check bool) (c bites.SetCookie, newID, old string, err error) {
-	if since.IsZero() {
-		since = now // a Set starts the session's lifetime
-	}
+// save seals v into the session's cookie at now, as a new session's start, and with a Store keeps
+// it there under a new id, which it returns. With old, the id the request came with, the save is
+// Store.Renew: the new id is written only while old still holds a live session, in one step, and
+// otherwise save returns errSessionEnded having written nothing. old is left as it is: the caller
+// deletes it once the answer carries the new cookie (Sessions.settle), so an answer that loses the
+// cookie leaves the browser's old one opening its session.
+func (ss *Sessions[T]) save(ctx context.Context, now time.Time, old string, v T) (c bites.SetCookie, id string, err error) {
 	data, err := jsonv2.Marshal(v)
 	if err != nil {
-		return bites.SetCookie{}, "", "", fmt.Errorf("bites: the session value cannot be encoded: %w", err)
+		return bites.SetCookie{}, "", fmt.Errorf("bites: the session value cannot be encoded: %w", err)
+	}
+	if ss.store == nil {
+		c, err = ss.cookieFor(sealPlain(modeCookie, now, now, data), now)
+		return c, "", err
+	}
+	raw := make([]byte, storeIDLen)
+	rand.Read(raw)
+	id = base64.RawURLEncoding.EncodeToString(raw)
+	owner := ""
+	if ss.owner != nil {
+		owner = ss.owner(v)
 	}
 	expires := now.Add(ss.maxAge)
-	var plain []byte
-	if ss.store == nil {
-		plain = sealPlain(modeCookie, now, since, data)
+	if old != "" {
+		var kept bool
+		if kept, err = ss.store.Renew(ctx, old, id, owner, data, expires); err == nil && !kept {
+			return bites.SetCookie{}, "", errSessionEnded
+		}
 	} else {
-		// The new row is saved here and the old id is returned, not deleted: the caller deletes it
-		// once the answer carries the new cookie (Sessions.settle), so an answer that loses the
-		// cookie leaves the browser's old one opening its session.
-		var old string
-		if id == "" || renew {
-			if renew {
-				old = id
-			}
-			raw := make([]byte, storeIDLen)
-			rand.Read(raw)
-			id = base64.RawURLEncoding.EncodeToString(raw)
-		}
-		raw, _ := base64.RawURLEncoding.DecodeString(id)
-		owner := ""
-		if ss.owner != nil {
-			owner = ss.owner(v)
-		}
-		if check && old != "" {
-			var kept bool
-			if kept, err = ss.store.Renew(ctx, old, id, owner, data, expires); err == nil && !kept {
-				return bites.SetCookie{}, "", "", errSessionEnded
-			}
-		} else {
-			err = ss.store.Save(ctx, id, owner, data, expires)
-		}
-		if err != nil {
-			return bites.SetCookie{}, "", "", err
-		}
-		plain = sealPlain(modeStore, now, since, raw)
-		c, err := ss.cookieFor(plain, now)
-		return c, id, old, err
+		err = ss.store.Save(ctx, id, owner, data, expires)
 	}
-	c, err = ss.cookieFor(plain, now)
-	return c, "", "", err
+	if err != nil {
+		return bites.SetCookie{}, "", err
+	}
+	c, err = ss.cookieFor(sealPlain(modeStore, now, now, raw), now)
+	return c, id, err
 }
 
 // errSessionEnded is save's answer when Store.Renew found the id the request loaded gone.
@@ -1041,6 +1028,6 @@ func (s *Sessions[T]) issue(a *bites.App, v any) (bites.SetCookie, error) {
 		return bites.SetCookie{}, fmt.Errorf("bites: the session value is a %T, and these Sessions keep a %T", v, zero)
 	}
 	ctx := appContext(a)
-	c, _, _, err := s.save(ctx, appClock(a).Now(), "", t, false, time.Time{}, false)
+	c, _, err := s.save(ctx, appClock(a).Now(), "", t)
 	return c, err
 }

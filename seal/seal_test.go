@@ -302,3 +302,15 @@ func TestAHandlerThatReturnsTheOpenErrorAnswers403ForABadValueAnd410ForAnExpired
 		t.Fatalf("expired: %d %s", r.Status, r.Body)
 	}
 }
+
+func TestAValueSealedByTheSecondOfTwoKeysThatShareAKeyIDStillOpens(t *testing.T) {
+	ctx, _ := sealCtx(t)
+	old := seal.NewSealer[string]("collision", sealKey(2))
+	text := mustSeal(t, old, "kept", time.Time{})
+	both := seal.NewSealer[string]("collision", sealKey(1), sealKey(2))
+	seal.CollideKeyIDs(both)
+	got, err := both.Open(ctx, text)
+	if err != nil || got != "kept" {
+		t.Fatalf("Open with two keys that share an id: %q, %v", got, err)
+	}
+}

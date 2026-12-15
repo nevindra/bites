@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -486,7 +487,7 @@ type Login struct {
 func (l Login) SessionOwner() string { return l.UserID }
 
 // loginApp serves POST /login/{user} (Renew under that owner) and GET /me over Sessions[Login].
-func loginApp(t *testing.T, st session.SessionStore) (*bitetest.Client, *session.Sessions[Login]) {
+func loginApp(t *testing.T, st session.SessionStore, extra ...func(*bites.App)) (*bitetest.Client, *session.Sessions[Login]) {
 	t.Helper()
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 
@@ -537,6 +538,9 @@ func loginApp(t *testing.T, st session.SessionStore) (*bitetest.Client, *session
 		}
 		return l.UserID, nil
 	})
+	for _, f := range extra {
+		f(app)
+	}
 	return bitetest.New(t, app), logins
 }
 
@@ -1469,5 +1473,168 @@ func TestAnAnswerMadeForASessionIsPrivateAndNoStoreUnlessTheHandlerSetsItsOwnCac
 	}
 	if got := srv.Fresh().Do(show2("/cached", c)).Get("cache-control"); got != "max-age=60" {
 		t.Fatalf("the handler's own Cache-Control: %q", got)
+	}
+}
+
+func TestARefreshOfASessionThatASetRotatedWhileItsRequestRanSendsNoCookie(t *testing.T) {
+	st := newMemStore()
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv, clk := cartApp(t, session.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour, Store: st},
+		func(app *bites.App, _ *session.Sessions[Cart]) {
+			app.Public().Get("/slow", func(_ context.Context, in struct{ S session.Session[Cart] }) (bites.NoContent, error) {
+				close(entered)
+				<-release
+				return bites.NoContent{}, nil
+			})
+		})
+	c := sessionCookie(t, srv.Fresh().Do(add("tea", "")))
+	clk.Advance(90 * time.Minute)
+	slow := make(chan *bitetest.Response)
+	go func() { slow <- srv.Fresh().Do(show2("/slow", c)) }()
+	<-entered
+	rotated := sessionCookie(t, srv.Fresh().Do(add("milk", c)))
+	close(release)
+	if r := <-slow; r.Status != 204 || r.Get("set-cookie") != "" {
+		t.Fatalf("a refresh of a rotated session: %d, set-cookie %q", r.Status, r.Get("set-cookie"))
+	}
+	if got := srv.Fresh().Do(show(rotated)).Text(); got != `{"new":false,"items":["tea","milk"]}` {
+		t.Fatalf("the session the Set made: %s", got)
+	}
+}
+
+func TestASetOrAClearOnASessionDueForARefreshDoesNotTouchTheStore(t *testing.T) {
+	st := newMemStore()
+	srv, clk := cartApp(t, session.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour, Store: st}, slideRoutes)
+	c := sessionCookie(t, srv.Fresh().Do(add("tea", "")))
+	clk.Advance(90 * time.Minute)
+	n := st.callCount()
+	c = sessionCookie(t, srv.Fresh().Do(add("milk", c)))
+	clk.Advance(90 * time.Minute)
+	srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/logout", Header: map[string][]string{"Cookie": {c}}})
+	for _, call := range st.callsSince(n) {
+		if call == "Touch" {
+			t.Fatalf("a request that changed its session touched it too: %q", st.callsSince(n))
+		}
+	}
+}
+
+func TestARefreshKeepsTheValueAsLoadedAndNotAChangeTheHandlerNeverSet(t *testing.T) {
+	srv, clk := cartApp(t, session.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour},
+		func(app *bites.App, _ *session.Sessions[Cart]) {
+			app.Public().Get("/mutate", func(_ context.Context, in struct{ S session.Session[Cart] }) (bites.NoContent, error) {
+				cart, _ := in.S.Get()
+				cart.Items[0] = "changed in place"
+				return bites.NoContent{}, nil
+			})
+		})
+	c := sessionCookie(t, srv.Fresh().Do(add("tea", "")))
+	clk.Advance(90 * time.Minute)
+	fresh := sessionCookie(t, srv.Fresh().Do(show2("/mutate", c)))
+	if got := srv.Fresh().Do(show(fresh)).Text(); got != `{"new":false,"items":["tea"]}` {
+		t.Fatalf("a refresh saved a value the handler never Set: %s", got)
+	}
+}
+
+func TestASetAfterRevokeOthersIsA401WhenTheOwnerWasRevokedInBetween(t *testing.T) {
+	st := newMemStore()
+	var logins *session.Sessions[Login]
+	srv, made := loginApp(t, st, func(app *bites.App) {
+		app.Public().Post("/revoked-between", func(ctx context.Context, in struct{ S session.Session[Login] }) (bites.NoContent, error) {
+			in.S.Set(Login{UserID: "ana"})
+			if _, err := in.S.RevokeOthers(ctx); err != nil {
+				return bites.NoContent{}, err
+			}
+			_, err := logins.RevokeOwner(ctx, "ana") // an administrator, between the handler's two steps and its save
+			return bites.NoContent{}, err
+		})
+	})
+	logins = made
+	phone := loginAs(t, srv, "ana")
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/revoked-between", Header: map[string][]string{"Cookie": {phone}}})
+	if r.Status != 401 || r.Get("set-cookie") != "" || len(st.ids()) != 0 {
+		t.Fatalf("%d %s set-cookie %q store %q", r.Status, r.Text(), r.Get("set-cookie"), st.ids())
+	}
+}
+
+func TestRevokeOthersAfterASetOfAnotherOwnerEndsTheNewOwnersSessionsAndLeavesTheOldOwnersOthers(t *testing.T) {
+	st := newMemStore()
+	srv, logins := loginApp(t, st)
+	laptop, phone, budi := loginAs(t, srv, "ana"), loginAs(t, srv, "ana"), loginAs(t, srv, "budi")
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/set-then-revoke/budi", Header: map[string][]string{"Cookie": {phone}}})
+	if r.Text() != `"1 <nil>"` || whoAmI(srv, sessionCookie(t, r)) != "budi" {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if whoAmI(srv, budi) != "anonymous" || whoAmI(srv, phone) != "anonymous" || whoAmI(srv, laptop) != "ana" {
+		t.Fatalf("budi %q, the old id %q, ana's laptop %q", whoAmI(srv, budi), whoAmI(srv, phone), whoAmI(srv, laptop))
+	}
+	if n, _ := logins.RevokeOwner(context.Background(), "ana"); n != 1 {
+		t.Fatalf("ana has %d sessions, want her laptop's alone", n)
+	}
+}
+
+func TestASetAndRevokeOthersWithAnAnswerThatFailsLeavesTheBrowsersSessionAsItWas(t *testing.T) {
+	st := newMemStore()
+	srv, _ := loginApp(t, st, func(app *bites.App) {
+		app.Public().Post("/fails", func(ctx context.Context, in struct{ S session.Session[Login] }) (bites.NoContent, error) {
+			in.S.Set(Login{UserID: "ana"})
+			if _, err := in.S.RevokeOthers(ctx); err != nil {
+				return bites.NoContent{}, err
+			}
+			return bites.NoContent{}, bites.Forbidden("no")
+		})
+	})
+	phone := loginAs(t, srv, "ana")
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/fails", Header: map[string][]string{"Cookie": {phone}}})
+	if r.Status != 403 || whoAmI(srv, phone) != "ana" {
+		t.Fatalf("%d, the browser's session reads as %q", r.Status, whoAmI(srv, phone))
+	}
+}
+
+func TestRevokeOthersAfterTheHandlerReturnedIsAnErrorAndEndsNothing(t *testing.T) {
+	st := newMemStore()
+	var kept session.Session[Login]
+	srv, _ := loginApp(t, st, func(app *bites.App) {
+		app.Public().Get("/keep", func(_ context.Context, in struct{ S session.Session[Login] }) (bites.NoContent, error) {
+			kept = in.S
+			return bites.NoContent{}, nil
+		})
+	})
+	laptop, phone := loginAs(t, srv, "ana"), loginAs(t, srv, "ana")
+	srv.Fresh().Do(show2("/keep", phone))
+	srv.WaitEnded()
+	if _, err := kept.RevokeOthers(context.Background()); err == nil || !strings.Contains(err.Error(), "after its handler returned") {
+		t.Fatalf("err %v", err)
+	}
+	if whoAmI(srv, laptop) != "ana" {
+		t.Fatal("a late RevokeOthers ended a session")
+	}
+}
+
+func TestAnAnswerOfARouteThatAsksForASessionVariesOnCookie(t *testing.T) {
+	srv, _ := cartApp(t, session.SessionOptions{Keys: []bites.Key{key(1)}}, slideRoutes, func(app *bites.App, _ *session.Sessions[Cart]) {
+		app.Public().Get("/plain", func(context.Context, struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil })
+		for target, vary := range map[string]string{"/cached": "Accept-Language", "/already": "accept-language, cookie", "/star": "*"} {
+			app.Public().Get(target, func(context.Context, struct{ S session.Session[Cart] }) (bites.OK[string], error) {
+				return bites.OK[string]{Header: bites.Header{"Cache-Control": {"max-age=60"}, "Vary": {vary}}}, nil
+			})
+		}
+	})
+	c := sessionCookie(t, srv.Fresh().Do(add("tea", "")))
+	for name, tc := range map[string]struct {
+		req  bitetest.Request
+		want []string
+	}{
+		"a request with no cookie":   {bitetest.Request{Method: "GET", Target: "/cart"}, []string{"Cookie"}},
+		"a request with its session": {show(c), []string{"Cookie"}},
+		"a Set":                      {add("milk", c), []string{"Cookie"}},
+		"a refused answer":           {show2("/forbidden", c), []string{"Cookie"}},
+		"a handler's own Vary":       {show2("/cached", c), []string{"Accept-Language", "Cookie"}},
+		"a Vary that lists Cookie":   {show2("/already", c), []string{"accept-language, cookie"}},
+		"a Vary of everything":       {show2("/star", c), []string{"*"}},
+		"a route with no session":    {show2("/plain", c), nil},
+	} {
+		if got := srv.Fresh().Do(tc.req).Header["vary"]; !slices.Equal(got, tc.want) {
+			t.Errorf("%s: vary %q, want %q", name, got, tc.want)
+		}
 	}
 }

@@ -53,7 +53,7 @@ The fields of [`CORSOptions`](../reference/middleware.md#middlewarecorsoptions):
 |---|---|---|
 | `Origins` | Allowed origins in full (`scheme://host[:port]`), matched exactly or as a wildcard subdomain (`https://*.example.com`). The single entry `"*"` allows any origin. | none |
 | `AllowOrigin` | Decides, at run time, an origin that `Origins` does not list. | none |
-| `Methods` | Methods a preflight may ask for. | GET, HEAD and POST |
+| `Methods` | Methods a preflight may ask for, in upper case. The single entry `"*"` allows any, without `Credentials`. | GET, HEAD and POST |
 | `Headers` | Request headers beyond the safelisted ones that a preflight may ask for. A JSON API names `Content-Type`, and a token needs `Authorization`. | none |
 | `ExposeHeaders` | Response headers a script may read. | none |
 | `Credentials` | Allows cookies and authorization headers on cross-origin requests. | off |

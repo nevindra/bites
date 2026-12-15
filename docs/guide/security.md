@@ -723,7 +723,7 @@ func revoke(ctx context.Context, logins *session.Sessions[Login], userID int64) 
 
 `NewSessions` refuses a type that states an owner with no store, since a cookie sealed with no store cannot be revoked. Every `SessionStore` keeps owners, so the revocation never silently reaches nothing.
 
-Disable the user in your own database first, and make the `User` Provider refuse a disabled user on every request. A request that was already running can save its session back after the revocation, and the Provider is what refuses it.
+Disable the user in your own database first, and make the `User` Provider refuse a disabled user on every request. A sign-in that runs beside the revocation can still make a session, and the Provider is what refuses it.
 
 A user's open WebSockets are closed by the same call when the sessions are given the `SocketOwners` as `SessionOptions.Sockets` ([WebSockets](./websockets.md#closing-every-socket-of-one-user)).
 
@@ -736,7 +736,11 @@ func signOutElsewhere(ctx context.Context, login session.Session[Login]) (int, e
 }
 ```
 
-Do not end all and save again: between the two the browser's id is gone and its next request is a 401. Calling it before or after a `Set` in the same handler is the same. The sessions of the owner the `Set` names end, and the session the `Set` makes is the only one left.
+Do not end all and save again: between the two the browser's id is gone and its next request is a 401.
+
+- Call it inside the handler, before or after a `Set`. A later call is an error.
+- After a `Set`, the sessions of the owner the `Set` names end, and the session it makes is the only one left.
+- A `RevokeOwner` that runs before the handler returns still makes that `Set` a **401**.
 
 ### Session stores
 
@@ -792,7 +796,7 @@ An empty `keep` ends every session of the owner, this one too, and a `Set` after
 
 A session lives `MaxAge` from its last `Set`, so one that is only read ends `MaxAge` after login however busy the user is.
 
-Set `RefreshAfter`, and the framework moves the expiry of a session when a request opens one that was saved longer ago than that. `MaxAge/2` is the usual value:
+Set `RefreshAfter`, and the framework moves the expiry of a session saved longer ago than that, after the handler returns. `MaxAge/2` is the usual value:
 
 ```go
 session.NewSessions[Cart](app, session.SessionOptions{
@@ -803,7 +807,9 @@ session.NewSessions[Cart](app, session.SessionOptions{
 ```
 
 - The new cookie is added to the answer only when its status is under 400 and the handler did not `Set` or `Clear` the session. So a `Set` or `Clear` of yours wins, and a logout stays a logout.
-- With a store, the row keeps its id and gets the new expiry through `SessionStore.Touch`, which creates nothing. A session that was revoked while the request was in flight (`RevokeOwner`, "sign out everywhere") stays revoked and gets no new cookie.
+- With a store, the row keeps its id and gets the new expiry through `SessionStore.Touch`, which creates nothing. A session that was revoked or replaced while the request was in flight stays gone and gets no new cookie.
+- Two answers can still cross on the network. A refreshed cookie that arrives after a later `Set` or `Clear` replaces it, and with a store that signs the browser out.
+- A WebSocket handshake is not refreshed.
 - To hang a row off the browser's session (a push subscription that ends with the cookie session), key it on a hash of `Session.StoreID()`.
 - A refresh that fails is logged at Warn and the request goes on.
 - `NewSessions` refuses a value that is negative or not under `MaxAge`. Zero (the default) never refreshes.
@@ -826,6 +832,8 @@ session.NewSessions[Cart](app, session.SessionOptions{
 - `NewSessions` refuses a value under `MaxAge`, and one without `RefreshAfter`.
 
 An answer that carries a session cookie, or was made for an open session, is sent `Cache-Control: private, no-store`, unless your handler set a `Cache-Control`.
+
+Every answer of a route that asks for the session is sent `Vary: Cookie`, signed in or not.
 
 An app has one `NewSessions`. An answer carries one session cookie, so a second call is refused at its line, naming the first. Keep what both need in one session type.
 
@@ -860,7 +868,7 @@ What `CSRF` lets through and refuses:
 
 - `GET`, `HEAD`, `OPTIONS` and `TRACE` pass. Keep them free of state changes.
 - A request with no cookie and no Basic credentials passes. A Bearer-token client behind the same app is untouched.
-- **The exception is a sign-in form posted from another site.** A form's body (urlencoded, multipart or `text/plain`) with no `Authorization`, from an origin the browser says is not listed, is a 403 even with no cookie. A page elsewhere could sign the browser in to the attacker's account (login CSRF). Put `CSRF` on the sign-in route too. Nothing more is needed.
+- **The exception is a sign-in form posted from another site.** A form's body (urlencoded, multipart or `text/plain`), or no `Content-Type`, with no `Authorization`, from an origin the browser says is not listed, is a 403 even with no cookie. A page elsewhere could sign the browser in to the attacker's account (login CSRF). Put `CSRF` on the sign-in route too. Nothing more is needed.
 - A browser says where a request came from in `Sec-Fetch-Site` and `Origin`, which no page can forge. Same-origin passes, a listed origin passes, any other site is a 403.
 - A client that sends neither header (an old browser, a script with a cookie jar) must send the `__Host-csrf` cookie's value back in `X-CSRF-Token`. The middleware gives the cookie on the first safe request. The cookie is readable by your page's script for that purpose:
 

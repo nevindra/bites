@@ -22,8 +22,9 @@ const DefaultPermissionsPolicy = "geolocation=(), camera=(), microphone=()"
 // SecurityHeadersOptions configures SecurityHeaders (ADR 0053). The zero value is the safe one.
 type SecurityHeadersOptions struct {
 	// CSP is the Content-Security-Policy; DefaultCSP when empty. It must have a frame-ancestors
-	// directive, which also decides X-Frame-Options: 'none' sends DENY, 'self' sends SAMEORIGIN,
-	// and a list of origins sends none, since X-Frame-Options cannot name them.
+	// directive, which also decides X-Frame-Options: 'none' (or an empty list) sends DENY, 'self'
+	// sends SAMEORIGIN, in any letter case, and a list of origins sends none, since
+	// X-Frame-Options cannot name them.
 	CSP string
 
 	// ReferrerPolicy is the Referrer-Policy; "no-referrer" when empty. It must be one of the
@@ -127,8 +128,8 @@ func SecurityHeaders(opts ...SecurityHeadersOptions) bites.Middleware {
 		refuse("SecurityHeaders", "CSP %q has no frame-ancestors directive, so any site could frame these answers: add frame-ancestors 'none', 'self', or the origins that may frame them", csp)
 	}
 	frame := ""
-	switch ancestors {
-	case "'none'":
+	switch strings.ToLower(ancestors) {
+	case "'none'", "": // an empty source list allows no one, as 'none' does (CSP)
 		frame = "DENY"
 	case "'self'":
 		frame = "SAMEORIGIN"

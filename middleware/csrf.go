@@ -18,9 +18,9 @@ import (
 type CSRFOptions struct {
 	// Origins are the full origins whose pages may send a state-changing request
 	// ("https://app.example.com"), the app's own included: the origin of the pages that hold its
-	// forms and scripts. They are matched exactly, as CORS matches them; there is no pattern and no
-	// "*". They are compared with Origin, never with Host, which a proxy may have rewritten
-	// (ADR 0025).
+	// forms and scripts. They are matched whole, without regard to the case of ASCII letters; there
+	// is no pattern and no "*". They are compared with Origin, never with Host, which a proxy may
+	// have rewritten (ADR 0025).
 	//
 	// Empty means the app's list: the origins given to Options.Origins, the same list its
 	// WebSocket routes take, so a page that holds forms and sockets is named once (ADR 0057).
@@ -47,13 +47,15 @@ type CSRFOptions struct {
 //
 //   - GET, HEAD, OPTIONS and TRACE pass: they must not change state. One that arrives without
 //     the token cookie gets it on its answer, a random 32 bytes readable by the page's scripts.
-//   - A request with an Authorization: Bearer header passes, cookies or not: no browser adds one on
-//     its own, so a script or a CLI whose cookie jar kept the token cookie is not refused for it.
+//   - A request with an Authorization: Bearer header that carries a token passes, cookies or not:
+//     no browser adds one on its own, so a script or a CLI whose cookie jar kept the token cookie
+//     is not refused for it.
 //   - A request with no Cookie header and no Basic credentials passes: it carries no ambient
 //     credential a browser would add on its own, so a token-authenticated API (Bearer, API key)
 //     behind the same middleware is untouched. The exception is a form's body (urlencoded,
-//     multipart or text/plain) with no Authorization header, which a form cannot set, that the
-//     browser says came from an origin not listed: it is
+//     multipart or text/plain), or no Content-Type at all (a no-cors fetch or a beacon with no
+//     body), with no Authorization header, which a form cannot set, that the browser says came
+//     from an origin not listed: it is
 //     refused, since a page elsewhere could post the attacker's credentials to a sign-in form and
 //     leave the browser signed in to the attacker's account (login CSRF). A client TLS certificate is ambient too and is not
 //     seen here: a route authenticated by one is out of this middleware's reach.
@@ -158,7 +160,7 @@ func (c *csrf) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 		res := next.Call(ctx)
 		if token == "" {
 			res.AddHeader("Set-Cookie", c.cookie+"="+newCSRFToken()+c.attrs)
-			if _, ok := res.Header("Cache-Control"); !ok {
+			if !carries(&res, "Cache-Control") {
 				res.AddHeader("Cache-Control", "private, no-store") // a cache must not hand one browser's token to another
 			}
 		}
@@ -172,11 +174,11 @@ func (c *csrf) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 	}
 	if !hasCookies && !basicCredentials(req) {
 		// No ambient credential, but a form a page elsewhere made the browser send can still sign
-		// it in to the attacker's account (login CSRF): a form's body, from an origin the browser
-		// says is not listed, is refused. A JSON client, and one that sends an Authorization a
-		// form cannot set (a Bearer token), are untouched.
-		if formBody(req.Header("Content-Type")) && req.Header("Authorization") == "" && c.foreign(req) {
-			return bites.Response{}, bites.Forbidden("a form from a site this app does not list in its CSRF origins, sent with no cookie: a page elsewhere may be signing this browser in to another account (login CSRF)")
+		// it in to the attacker's account (login CSRF): a form's body, or no Content-Type, from an
+		// origin the browser says is not listed, is refused. A JSON client, and one that sends an
+		// Authorization a form cannot set (a Bearer token), are untouched.
+		if ct := req.Header("Content-Type"); (ct == "" || formBody(ct)) && req.Header("Authorization") == "" && c.foreign(req) {
+			return bites.Response{}, bites.Forbidden("a form, or a request with no Content-Type, from a site this app does not list in its CSRF origins, sent with no cookie: a page elsewhere may be signing this browser in to another account (login CSRF)")
 		}
 		return next.Call(ctx), nil
 	}
@@ -228,11 +230,11 @@ func (c *csrf) foreign(req bites.Request) bool {
 	return !c.listed(req, origin)
 }
 
-// bearerCredentials reports whether the request carries an Authorization: Bearer header, which
-// no browser sends on its own.
+// bearerCredentials reports whether the request carries an Authorization: Bearer header with a
+// token, which no browser sends on its own.
 func bearerCredentials(req bites.Request) bool {
-	_, ok := cutScheme(req.Header("Authorization"), "Bearer")
-	return ok
+	token, ok := cutScheme(req.Header("Authorization"), "Bearer")
+	return ok && strings.TrimSpace(token) != ""
 }
 
 // basicCredentials reports whether the request carries Basic credentials, which a browser caches
@@ -243,11 +245,30 @@ func basicCredentials(req bites.Request) bool {
 }
 
 func (c *csrf) listed(req bites.Request, origin string) bool {
+	// Both lists are kept in lower case. The usual Origin is too, and then costs nothing to fold.
+	for i := 0; i < len(origin); i++ {
+		if 'A' <= origin[i] && origin[i] <= 'Z' {
+			origin = lowerASCII(origin)
+			break
+		}
+	}
 	if c.app {
 		return slices.Contains(appOrigins(req), origin)
 	}
 	_, ok := c.origins[origin]
 	return ok
+}
+
+// lowerASCII is s with its ASCII letters in lower case and every other byte as it is, so no
+// letter of another alphabet folds into a listed origin.
+func lowerASCII(s string) string {
+	b := []byte(s)
+	for i, ch := range b {
+		if 'A' <= ch && ch <= 'Z' {
+			b[i] = ch + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 // token is the value of the token cookie, "" when there is none or it is not a token this
