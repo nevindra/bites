@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="-33 -26 148 148" role="img" aria-label="bites">
+  <rect x="-33" y="-26" width="148" height="148" fill="#000"/>
+  <g transform="matrix(1 0 -0.21256 1 10.203 0)">
+  <path fill-rule="evenodd" fill="#fff" d="M30 0H57V34H96V96H30ZM50.00 65a14 14 0 1 0 28 0a14 14 0 1 0 -28 0Z"/>
+  <path fill="#00ADD8" d="M4 57H23V71H4Z"/>
+  <path fill="#00ADD8" d="M-10 82H23V96H-10Z"/>
+  </g>
+</svg>
