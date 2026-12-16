@@ -148,7 +148,7 @@ func Returns[T any]() RouteOption {
 // a mounted net/http handler, the documentation page itself, an internal or debugging route. The
 // route is served as any other; it is not in paths, its types are not in components, and the
 // check that the document can hold its path is not made. A Summary or Description on the same
-// route is refused, since the document would drop it; a Tag, usually a group's, is ignored.
+// route is refused, since the document would drop it; a Tag on it is ignored.
 func Undocumented() RouteOption { return func(c *routeConfig) { c.undocumented = true } }
 
 // ErrorStatuses states the error statuses a handler on this route may return, so the API document lists them beside its own (ADR 0069): ErrorStatuses(404, 409)
@@ -197,7 +197,7 @@ func ErrorStatuses(statuses ...int) RouteOption {
 // refused for 400, 401 and 429, which the framework answers in a shape of its own, for a status the
 // framework already answers on the route (for example 413 on a route with a body), for a T that
 // is not a struct, cannot be written as JSON or is not written as an object with members of its own
-// (a time.Time, an Opt, a union), for 503 on a route with a limit.Concurrency, for a status named twice on a route and its groups,
+// (a time.Time, an Opt, a union), for 503 on a route with a limit.Concurrency, for a status named twice on a route,
 // and on an Undocumented or static route. It states and does not check: an error returned with
 // other members is still sent, and logged as one the document does not describe.
 func ErrorStatus[T any](status int) RouteOption {

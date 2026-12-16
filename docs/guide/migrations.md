@@ -19,7 +19,7 @@ var files embed.FS
 var migrations = migrate.FS("app", files, "migrations")
 ```
 
-Files are named `0001_create_users.sql`, `0002_add_email.sql`. Numbers start at 1 with none missing. The words after the number are lowercase letters, digits and underscores.
+Files are named `0001_create_users.sql`, `0002_add_email.sql`. Numbers start at 1 with none missing, so the runner never skips an out-of-order file merged from another branch; renumber unapplied branch files to the next number before merging. The words after the number are lowercase letters, digits and underscores.
 
 These panic at start, naming the line of the call and the file:
 

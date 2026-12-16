@@ -50,7 +50,7 @@ The pool has **10** connections. Set `MaxConns` to the share of Postgres's `max_
 - the URL is not a Postgres connection string;
 - a declared statement does not fit the schema. One error lists each, with its line.
 
-`/readyz` is 503 until that check has passed. Two mistakes panic at `pg.Open`, naming its line: a negative `MaxConns` and a nil Observer in `Options.Observers`.
+`/readyz` is 503 until that check has passed. Once it passes, `Ready` reads an in-memory flag with no I/O until `Close`, so a brief database failover does not turn `/readyz` to 503. Two mistakes panic at `pg.Open`, naming its line: a negative `MaxConns` and a nil Observer in `Options.Observers`.
 
 ### Behind a connection pooler
 
