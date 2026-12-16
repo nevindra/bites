@@ -1050,7 +1050,7 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 	}
 	if steps := rt.in.provs; steps != nil {
 		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: noescapeP(unsafe.Pointer(&in)), steps: steps, tail: rt, key: key}
-		steps[0].node.run(noescape(&f), 0)
+		noescape(&f).runFrom(0)
 		return
 	}
 	st := getState()

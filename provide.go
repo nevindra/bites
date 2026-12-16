@@ -3,6 +3,7 @@ package bites
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -431,7 +432,10 @@ type provStep struct {
 	deps   []depCopy
 	into   []intoField
 	alts   []provStep // the alternatives of an AnyOf policy, each with its own dependencies
+	need   []int      // lazy provider step indices needed by this alternative (or post-policy Opt Input), in topological order
 	soft   bool       // no hard consumer needs this Provider: its failure is recorded, not answered
+	lazy   bool       // only AnyOf alternatives (and possibly Opt Input fields) need this Provider: evaluate on demand
+	label  string     // policy label for flat dispatch, empty for Providers
 	after  contract.AfterHandler
 	owner  string
 	cred   *credSpec // the first credential the step reads, whose challenge a 401 it answers gets
@@ -567,6 +571,69 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 			}
 		}
 	}
+	// Providers reached by any non-AnyOf policy run eagerly before policies; Providers reached
+	// only by AnyOf alternatives (and not hard) run lazily when their alternative is tried.
+	eagerPol := map[*providerDef]bool{}
+	var markEagerPol func(def *providerDef)
+	markEagerPol = func(def *providerDef) {
+		if eagerPol[def] {
+			return
+		}
+		eagerPol[def] = true
+		for _, d := range def.deps {
+			if p := c.providerOf(d.t); p != nil && !d.req && d.cred == nil {
+				markEagerPol(p)
+			}
+		}
+	}
+	for _, p := range pols {
+		if p.def.alts != nil {
+			continue
+		}
+		for _, d := range p.def.deps {
+			if pr := c.providerOf(d.t); pr != nil && !d.req && d.cred == nil {
+				markEagerPol(pr)
+			}
+		}
+	}
+	// Refuse an AnyOf whose alternatives read the same required credential through their Providers.
+	for _, p := range pols {
+		if p.def.alts == nil {
+			continue
+		}
+		seenCred := map[string]int{}
+		for i, leaf := range p.def.alts {
+			places := map[string]bool{}
+			if leaf.cred != nil {
+				places[leaf.cred.place()] = true
+			}
+			var collectCreds func(deps []depField, seen map[reflect.Type]bool)
+			collectCreds = func(deps []depField, seen map[reflect.Type]bool) {
+				for _, d := range deps {
+					if d.cred != nil {
+						if !d.opt {
+							places[d.cred.credential().place()] = true
+						}
+						continue
+					}
+					if d.req || d.t == nil || seen[d.t] {
+						continue
+					}
+					seen[d.t] = true
+					if pr := c.providerOf(d.t); pr != nil {
+						collectCreds(pr.deps, seen)
+					}
+				}
+			}
+			collectCreds(leaf.deps, map[reflect.Type]bool{})
+			for place := range places {
+				if prev, dup := seenCred[place]; dup {
+					return nil, refusalf("%s: policy %d reads %s, as policy %d does, so it would never run: keep one of the two", p.def.verb(), i+1, place, prev+1)
+				}
+				seenCred[place] = i
+			}
+		}
+	}
 	c.provDefs = order
 	switch n := len(order) + len(pols); {
 	case n > maxProviders && len(pols) == 0:
@@ -601,7 +668,8 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 	}
 	steps := make([]provStep, len(order)+len(pols))
 	for k, def := range order {
-		st := provStep{node: def.node, soft: !hard[def]}
+		isLazy := k < polAt && !hard[def] && !eagerPol[def]
+		st := provStep{node: def.node, soft: !hard[def], lazy: isLazy}
 		if err := c.depSections(def.verb(), "Provider", def.dt, def.text, &st); err != nil {
 			return nil, err
 		}
@@ -616,8 +684,29 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 		}
 		steps[stepOf(k)] = st
 	}
+	lazyDepsOf := func(deps []depField) []int {
+		var need []int
+		seen := map[int]bool{}
+		var walk func(ds []depField)
+		walk = func(ds []depField) {
+			for _, d := range ds {
+				if d.req || d.cred != nil {
+					continue
+				}
+				idx := stepOf(slot[d.t])
+				if seen[idx] || !steps[idx].lazy {
+					continue
+				}
+				seen[idx] = true
+				walk(c.providerOf(d.t).deps)
+				need = append(need, idx)
+			}
+		}
+		walk(deps)
+		return need
+	}
 	for j, p := range pols {
-		st := provStep{node: p.def.node}
+		st := provStep{node: p.def.node, label: p.def.label}
 		if p.def.alts == nil {
 			if err := c.depSections(p.def.verb(), "policy", p.def.dt, p.def.text, &st); err != nil {
 				return nil, err
@@ -630,7 +719,7 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 			}
 		} else {
 			for _, leaf := range p.def.alts {
-				alt := provStep{}
+				alt := provStep{need: lazyDepsOf(leaf.deps)}
 				if err := c.depSections(leaf.verb(), "policy", leaf.dt, leaf.text, &alt); err != nil {
 					return nil, err
 				}
@@ -654,6 +743,9 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 		}
 		k := stepOf(slot[t])
 		steps[k].into = append(steps[k].into, in)
+		if steps[k].lazy && len(steps[k].need) == 0 {
+			steps[k].need = append(lazyDepsOf(def.deps), k)
+		}
 	}
 	c.addAuthDoc(fields, order, slot)
 	return steps, nil
@@ -745,6 +837,7 @@ type provFrame struct {
 	key   []byte // a WebSocket route's Sec-WebSocket-Key, for the upgrade after the Providers
 	steps []provStep
 	tail  provTail
+	done  uint64 // bitmask of provider steps already evaluated
 	slots [maxProviders]unsafe.Pointer
 	fail  [maxProviders]error // why a soft step failed, for its consumers
 	guard *guardOutcome       // a Guard's check (ADR 0121): ex is nil, and a refusal is kept here, not answered
@@ -824,13 +917,83 @@ func (f *provFrame) answer(err error, policy string) {
 	f.a.answerError(f.ex, err)
 }
 
-// next runs the step after k, or the rest of the route.
-func (f *provFrame) next(k int) {
-	if k+1 < len(f.steps) {
-		f.steps[k+1].node.run(f, k+1)
-	} else {
-		f.tail.afterProviders(f)
+// lazyCont drives on-demand evaluation of lazy Providers for one AnyOf alternative (or for a
+// post-policy Opt Input field) without allocating closures: it lives on the caller's stack.
+type lazyCont struct {
+	need []int
+	idx  int
+	leaf *policyDef // nil when materializing a post-policy Opt Input field
+	alt  *provStep
+	next int // step index to resume if the alternative succeeds
+	err  error
+	won  bool
+}
+
+// evalLazy evaluates the remaining lazy Providers in lc.need, holding each succeeded value on
+// its Provider's stack frame while checking lc.leaf and continuing to lc.next on success.
+func (f *provFrame) evalLazy(lc *lazyCont) {
+	for lc.idx < len(lc.need) {
+		s := lc.need[lc.idx]
+		lc.idx++
+		if f.done&(1<<s) != 0 {
+			continue
+		}
+		f.steps[s].node.(lazyProvider).evalLazy(f, s, lc)
+		return
 	}
+	if lc.leaf == nil {
+		lc.won = true
+		f.runFrom(lc.next)
+		return
+	}
+	err := lc.leaf.run.check(f, lc.alt)
+	if err == nil {
+		lc.won = true
+		f.runFrom(lc.next)
+		return
+	}
+	lc.err = err
+}
+
+// runFrom runs the route's steps from k iteratively for value-less policies, recursing only when
+// a Provider or a winning AnyOf alternative must hold a typed value on its stack frame.
+func (f *provFrame) runFrom(k int) {
+	for ; k < len(f.steps); k++ {
+		st := &f.steps[k]
+		if st.lazy {
+			continue
+		}
+		if r, ok := st.node.(policyRunner); ok {
+			if err := r.check(f, st); err != nil {
+				if err != errAnswered {
+					f.req.AddLogAttrs(slog.String("policy", st.label))
+					f.answer(err, st.label)
+				}
+				return
+			}
+			continue
+		}
+		st.node.run(f, k)
+		return
+	}
+	// Materialize any lazy Provider that an Opt Input field also consumes if no AnyOf evaluated it.
+	for i := range f.steps {
+		if f.steps[i].lazy && len(f.steps[i].into) > 0 && f.done&(1<<i) == 0 {
+			lc := lazyCont{need: f.steps[i].need, next: len(f.steps)}
+			f.evalLazy(noescape(&lc))
+			return
+		}
+	}
+	if f.in != nil {
+		for i := range f.steps {
+			if slot := f.slots[i]; slot != nil {
+				for _, in := range f.steps[i].into {
+					in.set(unsafe.Add(f.in, in.off), slot)
+				}
+			}
+		}
+	}
+	f.tail.afterProviders(f)
 }
 
 // provTail is the rest of the route after its Providers: decode the Input, call the handler.
@@ -838,6 +1001,11 @@ type provTail interface{ afterProviders(f *provFrame) }
 
 // provNode runs step k of f, then everything after it.
 type provNode interface{ run(f *provFrame, k int) }
+
+// lazyProvider is implemented by *provider[T, D] to evaluate a lazy step on demand.
+type lazyProvider interface {
+	evalLazy(f *provFrame, k int, lc *lazyCont)
+}
 
 type provider[T, D any] struct {
 	fn func(context.Context, D) (T, error)
@@ -860,6 +1028,7 @@ func (p *provider[T, D]) run(f *provFrame, k int) {
 			err = st.cred.invalidated(f.a, err)
 		}
 	}
+	f.done |= 1 << k
 	if err != nil {
 		// A step nothing hard needs keeps its failure for its consumers, unless an Input field
 		// Opt of it is there to read it and the error says more than "absent".
@@ -868,20 +1037,56 @@ func (p *provider[T, D]) run(f *provFrame, k int) {
 			return
 		}
 		f.fail[k] = err
-		f.next(k)
+		f.runFrom(k + 1)
 		f.fail[k] = nil
 		return
 	}
 	slot := noescapeP(unsafe.Pointer(&v))
 	f.slots[k] = slot
-	for _, in := range st.into {
-		in.set(unsafe.Add(f.in, in.off), slot)
-	}
-	f.next(k)
+	f.runFrom(k + 1)
 	if st.after != nil {
 		f.runAfter(st, slot)
 	}
 	f.slots[k] = nil
+}
+
+func (p *provider[T, D]) evalLazy(f *provFrame, k int, lc *lazyCont) {
+	st := &f.steps[k]
+	var d D
+	dp := noescapeP(unsafe.Pointer(&d))
+	if (st.path != nil || st.header != nil || st.cookie != nil || st.query != nil) && !decodeProviderSections(f, st, dp) {
+		lc.err = errAnswered
+		return
+	}
+	var v T
+	err := f.fillDeps(st, dp)
+	if err == nil {
+		v, err = p.fn(f.ctx, *(*D)(dp))
+		if err != nil && st.cred != nil {
+			err = st.cred.invalidated(f.a, err)
+		}
+	}
+	f.done |= 1 << k
+	if err != nil {
+		if lc.leaf == nil && !errors.Is(err, ErrNoCredential) {
+			f.answer(err, "")
+			lc.err = errAnswered
+			return
+		}
+		f.fail[k] = err
+		f.evalLazy(lc)
+		return
+	}
+	slot := noescapeP(unsafe.Pointer(&v))
+	f.slots[k] = slot
+	f.evalLazy(lc)
+	if lc.won && st.after != nil {
+		f.runAfter(st, slot)
+	}
+	f.slots[k] = nil
+	if !lc.won {
+		f.done &^= 1 << k
+	}
 }
 
 // runAfter runs the After of a Provider whose value the handler may have changed (a session that

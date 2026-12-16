@@ -260,7 +260,7 @@ func runPolicy(f *provFrame, k int, r policyRunner, label string) {
 		}
 		return
 	}
-	f.next(k)
+	f.runFrom(k + 1)
 }
 
 // requestPolicy is a policy the framework makes that reads the request view only: APIKey,
@@ -499,10 +499,21 @@ func (n *anyOfNode) run(f *provFrame, k int) {
 	var first error
 	var challenges []string
 	for i, leaf := range n.def.alts {
-		err := leaf.run.check(f, &st.alts[i])
-		if err == nil {
-			f.next(k)
-			return
+		alt := &st.alts[i]
+		var err error
+		if len(alt.need) == 0 {
+			err = leaf.run.check(f, alt)
+			if err == nil {
+				f.runFrom(k + 1)
+				return
+			}
+		} else {
+			lc := lazyCont{need: alt.need, leaf: leaf, alt: alt, next: k + 1}
+			f.evalLazy(noescape(&lc))
+			if lc.won {
+				return
+			}
+			err = lc.err
 		}
 		if err == errAnswered {
 			return
@@ -572,7 +583,7 @@ func (a *App) guard(rt *route, cfg *routeConfig, label string, browserOpened boo
 	tail := &guardTail{serve: rt.serve}
 	rt.serve = func(a *App, ex *engine.Exchange, ps *router.Params, ctx context.Context, req *Request) {
 		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, steps: steps, tail: tail}
-		steps[0].node.run(noescape(&f), 0)
+		noescape(&f).runFrom(0)
 	}
 	rt.chain = true
 	return nil

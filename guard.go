@@ -254,7 +254,7 @@ func (g Guard) Check(ctx context.Context, r GuardRequest) error {
 		}()
 		steps := *sp
 		f := provFrame{a: a, ctx: ctx, req: &req, steps: steps, tail: guardAllow{}, guard: &out}
-		steps[0].node.run(&f, 0)
+		f.runFrom(0)
 	}()
 	if out.allowed && out.err == nil {
 		return nil

@@ -364,3 +364,92 @@ func TestSignedURLRefusesProviderQueryNamedExpiresOrSig(t *testing.T) {
 		t.Fatalf("expected SignedURL + Provider query conflict, got %v", err)
 	}
 }
+
+func TestAnyOfEvaluatesLaterAlternativesLazilyWithoutRunningTheirProvidersOrHeaderDecoders(t *testing.T) {
+	var alt2Calls atomic.Int64
+	type alt2User struct{ ID string }
+	app := newQuietApp()
+	app.Provide(func(_ context.Context, d struct {
+		Key   bites.APIKeyCredential `header:"X-Alt2-Key"`
+		Count int                    `header:"X-Alt2-Count"`
+	}) (alt2User, error) {
+		alt2Calls.Add(1)
+		if d.Key == "k2" {
+			return alt2User{ID: "alt2"}, nil
+		}
+		return alt2User{}, bites.Unauthorized("bad alt2")
+	})
+	app.Require(bites.AnyOf(
+		bites.BearerToken(bites.NewSecret("tok1")),
+		bites.Authenticated[alt2User](),
+	)).Get("/lazy", polPlain)
+	srv := bitetest.New(t, app)
+	// Alternative 1 matches: Alternative 2's Provider and its X-Alt2-Count int header decoder
+	// must never run (even though X-Alt2-Count is missing/invalid).
+	r := srv.Do(bitetest.Request{
+		Method: "GET",
+		Target: "/lazy",
+		Header: map[string][]string{"Authorization": {"Bearer tok1"}, "X-Alt2-Count": {"not-an-int"}},
+	})
+	if r.Status != 200 {
+		t.Fatalf("alt1 should succeed without decoding alt2 headers: %d %s", r.Status, r.Text())
+	}
+	if n := alt2Calls.Load(); n != 0 {
+		t.Fatalf("alt2 Provider ran %d times when alt1 already succeeded", n)
+	}
+	// When Alternative 1's credential is absent, Alternative 2 runs normally.
+	r2 := srv.Do(bitetest.Request{
+		Method: "GET",
+		Target: "/lazy",
+		Header: map[string][]string{"X-Alt2-Key": {"k2"}, "X-Alt2-Count": {"3"}},
+	})
+	if r2.Status != 200 || alt2Calls.Load() != 1 {
+		t.Fatalf("alt2 fallback: status=%d calls=%d body=%s", r2.Status, alt2Calls.Load(), r2.Text())
+	}
+}
+
+func TestAnyOfRefusesTwoProviderPoliciesReadingTheSameRequiredCredential(t *testing.T) {
+	type userA struct{ ID string }
+	type userB struct{ ID string }
+	app := newQuietApp()
+	app.Provide(func(_ context.Context, _ bites.BearerCredential) (userA, error) { return userA{ID: "a"}, nil })
+	app.Provide(func(_ context.Context, _ bites.BearerCredential) (userB, error) { return userB{ID: "b"}, nil })
+	app.Require(bites.AnyOf(bites.Authenticated[userA](), bites.Authenticated[userB]())).Get("/dup", polPlain)
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "bearer scheme") {
+		t.Fatalf("expected duplicate provider credential refusal in AnyOf, got %v", err)
+	}
+}
+
+func TestAnyOfStillMaterializesOptInputProviderWhenEarlierAlternativeWins(t *testing.T) {
+	type optUser struct{ ID string }
+	app := newQuietApp()
+	app.Provide(func(_ context.Context, d struct {
+		Key bites.APIKeyCredential `header:"X-User-Key"`
+	}) (optUser, error) {
+		if d.Key == "u1" {
+			return optUser{ID: "alice"}, nil
+		}
+		return optUser{}, bites.Unauthorized("bad")
+	})
+	app.Require(bites.AnyOf(
+		bites.BearerToken(bites.NewSecret("tok")),
+		bites.Authenticated[optUser](),
+	)).Get("/me", func(_ context.Context, in struct {
+		User bites.Opt[optUser]
+	}) (string, error) {
+		if u, ok := in.User.Get(); ok {
+			return u.ID, nil
+		}
+		return "none", nil
+	})
+	srv := bitetest.New(t, app)
+	// Bearer only -> Opt[optUser] is unset.
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Authorization": {"Bearer tok"}}}); r.Status != 200 || r.Text() != `"none"` {
+		t.Fatalf("bearer only: %d %s", r.Status, r.Text())
+	}
+	// Bearer + X-User-Key -> Alt 1 wins, Opt[optUser] still materialized for handler.
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/me", Header: map[string][]string{"Authorization": {"Bearer tok"}, "X-User-Key": {"u1"}}}); r.Status != 200 || r.Text() != `"alice"` {
+		t.Fatalf("bearer + user key: %d %s", r.Status, r.Text())
+	}
+}
