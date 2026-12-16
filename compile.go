@@ -527,7 +527,14 @@ func (c *compiler) taggedField(src sourceTag, where string, f reflect.StructFiel
 // compileInput then refuses with the tags to write), directly or through its own embedded structs.
 // An embedded struct that holds none of these is a provided type like any other field.
 func holdsSources(t reflect.Type) bool {
+	return holdsSourcesSeen(t, nil)
+}
+
+func holdsSourcesSeen(t reflect.Type, seen map[reflect.Type]bool) bool {
 	if k, _, _, _ := wire.PresenceOf(t); k != wire.None {
+		return false
+	}
+	if seen[t] {
 		return false
 	}
 	for i := range t.NumField() {
@@ -540,8 +547,21 @@ func holdsSources(t reflect.Type) bool {
 				return true
 			}
 		}
-		if f.Anonymous && f.Type.Kind() == reflect.Struct && holdsSources(f.Type) {
-			return true
+		if f.Anonymous {
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				if seen == nil {
+					seen = map[reflect.Type]bool{t: true}
+				} else {
+					seen[t] = true
+				}
+				if holdsSourcesSeen(ft, seen) {
+					return true
+				}
+			}
 		}
 	}
 	return false

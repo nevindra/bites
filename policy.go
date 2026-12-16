@@ -82,7 +82,7 @@ func Allow[D any](fn func(ctx context.Context, d D) error) Policy {
 	if err != nil {
 		panic(policyFailure("Allow", err, where))
 	}
-	return Policy{opt: policyOption(def), where: where}
+	return Policy{def: def, where: where}
 }
 
 // Authenticated makes the Policy that allows a request when the Provider of T answers, and answers
@@ -108,7 +108,7 @@ func Authenticated[T any]() Policy {
 		panic(policyFailure("Authenticated", err, where))
 	}
 	def.label = "bites.Authenticated[" + typeLabel(reflect.TypeFor[T]()) + "] (at " + where + ")"
-	return Policy{opt: policyOption(def), where: where}
+	return Policy{def: def, where: where}
 }
 
 // notAuthenticated says why Authenticated[T] cannot be made for t, or "" when it can. Each of
@@ -165,8 +165,8 @@ func funcName(fn any) string {
 }
 
 // policyOption is the RouteOption of a Policy: applied in order from the outermost scope inward,
-// it adds the policy to the route's list, refusing it in a scope that states Public.
-func policyOption(def *policyDef) RouteOption {
+// it adds the policy to the route's list with seq, refusing it in a scope that states Public.
+func policyOption(def *policyDef, seq int64) RouteOption {
 	return func(c *routeConfig) {
 		if c.public != "" && c.publicDepth == c.depth {
 			c.refuse("Policy: this scope also states Public (at %s); a scope states who may call its routes (Policy) or that anyone may (Public), not both: keep the one you mean", c.public)
@@ -184,21 +184,8 @@ func policyOption(def *policyDef) RouteOption {
 			}
 			c.signer = s
 		}
-		c.policies = append(c.policies[:len(c.policies):len(c.policies)], policyEntry{def: def, depth: c.depth})
+		c.policies = append(c.policies[:len(c.policies):len(c.policies)], policyEntry{def: def, depth: c.depth, seq: seq})
 	}
-}
-
-// definition is the policyDef of p, read back from the option it makes: the one place a Policy
-// is opened, by AnyOf.
-func (p Policy) definition() *policyDef {
-	var c routeConfig
-	if p.opt != nil {
-		p.opt(&c)
-	}
-	if len(c.policies) != 1 {
-		return nil
-	}
-	return c.policies[0].def
 }
 
 // signerOf is the Signer a SignedURL among the policy's alternatives checks, and whether a request
@@ -286,7 +273,7 @@ func newRequestPolicy(label, where string, cred *credential, signer any, fn func
 	def := &policyDef{where: where, dt: requestType, deps: []depField{{t: requestType, req: true}}, cred: cred, signer: signer, label: label + " (at " + where + ")"}
 	node := &requestPolicy{fn: fn, def: def}
 	def.node, def.run = node, node
-	return Policy{opt: policyOption(def), where: where}
+	return Policy{def: def, where: where}
 }
 
 // APIKey makes the Policy that allows a request whose header called header holds key, and answers
@@ -450,17 +437,18 @@ func (e *StatusError) withChallenge(challenge string) *StatusError {
 // others. The Providers the policies need run before the AnyOf, and one that only an AnyOf needs
 // is answered by the AnyOf: a failure of it that wraps ErrNoCredential passes to the next policy.
 //
-// The API document lists each policy's credential as an alternative of the route's security. It
-// panics when fewer than two policies are given, a policy is the zero Policy, two policies read the
-// same credential (the second would never run), or two name different Signers.
-func AnyOf(p Policy, more ...Policy) Policy {
+// The API document lists each policy's credential as an alternative of the route's security. The
+// first two parameters are not variadic, so giving fewer than two policies does not compile. It
+// panics when a policy is the zero Policy, two policies read the same credential (the second would
+// never run), or two name different Signers.
+func AnyOf(first, second Policy, more ...Policy) Policy {
 	where := callerWhere()
-	if len(more) == 0 {
-		panic(refusePolicy("AnyOf", where, "it chooses among two policies or more, and one is given: give a single policy to Require directly"))
-	}
+	all := make([]Policy, 0, 2+len(more))
+	all = append(all, first, second)
+	all = append(all, more...)
 	var leaves []*policyDef
-	for i, q := range append([]Policy{p}, more...) {
-		d := q.definition()
+	for i, q := range all {
+		d := q.def
 		if d == nil {
 			panic(refusePolicy("AnyOf", where, "policy %d is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey, bites.BearerToken or seal.SignedURL", i+1))
 		}
@@ -479,7 +467,7 @@ func AnyOf(p Policy, more ...Policy) Policy {
 	def := &policyDef{where: where, alts: leaves, label: "bites.AnyOf (at " + where + ")"}
 	node := &anyOfNode{def: def}
 	def.node = node
-	return Policy{opt: policyOption(def), where: where}
+	return Policy{def: def, where: where}
 }
 
 // policyFailure is the panic value of a policy constructor whose function was refused: the

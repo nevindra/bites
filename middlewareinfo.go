@@ -73,6 +73,7 @@ type MiddlewareInfo struct {
 	fix        string                     // what to do instead, said in the refusal in place of the plain one
 	bind       func(a *App) error         // a check against the app's own settings (CSRF reading the app's origins)
 	onRoute    func(r mwhook.Route) error // a check against each typed route it is on (idempotency)
+	headers    []mwhook.HeaderParam       // request headers the middleware reads on its Methods (idempotency)
 	limit      *limitDecl                 // a limiter of package limit, whose name no other limiter the app can see may have
 }
 
@@ -171,7 +172,7 @@ func infoOf(m Middleware) MiddlewareInfo {
 	}
 	if x, ok := m.(mwhook.Declarer); ok {
 		fp := x.FirstParty()
-		d.why, d.methods, d.onRoute, d.fix = fp.Why, fp.Methods, fp.OnRoute, fp.Fix
+		d.why, d.methods, d.onRoute, d.fix, d.headers = fp.Why, fp.Methods, fp.OnRoute, fp.Fix, fp.Headers
 		d.writesOnly = d.writesOnly || fp.WritesOnly
 		if fp.Room != 0 {
 			d.room = fp.Room
@@ -237,6 +238,25 @@ type docAnswer struct {
 	writesOnly bool     // only on a method other than GET, HEAD, OPTIONS and TRACE
 	methods    []string // only on these methods; nil is every method
 	shed       bool     // the ServiceUnavailable answer, with Retry-After
+}
+
+// docHeader is a request header parameter a middleware declared for the API document.
+type docHeader struct {
+	param      mwhook.HeaderParam
+	writesOnly bool
+	methods    []string
+}
+
+// declaredHeaders is the request header parameters the middleware among mw declared.
+func declaredHeaders(mw []Middleware) []docHeader {
+	var out []docHeader
+	for _, m := range mw {
+		d := infoOf(m)
+		for _, h := range d.headers {
+			out = append(out, docHeader{param: h, writesOnly: d.writesOnly, methods: d.methods})
+		}
+	}
+	return out
 }
 
 // declaredAnswers is what the middleware among mw declared they may answer (ADR 0069).

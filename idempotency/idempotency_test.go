@@ -593,11 +593,31 @@ func TestTheAPIDocumentListsWhatIdempotencyMayAnswerOnEveryPostAndPatchRouteItIs
 	}
 	var doc struct {
 		Paths map[string]map[string]struct {
+			Parameters []struct {
+				Name        string         `json:"name"`
+				In          string         `json:"in"`
+				Required    bool           `json:"required"`
+				Description string         `json:"description"`
+				Schema      map[string]any `json:"schema"`
+			} `json:"parameters"`
 			Responses map[string]json.RawMessage `json:"responses"`
 		} `json:"paths"`
 	}
 	if err := json.Unmarshal(r.Body, &doc); err != nil {
 		t.Fatal(err)
+	}
+	hasHeader := func(path, method, name string) (found, required bool, maxLen float64) {
+		op, ok := doc.Paths[path][method]
+		if !ok {
+			t.Fatalf("the document has no %s %s: %s", method, path, r.Text())
+		}
+		for _, p := range op.Parameters {
+			if p.In == "header" && p.Name == name {
+				ml, _ := p.Schema["maxLength"].(float64)
+				return true, p.Required, ml
+			}
+		}
+		return false, false, 0
 	}
 	statuses := func(path, method string) map[string]bool {
 		op, ok := doc.Paths[path][method]
@@ -617,6 +637,10 @@ func TestTheAPIDocumentListsWhatIdempotencyMayAnswerOnEveryPostAndPatchRouteItIs
 				t.Errorf("%s %s does not list %s, which idempotency may answer: %v", op[1], op[0], s, got)
 			}
 		}
+		found, reqd, maxLen := hasHeader(op[0], op[1], "Idempotency-Key")
+		if !found || reqd || maxLen != 255 {
+			t.Errorf("%s %s Idempotency-Key header: found=%v required=%v maxLen=%v; want true, false, 255", op[1], op[0], found, reqd, maxLen)
+		}
 	}
 	for _, op := range [][2]string{{"/v/pay/{id}", "put"}, {"/v/pay/{id}", "get"}, {"/plain", "post"}} {
 		got := statuses(op[0], op[1])
@@ -625,6 +649,50 @@ func TestTheAPIDocumentListsWhatIdempotencyMayAnswerOnEveryPostAndPatchRouteItIs
 				t.Errorf("%s %s lists %s, which idempotency never answers there: %v", op[1], op[0], s, got)
 			}
 		}
+		if found, _, _ := hasHeader(op[0], op[1], "Idempotency-Key"); found {
+			t.Errorf("%s %s lists Idempotency-Key, which idempotency does not read there", op[1], op[0])
+		}
+	}
+}
+
+func TestTheAPIDocumentMarksIdempotencyHeaderRequiredAndHonorsCustomHeaderName(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "pay", Version: "1"})
+		g := app.Public().Group("/req")
+		g.Use(idempotency.New(idempotency.Options{Header: "X-Idem-Key", Required: true, MaxKeyLength: 64}))
+		g.Post("/pay", func(context.Context, struct{ Body struct{ Amount int } }) (string, error) { return "", nil })
+	})
+	r := srv.Do(req("GET", "/openapi.json"))
+	if r.Status != 200 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Parameters []struct {
+				Name     string         `json:"name"`
+				In       string         `json:"in"`
+				Required bool           `json:"required"`
+				Schema   map[string]any `json:"schema"`
+			} `json:"parameters"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal(r.Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, p := range doc.Paths["/req/pay"]["post"].Parameters {
+		if p.In == "header" && p.Name == "X-Idem-Key" {
+			found = true
+			if !p.Required {
+				t.Error("X-Idem-Key should be required=true")
+			}
+			if ml, _ := p.Schema["maxLength"].(float64); ml != 64 {
+				t.Errorf("maxLength = %v, want 64", ml)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing X-Idem-Key header parameter in OpenAPI: %s", r.Text())
 	}
 }
 

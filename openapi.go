@@ -1070,6 +1070,26 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 			params = append(params, map[string]any{"name": name, "in": "query", "required": !cfg.signerOptional, "description": desc, "schema": map[string]any{"type": "string"}})
 		}
 	}
+	for _, dh := range declaredHeaders(cfg.mw) {
+		if dh.writesOnly && safeMethod(method) || dh.methods != nil && !slices.Contains(dh.methods, method) {
+			continue
+		}
+		schema := map[string]any{"type": "string", "minLength": 1}
+		if dh.param.MaxLength > 0 {
+			schema["maxLength"] = dh.param.MaxLength
+		}
+		p := map[string]any{"name": dh.param.Name, "in": "header", "required": dh.param.Required, "schema": schema}
+		if dh.param.Description != "" {
+			p["description"] = dh.param.Description
+		}
+		if q := sameParameter(params, p); q != nil {
+			if dh.param.Required {
+				q["required"] = true
+			}
+			continue
+		}
+		params = append(params, p)
+	}
 	if len(params) > 0 {
 		op["parameters"] = params
 	}

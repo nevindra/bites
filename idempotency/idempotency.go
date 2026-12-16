@@ -343,10 +343,20 @@ func (m *middleware) Describe() bites.MiddlewareInfo {
 // it is not for the app, that its answers are for POST and PATCH only, and the check of each typed
 // route it is on.
 func (m *middleware) FirstParty() mwhook.Declaration {
+	desc := "A client-generated key that makes retries of this request safe: sending the same key again returns the original answer."
+	if m.required {
+		desc = "Required client-generated key that makes retries of this request safe: sending the same key again returns the original answer."
+	}
 	return mwhook.Declaration{
 		Why:     "it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either",
 		Methods: []string{"POST", "PATCH"},
 		OnRoute: m.checkRoute,
+		Headers: []mwhook.HeaderParam{{
+			Name:        m.header,
+			Required:    m.required,
+			Description: desc,
+			MaxLength:   m.maxKey,
+		}},
 	}
 }
 

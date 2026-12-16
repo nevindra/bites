@@ -150,10 +150,10 @@ SignedURL makes the Policy that allows a request whose `expires` and `signature`
 ### `AnyOf`
 
 ```go
-func AnyOf(p Policy, more ...Policy) Policy
+func AnyOf(first, second Policy, more ...Policy) Policy
 ```
 
-AnyOf makes the Policy that allows a request when one of its policies does, trying them in the order given. A policy whose credential is absent, an error that wraps `ErrNoCredential`, passes to the next. Any other refusal is the answer at once: a signature that is present and wrong is a 403 and never falls back to the token, and a token that is present and wrong is a 401. When every policy finds its credential absent, the answer is the first one's 401, which carries the challenges of the others. The Providers the policies need run before the `AnyOf`, and one that only an `AnyOf` needs is answered by the `AnyOf`: a failure of it that wraps `ErrNoCredential` passes to the next policy. The API document lists each policy's credential as an alternative of the route's security. It panics when fewer than two policies are given, a policy is the zero Policy, two policies read the same credential (the second would never run), or two name different Signers.
+AnyOf makes the Policy that allows a request when one of its policies does, trying them in the order given. A policy whose credential is absent, an error that wraps `ErrNoCredential`, passes to the next. Any other refusal is the answer at once: a signature that is present and wrong is a 403 and never falls back to the token, and a token that is present and wrong is a 401. When every policy finds its credential absent, the answer is the first one's 401, which carries the challenges of the others. The Providers the policies need run before the `AnyOf`, and one that only an `AnyOf` needs is answered by the `AnyOf`: a failure of it that wraps `ErrNoCredential` passes to the next policy. The API document lists each policy's credential as an alternative of the route's security. Giving fewer than two policies does not compile. It panics when a policy is the zero Policy, two policies read the same credential (the second would never run), or two name different Signers.
 
 <!-- compiles: body -->
 

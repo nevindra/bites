@@ -82,7 +82,7 @@ func jobRoutes(app *bites.App, key bites.Secret) {
 
 ### Several ways in
 
-`bites.AnyOf(p, more...)` tries the policies in order.
+`bites.AnyOf(first, second, more...)` tries the policies in order.
 
 - A policy whose credential is absent passes to the next.
 - A policy whose credential is present and not good is the answer. A wrong signature is a 403 and never falls back to the token.

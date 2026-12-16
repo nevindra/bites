@@ -1264,13 +1264,29 @@ func TestAWaitEndedByTheContextKeepsTheLastAttemptsErrorAndTheContextsBoth(t *te
 	t.Parallel()
 	var d dialer
 	clk := bitetest.NewClock()
-	c := httpclient.New(httpclient.Options{Transport: d.transport(100), Timeout: 24 * time.Hour, Clock: clk, Retry: httpclient.Retry{MaxAttempts: 3, BaseDelay: time.Minute, MaxDelay: time.Minute}})
+	attemptDone := make(chan struct{})
+	c := httpclient.New(httpclient.Options{
+		Transport: d.transport(100),
+		Timeout:   24 * time.Hour,
+		Clock:     clk,
+		Retry:     httpclient.Retry{MaxAttempts: 3, BaseDelay: time.Minute, MaxDelay: time.Minute},
+		Observe: func(ctx context.Context, _ *http.Request, n int) (context.Context, func(*http.Response, error)) {
+			return ctx, func(*http.Response, error) {
+				if n == 1 {
+					close(attemptDone)
+				}
+			}
+		},
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() {
 		_, err := c.Do(newReq(t, ctx, "GET", "http://127.0.0.1:1/", nil))
 		errc <- err
 	}()
+	// Wait until attempt 1 has finished (stopping its attempt timeout timer) and the retry wait
+	// timer is pending on clk, so cancel cannot fire before attempt 1 fails with ECONNREFUSED.
+	<-attemptDone
 	for clk.Pending() == 0 {
 		time.Sleep(time.Millisecond)
 	}

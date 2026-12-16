@@ -1209,3 +1209,56 @@ func TestWithRuleReturnsACopyAndTheOriginalKeepsItsRule(t *testing.T) {
 		t.Fatalf("base %q, ruled %q at %q", base.Rule, ruled.Rule, ruled.Location)
 	}
 }
+
+func TestWithRulePanicIsNotARegistrationError(t *testing.T) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("expected panic")
+		}
+		if _, ok := r.(*bites.RegistrationError); ok {
+			t.Fatalf("WithRule panicked with *RegistrationError at runtime: %v", r)
+		}
+	}()
+	bites.InvalidAt("body.x", "bad").WithRule("Bad Rule")
+}
+
+//go:noinline
+func growStack(depth int) int {
+	var buf [2048]byte
+	buf[0] = byte(depth)
+	if depth <= 0 {
+		return int(buf[0])
+	}
+	return int(buf[0]) + growStack(depth-1)
+}
+
+type stackGrowIn struct {
+	Body struct {
+		A int `json:"a"`
+		B int `json:"b"`
+		C int `json:"c"`
+	}
+}
+
+func (in *stackGrowIn) Validate() error {
+	e1 := bites.Invalid(&in.Body.A, "bad a")
+	_ = growStack(2) // grow stack from ~2 KiB -> 8 KiB
+	e2 := bites.Invalid(&in.Body.B, "bad b")
+	_ = growStack(12) // grow stack again -> 32+ KiB
+	e3 := bites.Invalid(&in.Body.C, "bad c")
+	return errors.Join(e1, e2, e3)
+}
+
+func TestAnInvalidAcrossMultipleStackGrowthsInValidateIsStillLocatedAs400(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/grow", echo[stackGrowIn])
+	})
+	// Run each request on a fresh connection/goroutine so its stack starts small and grows twice
+	// during Validate().
+	r := srv.Do(jsonReq("POST", "/grow", `{"a":1,"b":2,"c":3}`))
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+		`{"location":"body.a","message":"bad a"},`+
+		`{"location":"body.b","message":"bad b"},`+
+		`{"location":"body.c","message":"bad c"}]}`)
+}

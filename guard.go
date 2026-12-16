@@ -118,7 +118,7 @@ func (a *App) Guard(p Policy, more ...Policy) Guard {
 	a.refuseLate("Guard", where)
 	all := append([]Policy{p}, more...)
 	for i, q := range all {
-		if q.opt == nil {
+		if q.def == nil {
 			panic(&RegistrationError{msg: fmt.Sprintf("Guard: policy %d is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey or bites.BearerToken\n\tregistered at %s", i+1, where)})
 		}
 	}
@@ -153,7 +153,7 @@ func (a *App) compileGuard(d *guardDef) ([]provStep, error) {
 	opts := append([]RouteOption(nil), a.provOpts...)
 	opts = append(opts, enterScope)
 	for _, p := range d.pols {
-		opts = append(opts, p.opt)
+		opts = append(opts, policyOption(p.def, 0))
 	}
 	var cfg routeConfig
 	if err := applyOptions(&cfg, opts); err != nil {

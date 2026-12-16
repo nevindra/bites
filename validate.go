@@ -73,7 +73,7 @@ func (e *FieldError) Error() string {
 // it keeps the address, so the field is still found.
 func (e *FieldError) WithRule(rule string) *FieldError {
 	if msg := ruleNameRefusal(rule); msg != "" {
-		panic(&RegistrationError{msg: "FieldError.WithRule: " + msg + "\n\tregistered at " + callerWhere()})
+		panic("FieldError.WithRule: " + msg + "\n\tcalled at " + callerWhere())
 	}
 	c := *e
 	c.Rule = rule
@@ -223,10 +223,42 @@ func validatorOf[In any](p *inputPlan) func(*In) error {
 		before := uintptr(unsafe.Pointer(in))
 		err := fn(in)
 		if err != nil {
-			p.locate(err, before, uintptr(unsafe.Pointer(in)), unsafe.Pointer(in))
+			after := uintptr(unsafe.Pointer(in))
+			p.locate(err, before, after, unsafe.Pointer(in))
+			if before != after && hasUnlocated(err) {
+				// The goroutine's stack moved more than once during Validate, so a field address
+				// captured between growths matched neither before nor after. Re-run on a heap
+				// copy whose address cannot move while Validate runs.
+				heapIn := new(In)
+				*heapIn = *in
+				if err2 := fn(heapIn); err2 != nil {
+					base := uintptr(unsafe.Pointer(heapIn))
+					p.locate(err2, base, base, unsafe.Pointer(heapIn))
+					return err2
+				}
+			}
 		}
 		return err
 	}
+}
+
+// hasUnlocated reports whether err's tree still holds an Invalid whose Location was not found.
+func hasUnlocated(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *FieldError:
+		return e.made && e.Location == ""
+	case interface{ Unwrap() []error }:
+		for _, c := range e.Unwrap() {
+			if hasUnlocated(c) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return hasUnlocated(e.Unwrap())
+	}
+	return false
 }
 
 // fieldSpot is a field of the Input at a fixed place: its offset from the Input, its type, and its

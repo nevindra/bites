@@ -259,8 +259,6 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			"SignedURL: the Signer has no key: make one with seal.NewSigner(key) and give it here", false},
 		{"SignedURL with a Signer that has no key is refused at construction", func(*bites.App) { here(); seal.SignedURL(&seal.Signer{}) },
 			"SignedURL: the Signer has no key: make one with seal.NewSigner(key) and give it here", false},
-		{"AnyOf of one policy is refused at construction", func(*bites.App) { here(); bites.AnyOf(bites.BearerToken(bites.NewSecret("t"))) },
-			"AnyOf: it chooses among two policies or more, and one is given: give a single policy to Require directly", false},
 		{"AnyOf with the zero Policy is refused at construction", func(*bites.App) { here(); bites.AnyOf(bites.BearerToken(bites.NewSecret("t")), bites.Policy{}) },
 			"AnyOf: policy 2 is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey, bites.BearerToken or seal.SignedURL", false},
 		{"AnyOf of two policies that read one credential is refused at construction", func(*bites.App) {

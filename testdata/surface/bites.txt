@@ -249,7 +249,7 @@ func AddLogAttrs(ctx context.Context, attrs ...slog.Attr)
 func AllowAnyOrigin() RouteOption
 func AllowOrigins(origins ...string) RouteOption
 func Allow[D any](fn func(ctx context.Context, d D) error) Policy
-func AnyOf(p Policy, more ...Policy) Policy
+func AnyOf(first, second Policy, more ...Policy) Policy
 func Authenticated[T any]() Policy
 func BadGateway(format string, args ...any) *StatusError
 func BadRequest(format string, args ...any) *StatusError

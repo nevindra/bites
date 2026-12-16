@@ -654,15 +654,34 @@ func TestAMalformedOrReservedRuleNameOfALocatedErrorIsRefusedAtTheCall(t *testin
 		{"WithRule with a name that is not snake_case", func(*bites.App) {
 			bites.InvalidAt("body.sku", "no such product").WithRule(at("Unknown SKU"))
 		},
-			`FieldError.WithRule: "Unknown SKU" is not a rule name: use 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter, such as "unknown_sku"`, false},
+			"FieldError.WithRule: \"Unknown SKU\" is not a rule name: use 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter, such as \"unknown_sku\"\n\tcalled at refusal_input_test.go:%d", true},
 		{"WithRule with an empty name", func(*bites.App) {
 			bites.InvalidAt("body.sku", "no such product").WithRule(at(""))
 		},
-			`FieldError.WithRule: "" is not a rule name: use 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter, such as "unknown_sku"`, false},
+			"FieldError.WithRule: \"\" is not a rule name: use 1 to 64 bytes of lower-case letters, digits and underscores, starting with a letter, such as \"unknown_sku\"\n\tcalled at refusal_input_test.go:%d", true},
 		{"WithRule with one of the framework's own codes", func(*bites.App) {
 			bites.InvalidAt("body.sku", "no such product").WithRule(at("length"))
 		},
-			`FieldError.WithRule: "length" is one of the framework's own rule codes, which a client reads with bounds a custom check does not send: give your own name, such as "length_invalid"`, false},
+			"FieldError.WithRule: \"length\" is one of the framework's own rule codes, which a client reads with bounds a custom check does not send: give your own name, such as \"length_invalid\"\n\tcalled at refusal_input_test.go:%d", true},
+	})
+}
+
+type nestedEmbInner struct {
+	Q string `query:"q"`
+}
+
+type nestedEmbOuter struct {
+	*nestedEmbInner
+}
+
+type nestedEmbIn struct {
+	nestedEmbOuter
+}
+
+func TestANestedEmbeddedPointerToASourceStructIsRefusedAtRegistration(t *testing.T) {
+	runRefusals(t, "refusal_input_test.go", []refusal{
+		{"nested embedded pointer to source struct", func(a *bites.App) { here(); a.Public().Get("/x", ok[nestedEmbIn]) },
+			"GET /x: nestedEmbIn.nestedEmbOuter.nestedEmbInner is an embedded pointer, which cannot be inlined; embed the struct by value", false},
 	})
 }
 

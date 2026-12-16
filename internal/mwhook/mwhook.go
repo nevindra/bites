@@ -45,6 +45,18 @@ type Declaration struct {
 	// OnRoute checks a typed route the middleware is on, at Registration; the error is the
 	// route's refusal. Nil checks nothing.
 	OnRoute func(Route) error
+
+	// Headers are request header parameters the middleware reads on routes of its Methods,
+	// documented in the OpenAPI document (e.g. idempotency's Idempotency-Key).
+	Headers []HeaderParam
+}
+
+// HeaderParam is a request header parameter declared by a first-party middleware for OpenAPI.
+type HeaderParam struct {
+	Name        string
+	Required    bool
+	Description string
+	MaxLength   int
 }
 
 // Route is what Declaration.OnRoute sees of a typed route.

@@ -39,7 +39,7 @@ type Router struct {
 // request, an error is the answer. It is given to App.Require or Router.Require, which is the only
 // way a route gets one. Make one with Allow; the zero Policy is refused by Require.
 type Policy struct {
-	opt   RouteOption
+	def   *policyDef
 	where string
 }
 
@@ -192,17 +192,10 @@ func policyOptions(verb, where string, seq int64, p Policy, more []Policy) []Rou
 	all := append([]Policy{p}, more...)
 	opts := make([]RouteOption, len(all))
 	for i, q := range all {
-		if q.opt == nil {
+		if q.def == nil {
 			panic(&RegistrationError{msg: fmt.Sprintf("%s: policy %d is the zero Policy, which checks nothing: make one with bites.Allow, or use app.Public() if anyone may call the routes\n\tregistered at %s", verb, i+1, where)})
 		}
-		opt := q.opt
-		opts[i] = func(c *routeConfig) {
-			n := len(c.policies)
-			opt(c)
-			for j := n; j < len(c.policies); j++ {
-				c.policies[j].seq = seq
-			}
-		}
+		opts[i] = policyOption(q.def, seq)
 	}
 	return opts
 }
