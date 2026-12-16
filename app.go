@@ -1167,6 +1167,7 @@ func (a *App) start() *engine.Server {
 			Deflate:           a.wsDeflate,
 		},
 	})
+	a.info.Epoch = a.srv.Epoch()
 	a.logSettings()
 	return a.srv
 }

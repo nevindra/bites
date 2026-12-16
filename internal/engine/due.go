@@ -96,6 +96,24 @@ func (ex *Exchange) EndDue() (late bool, ago time.Duration) {
 	return true, time.Duration(ms) * time.Millisecond
 }
 
+// SetExternalDeadline records a deadline held by an external timer (bites.Timeout) on this
+// request's context so ctx.Deadline() reports it without allocating.
+func (ex *Exchange) SetExternalDeadline(d time.Duration) {
+	s := ex.c.srv
+	if ms := (d + time.Millisecond - 1) / time.Millisecond; ms > 0 && ms <= DueMaxMillis {
+		due := (s.dueNow(true) + uint32(ms)) & reqctx.DueMask
+		if due == 0 {
+			due = 1
+		}
+		ex.ctx.SetExternalDue(due)
+		return
+	}
+	ex.ctx.SetDeadline(s.now().Add(d))
+}
+
+// ClearExternalDeadline removes the deadline recorded by SetExternalDeadline.
+func (ex *Exchange) ClearExternalDeadline() { ex.ctx.ClearExternalDue() }
+
 // dueArm arms the watchdog for due, when it is stopped or due to wake later.
 func (s *Server) dueArm(due uint32) {
 	s.wd.mu.Lock()

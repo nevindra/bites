@@ -242,6 +242,9 @@ func New(h Handler, o Options) *Server {
 	return s
 }
 
+// Epoch returns the start time of the Server on its clock, used by reqctx.Ctx.Deadline.
+func (s *Server) Epoch() time.Time { return s.epoch }
+
 func (s *Server) now() time.Time { return s.o.Clock.Now() }
 
 // Serve accepts connections on l until Shutdown or Close, and returns ErrServerClosed then.

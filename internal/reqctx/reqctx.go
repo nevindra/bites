@@ -49,12 +49,14 @@ type Watch interface {
 
 // The values of Ctx.state.
 const (
-	stCanceled = 1 // cancelled, Err is context.Canceled, the cause is in Ctx.cause
-	stDeadline = 2 // cancelled, Err is context.DeadlineExceeded, the cause is in Ctx.cause
-	stFinished = 3 // Finish cancelled a context nobody looked at: Err and Cause are context.Canceled
-	stDone     = 3 // the mask of the three above: nonzero once cancelled
-	stLooked   = 4 // the done channel was made or an AfterFunc registered (look): Finish takes the locks
-	stArmed    = 8 // someone asked for arming (arm), which only follows a look
+	stCanceled    = 1  // cancelled, Err is context.Canceled, the cause is in Ctx.cause
+	stDeadline    = 2  // cancelled, Err is context.DeadlineExceeded, the cause is in Ctx.cause
+	stFinished    = 3  // Finish cancelled a context nobody looked at: Err and Cause are context.Canceled
+	stDone        = 3  // the mask of the three above: nonzero once cancelled
+	stLooked      = 4  // the done channel was made or an AfterFunc registered (look): Finish takes the locks
+	stArmed       = 8  // someone asked for arming (arm), which only follows a look
+	stExternalDue = 16 // due holds a tick owned by an external timer (bites.Timeout), ignored by Expire
+	stDeadlineExt = 32 // ext holds an explicit time.Time deadline (for timeouts past DueMaxMillis)
 )
 
 // DueMask and DueFired encode Ctx.due: a tick in the low 31 bits, and the top bit set once the
@@ -121,6 +123,7 @@ type App struct {
 	Log   *slog.Logger
 	Clock clock.Clock
 	IDs   *idgen.Gen
+	Epoch time.Time // the engine server's start time on Clock, used to decode Ctx.due into a Deadline
 	// Observed is true when the app has an Observer, the only reader of the attributes AddLogAttrs
 	// keeps: without one a request has no line to carry them and AddLogAttrs keeps nothing.
 	Observed bool
@@ -219,6 +222,7 @@ type ctxExt struct {
 	stopParent func() bool
 	linked     bool        // the parent registration was attempted
 	attrs      []slog.Attr // AddLogAttrs: what a handler added to its request's access log line
+	deadline   time.Time   // explicit deadline when Timeout exceeds DueMaxMillis
 }
 
 // extLocked returns c.ext, making it first. c.mu is held.
@@ -255,7 +259,41 @@ func New(parent context.Context, w Watch) *Ctx {
 	return &Ctx{parent: parent, parentRun: parent.Done() != nil, w: w}
 }
 
-func (c *Ctx) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+// Deadline returns the earlier of this request's deadline (from Limits.HandlerTimeout or
+// bites.Timeout) and its parent context's deadline.
+func (c *Ctx) Deadline() (time.Time, bool) {
+	var dl time.Time
+	var ok bool
+	if w := c.due.Load(); w != 0 && c.app != nil && !c.app.Epoch.IsZero() {
+		clk := c.app.Clock
+		var now time.Time
+		if clk != nil {
+			now = clk.Now()
+		} else {
+			now = time.Now()
+		}
+		nowMs := uint32(clock.Since(clk, c.app.Epoch)/time.Millisecond) & DueMask
+		dueMs := w & DueMask
+		diff := (dueMs - nowMs) & DueMask
+		var delta time.Duration
+		if diff >= 1<<30 {
+			delta = -time.Duration((nowMs-dueMs)&DueMask) * time.Millisecond
+		} else {
+			delta = time.Duration(diff) * time.Millisecond
+		}
+		dl, ok = now.Add(delta), true
+	} else if c.state.Load()&stDeadlineExt != 0 {
+		c.mu.Lock()
+		if c.ext != nil && !c.ext.deadline.IsZero() {
+			dl, ok = c.ext.deadline, true
+		}
+		c.mu.Unlock()
+	}
+	if pdl, pok := c.parent.Deadline(); pok && (!ok || pdl.Before(dl)) {
+		return pdl, true
+	}
+	return dl, ok
+}
 
 func (c *Ctx) Value(key any) any {
 	if key == (selfKey{}) {
@@ -556,6 +594,52 @@ func (c *Ctx) Finish() {
 // it (engine due.go): a millisecond within DueMask, nonzero.
 func (c *Ctx) SetDue(t uint32) { c.due.Store(t) }
 
+// SetExternalDue records a deadline millisecond owned by an external timer (bites.Timeout), so
+// Deadline() returns it with zero allocations while the engine watchdog's Expire skips it.
+func (c *Ctx) SetExternalDue(t uint32) {
+	c.due.Store(t)
+	for {
+		s := c.state.Load()
+		if s&stExternalDue != 0 || c.state.CompareAndSwap(s, s|stExternalDue) {
+			return
+		}
+	}
+}
+
+// ClearExternalDue clears an external deadline previously recorded by SetExternalDue or SetDeadline.
+func (c *Ctx) ClearExternalDue() {
+	c.due.Store(0)
+	for {
+		s := c.state.Load()
+		if s&(stExternalDue|stDeadlineExt) == 0 {
+			return
+		}
+		if s&stDeadlineExt != 0 {
+			c.mu.Lock()
+			if c.ext != nil {
+				c.ext.deadline = time.Time{}
+			}
+			c.mu.Unlock()
+		}
+		if c.state.CompareAndSwap(s, s&^(stExternalDue|stDeadlineExt)) {
+			return
+		}
+	}
+}
+
+// SetDeadline records an explicit time.Time deadline for timeouts longer than DueMaxMillis.
+func (c *Ctx) SetDeadline(t time.Time) {
+	c.mu.Lock()
+	c.extLocked().deadline = t
+	c.mu.Unlock()
+	for {
+		s := c.state.Load()
+		if s&stDeadlineExt != 0 || c.state.CompareAndSwap(s, s|stDeadlineExt) {
+			return
+		}
+	}
+}
+
 // EndDue ends the deadline SetDue recorded and returns what the word held: DueFired with the
 // millisecond it fired at when the watchdog cancelled the context first, else the due time or 0.
 func (c *Ctx) EndDue() uint32 { return c.due.Swap(0) }
@@ -565,6 +649,9 @@ func (c *Ctx) EndDue() uint32 { return c.due.Swap(0) }
 // pass, 0 when there is none. The mark is a CAS, so it either comes before EndDue, which then sees
 // it, or loses to it and nothing is cancelled.
 func (c *Ctx) Expire(now uint32) (due uint32) {
+	if c.state.Load()&stExternalDue != 0 {
+		return 0
+	}
 	w := c.due.Load()
 	switch {
 	case w == 0 || w&DueFired != 0:

@@ -383,3 +383,32 @@ func TestTheDefaultHandlerTimeoutReachesEveryRequestInFlightHoweverManyConnectio
 		}
 	}
 }
+
+func TestRequestContextDeadlineReportsBothHandlerTimeoutAndRouteTimeout(t *testing.T) {
+	clk := bitetest.NewClock()
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/default", func(ctx context.Context, _ Empty) (int64, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				return -1, nil
+			}
+			return dl.Sub(clk.Now()).Milliseconds(), nil
+		})
+		app.Public().Get("/route", func(ctx context.Context, _ Empty) (int64, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				return -1, nil
+			}
+			return dl.Sub(clk.Now()).Milliseconds(), nil
+		}, bites.Timeout(2*time.Second))
+	}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = 5 * time.Second })
+
+	r1 := srv.Do(req("GET", "/default")).Expect(200)
+	if ms := r1.JSON[int64](); ms < 4999 || ms > 5001 {
+		t.Fatalf("default HandlerTimeout ctx.Deadline = %dms, want ~5000ms", ms)
+	}
+	r2 := srv.Do(req("GET", "/route")).Expect(200)
+	if ms := r2.JSON[int64](); ms < 1999 || ms > 2001 {
+		t.Fatalf("route Timeout ctx.Deadline = %dms, want ~2000ms", ms)
+	}
+}

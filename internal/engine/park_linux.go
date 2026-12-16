@@ -24,6 +24,9 @@ type poller struct {
 	epfd         int
 	wakeR, wakeW int
 
+	// closeMu guards epfd against close() closing it while a concurrent epoll_ctl runs.
+	closeMu sync.RWMutex
+
 	mu     sync.Mutex
 	conns  []*conn // by descriptor: the connection parked on it, or the last one that was
 	closed bool
@@ -108,8 +111,15 @@ func (p *poller) drop(ps *parkState) {
 func (ps *parkState) control(fd uintptr) {
 	p := ps.p
 	n := int(fd)
+	p.closeMu.RLock()
+	defer p.closeMu.RUnlock()
 	if ps.del {
-		syscall.EpollCtl(p.epfd, syscall.EPOLL_CTL_DEL, n, nil)
+		p.mu.Lock()
+		closed := p.closed
+		p.mu.Unlock()
+		if !closed {
+			syscall.EpollCtl(p.epfd, syscall.EPOLL_CTL_DEL, n, nil)
+		}
 		return
 	}
 	p.mu.Lock()
@@ -192,7 +202,10 @@ func (p *poller) close() {
 	p.mu.Unlock()
 	syscall.Write(p.wakeW, []byte{1})
 	<-p.done
+	// Wait for any in-flight epoll_ctl on other goroutines to finish before closing epfd.
+	p.closeMu.Lock()
 	syscall.Close(p.epfd)
 	syscall.Close(p.wakeR)
 	syscall.Close(p.wakeW)
+	p.closeMu.Unlock()
 }

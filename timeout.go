@@ -70,17 +70,21 @@ func newTimeout(d time.Duration) Middleware {
 		if dl == nil || dl.clk != a.clk {
 			dl = newDeadline(a.clk)
 		}
+		ex := req.run.ex
 		dl.st.Store(0)
-		dl.ctx = req.run.ex.Context()
+		dl.ctx = ex.Context()
+		ex.SetExternalDeadline(d)
 		dl.arm(d)
 		returned := false
 		defer func() {
 			if !returned { // a panic: nothing is waiting for the timer any more
+				ex.ClearExternalDeadline()
 				dl.timer.Stop()
 			}
 		}()
 		res := next.Call(ctx)
 		returned = true
+		ex.ClearExternalDeadline()
 		if dl.st.CompareAndSwap(deadlineArmed, deadlineDone) {
 			if dl.timer.Stop() && dl.reusable {
 				dl.ctx = nil
