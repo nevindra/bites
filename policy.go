@@ -509,11 +509,12 @@ func (n *anyOfNode) run(f *provFrame, k int) {
 			}
 		} else {
 			lc := lazyCont{need: alt.need, leaf: leaf, alt: alt, next: k + 1}
-			f.evalLazy(noescape(&lc))
-			if lc.won {
+			lcp := noescape(&lc)
+			f.evalLazy(lcp)
+			if lcp.won {
 				return
 			}
-			err = lc.err
+			err = lcp.err
 		}
 		if err == errAnswered {
 			return

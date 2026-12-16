@@ -446,7 +446,8 @@ func (h *wsHandler[Out, Msg]) Message(w *engine.WS, op ws.Opcode, msg []byte, sl
 	}
 	slab.Adopt(msg, len(msg))
 	st := getState()
-	val := noescapeP(unsafe.Pointer(&m))
+	mp := noescapeP(unsafe.Pointer(&m))
+	val := mp
 	if p.msgKind == bodyRaw {
 		*(*[]byte)(unsafe.Add(val, p.rawOff)) = msg[:len(msg):len(msg)]
 		val = unsafe.Add(val, p.valOff)
@@ -476,7 +477,7 @@ func (h *wsHandler[Out, Msg]) Message(w *engine.WS, op ws.Opcode, msg []byte, sl
 		return &engine.WSError{Code: CloseInvalidData, Reason: closeReason("malformed message", me.Errors[0])}
 	}
 	putState(st)
-	return closeError(in.OnMessage(h, m))
+	return closeError(in.OnMessage(h, *(*Msg)(mp)))
 }
 
 // messageLocation prefixes a location relative to the message root with "message".
@@ -1036,18 +1037,16 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 		return
 	}
 	var in In
-	// Through &in itself, never noescapeP: the compiler cannot tell that in changed behind a
-	// hidden pointer, and the race detector's build then handed on the zero value.
 	if rt.in.reqOffs != nil {
 		rt.in.fillRequest(unsafe.Pointer(&in), req)
 	}
 	if steps := rt.in.provs; steps != nil {
-		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: noescapeP(unsafe.Pointer(&in)), steps: steps, tail: rt, key: key}
-		noescape(&f).runFrom(0)
+		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: unsafe.Pointer(&in), steps: steps, tail: rt, key: key}
+		f.runFrom(0)
 		return
 	}
 	st := getState()
-	ok := rt.in.decode(a, ex, ps, noescapeP(unsafe.Pointer(&in)), st, &rt.cfg)
+	ok := rt.in.decode(a, ex, ps, unsafe.Pointer(&in), st, &rt.cfg)
 	putState(st)
 	if !ok {
 		return
@@ -1069,7 +1068,7 @@ func (rt *wsRoute[In, Out, Msg]) afterProviders(f *provFrame) {
 // call runs Validate and the handler, and upgrades when the handler returns an Inbox.
 func (rt *wsRoute[In, Out, Msg]) call(a *App, ex *engine.Exchange, ctx context.Context, req *Request, in In, key []byte) {
 	if rt.validate != nil {
-		if err := rt.validate((*In)(noescapeP(unsafe.Pointer(&in)))); err != nil {
+		if err := rt.validate(&in); err != nil {
 			a.answerInvalid(ex, err)
 			return
 		}

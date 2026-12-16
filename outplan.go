@@ -249,7 +249,7 @@ func makeVariant[T any](p *outPlan) variant {
 		},
 		discard: func(a *App, v any) {
 			if val, ok := v.(T); ok {
-				p.discardStream(a, noescapeP(unsafe.Pointer(&val)))
+				p.discardStream(a, unsafe.Pointer(&val))
 				return
 			}
 			if ptr, ok := v.(*T); ok && ptr != nil {

@@ -556,12 +556,13 @@ func (rt *typedRoute[In, Out]) serve(a *App, ex *engine.Exchange, ps *router.Par
 		return
 	}
 	st := getState()
-	ok := rt.in.decode(a, ex, ps, noescapeP(unsafe.Pointer(&in)), st, &rt.cfg)
+	inp := noescapeP(unsafe.Pointer(&in))
+	ok := rt.in.decode(a, ex, ps, inp, st, &rt.cfg)
 	putState(st)
 	if !ok {
 		return
 	}
-	rt.call(a, ex, ctx, in)
+	rt.call(a, ex, ctx, *(*In)(inp))
 }
 
 // afterProviders is the rest of serve once the last Provider has filled its fields.
