@@ -3,9 +3,12 @@ package bites
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,52 +25,52 @@ import (
 type RouteOption func(*routeConfig)
 
 type routeConfig struct {
-	maxBody          int64
-	bodyTimeout      time.Duration
-	unknown          bool
-	unknownQuery     uint8 // queryInherit, queryReject or queryAccept
-	maxBodySet       bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
-	maxBodyDerived   bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
-	bodyTimeoutSet   bool
-	maxParts         int            // MaxParts; zero is the default
-	decoders         []Decoder      // Decompress or Options.Decompression: the codings a request body may arrive in
-	decodersSet      bool           // Decompress was given by an option, not seeded from the app
-	maxInFlight      int            // MaxInFlight; zero is unlimited
-	inflight         *atomic.Int64  // the route's counter, made at Registration when maxInFlight is set
-	mw               []Middleware   // Use, in the order the options apply: outermost first
-	each             []eachHook     // UseEach, in the order the options apply: outermost first (ADR 0048)
-	provs            []provEntry    // the Provider in force for each type, nearest scope last applied (ADR 0023)
-	maxMessage       int            // MaxMessage; the WebSocket message limit (ADR 0046)
-	origin           *originPolicy  // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
-	originKind       uint8          // originInherited, originListed or originAny
-	originDepth      int            // the scope that set origin, -1 for the app's
-	depth             int            // the scope the options now applying belong to: the app's is 0
-	routerDefaults    bool           // true only on the scratch routeConfig inside Router.Defaults
-	timeoutSet        bool           // Timeout was given: its middleware is in mw
-	timeoutDepth      int            // the scope that set Timeout
-	timeoutMWIdx      int            // index of Timeout's middleware in mw
-	noDefaultTimeout  bool           // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
-	summary           string         // Summary, for the API document (ADR 0020)
-	description       string         // Description
-	operationID       string         // OperationID; empty to make one from the method and path
-	tags              []string       // Tag, outermost group first, without repeats
-	returns           []returnType   // Returns: what an interface-typed return may hold (ADR 0013)
-	undocumented      bool           // Undocumented: the route is left out of the API document (ADR 0069)
-	undocumentedDepth int            // the scope that set Undocumented
-	deprecated        bool           // Deprecated: the operation is marked deprecated, and RouteInfo says so
-	errorStatuses     []int          // ErrorStatuses: the error statuses the handler returns, for the API document
-	errorStatusDepth  int            // highest scope depth that set ErrorStatuses
-	typedErrors       []typedError   // ErrorStatus: the error statuses with the type of their members, for the API document
-	mediaType         string         // MediaType: the media type of a Bytes, File or Stream answer, for the API document
-	mediaTypeDepth    int            // scope depth that set MediaType
-	sendsHeaders      []sentHeader   // SendsHeader: the headers a success answer carries, for the API document
-	sendsHeaderDepth  int            // highest scope depth that set SendsHeader
-	signer           any            // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
-	signerOptional   bool           // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
-	policies         []policyEntry  // Policy, outermost scope first: each must allow (ADR 0102)
-	public           string         // where the innermost Public was given; "" when none was (ADR 0102)
-	publicDepth      int            // the scope that gave that Public
-	bad              string         // the first option whose value cannot work, as a sentence; empty when none
+	maxBody           int64
+	bodyTimeout       time.Duration
+	unknown           bool
+	unknownQuery      uint8 // queryInherit, queryReject or queryAccept
+	maxBodySet        bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
+	maxBodyDerived    bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
+	bodyTimeoutSet    bool
+	maxParts          int           // MaxParts; zero is the default
+	decoders          []Decoder     // Decompress or Options.Decompression: the codings a request body may arrive in
+	decodersSet       bool          // Decompress was given by an option, not seeded from the app
+	maxInFlight       int           // MaxInFlight; zero is unlimited
+	inflight          *atomic.Int64 // the route's counter, made at Registration when maxInFlight is set
+	mw                []Middleware  // Use, in the order the options apply: outermost first
+	each              []eachHook    // UseEach, in the order the options apply: outermost first (ADR 0048)
+	provs             []provEntry   // the Provider in force for each type, nearest scope last applied (ADR 0023)
+	maxMessage        int           // MaxMessage; the WebSocket message limit (ADR 0046)
+	origin            *originPolicy // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
+	originKind        uint8         // originInherited, originListed or originAny
+	originDepth       int           // the scope that set origin, -1 for the app's
+	depth             int           // the scope the options now applying belong to: the app's is 0
+	routerDefaults    bool          // true only on the scratch routeConfig inside Router.Defaults
+	timeoutSet        bool          // Timeout was given: its middleware is in mw
+	timeoutDepth      int           // the scope that set Timeout
+	timeoutMWIdx      int           // index of Timeout's middleware in mw
+	noDefaultTimeout  bool          // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
+	summary           string        // Summary, for the API document (ADR 0020)
+	description       string        // Description
+	operationID       string        // OperationID; empty to make one from the method and path
+	tags              []string      // Tag, outermost group first, without repeats
+	returns           []returnType  // Returns: what an interface-typed return may hold (ADR 0013)
+	undocumented      bool          // Undocumented: the route is left out of the API document (ADR 0069)
+	undocumentedDepth int           // the scope that set Undocumented
+	deprecated        bool          // Deprecated: the operation is marked deprecated, and RouteInfo says so
+	errorStatuses     []int         // ErrorStatuses: the error statuses the handler returns, for the API document
+	errorStatusDepth  int           // highest scope depth that set ErrorStatuses
+	typedErrors       []typedError  // ErrorStatus: the error statuses with the type of their members, for the API document
+	mediaType         string        // MediaType: the media type of a Bytes, File or Stream answer, for the API document
+	mediaTypeDepth    int           // scope depth that set MediaType
+	sendsHeaders      []sentHeader  // SendsHeader: the headers a success answer carries, for the API document
+	sendsHeaderDepth  int           // highest scope depth that set SendsHeader
+	signer            any           // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
+	signerOptional    bool          // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
+	policies          []policyEntry // Policy, outermost scope first: each must allow (ADR 0102)
+	public            string        // where the innermost Public was given; "" when none was (ADR 0102)
+	publicDepth       int           // the scope that gave that Public
+	bad               string        // the first option whose value cannot work, as a sentence; empty when none
 }
 
 // answerOption names the first option given in the same scope as Undocumented (or an inner scope)
@@ -673,4 +676,108 @@ func (rt *typedRoute[In, Out]) warnUndeclared(a *App, ex *engine.Exchange, err e
 	h := ex.Head()
 	a.log.Warn("bites: a handler returned an error status the route's API document does not list: state it with ErrorStatuses, or ErrorStatus[T] when it has members",
 		"status", se.Status, "method", string(h.Method), "route", rt.wire.pattern)
+}
+
+// RegistrationError is the panic value of a route that cannot work (ADR 0007). Its text is the
+// route, the reason, and where the route was registered:
+//
+//	GET /users/{id}: the pattern has {id}, but GetUser.Path has no field for it
+//		registered at main.go:14
+//
+// It is an error so that a test can recover it and read the text with errors.As; it is not
+// recovered by the framework, because a program with a refused route is meant to stop (ADR 0028).
+type RegistrationError struct{ msg string }
+
+func (e *RegistrationError) Error() string { return e.msg }
+
+// NewRegistrationError returns a *RegistrationError with message msg, for a module that reports a
+// Registration mistake with the same error type as the core (ADR 0007).
+func NewRegistrationError(msg string) *RegistrationError { return &RegistrationError{msg: msg} }
+
+// refusal is a reason a route was refused, before the route and where are known. Building it
+// with refusalf keeps the compile functions free of the label.
+type refusal struct{ reason string }
+
+func (r *refusal) Error() string { return r.reason }
+
+func refusalf(format string, args ...any) error {
+	return &refusal{reason: fmt.Sprintf(format, args...)}
+}
+
+// registrationFailure builds the panic value: label ("GET /users/{id}"), reason, where.
+func registrationFailure(label string, reason error, where string) *RegistrationError {
+	return &RegistrationError{msg: label + ": " + reason.Error() + "\n\tregistered at " + where}
+}
+
+// pkgDir is this package's source directory, read once when the package is initialised; it is
+// how callerWhere tells the framework's own frames from the application's.
+var pkgDir = func() string {
+	_, file, _, _ := runtime.Caller(0)
+	return filepath.Dir(file)
+}()
+
+// firstPartyDirs are the directories of the first-party packages whose frames are the
+// framework's too: the middleware that refuse through internal/mwhook, and stdhttp, whose Handle
+// adds a route, so a conflict names the application's call to Handle.
+var firstPartyDirs = []string{
+	filepath.Join(pkgDir, "idempotency"), filepath.Join(pkgDir, "stdhttp"), filepath.Join(pkgDir, "session"), filepath.Join(pkgDir, "seal"),
+	filepath.Join(pkgDir, "middleware"), filepath.Join(pkgDir, "job"), filepath.Join(pkgDir, "observe"),
+}
+
+// frameworkFile reports whether file is one of the framework's own non-test files.
+func frameworkFile(file string) bool {
+	if strings.HasSuffix(file, "_test.go") {
+		return false
+	}
+	dir := filepath.Dir(file)
+	return dir == pkgDir || slices.Contains(firstPartyDirs, dir)
+}
+
+// callerWhere is "file.go:line" of the first frame outside this package's own non-test files
+// and those of the first-party middleware packages: the application's call to Get, Group or
+// idempotency.New, however many generic wrappers sit between.
+func callerWhere() string {
+	var pcs [16]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		f, more := frames.Next()
+		if f.File != "" && !frameworkFile(f.File) {
+			return fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
+		}
+		if !more {
+			return "unknown"
+		}
+	}
+}
+
+// noescape hides p from escape analysis. The framework fills an Input that lives on the stack of
+// a generic function, through decoders it holds as function values; the compiler cannot see that
+// none of them keeps the pointer and would move the Input to the heap, which is an allocation a
+// request (ADR 0003). The lie is true: every decoder reached through a noescape pointer writes
+// to it for the length of the call and keeps nothing. The one place a user's method could keep a
+// receiver, UnmarshalText, is given a fresh value instead (internal/wire). The same device is in
+// internal/jsoncodec.
+//
+// It is never inlined. Inlined, the conversion to uintptr is an ordinary value the compiler may
+// compute once and keep across a call, in a slot the runtime does not treat as a pointer; when
+// the goroutine's stack is moved during that call, the pointer made back from it still names the
+// old stack, and writes through it are lost. A list in a JSON body nested two objects deep came
+// back as a nil slice and a 500 for about two requests in three on a fresh connection (found in
+// milestone 2 step 8; the test is in input_test.go). As a call, the conversion and its reverse
+// happen inside this function with no call between them, where the stack cannot move, and the
+// argument is a pointer the runtime adjusts.
+//
+//go:noinline
+func noescape[T any](p *T) *T {
+	x := uintptr(unsafe.Pointer(p))
+	return (*T)(*(*unsafe.Pointer)(unsafe.Pointer(&x)))
+}
+
+// noescapeP is noescape for an unsafe.Pointer, never inlined for the same reason.
+//
+//go:noinline
+func noescapeP(p unsafe.Pointer) unsafe.Pointer {
+	x := uintptr(p)
+	return *(*unsafe.Pointer)(unsafe.Pointer(&x))
 }

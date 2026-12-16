@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/nevindra/bites/internal/coreapi"
 )
@@ -65,16 +66,16 @@ type MiddlewareInfo struct {
 	// package of their own reach these fields through an internal package: idempotency declares
 	// why, methods and onRoute through internal/mwhook.Declarer, which infoOf reads, and the
 	// limiters of package limit set theirs through internal/limithook (limitdoor.go).
-	room       int                        // bytes it writes in the request's slab, reserved at Registration so they cost no allocation
-	writesOnly bool                       // Answers are only for methods other than GET, HEAD, OPTIONS and TRACE (CSRF)
-	methods    []string                   // Answers are only for these methods; nil is every method (idempotency: POST and PATCH)
-	shed       bool                       // its 503 is the ServiceUnavailable answer, with Retry-After (limit.Concurrency)
-	why        string                     // why Place, said in the refusal
-	fix        string                     // what to do instead, said in the refusal in place of the plain one
-	bind       func(a *App) error         // a check against the app's own settings (CSRF reading the app's origins)
+	room       int                         // bytes it writes in the request's slab, reserved at Registration so they cost no allocation
+	writesOnly bool                        // Answers are only for methods other than GET, HEAD, OPTIONS and TRACE (CSRF)
+	methods    []string                    // Answers are only for these methods; nil is every method (idempotency: POST and PATCH)
+	shed       bool                        // its 503 is the ServiceUnavailable answer, with Retry-After (limit.Concurrency)
+	why        string                      // why Place, said in the refusal
+	fix        string                      // what to do instead, said in the refusal in place of the plain one
+	bind       func(a *App) error          // a check against the app's own settings (CSRF reading the app's origins)
 	onRoute    func(r coreapi.Route) error // a check against each typed route it is on (idempotency)
 	headers    []coreapi.HeaderParam       // request headers the middleware reads on its Methods (idempotency)
-	limit      *limitDecl                 // a limiter of package limit, whose name no other limiter the app can see may have
+	limit      *limitDecl                  // a limiter of package limit, whose name no other limiter the app can see may have
 }
 
 // Placement is where a Middleware may be given (MiddlewareInfo.Place).
@@ -358,4 +359,100 @@ func keyOutsideAuthorization(provs []*providerDef) (in, name string) {
 		}
 	}
 	return "", ""
+}
+
+// The first-party middleware of ADR 0032 are in packages of their own (CORS and RequestID in
+// bites/middleware, AccessLog in bites/observe, ADR 0124); Timeout is a route option of this one.
+// A package of this module reaches the app's logger, clock and the request's slab through
+// internal/mwhook and internal/corehook, without widening the public API (ADR 0022).
+
+// refuseMiddleware panics with a RegistrationError for a first-party middleware that was given a
+// configuration that cannot work (ADR 0007). fn is the constructor ("CORS"), and the message
+// ends with the line the application called the constructor from.
+func refuseMiddleware(fn, format string, args ...any) {
+	panic(&RegistrationError{msg: fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + callerWhere()})
+}
+
+// isToken reports whether s is an HTTP token (RFC 9110 5.6.2): a header name or a method.
+func isToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// limitDecl is what a limiter of package limit declares beyond its MiddlewareInfo: its kind,
+// its name and the limiter itself, for the check that two limiters the app can see do not share a
+// name (ADR 0055).
+type limitDecl struct {
+	kind, name string
+	same       any
+	why        string
+}
+
+// limitSeen is the first limiter of a kind and name the app was given, and where.
+type limitSeen struct {
+	same  any
+	where string
+}
+
+// checkLimitNames refuses a limiter among mw whose kind and name another limiter the app was
+// given already has; the same limiter given again is one limit shared, not a clash. where is the
+// line of the registration that gives mw. The Registration lock is held.
+func (a *App) checkLimitNames(mw []Middleware, where string) error {
+	for _, m := range mw {
+		d := infoOf(m).limit
+		if d == nil {
+			continue
+		}
+		k := d.kind + "\x00" + d.name
+		seen, ok := a.limitNames[k]
+		if !ok {
+			if a.limitNames == nil {
+				a.limitNames = map[string]limitSeen{}
+			}
+			a.limitNames[k] = limitSeen{same: d.same, where: where}
+			continue
+		}
+		if seen.same != d.same {
+			return refusalf("%s %q is given here and another %s named %q at %s: %s; give each its own Name, or give the one limiter to both scopes to share one limit", d.kind, d.name, d.kind, d.name, seen.where, d.why)
+		}
+	}
+	return nil
+}
+
+// drainSet is the drain functions of the concurrency limiters an app has served a request
+// through, so Shutdown can tell their waiting requests to go (ADR 0091).
+type drainSet struct {
+	mu      sync.Mutex
+	list    []func()
+	drained bool
+}
+
+// add records drain and reports whether the app has already drained its limiters.
+func (s *drainSet) add(drain func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.list = append(s.list, drain)
+	return s.drained
+}
+
+// drain sends away the requests waiting behind every limiter the app has seen.
+func (s *drainSet) drain() {
+	s.mu.Lock()
+	s.drained = true
+	list := append([]func(){}, s.list...)
+	s.mu.Unlock()
+	for _, f := range list {
+		f()
+	}
 }

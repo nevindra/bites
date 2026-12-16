@@ -1,9 +1,14 @@
 package bites_test
 
 import (
+	"bytes"
+	"context"
+	"database/sql/driver"
+	"strings"
 	"testing"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 )
 
 // The tags bites lets through (ADR 0021); the ones it refuses are rows of the refusal table.
@@ -44,5 +49,258 @@ func TestTagsAnotherReaderUsesAndTheFieldsOfATypeThatDecodesItselfAreLetThroughO
 	srv := startWith(t, func(app *bites.App) { app.Public().Post("/o", echo[tagOtherReaders]) }, schema)
 	if r := srv.WithoutContractCheck().Do(jsonReq("POST", "/o", `{"name":"Ada","owner":"x"}`)); r.Status != 200 {
 		t.Fatalf("status %d: %s", r.Status, r.Body)
+	}
+}
+
+// A domain's own methods whose names are one edit from a rule's but whose shape is not the rule's.
+type (
+	cartLines []string
+	money     int64
+)
+
+func (cartLines) Item(i int) string                { return "" }
+func (money) Value() (driver.Value, error)         { return nil, nil }
+func (m money) Ranges(of []int64) [][2]int64       { return nil }
+func (cartLines) Accepts(kind string) (bool, bool) { return true, true }
+
+type domainNamesIn struct {
+	Price bites.Opt[money] `query:"price"`
+	Body  struct{ Lines cartLines }
+}
+
+func TestAMethodOneEditFromARuleButOfAnotherShapeIsTheDomainsOwnAndIsAccepted(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/cart", func(_ context.Context, in domainNamesIn) (struct{ N int }, error) {
+			return struct{ N int }{len(in.Body.Lines)}, nil
+		})
+	})
+	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/cart?price=3", JSON: map[string]any{"lines": []string{"a", "b"}}}); r.Status != 200 || r.Text() != `{"n":2}` {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+}
+
+// The fields of one named type carry one set of rules (ADR 0123). The refusal's whole message is
+// a row of refusal_rules_test.go; these tests hold what is compared and what is not.
+
+type (
+	Handle string
+	Count  int
+)
+
+type handleBody struct {
+	Body struct {
+		Handle bites.Opt[Handle] `validate:"min=3,max=12"`
+	}
+}
+
+type handleQuery struct {
+	Handle Handle `query:"handle" validate:"max=12,min=3" default:"ada" example:"grace"`
+}
+
+func sameRulesApp(reg func(a *bites.App)) error {
+	a := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	reg(a)
+	return a.Check()
+}
+
+func TestTheSameRulesWrittenInAnotherOrderWithADefaultAndAnOptAreOneSetOfRules(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Post("/handles", ok[handleBody])
+	app.Public().Get("/handles", ok[handleQuery])
+	c := bitetest.New(t, app)
+	c.Get("/handles?handle=ab").Expect(400)
+	c.Get("/handles").Expect(200)
+}
+
+func TestAListOfTheTypeIsComparedByTheRulesAfterDive(t *testing.T) {
+	type dived struct {
+		Handles []Handle `query:"h" validate:"max=5,dive,min=3,max=12"`
+	}
+	type counted struct {
+		Body struct {
+			Handles []Handle `validate:"max=5"`
+		}
+	}
+	if err := sameRulesApp(func(a *bites.App) {
+		a.Public().Post("/handles", ok[handleBody])
+		a.Public().Get("/handles", ok[dived])
+	}); err != nil {
+		t.Fatalf("the rules after dive are the field's rules, so the app is accepted: %v", err)
+	}
+	err := sameRulesApp(func(a *bites.App) {
+		a.Public().Post("/handles", ok[handleBody])
+		a.Public().Put("/handles", ok[counted])
+	})
+	if err == nil || !strings.Contains(err.Error(), "counted.Body.Handles[] (body.handles[]): no rule") {
+		t.Fatalf("a list whose elements have no rule is refused beside a field with one, got %v", err)
+	}
+}
+
+func TestAPlainTypeAndATypeOfTheFrameworkAreNotCompared(t *testing.T) {
+	type a1 struct {
+		Name string `query:"name" validate:"max=10"`
+		N    int    `query:"n" validate:"min=1"`
+	}
+	type a2 struct {
+		Body struct {
+			Name string
+			N    int `validate:"max=3"`
+		}
+	}
+	if err := sameRulesApp(func(a *bites.App) {
+		a.Public().Get("/x", ok[a1])
+		a.Public().Post("/x", ok[a2])
+	}); err != nil {
+		t.Fatalf("string and int are no application's type, so their fields may differ: %v", err)
+	}
+}
+
+func TestAFormMemberAndASocketMessageAreComparedWithTheBody(t *testing.T) {
+	type form struct {
+		Form struct {
+			Count Count `form:"count" validate:"min=1,max=9"`
+		}
+	}
+	type countBody struct {
+		Body struct {
+			Count Count `validate:"min=1,max=10"`
+		}
+	}
+	type msg struct {
+		Count Count
+	}
+	err := sameRulesApp(func(a *bites.App) {
+		a.Public().Post("/form", ok[form])
+		a.Public().Put("/form", ok[countBody])
+		a.Public().WebSocket("/ws", func(context.Context, struct{}, *bites.Socket[struct{}]) (bites.Inbox[msg], error) {
+			return bites.Inbox[msg]{}, nil
+		})
+	})
+	if err == nil {
+		t.Fatal("the fields of Count disagree, but Check accepted the app")
+	}
+	for _, want := range []string{
+		"form.Form.Count (form.count): validate:\"min=1,max=9\"",
+		"countBody.Body.Count (body.count): validate:\"min=1,max=10\"",
+		"WebSocket /ws: msg.Count (message.count): no rule",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal names %q, got %v", want, err)
+		}
+	}
+}
+
+type (
+	wireAddress struct {
+		City    string
+		ZipCode bites.Opt[string]
+	}
+	wireLine struct {
+		SKUCode  string
+		Quantity int
+	}
+	wireNode struct {
+		NodeID   string
+		Children []wireNode
+	}
+	wireOrder struct {
+		OrgUnitID string            `path:"orgUnitId"`
+		PageSize  bites.Opt[int]    `query:"pageSize"`
+		RequestID bites.Opt[string] `header:"Request-Id"`
+		Body      struct {
+			ShipTo wireAddress
+			Lines  []wireLine
+			Tree   wireNode
+		}
+	}
+	wireOrderOut struct{ OrderID string }
+)
+
+func wireApp(t *testing.T, pattern string, opts ...func(*bites.Options)) *bites.App {
+	t.Helper()
+	var o bites.Options
+	for _, f := range opts {
+		f(&o)
+	}
+	app := bites.New(o)
+
+	app.Public().Post(pattern, func(context.Context, wireOrder) (bites.Created[wireOrderOut], error) {
+		return bites.Created[wireOrderOut]{}, nil
+	})
+	return app
+}
+
+func wireTable(t *testing.T, app *bites.App) string {
+	t.Helper()
+	var b bytes.Buffer
+	if err := app.WriteWireTable(&b); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func TestTheWireTableShowsTheNamesTheTagsGiveAndTheNamesACustomPolicyProducedForTheBody(t *testing.T) {
+	got := wireTable(t, wireApp(t, "/units/{orgUnitId}/orders", func(o *bites.Options) { o.Naming = bites.CamelCase }))
+	for _, want := range []string{
+		"POST /units/{orgUnitId}/orders",
+		"path          wireOrder.OrgUnitID",
+		"orgUnitId",
+		"pageSize",
+		"Request-Id",
+		"body          wireOrder.Body.ShipTo.ZipCode",
+		"shipTo.zipCode",
+		"lines[].skuCode",
+		"wireOrder.Body.Tree.Children[]",
+		"(recursive: wireNode)",
+		"wireOrder.Body.Lines[].SKUCode",
+		"lines[].skuCode",
+		"response 201",
+		"orderId",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in\n%s", want, got)
+		}
+	}
+}
+
+func TestTheWireTableFollowsThePolicyTheAppWasBuiltWith(t *testing.T) {
+	got := wireTable(t, wireApp(t, "/units/{orgUnitId}/orders"))
+	if !strings.Contains(got, "ship_to.zip_code") || strings.Contains(got, "shipTo") {
+		t.Errorf("the default policy is not snake_case in\n%s", got)
+	}
+}
+
+func TestARecursiveTypeIsListedOnceInTheWireTableAndThenNamed(t *testing.T) {
+	got := wireTable(t, wireApp(t, "/units/{orgUnitId}/orders"))
+	if !strings.Contains(got, "(recursive: wireNode)") {
+		t.Errorf("a recursive type is not named in\n%s", got)
+	}
+}
+
+func TestTheWireTableListsARouteTheDocumentLeavesOut(t *testing.T) {
+	app := bites.New()
+
+	app.Public().Get("/hidden/{id}", func(context.Context, struct {
+		ID string `path:"id"`
+	}) (wireOrderOut, error) {
+		return wireOrderOut{}, nil
+	}, bites.Undocumented())
+	if got := wireTable(t, app); !strings.Contains(got, "GET /hidden/{id}") || !strings.Contains(got, "order_id") {
+		t.Errorf("an undocumented route is missing in\n%s", got)
+	}
+}
+
+func TestTheWireTableSaysAnOptBodyMayBeAbsentAndListsItsFields(t *testing.T) {
+	app := bites.New()
+
+	app.Public().Post("/r/{id}", func(context.Context, struct {
+		ID   int64 `path:"id"`
+		Body bites.Opt[struct{ Name string }]
+	}) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	})
+	got := wireTable(t, app)
+	if !strings.Contains(got, "(may be absent)") || !strings.Contains(got, ".Body.Name") {
+		t.Fatalf("%s", got)
 	}
 }

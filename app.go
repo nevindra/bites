@@ -32,6 +32,7 @@ import (
 	"github.com/nevindra/bites/internal/reqctx"
 	"github.com/nevindra/bites/internal/router"
 	"github.com/nevindra/bites/internal/servehook"
+	"github.com/nevindra/bites/internal/sys"
 	"github.com/nevindra/bites/internal/testcodec"
 	"github.com/nevindra/bites/internal/testlog"
 	"github.com/nevindra/bites/internal/wire"
@@ -174,7 +175,7 @@ func (l Limits) withDefaults() Limits {
 		l.WriteTimeout = 30 * time.Second
 	}
 	if l.MaxConns <= 0 {
-		l.MaxConns = fileLimit() / 10 * 9
+		l.MaxConns = sys.FileLimit() / 10 * 9
 		if l.MaxConns <= 0 {
 			l.MaxConns = 10000
 		}

@@ -3,11 +3,15 @@ package bites
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"runtime/debug"
 	"time"
+	"unsafe"
 
 	"github.com/nevindra/bites/internal/engine"
+	"github.com/nevindra/bites/internal/reqctx"
+	"github.com/nevindra/bites/internal/traceparent"
 )
 
 // Observer is told when a request starts and when it has really ended (ADR 0051). It is what the
@@ -216,3 +220,176 @@ func (r *chainRun) endOne(i int, out *Outcome) (ok bool) {
 	r.a.obs[i].End(r.ctxs[i], r.req, *out)
 	return true
 }
+
+// TraceContext is Options.TraceContext: how the app takes part in W3C Trace Context (ADR 0059).
+// The zero value reads none. The trace it reads is what observe.TraceFrom returns.
+type TraceContext struct {
+	// On reads every request's traceparent and tracestate headers before any Observer's Start and
+	// any middleware: a request with a valid traceparent gets a trace with a new span id of its
+	// own, which observe.TraceFrom returns. Nothing is added to the answer. observe.AccessLog
+	// writes trace_id and span_id when the request has a trace. It costs a scan of the header
+	// lines for the two names and, when a trace is found or begun, its encoding in the request's
+	// slab (66 bytes and the tracestate), which allocates nothing. False, the zero value, reads
+	// none.
+	On bool
+
+	// Begin makes a request that arrives with no valid traceparent begin a trace here: a new trace
+	// id, a span id, no parent, and the flags 0 (not sampled), so every request has a trace id for
+	// its log lines and its outgoing calls. Without it such a request has no trace and an
+	// outgoing call carries none, which leaves beginning a trace to the next service. Begin
+	// implies On.
+	Begin bool
+}
+
+// withTraceContext is the option of Options.TraceContext.
+func withTraceContext(tc TraceContext, where string) option {
+	return func(a *App) {
+		a.traceOn, a.traceBegin = true, tc.Begin
+		a.custom["trace context"] = true
+	}
+}
+
+// beginTrace reads the request's trace context into its context (ADR 0059). The slab is made
+// here when it is not yet, so callers size it first with AddSlab.
+func (a *App) beginTrace(ex *engine.Exchange) {
+	h := ex.Head()
+	var tp []byte
+	parents, stateLen, states := 0, 0, 0
+	for i := range h.Headers {
+		hd := &h.Headers[i]
+		switch {
+		case len(hd.Name) == 11 && foldBytes(hd.Name, "traceparent"):
+			tp = hd.Value
+			parents++
+		case len(hd.Name) == 10 && foldBytes(hd.Name, "tracestate"):
+			if len(hd.Value) > 0 {
+				stateLen += len(hd.Value)
+				states++
+			}
+		}
+	}
+	t, ok := traceparent.Fields{}, false
+	if parents == 1 {
+		t, ok = traceparent.Parse(tp)
+	}
+	if !ok {
+		if !a.traceBegin {
+			return
+		}
+		t = traceparent.Fields{ID: traceparent.NewID()}
+		stateLen, states = 0, 0 // a tracestate without a valid traceparent is not carried
+	}
+	t.Span = traceparent.NewSpan()
+	n := traceparent.Len + stateLen
+	if states > 1 {
+		n += states - 1
+	}
+	ex.AddSlab(n)
+	b := ex.Slab().Reserve(n)
+	traceparent.Encode(b, &t)
+	if states > 0 {
+		w := traceparent.Len
+		for i := range h.Headers {
+			hd := &h.Headers[i]
+			if len(hd.Name) == 10 && len(hd.Value) > 0 && foldBytes(hd.Name, "tracestate") {
+				if w > traceparent.Len {
+					b[w] = ','
+					w++
+				}
+				w += copy(b[w:], hd.Value)
+			}
+		}
+	}
+	ex.Context().SetTrace(unsafe.String(&b[0], len(b)))
+}
+
+func foldBytes(b []byte, lower string) bool {
+	for i := range len(lower) {
+		c := b[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Logger returns the app's logger (the one Options.Logger gave, else slog.Default() as it was when
+// the app was made) with the attributes of the request ctx belongs to: request_id when a
+// middleware gave the request an id, method, and route, the pattern that matched, when one did.
+// request_id and method are the names of the access log (observe.AccessLog), so a line a handler writes
+// and the access line of the same request are joined on request_id.
+//
+// On a Service's life (the ctx its Start receives, and what it derives) it returns the app's logger
+// without request attributes. On any other context that is not a request's it returns slog.Default(). It works
+// on a context the handler derived and on one kept after the request ended, which still names its
+// own request.
+//
+// It allocates when it is called (the With of the attributes), and a request that does not call
+// it pays nothing. Call it once in the handler and keep the logger for its lines.
+func Logger(ctx context.Context) *slog.Logger {
+	if ctx == nil {
+		return slog.Default()
+	}
+	c := reqctx.Of(ctx)
+	if c == nil {
+		if a := serviceApp(ctx); a != nil && a.Log != nil {
+			return a.Log
+		}
+		return slog.Default()
+	}
+	lg, method, route := c.Request()
+	if lg == nil {
+		lg = slog.Default()
+	}
+	var buf [3]any
+	args := buf[:0]
+	if id := c.RequestID(); id != "" {
+		args = append(args, slog.String("request_id", id))
+	}
+	args = append(args, slog.String("method", method))
+	if route != "" {
+		args = append(args, slog.String("route", route))
+	}
+	return lg.With(args...)
+}
+
+// AddLogAttrs adds attributes to the access log line of the request ctx belongs to (observe.AccessLog,
+// ADR 0032), the way a Provider or a middleware does with Request.AddLogAttrs (ADR 0023). A handler
+// has only its ctx, so it is how a handler says what the line should carry, such as the id of what
+// it changed:
+//
+//	bites.AddLogAttrs(ctx, slog.Int64("order", o.ID))
+//
+// The attributes follow the line's own (method, path, status, ...) and those a Provider or a
+// middleware added, in the order they were added. It is safe from any goroutine, but a call after the
+// line was written adds to nothing. It does nothing on a context that is not a request's, and on an
+// app with no Observer, which has no line to carry them. The attributes are copied. A request that
+// does not call it pays nothing; one that does pays one allocation for the part of its context that
+// holds them and the growth of their slice (ADR 0032).
+func AddLogAttrs(ctx context.Context, attrs ...slog.Attr) {
+	if ctx == nil || len(attrs) == 0 {
+		return
+	}
+	if c := reqctx.Of(ctx); c != nil {
+		c.AddLogAttrs(attrs)
+	}
+}
+
+// Clock reads the time and schedules a function; the app takes one with Options.Clock so a timeout, a
+// heartbeat or an idle limit is tested by moving time forward instead of waiting for it
+// (ADR 0027). The machine's clock is the default, and bitetest.NewClock is the one a test moves.
+type Clock interface {
+	// Now returns the current time.
+	Now() time.Time
+	// AfterFunc runs f once d has passed, on a goroutine of the clock's choosing; Stop on the
+	// Timer it returns cancels a call that has not run.
+	AfterFunc(d time.Duration, f func()) Timer
+}
+
+// Timer is a pending Clock.AfterFunc: Stop prevents the function from running and reports whether
+// it stopped a call that had not run. *time.Timer is one. It is the interface literal itself, so a
+// Clock written by an application names it as Timer or as interface{ Stop() bool }.
+type Timer = interface{ Stop() bool }
