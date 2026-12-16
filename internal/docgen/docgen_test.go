@@ -160,7 +160,7 @@ type Upload struct {
 	}
 }
 
-func TestAnAnonymousStructThatIsNotABodyOrAFormAGenericTypeAndAFieldOffTheWireAreSaidAndNotWritten(t *testing.T) {
+func TestAnAnonymousStructThatIsNotABodyOrAFormAndAFieldOffTheWireAreSaidAndNotWritten(t *testing.T) {
 	dir := pkg(t, map[string]string{"a.go": `package a
 
 type Out struct {
@@ -168,11 +168,6 @@ type Out struct {
 		// Page is the page.
 		Page int
 	}
-}
-
-type G[T any] struct {
-	// V is a value.
-	V T
 }
 
 type W struct {
@@ -191,11 +186,84 @@ type W struct {
 	for _, want := range []string{
 		"Out.Meta: is an anonymous struct whose fields have comments (Page)",
 		"declare `type OutMeta struct{...}` with those fields, and make it the type of Out.Meta",
-		"G: a generic type",
 		"W.Hidden: has a comment but is not on the wire",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("no note %q in\n%s", want, joined)
+		}
+	}
+}
+
+func TestGenericStructsAndCrossPackageEmbeddedStructsGetDescriptions(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/app\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sharedDir := filepath.Join(root, "shared")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "shared.go"), []byte(`package shared
+
+type FeedQuery struct {
+	// Limit is the maximum number of items to return.
+	Limit int `+"`query:\"limit\"`"+`
+	// Cursor is the pagination cursor.
+	//
+	// Deprecated: use After.
+	Cursor string `+"`query:\"cursor\"`"+`
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	apiDir := filepath.Join(root, "api")
+	if err := os.MkdirAll(apiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(apiDir, "api.go"), []byte(`package api
+
+import "example.com/app/shared"
+
+type Page[T any] struct {
+	// Items are the page entries.
+	Items []T
+}
+
+type Pair[K comparable, V any] struct {
+	// Key is the map key.
+	Key K
+	// Val is the value.
+	Val V
+}
+
+type ListNotes struct {
+	shared.FeedQuery
+	Page[string]
+	// Tag filters by tag.
+	Tag string `+"`query:\"tag\"`"+`
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := docgen.Generate(apiDir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(res.Source)
+	for _, want := range []string{
+		`func (Page[T]) Descriptions() map[string]string`,
+		`"Items": "Items are the page entries."`,
+		`func (Pair[K, V]) Descriptions() map[string]string`,
+		`"Key": "Key is the map key."`,
+		`func (ListNotes) Descriptions() map[string]string`,
+		`"Limit":  "Limit is the maximum number of items to return."`,
+		`"Cursor": "Cursor is the pagination cursor.\n\nDeprecated: use After."`,
+		`"Tag":    "Tag filters by tag."`,
+		`func (ListNotes) DeprecatedFields() []string`,
+		`"Cursor"`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("missing %q in\n%s", want, src)
 		}
 	}
 }

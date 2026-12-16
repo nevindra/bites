@@ -49,10 +49,12 @@ type Result struct {
 	Notes []string
 }
 
-// structInfo is one named struct type of the package.
+// structInfo is one named struct type of a package.
 type structInfo struct {
-	st      *ast.StructType
-	generic bool
+	st         *ast.StructType
+	typeParams []string
+	imports    map[string]string // local package name -> import path from the declaring file
+	dir        string
 }
 
 // described is what the comments of one type say: a description by Go field name, and the names
@@ -69,53 +71,12 @@ type described struct {
 // type, rather than left to disagree with the comments.
 func Generate(dir string, opt Options) (*Result, error) {
 	fset := token.NewFileSet()
-	entries, err := os.ReadDir(dir)
+	pkg, structs, hand, err := parsePackageDir(fset, dir)
 	if err != nil {
 		return nil, err
 	}
-	var files []*ast.File
-	for _, e := range entries {
-		n := e.Name()
-		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || n == FileName {
-			continue
-		}
-		f, err := parser.ParseFile(fset, filepath.Join(dir, n), nil, parser.ParseComments)
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, f)
-	}
-	if len(files) == 0 {
-		return nil, fmt.Errorf("docgen: no Go files in %s", dir)
-	}
-	pkg := files[0].Name.Name
-	structs := map[string]*structInfo{}
-	hand := map[string]map[string]string{} // type -> method -> file of a method written by hand
-	for _, f := range files {
-		if f.Name.Name != pkg {
-			return nil, fmt.Errorf("docgen: %s holds packages %s and %s", dir, pkg, f.Name.Name)
-		}
-		for _, d := range f.Decls {
-			switch d := d.(type) {
-			case *ast.GenDecl:
-				for _, s := range d.Specs {
-					if ts, ok := s.(*ast.TypeSpec); ok {
-						if st, ok := ts.Type.(*ast.StructType); ok {
-							structs[ts.Name.Name] = &structInfo{st: st, generic: ts.TypeParams != nil}
-						}
-					}
-				}
-			case *ast.FuncDecl:
-				if d.Recv != nil && len(d.Recv.List) == 1 && (d.Name.Name == "Descriptions" || d.Name.Name == "DeprecatedFields") {
-					r := recvName(d.Recv.List[0].Type)
-					if hand[r] == nil {
-						hand[r] = map[string]string{}
-					}
-					hand[r][d.Name.Name] = filepath.Base(fset.Position(d.Pos()).Filename)
-				}
-			}
-		}
-	}
+	loader := newPkgLoader(dir, fset)
+	loader.cache[filepath.Clean(dir)] = structs
 	res := &Result{}
 	want := func(name string) bool { return len(opt.Types) == 0 || slices.Contains(opt.Types, name) }
 	names := make([]string, 0, len(structs))
@@ -141,6 +102,7 @@ func Generate(dir string, opt Options) (*Result, error) {
 
 	type method struct {
 		name       string
+		recv       string
 		pairs      [][2]string
 		deprecated []string
 	}
@@ -150,18 +112,18 @@ func Generate(dir string, opt Options) (*Result, error) {
 			continue
 		}
 		out := &described{text: map[string]string{}, deprecated: map[string]bool{}}
-		collect(structs, n, n, out, res, map[string]bool{})
+		collect(loader, structs, n, n, out, res, map[string]bool{})
 		if len(out.text) == 0 {
 			if slices.Contains(opt.Types, n) {
 				res.Notes = append(res.Notes, n+": no field has a comment")
 			}
 			continue
 		}
-		if structs[n].generic {
-			res.Notes = append(res.Notes, n+": a generic type gets no method; document its fields in a named, non-generic type")
-			continue
+		recv := n
+		if tp := structs[n].typeParams; len(tp) > 0 {
+			recv = n + "[" + strings.Join(tp, ", ") + "]"
 		}
-		m := method{name: n}
+		m := method{name: n, recv: recv}
 		for _, k := range sortedKeys(out.text) {
 			m.pairs = append(m.pairs, [2]string{k, out.text[k]})
 		}
@@ -180,14 +142,14 @@ func Generate(dir string, opt Options) (*Result, error) {
 	fmt.Fprintf(&b, "\npackage %s\n", pkg)
 	for _, m := range methods {
 		fmt.Fprintf(&b, "\n// Descriptions returns the field descriptions of %s, taken from its doc comments (ADR 0020).\n", m.name)
-		fmt.Fprintf(&b, "func (%s) Descriptions() map[string]string {\n\treturn map[string]string{\n", m.name)
+		fmt.Fprintf(&b, "func (%s) Descriptions() map[string]string {\n\treturn map[string]string{\n", m.recv)
 		for _, p := range m.pairs {
 			fmt.Fprintf(&b, "\t\t%s: %s,\n", strconv.Quote(p[0]), strconv.Quote(p[1]))
 		}
 		b.WriteString("\t}\n}\n")
 		if len(m.deprecated) > 0 {
 			fmt.Fprintf(&b, "\n// DeprecatedFields returns the Go names of the fields of %s whose doc comment has a Deprecated: paragraph (ADR 0020).\n", m.name)
-			fmt.Fprintf(&b, "func (%s) DeprecatedFields() []string {\n\treturn []string{", m.name)
+			fmt.Fprintf(&b, "func (%s) DeprecatedFields() []string {\n\treturn []string{", m.recv)
 			for i, d := range m.deprecated {
 				if i > 0 {
 					b.WriteString(", ")
@@ -205,11 +167,260 @@ func Generate(dir string, opt Options) (*Result, error) {
 	return res, nil
 }
 
+func parsePackageDir(fset *token.FileSet, dir string) (string, map[string]*structInfo, map[string]map[string]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	var files []*ast.File
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || n == FileName {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(dir, n), nil, parser.ParseComments)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		return "", nil, nil, fmt.Errorf("docgen: no Go files in %s", dir)
+	}
+	pkg := files[0].Name.Name
+	structs := map[string]*structInfo{}
+	hand := map[string]map[string]string{}
+	cleanDir := filepath.Clean(dir)
+	for _, f := range files {
+		if f.Name.Name != pkg {
+			return "", nil, nil, fmt.Errorf("docgen: %s holds packages %s and %s", dir, pkg, f.Name.Name)
+		}
+		imps := fileImports(f)
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.GenDecl:
+				for _, s := range d.Specs {
+					if ts, ok := s.(*ast.TypeSpec); ok {
+						if st, ok := ts.Type.(*ast.StructType); ok {
+							var tp []string
+							if ts.TypeParams != nil {
+								for _, field := range ts.TypeParams.List {
+									for _, id := range field.Names {
+										tp = append(tp, id.Name)
+									}
+								}
+							}
+							structs[ts.Name.Name] = &structInfo{st: st, typeParams: tp, imports: imps, dir: cleanDir}
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv != nil && len(d.Recv.List) == 1 && (d.Name.Name == "Descriptions" || d.Name.Name == "DeprecatedFields") {
+					r := recvName(d.Recv.List[0].Type)
+					if hand[r] == nil {
+						hand[r] = map[string]string{}
+					}
+					hand[r][d.Name.Name] = filepath.Base(fset.Position(d.Pos()).Filename)
+				}
+			}
+		}
+	}
+	return pkg, structs, hand, nil
+}
+
+func fileImports(f *ast.File) map[string]string {
+	out := map[string]string{}
+	for _, imp := range f.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || p == "" {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "_" || imp.Name.Name == "." {
+				continue
+			}
+			out[imp.Name.Name] = p
+			continue
+		}
+		base := p
+		if i := strings.LastIndexByte(base, '/'); i >= 0 {
+			base = base[i+1:]
+		}
+		out[base] = p
+	}
+	return out
+}
+
+type modRoot struct {
+	prefix string
+	dir    string
+}
+
+type pkgLoader struct {
+	fset  *token.FileSet
+	roots []modRoot
+	cache map[string]map[string]*structInfo
+}
+
+func newPkgLoader(startDir string, fset *token.FileSet) *pkgLoader {
+	l := &pkgLoader{fset: fset, cache: map[string]map[string]*structInfo{}}
+	abs, err := filepath.Abs(startDir)
+	if err != nil {
+		return l
+	}
+	for d := abs; ; d = filepath.Dir(d) {
+		if data, err := os.ReadFile(filepath.Join(d, "go.work")); err == nil {
+			for _, u := range parseGoWorkUses(string(data)) {
+				modDir := u
+				if !filepath.IsAbs(modDir) {
+					modDir = filepath.Join(d, modDir)
+				}
+				l.addGoMod(modDir)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
+			l.addGoMod(d)
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+	}
+	// Longest module prefix first so nested modules (e.g. modules/pg) match before root.
+	sort.Slice(l.roots, func(i, j int) bool { return len(l.roots[i].prefix) > len(l.roots[j].prefix) })
+	return l
+}
+
+func (l *pkgLoader) addGoMod(modDir string) {
+	data, err := os.ReadFile(filepath.Join(modDir, "go.mod"))
+	if err != nil {
+		return
+	}
+	modPath, replaces := parseGoMod(string(data))
+	if modPath != "" {
+		l.roots = append(l.roots, modRoot{prefix: modPath, dir: filepath.Clean(modDir)})
+	}
+	for oldMod, target := range replaces {
+		if strings.HasPrefix(target, ".") || filepath.IsAbs(target) {
+			tDir := target
+			if !filepath.IsAbs(tDir) {
+				tDir = filepath.Join(modDir, tDir)
+			}
+			l.roots = append(l.roots, modRoot{prefix: oldMod, dir: filepath.Clean(tDir)})
+		}
+	}
+}
+
+func parseGoMod(text string) (modPath string, replaces map[string]string) {
+	replaces = map[string]string{}
+	inReplace := false
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+		}
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "module ") {
+			modPath = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "module ")), `"`)
+			continue
+		}
+		if strings.HasPrefix(line, "replace (") || line == "replace(" {
+			inReplace = true
+			continue
+		}
+		if inReplace {
+			if line == ")" {
+				inReplace = false
+				continue
+			}
+			if left, right, ok := strings.Cut(line, "=>"); ok {
+				lf := strings.Fields(left)
+				rf := strings.Fields(right)
+				if len(lf) >= 1 && len(rf) == 1 {
+					replaces[lf[0]] = strings.Trim(rf[0], `"`)
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "replace ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "replace "))
+			if left, right, ok := strings.Cut(rest, "=>"); ok {
+				lf := strings.Fields(left)
+				rf := strings.Fields(right)
+				if len(lf) >= 1 && len(rf) == 1 {
+					replaces[lf[0]] = strings.Trim(rf[0], `"`)
+				}
+			}
+		}
+	}
+	return modPath, replaces
+}
+
+func parseGoWorkUses(text string) []string {
+	var out []string
+	inUse := false
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+		}
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "use (") || line == "use(" {
+			inUse = true
+			continue
+		}
+		if inUse {
+			if line == ")" {
+				inUse = false
+				continue
+			}
+			out = append(out, strings.Trim(line, `"`))
+			continue
+		}
+		if strings.HasPrefix(line, "use ") {
+			out = append(out, strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "use ")), `"`))
+		}
+	}
+	return out
+}
+
+func (l *pkgLoader) load(importPath string) map[string]*structInfo {
+	for _, r := range l.roots {
+		var dir string
+		if importPath == r.prefix {
+			dir = r.dir
+		} else if strings.HasPrefix(importPath, r.prefix+"/") {
+			rel := strings.TrimPrefix(importPath, r.prefix+"/")
+			dir = filepath.Join(r.dir, filepath.FromSlash(rel))
+		} else {
+			continue
+		}
+		clean := filepath.Clean(dir)
+		if cached, ok := l.cache[clean]; ok {
+			return cached
+		}
+		_, structs, _, err := parsePackageDir(l.fset, clean)
+		if err != nil {
+			l.cache[clean] = nil
+			return nil
+		}
+		l.cache[clean] = structs
+		return structs
+	}
+	return nil
+}
+
 func recvName(e ast.Expr) string {
 	switch e := e.(type) {
 	case *ast.StarExpr:
 		return recvName(e.X)
 	case *ast.IndexExpr:
+		return recvName(e.X)
+	case *ast.IndexListExpr:
 		return recvName(e.X)
 	case *ast.Ident:
 		return e.Name
@@ -243,12 +454,17 @@ func embeddedName(e ast.Expr) string {
 // embedded type from another package, a pointer and a generic instance are named in a note,
 // because the generator reads syntax and cannot say what the codec does with them: the other
 // package's own bites-doc describes its fields.
-func collect(structs map[string]*structInfo, root, name string, out *described, res *Result, seen map[string]bool) {
-	if seen[name] {
+func collect(loader *pkgLoader, structs map[string]*structInfo, root, name string, out *described, res *Result, seen map[string]bool) {
+	info := structs[name]
+	if info == nil {
 		return
 	}
-	seen[name] = true
-	for _, f := range structs[name].st.Fields.List {
+	key := info.dir + "\x00" + name
+	if seen[key] {
+		return
+	}
+	seen[key] = true
+	for _, f := range info.st.Fields.List {
 		text, deprecated := commentText(f)
 		tag := jsonTag(f)
 		if len(f.Names) == 0 { // embedded
@@ -268,9 +484,29 @@ func collect(structs map[string]*structInfo, root, name string, out *described, 
 				}
 				continue
 			}
-			if id, ok := f.Type.(*ast.Ident); ok && structs[id.Name] != nil && !structs[id.Name].generic {
-				collect(structs, root, id.Name, out, res, seen)
+			base := f.Type
+			switch x := base.(type) {
+			case *ast.IndexExpr:
+				base = x.X
+			case *ast.IndexListExpr:
+				base = x.X
+			}
+			if id, ok := base.(*ast.Ident); ok && structs[id.Name] != nil {
+				collect(loader, structs, root, id.Name, out, res, seen)
 				continue
+			}
+			if sel, ok := base.(*ast.SelectorExpr); ok {
+				if pkgID, ok := sel.X.(*ast.Ident); ok {
+					if impPath := info.imports[pkgID.Name]; impPath != "" {
+						if extStructs := loader.load(impPath); extStructs != nil && extStructs[sel.Sel.Name] != nil {
+							collect(loader, extStructs, root, sel.Sel.Name, out, res, seen)
+							if text != "" {
+								res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: is an embedded field with a comment, and a comment there describes nothing: describe the fields of the embedded type, in the package that declares it", root, emb))
+							}
+							continue
+						}
+					}
+				}
 			}
 			if text != "" {
 				res.Notes = append(res.Notes, fmt.Sprintf("%s.%s: is an embedded field with a comment, and a comment there describes nothing: describe the fields of the embedded type, in the package that declares it", root, emb))

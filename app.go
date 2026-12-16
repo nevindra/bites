@@ -729,6 +729,27 @@ func init() {
 	servehook.NotReady = func(app any) []string { return app.(*App).notReady() }
 	servehook.Document = func(app any) ([]byte, error) { return app.(*App).contractDocument() }
 	servehook.Operation = func(app any, method, path string) (string, bool) { return app.(*App).operation(method, path) }
+	servehook.DecodeContent = func(app any, coding string, body []byte) ([]byte, bool, error) {
+		a := app.(*App)
+		const maxTestDecode = 64 << 20
+		for _, d := range a.decoders {
+			if strings.EqualFold(d.Coding(), coding) {
+				out, err := d.Decode(nil, body, maxTestDecode)
+				return out, true, err
+			}
+		}
+		for _, e := range a.compress.Encoders {
+			if strings.EqualFold(e.Coding(), coding) {
+				if d, ok := e.(interface {
+					Decode(dst, src []byte, max int64) ([]byte, error)
+				}); ok {
+					out, err := d.Decode(nil, body, maxTestDecode)
+					return out, true, err
+				}
+			}
+		}
+		return nil, false, nil
+	}
 	servehook.NoDefaultTimeout = func() any {
 		return RouteOption(func(c *routeConfig) { c.noDefaultTimeout = true })
 	}

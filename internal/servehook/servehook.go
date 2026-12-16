@@ -50,3 +50,8 @@ var Document func(app any) ([]byte, error)
 // Operation is the path template, as the document writes it, of the route of app that answers
 // method and path, and whether a route does. path is a request target's path, without its query.
 var Operation func(app any, method, path string) (template string, ok bool)
+
+// DecodeContent decodes a response body compressed with coding (such as "br" or "zstd") using
+// app's configured decoders or encoders that also implement Decode. ok is false when app knows no
+// decoder for coding.
+var DecodeContent func(app any, coding string, body []byte) (decoded []byte, ok bool, err error)

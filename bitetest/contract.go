@@ -3,6 +3,7 @@ package bitetest
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"maps"
@@ -87,7 +88,7 @@ func (c *Client) checkContract(r Request, resp *Response) {
 	for name := range r.Header {
 		conditional = conditional || strings.EqualFold(name, "If-None-Match") || strings.EqualFold(name, "If-Modified-Since")
 	}
-	if found := contractViolations(c.tb.Logf, doc, op, r.Method, conditional, resp); len(found) > 0 {
+	if found := contractViolations(c.srv.app, c.tb.Logf, doc, op, r.Method, conditional, resp); len(found) > 0 {
 		body := resp.Body
 		if len(body) > 2000 {
 			body = append(slices.Clone(body[:2000]), "..."...)
@@ -100,7 +101,7 @@ func (c *Client) checkContract(r Request, resp *Response) {
 }
 
 // contractViolations is how resp differs from the responses of op, one line each.
-func contractViolations(logf func(string, ...any), doc *schemacheck.Document, op map[string]any, method string, conditional bool, resp *Response) []string {
+func contractViolations(app any, logf func(string, ...any), doc *schemacheck.Document, op map[string]any, method string, conditional bool, resp *Response) []string {
 	responses, _ := op["responses"].(map[string]any)
 	status := strconv.Itoa(resp.Status)
 	described, ok := responses[status].(map[string]any)
@@ -176,7 +177,16 @@ func contractViolations(logf func(string, ...any), doc *schemacheck.Document, op
 			return append(out, "body: it says Content-Encoding gzip and is not: "+err.Error())
 		}
 	default:
-		logf("bitetest: the %s body of %s is not checked against the API document: bitetest decodes gzip only", enc, resp.req)
+		if servehook.DecodeContent != nil {
+			if dec, ok, err := servehook.DecodeContent(app, enc, body); ok {
+				if err != nil {
+					return append(out, "body: it says Content-Encoding "+enc+" and is not: "+err.Error())
+				}
+				body = dec
+				break
+			}
+		}
+		logf("bitetest: the %s body of %s is not checked against the API document: no decoder for %s is configured on the app", enc, resp.req, enc)
 		return out
 	}
 	schema, _ := mt["schema"].(map[string]any)
@@ -187,6 +197,8 @@ func contractViolations(logf func(string, ...any), doc *schemacheck.Document, op
 			return append(out, "body: it is not JSON: "+err.Error())
 		}
 		out = append(out, doc.Validate(schema, v, "body")...)
+	case xmlMedia(media) && schema != nil:
+		out = append(out, validateXMLBody(doc, schema, body)...)
 	case media == "text/event-stream":
 		if item := eventData(mt); item != nil {
 			for i, data := range eventsData(body) {
@@ -231,6 +243,188 @@ func mediaTypeOf(content map[string]any, media string) (map[string]any, bool) {
 
 func jsonMedia(m string) bool {
 	return m == "application/json" || strings.HasSuffix(m, "+json")
+}
+
+func xmlMedia(m string) bool {
+	return m == "application/xml" || m == "text/xml" || strings.HasSuffix(m, "+xml")
+}
+
+type xmlNode struct {
+	name     xml.Name
+	attrs    []xml.Attr
+	children []*xmlNode
+	text     strings.Builder
+}
+
+// parseXML parses body into a single root XML element and rejects malformed XML or trailing tokens.
+func parseXML(body []byte) (*xmlNode, error) {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	var root *xmlNode
+	var stack []*xmlNode
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			node := &xmlNode{name: t.Name, attrs: slices.Clone(t.Attr)}
+			if len(stack) == 0 {
+				if root != nil {
+					return nil, fmt.Errorf("unexpected second root element <%s>", t.Name.Local)
+				}
+				root = node
+			} else {
+				parent := stack[len(stack)-1]
+				parent.children = append(parent.children, node)
+			}
+			stack = append(stack, node)
+		case xml.EndElement:
+			stack = stack[:len(stack)-1]
+		case xml.CharData:
+			if len(stack) > 0 {
+				stack[len(stack)-1].text.Write(t)
+			} else if len(bytes.TrimSpace(t)) > 0 {
+				return nil, fmt.Errorf("unexpected character data outside root element")
+			}
+		}
+	}
+	if root == nil {
+		return nil, fmt.Errorf("empty XML document")
+	}
+	return root, nil
+}
+
+// validateXMLBody checks an XML answer against its OpenAPI XML schema (ADR 0120, ADR 0126).
+func validateXMLBody(doc *schemacheck.Document, schema map[string]any, body []byte) []string {
+	root, err := parseXML(body)
+	if err != nil {
+		return []string{"body: it is not XML: " + err.Error()}
+	}
+	s := doc.Deref(schema)
+	var out []string
+	if xm, ok := s["xml"].(map[string]any); ok {
+		if want, _ := xm["name"].(string); want != "" && root.name.Local != want {
+			out = append(out, fmt.Sprintf("body: root element is <%s>, want <%s>", root.name.Local, want))
+		}
+		if wantNS, _ := xm["namespace"].(string); wantNS != "" && root.name.Space != wantNS {
+			out = append(out, fmt.Sprintf("body: root element namespace is %q, want %q", root.name.Space, wantNS))
+		}
+	}
+	v := xmlToValue(doc, s, root)
+	out = append(out, doc.Validate(s, v, "body")...)
+	return out
+}
+
+// xmlToValue converts an XML element into the JSON-shaped value tree schemacheck validates,
+// following the schema's xml annotations (attribute, name, namespace, wrapped, x-nodeType).
+func xmlToValue(doc *schemacheck.Document, schema map[string]any, node *xmlNode) any {
+	s := doc.Deref(schema)
+	typ, _ := s["type"].(string)
+	if typ == "" {
+		if _, hasProps := s["properties"]; hasProps {
+			typ = "object"
+		}
+	}
+	switch typ {
+	case "object":
+		obj := map[string]any{}
+		props, _ := s["properties"].(map[string]any)
+		for key, rawProp := range props {
+			pm, _ := rawProp.(map[string]any)
+			ps := doc.Deref(pm)
+			xm, _ := ps["xml"].(map[string]any)
+			if xm != nil && xm["x-nodeType"] == "text" {
+				txt := node.text.String()
+				if txt != "" {
+					obj[key] = xmlScalar(doc, ps, txt)
+				}
+				continue
+			}
+			wantName := key
+			if n, _ := xm["name"].(string); n != "" {
+				wantName = n
+			}
+			wantNS, _ := xm["namespace"].(string)
+			if xm != nil && xm["attribute"] == true {
+				for _, a := range node.attrs {
+					if a.Name.Local == wantName && (wantNS == "" || a.Name.Space == wantNS) {
+						obj[key] = xmlScalar(doc, ps, a.Value)
+						break
+					}
+				}
+				continue
+			}
+			if ps["type"] == "array" {
+				itemSchema, _ := ps["items"].(map[string]any)
+				itemSchema = doc.Deref(itemSchema)
+				itemName := wantName
+				itemNS := wantNS
+				if ixm, _ := itemSchema["xml"].(map[string]any); ixm != nil {
+					if n, _ := ixm["name"].(string); n != "" {
+						itemName = n
+					}
+					if ns, _ := ixm["namespace"].(string); ns != "" {
+						itemNS = ns
+					}
+				}
+				var matches []*xmlNode
+				if xm != nil && xm["wrapped"] == true {
+					for _, ch := range node.children {
+						if ch.name.Local == wantName && (wantNS == "" || ch.name.Space == wantNS) {
+							for _, gch := range ch.children {
+								if gch.name.Local == itemName && (itemNS == "" || gch.name.Space == itemNS) {
+									matches = append(matches, gch)
+								}
+							}
+							break
+						}
+					}
+				} else {
+					for _, ch := range node.children {
+						if ch.name.Local == itemName && (itemNS == "" || ch.name.Space == itemNS) {
+							matches = append(matches, ch)
+						}
+					}
+				}
+				if len(matches) > 0 {
+					arr := make([]any, len(matches))
+					for i, ch := range matches {
+						arr[i] = xmlToValue(doc, itemSchema, ch)
+					}
+					obj[key] = arr
+				}
+				continue
+			}
+			for _, ch := range node.children {
+				if ch.name.Local == wantName && (wantNS == "" || ch.name.Space == wantNS) {
+					obj[key] = xmlToValue(doc, ps, ch)
+					break
+				}
+			}
+		}
+		return obj
+	default:
+		return xmlScalar(doc, s, node.text.String())
+	}
+}
+
+func xmlScalar(doc *schemacheck.Document, schema map[string]any, raw string) any {
+	s := doc.Deref(schema)
+	switch s["type"] {
+	case "integer", "number":
+		if n, err := schemacheck.Decode([]byte(raw)); err == nil {
+			return n
+		}
+	case "boolean":
+		if b, err := strconv.ParseBool(raw); err == nil {
+			return b
+		}
+	}
+	return raw
 }
 
 // headerValue is the text of a header as the JSON value its schema's type reads it as.

@@ -62,6 +62,10 @@ export class ProblemError extends Error {
   get detail(): string | undefined {
     return this.problem.detail;
   }
+  /** The stable code the application gave the answer with WithCode. */
+  get code(): string | undefined {
+    return this.problem.code;
+  }
   /** The errors of a 400, with wire-name locations; empty for any other answer. */
   get errors(): FieldError[] {
     return this.problem.errors ?? [];
@@ -305,6 +309,9 @@ async function _send(o: ClientOptions, op: _Op, input: _Input | undefined): Prom
     }
   }
   if (cookies.length > 0) {
+    if (typeof document !== "undefined") {
+      throw new Error("bites client: cookie parameters cannot be sent via the Cookie header in a browser (Fetch forbids it); use credentials: \"include\" or \"same-origin\" so the browser sends its cookie jar");
+    }
     headers.set("Cookie", cookies.join("; "));
   }
   let body: BodyInit | undefined;

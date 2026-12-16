@@ -657,6 +657,9 @@ func (g *tsGen) operation(method, hm, path string, item, om jm, where string) (t
 		if required[s] {
 			opt, mustInput = "", true
 		}
+		if s == "cookie" {
+			in.WriteString("  /** Sent via Cookie header in server runtimes; browsers forbid setting Cookie in fetch (use credentials instead). */\n")
+		}
 		fmt.Fprintf(&in, "  %s%s: {\n%s  };\n", s, opt, strings.Join(sections[s], ""))
 	}
 	bodyKind := ""

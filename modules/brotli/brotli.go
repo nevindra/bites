@@ -65,6 +65,11 @@ func (e *encoder) Encode(dst, src []byte) []byte {
 	return dst
 }
 
+// Decode decodes a brotli stream so bitetest can contract-check br-compressed answers automatically.
+func (*encoder) Decode(dst, src []byte, max int64) ([]byte, error) {
+	return Decoder().Decode(dst, src, max)
+}
+
 // decoder is the module's Decoder.
 type decoder struct{}
 

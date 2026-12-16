@@ -1,8 +1,12 @@
 package bitetest_test
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -115,6 +119,120 @@ func TestWithoutContractCheckTurnsTheCheckOffForItsClientAndTheClientsMadeFromIt
 	c.Get("/rewritten/1")
 	if len(tb.msgs) != 1 {
 		t.Errorf("the client WithoutContractCheck was called on stopped checking: %q", tb.msgs)
+	}
+}
+
+type zlibCodec struct{}
+
+func (zlibCodec) Coding() string { return "deflate" }
+func (zlibCodec) Encode(dst, src []byte) []byte {
+	var b bytes.Buffer
+	b.Write(dst)
+	w := zlib.NewWriter(&b)
+	w.Write(src)
+	w.Close()
+	return b.Bytes()
+}
+func (zlibCodec) Decode(dst, src []byte, max int64) ([]byte, error) {
+	r, err := zlib.NewReader(bytes.NewReader(src))
+	if err != nil {
+		return dst, err
+	}
+	defer r.Close()
+	out, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return dst, err
+	}
+	return append(dst, out...), nil
+}
+
+type bigTicket struct {
+	State string `json:"state" validate:"oneof=open closed"`
+	Email string `json:"email" validate:"email"`
+	Notes string `json:"notes"`
+}
+
+func TestCompressedAnswersWithNonGzipAppEncodersAreContractChecked(t *testing.T) {
+	app := bites.New(bites.Options{
+		Compression: &bites.Compression{
+			Encoders: []bites.Encoder{zlibCodec{}},
+		},
+	})
+	pad := strings.Repeat("a", 1500)
+	app.Public().Get("/tickets/{id}", func(_ context.Context, in ticketIn) (bigTicket, error) {
+		state := in.State
+		if state == "" {
+			state = "open"
+		}
+		return bigTicket{State: state, Email: "ada@example.com", Notes: pad}, nil
+	})
+	tb := &errorTB{TB: t}
+	c := bitetest.New(t, app).For(tb).WithHeader("Accept-Encoding", "deflate")
+	r := c.Get("/tickets/1?state=open")
+	if r.Get("Content-Encoding") != "deflate" {
+		t.Fatalf("Content-Encoding = %q, want deflate (status %d)", r.Get("Content-Encoding"), r.Status)
+	}
+	if len(tb.msgs) != 0 {
+		t.Fatalf("valid deflate answer failed contract check: %q", tb.msgs)
+	}
+	c.Get("/tickets/1?state=lost")
+	if len(tb.msgs) != 1 || !strings.Contains(tb.msgs[0], "body.state") {
+		t.Fatalf("invalid deflate answer should fail contract check on body.state, got %q", tb.msgs)
+	}
+}
+
+type xmlOrder struct {
+	XMLName xml.Name `xml:"order"`
+	ID      int      `xml:"id,attr"`
+	State   string   `xml:"state" validate:"oneof=open closed"`
+	Items   []string `xml:"items>item"`
+}
+
+func TestXMLAnswersAreContractCheckedAgainstTheAPIDocument(t *testing.T) {
+	app := bites.New()
+	app.Public().Get("/orders/{id}", func(_ context.Context, in ticketIn) (xmlOrder, error) {
+		state := in.State
+		if state == "" {
+			state = "open"
+		}
+		return xmlOrder{ID: 7, State: state, Items: []string{"book", "pen"}}, nil
+	})
+	corrupt := bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		res := next.Call(ctx)
+		res.SetBody("application/xml; charset=utf-8", "<order><broken>")
+		return res, nil
+	})
+	wrongRoot := bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		res := next.Call(ctx)
+		res.SetBody("application/xml; charset=utf-8", `<invoice id="7"><state>open</state></invoice>`)
+		return res, nil
+	})
+	app.Public().Get("/corrupt/{id}", func(_ context.Context, _ ticketIn) (xmlOrder, error) {
+		return xmlOrder{ID: 7, State: "open"}, nil
+	}, bites.Use(corrupt))
+	app.Public().Get("/wrongroot/{id}", func(_ context.Context, _ ticketIn) (xmlOrder, error) {
+		return xmlOrder{ID: 7, State: "open"}, nil
+	}, bites.Use(wrongRoot))
+
+	tb := &errorTB{TB: t}
+	c := bitetest.New(t, app).For(tb)
+	c.Get("/orders/1?state=open")
+	if len(tb.msgs) != 0 {
+		t.Fatalf("valid XML answer failed contract check: %q", tb.msgs)
+	}
+	c.Get("/orders/1?state=lost")
+	if len(tb.msgs) != 1 || !strings.Contains(tb.msgs[0], "body.state") {
+		t.Fatalf("invalid XML enum should fail on body.state, got %q", tb.msgs)
+	}
+	tb.msgs = nil
+	c.Get("/corrupt/1?state=open")
+	if len(tb.msgs) != 1 || !strings.Contains(tb.msgs[0], "it is not XML") {
+		t.Fatalf("malformed XML should fail, got %q", tb.msgs)
+	}
+	tb.msgs = nil
+	c.Get("/wrongroot/1?state=open")
+	if len(tb.msgs) != 1 || !strings.Contains(tb.msgs[0], "root element is <invoice>, want <order>") {
+		t.Fatalf("wrong root element should fail, got %q", tb.msgs)
 	}
 }
 
