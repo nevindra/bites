@@ -259,6 +259,13 @@ type Options struct {
 	// panics in New.
 	Hosts []string
 
+	// TrustProxyHost acknowledges that a reverse proxy in front of the app validates the Host
+	// header before forwarding, so start-up logs hosts as "any (checked by reverse proxy)" at Info
+	// instead of warning that Hosts is nil (ADR 0119). False, the default, logs a warning when
+	// Hosts is empty. Refused beside a non-empty Hosts list; a route behind SignedURL still needs
+	// Hosts so PublicURL cannot build links from an unchecked Host.
+	TrustProxyHost bool
+
 	// Health is the liveness and readiness paths (ADR 0052). The zero value serves "/livez" and
 	// "/readyz"; Health{Off: true} serves neither.
 	Health Health
@@ -537,7 +544,8 @@ type App struct {
 	statics   []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
 	proxies   *proxyPolicy   // Options.TrustedProxies (ADR 0025); nil when no proxy is trusted
 	fwdWarned atomic.Bool    // the Warn for a forwarding header from an untrusted peer has been logged
-	hosts     *hostPolicy    // Options.Hosts (ADR 0119); nil serves every host
+	hosts          *hostPolicy    // Options.Hosts (ADR 0119); nil serves every host
+	trustProxyHost bool           // Options.TrustProxyHost: reverse proxy checks Host, so no startup WARN
 	seq       atomic.Int64   // counts the Require and Router.Provide calls, so Check knows which came first (ADR 0102)
 
 	origin      *originPolicy // Options.Origins and AnyOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
@@ -649,7 +657,13 @@ func (o Options) apply(a *App, where string) {
 	if o.TrustedProxies.given() {
 		withTrustedProxies(o.TrustedProxies, where)(a)
 	}
-	if len(o.Hosts) > 0 {
+	switch {
+	case o.TrustProxyHost && len(o.Hosts) > 0:
+		fail("TrustProxyHost", "it is true and Hosts lists hosts: TrustProxyHost means the reverse proxy validates Host instead of Options.Hosts; keep one")
+	case o.TrustProxyHost:
+		a.trustProxyHost = true
+		a.custom["hosts"] = true
+	case len(o.Hosts) > 0:
 		withHosts(o.Hosts, where)(a)
 	}
 	withHealth(o.Health, where)(a)
@@ -1224,6 +1238,8 @@ func (a *App) logSettings() {
 	}
 	if a.hosts != nil {
 		log("hosts", a.hosts.list+" (any other is a 421)", true)
+	} else if a.trustProxyHost {
+		log("hosts", "any (checked by reverse proxy)", true)
 	} else {
 		log("hosts", "any", false)
 		a.log.Warn("bites: Options.Hosts is nil, so any Host is served and Request.PublicHost answers the Host the client sent: a link built from it (a password-reset mail, a Location) can name a host the client chose; set Options.Hosts to the hosts this app answers on, and do so behind a proxy that checks Host too, since the app is then still the last place a wrong Host can be refused")

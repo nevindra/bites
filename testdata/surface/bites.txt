@@ -162,6 +162,7 @@ field Options.Origins []string
 field Options.ShutdownDelay time.Duration
 field Options.ShutdownGrace time.Duration
 field Options.TraceContext TraceContext
+field Options.TrustProxyHost bool
 field Options.TrustedProxies TrustedProxies
 field Options.Types []TypeInfo
 field Options.WebSocketCloseSpread time.Duration

@@ -2,6 +2,7 @@ package bites_test
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -255,18 +256,48 @@ func TestTheStartUpLogListsTheHostsAsNormalised(t *testing.T) {
 
 func TestAnAppWithNoHostsWarnsAtStartThatPublicHostAnswersTheClientsHostAndOneWithHostsDoesNot(t *testing.T) {
 	for _, tc := range []struct {
-		hosts []string
-		warns bool
-	}{{nil, true}, {[]string{"api.example.com"}, false}} {
+		hosts          []string
+		trustProxyHost bool
+		warns          bool
+	}{
+		{nil, false, true},
+		{[]string{"api.example.com"}, false, false},
+		{nil, true, false},
+	} {
 		var b lockedBuilder
-		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&b, nil)), Hosts: tc.hosts})
+		app := bites.New(bites.Options{
+			Logger:         slog.New(slog.NewTextHandler(&b, nil)),
+			Hosts:          tc.hosts,
+			TrustProxyHost: tc.trustProxyHost,
+		})
 		app.Public().Get("/hello", ok[Empty])
 		bitetest.New(t, app)
 		got := strings.Contains(b.String(), "level=WARN") && strings.Contains(b.String(), "Request.PublicHost answers the Host the client sent")
 		if got != tc.warns {
-			t.Fatalf("Hosts %v: warning is %v, want %v:\n%s", tc.hosts, got, tc.warns, b.String())
+			t.Fatalf("Hosts %v TrustProxyHost %v: warning is %v, want %v:\n%s", tc.hosts, tc.trustProxyHost, got, tc.warns, b.String())
+		}
+		if tc.trustProxyHost {
+			if want := `setting=hosts value="any (checked by reverse proxy)" source=custom`; !strings.Contains(b.String(), want) {
+				t.Fatalf("TrustProxyHost start-up log missing %s:\n%s", want, b.String())
+			}
 		}
 	}
+}
+
+func TestTrustProxyHostBesideHostsListPanicsInNew(t *testing.T) {
+	defer func() {
+		v := recover()
+		if v == nil {
+			t.Fatal("expected panic when both TrustProxyHost and Hosts are set")
+		}
+		if got := fmt.Sprint(v); !strings.Contains(got, "Options.TrustProxyHost") {
+			t.Fatalf("panic = %q, want Options.TrustProxyHost", got)
+		}
+	}()
+	bites.New(bites.Options{
+		Hosts:          []string{"api.example.com"},
+		TrustProxyHost: true,
+	})
 }
 
 // lockedBuilder is a strings.Builder a logger writes to and a test reads, under one lock.
