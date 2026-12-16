@@ -22,13 +22,18 @@ import (
 // The chains belong to the connection and every request on it sees the same ones: they are not
 // pooled and nothing else writes them, but they are shared, so read them and do not change them.
 func (r Request) VerifiedChains() [][]*x509.Certificate {
-	if !r.live() {
+	run := r.lock()
+	if run == nil {
 		return nil
 	}
-	if g := r.run.guard; g != nil {
-		return g.chains
+	var chains [][]*x509.Certificate
+	if g := run.guard; g != nil {
+		chains = g.chains
+	} else {
+		chains = run.ex.VerifiedChains()
 	}
-	return r.run.ex.VerifiedChains()
+	run.mu.Unlock()
+	return chains
 }
 
 // Certs is a server certificate that can be replaced while the app serves, without a restart and

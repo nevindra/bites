@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/netip"
 	"runtime"
@@ -963,4 +964,52 @@ func TestResponseSetHeaderReplacesAllDuplicatesWithoutAliasingCopies(t *testing.
 	if len(finalSaw) != 1 || finalSaw[0] != "c" {
 		t.Fatalf("final HeaderValues = %v, want [c]", finalSaw)
 	}
+}
+
+func TestKeptRequestReadConcurrentlyWithReleaseAndReuseHasNoRace(t *testing.T) {
+	ch := make(chan bites.Request, 64)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var kept []bites.Request
+		for {
+			select {
+			case r := <-ch:
+				kept = append(kept, r)
+				if len(kept) > 8 {
+					kept = kept[1:]
+				}
+			case <-done:
+				return
+			default:
+				for _, r := range kept {
+					_ = r.RemoteAddr()
+					_ = r.ClientAddr()
+					_ = r.RequestID()
+					_ = r.Scheme()
+					_ = r.PublicHost()
+					r.AddLogAttrs(slog.String("k", "v"))
+					_ = r.AppendLogAttrs(nil)
+				}
+			}
+		}
+	}()
+	srv := start(t, func(app *bites.App) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, r bites.Request, next bites.Next) (bites.Response, error) {
+			r.SetRequestID("req-race")
+			select {
+			case ch <- r:
+			default:
+			}
+			return next.Call(ctx), nil
+		}))
+		app.Public().Get("/r", ok[Empty])
+	})
+	for range 50 {
+		srv.Do(req("GET", "/r")).Expect(200)
+	}
+	close(done)
+	wg.Wait()
 }

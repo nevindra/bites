@@ -387,12 +387,8 @@ func (ex *Exchange) ReadBody(max int64, timeout time.Duration) ([]byte, error) {
 		return fail(BodyTooLarge(max))
 	}
 	s := c.srv
-	if req.Expect100 && !ex.sent100 {
-		ex.sent100 = true
-		c.setWriteDeadline(s.now().Add(s.o.WriteTimeout))
-		if _, err := c.nc.Write(continueLine); err != nil {
-			return fail(ErrBodyShort)
-		}
+	if err := ex.send100Continue(); err != nil {
+		return fail(ErrBodyShort)
 	}
 	// A body already whole in the read buffer is not waited for, so it needs no deadline: the
 	// usual small POST skips a clock read and two timer changes (docs/research/hotpath-mac at 4d6702c).
@@ -473,6 +469,42 @@ func (ex *Exchange) readLength(n int) ([]byte, error) {
 // at limit+1 (one byte over the limit is enough to refuse it). The region is the body the
 // framework keeps, so nothing is staged and nothing is copied afterwards; it starts at 4 KiB so
 // a client that sends the head and goes quiet holds that, not the limit.
+// send100Continue writes "100 Continue" once if the request asked for it.
+func (ex *Exchange) send100Continue() error {
+	c := ex.c
+	if !c.sc.req.Expect100 || ex.sent100 {
+		return nil
+	}
+	ex.sent100 = true
+	c.setWriteDeadline(c.srv.now().Add(c.srv.o.WriteTimeout))
+	_, err := c.nc.Write(continueLine)
+	return err
+}
+
+// readAux reads the next wire chunk into the scratch's aux buffer, marking the initial read
+// buffer consumed. Shared by Exchange.readChunked and uploadSource.fillChunked.
+func (c *conn) readAux() ([]byte, error) {
+	sc := c.sc
+	if sc.aux == nil {
+		sc.aux = make([]byte, bufSize)
+	}
+	m, err := c.nc.Read(sc.aux)
+	if m == 0 {
+		return nil, err
+	}
+	c.r0 = c.r1 // everything in buf is consumed from here on
+	return sc.aux[:m], nil
+}
+
+// saveChunkedTail records any pipelined bytes that arrived after the final chunk.
+func (c *conn) saveChunkedTail(rest []byte, fromAux bool) {
+	if fromAux {
+		c.sc.auxRest = rest
+	} else {
+		c.r0 = c.r1 - len(rest)
+	}
+}
+
 func (ex *Exchange) readChunked(limit int64) ([]byte, error) {
 	c := ex.c
 	sc := c.sc
@@ -485,15 +517,12 @@ func (ex *Exchange) readChunked(limit int64) ([]byte, error) {
 	fromAux := false
 	for {
 		if len(in) == 0 {
-			if sc.aux == nil {
-				sc.aux = make([]byte, bufSize)
-			}
-			m, err := c.nc.Read(sc.aux)
-			if m == 0 {
+			var err error
+			in, err = c.readAux()
+			if err != nil {
 				return nil, err
 			}
-			c.r0 = c.r1 // everything in buf is consumed from here on
-			in, fromAux = sc.aux[:m], true
+			fromAux = true
 		}
 		if cap(body)-len(body) < 4096 && cap(body) < lim {
 			nb := make([]byte, len(body), min(lim, max(4096, 2*cap(body))))
@@ -516,11 +545,7 @@ func (ex *Exchange) readChunked(limit int64) ([]byte, error) {
 			return nil, BodyTooLarge(limit)
 		}
 	}
-	if fromAux {
-		c.sc.auxRest = in
-	} else {
-		c.r0 = c.r1 - len(in)
-	}
+	c.saveChunkedTail(in, fromAux)
 	return body[:len(body):len(body)], nil
 }
 

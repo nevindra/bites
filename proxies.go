@@ -162,28 +162,31 @@ func (p *proxyPolicy) trusts(addr netip.Addr) bool {
 // An IPv4 address mapped into IPv6 (::ffff:192.0.2.1) is answered as IPv4. The zero Addr after
 // the request was answered. It allocates nothing.
 func (r Request) ClientAddr() netip.Addr {
-	if !r.live() {
+	run := r.lock()
+	if run == nil {
 		return netip.Addr{}
 	}
-	p := r.run.a.proxies
-	peer, trusted := r.run.peerOf(p)
+	a := run.a
+	p := a.proxies
+	peer, trusted := run.peerOf(p)
+	run.mu.Unlock()
 	if !trusted {
-		if !r.run.a.fwdWarned.Load() {
-			r.warnForwarded(peer)
+		if !a.fwdWarned.Load() {
+			r.warnForwarded(a, peer)
 		}
 		return peer
 	}
-	if r.guardHeaders != nil {
-		return p.forwardedClientPairs(peer, r.guardHeaders)
-	}
-	return p.forwardedClient(peer, r.headers)
+	return p.forwardedClient(peer, r.revHeaders())
 }
 
-func (p *proxyPolicy) forwardedClientPairs(peer netip.Addr, pairs []headerPair) netip.Addr {
+// forwardedClient is the client's address for a request from a trusted peer: what its proxies'
+// header says, read from the request's headers in reverse order, or the peer when the header says
+// nothing usable. Request.ClientAddr, Guard and WebSocket upgrades all share it.
+func (p *proxyPolicy) forwardedClient(peer netip.Addr, cur revHeaders) netip.Addr {
 	if !p.list {
-		for i := len(pairs) - 1; i >= 0; i-- {
-			if foldEq(pairs[i].name, p.header) {
-				if a, ok := parseForwardedAddr(trimOWS(pairs[i].value)); ok {
+		for k, v, ok := cur.next(); ok; k, v, ok = cur.next() {
+			if foldEq(k, p.header) {
+				if a, ok := parseForwardedAddr(v); ok {
 					return a
 				}
 				return peer
@@ -191,62 +194,15 @@ func (p *proxyPolicy) forwardedClientPairs(peer netip.Addr, pairs []headerPair) 
 		}
 		return peer
 	}
-	last := peer
-	for i := len(pairs) - 1; i >= 0; i-- {
-		if !foldEq(pairs[i].name, p.header) {
-			continue
-		}
-		v := pairs[i].value
-		for v != "" {
-			var elem string
-			if k := strings.LastIndexByte(v, ','); k >= 0 {
-				elem, v = v[k+1:], v[:k]
-			} else {
-				elem, v = v, ""
-			}
-			elem = trimOWS(elem)
-			if elem == "" {
-				continue
-			}
-			a, ok := parseForwardedAddr(elem)
-			if !ok {
-				return last
-			}
-			if !p.trusts(a) {
-				return a
-			}
-			last = a
-		}
-	}
-	return last
-}
-
-// forwardedClient is the client's address for a request from a trusted peer: what its proxies'
-// header says, read from the header lines as received, or the peer when the header says nothing
-// usable. Request.ClientAddr and a WebSocket's upgrade (which has no Request) share it.
-func (p *proxyPolicy) forwardedClient(peer netip.Addr, headers string) netip.Addr {
-	if !p.list {
-		v, ok := lastHeaderIn(headers, p.header)
-		if !ok {
-			return peer
-		}
-		if a, ok := parseForwardedAddr(trimOWS(v)); ok {
-			return a
-		}
-		return peer
-	}
 	last := peer // the nearest address the walk has trusted so far
-	for b := headers; len(b) > 0; {
-		var line string
-		line, b = lastLine(b)
-		v, ok := headerLineValue(line, p.header)
-		if !ok {
+	for k, v, ok := cur.next(); ok; k, v, ok = cur.next() {
+		if !foldEq(k, p.header) {
 			continue
 		}
 		for v != "" {
 			var elem string
-			if k := strings.LastIndexByte(v, ','); k >= 0 {
-				elem, v = v[k+1:], v[:k]
+			if i := strings.LastIndexByte(v, ','); i >= 0 {
+				elem, v = v[i+1:], v[:i]
 			} else {
 				elem, v = v, ""
 			}
@@ -267,44 +223,17 @@ func (p *proxyPolicy) forwardedClient(peer netip.Addr, headers string) netip.Add
 	return last
 }
 
-// lastHeaderIn is the value of the last line of headers named name.
-func lastHeaderIn(headers, name string) (string, bool) {
-	for b := headers; len(b) > 0; {
-		var line string
-		line, b = lastLine(b)
-		if v, ok := headerLineValue(line, name); ok {
-			return v, true
-		}
-	}
-	return "", false
-}
-
 // warnForwarded logs, once for the app, that a request from an untrusted peer carried a header a
 // proxy writes: the header is ignored, so ClientAddr is the peer, which behind a load balancer is
 // the balancer for every client (design review 2026-12-06 item 36).
-func (r Request) warnForwarded(peer netip.Addr) {
-	if r.guardHeaders != nil {
-		for i := len(r.guardHeaders) - 1; i >= 0; i-- {
-			for _, name := range [...]string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
-				if foldEq(r.guardHeaders[i].name, name) {
-					if r.run.a.fwdWarned.CompareAndSwap(false, true) {
-						r.run.a.log.Warn("bites: a request from a peer that is not in Options.TrustedProxies carried a forwarding header, which is ignored, so Request.ClientAddr (and a limit.Rate by address) answers the peer; if the peer is your load balancer or proxy, list its network in Options.TrustedProxies; logged once",
-							"peer", peer, "header", name, "trusted_proxies", r.run.a.proxies != nil)
-					}
-					return
-				}
-			}
-		}
-		return
-	}
-	for b := r.headers; len(b) > 0; {
-		var line string
-		line, b = lastLine(b)
+func (r Request) warnForwarded(a *App, peer netip.Addr) {
+	cur := r.revHeaders()
+	for k, _, ok := cur.next(); ok; k, _, ok = cur.next() {
 		for _, name := range [...]string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
-			if _, ok := headerLineValue(line, name); ok {
-				if r.run.a.fwdWarned.CompareAndSwap(false, true) {
-					r.run.a.log.Warn("bites: a request from a peer that is not in Options.TrustedProxies carried a forwarding header, which is ignored, so Request.ClientAddr (and a limit.Rate by address) answers the peer; if the peer is your load balancer or proxy, list its network in Options.TrustedProxies; logged once",
-						"peer", peer, "header", name, "trusted_proxies", r.run.a.proxies != nil)
+			if foldEq(k, name) {
+				if a.fwdWarned.CompareAndSwap(false, true) {
+					a.log.Warn("bites: a request from a peer that is not in Options.TrustedProxies carried a forwarding header, which is ignored, so Request.ClientAddr (and a limit.Rate by address) answers the peer; if the peer is your load balancer or proxy, list its network in Options.TrustedProxies; logged once",
+						"peer", peer, "header", name, "trusted_proxies", a.proxies != nil)
 				}
 				return
 			}
@@ -318,13 +247,17 @@ func (r Request) warnForwarded(peer netip.Addr) {
 // Secure cookie and HSTS need. The empty string after the request was answered. It allocates
 // nothing.
 func (r Request) Scheme() string {
-	if !r.live() {
+	run := r.lock()
+	if run == nil {
 		return ""
 	}
-	if g := r.run.guard; g != nil && g.tls || g == nil && r.run.ex.IsTLS() {
+	isTLS := run.guard != nil && run.guard.tls || run.guard == nil && run.ex.IsTLS()
+	_, trusted := run.peerOf(run.a.proxies)
+	run.mu.Unlock()
+	if isTLS {
 		return "https"
 	}
-	if _, trusted := r.run.peerOf(r.run.a.proxies); !trusted {
+	if !trusted {
 		return "http"
 	}
 	v, ok := r.lastHeader("X-Forwarded-Proto")
@@ -350,15 +283,21 @@ func (r Request) Scheme() string {
 // (PublicURL joins them). The empty string after the request was answered, and for an HTTP/1.0
 // request with no Host. It allocates nothing.
 func (r Request) PublicHost() string {
-	if !r.live() {
+	run := r.lock()
+	if run == nil {
 		return ""
 	}
-	if p := r.run.a.proxies; p != nil && p.host {
-		if _, trusted := r.run.peerOf(p); trusted {
-			if v, ok := r.lastHeader("X-Forwarded-Host"); ok {
-				if h := rightmost(v); validHost(h) && r.run.a.hosts.lists(h) {
-					return h
-				}
+	p := run.a.proxies
+	hosts := run.a.hosts
+	trusted := false
+	if p != nil && p.host {
+		_, trusted = run.peerOf(p)
+	}
+	run.mu.Unlock()
+	if trusted {
+		if v, ok := r.lastHeader("X-Forwarded-Host"); ok {
+			if h := rightmost(v); validHost(h) && hosts.lists(h) {
+				return h
 			}
 		}
 	}
@@ -432,14 +371,17 @@ func (p *proxyPolicy) knownScheme(ex *engine.Exchange) string {
 // "/rooms/7" behind a proxy that strips "/chat" is PublicPrefix()+"/rooms/7". The empty string
 // after the request was answered. It allocates nothing.
 func (r Request) PublicPrefix() string {
-	if !r.live() {
+	run := r.lock()
+	if run == nil {
 		return ""
 	}
-	p := r.run.a.proxies
-	if p == nil || !p.prefix {
-		return ""
+	p := run.a.proxies
+	trusted := false
+	if p != nil && p.prefix {
+		_, trusted = run.peerOf(p)
 	}
-	if _, trusted := r.run.peerOf(p); !trusted {
+	run.mu.Unlock()
+	if !trusted {
 		return ""
 	}
 	v, ok := r.lastHeader("X-Forwarded-Prefix")
@@ -598,15 +540,13 @@ func isHex(c byte) bool {
 
 // lastHeader is the value of the last line of the header called name.
 func (r Request) lastHeader(name string) (string, bool) {
-	if r.guardHeaders != nil {
-		for i := len(r.guardHeaders) - 1; i >= 0; i-- {
-			if foldEq(r.guardHeaders[i].name, name) {
-				return trimOWS(r.guardHeaders[i].value), true
-			}
+	cur := r.revHeaders()
+	for k, v, ok := cur.next(); ok; k, v, ok = cur.next() {
+		if foldEq(k, name) {
+			return v, true
 		}
-		return "", false
 	}
-	return lastHeaderIn(r.headers, name)
+	return "", false
 }
 
 // lastLine splits the last line off a block of header lines, without its line ending, and

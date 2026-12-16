@@ -347,7 +347,7 @@ func TestMoreDistinctMethodsThanTheAllowTableHoldsIsRefused(t *testing.T) {
 		}
 	}
 	err := r.Add("EXTRA", "/a", "h", "m.go:2")
-	want := `pattern "EXTRA /a" registered at m.go:2: more than 12 distinct methods in one table`
+	want := fmt.Sprintf(`pattern "EXTRA /a" registered at m.go:2: more than %d distinct methods in one table`, maxMethods)
 	if err == nil || err.Error() != want {
 		t.Fatalf("got %v", err)
 	}

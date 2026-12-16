@@ -40,9 +40,33 @@ import (
 // MaxParams is the most wildcards one pattern may have.
 const MaxParams = 16
 
-// maxMethods bounds the distinct methods in one table so every Allow value
-// can be built at Freeze (2^maxMethods strings) and Lookup never allocates.
-const maxMethods = 12
+// maxMethods bounds the distinct methods in one table to a uint64 bitmask.
+const maxMethods = 64
+
+// stdMethodIdx maps the nine standard HTTP methods to 0..8 in O(1), or -1 for custom methods.
+func stdMethodIdx(m []byte) int {
+	switch string(m) {
+	case "GET":
+		return 0
+	case "HEAD":
+		return 1
+	case "POST":
+		return 2
+	case "PUT":
+		return 3
+	case "DELETE":
+		return 4
+	case "PATCH":
+		return 5
+	case "OPTIONS":
+		return 6
+	case "CONNECT":
+		return 7
+	case "TRACE":
+		return 8
+	}
+	return -1
+}
 
 // Params holds the raw (still percent-encoded) path segments a match
 // captured, in pattern order. The engine owns one per connection and reuses
@@ -91,12 +115,18 @@ type Router[H any] struct {
 	root    *node[H]
 	all     []*entry[H]
 	methods []string
+	stdSlot [9]int // O(1) index into methods for the 9 standard methods (-1 if unregistered)
 	frozen  bool
-	allow   []string // indexed by a bit set of methods; built at Freeze
+	allow   map[uint64]string // Allow headers for every reachable method set; built at Freeze
 }
 
 // New returns an empty table.
-func New[H any]() *Router[H] { return &Router[H]{root: &node[H]{}} }
+func New[H any]() *Router[H] {
+	return &Router[H]{
+		root:    &node[H]{},
+		stdSlot: [9]int{-1, -1, -1, -1, -1, -1, -1, -1, -1},
+	}
+}
 
 // Add registers pattern for method. method is a token like "GET"; "" means a
 // method-less mount (only for the slow path, ADR 0018/0019). where is the
@@ -142,6 +172,9 @@ func (r *Router[H]) Add(method, pattern string, h H, where string) error {
 			}
 			r.methods = append(r.methods, method)
 			e.mi = len(r.methods) - 1
+			if si := stdMethodIdx([]byte(method)); si >= 0 {
+				r.stdSlot[si] = e.mi
+			}
 		}
 	}
 	r.all = append(r.all, e)
@@ -195,26 +228,83 @@ func display(method, s string) string {
 	return method + " " + s
 }
 
-// Freeze ends registration and precomputes every Allow value. Call it once
-// when the app starts serving; Add after it panics (ADR 0048).
+// Freeze ends registration and precomputes the Allow value for every reachable method set in
+// the trie. Call it once when the app starts serving; Add after it panics (ADR 0048).
 func (r *Router[H]) Freeze() {
 	if r.frozen {
 		return
 	}
 	r.frozen = true
-	r.allow = make([]string, 1<<len(r.methods))
-	for mask := range r.allow {
-		r.allow[mask] = r.buildAllow(uint32(mask))
+	r.allow = map[uint64]string{}
+	r.collectAllow(r.root, nil, 0)
+}
+
+// collectAllow walks the trie and precomputes Allow strings only for method combinations that
+// can actually be produced by a path match (including literal + wildcard overlays).
+func (r *Router[H]) collectAllow(n *node[H], overlays []*node[H], inherited uint64) {
+	addMask := func(mask uint64) {
+		if mask != 0 {
+			if _, ok := r.allow[mask]; !ok {
+				r.allow[mask] = r.buildAllow(mask)
+			}
+		}
 	}
+	restMask := inherited | entriesMask(n.rest)
+	for _, o := range overlays {
+		restMask |= entriesMask(o.rest)
+	}
+	addMask(restMask)
+	leafMask := restMask | entriesMask(n.entries)
+	for _, o := range overlays {
+		leafMask |= entriesMask(o.entries)
+	}
+	addMask(leafMask)
+	for _, l := range n.lits {
+		var nextOverlays []*node[H]
+		if n.single != nil {
+			nextOverlays = append(nextOverlays, n.single)
+		}
+		for _, o := range overlays {
+			for _, ol := range o.lits {
+				if ol.text == l.text {
+					nextOverlays = append(nextOverlays, ol.node)
+					break
+				}
+			}
+			if o.single != nil {
+				nextOverlays = append(nextOverlays, o.single)
+			}
+		}
+		r.collectAllow(l.node, nextOverlays, restMask)
+	}
+	if n.single != nil {
+		var nextOverlays []*node[H]
+		for _, o := range overlays {
+			if o.single != nil {
+				nextOverlays = append(nextOverlays, o.single)
+			}
+		}
+		r.collectAllow(n.single, nextOverlays, restMask)
+	}
+}
+
+func entriesMask[H any](es []*entry[H]) uint64 {
+	var mask uint64
+	for _, e := range es {
+		if e.mi >= 0 {
+			mask |= uint64(1) << e.mi
+		}
+	}
+	return mask
 }
 
 // buildAllow is sorted and comma separated, and names HEAD whenever it
 // names GET, because a GET route answers HEAD.
-func (r *Router[H]) buildAllow(mask uint32) string {
+func (r *Router[H]) buildAllow(mask uint64) string {
 	var names []string
 	hasHead := false
 	for i, m := range r.methods {
-		if mask&(1<<i) != 0 {
+		if mask&(uint64(1)<<i) != 0 {
 			names = append(names, m)
 			hasHead = hasHead || m == "HEAD"
 		}
@@ -242,21 +332,23 @@ func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, 
 		return h, BadPath, ""
 	}
 	mi := -2 // a method nobody registered matches only mounts
-	for i, m := range r.methods {
-		if m == string(method) {
-			mi = i
-			break // each method is registered once
+	si := stdMethodIdx(method)
+	if si >= 0 {
+		if slot := r.stdSlot[si]; slot >= 0 {
+			mi = slot
+		}
+	} else {
+		for i, m := range r.methods {
+			if m == string(method) {
+				mi = i
+				break // each method is registered once
+			}
 		}
 	}
 	m := matcher[H]{p: p}
 	passes := [3]int{mi, -2, -1}
-	if string(method) == "HEAD" {
-		for i, name := range r.methods {
-			if name == "GET" {
-				passes[1] = i
-				break
-			}
-		}
+	if si == 1 && r.stdSlot[0] >= 0 { // HEAD falls back to GET
+		passes[1] = r.stdSlot[0]
 	}
 	for _, want := range passes {
 		if want == -2 {
@@ -275,8 +367,8 @@ func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, 
 	if m.mask == 0 {
 		return h, NotFound, ""
 	}
-	if r.allow != nil {
-		return h, MethodNotAllowed, r.allow[m.mask]
+	if s, ok := r.allow[m.mask]; ok {
+		return h, MethodNotAllowed, s
 	}
 	return h, MethodNotAllowed, r.buildAllow(m.mask) // before Freeze only (tests)
 }
@@ -316,7 +408,7 @@ const collectAll = -3
 type matcher[H any] struct {
 	p    *Params
 	want int
-	mask uint32
+	mask uint64
 }
 
 // walk matches the segment of path starting at i and below, n being the node
@@ -363,7 +455,7 @@ func (m *matcher[H]) pick(es []*entry[H]) *entry[H] {
 	for _, e := range es {
 		if m.want == collectAll {
 			if e.mi >= 0 {
-				m.mask |= 1 << e.mi
+				m.mask |= uint64(1) << e.mi
 			}
 		} else if e.mi == m.want {
 			return e

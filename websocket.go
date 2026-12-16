@@ -529,14 +529,7 @@ func (a *App) wsClientAddr(ex *engine.Exchange, req *Request) netip.Addr {
 	if !trusted {
 		return peer
 	}
-	var b strings.Builder
-	for _, h := range ex.Head().Headers {
-		b.WriteString(string(h.Name))
-		b.WriteString(": ")
-		b.Write(h.Value)
-		b.WriteString("\r\n")
-	}
-	return a.proxies.forwardedClient(peer, b.String())
+	return a.proxies.forwardedClient(peer, h1RevHeaders(ex.Head().Headers))
 }
 
 // wsAddrCount counts the open WebSockets of each client address (ADR 0037): one lock for the

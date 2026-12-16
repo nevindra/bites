@@ -3,7 +3,6 @@ package engine
 import (
 	"math/bits"
 	"sync"
-	"unsafe"
 )
 
 // Body buffers past maxPooled. A scratch keeps only a buffer of at most maxPooled, so one large
@@ -11,9 +10,6 @@ import (
 // to one of these pools by its size class instead of to the garbage collector, and Reserve takes
 // one for an answer whose size the framework expects. A sync.Pool lets go of what was not taken
 // again within two collections, so the pools hold what the current load uses and no more.
-//
-// The pools hold the address of the buffer's first byte, not a slice: an unsafe.Pointer goes into
-// an interface without an allocation, and the class gives back the capacity.
 const (
 	bigMinShift = 17 // the smallest class, 128 KiB: twice maxPooled
 	bigMaxShift = 23 // the largest class, 8 MiB; a larger buffer is not kept
@@ -28,8 +24,8 @@ func takeBig(n int) []byte {
 	if k > bigMaxShift {
 		return make([]byte, 0, n)
 	}
-	if p, ok := bigBufs[k-bigMinShift].Get().(unsafe.Pointer); ok {
-		return unsafe.Slice((*byte)(p), 1<<k)[:0]
+	if p, ok := bigBufs[k-bigMinShift].Get().(*[]byte); ok {
+		return (*p)[:0]
 	}
 	return make([]byte, 0, 1<<k)
 }
@@ -43,5 +39,6 @@ func putBig(b []byte) {
 	if k < bigMinShift || cap(b) > 1<<bigMaxShift {
 		return
 	}
-	bigBufs[k-bigMinShift].Put(unsafe.Pointer(unsafe.SliceData(b[:1])))
+	b = b[:0]
+	bigBufs[k-bigMinShift].Put(&b)
 }

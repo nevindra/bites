@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -102,37 +103,10 @@ func (r Request) Host() string {
 // "" when the request has none. It scans the copy of the head line by line without allocating:
 // quick for one or two lookups.
 func (r Request) Header(name string) string {
-	if r.guardHeaders != nil {
-		for _, p := range r.guardHeaders {
-			if foldEq(p.name, name) {
-				return trimOWS(p.value)
-			}
+	for k, v := range r.Headers() {
+		if foldEq(k, name) {
+			return v
 		}
-		return ""
-	}
-	b := r.headers
-	n := len(name)
-	for len(b) > 0 {
-		i := strings.IndexByte(b, '\n')
-		if i < 0 {
-			return ""
-		}
-		line := b[:i]
-		b = b[i+1:]
-		if len(line) <= 1 { // the blank line that ends the block
-			return ""
-		}
-		if len(line) <= n || line[n] != ':' || !foldPrefix(line, name) {
-			continue
-		}
-		v := line[n+1:]
-		for len(v) > 0 && (v[0] == ' ' || v[0] == '\t') {
-			v = v[1:]
-		}
-		for len(v) > 0 && (v[len(v)-1] == '\r' || v[len(v)-1] == ' ' || v[len(v)-1] == '\t') {
-			v = v[:len(v)-1]
-		}
-		return v
 	}
 	return ""
 }
@@ -150,39 +124,10 @@ func (r Request) Cookie(name string) (value string, ok bool) {
 	if name == "" {
 		return "", false
 	}
-	if r.guardHeaders != nil {
-		for _, p := range r.guardHeaders {
-			if !foldEq(p.name, "cookie") {
-				continue
-			}
-			v := p.value
-			for len(v) > 0 {
-				var n, val string
-				var good bool
-				n, val, v, good = nextCookie(v)
-				if good && n == name {
-					return val, true
-				}
-			}
-		}
-		return "", false
-	}
-	b := r.headers
-	for len(b) > 0 {
-		i := strings.IndexByte(b, '\n')
-		if i < 0 {
-			return "", false
-		}
-		line := b[:i]
-		b = b[i+1:]
-		if len(line) <= 1 { // the blank line that ends the block
-			return "", false
-		}
-		const field = "cookie"
-		if len(line) <= len(field) || line[len(field)] != ':' || !foldPrefix(line, field) {
+	for k, v := range r.Headers() {
+		if !foldEq(k, "cookie") {
 			continue
 		}
-		v := line[len(field)+1:]
 		for len(v) > 0 {
 			var n, val string
 			var good bool
@@ -218,45 +163,60 @@ func foldPrefix(line, name string) bool {
 // RemoteAddr is the client's address as the connection reports it (the address of a proxy, when
 // there is one in front). The zero AddrPort after the request was answered.
 func (r Request) RemoteAddr() netip.AddrPort {
-	if !r.live() {
+	run := r.lock()
+	if run == nil {
 		return netip.AddrPort{}
 	}
-	if g := r.run.guard; g != nil {
-		return g.peer
+	var ap netip.AddrPort
+	if g := run.guard; g != nil {
+		ap = g.peer
+	} else {
+		ap = run.ex.RemoteAddrPort()
 	}
-	return r.run.ex.RemoteAddrPort()
+	run.mu.Unlock()
+	return ap
 }
 
 // RequestID is the id a middleware gave this request with SetRequestID, or "". An Observer's End
 // reads it too: the run keeps its own copy after the engine has let go of the answer.
 func (r Request) RequestID() string {
-	if !r.live() {
+	run := r.lock()
+	if run == nil {
 		return ""
 	}
-	return r.run.reqID
+	id := run.reqID
+	run.mu.Unlock()
+	return id
 }
 
 // SetRequestID gives the request an id. Every problem+json answer written afterwards, by the
 // framework or the engine, carries it as request_id (ADR 0012). The request-ID middleware of
 // ADR 0032 is its caller; it does not touch the response headers, which are the middleware's.
 func (r Request) SetRequestID(id string) {
-	if r.live() {
-		r.run.reqID = id
-		if r.run.guard != nil {
-			return
-		}
-		r.run.ex.SetRequestID(id)
-		r.run.ex.Context().SetRequestID(id)
+	run := r.lock()
+	if run == nil {
+		return
 	}
+	run.reqID = id
+	if run.guard == nil {
+		run.ex.SetRequestID(id)
+		run.ex.Context().SetRequestID(id)
+	}
+	run.mu.Unlock()
 }
 
 // addFaultHeader records a header for the 500 the engine writes after a panic, which the
 // middleware that adds it on the way out never sees (ADR 0028, ADR 0032). The first-party
 // middleware that decorate every answer call it before next: RequestID and CORS.
 func (r Request) addFaultHeader(name, value string) {
-	if r.live() && r.run.guard == nil {
-		r.run.ex.AddFaultHeader(name, value)
+	run := r.lock()
+	if run == nil {
+		return
 	}
+	if run.guard == nil {
+		run.ex.AddFaultHeader(name, value)
+	}
+	run.mu.Unlock()
 }
 
 // AddLogAttrs adds attributes to this request's log record (ADR 0023). A Provider calls it with
@@ -264,25 +224,45 @@ func (r Request) addFaultHeader(name, value string) {
 // request has ended (ADR 0051). The attributes are copied; nothing happens after
 // the request was answered.
 func (r Request) AddLogAttrs(attrs ...slog.Attr) {
-	if r.live() {
-		r.run.attrs = append(r.run.attrs, attrs...)
+	run := r.lock()
+	if run == nil {
+		return
 	}
+	run.attrs = append(run.attrs, attrs...)
+	run.mu.Unlock()
 }
 
 // AppendLogAttrs appends the attributes added to this request so far to dst and returns the
 // result, as append does. It copies them, so the slice it returns is the caller's own.
 func (r Request) AppendLogAttrs(dst []slog.Attr) []slog.Attr {
-	if !r.live() {
+	run := r.lock()
+	if run == nil {
 		return dst
 	}
-	dst = append(dst, r.run.attrs...)
-	if rc := r.run.rc; rc != nil {
+	dst = append(dst, run.attrs...)
+	if rc := run.rc; rc != nil {
 		dst = rc.AppendLogAttrs(dst)
 	}
+	run.mu.Unlock()
 	return dst
 }
 
 func (r Request) live() bool { return r.run != nil && r.run.gen.Load() == r.gen }
+
+// lock returns r.run with its mutex held if r still belongs to the active request, or nil after
+// the request has been released. This closes the TOCTOU window between live() and release().
+func (r Request) lock() *chainRun {
+	run := r.run
+	if run == nil {
+		return nil
+	}
+	run.mu.Lock()
+	if run.gen.Load() != r.gen {
+		run.mu.Unlock()
+		return nil
+	}
+	return run
+}
 
 type respKind uint8
 
@@ -526,6 +506,7 @@ func foldEq(a, b string) bool {
 // reaches user code: Next and Request hold a pointer to it and a generation, and every use checks
 // the generation, which release moves on when the request is answered (ADR 0008).
 type chainRun struct {
+	mu    sync.Mutex // guards live Request reads/writes against release() and pool reuse
 	a     *App
 	ex    *engine.Exchange
 	gen   atomic.Uint64
@@ -559,6 +540,7 @@ func newRun(a *App) func() any {
 
 // release ends the run: Next and Request values made for it stop working.
 func (r *chainRun) release() {
+	r.mu.Lock()
 	r.gen.Add(1)
 	r.ex, r.rt, r.req, r.reqID, r.err, r.rc = nil, nil, Request{}, "", nil, nil
 	clear(r.ctxs)
@@ -569,6 +551,7 @@ func (r *chainRun) release() {
 	r.hdr = r.hdr[:0]
 	clear(r.attrs)
 	r.attrs = r.attrs[:0]
+	r.mu.Unlock()
 	r.a.runs.Put(r)
 }
 
@@ -585,7 +568,9 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params, misd
 	} else {
 		defer r.release()
 	}
+	r.mu.Lock()
 	r.ex, r.rt = ex, rt
+	r.mu.Unlock()
 	if rt != nil {
 		r.ps.N = ps.N // only the wildcards the match filled, not the whole array
 		copy(r.ps.Names[:ps.N], ps.Names[:ps.N])

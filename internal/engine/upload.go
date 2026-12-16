@@ -100,11 +100,9 @@ type uploadSource struct {
 	err         error
 }
 
-// OpenMultipart prepares the request's body to be read as an upload. Nothing is read, and no
-// 100 Continue is sent, until the first call of Next. It answers the refusals that need only the
-// head: a Content-Length over Max (BodyTooLarge) and a route already at its limit of uploads
-// in flight (ErrUploadBusy), both before the client is invited to send the body.
-func (ex *Exchange) OpenMultipart(o UploadOptions) (*Multipart, error) {
+// openStream enforces the head-time limits (Max, InFlight) and prepares the shared streaming
+// source for OpenMultipart and OpenBody.
+func (ex *Exchange) openStream(o UploadOptions, raw bool) (*Multipart, error) {
 	c := ex.c
 	req := &c.sc.req
 	if !req.Chunked && req.ContentLength > o.Max {
@@ -118,15 +116,27 @@ func (ex *Exchange) OpenMultipart(o UploadOptions) (*Multipart, error) {
 			return nil, ErrUploadBusy
 		}
 	}
-	m := &Multipart{c: c, ex: ex, counter: o.InFlight, timeout: o.Timeout, opt: o}
-	m.win = windowPool.Get().(*[UploadWindow]byte)
+	m := &Multipart{c: c, ex: ex, counter: o.InFlight, timeout: o.Timeout, opt: o, raw: raw}
 	remain := max(req.ContentLength, 0)
 	m.src = uploadSource{m: m, chunked: req.Chunked, remain: remain, remainStart: remain, max: o.Max}
+	return m, nil
+}
+
+// OpenMultipart prepares the request's body to be read as an upload. Nothing is read, and no
+// 100 Continue is sent, until the first call of Next. It answers the refusals that need only the
+// head: a Content-Length over Max (BodyTooLarge) and a route already at its limit of uploads
+// in flight (ErrUploadBusy), both before the client is invited to send the body.
+func (ex *Exchange) OpenMultipart(o UploadOptions) (*Multipart, error) {
+	m, err := ex.openStream(o, false)
+	if err != nil {
+		return nil, err
+	}
+	m.win = windowPool.Get().(*[UploadWindow]byte)
 	if err := m.p.Reset(o.Boundary, m.win[:], &m.src, o.MaxParts); err != nil {
 		m.shut()
 		return nil, err
 	}
-	c.sc.mp = m
+	ex.c.sc.mp = m
 	return m, nil
 }
 
@@ -135,23 +145,11 @@ func (ex *Exchange) OpenMultipart(o UploadOptions) (*Multipart, error) {
 // invited to send the body, the same counter, the same single place that waits (Fill), and the
 // bytes go straight into the buffer the handler passes to Read.
 func (ex *Exchange) OpenBody(o UploadOptions) (*Multipart, error) {
-	c := ex.c
-	req := &c.sc.req
-	if !req.Chunked && req.ContentLength > o.Max {
-		ex.closeAfter = true
-		return nil, BodyTooLarge(o.Max)
+	m, err := ex.openStream(o, true)
+	if err != nil {
+		return nil, err
 	}
-	if o.InFlight != nil {
-		if o.InFlight.Add(1) > o.Limit {
-			o.InFlight.Add(-1)
-			ex.closeAfter = true
-			return nil, ErrUploadBusy
-		}
-	}
-	m := &Multipart{c: c, ex: ex, counter: o.InFlight, timeout: o.Timeout, opt: o, raw: true}
-	remain := max(req.ContentLength, 0)
-	m.src = uploadSource{m: m, chunked: req.Chunked, remain: remain, remainStart: remain, max: o.Max}
-	c.sc.mp = m
+	ex.c.sc.mp = m
 	return m, nil
 }
 
@@ -197,12 +195,8 @@ func (m *Multipart) start() error {
 	if req.Chunked || int64(c.r1-c.r0) < req.ContentLength {
 		c.holdBody() // before the chunked input is taken from the buffer, and before the deadline
 	}
-	if req.Expect100 && !m.ex.sent100 {
-		m.ex.sent100 = true
-		c.setWriteDeadline(s.now().Add(s.o.WriteTimeout))
-		if _, err := c.nc.Write(continueLine); err != nil {
-			return ErrBodyShort
-		}
+	if err := m.ex.send100Continue(); err != nil {
+		return ErrBodyShort
 	}
 	m.until = s.now().Add(m.timeout)
 	c.setReadDeadline(m.until)
@@ -253,21 +247,16 @@ func (u *uploadSource) Fill(dst []byte) (int, error) {
 func (u *uploadSource) fillChunked(dst []byte) (int, error) {
 	m := u.m
 	c := m.c
-	sc := c.sc
 	if u.done {
 		return 0, io.EOF
 	}
 	for {
 		if len(u.in) == 0 {
-			if sc.aux == nil {
-				sc.aux = make([]byte, bufSize)
-			}
-			n, err := c.nc.Read(sc.aux)
-			if n == 0 {
+			in, err := c.readAux()
+			if err != nil {
 				return 0, u.fail(err)
 			}
-			c.r0 = c.r1 // everything in buf is consumed from here on
-			u.in, u.fromAux = sc.aux[:n], true
+			u.in, u.fromAux = in, true
 		}
 		consumed, outN, done, err := u.dec.Decode(u.in, dst)
 		u.in = u.in[consumed:]
@@ -285,11 +274,7 @@ func (u *uploadSource) fillChunked(dst []byte) (int, error) {
 		if done {
 			u.done = true
 			c.releaseBody(false)
-			if u.fromAux {
-				c.sc.auxRest = u.in
-			} else {
-				c.r0 = c.r1 - len(u.in)
-			}
+			c.saveChunkedTail(u.in, u.fromAux)
 			if outN > 0 {
 				return outN, nil
 			}

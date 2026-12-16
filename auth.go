@@ -563,26 +563,8 @@ func (s *credSpec) fill(a *App, req Request, dst unsafe.Pointer) error {
 func (r Request) uniqueHeader(name string) (string, int) {
 	var first string
 	n := 0
-	if r.guardHeaders != nil {
-		for _, p := range r.guardHeaders {
-			if foldEq(p.name, name) {
-				if n == 0 {
-					first = trimOWS(p.value)
-				}
-				n++
-			}
-		}
-		return first, n
-	}
-	b := r.headers
-	for len(b) > 0 {
-		i := strings.IndexByte(b, '\n')
-		if i < 0 {
-			break
-		}
-		line := b[:i]
-		b = b[i+1:]
-		if v, ok := headerLineValue(line, name); ok {
+	for k, v := range r.Headers() {
+		if foldEq(k, name) {
 			if n == 0 {
 				first = v
 			}
@@ -627,19 +609,24 @@ func isB64Token(s string) bool {
 // decodeBasic decodes the token68 of Basic credentials into the request's slab, so the strings
 // made over it are the request's own and never pooled memory (ADR 0008).
 func (r Request) decodeBasic(s string) (string, bool) {
-	if !r.live() || len(s) > 4096 {
+	if len(s) > 4096 {
 		return "", false
 	}
 	n := base64.StdEncoding.DecodedLen(len(s))
 	if n == 0 {
 		return "", false
 	}
+	run := r.lock()
+	if run == nil {
+		return "", false
+	}
 	var b []byte
-	if r.run.guard != nil {
+	if run.guard != nil {
 		b = make([]byte, n) // a Guard's request has no slab; this copy is its own
 	} else {
-		b = r.run.ex.Slab().Reserve(n)
+		b = run.ex.Slab().Reserve(n)
 	}
+	run.mu.Unlock()
 	m, err := base64.StdEncoding.Decode(b, unsafe.Slice(unsafe.StringData(s), len(s))) // read, never written
 	if err != nil || !utf8.Valid(b[:m]) {
 		return "", false
