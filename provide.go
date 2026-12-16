@@ -105,8 +105,9 @@ type providerDef struct {
 	replace bool  // Router.Provide: replaces the Provider of an enclosing scope for its routes, or adds one
 	seq     int64 // the order of the Router.Provide call among the app's Registration calls
 	extras  *contract.ProviderExtras
-	auth    *authDoc // the credentials a route asks for, set only on the entry the API document reads (see planProviders)
-	scheme  *credential
+	auth         *authDoc // the credentials a route asks for, set only on the entry the API document reads (see planProviders)
+	scheme       *credential
+	policyScheme *credential
 }
 
 // readsCredential reports whether the Provider asks for a credential the framework reads.

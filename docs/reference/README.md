@@ -90,6 +90,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`LinkError.Error`](./app.md#linkerrorerror)
 - [`Router.Use`](./app.md#routeruse)
 - [`Router.UseEach`](./app.md#routeruseeach)
+- [`Router.Defaults`](./app.md#routerdefaults)
 - [`App.UseEach`](./app.md#appuseeach)
 - [`App.Routes`](./app.md#approutes)
 - [`App.Use`](./app.md#appuse)

@@ -547,13 +547,14 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 	s.attrs = len(b)
 	s.noSess = corehook.Absent("the request carries no session: sign in first, or the session has expired")
 
-	app.Provide(s.load)
-	amendProvider(app, reflect.TypeFor[Session[T]](), contract.ProviderExtras{Owner: fn, Where: where, After: s.after})
-	app.Provide(s.value)
-	amendProvider(app, t, contract.ProviderExtras{Owner: fn, Where: where, Scheme: &contract.Scheme{
+	scheme := &contract.Scheme{
 		Type: "apiKey", In: "cookie", Name: name,
 		Description: "The session cookie, set by the route that signs in.",
-	}})
+	}
+	app.Provide(s.load)
+	amendProvider(app, reflect.TypeFor[Session[T]](), contract.ProviderExtras{Owner: fn, Where: where, After: s.after, PolicyScheme: scheme})
+	app.Provide(s.value)
+	amendProvider(app, t, contract.ProviderExtras{Owner: fn, Where: where, Scheme: scheme})
 	return s
 }
 

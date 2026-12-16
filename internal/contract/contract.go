@@ -118,6 +118,12 @@ type ProviderExtras struct {
 	// provided type, directly or through another Provider or a policy; nil states none.
 	Scheme *Scheme
 
+	// PolicyScheme is a security scheme stated only when a Policy (in Require) depends on the
+	// provided type, directly or through another Provider (such as a custom User Provider that
+	// reads Session[Login] to return its own 401); a public route whose Input asks for the type
+	// alone (such as sign-in taking Session[Login]) remains public. Nil states none.
+	PolicyScheme *Scheme
+
 	// After runs once the handler has returned and before its answer is written, on the requests
 	// of a route that asked for the provided type, and on no other. Nil runs nothing.
 	After AfterHandler

@@ -73,6 +73,8 @@ type Server struct {
 func Summary(s string) RouteOption {
 	return func(c *routeConfig) {
 		switch {
+		case c.routerDefaults:
+			c.refuse("Summary describes one route, not a Router: pass it to the route method")
 		case strings.TrimSpace(s) == "":
 			c.refuse("Summary is empty")
 		default:
@@ -86,6 +88,8 @@ func Summary(s string) RouteOption {
 func Description(s string) RouteOption {
 	return func(c *routeConfig) {
 		switch {
+		case c.routerDefaults:
+			c.refuse("Description describes one route, not a Router: pass it to the route method")
 		case strings.TrimSpace(s) == "":
 			c.refuse("Description is empty")
 		default:
@@ -135,6 +139,10 @@ func Deprecated() RouteOption { return func(c *routeConfig) { c.deprecated = tru
 func Returns[T any]() RouteOption {
 	t := reflect.TypeFor[T]()
 	return func(c *routeConfig) {
+		if c.routerDefaults {
+			c.refuse("Returns[%s] states one route's response type, so it cannot be a Router default: pass it to the route method", typeLabel(t))
+			return
+		}
 		for _, r := range c.returns {
 			if r.t == t {
 				c.refuse("Returns[%s] is given twice", t)
@@ -150,7 +158,12 @@ func Returns[T any]() RouteOption {
 // route is served as any other; it is not in paths, its types are not in components, and the
 // check that the document can hold its path is not made. A Summary or Description on the same
 // route is refused, since the document would drop it; a Tag on it is ignored.
-func Undocumented() RouteOption { return func(c *routeConfig) { c.undocumented = true } }
+func Undocumented() RouteOption {
+	return func(c *routeConfig) {
+		c.undocumented = true
+		c.undocumentedDepth = c.depth
+	}
+}
 
 // ErrorStatuses states the error statuses a handler on this route may return, so the API document lists them beside its own (ADR 0069): ErrorStatuses(404, 409)
 // on a route whose handler returns NotFound or Conflict. Each is documented as a problem+json
@@ -181,6 +194,7 @@ func ErrorStatuses(statuses ...int) RouteOption {
 				c.errorStatuses = append(c.errorStatuses, s)
 			}
 		}
+		c.errorStatusDepth = c.depth
 	}
 }
 
@@ -211,10 +225,16 @@ func ErrorStatus[T any](status int) RouteOption {
 			c.refuse("ErrorStatus[%s] is given %d, which the framework answers in a shape of its own (400 lists the Input's mistakes, 401 and 429 carry headers): use a status the handler decides, such as 409 or 422", typeLabel(t), status)
 		case t.Kind() != reflect.Struct:
 			c.refuse("ErrorStatus[%s](%d): the members of an error are the fields of a struct, so T must be a struct type, as ErrorStatus[StaleBlocks](%d)", typeLabel(t), status, status)
-		case slices.ContainsFunc(c.typedErrors, func(o typedError) bool { return o.status == status }):
-			c.refuse("ErrorStatus is given %d twice: state the members of a status once, on the route", status)
 		default:
-			c.typedErrors = append(c.typedErrors, typedError{status: status, typ: t})
+			if idx := slices.IndexFunc(c.typedErrors, func(o typedError) bool { return o.status == status }); idx >= 0 {
+				if c.typedErrors[idx].depth == c.depth {
+					c.refuse("ErrorStatus is given %d twice: state the members of a status once, on the route", status)
+					return
+				}
+				c.typedErrors[idx] = typedError{status: status, typ: t, depth: c.depth}
+				return
+			}
+			c.typedErrors = append(c.typedErrors, typedError{status: status, typ: t, depth: c.depth})
 		}
 	}
 }
@@ -223,6 +243,7 @@ func ErrorStatus[T any](status int) RouteOption {
 type typedError struct {
 	status int
 	typ    reflect.Type
+	depth  int
 }
 
 // statedError is a typedError as the app keeps it per route, to tell at run time whether this
@@ -312,6 +333,7 @@ func MediaType(media string) RouteOption {
 			c.refuse("MediaType %q is not a media type: give type/subtype, with no wildcard, as \"application/x-ndjson\" or \"text/csv; charset=utf-8\"", media)
 		default:
 			c.mediaType = media
+			c.mediaTypeDepth = c.depth
 		}
 	}
 }
@@ -349,6 +371,7 @@ func SendsHeader[T any](name, description string) RouteOption {
 			c.refuse("SendsHeader is given %s twice: state a header once, on the route", name)
 		default:
 			c.sendsHeaders = append(c.sendsHeaders, sentHeader{name: name, desc: description, typ: t})
+			c.sendsHeaderDepth = c.depth
 		}
 	}
 }
@@ -444,6 +467,8 @@ func shedError(t reflect.Type) error {
 func OperationID(id string) RouteOption {
 	return func(c *routeConfig) {
 		switch {
+		case c.routerDefaults:
+			c.refuse("OperationID must be unique per route, so it cannot be a Router default: pass it to the route method")
 		case !validOperationID(id):
 			c.refuse("OperationID %q is not an operationId a client generator can name a method by: start with a letter and use letters, digits, '_', '.' and '-'", id)
 		default:

@@ -1638,3 +1638,73 @@ func TestAnAnswerOfARouteThatAsksForASessionVariesOnCookie(t *testing.T) {
 		}
 	}
 }
+
+type customSessionUser struct {
+	Name string
+}
+
+func TestCustomUserProviderReadingSessionDirectlyDocumentsCookieSecuritySchemeUnderRequire(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	session.NewSessions[Cart](app, session.SessionOptions{
+		Keys:   []bites.Key{key(1)},
+		Cookie: "app_sid",
+	})
+	app.Provide(func(_ context.Context, s session.Session[Cart]) (customSessionUser, error) {
+		c, ok := s.Get()
+		if !ok {
+			return customSessionUser{}, bites.Unauthorized("custom login required").WithCode("LOGIN_REQUIRED")
+		}
+		return customSessionUser{Name: strings.Join(c.Items, ",")}, nil
+	})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	app.Public().Post("/login", func(_ context.Context, in struct{ S session.Session[Cart] }) (bites.NoContent, error) {
+		in.S.Set(Cart{Items: []string{"ada"}})
+		return bites.NoContent{}, nil
+	})
+	app.Require(bites.Authenticated[customSessionUser]()).Get("/profile", func(_ context.Context, in struct{ U customSessionUser }) (string, error) {
+		return in.U.Name, nil
+	})
+	app.Require(bites.Allow(func(_ context.Context, s session.Session[Cart]) error {
+		if _, ok := s.Get(); !ok {
+			return bites.Unauthorized("sign in")
+		}
+		return nil
+	})).Get("/direct", func(_ context.Context, _ struct{}) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	})
+
+	c := bitetest.New(t, app)
+	// Custom 401 still runs as written.
+	r := c.Get("/profile").Expect(401)
+	if !strings.Contains(r.Text(), "LOGIN_REQUIRED") {
+		t.Fatalf("custom 401 body = %s", r.Text())
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(c.Get("/openapi.json").Expect(200).Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	paths := doc["paths"].(map[string]any)
+	if _, hasSec := paths["/login"].(map[string]any)["post"].(map[string]any)["security"]; hasSec {
+		t.Fatalf("/login on Public() should remain public without security requirement")
+	}
+	for _, p := range []string{"/profile", "/direct"} {
+		op := paths[p].(map[string]any)["get"].(map[string]any)
+		sec, ok := op["security"].([]any)
+		if !ok || len(sec) != 1 {
+			t.Fatalf("%s: security = %#v, want cookieAuth.app_sid", p, op["security"])
+		}
+		reqObj, _ := sec[0].(map[string]any)
+		if _, ok := reqObj["cookieAuth.app_sid"]; !ok {
+			t.Fatalf("%s: security = %#v, want cookieAuth.app_sid", p, sec)
+		}
+		resps := op["responses"].(map[string]any)
+		if _, ok := resps["401"]; !ok {
+			t.Fatalf("%s: missing 401 response in OpenAPI", p)
+		}
+	}
+	schemes := doc["components"].(map[string]any)["securitySchemes"].(map[string]any)
+	if _, ok := schemes["cookieAuth.app_sid"]; !ok {
+		t.Fatalf("components.securitySchemes = %#v, want cookieAuth.app_sid", schemes)
+	}
+}

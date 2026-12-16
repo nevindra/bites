@@ -115,6 +115,29 @@ func (r *Router) UseEach(build func(r RouteInfo) (Middleware, error)) {
 	r.addScoped("UseEach", useEachOption(r.mustApp("UseEach", where).counted(build), where), where)
 }
 
+// Defaults adds route options that apply to every route of this Router and of the Routers made
+// from it (such as ErrorStatuses, ErrorStatus, Tag, Deprecated, MaxBody or Timeout). An option
+// passed to an inner Router or to a route itself overrides a default set here. Per-route options
+// that cannot be shared across routes (Summary, Description, OperationID, Returns), a nil option
+// or an empty call panic at the call.
+func (r *Router) Defaults(opts ...RouteOption) {
+	where := callerWhere()
+	a := r.mustApp("Defaults", where)
+	if len(opts) == 0 {
+		panic(registrationFailure(r.label(), refusalf("Defaults is given no option: pass one or more RouteOptions such as bites.ErrorStatuses(401, 403) or bites.Tag(\"admin\")"), where))
+	}
+	scratch := routeConfig{routerDefaults: true}
+	if err := applyOptions(&scratch, opts); err != nil {
+		panic(registrationFailure(r.label(), err, where))
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.checked.Load() {
+		panic(&RegistrationError{msg: r.label() + ": Defaults is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
+	}
+	r.opts = append(r.opts[:len(r.opts):len(r.opts)], opts...)
+}
+
 // Provide registers fn as the Provider of T for the routes of this Router and of the Routers made
 // from it (ADR 0023). A Provider of a type the app or an enclosing Router also provides replaces
 // it here, and Check logs the replacement with both lines. A replacement of a type that a policy

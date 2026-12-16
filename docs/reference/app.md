@@ -538,6 +538,14 @@ func (r *Router) UseEach(build func(r RouteInfo) (Middleware, error))
 
 UseEach builds a middleware from the identity of each route of this Router and of the Routers made from it (see [`UseEach`](./middleware.md#useeach)). `build` is called once for each route, when `Check` compiles it; an error refuses the route. A nil function panics.
 
+### `Router.Defaults`
+
+```go
+func (r *Router) Defaults(opts ...RouteOption)
+```
+
+Defaults adds [`RouteOption`](#routeoption)s that apply to every route of this Router and of the Routers made from it, whether added before or after the call (such as `ErrorStatuses`, `ErrorStatus`, `Tag`, `Deprecated`, `MaxBody`, or `Timeout`). An option given to an inner Router or to a route itself overrides a default set here. Per-route options that cannot be shared (`Summary`, `Description`, `OperationID`, `Returns`), a nil option, an empty call, or a call after `Check` panic.
+
 ### `App.UseEach`
 
 ```go

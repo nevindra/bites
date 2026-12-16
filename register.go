@@ -41,20 +41,27 @@ type routeConfig struct {
 	origin           *originPolicy  // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
 	originKind       uint8          // originInherited, originListed or originAny
 	originDepth      int            // the scope that set origin, -1 for the app's
-	depth            int            // the scope the options now applying belong to: the app's is 0
-	timeoutSet       bool           // Timeout was given: its middleware is in mw
-	noDefaultTimeout bool           // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
-	summary          string         // Summary, for the API document (ADR 0020)
-	description      string         // Description
-	operationID      string         // OperationID; empty to make one from the method and path
-	tags             []string       // Tag, outermost group first, without repeats
-	returns          []returnType   // Returns: what an interface-typed return may hold (ADR 0013)
-	undocumented     bool           // Undocumented: the route is left out of the API document (ADR 0069)
-	deprecated       bool           // Deprecated: the operation is marked deprecated, and RouteInfo says so
-	errorStatuses    []int          // ErrorStatuses: the error statuses the handler returns, for the API document
-	typedErrors      []typedError   // ErrorStatus: the error statuses with the type of their members, for the API document
-	mediaType        string         // MediaType: the media type of a Bytes, File or Stream answer, for the API document
-	sendsHeaders     []sentHeader   // SendsHeader: the headers a success answer carries, for the API document
+	depth             int            // the scope the options now applying belong to: the app's is 0
+	routerDefaults    bool           // true only on the scratch routeConfig inside Router.Defaults
+	timeoutSet        bool           // Timeout was given: its middleware is in mw
+	timeoutDepth      int            // the scope that set Timeout
+	timeoutMWIdx      int            // index of Timeout's middleware in mw
+	noDefaultTimeout  bool           // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
+	summary           string         // Summary, for the API document (ADR 0020)
+	description       string         // Description
+	operationID       string         // OperationID; empty to make one from the method and path
+	tags              []string       // Tag, outermost group first, without repeats
+	returns           []returnType   // Returns: what an interface-typed return may hold (ADR 0013)
+	undocumented      bool           // Undocumented: the route is left out of the API document (ADR 0069)
+	undocumentedDepth int            // the scope that set Undocumented
+	deprecated        bool           // Deprecated: the operation is marked deprecated, and RouteInfo says so
+	errorStatuses     []int          // ErrorStatuses: the error statuses the handler returns, for the API document
+	errorStatusDepth  int            // highest scope depth that set ErrorStatuses
+	typedErrors       []typedError   // ErrorStatus: the error statuses with the type of their members, for the API document
+	mediaType         string         // MediaType: the media type of a Bytes, File or Stream answer, for the API document
+	mediaTypeDepth    int            // scope depth that set MediaType
+	sendsHeaders      []sentHeader   // SendsHeader: the headers a success answer carries, for the API document
+	sendsHeaderDepth  int            // highest scope depth that set SendsHeader
 	signer           any            // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
 	signerOptional   bool           // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
 	policies         []policyEntry  // Policy, outermost scope first: each must allow (ADR 0102)
@@ -63,17 +70,19 @@ type routeConfig struct {
 	bad              string         // the first option whose value cannot work, as a sentence; empty when none
 }
 
-// answerOption names the first option given that states answers in the API document
-// (ErrorStatuses, MediaType, SendsHeader), or "" when none is.
+// answerOption names the first option given in the same scope as Undocumented (or an inner scope)
+// that states answers in the API document (ErrorStatuses, ErrorStatus, MediaType, SendsHeader), or
+// "" when none is. Options inherited from an outer Router's Defaults are ignored on an Undocumented
+// route, just as outer Tags are.
 func (c *routeConfig) answerOption() string {
 	switch {
-	case len(c.errorStatuses) > 0:
+	case len(c.errorStatuses) > 0 && c.errorStatusDepth >= c.undocumentedDepth:
 		return "ErrorStatuses"
-	case len(c.typedErrors) > 0:
+	case slices.ContainsFunc(c.typedErrors, func(te typedError) bool { return te.depth >= c.undocumentedDepth }):
 		return "ErrorStatus"
-	case c.mediaType != "":
+	case c.mediaType != "" && c.mediaTypeDepth >= c.undocumentedDepth:
 		return "MediaType"
-	case len(c.sendsHeaders) > 0:
+	case len(c.sendsHeaders) > 0 && c.sendsHeaderDepth >= c.undocumentedDepth:
 		return "SendsHeader"
 	}
 	return ""

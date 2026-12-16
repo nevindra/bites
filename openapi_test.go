@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2316,5 +2317,87 @@ func TestTheInputsWordsDescribeAnAnonymousXMLBody(t *testing.T) {
 	got := dig(doc, "paths", "/x", "post", "requestBody", "content", "application/xml", "schema", "properties", "Qty", "description")
 	if got != "How many." {
 		t.Errorf("%v", got)
+	}
+}
+
+type (
+	routerDefaultConflictA struct{ Reason string }
+	routerDefaultConflictB struct{ Field string }
+)
+
+func TestRouterDefaultsApplyToChildRoutesAndAllowOverrides(t *testing.T) {
+	doc := documented(t, func(app *bites.App) {
+		v1 := app.Public().Group("/v1")
+		// Route added BEFORE Defaults still inherits Router defaults.
+		v1.Get("/early", docEcho[struct{}, bites.NoContent])
+		v1.Defaults(
+			bites.ErrorStatuses(401, 403, 429),
+			bites.ErrorStatus[routerDefaultConflictA](409),
+			bites.Tag("v1"),
+			bites.Timeout(2*time.Second),
+		)
+		sub := v1.Group("/admin")
+		sub.Defaults(bites.Tag("admin"))
+		sub.Get("/items", docEcho[struct{}, bites.NoContent], bites.ErrorStatuses(404))
+		sub.Post("/override", docEcho[struct{}, bites.NoContent],
+			bites.ErrorStatus[routerDefaultConflictB](409),
+			bites.Timeout(5*time.Second),
+		)
+		sub.Get("/internal", docEcho[struct{}, bites.NoContent], bites.Undocumented())
+	})
+	for _, p := range []string{"/v1/early", "/v1/admin/items"} {
+		resps := dig(doc, "paths", p, "get", "responses")
+		for _, code := range []string{"401", "403", "409", "429"} {
+			if dig(resps, code) == nil {
+				t.Errorf("%s: missing response %s from Router.Defaults", p, code)
+			}
+		}
+	}
+	if dig(doc, "paths", "/v1/admin/items", "get", "responses", "404") == nil {
+		t.Errorf("/v1/admin/items: missing route-level 404")
+	}
+	if got := jsonOf(dig(doc, "paths", "/v1/admin/items", "get", "tags")); got != `["v1","admin"]` {
+		t.Errorf("/v1/admin/items tags = %s, want [\"v1\",\"admin\"]", got)
+	}
+	if got := jsonOf(dig(doc, "paths", "/v1/admin/override", "post", "responses", "409")); !strings.Contains(got, "routerDefaultConflictB") {
+		t.Errorf("/v1/admin/override: inner ErrorStatus did not replace outer Router default: %s", got)
+	}
+	if dig(doc, "paths", "/v1/admin/internal") != nil {
+		t.Errorf("/v1/admin/internal: Undocumented route should not appear in OpenAPI")
+	}
+}
+
+func TestRouterDefaultsRefusesInvalidAndPerRouteOptions(t *testing.T) {
+	cases := []struct {
+		name string
+		fn   func(a *bites.App)
+		want string
+	}{
+		{"empty call", func(a *bites.App) { a.Public().Defaults() }, "Defaults is given no option"},
+		{"nil option", func(a *bites.App) { a.Public().Defaults(nil) }, "an option is nil"},
+		{"Summary", func(a *bites.App) { a.Public().Defaults(bites.Summary("x")) }, "Summary describes one route, not a Router"},
+		{"Description", func(a *bites.App) { a.Public().Defaults(bites.Description("x")) }, "Description describes one route, not a Router"},
+		{"OperationID", func(a *bites.App) { a.Public().Defaults(bites.OperationID("getX")) }, "OperationID must be unique per route"},
+		{"Returns", func(a *bites.App) { a.Public().Defaults(bites.Returns[bites.NoContent]()) }, "states one route's response type, so it cannot be a Router default"},
+		{"duplicate Timeout in same Defaults", func(a *bites.App) { a.Public().Defaults(bites.Timeout(time.Second), bites.Timeout(2*time.Second)) }, "Timeout is given twice"},
+		{"called after Check", func(a *bites.App) {
+			r := a.Public()
+			_ = a.Check()
+			r.Defaults(bites.Tag("late"))
+		}, "Defaults is called after Check"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				v := recover()
+				if v == nil {
+					t.Fatalf("expected panic containing %q", tc.want)
+				}
+				if got := fmt.Sprint(v); !strings.Contains(got, tc.want) {
+					t.Fatalf("panic = %q, want substring %q", got, tc.want)
+				}
+			}()
+			tc.fn(bites.New(bites.Options{Clock: bitetest.NewClock()}))
+		})
 	}
 }

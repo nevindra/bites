@@ -246,9 +246,13 @@ func (d authDoc) secured() bool {
 // Providers and its policies: one entry that carries the whole requirement, which the document's
 // security reads like a Provider's. It adds nothing for a route that asks for no credential.
 func (c *compiler) addAuthDoc(fields []providedField, order []*providerDef, slot map[reflect.Type]int) {
-	memo := map[*providerDef]authDoc{}
-	var ofDef func(def *providerDef) authDoc
-	ofDeps := func(deps []depField) authDoc {
+	type memoKey struct {
+		def      *providerDef
+		inPolicy bool
+	}
+	memo := map[memoKey]authDoc{}
+	var ofDef func(def *providerDef, inPolicy bool) authDoc
+	ofDeps := func(deps []depField, inPolicy bool) authDoc {
 		d := noAuth()
 		for _, dep := range deps {
 			var x authDoc
@@ -258,7 +262,7 @@ func (c *compiler) addAuthDoc(fields []providedField, order []*providerDef, slot
 			case dep.cred != nil:
 				x = oneCred(dep.cred.credential())
 			default:
-				x = ofDef(c.providerOf(dep.t))
+				x = ofDef(c.providerOf(dep.t), inPolicy)
 			}
 			if dep.opt {
 				x = x.or(noAuth())
@@ -267,21 +271,24 @@ func (c *compiler) addAuthDoc(fields []providedField, order []*providerDef, slot
 		}
 		return d
 	}
-	ofDef = func(def *providerDef) authDoc {
-		if d, ok := memo[def]; ok {
+	ofDef = func(def *providerDef, inPolicy bool) authDoc {
+		key := memoKey{def: def, inPolicy: inPolicy}
+		if d, ok := memo[key]; ok {
 			return d
 		}
-		d := ofDeps(def.deps)
+		d := ofDeps(def.deps, inPolicy)
 		if def.scheme != nil {
 			d = d.times(oneCred(def.scheme))
+		} else if inPolicy && def.policyScheme != nil {
+			d = d.times(oneCred(def.policyScheme))
 		}
-		memo[def] = d
+		memo[key] = d
 		return d
 	}
 	total := noAuth()
 	for _, f := range fields {
 		t, isOpt := optElem(f.t)
-		x := ofDef(c.providerOf(t))
+		x := ofDef(c.providerOf(t), false)
 		if isOpt {
 			x = x.or(noAuth())
 		}
@@ -290,7 +297,7 @@ func (c *compiler) addAuthDoc(fields []providedField, order []*providerDef, slot
 	for _, p := range c.cfg.policies {
 		var pd authDoc
 		for i, leaf := range p.def.leaves() {
-			ld := ofDeps(leaf.deps)
+			ld := ofDeps(leaf.deps, true)
 			if leaf.cred != nil {
 				ld = ld.times(oneCred(leaf.cred))
 			}

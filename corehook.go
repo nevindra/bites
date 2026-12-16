@@ -172,6 +172,9 @@ func (a *App) amendProvider(t reflect.Type, x contract.ProviderExtras) {
 			if x.Scheme != nil {
 				d.scheme = schemeCredential(x.Scheme)
 			}
+			if x.PolicyScheme != nil {
+				d.policyScheme = schemeCredential(x.PolicyScheme)
+			}
 			return
 		}
 	}
