@@ -16,7 +16,7 @@
 //	Last verified against the code: <commit> (<date>)
 //	Sources: `modules/pg/jobs/service.go` (Client.record, Client.rescue), `modules/pg/jobs/kind.go` (Job.Fence)
 //
-// The model checker is everystate, pinned in specs/package.json; install it with npm ci in specs/.
+// The model checker is tlz (https://github.com/nevindra/tlz); install it in PATH or set BITES_TLZ.
 package spectest
 
 import (
@@ -243,25 +243,29 @@ func rel(p string) string {
 	return p
 }
 
-// Checker is the path of everystate, from specs/node_modules or BITES_EVERYSTATE. A test without
-// it is skipped, saying how to install it.
+// Checker is the path of tlz, from BITES_TLZ or PATH. In CI a missing checker fails the test;
+// locally it skips, saying how to install tlz.
 func Checker(t testing.TB) string {
 	t.Helper()
-	if p := os.Getenv("BITES_EVERYSTATE"); p != "" {
+	if p := os.Getenv("BITES_TLZ"); p != "" {
 		return p
 	}
-	p := filepath.Join(Root(), "specs", "node_modules", ".bin", "everystate")
-	if _, err := os.Stat(p); err != nil {
-		t.Skip("everystate is not installed, so the model is not checked; run npm ci in specs/ (it is pinned in specs/package.json), or set BITES_EVERYSTATE to its path")
+	if p, err := exec.LookPath("tlz"); err == nil {
+		return p
 	}
-	return p
+	const msg = "tlz is not installed, so the model is not checked; install it with `curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh` (https://github.com/nevindra/tlz), or set BITES_TLZ to its path"
+	if os.Getenv("CI") != "" {
+		t.Fatal(msg)
+	}
+	t.Skip(msg)
+	return ""
 }
 
 // Step is one state of a model's run: the action that led to it (empty for the first) and the
-// value of every variable, as TLA+ writes it.
+// value of every variable, as TLA+ writes it (tlz schema 2 writes TLA+ text under stateText).
 type Step struct {
 	Action string            `json:"action"`
-	State  map[string]string `json:"state"`
+	State  map[string]string `json:"stateText"`
 }
 
 // Result is what one run of the model checker found.
@@ -333,8 +337,8 @@ func cacheDir() string {
 }
 
 func version(t testing.TB, bin string) string {
-	out, _ := exec.Command(bin, "--help").Output()
-	first, _, _ := strings.Cut(string(out), "\n")
+	out, _ := exec.Command(bin, "-version").Output()
+	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
 	return first
 }
 

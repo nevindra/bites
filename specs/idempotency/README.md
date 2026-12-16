@@ -84,7 +84,7 @@ The race the lapse leaves is now exactly one: a handler that runs longer than `I
 
 `conform_test.go` drives the real app through the exports of `bites`, `bites/idempotency` and `bitetest`: each model request is a `POST` via `Client.Do` on its own goroutine; the handler is held on a channel and takes each step when told (answer, answer over `MaxAnswer`, error, panic); `Options.Clock` and `bitetest.Clock` move time (`Expire` is `Advance` past `InFlight` or `TTL`); `MaxKeys: 1` makes a request of another key drop the answer (`Evict`).
 
-Recorded per step: whether a handler was entered and has returned (`pc`), the answer (`res`: status, `Idempotent-Replayed`, the running or too-large text of a 409), how the handler ended (`out`, from the answer), and for a replay the request that made it (`from`, from the body). The entry is not exported (the store is made inside `idempotency.New`; `NewMemoryForTest` is in a `_test.go` file of the package), so `everystate conform` infers it, the token's owner and the history variables: an answer no entry could give is a run the spec forbids. A shadow of the entry and its owner, never recorded, only chooses steps.
+Recorded per step: whether a handler was entered and has returned (`pc`), the answer (`res`: status, `Idempotent-Replayed`, the running or too-large text of a 409), how the handler ended (`out`, from the answer), and for a replay the request that made it (`from`, from the body). The entry is not exported (the store is made inside `idempotency.New`; `NewMemoryForTest` is in a `_test.go` file of the package), so `tlz conform` infers it, the token's owner and the history variables: an answer no entry could give is a run the spec forbids. A shadow of the entry and its owner, never recorded, only chooses steps.
 
 - `TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug`: the shortest run of each plant FALSE, checked against the configuration with plants TRUE; where the code refuses a step the planted model takes, it records what the code did. One extra request is sent after, which a key whose entry was lost answers differently.
 - `TestTheCodeDoesWhatTheAcceptedRacesSayItDoes`: `LapseRunsTwice.cfg` and `Evicted.cfg` against `Lapse.cfg` and `Pressure.cfg`; the code does run the handler again.
@@ -103,7 +103,7 @@ Each store's mutations: `ClaimAtomic` takes out the guard that a claim replaces 
 ## How to run it
 
 ```sh
-npm ci --prefix specs                                     # once: the pinned model checker
+curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh  # once: tlz
 cd specs && go test -run Configuration .                  # the model, its plants and calibration
 cd specs && go test ./idempotency                         # conformance of the code to the model, the shared stores skipped
 cd specs && BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres BITES_REDIS_URL=redis://127.0.0.1:56379 go test ./idempotency   # and on each shared store

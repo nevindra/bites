@@ -2,7 +2,7 @@
 
 **WsSendBudget.tla models the sockets and the event readers of one instance sending against the app's `Limits.SendBudget`, and the sockets opening against `Limits.MaxSocketsPerAddr`, so that the budget is never passed, the queue holding the most is the one closed when a frame is refused, the honest sender's frame goes through, a reader holds no more than its bound and no client address holds more than the cap ([ADR 0037](../../docs/adr/0037-each-sockets-send-queue-is-bounded-and-a-reader-that-falls-behind-is-closed.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 95a667f (2026-12-13)
+Last verified against the code: 0d0ebbb (2026-12-17)
 
 Verified against the working-tree change of issues #33 and #34 (the commit holding it does not exist yet; move the line above to it). The change is the rule the spec holds: event readers are charged to the budget and scanned with the sockets ([#34](https://github.com/nevindra/bites/issues/34) item 3).
 

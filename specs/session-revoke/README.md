@@ -2,7 +2,7 @@
 
 **SessionRevoke.tla models the requests on one owner's stored sessions beside `Sessions.RevokeOwner`, so that a revoke brings back no session and a refresh never sends the cookie of an ended one ([ADR 0056](../../docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: dbfc352 (2026-12-15)
+Last verified against the code: 0d0ebbb (2026-12-17)
 
 Verified against the working-tree change of issue #42 (the commit holding it does not exist yet; move the line above to it). The change is the rules the spec holds: `RevokeOthers` after a `Set` keeps the loaded id, and a refresh is made after the handler.
 

@@ -2,7 +2,7 @@
 
 **TopicMembership.tla models one key of a `Topics`: the sockets in it, the entry each socket keeps to leave it by (what `MaxKeysPerSocket` counts), a `Listen` function and the key's subscription to the broker, so that no call order leaves a socket with an entry for a topic it is not in, an ended socket stays in none, a socket that joined is in a topic that listens, and a function is not left unheard ([ADR 0047](../../docs/adr/0047-a-socket-is-a-handle-and-a-topic-is-a-broadcast.md), [ADR 0081](../../docs/adr/0081-a-topic-reaches-other-instances-through-a-broker-and-postgres-is-a-module.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: dbfc352 (2026-12-15)
+Last verified against the code: 0d0ebbb (2026-12-17)
 
 Verified against the change of issue #52 in the commit that follows dbfc352: a subscription the broker ends, and not because it was closed, is retried for a key that a `Listen` function holds ([#52](https://github.com/nevindra/bites/issues/52) item 3).
 

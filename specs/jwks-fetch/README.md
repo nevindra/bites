@@ -2,7 +2,7 @@
 
 **JwksFetch.tla models the lookups of one `jwt.JWKS` key source: the lock that lets one fetch run, the `MinRefresh` wait after an attempt, a lookup that stops waiting when its context ends, the background refresh of a stale set and what a fetch leaves in the cache, so that no two fetches run at once, none begins inside `MinRefresh`, a cached set is never lost and no lookup is told a cached kid is unknown ([ADR 0062](../../docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: dbfc352 (2026-12-15)
+Last verified against the code: 0d0ebbb (2026-12-17)
 
 The spec found one real violation when it was written (2026-12-15), fixed with it: `refreshInBackground` decided on a `canFetch` read before it had `fetching`, so a lookup of a stale set that read before another fetch ended could fetch again at once, inside `MinRefresh` (the plant `RefreshRechecks`). It now reads again once it holds `fetching`.
 

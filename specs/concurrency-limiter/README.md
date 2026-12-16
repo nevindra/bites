@@ -2,7 +2,7 @@
 
 **ConcurrencyLimiter.tla models the requests of one `limit.Concurrency` taking a slot, waiting in its backlog, timing out, leaving, being handed a slot and being sent away by Shutdown, so that no more than `Limit` run, no slot is lost, no waiter is woken for what it did not wait for, and every request that arrived runs or ends ([ADR 0091](../../docs/adr/0091-a-concurrency-limiter-bounds-the-requests-running-queues-a-few-and-answers-the-rest-503.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: dbfc352 (2026-12-15)
+Last verified against the code: 0d0ebbb (2026-12-17)
 
 The limiter moved from the root package to `bites/limit` with the API redesign (ADR 0091), renamed from `ConcurrencyLimiter` to `limit.Concurrency`, and the code was read again for that change against every step of the model: what moved is its reach to the app (the app of a request, its clock, its logger and Shutdown's drain, now through `internal/limithook`), not the slots, the backlog or their guards.
 
@@ -97,7 +97,7 @@ Two are races:
 
 ## Conformance
 
-`conform_test.go` drives the real limiter behind a real app on `bitetest` connections, records after each step the fields of `Concurrency.Stats` as the model's variables (`Running`, `Waiting`, `Queued`, `Waited`, `ShedFull`, `ShedWait`, `ShedShutdown` as `shedDrain`, `Left`), and checks the recording with `everystate conform` against the configuration with its plants TRUE. A step no count shows (a request's lock, join or wake) is hidden; up to eight may happen before each observation. It uses only what the core exports: a handler held on a channel per request, `bitetest.Clock` moved by `Options.Clock`, a client that closes its connection to end a context, `App.Shutdown` for the drain, and `Stats`.
+`conform_test.go` drives the real limiter behind a real app on `bitetest` connections, records after each step the fields of `Concurrency.Stats` as the model's variables (`Running`, `Waiting`, `Queued`, `Waited`, `ShedFull`, `ShedWait`, `ShedShutdown` as `shedDrain`, `Left`), and checks the recording with `tlz conform` against the configuration with its plants TRUE. A step no count shows (a request's lock, join or wake) is hidden; up to eight may happen before each observation. It uses only what the core exports: a handler held on a channel per request, `bitetest.Clock` moved by `Options.Clock`, a client that closes its connection to end a context, `App.Shutdown` for the drain, and `Stats`.
 
 - `TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug` plays the model's shortest run for each plant it can (arrivals, releases, cancel, expiry of the head, drain). Where the code refuses a step the planted model takes (the model's second request runs beside the first, the code queues it), it records what the code did. `RecheckAfterPush` needs a step inside one locked section: the app's clock calls a function the first time `wait` reads the time (after the look at the running count, before the join, lock held), and it finishes the running request there.
 - `TestTheCodeFollowsTheModelInSeededRandomOrders` takes up to 14 random steps (arrive, arrive racing a release, release, cancel, expire, drain) from 12 seeds for each of the four configurations.
@@ -134,7 +134,7 @@ The other seven plants are held by the conformance run and by a bounded test of 
 ## How to run it
 
 ```sh
-npm ci --prefix specs                                     # once: the pinned model checker
+curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh  # once: tlz
 cd specs && go test -run Configuration .                  # the model, its plants and calibration
 cd specs && go test ./concurrency-limiter                 # conformance of the limiter to the model
 cd specs && go run ./cmd/mutate concurrency-limiter       # each mutation must fail its test

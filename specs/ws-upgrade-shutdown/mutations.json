@@ -8,13 +8,13 @@
     "edits": [
       {
         "file": "internal/engine/ws.go",
-        "find": "\tc.ws = w\n\tc.state.Store(stWS)\n\thead := append(r.head, '\\r', '\\n')\n",
-        "replace": "\thead := append(r.head, '\\r', '\\n')\n"
+        "find": "\tc.ws.Store(w)\n\tc.state.Store(stWS)\n\tc.logDropped()\n\thead := append(r.head, '\\r', '\\n')\n",
+        "replace": "\tc.logDropped()\n\thead := append(r.head, '\\r', '\\n')\n"
       },
       {
         "file": "internal/engine/ws.go",
         "find": "\tw.mu.Lock()\n\tw.active = true\n",
-        "replace": "\tc.ws = w\n\tc.state.Store(stWS)\n\tw.mu.Lock()\n\tw.active = true\n"
+        "replace": "\tc.ws.Store(w)\n\tc.state.Store(stWS)\n\tw.mu.Lock()\n\tw.active = true\n"
       }
     ]
   },

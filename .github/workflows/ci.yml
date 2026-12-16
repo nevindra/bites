@@ -128,12 +128,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.work
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Install the pinned checker
-        working-directory: specs
-        run: npm ci
+      - name: Install tlz
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          tlz -version
       - name: Specs and their conformance
         working-directory: specs
         run: go test ./...

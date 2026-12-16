@@ -30,7 +30,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 ## Running them
 
 ```sh
-npm ci                                                   # once: everystate, pinned in package.json
+curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh  # once: tlz (https://github.com/nevindra/tlz)
 go test ./...                                            # folders, configurations, plants, drift
 BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
 BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run   # every planted bug fails its test

@@ -6,7 +6,7 @@
 
 ## Overview
 
-A test checks the orders someone wrote. The bugs of a job queue, a lease, a lock or a socket are orders nobody wrote: two claims that each read a key as free, a lease that runs out between a check and a commit. A spec is a model of the steps that interleave, checked by everystate in every order at small bounds, and tied to the code so it cannot drift.
+A test checks the orders someone wrote. The bugs of a job queue, a lease, a lock or a socket are orders nobody wrote: two claims that each read a key as free, a lease that runs out between a check and a commit. A spec is a model of the steps that interleave, checked by tlz in every order at small bounds, and tied to the code so it cannot drift.
 
 ```text
 specs/<rule>/
@@ -26,9 +26,9 @@ go run ./cmd/mutate <rule>      each planted bug brought back into the code: its
 1. **A change to a rule kept by more than one actor writes or keeps its spec.** Instances, workers, transactions, a socket and its frames, a retry, a lock or a lease; a change with none of these needs no spec. The rules of code built before the specs are modelled ahead of any change, in the order of the open list below. [ADR 0096](../adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)
 2. **A spec is calibrated before its clean result counts**: it fails on a bug planted on purpose (a plant, a constant TRUE in the code whose FALSE takes a guard out) and, where there is one, on a race the design accepts (a configuration expecting its violation, with why). The tests refuse a folder with neither, and fail a plant that breaks nothing.
 3. **A violation is classified before anything changes**: real, a mistake of the model, or an accepted race. A property or a model is never weakened to get a pass.
-4. **The code is checked against the spec.** Conformance drives the real code through each planted run and through seeded orders, records the spec's variables from the code's own state, and checks the recording with `everystate conform`; steps inside a SQL statement are played with a transaction the test holds open. Each plant has a mutation of the code whose test must fail, run by `go run ./cmd/mutate`.
+4. **The code is checked against the spec.** Conformance drives the real code through each planted run and through seeded orders, records the spec's variables from the code's own state, and checks the recording with `tlz conform`; steps inside a SQL statement are played with a transaction the test holds open. Each plant has a mutation of the code whose test must fail, run by `go run ./cmd/mutate`.
 5. **A spec moves with its code.** A change to a function its `Sources` names, with nothing changed in its folder, fails the tests until the spec is read again and `Last verified` moves.
-6. **The specs are a module of their own**, so the core stays standard-library-only and no module's `go.mod` gains a requirement for its tests. The checker is pinned in `specs/package.json`.
+6. **The specs are a module of their own**, so the core stays standard-library-only and no module's `go.mod` gains a requirement for its tests. The checker is `tlz` (https://github.com/nevindra/tlz).
 7. **An application puts a bites module into its own model through what the module exports**: for `pg/jobs`, `Work` on a goroutine per run, a handler held on a channel, the test's clock past the lease, and a second `Queue` on the table with no kinds as the rescue ([Background jobs](../guide/background-jobs.md)).
 
 ## Decisions

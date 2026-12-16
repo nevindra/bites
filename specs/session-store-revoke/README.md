@@ -48,7 +48,7 @@ The properties are `NoRenewedSurvivor` (a committed `DeleteOwner` leaves no row 
 
 ## Conformance
 
-`conform_test.go` drives the real `Store` on two instances sharing a table. The steps inside one call happen inside SQL, where a test cannot stop the code, so the runs are played with transactions the test holds open: an uncommitted row under the new id stops a `Renew` between its check and its commit, and `Store.On` leaves a `DeleteOwner` uncommitted. What the table holds is recorded after each run of steps and checked with `everystate conform`. 30 seeded orders of the four whole calls are checked the same way. Each plant's mutation in `mutations.json` makes its test fail.
+`conform_test.go` drives the real `Store` on two instances sharing a table. The steps inside one call happen inside SQL, where a test cannot stop the code, so the runs are played with transactions the test holds open: an uncommitted row under the new id stops a `Renew` between its check and its commit, and `Store.On` leaves a `DeleteOwner` uncommitted. What the table holds is recorded after each run of steps and checked with `tlz conform`. 30 seeded orders of the four whole calls are checked the same way. Each plant's mutation in `mutations.json` makes its test fail.
 
 ## How to run it
 
