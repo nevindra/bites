@@ -389,6 +389,7 @@ method FieldError.WithRule func(rule string) *FieldError
 method FormFile.Ext func() string
 method FormFile.Open func() (io.ReadSeekCloser, error)
 method Guard.Check func(ctx context.Context, r GuardRequest) error
+method Guard.Resolve func[T any](ctx context.Context, r GuardRequest) (T, error)
 method GuardError.Error func() string
 method GuardError.Unwrap func() error
 method HasStatus.HTTPError func() *StatusError

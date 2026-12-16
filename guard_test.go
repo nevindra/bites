@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nevindra/bites"
@@ -285,4 +286,60 @@ func TestAGuardLeavesTheAPIDocumentAndTheHTTPRoutesAsTheyWere(t *testing.T) {
 	if string(before) != string(after) {
 		t.Fatalf("the Guard changed the API document:\n%s\n%s", before, after)
 	}
+}
+
+func TestGuardResolveReturnsTheProvidedValueOnceAndSupportsOptUnderAnyOf(t *testing.T) {
+	var calls atomic.Int64
+	a := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	a.Provide(polBearer(&calls))
+	g := a.Guard(bites.Allow(func(_ context.Context, u polUser) error {
+		if !u.Admin {
+			return bites.Forbidden("admins only")
+		}
+		return nil
+	}))
+	anyG := a.Guard(bites.AnyOf(bites.Authenticated[polUser](), bites.APIKey("X-API-Key", bites.NewSecret("k"))))
+	if err := a.Check(); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := g.Resolve[polUser](context.Background(), bites.GuardRequest{
+		Header: bites.Header{"Authorization": {"Bearer ada"}},
+	})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if u.ID != "ada" || !u.Admin || calls.Load() != 1 {
+		t.Fatalf("got %+v calls=%d, want ada/admin calls=1", u, calls.Load())
+	}
+
+	// Denied request returns zero value and GuardError.
+	if _, err := g.Resolve[polUser](context.Background(), bites.GuardRequest{
+		Header: bites.Header{"Authorization": {"Bearer bob"}},
+	}); err == nil {
+		t.Fatal("expected 403 error for bob")
+	}
+
+	// Opt[polUser] under AnyOf: present when Bearer succeeded, absent when APIKey succeeded.
+	ou, err := anyG.Resolve[bites.Opt[polUser]](context.Background(), bites.GuardRequest{
+		Header: bites.Header{"Authorization": {"Bearer bob"}},
+	})
+	if v, ok := ou.Get(); err != nil || !ok || v.ID != "bob" {
+		t.Fatalf("AnyOf Bearer branch: got %+v err=%v", ou, err)
+	}
+	ou2, err := anyG.Resolve[bites.Opt[polUser]](context.Background(), bites.GuardRequest{
+		Header: bites.Header{"X-API-Key": {"k"}},
+	})
+	if _, ok := ou2.Get(); err != nil || ok {
+		t.Fatalf("AnyOf APIKey branch: got %+v err=%v, want unset Opt", ou2, err)
+	}
+
+	// Asking for a type the Guard's policies do not provide panics clearly.
+	defer func() {
+		v := recover()
+		if v == nil || !strings.Contains(v.(string), "the Guard's policies do not provide") {
+			t.Fatalf("panic = %v, want clear missing-type message", v)
+		}
+	}()
+	_, _ = g.Resolve[Empty](context.Background(), bites.GuardRequest{})
 }

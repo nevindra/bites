@@ -5,7 +5,11 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net/netip"
+	"reflect"
+	"slices"
+	"strings"
 	"sync/atomic"
+	"unsafe"
 )
 
 // Guards (ADR 0121). A Policy runs on the steps of an HTTP route, against the engine's exchange; a
@@ -23,13 +27,27 @@ type Guard struct {
 	d *guardDef
 }
 
+// guardSlot is one Provider value a Guard's policies resolve, for Guard.Resolve.
+type guardSlot struct {
+	slot    int
+	copyT   func(dst, src unsafe.Pointer)
+	copyOpt func(dst, src unsafe.Pointer)
+}
+
+// guardCompiled is the compiled plan of one Guard, stored atomically once Check succeeds.
+type guardCompiled struct {
+	steps []provStep
+	slots map[reflect.Type]guardSlot
+	avail []string
+}
+
 // guardDef is one Guard: its policies, the app, where it was made, and the steps Check compiled.
 type guardDef struct {
-	a      *App
-	pols   []Policy
-	where  string                     // the first policy's line, which a refusal names
-	steps  atomic.Pointer[[]provStep] // set by App.Check once the Guard compiled
-	failed atomic.Pointer[string]     // set by App.Check when it refused the Guard
+	a        *App
+	pols     []Policy
+	where    string                        // the first policy's line, which a refusal names
+	compiled atomic.Pointer[guardCompiled] // set by App.Check once the Guard compiled
+	failed   atomic.Pointer[string]        // set by App.Check when it refused the Guard
 }
 
 // GuardRequest is what a Guard's policies and their Providers see of a request that did not come
@@ -138,19 +156,19 @@ func (a *App) checkGuards() []*RegistrationError {
 	a.mu.Unlock()
 	var errs []*RegistrationError
 	for _, d := range guards {
-		steps, err := a.compileGuard(d)
+		comp, err := a.compileGuard(d)
 		if err != nil {
 			msg := err.Error()
 			d.failed.Store(&msg)
 			errs = append(errs, &RegistrationError{msg: "Guard: " + msg + "\n\tregistered at " + d.where})
 			continue
 		}
-		d.steps.Store(&steps)
+		d.compiled.Store(comp)
 	}
 	return errs
 }
 
-func (a *App) compileGuard(d *guardDef) ([]provStep, error) {
+func (a *App) compileGuard(d *guardDef) (*guardCompiled, error) {
 	opts := append([]RouteOption(nil), a.provOpts...)
 	opts = append(opts, enterScope)
 	for _, p := range d.pols {
@@ -175,15 +193,23 @@ func (a *App) compileGuard(d *guardDef) ([]provStep, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, def := range c.provDefs {
+	slots := make(map[reflect.Type]guardSlot, len(c.provDefs))
+	avail := make([]string, 0, len(c.provDefs))
+	for i, def := range c.provDefs {
+		if def.t == nil {
+			continue
+		}
 		if len(def.text) > 0 {
 			return nil, refusalf("%s (at %s) reads the %s field %s of its bundle, which a Guard cannot decode: ask for Request and read it with req.Header, or ask for a credential type (BearerCredential, APIKeyCredential)", def.verb(), def.where, secNames[def.text[0].src.kind], def.text[0].f.Name)
 		}
 		if def.extras != nil && def.extras.After != nil {
 			return nil, refusalf("%s (at %s) is needed by the Guard and changes the answer after the handler (a cookie), which a request that did not come through an HTTP route cannot carry: check the caller with a credential (BearerToken, APIKey, a Provider of a BearerCredential)", def.verb(), def.where)
 		}
+		slots[def.t] = guardSlot{slot: i, copyT: def.copyT, copyOpt: def.copyOpt}
+		avail = append(avail, typeLabel(def.t))
 	}
-	return steps, nil
+	slices.Sort(avail)
+	return &guardCompiled{steps: steps, slots: slots, avail: avail}, nil
 }
 
 // guardConn is what a Guard's request knows of its connection, which an HTTP request reads from
@@ -203,9 +229,33 @@ type guardOutcome struct {
 }
 
 // guardAllow is the tail of a Guard's steps: every policy allowed.
-type guardAllow struct{}
+type guardAllow struct {
+	dst  unsafe.Pointer
+	slot int
+	copy func(dst, src unsafe.Pointer)
+}
 
-func (guardAllow) afterProviders(f *provFrame) { f.guard.allowed = true }
+func (g guardAllow) afterProviders(f *provFrame) {
+	f.guard.allowed = true
+	if g.dst != nil && f.slots[g.slot] != nil {
+		g.copy(g.dst, f.slots[g.slot])
+	}
+}
+
+func (g Guard) mustCompiled(verb string) (*guardDef, *guardCompiled) {
+	d := g.d
+	if d == nil {
+		panic("bites: " + verb + " on the zero Guard, which checks nothing: make one with app.Guard(policy)")
+	}
+	comp := d.compiled.Load()
+	if comp == nil {
+		if msg := d.failed.Load(); msg != nil {
+			panic("bites: " + verb + " on a Guard that app.Check refused (" + *msg + "): fix the refusal; an app whose Check fails must not serve")
+		}
+		panic("bites: " + verb + " before app.Check: the Guard is compiled by app.Check, which ListenAndServe, Serve and bitetest.New call; call it first (registered at " + d.where + ")")
+	}
+	return d, comp
+}
 
 // Check runs the Guard's policies, and the app's Providers they need, against r, and returns nil
 // when every policy allows, or a *GuardError with the answer an HTTP route would have given
@@ -216,17 +266,41 @@ func (guardAllow) afterProviders(f *provFrame) { f.guard.allowed = true }
 // each is a program that would otherwise let every request through or none, and the panic says
 // what to change. A Request a policy keeps past Check answers as one kept past its request does.
 func (g Guard) Check(ctx context.Context, r GuardRequest) error {
-	d := g.d
-	if d == nil {
-		panic("bites: Guard.Check on the zero Guard, which checks nothing: make one with app.Guard(policy)")
-	}
-	sp := d.steps.Load()
-	if sp == nil {
-		if msg := d.failed.Load(); msg != nil {
-			panic("bites: Guard.Check on a Guard that app.Check refused (" + *msg + "): fix the refusal; an app whose Check fails must not serve")
+	d, comp := g.mustCompiled("Guard.Check")
+	return g.run(d, comp, ctx, r, guardAllow{})
+}
+
+// Resolve runs the Guard's policies, and the app's Providers they need, against r and returns the
+// value of type T that the Guard's Providers resolved, so a caller (such as a gRPC handler) does
+// not verify the credential a second time (ADR 0121). T must be a type provided to one of the
+// Guard's policies (such as User for Authenticated[User]() or Allow(isAdmin)), or Opt[T] when the
+// Guard uses AnyOf and another alternative may allow without resolving T. It panics when T is not
+// a type this Guard's policies resolve, or when the Guard is zero, unchecked or refused.
+func (g Guard) Resolve[T any](ctx context.Context, r GuardRequest) (T, error) {
+	var zero T
+	d, comp := g.mustCompiled("Guard.Resolve")
+	t := reflect.TypeFor[T]()
+	elem, isOpt := optElem(t)
+	gs, ok := comp.slots[elem]
+	if !ok {
+		avail := "none"
+		if len(comp.avail) > 0 {
+			avail = strings.Join(comp.avail, ", ")
 		}
-		panic("bites: Guard.Check before app.Check: the Guard is compiled by app.Check, which ListenAndServe, Serve and bitetest.New call; call it first (registered at " + d.where + ")")
+		panic(fmt.Sprintf("bites: Guard.Resolve[%s]: the Guard's policies do not provide %s (available: %s): include a policy that depends on %s, such as bites.Authenticated[%s]()", typeLabel(t), typeLabel(elem), avail, typeLabel(elem), typeLabel(elem)))
 	}
+	cp := gs.copyT
+	if isOpt {
+		cp = gs.copyOpt
+	}
+	var val T
+	if err := g.run(d, comp, ctx, r, guardAllow{dst: unsafe.Pointer(&val), slot: gs.slot, copy: cp}); err != nil {
+		return zero, err
+	}
+	return val, nil
+}
+
+func (g Guard) run(d *guardDef, comp *guardCompiled, ctx context.Context, r GuardRequest, tail guardAllow) error {
 	a := d.a
 	headers, err := validateGuardHeaders(r.Header)
 	if err != nil {
@@ -252,8 +326,7 @@ func (g Guard) Check(ctx context.Context, r GuardRequest) error {
 			run.guard = nil
 			run.release()
 		}()
-		steps := *sp
-		f := provFrame{a: a, ctx: ctx, req: &req, steps: steps, tail: guardAllow{}, guard: &out}
+		f := provFrame{a: a, ctx: ctx, req: &req, steps: comp.steps, tail: tail, guard: &out}
 		f.runFrom(0)
 	}()
 	if out.allowed && out.err == nil {

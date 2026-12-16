@@ -1053,6 +1053,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`App.Guard`](./policies.md#appguard)
 - [`Guard`](./policies.md#guard)
 - [`Guard.Check`](./policies.md#guardcheck)
+- [`Guard.Resolve`](./policies.md#guardresolve)
 - [`GuardRequest`](./policies.md#guardrequest)
 - [`GuardError`](./policies.md#guarderror)
 - [`GuardError.Error`](./policies.md#guarderrorerror)
