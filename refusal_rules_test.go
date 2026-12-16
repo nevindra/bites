@@ -791,57 +791,20 @@ func TestEveryMistakeInARuleTagIsRefusedAtRegistrationWithTheMessageWrittenForIt
 	})
 }
 
-func TestATypeThatStillDeclaresARuleMethodIsRefusedNamingTheTagToWrite(t *testing.T) {
-	runRefusals(t, "refusal_rules_test.go", []refusal{
-		{"a Length method", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldLengthIn]) },
-			"GET /x: OldLengthIn.Slug: bites_test.oldLength has a Length method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=3,max=40\" on each field of type bites_test.oldLength", false},
-		{"a Length method on the element of a list", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldListElemIn]) },
-			"POST /x: OldListElemIn.Body.L[]: bites_test.oldLength has a Length method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=3,max=40\" on each field of type bites_test.oldLength", false},
-		{"a Range method on an integer", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldRangeIn]) },
-			"POST /x: OldRangeIn.Body.N: bites_test.oldRange has a Range method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=1,max=99\" on each field of type bites_test.oldRange", false},
-		{"a Range method on a float", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldFloatRangeIn]) },
-			"POST /x: OldFloatRangeIn.Body.F: bites_test.oldFloatRange has a Range method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=0,max=1.5\" on each field of type bites_test.oldFloatRange", false},
-		{"an Items method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldItemsIn]) },
-			"POST /x: OldItemsIn.Body.L: bites_test.oldItems has an Items method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=1,max=5\" on each field of type bites_test.oldItems", false},
-		{"an Items method, in Query", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldItemsQueryIn]) },
-			"GET /x: OldItemsQueryIn.L: bites_test.oldItems has an Items method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=1,max=5\" on each field of type bites_test.oldItems", false},
-		{"a Members method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldMembersIn]) },
-			"POST /x: OldMembersIn.Body.M: bites_test.oldMembers has a Members method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"min=1,max=2\" on each field of type bites_test.oldMembers", false},
-		{"a MultipleOf method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldMultipleOfIn]) },
-			"POST /x: OldMultipleOfIn.Body.N: bites_test.oldMultipleOf has a MultipleOf method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"multipleof=5\" on each field of type bites_test.oldMultipleOf", false},
-		{"an ExclusiveMin method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldExclusiveIn]) },
-			"POST /x: OldExclusiveIn.Body.F: bites_test.oldExclusive has an ExclusiveMin method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"gt=0\" on each field of type bites_test.oldExclusive", false},
-		{"a Unique method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldUniqueIn]) },
-			"POST /x: OldUniqueIn.Body.L: bites_test.oldUnique has a Unique method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"unique\" on each field of type bites_test.oldUnique", false},
-		{"a Pattern method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldPatternIn]) },
-			"POST /x: OldPatternIn.Body.S: bites_test.oldPattern has a Pattern method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write pattern:\"^[a-z]+\\\\d$\" on each field of type bites_test.oldPattern (the tag is a quoted Go string, so a backslash is written twice)", false},
-		{"a Format method naming a checked format", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldFormatIn]) },
-			"POST /x: OldFormatIn.Body.S: bites_test.oldFormat has a Format method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"email\" on each field of type bites_test.oldFormat", false},
-		{"a Format method naming a format the framework does not check", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldOwnFormatIn]) },
-			"POST /x: OldOwnFormatIn.Body.S: bites_test.oldOwnFormat has a Format method, which is no longer read: a format the framework checks is a validate word (email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime), and \"port\" is not one, so remove the method", false},
-		{"a Values method", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldValuesIn]) },
-			"GET /x: OldValuesIn.Sort: bites_test.oldValues has a Values method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"oneof=asc desc\" on each field of type bites_test.oldValues", false},
-		{"a Values method that lists nothing", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldEmptyValuesIn]) },
-			"GET /x: OldEmptyValuesIn.Kind: bites_test.oldEmptyValues has a Values method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"oneof=a b c\" on each field of type bites_test.oldEmptyValues", false},
-		{"a Check method", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldCheckIn]) },
-			"POST /x: OldCheckIn.Body.S: bites_test.oldCheck has a Check method, which is no longer read: state the rule as a tag of the field (validate:\"email\", pattern:\"...\"), parse and check the value in the type's UnmarshalText, or check it in the Input's Validate", false},
-		{"a Check method on the pointer receiver", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldPtrCheckIn]) },
-			"POST /x: OldPtrCheckIn.Body.S: bites_test.oldPtrCheck has a Check method, which is no longer read: state the rule as a tag of the field (validate:\"email\", pattern:\"...\"), parse and check the value in the type's UnmarshalText, or check it in the Input's Validate", false},
-		{"an Example method", func(a *bites.App) { here(); a.Public().Get("/x", ok[OldExampleIn]) },
-			"GET /x: OldExampleIn.H: bites_test.oldExample has an Example method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write example:\"ayu_k\" on each field of type bites_test.oldExample", false},
-		{"an Example method that panics", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldPanickyIn]) },
-			"POST /x: OldPanickyIn.Body.H: bites_test.oldPanicky has an Example method, which is no longer read: give each field an example tag (example:\"ada@example.com\"), which the API document states beside the field", false},
-		{"an Example method on a struct", func(a *bites.App) { here(); a.Public().Post("/x", ok[OldStructIn]) },
-			"POST /x: OldStructIn.Body.A: bites_test.oldStruct has an Example method, which is no longer read: give each field an example tag (example:\"ada@example.com\"), which the API document states beside the field", false},
-		{"a rule method on a type in a response", func(a *bites.App) { here(); a.Public().Get("/x", outOf[OldResponse]) },
-			"GET /x: the output type cannot be written as JSON: OldResponse.S: bites_test.oldFormat has a Format method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:\"email\" on each field of type bites_test.oldFormat", false},
-	})
-}
-
-func TestAMethodNamedLikeARuleWithAnotherSignatureIsTheDomainsOwnAndIsAccepted(t *testing.T) {
+func TestDomainTypesWithOrdinaryMethodNamesAreAccepted(t *testing.T) {
 	a := bites.New()
-
-	a.Public().Post("/x", ok[DomainMethodsIn])
+	p := a.Public()
+	p.Get("/len", ok[OldLengthIn])
+	p.Post("/range", ok[OldRangeIn])
+	p.Post("/check", ok[OldCheckIn])
+	p.Post("/format", ok[OldFormatIn])
+	p.Get("/values", ok[OldValuesIn])
+	p.Get("/example", ok[OldExampleIn])
+	p.Get("/resp", outOf[OldResponse])
+	p.Post("/domain", ok[DomainMethodsIn])
+	if err := a.Check(); err != nil {
+		t.Fatalf("domain types with ordinary method names were refused: %v", err)
+	}
 }
 
 func TestEveryMistakeInADescriptionOrADeprecationIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {

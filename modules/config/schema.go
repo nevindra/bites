@@ -200,7 +200,6 @@ func (c *compiler) classify(f *field) {
 	} else if null {
 		c.fail("field %s has type %s, which cannot be read from text; a setting is present or absent, use bites.Opt[%s]", f.goPath, typeName(t), el)
 	}
-	c.noRuleMethods(f, t)
 	if lf, refusal := compileLeaf(t); lf != nil {
 		f.lf = lf
 		f.secret = isSecret(t)
@@ -223,7 +222,6 @@ func (c *compiler) classify(f *field) {
 		if el.Kind() == reflect.Pointer {
 			c.fail("field %s is a %s; use bites.Opt[%s] for a setting that may be missing", f.goPath, el, el.Elem())
 		}
-		c.noRuleMethods(f, el)
 		if lf, refusal := compileLeaf(el); lf != nil {
 			f.list, f.lf, f.secret = true, lf, isSecret(el)
 			return
@@ -246,14 +244,6 @@ func (c *compiler) classify(f *field) {
 
 func isSecret(t reflect.Type) bool { return t == secretType || t == keyType }
 
-// noRuleMethods refuses a type that still carries its rules in methods: they are no longer read,
-// and would be accepted and not run.
-func (c *compiler) noRuleMethods(f *field, t reflect.Type) {
-	if err := ruleMethodRefusal(t); err != nil {
-		c.fail("field %s: %v", f.goPath, err)
-	}
-}
-
 func hasMethod(t reflect.Type, name string) bool {
 	_, ok := t.MethodByName(name)
 	return ok
@@ -264,7 +254,6 @@ func (c *compiler) complexOK(f *field, el reflect.Type) {
 	if el.Kind() == reflect.Pointer {
 		c.fail("field %s is a %s; use bites.Opt[%s] for a setting that may be missing", f.goPath, el, el.Elem())
 	}
-	c.noRuleMethods(f, el)
 	if lf, refusal := compileLeaf(el); lf != nil {
 		return
 	} else if refusal != "" {

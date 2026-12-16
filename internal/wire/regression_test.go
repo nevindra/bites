@@ -156,19 +156,3 @@ func TestOnlyThisPackagesTypesAreRenamedForTheApplication(t *testing.T) {
 		}
 	}
 }
-
-type intValues string
-
-func (intValues) Values() []int { return nil }
-
-type intServerOnly struct{}
-
-func (intServerOnly) ServerOnly() []int { return nil }
-
-func TestARuleMethodsNameWithAnotherElementTypeIsTheDomainsOwn(t *testing.T) {
-	for _, typ := range []reflect.Type{reflect.TypeFor[intValues](), reflect.TypeFor[intServerOnly]()} {
-		if err := RuleMethodRefusal(typ); err != nil {
-			t.Errorf("%s: %v", typ, err)
-		}
-	}
-}

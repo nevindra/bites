@@ -252,7 +252,6 @@ func TestAReadonlyVariantThatCannotWorkIsRefusedSayingWhatToChange(t *testing.T)
 		t    reflect.Type
 		want string
 	}{
-		{reflect.TypeFor[oldServerOnly](), `jsoncodec.oldServerOnly has a ServerOnly method, which is no longer read: remove it and write validate:"readonly" on the variant fields B`},
 		{reflect.TypeFor[allServerOnly](), "allServerOnly marks every variant readonly (A, B), so no client could be sent or send any: leave at least one without it"},
 		{reflect.TypeFor[ruledVariant](), "ruledVariant.A: "},
 	} {

@@ -138,9 +138,6 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 	if msg := wire.DurationRefusal(t); msg != "" && !c.opt.Undescribed {
 		return nil, refusal(path, "%s", msg)
 	}
-	if err := wire.RuleMethodRefusal(t); err != nil {
-		return nil, refusal(path, "%v", err)
-	}
 	if opaque, err := c.opt.opaque(t, Encoding); err != nil {
 		return nil, refusal(path, "%v", err)
 	} else if opaque {

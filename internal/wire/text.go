@@ -98,13 +98,9 @@ func UnmarshalError(t reflect.Type) *TextError {
 	return &TextError{msg: "expected a valid value of type " + t.String(), Rule: RuleType}
 }
 
-// CompileTextWith is CompileText for an app that registered formats of its own. A type that
-// still declares a rule method that is no longer read is refused (RuleMethodRefusal); the rules
-// of a field are its tags, compiled in by CompileTextRules.
+// CompileTextWith is CompileText for an app that registered formats of its own; the rules of a
+// field are its tags, compiled in by CompileTextRules.
 func CompileTextWith(t reflect.Type, f Formats) (TextDecoder, error) {
-	if err := RuleMethodRefusal(t); err != nil {
-		return nil, err
-	}
 	return compileText(t, f)
 }
 

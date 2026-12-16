@@ -1,7 +1,6 @@
 package bites
 
 import (
-	"fmt"
 	"maps"
 	"reflect"
 	"regexp"
@@ -223,9 +222,6 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	if t == requestType {
 		return nil, refusalf("the handler takes bites.Request as its Input, which is a field of an Input, not the Input: take struct{ Request bites.Request }, or a named struct with that field")
 	}
-	if err := refuseRetiredInputMethods(t, c.inName); err != nil {
-		return nil, err
-	}
 	p := &inputPlan{}
 	var provided []providedField
 	var bodyAt string // the Body or Form field that read the body, for the refusal of a second one
@@ -333,8 +329,6 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 					return refusalf("%s is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide Options.Decompression leaves such a route alone)", where)
 				}
 				p.body = b
-			case isRetiredSection(f):
-				return refusalf("%s", c.retiredSection(where, f))
 			case (f.Type == uploadType || f.Type == bodyReaderType) && c.providerOf(f.Type) == nil:
 				return refusalf("%s has type %s, which reads the request body, but only the field named Body is the body: rename it Body", where, typeLabel(f.Type))
 			default:
@@ -538,7 +532,7 @@ func holdsSources(t reflect.Type) bool {
 	}
 	for i := range t.NumField() {
 		f := t.Field(i)
-		if f.Name == "Body" || f.Name == "Form" || isRetiredSection(f) || (f.IsExported() && isRequestField(f.Type)) {
+		if f.Name == "Body" || f.Name == "Form" || (f.IsExported() && isRequestField(f.Type)) {
 			return true
 		}
 		for _, k := range sourceKeys {
@@ -553,74 +547,12 @@ func holdsSources(t reflect.Type) bool {
 	return false
 }
 
-// isRetiredSection reports whether f is a section of an earlier version: an untagged struct field
-// named Path, Query, Header or Cookie.
-func isRetiredSection(f reflect.StructField) bool {
-	switch f.Name {
-	case "Path", "Query", "Header", "Cookie":
-	default:
-		return false
-	}
-	if f.Tag != "" {
-		return false
-	}
-	t := f.Type
-	if t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	return t.Kind() == reflect.Struct
-}
-
-// retiredSection is the refusal of a Path, Query, Header or Cookie section, which earlier versions
-// read: it lists the fields to write in its place, each with the tag that gives the name a client
-// sent before.
-func (c *compiler) retiredSection(where string, f reflect.StructField) string {
-	key := strings.ToLower(f.Name)
-	t := f.Type
-	if t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	names := declaredMap(t, wireNamesOf)
-	var lines []string
-	var each func(t reflect.Type)
-	each = func(t reflect.Type) {
-		for i := range t.NumField() {
-			sf := t.Field(i)
-			if sf.Anonymous && sf.Type.Kind() == reflect.Struct {
-				if k, _, _, _ := wire.PresenceOf(sf.Type); k == wire.None {
-					each(sf.Type)
-					continue
-				}
-			}
-			name, ok := names[sf.Name]
-			switch {
-			case ok:
-			case key == "header":
-				name = wire.HeaderName(sf.Name)
-			default:
-				name = c.a.naming(sf.Name)
-			}
-			lines = append(lines, fmt.Sprintf("%s %s `%s:%q`", sf.Name, sourceType(sf.Type), key, name))
-		}
-	}
-	each(t)
-	return fmt.Sprintf("%s is a %s section, which bites no longer reads: a field says where it comes from with its own tag, so write the fields on %s itself (or on a struct it embeds, to share them): %s; and read them as in.%s, not in.%s.%s", where, f.Name, c.inName, strings.Join(lines, "; "), firstField(t), f.Name, firstField(t))
-}
-
 // importPath matches the import path before a package name in a type's string, which Go source
 // never writes: "bites.Opt[github.com/nevindra/bites/modules/pg.Cursor]" holds one.
 var importPath = regexp.MustCompile(`[\w.\-]+(?:/[\w.\-]+)*/`)
 
 // sourceType is t as it is written in Go source, each type named by its package name alone.
 func sourceType(t reflect.Type) string { return importPath.ReplaceAllString(t.String(), "") }
-
-// firstField is the name of the first field of t, for an example in a refusal.
-func firstField(t reflect.Type) string {
-	if t.NumField() == 0 {
-		return "X"
-	}
-	return t.Field(0).Name
-}
 
 // matchPattern checks the path fields against the pattern's wildcards, both ways (ADR 0007): a
 // {name} of the route's own pattern with no field would run the handler with a zero, and a field
@@ -953,35 +885,6 @@ func sectionDefaults(s *textSection) error {
 	return nil
 }
 
-// refuseBodyDefaults refuses a Defaults method anywhere in a type read as JSON (ADR 0041): the
-// codec does not read it, and a method that is accepted and ignored would leave a field required
-// that its author wrote a default for.
-func refuseBodyDefaults(goPath string, t reflect.Type, seen map[reflect.Type]bool) error {
-	return refuseDefaults(goPath, t, seen, "a JSON Body")
-}
-
-// refuseDefaults is refuseBodyDefaults for a body read as what says.
-func refuseDefaults(goPath string, t reflect.Type, seen map[reflect.Type]bool, what string) error {
-	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array || t.Kind() == reflect.Map {
-		t = t.Elem()
-	}
-	if t.Kind() != reflect.Struct || seen[t] {
-		return nil
-	}
-	seen[t] = true
-	if reflect.PointerTo(t).Implements(defaulterType) {
-		return refusalf("%s: %s has a Defaults method, but %s does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query", goPath, typeLabel(t), what)
-	}
-	for i := range t.NumField() {
-		if f := t.Field(i); f.IsExported() {
-			if err := refuseDefaults(goPath, f.Type, seen, what); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // textField reads one field's type and its rules. A scalar is decoded by wire.CompileTextRules,
 // which also checks the field's rules; a slice is filled from repeated keys, or from one
 // comma-separated value when comma is set (a query tag's ",comma"), with its element compiled the
@@ -1030,9 +933,6 @@ func (c *compiler) textValue(kind secKind, fpath string, t reflect.Type, off uin
 	}
 	if kind == secPath && pk == wire.Optional {
 		return tf, refusalf("%s is an Opt, but a path parameter is always present", fpath)
-	}
-	if err := wire.RuleMethodRefusal(inner); err != nil {
-		return tf, refusalf("%s: %v", fpath, err)
 	}
 	if inner.Kind() == reflect.Map && !implementsText(inner) {
 		return c.mapFieldOf(kind, tf, inner, pk, off, vOff, fOff)
@@ -1317,9 +1217,6 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		opts.Rules = rules
 	}
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
-		if err := refuseBodyDefaults(goPath, dt, map[reflect.Type]bool{}); err != nil {
-			return nil, err
-		}
 		if err := c.refuseForeignTagsIn(goPath, dt, map[reflect.Type]bool{}, false); err != nil {
 			return nil, err
 		}
@@ -1336,9 +1233,6 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 	compileXML := func(dt reflect.Type) (*xmlcodec.Decoder, error) {
 		if rules.Checks() {
 			return nil, refusalf("%s is an XML struct, whose Body field takes no rule of its own: put the rules on its members", goPath)
-		}
-		if err := refuseDefaults(goPath, dt, map[reflect.Type]bool{}, "an XML Body"); err != nil {
-			return nil, err
 		}
 		if err := c.refuseForeignTagsIn(goPath, dt, map[reflect.Type]bool{}, true); err != nil {
 			return nil, err

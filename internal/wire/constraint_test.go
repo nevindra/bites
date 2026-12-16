@@ -521,35 +521,15 @@ func (oldStruct) ServerOnly() []string        { return []string{"A"} }
 func (ownLength) Length() int                 { return 3 }
 func (ownFormat) Format(layout string) string { return layout }
 
-func TestATypeThatStillDeclaresARuleMethodIsRefusedWithTheTagToWriteInstead(t *testing.T) {
-	for typ, want := range map[reflect.Type]string{
-		reflect.TypeFor[oldLength]():  `bites.oldLength has a Length method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:"min=1,max=200" on each field of type bites.oldLength`,
-		reflect.TypeFor[oldRange]():   `validate:"min=1,max=6"`,
-		reflect.TypeFor[oldFRange]():  `validate:"min=0.01,max=100"`,
-		reflect.TypeFor[oldItems]():   `has an Items method, which is no longer read`,
-		reflect.TypeFor[oldMembers](): `validate:"min=0,max=3"`,
-		reflect.TypeFor[oldMul]():     `validate:"multipleof=0.01"`,
-		reflect.TypeFor[oldExMin]():   `validate:"gt=0"`,
-		reflect.TypeFor[oldUnique]():  `validate:"unique"`,
-		reflect.TypeFor[oldPattern](): `pattern:"^\\d+$"`,
-		reflect.TypeFor[oldFormat]():  `validate:"datetime"`,
-		reflect.TypeFor[oldMoney]():   `"money" is not one, so remove the method`,
-		reflect.TypeFor[oldValues]():  `validate:"oneof=draft sent"`,
-		reflect.TypeFor[oldCheck]():   "has a Check method, which is no longer read",
-		reflect.TypeFor[oldExample](): `example:"ada@example.com"`,
-		reflect.TypeFor[oldStruct]():  "has an Example method, which is no longer read: give each field an example tag",
+func TestDomainTypesWithOrdinaryMethodNamesCompileAsText(t *testing.T) {
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[oldLength](), reflect.TypeFor[oldRange](), reflect.TypeFor[oldCheck](),
+		reflect.TypeFor[oldFormat](), reflect.TypeFor[oldValues](), reflect.TypeFor[oldExample](),
+		reflect.TypeFor[ownLength](),
 	} {
-		if err := RuleMethodRefusal(typ); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%v: %v, want %q", typ, err, want)
+		if _, err := CompileText(typ); err != nil {
+			t.Errorf("%v: domain method caused false-positive refusal: %v", typ, err)
 		}
-	}
-	for _, typ := range []reflect.Type{reflect.TypeFor[ownLength](), reflect.TypeFor[ownFormat](), reflect.TypeFor[string](), reflect.TypeFor[Date]()} {
-		if err := RuleMethodRefusal(typ); err != nil {
-			t.Errorf("%v: a method of another shape is the domain's own: %v", typ, err)
-		}
-	}
-	if _, err := CompileText(reflect.TypeFor[oldLength]()); err == nil || !strings.Contains(err.Error(), "no longer read") {
-		t.Errorf("CompileText: %v", err)
 	}
 }
 

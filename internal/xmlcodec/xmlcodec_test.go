@@ -685,18 +685,6 @@ func TestAnEncoderRefusesWhatADecoderAndJSONRefuse(t *testing.T) {
 			XMLName xml.Name `xml:"R"`
 			V       uintptr  `xml:"v,attr"`
 		}](), "uintptr"},
-		{reflect.TypeFor[struct {
-			XMLName xml.Name `xml:"R"`
-			V       checked  `xml:"V"`
-		}](), "has a Range method, which is no longer read"},
-		{reflect.TypeFor[struct {
-			XMLName xml.Name  `xml:"R"`
-			V       []checked `xml:"V"`
-		}](), "has a Range method, which is no longer read"},
-		{reflect.TypeFor[struct {
-			XMLName xml.Name      `xml:"R"`
-			V       checkedStruct `xml:"V"`
-		}](), "has a Check method, which is no longer read"},
 	} {
 		_, errD := CompileDecoder(tc.t, Options{})
 		_, errE := CompileEncoder(tc.t)

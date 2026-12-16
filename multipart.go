@@ -353,9 +353,6 @@ func (c *compiler) fileField(tf textField, t reflect.Type, off uintptr) (textFie
 	case t.Kind() == reflect.Slice && isFormFileType(t.Elem()):
 		spec.kind, spec.elem = fileMany, t.Elem()
 		spec.elemSz = t.Elem().Size()
-		if err := wire.RuleMethodRefusal(t); err != nil {
-			return tf, true, refusalf("%s: %v", tf.goPath, err)
-		}
 		if it := tf.rules.Items; it != nil && it.Bounded {
 			spec.items = it
 		}

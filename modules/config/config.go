@@ -226,11 +226,6 @@ func Load[T any](src Sources) (T, error) {
 			c.fail("%s has a Validate method, but it must be func() error: rename the method if it means something else", t.Name())
 		}
 	}
-	for _, name := range []string{"Defaults", "WireNames"} {
-		if _, ok := reflect.PointerTo(t).MethodByName(name); ok {
-			c.fail("%s has a %s method, which is no longer read: a default is the default tag of the field, and a name is its env or flag tag", t.Name(), name)
-		}
-	}
 
 	ld := &loader{c: c, src: src, sc: sc, leaves: leaves, root: reflect.ValueOf(&out).Elem()}
 	if err := ld.run(); err != nil {

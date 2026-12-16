@@ -122,9 +122,6 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	if msg := wire.DurationRefusal(t); msg != "" && !o.Undescribed {
 		return Shape{}, refusal(path, "%s", msg)
 	}
-	if err := wire.RuleMethodRefusal(t); err != nil {
-		return Shape{}, refusal(path, "%v", err)
-	}
 	if opaque, err := o.opaque(t, dir); err != nil {
 		return Shape{}, refusal(path, "%v", err)
 	} else if opaque {

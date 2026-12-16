@@ -369,9 +369,6 @@ func (c *compiler) compileStruct(t reflect.Type, goPath string) (*node, error) {
 	}
 	c.building[t] = true
 	defer delete(c.building, t)
-	if err := wire.RuleMethodRefusal(t); err != nil {
-		return nil, refusal(goPath+":", "%v", err)
-	}
 	n := &node{typ: t, goPath: goPath}
 	if _, ok := t.FieldByName("XMLName"); ok {
 		sp, l, off, err := rootName(t, goPath)
@@ -477,9 +474,6 @@ func (c *compiler) member(n *node, tg tag, f reflect.StructField, base uintptr, 
 		t = elem
 	}
 	m.vt = t
-	if err := wire.RuleMethodRefusal(t); err != nil {
-		return refusal(fpath+":", "%v", err)
-	}
 	switch {
 	case c.leaf(t):
 		m.kind = mLeaf
@@ -520,9 +514,6 @@ func (c *compiler) member(n *node, tg tag, f reflect.StructField, base uintptr, 
 		m.elemSize, m.items, m.required = et.Size(), rules.Items, false
 		if ek, _, _, _ := wire.PresenceOf(et); ek != wire.None {
 			return refusal(fpath, "is a list of %s; an element that is absent is not sent, so make it a list of the value", sourceName(et))
-		}
-		if err := wire.RuleMethodRefusal(et); err != nil {
-			return refusal(fpath+":", "%v", err)
 		}
 		switch {
 		case c.leaf(et):

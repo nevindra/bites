@@ -412,7 +412,6 @@ func TestAMistakeInARuleTagIsAPanicWithTheCoresMessageAndTheFieldNamed(t *testin
 	mustPanic(t, `field N: validate:"required": required is not a rule bites reads: a plain field must be present and an Opt[T] may be absent, so drop required`, func() { config.Load[requiredWord](config.Sources{}) })
 	mustPanic(t, `field T is a time.Duration, whose bounds would be counted in nanoseconds`, func() { config.Load[ruleOnDuration](config.Sources{}) })
 	mustPanic(t, `field S: validate:"min=8"`, func() { config.Load[ruleOnSecret](config.Sources{}) })
-	mustPanic(t, `Name3 has a Length method, which is no longer read`, func() { config.Load[lengthMethod](config.Sources{}) })
 }
 
 type withDefaultsMethod struct {
@@ -421,8 +420,13 @@ type withDefaultsMethod struct {
 
 func (withDefaultsMethod) Defaults() map[string]string { return nil }
 
-func TestTheDefaultsAndWireNamesMethodsAreRefusedBecauseTheyAreNoLongerRead(t *testing.T) {
-	mustPanic(t, "withDefaultsMethod has a Defaults method, which is no longer read: a default is the default tag of the field", func() { config.Load[withDefaultsMethod](config.Sources{}) })
+func TestDomainMethodsLikeLengthAndDefaultsAreAcceptedOnSettingsTypes(t *testing.T) {
+	if _, err := config.Load[lengthMethod](config.Sources{Env: []string{"N=abc"}}); err != nil {
+		t.Fatalf("Length method caused refusal: %v", err)
+	}
+	if _, err := config.Load[withDefaultsMethod](config.Sources{Env: []string{"A=x"}}); err != nil {
+		t.Fatalf("Defaults method caused refusal: %v", err)
+	}
 }
 
 type documented struct {

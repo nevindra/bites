@@ -441,8 +441,6 @@ func TestEveryMistakeInAnXMLBodyIsRefusedAtRegistrationWithTheMessageWrittenForI
 			`POST /x: XMLRecIn.Body.Kids[] holds xRec again inside itself; a recursive XML type is not read: give the inner element a type of its own`, false},
 		{"a nested XMLName that disagrees with its tag", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLNestedNameIn]) },
 			`POST /x: XMLNestedNameIn.Body.L is tagged xml:"Other", but its type xmlEvent names its element "Event" with XMLName: the field's tag names the element, so make the two agree or drop XMLName from xmlEvent`, false},
-		{"a Defaults method on an XML Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLDefaultsIn]) },
-			`POST /x: XMLDefaultsIn.Body: xDefaults has a Defaults method, but an XML Body does not read it: use Opt[T] and Or in the handler, or a Form section, whose fields are read like a Query`, false},
 		{"a rule tag an XML member's type refuses", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLRuleIn]) },
 			`POST /x: XMLRuleIn.Body.V: validate:"min=a": min=a is not an integer: write a whole number, as min=10`, false},
 		{"an XML member whose name ends with its type's name", func(a *bites.App) { here(); a.Public().Post("/x", ok[XMLSubIn]) },

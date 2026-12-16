@@ -253,9 +253,6 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	if t.Kind() == reflect.Interface {
 		return nil, refusal(path, "a field of interface type cannot be decoded")
 	}
-	if err := wire.RuleMethodRefusal(t); err != nil {
-		return nil, refusal(path, "%v", err)
-	}
 	if csv, err := wire.CSVOf(t); err != nil {
 		return nil, refusal(path, "%v", err)
 	} else if csv {

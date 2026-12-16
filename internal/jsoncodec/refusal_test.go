@@ -65,7 +65,6 @@ var decoderRefusals = []struct {
 	{"a channel", reflect.TypeFor[struct{ C chan int }](), "a field of kind chan cannot be decoded"},
 	{"a func", reflect.TypeFor[struct{ F func() }](), "a field of kind func cannot be decoded"},
 	{"a complex number", reflect.TypeFor[struct{ C complex128 }](), "a field of kind complex128 cannot be decoded"},
-	{"a Values method, no longer read", reflect.TypeFor[struct{ E oldEnum }](), `E: jsoncodec.oldEnum has a Values method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:"oneof=a b" on each field of type jsoncodec.oldEnum`},
 	{"an enum that lists nothing", reflect.TypeFor[struct {
 		E string `validate:"oneof= "`
 	}](), `E: validate:"oneof= ": oneof takes an argument: write oneof=a b c`},

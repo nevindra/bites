@@ -34,8 +34,6 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 			"WebSocket /x: the Inbox's message type cannot be read from JSON: plainVariantFrame.Say: a field of the union plainVariantFrame is string, but each is an Opt of a struct, the variant whose tag is \"say\"", false},
 		{"a union message whose variant has the discriminator as a member", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, clashingFrame, wsMsg]) },
 			"WebSocket /x: the Socket's message type cannot be written as JSON: typedVariant.Type: the variant typedVariant has a member \"type\", which is the discriminator of clashingFrame: rename the member, or return another name from Discriminator", false},
-		{"a union that still declares a ServerOnly method", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, strayServerOnlyFrame, wsMsg]) },
-			"WebSocket /x: the Socket's message type cannot be written as JSON: strayServerOnlyFrame: bites_test.strayServerOnlyFrame has a ServerOnly method, which is no longer read: remove it and write validate:\"readonly\" on the variant fields Rfe", false},
 		{"a union whose every variant is readonly", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, allServerOnlyFrame, wsMsg]) },
 			"WebSocket /x: the Socket's message type cannot be written as JSON: allServerOnlyFrame: allServerOnlyFrame marks every variant readonly (Join, Ref), so no client could be sent or send any: leave at least one without it", false},
 		{"a variant field with a tag other than readonly", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, ruledVariantFrame, wsMsg]) },

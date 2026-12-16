@@ -303,13 +303,12 @@ type jOldLength string
 
 func (jOldLength) Length() (int, int) { return 1, 3 }
 
-func TestATypeThatStillDeclaresARuleMethodIsRefusedInBothDirections(t *testing.T) {
+func TestADomainTypeWithALengthMethodCompilesInBothDirections(t *testing.T) {
 	type in struct{ Code jOldLength }
-	_, derr := CompileDecoder(reflect.TypeFor[in](), Options{})
-	_, eerr := CompileEncoder(reflect.TypeFor[in](), Options{})
-	for _, err := range []error{derr, eerr} {
-		if err == nil || !strings.Contains(err.Error(), `in.Code: jsoncodec.jOldLength has a Length method, which is no longer read`) || !strings.Contains(err.Error(), `validate:"min=1,max=3"`) {
-			t.Errorf("%v", err)
-		}
+	if _, err := CompileDecoder(reflect.TypeFor[in](), Options{}); err != nil {
+		t.Fatalf("decoder refused domain method: %v", err)
+	}
+	if _, err := CompileEncoder(reflect.TypeFor[in](), Options{}); err != nil {
+		t.Fatalf("encoder refused domain method: %v", err)
 	}
 }
