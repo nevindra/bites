@@ -243,6 +243,7 @@ var mcpTools = []tool{
 		obj([]string{"query"}, map[string]any{
 			"query": str("words to look for, such as \"cursor pagination\" or \"Policy Public\""),
 			"count": map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "description": "how many sections to return (default 5)"},
+			"layer": map[string]any{"type": "string", "enum": []string{"guide", "reference", "design", "adr", "glossary"}, "description": "optional documentation layer to search: guide, reference, design, adr, or glossary"},
 		})},
 	{"docs_read", "Read one documentation file of the version this application requires, or one heading's section of it. Use it on a path docs_search returned. A path is relative to the bites module, such as docs/guide/policies.md or GLOSSARY.md.",
 		obj([]string{"path"}, map[string]any{
@@ -259,6 +260,7 @@ func (s *mcpServer) call(name string, raw json.RawMessage) (string, error) {
 		Table       string   `json:"table"`
 		Query       string   `json:"query"`
 		Count       int      `json:"count"`
+		Layer       string   `json:"layer"`
 		Path        string   `json:"path"`
 		Heading     string   `json:"heading"`
 		SQL         string   `json:"sql"`
@@ -322,7 +324,7 @@ func (s *mcpServer) call(name string, raw json.RawMessage) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return docsSearch(root, a.Query, a.Count)
+		return docsSearch(root, a.Query, a.Count, a.Layer)
 	default: // docs_read
 		if a.Path == "" {
 			return "", errors.New("docs_read needs a path; docs_search prints them")
@@ -504,8 +506,8 @@ func routeDetail(doc map[string]any, id string) (string, error) {
 	if found == nil {
 		return "", fmt.Errorf("no operation has operationId %q; the operationIds are %s", id, strings.Join(ids, ", "))
 	}
-	// Resolve the references of the operation one level: each #/components/<kind>/<name> it
-	// names is added under "referenced", its own references left as they are.
+	// Resolve the references of the operation transitively, with a cycle guard so self- or
+	// mutually-referential component schemas terminate.
 	comps, _ := doc["components"].(map[string]any)
 	refs := map[string]any{}
 	var walk func(v any)
@@ -513,9 +515,12 @@ func routeDetail(doc map[string]any, id string) (string, error) {
 		switch x := v.(type) {
 		case map[string]any:
 			if r, ok := x["$ref"].(string); ok && strings.HasPrefix(r, "#/components/") {
-				kind, name, _ := strings.Cut(strings.TrimPrefix(r, "#/components/"), "/")
-				if group, ok := comps[kind].(map[string]any); ok && group[name] != nil {
-					refs[r] = group[name]
+				if _, seen := refs[r]; !seen {
+					kind, name, _ := strings.Cut(strings.TrimPrefix(r, "#/components/"), "/")
+					if group, ok := comps[kind].(map[string]any); ok && group[name] != nil {
+						refs[r] = group[name]
+						walk(group[name])
+					}
 				}
 			}
 			for _, c := range x {
@@ -721,11 +726,34 @@ type hit struct {
 	score int
 }
 
-func docsSearch(root, query string, count int) (string, error) {
+func docLayer(rel string) string {
+	switch {
+	case rel == "GLOSSARY.md":
+		return "glossary"
+	case strings.HasPrefix(rel, "docs/guide/"):
+		return "guide"
+	case strings.HasPrefix(rel, "docs/reference/"):
+		return "reference"
+	case strings.HasPrefix(rel, "docs/design/"):
+		return "design"
+	case strings.HasPrefix(rel, "docs/adr/"):
+		return "adr"
+	default:
+		return ""
+	}
+}
+
+func docsSearch(root, query string, count int, layer string) (string, error) {
 	if count <= 0 {
 		count = 5
 	}
 	count = min(count, 20)
+	layer = strings.ToLower(strings.TrimSpace(layer))
+	switch layer {
+	case "", "guide", "reference", "design", "adr", "glossary":
+	default:
+		return "", fmt.Errorf("unknown layer %q; valid layers are guide, reference, design, adr, glossary", layer)
+	}
 	terms := strings.Fields(strings.ToLower(query))
 	files, err := docFiles(root)
 	if err != nil {
@@ -733,22 +761,44 @@ func docsSearch(root, query string, count int) (string, error) {
 	}
 	var hits []hit
 	for _, f := range files {
+		fl := docLayer(f)
+		if layer != "" && fl != layer {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f)))
 		if err != nil {
 			return "", err
 		}
+		layerBonus := 0
+		if layer == "" {
+			switch fl {
+			case "guide", "reference":
+				layerBonus = 4
+			case "glossary", "design":
+				layerBonus = 2
+			}
+		}
 		for _, sec := range sections(f, strings.Split(string(b), "\n")) {
 			h, body := strings.ToLower(sec.heading), strings.ToLower(sec.body)
-			score := 0
+			score, matched := 0, 0
 			for _, t := range terms {
-				score += 5*strings.Count(h, t) + strings.Count(body, t)
+				hc := strings.Count(h, t)
+				bc := strings.Count(body, t)
+				if hc > 0 || bc > 0 {
+					matched++
+					score += 8*min(hc, 3) + min(bc, 6)
+				}
 			}
 			if score > 0 {
+				score += matched*12 + layerBonus
 				hits = append(hits, hit{sec, score})
 			}
 		}
 	}
 	if len(hits) == 0 {
+		if layer != "" {
+			return "", fmt.Errorf("nothing in the %s documentation matches %q; try searching without a layer filter or with different words", layer, query)
+		}
 		return "", fmt.Errorf("nothing in the documentation matches %q; try fewer or different words (a name such as Policy, or a task such as migration)", query)
 	}
 	sort.SliceStable(hits, func(i, j int) bool { return hits[i].score > hits[j].score })

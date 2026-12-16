@@ -18,6 +18,11 @@ replace (
 [[- end]]
 )
 [[else]]
-// The core is the version bites new was built from; go mod tidy adds each module at its latest.
-require [[.Core]] [[.Version]]
+// The core and modules are pinned to the version bites new was built from.
+require (
+	[[.Core]] [[.Version]]
+[[- range .Modules]]
+	[[$.Core]]/modules/[[.]] [[$.Version]]
+[[- end]]
+)
 [[end -]]

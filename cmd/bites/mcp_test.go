@@ -468,3 +468,60 @@ func TestTheVetToolAnswersTheFindingsOfTheApplicationsSourceAndSaysWhenThereAreN
 		t.Fatalf("%v: %s", isErr, text)
 	}
 }
+
+func TestRouteResolvesNestedAndCyclicRefsTransitively(t *testing.T) {
+	s, f := newTestServer(t)
+	f.answers["go run . openapi"] = fakeResult{out: `{
+		"openapi": "3.1.0",
+		"paths": {"/nodes": {"get": {"operationId": "getNode",
+			"responses": {"200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Node"}}}}}}}},
+		"components": {"schemas": {
+			"Node": {"type": "object", "properties": {"meta": {"$ref": "#/components/schemas/Meta"}, "parent": {"$ref": "#/components/schemas/Node"}}},
+			"Meta": {"type": "object", "properties": {"tag": {"$ref": "#/components/schemas/Tag"}}},
+			"Tag": {"type": "object", "properties": {"owner": {"$ref": "#/components/schemas/Node"}}},
+			"Unused": {"type": "object"}
+		}}
+	}`}
+	text, isErr := callTool(t, s, "route", `{"operationId":"getNode"}`)
+	if isErr {
+		t.Fatal(text)
+	}
+	var m struct {
+		Referenced map[string]any
+	}
+	if err := json.Unmarshal([]byte(text), &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"#/components/schemas/Node", "#/components/schemas/Meta", "#/components/schemas/Tag"} {
+		if m.Referenced[want] == nil {
+			t.Errorf("transitive ref %s missing: %v", want, m.Referenced)
+		}
+	}
+	if m.Referenced["#/components/schemas/Unused"] != nil || len(m.Referenced) != 3 {
+		t.Errorf("unexpected referenced schemas: %v", m.Referenced)
+	}
+}
+
+func TestDocsSearchFiltersByLayerAndRefusesUnknownLayers(t *testing.T) {
+	s, _ := newTestServer(t)
+	text, isErr := callTool(t, s, "docs_search", `{"query":"Policy","layer":"guide","count":3}`)
+	if isErr {
+		t.Fatal(text)
+	}
+	found := 0
+	for _, l := range strings.Split(text, "\n") {
+		if strings.Contains(l, "| score ") {
+			found++
+			if !strings.HasPrefix(l, "docs/guide/") {
+				t.Errorf("layer=guide returned non-guide hit: %q", l)
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatalf("expected guide hits, got:\n%s", text)
+	}
+	text, isErr = callTool(t, s, "docs_search", `{"query":"Policy","layer":"bogus"}`)
+	if !isErr || !strings.Contains(text, "valid layers are guide, reference, design, adr, glossary") {
+		t.Fatalf("unknown layer: %v %s", isErr, text)
+	}
+}

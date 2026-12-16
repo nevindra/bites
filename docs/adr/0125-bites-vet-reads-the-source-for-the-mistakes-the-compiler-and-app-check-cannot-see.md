@@ -6,18 +6,20 @@
 
 - **`bites vet [-json] [-dir path] [packages...]`** checks the packages, `./...` by default, and prints `file:line:col: check: message`, one a line, or a JSON array. It exits 0 with no finding, 1 with findings and 2 when the packages cannot be read. `bites mcp` gives it to an agent as the `vet` tool ([ADR 0115](0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)).
 - **It is standard library only** ([ADR 0006](0006-no-third-party-dependency-in-the-core.md)). `go list -export` names the files and the export data of every dependency, `go/parser` reads the application's files and `go/types` checks them against that data.
-- **Five checks.**
+- **Seven checks.**
 
 | Check | Reports |
 | --- | --- |
 | `path-params` | a `{name}` of a route's pattern, its Router's prefix included, with no `path:"name"` field, and a field with no `{name}` |
 | `invalid-at` | a constant `InvalidAt` location the route's Input does not have, in the handler or in `Validate` |
+| `invalid-outside-validate` | `bites.Invalid` called outside a `Validate` method, where the Input is a copy and the pointer turns into a 500 |
+| `context-cause` | `context.Cause` called instead of `bites.Cause`, which hides `bites.ErrClientGone` |
 | `oneof-zero` | a `OneOf` returned with a nil error as a zero literal or a variable never written |
 | `error-status` | an error status a handler returns, by constructor, `WithCode` chain, `%w` wrap, package variable or a single-status helper in the checked packages, that its route does not state (once per route and status) |
 | `content-type` | a `bites.File` literal, which names no file, and a `bites.Bytes` literal with no `ContentType` |
 
 - **A finding must be certain, so what cannot be read is skipped.** A Router from a function parameter with several callers, a prefix that is not a constant, options built at run time, a middleware that may answer a status, a custom `Naming` and a type that decodes itself each turn the affected check off for that route, without a finding. A false finding teaches an agent to ignore the tool.
-- **The statuses the framework states itself are never reported**: 400, 401, 500 and 503 on every route, 413 and 415 with a body, 403 with a policy, 412 and 416 with a `File`, and 403, 409, 422 and 429 where a middleware may declare answers ([ADR 0069](0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+- **The statuses the framework states itself are never reported**: 400, 401, 500 and 503 on every route, 413 and 415 with a body, 403 with a policy, 412 and 416 with a `File`, each known first-party middleware's own statuses (`limit.Rate` 429, `limit.Concurrency` 503, `middleware.CSRF` 403, `idempotency.New` 400, 409, 422 and 503), and 403, 409, 422 and 429 where an unrecognized middleware may declare answers ([ADR 0069](0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 - **An application `bites new` writes has no finding**, with and without `-auth`, held by `cmd/bites`'s test of the generated application.
 
 **What it costs** ([ADR 0003](0003-the-trade-budget.md)): none of the four axes. It is a program apart from the engine and adds nothing to a request.

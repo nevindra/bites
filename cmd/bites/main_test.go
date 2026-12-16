@@ -286,3 +286,39 @@ func TestTheDatabaseNameIsAPostgresIdentifier(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderedTemplatesPinModulesUseClientCAndRunBitesVetInCI(t *testing.T) {
+	gomod, err := render("go.mod.tmpl", options{Module: "example.com/notes", Auth: true, Version: "v0.2.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		core + " v0.2.0",
+		core + "/modules/config v0.2.0",
+		core + "/modules/pg v0.2.0",
+		core + "/modules/auth v0.2.0",
+	} {
+		if !strings.Contains(string(gomod), want) {
+			t.Errorf("go.mod.tmpl does not pin %q:\n%s", want, gomod)
+		}
+	}
+
+	skill, err := render("skills/write-a-test.md.tmpl", options{Module: "example.com/notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(skill), "srv.Post") || strings.Contains(string(skill), "srv.Get") {
+		t.Errorf("write-a-test.md.tmpl still references srv instead of c:\n%s", skill)
+	}
+	if !strings.Contains(string(skill), "c.Post") || !strings.Contains(string(skill), "c.Get") {
+		t.Errorf("write-a-test.md.tmpl does not show c.Post and c.Get:\n%s", skill)
+	}
+
+	ci, err := render("ci.yml.tmpl", options{Module: "example.com/notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ci), "cmd/bites vet") {
+		t.Errorf("ci.yml.tmpl does not run bites vet:\n%s", ci)
+	}
+}

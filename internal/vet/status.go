@@ -22,7 +22,7 @@ var constructors = map[string]int{
 // listed); every typed route has a 503 from Limits.HandlerTimeout; a body brings 413 and 415, a
 // policy 403, a File 412 and 416, and a middleware that may declare answers hides 403, 409, 422
 // and 429.
-func (a *analysis) documented(in *input, r router, out types.Type, mw bool) map[int]bool {
+func (a *analysis) documented(in *input, r router, out types.Type, mwStatuses []int, unknownMW bool) map[int]bool {
 	set := map[int]bool{400: true, 401: true, 500: true, 503: true}
 	if in.body != nil || in.form != nil {
 		set[413], set[415] = true, true
@@ -33,7 +33,13 @@ func (a *analysis) documented(in *input, r router, out types.Type, mw bool) map[
 	if answersFile(out) {
 		set[412], set[416] = true, true
 	}
-	if mw || a.anyMW {
+	for st := range a.mwKnown {
+		set[st] = true
+	}
+	for _, st := range mwStatuses {
+		set[st] = true
+	}
+	if unknownMW || a.unknownMW {
 		set[403], set[409], set[422], set[429] = true, true, true, true
 	}
 	return set
@@ -59,10 +65,11 @@ func answersFile(t types.Type) bool {
 
 // stated is what the options of a route say about its document.
 type stated struct {
-	statuses []int
-	mw       bool // a middleware of the route may declare answers
-	unknown  bool // an option could not be read, so the statuses are unknown
-	hidden   bool // the route is Undocumented
+	statuses   []int
+	mwStatuses []int // statuses known first-party middleware of the route answer
+	unknownMW  bool  // an unrecognized middleware of the route may declare answers
+	unknown    bool  // an option could not be read, so the statuses are unknown
+	hidden     bool  // the route is Undocumented
 }
 
 // options reads the RouteOptions e of a route into s.
@@ -98,13 +105,17 @@ func (a *analysis) options(p *pkg, e ast.Expr, s *stated, depth int) {
 			s.unknown = true
 		case "Use":
 			if x.Ellipsis.IsValid() {
-				s.mw = true
+				s.unknownMW = true
 			}
 			for _, arg := range x.Args {
-				s.mw = s.mw || mayAnswer(p.info.TypeOf(arg))
+				sts, unk := a.mwStatuses(p, arg, 0)
+				if unk {
+					s.unknownMW = true
+				}
+				s.mwStatuses = append(s.mwStatuses, sts...)
 			}
 		case "UseEach":
-			s.mw = true
+			s.unknownMW = true
 		case "Undocumented":
 			s.hidden = true
 		}
@@ -141,7 +152,7 @@ func (a *analysis) errorStatus(c *ast.CallExpr, p *pkg, method, pattern string, 
 	if sig.Results().Len() == 2 {
 		out = sig.Results().At(0).Type()
 	}
-	known := a.documented(in, r, out, s.mw)
+	known := a.documented(in, r, out, s.mwStatuses, s.unknownMW)
 	reported := map[int]bool{}
 	ast.Inspect(h.body, func(n ast.Node) bool {
 		switch n := n.(type) {

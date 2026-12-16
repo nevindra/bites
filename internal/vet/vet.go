@@ -18,11 +18,13 @@ const core = "github.com/nevindra/bites"
 
 // The checks, as a Finding names them.
 const (
-	CheckPathParams  = "path-params"  // a {name} and a path:"name" field that do not pair up
-	CheckInvalidAt   = "invalid-at"   // a location of InvalidAt the Input does not have
-	CheckOneOfZero   = "oneof-zero"   // a OneOf returned with no variant chosen
-	CheckErrorStatus = "error-status" // an error status the route's API document does not list
-	CheckContentType = "content-type" // a File or Bytes built without what the answer needs
+	CheckPathParams             = "path-params"              // a {name} and a path:"name" field that do not pair up
+	CheckInvalidAt              = "invalid-at"               // a location of InvalidAt the Input does not have
+	CheckInvalidOutsideValidate = "invalid-outside-validate" // bites.Invalid called outside a Validate method
+	CheckContextCause           = "context-cause"            // context.Cause called instead of bites.Cause
+	CheckOneOfZero              = "oneof-zero"               // a OneOf returned with no variant chosen
+	CheckErrorStatus            = "error-status"             // an error status the route's API document does not list
+	CheckContentType            = "content-type"             // a File or Bytes built without what the answer needs
 )
 
 // Finding is one mistake, at the file, line and column of the code to change.
@@ -60,6 +62,7 @@ func Run(ctx context.Context, dir string, patterns []string) ([]Finding, error) 
 	a := newAnalysis(fset, abs, pkgs)
 	a.routes()
 	a.returns()
+	a.callsCheck()
 	slices.SortFunc(a.findings, func(x, y Finding) int {
 		return cmp.Or(cmp.Compare(x.File, y.File), cmp.Compare(x.Line, y.Line), cmp.Compare(x.Column, y.Column), cmp.Compare(x.Message, y.Message))
 	})
@@ -86,11 +89,12 @@ type analysis struct {
 	funcs    map[string]funcBody // by types.Func.FullName
 	calls    map[string][]call   // the calls of each function, by FullName
 	asValue  map[string]bool     // functions used other than by calling them, so their callers are unknown
-	inits    map[types.Object]initExpr
-	written  map[types.Object]bool // variables assigned after their declaration, or whose address is taken
-	anyMW    bool                  // some middleware given to the app or a Router may answer statuses of its own
-	custom   bool                  // an app of the packages has a naming policy that is not SnakeCase or CamelCase
-	findings []Finding
+	inits     map[types.Object]initExpr
+	written   map[types.Object]bool // variables assigned after their declaration, or whose address is taken
+	mwKnown   map[int]bool          // statuses known first-party middleware given to the app or a Router answer
+	unknownMW bool                  // some unrecognized middleware given to the app or a Router may answer statuses of its own
+	custom    bool                  // an app of the packages has a naming policy that is not SnakeCase or CamelCase
+	findings  []Finding
 }
 
 // initExpr is the one expression a variable was declared with.
@@ -101,12 +105,13 @@ type initExpr struct {
 
 func newAnalysis(fset *token.FileSet, dir string, pkgs []*pkg) *analysis {
 	a := &analysis{fset: fset, dir: dir, pkgs: pkgs, funcs: map[string]funcBody{}, calls: map[string][]call{},
-		asValue: map[string]bool{}, inits: map[types.Object]initExpr{}, written: map[types.Object]bool{}}
+		asValue: map[string]bool{}, inits: map[types.Object]initExpr{}, written: map[types.Object]bool{}, mwKnown: map[int]bool{}}
 	for _, p := range pkgs {
 		for _, f := range p.files {
 			a.index(p, f)
 		}
 	}
+	a.resolveMiddleware()
 	return a
 }
 
@@ -209,21 +214,96 @@ func (a *analysis) naming(p *pkg, e ast.Expr) {
 	a.custom = true
 }
 
-// useOfBites notes middleware given to the app or a Router, which may answer statuses the
-// handler's route never states.
-func (a *analysis) useOfBites(p *pkg, fn *types.Func, n *ast.CallExpr) {
-	if !isBites(fn.Pkg()) || (fn.Name() != "Use" && fn.Name() != "UseEach") || fn.Signature().Recv() == nil {
-		return
-	}
-	if fn.Name() == "UseEach" {
-		a.anyMW = true
-		return
-	}
-	for _, arg := range n.Args {
-		if mayAnswer(p.info.TypeOf(arg)) {
-			a.anyMW = true
+// useOfBites is resolved after indexing in resolveMiddleware so variable initialisers are ready.
+func (a *analysis) useOfBites(p *pkg, fn *types.Func, n *ast.CallExpr) {}
+
+// resolveMiddleware records statuses declared by middleware given to App.Use, Router.Use and UseEach.
+// Known first-party middleware add only the statuses they actually answer instead of blinding
+// error-status for all of 403, 409, 422 and 429 across the entire app.
+func (a *analysis) resolveMiddleware() {
+	for _, p := range a.pkgs {
+		for _, f := range p.files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				c, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				fn, _ := a.callee(p, c)
+				if fn == nil || !isBites(fn.Pkg()) || (fn.Name() != "Use" && fn.Name() != "UseEach") || fn.Signature().Recv() == nil {
+					return true
+				}
+				if fn.Name() == "UseEach" {
+					a.unknownMW = true
+					return true
+				}
+				if c.Ellipsis.IsValid() {
+					a.unknownMW = true
+					return true
+				}
+				for _, arg := range c.Args {
+					sts, unk := a.mwStatuses(p, arg, 0)
+					if unk {
+						a.unknownMW = true
+					}
+					for _, st := range sts {
+						a.mwKnown[st] = true
+					}
+				}
+				return true
+			})
 		}
 	}
+}
+
+// mwStatuses returns the statuses a middleware expression e is known to declare, and whether e may
+// declare other unknown statuses.
+func (a *analysis) mwStatuses(p *pkg, e ast.Expr, depth int) ([]int, bool) {
+	if depth > 8 {
+		return nil, true
+	}
+	if t := p.info.TypeOf(e); t != nil {
+		if named, ok := types.Unalias(deref(t)).(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == core+"/limit" {
+			switch named.Obj().Name() {
+			case "Rate":
+				return []int{429}, false
+			case "Concurrency":
+				return []int{503}, false
+			}
+		}
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.CallExpr:
+		fn, _ := a.callee(p, x)
+		if fn != nil && fn.Pkg() != nil {
+			switch fn.Pkg().Path() {
+			case core + "/middleware":
+				switch fn.Name() {
+				case "CORS", "SecurityHeaders", "RequestID":
+					return nil, false
+				case "CSRF":
+					return []int{403}, false
+				}
+			case core + "/idempotency":
+				if fn.Name() == "New" {
+					return []int{400, 409, 422, 503}, false
+				}
+			}
+		}
+	case *ast.Ident:
+		if obj, ok := p.info.Uses[x].(*types.Var); ok && !a.written[obj] {
+			if in, ok := a.inits[obj]; ok {
+				return a.mwStatuses(in.p, in.expr, depth+1)
+			}
+		}
+	}
+	return nil, mayAnswer(p.info.TypeOf(e))
+}
+
+func deref(t types.Type) types.Type {
+	if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+		return ptr.Elem()
+	}
+	return t
 }
 
 // mayAnswer reports whether a middleware of static type t may declare statuses it answers: an

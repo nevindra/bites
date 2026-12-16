@@ -17,7 +17,7 @@ func TestBitesVetPrintsOneLineAFindingAndExitsOne(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, errOut.String())
 	}
 	first, _, _ := strings.Cut(out.String(), "\n")
-	if !strings.HasPrefix(first, "invalidat.go:") || !strings.Contains(first, ": invalid-at: ") {
+	if !strings.HasPrefix(first, "calls.go:") || !strings.Contains(first, ": context-cause: ") {
 		t.Errorf("a line is file:line:col: check: message, got %q", first)
 	}
 
