@@ -2,7 +2,7 @@
 \* One job of modules/pg/jobs, claimed by successive runs under a lease (ADR 0095).
 \* A run is one claim: the worker that took the job, ran its handler and recorded what came of it.
 \* The handler writes to the application's own tables in its own transaction, fenced by
-\* Job.Fence or completed with Job.Complete. Time is abstract: a lease is live or has run out.
+\* Job.Fence or ended atomically with Job.Complete or Job.Fail. Time is abstract: a lease is live or has run out.
 \*
 \* The promises, in the words of ADR 0095:
 \*   NoStaleWrite        a fenced write never lands from a run that no longer holds the job
@@ -18,10 +18,11 @@ CONSTANTS
   MaxAttempts,   \* the job's MaxAttempts
   CompleteInTx,  \* the handler completes the job in its transaction (Job.Complete), not only fences it
   \* Plants: each is TRUE in the code; FALSE brings back the bug it guards.
-  GuardClaim,    \* the writes that end an attempt carry WHERE claim = $2 (queries.complete, retry, ...)
-  FenceLocks,    \* Job.Fence takes FOR KEY SHARE, which the rescue's FOR UPDATE SKIP LOCKED passes over
-  CancelWaits,   \* Client.Cancel locks the row FOR UPDATE first, so it waits for a fence (queries.cancel)
-  BeatReadsClockAfter  \* runner.beat judges a lease after its failed statement, not as it was sent
+  GuardClaim,           \* the writes that end an attempt carry WHERE claim = $2 (queries.complete, retry, ...)
+  CompleteGuardsState,  \* queries.complete carries AND state IN ('running', 'completed'), so it never overwrites Job.Fail
+  FenceLocks,           \* Job.Fence takes FOR KEY SHARE, which the rescue's FOR UPDATE SKIP LOCKED passes over
+  CancelWaits,          \* Queue.Cancel locks the row FOR UPDATE first, so it waits for a fence (queries.cancel)
+  BeatReadsClockAfter   \* runner.beat judges a lease after its failed statement, not as it was sent
 
 None == 0
 Runs == 1..MaxRuns
@@ -34,7 +35,7 @@ VARIABLES
   locked,       \* the run whose open transaction holds the job's row (Fence, Complete), or None
   effects,      \* the handler's writes that have committed
   claimed,      \* how many runs have claimed the job
-  run,          \* run[r]: "idle", "handling", "intx", "fenced", "completing", "committed", "lost", "ended"
+  run,          \* run[r]: "idle", "handling", "intx", "fenced", "completing", "failing", "committed", "lost", "ended"
   staleLanded,  \* a write committed by a run that no longer held the job (a history variable)
   foreignEnd,   \* a run ended an attempt that was not its own (a history variable)
   beater,       \* the run whose heartbeat statement is in flight and will fail, or None
@@ -64,7 +65,7 @@ Claim ==
 \* runner.beat: the heartbeat extends the lease of a row that still carries the run's claim; it
 \* does not wait for the fence (FOR KEY SHARE does not block an UPDATE that changes no key).
 Heartbeat(r) ==
-  /\ run[r] \in {"handling", "intx", "fenced", "completing", "committed"}
+  /\ run[r] \in {"handling", "intx", "fenced", "completing", "failing", "committed"}
   /\ claim = r /\ state = "running" /\ expired
   /\ expired' = FALSE
   /\ UNCHANGED <<state, attempt, claim, locked, effects, claimed, run, staleLanded, foreignEnd>>
@@ -130,12 +131,25 @@ Complete(r) ==
   /\ UNCHANGED <<state, attempt, claim, expired, effects, claimed, staleLanded, foreignEnd>>
   /\ UNCHANGED beatVars
 
-\* The handler commits: its write lands, and with Complete the job is completed with it.
+\* Job.Fail: UPDATE ... SET state = 'failed' WHERE id AND claim AND state = 'running', in the
+\* handler's transaction: it holds the row until the transaction ends and keeps the claim for record().
+FailInTx(r) ==
+  /\ run[r] = "intx" /\ CompleteInTx
+  /\ locked = None
+  /\ IF claim = r /\ state = "running"
+       THEN /\ run' = [run EXCEPT ![r] = "failing"] /\ locked' = r
+       ELSE /\ run' = [run EXCEPT ![r] = "lost"] /\ UNCHANGED locked
+  /\ UNCHANGED <<state, attempt, claim, expired, effects, claimed, staleLanded, foreignEnd>>
+  /\ UNCHANGED beatVars
+
+\* The handler commits: its write lands, and with Complete or Fail the job's terminal state lands with it.
 Commit(r) ==
-  /\ run[r] \in {"fenced", "completing"}
+  /\ run[r] \in {"fenced", "completing", "failing"}
   /\ effects' = effects + 1
   /\ staleLanded' = (staleLanded \/ claim # r \/ state # "running")
-  /\ state' = IF run[r] = "completing" THEN "completed" ELSE state
+  /\ state' = IF run[r] = "completing" THEN "completed"
+              ELSE IF run[r] = "failing" THEN "failed"
+              ELSE state
   /\ locked' = IF locked = r THEN None ELSE locked
   /\ run' = [run EXCEPT ![r] = "committed"]
   /\ UNCHANGED <<attempt, claim, expired, claimed, foreignEnd>>
@@ -151,15 +165,16 @@ Ends(r) ==
 \* The handler returned nil after its transaction committed: queries.complete.
 RecordDone(r) ==
   /\ run[r] = "committed"
-  /\ IF Owns(r)
+  /\ IF Owns(r) /\ (~CompleteGuardsState \/ state \in {"running", "completed"})
        THEN /\ state' = "completed" /\ claim' = None
             /\ foreignEnd' = (foreignEnd \/ claim # r)
-       ELSE UNCHANGED <<state, claim, foreignEnd>>
+       ELSE /\ IF Owns(r) /\ state = "failed" THEN claim' = None ELSE UNCHANGED claim
+            /\ UNCHANGED <<state, foreignEnd>>
   /\ UNCHANGED attempt
   /\ Ends(r)
   /\ UNCHANGED beatVars
 
-\* The handler returned an error (a failure, or ErrLost from Fence or Complete), also after its
+\* The handler returned an error (a failure, or ErrLost from Fence, Complete or Fail), also after its
 \* transaction committed: queries.retry, or queries.fail on the last attempt.
 RecordError(r) ==
   /\ run[r] \in {"handling", "lost", "committed"}
@@ -167,7 +182,8 @@ RecordError(r) ==
        THEN /\ state' = IF attempt >= MaxAttempts THEN "failed" ELSE "available"
             /\ claim' = None
             /\ foreignEnd' = (foreignEnd \/ claim # r)
-       ELSE UNCHANGED <<state, claim, foreignEnd>>
+       ELSE /\ IF Owns(r) /\ state = "failed" THEN claim' = None ELSE UNCHANGED claim
+            /\ UNCHANGED <<state, foreignEnd>>
   /\ UNCHANGED attempt
   /\ Ends(r)
   /\ UNCHANGED beatVars
@@ -178,13 +194,14 @@ RecordSnooze(r) ==
   /\ IF Owns(r) /\ state = "running"
        THEN /\ state' = "available" /\ claim' = None /\ attempt' = attempt - 1
             /\ foreignEnd' = (foreignEnd \/ claim # r)
-       ELSE UNCHANGED <<state, claim, attempt, foreignEnd>>
+       ELSE /\ IF Owns(r) /\ state = "failed" THEN claim' = None ELSE UNCHANGED claim
+            /\ UNCHANGED <<state, attempt, foreignEnd>>
   /\ Ends(r)
   /\ UNCHANGED beatVars
 
 \* The instance dies: an open transaction is rolled back and nothing is recorded.
 Crash(r) ==
-  /\ run[r] \in {"handling", "intx", "fenced", "completing", "committed", "lost"}
+  /\ run[r] \in {"handling", "intx", "fenced", "completing", "failing", "committed", "lost"}
   /\ locked' = IF locked = r THEN None ELSE locked
   /\ run' = [run EXCEPT ![r] = "ended"]
   /\ UNCHANGED <<state, attempt, claim, expired, effects, claimed, staleLanded, foreignEnd>>
@@ -193,7 +210,7 @@ Crash(r) ==
 \* The lease run r counts on has run out: the row's, while it carries r's claim; a claim that is gone
 \* was taken back after its lease ran out (or cancelled, which only a heartbeat that succeeds tells).
 Lapsed(r) == claim # r \/ expired
-Beats(r) == run[r] \in {"handling", "intx", "fenced", "completing", "committed", "lost"}
+Beats(r) == run[r] \in {"handling", "intx", "fenced", "completing", "failing", "committed", "lost"}
 
 \* runner.beat sends a heartbeat that will fail: a lost connection, a statement past its timeout.
 BeatSend(r) ==
@@ -214,7 +231,7 @@ BeatFail ==
 Next ==
   \/ Claim \/ Expire \/ Rescue \/ Cancel \/ BeatFail
   \/ \E r \in Runs :
-       \/ Heartbeat(r) \/ BeginTx(r) \/ Fence(r) \/ Complete(r) \/ Commit(r)
+       \/ Heartbeat(r) \/ BeginTx(r) \/ Fence(r) \/ Complete(r) \/ FailInTx(r) \/ Commit(r)
        \/ RecordDone(r) \/ RecordError(r) \/ RecordSnooze(r) \/ Crash(r) \/ BeatSend(r)
 
 Spec == Init /\ [][Next]_vars
@@ -227,13 +244,14 @@ TypeOK ==
   /\ locked \in {None} \cup Runs
   /\ effects \in 0..MaxRuns
   /\ claimed \in 0..MaxRuns
-  /\ run \in [Runs -> {"idle", "handling", "intx", "fenced", "completing", "committed", "lost", "ended"}]
+  /\ run \in [Runs -> {"idle", "handling", "intx", "fenced", "completing", "failing", "committed", "lost", "ended"}]
 
 NoStaleWrite == ~staleLanded
 EndedOnlyByItsRun == ~foreignEnd
 EffectOnce == effects <= 1
 AttemptsBounded == attempt <= MaxAttempts
 AFailedBeatCancelsALapsedRun == ~unheard
-\* A completed job stays completed: no later step of any run moves it.
+\* A completed or failed job stays in its terminal state: no later step of any run moves it.
 CompletedStaysCompleted == [][state = "completed" => state' = "completed"]_vars
+FailedStaysFailed == [][state = "failed" => state' = "failed"]_vars
 ====

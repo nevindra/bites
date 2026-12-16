@@ -941,6 +941,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`pg/jobs.Job`](./pgjobs.md#pgjobsjob)
 - [`pg/jobs.Job.Fence`](./pgjobs.md#pgjobsjobfence)
 - [`pg/jobs.Job.Complete`](./pgjobs.md#pgjobsjobcomplete)
+- [`pg/jobs.Job.Fail`](./pgjobs.md#pgjobsjobfail)
 - [`pg/jobs.EnqueueOptions`](./pgjobs.md#pgjobsenqueueoptions)
 - [`pg/jobs.Enqueued`](./pgjobs.md#pgjobsenqueued)
 - [`pg/jobs.Querier`](./pgjobs.md#pgjobsquerier)

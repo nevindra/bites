@@ -260,7 +260,7 @@ type Queue struct {
 
 type queries struct {
 	insert, existing, claim, complete, retry, fail, snooze, release, heartbeat     string
-	fence, completeIn, ensureQueues, pauseOf, makeQueue, pause, resume, pauses     string
+	fence, completeIn, failIn, clearClaim, ensureQueues, pauseOf, makeQueue, pause, resume, pauses string
 	claimLock, claimLimited                                                        string
 	rescue, prune, period, get, state, stateOwn, counts, retryJob, cancel, version string
 	migrations                                                                     []string // the SQL of version i+1
@@ -381,11 +381,13 @@ WHERE state = 'available' AND id IN (
 	FOR UPDATE SKIP LOCKED)
 RETURNING ` + cols,
 		// The writes that end an attempt are guarded by its claim. complete also ends an attempt whose
-		// handler completed it in its own transaction (completeIn), which keeps the claim for this.
+		// handler completed it in its own transaction (completeIn), and fail also ends one whose
+		// handler failed it in its own transaction (failIn); both keep the claim for this, and
+		// state guards prevent RecordDone from overwriting a committed Job.Fail.
 		// retry, snooze and release return the run time they wrote, for Outcome.Next.
-		complete: `UPDATE ` + t + ` SET state = 'completed', finished_at = coalesce(finished_at, ` + at(3) + `), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`,
+		complete: `UPDATE ` + t + ` SET state = 'completed', finished_at = coalesce(finished_at, ` + at(3) + `), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'completed')`,
 		retry:    `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + ` + ` + us(5) + `, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
-		fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = ` + at(3) + `, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = coalesce(finished_at, ` + at(3) + `), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'failed')`,
 		snooze:   `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + ` + ` + us(4) + `, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
 		release:  `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + `, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
 		// FOR KEY SHARE is the weakest row lock, and the one the rescue's FOR UPDATE SKIP LOCKED
@@ -393,6 +395,8 @@ RETURNING ` + cols,
 		// heartbeat's UPDATE, which changes no key, does not wait for it.
 		fence:      `SELECT true FROM ` + t + ` WHERE id = $1 AND claim = $2 AND state = 'running' FOR KEY SHARE`,
 		completeIn: `UPDATE ` + t + ` SET state = 'completed', finished_at = ` + at(3) + `, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		failIn:     `UPDATE ` + t + ` SET state = 'failed', finished_at = ` + at(3) + `, last_error = $4, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
+		clearClaim: `UPDATE ` + t + ` SET claim = NULL WHERE id = $1 AND claim = $2 AND state = 'failed'`,
 		// The claim of a queue with a kind whose jobs are limited per limit key. claimLock, in a
 		// statement of its own, serialises these claims of the queue across instances; the claim
 		// that follows in the same transaction takes its snapshot after the lock, so it counts the
@@ -466,7 +470,7 @@ RETURNING id, kind, queue, state, attempt`,
 		period:   `INSERT INTO ` + p + ` (name, period) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET period = EXCLUDED.period WHERE ` + p + `.period < EXCLUDED.period RETURNING true`,
 		get:      `SELECT ` + cols + ` FROM ` + t + ` WHERE id = $1`,
 		state:    `SELECT state FROM ` + t + ` WHERE id = $1`,
-		stateOwn: `SELECT state, claim IS NOT DISTINCT FROM $2 FROM ` + t + ` WHERE id = $1`,
+		stateOwn: `SELECT state, claim IS NOT DISTINCT FROM $2, coalesce(last_error, '') FROM ` + t + ` WHERE id = $1`,
 		counts:   `SELECT queue, state, count(*), count(*) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `), min(run_at) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
 		retryJob: `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = ` + at(2) + `, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
 		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,

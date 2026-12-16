@@ -664,10 +664,10 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		log.Error("pg/jobs: what the attempt came to could not be recorded; the job runs again once its lease has run out", "outcome", out.State, "err", werr, "handler_err", err)
 		out.State = StateRunning
 	case !written:
-		var st string
+		var st, lastErr string
 		var ours bool
 		out.State = "" // stays empty when the row cannot be read
-		if c.db.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours) == nil {
+		if c.db.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours, &lastErr) == nil {
 			out.State = State(st)
 		}
 		// Job.Complete keeps the claim on the row it completes, so a completed row that still
@@ -682,6 +682,22 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 				break
 			}
 			log.Warn("pg/jobs: the handler completed the job in its transaction and then returned an error, which is not recorded", "handler_err", err)
+			break
+		}
+		// Job.Fail keeps the claim on the row it fails, so a failed row that still carries this
+		// attempt's claim was failed by this handler's transaction, committed. Clear the claim so
+		// the finished row carries none.
+		if ours && out.State == StateFailed {
+			_, _ = c.db.Exec(ctx, c.q.clearClaim, id, claim)
+			if snz != nil {
+				out.Err = fmt.Errorf("pg/jobs: the handler failed the job with Job.Fail and then returned jobs.Snooze(%v): a failed job does not run again; return nil after Job.Fail, or call it only in the run that ends the job", snz.d)
+				log.Warn("pg/jobs: the handler failed the job in its transaction and then returned a snooze, which is not recorded: a failed job does not run again", "err", out.Err)
+				break
+			}
+			if out.Err == nil && lastErr != "" {
+				out.Err = errors.New(lastErr)
+			}
+			log.Error("pg/jobs: job failed for good", "max_attempts", rec.MaxAttempts, "err", out.Err)
 			break
 		}
 		out.Lost = true

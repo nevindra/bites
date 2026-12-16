@@ -307,7 +307,7 @@ func TestCancelWaitsForATransactionThatHoldsTheFence(t *testing.T) {
 	end := func() { once.Do(func() { tx.Rollback(ctx); close(release); <-worked }) }
 	defer end()
 	cancelled := make(chan error, 1)
-	go func() { cancelled <- c.Cancel(ctx, e.ID) }()
+	go func() { cancelled <- c.Cancel(ctx, w.pool, e.ID) }()
 	select {
 	case err := <-cancelled:
 		t.Fatalf("Cancel returned %v while the handler's transaction held the fence; it must wait for it", err)
@@ -322,6 +322,113 @@ func TestCancelWaitsForATransactionThatHoldsTheFence(t *testing.T) {
 	end()
 	if r := get(t, c, e.ID); r.State != jobs.StateCancelled || w.count(fx) != 1 {
 		t.Fatalf("the job is %s with %d writes; want cancelled, with the write that committed before Cancel returned", r.State, w.count(fx))
+	}
+}
+
+func TestAJobFailedInTheHandlersTransactionCommitsWithItsWriteOrNotAtAll(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	fx := w.effects()
+	c := w.client(jobs.Options{})
+	rollback := true
+	k := c.Kind("fail-in-tx", func(ctx context.Context, job jobs.Job[mail]) error {
+		tx, err := w.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, `INSERT INTO "`+fx+`" VALUES ($1, $2)`, job.ID.String(), job.Attempt); err != nil {
+			return err
+		}
+		if err := job.Fail(ctx, tx, errors.New("permanent decline")); err != nil {
+			return err
+		}
+		if rollback {
+			return errors.New("roll back after Fail")
+		}
+		// Returning nil after tx.Commit (as pg.WithTx does) must keep the job failed, not overwrite it as completed.
+		return tx.Commit(ctx)
+	})
+	e := enqueue(t, k, w.pool, mail{})
+	work(t, c)
+	if r := get(t, c, e.ID); r.State != jobs.StateAvailable || w.count(fx) != 0 {
+		t.Fatalf("after a rollback the job is %s with %d writes; want available with none", r.State, w.count(fx))
+	}
+	rollback = false
+	if _, err := w.pool.Exec(ctx, `UPDATE "`+w.table+`" SET run_at = now() - interval '1 minute'`); err != nil {
+		t.Fatal(err)
+	}
+	work(t, c)
+	r := get(t, c, e.ID)
+	if r.State != jobs.StateFailed || w.count(fx) != 1 || r.FinishedAt.IsZero() || r.LastError != "permanent decline" {
+		t.Fatalf("after a commit the job is %s with %d writes, finished=%v, last_error=%q; want failed with 1 write and last_error", r.State, w.count(fx), r.FinishedAt, r.LastError)
+	}
+	if strings.Contains(w.logs.String(), "no longer this worker's") {
+		t.Fatalf("a job failed in its transaction was logged as lost:\n%s", w.logs)
+	}
+	// Verify claim was cleared on the failed row so a later Retry works cleanly.
+	var claim *[16]byte
+	if err := w.pool.QueryRow(ctx, `SELECT claim FROM "`+w.table+`" WHERE id = $1`, [16]byte(e.ID)).Scan(&claim); err != nil {
+		t.Fatal(err)
+	}
+	if claim != nil {
+		t.Fatalf("claim on finished failed job was not cleared")
+	}
+}
+
+func TestJobFailRefusesZeroJobNilTxAndNilCauseAndCancelWaitsForIt(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	var zero jobs.Job[mail]
+	if err := zero.Fail(ctx, nil, errors.New("x")); err == nil || !strings.Contains(err.Error(), "not given to a handler") {
+		t.Fatalf("zero Job.Fail: %v", err)
+	}
+	c := w.client(jobs.Options{})
+	var nilTxErr, nilCauseErr error
+	held := make(chan pgx.Tx)
+	release := make(chan struct{})
+	k := c.Kind("fail-checks", func(ctx context.Context, job jobs.Job[mail]) error {
+		nilTxErr = job.Fail(ctx, nil, errors.New("x"))
+		tx, err := w.pool.Begin(context.WithoutCancel(ctx))
+		if err != nil {
+			return err
+		}
+		nilCauseErr = job.Fail(ctx, tx, nil)
+		if err := job.Fail(ctx, tx, errors.New("terminal")); err != nil {
+			tx.Rollback(context.WithoutCancel(ctx))
+			return err
+		}
+		held <- tx
+		<-release
+		return nil
+	})
+	e := enqueue(t, k, w.pool, mail{})
+	worked := make(chan struct{})
+	go func() { defer close(worked); c.Work(context.Background()) }()
+	tx := <-held
+	cancelled := make(chan error, 1)
+	go func() { cancelled <- c.Cancel(ctx, w.pool, e.ID) }()
+	select {
+	case err := <-cancelled:
+		t.Fatalf("Cancel returned %v while Job.Fail tx was open; it must wait", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-cancelled; !errors.Is(err, jobs.ErrFinished) {
+		t.Fatalf("Cancel after Job.Fail committed = %v, want ErrFinished", err)
+	}
+	close(release)
+	<-worked
+	if nilTxErr == nil || !strings.Contains(nilTxErr.Error(), "tx is nil") {
+		t.Fatalf("nil tx error = %v", nilTxErr)
+	}
+	if nilCauseErr == nil || !strings.Contains(nilCauseErr.Error(), "err is nil") {
+		t.Fatalf("nil cause error = %v", nilCauseErr)
+	}
+	if r := get(t, c, e.ID); r.State != jobs.StateFailed || r.LastError != "terminal" {
+		t.Fatalf("job is %s (%q), want failed (terminal)", r.State, r.LastError)
 	}
 }
 

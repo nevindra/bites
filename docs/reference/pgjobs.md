@@ -225,18 +225,18 @@ Get returns one job, or `ErrNotFound`.
 ### `pg/jobs.Queue.Retry`
 
 ```go
-func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error
+func (c *Queue) Retry(ctx context.Context, q Querier, id uuid.UUID) error
 ```
 
-Retry makes a job due now with a fresh set of attempts: a failed or cancelled job runs again, a completed one runs once more, an available one stops waiting. Its last error stays until an attempt replaces it. It returns `ErrNotFound`, `ErrRunning`, or `pg/jobs: retry <id>: another available or running job of its kind holds its unique key; ...`.
+Retry makes a job due now with a fresh set of attempts through `q` (the pool, or the caller's transaction so the retry commits or rolls back with domain writes, as `Enqueue`, `Pause` and `Resume` do): a failed or cancelled job runs again, a completed one runs once more, an available one stops waiting. Its last error stays until an attempt replaces it. With `Options.Notify` the wake-up runs through `q` (`PublishTx`), so Postgres delivers it when `q`'s transaction commits and never for a rollback. It returns `ErrNotFound`, `ErrRunning`, an error for a nil `q`, or `pg/jobs: retry <id>: another available or running job of its kind holds its unique key; ...`.
 
 ### `pg/jobs.Queue.Cancel`
 
 ```go
-func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error
+func (c *Queue) Cancel(ctx context.Context, q Querier, id uuid.UUID) error
 ```
 
-Cancel makes a job cancelled so it never runs again: an available one at once; a running one is told through its `ctx`, cause `ErrLost`, at once on this instance and at the next heartbeat on another, and what its handler returns afterwards is not recorded. A handler's transaction that holds `Job.Fence` or `Job.Complete` is waited for, so a fenced write never commits after Cancel has returned; when that transaction completed the job, Cancel returns `ErrFinished`. It returns `ErrNotFound`, and `ErrFinished` for a job that has completed, failed or been cancelled.
+Cancel makes a job cancelled through `q` (the pool, or the caller's transaction so the cancellation commits or rolls back with domain writes) so it never runs again: an available one at once; a running one is told through its `ctx`, cause `ErrLost`, at once when `Cancel` runs on the pool for a job on this instance, and at its next `Fence`, `Complete`, `Fail` or heartbeat otherwise (through a transaction `Cancel` does not cancel the worker in memory before commit, so a rollback leaves a running job untouched). A handler's transaction that holds `Job.Fence`, `Job.Complete` or `Job.Fail` is waited for, so a fenced write never commits after Cancel has returned; when that transaction completed or failed the job, Cancel returns `ErrFinished`. It returns `ErrNotFound`, an error for a nil `q`, and `ErrFinished` for a job that has completed, failed or been cancelled.
 
 ### `pg/jobs.Queue.Pause`
 
@@ -431,6 +431,14 @@ func (j Job[T]) Complete(ctx context.Context, tx pg.Tx) error
 ```
 
 Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`: its `UPDATE` holds the row, and the heartbeat, one statement for every job of the instance, waits for it, so while `tx` stays open after Complete no job of the instance has its lease extended. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded, and a [`Snooze`](#pgjobssnooze) returned then does not run the job again. `tx` is a [`pg.Tx`](./pg.md#pgtx), so a pool given by mistake does not compile: give the `tx` of [`pg.WithTx`](./pg.md#pgwithtx), or one you began with `Pool.Begin`. Inside `WithTx`, call it last and return its error.
+
+### `pg/jobs.Job.Fail`
+
+```go
+func (j Job[T]) Fail(ctx context.Context, tx pg.Tx, cause error) error
+```
+
+Fail marks the job failed for good in `tx`, the handler's own transaction, with `cause` as its last error, so a domain row's failure state and the job's terminal failure commit together. A concurrent `Retry` never sees a window where the domain row is failed while the job is still running, and a rollback leaves the job running as if `Fail` had not been called. It is a `Fence` too, returning an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit`, for the same reason as `Complete`. After a commit the handler returns nil (as `pg.WithTx` does) or `jobs.Fail(cause)`; the job stays failed either way, and a `Snooze` returned then does not run it again. It refuses a `Job` not given by `pg/jobs`, a nil `tx`, and a nil `cause`. `tx` is a [`pg.Tx`](./pg.md#pgtx), so a pool given by mistake does not compile.
 
 ### `pg/jobs.EnqueueOptions`
 

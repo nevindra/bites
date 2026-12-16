@@ -117,6 +117,41 @@ func (j Job[T]) Complete(ctx context.Context, tx pg.Tx) error {
 	return nil
 }
 
+// Fail marks the job failed for good in tx, the handler's own transaction, with cause as its last
+// error, so the domain row's failure state and the job's terminal failure commit together or not
+// at all: a concurrent Retry never sees a window where the domain row is failed while the job is
+// still running, and a rollback leaves the job running as if Fail had not been called. It is a
+// Fence too: an error wrapping ErrLost means the job is no longer this attempt's, and tx must be
+// rolled back.
+//
+// Call it last, just before the commit (the return of pg.WithTx's function), for the same reason
+// as Complete: it holds the job's row until tx ends. After a commit the handler returns nil (the
+// return value of pg.WithTx) or jobs.Fail(cause); the job stays failed either way, and a Snooze
+// returned then does not run it again. A nil cause is refused with an error naming Job.Complete.
+//
+// tx is a pg.Tx, so a pool given by mistake does not compile:
+//
+//	return pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
+//		// mark the domain row failed on tx
+//		return job.Fail(ctx, tx, cause)
+//	})
+func (j Job[T]) Fail(ctx context.Context, tx pg.Tx, cause error) error {
+	if err := j.own.check("Fail", tx); err != nil {
+		return err
+	}
+	if cause == nil {
+		return fmt.Errorf("pg/jobs: Job.Fail: job %s: err is nil: give the error that says why the job failed, or call Job.Complete when it succeeded", j.ID)
+	}
+	tag, err := tx.Exec(ctx, j.own.c.q.failIn, [16]byte(j.ID), j.own.claim, j.own.c.at(), clean(cause.Error()))
+	if err != nil {
+		return fmt.Errorf("pg/jobs: Job.Fail: job %s: %w", j.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("pg/jobs: Job.Fail: job %s: %w", j.ID, ErrLost)
+	}
+	return nil
+}
+
 // check refuses a Job that was not given to a handler by pg/jobs, and a nil tx.
 func (o *owned) check(method string, tx pg.Tx) error {
 	if o == nil {

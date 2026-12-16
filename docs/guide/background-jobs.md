@@ -223,6 +223,10 @@ enroll := queue.Kind("enroll", func(ctx context.Context, job jobs.Job[Enroll]) e
 
 Return nil after a committed `Complete`. A `Snooze` then does not run the job again: it is logged at Warn as an error.
 
+To settle a domain row as failed atomically with the job, call `Job.Fail(ctx, tx, cause)` last in the same transaction instead of returning `jobs.Fail(cause)` after the commit. The handler can return `nil` from `pg.WithTx` and the job stays failed.
+
+If a job reaches `StateFailed` outside the handler (a timeout or a lease expiry on the final attempt), no callback runs because an out-of-transaction callback cannot commit atomically with the state change. Reconcile stuck domain rows with a periodic job that checks `Queue.List` for `StateFailed` rows of that kind.
+
 A handler whose job must go on after its write (a snooze, a call made after) fences the write with `Job.Fence` instead. The transaction's writes commit only while this run holds the job, because the fence keeps the job from being taken back until the transaction ends. Without one, a run whose lease ran out while it was slow can write after the run that replaced it.
 
 ## Jobs of one key, one at a time
@@ -319,7 +323,7 @@ With `-auth`, the password reset and the email verification links are jobs. [A n
 
 ## Looking at the queue
 
-`Counts`, `List` and `Get` read the jobs for an operator page. `Retry` runs a failed job again and `Cancel` stops one.
+`Counts`, `List` and `Get` read the jobs for an operator page. `Retry(ctx, q, id)` runs a failed job again and `Cancel(ctx, q, id)` stops one; pass the pool, or your transaction so the change commits atomically with your domain writes.
 
 `Counts` gives each queue's jobs per state. For available jobs, `Due` counts those a claim may take now; the rest wait for their run time, a back-off or a snooze. `OldestDue` is the run time of the due job that has waited longest: now minus it is how far the queue is behind.
 
@@ -365,6 +369,8 @@ func TestSignUpSendsTheWelcomeThenTheReminderADayLater(t *testing.T) {
 `Enqueued` returns the jobs of one kind oldest first, whatever their state, each with the arguments decoded to the kind's type. A test that expects no job asserts an empty slice.
 
 `RunDue` is `Work` that fails the test, naming the job and its error. `Work` alone leaves a failing job to its back-off. A test that expects a job to fail calls `Queue.Work` and reads the job with `Get`.
+
+To test a lost-lease interleaving with `Job.Fence`, `Job.Complete` or `Job.Fail`, run `go queue.Work(ctx)` with a channel pausing attempt 1, call `clk.Advance` past `Lease` (`Work` sends no heartbeat), then call `queue.Work(ctx)` on the test goroutine to rescue and run attempt 2 before releasing attempt 1 to observe `ErrLost`.
 
 There is no in-memory queue, for tests or for development. A test runs the real claim, lease, unique key and limits, so run the application's Postgres in development as it does for its own tables.
 

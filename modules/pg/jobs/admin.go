@@ -216,24 +216,30 @@ func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error) {
 	return r, nil
 }
 
-// Retry makes the job id names due now with a fresh set of attempts: a failed or cancelled job runs
-// again, a completed one runs once more, and an available one stops waiting for its time. Its last
-// error is kept until an attempt replaces it. It returns ErrNotFound, ErrRunning for a running job,
-// and an error naming the key when the job has a unique key that another available or running job
-// of its kind now holds.
-func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error {
+// Retry makes the job id names due now with a fresh set of attempts through q (the pool, or the
+// caller's transaction so the retry commits with the caller's own domain writes, as Enqueue, Pause
+// and Resume do): a failed or cancelled job runs again, a completed one runs once more, and an
+// available one stops waiting for its time. Its last error is kept until an attempt replaces it.
+// With Options.Notify the wake-up runs through q, so Postgres delivers it when q's transaction
+// commits and never for a rollback. It returns ErrNotFound, ErrRunning for a running job, a nil q
+// error, and an error naming the key when the job has a unique key that another available or
+// running job of its kind now holds.
+func (c *Queue) Retry(ctx context.Context, q Querier, id uuid.UUID) error {
+	if q == nil || nilPointer(q) {
+		return fmt.Errorf("pg/jobs: retry %s: q is nil: give the transaction the retry belongs to, or the pool", id)
+	}
 	var queue string
-	err := c.db.QueryRow(ctx, c.q.retryJob, [16]byte(id), c.at()).Scan(&queue)
+	err := q.QueryRow(ctx, c.q.retryJob, [16]byte(id), c.at()).Scan(&queue)
 	var pe *pgconn.PgError
 	switch {
 	case err == nil:
-		return c.wake(ctx, c.db, queue)
+		return c.wake(ctx, q, queue)
 	case errors.As(err, &pe) && pe.Code == "23505":
 		return fmt.Errorf("pg/jobs: retry %s: another available or running job of its kind holds its unique key; cancel that one first, or let it finish", id)
 	case !errors.Is(err, pgx.ErrNoRows):
 		return fmt.Errorf("pg/jobs: retry %s: %w", id, err)
 	}
-	st, err := c.stateOf(ctx, id)
+	st, err := c.stateOf(ctx, q, id)
 	if err != nil {
 		return err
 	}
@@ -243,38 +249,46 @@ func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error {
 	return fmt.Errorf("pg/jobs: retry %s: the job is %s and was not changed; try again", id, st)
 }
 
-// Cancel makes the job id names cancelled, so it never runs again: an available job at once; a
-// running one is told through its ctx (cause ErrLost) at once when it runs on this instance and at
-// its next heartbeat on another, and what its handler returns afterwards is not recorded. A
-// handler's transaction that holds Job.Fence or Job.Complete is waited for, so a fenced write never
-// commits after Cancel has returned: Cancel returns once that transaction ends, and ErrFinished if
-// it completed the job. It returns ErrNotFound, and ErrFinished for a job that has already
+// Cancel makes the job id names cancelled through q (the pool, or the caller's transaction so the
+// cancellation commits with the caller's own domain writes, as Enqueue, Pause and Resume do), so it
+// never runs again: an available job at once; a running one is told through its ctx (cause ErrLost)
+// at once when Cancel runs on the pool for a job on this instance, and at its next Fence, Complete,
+// Fail or heartbeat otherwise (through a transaction Cancel does not cancel the in-memory worker
+// before commit, so a rollback leaves a running job untouched). A handler's transaction that holds
+// Job.Fence, Job.Complete or Job.Fail is waited for, so a fenced write never commits after Cancel
+// has returned: Cancel returns once that transaction ends, and ErrFinished if it completed or
+// failed the job. It returns ErrNotFound, a nil q error, and ErrFinished for a job that has already
 // completed, failed or been cancelled.
-func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error {
+func (c *Queue) Cancel(ctx context.Context, q Querier, id uuid.UUID) error {
+	if q == nil || nilPointer(q) {
+		return fmt.Errorf("pg/jobs: cancel %s: q is nil: give the transaction the cancel belongs to, or the pool", id)
+	}
 	var ok bool
-	err := c.db.QueryRow(ctx, c.q.cancel, [16]byte(id), c.at()).Scan(&ok)
+	err := q.QueryRow(ctx, c.q.cancel, [16]byte(id), c.at()).Scan(&ok)
 	if err == nil {
-		c.mu.Lock()
-		r := c.run
-		c.mu.Unlock()
-		if r != nil {
-			r.lose(id)
+		if !inTransaction(c.db, q) {
+			c.mu.Lock()
+			r := c.run
+			c.mu.Unlock()
+			if r != nil {
+				r.lose(id)
+			}
 		}
 		return nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("pg/jobs: cancel %s: %w", id, err)
 	}
-	if _, err := c.stateOf(ctx, id); err != nil {
+	if _, err := c.stateOf(ctx, q, id); err != nil {
 		return err
 	}
 	return ErrFinished
 }
 
-// stateOf is the state of the job id names, or ErrNotFound.
-func (c *Queue) stateOf(ctx context.Context, id uuid.UUID) (State, error) {
+// stateOf is the state of the job id names, read through q, or ErrNotFound.
+func (c *Queue) stateOf(ctx context.Context, q Querier, id uuid.UUID) (State, error) {
 	var st string
-	err := c.db.QueryRow(ctx, c.q.state, [16]byte(id)).Scan(&st)
+	err := q.QueryRow(ctx, c.q.state, [16]byte(id)).Scan(&st)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}

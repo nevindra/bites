@@ -452,7 +452,7 @@ func TestCancelStopsAnAvailableJobAndTellsARunningOne(t *testing.T) {
 		return nil // what it returns after the cancel is not recorded
 	})
 	waiting := enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{Delay: time.Hour})
-	if err := c.Cancel(ctx, waiting.ID); err != nil {
+	if err := c.Cancel(ctx, w.pool, waiting.ID); err != nil {
 		t.Fatal(err)
 	}
 	if r := get(t, c, waiting.ID); r.State != jobs.StateCancelled || r.FinishedAt.IsZero() {
@@ -461,7 +461,21 @@ func TestCancelStopsAnAvailableJobAndTellsARunningOne(t *testing.T) {
 	serve(t, c)
 	e := enqueue(t, k, w.pool, mail{})
 	<-running
-	if err := c.Cancel(ctx, e.ID); err != nil {
+	// A transactional Cancel that rolls back must not cancel the live worker's context in memory.
+	rbTx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Cancel(ctx, rbTx, e.ID); err != nil {
+		t.Fatalf("Cancel in tx: %v", err)
+	}
+	if err := rbTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cause.Load() != nil {
+		t.Fatalf("rolled-back transactional Cancel cancelled the running handler: %v", cause.Load())
+	}
+	if err := c.Cancel(ctx, w.pool, e.ID); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the handler to see the cancel", func() bool { return cause.Load() != nil })
@@ -472,10 +486,10 @@ func TestCancelStopsAnAvailableJobAndTellsARunningOne(t *testing.T) {
 	if r := get(t, c, e.ID); r.State != jobs.StateCancelled {
 		t.Fatalf("the cancelled running job ended %s: its handler's nil was recorded", r.State)
 	}
-	if err := c.Cancel(ctx, e.ID); !errors.Is(err, jobs.ErrFinished) {
+	if err := c.Cancel(ctx, w.pool, e.ID); !errors.Is(err, jobs.ErrFinished) {
 		t.Fatalf("a second Cancel: %v, want ErrFinished", err)
 	}
-	if err := c.Cancel(ctx, uuid.UUID{1}); !errors.Is(err, jobs.ErrNotFound) {
+	if err := c.Cancel(ctx, w.pool, uuid.UUID{1}); !errors.Is(err, jobs.ErrNotFound) {
 		t.Fatalf("Cancel of no job: %v, want ErrNotFound", err)
 	}
 }
@@ -743,14 +757,14 @@ func TestAnOutcomeDoesNotSayAJobWasSnoozedOrPutBackWhenThatWasNotRecorded(t *tes
 		state jobs.State
 		lost  bool
 	}{
-		{"a job cancelled while it ran and then snoozed", func(_ *world, c *jobs.Queue, job jobs.Job[mail], _ context.CancelFunc) error {
-			if err := c.Cancel(context.Background(), job.ID); err != nil {
+		{"a job cancelled while it ran and then snoozed", func(w *world, c *jobs.Queue, job jobs.Job[mail], _ context.CancelFunc) error {
+			if err := c.Cancel(context.Background(), w.pool, job.ID); err != nil {
 				return err
 			}
 			return jobs.Snooze(time.Minute)
 		}, jobs.StateCancelled, true},
-		{"a job cancelled while it ran at shutdown", func(_ *world, c *jobs.Queue, job jobs.Job[mail], stop context.CancelFunc) error {
-			if err := c.Cancel(context.Background(), job.ID); err != nil {
+		{"a job cancelled while it ran at shutdown", func(w *world, c *jobs.Queue, job jobs.Job[mail], stop context.CancelFunc) error {
+			if err := c.Cancel(context.Background(), w.pool, job.ID); err != nil {
 				return err
 			}
 			stop()

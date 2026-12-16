@@ -97,6 +97,7 @@ func New(db pg.DB) *Queue
 func NewWith(db pg.DB, o Options) *Queue
 func Snooze(d time.Duration) error
 method Job.Complete func(ctx context.Context, tx pg.Tx) error
+method Job.Fail func(ctx context.Context, tx pg.Tx, cause error) error
 method Job.Fence func(ctx context.Context, tx pg.Tx) error
 method Kind.Cron func(spec string, args T, opts ...ScheduleOptions)
 method Kind.Enqueue func(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error)
@@ -109,7 +110,7 @@ method Observer.End func(ctx context.Context, job Record, out Outcome)
 method Observer.Start func(ctx context.Context, job Record) context.Context
 method Querier.Exec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 method Querier.QueryRow func(ctx context.Context, sql string, args ...any) pgx.Row
-method Queue.Cancel func(ctx context.Context, id uuid.UUID) error
+method Queue.Cancel func(ctx context.Context, q Querier, id uuid.UUID) error
 method Queue.Check func(ctx context.Context) error
 method Queue.ComponentName func() string
 method Queue.Counts func(ctx context.Context) ([]Count, error)
@@ -124,7 +125,7 @@ method Queue.PauseOf func(ctx context.Context, q Querier, queue string) (p Pause
 method Queue.Pauses func(ctx context.Context, q Querier) ([]Paused, error)
 method Queue.Prune func(ctx context.Context) (int, error)
 method Queue.Resume func(ctx context.Context, q Querier, queue string) error
-method Queue.Retry func(ctx context.Context, id uuid.UUID) error
+method Queue.Retry func(ctx context.Context, q Querier, id uuid.UUID) error
 method Queue.Work func(ctx context.Context) (int, error)
 method Queue.Worker func() *Worker
 method Worker.Check func(ctx context.Context) error

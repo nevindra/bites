@@ -214,7 +214,7 @@ func TestAUniqueKeyMakesASecondEnqueueANoOpOnlyWhileTheJobIsAvailableOrRunning(t
 	if again := enqueue(t, k, w.pool, "x", key); !again.Duplicate || again.ID != afterFail.ID {
 		t.Fatalf("a job waiting for its time did not hold the key: %+v", again)
 	}
-	if err := c.Cancel(ctx, afterFail.ID); err != nil {
+	if err := c.Cancel(ctx, w.pool, afterFail.ID); err != nil {
 		t.Fatal(err)
 	}
 	if afterCancel := enqueue(t, k, w.pool, "x", key); afterCancel.Duplicate {

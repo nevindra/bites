@@ -28,7 +28,7 @@ func TestPruneDeletesCompletedAndFailedJobsPastTheirRetentionInBatches(t *testin
 	enqueue(t, k, w.pool, "fail")
 	cancelled := enqueue(t, k, w.pool, "cancel", jobs.EnqueueOptions{Delay: time.Hour})
 	pending := enqueue(t, k, w.pool, "pending", jobs.EnqueueOptions{Delay: 1000 * time.Hour})
-	c.Cancel(ctx, cancelled.ID)
+	c.Cancel(ctx, w.pool, cancelled.ID)
 	work(t, c)
 	// 2,500 completed rows from long ago, more than two batches.
 	if _, err := w.pool.Exec(ctx, `INSERT INTO "`+w.table+`" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at, finished_at)
@@ -60,7 +60,7 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 	var k *jobs.Kind[string]
 	k = c.Kind("j", func(_ context.Context, job jobs.Job[string]) error {
 		if job.Args == "self" {
-			retryErr = c.Retry(ctx, job.ID)
+			retryErr = c.Retry(ctx, w.pool, job.ID)
 			return nil
 		}
 		if fail {
@@ -73,7 +73,7 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 	if r := get(t, c, e.ID); r.State != jobs.StateFailed {
 		t.Fatalf("the job is %s", r.State)
 	}
-	if err := c.Retry(ctx, e.ID); err != nil {
+	if err := c.Retry(ctx, w.pool, e.ID); err != nil {
 		t.Fatal(err)
 	}
 	r := get(t, c, e.ID)
@@ -89,7 +89,7 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 	if !errors.Is(retryErr, jobs.ErrRunning) {
 		t.Fatalf("Retry of a running job: %v, want ErrRunning", retryErr)
 	}
-	if err := c.Retry(ctx, uuid.UUID{9}); !errors.Is(err, jobs.ErrNotFound) {
+	if err := c.Retry(ctx, w.pool, uuid.UUID{9}); !errors.Is(err, jobs.ErrNotFound) {
 		t.Fatalf("Retry of no job: %v", err)
 	}
 	// A retried job whose key another job now holds is refused, naming why.
@@ -97,8 +97,96 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 	fail = true
 	work(t, c)
 	enqueue(t, k, w.pool, "y", jobs.EnqueueOptions{UniqueKey: "k", Delay: time.Hour})
-	if err := c.Retry(ctx, keyed.ID); err == nil || !strings.Contains(err.Error(), "holds its unique key") {
+	if err := c.Retry(ctx, w.pool, keyed.ID); err == nil || !strings.Contains(err.Error(), "holds its unique key") {
 		t.Fatalf("Retry under a held key: %v", err)
+	}
+	if err := c.Retry(ctx, nil, e.ID); err == nil || !strings.Contains(err.Error(), "q is nil") {
+		t.Fatalf("Retry with nil q: %v", err)
+	}
+	if err := c.Cancel(ctx, nil, e.ID); err == nil || !strings.Contains(err.Error(), "q is nil") {
+		t.Fatalf("Cancel with nil q: %v", err)
+	}
+}
+
+func TestRetryAndCancelInATransactionCommitOrRollBackWithTheCallersWrites(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	fx := w.effects()
+	c := w.client(jobs.Options{})
+	k := c.Kind("j", func(_ context.Context, _ jobs.Job[string]) error {
+		return jobs.Fail(errors.New("down"))
+	})
+	e := enqueue(t, k, w.pool, "x")
+	work(t, c)
+	if r := get(t, c, e.ID); r.State != jobs.StateFailed {
+		t.Fatalf("job is %s, want failed", r.State)
+	}
+
+	// A Retry in a transaction that rolls back leaves the job failed and the caller's write undone.
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO "`+fx+`" VALUES ($1, 1)`, e.ID.String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Retry(ctx, tx, e.ID); err != nil {
+		t.Fatalf("Retry in tx: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r := get(t, c, e.ID); r.State != jobs.StateFailed || w.count(fx) != 0 {
+		t.Fatalf("after rollback: state=%s writes=%d; want failed with 0 writes", r.State, w.count(fx))
+	}
+
+	// A Retry in a transaction that commits lands atomically with the caller's write.
+	tx, err = w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO "`+fx+`" VALUES ($1, 2)`, e.ID.String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Retry(ctx, tx, e.ID); err != nil {
+		t.Fatalf("Retry in tx: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r := get(t, c, e.ID); r.State != jobs.StateAvailable || w.count(fx) != 1 {
+		t.Fatalf("after commit: state=%s writes=%d; want available with 1 write", r.State, w.count(fx))
+	}
+
+	// A Cancel in a transaction that rolls back leaves the job available; one that commits cancels it.
+	tx, err = w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Cancel(ctx, tx, e.ID); err != nil {
+		t.Fatalf("Cancel in tx: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r := get(t, c, e.ID); r.State != jobs.StateAvailable {
+		t.Fatalf("after Cancel rollback: state=%s, want available", r.State)
+	}
+	tx, err = w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO "`+fx+`" VALUES ($1, 3)`, e.ID.String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Cancel(ctx, tx, e.ID); err != nil {
+		t.Fatalf("Cancel in tx: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r := get(t, c, e.ID); r.State != jobs.StateCancelled || w.count(fx) != 2 {
+		t.Fatalf("after Cancel commit: state=%s writes=%d; want cancelled with 2 writes", r.State, w.count(fx))
 	}
 }
 

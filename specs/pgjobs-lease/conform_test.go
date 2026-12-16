@@ -157,6 +157,8 @@ func (r *rig) handle(ctx context.Context, job jobs.Job[struct{}]) error {
 			err = job.Fence(context.Background(), tx)
 		case "complete":
 			err = job.Complete(context.Background(), tx)
+		case "fail":
+			err = job.Fail(context.Background(), tx, errors.New("failed in tx, as the model's step said"))
 		case "commit":
 			err = tx.Commit(context.Background())
 			committed = err == nil
@@ -283,7 +285,7 @@ func (r *rig) step(action string, n int) {
 		r.t.Skip("the run needs a heartbeat that fails, which Queue.Work does not send; TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited in modules/pg/jobs holds it")
 	case "Heartbeat":
 		r.t.Skip("the run needs a heartbeat, which Queue.Work does not send; it is checked by the model only")
-	case "BeginTx", "Fence", "Complete", "Commit", "RecordDone", "RecordError", "RecordSnooze", "Crash":
+	case "BeginTx", "Fence", "Complete", "FailInTx", "Commit", "RecordDone", "RecordError", "RecordSnooze", "Crash":
 		r.runStep(action, n)
 	default:
 		r.t.Fatalf("the model took %q, which this test does not drive", action)
@@ -305,8 +307,12 @@ func (r *rig) runStep(action string, n int) {
 			r.t.Fatal(err)
 		}
 		r.phase[n] = "intx"
-	case "Fence", "Complete":
-		err := r.tell(n, strings.ToLower(action))
+	case "Fence", "Complete", "FailInTx":
+		opName := strings.ToLower(action)
+		if action == "FailInTx" {
+			opName = "fail"
+		}
+		err := r.tell(n, opName)
 		switch {
 		case errors.Is(err, jobs.ErrLost):
 			r.phase[n] = "lost"
@@ -345,7 +351,7 @@ func (r *rig) runStep(action string, n int) {
 // the model, whose Cancel is not enabled while the row is held, takes it after the Commit or Crash.
 func (r *rig) cancel() {
 	done := make(chan error, 1)
-	go func() { done <- r.c.Cancel(context.Background(), r.id) }()
+	go func() { done <- r.c.Cancel(context.Background(), r.pool, r.id) }()
 	select {
 	case err := <-done:
 		r.cancelled(err)
@@ -466,7 +472,7 @@ func (r *rig) randomStep(rnd *rand.Rand, completes bool) {
 			cs = append(cs, choice{"BeginTx", n}, choice{"RecordError", n}, choice{"RecordSnooze", n}, choice{"Crash", n})
 		case "intx":
 			if completes {
-				cs = append(cs, choice{"Complete", n})
+				cs = append(cs, choice{"Complete", n}, choice{"FailInTx", n})
 			} else {
 				cs = append(cs, choice{"Fence", n})
 			}

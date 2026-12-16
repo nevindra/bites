@@ -1,8 +1,10 @@
 # The lease of a pg/jobs job
 
-**JobLease.tla models one job of `modules/pg/jobs` taken by successive runs under a lease, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**JobLease.tla models one job of `modules/pg/jobs` taken by successive runs under a lease, the handler's own transaction fenced with `Job.Fence` or ended atomically with `Job.Complete` or `Job.Fail`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
 Last verified against the code: 8b62d2a (2026-12-06)
+
+Read again for the working-tree change of 2026-12-16 (issue #54): added `Job.Fail(ctx, tx, err)` as the transactional counterpart to `Job.Complete(ctx, tx)`, and `Queue.Retry(ctx, q, id)` / `Queue.Cancel(ctx, q, id)` taking a `Querier`. `JobLease.tla` gained `FailInTx(r)`, the property `FailedStaysFailed`, and the plant `CompleteGuardsState` (`queries.complete` guards `AND state IN ('running', 'completed')` so a handler returning `nil` after a committed `Job.Fail` never overwrites `failed` with `completed`). `mutations.json` and `conform_test.go` hold `CompleteGuardsState` and the updated `GuardClaim` queries.
 
 Read again for the change of 2026-12-15 (issue #50). `Queue.claim` reads `Options.Clock` for a limited claim after it holds the advisory lock, where it read it before the wait, which shortened the lease by the wait; with no `Options.Clock` the time was already the statement's. The model's `Claim` writes a lease that holds, which is now what the code does, and `Expire` may follow at any step, so no plant is added: `TestAClaimThatWaitedForTheLimitsLockLeasesFromTheTimeItGotIt` in `modules/pg/jobs/service_internal_test.go` holds it. `Queue.record` replaces `Outcome.Err` for a `Snooze` after a committed `Job.Complete` and for a snooze whose write failed; the statements and their guards are the same, and the model's `RecordSnooze` after a committed `Complete` already changes nothing, so the model is unchanged.
 
@@ -18,7 +20,7 @@ Read again for the readable API: `pg/jobs.New(db)` and `NewWith(db, Options)` ta
 
 The queue type was renamed from Client to Queue and a job id is the standard library uuid.UUID (the conformance test uses both); the statements, the claim, the fence and the record did not change.
 
-Sources: `modules/pg/jobs/jobs.go` (buildQueries), `modules/pg/jobs/service.go` (Queue.claim, Queue.record, Queue.rescue, runner.beat), `modules/pg/jobs/kind.go` (Job.Fence, Job.Complete), `modules/pg/jobs/admin.go` (Queue.Cancel)
+Sources: `modules/pg/jobs/jobs.go` (buildQueries), `modules/pg/jobs/service.go` (Queue.claim, Queue.record, Queue.rescue, runner.beat), `modules/pg/jobs/kind.go` (Job.Fence, Job.Complete, Job.Fail), `modules/pg/jobs/admin.go` (Queue.Cancel)
 
 ## What it models
 
@@ -34,11 +36,12 @@ One job's row (`state`, `attempt`, `claim`, whether its lease has run out, which
 | `BeginTx(r)`, `Commit(r)` | the handler's transaction and its write to the application's table |
 | `Fence(r)` | `Job.Fence`: `SELECT ... FOR KEY SHARE` under the claim |
 | `Complete(r)` | `Job.Complete`: the `completeIn` UPDATE in the handler's transaction |
-| `Cancel` | `Queue.Cancel`: `queries.cancel`, whose sub-select locks the row `FOR UPDATE` and so waits for a fence or a completion not yet committed |
+| `FailInTx(r)` | `Job.Fail`: the `failIn` UPDATE in the handler's transaction |
+| `Cancel` | `Queue.Cancel`: `queries.cancel`, whose sub-select locks the row `FOR UPDATE` and so waits for a fence, completion or failure not yet committed |
 | `RecordDone(r)`, `RecordError(r)`, `RecordSnooze(r)` | `Queue.record` with `queries.complete`, `retry` or `fail`, `snooze`; an error or a snooze also after the handler's transaction committed |
 | `Crash(r)` | the instance dies: its transaction rolls back and nothing is recorded |
 
-The properties are the promises of ADR 0095: `NoStaleWrite` (a fenced write never lands from a run that no longer holds the job), `EndedOnlyByItsRun` (only the run whose claim the row carries ends an attempt), `EffectOnce` (with `Job.Complete` the write lands once), `AttemptsBounded`, and `CompletedStaysCompleted`.
+The properties are the promises of ADR 0095: `NoStaleWrite` (a fenced write never lands from a run that no longer holds the job), `EndedOnlyByItsRun` (only the run whose claim the row carries ends an attempt), `EffectOnce` (with `Job.Complete` or `Job.Fail` the write lands once), `AttemptsBounded`, `CompletedStaysCompleted`, and `FailedStaysFailed`.
 
 ## What it leaves out
 
@@ -48,7 +51,7 @@ Several jobs, queues, priorities and the claim's batch (the claim of one job doe
 
 | File | Expect | Tier | What it checks |
 |---|---|---|---|
-| `JobLease.cfg` | ok | quick | a handler that completes with `Job.Complete`: every property, `EffectOnce` included; plants `GuardClaim`, `BeatReadsClockAfter` |
+| `JobLease.cfg` | ok | quick | a handler that ends with `Job.Complete` or `Job.Fail`: every property, `EffectOnce` and `FailedStaysFailed` included; plants `GuardClaim`, `CompleteGuardsState`, `BeatReadsClockAfter` |
 | `Fenced.cfg` | ok | quick | a handler that fences with `Job.Fence`; plants `FenceLocks`, `GuardClaim` and `CancelWaits` |
 | `AtLeastOnce.cfg` | violation `EffectOnce` | quick | the race ADR 0095 accepts: a fenced handler whose write committed is run again when its attempt was not recorded in time |
 
@@ -60,6 +63,7 @@ At `MaxRuns = 3`, `MaxAttempts = 2` the model has 2,558 distinct states with `Jo
 - `FenceLocks = FALSE` (the fence only checks, as a `SELECT` without a lock would) fails `NoStaleWrite`: the handler fences, the lease runs out, the rescue takes the job back, the first run's write commits after.
 - `CancelWaits = FALSE` (Cancel is one `UPDATE`, whose lock the fence's `FOR KEY SHARE` does not block) fails `NoStaleWrite`: the handler fences, Cancel cancels the job, the fenced write commits after Cancel returned. The risk review of 2026-12-03 found it in the code; it was the code's behaviour until then.
 - `GuardClaim = FALSE` (the writes that end an attempt check the state but not the claim) fails `EndedOnlyByItsRun`: the lease runs out, a second run takes the job, and the first run's error ends the second run's attempt.
+- `CompleteGuardsState = FALSE` (`queries.complete` drops `AND state IN ('running', 'completed')`) fails `FailedStaysFailed`: a handler commits `Job.Fail` in its transaction and returns `nil`, and `RecordDone` overwrites `failed` with `completed`.
 - `BeatReadsClockAfter = FALSE` (a failed heartbeat judges each lease on the clock of before the statement) fails `AFailedBeatCancelsALapsedRun`: a claim, a heartbeat sent, the lease runs out while it waits, the statement fails and the run is not cancelled.
 
 Each plant has a mutation of the code in `mutations.json`, and the conformance test fails on each, but `BeatReadsClockAfter`, whose test is `TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited` in `modules/pg/jobs/service_internal_test.go`.
