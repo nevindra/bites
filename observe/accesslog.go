@@ -12,17 +12,17 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"time"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/corehook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
-// What this package needs of the core, asserted once (internal/corehook).
+// What this package needs of the core, fetched typed once (internal/coreapi).
 var (
-	endTime   = corehook.EndTime.(func(bites.Request) time.Time)
-	appLogger = corehook.AppLogger.(func(bites.Request) *slog.Logger)
-	setTrace  = corehook.SetTrace.(func(bites.Request, string))
+	reqAPI    = coreapi.GetReq[bites.App, bites.Request]()
+	endTime   = reqAPI.EndTime
+	appLogger = reqAPI.Logger
+	setTrace  = reqAPI.SetTrace
 )
 
 // AccessLogOptions configures AccessLog.
@@ -106,7 +106,7 @@ func AccessLog(opts ...AccessLogOptions) bites.Observer {
 	default:
 		refuse("AccessLog", "%d options values were given; give one AccessLogOptions", len(opts))
 	}
-	l := &accessLog{o: o, where: corehook.Where()}
+	l := &accessLog{o: o, where: coreapi.Where()}
 	for i, p := range o.Skip {
 		switch {
 		case p == "":
@@ -126,7 +126,7 @@ func AccessLog(opts ...AccessLogOptions) bites.Observer {
 		refuse("AccessLog", "%d Headers were given, more than %d: each is an attribute of every record, so keep the few that say how a request came (User-Agent, a tenant or client header)", len(o.Headers), maxLoggedHeaders)
 	}
 	for i, h := range o.Headers {
-		if !corehook.IsToken(h) {
+		if !coreapi.IsToken(h) {
 			refuse("AccessLog", "Headers[%d] %q is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons", i, h)
 		}
 		if j := indexOf(o.Headers[:i], h, true); j >= 0 {
@@ -181,8 +181,8 @@ type loggedHeader struct{ name, key string }
 
 // CheckRoutes refuses each Skip entry that is no route's pattern, given the patterns of the app's
 // routes (what Outcome.Route can hold) and its health paths; Check calls it
-// (corehook.RouteChecker).
-func (l *accessLog) CheckRoutes(patterns []string, health []corehook.HealthPath) []string {
+// (coreapi.RouteChecker).
+func (l *accessLog) CheckRoutes(patterns []string, health []coreapi.HealthPath) []string {
 	var errs []string
 	refuse := func(format string, args ...any) {
 		errs = append(errs, "AccessLog: "+fmt.Sprintf(format, args...)+"\n\tregistered at "+l.where)
@@ -200,7 +200,7 @@ next:
 			if q == p {
 				continue next
 			}
-			if d := corehook.EditDistance(p, q); bestD < 0 || d < bestD {
+			if d := coreapi.EditDistance(p, q); bestD < 0 || d < bestD {
 				best, bestD = q, d
 			}
 		}
@@ -298,5 +298,5 @@ func pathOf(fn func(string) string, ctx context.Context, lg *slog.Logger, raw st
 // refuse panics with a *bites.RegistrationError for a constructor fn ("AccessLog") that was
 // given a configuration that cannot work (ADR 0007), naming the application's line.
 func refuse(fn, format string, args ...any) {
-	corehook.Fail(fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + corehook.Where())
+	coreapi.Fail(fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + coreapi.Where())
 }

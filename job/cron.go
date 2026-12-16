@@ -7,9 +7,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
-	"github.com/nevindra/bites/internal/clockhook"
-	"github.com/nevindra/bites/internal/corehook"
-	"github.com/nevindra/bites/internal/jobhook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 const (
@@ -81,7 +79,7 @@ func ScheduledAt(ctx context.Context) time.Time {
 // is empty, Local or cannot be loaded, for a spec that is not a schedule (the message names the
 // field and what to write) or never matches a date.
 func Cron(name, spec string, fn func(ctx context.Context) error) Task {
-	where := corehook.Where()
+	where := coreapi.Where()
 	if badName(name) {
 		refuse("job.Cron", "", where, "the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as \"nightly-report\"")
 	}
@@ -93,7 +91,7 @@ func Cron(name, spec string, fn func(ctx context.Context) error) Task {
 		refuse("job.Cron", name, where, "spec %q is not a schedule: %v", spec, err)
 	}
 	c := &cronJob{name: name, spec: fields, sched: sched, loc: loc, fn: fn}
-	return newTask(jobhook.Spec{
+	return newTask(coreapi.JobSpec{
 		Name: name,
 		Start: func(ctx context.Context) error {
 			c.begin(ctx)
@@ -207,7 +205,7 @@ func (c *cronJob) fire(g int64) {
 	case !run:
 		log.Warn("bites: job skipped: its time passed while the clock jumped or the process was paused", "job", c.name, "due", due.In(c.loc), "late", late.Round(time.Second), "grace", cronGrace, "dropped", skipped+1)
 	default:
-		go c.run(due, clockhook.Run(c.clk))
+		go c.run(due, coreapi.RunClock(c.clk))
 	}
 }
 

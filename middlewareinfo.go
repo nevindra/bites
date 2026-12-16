@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nevindra/bites/internal/mwhook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // How a Middleware states what Registration must know about it (ADR 0022): a MiddlewareInfo, read
@@ -72,8 +72,8 @@ type MiddlewareInfo struct {
 	why        string                     // why Place, said in the refusal
 	fix        string                     // what to do instead, said in the refusal in place of the plain one
 	bind       func(a *App) error         // a check against the app's own settings (CSRF reading the app's origins)
-	onRoute    func(r mwhook.Route) error // a check against each typed route it is on (idempotency)
-	headers    []mwhook.HeaderParam       // request headers the middleware reads on its Methods (idempotency)
+	onRoute    func(r coreapi.Route) error // a check against each typed route it is on (idempotency)
+	headers    []coreapi.HeaderParam       // request headers the middleware reads on its Methods (idempotency)
 	limit      *limitDecl                 // a limiter of package limit, whose name no other limiter the app can see may have
 }
 
@@ -170,7 +170,7 @@ func infoOf(m Middleware) MiddlewareInfo {
 	if x, ok := m.(Describer); ok {
 		d = x.Describe()
 	}
-	if x, ok := m.(mwhook.Declarer); ok {
+	if x, ok := m.(coreapi.Declarer); ok {
 		fp := x.FirstParty()
 		d.why, d.methods, d.onRoute, d.fix, d.headers = fp.Why, fp.Methods, fp.OnRoute, fp.Fix, fp.Headers
 		d.writesOnly = d.writesOnly || fp.WritesOnly
@@ -242,7 +242,7 @@ type docAnswer struct {
 
 // docHeader is a request header parameter a middleware declared for the API document.
 type docHeader struct {
-	param      mwhook.HeaderParam
+	param      coreapi.HeaderParam
 	writesOnly bool
 	methods    []string
 }
@@ -273,7 +273,7 @@ func declaredAnswers(mw []Middleware) []docAnswer {
 
 // checkOnRoute runs the checks the middleware among mw declared against a typed route's plans.
 func checkOnRoute(mw []Middleware, method string, in *inputPlan, out *outPlan, provs []*providerDef) error {
-	r := mwhook.Route{WritesLater: out.wk >= wrapFile, Method: method}
+	r := coreapi.Route{WritesLater: out.wk >= wrapFile, Method: method}
 	r.KeyIn, r.KeyName = keyOutsideAuthorization(provs)
 	if in.body != nil {
 		switch in.body.kind {

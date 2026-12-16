@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nevindra/bites/internal/jobhook"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/internal/reqctx"
 	"github.com/nevindra/bites/migrate"
 )
@@ -212,7 +212,7 @@ func componentEntry(c Component) (serviceEntry, error) {
 	case migrate.Set:
 		return serviceEntry{Service: Service{Name: v.ComponentName()}, sets: []migrate.Set{v}}, nil
 	}
-	if t, ok := jobhook.Of(c); ok {
+	if t, ok := coreapi.JobOf(c); ok {
 		if t.Start == nil {
 			return serviceEntry{}, errors.New("is the zero Task: make one with job.Every, job.Cron or job.Worker")
 		}

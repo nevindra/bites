@@ -10,25 +10,27 @@ import (
 	"strings"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/corehook"
-	"github.com/nevindra/bites/internal/mwhook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
-// What this package needs of the core, asserted once (internal/corehook).
+// What this package needs of the core, fetched typed once (internal/coreapi).
 var (
-	headersOf      = corehook.Headers.(func(bites.Request) string)
-	appOrigins     = corehook.AppOrigins.(func(bites.Request) []string)
-	appOriginList  = corehook.AppOriginList.(func(*bites.App) ([]string, bool, bool))
-	addFaultHeader = corehook.AddFaultHeader.(func(bites.Request, string, string))
-	reserve        = corehook.Reserve.(func(bites.Request, int) []byte)
-	headBlock      = corehook.HeadBlock.(func(bites.Response) []byte)
+	reqAPI         = coreapi.GetReq[bites.App, bites.Request]()
+	appAPI         = coreapi.GetApp[bites.App]()
+	respAPI        = coreapi.GetResp[bites.Response]()
+	headersOf      = reqAPI.Headers
+	appOrigins     = reqAPI.AppOrigins
+	appOriginList  = appAPI.OriginList
+	addFaultHeader = reqAPI.AddFaultHeader
+	reserve        = reqAPI.Reserve
+	headBlock      = respAPI.HeadBlock
 )
 
 // refuse panics with a *bites.RegistrationError for a middleware given a configuration that cannot
 // work (ADR 0007). fn is the constructor ("CORS"), and the message ends with the line the
 // application called it from.
 func refuse(fn, format string, args ...any) {
-	corehook.Fail(fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + corehook.Where())
+	coreapi.Fail(fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + coreapi.Where())
 }
 
 // carries reports whether the answer has a header called name already: one a middleware inside
@@ -55,7 +57,7 @@ func carries(res *bites.Response, name string) bool {
 }
 
 // declare is what a middleware of this package declares beyond bites.MiddlewareInfo.
-type declare = mwhook.Declaration
+type declare = coreapi.Declaration
 
 // singleHeader returns the value of header name when it appears at most once, or ("", true) when
 // the request carries more than one line of that name. Allocates nothing.

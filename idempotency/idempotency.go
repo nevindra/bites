@@ -27,7 +27,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/mwhook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // Options configures the middleware New returns. The zero value is a usable configuration: the
@@ -238,8 +238,11 @@ const (
 	replayedHeader  = "Idempotent-Replayed"
 )
 
-// hooks are what the core gives this package of a request and its answer (internal/mwhook).
-var hooks = mwhook.Get[bites.Request, bites.Response]()
+// reqAPI and respAPI are what the core gives this package of a request and its answer (internal/coreapi).
+var (
+	reqAPI  = coreapi.GetReq[bites.App, bites.Request]()
+	respAPI = coreapi.GetResp[bites.Response]()
+)
 
 // middleware is the Middleware New returns.
 type middleware struct {
@@ -272,7 +275,7 @@ type middleware struct {
 // MaxBytes is under twice MaxAnswer, or MaxKeys or MaxBytes is given with a Store.
 func New(o Options) bites.Middleware {
 	const fn = "idempotency.New"
-	refuse := func(format string, args ...any) { hooks.Refuse(fn, fmt.Sprintf(format, args...)) }
+	refuse := func(format string, args ...any) { coreapi.RefuseMiddleware(fn, fmt.Sprintf(format, args...)) }
 	if o.Header == "" {
 		o.Header = defaultHeader
 	}
@@ -342,16 +345,16 @@ func (m *middleware) Describe() bites.MiddlewareInfo {
 // FirstParty declares, through internal/mwhook, what MiddlewareInfo has no exported field for: why
 // it is not for the app, that its answers are for POST and PATCH only, and the check of each typed
 // route it is on.
-func (m *middleware) FirstParty() mwhook.Declaration {
+func (m *middleware) FirstParty() coreapi.Declaration {
 	desc := "A client-generated key that makes retries of this request safe: sending the same key again returns the original answer."
 	if m.required {
 		desc = "Required client-generated key that makes retries of this request safe: sending the same key again returns the original answer."
 	}
-	return mwhook.Declaration{
+	return coreapi.Declaration{
 		Why:     "it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either",
 		Methods: []string{"POST", "PATCH"},
 		OnRoute: m.checkRoute,
-		Headers: []mwhook.HeaderParam{{
+		Headers: []coreapi.HeaderParam{{
 			Name:        m.header,
 			Required:    m.required,
 			Description: desc,
@@ -376,16 +379,16 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 	if why != "" {
 		return bites.Response{}, m.badKey(why)
 	}
-	route, live := hooks.Route(req)
+	route, live := reqAPI.Route(req)
 	if !live {
 		return next.Call(ctx), nil // a Request kept past its request: nothing to claim
 	}
-	log := hooks.Logger(req)
+	log := reqAPI.Logger(req)
 	if route == "" {
 		log.Error("bites: idempotency ran outside a route; give it to a route with Use")
 		return bites.Response{}, errors.New("idempotency: no route")
 	}
-	body, status, reason := hooks.ReadBody(req)
+	body, status, reason := reqAPI.ReadBody(req)
 	if status != 0 {
 		return bites.Response{}, &bites.StatusError{Status: status, Message: reason}
 	}
@@ -611,19 +614,19 @@ func (m *middleware) answerOf(res bites.Response) (ans Answer, keep bool, why st
 	if res.Streaming() {
 		return ans, false, "the answer is a stream"
 	}
-	kind, pending, lines, text := hooks.Answer(res)
+	kind, pending, lines, text := respAPI.Answer(res)
 	var size int
 	switch kind {
-	case mwhook.Pending:
+	case coreapi.Pending:
 		size = len(pending)
 		ans.Headers = appendLines(ans.Headers, lines)
-	case mwhook.Fresh:
+	case coreapi.Fresh:
 		size = len(text)
 	default:
 		return ans, false, "the answer is not one the chain produced"
 	}
 	for i := 0; ; i++ {
-		name, value, ok := hooks.Pair(res, i)
+		name, value, ok := respAPI.Pair(res, i)
 		if !ok {
 			break
 		}
@@ -637,7 +640,7 @@ func (m *middleware) answerOf(res bites.Response) (ans Answer, keep bool, why st
 	if size > m.maxAnswer {
 		return Answer{TooLarge: true}, true, "the answer is " + strconv.Itoa(size) + " bytes of Content-Type, headers and body, over MaxAnswer"
 	}
-	if kind == mwhook.Pending {
+	if kind == coreapi.Pending {
 		ans.Body = bytes.Clone(pending)
 	} else {
 		ans.Body = []byte(text)
@@ -693,7 +696,7 @@ func (m *middleware) noteEvictions(ctx context.Context, log *slog.Logger) {
 // Upload, a multipart form or a BodyReader, which is read part by part and never whole. With no
 // Scope it also refuses a POST or PATCH route that reads a credential the default scope does not
 // cover, since its callers would share their keys (ADR 0090).
-func (m *middleware) checkRoute(r mwhook.Route) error {
+func (m *middleware) checkRoute(r coreapi.Route) error {
 	if r.WritesLater {
 		return errors.New("idempotency is on a route that returns a File or a stream, whose body is written after the middleware has returned, so there is no answer to keep: take idempotency off this route, or return the answer whole")
 	}

@@ -8,7 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/limithook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // Rate limiting (ADR 0055): a token bucket per key, kept as one number a key (GCRA, the generic
@@ -235,7 +235,7 @@ func (l *Rate) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 // the request's slab (ADR 0055) and the Name no other Rate the app is given may have. It is read
 // at Registration, through bites.Describer.
 func (l *Rate) Describe() bites.MiddlewareInfo {
-	return describe(limithook.Decl{
+	return describe(coreapi.LimitDecl{
 		Name: "limit.Rate", Answers: []int{429}, Room: rateRoom,
 		Kind: "limit.Rate", Limiter: l.name, Same: l,
 		Why: "a Store keeps a limit's buckets under its Name and the RateLimit headers name it, so the two would share buckets and headers",

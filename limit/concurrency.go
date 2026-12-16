@@ -11,7 +11,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
-	"github.com/nevindra/bites/internal/limithook"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/internal/servehook"
 )
 
@@ -23,7 +23,7 @@ import (
 // its bites.Outcome (ADR 0051), so an Observer can tell a request the framework shed from a 503
 // the handler chose; observe.Metrics counts it. The answer itself is a 503 problem+json with
 // Retry-After.
-var ErrShed = limithook.ErrShed
+var ErrShed = coreapi.ErrShed
 
 const (
 	defaultMaxWait     = time.Second
@@ -217,7 +217,7 @@ func (l *Concurrency) Serve(ctx context.Context, req bites.Request, next bites.N
 // Name no other Concurrency the app is given may have. It is read at Registration, through
 // bites.Describer.
 func (l *Concurrency) Describe() bites.MiddlewareInfo {
-	return describe(limithook.Decl{
+	return describe(coreapi.LimitDecl{
 		Name: "limit.Concurrency", Answers: []int{503}, Shed: true,
 		Kind: "limit.Concurrency", Limiter: l.name, Same: l,
 		Why: "the 503, the log and Stats name a limit by its Name, so the two could not be told apart",

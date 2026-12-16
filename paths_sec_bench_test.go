@@ -25,7 +25,7 @@ import (
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/proxyproto"
-	"github.com/nevindra/bites/internal/sessionhook"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/middleware"
 	"github.com/nevindra/bites/observe"
 	"github.com/nevindra/bites/session"
@@ -141,11 +141,10 @@ func BenchmarkExploreSecurity(b *testing.B) {
 		k[i] = byte(i + 1)
 	}
 	seedApp := bites.New(bites.Options{})
-	made, err := sessionhook.Issue(seedApp, session.NewSessions[budgetCart](seedApp, session.SessionOptions{Keys: []bites.Key{k}}), budgetCart{Items: []string{"tea", "milk"}})
+	sc, err := coreapi.TryGetSession[bites.App, bites.SetCookie]().Issue(seedApp, session.NewSessions[budgetCart](seedApp, session.SessionOptions{Keys: []bites.Key{k}}), budgetCart{Items: []string{"tea", "milk"}})
 	if err != nil {
 		b.Fatal(err)
 	}
-	sc := made.(bites.SetCookie)
 	cookie := "Cookie: " + sc.Name + "=" + sc.Value + "\r\n"
 	const target = "/users/42?expand=true&page=3"
 	const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ"

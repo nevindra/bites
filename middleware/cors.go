@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/corehook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // CORSOptions configures CORS (ADR 0032).
@@ -142,7 +142,7 @@ func CORS(o CORSOptions) bites.Middleware {
 			c.wildcards = append(c.wildcards, parseWildcard(i, org))
 			continue
 		}
-		if why := corehook.BadOrigin(org); why != "" {
+		if why := coreapi.BadOrigin(org); why != "" {
 			refuse("CORS", "Origins[%d] %q is not a full origin: %s", i, org, why)
 		}
 		if c.origins == nil {
@@ -167,7 +167,7 @@ func CORS(o CORSOptions) bites.Middleware {
 			c.anyMethod = true
 			continue
 		}
-		if !corehook.IsToken(m) {
+		if !coreapi.IsToken(m) {
 			refuse("CORS", "Methods[%d] %q is not an HTTP method", i, m)
 		}
 		if strings.IndexFunc(m, func(r rune) bool { return 'a' <= r && r <= 'z' }) >= 0 {
@@ -188,7 +188,7 @@ func CORS(o CORSOptions) bites.Middleware {
 			c.anyHeader = true
 			continue
 		}
-		if !corehook.IsToken(h) {
+		if !coreapi.IsToken(h) {
 			refuse("CORS", "Headers[%d] %q is not an HTTP header name", i, h)
 		}
 		if c.headers == nil {
@@ -208,7 +208,7 @@ func CORS(o CORSOptions) bites.Middleware {
 			}
 			continue
 		}
-		if !corehook.IsToken(h) {
+		if !coreapi.IsToken(h) {
 			refuse("CORS", "ExposeHeaders[%d] %q is not an HTTP header name", i, h)
 		}
 	}
@@ -283,7 +283,7 @@ func parseWildcard(i int, org string) wildcard {
 	if !ok || strings.Contains(tail, "*") {
 		refuse("CORS", "Origins[%d] %q has a * that is not the whole leftmost label: write a wildcard subdomain as https://*.example.com, and list any other host in full", i, org)
 	}
-	if why := corehook.BadOrigin(scheme + "://" + tail); why != "" {
+	if why := coreapi.BadOrigin(scheme + "://" + tail); why != "" {
 		refuse("CORS", "Origins[%d] %q is not a full origin: %s", i, org, why)
 	}
 	host := tail
@@ -344,7 +344,7 @@ func wellFormedOrigin(origin string) bool {
 			return false
 		}
 	}
-	return corehook.BadOrigin(origin) == ""
+	return coreapi.BadOrigin(origin) == ""
 }
 
 type cors struct {

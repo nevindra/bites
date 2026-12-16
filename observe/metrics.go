@@ -13,11 +13,10 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/corehook"
-	"github.com/nevindra/bites/internal/limithook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
-var serveBuiltin = corehook.ServeBuiltin.(func(*bites.Router, corehook.Builtin, []bites.RouteOption))
+var serveBuiltin = coreapi.GetRoutes[bites.Router, bites.RouteOption, bites.Policy, bites.Request]().ServeBuiltin
 
 // MetricsOptions configures NewMetrics.
 type MetricsOptions struct {
@@ -219,7 +218,7 @@ func (m *Metrics) End(_ context.Context, req bites.Request, out bites.Outcome) {
 	if out.Abandoned {
 		s.abandoned.Add(1)
 	}
-	if out.Err != nil && errors.Is(out.Err, limithook.ErrShed) {
+	if out.Err != nil && errors.Is(out.Err, coreapi.ErrShed) {
 		s.shed.Add(1)
 	}
 	if out.Status == 0 {
@@ -431,7 +430,7 @@ func ServeMetrics(r *bites.Router, path string, m *Metrics, opts ...bites.RouteO
 	if r == nil {
 		refuse("ServeMetrics", "the Router is nil: give the one from app.Public() or app.Require(...)")
 	}
-	b := corehook.Builtin{Call: "ServeMetrics", Name: BuiltinMetrics, Path: path, ContentType: MetricsContentType}
+	b := coreapi.Builtin{Call: "ServeMetrics", Name: BuiltinMetrics, Path: path, ContentType: MetricsContentType}
 	if m == nil {
 		b.Problem = "the Metrics is nil: make one with NewMetrics and give the same one to Options.Observers"
 	} else {

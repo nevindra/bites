@@ -39,7 +39,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
-	"github.com/nevindra/bites/internal/clockhook"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/schemacheck"
 	"github.com/nevindra/bites/internal/servehook"
@@ -91,7 +91,7 @@ func (c *Clock) Settle() {
 }
 
 func init() {
-	clockhook.Hold = func(clk any) func() {
+	coreapi.HoldClock = func(clk any) func() {
 		if c, ok := clk.(*Clock); ok && c.f != nil {
 			return c.f.Hold()
 		}

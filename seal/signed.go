@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/corehook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // Signed URLs (ADR 0101): a URL bites signs with an expiry and checks before the Input is decoded,
@@ -25,8 +25,8 @@ import (
 // SignedURL refuses a query field or a Provider's bundle that names either, and signing refuses a
 // query that holds one.
 const (
-	signExpiresParam   = corehook.SignExpiresParam
-	signSignatureParam = corehook.SignSignatureParam
+	signExpiresParam   = coreapi.SignExpiresParam
+	signSignatureParam = coreapi.SignSignatureParam
 )
 
 // signedPrefix is the string the key of a Signer is derived with, so a key that is also used for
@@ -120,7 +120,7 @@ func (s *Signer) sign(method, path string, query url.Values, expires time.Time) 
 	switch {
 	case s == nil || len(s.keys) == 0:
 		return "", signError("the Signer has no key: make it with NewSigner")
-	case !corehook.IsToken(method) || method != strings.ToUpper(method):
+	case !coreapi.IsToken(method) || method != strings.ToUpper(method):
 		return "", signError("method %q is not an upper case HTTP method: give the one the link is followed with, as \"GET\"", method)
 	case method == "HEAD":
 		return "", signError("method is HEAD: sign \"GET\", which a HEAD request to the URL also passes")
@@ -291,7 +291,7 @@ func (s *Signer) check(ctx context.Context, req bites.Request) error {
 
 // errURLNotSigned is the answer to a URL that carries neither parameter: the same for every
 // request, so made once.
-var errURLNotSigned = corehook.Absent("this URL is not signed: it needs the \"expires\" and \"signature\" parameters Signer.SignURL adds")
+var errURLNotSigned = coreapi.Absent("this URL is not signed: it needs the \"expires\" and \"signature\" parameters Signer.SignURL adds")
 
 // errSignedInvalid is the answer to every URL whose signature cannot be trusted.
 var errSignedInvalid error = &bites.StatusError{Status: 403, Message: "the signature of this URL does not match: the URL was changed, signed for another method or path, or signed with a key this app no longer has"}
@@ -315,9 +315,9 @@ var errSignedInvalid error = &bites.StatusError{Status: 403, Message: "the signa
 // through. The API document states them as required query parameters, and 401 and 403. Make the
 // links with Signer.SignURL(route, in, expires). It panics when s is nil or has no key.
 func SignedURL(s *Signer) bites.Policy {
-	where := corehook.Where()
+	where := coreapi.Where()
 	if s == nil || len(s.keys) == 0 {
-		corehook.Fail("SignedURL: the Signer has no key: make one with seal.NewSigner(key) and give it here\n\tregistered at " + where)
+		coreapi.Fail("SignedURL: the Signer has no key: make one with seal.NewSigner(key) and give it here\n\tregistered at " + where)
 	}
 	return urlPolicy("seal.SignedURL", where, s, s.check)
 }
@@ -333,7 +333,7 @@ func SignedURL(s *Signer) bites.Policy {
 // another Signer than s (its links would be a 403). Its own errors are returned for expires and
 // for a Signer with no key; a route registered for HEAD is refused.
 func (s *Signer) SignURL[In any](route bites.Route[In], in In, expires time.Time) (string, error) {
-	link, err := corehook.RouteParts(route, &in)
+	link, err := coreapi.RouteParts(route, &in)
 	if err != nil {
 		return "", err
 	}

@@ -11,7 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/corehook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // CSRFOptions configures CSRF (ADR 0057).
@@ -81,7 +81,7 @@ func CSRF(o CSRFOptions) bites.Middleware {
 		if org == "*" {
 			refuse(fn, `Origins[%d] is "*", which would let every site send requests with the user's cookies: list the origins`, i)
 		}
-		if why := corehook.BadOrigin(org); why != "" {
+		if why := coreapi.BadOrigin(org); why != "" {
 			refuse(fn, "Origins[%d] %q is not a full origin: %s", i, org, why)
 		}
 		c.origins[strings.ToLower(org)] = struct{}{}
@@ -93,7 +93,7 @@ func CSRF(o CSRFOptions) bites.Middleware {
 			c.cookie = "csrf"
 		}
 	}
-	if !corehook.ValidCookieName(c.cookie) {
+	if !coreapi.ValidCookieName(c.cookie) {
 		refuse(fn, "Cookie %q is not a cookie name: use an HTTP token", c.cookie)
 	}
 	if o.NotSecure && (strings.HasPrefix(c.cookie, "__Host-") || strings.HasPrefix(c.cookie, "__Secure-")) {
@@ -103,7 +103,7 @@ func CSRF(o CSRFOptions) bites.Middleware {
 	if c.header == "" {
 		c.header = "X-CSRF-Token"
 	}
-	if !corehook.IsToken(c.header) {
+	if !coreapi.IsToken(c.header) {
 		refuse(fn, "Header %q is not an HTTP header name", o.Header)
 	}
 	c.attrs = "; Path=/; SameSite=Strict"
@@ -313,7 +313,7 @@ func (c *csrf) token(req bites.Request) (string, bool) {
 	for b := headersOf(req); b != ""; {
 		var line string
 		var ok bool
-		if line, b, ok = corehook.CutLine(b); !ok {
+		if line, b, ok = coreapi.CutLine(b); !ok {
 			break
 		}
 		for line != "" {

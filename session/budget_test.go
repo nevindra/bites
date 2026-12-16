@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/sessionhook"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/session"
 )
 
@@ -33,11 +33,11 @@ func TestASessionCostsTheAllocationsADR0056Names(t *testing.T) {
 	}
 	// A cookie made by the same keys: the save a handler's Set causes, on a session made from nothing.
 	seedApp := bites.New(bites.Options{})
-	made, err := sessionhook.Issue(seedApp, session.NewSessions[budgetCart](seedApp, session.SessionOptions{Keys: []bites.Key{k}}), budgetCart{Items: []string{"tea", "milk"}})
+	made, err := coreapi.TryGetSession[bites.App, bites.SetCookie]().Issue(seedApp, session.NewSessions[budgetCart](seedApp, session.SessionOptions{Keys: []bites.Key{k}}), budgetCart{Items: []string{"tea", "milk"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := made.(bites.SetCookie)
+	c := made
 	cookie := "Cookie: " + c.Name + "=" + c.Value + "\r\n"
 	get := func(target string) []byte {
 		return []byte("GET " + target + " HTTP/1.1\r\nHost: x\r\n" + cookie + "\r\n")
@@ -87,11 +87,11 @@ func TestARouteThatReadsOrSetsItsSessionAllocatesWhatTheSessionRouteOfADR0056Nam
 		k[i] = byte(i + 1)
 	}
 	seedApp := bites.New(bites.Options{})
-	made, err := sessionhook.Issue(seedApp, session.NewSessions[budgetCart](seedApp, session.SessionOptions{Keys: []bites.Key{k}}), budgetCart{Items: []string{"tea", "milk"}})
+	made, err := coreapi.TryGetSession[bites.App, bites.SetCookie]().Issue(seedApp, session.NewSessions[budgetCart](seedApp, session.SessionOptions{Keys: []bites.Key{k}}), budgetCart{Items: []string{"tea", "milk"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed := made.(bites.SetCookie)
+	seed := made
 	get := func(cookie bool) []byte {
 		line := ""
 		if cookie {

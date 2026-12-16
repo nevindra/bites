@@ -24,24 +24,25 @@ package limit
 
 import (
 	"fmt"
-	"log/slog"
 	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/limithook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
-// The doors bites opened in internal/limithook, asserted once: bites is initialised before this
+// The doors bites opened in internal/coreapi, fetched typed once: bites is initialised before this
 // package, since this package imports it.
 var (
-	describe   = limithook.Describe.(func(limithook.Decl) bites.MiddlewareInfo)
-	reserve    = limithook.Reserve.(func(bites.Request, int) []byte)
-	appOf      = limithook.AppOf.(func(bites.Request) *bites.App)
-	loggerOf   = limithook.Logger.(func(*bites.App) *slog.Logger)
-	onShutdown = limithook.OnShutdown.(func(*bites.App, func()) bool)
-	refusal    = limithook.Refuse.(func(string) error)
+	appAPI     = coreapi.GetApp[bites.App]()
+	reqAPI     = coreapi.GetReq[bites.App, bites.Request]()
+	describe   = coreapi.GetLimit[bites.MiddlewareInfo]().Describe
+	reserve    = reqAPI.Reserve
+	appOf      = reqAPI.AppOf
+	loggerOf   = appAPI.Log
+	onShutdown = appAPI.OnShutdown
+	refusal    = coreapi.Refuse
 )
 
 // refuse panics with a *bites.RegistrationError for a limiter given a configuration that cannot

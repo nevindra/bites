@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/nevindra/bites/internal/corehook"
+	"github.com/nevindra/bites/internal/coreapi"
 
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/wire"
@@ -372,7 +372,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	}
 	p.provs = steps
 	if c.cfg.signer != nil {
-		for _, name := range []string{corehook.SignExpiresParam, corehook.SignSignatureParam} {
+		for _, name := range []string{coreapi.SignExpiresParam, coreapi.SignSignatureParam} {
 			inQuery := false
 			if p.query != nil {
 				_, inQuery = p.query.byName[name]
@@ -385,7 +385,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	if p.query != nil && p.query.strict {
 		p.query.elsewhere = c.provQueryKeys
 		if c.cfg.signer != nil {
-			p.query.elsewhere = append(slices.Clone(c.provQueryKeys), corehook.SignExpiresParam, corehook.SignSignatureParam)
+			p.query.elsewhere = append(slices.Clone(c.provQueryKeys), coreapi.SignExpiresParam, coreapi.SignSignatureParam)
 		}
 	}
 	if err := refuseNearRuleNames(t, c.inName); err != nil {

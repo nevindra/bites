@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/sessionhook"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/session"
 )
 
@@ -156,11 +156,10 @@ func (c *Client) ActingAs[T any](sessions *session.Sessions[T], value T) *Client
 	if sessions == nil {
 		c.tb.Fatalf("bitetest: Client.ActingAs: sessions is nil: give the *session.Sessions the app loads, the one its Providers read")
 	}
-	issued, err := sessionhook.Issue(c.srv.app, sessions, value)
+	ck, err := coreapi.TryGetSession[bites.App, bites.SetCookie]().Issue(c.srv.app, sessions, value)
 	if err != nil {
 		c.tb.Fatalf("bitetest: Client.ActingAs: the session cookie was not made: %v", err)
 	}
-	ck := issued.(bites.SetCookie)
 	out := &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: c.hdr, noContract: c.noContract}
 	now := clockOf(c.srv.app).Now()
 	e := Cookie{Name: ck.Name, Value: ck.Value, Domain: hostOf(nil), HostOnly: ck.Domain == "", Path: ck.Path, Secure: !ck.NotSecure, HttpOnly: !ck.NotHttpOnly}

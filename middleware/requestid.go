@@ -9,7 +9,7 @@ import (
 	"github.com/nevindra/bites/internal/reqctx"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/corehook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // RequestIDOptions configures RequestID.
@@ -84,7 +84,7 @@ func RequestID(opts ...RequestIDOptions) bites.Middleware {
 	if o.Header == "" {
 		o.Header = defaultRequestIDHeader
 	}
-	if !corehook.IsToken(o.Header) {
+	if !coreapi.IsToken(o.Header) {
 		refuse("RequestID", "Header %q is not an HTTP header name: use letters, digits and the symbols of RFC 9110 token, without spaces or colons", o.Header)
 	}
 	if o.Generate != nil {

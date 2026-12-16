@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nevindra/bites/internal/corehook"
+	"github.com/nevindra/bites/internal/coreapi"
 
 	"github.com/nevindra/bites/internal/contract"
 	"github.com/nevindra/bites/internal/router"
@@ -502,13 +502,13 @@ func (a *App) Check() error {
 	return a.checkErr
 }
 
-// checkObservers runs the check of each Observer that is a corehook.RouteChecker. The patterns are those
+// checkObservers runs the check of each Observer that is a coreapi.RouteChecker. The patterns are those
 // the Routers recorded, so a route Check refused still counts, and those of the route table,
 // each as Outcome.Route has it.
 func (a *App) checkObservers(pending []pendingRoute) []*RegistrationError {
-	var rcs []corehook.RouteChecker
+	var rcs []coreapi.RouteChecker
 	for _, o := range a.obs {
-		if rc, ok := o.(corehook.RouteChecker); ok {
+		if rc, ok := o.(coreapi.RouteChecker); ok {
 			rcs = append(rcs, rc)
 		}
 	}
@@ -532,9 +532,9 @@ func (a *App) checkObservers(pending []pendingRoute) []*RegistrationError {
 	}
 	a.mu.Lock()
 	a.router.Each(func(_, _ string, rt *route) { add(rt.pattern) })
-	var health []corehook.HealthPath
+	var health []coreapi.HealthPath
 	if h := &a.health; h.on {
-		for _, p := range []corehook.HealthPath{{Name: "Live", Path: h.live}, {Name: "Ready", Path: h.ready}} {
+		for _, p := range []coreapi.HealthPath{{Name: "Live", Path: h.live}, {Name: "Ready", Path: h.ready}} {
 			if p.Path != "" {
 				health = append(health, p)
 			}

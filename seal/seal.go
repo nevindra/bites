@@ -24,19 +24,19 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/corehook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
-// What this package needs of the core, asserted once (internal/corehook).
+// What this package needs of the core, fetched typed once (internal/coreapi).
 var (
-	checkKeys = corehook.CheckKeys.(func([]bites.Key) string)
-	urlPolicy = corehook.URLPolicy.(func(string, string, any, func(context.Context, bites.Request) error) bites.Policy)
+	checkKeys = coreapi.GetKeys[bites.Key]().CheckKeys
+	urlPolicy = coreapi.GetRoutes[bites.Router, bites.RouteOption, bites.Policy, bites.Request]().URLPolicy
 )
 
 // refuse panics with a *bites.RegistrationError for a constructor fn ("NewSealer") that was given
 // a configuration that cannot work (ADR 0007), naming the application's line.
 func refuse(fn, format string, args ...any) {
-	corehook.Fail(fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + corehook.Where())
+	coreapi.Fail(fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + coreapi.Where())
 }
 
 // Sealed values (ADR 0108): a value of the application's type T that must stay secret and
@@ -164,7 +164,7 @@ func NewSealer[T any](purpose string, keys ...bites.Key) *Sealer[T] {
 	}
 	var zero T
 	if _, err := jsonv2.Marshal(zero); err != nil {
-		refuse(fn, "%s cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's", corehook.TypeLabel(reflect.TypeFor[T]()))
+		refuse(fn, "%s cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's", coreapi.TypeLabel(reflect.TypeFor[T]()))
 	}
 	s := &Sealer[T]{purpose: purpose}
 	for _, k := range keys {
@@ -283,7 +283,7 @@ func (s *Sealer[T]) Open(ctx context.Context, text string) (T, error) {
 		}
 		var v T
 		if jsonv2.Unmarshal(plain[sealExpiryLen:], &v) != nil {
-			return zero, sealFail("opened, but its JSON is not a %s: the type changed since it was sealed", corehook.TypeLabel(reflect.TypeFor[T]()))
+			return zero, sealFail("opened, but its JSON is not a %s: the type changed since it was sealed", coreapi.TypeLabel(reflect.TypeFor[T]()))
 		}
 		return v, nil
 	}

@@ -16,9 +16,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/clock"
-	"github.com/nevindra/bites/internal/clockhook"
-	"github.com/nevindra/bites/internal/corehook"
-	"github.com/nevindra/bites/internal/jobhook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // Task is a Component made by Every, Cron and Worker: in-process work that lives as long as the
@@ -26,16 +24,16 @@ import (
 type Task struct{ base }
 
 // base is what App.Manage knows a Task by.
-type base = jobhook.Base
+type base = coreapi.JobBase
 
 // ComponentName is the name the constructor was given, which makes a Task a Component
 // (bites.Component); empty for the zero Task.
-func (t Task) ComponentName() string { return jobhook.SpecOf(t.base).Name }
+func (t Task) ComponentName() string { return coreapi.JobSpecOf(t.base).Name }
 
 // Run runs the task until ctx ends and returns once its work in progress has returned: a module
 // that runs a Task inside its own Component calls it. A Task given to Manage is run by the app.
 func (t Task) Run(ctx context.Context) error {
-	svc := jobhook.SpecOf(t.base)
+	svc := coreapi.JobSpecOf(t.base)
 	if svc.Start == nil {
 		return errors.New("job: Run on the zero Task: make one with job.Every, job.Cron or job.Worker")
 	}
@@ -59,7 +57,7 @@ func (t Task) Run(ctx context.Context) error {
 // RegistrationError naming the line) for a name that is empty or has a space, a quote or a control
 // character, and for a nil run.
 func Worker(name string, run func(ctx context.Context) error) Task {
-	where := corehook.Where()
+	where := coreapi.Where()
 	if badName(name) {
 		refuse("job.Worker", "", where, "the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as \"mail-sender\"")
 	}
@@ -67,7 +65,7 @@ func Worker(name string, run func(ctx context.Context) error) Task {
 		refuse("job.Worker", name, where, "run is nil: give the function the worker runs until its ctx is cancelled")
 	}
 	done := make(chan struct{})
-	return newTask(jobhook.Spec{
+	return newTask(coreapi.JobSpec{
 		Name: name,
 		Start: func(ctx context.Context) error {
 			go func() {
@@ -124,7 +122,7 @@ type EveryOptions struct {
 // one EveryOptions is given. A schedule at a clock time is Cron (ADR 0092), not an option
 // of Every; jitter is not offered. Give the result to App.Manage.
 func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task {
-	where := corehook.Where()
+	where := coreapi.Where()
 	if badName(name) {
 		refuse("job.Every", "", where, "the name is empty or has a space, a quote or a control character: give the word the log and the errors call this job by, such as \"purge-deleted\"")
 	}
@@ -147,7 +145,7 @@ func Every(name string, interval time.Duration, fn func(ctx context.Context) err
 		refuse("job.Every", name, where, "%d options values were given; give one EveryOptions", len(opts))
 	}
 	done := make(chan struct{})
-	return newTask(jobhook.Spec{
+	return newTask(coreapi.JobSpec{
 		Name: name,
 		Start: func(ctx context.Context) error {
 			clk := clockOf(ctx)
@@ -161,7 +159,7 @@ func Every(name string, interval time.Duration, fn func(ctx context.Context) err
 			arm := func(d time.Duration) clock.Timer {
 				g := gen.Add(1)
 				return clk.AfterFunc(d, func() {
-					t := everyTick{gen: g, release: clockhook.Run(clk)}
+					t := everyTick{gen: g, release: coreapi.RunClock(clk)}
 					select {
 					case tick <- t:
 					default:
@@ -248,11 +246,11 @@ func runEvery(ctx context.Context, clk clock.Clock, name string, interval time.D
 	}
 }
 
-func newTask(s jobhook.Spec) Task { return Task{jobhook.New(s)} }
+func newTask(s coreapi.JobSpec) Task { return Task{coreapi.NewJob(s)} }
 
 // clockOf is the clock of the app ctx belongs to, else the machine's.
 func clockOf(ctx context.Context) clock.Clock {
-	if c := corehook.CtxClock(ctx); c != nil {
+	if c := coreapi.CtxClock(ctx); c != nil {
 		return c
 	}
 	return clock.Real()
@@ -281,5 +279,5 @@ func refuse(ctor, name, where, format string, args ...any) {
 	if name != "" {
 		label += fmt.Sprintf("(%q)", name)
 	}
-	corehook.Fail(label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where)
+	coreapi.Fail(label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where)
 }

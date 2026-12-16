@@ -1,47 +1,8 @@
 package bites
 
 import (
-	"log/slog"
 	"sync"
-
-	"github.com/nevindra/bites/internal/limithook"
 )
-
-// The limiters live in package limit (ADR 0055, ADR 0091), which imports this one. What a
-// limiter needs that only this package can give (the room it writes in the request's slab, the
-// app a request is served by, Shutdown's call to send its waiting requests away, the 503
-// documented as the load shed answer, a RegistrationError) goes through internal/limithook,
-// whose variables are set here, before limit is initialised. Nothing of it is exported: an
-// application's middleware cannot reserve slab room or declare the shed answer, as before the
-// limiters moved (ADR 0022).
-
-func init() {
-	limithook.Describe = func(d limithook.Decl) MiddlewareInfo {
-		info := MiddlewareInfo{Name: d.Name, Answers: d.Answers, room: d.Room, shed: d.Shed}
-		if d.Limiter != "" {
-			info.limit = &limitDecl{kind: d.Kind, name: d.Limiter, same: d.Same, why: d.Why}
-		}
-		return info
-	}
-	limithook.Reserve = func(req Request, n int) []byte {
-		if !req.live() {
-			return nil
-		}
-		if req.run.guard != nil {
-			return make([]byte, n)
-		}
-		return req.run.ex.Slab().Reserve(n)
-	}
-	limithook.AppOf = func(req Request) *App {
-		if !req.live() {
-			return nil
-		}
-		return req.run.a
-	}
-	limithook.Logger = func(a *App) *slog.Logger { return a.log }
-	limithook.OnShutdown = func(a *App, drain func()) bool { return a.drains.add(drain) }
-	limithook.Refuse = func(msg string) error { return &RegistrationError{msg: msg} }
-}
 
 // limitDecl is what a limiter of package limit declares beyond its MiddlewareInfo: its kind,
 // its name and the limiter itself, for the check that two limiters the app can see do not share a

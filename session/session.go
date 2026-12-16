@@ -17,7 +17,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"log/slog"
 	"reflect"
 	"strings"
 	"sync"
@@ -25,10 +24,8 @@ import (
 	"unsafe"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/contract"
-	"github.com/nevindra/bites/internal/corehook"
-	"github.com/nevindra/bites/internal/sessionhook"
+	"github.com/nevindra/bites/internal/coreapi"
 )
 
 // Sessions (ADR 0056): a value of the application's type T kept for a browser across requests,
@@ -39,26 +36,28 @@ import (
 // value (ADR 0009) and the one change a handler makes outside it is the one it stated by calling
 // Set or Clear.
 
-// What this package needs of the core, asserted once (internal/corehook).
+// What this package needs of the core, fetched typed once (internal/coreapi).
 var (
-	appLog          = corehook.AppLog.(func(*bites.App) *slog.Logger)
-	appClock        = corehook.AppClock.(func(*bites.App) clock.Clock)
-	checked         = corehook.Checked.(func(*bites.App) bool)
-	providerByOwner = corehook.ProviderByOwner.(func(*bites.App, string) (string, string, bool))
-	uses            = corehook.Uses.(func(*bites.App, any, string, string))
-	crossSite       = corehook.CrossSite.(func(*bites.App))
-	amendProvider   = corehook.AmendProvider.(func(*bites.App, reflect.Type, contract.ProviderExtras))
-	appContext      = corehook.AppContext.(func(*bites.App) context.Context)
-	cookieText      = corehook.CookieText.(func(bites.SetCookie) (string, error))
-	headersOf       = corehook.Headers.(func(bites.Request) string)
-	markPrivate     = corehook.MarkPrivate.(func(bites.Request))
-	varyCookie      = corehook.VaryCookie.(func(bites.Request))
+	appAPI          = coreapi.GetApp[bites.App]()
+	reqAPI          = coreapi.GetReq[bites.App, bites.Request]()
+	appLog          = appAPI.Log
+	appClock        = appAPI.Clock
+	checked         = appAPI.Checked
+	providerByOwner = appAPI.ProviderByOwner
+	uses            = appAPI.Uses
+	crossSite       = appAPI.CrossSite
+	amendProvider   = appAPI.AmendProvider
+	appContext      = appAPI.Context
+	cookieText      = coreapi.GetCookies[bites.SetCookie]().CookieText
+	headersOf       = reqAPI.Headers
+	markPrivate     = reqAPI.MarkPrivate
+	varyCookie      = reqAPI.VaryCookie
 )
 
 // refuse panics with a *bites.RegistrationError for NewSessions given a configuration that cannot
 // work (ADR 0007), naming the application's line.
 func refuse(fn, format string, args ...any) {
-	corehook.Fail(fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + corehook.Where())
+	coreapi.Fail(fn + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + coreapi.Where())
 }
 
 // maxCookieLen is what a browser keeps of one cookie, name, value and attributes together.
@@ -318,7 +317,7 @@ func (s Session[T]) Clear() {
 // Session made by hand has nowhere to keep a change, and ignoring it would sign no one in.
 func (s Session[T]) must(verb string) *sessionState[T] {
 	if s.st == nil {
-		panic(fmt.Sprintf("bites: %s on a Session that NewSessions did not provide: take the Session[%s] as a field of the Input, which the app fills, and not as a value made by hand", verb, corehook.TypeLabel(reflect.TypeFor[T]())))
+		panic(fmt.Sprintf("bites: %s on a Session that NewSessions did not provide: take the Session[%s] as a field of the Input, which the app fills, and not as a value made by hand", verb, coreapi.TypeLabel(reflect.TypeFor[T]())))
 	}
 	return s.st
 }
@@ -434,13 +433,13 @@ func (k *sessionKey) aead(name string, epoch, lo uint32) cipher.AEAD {
 // missing, or the method is not func() string on T.
 func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 	t := reflect.TypeFor[T]()
-	fn := "NewSessions[" + corehook.TypeLabel(t) + "]"
-	where := corehook.Where()
+	fn := "NewSessions[" + coreapi.TypeLabel(t) + "]"
+	where := coreapi.Where()
 	if app == nil {
-		refuse(fn, "the app is nil: give the *App the sessions are for, as session.NewSessions[%s](app, session.SessionOptions{...})", corehook.TypeLabel(t))
+		refuse(fn, "the app is nil: give the *App the sessions are for, as session.NewSessions[%s](app, session.SessionOptions{...})", coreapi.TypeLabel(t))
 	}
 	if checked(app) {
-		refuse(fn, "called after Check, which has compiled every route already, so the routes that ask for Session[%[1]s] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.New", corehook.TypeLabel(t))
+		refuse(fn, "called after Check, which has compiled every route already, so the routes that ask for Session[%[1]s] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.New", coreapi.TypeLabel(t))
 	}
 	if owner, at, ok := providerByOwner(app, "NewSessions["); ok {
 		refuse(fn, "the app already has sessions, %s registered at %s, and an answer carries one session cookie, so a second would lose the cookie of one of them: keep what both need in one session type", owner, at)
@@ -449,7 +448,7 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 	case t.Name() == "" || t.PkgPath() == "":
 		refuse(fn, "the session's type %s is not a type of your own, and every untagged field of that type in an Input would ask for the session: give it a name, as type Login struct{ UserID string }", t)
 	case t.Kind() == reflect.Interface:
-		refuse(fn, "the session's type %s is an interface, which cannot be decoded from a cookie: give a struct of plain fields", corehook.TypeLabel(t))
+		refuse(fn, "the session's type %s is an interface, which cannot be decoded from a cookie: give a struct of plain fields", coreapi.TypeLabel(t))
 	}
 	if len(o.Keys) == 0 {
 		refuse(fn, "Keys is empty: give at least one Key of 32 random bytes (crypto/rand), kept outside the source")
@@ -480,7 +479,7 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 			name = "session"
 		}
 	}
-	if !corehook.ValidCookieName(name) {
+	if !coreapi.ValidCookieName(name) {
 		refuse(fn, "Cookie %q is not a cookie name: use an HTTP token", name)
 	}
 	if strings.HasPrefix(name, "__Host-") && (o.Domain != "" || path != "/" || o.NotSecure) {
@@ -521,17 +520,17 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 	}
 	var zero T
 	if _, err := jsonv2.Marshal(zero); err != nil {
-		refuse(fn, "the session's type %s cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields", corehook.TypeLabel(t))
+		refuse(fn, "the session's type %s cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields", coreapi.TypeLabel(t))
 	}
 	if owner, ok := ownerMethod[T](fn); ok {
 		if o.Store == nil {
-			refuse(fn, "%s states an owner (a SessionOwner method) but SessionOptions has no Store, and a session sealed in a cookie cannot be revoked: give a Store, or drop the SessionOwner method", corehook.TypeLabel(t))
+			refuse(fn, "%s states an owner (a SessionOwner method) but SessionOptions has no Store, and a session sealed in a cookie cannot be revoked: give a Store, or drop the SessionOwner method", coreapi.TypeLabel(t))
 		}
 		s.owner = owner
 	}
 	if o.Sockets != nil {
 		if s.owner == nil {
-			refuse(fn, "SessionOptions.Sockets is set but %s states no owner (a SessionOwner method), so RevokeOwner, the only call that closes them, cannot be used: add func (%[1]s) SessionOwner() string and give a Store, or drop Sockets", corehook.TypeLabel(t))
+			refuse(fn, "SessionOptions.Sockets is set but %s states no owner (a SessionOwner method), so RevokeOwner, the only call that closes them, cannot be used: add func (%[1]s) SessionOwner() string and give a Store, or drop Sockets", coreapi.TypeLabel(t))
 		}
 		s.socks = o.Sockets
 	}
@@ -545,7 +544,7 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 	empty.MaxAge = s.maxAge
 	b, _ := cookieText(empty)
 	s.attrs = len(b)
-	s.noSess = corehook.Absent("the request carries no session: sign in first, or the session has expired")
+	s.noSess = coreapi.Absent("the request carries no session: sign in first, or the session has expired")
 
 	scheme := &contract.Scheme{
 		Type: "apiKey", In: "cookie", Name: name,
@@ -572,13 +571,13 @@ func ownerMethod[T any](fn string) (func(T) string, bool) {
 	m, ok := t.MethodByName(sessionOwnerName)
 	if !ok {
 		if _, onPtr := reflect.PointerTo(t).MethodByName(sessionOwnerName); onPtr {
-			refuse(fn, "SessionOwner is declared on *%[1]s but a Session holds a %[1]s, so it would never be found: declare it on the value receiver, func (%[1]s) SessionOwner() string", corehook.TypeLabel(t))
+			refuse(fn, "SessionOwner is declared on *%[1]s but a Session holds a %[1]s, so it would never be found: declare it on the value receiver, func (%[1]s) SessionOwner() string", coreapi.TypeLabel(t))
 		}
 		return nil, false
 	}
 	f, ok := m.Func.Interface().(func(T) string)
 	if !ok {
-		refuse(fn, "%s has a SessionOwner method of type %s; it must be func() string, returning the owner of the session", corehook.TypeLabel(t), m.Type.String())
+		refuse(fn, "%s has a SessionOwner method of type %s; it must be func() string, returning the owner of the session", coreapi.TypeLabel(t), m.Type.String())
 	}
 	return f, true
 }
@@ -596,7 +595,7 @@ func ownerMethod[T any](fn string) (func(T) string, bool) {
 // Provider of the User must refuse a disabled User on every request (ADR 0056).
 func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error) {
 	if s.owner == nil {
-		return 0, fmt.Errorf("bites: RevokeOwner on the Sessions of %s, which has no SessionOwner method: add func (%[1]s) SessionOwner() string and give a Store", corehook.TypeLabel(reflect.TypeFor[T]()))
+		return 0, fmt.Errorf("bites: RevokeOwner on the Sessions of %s, which has no SessionOwner method: add func (%[1]s) SessionOwner() string and give a Store", coreapi.TypeLabel(reflect.TypeFor[T]()))
 	}
 	if owner == "" {
 		return 0, errors.New("bites: RevokeOwner was given an empty owner, which names no one: pass the id of the User whose sessions end")
@@ -628,7 +627,7 @@ func (s *Sessions[T]) load(ctx context.Context, req bites.Request) (Session[T], 
 	for cookies != "" {
 		var line string
 		var ok bool
-		if line, cookies, ok = corehook.CutLine(cookies); !ok {
+		if line, cookies, ok = coreapi.CutLine(cookies); !ok {
 			break
 		}
 		for line != "" {
@@ -840,7 +839,7 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 	}
 	ss := st.s
 	if ss.owner == nil {
-		return 0, fmt.Errorf("bites: RevokeOthers on a Session of %s, which has no SessionOwner method: add func (%[1]s) SessionOwner() string and give a Store", corehook.TypeLabel(reflect.TypeFor[T]()))
+		return 0, fmt.Errorf("bites: RevokeOthers on a Session of %s, which has no SessionOwner method: add func (%[1]s) SessionOwner() string and give a Store", coreapi.TypeLabel(reflect.TypeFor[T]()))
 	}
 	st.mu.Lock()
 	op, val, keep, done := st.op, st.val, st.id, st.done
@@ -1011,13 +1010,15 @@ type issuer interface {
 }
 
 func init() {
-	sessionhook.Issue = func(app, sessions, value any) (any, error) {
-		is, ok := sessions.(issuer)
-		if !ok {
-			return nil, fmt.Errorf("bites: %T is not a *session.Sessions", sessions)
-		}
-		return is.issue(app.(*bites.App), value)
-	}
+	coreapi.SetSession(&coreapi.SessionHooks[bites.App, bites.SetCookie]{
+		Issue: func(app *bites.App, sessions, value any) (bites.SetCookie, error) {
+			is, ok := sessions.(issuer)
+			if !ok {
+				return bites.SetCookie{}, fmt.Errorf("bites: %T is not a *session.Sessions", sessions)
+			}
+			return is.issue(app, value)
+		},
+	})
 }
 
 // issue is the save of a new session, with a context whose bites.Now is a's clock, so a Store that
