@@ -985,6 +985,10 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 		want string
 	}{
 		{"a negative timeout", httpclient.Options{Timeout: -1}, "Timeout is -1ns"},
+		{"a negative dial timeout", httpclient.Options{DialTimeout: -1}, "DialTimeout is -1ns"},
+		{"dial timeout with custom transport", httpclient.Options{DialTimeout: time.Second, Transport: http.DefaultTransport}, "DialTimeout is set together with Transport"},
+		{"a negative max idle conns", httpclient.Options{MaxIdleConnsPerHost: -1}, "MaxIdleConnsPerHost is -1"},
+		{"max idle conns with custom transport", httpclient.Options{MaxIdleConnsPerHost: 8, Transport: http.DefaultTransport}, "MaxIdleConnsPerHost is set together with Transport"},
 		{"a negative cap", httpclient.Options{MaxResponseBody: -1}, "MaxResponseBody is -1"},
 		{"a negative number of attempts", httpclient.Options{Retry: httpclient.Retry{MaxAttempts: -1}}, "Retry.MaxAttempts is -1"},
 		{"eleven attempts", httpclient.Options{Retry: httpclient.Retry{MaxAttempts: 11}}, "Retry.MaxAttempts is 11"},

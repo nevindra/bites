@@ -49,11 +49,15 @@ For a call whose answer is empty (a `204`, or a body of nothing), use `httpclien
 
 | Setting | Default |
 |---|---|
-| Timeout of each attempt | **30 seconds** |
+| Timeout of each attempt (`Timeout`) | **30 seconds** |
+| Dial timeout (`DialTimeout`) | **30 seconds** |
+| Idle connections per host (`MaxIdleConnsPerHost`) | **32** |
 | Response body cap (`MaxResponseBody`) | **10 MiB** |
 | Redirects | not followed: a 3xx is a `*StatusError` |
 
-- Both limits are on without being asked.
+- Limits are on without being asked.
+- `Timeout` is never none, so a call whose context forgot a deadline cannot hang forever. For long-lived streams or downloads, make a separate `Client` with a larger `Timeout` (for example `24 * time.Hour`) and bound each call through its context.
+- Set `DialTimeout` or `MaxIdleConnsPerHost` on `Options` instead of cloning `http.DefaultTransport` by hand, which leaves `MaxIdleConnsPerHost` at Go's default of **2**.
 - The request's context bounds the whole call. `JSON` has no context of its own, since two could disagree.
 - A body larger than `MaxResponseBody` is not cut. The call returns an error for which `errors.Is(err, httpclient.ErrResponseTooLarge)` is true, and its message names the option.
 - The reasons for not following redirects are in the design page.

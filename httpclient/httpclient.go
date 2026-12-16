@@ -64,11 +64,13 @@ const (
 // a 10 MiB cap on a response body and no retries.
 type Options struct {
 	// Transport makes the requests. Nil means a clone of http.DefaultTransport with
-	// MaxIdleConnsPerHost raised from 2 to 32, so the client has a connection pool of its own,
-	// keeps up to 32 idle connections to a host (more than 2 concurrent calls to one host reuse
-	// connections instead of each dialling and handshaking again) and honours the proxy
-	// environment variables. A Transport given
-	// is used as it is and is the caller's to close.
+	// MaxIdleConnsPerHost raised from 2 to 32 (or Options.MaxIdleConnsPerHost when set) and
+	// Options.DialTimeout applied when set, so the client has a connection pool of its own,
+	// keeps idle connections to a host instead of dialling and handshaking again, and honours
+	// the proxy environment variables. A Transport given is used as it is and is the caller's to
+	// close; note that cloning http.DefaultTransport leaves MaxIdleConnsPerHost at Go's default
+	// of 2, so set it on your Transport or leave Transport nil and use DialTimeout and
+	// MaxIdleConnsPerHost here.
 	//
 	// Whether a request was sent is read from net/http's httptrace hooks, which an *http.Transport
 	// fires and a RoundTripper that wraps one passes on through the request's context. A
@@ -77,6 +79,15 @@ type Options struct {
 	// asked to connect: there is nothing to tell "refused" from "lost", and "may have" is what
 	// the error must say when it cannot tell.
 	Transport http.RoundTripper
+	// DialTimeout bounds opening each TCP connection on the default transport, 30 seconds when
+	// zero. Lower it (for example 500 ms on a LAN) so an unreachable host fails fast without
+	// cloning http.DefaultTransport by hand. Refused when negative or when Transport is set,
+	// since a custom Transport uses its own DialContext.
+	DialTimeout time.Duration
+	// MaxIdleConnsPerHost is the most idle connections kept per host on the default transport,
+	// 32 when zero. Refused when negative or when Transport is set, since a custom Transport
+	// uses its own pool settings.
+	MaxIdleConnsPerHost int
 	// Timeout bounds each attempt, from the start of the request to the last byte of its response
 	// body being read or the body being closed. It is 30 seconds when zero and never none: for a
 	// longer transfer, give a larger value. The whole call, retries and waits included, is bounded
@@ -171,6 +182,18 @@ func New(o Options) *Client {
 	if o.Timeout < 0 {
 		fail("Timeout is %s; give a positive duration, or leave it zero for 30 seconds", o.Timeout)
 	}
+	if o.DialTimeout < 0 {
+		fail("DialTimeout is %s; give a positive duration, or leave it zero for 30 seconds", o.DialTimeout)
+	}
+	if o.DialTimeout > 0 && o.Transport != nil {
+		fail("DialTimeout is set together with Transport, so DialTimeout would be ignored: set DialContext on your Transport, or leave Transport nil")
+	}
+	if o.MaxIdleConnsPerHost < 0 {
+		fail("MaxIdleConnsPerHost is %d; give a positive count, or leave it zero for 32", o.MaxIdleConnsPerHost)
+	}
+	if o.MaxIdleConnsPerHost > 0 && o.Transport != nil {
+		fail("MaxIdleConnsPerHost is set together with Transport, so MaxIdleConnsPerHost would be ignored: set MaxIdleConnsPerHost on your Transport, or leave Transport nil")
+	}
 	if o.MaxResponseBody < 0 {
 		fail("MaxResponseBody is %d; give a positive number of bytes, or leave it zero for 10 MiB", o.MaxResponseBody)
 	}
@@ -212,7 +235,15 @@ func New(o Options) *Client {
 		c.rt = http.DefaultTransport
 		if t, ok := c.rt.(*http.Transport); ok {
 			t = t.Clone()
-			t.MaxIdleConnsPerHost = defaultMaxIdlePerHost
+			maxIdle := defaultMaxIdlePerHost
+			if o.MaxIdleConnsPerHost > 0 {
+				maxIdle = o.MaxIdleConnsPerHost
+			}
+			t.MaxIdleConnsPerHost = maxIdle
+			if o.DialTimeout > 0 {
+				d := &net.Dialer{Timeout: o.DialTimeout, KeepAlive: 30 * time.Second}
+				t.DialContext = d.DialContext
+			}
 			c.rt = t
 			c.tracing = true
 		}

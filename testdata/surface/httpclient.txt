@@ -12,8 +12,10 @@ field Error.Reason Reason
 field Error.Sent bool
 field Error.URL string
 field Options.Clock bites.Clock
+field Options.DialTimeout time.Duration
 field Options.IdempotencyHeader string
 field Options.Log *slog.Logger
+field Options.MaxIdleConnsPerHost int
 field Options.MaxResponseBody int64
 field Options.NoTraceparent bool
 field Options.Observe func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(resp *http.Response, err error))
