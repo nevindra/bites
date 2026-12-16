@@ -260,19 +260,13 @@ func New(parent context.Context, w Watch) *Ctx {
 }
 
 // Deadline returns the earlier of this request's deadline (from Limits.HandlerTimeout or
-// bites.Timeout) and its parent context's deadline.
+// bites.Timeout) and its parent context's deadline, anchored to time.Now() so stdlib context
+// derivation (context.WithTimeout, time.Until) works under both real and fake clocks.
 func (c *Ctx) Deadline() (time.Time, bool) {
 	var dl time.Time
 	var ok bool
 	if w := c.due.Load(); w != 0 && c.app != nil && !c.app.Epoch.IsZero() {
-		clk := c.app.Clock
-		var now time.Time
-		if clk != nil {
-			now = clk.Now()
-		} else {
-			now = time.Now()
-		}
-		nowMs := uint32(clock.Since(clk, c.app.Epoch)/time.Millisecond) & DueMask
+		nowMs := uint32(clock.Since(c.app.Clock, c.app.Epoch)/time.Millisecond) & DueMask
 		dueMs := w & DueMask
 		diff := (dueMs - nowMs) & DueMask
 		var delta time.Duration
@@ -281,7 +275,7 @@ func (c *Ctx) Deadline() (time.Time, bool) {
 		} else {
 			delta = time.Duration(diff) * time.Millisecond
 		}
-		dl, ok = now.Add(delta), true
+		dl, ok = time.Now().Add(delta), true
 	} else if c.state.Load()&stDeadlineExt != 0 {
 		c.mu.Lock()
 		if c.ext != nil && !c.ext.deadline.IsZero() {

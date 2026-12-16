@@ -108,7 +108,7 @@ func (ex *Exchange) SetExternalDeadline(d time.Duration) {
 		ex.ctx.SetExternalDue(due)
 		return
 	}
-	ex.ctx.SetDeadline(s.now().Add(d))
+	ex.ctx.SetDeadline(time.Now().Add(d))
 }
 
 // ClearExternalDeadline removes the deadline recorded by SetExternalDeadline.

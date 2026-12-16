@@ -15,7 +15,10 @@ const (
 	bigMaxShift = 23 // the largest class, 8 MiB; a larger buffer is not kept
 )
 
-var bigBufs [bigMaxShift - bigMinShift + 1]sync.Pool
+var (
+	bigBufs    [bigMaxShift - bigMinShift + 1]sync.Pool
+	bigHdrPool = sync.Pool{New: func() any { return new([]byte) }}
+)
 
 // takeBig returns an empty buffer whose capacity is at least n.
 func takeBig(n int) []byte {
@@ -25,7 +28,10 @@ func takeBig(n int) []byte {
 		return make([]byte, 0, n)
 	}
 	if p, ok := bigBufs[k-bigMinShift].Get().(*[]byte); ok {
-		return (*p)[:0]
+		b := (*p)[:0]
+		*p = nil
+		bigHdrPool.Put(p)
+		return b
 	}
 	return make([]byte, 0, 1<<k)
 }
@@ -39,6 +45,7 @@ func putBig(b []byte) {
 	if k < bigMinShift || cap(b) > 1<<bigMaxShift {
 		return
 	}
-	b = b[:0]
-	bigBufs[k-bigMinShift].Put(&b)
+	p := bigHdrPool.Get().(*[]byte)
+	*p = b[:0]
+	bigBufs[k-bigMinShift].Put(p)
 }
