@@ -1,0 +1,72 @@
+[
+  {
+    "plant": "StopBeforePool",
+    "test": {
+      "dir": "specs/handler-timeout",
+      "run": "TestStaleTimerCallbackNeverCancelsReusedRequest"
+    },
+    "edits": [
+      {
+        "file": "run.go",
+        "find": "\t\t\tif dl.timer.Stop() && dl.reusable {\n",
+        "replace": "\t\t\t_ = dl.timer.Stop()\n\t\t\tif dl.reusable {\n"
+      }
+    ]
+  },
+  {
+    "plant": "KeepLateSuccess",
+    "test": {
+      "dir": "specs/handler-timeout",
+      "run": "TestLateSuccessIsKeptAndLateErrorBecomes503"
+    },
+    "edits": [
+      {
+        "file": "run.go",
+        "find": "\tif status >= 200 && status < 400 && !stream {\n",
+        "replace": "\tif false && status >= 200 && status < 400 && !stream {\n"
+      }
+    ]
+  },
+  {
+    "plant": "ExternalFlagFirst",
+    "test": {
+      "dir": "specs/handler-timeout",
+      "run": "TestWatchdogIgnoresExternalTimeoutDeadline"
+    },
+    "edits": [
+      {
+        "file": "internal/reqctx/reqctx.go",
+        "find": "func (c *Ctx) SetExternalDue(t uint32) {\n\tfor {\n\t\ts := c.state.Load()\n\t\tif s&stExternalDue != 0 || c.state.CompareAndSwap(s, s|stExternalDue) {\n\t\t\tbreak\n\t\t}\n\t}\n\tc.due.Store(t)\n}\n",
+        "replace": "func (c *Ctx) SetExternalDue(t uint32) {\n\tc.due.Store(t)\n\ttime.Sleep(time.Millisecond)\n\tfor {\n\t\ts := c.state.Load()\n\t\tif s&stExternalDue != 0 || c.state.CompareAndSwap(s, s|stExternalDue) {\n\t\t\treturn\n\t\t}\n\t}\n}\n"
+      }
+    ]
+  },
+  {
+    "plant": "ExpireUsesCAS",
+    "test": {
+      "dir": "specs/handler-timeout",
+      "run": "TestExpireAndEndDueAgreeOnCancellation"
+    },
+    "edits": [
+      {
+        "file": "internal/reqctx/reqctx.go",
+        "find": "\tif c.due.CompareAndSwap(w, DueFired|now&DueMask) {\n\t\tc.Cancel(context.DeadlineExceeded)\n\t}\n",
+        "replace": "\t_ = w\n\ttime.Sleep(2 * time.Millisecond)\n\tc.due.Store(DueFired | now&DueMask)\n\tc.Cancel(context.DeadlineExceeded)\n"
+      }
+    ]
+  },
+  {
+    "plant": "WatchdogStoreBeforeLoad",
+    "test": {
+      "dir": "specs/handler-timeout",
+      "run": "TestWatchdogNeverStrandsActiveDeadline"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/due.go",
+        "find": "\tex.ctx.SetDue(due)\n\t// The store above comes before these loads, and a wake stores armed false before it walks,\n\t// so either this request sees the watchdog stopped or due after it, and arms it for this due\n\t// time, or that walk sees this request and arms it for the earliest due time it saw.\n\tif !s.wd.armed.Load() || dueBefore(due, s.wd.next.Load()) {\n\t\ts.dueArm(due)\n\t}\n",
+        "replace": "\tneedArm := !s.wd.armed.Load() || dueBefore(due, s.wd.next.Load())\n\tif !needArm {\n\t\ttime.Sleep(45 * time.Millisecond)\n\t}\n\tex.ctx.SetDue(due)\n\tif needArm {\n\t\ts.dueArm(due)\n\t}\n"
+      }
+    ]
+  }
+]

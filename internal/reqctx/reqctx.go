@@ -591,13 +591,13 @@ func (c *Ctx) SetDue(t uint32) { c.due.Store(t) }
 // SetExternalDue records a deadline millisecond owned by an external timer (bites.Timeout), so
 // Deadline() returns it with zero allocations while the engine watchdog's Expire skips it.
 func (c *Ctx) SetExternalDue(t uint32) {
-	c.due.Store(t)
 	for {
 		s := c.state.Load()
 		if s&stExternalDue != 0 || c.state.CompareAndSwap(s, s|stExternalDue) {
-			return
+			break
 		}
 	}
+	c.due.Store(t)
 }
 
 // ClearExternalDue clears an external deadline previously recorded by SetExternalDue or SetDeadline.
