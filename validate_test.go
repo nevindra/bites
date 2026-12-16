@@ -212,7 +212,6 @@ type Constrained struct {
 }
 
 func TestValidateTagsAreCheckedInPathQueryHeaderAndCookieWithWireNames(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) { app.Public().Get("/c/{id}", echo[Constrained]) })
 	ok := bitesReq("/c/7?q=a&limit=3&tags=x&tags=y", "abc", "s")
 	if r := srv.Do(ok); r.Status != 200 || !strings.Contains(r.Text(), `"id":7`) || !strings.Contains(r.Text(), `"token":"abc"`) {
@@ -250,7 +249,6 @@ type Signup struct {
 }
 
 func TestValidateTagsAreCheckedInAJSONBodyAndReportedWithTheOtherErrors(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) { app.Public().Post("/s", echo[Signup]) })
 	r := srv.Do(jsonReq("POST", "/s", `{"name":"Ada","nick":"abc","code":"1234","seats":2,"opt":"ab"}`))
 	if r.Status != 200 {
@@ -267,7 +265,6 @@ func TestValidateTagsAreCheckedInAJSONBodyAndReportedWithTheOtherErrors(t *testi
 }
 
 func TestALengthIsCountedInCharactersNotBytes(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) { app.Public().Post("/s", echo[Signup]) })
 	// "日本語" is 3 characters and 9 bytes; Nick allows 3.
 	r := srv.Do(jsonReq("POST", "/s", `{"name":"x","nick":"日本語","code":"日本語字"}`))
@@ -279,7 +276,6 @@ func TestALengthIsCountedInCharactersNotBytes(t *testing.T) {
 }
 
 func TestARuleFailureNeverEchoesTheClientsValue(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) { app.Public().Post("/s", echo[Signup]) })
 	long := strings.Repeat("secret", 10000)
 	r := srv.Do(jsonReq("POST", "/s", `{"name":"x","nick":"`+long+`","code":"1234"}`))
@@ -295,7 +291,6 @@ type PalList struct {
 }
 
 func TestADiveRuleOnAListNamesTheElementThatFails(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) { app.Public().Post("/p", echo[PalList]) })
 	if r := srv.Do(jsonReq("POST", "/p", `{"pals":["x","y"]}`)); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
@@ -313,7 +308,6 @@ type mixedValidated struct {
 func (in *mixedValidated) Validate() error { return bites.InvalidAt("body.name", "taken") }
 
 func TestARuleFailureStopsTheRequestBeforeValidateRuns(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
 		app.Public().Post("/m", func(_ context.Context, in mixedValidated) (struct{}, error) { return struct{}{}, nil })
 	})
@@ -523,7 +517,6 @@ type CSVIn struct {
 }
 
 func csvSrv(t *testing.T) *bitetest.Client {
-	bites.NeedsRuleTags(t)
 	return start(t, func(app *bites.App) {
 		app.Public().Get("/c", func(_ context.Context, in CSVIn) (struct {
 			Stage, Name []string
@@ -607,7 +600,6 @@ func TestACSVHeaderTrimsSpacesAroundCommasAndAnItemsBoundOnANamedCSVIsA400(t *te
 }
 
 func TestTheAPIDocumentDescribesACSVQueryAsAnArrayInFormStyleWithoutExplode(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Get("/c", func(context.Context, CSVIn) (struct{}, error) { return struct{}{}, nil })
@@ -689,7 +681,6 @@ func TestAOneSidedBoundIsAOneSidedSentenceAndAOneSidedMinMax(t *testing.T) {
 }
 
 func TestACSVParameterIsDocumentedAsAnArrayOfItsElementsWithTheItemsBound(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Get("/c", func(context.Context, CSVIn) (struct{}, error) { return struct{}{}, nil })

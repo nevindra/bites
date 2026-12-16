@@ -588,24 +588,31 @@ func (a *App) startingNow() string {
 
 // migrateAndCheck runs the migrations through the Migrator, and those of a second database through
 // its own (migrationRuns), then every Component's Check, in order, each within the component
-// timeout.
+// timeout. Each call gets a context bounded by Options.ComponentTimeout so a slow migration or
+// check is cancelled instead of leaking a goroutine.
 func (a *App) migrateAndCheck() error {
 	lc := &a.life
-	ctx := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
+	base := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
 	runs, _ := migrationRuns(lc.services) // Check refused what has no database
 	for _, r := range runs {
 		if len(r.sets) == 0 {
 			continue
 		}
 		a.setCurrent(r.name)
-		if err := a.invoke(r.name, "Migrate", func(ctx context.Context) error { return r.m.Migrate(ctx, r.sets...) }, ctx, true); err != nil {
+		cctx, cancel := context.WithTimeout(base, lc.wait())
+		err := a.invoke(r.name, "Migrate", func(ctx context.Context) error { return r.m.Migrate(ctx, r.sets...) }, cctx, true)
+		cancel()
+		if err != nil {
 			return err
 		}
 	}
 	for _, e := range lc.services {
 		if e.checker != nil {
 			a.setCurrent(e.Name)
-			if err := a.invoke(e.Name, "Check", e.checker.Check, ctx, true); err != nil {
+			cctx, cancel := context.WithTimeout(base, lc.wait())
+			err := a.invoke(e.Name, "Check", e.checker.Check, cctx, true)
+			cancel()
+			if err != nil {
 				return err
 			}
 		}

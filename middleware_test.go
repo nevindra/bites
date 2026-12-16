@@ -935,3 +935,32 @@ func TestRequestHostIsTheAuthorityOfAnAbsoluteFormTargetAsTheEngineReadsIt(t *te
 		t.Fatalf("%q, want %q", seen, want)
 	}
 }
+
+func TestResponseSetHeaderReplacesAllDuplicatesWithoutAliasingCopies(t *testing.T) {
+	app := bites.New(bites.Options{})
+	var copySaw []string
+	var finalSaw []string
+	app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		res := next.Call(ctx)
+		res.AddHeader("X-Tag", "a")
+		res.AddHeader("x-tag", "b")
+		snap := res
+		res.SetHeader("X-Tag", "c")
+		copySaw = snap.HeaderValues("X-Tag")
+		finalSaw = res.HeaderValues("X-Tag")
+		return res, nil
+	}))
+	app.Public().Get("/x", func(context.Context, struct{}) (bites.Text, error) {
+		return bites.Text{Body: "ok"}, nil
+	})
+	r := bitetest.New(t, app).Get("/x").Expect(200)
+	if got := r.Header["x-tag"]; len(got) != 1 || got[0] != "c" {
+		t.Fatalf("wire x-tag = %v, want [c]", got)
+	}
+	if len(copySaw) != 2 || copySaw[0] != "a" || copySaw[1] != "b" {
+		t.Fatalf("copied Response aliased SetHeader: got %v, want [a b]", copySaw)
+	}
+	if len(finalSaw) != 1 || finalSaw[0] != "c" {
+		t.Fatalf("final HeaderValues = %v, want [c]", finalSaw)
+	}
+}

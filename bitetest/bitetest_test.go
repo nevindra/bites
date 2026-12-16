@@ -3,7 +3,6 @@ package bitetest_test
 import (
 	"context"
 	"fmt"
-	"github.com/nevindra/bites/internal/pendingrules"
 	"io"
 	"runtime"
 	"strings"
@@ -458,7 +457,6 @@ func formApp() *bites.App {
 }
 
 func TestARequestFormWithNoFileFieldIsWrittenURLEncodedUnderTheAppsWireNames(t *testing.T) {
-	pendingrules.Skip(t)
 	srv := bitetest.New(t, formApp())
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/notes", Form: noteForm{ShortTitle: "a & b", Tags: []string{"x", "y"}}})
 	got := r.JSON[map[string]string]()
@@ -468,7 +466,6 @@ func TestARequestFormWithNoFileFieldIsWrittenURLEncodedUnderTheAppsWireNames(t *
 }
 
 func TestAFormWithAFileIsWrittenAsMultipartWithTheFileUnderItsFieldName(t *testing.T) {
-	pendingrules.Skip(t)
 	srv := bitetest.New(t, formApp())
 	cover := bitetest.File("c.png", []byte("the cover"))
 	cover.ContentType = "image/png"
@@ -485,7 +482,6 @@ func TestAFormWithAFileIsWrittenAsMultipartWithTheFileUnderItsFieldName(t *testi
 }
 
 func TestAFormWithNoFileIsWrittenURLEncodedWithListsAsRepeatedFieldsAndNilLeftOut(t *testing.T) {
-	pendingrules.Skip(t)
 	srv := bitetest.New(t, formApp())
 	r := srv.PostForm("/notes", bitetest.Form{"short_title": "a & b", "tags": []string{"x", "y"}, "note": nil})
 	got := r.Expect(200).JSON[map[string]string]()

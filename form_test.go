@@ -43,7 +43,6 @@ func formApp(opts ...bites.RouteOption) func(*bites.App) {
 const formOK = `{"name":"Ada Lovelace","tags":["a","b c"],"page":2,"set":true,"age":36}`
 
 func TestAFormBodyIsDecodedLikeAQueryWithListsOptAndValidateTags(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, formApp())
 	r := srv.Do(formReq("name=Ada+Lovelace&tags=a&tags=b%20c&page=2&age=36"))
 	if r.Status != 200 || r.Text() != formOK {
@@ -56,7 +55,6 @@ func TestAFormBodyIsDecodedLikeAQueryWithListsOptAndValidateTags(t *testing.T) {
 }
 
 func TestAFormBodyMayCarryACharsetAndAnyCaseInItsContentType(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, formApp())
 	q := formReq("name=Ada&age=1")
 	q.Header["Content-Type"] = []string{"Application/X-WWW-Form-Urlencoded; charset=UTF-8"}
@@ -66,7 +64,6 @@ func TestAFormBodyMayCarryACharsetAndAnyCaseInItsContentType(t *testing.T) {
 }
 
 func TestAFormFieldThatIsWrongIsA400NamingBodyDotTheField(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, formApp())
 	r := srv.Do(formReq("name=&page=x&age=0&tags=ok"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
@@ -80,7 +77,6 @@ func TestAFormFieldThatIsWrongIsA400NamingBodyDotTheField(t *testing.T) {
 }
 
 func TestAnEmptyFormBodyIsAFormWithNoFieldsSoRequiredFieldsAreMissing(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, formApp())
 	r := srv.Do(bitetest.Request{Method: "POST", Target: "/f"})
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.name","message":"required","rule":"required"},{"location":"form.age","message":"required","rule":"required"}]}`)
@@ -98,7 +94,6 @@ func TestAFormListElementThatIsWrongNamesItsIndex(t *testing.T) {
 }
 
 func TestAFormBodyWithAFieldTheTypeDoesNotHaveIsRefusedUnlessTheRouteAcceptsUnknownMembers(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	r := start(t, formApp()).Do(formReq("name=a&age=1&extra=1&x%20y=2"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.extra","message":"unknown field"},{"location":"form.x y","message":"unknown field"}]}`)
 	r = start(t, formApp(bites.AcceptUnknownMembers())).Do(formReq("name=a&age=1&extra=1"))
@@ -111,7 +106,6 @@ func TestAFormBodyWithAFieldTheTypeDoesNotHaveIsRefusedUnlessTheRouteAcceptsUnkn
 }
 
 func TestAFormRouteGivenAnythingButAFormIsA415AndAJSONRouteGivenAFormIsA415(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
 		formApp()(app)
 		app.Public().Post("/j", func(_ context.Context, in struct{ Body struct{ A string } }) (string, error) { return in.Body.A, nil })
@@ -138,7 +132,6 @@ func TestAFormRouteGivenAnythingButAFormIsA415AndAJSONRouteGivenAFormIsA415(t *t
 }
 
 func TestAFormValueWithABadPercentEscapeIsA400NamingTheField(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, formApp())
 	r := srv.Do(formReq("name=%zz&age=1&tags=%4"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
@@ -150,14 +143,12 @@ func TestAFormValueWithABadPercentEscapeIsA400NamingTheField(t *testing.T) {
 }
 
 func TestAFormBodyOfAMillionAmpersandsIsA413AndCostsOneScan(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, formApp())
 	r := srv.Do(formReq(strings.Repeat("&", 1_000_000)))
 	wantProblem(t, r, 413, `{"title":"Content Too Large","status":413,"detail":"request body has too many fields"}`)
 }
 
 func TestAFormFieldRepeatedPastMaxFieldsIsA413AndWithinItIsAList(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := startWith(t, formApp(), func(o *bites.Options) { o.Limits = bites.Limits{MaxFields: 5} })
 	r := srv.Do(formReq("name=a&age=1&tags=1&tags=2&tags=3"))
 	if r.Status != 200 {
@@ -170,7 +161,6 @@ func TestAFormFieldRepeatedPastMaxFieldsIsA413AndWithinItIsAList(t *testing.T) {
 }
 
 func TestAFormBodyOverMaxBodyIsA413(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, formApp(bites.MaxBody(16)))
 	r := srv.Do(formReq("name=" + strings.Repeat("a", 100) + "&age=1"))
 	if r.Status != 413 || r.Get("content-type") != "application/problem+json" {
@@ -199,7 +189,6 @@ type formNamed struct {
 }
 
 func TestAStringFromAFormBodyOutlivesItsRequest(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	var kept []string
 	srv := start(t, func(app *bites.App) {
 		app.Public().Post("/f", func(_ context.Context, in formIn) (struct{}, error) {

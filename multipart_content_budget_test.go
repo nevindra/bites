@@ -46,7 +46,6 @@ func TestACheckOfAFilesContentCostsNoAllocationAndItsPixelBoundsCostTheHeaderRea
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	NeedsRuleTags(t)
 	a := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet(), Limits: Limits{UploadDir: t.TempDir()}})
 
 	a.Public().Post("/plain", func(context.Context, budgetNoRuleIn) (Text, error) { return Text{Body: "ok"}, nil }, MaxBody(1<<20))

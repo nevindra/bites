@@ -780,7 +780,7 @@ func withWebSocketCloseSpread(d time.Duration, where string) option {
 		if d <= 0 {
 			panic(&RegistrationError{msg: fmt.Sprintf("Options.WebSocketCloseSpread: the window is %v, which is not a window: give a positive duration such as 10*time.Second, or zero for the default of 3s\n\tregistered at %s", d, where)})
 		}
-		a.webSocketCloseSpread, a.goAwayWhere = d, where
+		a.webSocketCloseSpread = d
 		a.custom["go-away spread"] = true
 	}
 }

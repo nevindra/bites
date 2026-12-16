@@ -1241,3 +1241,36 @@ func TestAFailingCheckStopsTheStartBeforeAnyRunAndServeReturnsItNamingTheCompone
 		t.Fatalf("a Run started after a failed Check: %v", e.list())
 	}
 }
+
+type blockingCheck struct {
+	entered   chan struct{}
+	cancelled chan error
+}
+
+func (b blockingCheck) ComponentName() string { return "slow-check" }
+func (b blockingCheck) Check(ctx context.Context) error {
+	close(b.entered)
+	<-ctx.Done()
+	b.cancelled <- context.Cause(ctx)
+	return ctx.Err()
+}
+
+func TestACheckThatExceedsComponentTimeoutReceivesDeadlineAndCancellation(t *testing.T) {
+	bc := blockingCheck{entered: make(chan struct{}), cancelled: make(chan error, 1)}
+	app := bites.New(bites.Options{
+		Logger:           slog.New(slog.DiscardHandler),
+		ComponentTimeout: 50 * time.Millisecond,
+	})
+	app.Manage(bc)
+	_, ran := runOver(t, app, context.Background())
+	svcWithin(t, "Check entered", func() { <-bc.entered })
+	err := runReturns(t, ran)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Serve = %v, want DeadlineExceeded", err)
+	}
+	var cause error
+	svcWithin(t, "Check context cancelled", func() { cause = <-bc.cancelled })
+	if !errors.Is(cause, context.DeadlineExceeded) {
+		t.Fatalf("Check context cause = %v, want DeadlineExceeded", cause)
+	}
+}

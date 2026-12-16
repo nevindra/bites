@@ -12,7 +12,7 @@ func WithTraceContext(tc TraceContext) Option    { return withTraceContext(tc, "
 func WithTrustedProxies(p TrustedProxies) Option { return withTrustedProxies(p, "test") }
 func WithoutParking() Option                     { return func(a *App) { a.noPark = true } }
 func WithErrorMapper(fn func(error) *StatusError) Option {
-	return func(a *App) { a.errMappers = append(a.errMappers, fn) }
+	return func(a *App) { a.errMapper = fn }
 }
 func WithLogger(l *slog.Logger) Option { return func(a *App) { a.log = l; a.info.Log = l } }
 func WithClock(c Clock) Option         { return func(a *App) { a.clk = c; a.info.Clock = c } }

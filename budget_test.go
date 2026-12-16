@@ -328,7 +328,6 @@ func TestATypedJSONPOSTWithConstraintTypesAndAPassingValidateStillAllocatesTwice
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	NeedsRuleTags(t)
 	c := memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetValidHandler) })
 	got := keepAlive(t, c, post("/users/42?expand=true&page=3", typedBody), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, constraint types and a Validate that returns nil: %v", got)
@@ -441,7 +440,6 @@ func TestARequestWhoseValidateFailsCostsTheErrorsItBuildsAndNothingElse(t *testi
 	// A rule that fails is a decoding error, and costs what any other decoding error does (its
 	// location string): a wrong type in the same field is the baseline. A Body member's rules are
 	// read by the JSON codec (wave 1A).
-	NeedsRuleTags(t)
 	c = memRig(t, func(a *App) { a.Public().Post("/users/{id}", budgetValidHandler) })
 	wrong := keepAlive(t, c, post("/users/42?expand=true&page=3", `{"name":5,"email":"ada@example.com","age":36}`), "HTTP/1.1 400 Bad Request")
 	got = keepAlive(t, c, post("/users/42?expand=true&page=3", `{"name":"","email":"ada@example.com","age":36}`), "HTTP/1.1 400 Bad Request")
@@ -1695,7 +1693,6 @@ type budgetPaged struct {
 }
 
 func TestATypedGETThatTakesFourDefaultsAllocatesTwice(t *testing.T) {
-	NeedsRuleTags(t)
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
@@ -1808,7 +1805,6 @@ func TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAnd
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}
-	NeedsRuleTags(t)
 	dir := t.TempDir()
 	app := func(a *App) { a.Public().Post("/users/{id}", budgetMPHandler, MaxBody(8<<20)) }
 	c := func() net.Conn {
@@ -1847,7 +1843,6 @@ func TestAMultipartRequestCostsTheTextBlockAndOneBlockForEachFileKeptInMemoryAnd
 }
 
 func TestATypedJSONRequestStillAllocatesTwiceWithTheMultipartPlanCompiledIntoTheApp(t *testing.T) {
-	NeedsRuleTags(t)
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
 	}

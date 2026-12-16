@@ -160,7 +160,6 @@ func jsonOf(v any) string {
 }
 
 func TestTheDocumentOfARepresentativeAppMatchesItsGolden(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	_, b := docBytes(t, docApp)
 	var pretty bytes.Buffer
 	if err := json.Indent(&pretty, b, "", "  "); err != nil {
@@ -184,7 +183,6 @@ func TestTheDocumentOfARepresentativeAppMatchesItsGolden(t *testing.T) {
 }
 
 func TestTheDocumentIsBuiltOnceAndServedAsTheSameBytesForGETAndHEAD(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv, first := docBytes(t, docApp)
 	second := srv.Do(req("GET", "/openapi.json")).Body
 	if !bytes.Equal(first, second) {
@@ -197,7 +195,6 @@ func TestTheDocumentIsBuiltOnceAndServedAsTheSameBytesForGETAndHEAD(t *testing.T
 }
 
 func TestTheDocumentNamesTheAPIAndItsTagsAndLeavesOutWhatOpenAPICannotDescribe(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	if doc["openapi"] != "3.1.0" || jsonOf(doc["info"]) != `{"description":"The users API.","title":"Users","version":"1.4.0"}` {
 		t.Fatalf("%v %v", doc["openapi"], doc["info"])
@@ -223,7 +220,6 @@ func TestTheDocumentNamesTheAPIAndItsTagsAndLeavesOutWhatOpenAPICannotDescribe(t
 }
 
 func TestSummaryDescriptionAndTagLandOnTheOperation(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	op := dig(doc, "paths", "/users/{id}", "get")
 	if dig(op, "summary") != "Get a user" || dig(op, "description") != "Finds a user by id.\n\nA missing user is a 404." || jsonOf(dig(op, "tags")) != `["users"]` {
@@ -274,7 +270,6 @@ func TestADeprecatedRouteIsDeprecatedInTheDocumentAndToldToUseEach(t *testing.T)
 }
 
 func TestEveryTaggedFieldIsDescribedAsAParameterWithItsDescriptionAndRequiredness(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	got := jsonOf(dig(doc, "paths", "/users", "get", "parameters"))
 	want := `[{"description":"The page, from 1.","in":"query","name":"page","required":true,"schema":{"format":"int64","minimum":1,"type":"integer"}},` +
@@ -290,7 +285,6 @@ func TestEveryTaggedFieldIsDescribedAsAParameterWithItsDescriptionAndRequirednes
 }
 
 func TestAProvidedFieldIsNotAParameterOrABody(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	op := dig(doc, "paths", "/me", "get").(map[string]any)
 	if _, ok := op["parameters"]; ok {
@@ -306,7 +300,6 @@ func TestAProvidedFieldIsNotAParameterOrABody(t *testing.T) {
 }
 
 func TestEachBodyTypeIsDescribedByTheWayItIsRead(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	media := func(path string) string {
 		c := dig(doc, "paths", path, "post", "requestBody", "content").(map[string]any)
@@ -346,7 +339,6 @@ type docPhotoUp struct {
 }
 
 func TestAFormIsURLEncodedOrMultipartByWhetherItHoldsAFileAndItsStructIsNamedAfterTheInput(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Post("/notes", docEcho[docNote, bites.NoContent])
@@ -366,7 +358,6 @@ func TestAFormIsURLEncodedOrMultipartByWhetherItHoldsAFileAndItsStructIsNamedAft
 }
 
 func TestEachWrapperIsDescribedByItsStatusAndMediaType(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	status := func(path, method string) map[string]any {
 		return dig(doc, "paths", path, method, "responses").(map[string]any)
@@ -465,7 +456,6 @@ func TestTheDocumentOfAnAppWithEventsMatchesItsGolden(t *testing.T) {
 }
 
 func TestAnInterfaceReturnIsDescribedByTheStatusOfEveryTypeItDeclared(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	r := dig(doc, "paths", "/users/{id}", "put", "responses").(map[string]any)
 	if dig(r, "201", "headers", "Location", "schema") == nil || dig(r, "201", "headers", "Location", "required") != nil {
@@ -478,7 +468,6 @@ func TestAnInterfaceReturnIsDescribedByTheStatusOfEveryTypeItDeclared(t *testing
 }
 
 func TestEveryOperationNamesTheProblemAnswersItCanGive(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	r := dig(doc, "paths", "/users", "post", "responses").(map[string]any)
 	for status, ref := range map[string]string{"400": "InvalidInput", "413": "Error", "415": "Error", "default": "Error"} {
@@ -496,7 +485,6 @@ func TestEveryOperationNamesTheProblemAnswersItCanGive(t *testing.T) {
 }
 
 func TestAFieldDescriptionIsOnItsPropertyOfTheSchema(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	props := dig(doc, "components", "schemas", "docUser", "properties")
 	if dig(props, "id", "description") != "The user's id." || dig(props, "email", "description") != "Where mail goes; absent for a user without one." || dig(props, "name", "description") != nil {
@@ -858,7 +846,6 @@ func TestAnUndocumentedRouteMayShareAShapeTheDocumentCouldNotHold(t *testing.T) 
 }
 
 func TestEveryOperationHasAnOperationIdMadeFromItsMethodAndPath(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, docApp)
 	for _, c := range []struct{ path, method, want string }{
 		{"/users", "get", "getUsers"}, {"/users", "post", "postUsers"}, {"/users/{id}", "get", "getUsersById"},
@@ -1330,7 +1317,6 @@ func parameterSchemas(t *testing.T, register func(*bites.App)) map[string]any {
 }
 
 func TestTheDocumentStatesADefaultInTheParametersSchemaAndMarksTheParameterOptional(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	ps := parameterSchemas(t, func(a *bites.App) { a.Public().Get("/x", ok[dfltIn]) })
 	for name, want := range map[string]string{
 		"limit":    `{"default":50,"format":"int64","maximum":100,"minimum":1,"type":"integer"}`,
@@ -1350,7 +1336,6 @@ func TestTheDocumentStatesADefaultInTheParametersSchemaAndMarksTheParameterOptio
 }
 
 func TestADefaultIsStatedInTheDocumentAsTheTypeOfItsSchema(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	ps := parameterSchemas(t, func(a *bites.App) { a.Public().Get("/x", ok[dfltKindsIn]) })
 	for name, want := range map[string]string{"since": `"2026-01-01"`, "ratio": `0.5`, "id": `"6ba7b810-9dad-11d1-80b4-00c04fd430c8"`} {
 		if got := jsonOf(dig(ps[name], "schema", "default")); got != want {
@@ -1566,7 +1551,6 @@ func TestAFileAnswerStatesItsHeadersRangesAndRefusalsAndMediaTypeAndSendsHeaderS
 }
 
 func TestAMultipartBodyIsMultipartFormDataWithFormatBinaryForAFileAnArrayForAListOfFilesAndAnEncodingContentTypeFromAccept(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Listings", Version: "1"})
 		app.Public().Post("/listings", mpHandler(nil), bites.MaxBody(8<<20))
@@ -1938,7 +1922,6 @@ func (DocAnonBodyOtherIn) Descriptions() map[string]string {
 }
 
 func TestADottedKeyOfTheInputsDescriptionsDescribesAFieldOfItsAnonymousBodyAtAnyDepth(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Post("/notes/{id}", docEcho[DocAnonBodyIn, bites.NoContent])
@@ -1966,7 +1949,6 @@ func TestADottedKeyOfTheInputsDescriptionsDescribesAFieldOfItsAnonymousBodyAtAny
 }
 
 func TestADottedKeyDescribesAFieldOfTheAnonymousFormOfAMultipartOrUrlencodedBody(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Post("/notes", docEcho[DocAnonFormIn, bites.NoContent])
@@ -1978,7 +1960,6 @@ func TestADottedKeyDescribesAFieldOfTheAnonymousFormOfAMultipartOrUrlencodedBody
 }
 
 func TestTwoInputsOfOneAnonymousBodyTypeEachKeepTheirOwnWords(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Post("/notes/{id}", docEcho[DocAnonBodyIn, bites.NoContent])
@@ -1992,7 +1973,6 @@ func TestTwoInputsOfOneAnonymousBodyTypeEachKeepTheirOwnWords(t *testing.T) {
 }
 
 func TestOneInputWithDottedKeysOnTwoRoutesRegistersAndDescribesBoth(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	doc := docOf(t, func(app *bites.App) {
 		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
 		app.Public().Post("/notes/{id}", docEcho[DocAnonBodyIn, bites.NoContent])

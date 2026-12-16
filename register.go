@@ -295,11 +295,10 @@ func (a *App) noteRoute(info RouteInfo) {
 // RegistrationErrors when the routes have mistakes. The slice is new on every call and each Tags
 // is a copy, so changing what it returns changes nothing in the app. It may be called from any
 // goroutine, before or while serving. Called from a function given to UseEach, which Check runs,
-// it returns the routes compiled so far, the one being compiled last (as does a call from another
-// goroutine while a UseEach function runs), so a check of every route belongs after Check, not in
-// UseEach.
+// it returns the routes compiled so far, the one being compiled last; a concurrent call from
+// another goroutine waits for Check to finish and returns the complete list.
 func (a *App) Routes() []RouteInfo {
-	if a.inEach.Load() == 0 {
+	if a.inEach.Load() == 0 || !calledFromUseEach() {
 		a.mustCheck() // waits for a Check running on another goroutine
 	}
 	var list []RouteInfo
@@ -350,7 +349,9 @@ func (c *routeConfig) builtinRefuses() string {
 	switch {
 	case c.summary != "" || c.description != "" || c.operationID != "" || len(c.tags) > 0 || c.deprecated || c.undocumented:
 		return "an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented)"
-	case len(c.returns) > 0 || c.answerOption() != "":
+	case len(c.returns) > 0:
+		return "an option that states answers (Returns)"
+	case c.answerOption() != "":
 		return "an option that states answers (" + c.answerOption() + ")"
 	case c.maxBodySet || c.bodyTimeoutSet || c.maxParts != 0 || c.maxInFlight != 0 || c.decodersSet || c.unknown || c.unknownQuery != queryInherit:
 		return "an option about the request's body or query"
@@ -385,13 +386,6 @@ func applyOptions(c *routeConfig, opts []RouteOption) error {
 		}
 	}
 	return nil
-}
-
-// scoped is the options of a route: those of the enclosing scopes, outermost first, then its
-// own, with the mark between them that tells a Provider which scope it is in.
-func scoped(enclosing, own []RouteOption) []RouteOption {
-	all := make([]RouteOption, 0, len(enclosing)+1+len(own))
-	return append(append(append(all, enclosing...), enterScope), own...)
 }
 
 // typedRoute is one route after Registration: the handler and the plans of its Input and Output.

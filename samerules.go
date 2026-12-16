@@ -88,6 +88,26 @@ func sameRulesRefusal(t reflect.Type, sites []ruleSite) *RegistrationError {
 	return &RegistrationError{msg: b.String()}
 }
 
+// isFrameworkPkg reports whether pkg is the core module or one of its framework packages or
+// first-party modules, whose named types are framework vocabulary rather than application types.
+func isFrameworkPkg(pkg string) bool {
+	if pkg == wire.PublicPath {
+		return true
+	}
+	sub, ok := strings.CutPrefix(pkg, wire.PublicPath+"/")
+	if !ok {
+		return false
+	}
+	head, _, _ := strings.Cut(sub, "/")
+	switch head {
+	case "bitetest", "httpclient", "idempotency", "internal", "job", "limit",
+		"middleware", "migrate", "modules", "observe", "realtime", "seal",
+		"session", "stdhttp", "storage":
+		return true
+	}
+	return false
+}
+
 // comparedType reports whether the fields of t are compared: a named type of the application
 // whose values a rule tag can bound (a string, a number, a list or a map). A type that decodes
 // itself takes no rule tag, so its fields cannot disagree; the framework's own types (Opt, the
@@ -96,7 +116,7 @@ func comparedType(t reflect.Type) bool {
 	if t.Name() == "" || t.PkgPath() == "" {
 		return false // unnamed, or predeclared: string, int
 	}
-	if p := t.PkgPath(); p == wire.PublicPath || strings.HasPrefix(p, wire.PublicPath+"/") && !strings.HasPrefix(p, wire.PublicPath+"/examples/") {
+	if isFrameworkPkg(t.PkgPath()) {
 		return false
 	}
 	switch k := t.Kind(); {

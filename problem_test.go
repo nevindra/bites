@@ -398,7 +398,7 @@ func TestACodeIsLeftOutAndLoggedWhenTheMembersTypeHasAFieldWrittenAsCode(t *test
 		app.Public().Get("/x", failWith(bites.Conflict("c").WithCode("mine").WithMembers(withCode{Code: "typed"})), bites.ErrorStatus[withCode](409))
 	})
 	wantProblem(t, srv.Do(req("GET", "/x")), 409, `{"title":"Conflict","status":409,"detail":"c","code":"typed"}`)
-	if !strings.Contains(lb.String(), "WithCode owns that member") {
+	if !strings.Contains(lb.String(), "which the API document states") {
 		t.Fatalf("the code left out was not logged:\n%s", lb.String())
 	}
 }
@@ -555,5 +555,51 @@ func TestStatusErrorCodeReadsBackWhatWithCodeSetAndIsEmptyWithoutOne(t *testing.
 	}
 	if c := e.WithCode("order_paid"); c.Code() != "order_paid" || e.Code() != "" {
 		t.Fatalf("code %q, original %q", c.Code(), e.Code())
+	}
+}
+
+func TestStatedErrorMembersAreTrackedPerRouteAndWarnWithMethodAndRoute(t *testing.T) {
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Post("/declared", failWith(bites.Conflict("stale").WithMembers(staleBlocks{})), bites.ErrorStatus[staleBlocks](409))
+		app.Public().Post("/undeclared", failWith(bites.Conflict("stale").WithMembers(staleBlocks{})), bites.ErrorStatuses(409))
+	})
+	before := lb.String()
+	wantProblem(t, srv.Do(req("POST", "/declared")), 409, `{"title":"Conflict","status":409,"detail":"stale","conflicts":[]}`)
+	if lb.String() != before {
+		t.Fatalf("declared route warned:\n%s", lb.String()[len(before):])
+	}
+	wantProblem(t, srv.Do(req("POST", "/undeclared")), 409, `{"title":"Conflict","status":409,"detail":"stale","conflicts":[]}`)
+	log := lb.String()
+	if !strings.Contains(log, "method=POST") || !strings.Contains(log, "route=/undeclared") || !strings.Contains(log, "ErrorStatus[bites_test.staleBlocks](409)") {
+		t.Fatalf("undeclared route did not warn with method and route:\n%s", log)
+	}
+}
+
+func TestStatusErrorMemberMatchesGoNameAndPromotedEmbeddedFields(t *testing.T) {
+	type base struct {
+		RetryAfter int
+		Shadowed   string
+	}
+	type details struct {
+		base
+		BlockID  int
+		Shadowed string
+	}
+	e := bites.Conflict("stale").WithMembers(details{
+		base:     base{RetryAfter: 30, Shadowed: "inner"},
+		BlockID:  7,
+		Shadowed: "outer",
+	})
+	if v, ok := e.Member("BlockID"); !ok || v != 7 {
+		t.Fatalf("BlockID by Go name: %v %v", v, ok)
+	}
+	if v, ok := e.Member("retry_after"); !ok || v != 30 {
+		t.Fatalf("embedded retry_after: %v %v", v, ok)
+	}
+	if v, ok := e.Member("RetryAfter"); !ok || v != 30 {
+		t.Fatalf("embedded RetryAfter: %v %v", v, ok)
+	}
+	if v, ok := e.Member("shadowed"); !ok || v != "outer" {
+		t.Fatalf("outer field must shadow embedded: %v %v", v, ok)
 	}
 }

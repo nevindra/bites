@@ -136,7 +136,7 @@ func withObserver(obs []Observer, where string) option {
 				panic(&RegistrationError{msg: fmt.Sprintf("Options.Observers: Observers[%d] is nil\n\tregistered at %s", i, where)})
 			}
 		}
-		a.obs, a.obsWhere = append([]Observer(nil), obs...), where
+		a.obs = append([]Observer(nil), obs...)
 		a.info.Observed = len(a.obs) > 0 // New builds info after its settings; a test applies an option to a built app
 		a.custom["observers"] = true
 	}

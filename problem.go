@@ -2,7 +2,6 @@ package bites
 
 import (
 	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
 	"fmt"
 	"math"
 	"reflect"
@@ -61,8 +60,8 @@ func (e *StatusError) Code() string { return e.code }
 // Every route's problem schema in the API document states the member, so a client's generator
 // knows it. An empty code sends none. A second call replaces the first. The code is a plain
 // string; an error that sends more data a client reads states a struct with WithMembers and
-// ErrorStatus[T] (a field of that struct written as "code" is left out and logged, as the code
-// belongs to this method).
+// ErrorStatus[T] (when that struct also has a field written as "code", its typed member wins
+// because the API document states it, and the code of WithCode is left out and logged at WARN).
 func (e *StatusError) WithCode(code string) *StatusError {
 	c := *e
 	c.code = code
@@ -106,7 +105,12 @@ func (e *StatusError) Member(name string) (any, bool) {
 	if rv.Kind() != reflect.Struct {
 		return nil, false
 	}
+	return findMember(rv, name)
+}
+
+func findMember(rv reflect.Value, name string) (any, bool) {
 	t := rv.Type()
+	// Check direct non-anonymous fields first so outer fields shadow promoted embedded ones.
 	for i := range t.NumField() {
 		f := t.Field(i)
 		if !f.IsExported() || f.Anonymous {
@@ -117,10 +121,41 @@ func (e *StatusError) Member(name string) (any, bool) {
 		case "-":
 			continue
 		case "":
-			wn = wire.SnakeCase(f.Name)
+			if wire.SnakeCase(f.Name) == name || f.Name == name {
+				return rv.Field(i).Interface(), true
+			}
+		default:
+			if wn == name {
+				return rv.Field(i).Interface(), true
+			}
 		}
-		if wn == name {
-			return rv.Field(i).Interface(), true
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		wn, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if wn == "-" {
+			continue
+		}
+		if wn != "" {
+			if f.IsExported() && wn == name {
+				return rv.Field(i).Interface(), true
+			}
+			continue
+		}
+		fv := rv.Field(i)
+		if fv.Kind() == reflect.Pointer {
+			if fv.IsNil() {
+				continue
+			}
+			fv = fv.Elem()
+		}
+		if fv.Kind() == reflect.Struct {
+			if v, ok := findMember(fv, name); ok {
+				return v, true
+			}
 		}
 	}
 	return nil, false
@@ -189,10 +224,10 @@ func findStatus(err error) *StatusError {
 	return nil
 }
 
-// mapError asks the app's mappers, in order, for the answer an error stands for. A mapper that
-// panics is logged and counts as having no answer, and none after it is asked.
+// mapError asks the app's error mapper for the answer an error stands for. A mapper that panics
+// is logged and counts as having no answer.
 func (a *App) mapError(err error) (se *StatusError) {
-	if len(a.errMappers) == 0 {
+	if a.errMapper == nil {
 		return nil
 	}
 	defer func() {
@@ -201,12 +236,7 @@ func (a *App) mapError(err error) (se *StatusError) {
 			se = nil
 		}
 	}()
-	for _, m := range a.errMappers {
-		if se = m(err); se != nil {
-			return se
-		}
-	}
-	return nil
+	return a.errMapper(err)
 }
 
 // NewError returns a StatusError for status, which should be 400 or above; any other status is
@@ -460,11 +490,11 @@ func (a *App) statusAnswer(ex *engine.Exchange, se *StatusError) {
 	*b = appendProblemHead(*b, status, se.Message)
 	var taken map[string]struct{}
 	if se.typed != nil {
-		taken = a.appendTyped(b, se)
+		taken = a.appendTyped(b, ex, se)
 	}
 	if se.code != "" {
 		if _, ok := taken["code"]; ok {
-			a.log.Warn("bites: a status error code was left out: the type given to WithMembers has a field written as \"code\"; WithCode owns that member", "code", se.code, "status", status)
+			a.log.Warn("bites: a status error code from WithCode was left out: the type given to WithMembers has a field written as \"code\", which the API document states", "code", se.code, "status", status)
 		} else {
 			*b = append(*b, `,"code":`...)
 			*b = appendQuoted(*b, se.code)
@@ -519,32 +549,11 @@ func (a *App) memberPlanOf(t reflect.Type) (*memberPlan, error) {
 	return mp, nil
 }
 
-// appendMember writes v with the response codec. A type the codec refuses is written by
-// encoding/json/v2 instead, so a member is never lost to a type the codec cannot plan.
-func (a *App) appendMember(b []byte, v any) ([]byte, error) {
-	if v == nil {
-		return append(b, "null"...), nil
-	}
-	rv := reflect.ValueOf(v)
-	if mp, _ := a.memberPlanOf(rv.Type()); mp != nil {
-		p := reflect.New(rv.Type())
-		p.Elem().Set(rv)
-		if out, err := mp.enc.Append(b, p.UnsafePointer()); err == nil {
-			return out, nil
-		}
-	}
-	enc, err := jsonv2.Marshal(v)
-	if err != nil {
-		return b, err
-	}
-	return append(b, enc...), nil
-}
-
 // appendTyped writes the fields of the struct WithMembers gave as members of the body, and
 // returns their wire names. A value that is not a struct, or that the codec cannot write, is left
 // out and logged; a pair of status and type that no route states with ErrorStatus is written and
 // logged, because the API document does not describe it.
-func (a *App) appendTyped(b *[]byte, se *StatusError) map[string]struct{} {
+func (a *App) appendTyped(b *[]byte, ex *engine.Exchange, se *StatusError) map[string]struct{} {
 	rv := reflect.ValueOf(se.typed)
 	t := rv.Type()
 	if t.Kind() != reflect.Struct {
@@ -556,8 +565,12 @@ func (a *App) appendTyped(b *[]byte, se *StatusError) map[string]struct{} {
 		a.log.Error("bites: the type given to WithMembers cannot be written as JSON, so its members are left out", "type", t.String(), "status", se.Status, "err", err)
 		return nil
 	}
-	if !a.statedErrors[statedError{se.Status, t}] {
-		a.log.Warn("bites: members were sent that no route states, so the API document does not describe them: give the route ErrorStatus["+t.String()+"]("+strconv.Itoa(se.Status)+")", "type", t.String(), "status", se.Status)
+	_, method, route := ex.Context().Request()
+	if method == "" {
+		method = string(ex.Head().Method)
+	}
+	if !a.statedErrors[statedError{method, route, se.Status, t}] {
+		a.log.Warn("bites: members were sent that this route does not state, so the API document does not describe them: give the route ErrorStatus["+t.String()+"]("+strconv.Itoa(se.Status)+")", "type", t.String(), "status", se.Status, "method", method, "route", route)
 	}
 	p := reflect.New(t)
 	p.Elem().Set(rv)

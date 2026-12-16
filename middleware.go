@@ -291,9 +291,9 @@ type headerPair struct{ name, value string }
 // return a fresh Response (NewResponse) or an error, and the inner answer is dropped. A Response
 // used after its request has been answered has no headers and ignores AddHeader.
 type Response struct {
-	status int32
-	size   int32
+	size   int64
 	lo, hi int32 // the range of run.hdr that is this Response's headers
+	status int32
 	kind   respKind
 	stream bool // the answer is a Stream: its body is written after the chain returns, Size is 0
 	gen    uint64
@@ -365,7 +365,7 @@ func (r *Response) SetBody(contentType, body string) {
 			r.fresh = &hs
 		}
 	}
-	r.ctype, r.text, r.size = contentType, body, int32(len(body))
+	r.ctype, r.text, r.size = contentType, body, int64(len(body))
 }
 
 // Header returns the first value of a header a middleware set on this Response, matched without
@@ -418,17 +418,63 @@ func (r *Response) AddHeader(name, value string) {
 	*r.fresh = append(*r.fresh, p)
 }
 
-// SetHeader sets a header: it replaces the value of one this Response already carries from a
-// middleware, and adds it otherwise.
+// SetHeader sets a header: it replaces every value of that name this Response already carries from
+// a middleware, and adds it otherwise.
 func (r *Response) SetHeader(name, value string) {
-	ps := r.pairs()
-	for i := range ps {
-		if foldEq(ps[i].name, name) {
-			ps[i].value = value
+	if run := r.live(); run != nil {
+		ps := run.hdr[r.lo:r.hi]
+		first := -1
+		for i := range ps {
+			if foldEq(ps[i].name, name) {
+				first = i
+				break
+			}
+		}
+		if first < 0 {
+			r.AddHeader(name, value)
 			return
 		}
+		// Always append to the tail of run.hdr rather than mutating in place, so any copy of this
+		// Response still sees its own headers and duplicate lines for name are collapsed into one.
+		start := len(run.hdr)
+		for i, p := range ps {
+			if i == first {
+				run.hdr = append(run.hdr, headerPair{p.name, value})
+			} else if !foldEq(p.name, name) {
+				run.hdr = append(run.hdr, p)
+			}
+		}
+		r.lo, r.hi = int32(start), int32(len(run.hdr))
+		return
 	}
-	r.AddHeader(name, value)
+	if r.kind == kindInner {
+		return // the request was answered; there is nothing to add to
+	}
+	if r.fresh == nil {
+		r.AddHeader(name, value)
+		return
+	}
+	ps := *r.fresh
+	first := -1
+	for i := range ps {
+		if foldEq(ps[i].name, name) {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		r.AddHeader(name, value)
+		return
+	}
+	ns := make([]headerPair, 0, len(ps))
+	for i, p := range ps {
+		if i == first {
+			ns = append(ns, headerPair{p.name, value})
+		} else if !foldEq(p.name, name) {
+			ns = append(ns, p)
+		}
+	}
+	r.fresh = &ns
 }
 
 func foldEq(a, b string) bool {
@@ -657,7 +703,7 @@ func (r *chainRun) capture() Response {
 	return Response{
 		kind: kindInner, gen: r.gen.Load(), run: r,
 		lo: int32(len(r.hdr)), hi: int32(len(r.hdr)),
-		status: int32(p.Status()), size: int32(p.BodyLen()),
+		status: int32(p.Status()), size: int64(p.BodyLen()),
 		ctype: p.ContentType(), stream: p.Streaming(),
 	}
 }

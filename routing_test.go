@@ -457,3 +457,42 @@ func TestAGroupsOwnPathIsTheEmptyPatternAndNothingBelowItAnswers(t *testing.T) {
 	}
 	srv.Get("/users/7/anything").Expect(404)
 }
+
+func TestConcurrentRoutesCallerWaitsWhileAnotherGoroutineRunsUseEach(t *testing.T) {
+	app := bites.New()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) {
+		once.Do(func() {
+			// Re-entrant call on the UseEach goroutine must still succeed without deadlocking.
+			_ = app.Routes()
+			close(entered)
+			<-release
+		})
+		return nil, nil
+	})
+	app.Public().Get("/a", ok[Empty])
+	app.Public().Get("/b", ok[Empty])
+
+	checkDone := make(chan error, 1)
+	go func() { checkDone <- app.Check() }()
+	<-entered
+
+	otherDone := make(chan []bites.RouteInfo, 1)
+	go func() { otherDone <- app.Routes() }()
+
+	select {
+	case got := <-otherDone:
+		close(release)
+		t.Fatalf("concurrent Routes() returned early during UseEach with %d routes: %+v", len(got), got)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	if err := <-checkDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := <-otherDone; len(got) != 2 {
+		t.Fatalf("concurrent Routes() = %d routes, want 2: %+v", len(got), got)
+	}
+}

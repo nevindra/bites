@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -528,10 +529,9 @@ type App struct {
 	checkDone bool           // Check has returned (checkMu)
 	checkErr  error          // what it returned (checkMu)
 
-	compressBy    string      // "Options.Compression" when it was given; "" for none
-	compress      Compression // what it was given, its Encoders filled in (ADR 0031, ADR 0061)
-	compressWhere string      // where, for the refusal of a second one
-	authRealm     string      // Options.AuthRealm; empty makes the realm the API document's title
+	compressBy string      // "Options.Compression" when it was given; "" for none
+	compress   Compression // what it was given, its Encoders filled in (ADR 0031, ADR 0061)
+	authRealm  string      // Options.AuthRealm; empty makes the realm the API document's title
 	noPark        bool        // Options.NoParking
 
 	statics   []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
@@ -545,8 +545,7 @@ type App struct {
 	wsRoutes    int           // the WebSocket routes, for the start-up log
 	wsAddrs     wsAddrCount   // the open WebSockets of each client address (ADR 0037)
 
-	obs      []Observer // Options.Observers, in order (ADR 0051)
-	obsWhere string     // where it was given, for the refusal of a second one
+	obs []Observer // Options.Observers, in order (ADR 0051)
 
 	starting   atomic.Bool          // the Components are starting: only the health paths are answered (ADR 0079); set by start, cleared by beginComponents
 	health     health               // Options.Health and ShutdownDelay, and the Components' readiness (ADR 0052)
@@ -561,13 +560,11 @@ type App struct {
 	stopErr  error // why the app stopped, when it was not a context: a Component's failure, or the drain's error
 
 	webSocketCloseSpread time.Duration // Options.WebSocketCloseSpread (ADR 0029); 0 for the engine's default
-	goAwayWhere          string        // where it was given, for the refusal of a second one
 
-	errMappers []func(error) *StatusError // Options.ErrorMapper (ADR 0049)
+	errMapper func(error) *StatusError // Options.ErrorMapper (ADR 0049)
 
 	traceOn    bool // Options.TraceContext (ADR 0059)
 	traceBegin bool // TraceContext.Begin
-	traceWhere string
 }
 
 // New returns an App with no routes, set by opts: zero or one Options, two panic. The app serves
@@ -589,9 +586,7 @@ func New(opts ...Options) *App {
 		methods: map[string]bool{},
 		stopped: make(chan struct{}),
 	}
-	for _, apply := range o.settings(where) {
-		apply(a)
-	}
+	o.apply(a, where)
 	if a.log == nil {
 		a.log = slog.Default()
 	}
@@ -606,84 +601,90 @@ func New(opts ...Options) *App {
 	return a
 }
 
-// settings are the options o sets, in the order New applies them, each with the checks it makes.
-func (o Options) settings(where string) []option {
+// apply validates and applies o's settings directly to a.
+func (o Options) apply(a *App, where string) {
 	fail := func(field, format string, args ...any) {
 		panic(&RegistrationError{msg: "Options." + field + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
 	}
-	var out []option
-	add := func(f option) { out = append(out, f) }
 	if o.Logger != nil {
-		add(func(a *App) { a.log = o.Logger; a.custom["logger"] = true })
+		a.log = o.Logger
+		a.custom["logger"] = true
 	}
 	if o.Naming != nil {
-		add(func(a *App) { a.naming = wire.Policy(o.Naming); a.custom["naming"] = true })
+		a.naming = wire.Policy(o.Naming)
+		a.custom["naming"] = true
 	}
 	if o.Clock != nil {
-		add(func(a *App) { a.clk = o.Clock; a.custom["clock"] = true })
+		a.clk = o.Clock
+		a.custom["clock"] = true
 	}
 	if o.Limits != (Limits{}) {
-		add(func(a *App) { a.limits = o.Limits; a.custom["limits"] = true })
+		a.limits = o.Limits
+		a.custom["limits"] = true
 	}
 	for i, t := range o.Types {
 		if t.apply == nil {
 			fail("Types", "Types[%d] is the zero TypeInfo: make each with bites.TextFormat or bites.JSONSchemaOf", i)
 		}
-		add(t.apply)
+		t.apply(a)
 	}
 	if o.AcceptUnknownQueryKeys {
-		add(func(a *App) { a.acceptUnknownQuery = true; a.custom["acceptUnknownQuery"] = true })
+		a.acceptUnknownQuery = true
+		a.custom["acceptUnknownQuery"] = true
 	}
 	if o.Compression != nil {
-		add(withCompression(*o.Compression, where))
+		withCompression(*o.Compression, where)(a)
 	}
 	if o.AuthRealm != "" {
 		if msg := checkRealm(o.AuthRealm); msg != "" {
 			fail("AuthRealm", "%s", msg)
 		}
-		add(func(a *App) { a.authRealm = o.AuthRealm; a.custom["authRealm"] = true })
+		a.authRealm = o.AuthRealm
+		a.custom["authRealm"] = true
 	}
 	if o.NoParking {
-		add(func(a *App) { a.noPark = true; a.custom["parking"] = true })
+		a.noPark = true
+		a.custom["parking"] = true
 	}
 	if o.TrustedProxies.given() {
-		add(withTrustedProxies(o.TrustedProxies, where))
+		withTrustedProxies(o.TrustedProxies, where)(a)
 	}
 	if len(o.Hosts) > 0 {
-		add(withHosts(o.Hosts, where))
+		withHosts(o.Hosts, where)(a)
 	}
-	add(withHealth(o.Health, where))
+	withHealth(o.Health, where)(a)
 	if o.ShutdownDelay != 0 {
-		add(withShutdownDelay(o.ShutdownDelay, where))
+		withShutdownDelay(o.ShutdownDelay, where)(a)
 	}
 	if len(o.Decompression) > 0 {
-		add(withDecompression(o.Decompression, where))
+		withDecompression(o.Decompression, where)(a)
 	}
 	if o.WebSocketCompression != nil {
-		add(withWebSocketCompression(*o.WebSocketCompression, where))
+		withWebSocketCompression(*o.WebSocketCompression, where)(a)
 	}
 	if len(o.Observers) > 0 {
-		add(withObserver(o.Observers, where))
+		withObserver(o.Observers, where)(a)
 	}
 	if o.ErrorMapper != nil {
-		add(func(a *App) { a.errMappers = []func(error) *StatusError{o.ErrorMapper}; a.custom["errorMapper"] = true })
+		a.errMapper = o.ErrorMapper
+		a.custom["errorMapper"] = true
 	}
 	if o.TraceContext.On || o.TraceContext.Begin {
-		add(withTraceContext(o.TraceContext, where))
+		withTraceContext(o.TraceContext, where)(a)
 	}
 	switch {
 	case o.AnyOrigin && len(o.Origins) > 0:
 		fail("AnyOrigin", "it is true and Origins lists origins: AnyOrigin lets every site in, so the list would mean nothing; keep one")
 	case o.AnyOrigin:
-		add(withAllowAnyOrigin(where))
+		withAllowAnyOrigin(where)(a)
 	case o.Origins != nil:
-		add(withAllowOrigins(o.Origins, where))
+		withAllowOrigins(o.Origins, where)(a)
 	}
 	if o.WebSocketCloseSpread != 0 {
-		add(withWebSocketCloseSpread(o.WebSocketCloseSpread, where))
+		withWebSocketCloseSpread(o.WebSocketCloseSpread, where)(a)
 	}
 	if o.ComponentTimeout != 0 {
-		add(withComponentTimeout(o.ComponentTimeout, where))
+		withComponentTimeout(o.ComponentTimeout, where)(a)
 	}
 	switch g := o.ShutdownGrace; {
 	case g < 0:
@@ -693,15 +694,12 @@ func (o Options) settings(where string) []option {
 	case g == 0 && o.ShutdownDelay > 0 && defaultShutdownGrace < 2*o.ShutdownDelay:
 		fail("ShutdownDelay", "%v is more than half of the default ShutdownGrace (%v): the delay is bounded by half of the grace, so it would be cut short; set ShutdownGrace to at least %v plus the time a request needs to finish", o.ShutdownDelay, defaultShutdownGrace, 2*o.ShutdownDelay)
 	}
-	add(func(a *App) {
-		a.grace = o.ShutdownGrace
-		if a.grace == 0 {
-			a.grace = defaultShutdownGrace
-		} else {
-			a.custom["shutdown grace"] = true
-		}
-	})
-	return out
+	a.grace = o.ShutdownGrace
+	if a.grace == 0 {
+		a.grace = defaultShutdownGrace
+	} else {
+		a.custom["shutdown grace"] = true
+	}
 }
 
 // defaultShutdownGrace is the ShutdownGrace of an app that gives none.
@@ -1035,9 +1033,42 @@ func (a *App) counted(build func(RouteInfo) (Middleware, error)) func(RouteInfo)
 		return nil
 	}
 	return func(ri RouteInfo) (Middleware, error) {
-		a.inEach.Add(1)
-		defer a.inEach.Add(-1)
-		return build(ri)
+		return a.runUseEach(build, ri)
+	}
+}
+
+// runUseEach is a non-inlined frame so Routes can distinguish a re-entrant call from inside a
+// UseEach callback on the same goroutine from a concurrent call on another goroutine.
+//
+//go:noinline
+func (a *App) runUseEach(build func(RouteInfo) (Middleware, error), ri RouteInfo) (Middleware, error) {
+	a.inEach.Add(1)
+	defer a.inEach.Add(-1)
+	return build(ri)
+}
+
+// calledFromUseEach reports whether the current goroutine is executing inside (*App).runUseEach.
+func calledFromUseEach() bool {
+	var pcs [64]uintptr
+	for skip := 2; ; {
+		n := runtime.Callers(skip, pcs[:])
+		if n == 0 {
+			return false
+		}
+		frames := runtime.CallersFrames(pcs[:n])
+		for {
+			f, more := frames.Next()
+			if strings.HasSuffix(f.Function, ".(*App).runUseEach") {
+				return true
+			}
+			if !more {
+				break
+			}
+		}
+		if n < len(pcs) {
+			return false
+		}
+		skip += n
 	}
 }
 

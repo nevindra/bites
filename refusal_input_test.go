@@ -684,7 +684,6 @@ func TestAMalformedOrReservedRuleNameOfALocatedErrorIsRefusedAtTheCall(t *testin
 
 // The rows whose Input carries a rule tag, which wire.ParseFieldRules reads (wave 1A).
 func TestEveryMistakeInAnInputsRuleTagsIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	runRefusals(t, "refusal_input_test.go", []refusal{
 		{"a map with a default", func(a *bites.App) { here(); a.Public().Get("/x", ok[MapDefault]) },
 			"GET /x: MapDefault.mapDefaultQuery.Filter: default:\"a\": a map has no default: a map default would be one map shared by every request or a copy made for each", false},

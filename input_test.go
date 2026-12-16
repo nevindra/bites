@@ -840,7 +840,6 @@ type dfltIn struct {
 func (*dfltIn) Validate() error { return nil }
 
 func TestAnOmittedFieldTakesTheDefaultItsTagStatesAndAFieldSentKeepsTheClientsValue(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) { app.Public().Get("/x", echo[dfltIn]) })
 	owner := "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 	r := srv.Do(req("GET", "/x?owner="+owner+"&header=x"))
@@ -861,7 +860,6 @@ func TestAnOmittedFieldTakesTheDefaultItsTagStatesAndAFieldSentKeepsTheClientsVa
 }
 
 func TestAFieldSentWithABadValueIsA400AndNeverFallsBackToItsDefault(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) { app.Public().Get("/x", echo[dfltIn]) })
 	hdr := map[string][]string{"Accept-Language": {"en"}, "Cookie": {"theme=dark"}}
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/x?owner=6ba7b810-9dad-11d1-80b4-00c04fd430c8&limit=&sort=up&limit=3", Header: hdr})
@@ -873,14 +871,12 @@ func TestAFieldSentWithABadValueIsA400AndNeverFallsBackToItsDefault(t *testing.T
 }
 
 func TestAFieldWithNoDefaultIsStillRequiredBesideOneThatHasOne(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) { app.Public().Get("/x", echo[dfltIn]) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/x", Header: map[string][]string{"Accept-Language": {"en"}, "Cookie": {"theme=dark"}}})
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query.owner","message":"required","rule":"required"}]}`)
 }
 
 func TestTheInputsValidateSeesTheDefaultsAlreadyFilledIn(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
 		app.Public().Get("/x", func(_ context.Context, in dfltValidated) (dfltValidated, error) { return in, nil })
 	})
@@ -921,7 +917,6 @@ type (
 )
 
 func TestTwoRoutesThatWantDifferentDefaultsEachStateTheFieldAndShareTheRest(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
 		app.Public().Get("/a", echo[dfltTwenty])
 		app.Public().Get("/b", echo[dfltHundred])
@@ -940,7 +935,6 @@ type dfltForm struct {
 }
 
 func TestAFormFieldTakesItsDefaultLikeAQueryField(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := start(t, func(app *bites.App) {
 		app.Public().Post("/f", func(_ context.Context, in struct{ Form dfltForm }) (struct {
 			Form struct{ Visibility, Name string }

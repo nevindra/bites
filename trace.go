@@ -30,7 +30,7 @@ type TraceContext struct {
 // withTraceContext is the option of Options.TraceContext.
 func withTraceContext(tc TraceContext, where string) option {
 	return func(a *App) {
-		a.traceOn, a.traceBegin, a.traceWhere = true, tc.Begin, where
+		a.traceOn, a.traceBegin = true, tc.Begin
 		a.custom["trace context"] = true
 	}
 }

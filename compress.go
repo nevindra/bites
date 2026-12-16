@@ -71,7 +71,7 @@ func withCompression(c Compression, where string) option {
 			}
 			seen[cd] = i
 		}
-		a.compressBy, a.compressWhere = "Options.Compression", where
+		a.compressBy = "Options.Compression"
 		a.compress = Compression{MinSize: c.MinSize, Encoders: encs}
 		a.custom["compression"] = true
 	}

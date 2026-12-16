@@ -224,9 +224,11 @@ type typedError struct {
 	typ    reflect.Type
 }
 
-// statedError is a typedError as the app keeps it, to tell at run time whether a route states the
-// members an error sends.
+// statedError is a typedError as the app keeps it per route, to tell at run time whether this
+// route states the members an error sends.
 type statedError struct {
+	method string
+	route  string
 	status int
 	typ    reflect.Type
 }
@@ -238,7 +240,7 @@ var problemMembers = []string{"type", "title", "status", "detail", "instance", "
 // typedErrorResponse is the response the document states for an ErrorStatus: the problem body
 // and the fields of T. A field of T that is a member of the problem is refused here, at
 // Registration, with the wire name that clashes.
-func (a *App) typedErrorResponse(reg *openapi.Registry, te typedError) (map[string]any, error) {
+func (a *App) typedErrorResponse(reg *openapi.Registry, method, pattern string, te typedError) (map[string]any, error) {
 	mp, err := a.memberPlanOf(te.typ)
 	if err != nil {
 		return nil, refusalf("ErrorStatus[%s](%d): the type cannot be written as JSON: %v", typeLabel(te.typ), te.status, err)
@@ -259,7 +261,7 @@ func (a *App) typedErrorResponse(reg *openapi.Registry, te typedError) (map[stri
 	if a.statedErrors == nil {
 		a.statedErrors = map[statedError]bool{}
 	}
-	a.statedErrors[statedError{te.status, te.typ}] = true
+	a.statedErrors[statedError{method, pattern, te.status, te.typ}] = true
 	return map[string]any{
 		"description": "An error answer (problem+json) that also carries the members of " + typeLabel(te.typ) + ".",
 		"content": map[string]any{problemType: map[string]any{"schema": map[string]any{
@@ -1142,7 +1144,7 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		if te.status == 503 && sheds(declaredAnswers(cfg.mw), method) {
 			return nil, shedError(te.typ)
 		}
-		r, err := a.typedErrorResponse(reg, te)
+		r, err := a.typedErrorResponse(reg, method, full, te)
 		if err != nil {
 			return nil, err
 		}

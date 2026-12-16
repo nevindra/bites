@@ -97,7 +97,6 @@ func picRequest(declared, data string) string {
 }
 
 func TestAFileWhoseContentIsNotInAcceptIsA400NamingBodyCoverAndSayingWhatItIs(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	// Declared as a PNG, a PDF by its bytes.
 	r := doRaw(t, srv, mpRequest("/mp", field("title", "x")+field("price", "1")+fileField("cover", "c.png", "image/png", "%PDF-1.7 hello")+closing()))
@@ -119,7 +118,6 @@ func TestAFileWhoseContentIsNotInAcceptIsA400NamingBodyCoverAndSayingWhatItIs(t 
 }
 
 func TestAFilesDeclaredTypeAndNameAreNeverChecked(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := startMP(t, mpApp(nil), bites.Limits{})
 	// A PNG by its bytes passes however the client names it.
 	for _, declared := range []string{"text/plain", "application/octet-stream", "", "image/gif"} {
@@ -131,7 +129,6 @@ func TestAFilesDeclaredTypeAndNameAreNeverChecked(t *testing.T) {
 }
 
 func TestAnImageWildcardAcceptsEveryImageTypeTheSnifferKnowsAndNeitherSvgNorHtml(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	srv := startMP(t, func(a *bites.App) {
 		a.Public().Post("/img", func(_ context.Context, in struct {
 			Form struct {
@@ -156,7 +153,6 @@ func TestAnImageWildcardAcceptsEveryImageTypeTheSnifferKnowsAndNeitherSvgNorHtml
 }
 
 func TestAFilesSniffedTypeIsKeptOnTheFormFileWhetherOrNotTheTypeHasAccept(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	post := startPic(t, bites.Limits{})
 	r := post(mpRequest("/any", fileField("file", "a.dat", "application/x-whatever", "%PDF-1.4")+closing()))
 	if r != `200 {"sniffed":"application/pdf","type":"application/x-whatever","size":8}` {
@@ -169,7 +165,6 @@ func TestAFilesSniffedTypeIsKeptOnTheFormFileWhetherOrNotTheTypeHasAccept(t *tes
 }
 
 func TestAnImageOutsideDimensionsIsA400NamingBodyPicAndSayingTheSizeItHas(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	post := startPic(t, bites.Limits{})
 	for _, kind := range []string{"png", "jpeg", "gif"} {
 		if r := post(picRequest("image/"+kind, encoded(t, kind, 100, 50))); !strings.HasPrefix(r, `200 {"sniffed":"image/`+kind+`"`) {
@@ -199,7 +194,6 @@ func TestAnImageOutsideDimensionsIsA400NamingBodyPicAndSayingTheSizeItHas(t *tes
 }
 
 func TestAnImageThatCannotBeReadIsA400AndNeverDecodedTheHeaderOfAHugeOneIsRefusedBeforeAnyPixelIsAllocated(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	post := startPic(t, bites.Limits{})
 	// The signature of a PNG and nothing after it.
 	r := post(picRequest("image/png", pngMagic+"not a png"))
@@ -225,7 +219,6 @@ func TestAnImageThatCannotBeReadIsA400AndNeverDecodedTheHeaderOfAHugeOneIsRefuse
 }
 
 func TestAFileOfTheWrongTypeIsNeverKeptNotInMemoryAndNotOnDisk(t *testing.T) {
-	bites.NeedsRuleTags(t)
 	dir := t.TempDir()
 	srv := startMP(t, mpApp(nil), bites.Limits{UploadDir: dir})
 	pdf := func(p string) string {

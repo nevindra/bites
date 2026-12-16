@@ -68,20 +68,6 @@ func (a *App) Provide[T, D any](fn func(ctx context.Context, d D) (T, error)) {
 	a.addProvider(def, err, where)
 }
 
-// provideWith is the one way the framework registers a Provider for the app that App.Provide
-// would not take as it is: NewSessions registers Session[T] and T through it (ADR 0056). It
-// records the Provider as App.Provide does, for every route of the app, resolved and refused at
-// Check with x.Where, and states Scheme in the API document on every route that asks for T, and
-// runs After once the handler has returned on the requests of those routes only.
-func provideWith[T, D any](a *App, fn func(ctx context.Context, d D) (T, error), x contract.ProviderExtras) {
-	where := x.Where
-	if where == "" {
-		where = callerWhere()
-	}
-	def, err := newProvider(fn, where, &x)
-	a.addProvider(def, err, where)
-}
-
 // addProvider records def for every route of the app.
 func (a *App) addProvider(def *providerDef, err error, where string) {
 	if err != nil {
