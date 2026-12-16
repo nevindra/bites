@@ -1,6 +1,6 @@
 # `bitetest` holds every answer to the API document
 
-The document says what a route answers, and nothing checked that it did. A client generated from it trusts the statuses, the media types, the required members, the `enum` of an output and the format of a field; the encoder writes what the handler returns ([ADR 0042](0042-text-values-are-decoded-by-type.md)). An agent that adds a `NotFound` and forgets `ErrorStatuses`, or returns an enum value the type does not list, got a passing test and a wrong document. Decided 2026-12-13 ([issue 7](https://github.com/nevindra/bites/issues/7)), built the same day in `bitetest` and `internal/schemacheck`.
+The document says what a route answers, and nothing checked that it did. A client generated from it trusts the statuses, the media types, the required members, the `enum` of an output and the format of a field; the encoder writes what the handler returns ([ADR 0042](0042-text-values-are-decoded-by-type.md)). An agent that returns an enum value the type does not list, omits a required header, or sends a wrong media type or member shape got a passing test and a wrong document. Decided 2026-12-13 ([issue 7](https://github.com/nevindra/bites/issues/7)), built the same day in `bitetest` and `internal/schemacheck`.
 
 **Decision.**
 

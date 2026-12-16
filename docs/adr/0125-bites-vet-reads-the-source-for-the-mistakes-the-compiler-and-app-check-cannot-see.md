@@ -13,7 +13,7 @@
 | `path-params` | a `{name}` of a route's pattern, its Router's prefix included, with no `path:"name"` field, and a field with no `{name}` |
 | `invalid-at` | a constant `InvalidAt` location the route's Input does not have, in the handler or in `Validate` |
 | `oneof-zero` | a `OneOf` returned with a nil error as a zero literal or a variable never written |
-| `error-status` | an error status a handler returns, by constructor, `WithCode` chain, `%w` wrap or package variable, that its route does not state |
+| `error-status` | an error status a handler returns, by constructor, `WithCode` chain, `%w` wrap, package variable or a single-status helper in the checked packages, that its route does not state (once per route and status) |
 | `content-type` | a `bites.File` literal, which names no file, and a `bites.Bytes` literal with no `ContentType` |
 
 - **A finding must be certain, so what cannot be read is skipped.** A Router from a function parameter with several callers, a prefix that is not a constant, options built at run time, a middleware that may answer a status, a custom `Naming` and a type that decodes itself each turn the affected check off for that route, without a finding. A false finding teaches an agent to ignore the tool.
@@ -30,7 +30,7 @@
 
 - **It is not a `go vet` analyzer.** `go vet -vettool` needs `golang.org/x/tools`, which the core does not take, so it is run by name.
 - **The application must compile**, and test files are not read.
-- **It does not follow values far.** A status from an error a repository returns, an `InvalidAt` location built from strings and a `File` made empty inside a helper are not seen. The contract check of `bitetest` ([ADR 0126](0126-bitetest-holds-every-answer-to-the-api-document.md)) finds the first two when a test reaches them.
+- **It does not follow values far.** A status from a helper that branches across several statuses or from an error a repository returns, an `InvalidAt` location built from strings and a `File` made empty inside a helper are not seen. When a test reaches them through `bitetest`, an `InvalidAt` location the route lacks fails the test ([ADR 0021](0021-validation-is-a-method-and-a-few-constraint-types.md)), while an unlisted error status is logged at Warn once per route and status ([ADR 0069](0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)) and passes the contract check under the document's `default` response ([ADR 0126](0126-bitetest-holds-every-answer-to-the-api-document.md)).
 - **A `Stream`'s empty `ContentType` is not checked**, only `Bytes` and `File`.
 
 **What was rejected.**

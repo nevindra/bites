@@ -52,6 +52,40 @@ func tooBig(ctx context.Context, in Thing) (bites.NoContent, error) {
 	return bites.NoContent{}, bites.PayloadTooLarge("x")
 }
 
+func problem(status int, detail string) error {
+	return bites.NewError(status, "%s", detail)
+}
+
+func goneHelper() error {
+	return bites.Gone("gone")
+}
+
+// A helper that branches across different statuses is skipped rather than guessing.
+func mapDBErr(id int64) error {
+	if id == 1 {
+		return bites.NotFound("missing")
+	}
+	return bites.Conflict("duplicate")
+}
+
+func viaHelpers(ctx context.Context, in ByID) (bites.NoContent, error) {
+	switch in.ID {
+	case 1:
+		return bites.NoContent{}, problem(409, "dup") // want error-status "409"
+	case 2:
+		return bites.NoContent{}, goneHelper() // want error-status "410"
+	case 3:
+		return bites.NoContent{}, bites.NotFound("first") // want error-status "404"
+	case 4:
+		return bites.NoContent{}, bites.NotFound("second")
+	case 5:
+		return bites.NoContent{}, mapDBErr(in.ID)
+	case 6:
+		return bites.NoContent{}, problem(int(in.ID), "dynamic")
+	}
+	return bites.NoContent{}, nil
+}
+
 type Detail struct{ Why string }
 
 func statuses(app *bites.App) {
@@ -67,6 +101,7 @@ func statuses(app *bites.App) {
 	app.Require(bites.Authenticated[int]()).Get("/forbidden/{id}", forbidden)
 	public.Get("/open/{id}", forbiddenOpen)
 	public.Post("/big/{id}", tooBig)
+	public.Get("/helpers/{id}", viaHelpers)
 }
 
 func moreOptions() []bites.RouteOption { return nil }
