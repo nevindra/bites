@@ -144,4 +144,4 @@ jobs:
           go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run sqlite-writer-turn
           go run ./cmd/mutate idempotency session-store-revoke
           go run ./cmd/mutate broker-lifecycle
-          go run ./cmd/mutate ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch session-revoke
+          go run ./cmd/mutate ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch session-revoke app-shutdown handler-timeout poller-park

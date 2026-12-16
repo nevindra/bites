@@ -1,8 +1,8 @@
 # Handler timeout and engine deadline watchdog
 
-**HandlerTimeout.tla models bites.Timeout (pooled deadline timers and late-success handling) and the engine's default Limits.HandlerTimeout watchdog (SetDue, EndDue, Expire, and dueWake), so that a stale timer callback never cancels a reused request, late successes are kept, the watchdog ignores external Timeout deadlines, Expire and EndDue agree on cancellation, and no active deadline is stranded ([ADR 0032](../../docs/adr/0032-request-timeout-is-cooperative-and-does-not-abandon.md), [ADR 0049](../../docs/adr/0049-timeouts-are-per-route-middleware-and-a-route-has-one.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**HandlerTimeout.tla models bites.Timeout (pooled deadline timers and late-success handling) and the engine's default Limits.HandlerTimeout watchdog (SetDue, EndDue, Expire, and dueWake), so that a stale timer callback never cancels a reused request, late successes are kept, the watchdog ignores external Timeout deadlines, Expire and EndDue agree on cancellation, and no active deadline is stranded ([ADR 0032](../../docs/adr/0032-four-first-party-middleware.md), [ADR 0049](../../docs/adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 4c576aa (2026-12-17)
+Last verified against the code: b743752 (2026-12-17)
 
 Sources: `run.go` (newTimeout, deadline.expire, App.lateKept), `internal/engine/due.go` (Exchange.SetDue, Exchange.EndDue, Server.dueWake, Server.expireDue), `internal/reqctx/reqctx.go` (Ctx.SetDue, Ctx.SetExternalDue, Ctx.EndDue, Ctx.Expire)
 

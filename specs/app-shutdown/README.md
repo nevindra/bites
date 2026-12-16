@@ -1,8 +1,8 @@
 # Component start and shutdown
 
-**AppShutdown.tla models Component start and shutdown in bites.App, so that Shutdown never deadlocks with a failing Start, every started component is stopped once, no unstarted component is stopped, and stopServices runs in reverse registration order ([ADR 0079](../../docs/adr/0079-the-app-runs-and-stops-what-the-application-uses.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**AppShutdown.tla models Component start and shutdown in bites.App, so that Shutdown never deadlocks with a failing Start, every started component is stopped once, no unstarted component is stopped, and stopServices runs in reverse registration order ([ADR 0079](../../docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 8549cb0 (2026-12-17)
+Last verified against the code: b743752 (2026-12-17)
 
 Sources: `service.go` (App.beginComponents, App.runStarts, lifecycle.markClosed, App.beforeShutdown, App.stopServices)
 

@@ -1,8 +1,8 @@
 # Idle-connection parking and Linux epoll poller
 
-**PollerPark.tla models idle-connection parking, waking, generation filtering, and poller shutdown in the Linux engine, so that at most one goroutine ever owns a connection, no wake during registration is lost, stale events from an earlier park are dropped, and EpollCtl never runs on a closed epfd ([ADR 0005](../../docs/adr/0005-idle-connections-hold-no-large-stack.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**PollerPark.tla models idle-connection parking, waking, generation filtering, and poller shutdown in the Linux engine, so that at most one goroutine ever owns a connection, no wake during registration is lost, stale events from an earlier park are dropped, and EpollCtl never runs on a closed epfd ([ADR 0005](../../docs/adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 45c79ea (2026-12-17)
+Last verified against the code: b743752 (2026-12-17)
 
 Sources: `internal/engine/park.go` (conn.park, conn.wake, conn.resume), `internal/engine/park_linux.go` (parkState.control, poller.loop, poller.close)
 
