@@ -116,13 +116,18 @@ func (c *client) closeStatus() (uint16, error) {
 func waitSockets(t *testing.T, r *rig, n int) {
 	t.Helper()
 	waitFor(t, func() bool {
-		r.srv.mu.Lock()
-		defer r.srv.mu.Unlock()
 		k := 0
-		for c := r.srv.conns; c != nil; c = c.next {
-			if c.state.Load() == stWS {
-				k++
+		for i := range r.srv.shards {
+			sh := &r.srv.shards[i]
+			sh.mu.Lock()
+			for _, head := range [2]*conn{sh.parked, sh.active} {
+				for c := head; c != nil; c = c.next {
+					if c.state.Load() == stWS {
+						k++
+					}
+				}
 			}
+			sh.mu.Unlock()
 		}
 		return k == n
 	}, "the sockets to open")
@@ -476,9 +481,7 @@ func TestASocketWhose101CannotBeWrittenNeverOpensAndIsNotLeftAsAWebSocket(t *tes
 	c.send(upgradeReq)
 	c.expectClosed()
 	waitFor(t, func() bool {
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
-		return srv.conns == nil
+		return srv.nconns.Load() == 0
 	}, "the connection to be gone")
 	select {
 	case info := <-h.closed:

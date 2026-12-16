@@ -115,15 +115,30 @@ type Options struct {
 // Handler is implemented by the framework above the engine; it never reaches user code.
 type Handler interface{ Serve(ex *Exchange) }
 
+// connShards is the number of connection shards on a Server (a power of two). Sharding spreads
+// accept/close contention across cores, and keeping active and parked/WebSocket connections in
+// separate intrusive lists lets expireDue walk only active HTTP connections instead of every idle
+// parked connection.
+const connShards = 64
+
+type connShard struct {
+	mu     sync.Mutex
+	active *conn // active or hot-waiting HTTP connections (walked by expireDue)
+	parked *conn // parked idle HTTP connections and WebSockets (skipped by expireDue)
+	dueAt  *conn // where expireDue resumes on active; remove/setParked advances it
+	_      [64 - 32]byte
+}
+
 // Server is the HTTP/1.1 engine.
 type Server struct {
 	h Handler
 	o Options
 
+	shards    [connShards]connShard
+	nextShard atomic.Uint32
+	nconns    atomic.Int64
+
 	mu        sync.Mutex
-	conns     *conn // intrusive list: two pointers a connection, no map entry
-	nconns    int
-	dueAt     *conn // where the watchdog's walk of conns resumes (due.go); remove moves it on
 	listeners map[net.Listener]struct{}
 	drained   chan struct{}
 	drainOnce sync.Once
@@ -374,38 +389,77 @@ func retryable(err error) bool {
 }
 
 func (s *Server) add(c *conn) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.shutting.Load() {
 		return false
 	}
-	c.next = s.conns
-	if s.conns != nil {
-		s.conns.prev = c
+	idx := uint8(s.nextShard.Add(1) & (connShards - 1))
+	c.shard = idx
+	sh := &s.shards[idx]
+	sh.mu.Lock()
+	if s.shutting.Load() {
+		sh.mu.Unlock()
+		return false
 	}
-	s.conns = c
-	s.nconns++
+	c.parked = false
+	c.prev = nil
+	c.next = sh.active
+	if sh.active != nil {
+		sh.active.prev = c
+	}
+	sh.active = c
+	s.nconns.Add(1)
+	sh.mu.Unlock()
 	return true
 }
 
-func (s *Server) remove(c *conn) {
-	s.mu.Lock()
+func (s *Server) unlink(sh *connShard, c *conn) {
+	head := &sh.active
+	if c.parked {
+		head = &sh.parked
+	}
 	if c.prev != nil {
 		c.prev.next = c.next
-	} else if s.conns == c {
-		s.conns = c.next
+	} else if *head == c {
+		*head = c.next
 	}
 	if c.next != nil {
 		c.next.prev = c.prev
 	}
-	if s.dueAt == c {
-		s.dueAt = c.next
+	if !c.parked && sh.dueAt == c {
+		sh.dueAt = c.next
 	}
 	c.prev, c.next = nil, nil
-	s.nconns--
-	done := s.nconns == 0 && s.shutting.Load()
-	s.mu.Unlock()
-	if done {
+}
+
+// setParked moves c between its shard's active and parked lists in O(1), so expireDue walks only
+// active HTTP connections and skips parked idle connections and WebSockets.
+func (s *Server) setParked(c *conn, parked bool) {
+	sh := &s.shards[c.shard]
+	sh.mu.Lock()
+	if c.parked == parked {
+		sh.mu.Unlock()
+		return
+	}
+	s.unlink(sh, c)
+	c.parked = parked
+	head := &sh.active
+	if parked {
+		head = &sh.parked
+	}
+	c.next = *head
+	if *head != nil {
+		(*head).prev = c
+	}
+	*head = c
+	sh.mu.Unlock()
+}
+
+func (s *Server) remove(c *conn) {
+	sh := &s.shards[c.shard]
+	sh.mu.Lock()
+	s.unlink(sh, c)
+	sh.mu.Unlock()
+	if s.nconns.Add(-1) == 0 && s.shutting.Load() {
 		s.drainOnce.Do(func() { close(s.drained) })
 		s.closeWatcher()
 	}
@@ -442,23 +496,30 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// before it reads the flag, so each of them is seen by one side or the other (ADR 0029).
 	s.mu.Lock()
 	var sockets []*WS
-	for c := s.conns; c != nil; c = c.next {
-		switch c.state.Load() {
-		case stIdle:
-			if c.state.CompareAndSwap(stIdle, stClosing) {
-				c.closeFromOutside(c.nc) // a parked connection is woken to end
-			}
-		case stWS:
-			sockets = append(sockets, c.ws)
-		case stLive:
-			if x := c.cur.Load(); x != nil {
-				x.Cancel(ErrServerClosed)
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		for _, head := range [2]*conn{sh.active, sh.parked} {
+			for c := head; c != nil; c = c.next {
+				switch c.state.Load() {
+				case stIdle:
+					if c.state.CompareAndSwap(stIdle, stClosing) {
+						c.closeFromOutside(c.nc) // a parked connection is woken to end
+					}
+				case stWS:
+					sockets = append(sockets, c.ws)
+				case stLive:
+					if x := c.cur.Load(); x != nil {
+						x.Cancel(ErrServerClosed)
+					}
+				}
 			}
 		}
+		sh.mu.Unlock()
 	}
 	win, asked := s.goAwayWindow(ctx, len(sockets))
 	s.leaveSet, s.leaveWin = true, win
-	empty := s.nconns == 0
+	empty := s.nconns.Load() == 0
 	s.mu.Unlock()
 	// The 1001 of every WebSocket, each after its own share of the window so that 20,000 clients
 	// do not reconnect to the next instance in the same millisecond. Outside the lock: beginClose
@@ -498,11 +559,18 @@ func (s *Server) Close() error {
 
 func (s *Server) forceClose() {
 	s.mu.Lock()
-	for c := s.conns; c != nil; c = c.next {
-		if x := c.cur.Load(); x != nil {
-			x.Cancel(ErrServerClosed)
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		for _, head := range [2]*conn{sh.active, sh.parked} {
+			for c := head; c != nil; c = c.next {
+				if x := c.cur.Load(); x != nil {
+					x.Cancel(ErrServerClosed)
+				}
+				c.closeFromOutside(c.nc)
+			}
 		}
-		c.closeFromOutside(c.nc)
+		sh.mu.Unlock()
 	}
 	s.mu.Unlock()
 	s.closeWatcher()
@@ -511,9 +579,7 @@ func (s *Server) forceClose() {
 func (s *Server) closeWatcher() {
 	// The watcher is created lazily and shared; closing it with connections still armed would
 	// strand them, so it is closed only once none is left to cancel.
-	s.mu.Lock()
-	n := s.nconns
-	s.mu.Unlock()
+	n := s.nconns.Load()
 	if w := s.watcher.Load(); n == 0 && w != nil {
 		w.Close()
 	}

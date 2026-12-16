@@ -5,6 +5,7 @@ package reqctx
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -20,32 +21,49 @@ const (
 // the bytes of a pipelined next request stay in the socket (ADR 0016).
 //
 // Descriptors are registered for EPOLLRDHUP only, never EPOLLIN, so arriving data does not wake
-// the goroutine. The epoll event carries a slot index and a generation, so an event that was
-// already queued when its connection was unwatched (and the slot reused) is recognised as stale.
+// the goroutine. Each registration gets a slot with its own mutex so epoll_ctl syscalls, hangup
+// delivery and persistent Arm/Disarm calls never contend on a global lock.
 type Watcher struct {
 	epfd  int
 	wakeR int
 	wakeW int
 
-	mu     sync.Mutex
-	slots  []*slot
-	free   []int
-	closed bool
+	// closeMu guards epfd against Watcher.Close closing it while a concurrent epoll_ctl runs.
+	// Persistent Arm/Disarm never touch epfd and never take closeMu or mu.
+	closeMu sync.RWMutex
+	closed  atomic.Bool
+
+	mu    sync.Mutex
+	slots []*slot
+	free  []int
 
 	wg sync.WaitGroup
 }
 
+// WatchHandle is a persistent per-connection registration on a Watcher. Register adds the
+// connection's descriptor to epoll once; each request then calls Arm and Disarm with zero
+// syscalls and zero global locks; Close removes the descriptor once before the socket closes.
+type WatchHandle struct {
+	s   *slot
+	gen uint32
+}
+
 // slot is one registration. ctl is built once with the slot so rc.Control costs no allocation.
 type slot struct {
-	w        *Watcher
-	idx      int
+	w   *Watcher
+	idx int
+	ctl func(fd uintptr)
+	ev  syscall.EpollEvent
+	err error
+
+	mu       sync.Mutex
 	gen      uint32
 	active   bool
+	inEpoll  bool
+	hung     bool
+	armed    bool
 	fd       int
-	ev       syscall.EpollEvent
-	err      error
 	onHangup func()
-	ctl      func(fd uintptr)
 }
 
 // NewWatcher creates the epoll instance and starts its goroutine.
@@ -74,91 +92,218 @@ func NewWatcher() (*Watcher, error) {
 	return w, nil
 }
 
-// Watch registers the descriptor behind rc and calls onHangup at most once, from the watcher
-// goroutine, if the peer hangs up while registered. onHangup runs under the watcher's lock so that
-// it cannot run after Unwatch returns; it must not call Watch, Unwatch or Close. The returned id
-// goes to Unwatch, which must be called before the descriptor is closed.
-func (w *Watcher) Watch(rc syscall.RawConn, onHangup func()) (uint64, error) {
+func (w *Watcher) allocSlot() (*slot, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed {
-		return 0, errors.New("reqctx: watcher closed")
+	if w.closed.Load() {
+		return nil, errors.New("reqctx: watcher closed")
 	}
-	var s *slot
 	if n := len(w.free); n > 0 {
-		s = w.slots[w.free[n-1]]
+		s := w.slots[w.free[n-1]]
 		w.free = w.free[:n-1]
-	} else {
-		s = &slot{w: w, idx: len(w.slots)}
-		s.ctl = func(fd uintptr) {
-			s.fd = int(fd)
-			s.err = syscall.EpollCtl(s.w.epfd, syscall.EPOLL_CTL_ADD, s.fd, &s.ev)
-		}
-		w.slots = append(w.slots, s)
+		return s, nil
 	}
-	s.ev = syscall.EpollEvent{Events: epollRDHUP, Fd: int32(s.idx), Pad: int32(s.gen)}
+	s := &slot{w: w, idx: len(w.slots)}
+	s.ctl = func(fd uintptr) {
+		s.fd = int(fd)
+		s.err = syscall.EpollCtl(s.w.epfd, syscall.EPOLL_CTL_ADD, s.fd, &s.ev)
+	}
+	w.slots = append(w.slots, s)
+	return s, nil
+}
+
+func (w *Watcher) freeSlot(idx int) {
+	w.mu.Lock()
+	if !w.closed.Load() {
+		w.free = append(w.free, idx)
+	}
+	w.mu.Unlock()
+}
+
+func (w *Watcher) slotAt(idx int) *slot {
+	w.mu.Lock()
+	var s *slot
+	if idx >= 0 && idx < len(w.slots) {
+		s = w.slots[idx]
+	}
+	w.mu.Unlock()
+	return s
+}
+
+// Register adds the descriptor behind rc to epoll once for the lifetime of the connection and
+// returns a WatchHandle whose Arm and Disarm cost zero syscalls and zero global locks. Close must
+// be called on the handle before the descriptor is closed.
+func (w *Watcher) Register(rc syscall.RawConn) (WatchHandle, error) {
+	s, gen, err := w.register(rc, nil, false)
+	if err != nil {
+		return WatchHandle{}, err
+	}
+	return WatchHandle{s: s, gen: gen}, nil
+}
+
+func (w *Watcher) register(rc syscall.RawConn, onHangup func(), arm bool) (*slot, uint32, error) {
+	w.closeMu.RLock()
+	if w.closed.Load() {
+		w.closeMu.RUnlock()
+		return nil, 0, errors.New("reqctx: watcher closed")
+	}
+	s, err := w.allocSlot()
+	if err != nil {
+		w.closeMu.RUnlock()
+		return nil, 0, err
+	}
+	s.mu.Lock()
+	gen := s.gen
+	s.ev = syscall.EpollEvent{Events: epollRDHUP, Fd: int32(s.idx), Pad: int32(gen)}
 	s.err = nil
-	if err := rc.Control(s.ctl); err != nil {
-		w.release(s)
-		return 0, err
+	s.fd = -1
+	s.hung = false
+	s.active = true
+	s.inEpoll = true
+	if arm {
+		if onHangup == nil {
+			onHangup = noop
+		}
+		s.onHangup = onHangup
+		s.armed = true
+	} else {
+		s.onHangup = nil
+		s.armed = false
 	}
-	if s.err != nil {
-		err := s.err
-		w.release(s)
-		return 0, err
+	ctlErr := rc.Control(s.ctl)
+	epErr := s.err
+	if ctlErr != nil || epErr != nil {
+		s.active = false
+		s.inEpoll = false
+		s.armed = false
+		s.onHangup = nil
+		s.gen++
+		s.mu.Unlock()
+		w.closeMu.RUnlock()
+		w.freeSlot(s.idx)
+		if ctlErr != nil {
+			return nil, 0, ctlErr
+		}
+		return nil, 0, epErr
+	}
+	s.mu.Unlock()
+	w.closeMu.RUnlock()
+	return s, gen, nil
+}
+
+// Arm installs onHangup on this persistent registration with zero syscalls and zero global locks.
+// If the peer already hung up before Arm ran, Arm returns true and does not invoke onHangup, so
+// the caller can cancel the request context directly without re-entering any lock.
+func (h WatchHandle) Arm(onHangup func()) (alreadyHung bool) {
+	s := h.s
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	if !s.active || s.gen != h.gen {
+		s.mu.Unlock()
+		return false
+	}
+	if s.hung {
+		s.mu.Unlock()
+		return true
 	}
 	if onHangup == nil {
 		onHangup = noop
 	}
 	s.onHangup = onHangup
-	s.active = true
-	return uint64(s.gen)<<32 | uint64(s.idx), nil
+	s.armed = true
+	s.mu.Unlock()
+	return false
 }
 
-// release returns a slot to the free list, invalidating every id and queued event it had.
-func (w *Watcher) release(s *slot) {
-	s.active = false
+// Disarm clears the active request callback without removing the descriptor from epoll. When it
+// returns, onHangup is not running and will not run.
+func (h WatchHandle) Disarm() {
+	s := h.s
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.active && s.gen == h.gen {
+		s.armed = false
+		s.onHangup = nil
+	}
+	s.mu.Unlock()
+}
+
+// Close removes the persistent registration from epoll and frees its slot. It is idempotent and
+// must be called before the socket descriptor is closed.
+func (h WatchHandle) Close() {
+	s := h.s
+	if s == nil {
+		return
+	}
+	s.w.unwatchSlot(s, h.gen)
+}
+
+func (w *Watcher) unwatchSlot(s *slot, gen uint32) {
+	w.closeMu.RLock()
+	s.mu.Lock()
+	if !s.active || s.gen != gen {
+		s.mu.Unlock()
+		w.closeMu.RUnlock()
+		return
+	}
+	s.armed = false
 	s.onHangup = nil
+	if s.inEpoll && !w.closed.Load() {
+		syscall.EpollCtl(w.epfd, syscall.EPOLL_CTL_DEL, s.fd, nil)
+	}
+	s.inEpoll = false
+	s.active = false
+	s.hung = false
 	s.gen++
-	w.free = append(w.free, s.idx)
+	idx := s.idx
+	s.mu.Unlock()
+	w.closeMu.RUnlock()
+	w.freeSlot(idx)
+}
+
+// Watch registers the descriptor behind rc and calls onHangup at most once, from the watcher
+// goroutine, if the peer hangs up while registered. onHangup runs under the slot's lock so that
+// it cannot run after Unwatch returns; it must not call Watch, Unwatch or Close. The returned id
+// goes to Unwatch, which must be called before the descriptor is closed.
+func (w *Watcher) Watch(rc syscall.RawConn, onHangup func()) (uint64, error) {
+	s, gen, err := w.register(rc, onHangup, true)
+	if err != nil {
+		return 0, err
+	}
+	return uint64(gen)<<32 | uint64(s.idx), nil
 }
 
 // Unwatch removes the registration. A stale or repeated id is ignored. When it returns, onHangup
 // is not running and will not run.
 func (w *Watcher) Unwatch(id uint64) {
 	idx, gen := int(uint32(id)), uint32(id>>32)
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed || idx < 0 || idx >= len(w.slots) { // below 0 only where int is 32 bits
+	if w.closed.Load() {
 		return
 	}
-	s := w.slots[idx]
-	if !s.active || s.gen != gen {
+	s := w.slotAt(idx)
+	if s == nil {
 		return
 	}
-	if !s.fired() {
-		syscall.EpollCtl(w.epfd, syscall.EPOLL_CTL_DEL, s.fd, nil)
-	}
-	w.release(s)
+	w.unwatchSlot(s, gen)
 }
-
-// fired reports whether the hangup was already delivered, which removed the descriptor from epoll.
-func (s *slot) fired() bool { return s.onHangup == nil }
 
 // Close stops the goroutine and releases the epoll instance. Registrations are dropped silently.
 func (w *Watcher) Close() error {
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
+	if !w.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	w.closed = true
-	w.mu.Unlock()
 	syscall.Write(w.wakeW, []byte{1})
 	w.wg.Wait()
+	// Wait for any in-flight epoll_ctl on other goroutines to finish before closing epfd.
+	w.closeMu.Lock()
 	syscall.Close(w.epfd)
 	syscall.Close(w.wakeR)
 	syscall.Close(w.wakeW)
+	w.closeMu.Unlock()
 	return nil
 }
 
@@ -173,27 +318,37 @@ func (w *Watcher) loop() {
 			}
 			return
 		}
-		w.mu.Lock()
-		if w.closed {
-			w.mu.Unlock()
+		if w.closed.Load() {
 			return
 		}
 		for i := 0; i < n; i++ {
 			ev := &evs[i]
-			if ev.Fd < 0 || int(ev.Fd) >= len(w.slots) || ev.Events&hangupMask == 0 {
+			if ev.Fd < 0 || ev.Events&hangupMask == 0 {
 				continue
 			}
-			s := w.slots[ev.Fd]
-			if !s.active || s.gen != uint32(ev.Pad) || s.fired() {
+			s := w.slotAt(int(ev.Fd))
+			if s == nil {
 				continue
 			}
-			// Level-triggered RDHUP would fire again at once: leave epoll, then deliver once.
-			syscall.EpollCtl(w.epfd, syscall.EPOLL_CTL_DEL, s.fd, nil)
-			f := s.onHangup
-			s.onHangup = nil
-			f()
+			s.mu.Lock()
+			if !s.active || s.gen != uint32(ev.Pad) || s.hung {
+				s.mu.Unlock()
+				continue
+			}
+			// Level-triggered RDHUP would fire again at once: leave epoll, then deliver once if armed.
+			if s.inEpoll {
+				syscall.EpollCtl(w.epfd, syscall.EPOLL_CTL_DEL, s.fd, nil)
+				s.inEpoll = false
+			}
+			s.hung = true
+			if s.armed && s.onHangup != nil {
+				f := s.onHangup
+				s.armed = false
+				s.onHangup = nil
+				f()
+			}
+			s.mu.Unlock()
 		}
-		w.mu.Unlock()
 	}
 }
 

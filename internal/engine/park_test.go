@@ -69,10 +69,20 @@ func theConn(t *testing.T, s *Server) *conn {
 	t.Helper()
 	var c *conn
 	waitFor(t, func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		c = s.conns
-		return c != nil
+		for i := range s.shards {
+			sh := &s.shards[i]
+			sh.mu.Lock()
+			if sh.active != nil {
+				c = sh.active
+			} else if sh.parked != nil {
+				c = sh.parked
+			}
+			sh.mu.Unlock()
+			if c != nil {
+				return true
+			}
+		}
+		return false
 	}, "a connection")
 	return c
 }
@@ -84,11 +94,7 @@ func waitParked(t *testing.T, c *conn) {
 
 func waitNoConns(t *testing.T, s *Server) {
 	t.Helper()
-	waitFor(t, func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.nconns == 0
-	}, "every connection to end")
+	waitFor(t, func() bool { return s.nconns.Load() == 0 }, "every connection to end")
 }
 
 // stillOpen reports whether the server has neither closed nor written to the connection within d.

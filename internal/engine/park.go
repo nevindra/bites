@@ -132,9 +132,15 @@ func (c *conn) park() bool {
 		ps.init()
 		c.ps = ps
 	}
+	if c.ws == nil {
+		s.setParked(c, true)
+	}
 	c.pk.Store(pkParking)
 	if err := p.arm(ps); err != nil {
 		c.pk.Store(pkOwned)
+		if c.ws == nil {
+			s.setParked(c, false)
+		}
 		return c.move() // the socket is closed (the moved read sees it and ends) or epoll refused it
 	}
 	timed := !c.idleUntil.IsZero()
@@ -149,6 +155,9 @@ func (c *conn) park() bool {
 	c.pk.Store(pkOwned)
 	if timed {
 		s.timers().Remove(&ps.node)
+	}
+	if c.ws == nil {
+		s.setParked(c, false)
 	}
 	return false
 }
@@ -184,6 +193,9 @@ func (c *conn) wake() {
 // resume is the goroutine a wake started. The idle timeout's node is taken off the wheel, then
 // the connection waits as one that has just been woken: what woke it is read at once.
 func (c *conn) resume() {
+	if c.ws == nil {
+		c.srv.setParked(c, false)
+	}
 	if !c.idleUntil.IsZero() {
 		if t := c.srv.wheel.Load(); t != nil {
 			t.Remove(&c.ps.node)

@@ -479,6 +479,10 @@ func (c *conn) upgraded(w *WS) bool {
 		s.wsWheel().Remove(&w.node)
 		return false
 	}
+	// A WebSocket never carries HTTP SetDue deadlines or HTTP disconnect watches, so move it off
+	// the active shard list and release any persistent epoll watcher handle.
+	s.setParked(c, true)
+	c.closeWatch()
 	w.mu.Lock()
 	w.active = true
 	if w.closeSent {
@@ -1125,10 +1129,17 @@ func (s *Server) largest(self budgeted, own int64) budgeted {
 		}
 	}
 	s.mu.Lock()
-	for c := s.conns; c != nil; c = c.next {
-		if c.state.Load() == stWS && c.ws != nil {
-			look(c.ws)
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		for _, head := range [2]*conn{sh.parked, sh.active} {
+			for c := head; c != nil; c = c.next {
+				if c.state.Load() == stWS && c.ws != nil {
+					look(c.ws)
+				}
+			}
 		}
+		sh.mu.Unlock()
 	}
 	for q := range s.queues {
 		look(q)

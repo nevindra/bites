@@ -213,3 +213,62 @@ func BenchmarkWatchUnwatch(b *testing.B) {
 		w.Unwatch(id)
 	}
 }
+
+func TestWatchHandleArmsAndDisarmsWithoutAllocsAndReportsHangupBothWhenArmedAndWhenIdle(t *testing.T) {
+	w := newWatcher(t)
+
+	// Case 1: hangup while armed delivers callback once.
+	cl1, sv1 := pair(t)
+	rc1, _ := sv1.SyscallConn()
+	h1, err := w.Register(rc1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h1.Close()
+	if n := testing.AllocsPerRun(200, func() {
+		if h1.Arm(func() {}) {
+			t.Fatal("alreadyHung on open socket")
+		}
+		h1.Disarm()
+	}); n != 0 {
+		t.Fatalf("Arm/Disarm allocs = %v, want 0", n)
+	}
+	var fired atomic.Int32
+	if h1.Arm(func() { fired.Add(1) }) {
+		t.Fatal("alreadyHung before close")
+	}
+	cl1.Close()
+	waitFor(t, "armed handle hangup", func() bool { return fired.Load() == 1 })
+	h1.Disarm()
+
+	// Case 2: hangup while disarmed is remembered and reported immediately by the next Arm.
+	cl2, sv2 := pair(t)
+	rc2, _ := sv2.SyscallConn()
+	h2, err := w.Register(rc2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2.Close()
+	cl2.Close()
+	waitFor(t, "disarmed handle sees hangup", func() bool { return h2.Arm(func() {}) })
+	h2.Close()
+	h2.Close() // idempotent
+}
+
+func BenchmarkWatchHandleArmDisarm(b *testing.B) {
+	w := newWatcher(b)
+	_, sv := pair(b)
+	rc, _ := sv.SyscallConn()
+	h, err := w.Register(rc)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer h.Close()
+	f := func() {}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		h.Arm(f)
+		h.Disarm()
+	}
+}

@@ -51,16 +51,17 @@ const (
 // watchState is the arming state of one connection; mu guards it. onHangup takes no lock (the
 // watcher calls it under its own).
 type watchState struct {
-	mu      sync.Mutex
-	mode    int
-	armed   bool
-	watchID uint64
-	raw     syscall.RawConn
-	hangup  func()
-	stop    chan struct{} // memconn helper
-	fbDone  chan struct{} // reader goroutine
-	fbStop  atomic.Bool
-	pendBuf [1]byte
+	mu         sync.Mutex
+	mode       int
+	armed      bool
+	registered bool
+	handle     reqctx.WatchHandle
+	raw        syscall.RawConn
+	hangup     func()
+	stop       chan struct{} // memconn helper
+	fbDone     chan struct{} // reader goroutine
+	fbStop     atomic.Bool
+	pendBuf    [1]byte
 }
 
 type scratch struct {
@@ -126,11 +127,13 @@ type conn struct {
 	hasPend bool
 
 	idleUntil time.Time // when the idle wait in progress ends
-	waiting   bool      // an idle wait is in progress: its state and idleUntil are set (ADR 0005)
-	moved     bool      // the idle wait was handed to this goroutine after moveAfter
-	px        uint8     // the PROXY protocol: pxNone, pxDue or pxRead (proxy.go); in what was padding, so the struct keeps its size class
-	rcTried   bool      // rc was looked for
-	pad       uint8     // the padding a hot wait blocks under (waitHot): a tier, the goroutine's, so serve resets it
+	waiting bool  // an idle wait is in progress: its state and idleUntil are set (ADR 0005)
+	moved   bool  // the idle wait was handed to this goroutine after moveAfter
+	px      uint8 // the PROXY protocol: pxNone, pxDue or pxRead (proxy.go); in what was padding, so the struct keeps its size class
+	rcTried bool  // rc was looked for
+	pad     uint8 // the padding a hot wait blocks under (waitHot): a tier, the goroutine's, so serve resets it
+	shard   uint8 // shard index in Server.shards (fits in padding before pk)
+	parked  bool  // true when on shard.parked instead of shard.active (guarded by shard.mu)
 
 	pk atomic.Int32 // who owns the connection: a goroutine, or the poller while it is parked (park.go)
 	// held is set while the request's body is read from the socket (holdBody): the reader-goroutine
@@ -326,6 +329,7 @@ func (c *conn) finish() {
 	}
 	c.cur.Store(nil)
 	c.disarm()
+	c.closeWatch()
 	c.unpark()
 	c.nc.Close()
 	c.srv.remove(c)
@@ -1096,12 +1100,25 @@ type peerCloser interface{ PeerClosed() <-chan struct{} }
 func (c *conn) Arm(x *reqctx.Ctx) {
 	w := c.w.Load()
 	if w == nil {
-		w = new(watchState)
-		c.w.Store(w)
+		nw := new(watchState)
+		if c.w.CompareAndSwap(nil, nw) {
+			w = nw
+		} else {
+			w = c.w.Load()
+		}
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.armed || c.cur.Load() != x {
+		w.mu.Unlock()
+		return
+	}
+	if w.registered {
+		w.mode, w.armed = modeEpoll, true
+		hung := w.handle.Arm(w.hangup)
+		w.mu.Unlock()
+		if hung {
+			x.Cancel(reqctx.ErrClientGone)
+		}
 		return
 	}
 	raw := c.raw()
@@ -1109,6 +1126,7 @@ func (c *conn) Arm(x *reqctx.Ctx) {
 		stop := make(chan struct{})
 		peer := pc.PeerClosed()
 		w.mode, w.stop, w.armed = modeMem, stop, true
+		w.mu.Unlock()
 		go func() {
 			select {
 			case <-peer:
@@ -1129,8 +1147,14 @@ func (c *conn) Arm(x *reqctx.Ctx) {
 				if w.hangup == nil {
 					w.hangup = c.onHangup
 				}
-				if id, err := ew.Watch(w.raw, w.hangup); err == nil {
-					w.mode, w.watchID, w.armed = modeEpoll, id, true
+				if h, err := ew.Register(w.raw); err == nil {
+					w.handle, w.registered = h, true
+					w.mode, w.armed = modeEpoll, true
+					hung := w.handle.Arm(w.hangup)
+					w.mu.Unlock()
+					if hung {
+						x.Cancel(reqctx.ErrClientGone)
+					}
 					return
 				}
 			}
@@ -1141,9 +1165,11 @@ func (c *conn) Arm(x *reqctx.Ctx) {
 		// The watch starts when the body is over, and until then the body's read sees the client
 		// go (releaseBody).
 		w.mode, w.armed = modeHeld, true
+		w.mu.Unlock()
 		return
 	}
 	c.armReader(w, x)
+	w.mu.Unlock()
 }
 
 // holdBody is called before the request's body is read from the socket, by whichever goroutine
@@ -1267,9 +1293,7 @@ func (c *conn) disarm() {
 	w.armed = false
 	switch w.mode {
 	case modeEpoll:
-		if ew := c.srv.watcher.Load(); ew != nil {
-			ew.Unwatch(w.watchID)
-		}
+		w.handle.Disarm()
 	case modeMem:
 		close(w.stop)
 		w.stop = nil
@@ -1282,4 +1306,19 @@ func (c *conn) disarm() {
 		// nothing is reading
 	}
 	w.mode = modeNone
+}
+
+// closeWatch removes any persistent epoll registration when the connection closes.
+func (c *conn) closeWatch() {
+	w := c.w.Load()
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.registered {
+		w.handle.Close()
+		w.registered = false
+		w.handle = reqctx.WatchHandle{}
+	}
+	w.mu.Unlock()
 }

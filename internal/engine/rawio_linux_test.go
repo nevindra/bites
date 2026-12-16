@@ -120,7 +120,7 @@ func TestARawAnswerToAClientThatStopsReadingEndsAtTheWriteDeadline(t *testing.T)
 	// buffers hold, so a write waits for room until its deadline, and the connection is closed.
 	const n = 10
 	nc.Write([]byte(strings.Repeat(get, n)))
-	conns := func() int { srv.mu.Lock(); defer srv.mu.Unlock(); return srv.nconns }
+	conns := func() int { return int(srv.nconns.Load()) }
 	waitFor(t, func() bool { return conns() == 1 }, "the server to accept the connection")
 	waitFor(t, func() bool { return conns() == 0 }, "the server to close the connection a write could not finish")
 	nc.SetReadDeadline(time.Now().Add(5 * time.Second))

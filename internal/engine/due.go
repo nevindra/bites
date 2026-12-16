@@ -161,31 +161,35 @@ func (s *Server) dueStop() {
 	s.wd.armed.Store(false)
 }
 
-// expireDue walks the connections, dueChunk at a time, cancels each request whose deadline is at
-// or before now, and returns the earliest due time of the rest, ok false when there is none.
+// expireDue walks only the active HTTP connections of each shard, dueChunk at a time (skipping
+// parked idle connections and WebSockets), cancels each request whose deadline is at or before
+// now, and returns the earliest due time of the rest, ok false when there is none.
 func (s *Server) expireDue(now uint32) (next uint32, ok bool) {
-	s.mu.Lock()
-	c := s.conns
-	for c != nil {
-		for i := 0; c != nil && i < dueChunk; i++ {
-			if st := c.state.Load(); st != stIdle && st != stClosing && st != stWS {
-				if x := c.cur.Load(); x != nil {
-					if due := x.Expire(now); due != 0 && (!ok || dueBefore(due, next)) {
-						next, ok = due, true
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		c := sh.active
+		for c != nil {
+			for k := 0; c != nil && k < dueChunk; k++ {
+				if st := c.state.Load(); st != stIdle && st != stClosing && st != stWS {
+					if x := c.cur.Load(); x != nil {
+						if due := x.Expire(now); due != 0 && (!ok || dueBefore(due, next)) {
+							next, ok = due, true
+						}
 					}
 				}
+				c = c.next
 			}
-			c = c.next
+			if c == nil {
+				break
+			}
+			sh.dueAt = c
+			sh.mu.Unlock()
+			sh.mu.Lock()
+			c = sh.dueAt // remove or setParked moves it on when it takes that connection out
 		}
-		if c == nil {
-			break
-		}
-		s.dueAt = c
-		s.mu.Unlock()
-		s.mu.Lock()
-		c = s.dueAt // remove moves it on when it takes that connection out
+		sh.dueAt = nil
+		sh.mu.Unlock()
 	}
-	s.dueAt = nil
-	s.mu.Unlock()
 	return next, ok
 }
