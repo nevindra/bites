@@ -586,8 +586,10 @@ func (a *App) runStarts() (err error, failed bool) {
 			}
 		}
 		lc.mu.Lock()
-		ls.started = true
 		late := lc.stopTaken
+		if !late {
+			ls.started = true
+		}
 		lc.mu.Unlock()
 		if late { // Shutdown ended its stop phase while this Start was still running
 			cancel(ErrServerClosed)

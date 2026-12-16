@@ -1,0 +1,77 @@
+[
+  {
+    "plant": "WaitOutsideBeforeOnce",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestShutdownDuringFailingStartDoesNotDeadlock"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\tlc.markClosed()\n\tlc.waitStart(ctx)\n\tlc.beforeOnce.Do(func() {\n",
+        "replace": "\tlc.markClosed()\n\tlc.beforeOnce.Do(func() {\n\t\tlc.waitStart(ctx)\n"
+      }
+    ]
+  },
+  {
+    "plant": "StopLateStart",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestLateFinishingStartIsStoppedOnce"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\t\tif late { // Shutdown ended its stop phase while this Start was still running\n",
+        "replace": "\t\tif false && late { // Shutdown ended its stop phase while this Start was still running\n"
+      }
+    ]
+  },
+  {
+    "plant": "NoDoubleStop",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestLateStartRacingStopServicesIsNeverStoppedTwice"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\t\tlate := lc.stopTaken\n\t\tif !late {\n\t\t\tls.started = true\n\t\t}\n",
+        "replace": "\t\tls.started = true\n\t\tlate := lc.stopTaken\n"
+      },
+      {
+        "file": "service.go",
+        "find": "\t\tlc.stopTaken = true\n\t\tlive := append([]*liveService(nil), lc.live...)\n\t\tlc.mu.Unlock()\n",
+        "replace": "\t\tlc.stopTaken = true\n\t\tlive := append([]*liveService(nil), lc.live...)\n\t\tlc.mu.Unlock()\n\t\ttime.Sleep(10 * time.Millisecond)\n"
+      }
+    ]
+  },
+  {
+    "plant": "ReverseStopOrder",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestNormalStartAndReverseShutdown"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\t\tvar errs []error\n\t\tfor i := len(live) - 1; i >= 0; i-- {\n\t\t\tls := live[i]\n\t\t\tlc.mu.Lock()\n\t\t\tok := ls.started\n\t\t\tlc.mu.Unlock()\n\t\t\tls.cancel(ErrServerClosed)\n",
+        "replace": "\t\tvar errs []error\n\t\tfor i := 0; i < len(live); i++ {\n\t\t\tls := live[i]\n\t\t\tlc.mu.Lock()\n\t\t\tok := ls.started\n\t\t\tlc.mu.Unlock()\n\t\t\tls.cancel(ErrServerClosed)\n"
+      }
+    ]
+  },
+  {
+    "plant": "OnlyStopStarted",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestFailedStartStopsOnlyEarlierStartedComponents"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\t\t\tif ok && ls.Stop != nil {\n",
+        "replace": "\t\t\tif (ok || true) && ls.Stop != nil {\n"
+      }
+    ]
+  }
+]
