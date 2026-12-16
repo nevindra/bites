@@ -53,8 +53,9 @@ type Config struct {
 	UI UI
 	// Version is the exact CDN version of the interface; the package's default for the UI if empty.
 	Version string
-	// CDN is the base of the CDN, "https://cdn.jsdelivr.net/npm" if empty. Set it to a mirror you
-	// control to keep the page working with no third party.
+	// CDN is the base of the CDN, "https://cdn.jsdelivr.net/npm" if empty. Set it to an https
+	// mirror you control or a same-origin path starting with "/" (such as "/docs/assets") to serve
+	// the assets yourself with no third party.
 	CDN string
 	// ScriptIntegrity and StyleIntegrity are Subresource Integrity values ("sha384-...") of the
 	// script and the stylesheet at that version, added to the tags when set. Swagger UI has both;
@@ -120,12 +121,22 @@ func build(path string, cfg Config, where string) (page, script []byte) {
 	if !safeToken(version) {
 		fail("Config.Version %q must be an exact version of letters, digits, dots, dashes and plus signs", version)
 	}
-	cdn := strings.TrimRight(cfg.CDN, "/")
-	if cdn == "" {
+	var cdn string
+	switch {
+	case cfg.CDN == "":
 		cdn = "https://cdn.jsdelivr.net/npm"
-	}
-	if u, err := url.Parse(cdn); err != nil || u.Scheme != "https" || u.Host == "" || strings.ContainsAny(cdn, "\"'<> \t\r\n") {
-		fail("Config.CDN %q must be an https URL", cfg.CDN)
+	case strings.HasPrefix(cfg.CDN, "/"):
+		if u, err := url.Parse(cfg.CDN); err != nil || u.Scheme != "" || u.Host != "" ||
+			strings.HasPrefix(cfg.CDN, "//") || strings.Contains(cfg.CDN, "//") ||
+			strings.ContainsAny(cfg.CDN, "\\\"'<> \t\r\n?#") {
+			fail("Config.CDN %q must be an https URL or a same-origin path starting with / (not //) with no query, fragment or whitespace", cfg.CDN)
+		}
+		cdn = strings.TrimRight(cfg.CDN, "/")
+	default:
+		cdn = strings.TrimRight(cfg.CDN, "/")
+		if u, err := url.Parse(cdn); err != nil || u.Scheme != "https" || u.Host == "" || strings.ContainsAny(cdn, "\"'<> \t\r\n") {
+			fail("Config.CDN %q must be an https URL or a same-origin path starting with /", cfg.CDN)
+		}
 	}
 	for _, s := range []string{cfg.ScriptIntegrity, cfg.StyleIntegrity} {
 		if s != "" && !strings.HasPrefix(s, "sha") || strings.ContainsAny(s, "\"'<> \t\r\n") {
@@ -176,17 +187,22 @@ func safeToken(s string) bool {
 // interfaces draw with inline styles, so style-src allows them; script-src never does. The
 // document is fetched from the page's own origin or the origin SpecURL names.
 func csp(cfg Config) string {
-	cdn := cfg.CDN
-	if cdn == "" {
-		cdn = "https://cdn.jsdelivr.net"
-	} else if u, err := url.Parse(cdn); err == nil {
-		cdn = u.Scheme + "://" + u.Host
+	var cdn string
+	switch {
+	case cfg.CDN == "":
+		cdn = " https://cdn.jsdelivr.net"
+	case strings.HasPrefix(cfg.CDN, "/"):
+		// Same-origin assets are already allowed by 'self'.
+	default:
+		if u, err := url.Parse(cfg.CDN); err == nil {
+			cdn = " " + u.Scheme + "://" + u.Host
+		}
 	}
 	connect := "'self'"
 	if u, err := url.Parse(cfg.SpecURL); err == nil && u.Host != "" {
 		connect += " " + u.Scheme + "://" + u.Host
 	}
-	return "default-src 'none'; script-src 'self' " + cdn + "; style-src 'self' 'unsafe-inline' " + cdn +
-		"; img-src 'self' data: https:; font-src 'self' data: " + cdn + "; connect-src " + connect +
+	return "default-src 'none'; script-src 'self'" + cdn + "; style-src 'self' 'unsafe-inline'" + cdn +
+		"; img-src 'self' data: https:; font-src 'self' data:" + cdn + "; connect-src " + connect +
 		"; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 }

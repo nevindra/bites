@@ -38,7 +38,7 @@ docsui.Mount(app.Public(), "/docs", docsui.Config{
 })
 ```
 
-To use no third party at all, mirror the package to a host you control and set `CDN: "https://assets.example.com/npm"`.
+To use no third party at all, mirror the package to a host you control (`CDN: "https://assets.example.com/npm"`) or serve the assets from your own app at a same-origin path (`CDN: "/docs/assets"`). A same-origin path keeps `'self'` as the only script origin in the `Content-Security-Policy`.
 
 ## Content-Security-Policy
 

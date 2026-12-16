@@ -109,20 +109,51 @@ func TestTheDocumentTheUIPointsAtIsServedByTheSameApp(t *testing.T) {
 	}
 }
 
+func TestASameOriginCDNPathServesAssetsFromSelfAndListsNoExternalOriginInCSP(t *testing.T) {
+	srv := start(t, docsui.Config{SpecURL: "/openapi.json", CDN: "/docs/assets/"})
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/docs"})
+	body := r.Text()
+	for _, want := range []string{
+		`href="/docs/assets/swagger-ui-dist@` + docsui.SwaggerVersion + `/swagger-ui.css"`,
+		`src="/docs/assets/swagger-ui-dist@` + docsui.SwaggerVersion + `/swagger-ui-bundle.js"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the page lacks %q:\n%s", want, body)
+		}
+	}
+	csp := r.Get("content-security-policy")
+	if !strings.Contains(csp, "script-src 'self';") || !strings.Contains(csp, "style-src 'self' 'unsafe-inline';") || !strings.Contains(csp, "font-src 'self' data:;") {
+		t.Fatalf("the policy is %q", csp)
+	}
+	if strings.Contains(csp, "jsdelivr") || strings.Contains(csp, "://") {
+		t.Fatalf("same-origin CDN listed an external origin in CSP: %q", csp)
+	}
+
+	page, _ := docsui.Page("/docs", docsui.Config{SpecURL: "/openapi.json", UI: docsui.Scalar, Version: "1.2.3", CDN: "/"})
+	if !strings.Contains(string(page), `src="/@scalar/api-reference@1.2.3"`) {
+		t.Fatalf("root path Scalar page:\n%s", page)
+	}
+}
+
 func TestAMistakeInTheConfigurationIsAPanicNamingTheLine(t *testing.T) {
 	for name, tc := range map[string]struct {
 		path string
 		cfg  docsui.Config
 	}{
-		"no spec":            {"/docs", docsui.Config{}},
-		"relative path":      {"docs", docsui.Config{SpecURL: "/o"}},
-		"a wildcard":         {"/d/{x}", docsui.Config{SpecURL: "/o"}},
-		"a trailing /":       {"/docs/", docsui.Config{SpecURL: "/o"}},
-		"a version break":    {"/docs", docsui.Config{SpecURL: "/o", Version: `1"></script><script>x`}},
-		"an http CDN":        {"/docs", docsui.Config{SpecURL: "/o", CDN: "http://cdn.example.com"}},
-		"a bad UI":           {"/docs", docsui.Config{SpecURL: "/o", UI: 9}},
-		"a bad integrity":    {"/docs", docsui.Config{SpecURL: "/o", ScriptIntegrity: `x" onload="y`}},
-		"a javascript: spec": {"/docs", docsui.Config{SpecURL: "javascript:alert(1)"}},
+		"no spec":             {"/docs", docsui.Config{}},
+		"relative path":       {"docs", docsui.Config{SpecURL: "/o"}},
+		"a wildcard":          {"/d/{x}", docsui.Config{SpecURL: "/o"}},
+		"a trailing /":        {"/docs/", docsui.Config{SpecURL: "/o"}},
+		"a version break":     {"/docs", docsui.Config{SpecURL: "/o", Version: `1"></script><script>x`}},
+		"an http CDN":         {"/docs", docsui.Config{SpecURL: "/o", CDN: "http://cdn.example.com"}},
+		"a scheme-rel CDN":    {"/docs", docsui.Config{SpecURL: "/o", CDN: "//evil.example/npm"}},
+		"a backslash CDN":     {"/docs", docsui.Config{SpecURL: "/o", CDN: `/\evil.example`}},
+		"a query CDN":         {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs/assets?x=1"}},
+		"a whitespace CDN":    {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs assets"}},
+		"a double-slash CDN":  {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs//assets"}},
+		"a bad UI":            {"/docs", docsui.Config{SpecURL: "/o", UI: 9}},
+		"a bad integrity":     {"/docs", docsui.Config{SpecURL: "/o", ScriptIntegrity: `x" onload="y`}},
+		"a javascript: spec":  {"/docs", docsui.Config{SpecURL: "javascript:alert(1)"}},
 	} {
 		func() {
 			defer func() {
