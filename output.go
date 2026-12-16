@@ -97,7 +97,7 @@ func appendSetCookie(b []byte, c *SetCookie) ([]byte, error) {
 	if path == "" {
 		path = "/"
 	}
-	if strings.ContainsAny(path, ";\r\n") || strings.ContainsAny(c.Domain, ";\r\n") {
+	if badCookieAttr(path) || badCookieAttr(c.Domain) {
 		return b, refusalf("cookie %s has a Path or Domain with a character a cookie attribute cannot carry", c.Name)
 	}
 	b = append(b, "; Path="...)
@@ -115,7 +115,8 @@ func appendSetCookie(b []byte, c *SetCookie) ([]byte, error) {
 		b = append(b, "; Max-Age=0"...)
 	case c.MaxAge > 0:
 		b = append(b, "; Max-Age="...)
-		b = strconv.AppendInt(b, int64(c.MaxAge/time.Second), 10)
+		secs := max(int64(c.MaxAge/time.Second), 1)
+		b = strconv.AppendInt(b, secs, 10)
 	}
 	if !c.NotHttpOnly {
 		b = append(b, "; HttpOnly"...)
@@ -352,6 +353,15 @@ type Bytes struct {
 	Cookies []SetCookie
 }
 
+func badCookieAttr(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == 0x7f || c == ';' {
+			return true
+		}
+	}
+	return false
+}
+
 // validContentType accepts type/subtype with optional parameters, and nothing that could split
 // the header: no control characters, and a token on each side of the slash.
 func validContentType(s string) bool {
@@ -359,11 +369,25 @@ func validContentType(s string) bool {
 	if slash <= 0 || slash == len(s)-1 {
 		return false
 	}
+	semi := strings.IndexByte(s, ';')
+	subEnd := len(s)
+	if semi >= 0 {
+		if semi <= slash+1 {
+			return false
+		}
+		subEnd = semi
+	}
+	for subEnd > slash+1 && (s[subEnd-1] == ' ' || s[subEnd-1] == '\t') {
+		subEnd--
+	}
+	if subEnd <= slash+1 {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		if c := s[i]; c < ' ' || c == 0x7f {
 			return false
 		}
-		if i < slash && !isTokenByte(s[i]) {
+		if (i < slash || (i > slash && i < subEnd)) && !isTokenByte(s[i]) {
 			return false
 		}
 	}

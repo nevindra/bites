@@ -1688,9 +1688,16 @@ func (a *App) responses(reg *openapi.Registry, t reflect.Type, p *outPlan) (map[
 			content := map[string]any{}
 			for _, m := range b.media {
 				ss := b.schemas[m]
+				hasNil := false
+				for _, s := range ss {
+					if s == nil {
+						hasNil = true
+						break
+					}
+				}
 				var mt map[string]any
 				switch {
-				case ss[0] == nil && len(ss) == 1:
+				case hasNil:
 					mt = map[string]any{}
 				case len(ss) == 1:
 					mt = map[string]any{"schema": ss[0]}
@@ -1918,7 +1925,9 @@ func (a *App) marshalDocument() ([]byte, error) {
 		if d.shedConflict != nil && sheds(appAnswers, d.method) {
 			return nil, fmt.Errorf("%s %s: %w", d.method, d.path, shedError(d.shedConflict))
 		}
-		rs := d.op["responses"].(map[string]any)
+		op := maps.Clone(d.op)
+		rs := maps.Clone(d.op["responses"].(map[string]any))
+		op["responses"] = rs
 		addAnswers(rs, d.method, d.answers)
 		addAnswers(rs, d.method, appAnswers)
 		for _, r := range rs {
@@ -1932,7 +1941,7 @@ func (a *App) marshalDocument() ([]byte, error) {
 			item = map[string]any{}
 			paths[d.path] = item
 		}
-		item[strings.ToLower(d.method)] = d.op
+		item[strings.ToLower(d.method)] = op
 		for _, t := range d.tags {
 			if !slices.Contains(tags, t) {
 				tags = append(tags, t)

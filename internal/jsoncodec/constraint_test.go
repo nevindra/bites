@@ -312,3 +312,26 @@ func TestADomainTypeWithALengthMethodCompilesInBothDirections(t *testing.T) {
 		t.Fatalf("encoder refused domain method: %v", err)
 	}
 }
+
+func TestNonEmptyAndPositiveIntKeepTheirMinimumWhenCombinedWithMaxTag(t *testing.T) {
+	type in struct {
+		Name wire.NonEmpty    `validate:"max=5"`
+		N    wire.PositiveInt `validate:"max=10"`
+	}
+	d, err := CompileDecoder(reflect.TypeFor[in](), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v in
+	var errs Errors
+	if err := d.Decode([]byte(`{"name":"","n":0}`), unsafe.Pointer(&v), wire.NewSlab(1024), &errs); err != nil {
+		t.Fatal(err)
+	}
+	if len(errs.List) != 2 || errs.List[0].Location != "name" || errs.List[1].Location != "n" {
+		t.Fatalf("expected both empty name and zero n refused, got %+v", errs.List)
+	}
+	errs.Reset()
+	if err := d.Decode([]byte(`{"name":"ok","n":5}`), unsafe.Pointer(&v), wire.NewSlab(1024), &errs); err != nil || len(errs.List) != 0 {
+		t.Fatalf("valid input failed: err=%v errs=%+v", err, errs.List)
+	}
+}

@@ -843,6 +843,14 @@ func intRule(fail func(string, ...any) error, t reflect.Type, seen map[string]wo
 	if hasMul && mul == 1 {
 		return nil, fail("multipleof=1 bounds nothing, since every integer is a multiple of 1: drop it")
 	}
+	baseCon, _ := ConstraintOf(t)
+	if baseCon.Kind == ConMin && (!hasMin || lo < baseCon.MinInt) {
+		lo = baseCon.MinInt
+		if hasMax && hi < lo {
+			return nil, fail("max=%d is below %s's minimum of %d, so no value could be valid", hi, PublicName(t), lo)
+		}
+		hasMin = true
+	}
 	if !hasMin {
 		lo = tmin
 	}
@@ -1238,15 +1246,30 @@ func build(levels []*level, i int) (*FieldRules, error) {
 	r := &FieldRules{ReadOnly: lv.readOnly, Enum: lv.enum, File: lv.file}
 	switch lv.cls {
 	case classString:
+		baseCon, _ := ConstraintOf(lv.t)
 		var c Constraint
 		switch {
 		case lv.hasLen:
-			c = lengthConstraint(lv.lenLo, lv.lenHi)
+			lo := lv.lenLo
+			if baseCon.Kind == ConLength && lo < baseCon.MinLen {
+				lo = baseCon.MinLen
+			}
+			c = lengthConstraint(lo, lv.lenHi)
 			c.Pat, c.Fmt = lv.pat, lv.fr
 		case lv.pat != nil:
-			c = Constraint{Kind: ConPattern, MaxLen: -1, Message: PatternMessage, Rule: RulePattern, Pat: lv.pat, Fmt: lv.fr}
+			if baseCon.Kind == ConLength {
+				c = baseCon
+				c.Pat, c.Fmt = lv.pat, lv.fr
+			} else {
+				c = Constraint{Kind: ConPattern, MaxLen: -1, Message: PatternMessage, Rule: RulePattern, Pat: lv.pat, Fmt: lv.fr}
+			}
 		case lv.fr != nil:
-			c = Constraint{Kind: ConFormat, MaxLen: -1, Message: lv.fr.Message, Rule: RuleFormat, Fmt: lv.fr}
+			if baseCon.Kind == ConLength {
+				c = baseCon
+				c.Fmt = lv.fr
+			} else {
+				c = Constraint{Kind: ConFormat, MaxLen: -1, Message: lv.fr.Message, Rule: RuleFormat, Fmt: lv.fr}
+			}
 		}
 		r.Con = c
 	case classInt, classUint, classFloat:

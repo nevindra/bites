@@ -39,8 +39,9 @@ func FormatRuleNamed(name string) *FormatRule { return formatRules[name] }
 // CheckedFormats lists the format names the framework checks, in the order the documents state them.
 var CheckedFormats = []string{"email", "uri", "hostname", "ipv4", "ipv6", "date", "date-time", "uuid"}
 
-// isURL: an absolute URI whose scheme is followed by "//" and a host, as a link a person follows
-// is written (https://example.com/a); "mailto:x" is a URI and not a URL.
+// isURL: an absolute URI whose scheme is followed by "//" and a non-empty host (with optional
+// userinfo and valid port), as a link a person follows is written (https://example.com/a);
+// "mailto:x" is a URI and not a URL.
 func isURL(s string) bool {
 	if !isURI(s) {
 		return false
@@ -50,7 +51,89 @@ func isURL(s string) bool {
 		i++
 	}
 	rest := s[i+1:]
-	return len(rest) > 2 && rest[0] == '/' && rest[1] == '/' && rest[2] != '/'
+	if len(rest) <= 2 || rest[0] != '/' || rest[1] != '/' {
+		return false
+	}
+	auth := rest[2:]
+	for j := 0; j < len(auth); j++ {
+		if auth[j] == '/' || auth[j] == '?' || auth[j] == '#' {
+			auth = auth[:j]
+			break
+		}
+	}
+	if len(auth) == 0 {
+		return false
+	}
+	// Strip optional userinfo@.
+	for j := 0; j < len(auth); j++ {
+		if auth[j] == '@' {
+			auth = auth[j+1:]
+			break
+		}
+	}
+	if len(auth) == 0 {
+		return false
+	}
+	var host, port string
+	if auth[0] == '[' {
+		end := -1
+		for j := 1; j < len(auth); j++ {
+			if auth[j] == ']' {
+				end = j
+				break
+			}
+		}
+		if end <= 1 {
+			return false
+		}
+		host = auth[1:end]
+		if !isIPv6(host) {
+			return false
+		}
+		tail := auth[end+1:]
+		if len(tail) > 0 {
+			if tail[0] != ':' {
+				return false
+			}
+			port = tail[1:]
+		}
+	} else {
+		colon := -1
+		for j := 0; j < len(auth); j++ {
+			if auth[j] == ':' {
+				if colon >= 0 {
+					return false
+				}
+				colon = j
+			} else if auth[j] == '[' || auth[j] == ']' {
+				return false
+			}
+		}
+		if colon >= 0 {
+			host, port = auth[:colon], auth[colon+1:]
+		} else {
+			host = auth
+		}
+		if len(host) == 0 {
+			return false
+		}
+	}
+	if port != "" {
+		if len(port) > 5 {
+			return false
+		}
+		n := 0
+		for j := 0; j < len(port); j++ {
+			if port[j] < '0' || port[j] > '9' {
+				return false
+			}
+			n = n*10 + int(port[j]-'0')
+		}
+		if n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
 }
 
 // isIP: an IPv4 or an IPv6 address, as isIPv4 and isIPv6 read them.
@@ -157,6 +240,7 @@ func isURI(s string) bool {
 		return false
 	}
 	rest := s[i+1:]
+	seenHash := false
 	for j := 0; j < len(rest); j++ {
 		c := rest[j]
 		switch {
@@ -164,6 +248,11 @@ func isURI(s string) bool {
 			return false
 		case c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}':
 			return false
+		case c == '#':
+			if seenHash {
+				return false
+			}
+			seenHash = true
 		case c == '%':
 			if j+2 >= len(rest) || !isHex(rest[j+1]) || !isHex(rest[j+2]) {
 				return false
@@ -211,7 +300,7 @@ func isDate(s string) bool {
 	y, ok1 := digits(s[:4])
 	m, ok2 := digits(s[5:7])
 	d, ok3 := digits(s[8:])
-	if !ok1 || !ok2 || !ok3 || m < 1 || m > 12 || d < 1 {
+	if !ok1 || !ok2 || !ok3 || y < 1 || m < 1 || m > 12 || d < 1 {
 		return false
 	}
 	days := [...]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}

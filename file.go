@@ -391,7 +391,13 @@ func (a *App) sendFile(ex *engine.Exchange, fa *fileAnswer, size int64, mod time
 		v.etag = appendETag(tagBuf[:0], mod, size)
 	}
 	if userMod != "" {
-		v.mod, v.hasMod = parseHTTPDate(unsafe.Slice(unsafe.StringData(userMod), len(userMod)))
+		var ok bool
+		v.mod, ok = parseHTTPDate(unsafe.Slice(unsafe.StringData(userMod), len(userMod)))
+		if !ok {
+			a.internalError(ex, refusalf("a File has the Last-Modified %q in its Header, which is not an HTTP-date", userMod))
+			return
+		}
+		v.hasMod = true
 	} else if mod.Unix() > 0 {
 		v.mod, v.hasMod = mod.UTC().Truncate(time.Second), true
 	}

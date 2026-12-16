@@ -88,7 +88,7 @@ func Detect(b []byte) string {
 		return "application/ogg"
 	case isWebM(b):
 		return "video/webm"
-	case hasPrefix(b, "ID3"):
+	case hasPrefix(b, "ID3"), len(b) >= 2 && b[0] == 0xff && (b[1] == 0xfb || b[1] == 0xf3 || b[1] == 0xf2):
 		return "audio/mpeg"
 	}
 	if t := ftyp(b); t != "" {

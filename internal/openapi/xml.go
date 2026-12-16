@@ -134,8 +134,15 @@ func (g *gen) xmlMembers(members []xmlcodec.Member, st xmlStruct, space string) 
 		if mb.Text {
 			key = "#text" // the text has no name of its own; x-nodeType says what it is
 		}
+		if _, exists := props[key]; exists {
+			if mb.Attr {
+				key = "@" + key
+			} else if mb.Space != "" {
+				key = mb.Space + ":" + key
+			}
+		}
 		props[key] = ms
-		if xmlRequired(mb, g.m) {
+		if xmlRequired(mb, g.m) && !slices.Contains(required, any(key)) {
 			required = append(required, key)
 		}
 	}

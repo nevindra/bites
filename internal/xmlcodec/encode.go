@@ -35,7 +35,11 @@ func compileText(t reflect.Type, goPath string) (textEncoder, error) {
 	}
 	if pt := reflect.PointerTo(t); pt.Implements(textAppender) || pt.Implements(textMarshaler) {
 		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
-			v := reflect.NewAt(t, p).Interface()
+			// Copy onto the heap so a pointer to a caller's stack value (passed via noescape)
+			// never escapes into user code.
+			cv := reflect.New(t)
+			cv.Elem().Set(reflect.NewAt(t, p).Elem())
+			v := cv.Interface()
 			var b []byte
 			var err error
 			if a, ok := v.(encoding.TextAppender); ok {

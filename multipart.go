@@ -265,6 +265,7 @@ func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 		total += n
 	}
 	hasText := false
+	unbounded := false
 	for i := range s.fields {
 		f := &s.fields[i]
 		spec := f.file
@@ -275,12 +276,14 @@ func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 		switch {
 		case spec.maxSize == 0:
 			if c.cfg.maxBodySet {
-				return nil
+				unbounded = true
+				continue
 			}
 			return refusalf("%s is a FormFile with no maxsize, so the most the route may receive cannot be derived from %s: give it validate:\"maxsize=5MiB\" (with accept for the types it takes), or give the route MaxBody", f.goPath, goPath)
-		case spec.kind == fileMany && spec.items == nil:
+		case spec.kind == fileMany && (spec.items == nil || !spec.items.Bounded):
 			if c.cfg.maxBodySet {
-				return nil
+				unbounded = true
+				continue
 			}
 			return refusalf("%s is a list of files with no count, so how many files it holds, and the most the route may receive, cannot be derived from %s: state the most it holds with validate:\"max=4\" on the field, or give the route MaxBody", f.goPath, goPath)
 		case spec.kind == fileMany:
@@ -305,7 +308,7 @@ func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 		c.cfg.maxBody, c.cfg.maxBodyDerived = total, true
 		return nil
 	}
-	if c.cfg.maxBody < total {
+	if !unbounded && c.cfg.maxBody < total {
 		return refusalf("%s: the route is given MaxBody(%d), but a valid request to this form can be %d bytes (the maxsize of its files, %d bytes of text by Limits.MaxFormBytes when it has a text field, and %d bytes of framing for each of %d parts by MaxParts): leave MaxBody off the route so it is derived, or give at least MaxBody(%d)", goPath, c.cfg.maxBody, total, c.a.limits.MaxFormBytes, formPartFraming, parts, total)
 	}
 	return nil
@@ -550,6 +553,8 @@ type mpRun struct {
 	text    int                      // bytes of text so far
 	fileN   [maxSectionFields]uint16 // files sent under each field, stopping at 65535
 	fileSeq int
+	over    uint64 // text list fields that received more items than f.items.Max
+	badList uint64 // text list fields where at least one item failed to decode
 }
 
 // readMultipart reads the whole body as a multipart form and decodes it into the Input. It
@@ -740,13 +745,18 @@ func (r *mpRun) storeText(idx int, s string) {
 	}
 	v := reflect.NewAt(f.sliceT, unsafe.Add(r.base, f.listOff)).Elem()
 	n := v.Len()
+	r.seen |= bit
+	if f.items != nil && n >= f.items.Max {
+		r.over |= bit
+		return
+	}
 	v.Grow(1)
 	v.SetLen(n + 1)
 	if n == 0 && f.hasFlag {
 		*(*bool)(unsafe.Add(r.base, f.flagOff)) = true
 	}
-	r.seen |= bit
 	if err := f.dec(unsafe.Add(v.UnsafePointer(), uintptr(n)*f.elemSize), s); err != nil {
+		r.badList |= bit
 		addText(r.errs, f.loc+"["+strconv.Itoa(n)+"]", err)
 	}
 }
@@ -787,9 +797,14 @@ func (r *mpRun) finishMP() {
 			continue
 		}
 		if f.list >= 0 && f.items != nil && r.seen&(1<<i) != 0 {
-			n := reflect.NewAt(f.sliceT, unsafe.Add(r.base, f.listOff)).Elem().Len()
-			if !f.items.OK(n) {
+			v := reflect.NewAt(f.sliceT, unsafe.Add(r.base, f.listOff)).Elem()
+			n := v.Len()
+			if r.over&(1<<i) != 0 || !f.items.OK(n) {
 				addRule(r.errs, f.loc, f.items.Message, wire.RuleItems, int64(f.items.Min), int64(f.items.Max))
+			} else if f.items.Dup != nil && n > 1 && r.badList&(1<<i) == 0 {
+				if dup := f.items.Dup(v.UnsafePointer(), n); dup >= 0 {
+					addRule(r.errs, f.loc+"["+strconv.Itoa(dup)+"]", wire.UniqueMessage, wire.RuleUnique, 0, 0)
+				}
 			}
 		}
 	}

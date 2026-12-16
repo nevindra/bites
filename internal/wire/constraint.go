@@ -131,6 +131,9 @@ func (c *Constraint) InRangeFloat(v float64) bool {
 // the spacing of floats there is wider than the step.
 func multipleOfFloat(v, m, eps float64) bool {
 	q := v / m
+	if math.IsInf(q, 0) {
+		return true
+	}
 	r := math.Round(q)
 	if r == 0 {
 		return v == 0
@@ -302,7 +305,7 @@ func (c *Constraint) OKLength(s string) bool {
 	if c.Kind != ConLength {
 		return true
 	}
-	if c.MaxLen >= 0 && len(s) > c.MaxLen*utf8.UTFMax {
+	if c.MaxLen >= 0 && c.MaxLen <= math.MaxInt/utf8.UTFMax && len(s) > c.MaxLen*utf8.UTFMax {
 		return false
 	}
 	n := utf8.RuneCountInString(s)

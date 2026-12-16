@@ -116,10 +116,12 @@ func findMember(rv reflect.Value, name string) (any, bool) {
 		if !f.IsExported() || f.Anonymous {
 			continue
 		}
-		wn, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-		switch wn {
-		case "-":
+		tag := f.Tag.Get("json")
+		if tag == "-" {
 			continue
+		}
+		wn, _, _ := strings.Cut(tag, ",")
+		switch wn {
 		case "":
 			if wire.SnakeCase(f.Name) == name || f.Name == name {
 				return rv.Field(i).Interface(), true
@@ -564,6 +566,12 @@ func (a *App) appendTyped(b *[]byte, ex *engine.Exchange, se *StatusError) map[s
 	if mp == nil {
 		a.log.Error("bites: the type given to WithMembers cannot be written as JSON, so its members are left out", "type", t.String(), "status", se.Status, "err", err)
 		return nil
+	}
+	for _, reserved := range problemMembers {
+		if _, clash := mp.names[reserved]; clash {
+			a.log.Error("bites: WithMembers was given a type with a reserved problem+json member, so its members are left out", "type", t.String(), "member", reserved, "status", se.Status)
+			return nil
+		}
 	}
 	_, method, route := ex.Context().Request()
 	if method == "" {

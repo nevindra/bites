@@ -76,10 +76,13 @@ func TestAnEntryMatchesATypeOrAMajor(t *testing.T) {
 }
 
 func TestEveryTypeDetectCanReturnIsListed(t *testing.T) {
-	for _, in := range []string{"\x89PNG\r\n\x1a\n", "\xff\xd8\xff", "GIF89a", "x", "\x00", "RIFF\x00\x00\x00\x00WEBPVP8 ", webm, box("avif"), box("isom")} {
+	for _, in := range []string{"\x89PNG\r\n\x1a\n", "\xff\xd8\xff", "GIF89a", "x", "\x00", "RIFF\x00\x00\x00\x00WEBPVP8 ", webm, box("avif"), box("isom"), "\xff\xfb\x90\x00"} {
 		if got := Detect([]byte(in)); !Known(got) {
 			t.Errorf("%s is returned and not listed", got)
 		}
+	}
+	if got := Detect([]byte("\xff\xfb\x90\x00")); got != "audio/mpeg" {
+		t.Errorf("MP3 sync frame sniffed as %s, want audio/mpeg", got)
 	}
 }
 

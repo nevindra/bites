@@ -344,13 +344,23 @@ type sliceHeader struct {
 // elements of slices. It runs at Registration for an Input that has a Validate.
 func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 	var out []fieldSpot
+	addTextSpots := func(s *textSection) {
+		for _, f := range s.fields {
+			sp := fieldSpot{off: s.off + f.off, typ: f.ft, loc: f.loc}
+			if f.list >= 0 && !f.hasFlag {
+				sp.elemT = f.sliceT.Elem()
+			}
+			out = append(out, sp)
+			if f.list >= 0 && f.hasFlag {
+				out = append(out, fieldSpot{off: s.off + f.listOff, typ: f.sliceT, loc: f.loc, elemT: f.sliceT.Elem()})
+			}
+		}
+	}
 	for _, s := range []*textSection{p.path, p.query, p.header, p.cookie} {
 		if s == nil {
 			continue
 		}
-		for _, f := range s.fields {
-			out = append(out, fieldSpot{off: s.off + f.off, typ: f.ft, loc: f.loc})
-		}
+		addTextSpots(s)
 	}
 	b := p.body
 	if b == nil {
@@ -358,12 +368,11 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 	}
 	switch b.kind {
 	case bodyForm, bodyMultipart:
-		for _, f := range b.form.fields {
-			out = append(out, fieldSpot{off: b.form.off + f.off, typ: f.ft, loc: f.loc})
-		}
+		addTextSpots(b.form)
 	case bodyXML:
 		bt := fieldTypeAt(p.inT, b.off)
-		if b.opt {
+		if b.opt && bt != nil {
+			out = append(out, fieldSpot{off: b.off, typ: bt, loc: "body"})
 			_, elem, _, _ := wire.PresenceOf(bt)
 			bt = elem
 		}
@@ -374,7 +383,8 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 	case bodyJSON:
 		t := p.inT
 		bt := fieldTypeAt(t, b.off)
-		if b.opt {
+		if b.opt && bt != nil {
+			out = append(out, fieldSpot{off: b.off, typ: bt, loc: "body"})
 			_, elem, _, _ := wire.PresenceOf(bt)
 			bt = elem
 		}
@@ -433,6 +443,14 @@ func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc s
 		last := &out[len(out)-1]
 		last.elemT = inner.Elem()
 		last.elem = c.jsonSpots(nil, inner.Elem(), 0, loc, depth+1)[1:]
+	case reflect.Array:
+		if implementsText(inner) || reflect.PointerTo(inner).Implements(jsonUnmarshalerType) || inner.Elem().Kind() == reflect.Uint8 {
+			return out
+		}
+		elemSize := inner.Elem().Size()
+		for i := range inner.Len() {
+			out = c.jsonSpots(out, inner.Elem(), off+uintptr(i)*elemSize, loc+"["+strconv.Itoa(i)+"]", depth+1)
+		}
 	case reflect.Struct:
 		if implementsText(inner) || reflect.PointerTo(inner).Implements(jsonUnmarshalerType) {
 			return out
@@ -448,10 +466,10 @@ func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc s
 			}
 			name := c.a.naming(f.Name)
 			if v, ok := f.Tag.Lookup("json"); ok {
-				n, _, _ := strings.Cut(v, ",")
-				if n == "-" {
+				if v == "-" {
 					continue
 				}
+				n, _, _ := strings.Cut(v, ",")
 				if n != "" {
 					name = n
 				}
@@ -536,7 +554,7 @@ func nestedValidate(t reflect.Type, path string, seen map[reflect.Type]bool) (st
 	case reflect.Struct:
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
-			if !f.IsExported() {
+			if !f.IsExported() && !f.Anonymous {
 				continue
 			}
 			if p, vt := nestedValidate(f.Type, path+"."+f.Name, seen); vt != nil {

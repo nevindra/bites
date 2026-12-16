@@ -962,3 +962,23 @@ func TestAListOfFilesOverItsItemsMaximumIsA400AtItsFieldAndTheFilesPastItAreNotR
 		t.Fatalf("the handler ran with %d files", got)
 	}
 }
+
+func TestMultipartTextListEnforcesUniqueAndMaxItems(t *testing.T) {
+	type in struct {
+		Form struct {
+			Tags  []string       `validate:"max=2,unique"`
+			Cover bites.FormFile `validate:"maxsize=1KiB"`
+		}
+	}
+	srv := startMP(t, func(a *bites.App) {
+		a.Public().Post("/u", func(context.Context, in) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	}, bites.Limits{})
+	r := doRaw(t, srv, mpRequest("/u", field("tags", "a")+field("tags", "a")+fileField("cover", "c.png", "image/png", "x")+closing()))
+	if r.Status != 400 || !strings.Contains(r.Text(), `"rule":"unique"`) {
+		t.Fatalf("duplicate tag in multipart: %d %s", r.Status, r.Text())
+	}
+	r2 := doRaw(t, srv, mpRequest("/u", field("tags", "a")+field("tags", "b")+field("tags", "c")+fileField("cover", "c.png", "image/png", "x")+closing()))
+	if r2.Status != 400 || !strings.Contains(r2.Text(), `"rule":"items"`) {
+		t.Fatalf("too many tags in multipart: %d %s", r2.Status, r2.Text())
+	}
+}

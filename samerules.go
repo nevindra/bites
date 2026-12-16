@@ -272,10 +272,10 @@ func (s *ruleSites) jsonStruct(t reflect.Type, goPath, loc string) {
 		}
 		name := s.naming(f.Name)
 		if v, ok := f.Tag.Lookup("json"); ok {
-			n, _, _ := strings.Cut(v, ",")
-			if n == "-" {
+			if v == "-" {
 				continue
 			}
+			n, _, _ := strings.Cut(v, ",")
 			if n != "" {
 				name = n
 			}

@@ -431,8 +431,11 @@ func (r *textRun) queryPair(key, value []byte) bool {
 		kb, inSlab = unsafe.Slice(unsafe.StringData(k), len(k)), true
 		idx, ok = r.sec.lookup(kb)
 		name = k
-	} else if r.sec.strict && r.phase == 1 {
-		addError(r.errs, "query", msgEscape)
+	} else {
+		if (r.sec.strict || r.sec.maps != 0) && r.phase == 1 {
+			addError(r.errs, "query", msgEscape)
+		}
+		return true
 	}
 	switch {
 	case ok:
@@ -601,6 +604,12 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *js
 	if !ok {
 		return false
 	}
+	if b.kind != bodyBytes && len(body) == 0 {
+		if !b.opt {
+			addRequired(errs, "body")
+		}
+		return true
+	}
 	dst := unsafe.Add(in, b.off)
 	if b.kind == bodyBytes {
 		// Capped at its length: the slice shares the slab, and a handler that appends must not
@@ -667,6 +676,12 @@ func (b *bodyPlan) readXML(ex *engine.Exchange, in unsafe.Pointer, errs *jsoncod
 	if !ok {
 		return false
 	}
+	if len(body) == 0 {
+		if !b.opt {
+			addRequired(errs, "body")
+		}
+		return true
+	}
 	val := unsafe.Add(in, b.off)
 	if b.kind == bodyRaw {
 		// Capped at its length, as a JSON Raw's: the slice shares the slab (ADR 0008).
@@ -707,42 +722,69 @@ func xmlContentType(head *h1.Request) string {
 		if !equalFold(h.Name, "content-type") {
 			continue
 		}
-		v, params, _ := strings.Cut(string(h.Value), ";")
-		v = strings.ToLower(strings.TrimSpace(v))
-		typ, sub, _ := strings.Cut(v, "/")
-		if !(v == "application/xml" || v == "text/xml" || (typ != "" && len(sub) > len("+xml") && strings.HasSuffix(sub, "+xml"))) {
+		v, params, _ := bytes.Cut(h.Value, []byte{';'})
+		v = bytes.TrimSpace(v)
+		typ, sub, hasSlash := bytes.Cut(v, []byte{'/'})
+		if !hasSlash || !isTokenBytes(typ) || !isTokenBytes(sub) {
 			return want
 		}
-		for p := range strings.SplitSeq(params, ";") {
-			k, val, _ := strings.Cut(p, "=")
-			if !strings.EqualFold(strings.TrimSpace(k), "charset") {
-				continue
-			}
-			val = strings.Trim(strings.TrimSpace(val), `"`)
-			if !strings.EqualFold(val, "utf-8") {
-				if len(val) > 64 {
-					val = val[:64]
-				}
-				return "the body must be encoded as UTF-8, not " + strconv.Quote(val)
-			}
+		if !(equalFold(v, "application/xml") || equalFold(v, "text/xml") || (len(sub) > len("+xml") && equalFold(sub[len(sub)-len("+xml"):], "+xml"))) {
+			return want
 		}
-		return ""
+		return charsetRefusal(params)
 	}
 	return want
 }
 
+func isTokenBytes(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if !isTokenByte(c) {
+			return false
+		}
+	}
+	return true
+}
+
 // charsetRefusal is the detail of the 415 for a charset parameter other than UTF-8 among a
-// Content-Type's params (what follows its first ';'), or "" when there is none. It allocates
-// nothing unless it refuses.
+// Content-Type's params (what follows its first ';'), or "" when there is none. It respects
+// quoted-string parameter values and allocates nothing unless it refuses.
 func charsetRefusal(params []byte) string {
 	for len(params) > 0 {
-		p, rest, _ := bytes.Cut(params, []byte{';'})
-		params = rest
-		k, val, _ := bytes.Cut(p, []byte{'='})
-		if !equalFold(bytes.TrimSpace(k), "charset") {
+		i, inQuote := 0, false
+		for i < len(params) {
+			c := params[i]
+			if inQuote {
+				if c == '\\' && i+1 < len(params) {
+					i += 2
+					continue
+				}
+				if c == '"' {
+					inQuote = false
+				}
+			} else if c == '"' {
+				inQuote = true
+			} else if c == ';' {
+				break
+			}
+			i++
+		}
+		p := params[:i]
+		if i < len(params) {
+			params = params[i+1:]
+		} else {
+			params = nil
+		}
+		k, val, ok := bytes.Cut(p, []byte{'='})
+		if !ok || !equalFold(bytes.TrimSpace(k), "charset") {
 			continue
 		}
-		val = bytes.Trim(bytes.TrimSpace(val), `"`)
+		val = bytes.TrimSpace(val)
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			val = val[1 : len(val)-1]
+		}
 		if !equalFold(val, "utf-8") {
 			return "the body must be encoded as UTF-8, not " + strconv.Quote(string(val[:min(len(val), 64)]))
 		}
@@ -779,7 +821,7 @@ func jsonContentType(head *h1.Request) string {
 			return want
 		}
 		sub := v[len(prefix):]
-		if !equalFold(sub, "json") && !(len(sub) > len(suffix) && equalFold(sub[len(sub)-len(suffix):], suffix)) {
+		if !isTokenBytes(sub) || (!equalFold(sub, "json") && !(len(sub) > len(suffix) && equalFold(sub[len(sub)-len(suffix):], suffix))) {
 			return want
 		}
 	}

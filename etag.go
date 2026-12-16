@@ -256,9 +256,9 @@ type IfMatch struct {
 
 // UnmarshalText reads an If-Match value: "*", or one or more entity-tags separated by commas. It
 // is what the framework runs on the header, so a test of a handler that builds an IfMatch by hand
-// reads it the same way. The text must outlive the IfMatch: it is kept, not copied.
+// reads it the same way.
 func (m *IfMatch) UnmarshalText(b []byte) error {
-	list, err := parseIfMatch(unsafe.String(unsafe.SliceData(b), len(b)))
+	list, err := parseIfMatch(string(b))
 	if err != nil {
 		return err
 	}
@@ -304,8 +304,8 @@ func (m IfMatch) Check(version string) error {
 	if m.list == "*" {
 		return nil
 	}
-	for rest := unsafe.Slice(unsafe.StringData(m.list), len(m.list)); ; {
-		tag, next, ok := nextETag(rest)
+	for rest, n := unsafe.Slice(unsafe.StringData(m.list), len(m.list)), 0; ; n++ {
+		tag, next, ok := nextETag(rest, n > 0)
 		if !ok {
 			break
 		}
@@ -332,7 +332,7 @@ func parseIfMatch(s string) (string, error) {
 	n := 0
 	rest := unsafe.Slice(unsafe.StringData(s), len(s))
 	for {
-		tag, next, ok := nextETag(rest)
+		tag, next, ok := nextETag(rest, n > 0)
 		if !ok {
 			break
 		}
@@ -401,21 +401,27 @@ func (c *compiler) ifMatchField(kind secKind, tf textField, name string) (textFi
 	return tf, nil
 }
 
-// mayTag reports whether the plan, or a variant of it, is an OK, a Created or an Accepted, which
-// may carry an ETag; ok reports whether one of them is an OK, which may answer a 304.
-func (p *outPlan) mayTag() (tagged, ok bool) {
+// taggedMask reports which success statuses of the plan, or a variant of it, may carry an ETag:
+// bit 0 is 200 (OK, which may also answer 304), bit 1 is 201 (Created), bit 2 is 202 (Accepted).
+func (p *outPlan) taggedMask() uint8 {
+	var mask uint8
 	if p.hasETag {
-		tagged, ok = true, p.wk == wrapOK
+		switch p.wk {
+		case wrapOK:
+			mask |= 1 << 0
+		case wrapCreated:
+			mask |= 1 << 1
+		case wrapAccepted:
+			mask |= 1 << 2
+		}
 	}
 	for i := range p.variants {
-		t, o := p.variants[i].plan.mayTag()
-		tagged, ok = tagged || t, ok || o
+		mask |= p.variants[i].plan.taggedMask()
 	}
 	for i := range p.alts {
-		t, o := p.alts[i].plan.mayTag()
-		tagged, ok = tagged || t, ok || o
+		mask |= p.alts[i].plan.taggedMask()
 	}
-	return tagged, ok
+	return mask
 }
 
 // statedValidators adds to a route's responses what the validators of ADR 0089 send and answer:
@@ -424,16 +430,19 @@ func (p *outPlan) mayTag() (tagged, ok bool) {
 // Check return. The tag is a value of the handler's, so the header is stated as optional; the
 // Check itself is the handler's, so the statuses are stated from the type of the field.
 func statedValidators(responses map[string]any, method string, in *inputPlan, out *outPlan) {
-	tagged, okTagged := false, false
+	var mask uint8
 	if out != nil {
-		tagged, okTagged = out.mayTag()
+		mask = out.taggedMask()
 	}
-	if tagged {
+	if mask != 0 {
 		etag := map[string]any{
 			"description": "The version of the body, when the answer has one: send it back in If-None-Match to ask whether it changed, and in If-Match to change this version only.",
 			"schema":      map[string]any{"type": "string"},
 		}
-		for _, st := range []string{"200", "201", "202"} {
+		for i, st := range []string{"200", "201", "202"} {
+			if mask&(1<<i) == 0 {
+				continue
+			}
 			r, ok := responses[st].(map[string]any)
 			if !ok {
 				continue
@@ -447,7 +456,7 @@ func statedValidators(responses map[string]any, method string, in *inputPlan, ou
 				hs["ETag"] = etag
 			}
 		}
-		if okTagged && (method == "GET" || method == "HEAD") {
+		if mask&(1<<0) != 0 && (method == "GET" || method == "HEAD") {
 			if _, ok := responses["304"]; !ok {
 				responses["304"] = map[string]any{
 					"description": "Not Modified: the If-None-Match names the current ETag, so the client's copy is the answer and no body is sent.",

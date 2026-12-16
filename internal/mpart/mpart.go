@@ -405,6 +405,8 @@ func parseDisposition(v []byte, h *Head) error {
 	if !equalFold(typ, "form-data") {
 		return ErrNoName
 	}
+	var seenFileName, seenExtFileName bool
+	var extFileName []byte
 	for {
 		key, val, escaped, tail, ok := nextParam(rest)
 		if !ok {
@@ -424,16 +426,79 @@ func parseDisposition(v []byte, h *Head) error {
 			}
 			h.Name = val // never nil: it is a view of the block, empty or not
 		case equalFold(key, "filename"):
-			if h.HasFileName {
+			if seenFileName {
 				return ErrBadDisposition
 			}
-			h.FileName, h.HasFileName = val, true
+			seenFileName = true
+			if !seenExtFileName {
+				h.FileName, h.HasFileName = val, true
+			}
+		case equalFold(key, "filename*"):
+			if seenExtFileName {
+				return ErrBadDisposition
+			}
+			dec, ok := decodeRFC5987(val)
+			if !ok {
+				return ErrBadDisposition
+			}
+			seenExtFileName = true
+			extFileName = dec
+			h.FileName, h.HasFileName = extFileName, true
 		}
 	}
 	if h.Name == nil {
 		return ErrNoName
 	}
 	return nil
+}
+
+// decodeRFC5987 decodes an RFC 5987 / RFC 8187 ext-value (charset'language'value-chars) in place.
+// Only UTF-8 is accepted (RFC 8187 §3.2).
+func decodeRFC5987(v []byte) ([]byte, bool) {
+	q1 := bytes.IndexByte(v, '\'')
+	if q1 < 0 {
+		return nil, false
+	}
+	charset := v[:q1]
+	if !equalFold(charset, "utf-8") && !equalFold(charset, "utf8") {
+		return nil, false
+	}
+	rest := v[q1+1:]
+	q2 := bytes.IndexByte(rest, '\'')
+	if q2 < 0 {
+		return nil, false
+	}
+	enc := rest[q2+1:]
+	out := enc[:0]
+	for i := 0; i < len(enc); i++ {
+		if enc[i] == '%' {
+			if i+2 >= len(enc) {
+				return nil, false
+			}
+			hi, ok1 := unhex(enc[i+1])
+			lo, ok2 := unhex(enc[i+2])
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			out = append(out, hi<<4|lo)
+			i += 2
+			continue
+		}
+		out = append(out, enc[i])
+	}
+	return out, true
+}
+
+func unhex(c byte) (byte, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0', true
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10, true
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
 }
 
 // splitType splits a header value into what is before its first ';', trimmed, and the parameters

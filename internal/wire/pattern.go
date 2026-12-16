@@ -49,6 +49,7 @@ func dialectRefusal(src string) string {
 	classStart := -1      // index just after [ or [^ of the open class
 	prevClassEsc := false // the last item in the open class was \d \D \w or \W
 	atomBefore := false   // a quantifier may follow: the last item is not an assertion or an opening
+	var names map[string]bool
 	for i := 0; i < len(src); i++ {
 		c := src[i]
 		if inClass {
@@ -131,6 +132,14 @@ func dialectRefusal(src string) string {
 					if j == i+3 || j >= len(src) || src[j] != '>' {
 						return "has a group name outside letters, digits and _"
 					}
+					gname := src[i+3 : j]
+					if names == nil {
+						names = map[string]bool{}
+					}
+					if names[gname] {
+						return "repeats the capture group name " + gname + ", which ECMA-262 refuses"
+					}
+					names[gname] = true
 					i = j
 				case strings.HasPrefix(src[i:], "(?P"):
 					return "uses a (?P<name>...) group, which ECMA-262 does not have: write (?<name>...) or (...)"
@@ -140,7 +149,7 @@ func dialectRefusal(src string) string {
 			}
 		case ')':
 			atomBefore = true
-		case '^', '$':
+		case '^', '$', '|':
 			atomBefore = false
 		case '.':
 			return "uses ., which RE2 reads as any character but \\n and ECMA-262 as any but \\n, \\r, U+2028 and U+2029: write the class, as [^\\n\\r]"

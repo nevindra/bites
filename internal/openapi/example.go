@@ -163,7 +163,9 @@ func addConstraint(s Schema, c wire.Constraint) {
 			s["multipleOf"] = c.MulF
 		}
 	case wire.ConLength:
-		s["minLength"] = c.MinLen
+		if prev, ok := s["minLength"].(int); !ok || c.MinLen > prev {
+			s["minLength"] = c.MinLen
+		}
 		if c.MaxLen >= 0 {
 			s["maxLength"] = c.MaxLen
 		}

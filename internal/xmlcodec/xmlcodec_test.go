@@ -769,3 +769,42 @@ func TestAPooledStateKeepsNoBufferABodyGrewLarge(t *testing.T) {
 		t.Errorf("a small state: cap %d, len %d, popped %+v", cap(small.text), len(small.text), popped[0])
 	}
 }
+
+func TestXMLReadOnlyChardataAndPostRootDeclAndReservedNSAndListUniqueAreHandled(t *testing.T) {
+	type roText struct {
+		XMLName xml.Name `xml:"R"`
+		V       string   `xml:",chardata" validate:"readonly"`
+	}
+	if _, errs, err := decode[roText](t, Options{}, `<R>hello</R>`); err != nil || len(errs) != 1 || errs[0].Rule != wire.RuleReadOnly {
+		t.Fatalf("readonly chardata: err=%v errs=%+v", err, errs)
+	}
+	type plain struct {
+		XMLName xml.Name `xml:"R"`
+		A       string   `xml:"A"`
+	}
+	if _, _, err := decode[plain](t, Options{}, `<R><A>ok</A></R><?xml version="1.0"?>`); err == nil {
+		t.Fatal("expected post-root <?xml?> declaration to be refused")
+	}
+	for _, body := range []string{
+		`<R xmlns:xmlns="urn:x"><A>1</A></R>`,
+		`<R xmlns:xml="urn:wrong"><A>1</A></R>`,
+		`<R xmlns:p="http://www.w3.org/XML/1998/namespace"><A>1</A></R>`,
+	} {
+		if _, _, err := decode[plain](t, Options{}, body); err == nil {
+			t.Errorf("expected reserved namespace %s to be refused", body)
+		}
+	}
+	type uniqInts struct {
+		XMLName xml.Name `xml:"R"`
+		N       []int    `xml:"N" validate:"unique"`
+	}
+	_, errs, err := decode[uniqInts](t, Options{}, `<R><N>bad1</N><N>bad2</N></R>`)
+	if err != nil || len(errs) != 2 {
+		t.Fatalf("expected 2 type errors and no false unique error, got err=%v errs=%+v", err, errs)
+	}
+	for _, e := range errs {
+		if e.Rule == wire.RuleUnique {
+			t.Fatalf("unexpected false RuleUnique: %+v", errs)
+		}
+	}
+}

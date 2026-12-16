@@ -435,6 +435,14 @@ func TestOnlyTheWhitespaceOfHTTPIsTrimmedFromAPartHeader(t *testing.T) {
 	}
 }
 
+func TestRFC5987FileNameStarDecodesUTF8AndBeatsPlainFileName(t *testing.T) {
+	body := part(`form-data; name="f"; filename="fallback.txt"; filename*=UTF-8''caf%C3%A9.txt`, "text/plain", "x") + "--XyZ--"
+	parts, err := parseAll(t, body, 100, 10)
+	if err != nil || len(parts) != 1 || parts[0].file != "café.txt" {
+		t.Fatalf("got %+v err=%v", parts, err)
+	}
+}
+
 func FuzzParserNeverPanicsAndKeepsItsLimits(f *testing.F) {
 	f.Add("--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--XyZ--", 3)
 	f.Add("--XyZ\r\nContent-Disposition: form-data; name=\"a\"; filename=\"\\\"\r\n\r\n\r\n--XyZ", 1)

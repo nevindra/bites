@@ -44,7 +44,7 @@ const typedXMLBody = `<User xmlns="urn:users"><Name>Ada Lovelace</Name><Email>ad
 
 // xmlBudgetAllocs is the number in the XML row of ADR 0003, measured by the test below on the
 // request of the JSON row with its body and answer in XML.
-const xmlBudgetAllocs = 31
+const xmlBudgetAllocs = 30
 
 func TestATypedXMLPOSTCostsTheNumberInItsRowOfADR0003(t *testing.T) {
 	if raceEnabled {

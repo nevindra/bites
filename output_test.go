@@ -636,3 +636,25 @@ func TestALocationWithALineBreakCannotSplitTheResponse(t *testing.T) {
 		t.Fatalf("%d %v", r.Status, r.Header)
 	}
 }
+
+func TestSubSecondPositiveCookieMaxAgeEmitsOneSecondAndReservedWithMembersIsSkipped(t *testing.T) {
+	type reservedMembers struct {
+		Title string `json:"title"`
+	}
+	srv, _ := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/ck", func(context.Context, none) (bites.NoContent, error) {
+			return bites.NoContent{Cookies: []bites.SetCookie{{Name: "a", Value: "1", MaxAge: 500 * time.Millisecond}}}, nil
+		})
+		app.Public().Get("/err", func(context.Context, none) (bites.NoContent, error) {
+			return bites.NoContent{}, bites.Conflict("clash").WithMembers(reservedMembers{Title: "dup"})
+		})
+	})
+	r := srv.Do(req("GET", "/ck"))
+	if r.Status != 204 || !strings.Contains(r.Get("set-cookie"), "Max-Age=1") {
+		t.Fatalf("sub-second cookie: %d %q", r.Status, r.Get("set-cookie"))
+	}
+	r2 := srv.Do(req("GET", "/err"))
+	if r2.Status != 409 || strings.Count(r2.Text(), `"title"`) != 1 {
+		t.Fatalf("reserved WithMembers emitted duplicate title: %d %s", r2.Status, r2.Text())
+	}
+}

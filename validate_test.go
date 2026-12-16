@@ -1262,3 +1262,49 @@ func TestAnInvalidAcrossMultipleStackGrowthsInValidateIsStillLocatedAs400(t *tes
 		`{"location":"body.b","message":"bad b"},`+
 		`{"location":"body.c","message":"bad c"}]}`)
 }
+
+type optBodyAndSliceIn struct {
+	Tags []string `query:"tags"`
+	Body bites.Opt[struct {
+		Pair [2]string `json:"pair"`
+	}]
+}
+
+func (in *optBodyAndSliceIn) Validate() error {
+	var errs []error
+	if len(in.Tags) > 1 {
+		errs = append(errs, bites.Invalid(&in.Tags[1], "bad tag"))
+	}
+	if b, ok := in.Body.Get(); ok {
+		_ = b
+		errs = append(errs, bites.Invalid(&in.Body, "bad whole body"))
+	}
+	return errors.Join(errs...)
+}
+
+func TestInvalidLocatesOptBodyAndQuerySliceElementsAndRefusesOptOptBody(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/opt", echo[optBodyAndSliceIn])
+	})
+	r := srv.Do(jsonReq("POST", "/opt?tags=ok&tags=bad", `{"pair":["a","b"]}`))
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+		`{"location":"query.tags[1]","message":"bad tag"},`+
+		`{"location":"body","message":"bad whole body"}]}`)
+	// Zero-byte chunked body leaves Opt[Body] unset instead of failing JSON syntax.
+	c := srv.Conn("203.0.113.9:4000")
+	defer c.Close()
+	fmt.Fprint(c, "POST /opt?tags=ok HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+	if cr := srv.ReadResponse(c, false); cr.Status != 200 {
+		t.Fatalf("0-byte chunked Opt[Body]: %d %s", cr.Status, cr.Text())
+	}
+	// Opt[Opt[T]] on Body is refused at Check.
+	app := bites.New(bites.Options{})
+	app.Public().Post("/bad", func(context.Context, struct {
+		Body bites.Opt[bites.Opt[struct{ A int }]]
+	}) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	if err := app.Check(); err == nil {
+		t.Fatal("expected Opt[Opt[T]] Body to be refused")
+	}
+}

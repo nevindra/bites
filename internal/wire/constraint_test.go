@@ -554,3 +554,15 @@ func TestABoundOfOneNamesTheUnitInTheSingular(t *testing.T) {
 		}
 	}
 }
+
+func TestMultipleOfFloatHandlesOverflowAndDuplicateNamedGroupsAreRefused(t *testing.T) {
+	if !multipleOfFloat(1e308, 1e-308, 1e-9) {
+		t.Fatal("multipleOfFloat overflowed to NaN and returned false")
+	}
+	if _, err := CompilePattern(`(?<a>x)(?<a>y)`); err == nil {
+		t.Fatal("expected duplicate named capture group to be refused")
+	}
+	if _, err := CompilePattern(`a|*b`); err == nil {
+		t.Fatal("expected quantifier after | to be refused")
+	}
+}

@@ -182,7 +182,11 @@ func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs 
 			return err
 		}
 		switch t := tok.(type) {
-		case xml.Comment, xml.ProcInst:
+		case xml.Comment:
+		case xml.ProcInst:
+			if strings.EqualFold(t.Target, "xml") {
+				return s.syntax(errors.New("XML declaration after the root element"))
+			}
 		case xml.CharData:
 			if !isSpace(t) {
 				return &BodyError{Status: 400, Message: msgTrailing}
@@ -229,14 +233,30 @@ func (s *state) next() (xml.Token, error) {
 		}
 		s.open = append(s.open, t.Name)
 		s.marks = append(s.marks, len(s.ns))
+		const (
+			xmlNS   = "http://www.w3.org/XML/1998/namespace"
+			xmlnsNS = "http://www.w3.org/2000/xmlns/"
+		)
 		for _, a := range t.Attr {
 			switch {
 			case a.Name.Space == "" && a.Name.Local == "xmlns":
+				if a.Value == xmlNS || a.Value == xmlnsNS {
+					return nil, s.syntax(errors.New("a reserved namespace cannot be bound as the default namespace"))
+				}
 				s.ns = append(s.ns, binding{"", a.Value})
 			case a.Name.Space == "xmlns":
 				if a.Value == "" {
 					// XML Namespaces 1.0 has no way to undeclare a prefix.
 					return nil, s.syntax(errors.New("a namespace prefix bound to nothing"))
+				}
+				if a.Name.Local == "xmlns" || a.Value == xmlnsNS {
+					return nil, s.syntax(errors.New("the xmlns prefix and namespace cannot be declared or bound"))
+				}
+				if a.Name.Local == "xml" && a.Value != xmlNS {
+					return nil, s.syntax(errors.New("the xml prefix cannot be bound to another namespace"))
+				}
+				if a.Name.Local != "xml" && a.Value == xmlNS {
+					return nil, s.syntax(errors.New("the xml namespace cannot be bound to another prefix"))
 				}
 				s.ns = append(s.ns, binding{a.Name.Local, a.Value})
 			}
@@ -482,7 +502,7 @@ func grow(m *member, p unsafe.Pointer) unsafe.Pointer {
 // structContent reads the attributes and the content of the element start into the struct (or
 // group) n whose fields count from base, up to the element's end tag.
 func (s *state) structContent(n *node, base unsafe.Pointer, start *xml.StartElement) error {
-	var seen, over uint64
+	var seen, over, badList uint64
 	allow := s.plan.o.AllowUnknown
 	for _, a := range start.Attr {
 		if s.ignored(a) {
@@ -558,20 +578,28 @@ func (s *state) structContent(n *node, base unsafe.Pointer, start *xml.StartElem
 				}
 				continue
 			}
+			beforeErrs, beforeTrunc := len(s.errs.List), s.errs.Truncated
 			if err := s.member(m, base, &t); err != nil {
 				return err
+			}
+			if list && (len(s.errs.List) > beforeErrs || (s.errs.Truncated && !beforeTrunc)) {
+				badList |= 1 << m.idx
 			}
 		case xml.EndElement:
 			if m := n.text; m != nil {
 				raw := s.text[from:]
 				switch {
+				case m.readOnly:
+					if len(trimSpace(raw)) > 0 {
+						s.fail(m.loc, msgReadOnly, wire.RuleReadOnly)
+					}
 				case m.opt && len(trimSpace(raw)) == 0:
 				default:
 					s.decodeText(m, unsafe.Add(base, m.off), raw, "")
 				}
 				s.text = s.text[:from]
 			}
-			s.finish(n, base, seen, over)
+			s.finish(n, base, seen, over, badList)
 			return nil
 		}
 	}
@@ -646,12 +674,12 @@ func (s *state) member(m *member, base unsafe.Pointer, start *xml.StartElement) 
 
 // finish reports what the struct n at base lacks once its element has ended: a required member
 // not sent, and a list outside its count or with a repeated item.
-func (s *state) finish(n *node, base unsafe.Pointer, seen, over uint64) {
+func (s *state) finish(n *node, base unsafe.Pointer, seen, over, badList uint64) {
 	for _, m := range n.all {
 		switch {
 		case m.kind == mGroup && seen&(1<<m.idx) == 0:
 			s.path = append(s.path, seg{name: m.loc})
-			s.finish(m.sub, base, 0, 0)
+			s.finish(m.sub, base, 0, 0, 0)
 			s.path = s.path[:len(s.path)-1]
 		case m.kind == mList || m.kind == mStructList:
 			hdr := (*sliceHeader)(unsafe.Add(base, m.off))
@@ -662,7 +690,7 @@ func (s *state) finish(n *node, base unsafe.Pointer, seen, over uint64) {
 				s.add(jsoncodec.FieldError{Location: s.loc(m.loc), Message: m.items.Message, Rule: wire.RuleItems, Min: int64(m.items.Min), Max: int64(m.items.Max)})
 				continue
 			}
-			if m.items.Dup != nil && hdr.len > 1 {
+			if m.items.Dup != nil && hdr.len > 1 && badList&(1<<m.idx) == 0 {
 				if i := m.items.Dup(hdr.data, hdr.len); i >= 0 {
 					s.add(jsoncodec.FieldError{Location: s.loc(m.loc + "[" + strconv.Itoa(i) + "]"), Message: wire.UniqueMessage, Rule: wire.RuleUnique})
 				}

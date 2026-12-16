@@ -20,7 +20,7 @@ func TestEachCheckedFormatAcceptsItsValuesAndRefusesTheOthers(t *testing.T) {
 		},
 		"uri": {
 			ok:  []string{"https://example.com/a%20b?q=1#f", "mailto:ada@example.com", "urn:isbn:0451450523", "a+b-c.d:x", "HTTP://X"},
-			bad: []string{"", "example.com", "/path", "1http://x", "http:", "http", "http://a b", "http://a\x00b", "http://a\tb", "http://x/%zz", "http://x/%2", "http://x/%", "http://ä", "ht tp://x", "http://x/<", `http://x/"`, "://x"},
+			bad: []string{"", "example.com", "/path", "1http://x", "http:", "http", "http://a b", "http://a\x00b", "http://a\tb", "http://x/%zz", "http://x/%2", "http://x/%", "http://ä", "ht tp://x", "http://x/<", `http://x/"`, "://x", "https://a#b#c"},
 		},
 		"ipv4": {
 			ok:  []string{"0.0.0.0", "192.168.0.1", "255.255.255.255"},
@@ -32,7 +32,7 @@ func TestEachCheckedFormatAcceptsItsValuesAndRefusesTheOthers(t *testing.T) {
 		},
 		"date": {
 			ok:  []string{"2026-11-03", "2024-02-29", "2000-02-29", "0001-01-01", "9999-12-31"},
-			bad: []string{"", "2026-1-03", "2026-13-01", "2026-00-10", "2026-04-31", "2023-02-29", "1900-02-29", "2026-11-00", "2026/11/03", "20261103", "2026-11-03 ", "+026-11-03", "2026-11-3x"},
+			bad: []string{"", "0000-01-01", "2026-1-03", "2026-13-01", "2026-00-10", "2026-04-31", "2023-02-29", "1900-02-29", "2026-11-00", "2026/11/03", "20261103", "2026-11-03 ", "+026-11-03", "2026-11-3x"},
 		},
 		"date-time": {
 			ok:  []string{"2026-11-03T10:20:30Z", "2026-11-03T10:20:30.5Z", "2026-11-03T23:59:59.123456789+07:00", "2026-11-03T00:00:00-12:30"},
@@ -62,6 +62,17 @@ func TestEachCheckedFormatAcceptsItsValuesAndRefusesTheOthers(t *testing.T) {
 	}
 	if FormatRuleNamed("money") != nil || FormatRuleNamed("") != nil {
 		t.Error("an unknown format is an annotation, not a rule")
+	}
+	urlRule := FormatRuleNamed("url")
+	for _, s := range []string{"https://example.com/a", "https://[::1]:8080/x", "http://user@host:80/"} {
+		if !urlRule.OK(s) {
+			t.Errorf("url refused %q", s)
+		}
+	}
+	for _, s := range []string{"https://?q=1", "https://:80/a", "https://[::1/a", "https://host:99999", "https://host:abc"} {
+		if urlRule.OK(s) {
+			t.Errorf("url accepted %q", s)
+		}
 	}
 }
 

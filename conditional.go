@@ -65,34 +65,49 @@ func (v *validators) matchHeader(hs []h1.Header, name string, strong bool) (pres
 		if !bytes.EqualFold(hs[i].Name, []byte(name)) {
 			continue
 		}
-		present = true
 		list := hs[i].Value
 		if t := bytes.TrimSpace(list); len(t) == 1 && t[0] == '*' {
 			return true, true
 		}
-		if len(v.etag) == 0 {
-			continue
-		}
-		for rest := list; ; {
-			tag, next, ok := nextETag(rest)
+		rest := list
+		n := 0
+		matched := false
+		for {
+			tag, next, ok := nextETag(rest, n > 0)
 			if !ok {
 				break
 			}
-			if etagEqual(tag, v.etag, strong) {
-				return true, true
+			n++
+			if len(v.etag) > 0 && etagEqual(tag, v.etag, strong) {
+				matched = true
 			}
 			rest = next
+		}
+		if n == 0 || len(bytes.Trim(rest, " \t,")) != 0 {
+			continue
+		}
+		present = true
+		if matched {
+			return true, true
 		}
 	}
 	return present, false
 }
 
 // nextETag reads one entity-tag (W/"x" or "x") from a comma-separated list, skipping spaces and
-// commas before it. An opaque tag may hold commas, so the list is read by its quotes.
-func nextETag(b []byte) (tag, rest []byte, ok bool) {
+// commas before it. When needComma is true, at least one comma must precede the tag (RFC 9110
+// section 13.1.1). An opaque tag may hold commas, so the list is read by its quotes.
+func nextETag(b []byte, needComma bool) (tag, rest []byte, ok bool) {
 	i := 0
+	sawComma := false
 	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == ',') {
+		if b[i] == ',' {
+			sawComma = true
+		}
 		i++
+	}
+	if needComma && !sawComma {
+		return nil, nil, false
 	}
 	start := i
 	if i+1 < len(b) && b[i] == 'W' && b[i+1] == '/' {
@@ -171,7 +186,7 @@ func parseRange(v []byte, size int64) (kind int, off, n int64) {
 		if !ok {
 			return rangeNone, 0, 0
 		}
-		if k == 0 {
+		if k == 0 || size == 0 {
 			return rangeUnsatisfiable, 0, 0
 		}
 		k = min(k, size)
@@ -258,10 +273,14 @@ func parseHTTPDate(b []byte) (time.Time, bool) {
 				break
 			}
 		}
-		if !(ok1 && ok2 && ok3 && ok4 && ok5) || mon < 0 || day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60 {
+		if !(ok1 && ok2 && ok3 && ok4 && ok5) || mon < 0 || day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 59 {
 			return time.Time{}, false
 		}
-		return time.Date(int(year), time.Month(mon+1), day, hh, mm, ss, 0, time.UTC), true
+		t := time.Date(int(year), time.Month(mon+1), day, hh, mm, ss, 0, time.UTC)
+		if t.Year() != int(year) || int(t.Month()) != mon+1 || t.Day() != day {
+			return time.Time{}, false
+		}
+		return t, true
 	}
 	s := string(b)
 	for _, layout := range [...]string{"Monday, 02-Jan-06 15:04:05 GMT", "Mon Jan _2 15:04:05 2006"} {

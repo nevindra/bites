@@ -103,13 +103,11 @@ func (c *compiler) formSection(goPath string, t reflect.Type, off uintptr) (*bod
 // It reports false when it has already answered.
 func (b *bodyPlan) readForm(ex *engine.Exchange, in unsafe.Pointer, errs *jsoncodec.Errors, cfg *routeConfig, maxFields int) bool {
 	head := ex.Head()
-	if (head.Chunked || head.ContentLength > 0) && !isFormContentType(head) {
-		msg := msgFormType
-		if isMultipartContentType(head) {
-			msg = msgFormNotMP
+	if head.Chunked || head.ContentLength > 0 {
+		if msg := formContentType(head); msg != "" {
+			problem(ex, 415, msg)
+			return false
 		}
-		problem(ex, 415, msg)
-		return false
 	}
 	body, err := ex.ReadBody(cfg.maxBody, cfg.bodyTimeout)
 	if err != nil {
@@ -190,10 +188,16 @@ func clipKey(n string) string {
 	return n[:i]
 }
 
-// isFormContentType accepts application/x-www-form-urlencoded, any case, parameters ignored.
-func isFormContentType(head *h1.Request) bool {
-	v, _, _ := bytes.Cut(head.ContentType, []byte{';'})
-	return equalFold(bytes.TrimSpace(v), "application/x-www-form-urlencoded")
+// formContentType checks application/x-www-form-urlencoded and optional UTF-8 charset parameter.
+func formContentType(head *h1.Request) string {
+	v, params, _ := bytes.Cut(head.ContentType, []byte{';'})
+	if !equalFold(bytes.TrimSpace(v), "application/x-www-form-urlencoded") {
+		if isMultipartContentType(head) {
+			return msgFormNotMP
+		}
+		return msgFormType
+	}
+	return charsetRefusal(params)
 }
 
 // isMultipartContentType reports whether the body is declared multipart/form-data, for the 415 of

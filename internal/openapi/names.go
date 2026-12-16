@@ -162,17 +162,25 @@ func (r *Registry) finalize() (*finalized, error) {
 			if len(ms) < 2 {
 				continue
 			}
-			first := normal(r.named[ms[0]].schema, groupName)
-			same := true
-			for _, k := range ms[1:] {
-				if normal(r.named[k].schema, groupName) != first {
-					same = false
+			byNorm := map[string]int{}
+			norms := make([]string, len(ms))
+			parts := 0
+			for i, k := range ms {
+				nm := normal(r.named[k].schema, groupName)
+				norms[i] = nm
+				if _, ok := byNorm[nm]; !ok {
+					if parts == 0 {
+						byNorm[nm] = g
+					} else {
+						byNorm[nm] = next
+						next++
+					}
+					parts++
 				}
 			}
-			if !same {
-				for _, k := range ms[1:] {
-					group[k] = next
-					next++
+			if parts > 1 {
+				for i, k := range ms {
+					group[k] = byNorm[norms[i]]
 				}
 				changed = true
 			}

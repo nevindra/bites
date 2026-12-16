@@ -243,17 +243,19 @@ func embeddedFS(fsys fs.FS) (fs.FS, bool) {
 // reached through fs.Sub have: such a source cannot say it changed, so it is taken not to change
 // and is indexed like an embed.FS. The first regular file decides.
 func timeless(fsys fs.FS) bool {
+	found := false
 	zero := true
 	fs.WalkDir(fsys, ".", func(_ string, d fs.DirEntry, err error) error {
 		if err != nil || !d.Type().IsRegular() {
 			return nil
 		}
 		if fi, err := d.Info(); err == nil {
+			found = true
 			zero = fi.ModTime().IsZero()
 		}
 		return fs.SkipAll
 	})
-	return zero
+	return found && zero
 }
 
 // indexEmbedded hashes every file of an embed.FS once and notes its twins.
@@ -478,7 +480,7 @@ func (st *staticRoute) twinsOf(name string, orig meta) uint8 {
 			have |= k.bit
 		}
 	}
-	st.seen.Store(name, &seenTwins{size: orig.size, mod: orig.mod, twins: have})
+	st.seen.Store(strings.Clone(name), &seenTwins{size: orig.size, mod: orig.mod, twins: have})
 	return have
 }
 

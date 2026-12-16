@@ -1270,6 +1270,9 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		return d, nil
 	}
 	if k, elem, vOff, fOff := wire.PresenceOf(t); k == wire.Optional {
+		if k2, _, _, _ := wire.PresenceOf(elem); k2 == wire.Optional {
+			return nil, refusalf("%s is Opt[%s]; a Body cannot be Opt of Opt: use Opt[%s] once", goPath, typeLabel(elem), typeLabel(elem))
+		}
 		switch elem.Kind() {
 		case reflect.Struct, reflect.Slice, reflect.Map, reflect.Array:
 		default:
