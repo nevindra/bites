@@ -563,7 +563,7 @@ func (r *chainRun) release() {
 	r.ex, r.rt, r.req, r.reqID, r.err, r.rc = nil, nil, Request{}, "", nil, nil
 	clear(r.ctxs)
 	r.ctxs = r.ctxs[:0]
-	clear(r.ps.Values[:r.ps.N])
+	clear(r.ps.Values[:])
 	r.ps.N = 0
 	clear(r.hdr)
 	r.hdr = r.hdr[:0]

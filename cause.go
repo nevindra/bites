@@ -27,7 +27,7 @@ func Cause(ctx context.Context) error {
 	if c != context.Canceled {
 		return c
 	}
-	if rc := reqctx.Of(ctx); rc != nil {
+	if rc := reqctx.Of(ctx); rc != nil && rc.Err() != nil {
 		if rcause := rc.Cause(); rcause != nil {
 			return rcause
 		}

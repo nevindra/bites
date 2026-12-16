@@ -337,3 +337,27 @@ func TestTheTokenCookieDoesNotAddASecondCacheControlToOneTheHandlerSet(t *testin
 		t.Fatalf("cache-control %q, set-cookie %q", got, r.Get("set-cookie"))
 	}
 }
+
+func TestCSRFSkipsSetCookieOnPublicCacheControlAndRejectsDuplicateOrigin(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Use(middleware.CSRF(appOnly))
+		app.Public().Get("/pub", func(context.Context, Empty) (bites.OK[User], error) {
+			return bites.OK[User]{Header: bites.Header{"Cache-Control": {"public, max-age=3600"}}}, nil
+		})
+		app.Public().Post("/transfer", func(context.Context, Empty) (struct{}, error) { return struct{}{}, nil })
+	})
+	r := send(srv, req("GET", "/pub"))
+	if r.Get("set-cookie") != "" {
+		t.Fatalf("CSRF emitted Set-Cookie on Cache-Control: public response: %q", r.Get("set-cookie"))
+	}
+	r2 := send(srv, bitetest.Request{
+		Method: "POST", Target: "/transfer",
+		Header: bites.Header{
+			"Cookie": {"sid=1"},
+			"Origin": {"https://app.example.com", "https://evil.example"},
+		},
+	})
+	if r2.Status != 403 {
+		t.Fatalf("duplicate Origin passed CSRF: %d", r2.Status)
+	}
+}

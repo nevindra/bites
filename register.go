@@ -359,6 +359,10 @@ func (c *routeConfig) builtinRefuses() string {
 		return "an option that states answers (" + c.answerOption() + ")"
 	case c.maxBodySet || c.bodyTimeoutSet || c.maxParts != 0 || c.maxInFlight != 0 || c.decodersSet || c.unknown || c.unknownQuery != queryInherit:
 		return "an option about the request's body or query"
+	case c.timeoutSet:
+		return "Timeout"
+	case c.maxMessage != 0 || c.originKind != originInherited:
+		return "a WebSocket option (MaxMessage, AllowOrigins, AllowAnyOrigin)"
 	case c.signer != nil:
 		return "SignedURL"
 	}

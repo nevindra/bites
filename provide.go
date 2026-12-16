@@ -76,9 +76,11 @@ func (a *App) addProvider(def *providerDef, err error, where string) {
 	if err := def.checkPathDeps(nil, "the app"); err != nil {
 		panic(registrationFailure("app", err, where))
 	}
-	a.refuseLate("Provide", where)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.checked.Load() {
+		panic(&RegistrationError{msg: "app: Provide is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
+	}
 	opt := provideOption(def, nil)
 	var scratch routeConfig
 	if err := applyOptions(&scratch, append(a.provOpts[:len(a.provOpts):len(a.provOpts)], opt)); err != nil {
@@ -621,6 +623,11 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 				return nil, err
 			}
 			st.deps = depCopies(p.def.deps)
+			for _, d := range p.def.deps {
+				if d.cred != nil && st.cred == nil && !(d.cred.kind == credAPIKey && d.cred.in == "cookie") {
+					st.cred = d.cred
+				}
+			}
 		} else {
 			for _, leaf := range p.def.alts {
 				alt := provStep{}
@@ -628,6 +635,11 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 					return nil, err
 				}
 				alt.deps = depCopies(leaf.deps)
+				for _, d := range leaf.deps {
+					if d.cred != nil && alt.cred == nil && !(d.cred.kind == credAPIKey && d.cred.in == "cookie") {
+						alt.cred = d.cred
+					}
+				}
 				st.alts = append(st.alts, alt)
 			}
 		}

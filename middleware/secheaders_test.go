@@ -192,3 +192,16 @@ func TestSecurityHeadersKeepTheContentSecurityPolicyAHandlerWroteForItsPage(t *t
 		t.Errorf("the other defaults are still added: %v", r.Header)
 	}
 }
+
+func TestSecurityHeadersAreSentOnRecoveredPanic500Too(t *testing.T) {
+	srv := startWith(t, func(app *bites.App) {
+		app.Use(middleware.SecurityHeaders())
+		app.Public().Get("/boom", func(context.Context, struct{}) (struct{}, error) {
+			panic("boom")
+		})
+	})
+	r := srv.Do(req("GET", "/boom"))
+	if r.Status != 500 || r.Get("x-content-type-options") != "nosniff" || r.Get("content-security-policy") == "" {
+		t.Fatalf("panic 500 missing security headers: %d %v", r.Status, r.Header)
+	}
+}

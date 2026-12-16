@@ -158,7 +158,8 @@ func (c *csrf) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 	switch req.Method() {
 	case "GET", "HEAD", "OPTIONS", "TRACE":
 		res := next.Call(ctx)
-		if token == "" {
+		st := res.Status()
+		if token == "" && st != 101 && st != 304 && !hasCacheDirective(&res, "public") {
 			res.AddHeader("Set-Cookie", c.cookie+"="+newCSRFToken()+c.attrs)
 			if !carries(&res, "Cache-Control") {
 				res.AddHeader("Cache-Control", "private, no-store") // a cache must not hand one browser's token to another
@@ -172,7 +173,7 @@ func (c *csrf) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 		// request that carries one is not forged, whatever cookies a client's jar sends beside it.
 		return next.Call(ctx), nil
 	}
-	if !hasCookies && !basicCredentials(req) {
+	if !hasCookies && !ambientCredentials(req) {
 		// No ambient credential, but a form a page elsewhere made the browser send can still sign
 		// it in to the attacker's account (login CSRF): a form's body, or no Content-Type, from an
 		// origin the browser says is not listed, is refused. A JSON client, and one that sends an
@@ -182,8 +183,12 @@ func (c *csrf) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 		}
 		return next.Call(ctx), nil
 	}
-	origin := req.Header("Origin")
-	switch site := req.Header("Sec-Fetch-Site"); site {
+	origin, dupOrigin := singleHeader(req, "Origin")
+	site, dupSite := singleHeader(req, "Sec-Fetch-Site")
+	if dupOrigin || dupSite {
+		return bites.Response{}, bites.Forbidden("the request carries duplicate Origin or Sec-Fetch-Site headers")
+	}
+	switch site {
 	case "same-origin", "none":
 		return next.Call(ctx), nil
 	case "":
@@ -220,8 +225,12 @@ func formBody(ct string) bool {
 // Sec-Fetch-Site same-site or cross-site with an unlisted Origin, or, without it, an unlisted
 // Origin. A request with neither header says nothing and is not foreign.
 func (c *csrf) foreign(req bites.Request) bool {
-	origin := req.Header("Origin")
-	switch req.Header("Sec-Fetch-Site") {
+	origin, dupOrigin := singleHeader(req, "Origin")
+	site, dupSite := singleHeader(req, "Sec-Fetch-Site")
+	if dupOrigin || dupSite {
+		return true
+	}
+	switch site {
 	case "same-origin", "none":
 		return false
 	case "":
@@ -230,18 +239,44 @@ func (c *csrf) foreign(req bites.Request) bool {
 	return !c.listed(req, origin)
 }
 
-// bearerCredentials reports whether the request carries an Authorization: Bearer header with a
-// token, which no browser sends on its own.
+// bearerCredentials reports whether the request carries a single Authorization: Bearer header with
+// a syntactically valid non-empty RFC 6750 b64token, which no browser sends on its own.
 func bearerCredentials(req bites.Request) bool {
-	token, ok := cutScheme(req.Header("Authorization"), "Bearer")
-	return ok && strings.TrimSpace(token) != ""
+	v, dup := singleHeader(req, "Authorization")
+	if dup || v == "" {
+		return false
+	}
+	token, ok := cutScheme(v, "Bearer")
+	if !ok {
+		return false
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/' || c == '=') {
+			return false
+		}
+	}
+	return true
 }
 
-// basicCredentials reports whether the request carries Basic credentials, which a browser caches
-// and sends on its own like a cookie, so they are an ambient credential a forged form would carry.
-func basicCredentials(req bites.Request) bool {
-	_, ok := cutScheme(req.Header("Authorization"), "Basic")
-	return ok
+// ambientCredentials reports whether the request carries HTTP auth credentials a browser caches
+// and sends automatically like a cookie (Basic, Digest, Negotiate, NTLM).
+func ambientCredentials(req bites.Request) bool {
+	for name, val := range req.Headers() {
+		if !strings.EqualFold(name, "Authorization") {
+			continue
+		}
+		for _, scheme := range [...]string{"Basic", "Digest", "Negotiate", "NTLM"} {
+			if _, ok := cutScheme(val, scheme); ok || strings.EqualFold(val, scheme) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *csrf) listed(req bites.Request, origin string) bool {
@@ -272,7 +307,7 @@ func lowerASCII(s string) string {
 }
 
 // token is the value of the token cookie, "" when there is none or it is not a token this
-// middleware made, and whether the request has any Cookie header.
+// middleware made, and whether the request has any non-empty Cookie header.
 func (c *csrf) token(req bites.Request) (string, bool) {
 	has := false
 	for b := headersOf(req); b != ""; {
@@ -281,13 +316,22 @@ func (c *csrf) token(req bites.Request) (string, bool) {
 		if line, b, ok = corehook.CutLine(b); !ok {
 			break
 		}
-		has = true
 		for line != "" {
 			var pair string
 			pair, line, _ = strings.Cut(line, ";")
-			name, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
-			if ok && name == c.cookie && len(value) == csrfTokenLen {
-				return value, true
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
+			}
+			has = true
+			name, value, ok := strings.Cut(pair, "=")
+			if ok && name == c.cookie {
+				if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+					value = value[1 : len(value)-1]
+				}
+				if len(value) == csrfTokenLen {
+					return value, true
+				}
 			}
 		}
 	}

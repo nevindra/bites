@@ -53,10 +53,27 @@ func badOrigin(s string) string {
 		case host == "":
 			return "the host is missing"
 		}
-		for i := 0; i < len(host); i++ {
-			if c := host[i]; !hostLabelByte(c) && c != '.' {
+		checkHost := strings.TrimSuffix(host, ".")
+		if checkHost == "" {
+			return "the host has an empty label: write a host such as https://app.example.com without leading, trailing or consecutive dots"
+		}
+		empty := true
+		for i := 0; i < len(checkHost); i++ {
+			c := checkHost[i]
+			switch {
+			case c == '.':
+				if empty {
+					return "the host has an empty label: write a host such as https://app.example.com without leading, trailing or consecutive dots"
+				}
+				empty = true
+			case hostLabelByte(c):
+				empty = false
+			default:
 				return "the host has a character a host name never carries: write letters, digits, '-', '_' and dots (an internationalised name in its xn-- form)"
 			}
+		}
+		if empty {
+			return "the host has an empty label: write a host such as https://app.example.com without leading, trailing or consecutive dots"
 		}
 	}
 	if hasPort && !validPort(port) {

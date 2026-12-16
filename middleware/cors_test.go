@@ -505,3 +505,33 @@ func TestACORSAllowedHeaderLongerThan64BytesIsAllowed(t *testing.T) {
 		t.Fatalf("an unlisted long header was allowed: %v", r.Header)
 	}
 }
+
+func TestCORSPreflightChecksEveryAccessControlRequestHeadersLineAndRefusesDuplicateOrigin(t *testing.T) {
+	srv := start(t, corsApp(middleware.CORSOptions{Origins: []string{"https://app.example.com"}, Headers: []string{"Content-Type"}}))
+	// Second Access-Control-Request-Headers line asks for an unlisted header: must be refused.
+	r := srv.Do(bitetest.Request{
+		Method: "OPTIONS", Target: "/users/7",
+		Header: bites.Header{
+			"Origin":                         {"https://app.example.com"},
+			"Access-Control-Request-Method":  {"GET"},
+			"Access-Control-Request-Headers": {"content-type", "x-evil"},
+		},
+	})
+	if r.Status != 204 || r.Get("access-control-allow-origin") != "" {
+		t.Fatalf("second ACRH line bypassed check: %d %v", r.Status, r.Header)
+	}
+	// Duplicate Origin header must not be allowed.
+	r2 := srv.Do(bitetest.Request{
+		Method: "GET", Target: "/users/7",
+		Header: bites.Header{"Origin": {"https://app.example.com", "https://evil.example"}},
+	})
+	if r2.Get("access-control-allow-origin") != "" {
+		t.Fatalf("duplicate Origin allowed: %v", r2.Header)
+	}
+	// ExposeHeaders "*" with Credentials must be refused.
+	if got := recoverMessage(func() {
+		middleware.CORS(middleware.CORSOptions{Origins: []string{"https://app.example.com"}, ExposeHeaders: []string{"*"}, Credentials: true})
+	}); !strings.Contains(got, "ExposeHeaders") {
+		t.Fatalf("ExposeHeaders * with Credentials not refused: %q", got)
+	}
+}

@@ -3,6 +3,7 @@ package bites
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"runtime/debug"
 	"time"
 
@@ -132,7 +133,7 @@ type Outcome struct {
 func withObserver(obs []Observer, where string) option {
 	return func(a *App) {
 		for i, o := range obs {
-			if o == nil {
+			if isNilObserver(o) {
 				panic(&RegistrationError{msg: fmt.Sprintf("Options.Observers: Observers[%d] is nil\n\tregistered at %s", i, where)})
 			}
 		}
@@ -148,10 +149,24 @@ func withObserver(obs []Observer, where string) option {
 func (r *chainRun) observe(ctx context.Context) context.Context {
 	r.began = r.a.clk.Now()
 	for _, o := range r.a.obs {
-		ctx = o.Start(ctx, r.req)
+		if next := o.Start(ctx, r.req); next != nil {
+			ctx = next
+		}
 		r.ctxs = append(r.ctxs, ctx)
 	}
 	return ctx
+}
+
+func isNilObserver(o Observer) bool {
+	if o == nil {
+		return true
+	}
+	v := reflect.ValueOf(o)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
 }
 
 // NoteError is the engine's word that the framework answered err (engine.ErrorNoter): the last
@@ -173,7 +188,7 @@ func (r *chainRun) End(_ *engine.Exchange, e engine.Ended) bool {
 	if out.Err == nil {
 		out.Err = r.err
 	}
-	if out.Err != nil && e.Status < 400 && !e.Streamed {
+	if out.Err != nil && e.Status >= 200 && e.Status < 400 && !e.Streamed {
 		out.Err = nil // a middleware replaced the answer with a success: the error was handled
 	}
 	if r.rt != nil {

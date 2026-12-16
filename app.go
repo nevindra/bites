@@ -1038,9 +1038,11 @@ func (a *App) Use(mw ...Middleware) {
 			panic(&RegistrationError{msg: "app: Use: middleware " + strconv.Itoa(i+1) + " is " + why + "\n\tregistered at " + where})
 		}
 	}
-	a.refuseLate("Use", where)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.checked.Load() {
+		panic(&RegistrationError{msg: "app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
+	}
 	if err := a.bindMiddleware(mw, where); err != nil {
 		panic(&RegistrationError{msg: "app: Use: " + err.Error() + "\n\tregistered at " + where})
 	}
@@ -1106,9 +1108,11 @@ func (a *App) UseEach(build func(r RouteInfo) (Middleware, error)) {
 	if err := applyOptions(&scratch, []RouteOption{opt}); err != nil {
 		panic(registrationFailure("app", err, where))
 	}
-	a.refuseLate("UseEach", where)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.checked.Load() {
+		panic(&RegistrationError{msg: "app: UseEach is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
+	}
 	a.provOpts = append(a.provOpts[:len(a.provOpts):len(a.provOpts)], opt)
 }
 

@@ -95,9 +95,9 @@ var referrerPolicies = []string{
 //     app terminated, or from a trusted proxy that says so (ADR 0025). A browser ignores it over
 //     plain HTTP, and sending it there would only tell a reader the app means HTTPS.
 //
-// It is app middleware for an API, or a group's for a set of pages with a policy of their own: a
-// header a handler sets is invisible to middleware (ADR 0022), so a route that sends its own CSP
-// next to this middleware gets both, and a browser enforces both.
+// It is app middleware for an API, or a group's for a set of pages with a policy of their own:
+// any security header the answer already carries (from a nearer SecurityHeaders or from the
+// handler's Header) is kept rather than duplicated.
 //
 // It allocates nothing: every value is built when the middleware is made. It panics when more
 // than one options value is given, the CSP has no frame-ancestors or a byte a header cannot carry,
@@ -185,34 +185,77 @@ func SecurityHeaders(opts ...SecurityHeadersOptions) bites.Middleware {
 			hsts += "; preload"
 		}
 	}
-	return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-		res := next.Call(ctx)
-		// A header the answer carries already is kept: the page's own policy (a documentation page
-		// sets its CSP) or a nearer SecurityHeaders wins, so two policies never meet on one answer,
-		// where a browser would apply both and a second Cross-Origin-Resource-Policy line would
-		// make the header unreadable.
-		pageCSP := carries(&res, "Content-Security-Policy")
-		addDefault(&res, "Content-Security-Policy", csp)
-		if frame != "" && !pageCSP {
-			addDefault(&res, "X-Frame-Options", frame)
-		}
-		addDefault(&res, "X-Content-Type-Options", "nosniff")
-		addDefault(&res, "Referrer-Policy", ref)
-		if pp != "" {
-			addDefault(&res, "Permissions-Policy", pp)
-		}
-		addDefault(&res, "Cross-Origin-Resource-Policy", corp)
-		if coop != "" {
-			addDefault(&res, "Cross-Origin-Opener-Policy", coop)
-		}
-		if coep != "" {
-			addDefault(&res, "Cross-Origin-Embedder-Policy", coep)
-		}
-		if hsts != "" && req.Scheme() == "https" {
-			addDefault(&res, "Strict-Transport-Security", hsts)
-		}
-		return res, nil
-	})
+	return &securityHeaders{
+		csp:   csp,
+		frame: frame,
+		ref:   ref,
+		pp:    pp,
+		corp:  corp,
+		coop:  coop,
+		coep:  coep,
+		hsts:  hsts,
+	}
+}
+
+type securityHeaders struct {
+	csp, frame, ref, pp, corp, coop, coep, hsts string
+}
+
+// Describe names SecurityHeaders for placement refusals.
+func (*securityHeaders) Describe() bites.MiddlewareInfo {
+	return bites.MiddlewareInfo{Name: "SecurityHeaders"}
+}
+
+func (s *securityHeaders) recordForFault(req bites.Request) {
+	addFaultHeader(req, "Content-Security-Policy", s.csp)
+	if s.frame != "" {
+		addFaultHeader(req, "X-Frame-Options", s.frame)
+	}
+	addFaultHeader(req, "X-Content-Type-Options", "nosniff")
+	addFaultHeader(req, "Referrer-Policy", s.ref)
+	if s.pp != "" {
+		addFaultHeader(req, "Permissions-Policy", s.pp)
+	}
+	addFaultHeader(req, "Cross-Origin-Resource-Policy", s.corp)
+	if s.coop != "" {
+		addFaultHeader(req, "Cross-Origin-Opener-Policy", s.coop)
+	}
+	if s.coep != "" {
+		addFaultHeader(req, "Cross-Origin-Embedder-Policy", s.coep)
+	}
+	if s.hsts != "" && req.Scheme() == "https" {
+		addFaultHeader(req, "Strict-Transport-Security", s.hsts)
+	}
+}
+
+func (s *securityHeaders) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+	s.recordForFault(req)
+	res := next.Call(ctx)
+	// A header the answer carries already is kept: the page's own policy (a documentation page
+	// sets its CSP) or a nearer SecurityHeaders wins, so two policies never meet on one answer,
+	// where a browser would apply both and a second Cross-Origin-Resource-Policy line would
+	// make the header unreadable.
+	pageCSP := carries(&res, "Content-Security-Policy")
+	addDefault(&res, "Content-Security-Policy", s.csp)
+	if s.frame != "" && !pageCSP {
+		addDefault(&res, "X-Frame-Options", s.frame)
+	}
+	addDefault(&res, "X-Content-Type-Options", "nosniff")
+	addDefault(&res, "Referrer-Policy", s.ref)
+	if s.pp != "" {
+		addDefault(&res, "Permissions-Policy", s.pp)
+	}
+	addDefault(&res, "Cross-Origin-Resource-Policy", s.corp)
+	if s.coop != "" {
+		addDefault(&res, "Cross-Origin-Opener-Policy", s.coop)
+	}
+	if s.coep != "" {
+		addDefault(&res, "Cross-Origin-Embedder-Policy", s.coep)
+	}
+	if s.hsts != "" && req.Scheme() == "https" {
+		addDefault(&res, "Strict-Transport-Security", s.hsts)
+	}
+	return res, nil
 }
 
 // addDefault adds the header unless the answer carries one called name already.

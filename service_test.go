@@ -1274,3 +1274,24 @@ func TestACheckThatExceedsComponentTimeoutReceivesDeadlineAndCancellation(t *tes
 		t.Fatalf("Check context cause = %v, want DeadlineExceeded", cause)
 	}
 }
+
+func TestShutdownCancelsAnInFlightCheckHookImmediately(t *testing.T) {
+	bc := blockingCheck{entered: make(chan struct{}), cancelled: make(chan error, 1)}
+	app := bites.New(bites.Options{
+		Logger:           slog.New(slog.DiscardHandler),
+		ComponentTimeout: 10 * time.Second,
+	})
+	app.Manage(bc)
+	ctx, cancel := context.WithCancel(context.Background())
+	_, ran := runOver(t, app, ctx)
+	svcWithin(t, "Check entered", func() { <-bc.entered })
+	cancel()
+	var cause error
+	svcWithin(t, "Check context cancelled by shutdown", func() { cause = <-bc.cancelled })
+	if !errors.Is(cause, bites.ErrServerClosed) {
+		t.Fatalf("Check context cause = %v, want ErrServerClosed", cause)
+	}
+	if err := runReturns(t, ran); err != nil {
+		t.Fatalf("Serve = %v, want nil on clean shutdown during Check", err)
+	}
+}

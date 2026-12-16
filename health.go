@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/engine"
 )
 
@@ -54,10 +55,11 @@ type health struct {
 	readiers []Readier   // the Components that say whether the app wants traffic, fixed by Check
 	draining atomic.Bool // the drain has started
 
-	mu        sync.Mutex
-	delayDone chan struct{} // closed when the delay is over, made by the first shutdown (mu)
-	delayOver bool          // delayDone is closed (mu)
-	closed    bool          // close was called (mu)
+	mu         sync.Mutex
+	delayDone  chan struct{} // closed when the delay is over, made by the first shutdown (mu)
+	delayTimer clock.Timer   // stopped when Close ends the delay early (mu)
+	delayOver  bool          // delayDone is closed (mu)
+	closed     bool          // close was called (mu)
 }
 
 // withHealth is the option of Options.Health.
@@ -203,7 +205,7 @@ func (a *App) waitDelay(ctx context.Context) {
 		if d == 0 || h.closed {
 			h.endDelayLocked()
 		} else {
-			a.clk.AfterFunc(d, h.endDelay)
+			h.delayTimer = a.clk.AfterFunc(d, h.endDelay)
 		}
 	}
 	done := h.delayDone
@@ -223,6 +225,10 @@ func (h *health) endDelay() {
 }
 
 func (h *health) endDelayLocked() {
+	if h.delayTimer != nil {
+		h.delayTimer.Stop()
+		h.delayTimer = nil
+	}
 	if h.delayDone != nil && !h.delayOver {
 		h.delayOver = true
 		close(h.delayDone)

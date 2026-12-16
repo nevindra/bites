@@ -321,3 +321,46 @@ func keyOf(b byte) bites.Key {
 }
 
 var signedAt = time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+
+func TestAllowPolicyWithBearerCredentialCarriesWWWAuthenticateOn401(t *testing.T) {
+	app := newQuietApp()
+	app.Require(bites.Allow(func(_ context.Context, tok bites.BearerCredential) error {
+		if tok == "ok" {
+			return nil
+		}
+		return bites.Unauthorized("bad token")
+	})).Get("/secret", polPlain)
+	srv := bitetest.New(t, app)
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/secret"})
+	if r.Status != 401 || !strings.Contains(r.Get("WWW-Authenticate"), "Bearer") {
+		t.Fatalf("missing bearer: status %d header %v body %s", r.Status, r.Header, r.Text())
+	}
+	r2 := srv.Do(bitetest.Request{Method: "GET", Target: "/secret", Header: map[string][]string{"Authorization": {"Bearer wrong"}}})
+	if r2.Status != 401 || !strings.Contains(r2.Get("WWW-Authenticate"), "invalid_token") {
+		t.Fatalf("wrong bearer: status %d header %v body %s", r2.Status, r2.Header, r2.Text())
+	}
+	r3 := srv.Do(bitetest.Request{Method: "GET", Target: "/secret", Header: map[string][]string{"Authorization": {"Bearer ok"}}})
+	if r3.Status != 200 {
+		t.Fatalf("good bearer: status %d body %s", r3.Status, r3.Text())
+	}
+}
+
+func TestSignedURLRefusesProviderQueryNamedExpiresOrSig(t *testing.T) {
+	sg := seal.NewSigner(keyOf(2))
+	app := newQuietApp(func(o *bites.Options) { o.Hosts = []string{"test"} })
+	type expVal struct{ V string }
+	app.Provide(func(_ context.Context, q struct {
+		Expires string `query:"expires"`
+	}) (expVal, error) {
+		return expVal{V: q.Expires}, nil
+	})
+	app.Require(seal.SignedURL(sg)).Get("/dl", func(_ context.Context, _ struct {
+		E expVal
+	}) (bites.Events[string], error) {
+		return bites.Events[string]{}, nil
+	})
+	err := app.Check()
+	if err == nil || !strings.Contains(err.Error(), "expires") {
+		t.Fatalf("expected SignedURL + Provider query conflict, got %v", err)
+	}
+}

@@ -295,6 +295,9 @@ func appendQuery(q url.Values, f *textField, t reflect.Type, ptr unsafe.Pointer)
 			q.Add(f.wire+"["+k+"]", val)
 		}
 	case f.csv:
+		if v.Len() == 0 && !f.required {
+			return nil
+		}
 		parts := make([]string, v.Len())
 		for i := range parts {
 			s, err := textOf(v.Index(i))

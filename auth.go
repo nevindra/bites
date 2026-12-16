@@ -404,10 +404,10 @@ func (e *StatusError) hasHeader(name string) bool {
 //
 // The three strings are made once for a realm and kept, so a request that reads its credential
 // well, which asks for them, allocates nothing.
-func (s *credSpec) challenge(a *App) (absentValue, invalid, bad string) {
+func (s *credSpec) challengeSetFor(a *App) *challengeSet {
 	realm := a.realm()
 	if c := s.cached.Load(); c != nil && c.realm == realm {
-		return c.absent, c.invalid, c.bad
+		return c
 	}
 	q := `realm="` + realm + `"`
 	c := &challengeSet{realm: realm}
@@ -424,6 +424,11 @@ func (s *credSpec) challenge(a *App) (absentValue, invalid, bad string) {
 	}
 	c.absentErr = absent(s.absentDetail(), c.absent)
 	s.cached.Store(c)
+	return c
+}
+
+func (s *credSpec) challenge(a *App) (absentValue, invalid, bad string) {
+	c := s.challengeSetFor(a)
 	return c.absent, c.invalid, c.bad
 }
 
@@ -448,8 +453,7 @@ func (s *credSpec) absentDetail() string {
 // absentError is the 401 that wraps ErrNoCredential for a request without the credential, with the
 // challenge of the app's realm. It is shared, so nothing may change it.
 func (s *credSpec) absentError(a *App) error {
-	s.challenge(a)
-	return s.cached.Load().absentErr
+	return s.challengeSetFor(a).absentErr
 }
 
 // invalidated gives a 401 a Provider returned for a credential that was not good the challenge of

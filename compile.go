@@ -348,17 +348,6 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 			return nil, refusalf("%s has more than %d %s fields", c.inName, maxSectionFields, secNames[s.kind])
 		}
 	}
-	if c.cfg.signer != nil {
-		for _, name := range []string{corehook.SignExpiresParam, corehook.SignSignatureParam} {
-			inQuery := false
-			if p.query != nil {
-				_, inQuery = p.query.byName[name]
-			}
-			if inQuery || slices.Contains(c.provQueryKeys, name) {
-				return nil, refusalf("%s: the route is behind SignedURL, whose URL carries a query parameter %q of its own, and a query field or a Provider also reads %q: rename that parameter, since the two would be one", c.inName, name, name)
-			}
-		}
-	}
 	if c.cfg.unknownQuery == queryReject || (c.cfg.unknownQuery == queryInherit && !c.a.acceptUnknownQuery) {
 		if p.query == nil {
 			// A route without a query field takes no query: an empty section makes the same check,
@@ -382,6 +371,17 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 		return nil, err
 	}
 	p.provs = steps
+	if c.cfg.signer != nil {
+		for _, name := range []string{corehook.SignExpiresParam, corehook.SignSignatureParam} {
+			inQuery := false
+			if p.query != nil {
+				_, inQuery = p.query.byName[name]
+			}
+			if inQuery || slices.Contains(c.provQueryKeys, name) {
+				return nil, refusalf("%s: the route is behind SignedURL, whose URL carries a query parameter %q of its own, and a query field or a Provider also reads %q: rename that parameter, since the two would be one", c.inName, name, name)
+			}
+		}
+	}
 	if p.query != nil && p.query.strict {
 		p.query.elsewhere = c.provQueryKeys
 		if c.cfg.signer != nil {

@@ -174,6 +174,9 @@ func (a *App) Manage(components ...Component) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.checked.Load() {
+		panic(&RegistrationError{msg: "app: Manage is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
+	}
 	for _, e := range entries {
 		if e.named {
 			for _, o := range a.life.services {
@@ -295,8 +298,17 @@ func (a *App) runnerService(e serviceEntry) Service {
 			}()
 			return nil
 		},
-		Stop: func(context.Context) error {
-			<-done
+		Stop: func(ctx context.Context) error {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				// If Run did not stop before the deadline, still close cl (which may unblock Run)
+				// rather than leaking this Stop goroutine forever.
+				if cl != nil {
+					return joinErrors(ctx.Err(), cl.Close())
+				}
+				return ctx.Err()
+			}
 			if cl != nil {
 				return cl.Close()
 			}
@@ -468,16 +480,18 @@ type lifecycle struct {
 	hand     bool           // bitetest.New starts the app: its tables may be made by hand (pgtest.Migrate), so used is not held to Manage; guarded by App.mu
 	timeout  time.Duration  // Options.ComponentTimeout; 0 is the default
 
-	mu        sync.Mutex
-	begun     bool
-	closed    bool // Shutdown or Close was called
-	stopTaken bool // the Stop phase has begun
-	live      []*liveService
-	startDone chan struct{} // closed when the start phase ends
-	startErr  error
-	current   string // the Component whose start is running now, "" outside the start phase; guarded by mu
+	mu          sync.Mutex
+	begun       bool
+	closed      bool // Shutdown or Close was called
+	stopTaken   bool // the Stop phase has begun
+	live        []*liveService
+	startCancel context.CancelCauseFunc // cancels Migrate/Check on Shutdown or Close
+	startDone   chan struct{}           // closed when the start phase ends
+	startErr    error
+	current     string // the Component whose start is running now, "" outside the start phase; guarded by mu
 
 	beforeOnce sync.Once
+	beforeErr  error
 	stopOnce   sync.Once
 	stopDone   chan struct{} // closed when the Stop phase has ended
 	stopErr    error
@@ -524,6 +538,19 @@ func (a *App) beginComponents() (err error) {
 		lc.beforeOnce.Do(func() {})
 		ctx, cancel := context.WithTimeout(context.Background(), lc.wait())
 		a.stopServices(ctx)
+		// If Migrate or Check failed before services entered lc.live, close any managed io.Closer
+		// components (such as DB pools) that never reached Start so they are not leaked.
+		lc.mu.Lock()
+		nLive := len(lc.live)
+		lc.mu.Unlock()
+		if nLive == 0 {
+			for i := len(lc.services) - 1; i >= 0; i-- {
+				e := lc.services[i]
+				if e.Start == nil && e.Stop != nil {
+					_ = a.invoke(e.Name, "Stop", e.Stop, ctx, false)
+				}
+			}
+		}
 		cancel()
 	}
 	lc.startErr = err
@@ -536,6 +563,9 @@ func (a *App) beginComponents() (err error) {
 func (a *App) runStarts() (err error, failed bool) {
 	lc := &a.life
 	if err := a.migrateAndCheck(); err != nil {
+		if errors.Is(err, ErrServerClosed) {
+			return ErrServerClosed, false
+		}
 		return err, true
 	}
 	for _, e := range lc.services {
@@ -592,27 +622,53 @@ func (a *App) startingNow() string {
 // check is cancelled instead of leaking a goroutine.
 func (a *App) migrateAndCheck() error {
 	lc := &a.life
-	base := context.WithValue(context.Background(), serviceAppKey{}, &a.info)
+	startCtx, startCancel := context.WithCancelCause(context.WithValue(context.Background(), serviceAppKey{}, &a.info))
+	lc.mu.Lock()
+	if lc.closed {
+		lc.mu.Unlock()
+		startCancel(ErrServerClosed)
+		return ErrServerClosed
+	}
+	lc.startCancel = startCancel
+	lc.mu.Unlock()
+	defer func() {
+		lc.mu.Lock()
+		lc.startCancel = nil
+		lc.mu.Unlock()
+		startCancel(nil)
+	}()
 	runs, _ := migrationRuns(lc.services) // Check refused what has no database
 	for _, r := range runs {
 		if len(r.sets) == 0 {
 			continue
 		}
+		if startCtx.Err() != nil {
+			return ErrServerClosed
+		}
 		a.setCurrent(r.name)
-		cctx, cancel := context.WithTimeout(base, lc.wait())
-		err := a.invoke(r.name, "Migrate", func(ctx context.Context) error { return r.m.Migrate(ctx, r.sets...) }, cctx, true)
+		cctx, cancel := context.WithTimeout(startCtx, lc.wait())
+		err := a.invoke(r.name, "Migrate", func(ctx context.Context) error { return r.m.Migrate(ctx, r.sets...) }, cctx, false)
 		cancel()
 		if err != nil {
+			if startCtx.Err() != nil {
+				return ErrServerClosed
+			}
 			return err
 		}
 	}
 	for _, e := range lc.services {
 		if e.checker != nil {
+			if startCtx.Err() != nil {
+				return ErrServerClosed
+			}
 			a.setCurrent(e.Name)
-			cctx, cancel := context.WithTimeout(base, lc.wait())
-			err := a.invoke(e.Name, "Check", e.checker.Check, cctx, true)
+			cctx, cancel := context.WithTimeout(startCtx, lc.wait())
+			err := a.invoke(e.Name, "Check", e.checker.Check, cctx, false)
 			cancel()
 			if err != nil {
+				if startCtx.Err() != nil {
+					return ErrServerClosed
+				}
 				return err
 			}
 		}
@@ -626,6 +682,9 @@ func (lc *lifecycle) markClosed() {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 	lc.closed = true
+	if lc.startCancel != nil {
+		lc.startCancel(ErrServerClosed)
+	}
 	if lc.begun {
 		select {
 		case <-lc.startDone:
@@ -658,10 +717,9 @@ func (a *App) beforeShutdown(ctx context.Context) error {
 	if len(lc.services) == 0 {
 		return nil
 	}
-	var errs []error
+	lc.markClosed()
+	lc.waitStart(ctx)
 	lc.beforeOnce.Do(func() {
-		lc.markClosed()
-		lc.waitStart(ctx)
 		lc.mu.Lock()
 		live := append([]*liveService(nil), lc.live...)
 		skip := lc.stopTaken
@@ -675,6 +733,7 @@ func (a *App) beforeShutdown(ctx context.Context) error {
 			bctx, cancel = context.WithTimeout(ctx, time.Until(dl)/2)
 			defer cancel()
 		}
+		var errs []error
 		for i := len(live) - 1; i >= 0; i-- {
 			ls := live[i]
 			lc.mu.Lock()
@@ -686,8 +745,9 @@ func (a *App) beforeShutdown(ctx context.Context) error {
 				}
 			}
 		}
+		lc.beforeErr = joinErrors(errs...)
 	})
-	return joinErrors(errs...)
+	return lc.beforeErr
 }
 
 // stopServices runs the Stop functions once, in reverse order, and ends the stop phase. Every

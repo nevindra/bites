@@ -42,6 +42,8 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			`invalid method "GE T" registered at refusal_route_test.go:%d: a method is a token`, true},
 		{"a pattern without a leading slash", func(a *bites.App) { here(); a.Public().Get("x", ok[Empty]) },
 			`invalid pattern "x" registered at refusal_route_test.go:%d: must start with '/'`, true},
+		{"a group route pattern without a leading slash", func(a *bites.App) { here(); a.Public().Group("/api").Get("users", ok[Empty]) },
+			`GET /apiusers: the pattern "users" does not start with '/': write "/users" (or "" for the group's own path)`, false},
 		{"two patterns that match the same requests", func(a *bites.App) {
 			hereFirst()
 			a.Public().Get("/dup", ok[Empty])

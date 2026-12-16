@@ -137,18 +137,23 @@ func (r *Router) Provide[T, D any](fn func(ctx context.Context, d D) (T, error))
 	}
 	def.replace = true
 	def.seq = a.nextSeq()
+	opt := provideOption(def, nil)
+	var scratch routeConfig
+	if err := applyOptions(&scratch, []RouteOption{opt}); err != nil {
+		panic(registrationFailure(r.label(), err, where))
+	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.checked.Load() {
+		panic(&RegistrationError{msg: r.label() + ": Provide is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
+	}
 	for _, d := range r.provs {
 		if d.t == def.t {
-			a.mu.Unlock()
 			panic(registrationFailure(r.label(), refusalf("%s: this scope already has a Provider of %s (at %s); a scope has one Provider for a type", def.verb(), typeLabel(def.t), d.where), where))
 		}
 	}
-	a.mu.Unlock()
-	r.addScoped("Provide", provideOption(def, nil), where)
-	a.mu.Lock()
+	r.opts = append(r.opts[:len(r.opts):len(r.opts)], opt)
 	r.provs = append(r.provs, def)
-	a.mu.Unlock()
 }
 
 // addScoped adds opt to the scope of the Router, checking it on its own first.
@@ -241,6 +246,9 @@ func (r *Router) record(p contract.Pending[*App, RouteOption]) {
 // wildcard of r's prefix. subtree is Handle's, which stdhttp.Handle mounts a subtree such as
 // "/debug/" with. The rest is checkPattern's.
 func (r *Router) checkRoutePattern(method, pattern, where string, subtree bool) {
+	if r.full != "" && pattern != "" && pattern[0] != '/' {
+		panic(registrationFailure(method+" "+r.full+pattern, refusalf("the pattern %q does not start with '/': write %q (or \"\" for the group's own path)", pattern, "/"+pattern), where))
+	}
 	full := r.full + pattern
 	if !subtree && strings.HasSuffix(pattern, "/") {
 		panic(registrationFailure(method+" "+full, refusalf("the pattern %q ends in a slash, which matches every path below it, not only this one: write %q for the path itself (under a group, \"\" is the group's own path), or %q for the path and everything under it", pattern, strings.TrimSuffix(pattern, "/")+"/{$}", strings.TrimSuffix(pattern, "/")+"/{rest...}"), where))
@@ -389,6 +397,9 @@ func (r *Router) Static(prefix string, s Static, opts ...RouteOption) {
 func (r *Router) OpenAPI(path string, info Info, opts ...RouteOption) {
 	where := callerWhere()
 	r.mustApp("OpenAPI", where)
+	if r.full != "" && path != "" && path[0] != '/' {
+		panic(registrationFailure("GET "+r.full+path, refusalf("the pattern %q does not start with '/': write %q", path, "/"+path), where))
+	}
 	r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindDocument, Method: "GET", Pattern: path, Where: where, Options: opts,
 		Compile: func(a *App, outer string, scoped []RouteOption) error {
 			return registerOpenAPI(a, outer+path, info, scoped, where)

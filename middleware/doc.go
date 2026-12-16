@@ -57,6 +57,60 @@ func carries(res *bites.Response, name string) bool {
 // declare is what a middleware of this package declares beyond bites.MiddlewareInfo.
 type declare = mwhook.Declaration
 
+// singleHeader returns the value of header name when it appears at most once, or ("", true) when
+// the request carries more than one line of that name. Allocates nothing.
+func singleHeader(req bites.Request, name string) (val string, dup bool) {
+	found := false
+	for k, v := range req.Headers() {
+		if strings.EqualFold(k, name) {
+			if found {
+				return "", true
+			}
+			val, found = v, true
+		}
+	}
+	return val, false
+}
+
+// hasCacheDirective reports whether the answer carries a Cache-Control directive token (such as
+// "public"), either added by middleware or written into the handler's head. Allocates nothing.
+func hasCacheDirective(res *bites.Response, token string) bool {
+	if v, ok := res.Header("Cache-Control"); ok && listHasToken(v, token) {
+		return true
+	}
+	head := headBlock(*res)
+	const key = "cache-control"
+	for len(head) > 0 {
+		i := bytes.IndexByte(head, '\n')
+		line := head
+		if i >= 0 {
+			line, head = head[:i], head[i+1:]
+		} else {
+			head = nil
+		}
+		if len(line) > len(key) && line[len(key)] == ':' && strings.EqualFold(string(line[:len(key)]), key) {
+			if listHasToken(string(line[len(key)+1:]), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func listHasToken(list, token string) bool {
+	for list != "" {
+		var item string
+		item, list, _ = strings.Cut(list, ",")
+		if eq := strings.IndexByte(item, '='); eq >= 0 {
+			item = item[:eq]
+		}
+		if strings.EqualFold(strings.TrimSpace(item), token) {
+			return true
+		}
+	}
+	return false
+}
+
 // cutScheme returns what follows the auth scheme in an Authorization value, matched without
 // regard to case and followed by at least one space (RFC 9110 11.4).
 func cutScheme(v, scheme string) (string, bool) {

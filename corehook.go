@@ -136,6 +136,9 @@ func init() {
 	corehook.ServeBuiltin = func(r *Router, b corehook.Builtin, opts []RouteOption) {
 		where := callerWhere()
 		r.mustApp(b.Call, where)
+		if r.full != "" && b.Path != "" && b.Path[0] != '/' {
+			panic(registrationFailure("GET "+r.full+b.Path, refusalf("the pattern %q does not start with '/': write %q", b.Path, "/"+b.Path), where))
+		}
 		r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindMetrics, Method: "GET", Pattern: b.Path, Where: where, Options: opts,
 			Compile: func(a *App, outer string, scoped []RouteOption) error {
 				return registerBuiltin(a, outer+b.Path, b, scoped, where)

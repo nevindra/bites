@@ -120,10 +120,13 @@ func (a *App) Guard(p Policy, more ...Policy) Guard {
 			panic(&RegistrationError{msg: fmt.Sprintf("Guard: policy %d is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey or bites.BearerToken\n\tregistered at %s", i+1, where)})
 		}
 	}
-	d := &guardDef{a: a, pols: all, where: p.where}
+	d := &guardDef{a: a, pols: all, where: where}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.checked.Load() {
+		panic(&RegistrationError{msg: "app: Guard is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
+	}
 	a.guards = append(a.guards, d)
-	a.mu.Unlock()
 	return Guard{d: d}
 }
 

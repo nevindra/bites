@@ -241,7 +241,11 @@ func (p *policyNode[D]) check(f *provFrame, st *provStep) error {
 	if err := f.fillDeps(st, dp); err != nil {
 		return err
 	}
-	return p.fn(f.ctx, *(*D)(dp))
+	err := p.fn(f.ctx, *(*D)(dp))
+	if err != nil && st.cred != nil {
+		err = st.cred.invalidated(f.a, err)
+	}
+	return err
 }
 
 func (p *policyNode[D]) run(f *provFrame, k int) { runPolicy(f, k, p, p.def.label) }

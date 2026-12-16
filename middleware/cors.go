@@ -199,13 +199,22 @@ func CORS(o CORSOptions) bites.Middleware {
 	c.allowHeaders = strings.Join(o.Headers, ", ")
 
 	for i, h := range o.ExposeHeaders {
+		if h == "*" {
+			if o.Credentials {
+				refuse("CORS", `ExposeHeaders[%d] is "*" with Credentials: a browser reads "*" literally when credentials are sent, so name the headers`, i)
+			}
+			if len(o.ExposeHeaders) > 1 {
+				refuse("CORS", `ExposeHeaders has "*" together with %d other headers: "*" already exposes every header, so list it alone`, len(o.ExposeHeaders)-1)
+			}
+			continue
+		}
 		if !corehook.IsToken(h) {
 			refuse("CORS", "ExposeHeaders[%d] %q is not an HTTP header name", i, h)
 		}
 	}
 	c.expose = strings.Join(o.ExposeHeaders, ", ")
 
-	if o.MaxAge < 0 || (o.MaxAge > 0 && o.MaxAge < time.Second) {
+	if o.MaxAge < 0 || o.MaxAge%time.Second != 0 {
 		refuse("CORS", "MaxAge is %v, which is not a whole number of seconds: give zero for the browser's default, or at least a second", o.MaxAge)
 	}
 	if o.MaxAge > 0 {
@@ -376,7 +385,22 @@ func (c *cors) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 	if !c.covers(req.Path()) {
 		return next.Call(ctx), nil
 	}
-	origin := req.Header("Origin")
+	origin, dupOrigin := singleHeader(req, "Origin")
+	if dupOrigin {
+		if !c.any {
+			addFaultHeader(req, "Vary", "Origin")
+		}
+		if req.Method() == "OPTIONS" && req.Header("Access-Control-Request-Method") != "" {
+			res := bites.NewResponse(204)
+			res.AddHeader("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+			return res, nil
+		}
+		res := next.Call(ctx)
+		if !c.any {
+			res.AddHeader("Vary", "Origin")
+		}
+		return res, nil
+	}
 	if origin == "" {
 		if !c.any {
 			addFaultHeader(req, "Vary", "Origin")
@@ -460,7 +484,7 @@ func (c *cors) preflight(req bites.Request, origin, method string) bites.Respons
 	if _, ok := c.methods[method]; !ok && !c.anyMethod {
 		return res
 	}
-	if !c.headersAllowed(req.Header("Access-Control-Request-Headers")) {
+	if !c.allHeadersAllowed(req) {
 		return res
 	}
 	c.allowOrigin(&res, origin)
@@ -474,6 +498,22 @@ func (c *cors) preflight(req bites.Request, origin, method string) bites.Respons
 		res.AddHeader("Access-Control-Max-Age", c.maxAge)
 	}
 	return res
+}
+
+// allHeadersAllowed checks every Access-Control-Request-Headers header line sent on the preflight
+// (RFC 9110 section 5.3 allows proxies to split header lists across multiple lines).
+func (c *cors) allHeadersAllowed(req bites.Request) bool {
+	if c.anyHeader {
+		return true
+	}
+	for name, val := range req.Headers() {
+		if strings.EqualFold(name, "Access-Control-Request-Headers") {
+			if !c.headersAllowed(val) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // headersAllowed reports whether every header in the comma-separated list a preflight asked for

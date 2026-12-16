@@ -573,3 +573,44 @@ func cutGet(t *testing.T, srv *bitetest.Client, target string) {
 		t.Fatal(err)
 	}
 }
+
+type nilCtxObserver struct {
+	got chan bites.Outcome
+}
+
+func (nilCtxObserver) Start(context.Context, bites.Request) context.Context { return nil }
+func (o *nilCtxObserver) End(_ context.Context, _ bites.Request, out bites.Outcome) {
+	o.got <- out
+}
+
+func TestATypedNilObserverIsRefusedAtNew(t *testing.T) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("expected typed-nil observer to panic at New")
+		}
+		if !strings.Contains(fmt.Sprint(r), "Observers[0] is nil") {
+			t.Fatalf("unexpected panic: %v", r)
+		}
+	}()
+	var typedNil *nilCtxObserver
+	_ = bites.New(bites.Options{Observers: []bites.Observer{typedNil}})
+}
+
+func TestAnObserverWhoseStartReturnsNilContextStillServesWithoutPanicking(t *testing.T) {
+	obs := &nilCtxObserver{got: make(chan bites.Outcome, 1)}
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler), Observers: []bites.Observer{obs}})
+	app.Public().Get("/ok", func(ctx context.Context, _ Empty) (Empty, error) {
+		if ctx == nil {
+			t.Error("handler received nil ctx")
+		}
+		return Empty{}, nil
+	})
+	srv := bitetest.New(t, app)
+	if r := srv.Do(req("GET", "/ok")); r.Status != 200 {
+		t.Fatalf("status %d", r.Status)
+	}
+	if out := <-obs.got; out.Status != 200 || out.Panicked {
+		t.Fatalf("outcome %+v", out)
+	}
+}

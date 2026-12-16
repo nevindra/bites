@@ -16,6 +16,7 @@ func TestAnOriginIsAHostAndAPortAndNothingAHostNeverCarries(t *testing.T) {
 		"https://foo:bar:80", "https://::1", "https://a:b]", "https://a]", "https://example.com:+80", "https://example.com:-1",
 		"https://example.com:0", "https://example.com:65536", "https://example.com:", "https://:80",
 		"https://[::1:8080", "https://[::1]x", "https://[::1]:", "https://[10.0.0.1]", "https://[fe80::1%25eth0]", "https://[]",
+		"https://.example.com", "https://a..b.com", "https://..", "https://example.com..",
 	} {
 		if badOrigin(s) == "" {
 			t.Errorf("%q is taken for a full origin", s)
