@@ -116,7 +116,7 @@ type conn struct {
 	rc syscall.RawConn
 
 	ex  Exchange
-	ws  *WS                        // set when the connection has become a WebSocket (ADR 0036); the connection then waits and reads as one
+	ws  atomic.Pointer[WS]         // set when the connection has become a WebSocket (ADR 0036); atomic for Shutdown/largest
 	cur atomic.Pointer[reqctx.Ctx] // the request in flight, for onHangup and Shutdown
 
 	// Disconnect-watch state, made on the first Arm so a connection whose handlers never look at
@@ -172,7 +172,7 @@ func (c *conn) serve() {
 			c.finish()
 			return
 		case waitMsgTimeout:
-			c.ws.messageTimedOut()
+			c.ws.Load().messageTimedOut()
 			continue
 		}
 		if c.px == pxDue {
@@ -182,7 +182,7 @@ func (c *conn) serve() {
 			}
 			continue // the first request is in the buffer already, or is awaited idle
 		}
-		if c.ws != nil {
+		if c.ws.Load() != nil {
 			if !c.wsInput() {
 				c.finish()
 				return
@@ -320,8 +320,8 @@ func (c *conn) raw() net.Conn {
 }
 
 func (c *conn) finish() {
-	if c.ws != nil {
-		c.ws.end()
+	if w := c.ws.Load(); w != nil {
+		w.end()
 	}
 	if c.sc != nil {
 		c.srv.putScratch(c.sc)
@@ -350,12 +350,16 @@ func (s *Server) putScratch(sc *scratch) {
 // cleanScratch readies a scratch for another request, kept by its connection (recycle) or back
 // in the pool.
 func (s *Server) cleanScratch(sc *scratch) {
-	// A buffer that grew large is not kept with the scratch, so one big request does not raise
-	// the footprint of every scratch: a large body goes back to its size class (bigbuf.go) and
-	// the scratch keeps its own buffer, the one Reserve set aside.
 	if cap(sc.buf) > wsHotBuf {
 		sc.buf = make([]byte, bufSize) // a head that grew past MaxHead's buffer is not kept
 	}
+	s.cleanResponse(sc)
+}
+
+// cleanResponse returns oversized response buffers and clears per-request fields without
+// touching sc.buf, so pipelined bytes in sc.buf are preserved while large response bodies are
+// still returned to bigbuf pools.
+func (s *Server) cleanResponse(sc *scratch) {
 	if cap(sc.resp.head) > maxPooled {
 		sc.resp.head = nil
 	}
@@ -564,7 +568,7 @@ func (c *conn) setWriteDeadline(t time.Time) {
 // moveAfter again before it parks again: what woke it is usually already there.
 func (c *conn) await() int {
 	s := c.srv
-	w := c.ws
+	w := c.ws.Load()
 	if c.hasPend {
 		if c.sc == nil {
 			c.sc = s.getScratch()
@@ -876,7 +880,7 @@ func (c *conn) handle() bool {
 		case req.Chunked, req.Expect100 && !ex.sent100:
 			keep = false // the rest of the body cannot be found, or was never invited
 		default:
-			rest := req.ContentLength - int64(min(c.r1-c.r0, int(req.ContentLength)))
+			rest := req.ContentLength - min(int64(c.r1-c.r0), req.ContentLength)
 			if rest > maxDrain {
 				keep = false
 			}
@@ -934,7 +938,7 @@ func (c *conn) ended(e Ended) (ok bool) {
 func (c *conn) skipBody(rest int64) bool {
 	sc := c.sc
 	cl := sc.req.ContentLength
-	c.r0 += min(c.r1-c.r0, int(cl))
+	c.r0 += int(min(int64(c.r1-c.r0), cl))
 	if rest > 0 && c.hasPend {
 		// The reader-goroutine fallback took the byte after the buffer, which is the body's.
 		c.hasPend = false
@@ -966,14 +970,18 @@ func (c *conn) recycle() {
 	c.ex.body = nil // would pin the request's slab while the connection idles
 	sc := c.sc
 	if len(sc.auxRest) > 0 && c.r0 == c.r1 {
+		if len(sc.auxRest) > len(sc.buf) {
+			sc.buf = make([]byte, len(sc.auxRest))
+		}
 		c.r0, c.r1 = 0, copy(sc.buf, sc.auxRest)
-		sc.auxRest = nil
+		c.srv.cleanResponse(sc)
 		return
 	}
 	sc.auxRest = nil
 	if c.r1 > c.r0 {
 		c.r1 = copy(sc.buf, sc.buf[c.r0:c.r1])
 		c.r0 = 0
+		c.srv.cleanResponse(sc)
 		return
 	}
 	// Kept for the next wait, which reads into it for hotWait (await).
@@ -1059,13 +1067,14 @@ var headMethod = []byte("HEAD")
 // the response before the client reads it, so a TCP connection half-closes and discards for a
 // moment first. An in-memory connection has no reset to fear.
 func (c *conn) lingerClose() {
+	until := c.srv.now().Add(lingerTime)
 	if t, ok := c.nc.(*tls.Conn); ok {
-		t.CloseWrite() // close_notify: a clean end for the client, before the socket's half-close
+		t.SetWriteDeadline(until) // bounded: a closed stream cleared the write deadline
+		t.CloseWrite()            // close_notify: a clean end for the client, before the socket's half-close
 	}
 	// A TCP socket, and a Unix stream socket (ADR 0068): both half-close, and a Unix socket closed
 	// with unread bytes resets its peer as TCP does. Each has its own loop so that the buffer stays
 	// on the stack: a read through an interface would move it to the heap.
-	until := c.srv.now().Add(lingerTime)
 	switch sk := c.raw().(type) {
 	case *net.TCPConn:
 		sk.CloseWrite()

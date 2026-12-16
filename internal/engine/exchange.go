@@ -125,6 +125,7 @@ func (ex *Exchange) begin(headLen int) {
 	}
 	ex.c.sc.resp.reset()
 	ex.c.sc.resp.lateName, ex.c.sc.resp.late, ex.c.sc.resp.lateSent = "", "", nil
+	ex.c.sc.resp.extraLate = ex.c.sc.resp.extraLate[:0]
 	ex.c.sc.resp.private, ex.c.sc.resp.varyCookie = false, false
 	ex.c.sc.resp.fault = ex.c.sc.resp.fault[:0]
 }
@@ -147,14 +148,29 @@ func (ex *Exchange) AddFaultHeader(name, value string) {
 
 // SetLateCookie asks for the Set-Cookie value to be added to this request's answer when its head
 // is completed, unless the answer's status is 400 or more or the answer already sets a cookie
-// called name (the handler's own change wins). A second call replaces the first. sent, when not
-// nil, is called once as the head is completed, on the request's goroutine and before the head is
-// written, with whether the cookie went into it: a session whose store changed for the cookie
-// keeps or undoes that change by it. It is not called when no head is completed (the connection
-// failed first).
+// called name (the handler's own change wins). A second call with the same name replaces the
+// first; a call with a different name is kept alongside it so multiple Providers with After
+// hooks (e.g. two sessions) do not clobber each other. sent, when not nil, is called once as the
+// head is completed, on the request's goroutine and before the head is written, with whether the
+// cookie went into it.
 func (ex *Exchange) SetLateCookie(name, value string, sent func(bool)) {
 	r := &ex.c.sc.resp
-	r.lateName, r.late, r.lateSent = name, value, sent
+	if r.lateName == "" || r.lateName == name {
+		r.lateName, r.late, r.lateSent = name, value, sent
+		return
+	}
+	for i := range r.extraLate {
+		if r.extraLate[i].name == name {
+			r.extraLate[i] = lateCookie{name: name, value: value, sent: sent}
+			return
+		}
+	}
+	r.extraLate = append(r.extraLate, lateCookie{name: name, value: value, sent: sent})
+}
+
+type lateCookie struct {
+	name, value string
+	sent        func(bool)
 }
 
 // MarkPrivate says this request's answer is personal: it was made for a credential the request
@@ -173,23 +189,37 @@ func (ex *Exchange) VaryCookie() { ex.c.sc.resp.varyCookie = true }
 // MarkPrivate marked, also gets Cache-Control: private, no-store when it has no Cache-Control, and
 // one that VaryCookie marked gets Vary: Cookie.
 func (r *Response) appendLate(head []byte) []byte {
-	ok := r.lateName != "" && r.status < 400 && !setsCookie(head, r.lateName)
-	if f := r.lateSent; f != nil {
-		r.lateSent = nil
-		f(ok)
+	anyCookie := false
+	applyOne := func(name, value string, sent func(bool)) {
+		ok := name != "" && r.status < 400 && !setsCookie(head, name)
+		if sent != nil {
+			sent(ok)
+		}
+		if ok {
+			anyCookie = true
+			head = append(head, "Set-Cookie: "...)
+			head = appendClean(head, value)
+			head = append(head, '\r', '\n')
+		}
 	}
-	if (ok || r.private) && r.status >= 200 && !hasHeader(head, "cache-control:") {
+	if r.lateName != "" || r.lateSent != nil {
+		name, value, sent := r.lateName, r.late, r.lateSent
+		r.lateName, r.late, r.lateSent = "", "", nil
+		applyOne(name, value, sent)
+	}
+	for i := range r.extraLate {
+		lc := r.extraLate[i]
+		r.extraLate[i] = lateCookie{}
+		applyOne(lc.name, lc.value, lc.sent)
+	}
+	r.extraLate = r.extraLate[:0]
+	if (anyCookie || r.private) && r.status >= 200 && !hasHeader(head, "cache-control:") {
 		head = append(head, "Cache-Control: private, no-store\r\n"...)
 	}
 	if r.varyCookie && r.status >= 200 && !variesOnCookie(head) {
 		head = append(head, "Vary: Cookie\r\n"...)
 	}
-	if !ok {
-		return head
-	}
-	head = append(head, "Set-Cookie: "...)
-	head = appendClean(head, r.late)
-	return append(head, '\r', '\n')
+	return head
 }
 
 // variesOnCookie reports whether head has a Vary line that lists Cookie or *.
@@ -448,7 +478,8 @@ func (ex *Exchange) readChunked(limit int64) ([]byte, error) {
 	sc := c.sc
 	var dec h1.ChunkedDecoder
 	dec.Reset(c.srv.o.Limits.MaxHead)
-	lim := int(min(limit, math.MaxInt32)) + 1
+	maxAlloc := int64(math.MaxInt) - 1
+	lim := int(min(limit, maxAlloc)) + 1
 	var body []byte
 	in := sc.buf[c.r0:c.r1]
 	fromAux := false
@@ -481,6 +512,9 @@ func (ex *Exchange) readChunked(limit int64) ([]byte, error) {
 		if done {
 			break
 		}
+		if consumed == 0 && outN == 0 && len(body) >= lim {
+			return nil, BodyTooLarge(limit)
+		}
 	}
 	if fromAux {
 		c.sc.auxRest = in
@@ -511,6 +545,7 @@ type Response struct {
 	// itself. Kept across Respond, which a later step calls, and cleared when a request begins.
 	lateName, late string
 	lateSent       func(bool) // told whether the late cookie went into the head; nil for none
+	extraLate      []lateCookie
 
 	// private is set by MarkPrivate: the answer is personal and gets Cache-Control: private,
 	// no-store when the handler set none. Cleared when a request begins.
@@ -622,7 +657,7 @@ func appendClean(b []byte, s string) []byte {
 	}
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
-		if ch == '\r' || ch == '\n' || ch == 0 {
+		if (ch < 0x20 && ch != '\t') || ch == 0x7f {
 			ch = ' '
 		}
 		b = append(b, ch)
@@ -630,20 +665,24 @@ func appendClean(b []byte, s string) []byte {
 	return b
 }
 
-// mayNeedClean reports whether s may hold a CR, an LF or a NUL: false is certain, true means a byte
-// below 0x0e is there (a tab is one), and appendClean then looks at each byte.
+// mayNeedClean reports whether s may hold a control character (< 0x20 or 0x7f): false is certain,
+// true means a byte below 0x20 (including tab) or 0x7f is present, and appendClean inspects each.
 func mayNeedClean(s string) bool {
-	const ones, high = 0x0101010101010101, 0x8080808080808080
+	const ones, high, del = 0x0101010101010101, 0x8080808080808080, 0x7f7f7f7f7f7f7f7f
 	i := 0
 	for ; i+8 <= len(s); i += 8 {
 		x := uint64(s[i]) | uint64(s[i+1])<<8 | uint64(s[i+2])<<16 | uint64(s[i+3])<<24 |
 			uint64(s[i+4])<<32 | uint64(s[i+5])<<40 | uint64(s[i+6])<<48 | uint64(s[i+7])<<56
-		if (x-ones*0x0e)&^x&high != 0 {
+		if (x-ones*0x20)&^x&high != 0 {
+			return true
+		}
+		z := x ^ del
+		if (z-ones)&^z&high != 0 {
 			return true
 		}
 	}
 	for ; i < len(s); i++ {
-		if s[i] < 0x0e {
+		if s[i] < 0x20 || s[i] == 0x7f {
 			return true
 		}
 	}

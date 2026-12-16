@@ -289,3 +289,41 @@ func TestAByteSliceRouteWithAnEightMiBMaxBodyGetsADerivedBodyTimeoutThatIsLogged
 		}
 	}
 }
+
+func TestABodyReaderWithNoContentLengthReturnsEOFWithoutPanicking(t *testing.T) {
+	app := bites.New()
+	app.Public().Post("/empty", func(_ context.Context, in struct{ Body bites.BodyReader }) (bites.Text, error) {
+		b, err := io.ReadAll(in.Body)
+		if err != nil {
+			return bites.Text{}, err
+		}
+		return bites.Text{Body: strconv.Itoa(len(b))}, nil
+	}, bites.MaxBody(1<<20))
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.10:1")
+	defer c.Close()
+	fmt.Fprint(c, "POST /empty HTTP/1.1\r\nHost: x\r\n\r\n")
+	if r := srv.ReadResponse(c, false); r.Status != 200 || r.Text() != "0" {
+		t.Fatalf("empty BodyReader without Content-Length: %d %q", r.Status, r.Text())
+	}
+}
+
+func TestChainedContentEncodingOverLimitIs400AndEmptyUnsupportedIs415(t *testing.T) {
+	app := bites.New()
+	app.Public().Post("/in", func(_ context.Context, in struct{ Body []byte }) (bites.Text, error) {
+		return bites.Text{Body: string(in.Body)}, nil
+	}, bites.Decompress())
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.11:1")
+	defer c.Close()
+	fmt.Fprint(c, "POST /in HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip, gzip, gzip, gzip, gzip\r\nContent-Length: 2\r\n\r\nhi")
+	if r := srv.ReadResponse(c, false); r.Status != 400 {
+		t.Fatalf("5 stacked encodings: %d %q, want 400", r.Status, r.Text())
+	}
+	c2 := srv.Conn("203.0.113.11:2")
+	defer c2.Close()
+	fmt.Fprint(c2, "POST /in HTTP/1.1\r\nHost: x\r\nContent-Encoding: bogus\r\nContent-Length: 0\r\n\r\n")
+	if r := srv.ReadResponse(c2, false); r.Status != 415 {
+		t.Fatalf("empty body with unsupported Content-Encoding: %d %q, want 415", r.Status, r.Text())
+	}
+}

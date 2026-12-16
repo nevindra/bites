@@ -83,7 +83,7 @@ func (c *conn) parkable() bool {
 	if s.o.NoPark || c.hasPend || c.sc != nil || c.r1 > c.r0 {
 		return false
 	}
-	if w := c.ws; w != nil && (w.msgDue != 0 || w.asm != nil) {
+	if w := c.ws.Load(); w != nil && (w.msgDue != 0 || w.asm != nil) {
 		return false // a message that did not arrive whole keeps its deadline on a goroutine (ADR 0046)
 	}
 	_, ok := socketOf(c.raw())
@@ -132,13 +132,13 @@ func (c *conn) park() bool {
 		ps.init()
 		c.ps = ps
 	}
-	if c.ws == nil {
+	if c.ws.Load() == nil {
 		s.setParked(c, true)
 	}
 	c.pk.Store(pkParking)
 	if err := p.arm(ps); err != nil {
 		c.pk.Store(pkOwned)
-		if c.ws == nil {
+		if c.ws.Load() == nil {
 			s.setParked(c, false)
 		}
 		return c.move() // the socket is closed (the moved read sees it and ends) or epoll refused it
@@ -156,7 +156,7 @@ func (c *conn) park() bool {
 	if timed {
 		s.timers().Remove(&ps.node)
 	}
-	if c.ws == nil {
+	if c.ws.Load() == nil {
 		s.setParked(c, false)
 	}
 	return false
@@ -193,7 +193,7 @@ func (c *conn) wake() {
 // resume is the goroutine a wake started. The idle timeout's node is taken off the wheel, then
 // the connection waits as one that has just been woken: what woke it is read at once.
 func (c *conn) resume() {
-	if c.ws == nil {
+	if c.ws.Load() == nil {
 		c.srv.setParked(c, false)
 	}
 	if !c.idleUntil.IsZero() {

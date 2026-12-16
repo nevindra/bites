@@ -120,7 +120,8 @@ func (ex *Exchange) OpenMultipart(o UploadOptions) (*Multipart, error) {
 	}
 	m := &Multipart{c: c, ex: ex, counter: o.InFlight, timeout: o.Timeout, opt: o}
 	m.win = windowPool.Get().(*[UploadWindow]byte)
-	m.src = uploadSource{m: m, chunked: req.Chunked, remain: req.ContentLength, remainStart: req.ContentLength, max: o.Max}
+	remain := max(req.ContentLength, 0)
+	m.src = uploadSource{m: m, chunked: req.Chunked, remain: remain, remainStart: remain, max: o.Max}
 	if err := m.p.Reset(o.Boundary, m.win[:], &m.src, o.MaxParts); err != nil {
 		m.shut()
 		return nil, err
@@ -148,7 +149,8 @@ func (ex *Exchange) OpenBody(o UploadOptions) (*Multipart, error) {
 		}
 	}
 	m := &Multipart{c: c, ex: ex, counter: o.InFlight, timeout: o.Timeout, opt: o, raw: true}
-	m.src = uploadSource{m: m, chunked: req.Chunked, remain: req.ContentLength, remainStart: req.ContentLength, max: o.Max}
+	remain := max(req.ContentLength, 0)
+	m.src = uploadSource{m: m, chunked: req.Chunked, remain: remain, remainStart: remain, max: o.Max}
 	c.sc.mp = m
 	return m, nil
 }
@@ -182,7 +184,7 @@ func (u *uploadSource) whole() bool {
 	if u.chunked {
 		return u.done
 	}
-	return u.remain == 0
+	return u.remain <= 0
 }
 
 // start sends 100 Continue when the client asked for it and arms the body's deadline. It runs
@@ -225,7 +227,7 @@ func (u *uploadSource) Fill(dst []byte) (int, error) {
 	if u.chunked {
 		return u.fillChunked(dst)
 	}
-	if u.remain == 0 {
+	if u.remain <= 0 {
 		return 0, io.EOF
 	}
 	c := m.c
@@ -372,7 +374,7 @@ func (m *Multipart) ReadPart(gen uint32, b []byte) (int, error) {
 func (m *Multipart) lockKick() {
 	m.closed.Store(true)
 	if !m.mu.TryLock() {
-		m.c.nc.SetReadDeadline(m.c.srv.now()) // perhaps not the connection's goroutine: finishUpload forgets the hot wait's deadline
+		m.c.nc.SetReadDeadline(time.Unix(1, 0)) // perhaps not the connection's goroutine: finishUpload forgets the hot wait's deadline
 		m.mu.Lock()
 	}
 }

@@ -12,7 +12,7 @@ func TestTheEightByteHeaderScanCleansWhatTheByteLoopCleans(t *testing.T) {
 	byteLoop := func(s string) string {
 		b := []byte(s)
 		for i, ch := range b {
-			if ch == '\r' || ch == '\n' || ch == 0 {
+			if (ch < 0x20 && ch != '\t') || ch == 0x7f {
 				b[i] = ' '
 			}
 		}
@@ -114,5 +114,49 @@ func TestADeadlineStillFiresOnTimeAfterTheWatchdogSleptThirteenDays(t *testing.T
 		}
 		c.c.Close()
 		r.clk.Advance(13 * 24 * time.Hour)
+	}
+}
+
+func TestMultipleLateCookiesWithDifferentNamesAreAllSent(t *testing.T) {
+	var sentA, sentB bool
+	r := newRig(t, func(ex *Exchange) {
+		ex.SetLateCookie("a", "a=1; Path=/", func(ok bool) { sentA = ok })
+		ex.SetLateCookie("b", "b=2; Path=/", func(ok bool) { sentB = ok })
+		ex.Respond(200)
+	}, nil)
+	c := r.dial()
+	c.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+	var cookies []string
+	for {
+		l, err := c.br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l == "\r\n" {
+			break
+		}
+		if strings.HasPrefix(l, "Set-Cookie:") {
+			cookies = append(cookies, strings.TrimSpace(l))
+		}
+	}
+	if !sentA || !sentB || len(cookies) != 2 {
+		t.Fatalf("sentA=%v sentB=%v cookies=%v", sentA, sentB, cookies)
+	}
+}
+
+func TestAcceptEncodingRespectsIdentityWeightAndIgnoresUnknownQPrefixParam(t *testing.T) {
+	r := newRig(t, func(ex *Exchange) {
+		resp := ex.Respond(200)
+		resp.Header("Content-Type", "text/plain")
+		*resp.Body() = append(*resp.Body(), strings.Repeat("hello world ", 200)...)
+	}, func(o *Options) { o.Compress = CompressConfig{Encoders: []Encoder{Gzip()}, MinSize: 1024} })
+	c := r.dial()
+	c.send("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip;q=0.1, identity;q=1.0\r\n\r\n")
+	if rp := c.read(); rp.headers["content-encoding"] != "" {
+		t.Fatalf("compressed despite higher identity q-value: %v", rp.headers)
+	}
+	c.send("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip; quality=high; q=0.8\r\n\r\n")
+	if rp := c.read(); rp.headers["content-encoding"] != "gzip" {
+		t.Fatalf("unknown q-prefixed param blocked gzip: %v", rp.headers)
 	}
 }

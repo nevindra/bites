@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"io"
+	"math"
 	"os"
 	"sync"
 	"unsafe"
@@ -104,13 +105,20 @@ func (r *fileReader) Seek(offset int64, whence int) (int64, error) {
 	if r.closed {
 		return 0, os.ErrClosed
 	}
+	r.u.mu.Lock()
+	closed := r.u.closed
+	size := r.u.size
+	r.u.mu.Unlock()
+	if closed {
+		return 0, ErrUploadClosed
+	}
 	var base int64
 	switch whence {
 	case io.SeekStart:
 	case io.SeekCurrent:
 		base = r.off
 	case io.SeekEnd:
-		base = r.u.size
+		base = size
 	default:
 		return 0, errors.New("bites: invalid whence in Seek")
 	}
@@ -280,7 +288,11 @@ func (m *Multipart) ReceiveFile(gen uint32, max int64, chk FileChecker) (*Upload
 	}
 	u := &UploadFile{}
 	sc := m.scratchWindow()
-	n, done, err := m.readInto(sc[:])
+	firstMax := int64(UploadWindow)
+	if max < math.MaxInt64 && max+1 < firstMax {
+		firstMax = max + 1
+	}
+	n, done, err := m.readInto(sc[:firstMax])
 	if err != nil {
 		return nil, err
 	}
@@ -306,11 +318,15 @@ func (m *Multipart) ReceiveFile(gen uint32, max int64, chk FileChecker) (*Upload
 	}
 	// More than a window: choose a buffer big enough to take what the body says is left, up to
 	// what the request may keep; when none can be had the file goes to disk.
+	limitPlusOne := int64(math.MaxInt64)
+	if max < math.MaxInt64 {
+		limitPlusOne = max + 1
+	}
 	want := int64(2 * n)
 	if b := m.bound(); b >= 0 {
 		want = int64(n) + b
 	}
-	want = min(want, m.opt.MemRequest-m.reqMem)
+	want = min(want, limitPlusOne, m.opt.MemRequest-m.reqMem)
 	if want <= int64(n) || !m.reserve(want) {
 		return m.spill(u, nil, sc[:n], false, max)
 	}
@@ -319,7 +335,7 @@ func (m *Multipart) ReceiveFile(gen uint32, max int64, chk FileChecker) (*Upload
 	for {
 		if len(buf) == cap(buf) {
 			// Full: grow by doubling while the request and the app have room, else spill.
-			grow := min(int64(cap(buf)), m.opt.MemRequest-m.reqMem)
+			grow := min(int64(cap(buf)), limitPlusOne-int64(cap(buf)), m.opt.MemRequest-m.reqMem)
 			if grow <= 0 || !m.reserve(grow) {
 				m.release(int64(cap(buf)))
 				return m.spill(u, buf, nil, false, max)
@@ -328,7 +344,8 @@ func (m *Multipart) ReceiveFile(gen uint32, max int64, chk FileChecker) (*Upload
 			copy(nb, buf)
 			buf = nb
 		}
-		k, done, err := m.readInto(buf[len(buf):cap(buf)])
+		readCap := min(int64(cap(buf)-len(buf)), limitPlusOne-int64(len(buf)))
+		k, done, err := m.readInto(buf[len(buf) : len(buf)+int(readCap)])
 		buf = buf[:len(buf)+k]
 		if err != nil {
 			m.release(int64(cap(buf)))

@@ -248,3 +248,25 @@ func TestOptionsWebSocketCompressionRefusesANegativeMinSize(t *testing.T) {
 		}()
 	}
 }
+
+func TestTruncatedDeflatePayloadClosesWith1007AndBadClientWindowBitsIsDeclined(t *testing.T) {
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/r", func(_ context.Context, _ struct{}, _ *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, nil
+		})
+	}, func(o *bites.Options) { o.WebSocketCompression = &bites.WebSocketCompression{MinSize: 64} })
+	// A truncated stored block (BFINAL=0, BTYPE=00, LEN=100, NLEN=~100, only 3 bytes of payload)
+	// must close with 1007 rather than being delivered as valid JSON.
+	w := memWS(t, srv, "/r", offerDeflate)
+	trunc := []byte{0x00, 100, 0, ^byte(100), 0xff, 'a', 'b', 'c'}
+	f := ws.AppendClientFrame(nil, true, ws.OpText, trunc, [4]byte{1, 2, 3, 4})
+	f[0] |= 0x40
+	w.c.Write(f)
+	w.expectClose(1007)
+
+	// client_max_window_bits=999 is outside 8..15 and must be declined.
+	w2 := memWS(t, srv, "/r", "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits=999")
+	if w2.hdr["sec-websocket-extensions"] != "" {
+		t.Fatalf("bad client_max_window_bits accepted: %q", w2.hdr["sec-websocket-extensions"])
+	}
+}

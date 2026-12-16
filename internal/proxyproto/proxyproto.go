@@ -220,8 +220,10 @@ func parseV2(b []byte) (Header, error) {
 		need = 216
 	}
 	if cmd == 1 {
-		if fam&0x0f == 2 {
-			return Header{}, ErrMalformed // a datagram source cannot be this stream's client
+		switch fam {
+		case 0x00, 0x11, 0x21, 0x31:
+		default:
+			return Header{}, ErrMalformed
 		}
 		if n-16 < need {
 			return Header{}, ErrMalformed

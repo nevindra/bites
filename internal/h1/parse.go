@@ -385,8 +385,8 @@ func parseRequestLine(line []byte, req *Request) *Error {
 func parseTarget(req *Request) *Error {
 	t := req.Target
 	if bytes.Equal(req.Method, connectMethod) {
-		// authority-form: host:port, nothing else.
-		if !validAuthority(t) {
+		// authority-form: host:port, with a non-empty non-zero port (RFC 9112 section 3.2.3).
+		if !validConnectAuthority(t) {
 			return errTarget
 		}
 		req.Host = t
@@ -493,6 +493,26 @@ func validAuthority(a []byte) bool {
 		}
 	}
 	return true
+}
+
+// validConnectAuthority checks authority-form for CONNECT: host:port with port in 1..65535.
+func validConnectAuthority(a []byte) bool {
+	if !validAuthority(a) {
+		return false
+	}
+	i := bytes.LastIndexByte(a, ':')
+	if i < 0 || (a[0] == '[' && bytes.IndexByte(a, ']') > i) {
+		return false
+	}
+	port := a[i+1:]
+	if len(port) == 0 {
+		return false
+	}
+	n := 0
+	for _, c := range port {
+		n = n*10 + int(c-'0')
+	}
+	return n >= 1 && n <= 65535
 }
 
 // IsToken reports whether s is an RFC 9110 token, which a field name must be.

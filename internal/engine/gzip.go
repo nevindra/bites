@@ -151,14 +151,17 @@ func incompressible(ct string) bool {
 
 func hasPrefixStr(s, p string) bool { return len(s) >= len(p) && s[:len(p)] == p }
 
-// lowerPrefix lowercases the media type up to its parameters.
+// lowerPrefix lowercases the media type before any parameter semicolon, trimming OWS.
 func lowerPrefix(ct string) string {
 	n := len(ct)
 	for i := 0; i < len(ct); i++ {
 		if ct[i] == ';' {
-			n = i + 1
+			n = i
 			break
 		}
+	}
+	for n > 0 && (ct[n-1] == ' ' || ct[n-1] == '\t') {
+		n--
 	}
 	for i := 0; i < n; i++ {
 		if c := ct[i]; c >= 'A' && c <= 'Z' {

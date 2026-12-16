@@ -16,6 +16,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/middleware"
 )
 
 func get(t *testing.T, s *bitetest.Client, target string) *bitetest.Response {
@@ -1004,5 +1005,24 @@ func TestADoneOfAStreamReturnedAsAnInterfaceRunsOnceWhenTheHandlerReturnsItWithA
 	s.WaitEnded()
 	if done.Load() != 1 {
 		t.Fatalf("Done called %d times, want 1", done.Load())
+	}
+}
+
+func TestAStreamErrorBeforeFirstByteKeepsMiddlewareFaultHeaders(t *testing.T) {
+	app := bites.New()
+	app.Use(middleware.RequestID())
+	app.Use(middleware.CORS(middleware.CORSOptions{Origins: []string{"https://app.example.com"}}))
+	app.Public().Get("/fail", func(context.Context, Empty) (bites.Stream, error) {
+		return bites.Stream{ContentType: "text/plain", Write: func(_ context.Context, _ *bites.StreamWriter) error {
+			return bites.NotFound("gone before first byte")
+		}}, nil
+	})
+	srv := bitetest.New(t, app)
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/fail", Header: bites.Header{"Origin": {"https://app.example.com"}}}).Expect(404)
+	if len(r.Header["x-request-id"]) == 0 || r.Header["x-request-id"][0] == "" {
+		t.Fatal("missing X-Request-ID on pre-first-byte stream error")
+	}
+	if got := strings.Join(r.Header["access-control-allow-origin"], ","); got != "https://app.example.com" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want https://app.example.com", got)
 	}
 }

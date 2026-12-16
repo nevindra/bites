@@ -42,30 +42,45 @@ func GzipDecoder() Decoder { return gzipDec{} }
 
 type gzipDec struct{}
 
-var gzipReaders sync.Pool // *gzip.Reader
+type gzReader struct {
+	zr *gzip.Reader
+	br bytes.Reader
+}
+
+var gzipReaders sync.Pool // *gzReader
 
 func (gzipDec) Coding() string { return "gzip" }
 
 func (gzipDec) Decode(dst, src []byte, max int64) ([]byte, error) {
-	r := bytes.NewReader(src)
-	zr, _ := gzipReaders.Get().(*gzip.Reader)
-	if zr == nil {
-		var err error
-		if zr, err = gzip.NewReader(r); err != nil {
+	g, _ := gzipReaders.Get().(*gzReader)
+	if g == nil {
+		g = &gzReader{}
+	}
+	g.br.Reset(src)
+	if g.zr == nil {
+		zr, err := gzip.NewReader(&g.br)
+		if err != nil {
+			g.br.Reset(nil)
 			return dst, err
 		}
-	} else if err := zr.Reset(r); err != nil {
+		g.zr = zr
+	} else if err := g.zr.Reset(&g.br); err != nil {
+		g.br.Reset(nil)
+		gzipReaders.Put(g)
 		return dst, err
 	}
-	defer gzipReaders.Put(zr)
+	defer func() {
+		g.br.Reset(nil) // never pin src in the pool
+		gzipReaders.Put(g)
+	}()
 	buf := bytes.NewBuffer(dst)
-	if max < int64(len(src))*4 {
-		buf.Grow(int(max))
-	} else {
-		buf.Grow(len(src) * 4)
+	const maxPreGrow = 64 << 10
+	grow := min(max, min(int64(len(src))*4, maxPreGrow))
+	if grow > 0 {
+		buf.Grow(int(grow))
 	}
 	// One byte more than max tells a body that is exactly max from one that is over it.
-	if _, err := buf.ReadFrom(io.LimitReader(zr, max+1)); err != nil {
+	if _, err := buf.ReadFrom(io.LimitReader(g.zr, max+1)); err != nil {
 		return dst, err
 	}
 	if int64(buf.Len()-len(dst)) > max {
@@ -155,19 +170,31 @@ func codings(head *h1.Request) (list []string, present bool) {
 	return list, present
 }
 
+// maxContentEncodings caps chained Content-Encoding layers to prevent decompression amplification.
+const maxContentEncodings = 4
+
 // decoded turns the body ReadBody returned into what the client meant, by the route's Decoders,
 // and reports false when it has answered. A body with no Content-Encoding, or identity, is
 // returned as it is.
 func decoded(ex *engine.Exchange, body []byte, cfg *routeConfig) ([]byte, bool) {
 	list, _ := codings(ex.Head())
-	if len(list) == 0 || len(body) == 0 {
+	if len(list) == 0 {
 		return body, true
+	}
+	if len(list) > maxContentEncodings {
+		problem(ex, 400, fmt.Sprintf("Content-Encoding lists %d codings, more than the %d this server decodes", len(list), maxContentEncodings))
+		return nil, false
 	}
 	// The codings are listed in the order they were applied, so they are undone last first.
 	for i := len(list) - 1; i >= 0; i-- {
+		name := list[i]
+		lookup := name
+		if lookup == "x-gzip" {
+			lookup = "gzip"
+		}
 		var d Decoder
 		for _, c := range cfg.decoders {
-			if c.Coding() == list[i] {
+			if c.Coding() == lookup {
 				d = c
 				break
 			}
@@ -178,19 +205,22 @@ func decoded(ex *engine.Exchange, body []byte, cfg *routeConfig) ([]byte, bool) 
 				offered[j] = c.Coding()
 			}
 			if len(offered) == 0 {
-				problem(ex, 415, "this route does not decode a body sent with Content-Encoding: "+list[i]+"; send it uncompressed")
+				problem(ex, 415, "this route does not decode a body sent with Content-Encoding: "+name+"; send it uncompressed")
 			} else {
-				problem(ex, 415, "this route does not decode Content-Encoding: "+list[i]+"; it accepts "+strings.Join(offered, ", ")+", or an uncompressed body").Header("Accept-Encoding", strings.Join(offered, ", "))
+				problem(ex, 415, "this route does not decode Content-Encoding: "+name+"; it accepts "+strings.Join(offered, ", ")+", or an uncompressed body").Header("Accept-Encoding", strings.Join(offered, ", "))
 			}
 			return nil, false
+		}
+		if len(body) == 0 {
+			continue
 		}
 		out, err := runDecoder(d, body, cfg.maxBody)
 		switch {
 		case errors.Is(err, ErrDecodedTooLarge):
-			problem(ex, 413, fmt.Sprintf("the body is over the %d bytes this route reads once decoded from %s", cfg.maxBody, list[i]))
+			problem(ex, 413, fmt.Sprintf("the body is over the %d bytes this route reads once decoded from %s", cfg.maxBody, name))
 			return nil, false
 		case err != nil:
-			problem(ex, 400, "the body is not valid "+list[i])
+			problem(ex, 400, "the body is not valid "+name)
 			return nil, false
 		}
 		body = out

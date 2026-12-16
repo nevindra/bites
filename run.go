@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
+	"sync"
 	"sync/atomic"
 
 	"github.com/nevindra/bites/internal/engine"
@@ -99,7 +101,13 @@ func (a *App) serveCtx(ctx context.Context, ln net.Listener, cfg *tls.Config, px
 		defer close(started)
 		if err := a.beginComponents(); err != nil && err != ErrServerClosed {
 			failed.Store(&err)
+			a.stopMu.Lock()
+			if a.stopErr == nil {
+				a.stopErr = err
+			}
+			a.stopMu.Unlock()
 			srv.Close()
+			a.markStopped()
 		}
 	}()
 	err := srv.ServeWith(ln, cfg, px)
@@ -114,6 +122,8 @@ func (a *App) serveCtx(ctx context.Context, ln net.Listener, cfg *tls.Config, px
 	}
 	// The listener failed while the app served: the app is stopped, its other listeners drained.
 	a.stopNow(err)
+	<-started
+	<-a.stopped
 	return err
 }
 
@@ -311,6 +321,37 @@ func ListenUnix(path string, perm fs.FileMode) (net.Listener, error) {
 	if err := removeStaleSocket(path); err != nil {
 		return nil, err
 	}
+	// Bind inside a private 0700 temp directory, set perm, then atomically hard-link into place so
+	// no local user can connect before Chmod takes effect and an existing non-socket file at path
+	// is never overwritten (important with TrustedProxies.UnixSockets).
+	dir := filepath.Dir(path)
+	if len(dir)+16 < 104 {
+		if tmpDir, err := os.MkdirTemp(dir, ".bs*"); err == nil {
+			tmpPath := filepath.Join(tmpDir, "s")
+			if ul, err := net.Listen("unix", tmpPath); err == nil {
+				if err := os.Chmod(tmpPath, perm); err != nil {
+					ul.Close()
+					os.RemoveAll(tmpDir)
+					return nil, err
+				}
+				if u, ok := ul.(*net.UnixListener); ok {
+					u.SetUnlinkOnClose(false)
+				}
+				linkErr := os.Link(tmpPath, path)
+				os.Remove(tmpPath)
+				os.Remove(tmpDir)
+				if linkErr == nil {
+					return &unixListener{Listener: ul, addr: &net.UnixAddr{Name: path, Net: "unix"}}, nil
+				}
+				ul.Close()
+				if errors.Is(linkErr, os.ErrExist) {
+					return nil, linkErr
+				}
+			} else {
+				os.RemoveAll(tmpDir)
+			}
+		}
+	}
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, err
@@ -320,4 +361,20 @@ func ListenUnix(path string, perm fs.FileMode) (net.Listener, error) {
 		return nil, err
 	}
 	return ln, nil
+}
+
+// unixListener wraps a UnixListener renamed from a private directory, reporting its final path
+// and unlinking that path once on Close.
+type unixListener struct {
+	net.Listener
+	addr *net.UnixAddr
+	once sync.Once
+}
+
+func (u *unixListener) Addr() net.Addr { return u.addr }
+
+func (u *unixListener) Close() error {
+	err := u.Listener.Close()
+	u.once.Do(func() { os.Remove(u.addr.Name) })
+	return err
 }

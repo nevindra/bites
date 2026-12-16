@@ -27,9 +27,13 @@ type WSDeflate struct {
 
 const wsDeflateResponse = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
 
-// deflateTail is what a sync-flushed deflate stream ends with, which RFC 7692 section 7.2.1 has the
-// sender remove and section 7.2.2 has the receiver append.
-var deflateTail = []byte{0x00, 0x00, 0xff, 0xff}
+// deflateTailFinal is the sync-flush tail RFC 7692 section 7.2.2 appends, followed by an empty
+// final stored DEFLATE block (BFINAL=1, BTYPE=00, LEN=0, NLEN=0xffff). A valid sync-flushed
+// message ends at a byte boundary right after the 4-byte tail, so flate.Reader reads the final
+// block and returns clean io.EOF; a truncated or mid-block corrupted message fails with
+// io.ErrUnexpectedEOF or flate.CorruptInputError instead of being silently accepted.
+var deflateTailFinal = []byte{0x00, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff}
+var emptyDeflateReader = bytes.NewReader(nil)
 
 // negotiateDeflate reports whether the request's Sec-WebSocket-Extensions holds an offer of
 // permessage-deflate this server can accept. It reads every offer in order and takes the first
@@ -65,13 +69,19 @@ func acceptableOffer(offer []byte) bool {
 			return false
 		}
 		seen[n] = true
-		val = bytes.Trim(bytes.TrimSpace(val), `"`)
+		val = bytes.TrimSpace(val)
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			val = val[1 : len(val)-1]
+		}
 		switch n {
 		case "client_no_context_takeover", "server_no_context_takeover":
 			if hasVal {
 				return false
 			}
 		case "client_max_window_bits":
+			if hasVal && !validWindowBits(val) {
+				return false
+			}
 		case "server_max_window_bits":
 			if !hasVal || string(val) != "15" {
 				return false
@@ -81,6 +91,15 @@ func acceptableOffer(offer []byte) bool {
 		}
 	}
 	return true
+}
+
+// validWindowBits reports whether v is a decimal integer in 8..15 (RFC 7692 section 7.1.2).
+func validWindowBits(v []byte) bool {
+	switch string(v) {
+	case "8", "9", "10", "11", "12", "13", "14", "15":
+		return true
+	}
+	return false
 }
 
 func equalFoldASCII(b []byte, s string) bool {
@@ -138,7 +157,15 @@ func deflateFrame(frame []byte, min int) ([]byte, bool) {
 		w, _ := flate.NewWriter(io.Discard, flate.BestSpeed) // the level is a constant it accepts
 		fw = &flateWriter{w: w}
 	}
-	defer flateWriters.Put(fw)
+	defer func() {
+		fw.w.Reset(io.Discard)
+		if fw.out.Cap() > maxPooled {
+			fw.out = bytes.Buffer{}
+		} else {
+			fw.out.Reset()
+		}
+		flateWriters.Put(fw)
+	}()
 	fw.out.Reset()
 	fw.w.Reset(&fw.out)
 	fw.w.Write(payload)
@@ -146,10 +173,10 @@ func deflateFrame(frame []byte, min int) ([]byte, bool) {
 		return nil, false
 	}
 	c := fw.out.Bytes()
-	if !bytes.HasSuffix(c, deflateTail) {
+	if !bytes.HasSuffix(c, deflateTailFinal[:4]) {
 		return nil, false
 	}
-	c = c[:len(c)-len(deflateTail)]
+	c = c[:len(c)-4]
 	if len(c) >= len(payload) {
 		return nil, false
 	}
@@ -167,21 +194,26 @@ var errInflateTooBig = errors.New("ws: the inflated message is over the limit")
 // bytes of it. errInflateTooBig says it would be more, and any other error that data is not
 // valid deflate.
 func inflate(data []byte, max int) ([]byte, error) {
-	src := io.MultiReader(bytes.NewReader(data), bytes.NewReader(deflateTail))
+	src := io.MultiReader(bytes.NewReader(data), bytes.NewReader(deflateTailFinal))
 	var fr io.ReadCloser
 	if v := flateReaders.Get(); v != nil {
 		fr = v.(io.ReadCloser)
 		if err := fr.(flate.Resetter).Reset(src, nil); err != nil {
+			_ = fr.(flate.Resetter).Reset(emptyDeflateReader, nil)
+			flateReaders.Put(fr)
 			return nil, err
 		}
 	} else {
 		fr = flate.NewReader(src)
 	}
-	defer flateReaders.Put(fr)
+	defer func() {
+		_ = fr.(flate.Resetter).Reset(emptyDeflateReader, nil)
+		flateReaders.Put(fr)
+	}()
 	// One byte more than max tells a message of exactly max from one over it.
 	var buf bytes.Buffer
 	buf.Grow(min(max, len(data)*4+64))
-	if _, err := buf.ReadFrom(io.LimitReader(fr, int64(max)+1)); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if _, err := buf.ReadFrom(io.LimitReader(fr, int64(max)+1)); err != nil {
 		return nil, err
 	}
 	if buf.Len() > max {

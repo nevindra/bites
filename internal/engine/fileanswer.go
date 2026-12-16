@@ -15,7 +15,7 @@ func appendCleanBytes(b, v []byte) []byte {
 	start := len(b)
 	b = append(b, v...)
 	for i := start; i < len(b); i++ {
-		if c := b[i]; c == '\r' || c == '\n' || c == 0 {
+		if c := b[i]; (c < 0x20 && c != '\t') || c == 0x7f {
 			b[i] = ' '
 		}
 	}

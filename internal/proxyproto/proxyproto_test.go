@@ -138,6 +138,10 @@ func TestAMalformedHeaderIsRefusedAndNeverGuessedAt(t *testing.T) {
 		{"v2 TCP4 with a short address block", v2(1, 0x11, make([]byte, 11), nil)},
 		{"v2 TCP6 with a short address block", v2(1, 0x21, make([]byte, 35), nil)},
 		{"v2 Unix with a short address block", v2(1, 0x31, make([]byte, 100), nil)},
+		{"v2 invalid family/transport 0x01", v2(1, 0x01, nil, nil)},
+		{"v2 invalid family/transport 0x10", v2(1, 0x10, nil, nil)},
+		{"v2 invalid family/transport 0x20", v2(1, 0x20, nil, nil)},
+		{"v2 invalid family/transport 0x30", v2(1, 0x30, nil, nil)},
 		{"v2 longer than MaxHeader", v2(0, 0x00, nil, make([]byte, MaxHeader))},
 	} {
 		if _, err := Parse(tc.in); err != ErrMalformed {

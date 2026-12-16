@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -465,8 +466,9 @@ func (c *conn) upgraded(w *WS) bool {
 	// has read it can start a Shutdown, which must count this socket. Until active is set nothing
 	// is written for it: a Send, a ping or the Close of a Shutdown is queued, and the flusher
 	// starts once the 101 is out.
-	c.ws = w
+	c.ws.Store(w)
 	c.state.Store(stWS)
+	c.logDropped()
 	head := append(r.head, '\r', '\n')
 	c.setWriteDeadline(s.now().Add(s.o.WriteTimeout))
 	_, err := c.nc.Write(head)
@@ -474,7 +476,7 @@ func (c *conn) upgraded(w *WS) bool {
 	r.head = head[:0]
 	if err != nil {
 		c.state.Store(stActive)
-		c.ws = nil
+		c.ws.Store(nil)
 		w.Abort() // done is set under mu, so nothing arms the node after the Remove below
 		s.wsWheel().Remove(&w.node)
 		return false
@@ -573,6 +575,7 @@ func (s *Server) goAwayWindow(ctx context.Context, n int) (win, asked time.Durat
 	win = min(time.Duration(n)*s.o.WS.GoAwayPer, s.o.WS.GoAwaySpread)
 	asked = win
 	if dl, ok := ctx.Deadline(); ok {
+		// Go's context.WithTimeout/WithDeadline always sets deadlines on the wall clock.
 		win = min(win, time.Until(dl)/2)
 	}
 	return max(win, 0), asked
@@ -589,7 +592,7 @@ func (s *Server) goAwayDelay(win time.Duration) time.Duration {
 // wsInput feeds the bytes in the scratch to the Reader and acts on what it finds. It reports
 // false when the connection is over. The scratch is returned when everything has been consumed.
 func (c *conn) wsInput() bool {
-	w := c.ws
+	w := c.ws.Load()
 	s := c.srv
 	sc := c.sc
 	if c.r1-c.r0 == 1 {
@@ -1134,8 +1137,10 @@ func (s *Server) largest(self budgeted, own int64) budgeted {
 		sh.mu.Lock()
 		for _, head := range [2]*conn{sh.parked, sh.active} {
 			for c := head; c != nil; c = c.next {
-				if c.state.Load() == stWS && c.ws != nil {
-					look(c.ws)
+				if c.state.Load() == stWS {
+					if w := c.ws.Load(); w != nil {
+						look(w)
+					}
 				}
 			}
 		}
@@ -1206,8 +1211,15 @@ func (w *WS) flush() {
 			case after:
 				c.closeFromOutside(c.nc) // the client's Close is answered: the connection is done
 			case sent:
-				if tc, ok := c.raw().(*net.TCPConn); ok {
-					tc.CloseWrite() // the client sees the end of our frames and closes
+				if t, ok := c.nc.(*tls.Conn); ok {
+					t.SetWriteDeadline(s.now().Add(lingerTime))
+					t.CloseWrite() // close_notify before TCP FIN so TLS clients do not see truncation
+				}
+				switch sk := c.raw().(type) {
+				case *net.TCPConn:
+					sk.CloseWrite() // the client sees the end of our frames and closes
+				case *net.UnixConn:
+					sk.CloseWrite()
 				}
 			}
 			return
@@ -1291,10 +1303,13 @@ func (c *WSContext) Deadline() (time.Time, bool) { return time.Time{}, false }
 func (c *WSContext) Value(any) any               { return nil }
 
 func (c *WSContext) Err() error {
-	if c.gone.Load() {
-		return context.Canceled
+	if !c.gone.Load() {
+		return nil
 	}
-	return nil
+	// Synchronize with Cancel so Done() is guaranteed closed whenever Err() returns non-nil.
+	c.mu.Lock()
+	c.mu.Unlock()
+	return context.Canceled
 }
 
 // Done returns the channel closed when the socket starts to close; it is made on first use.

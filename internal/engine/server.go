@@ -87,7 +87,7 @@ const (
 	drainTimeout = time.Second
 	lingerTime   = 500 * time.Millisecond
 	moveAfter    = 100 * time.Millisecond // idle this long, a connection waits on a fresh goroutine (ADR 0005)
-	maxPooled    = 64 << 10               // buffers larger than this are not returned to the pool
+	maxPooled    = (64 << 10) + 64        // buffers larger than this (64 KiB + chunk framing slack) are not returned to the pool
 	wsHotBuf     = 64 << 10               // the most a hot WebSocket's read buffer grows to (await)
 )
 
@@ -507,7 +507,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 						c.closeFromOutside(c.nc) // a parked connection is woken to end
 					}
 				case stWS:
-					sockets = append(sockets, c.ws)
+					if w := c.ws.Load(); w != nil {
+						sockets = append(sockets, w)
+					}
 				case stLive:
 					if x := c.cur.Load(); x != nil {
 						x.Cancel(ErrServerClosed)

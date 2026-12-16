@@ -134,6 +134,7 @@ func pick(hs []h1.Header, cs []coder) int {
 		ws[i] = -1
 	}
 	star := -1
+	identityW := -1
 	foundHeader := false
 	for _, h := range hs {
 		if !foldEq(h.Name, "accept-encoding") {
@@ -163,6 +164,12 @@ func pick(hs []h1.Header, cs []coder) int {
 				}
 				continue
 			}
+			if foldEq(name, "identity") {
+				if q == 0 || identityW == -1 {
+					identityW = q
+				}
+				continue
+			}
 			for i := range cs {
 				if foldEq(name, cs[i].coding) || cs[i].coding == "gzip" && foldEq(name, "x-gzip") {
 					if q == 0 || ws[i] == -1 { // listed twice with different weights: a refusal wins
@@ -184,6 +191,9 @@ func pick(hs []h1.Header, cs []coder) int {
 			best, bestW = i, w
 		}
 	}
+	if identityW > bestW {
+		return -1
+	}
 	return best
 }
 
@@ -199,14 +209,15 @@ func qValue(params []byte) int {
 			p, params = params, nil
 		}
 		p = bytes.TrimSpace(p)
-		if len(p) < 2 || (p[0] != 'q' && p[0] != 'Q') {
+		name, val, ok := bytes.Cut(p, []byte("="))
+		if !ok {
 			continue
 		}
-		p = bytes.TrimSpace(p[1:])
-		if len(p) == 0 || p[0] != '=' {
-			return 0
+		name = bytes.TrimSpace(name)
+		if len(name) != 1 || (name[0] != 'q' && name[0] != 'Q') {
+			continue
 		}
-		w := bytes.TrimSpace(p[1:])
+		w := bytes.TrimSpace(val)
 		if len(w) == 0 || len(w) > 5 || (w[0] != '0' && w[0] != '1') {
 			return 0
 		}

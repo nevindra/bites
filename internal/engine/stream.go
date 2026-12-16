@@ -445,6 +445,10 @@ func (c *conn) runStream(f *fault) (outcome int, panicked bool) {
 	case err != nil && !started:
 		w.close(false)
 		run.Fail(ex, err)
+		// run.Fail called ex.Respond, wiping headers added by middleware before the stream ran;
+		// restore the fault headers (RequestID, CORS, SecurityHeaders) so pre-first-byte stream
+		// errors keep them.
+		r.head = append(r.head, r.fault...)
 		return streamFallback, false
 	case err != nil:
 		if ex.ctx.Cause() != reqctx.ErrClientGone && !errors.Is(err, context.Canceled) {
