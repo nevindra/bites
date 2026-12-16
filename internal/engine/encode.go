@@ -120,23 +120,26 @@ func (c *conn) encode(cd *coder, dst, src []byte) (out []byte, ok bool) {
 // coding listed twice with different weights is refused if either is 0, and weighs its first
 // weight otherwise; several Accept-Encoding lines are one list. "x-gzip" is gzip.
 func pick(hs []h1.Header, cs []coder) int {
-	best, bestW := -1, 0
-	for i := range cs {
-		if w := weight(hs, cs[i].coding); w > bestW {
-			best, bestW = i, w
-		}
+	if len(cs) == 0 {
+		return -1
 	}
-	return best
-}
-
-// weight is the weight Accept-Encoding gives coding, in thousandths (0 to 1000), with "*"
-// standing for a coding it does not list; 0 when neither is listed or a weight does not parse.
-func weight(hs []h1.Header, coding string) int {
-	w, star := -1, -1 // -1: not listed
+	var stack [8]int
+	var ws []int
+	if len(cs) <= len(stack) {
+		ws = stack[:len(cs)]
+	} else {
+		ws = make([]int, len(cs))
+	}
+	for i := range ws {
+		ws[i] = -1
+	}
+	star := -1
+	foundHeader := false
 	for _, h := range hs {
-		if !bytes.EqualFold(h.Name, []byte("accept-encoding")) {
+		if !foldEq(h.Name, "accept-encoding") {
 			continue
 		}
+		foundHeader = true
 		v := h.Value
 		for len(v) > 0 {
 			var item []byte
@@ -154,22 +157,34 @@ func weight(hs []h1.Header, coding string) int {
 			if params != nil {
 				q = qValue(params)
 			}
-			switch {
-			case foldEq(name, coding) || coding == "gzip" && foldEq(name, "x-gzip"):
-				if q == 0 || w == -1 { // listed twice with different weights: a refusal wins
-					w = q
-				}
-			case len(name) == 1 && name[0] == '*':
+			if len(name) == 1 && name[0] == '*' {
 				if q == 0 || star == -1 {
 					star = q
+				}
+				continue
+			}
+			for i := range cs {
+				if foldEq(name, cs[i].coding) || cs[i].coding == "gzip" && foldEq(name, "x-gzip") {
+					if q == 0 || ws[i] == -1 { // listed twice with different weights: a refusal wins
+						ws[i] = q
+					}
 				}
 			}
 		}
 	}
-	if w >= 0 {
-		return w
+	if !foundHeader {
+		return -1
 	}
-	return max(star, 0)
+	best, bestW := -1, 0
+	for i, w := range ws {
+		if w < 0 {
+			w = max(star, 0)
+		}
+		if w > bestW {
+			best, bestW = i, w
+		}
+	}
+	return best
 }
 
 // qValue is the weight in thousandths from the parameters after the semicolon (q=0.5; other=x):

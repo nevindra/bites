@@ -16,7 +16,7 @@ func lines(v ...string) []h1.Header {
 }
 
 // acceptsGzip is what the gzip-only engine of ADR 0031 decided: gzip has a weight above 0.
-func acceptsGzip(hs []h1.Header) bool { return weight(hs, "gzip") > 0 }
+func acceptsGzip(hs []h1.Header) bool { return pick(hs, []coder{{coding: "gzip"}}) == 0 }
 
 func TestAcceptEncodingAcceptsGzipByRFC9110(t *testing.T) {
 	for _, tc := range []struct {

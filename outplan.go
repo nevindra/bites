@@ -4,7 +4,7 @@ import (
 	"context"
 	"reflect"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -409,7 +409,7 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 		return
 	}
 	if jsonType {
-		r.Header("Content-Type", "application/json")
+		r.SetJSON()
 	}
 	if h := p.sizeHint.Load(); h > 0 {
 		r.Reserve(int(h))
@@ -497,20 +497,36 @@ func (p *outPlan) noteSize(n int) {
 // names it owns and those that are not tokens (engine.Response.Header), and a
 // Content-Type of the handler's replaces the JSON one (jsonType is then cleared).
 func writeHeaders(r *engine.Response, h Header, jsonType *bool) error {
-	if len(h) == 0 {
+	n := len(h)
+	if n == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(h))
-	for n := range h {
-		names = append(names, n)
+	if n == 1 {
+		for k, vs := range h {
+			if strings.EqualFold(k, "content-type") {
+				*jsonType = false
+			}
+			for _, v := range vs {
+				r.Header(k, v)
+			}
+		}
+		return nil
 	}
-	sort.Strings(names)
-	for _, n := range names {
-		if strings.EqualFold(n, "content-type") {
+	var stack [8]string
+	names := stack[:0]
+	if n > len(stack) {
+		names = make([]string, 0, n)
+	}
+	for k := range h {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	for _, k := range names {
+		if strings.EqualFold(k, "content-type") {
 			*jsonType = false
 		}
-		for _, v := range h[n] {
-			r.Header(n, v)
+		for _, v := range h[k] {
+			r.Header(k, v)
 		}
 	}
 	return nil

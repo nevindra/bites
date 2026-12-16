@@ -115,7 +115,7 @@ func hasToken(v []byte, want string) bool {
 		if e := bytes.IndexAny(item, ";="); e >= 0 {
 			item = item[:e]
 		}
-		if string(bytes.ToLower(bytes.TrimSpace(item))) == want {
+		if foldEq(bytes.TrimSpace(item), want) {
 			return true
 		}
 	}

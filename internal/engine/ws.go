@@ -935,6 +935,10 @@ func (w *WS) Close(code uint16, reason string) error {
 
 // ---- heartbeat ----
 
+// emptyPingFrame is the immutable 2-byte server-to-client WebSocket Ping frame with no payload
+// (FIN=1, opcode=0x9, MASK=0, len=0), shared across every heartbeat tick with zero allocations.
+var emptyPingFrame = []byte{0x89, 0x00}
+
 // tick runs on the wheel's goroutine and must not block. In the closing state it is the close
 // handshake's deadline; otherwise it is the heartbeat: a pong since the last tick resets the
 // count, a ping that went unanswered adds to it, and the socket that has missed MissedPongs in a
@@ -967,8 +971,7 @@ func (w *WS) tick() {
 		w.beginClose(ws.ClosePolicy, "no answer to ping", WSCloseInfo{Status: ws.ClosePolicy, Cause: WSCausePongTimeout, Reason: "ping timeout"}, true, false)
 		return
 	}
-	ping, _ := ws.AppendPing(make([]byte, 0, 2), nil)
-	w.control(ping)
+	w.control(emptyPingFrame)
 	w.pingOut = true
 	// Re-armed under mu and only while the socket is not done: end sets done under mu before it
 	// removes the node, so a tick racing end cannot keep a dead socket on the wheel.

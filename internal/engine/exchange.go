@@ -546,6 +546,13 @@ func (r *Response) start(status int) *Response {
 // Respond begins the response with status, discarding any earlier call's headers and body.
 func (ex *Exchange) Respond(status int) *Response { return ex.c.sc.resp.start(status) }
 
+// SetJSON appends the static Content-Type: application/json header line directly, skipping
+// per-request token validation and CR/LF scanning on the hot JSON response path.
+func (r *Response) SetJSON() {
+	r.ctype = "application/json"
+	r.head = append(r.head, "Content-Type: application/json\r\n"...)
+}
+
 // Header appends a header line. A CR, LF or NUL in the value is replaced by a space, because a
 // value that reached here from a client would otherwise split the response. A name that is not
 // an HTTP token, or one that frames the response and so is the engine's alone (Content-Length,
