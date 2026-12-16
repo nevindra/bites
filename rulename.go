@@ -73,7 +73,7 @@ func nearRule(name string, mt reflect.Type) (string, bool) {
 		if d := len(name) - len(r); d < -1 || d > 1 {
 			continue
 		}
-		if editDistance(name, r) == 1 && ruleMethods[r].fits(mt) {
+		if wire.EditDistance(name, r) == 1 && ruleMethods[r].fits(mt) {
 			return r, true
 		}
 	}

@@ -52,6 +52,7 @@ const (
 type Field struct {
 	Name      string // the wire name, tag or policy
 	GoPath    string
+	Offset    uintptr // byte offset from the enclosing struct, accumulated across embedded structs
 	Type      reflect.Type
 	OmitEmpty bool
 	OmitZero  bool
@@ -189,7 +190,7 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 				if v.serverOnly { // a variant only the server carries is not described to clients (ADR 0083)
 					continue
 				}
-				s.Fields = append(s.Fields, Field{Name: v.tag, GoPath: v.goPath, Type: v.typ})
+				s.Fields = append(s.Fields, Field{Name: v.tag, GoPath: v.goPath, Offset: v.valOff, Type: v.typ})
 			}
 			return s, nil
 		}
@@ -202,7 +203,7 @@ func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 		}
 		s := Shape{Kind: KindStruct, Fields: make([]Field, len(specs))}
 		for i, sp := range specs {
-			s.Fields[i] = Field{Name: sp.name, GoPath: sp.goPath, Type: sp.typ, OmitEmpty: sp.omitEmpty, OmitZero: sp.omitZero, Rules: sp.rules}
+			s.Fields[i] = Field{Name: sp.name, GoPath: sp.goPath, Offset: sp.offset, Type: sp.typ, OmitEmpty: sp.omitEmpty, OmitZero: sp.omitZero, Rules: sp.rules}
 		}
 		return s, nil
 	case reflect.Slice:

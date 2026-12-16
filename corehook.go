@@ -13,6 +13,7 @@ import (
 	"github.com/nevindra/bites/internal/corehook"
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/router"
+	"github.com/nevindra/bites/internal/wire"
 )
 
 // The packages beside this one (bites/session, bites/seal, bites/middleware, bites/job,
@@ -34,7 +35,7 @@ func init() {
 	corehook.IsToken = isToken
 	corehook.ValidCookieName = validCookieName
 	corehook.CutLine = cutLine
-	corehook.EditDistance = editDistance
+	corehook.EditDistance = wire.EditDistance
 	corehook.CheckKeys = checkKeys
 	corehook.BadOrigin = badOrigin
 

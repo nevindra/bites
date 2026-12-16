@@ -127,7 +127,7 @@ func tagKeys(tag reflect.StructTag) ([]string, error) {
 func nearestTagKey(k string, known []string) string {
 	best, bestD := "", 3
 	for _, n := range known {
-		if d := editDistance(strings.ToLower(k), n); d < bestD {
+		if d := wire.EditDistance(strings.ToLower(k), n); d < bestD {
 			best, bestD = n, d
 		}
 	}

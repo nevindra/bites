@@ -220,7 +220,7 @@ func (p *hostPolicy) misdirected(head *h1.Request) (string, bool) {
 	}
 	if t := head.Target; len(t) > 0 && t[0] != '/' && !head.Asterisk {
 		for _, h := range head.Headers {
-			if len(h.Name) == 4 && foldEqBytes(h.Name, "host") && len(h.Value) > 0 && !p.allows(h.Value) {
+			if len(h.Name) == 4 && equalFold(h.Name, "host") && len(h.Value) > 0 && !p.allows(h.Value) {
 				return misdirectedDetail(h.Value), true
 			}
 		}
@@ -283,10 +283,10 @@ func (p *hostPolicy) allows(host []byte) bool {
 			}
 		case e.ip.IsValid():
 		case e.wild:
-			if head := len(name) - len(e.name); head > 0 && foldEqBytes(name[head:], e.name) && hostLabels(name[:head]) {
+			if head := len(name) - len(e.name); head > 0 && equalFold(name[head:], e.name) && hostLabels(name[:head]) {
 				return true
 			}
-		case len(name) == len(e.name) && foldEqBytes(name, e.name):
+		case len(name) == len(e.name) && equalFold(name, e.name):
 			return true
 		}
 	}
@@ -349,21 +349,4 @@ func splitHostPort(h []byte) (host []byte, port int, ok bool) {
 		return nil, 0, false
 	}
 	return host, port, true
-}
-
-// foldEqBytes reports whether b equals the lower-case ASCII s without regard to case.
-func foldEqBytes(b []byte, s string) bool {
-	if len(b) != len(s) {
-		return false
-	}
-	for i := 0; i < len(b); i++ {
-		c := b[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != s[i] {
-			return false
-		}
-	}
-	return true
 }

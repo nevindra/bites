@@ -393,13 +393,8 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 				r.Header("Location", loc)
 			}
 		}
-		for _, c := range *(*[]SetCookie)(unsafe.Add(src, p.cookOff)) {
-			v, err := appendSetCookie(nil, &c)
-			if err != nil {
-				a.internalError(ex, err)
-				return
-			}
-			r.Header("Set-Cookie", string(v))
+		if !a.writeCookies(ex, r, *(*[]SetCookie)(unsafe.Add(src, p.cookOff))) {
+			return
 		}
 	}
 	if raw {

@@ -265,7 +265,7 @@ func nearestKey(key string, declared []string) (string, bool) {
 	best, bestD := "", 1<<30
 	for _, d := range declared {
 		dk := foldKey(d)
-		dist := editDistance(k, dk)
+		dist := wire.EditDistance(k, dk)
 		longer := max(len(k), len(dk))
 		limit := 1 + longer/8
 		if dist <= limit && dist < bestD {
@@ -288,31 +288,4 @@ func foldKey(s string) string {
 		}
 	}
 	return b.String()
-}
-
-// editDistance is the optimal string alignment distance of a and b: insertions, deletions,
-// substitutions and the swap of two neighbours, each one edit. The keys are cut to 64 bytes, so
-// the table is small.
-func editDistance(a, b string) int {
-	prev2 := make([]int, len(b)+1)
-	prev := make([]int, len(b)+1)
-	cur := make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		cur[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
-			if i > 1 && j > 1 && a[i-1] == b[j-2] && a[i-2] == b[j-1] {
-				cur[j] = min(cur[j], prev2[j-2]+1)
-			}
-		}
-		prev2, prev, cur = prev, cur, prev2
-	}
-	return prev[len(b)]
 }

@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
-	"strings"
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/engine"
@@ -452,29 +451,29 @@ func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc s
 			out = c.jsonSpots(out, inner.Elem(), off+uintptr(i)*elemSize, loc+"["+strconv.Itoa(i)+"]", depth+1)
 		}
 	case reflect.Struct:
-		if implementsText(inner) || reflect.PointerTo(inner).Implements(jsonUnmarshalerType) {
+		sh, err := jsoncodec.Describe(inner, jsoncodec.Options{Names: c.a.naming, Formats: c.a.formats, AllowUnknown: true}, jsoncodec.Decoding)
+		if err != nil {
 			return out
 		}
-		for i := range inner.NumField() {
-			f := inner.Field(i)
-			if jsoncodec.Inlined(f) {
+		switch sh.Kind {
+		case jsoncodec.KindStruct:
+			var addInlined func(st reflect.Type, base uintptr)
+			addInlined = func(st reflect.Type, base uintptr) {
+				for i := range st.NumField() {
+					if f := st.Field(i); jsoncodec.Inlined(f) {
+						out = append(out, fieldSpot{off: base + f.Offset, typ: f.Type, loc: loc})
+						addInlined(f.Type, base+f.Offset)
+					}
+				}
+			}
+			addInlined(inner, off)
+			for _, f := range sh.Fields {
+				out = c.jsonSpots(out, f.Type, off+f.Offset, loc+"."+f.Name, depth+1)
+			}
+		case jsoncodec.KindUnion:
+			for _, f := range sh.Fields {
 				out = c.jsonSpots(out, f.Type, off+f.Offset, loc, depth+1)
-				continue
 			}
-			if !f.IsExported() {
-				continue
-			}
-			name := c.a.naming(f.Name)
-			if v, ok := f.Tag.Lookup("json"); ok {
-				if v == "-" {
-					continue
-				}
-				n, _, _ := strings.Cut(v, ",")
-				if n != "" {
-					name = n
-				}
-			}
-			out = c.jsonSpots(out, f.Type, off+f.Offset, loc+"."+name, depth+1)
 		}
 	}
 	return out

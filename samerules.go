@@ -257,33 +257,28 @@ func (s *ruleSites) jsonStruct(t reflect.Type, goPath, loc string) {
 	default:
 		return
 	}
-	if s.seen[t] || implementsText(t) || reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
+	if s.seen[t] {
 		return
 	}
-	s.seen[t] = true
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if jsoncodec.Inlined(f) {
-			s.jsonStruct(f.Type, goPath, loc)
-			continue
+	sh, err := jsoncodec.Describe(t, jsoncodec.Options{Names: s.naming, AllowUnknown: true}, jsoncodec.Decoding)
+	if err != nil {
+		return
+	}
+	switch sh.Kind {
+	case jsoncodec.KindStruct:
+		s.seen[t] = true
+		for _, f := range sh.Fields {
+			r := f.Rules
+			fieldName := f.GoPath[strings.LastIndexByte(f.GoPath, '.')+1:]
+			s.json(f.Type, &r, goPath+"."+fieldName, loc+"."+f.Name)
 		}
-		if !f.IsExported() {
-			continue
+	case jsoncodec.KindUnion:
+		s.seen[t] = true
+		for _, f := range sh.Fields {
+			r := f.Rules
+			fieldName := f.GoPath[strings.LastIndexByte(f.GoPath, '.')+1:]
+			s.json(f.Type, &r, goPath+"."+fieldName, loc)
 		}
-		name := s.naming(f.Name)
-		if v, ok := f.Tag.Lookup("json"); ok {
-			if v == "-" {
-				continue
-			}
-			n, _, _ := strings.Cut(v, ",")
-			if n != "" {
-				name = n
-			}
-		}
-		// The route compiled, so the tags parse; a member whose tags do not is the route's
-		// refusal already.
-		r, _ := wire.ParseFieldRules(f, wire.PlaceBody)
-		s.json(f.Type, &r, goPath+"."+f.Name, loc+"."+name)
 	}
 }
 

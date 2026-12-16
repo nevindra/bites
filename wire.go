@@ -1,7 +1,6 @@
 package bites
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"reflect"
@@ -12,6 +11,12 @@ import (
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/xmlcodec"
 )
+
+// wireRow is one row of a route's wire table, used both for formatted printing (WriteWireTable)
+// and directly by collectLocations without formatting and re-parsing ASCII.
+type wireRow struct {
+	section, goField, wireName, typ string
+}
 
 // wireRoute is what a typed route keeps for WriteWireTable: the types and the plans Registration
 // compiled, so the table is read from the same plans the decoder and the encoder run (ADR 0011).
@@ -53,7 +58,9 @@ func (a *App) WriteWireTable(w io.Writer) error {
 		fmt.Fprintf(w, "%s %s  (registered at %s)\n", r.method, r.pattern, r.where)
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "  SECTION\tGO FIELD\tWIRE NAME\tTYPE")
-		if err := r.rows(tw, opts); err != nil {
+		if err := r.rows(opts, func(row wireRow) {
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", row.section, row.goField, row.wireName, row.typ)
+		}); err != nil {
 			return err
 		}
 		if err := tw.Flush(); err != nil {
@@ -63,49 +70,49 @@ func (a *App) WriteWireTable(w io.Writer) error {
 	return nil
 }
 
-func (r *wireRoute) rows(tw *tabwriter.Writer, opts jsoncodec.Options) error {
+func (r *wireRoute) rows(opts jsoncodec.Options, emit func(wireRow)) error {
 	label := typeLabel(r.inT)
 	for _, s := range []*textSection{r.in.path, r.in.query, r.in.header, r.in.cookie} {
-		wireSection(tw, s)
+		wireSection(s, emit)
 	}
 	if b := r.in.body; b != nil {
 		switch b.kind {
 		case bodyBytes:
-			fmt.Fprintf(tw, "  body\t%s.Body\t(raw bytes)\t[]byte\n", label)
+			emit(wireRow{"body", label + ".Body", "(raw bytes)", "[]byte"})
 		case bodyReader:
-			fmt.Fprintf(tw, "  body\t%s.Body\t(raw stream)\tBodyReader\n", label)
+			emit(wireRow{"body", label + ".Body", "(raw stream)", "BodyReader"})
 		case bodyUpload:
-			fmt.Fprintf(tw, "  body\t%s.Body\t(multipart parts)\tUpload\n", label)
+			emit(wireRow{"body", label + ".Body", "(multipart parts)", "Upload"})
 		case bodyForm, bodyMultipart:
-			wireSection(tw, b.form)
+			wireSection(b.form, emit)
 		default:
 			bt, _ := r.inT.FieldByName("Body")
 			if b.opt {
-				fmt.Fprintf(tw, "  body\t%s.Body\t(may be absent)\t%s\n", label, typeText(bt.Type))
+				emit(wireRow{"body", label + ".Body", "(may be absent)", typeText(bt.Type)})
 			}
 			t := bodyValueType(bt.Type)
 			if isOwn(t, "Raw[") {
 				t = t.Field(0).Type
 			}
 			if b.xdec != nil {
-				if err := walkXML(tw, "body", label+".Body", "", t); err != nil {
+				if err := walkXML("body", label+".Body", "", t, emit); err != nil {
 					return err
 				}
 				break
 			}
 			o := opts
 			o.AllowUnknown = r.unknown
-			if err := walkWire(tw, "body", label+".Body", "", t, o, jsoncodec.Decoding, nil); err != nil {
+			if err := walkWire("body", label+".Body", "", t, o, jsoncodec.Decoding, nil, emit); err != nil {
 				return err
 			}
 		}
 	}
-	return r.responses(tw, opts)
+	return r.responses(opts, emit)
 }
 
 // wireSection lists the fields of a text section; an Opt is marked optional and a list is its
 // slice type.
-func wireSection(tw *tabwriter.Writer, s *textSection) {
+func wireSection(s *textSection, emit func(wireRow)) {
 	if s == nil {
 		return
 	}
@@ -114,13 +121,13 @@ func wireSection(tw *tabwriter.Writer, s *textSection) {
 		if !f.required && s.kind != secPath {
 			typ += " (optional)"
 		}
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", secNames[s.kind], f.goPath, f.wire, typ)
+		emit(wireRow{secNames[s.kind], f.goPath, f.wire, typ})
 	}
 }
 
 // responses lists the body of each success answer, with the same choice of type answersOf makes
 // for the API document.
-func (r *wireRoute) responses(tw *tabwriter.Writer, opts jsoncodec.Options) error {
+func (r *wireRoute) responses(opts jsoncodec.Options, emit func(wireRow)) error {
 	one := func(t reflect.Type, p *outPlan) error {
 		var bt reflect.Type
 		status := 200
@@ -139,10 +146,11 @@ func (r *wireRoute) responses(tw *tabwriter.Writer, opts jsoncodec.Options) erro
 		if p.wk != wrapNone && p.wk != wrapEvents {
 			label += ".Body"
 		}
+		sec := fmt.Sprintf("response %d", status)
 		if p.xenc != nil {
-			return walkXML(tw, fmt.Sprintf("response %d", status), label, "", bt)
+			return walkXML(sec, label, "", bt, emit)
 		}
-		return walkWire(tw, fmt.Sprintf("response %d", status), label, "", bt, opts, jsoncodec.Encoding, nil)
+		return walkWire(sec, label, "", bt, opts, jsoncodec.Encoding, nil, emit)
 	}
 	switch {
 	case r.out.dynamic:
@@ -163,21 +171,21 @@ func (r *wireRoute) responses(tw *tabwriter.Writer, opts jsoncodec.Options) erro
 	return nil
 }
 
-// walkXML prints the members of the XML struct t by their XML locations (ADR 0120): Qty, @id,
+// walkXML emits the members of the XML struct t by their XML locations (ADR 0120): Qty, @id,
 // Line[].SKU, Tags.Tag[].
-func walkXML(tw *tabwriter.Writer, section, goPath, wirePath string, t reflect.Type) error {
+func walkXML(section, goPath, wirePath string, t reflect.Type, emit func(wireRow)) error {
 	sh, err := xmlcodec.Describe(t, xmlcodec.Options{AllowUnknown: true})
 	if err != nil {
 		return err
 	}
 	if wirePath == "" {
-		fmt.Fprintf(tw, "  %s\t%s\t(XML, the element %s)\t%s\n", section, goPath, strings.TrimSpace(sh.Space+" "+sh.Local), typeText(t))
+		emit(wireRow{section, goPath, "(XML, the element " + strings.TrimSpace(sh.Space+" "+sh.Local) + ")", typeText(t)})
 	}
-	walkXMLShape(tw, section, goPath, wirePath, sh)
+	walkXMLShape(section, goPath, wirePath, sh, emit)
 	return nil
 }
 
-func walkXMLShape(tw *tabwriter.Writer, section, goPath, wirePath string, sh *xmlcodec.Shape) {
+func walkXMLShape(section, goPath, wirePath string, sh *xmlcodec.Shape, emit func(wireRow)) {
 	for _, m := range sh.Members {
 		gp := goPath + "." + m.GoPath[strings.LastIndexByte(m.GoPath, '.')+1:]
 		wp := m.Loc
@@ -191,51 +199,51 @@ func walkXMLShape(tw *tabwriter.Writer, section, goPath, wirePath string, sh *xm
 			wp += "[]"
 		}
 		if m.Group {
-			walkXMLShape(tw, section, goPath, wp, m.Struct)
+			walkXMLShape(section, goPath, wp, m.Struct, emit)
 			continue
 		}
 		typ := typeText(m.Field)
 		if m.Optional && !m.List {
 			typ += " (optional)"
 		}
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", section, gp, wp, typ)
+		emit(wireRow{section, gp, wp, typ})
 		if m.Struct != nil {
-			walkXMLShape(tw, section, gp, wp, m.Struct)
+			walkXMLShape(section, gp, wp, m.Struct, emit)
 		}
 	}
 }
 
-// walkWire prints the fields of t, the body or response type, through the codec's own Describe, and
+// walkWire emits the fields of t, the body or response type, through the codec's own Describe, and
 // descends into nested structs, lists and maps. wirePath is the dotted wire path so far, and stack
 // the struct types being walked, so a recursive type is printed once and then named.
-func walkWire(tw *tabwriter.Writer, section, goPath, wirePath string, t reflect.Type, o jsoncodec.Options, dir jsoncodec.Direction, stack []reflect.Type) error {
+func walkWire(section, goPath, wirePath string, t reflect.Type, o jsoncodec.Options, dir jsoncodec.Direction, stack []reflect.Type, emit func(wireRow)) error {
 	sh, err := jsoncodec.Describe(t, o, dir)
 	if err != nil {
 		return err
 	}
 	switch sh.Kind {
 	case jsoncodec.KindOpt, jsoncodec.KindNull, jsoncodec.KindPtr, jsoncodec.KindRaw:
-		return walkWire(tw, section, goPath, wirePath, sh.Elem, o, dir, stack)
+		return walkWire(section, goPath, wirePath, sh.Elem, o, dir, stack, emit)
 	case jsoncodec.KindSlice, jsoncodec.KindArray:
 		if wirePath == "" {
-			fmt.Fprintf(tw, "  %s\t%s\t(a list)\t%s\n", section, goPath, typeText(t))
+			emit(wireRow{section, goPath, "(a list)", typeText(t)})
 		}
-		return walkWire(tw, section, goPath, wirePath+"[]", sh.Elem, o, dir, stack)
+		return walkWire(section, goPath, wirePath+"[]", sh.Elem, o, dir, stack, emit)
 	case jsoncodec.KindMap:
 		if wirePath == "" {
-			fmt.Fprintf(tw, "  %s\t%s\t(a map)\t%s\n", section, goPath, typeText(t))
+			emit(wireRow{section, goPath, "(a map)", typeText(t)})
 		}
-		return walkWire(tw, section, goPath, wirePath+"{}", sh.Elem, o, dir, stack)
+		return walkWire(section, goPath, wirePath+"{}", sh.Elem, o, dir, stack, emit)
 	case jsoncodec.KindStruct:
 	default:
 		if wirePath == "" {
-			fmt.Fprintf(tw, "  %s\t%s\t(the value)\t%s\n", section, goPath, typeText(t))
+			emit(wireRow{section, goPath, "(the value)", typeText(t)})
 		}
 		return nil
 	}
 	for _, s := range stack {
 		if s == t {
-			fmt.Fprintf(tw, "  %s\t%s\t%s\t(recursive: %s)\n", section, goPath, wirePath, typeLabel(t))
+			emit(wireRow{section, goPath, wirePath, "(recursive: " + typeLabel(t) + ")"})
 			return nil
 		}
 	}
@@ -252,9 +260,9 @@ func walkWire(tw *tabwriter.Writer, section, goPath, wirePath string, t reflect.
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", section, gp, wp, typeText(f.Type))
+		emit(wireRow{section, gp, wp, typeText(f.Type)})
 		if inner.Kind == jsoncodec.KindStruct || inner.Elem != nil {
-			if err := descend(tw, section, gp, wp, f.Type, o, dir, stack); err != nil {
+			if err := descend(section, gp, wp, f.Type, o, dir, stack, emit); err != nil {
 				return err
 			}
 		}
@@ -264,20 +272,20 @@ func walkWire(tw *tabwriter.Writer, section, goPath, wirePath string, t reflect.
 
 // descend lists the fields below a field that holds a struct, directly or inside Opt, Null, a
 // list or a map. A list or map of plain values has nothing below it.
-func descend(tw *tabwriter.Writer, section, goPath, wirePath string, t reflect.Type, o jsoncodec.Options, dir jsoncodec.Direction, stack []reflect.Type) error {
+func descend(section, goPath, wirePath string, t reflect.Type, o jsoncodec.Options, dir jsoncodec.Direction, stack []reflect.Type, emit func(wireRow)) error {
 	sh, err := jsoncodec.Describe(t, o, dir)
 	if err != nil {
 		return err
 	}
 	switch sh.Kind {
 	case jsoncodec.KindOpt, jsoncodec.KindNull, jsoncodec.KindPtr, jsoncodec.KindRaw:
-		return descend(tw, section, goPath, wirePath, sh.Elem, o, dir, stack)
+		return descend(section, goPath, wirePath, sh.Elem, o, dir, stack, emit)
 	case jsoncodec.KindSlice, jsoncodec.KindArray:
-		return descend(tw, section, goPath+"[]", wirePath+"[]", sh.Elem, o, dir, stack)
+		return descend(section, goPath+"[]", wirePath+"[]", sh.Elem, o, dir, stack, emit)
 	case jsoncodec.KindMap:
-		return descend(tw, section, goPath+"{}", wirePath+"{}", sh.Elem, o, dir, stack)
+		return descend(section, goPath+"{}", wirePath+"{}", sh.Elem, o, dir, stack, emit)
 	case jsoncodec.KindStruct:
-		return walkWire(tw, section, goPath, wirePath, t, o, dir, stack)
+		return walkWire(section, goPath, wirePath, t, o, dir, stack, emit)
 	}
 	return nil
 }
@@ -336,55 +344,42 @@ func normalizeLocation(loc string) string {
 	return b.String()
 }
 
-// collectLocations fills locs and free from the rows of the route's Input. A failure to describe
-// the Input leaves locs nil, which accepts everything: the check never refuses a location on a
-// table it could not read.
+// collectLocations fills locs and free directly from the structured rows of the route's Input. A
+// failure to describe the Input leaves locs nil, which accepts everything: the check never refuses
+// a location on a table it could not read.
 func (r *wireRoute) collectLocations(a *App) {
-	var buf bytes.Buffer
-	tw := tabwriter.NewWriter(&buf, 0, 8, 1, '\t', 0)
 	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, MaxDepth: a.limits.MaxDepth}
-	if err := r.rows(tw, opts); err != nil {
-		return
-	}
-	if err := tw.Flush(); err != nil {
-		return
-	}
 	locs := map[string]struct{}{}
 	var free []string
 	if len(r.in.provs) > 0 {
 		// A Provider reads its own header, cookie or query keys, which the table does not list.
 		free = append(free, "query", "header", "cookie")
 	}
-	for line := range strings.SplitSeq(buf.String(), "\n") {
-		var cols []string
-		for c := range strings.SplitSeq(line, "\t") {
-			if c = strings.TrimSpace(c); c != "" {
-				cols = append(cols, c)
-			}
+	if err := r.rows(opts, func(row wireRow) {
+		if strings.HasPrefix(row.section, "response") {
+			return
 		}
-		if len(cols) < 3 || strings.HasPrefix(cols[0], "response") {
-			continue
-		}
-		section, wire := cols[0], cols[2]
-		locs[section] = struct{}{}
+		locs[row.section] = struct{}{}
 		switch {
-		case wire == "(a map)" || strings.HasPrefix(wire, "(XML"):
-			free = append(free, section)
-		case strings.HasPrefix(wire, "("):
+		case row.wireName == "(a map)" || strings.HasPrefix(row.wireName, "(XML"):
+			free = append(free, row.section)
+		case strings.HasPrefix(row.wireName, "("):
 		default:
-			full := section + "." + wire
-			if strings.HasPrefix(wire, "[") {
-				full = section + wire
+			full := row.section + "." + row.wireName
+			if strings.HasPrefix(row.wireName, "[") {
+				full = row.section + row.wireName
 			}
 			full = strings.ToLower(full)
 			locs[full] = struct{}{}
 			if i := strings.Index(full, "{}"); i >= 0 {
 				free = append(free, full[:i])
 			}
-			if strings.HasPrefix(cols[len(cols)-1], "(recursive") {
+			if strings.HasPrefix(row.typ, "(recursive") {
 				free = append(free, full)
 			}
 		}
+	}); err != nil {
+		return
 	}
 	r.free, r.locs = free, locs
 }
