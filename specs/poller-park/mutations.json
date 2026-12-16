@@ -1,0 +1,92 @@
+[
+  {
+    "plant": "WakeCAS",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestConcurrentWakesOfAParkedConnectionStartOneGoroutine"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/park.go",
+        "find": "\t\"net\"\n\t\"syscall\"\n",
+        "replace": "\t\"net\"\n\t\"syscall\"\n\t\"time\"\n"
+      },
+      {
+        "file": "internal/engine/park.go",
+        "find": "\t\tcase pkParked:\n\t\t\tif c.pk.CompareAndSwap(pkParked, pkOwned) {\n",
+        "replace": "\t\tcase pkParked:\n\t\t\ttime.Sleep(time.Millisecond)\n\t\t\tc.pk.Store(pkOwned)\n\t\t\tif true {\n"
+      }
+    ]
+  },
+  {
+    "plant": "MarkWokenWhileParking",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestAWakeWhileAConnectionRegistersLeavesItWithTheRegisteringGoroutine"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/park.go",
+        "find": "\t\tcase pkParking:\n\t\t\tif c.pk.CompareAndSwap(pkParking, pkWoken) {\n\t\t\t\treturn\n\t\t\t}\n",
+        "replace": "\t\tcase pkParking:\n\t\t\treturn\n"
+      }
+    ]
+  },
+  {
+    "plant": "ParkUsesCAS",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestParkUsesCASWhenWokenDuringRegistration"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/park.go",
+        "find": "\t\"net\"\n\t\"syscall\"\n",
+        "replace": "\t\"net\"\n\t\"syscall\"\n\t\"time\"\n"
+      },
+      {
+        "file": "internal/engine/park.go",
+        "find": "\tif c.pk.CompareAndSwap(pkParking, pkParked) {\n\t\treturn true // from here on this goroutine touches nothing of the connection\n\t}\n",
+        "replace": "\ttime.Sleep(15 * time.Millisecond)\n\tc.pk.Store(pkParked)\n\tif true {\n\t\treturn true // from here on this goroutine touches nothing of the connection\n\t}\n"
+      }
+    ]
+  },
+  {
+    "plant": "CheckGen",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestStaleGenerationEpollEventIsDropped"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/park_linux.go",
+        "find": "\t\t\tif c := p.conns[fd]; c != nil && c.ps.gen == uint32(evs[i].Pad) {\n",
+        "replace": "\t\t\tif c := p.conns[fd]; c != nil {\n"
+      }
+    ]
+  },
+  {
+    "plant": "CloseMuGuard",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestPollerCloseWaitsForInFlightControlBeforeClosingEpfd"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/park_linux.go",
+        "find": "\t\"sync\"\n\t\"syscall\"\n",
+        "replace": "\t\"sync\"\n\t\"syscall\"\n\t\"time\"\n"
+      },
+      {
+        "file": "internal/engine/park_linux.go",
+        "find": "\tp.closeMu.Lock()\n\tsyscall.Close(p.epfd)\n",
+        "replace": "\tsyscall.Close(p.epfd)\n\tp.closeMu.Lock()\n"
+      },
+      {
+        "file": "internal/engine/park_linux.go",
+        "find": "\tif !ps.added {\n\t\top = syscall.EPOLL_CTL_ADD\n\t}\n\terr := syscall.EpollCtl(p.epfd, op, n, &ev)\n",
+        "replace": "\tif !ps.added {\n\t\top = syscall.EPOLL_CTL_ADD\n\t}\n\ttime.Sleep(5 * time.Millisecond)\n\terr := syscall.EpollCtl(p.epfd, op, n, &ev)\n"
+      }
+    ]
+  }
+]
