@@ -65,8 +65,6 @@ func AddLogAttrs(ctx context.Context, attrs ...slog.Attr) {
 		return
 	}
 	if c := reqctx.Of(ctx); c != nil {
-		// AddLogAttrs copies the attributes and keeps no reference to the slice, so noescape keeps
-		// a caller's variadic slice on its stack.
-		c.AddLogAttrs(*noescape(&attrs))
+		c.AddLogAttrs(attrs)
 	}
 }

@@ -1383,3 +1383,11 @@ func (e *RegistrationError) Error() string
 ```
 
 Error returns the text: the label, the reason, a newline, a tab, and `registered at file.go:N`.
+
+### `NewRegistrationError`
+
+```go
+func NewRegistrationError(msg string) *RegistrationError
+```
+
+NewRegistrationError returns a `*RegistrationError` carrying `msg`, so modules outside the core package report registration mistakes with the same `*RegistrationError` type that `errors.As` finds.

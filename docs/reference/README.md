@@ -151,6 +151,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [Registration errors](./app.md#registration-errors)
 - [`RegistrationError`](./app.md#registrationerror)
 - [`RegistrationError.Error`](./app.md#registrationerrorerror)
+- [`NewRegistrationError`](./app.md#newregistrationerror)
 - [`auth.Email`](./auth.md#authemail)
 - [`auth.Options`](./auth.md#authoptions)
 - [`auth.New`](./auth.md#authnew)

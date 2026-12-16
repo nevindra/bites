@@ -172,19 +172,20 @@ func (a *App) answerHealth(ex *engine.Exchange, method, path []byte) bool {
 	return true
 }
 
-// healthConflict panics when a route is registered at a path Options.Health answers: the probe is
-// answered before routing, so the route would never run (ADR 0052). Only the exact path is
-// refused; a wildcard route that would also match it simply never sees it.
-func (a *App) healthConflict(label, path, where string) {
+// healthConflict returns a RegistrationError when a route is registered at a path Options.Health
+// answers: the probe is answered before routing, so the route would never run (ADR 0052). Only the
+// exact path is refused; a wildcard route that would also match it simply never sees it.
+func (a *App) healthConflict(label, path, where string) *RegistrationError {
 	h := &a.health
 	if !h.on {
-		return
+		return nil
 	}
 	for _, f := range []struct{ name, path string }{{"Live", h.live}, {"Ready", h.ready}} {
 		if f.path != "" && f.path == path {
-			panic(&RegistrationError{msg: fmt.Sprintf("%s: %s is the %s path of Options.Health (given at %s), which is answered before any route, so this route would never run: give the route or Health.%s another path, or set Health.Off\n\tregistered at %s", label, path, f.name, h.where, f.name, where)})
+			return &RegistrationError{msg: fmt.Sprintf("%s: %s is the %s path of Options.Health (given at %s), which is answered before any route, so this route would never run: give the route or Health.%s another path, or set Health.Off\n\tregistered at %s", label, path, f.name, h.where, f.name, where)}
 		}
 	}
+	return nil
 }
 
 // waitDelay is the shutdown delay (ADR 0052): the first Shutdown fixes its length, bounded by

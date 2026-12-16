@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -431,27 +430,12 @@ func (p *outPlan) discardDynamic(a *App, v any) {
 		return
 	}
 	t := reflect.TypeOf(v)
-	data := (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1]
 	for i := range p.variants {
 		vr := &p.variants[i]
-		switch t {
-		case vr.t:
-			if vr.indirect {
-				vr.plan.discardStream(a, data)
-			} else {
-				c := reflect.New(t)
-				c.Elem().Set(reflect.ValueOf(v))
-				vr.plan.discardStream(a, c.UnsafePointer())
-			}
-		case vr.ptr:
-			if data != nil {
-				vr.plan.discardStream(a, data)
-			}
-		default:
-			continue
+		if t == vr.t || t == vr.ptr {
+			vr.discard(a, v)
+			return
 		}
-		runtime.KeepAlive(v)
-		return
 	}
 }
 

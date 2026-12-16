@@ -137,8 +137,8 @@ func init() {
 		where := callerWhere()
 		r.mustApp(b.Call, where)
 		r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindMetrics, Method: "GET", Pattern: b.Path, Where: where, Options: opts,
-			Compile: func(a *App, outer string, scoped []RouteOption) {
-				registerBuiltin(a, outer+b.Path, b, scoped, where)
+			Compile: func(a *App, outer string, scoped []RouteOption) error {
+				return registerBuiltin(a, outer+b.Path, b, scoped, where)
 			}})
 	}
 }
@@ -185,21 +185,27 @@ func builtinServe(contentType string, write func([]byte) []byte) func(*App, *eng
 
 // registerBuiltin is the Registration of a route the app registers for itself that writes text,
 // run by Check (ADR 0060).
-func registerBuiltin(a *App, path string, b corehook.Builtin, opts []RouteOption, where string) {
+func registerBuiltin(a *App, path string, b corehook.Builtin, opts []RouteOption, where string) error {
 	label := b.Call + " " + path
-	fail := func(reason string) {
-		panic(&RegistrationError{msg: label + ": " + reason + "\n\tregistered at " + where})
+	fail := func(reason string) *RegistrationError {
+		return &RegistrationError{msg: label + ": " + reason + "\n\tregistered at " + where}
 	}
 	switch {
 	case b.Problem != "":
-		fail(b.Problem)
+		return fail(b.Problem)
 	case !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "{}?#"):
-		fail("the path must start with a slash and have no wildcard, query or fragment")
+		return fail("the path must start with a slash and have no wildcard, query or fragment")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	rt := a.addRoute("GET", path, label, where)
+	rt, rerr := a.addRoute("GET", path, label, where)
+	if rerr != nil {
+		return rerr
+	}
 	a.methods["GET"] = true
 	rt.serve = builtinServe(b.ContentType, b.Write)
-	a.eachBuiltin(rt, b.Name, path, label, where, opts)
+	if err := a.eachBuiltin(rt, b.Name, path, label, where, opts); err != nil {
+		return err
+	}
+	return nil
 }

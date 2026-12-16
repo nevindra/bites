@@ -173,7 +173,52 @@ func (r Request) ClientAddr() netip.Addr {
 		}
 		return peer
 	}
+	if r.guardHeaders != nil {
+		return p.forwardedClientPairs(peer, r.guardHeaders)
+	}
 	return p.forwardedClient(peer, r.headers)
+}
+
+func (p *proxyPolicy) forwardedClientPairs(peer netip.Addr, pairs []headerPair) netip.Addr {
+	if !p.list {
+		for i := len(pairs) - 1; i >= 0; i-- {
+			if foldEq(pairs[i].name, p.header) {
+				if a, ok := parseForwardedAddr(trimOWS(pairs[i].value)); ok {
+					return a
+				}
+				return peer
+			}
+		}
+		return peer
+	}
+	last := peer
+	for i := len(pairs) - 1; i >= 0; i-- {
+		if !foldEq(pairs[i].name, p.header) {
+			continue
+		}
+		v := pairs[i].value
+		for v != "" {
+			var elem string
+			if k := strings.LastIndexByte(v, ','); k >= 0 {
+				elem, v = v[k+1:], v[:k]
+			} else {
+				elem, v = v, ""
+			}
+			elem = trimOWS(elem)
+			if elem == "" {
+				continue
+			}
+			a, ok := parseForwardedAddr(elem)
+			if !ok {
+				return last
+			}
+			if !p.trusts(a) {
+				return a
+			}
+			last = a
+		}
+	}
+	return last
 }
 
 // forwardedClient is the client's address for a request from a trusted peer: what its proxies'
@@ -238,6 +283,20 @@ func lastHeaderIn(headers, name string) (string, bool) {
 // proxy writes: the header is ignored, so ClientAddr is the peer, which behind a load balancer is
 // the balancer for every client (design review 2026-12-06 item 36).
 func (r Request) warnForwarded(peer netip.Addr) {
+	if r.guardHeaders != nil {
+		for i := len(r.guardHeaders) - 1; i >= 0; i-- {
+			for _, name := range [...]string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
+				if foldEq(r.guardHeaders[i].name, name) {
+					if r.run.a.fwdWarned.CompareAndSwap(false, true) {
+						r.run.a.log.Warn("bites: a request from a peer that is not in Options.TrustedProxies carried a forwarding header, which is ignored, so Request.ClientAddr (and a limit.Rate by address) answers the peer; if the peer is your load balancer or proxy, list its network in Options.TrustedProxies; logged once",
+							"peer", peer, "header", name, "trusted_proxies", r.run.a.proxies != nil)
+					}
+					return
+				}
+			}
+		}
+		return
+	}
 	for b := r.headers; len(b) > 0; {
 		var line string
 		line, b = lastLine(b)
@@ -538,7 +597,17 @@ func isHex(c byte) bool {
 }
 
 // lastHeader is the value of the last line of the header called name.
-func (r Request) lastHeader(name string) (string, bool) { return lastHeaderIn(r.headers, name) }
+func (r Request) lastHeader(name string) (string, bool) {
+	if r.guardHeaders != nil {
+		for i := len(r.guardHeaders) - 1; i >= 0; i-- {
+			if foldEq(r.guardHeaders[i].name, name) {
+				return trimOWS(r.guardHeaders[i].value), true
+			}
+		}
+		return "", false
+	}
+	return lastHeaderIn(r.headers, name)
+}
 
 // lastLine splits the last line off a block of header lines, without its line ending, and
 // returns it with what comes before it.

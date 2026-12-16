@@ -5,8 +5,6 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net/netip"
-	"slices"
-	"strings"
 	"sync/atomic"
 )
 
@@ -227,7 +225,7 @@ func (g Guard) Check(ctx context.Context, r GuardRequest) error {
 		panic("bites: Guard.Check before app.Check: the Guard is compiled by app.Check, which ListenAndServe, Serve and bitetest.New call; call it first (registered at " + d.where + ")")
 	}
 	a := d.a
-	headers, err := guardHeaders(r.Header)
+	headers, err := validateGuardHeaders(r.Header)
 	if err != nil {
 		return &GuardError{Status: 400, Message: err.Error(), Err: BadRequest("%s", err.Error())}
 	}
@@ -242,7 +240,7 @@ func (g Guard) Check(ctx context.Context, r GuardRequest) error {
 	// Request they get is a value whose generation ends with the call (ADR 0008).
 	run := a.runs.Get().(*chainRun)
 	run.guard = &guardConn{peer: r.Peer, tls: r.TLS, chains: r.VerifiedChains}
-	req := Request{run: run, gen: run.gen.Load(), method: method, path: r.Path, headers: headers}
+	req := Request{run: run, gen: run.gen.Load(), method: method, path: r.Path, guardHeaders: headers}
 	var out guardOutcome
 	func() {
 		// Released even when a policy panics: a Request kept past the call is answered as one
@@ -299,41 +297,30 @@ func (a *App) guardError(err error, policy string) *GuardError {
 	return ge
 }
 
-// guardHeaders writes h as the head's header lines, "name: value\r\n" each, the names in order so
-// the view reads the same for the same map. A name that is not a token, or a value with a control
-// character other than a tab, is refused: a CR or LF written as it is would forge a line of its
-// own, and an HTTP request carries none of the others either.
-func guardHeaders(h Header) (string, error) {
+// validateGuardHeaders validates h and returns its pairs directly without re-serializing them
+// into HTTP/1.1 wire lines. A name that is not a token, or a value with a control character other
+// than a tab, is refused.
+func validateGuardHeaders(h Header) ([]headerPair, error) {
 	if len(h) == 0 {
-		return "", nil
+		return nil, nil
 	}
-	names := make([]string, 0, len(h))
-	size := 0
+	n := 0
+	for _, vs := range h {
+		n += len(vs)
+	}
+	pairs := make([]headerPair, 0, n)
 	for name, vs := range h {
 		if !isToken(name) {
-			return "", fmt.Errorf("the header name %q is not an HTTP token", name)
+			return nil, fmt.Errorf("the header name %q is not an HTTP token", name)
 		}
 		for _, v := range vs {
 			if hasControl(v) {
-				return "", fmt.Errorf("the header %s has a value with a control character: only a tab is allowed", name)
+				return nil, fmt.Errorf("the header %s has a value with a control character: only a tab is allowed", name)
 			}
-			size += len(name) + len(v) + 4
-		}
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	var b strings.Builder
-	b.Grow(size + 2)
-	for _, name := range names {
-		for _, v := range h[name] {
-			b.WriteString(name)
-			b.WriteString(": ")
-			b.WriteString(v)
-			b.WriteString("\r\n")
+			pairs = append(pairs, headerPair{name: name, value: v})
 		}
 	}
-	b.WriteString("\r\n")
-	return b.String(), nil
+	return pairs, nil
 }
 
 // hasControl reports whether v has a control character other than a tab, what a header value of

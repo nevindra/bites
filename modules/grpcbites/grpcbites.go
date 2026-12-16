@@ -350,14 +350,8 @@ func (s *Server) stop(ctx context.Context) error {
 
 // refusal is the panic value of a mistake at a call: what was called, why, and the line.
 func refusal(label, where, format string, args ...any) error {
-	return &refusalError{msg: "grpcbites: " + label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where}
+	return bites.NewRegistrationError("grpcbites: " + label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where)
 }
-
-// refusalError is the panic value of a mistake in a call of this package (ADR 0007): what was
-// called, the reason, and the file and line of the call.
-type refusalError struct{ msg string }
-
-func (e *refusalError) Error() string { return e.msg }
 
 // rewhere, deferred, re-panics a *bites.RegistrationError the core raised for a call this package
 // made on the application's behalf with the application's line, which the core cannot see.
@@ -369,7 +363,7 @@ func rewhere(where string) {
 	var re *bites.RegistrationError
 	if err, ok := v.(error); ok && errors.As(err, &re) {
 		msg, _, _ := strings.Cut(re.Error(), "\n\tregistered at ")
-		panic(&refusalError{msg: msg + "\n\tregistered at " + where})
+		panic(bites.NewRegistrationError(msg + "\n\tregistered at " + where))
 	}
 	panic(v)
 }

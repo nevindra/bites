@@ -20,6 +20,10 @@ type RegistrationError struct{ msg string }
 
 func (e *RegistrationError) Error() string { return e.msg }
 
+// NewRegistrationError returns a *RegistrationError with message msg, for a module that reports a
+// Registration mistake with the same error type as the core (ADR 0007).
+func NewRegistrationError(msg string) *RegistrationError { return &RegistrationError{msg: msg} }
+
 // refusal is a reason a route was refused, before the route and where are known. Building it
 // with refusalf keeps the compile functions free of the label.
 type refusal struct{ reason string }

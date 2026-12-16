@@ -48,7 +48,7 @@ type routeConfig struct {
 	description      string         // Description
 	operationID      string         // OperationID; empty to make one from the method and path
 	tags             []string       // Tag, outermost group first, without repeats
-	returns          []reflect.Type // Returns: what an interface-typed return may hold (ADR 0013)
+	returns          []returnType   // Returns: what an interface-typed return may hold (ADR 0013)
 	undocumented     bool           // Undocumented: the route is left out of the API document (ADR 0069)
 	deprecated       bool           // Deprecated: the operation is marked deprecated, and RouteInfo says so
 	errorStatuses    []int          // ErrorStatuses: the error statuses the handler returns, for the API document
@@ -254,25 +254,26 @@ func UseEach(build func(r RouteInfo) (Middleware, error)) RouteOption {
 
 // addEach calls the UseEach functions of cfg for a route, in order, and appends what they return
 // to the route's middleware. The Registration lock is held.
-func (c *routeConfig) addEach(info RouteInfo, label, where string) {
+func (c *routeConfig) addEach(info RouteInfo, label, where string) *RegistrationError {
 	for _, h := range c.each {
 		m, err := h.build(info)
 		if err != nil {
-			panic(&RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") refused the route: " + err.Error() + "\n\tregistered at " + where})
+			return &RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") refused the route: " + err.Error() + "\n\tregistered at " + where}
 		}
 		if isNilMiddleware(m) {
 			continue // none for this route
 		}
 		d, err := checkMiddleware(m, 1)
 		if err != nil {
-			panic(&RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") returned a middleware that is refused: " + err.Error() + "\n\tregistered at " + where})
+			return &RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") returned a middleware that is refused: " + err.Error() + "\n\tregistered at " + where}
 		}
 		if why := d.misplaced(false); why != "" {
-			panic(&RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") returned " + why + "\n\tregistered at " + where})
+			return &RegistrationError{msg: label + ": the function given to UseEach (at " + h.where + ") returned " + why + "\n\tregistered at " + where}
 		}
 		c.mw = append(c.mw, m)
 	}
 	c.each = nil
+	return nil
 }
 
 // noteRoute keeps the RouteInfo of a route for App.Routes. It is the one RouteInfo a route has:
@@ -317,30 +318,33 @@ func (a *App) Routes() []RouteInfo {
 // itself (OpenAPI, ServeMetrics): the UseEach functions, so a default-deny function sees it
 // (ADR 0048), and the Router's policies (ADR 0102). opts is the scoped list Check gives. rt.serve
 // is set. The Registration lock is held.
-func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []RouteOption) {
+func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []RouteOption) *RegistrationError {
 	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout}
 	if err := applyOptions(&cfg, opts); err != nil {
-		panic(registrationFailure(label, err, where))
+		return registrationFailure(label, err, where)
 	}
 	if name := cfg.builtinRefuses(); name != "" {
-		panic(registrationFailure(label, refusalf("%s is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Use and UseEach", name), where))
+		return registrationFailure(label, refusalf("%s is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Use and UseEach", name), where)
 	}
 	info := RouteInfo{Method: "GET", Pattern: path, Builtin: builtin}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
-		cfg.addEach(info, label, where)
+		if err := cfg.addEach(info, label, where); err != nil {
+			return err
+		}
 	}
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {
-		panic(registrationFailure(label, err, where))
+		return registrationFailure(label, err, where)
 	}
 	if err := cfg.statesPolicy(howBuiltin); err != nil {
-		panic(registrationFailure(label, err, where))
+		return registrationFailure(label, err, where)
 	}
 	a.useOn(rt, cfg.mw)
 	rt.chain = len(cfg.mw) > 0
 	if err := a.guard(rt, &cfg, label, false, patternParams(path)); err != nil {
-		panic(registrationFailure(label, err, where))
+		return registrationFailure(label, err, where)
 	}
+	return nil
 }
 
 // builtinRefuses names the first option given to a built-in route that has no effect there, or
@@ -408,39 +412,44 @@ type typedRoute[In, Out any] struct {
 // register is the whole of Registration of a typed route (ADR 0007), run by Check: add the
 // pattern to the table (which refuses a conflicting one), read the Input and Output types, keep a
 // closure that holds the plans, and fill plan, the Route the route method returned.
-func register[In, Out any](a *App, prefix, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string, plan *routePlan) {
+func register[In, Out any](a *App, prefix, method, pattern string, h func(context.Context, In) (Out, error), opts []RouteOption, where string, plan *routePlan) error {
 	full := prefix + pattern
 	label := method + " " + full
-	fail := func(err error) { panic(registrationFailure(label, err, where)) }
+	fail := func(err error) *RegistrationError { return registrationFailure(label, err, where) }
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	rt := a.addRoute(method, full, label, where)
+	rt, rerr := a.addRoute(method, full, label, where)
+	if rerr != nil {
+		return rerr
+	}
 	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout, decoders: a.decoders}
 	if err := applyOptions(&cfg, opts); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if cfg.undocumented && (cfg.summary != "" || cfg.description != "" || cfg.operationID != "") {
-		fail(refusalf("Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other"))
+		return fail(refusalf("Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other"))
 	}
 	if cfg.undocumented {
 		if name := cfg.answerOption(); name != "" {
-			fail(refusalf("%s states answers in the API document, which Undocumented leaves this route out of: give one or the other", name))
+			return fail(refusalf("%s states answers in the API document, which Undocumented leaves this route out of: give one or the other", name))
 		}
 	}
 	info := RouteInfo{Method: method, Pattern: full, OperationID: routeOperationID(&cfg, method, full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
-		cfg.addEach(info, label, where)
+		if err := cfg.addEach(info, label, where); err != nil {
+			return err
+		}
 	}
 	if !cfg.undocumented {
 		if err := a.checkShape(method, full, where); err != nil {
-			fail(err)
+			return fail(err)
 		}
 	}
 	c := &compiler{a: a, method: method, params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: eventStream(reflect.TypeFor[Out]())}
 	in, err := c.compileInput(reflect.TypeFor[In]())
 	if err != nil {
-		fail(err)
+		return fail(err)
 	}
 	// A multipart Form derives the route's MaxBody from its files and fields (ADR 0044).
 	cfg.maxBody, cfg.maxBodyDerived = c.cfg.maxBody, c.cfg.maxBodyDerived
@@ -460,17 +469,17 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 		out, err = a.compileOutput(outT)
 	}
 	if err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if err := a.compileReturns(out, outT, cfg.returns, method); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	out.nameRoute(label)
 	if out.wk >= wrapStream && method == "HEAD" {
-		fail(refusalf("a HEAD route cannot return a stream: its answer has no body to stream"))
+		return fail(refusalf("a HEAD route cannot return a stream: its answer has no body to stream"))
 	}
 	if out.wk >= wrapStream && cfg.timeoutSet {
-		fail(refusalf("Timeout bounds how long the handler takes to return, and a Stream or Events runs after the handler has returned, outside the deadline, so the option would bound only the time to start the stream: end the stream on its context or a timer of its own, and set Limits.HandlerTimeout to bound producing it; a Timeout given to a Group goes on each route that is not a stream"))
+		return fail(refusalf("Timeout bounds how long the handler takes to return, and a Stream or Events runs after the handler has returned, outside the deadline, so the option would bound only the time to start the stream: end the stream on its context or a timer of its own, and set Limits.HandlerTimeout to bound producing it; a Timeout given to a Group goes on each route that is not a stream"))
 	}
 	var stated map[int]struct{}
 	wr := &wireRoute{method: method, pattern: full, where: where, inT: reflect.TypeFor[In](), outT: outT, in: in, out: out, unknown: cfg.unknown}
@@ -478,7 +487,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if !cfg.undocumented {
 		op, err := a.describeRoute(method, full, where, reflect.TypeFor[In](), in, outT, out, &cfg, c.provDefs, c.provSecs)
 		if err != nil {
-			fail(err)
+			return fail(err)
 		}
 		if op != nil {
 			a.docs = append(a.docs, op)
@@ -492,20 +501,20 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	rt.serve = tr.serve
 	rt.maxBody, rt.bodyTimeout = cfg.maxBody, cfg.bodyTimeout
 	if err := checkOnRoute(cfg.mw, method, in, out, c.provDefs); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if err := a.checkCrossSiteSession(method, cfg.mw, c.provDefs); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if err := a.checkSignedHosts(&cfg); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	// Checked last, so a route with another mistake is refused for that one first (ADR 0102).
 	if err := cfg.statesPolicy(howRoute); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	a.useOn(rt, cfg.mw)
 	// A Provider, a policy and a Request field receive the request view, which the chain builds; a
@@ -514,6 +523,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	*plan = *newRoutePlan(method, full, where, in, reflect.TypeFor[In](), cfg.signer)
 	plan.signerOptional = cfg.signerOptional
 	plan.opID = info.OperationID
+	return nil
 }
 
 // serve is the hot path of a typed route: run its Providers, decode the Input in place, call the
@@ -590,13 +600,15 @@ func (rt *typedRoute[In, Out]) call(a *App, ex *engine.Exchange, ctx context.Con
 
 // addRoute adds a route to the table and returns it with its pattern (ADR 0051), refusing a path
 // Options.Health answers (ADR 0052) and whatever the router refuses. The Registration lock is held.
-func (a *App) addRoute(method, full, label, where string) *route {
-	a.healthConflict(label, full, where)
+func (a *App) addRoute(method, full, label, where string) (*route, *RegistrationError) {
+	if err := a.healthConflict(label, full, where); err != nil {
+		return nil, err
+	}
 	rt := newRoute(full)
 	if err := a.router.Add(method, full, rt, where); err != nil {
-		panic(&RegistrationError{msg: err.Error()})
+		return nil, &RegistrationError{msg: err.Error()}
 	}
-	return rt
+	return rt, nil
 }
 
 // statedStatuses is the error statuses an operation's API document lists, by number: its

@@ -823,16 +823,19 @@ type wsRoute[In, Out, Msg any] struct {
 	validate func(*In) error
 }
 
-func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Msg], error), opts []RouteOption, where string) Route[In] {
+func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context.Context, In, *Socket[Out]) (Inbox[Msg], error), opts []RouteOption, where string, dst *routePlan) error {
 	full := prefix + pattern
 	label := "WebSocket " + full
-	fail := func(err error) { panic(registrationFailure(label, err, where)) }
+	fail := func(err error) *RegistrationError { return registrationFailure(label, err, where) }
 	if h == nil {
-		fail(refusalf("the handler is nil"))
+		return fail(refusalf("the handler is nil"))
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	rt := a.addRoute("GET", full, label, where)
+	rt, rerr := a.addRoute("GET", full, label, where)
+	if rerr != nil {
+		return rerr
+	}
 	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout, maxMessage: a.limits.MaxMessage, origin: a.origin, originDepth: -1}
 	if a.origin != nil {
 		cfg.originKind = originListed
@@ -841,52 +844,54 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 		}
 	}
 	if err := applyOptions(&cfg, opts); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if len(cfg.returns) > 0 {
-		fail(refusalf("Returns lists the answers of a handler that returns an interface, but a WebSocket handler returns an Inbox and answers 101: its messages are the Socket's and the Inbox's types"))
+		return fail(refusalf("Returns lists the answers of a handler that returns an interface, but a WebSocket handler returns an Inbox and answers 101: its messages are the Socket's and the Inbox's types"))
 	}
 	if cfg.mediaType != "" || len(cfg.sendsHeaders) > 0 {
 		name := "MediaType"
 		if cfg.mediaType == "" {
 			name = "SendsHeader"
 		}
-		fail(refusalf("%s states what a handler's answer sends, but a WebSocket route answers 101 with no body, and its messages are the Socket's type", name))
+		return fail(refusalf("%s states what a handler's answer sends, but a WebSocket route answers 101 with no body, and its messages are the Socket's type", name))
 	}
 	info := RouteInfo{Method: "GET", Pattern: full, OperationID: routeOperationID(&cfg, "GET", full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, WebSocket: true}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
-		cfg.addEach(info, label, where)
+		if err := cfg.addEach(info, label, where); err != nil {
+			return err
+		}
 	}
 	if int64(cfg.maxMessage) > a.limits.ReassemblyBudget {
-		fail(refusalf("MaxMessage is %d bytes, above the app's reassembly budget of %d bytes (Limits.ReassemblyBudget), so a message of that size could never be assembled: lower MaxMessage or raise the budget", cfg.maxMessage, a.limits.ReassemblyBudget))
+		return fail(refusalf("MaxMessage is %d bytes, above the app's reassembly budget of %d bytes (Limits.ReassemblyBudget), so a message of that size could never be assembled: lower MaxMessage or raise the budget", cfg.maxMessage, a.limits.ReassemblyBudget))
 	}
 	c := &compiler{a: a, method: "GET", params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: true}
 	in, err := c.compileInput(reflect.TypeFor[In]())
 	if err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if err := a.checkNarrowed(&cfg); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	plan := &wsPlan{origin: cfg.origin, pattern: full, addrs: &a.wsAddrs, app: &a.info, watch: a.socketWatch(full)}
 	lim := ws.DefaultLimits()
 	lim.MaxMessage = cfg.maxMessage
 	plan.lim = &lim
 	if err := a.compileSocket(plan, reflect.TypeFor[Out]()); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if err := a.compileMessage(plan, reflect.TypeFor[Msg](), cfg.unknown); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	plan.spec = engine.WSSpec{Limits: plan.lim, AcceptsBinary: plan.msgKind == bodyBytes}
 	if !cfg.undocumented {
 		op, err := a.describeRoute("GET", full, where, reflect.TypeFor[In](), in, nil, nil, &cfg, c.provDefs, c.provSecs)
 		if err != nil {
-			fail(err)
+			return fail(err)
 		}
 		if err := a.describeMessages(op, reflect.TypeFor[Out](), reflect.TypeFor[Msg](), cfg.unknown); err != nil {
-			fail(err)
+			return fail(err)
 		}
 		a.docs = append(a.docs, op)
 	}
@@ -896,18 +901,19 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	wr.validate = validatorOf[In](in)
 	rt.serve = wr.serve
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if err := a.checkSignedHosts(&cfg); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	if err := cfg.statesPolicy(howRoute); err != nil {
-		fail(err)
+		return fail(err)
 	}
 	a.useOn(rt, cfg.mw)
 	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0 || in.reqOffs != nil
 	a.wsRoutes++
-	return Route[In]{p: newRoutePlan("GET", full, where, in, reflect.TypeFor[In](), cfg.signer)}
+	*dst = *newRoutePlan("GET", full, where, in, reflect.TypeFor[In](), cfg.signer)
+	return nil
 }
 
 // describeMessages states a WebSocket route's messages under x-websocket, since OpenAPI 3.1 has no
@@ -1043,8 +1049,7 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 		rt.in.fillRequest(unsafe.Pointer(&in), req)
 	}
 	if steps := rt.in.provs; steps != nil {
-		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: noescapeP(unsafe.Pointer(&in)), steps: steps, tail: rt}
-		f.key = key
+		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: noescapeP(unsafe.Pointer(&in)), steps: steps, tail: rt, key: key}
 		steps[0].node.run(noescape(&f), 0)
 		return
 	}

@@ -74,8 +74,9 @@ type Request struct {
 	run                 *chainRun
 	gen                 uint64
 	method, path, query string
-	headers             string // the header lines as received, "Name: value\r\n" each, copied
-	host                string // an absolute-form or CONNECT target's authority; "" when the Host header says it
+	headers             string       // HTTP requests: header lines as received, "Name: value\r\n" each, copied
+	guardHeaders        []headerPair // Guard requests: validated header pairs without HTTP/1.1 re-serialization
+	host                string       // an absolute-form or CONNECT target's authority; "" when the Host header says it
 }
 
 // Method is the request method, an interned constant for the nine standard ones.
@@ -101,6 +102,14 @@ func (r Request) Host() string {
 // "" when the request has none. It scans the copy of the head line by line without allocating:
 // quick for one or two lookups.
 func (r Request) Header(name string) string {
+	if r.guardHeaders != nil {
+		for _, p := range r.guardHeaders {
+			if foldEq(p.name, name) {
+				return trimOWS(p.value)
+			}
+		}
+		return ""
+	}
 	b := r.headers
 	n := len(name)
 	for len(b) > 0 {
@@ -139,6 +148,23 @@ func (r Request) Header(name string) string {
 // field of its Input tagged cookie:"name" instead; this is for a middleware that decides before the Input exists.
 func (r Request) Cookie(name string) (value string, ok bool) {
 	if name == "" {
+		return "", false
+	}
+	if r.guardHeaders != nil {
+		for _, p := range r.guardHeaders {
+			if !foldEq(p.name, "cookie") {
+				continue
+			}
+			v := p.value
+			for len(v) > 0 {
+				var n, val string
+				var good bool
+				n, val, v, good = nextCookie(v)
+				if good && n == name {
+					return val, true
+				}
+			}
+		}
 		return "", false
 	}
 	b := r.headers

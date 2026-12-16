@@ -135,12 +135,13 @@ func Deprecated() RouteOption { return func(c *routeConfig) { c.deprecated = tru
 func Returns[T any]() RouteOption {
 	t := reflect.TypeFor[T]()
 	return func(c *routeConfig) {
-		switch {
-		case slices.Contains(c.returns, t):
-			c.refuse("Returns[%s] is given twice", t)
-		default:
-			c.returns = append(c.returns, t)
+		for _, r := range c.returns {
+			if r.t == t {
+				c.refuse("Returns[%s] is given twice", t)
+				return
+			}
 		}
+		c.returns = append(c.returns, returnType{t: t, make: makeVariant[T]})
 	}
 }
 
@@ -667,26 +668,26 @@ func safeMethod(m string) bool { return m == "GET" || m == "HEAD" || m == "OPTIO
 
 // registerOpenAPI is the Registration of Router.OpenAPI, run by Check after every other route: the
 // API document at path, for GET and HEAD, with the scoped options opts (ADR 0020, ADR 0102).
-func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where string) {
+func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where string) error {
 	label := "OpenAPI " + path
-	fail := func(format string, args ...any) {
-		panic(&RegistrationError{msg: label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
+	fail := func(format string, args ...any) *RegistrationError {
+		return &RegistrationError{msg: label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where}
 	}
 	switch {
 	case !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "{}?#"):
-		fail("the path must start with a slash and have no wildcard, query or fragment")
+		return fail("the path must start with a slash and have no wildcard, query or fragment")
 	case strings.TrimSpace(info.Title) == "":
-		fail("Info.Title is empty: OpenAPI requires a title")
+		return fail("Info.Title is empty: OpenAPI requires a title")
 	case strings.TrimSpace(info.Version) == "":
-		fail("Info.Version is empty: OpenAPI requires the version of the API (not of OpenAPI)")
+		return fail("Info.Version is empty: OpenAPI requires the version of the API (not of OpenAPI)")
 	}
 	for i, sv := range info.Servers {
 		if msg := checkServerURL(sv.URL); msg != "" {
-			fail("Info.Servers[%d].URL %q %s", i, sv.URL, msg)
+			return fail("Info.Servers[%d].URL %q %s", i, sv.URL, msg)
 		}
 		for j := range i {
 			if info.Servers[j].URL == sv.URL {
-				fail("Info.Servers[%d].URL %q is given twice (also Servers[%d])", i, sv.URL, j)
+				return fail("Info.Servers[%d].URL %q is given twice (also Servers[%d])", i, sv.URL, j)
 			}
 		}
 	}
@@ -694,9 +695,12 @@ func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where s
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.docInfo != nil {
-		fail("the document is already served at %s (registered at %s)", a.docPath, a.docWhere)
+		return fail("the document is already served at %s (registered at %s)", a.docPath, a.docWhere)
 	}
-	rt := a.addRoute("GET", path, label, where)
+	rt, rerr := a.addRoute("GET", path, label, where)
+	if rerr != nil {
+		return rerr
+	}
 	a.methods["GET"] = true
 	a.docInfo, a.docPath, a.docWhere = &info, path, where
 	rt.serve = func(a *App, ex *engine.Exchange, _ *router.Params, _ context.Context, _ *Request) {
@@ -705,7 +709,10 @@ func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where s
 		b := r.Body()
 		*b = append(*b, a.doc...)
 	}
-	a.eachBuiltin(rt, BuiltinOpenAPI, path, label, where, opts)
+	if err := a.eachBuiltin(rt, BuiltinOpenAPI, path, label, where, opts); err != nil {
+		return err
+	}
+	return nil
 }
 
 // OpenAPIDocument returns the bytes of the API document, the JSON that OpenAPI serves, without

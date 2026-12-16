@@ -90,11 +90,9 @@ type Pending[App, Option any] struct {
 
 	// Compile registers the route on app at Check, once. prefix is the Router's prefix joined to
 	// every enclosing Router's; scoped is every option that applies, outermost scope first, the
-	// scope marks between them, and Options last (what the function scoped of register.go builds
-	// today). It refuses as the register functions do today, by panicking with a
-	// *RegistrationError that names the route and Where; Check recovers that panic as the
-	// route's refusal. Any other panic is a defect of the framework and is not recovered.
-	Compile func(app App, prefix string, scoped []Option)
+	// scope marks between them, and Options last. It returns a *RegistrationError when the route
+	// is refused, naming the route and Where.
+	Compile func(app App, prefix string, scoped []Option) error
 }
 
 // ProviderExtras is what a Provider the framework registers for the application carries beyond

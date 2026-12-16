@@ -322,8 +322,8 @@ func addTyped[In, Out any](r *Router, method, pattern string, h func(context.Con
 	checkPattern(method, full, where)
 	plan := &routePlan{method: method, pattern: full, where: where, inT: reflect.TypeFor[In]()}
 	r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindTyped, Method: method, Pattern: pattern, Where: where, Options: opts,
-		Compile: func(a *App, prefix string, scoped []RouteOption) {
-			register(a, prefix, method, pattern, h, scoped, where, plan)
+		Compile: func(a *App, prefix string, scoped []RouteOption) error {
+			return register(a, prefix, method, pattern, h, scoped, where, plan)
 		}})
 	return Route[In]{p: plan}
 }
@@ -363,8 +363,8 @@ func (r *Router) WebSocket[In, Out, Msg any](pattern string, h func(context.Cont
 	checkPattern("GET", full, where)
 	plan := &routePlan{method: "GET", pattern: full, where: where, inT: reflect.TypeFor[In]()}
 	r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindWebSocket, Method: "GET", Pattern: pattern, Where: where, Options: opts,
-		Compile: func(a *App, prefix string, scoped []RouteOption) {
-			*plan = *registerWS(a, prefix, pattern, h, scoped, where).p
+		Compile: func(a *App, prefix string, scoped []RouteOption) error {
+			return registerWS(a, prefix, pattern, h, scoped, where, plan)
 		}})
 	return Route[In]{p: plan}
 }
@@ -376,8 +376,8 @@ func (r *Router) Static(prefix string, s Static, opts ...RouteOption) {
 	where := callerWhere()
 	r.mustApp("Static", where)
 	r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindStatic, Pattern: prefix, Where: where, Options: opts,
-		Compile: func(a *App, outer string, scoped []RouteOption) {
-			registerStatic(a, outer, prefix, s, scoped, where)
+		Compile: func(a *App, outer string, scoped []RouteOption) error {
+			return registerStatic(a, outer, prefix, s, scoped, where)
 		}})
 }
 
@@ -390,8 +390,8 @@ func (r *Router) OpenAPI(path string, info Info, opts ...RouteOption) {
 	where := callerWhere()
 	r.mustApp("OpenAPI", where)
 	r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindDocument, Method: "GET", Pattern: path, Where: where, Options: opts,
-		Compile: func(a *App, outer string, scoped []RouteOption) {
-			registerOpenAPI(a, outer+path, info, scoped, where)
+		Compile: func(a *App, outer string, scoped []RouteOption) error {
+			return registerOpenAPI(a, outer+path, info, scoped, where)
 		}})
 }
 
@@ -440,22 +440,16 @@ func (a *App) Check() error {
 	pending := a.pending
 	a.mu.Unlock()
 	var errs RegistrationErrors
-	compile := func(pr pendingRoute) {
-		defer func() {
-			if v := recover(); v != nil {
-				re, ok := v.(*RegistrationError)
-				if !ok {
-					panic(v)
-				}
-				errs = append(errs, re)
-			}
-		}()
-		pr.p.Compile(a, pr.r.full, pr.r.scoped(pr.p.Options))
-	}
 	// In the order of the calls, the document's route among them: what it describes is built
 	// when the app starts, after every route is compiled, so Routes lists the routes as written.
 	for _, pr := range pending {
-		compile(pr)
+		if err := pr.p.Compile(a, pr.r.full, pr.r.scoped(pr.p.Options)); err != nil {
+			if re, ok := err.(*RegistrationError); ok {
+				errs = append(errs, re)
+			} else {
+				errs = append(errs, &RegistrationError{msg: err.Error()})
+			}
+		}
 	}
 	errs = append(errs, a.checkSameRules()...)
 	errs = append(errs, a.checkGuards()...)

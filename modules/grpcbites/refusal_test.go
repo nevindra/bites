@@ -3,6 +3,7 @@ package grpcbites_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -148,11 +149,17 @@ func TestRegisteringAfterTheServerStartedPanics(t *testing.T) {
 func recovered(f func()) (msg string) {
 	defer func() {
 		if v := recover(); v != nil {
-			if err, ok := v.(error); ok {
-				msg = err.Error()
-			} else {
-				msg = fmt.Sprint(v)
+			err, ok := v.(error)
+			if !ok {
+				msg = fmt.Sprintf("non-error panic: %v", v)
+				return
 			}
+			var re *bites.RegistrationError
+			if !errors.As(err, &re) {
+				msg = fmt.Sprintf("not a *bites.RegistrationError (%T): %s", err, err.Error())
+				return
+			}
+			msg = err.Error()
 		}
 	}()
 	f()

@@ -134,27 +134,27 @@ const (
 // last, no wildcard). The route is GET (and HEAD) of prefix + "/{path...}", so a more specific
 // route of the app wins over it, and it runs the app's middleware and any given with Use. It runs
 // the policies of its Router before the file is looked for. It is left out of the API document.
-func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, where string) {
+func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, where string) error {
 	label := "Static " + outer + prefix
-	fail := func(format string, args ...any) {
-		panic(&RegistrationError{msg: label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where})
+	fail := func(format string, args ...any) *RegistrationError {
+		return &RegistrationError{msg: label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where}
 	}
 	if prefix != "/" && (!strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || strings.ContainsAny(prefix, "{}")) {
-		fail("the prefix is \"/\" or starts with a slash, does not end with one, and has no wildcard")
+		return fail("the prefix is \"/\" or starts with a slash, does not end with one, and has no wildcard")
 	}
 	if (s.Root == nil) == (s.FS == nil) {
-		fail("give exactly one of Root and FS")
+		return fail("give exactly one of Root and FS")
 	}
 	st := &staticRoute{root: s.Root, fsys: s.FS, index: s.Index, fallback: s.Fallback, immutable: s.Immutable}
 	if st.index == "" {
 		st.index = "index.html"
 	}
 	if !fs.ValidPath(st.index) || st.index == "." || strings.Contains(st.index, "/") {
-		fail("Index %q is not a plain file name: give a name with no slash, such as index.html", s.Index)
+		return fail("Index %q is not a plain file name: give a name with no slash, such as index.html", s.Index)
 	}
 	switch {
 	case s.MaxAge < 0 || (s.MaxAge > 0 && s.MaxAge < time.Second):
-		fail("MaxAge(%v) is not a cache lifetime: give whole seconds, or zero for no-cache", s.MaxAge)
+		return fail("MaxAge(%v) is not a cache lifetime: give whole seconds, or zero for no-cache", s.MaxAge)
 	case s.MaxAge > 0:
 		st.cache = "max-age=" + strconv.FormatInt(int64(s.MaxAge/time.Second), 10)
 	default:
@@ -169,16 +169,16 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 		}
 		m, err := indexEmbedded(fsys)
 		if err != nil {
-			fail("reading the embedded files: %v", err)
+			return fail("reading the embedded files: %v", err)
 		}
 		st.embedded = m
 	}
 	if s.Fallback != "" {
 		if !fs.ValidPath(s.Fallback) || s.Fallback == "." {
-			fail("Fallback %q is not a file name inside the directory", s.Fallback)
+			return fail("Fallback %q is not a file name inside the directory", s.Fallback)
 		}
 		if _, ok := st.lookup(s.Fallback); !ok {
-			fail("Fallback %q is not a regular file in the directory: a fallback that does not exist would answer every navigation with a 404", s.Fallback)
+			return fail("Fallback %q is not a regular file in the directory: a fallback that does not exist would answer every navigation with a 404", s.Fallback)
 		}
 	}
 	full := outer + prefix
@@ -191,38 +191,41 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	defer a.mu.Unlock()
 	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout}
 	if err := applyOptions(&cfg, opts); err != nil {
-		panic(registrationFailure(label, err, where))
+		return registrationFailure(label, err, where)
 	}
 	if cfg.summary != "" || cfg.description != "" || cfg.operationID != "" || len(cfg.returns) > 0 {
-		fail("Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored")
+		return fail("Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored")
 	}
 	if name := cfg.answerOption(); name != "" {
-		fail("%s states answers in the API document, which leaves static files out: give it to the typed routes instead", name)
+		return fail("%s states answers in the API document, which leaves static files out: give it to the typed routes instead", name)
 	}
 	info := RouteInfo{Method: "GET", Pattern: full + "/{path...}", Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, Static: true}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
-		cfg.addEach(info, label, where)
+		if err := cfg.addEach(info, label, where); err != nil {
+			return err
+		}
 	}
 	rt := newRoute(full + "/{path...}") // what Outcome.Route says, as RouteInfo.Pattern does
 	if err := a.router.Add("GET", full+"/{path...}", rt, where); err != nil {
-		panic(&RegistrationError{msg: err.Error()})
+		return &RegistrationError{msg: err.Error()}
 	}
 	a.methods["GET"] = true
 	st.rt = rt
 	rt.serve = st.serve
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {
-		panic(registrationFailure(label, err, where))
+		return registrationFailure(label, err, where)
 	}
 	if err := cfg.statesPolicy(howRoute); err != nil {
-		panic(registrationFailure(label, err, where))
+		return registrationFailure(label, err, where)
 	}
 	a.useOn(rt, cfg.mw)
 	rt.chain = len(cfg.mw) > 0
 	if err := a.guard(rt, &cfg, label, false, patternParams(full+"/{path...}")); err != nil {
-		panic(registrationFailure(label, err, where))
+		return registrationFailure(label, err, where)
 	}
 	a.statics = append(a.statics, st)
+	return nil
 }
 
 // embeddedFS reports whether fsys is an embed.FS, which cannot change while the program runs.

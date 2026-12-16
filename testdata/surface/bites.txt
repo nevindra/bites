@@ -295,6 +295,7 @@ func NewDate(year int, month time.Month, day int) (Date, error)
 func NewError(status int, format string, args ...any) *StatusError
 func NewID(ctx context.Context) uuid.UUID
 func NewOK[T any](body T) OK[T]
+func NewRegistrationError(msg string) *RegistrationError
 func NewResponse(status int) Response
 func NewSecret(s string) Secret
 func NewULID(ctx context.Context) ULID

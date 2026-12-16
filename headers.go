@@ -15,6 +15,14 @@ import (
 // uses Header.
 func (r Request) Headers() iter.Seq2[string, string] {
 	return func(yield func(name, value string) bool) {
+		if r.guardHeaders != nil {
+			for _, p := range r.guardHeaders {
+				if !yield(p.name, trimOWS(p.value)) {
+					return
+				}
+			}
+			return
+		}
 		b := r.headers
 		for len(b) > 0 {
 			i := strings.IndexByte(b, '\n')

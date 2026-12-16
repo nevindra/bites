@@ -559,6 +559,17 @@ func (s *credSpec) fill(a *App, req Request, dst unsafe.Pointer) error {
 func (r Request) uniqueHeader(name string) (string, int) {
 	var first string
 	n := 0
+	if r.guardHeaders != nil {
+		for _, p := range r.guardHeaders {
+			if foldEq(p.name, name) {
+				if n == 0 {
+					first = trimOWS(p.value)
+				}
+				n++
+			}
+		}
+		return first, n
+	}
 	b := r.headers
 	for len(b) > 0 {
 		i := strings.IndexByte(b, '\n')

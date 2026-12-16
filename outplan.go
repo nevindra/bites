@@ -3,7 +3,6 @@ package bites
 import (
 	"context"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -212,76 +211,92 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 	return p, nil
 }
 
+// returnType is one Returns[T]() declaration, carrying both its reflect.Type and a generic
+// constructor that builds its typed variant without raw interface-word indexing.
+type returnType struct {
+	t    reflect.Type
+	make func(p *outPlan) variant
+}
+
 // variant is one type a route declared with Returns (ADR 0013): its plan, found at run time by
 // comparing the dynamic type of the interface the handler returned.
 type variant struct {
-	t        reflect.Type
-	ptr      reflect.Type // *t, which a handler may return as well
-	plan     *outPlan
-	indirect bool // the interface holds a pointer to a copy of the value, not the value itself
+	t       reflect.Type
+	ptr     reflect.Type // *t, which a handler may return as well
+	plan    *outPlan
+	write   func(a *App, ex *engine.Exchange, v any, ctx context.Context) bool
+	discard func(a *App, v any)
+}
+
+func makeVariant[T any](p *outPlan) variant {
+	return variant{
+		t:    reflect.TypeFor[T](),
+		ptr:  reflect.TypeFor[*T](),
+		plan: p,
+		write: func(a *App, ex *engine.Exchange, v any, ctx context.Context) bool {
+			if val, ok := v.(T); ok {
+				p.write(a, ex, noescapeP(unsafe.Pointer(&val)), ctx)
+				return true
+			}
+			if ptr, ok := v.(*T); ok {
+				if ptr == nil {
+					return false
+				}
+				p.write(a, ex, unsafe.Pointer(ptr), ctx)
+				return true
+			}
+			return false
+		},
+		discard: func(a *App, v any) {
+			if val, ok := v.(T); ok {
+				p.discardStream(a, noescapeP(unsafe.Pointer(&val)))
+				return
+			}
+			if ptr, ok := v.(*T); ok && ptr != nil {
+				p.discardStream(a, unsafe.Pointer(ptr))
+			}
+		},
+	}
 }
 
 // writeDynamic answers with a value a handler returned as an interface. The plan is found in the
 // route's own list of declared types; a type the route did not declare is a logged 500, never
-// compiled on the fly. A value the interface holds by pointer is written from that pointer, with
-// no copy of it made (ADR 0003, ADR 0013).
+// compiled on the fly.
 func (p *outPlan) writeDynamic(a *App, ex *engine.Exchange, v any, ctx context.Context) {
 	if v == nil {
 		a.internalError(ex, refusalf("the handler returned a nil interface and no error"))
 		return
 	}
 	t := reflect.TypeOf(v)
-	data := (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1]
 	for i := range p.variants {
 		vr := &p.variants[i]
-		switch t {
-		case vr.t:
-			if vr.indirect {
-				vr.plan.write(a, ex, data, ctx)
-			} else {
-				c := reflect.New(t)
-				c.Elem().Set(reflect.ValueOf(v))
-				vr.plan.write(a, ex, c.UnsafePointer(), ctx)
-			}
-		case vr.ptr:
-			if data == nil {
+		if t == vr.t || t == vr.ptr {
+			if !vr.write(a, ex, v, ctx) {
 				a.internalError(ex, refusalf("the handler returned a nil pointer and no error"))
-				return
 			}
-			vr.plan.write(a, ex, data, ctx)
-		default:
-			continue
+			return
 		}
-		runtime.KeepAlive(v)
-		return
 	}
 	a.internalError(ex, refusalf("the handler returned %s, which its route does not declare: add Returns[%s]() to the route's options", t, t))
 }
 
-// isIndirect reports whether an interface holding a T keeps a pointer to a boxed copy. A boxed
-// zero value of a type held directly (a pointer, a map, a struct of one of them) has a nil data
-// word; any other has the address of its box.
-func isIndirect(t reflect.Type) bool {
-	v := reflect.Zero(t).Interface()
-	return (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1] != nil
-}
-
 // compileReturns reads the Returns of a route against its output type (ADR 0013): an interface
 // output needs each type it may hold declared, and nothing else may declare any.
-func (a *App) compileReturns(out *outPlan, t reflect.Type, returns []reflect.Type, method string) error {
+func (a *App) compileReturns(out *outPlan, t reflect.Type, returns []returnType, method string) error {
 	if t.Kind() != reflect.Interface {
 		if len(returns) > 0 && isOneOf(t) {
-			return refusalf("Returns[%s] is given, but the handler returns a %s, whose type arguments already say what it may return: drop the Returns", returns[0], oneOfName(t))
+			return refusalf("Returns[%s] is given, but the handler returns a %s, whose type arguments already say what it may return: drop the Returns", returns[0].t, oneOfName(t))
 		}
 		if len(returns) > 0 {
-			return refusalf("Returns[%s] is given, but the handler returns %s, which is not an interface: Returns declares what an interface return may hold", returns[0], t)
+			return refusalf("Returns[%s] is given, but the handler returns %s, which is not an interface: Returns declares what an interface return may hold", returns[0].t, t)
 		}
 		return nil
 	}
 	if len(returns) == 0 {
 		return refusalf("the handler returns %s, an interface, and the route has no Returns: declare each type it may return with Returns[T](), so the API description has its statuses and a wrong type is refused now and not answered with a 500", t)
 	}
-	for _, rt := range returns {
+	for _, r := range returns {
+		rt := r.t
 		switch {
 		case rt.Kind() == reflect.Interface:
 			return refusalf("Returns[%s] names an interface; declare the concrete types the handler returns", rt)
@@ -299,7 +314,7 @@ func (a *App) compileReturns(out *outPlan, t reflect.Type, returns []reflect.Typ
 		if p.wk >= wrapStream && method == "HEAD" {
 			return refusalf("Returns[%s]: a HEAD route cannot return a stream: its answer has no body to stream", rt)
 		}
-		out.variants = append(out.variants, variant{t: rt, ptr: reflect.PointerTo(rt), plan: p, indirect: isIndirect(rt)})
+		out.variants = append(out.variants, r.make(p))
 	}
 	return nil
 }
