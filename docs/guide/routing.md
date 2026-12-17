@@ -83,6 +83,14 @@ Two patterns that match exactly the same requests are a conflict. `app.Check` re
 pattern "GET /a/{y}" (registered at main.go:18) conflicts with pattern "GET /a/{x}" (registered at main.go:17): they match the same requests
 ```
 
+Two patterns that overlap without one being strictly more specific are a conflict too. `/a/{x}/b` and `/a/c/{y}` both match `/a/c/b`, and neither wins at every segment:
+
+```text
+pattern "GET /a/c/{y}" (registered at main.go:18) conflicts with pattern "GET /a/{x}/b" (registered at main.go:17): both match "GET /a/c/b", and neither is more specific
+```
+
+Give one route a distinct literal prefix so the two patterns do not overlap.
+
 A pattern ending in `/` is an anonymous rest wildcard, as in `ServeMux`. `GET /` catches every GET path nothing else takes. Write `/{$}` when you mean the root alone.
 
 ## Slashes, redirects and normalisation
