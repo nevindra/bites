@@ -354,7 +354,7 @@ func (w *StreamWriter) close(clean bool) bool {
 		}
 	}
 	c.sc.resp.body = w.buf[:0]
-	c.ex.wrote, c.ex.writeFailed = w.sent, w.err != nil
+	c.sc.ex.wrote, c.sc.ex.writeFailed = w.sent, w.err != nil
 	w.c, w.buf = nil, nil
 	return ok
 }
@@ -372,7 +372,7 @@ const (
 // connection running a stream is not idle, so it never parks.
 func (c *conn) runStream(f *fault) (outcome int, panicked bool) {
 	s := c.srv
-	ex := &c.ex
+	ex := &c.sc.ex
 	r := &c.sc.resp
 	req := &c.sc.req
 	run, live := r.stream, r.live
@@ -392,7 +392,7 @@ func (c *conn) runStream(f *fault) (outcome int, panicked bool) {
 		_, err := c.nc.Write(head)
 		c.setWriteDeadline(time.Time{})
 		r.head = head[:0]
-		c.ex.writeFailed = err != nil
+		c.sc.ex.writeFailed = err != nil
 		return endOf(err == nil, keep), false
 	}
 	w := &StreamWriter{c: c, chunked: chunked, keep: keep, live: live, sized: sized, length: length}

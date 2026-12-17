@@ -69,6 +69,7 @@ type scratch struct {
 	aux  []byte // chunked input and body draining; made on first use
 	req  h1.Request
 	resp Response
+	ex   Exchange   // the request in flight; in scratch so idle connections carry none of it
 	mp   *Multipart // the upload being read, set by OpenMultipart; in the pooled scratch so an idle connection carries nothing for it (ADR 0044)
 	slab wire.Slab  // the header a WebSocket message is decoded with; cleared after each message (ADR 0046)
 	// wdl is the write deadline the connection's goroutine last set while it held this scratch,
@@ -99,47 +100,43 @@ func newScratch() *scratch {
 	return sc
 }
 
-// conn is one connection: its goroutine's state, the Exchange it reuses, and the reqctx.Watch.
+// conn is one connection: its goroutine's state and the reqctx.Watch. Pointer-bearing fields come
+// first so GC stops scanning before the trailing scalar fields and idle/parked connections stay
+// compact (Exchange lives in the pooled scratch).
 type conn struct {
 	srv        *Server
 	nc         net.Conn
-	serveFn    func() // c.serve, made once so the hand-off to a fresh goroutine allocates nothing
 	prev, next *conn
-	state      atomic.Int32
-
-	sc     *scratch
-	r0, r1 int // unconsumed bytes of sc.buf are buf[r0:r1]
-	one    [1]byte
+	sc         *scratch
 	// rc is the socket's RawConn when it is a bare TCP connection, for the raw read of a hot wait
 	// and the raw write of an answer (rawio_linux.go); nil for any other kind and off Linux. It is
 	// made at the first answer (rcTried), once the PROXY protocol header and TLS are behind.
-	rc syscall.RawConn
-
-	ex  Exchange
+	rc  syscall.RawConn
 	ws  atomic.Pointer[WS]         // set when the connection has become a WebSocket (ADR 0036); atomic for Shutdown/largest
 	cur atomic.Pointer[reqctx.Ctx] // the request in flight, for onHangup and Shutdown
-
 	// Disconnect-watch state, made on the first Arm so a connection whose handlers never look at
 	// their context does not carry it (it is about 100 bytes of every idle connection).
-	w atomic.Pointer[watchState]
+	w  atomic.Pointer[watchState]
+	ps *parkState // made the first time the connection parks
 
+	// Non-pointer tail: never scanned by the GC.
+	r0, r1    int   // unconsumed bytes of sc.buf are buf[r0:r1]
+	idleUntil int64 // when the idle wait in progress ends (UnixNano, 0 for none)
+	state     atomic.Int32
+	pk        atomic.Int32 // who owns the connection: a goroutine, or the poller while it is parked (park.go)
+	// held is set while the request's body is read from the socket (holdBody): the reader-goroutine
+	// fallback must not read then, or it takes a byte of the body.
+	held    atomic.Bool
+	one     [1]byte
 	pending byte // the byte the reader goroutine took; used by the next request
 	hasPend bool
-
-	idleUntil time.Time // when the idle wait in progress ends
 	waiting bool  // an idle wait is in progress: its state and idleUntil are set (ADR 0005)
 	moved   bool  // the idle wait was handed to this goroutine after moveAfter
-	px      uint8 // the PROXY protocol: pxNone, pxDue or pxRead (proxy.go); in what was padding, so the struct keeps its size class
+	px      uint8 // the PROXY protocol: pxNone, pxDue or pxRead (proxy.go)
 	rcTried bool  // rc was looked for
 	pad     uint8 // the padding a hot wait blocks under (waitHot): a tier, the goroutine's, so serve resets it
-	shard   uint8 // shard index in Server.shards (fits in padding before pk)
+	shard   uint8 // shard index in Server.shards
 	parked  bool  // true when on shard.parked instead of shard.active (guarded by shard.mu)
-
-	pk atomic.Int32 // who owns the connection: a goroutine, or the poller while it is parked (park.go)
-	// held is set while the request's body is read from the socket (holdBody): the reader-goroutine
-	// fallback must not read then, or it takes a byte of the body. In what was padding.
-	held atomic.Bool
-	ps   *parkState // made the first time the connection parks
 }
 
 // What awaitRequest found.
@@ -166,7 +163,7 @@ func (c *conn) serve() {
 			}
 			continue // woken while it registered: read what woke it
 		case waitMove:
-			go c.serveFn()
+			go c.serve()
 			return
 		case waitEnd:
 			c.finish()
@@ -369,6 +366,7 @@ func (s *Server) cleanResponse(sc *scratch) {
 	}
 	sc.resp.spare = nil
 	sc.req = h1.Request{Headers: sc.req.Headers[:0]}
+	sc.ex = Exchange{}
 	sc.slab = wire.Slab{}
 	sc.auxRest = nil
 	sc.wnow = time.Time{}
@@ -585,19 +583,20 @@ func (c *conn) await() int {
 	if c.r1 > c.r0 {
 		return waitServe
 	}
-	until := c.idleUntil
+	untilNs := c.idleUntil
 	hot := false
 	if !c.moved && !c.waiting && w != nil && c.sc != nil && c.sc.rdl != 0 && w.msgDue == 0 {
 		// A busy WebSocket between messages: the hot wait keeps the deadline the last one armed
 		// and reads no clock. A timeout with bytes read since it was armed (wsSeen) is not a
 		// quiet moveAfter, and the wait arms again (below), so a quiet socket parks after between
 		// one and two moveAfter, and a busy one reads the clock once a moveAfter, not a message.
-		c.idleUntil = time.Time{}
+		c.idleUntil = 0
 		c.waiting = true
 		hot = true
-		until = time.Unix(0, c.sc.rdl)
+		untilNs = c.sc.rdl
 	} else if !c.moved {
 		now := c.waitStart()
+		nowNs := now.UnixNano()
 		if !c.waiting {
 			if w == nil {
 				if s.shutting.Load() {
@@ -607,9 +606,9 @@ func (c *conn) await() int {
 				if s.shutting.Load() && c.state.CompareAndSwap(stIdle, stClosing) {
 					return waitEnd
 				}
-				c.idleUntil = now.Add(s.o.IdleTimeout)
+				c.idleUntil = nowNs + int64(s.o.IdleTimeout)
 			} else {
-				c.idleUntil = w.messageDeadline() // zero: no deadline, the heartbeat watches
+				c.idleUntil = w.msgDue // zero: no deadline, the heartbeat watches
 			}
 			c.waiting = true
 			// A wait that begins with the last request's scratch still held is hot: until it moves
@@ -618,27 +617,31 @@ func (c *conn) await() int {
 			// goroutine and its stack for; parked or moved, it holds nothing (ADR 0005).
 			hot = c.sc != nil
 		}
-		until = now.Add(moveAfter)
-		if !c.idleUntil.IsZero() && c.idleUntil.Before(until) {
-			until = c.idleUntil
+		untilNs = nowNs + int64(moveAfter)
+		if c.idleUntil != 0 && c.idleUntil < untilNs {
+			untilNs = c.idleUntil
 		}
 		if hot {
 			// The deadline the last hot wait armed is kept while at least half of moveAfter is
 			// left of it and it falls before until: a busy connection changes its read deadline
 			// every moveAfter/2 instead of on each request. The wait ends a little earlier than
 			// moveAfter, which only moves or parks it sooner; it never ends past idleUntil.
-			if d := c.sc.rdl; d != 0 && d <= until.UnixNano() && d-now.UnixNano() >= int64(moveAfter/2) {
-				until = time.Unix(0, d)
+			if d := c.sc.rdl; d != 0 && d <= untilNs && d-nowNs >= int64(moveAfter/2) {
+				untilNs = d
 			} else {
-				c.nc.SetReadDeadline(until)
-				c.sc.rdl = until.UnixNano()
+				c.nc.SetReadDeadline(time.Unix(0, untilNs))
+				c.sc.rdl = untilNs
 				c.sc.wsSeen = false
 			}
 		} else {
-			c.setReadDeadline(until)
+			c.setReadDeadline(time.Unix(0, untilNs))
 		}
 	} else {
-		c.setReadDeadline(until)
+		if untilNs != 0 {
+			c.setReadDeadline(time.Unix(0, untilNs))
+		} else {
+			c.setReadDeadline(time.Time{})
+		}
 	}
 	var n int
 	var err error
@@ -657,7 +660,7 @@ func (c *conn) await() int {
 	} else {
 		n, err = c.nc.Read(c.one[:])
 	}
-	if n == 0 && !c.moved && errors.Is(err, os.ErrDeadlineExceeded) && (c.idleUntil.IsZero() || until.Before(c.idleUntil)) {
+	if n == 0 && !c.moved && errors.Is(err, os.ErrDeadlineExceeded) && (c.idleUntil == 0 || untilNs < c.idleUntil) {
 		if c.parkable() {
 			return waitPark
 		}
@@ -670,7 +673,7 @@ func (c *conn) await() int {
 	}
 	if n == 0 {
 		if w != nil {
-			if errors.Is(err, os.ErrDeadlineExceeded) && !c.idleUntil.IsZero() {
+			if errors.Is(err, os.ErrDeadlineExceeded) && c.idleUntil != 0 {
 				return waitMsgTimeout
 			}
 			w.readErr = err
@@ -716,7 +719,7 @@ func (c *conn) readHead() bool {
 		n, err := h1.ParseHead(sc.buf[:c.r1], &sc.req, s.o.Limits)
 		switch {
 		case err == nil:
-			c.ex.begin(n)
+			sc.ex.begin(c, n)
 			c.r0 = n
 			if armed {
 				c.setReadDeadline(time.Time{}) // body reads and draining set their own
@@ -773,7 +776,7 @@ func (c *conn) call(f *fault) (panicked bool) {
 				"method", string(req.Method), "target", string(req.Target), "remote", c.nc.RemoteAddr().String())
 		}
 	}()
-	c.srv.h.Serve(&c.ex)
+	c.srv.h.Serve(&c.sc.ex)
 	return false
 }
 
@@ -781,8 +784,8 @@ func (c *conn) call(f *fault) (panicked bool) {
 // continues.
 func (c *conn) handle() bool {
 	s := c.srv
-	ex := &c.ex
 	sc := c.sc
+	ex := &sc.ex
 	req := &sc.req
 
 	// The slab holds the head's copies, and the body too only when all of it is already in the
@@ -910,7 +913,7 @@ func (c *conn) handle() bool {
 // nobody observes. A panic that escapes the Ender is recovered and logged here, and closes the
 // connection: the answer is already out, and the engine cannot tell what state was left.
 func (c *conn) ended(e Ended) (ok bool) {
-	ex := &c.ex
+	ex := &c.sc.ex
 	en := ex.ender
 	if en == nil {
 		return true
@@ -967,9 +970,9 @@ func (c *conn) skipBody(rest int64) bool {
 // the buffer, which is kept; with none, the scratch is cleaned and kept for the next wait, which
 // gives it back if the connection stays quiet (await, dropScratch).
 func (c *conn) recycle() {
-	c.ex.bodyState, c.ex.sent100, c.ex.closeAfter = bodyNone, false, false
-	c.ex.body = nil // would pin the request's slab while the connection idles
 	sc := c.sc
+	sc.ex.bodyState, sc.ex.sent100, sc.ex.closeAfter = bodyNone, false, false
+	sc.ex.body = nil // would pin the request's slab while the connection idles
 	if len(sc.auxRest) > 0 && c.r0 == c.r1 {
 		if len(sc.auxRest) > len(sc.buf) {
 			sc.buf = make([]byte, len(sc.auxRest))
@@ -1054,11 +1057,15 @@ func (c *conn) write(keep bool) bool {
 	}
 	r.head = head[:0]
 	if err != nil {
-		c.ex.writeFailed = true
+		sc.ex.writeFailed = true
 		return false
 	}
-	c.ex.wrote = int64(len(body))
+	sc.ex.wrote = int64(len(body))
 	return true
+}
+
+func (s *Server) until(deadlineNs int64) time.Duration {
+	return time.Duration(deadlineNs - s.now().UnixNano())
 }
 
 var headMethod = []byte("HEAD")

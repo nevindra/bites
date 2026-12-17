@@ -277,8 +277,8 @@ func TestAWebSocketIsNotToldToGoTwiceWhenShutdownIsCalledTwice(t *testing.T) {
 // A field added to a WS is a field of every idle WebSocket (ADR 0003): leaving is a bool that
 // lands in the padding after the other flags, so the struct did not grow.
 func TestTheLeavingFlagAddsNoBytesToAnIdleWebSocket(t *testing.T) {
-	if got, want := unsafe.Sizeof(WS{}), uintptr(512); got != want {
-		t.Fatalf("sizeof(WS) = %d, want %d: a new field costs every idle socket", got, want)
+	if got, want := unsafe.Sizeof(WS{}), uintptr(480); got > want {
+		t.Fatalf("sizeof(WS) = %d, want <= %d: a new field costs every idle socket", got, want)
 	}
 }
 

@@ -71,7 +71,7 @@ const (
 type parkState struct {
 	c        *conn
 	rc       syscall.RawConn
-	resumeFn func()     // c.resume, made once so a wake allocates no closure
+	resumeFn func()     // test-only override for c.resume; nil in production so parking allocates no closure
 	node     wheel.Node // the idle timeout of a parked HTTP connection
 	pollerState
 }
@@ -127,7 +127,6 @@ func (c *conn) park() bool {
 			}
 		}
 		ps = &parkState{c: c, rc: rc}
-		ps.resumeFn = c.resume
 		ps.node.Init(c.wake)
 		ps.init()
 		c.ps = ps
@@ -143,9 +142,9 @@ func (c *conn) park() bool {
 		}
 		return c.move() // the socket is closed (the moved read sees it and ends) or epoll refused it
 	}
-	timed := !c.idleUntil.IsZero()
+	timed := c.idleUntil != 0
 	if timed {
-		s.timers().Add(&ps.node, c.idleUntil.Sub(s.now()))
+		s.timers().Add(&ps.node, s.until(c.idleUntil))
 	}
 	if c.pk.CompareAndSwap(pkParking, pkParked) {
 		return true // from here on this goroutine touches nothing of the connection
@@ -166,7 +165,7 @@ func (c *conn) park() bool {
 // replaces where it can.
 func (c *conn) move() bool {
 	c.moved = true
-	go c.serveFn()
+	go c.serve()
 	return true
 }
 
@@ -177,7 +176,11 @@ func (c *conn) wake() {
 		switch c.pk.Load() {
 		case pkParked:
 			if c.pk.CompareAndSwap(pkParked, pkOwned) {
-				go c.ps.resumeFn()
+				if c.ps.resumeFn != nil {
+					go c.ps.resumeFn()
+				} else {
+					go c.resume()
+				}
 				return
 			}
 		case pkParking:
@@ -196,7 +199,7 @@ func (c *conn) resume() {
 	if c.ws.Load() == nil {
 		c.srv.setParked(c, false)
 	}
-	if !c.idleUntil.IsZero() {
+	if c.idleUntil != 0 {
 		if t := c.srv.wheel.Load(); t != nil {
 			t.Remove(&c.ps.node)
 		}

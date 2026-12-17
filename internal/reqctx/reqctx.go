@@ -72,48 +72,41 @@ var closedchan = func() chan struct{} {
 	return c
 }()
 
-// Ctx is one request's context. See the package comment.
+// Ctx is one request's context. See the package comment. Pointer-bearing fields come first so the
+// GC stops scanning at the end of reqID's pointer word, skipping the mutexes, atomics and flags.
 type Ctx struct {
-	parent    context.Context
-	parentRun bool // parent can be cancelled (parent.Done() != nil), fixed at New
-
-	// state holds, in its low two bits, 0 while live and once cancelled stCanceled,
-	// stDeadline (cause says why) or stFinished (Finish's fast path: the cause is
-	// context.Canceled and is not written); stLooked once the done channel was made or an
-	// AfterFunc registered; and stArmed once someone asked for the Watch to be armed. cause is written before the cancelled state is stored, and is read
-	// only once state says stCanceled or stDeadline.
-	state atomic.Uint32
-	cause error
-	done  unsafe.Pointer // the chan struct{} made on first Done, read and written atomically (loadDone, storeDone)
-
-	mu  sync.Mutex // guards ext and the transition to cancelled
-	ext *ctxExt    // what AfterFunc and a cancellable parent need, made by the first of them
-
-	// wmu serialises Arm, Disarm and Finish so Disarm never races an Arm in flight. That someone
-	// asked for arming is the stArmed bit of state.
-	wmu      sync.Mutex
-	w        Watch
-	armedW   bool // w.Arm ran (under wmu)
-	finished bool // under wmu
-
-	// due is the engine's watchdog tick the request is due at (SetDue), 0 when it has no
-	// deadline, or DueFired with the tick it fired at. In what was padding, so the Ctx keeps its
-	// size class.
-	due atomic.Uint32
+	parent context.Context
+	cause  error
+	done   unsafe.Pointer // the chan struct{} made on first Done, read and written atomically (loadDone, storeDone)
+	ext    *ctxExt        // what AfterFunc and a cancellable parent need, made by the first of them
+	w      Watch
+	app    *App
+	origin *Origin
 
 	// trace is the request's W3C trace context as the root package encodes it (trace.go), "" when
 	// it has none. It is the request's own memory (its slab, or a string of its own), never the
 	// engine's buffer, so a Ctx kept after its request keeps it (ADR 0008). It is set before the
 	// handler runs, by the framework or an Observer's Start, and read afterwards.
 	trace string
+	// reqID is what RequestIDFrom answers from, set before the handler runs; it is a string of the
+	// request's own slab so a Ctx kept after its request answers with its own id (ADR 0008).
+	reqID string
 
-	// reqID, app and origin are what RequestIDFrom, Logger and Now answer from. They are set
-	// before the handler runs (by SetRequestID, serveChain and the route match); reqID is a string
-	// of the request's own slab, app is the app's and origin is the program's or the request's own,
-	// so a Ctx kept after its request answers with its own request and never another's (ADR 0008).
-	reqID  string
-	app    *App
-	origin *Origin
+	// Non-pointer tail: never scanned by the GC.
+	mu  sync.Mutex // guards ext and the transition to cancelled
+	wmu sync.Mutex // serialises Arm, Disarm and Finish so Disarm never races an Arm in flight
+	// state holds, in its low two bits, 0 while live and once cancelled stCanceled,
+	// stDeadline (cause says why) or stFinished (Finish's fast path: the cause is
+	// context.Canceled and is not written); stLooked once the done channel was made or an
+	// AfterFunc registered; and stArmed once someone asked for the Watch to be armed. cause is written before the cancelled state is stored, and is read
+	// only once state says stCanceled or stDeadline.
+	state atomic.Uint32
+	// due is the engine's watchdog tick the request is due at (SetDue), 0 when it has no
+	// deadline, or DueFired with the tick it fired at.
+	due       atomic.Uint32
+	parentRun bool // parent can be cancelled (parent.Done() != nil), fixed at New
+	armedW    bool // w.Arm ran (under wmu)
+	finished  bool // under wmu
 }
 
 // App is what a request's context knows of its app: the logger, the clock and the generator of

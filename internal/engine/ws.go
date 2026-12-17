@@ -231,39 +231,37 @@ type wsLeave struct {
 
 // WS is one WebSocket. The framework creates it with Exchange.NewWS before it calls the user's
 // handler, so the Socket it gives that handler has something to send on; nothing leaves before
-// the 101 does. A WS is never reused for another connection (ADR 0047).
+// the 101 does. A WS is never reused for another connection (ADR 0047). Pointer-bearing fields
+// come first so the GC stops scanning before the trailing scalar fields.
 type WS struct {
-	c   *conn
-	h   WSHandler
-	lim *ws.Limits
-	bin bool
-	// deflate says permessage-deflate was negotiated for this socket; cmsg that the message being
-	// received is compressed (the read loop's alone). They sit beside bin so they take no room of
-	// their own: an idle socket costs what it did before (ADR 0003).
-	deflate, cmsg bool
-	rd            ws.Reader // the read loop's alone
-	node          wheel.Node
-	ctx           WSContext
+	c        *conn
+	h        WSHandler
+	lim      *ws.Limits
+	in       *inliner // the machinery of the inline write, made on first use (ws_linux.go)
+	readErr  error
+	ctx      WSContext
+	node     wheel.Node
+	rd       ws.Reader // the read loop's alone
+	asm      []byte
+	q, spare [][]byte // queued frames, and the array the flusher just emptied
+	leave    []wsLeave
+	info     WSCloseInfo
 
-	flushFn func() // w.flush, made once so starting a flusher allocates nothing
-
-	pong atomic.Bool   // a pong came since the last tick (ADR 0039)
-	echo atomic.Uint32 // the status our Close carried, for AllowEcho
-
-	// asm is the message being assembled and msgDue when it must be whole (UnixNano, 0 for none);
-	// both are the read loop's.
-	asm       []byte
+	// Non-pointer tail: never scanned by the GC.
 	asmCharge int64
 	msgDue    int64
-
-	// Heartbeat state, the wheel's goroutine's alone.
-	pingOut bool
-	missed  int
-
-	mu         sync.Mutex // guards what follows
-	q, spare   [][]byte   // queued frames, and the array the flusher just emptied
-	qbytes     int64      // bytes queued, plus the batch the flusher holds
-	inflight   int64      // bytes in the flusher's batch
+	missed    int
+	qbytes    int64 // bytes queued, plus the batch the flusher holds
+	inflight  int64 // bytes in the flusher's batch
+	mu        sync.Mutex
+	echo      atomic.Uint32 // the status our Close carried, for AllowEcho
+	pong      atomic.Bool   // a pong came since the last tick (ADR 0039)
+	bin       bool
+	// deflate says permessage-deflate was negotiated for this socket; cmsg that the message being
+	// received is compressed (the read loop's alone).
+	deflate    bool
+	cmsg       bool
+	pingOut    bool
 	flushing   bool
 	partial    bool // q[0] is the rest of a frame already partly written: it is never dropped
 	active     bool // the 101 is out
@@ -271,14 +269,9 @@ type WS struct {
 	closeAfter bool  // the flusher drops the connection once the queue is empty
 	done       bool  // the connection has ended
 	leaving    bool  // Shutdown has told the socket to go: its wheel node is the 1001's, not the heartbeat's
-	hooks      uint8 // entries of leave that are no set, so Joined leaves them out; it fills the padding here
-
-	info    WSCloseInfo
-	infoSet bool
-	in      *inliner // the machinery of the inline write, made on first use (ws_linux.go)
-	inTried bool
-	leave   []wsLeave
-	readErr error
+	hooks      uint8 // entries of leave that are no set, so Joined leaves them out
+	infoSet    bool
+	inTried    bool
 }
 
 // NewWS makes the WS of a route whose handshake the framework has accepted. If the user's
@@ -286,7 +279,6 @@ type WS struct {
 func (ex *Exchange) NewWS(spec WSSpec) *WS {
 	w := &WS{c: ex.c, lim: spec.Limits, bin: spec.AcceptsBinary}
 	w.rd.Reset(spec.Limits)
-	w.flushFn = w.flush
 	w.node.Init(w.tick)
 	ex.ws = w
 	return w
@@ -498,7 +490,7 @@ func (c *conn) upgraded(w *WS) bool {
 	}
 	w.mu.Unlock()
 	if start {
-		go w.flushFn()
+		go w.flush()
 	}
 	if wt, ok := w.h.(WSWatcher); ok {
 		wt.Opened(w)
@@ -911,7 +903,7 @@ func (w *WS) beginClose(code uint16, reason string, info WSCloseInfo, drop, afte
 	w.echo.Store(uint32(code))
 	w.ctx.Cancel(closeCause(code))
 	if start {
-		go w.flushFn()
+		go w.flush()
 	}
 }
 
@@ -1061,7 +1053,7 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 		start := w.wantFlusher()
 		w.mu.Unlock()
 		if start {
-			go w.flushFn()
+			go w.flush()
 		}
 		return true, nil
 	}
@@ -1072,7 +1064,7 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 	start := w.queueCharged(frame, size)
 	w.mu.Unlock()
 	if start {
-		go w.flushFn()
+		go w.flush()
 	}
 	return true, nil
 }
@@ -1164,7 +1156,7 @@ func (w *WS) control(frame []byte) {
 	start := w.queue(frame)
 	w.mu.Unlock()
 	if start {
-		go w.flushFn()
+		go w.flush()
 	}
 }
 

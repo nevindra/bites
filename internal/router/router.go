@@ -73,7 +73,7 @@ func stdMethodIdx(m []byte) int {
 // it; Lookup fills it without allocating. A {rest...} value is the whole
 // remainder after the slash, slashes included.
 type Params struct {
-	Names  [MaxParams]string // from the pattern, set at Add time (shared, immutable)
+	Names  []string          // shared, immutable slice from the matched entry (set at Add time)
 	Values [MaxParams][]byte // slices of the path passed to Lookup
 	N      int
 }
@@ -325,6 +325,7 @@ func (r *Router[H]) buildAllow(mask uint64) string {
 // The path is as given, without the query.
 func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, allow string) {
 	p.N = 0
+	p.Names = nil
 	if len(rawPath) == 0 || rawPath[0] != '/' {
 		return h, NotFound, ""
 	}
@@ -357,13 +358,14 @@ func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, 
 		m.want = want
 		if e := m.walk(r.root, rawPath, 1, 0); e != nil {
 			p.N = len(e.names)
-			copy(p.Names[:], e.names)
+			p.Names = e.names
 			return e.h, Found, ""
 		}
 	}
 	m.want = collectAll
 	m.walk(r.root, rawPath, 1, 0)
 	p.N = 0
+	p.Names = nil
 	if m.mask == 0 {
 		return h, NotFound, ""
 	}

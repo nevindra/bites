@@ -368,8 +368,6 @@ func (s *Server) serve(l net.Listener, tlsCfg *tls.Config, px *ProxyProtocol) er
 			nc = tls.Server(nc, tlsCfg) // no bytes move until the connection's goroutine handshakes
 		}
 		c := &conn{srv: s, nc: nc, px: pxState}
-		c.ex.c = c
-		c.serveFn = c.serve
 		if !s.add(c) {
 			nc.Close()
 			<-s.sem
@@ -378,7 +376,7 @@ func (s *Server) serve(l net.Listener, tlsCfg *tls.Config, px *ProxyProtocol) er
 		if tlsCfg != nil {
 			go c.handshake()
 		} else {
-			go c.serveFn()
+			go c.serve()
 		}
 	}
 }

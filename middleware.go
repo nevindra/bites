@@ -509,23 +509,24 @@ func foldEq(a, b string) bool {
 // reaches user code: Next and Request hold a pointer to it and a generation, and every use checks
 // the generation, which release moves on when the request is answered (ADR 0008).
 type chainRun struct {
-	mu    sync.Mutex // guards live Request reads/writes against release() and pool reuse
+	// Pointer-bearing fields first so the GC stops scanning before the trailing scalar fields.
 	a     *App
 	ex    *engine.Exchange
-	gen   atomic.Uint64
 	rt    *route
-	ps    router.Params
+	rc    *reqctx.Ctx // the request's context, which holds what AddLogAttrs(ctx, ...) kept, read at End
+	guard *guardConn  // a Guard's check (ADR 0121): ex is nil, and the connection is read from here
+	err   error       // the last error answered (NoteError), told to Observers at End
+	reqID string      // SetRequestID, kept until End (the engine clears its own once the answer is built)
+	hdr   []headerPair
+	attrs []slog.Attr
+	ctxs  []context.Context
 	req   Request
-	hdr   []headerPair // the headers middleware added to the answers of this request, see Response
-	attrs []slog.Attr  // AddLogAttrs, in the order they were added
-	rc    *reqctx.Ctx  // the request's context, which holds what AddLogAttrs(ctx, ...) kept, read at End
-	err   error        // the last error answered (NoteError), told to Observers at End
-	reqID string       // SetRequestID, kept until End (the engine clears its own once the answer is built)
-	guard *guardConn   // a Guard's check (ADR 0121): ex is nil, and the connection is read from here
-
-	// Observers (ADR 0051): when Start and End ran, and the context each Start returned, in order.
+	ps    router.Params
+	// Observers (ADR 0051): when Start and End ran.
 	began, ended time.Time
-	ctxs         []context.Context
+
+	mu  sync.Mutex // guards live Request reads/writes against release() and pool reuse
+	gen atomic.Uint64
 }
 
 // runSeq gives each chainRun its own range of generations: a run the pool dropped and a new one
@@ -548,7 +549,8 @@ func (r *chainRun) release() {
 	r.ex, r.rt, r.req, r.reqID, r.err, r.rc = nil, nil, Request{}, "", nil, nil
 	clear(r.ctxs)
 	r.ctxs = r.ctxs[:0]
-	clear(r.ps.Values[:])
+	clear(r.ps.Values[:r.ps.N])
+	r.ps.Names = nil
 	r.ps.N = 0
 	clear(r.hdr)
 	r.hdr = r.hdr[:0]
@@ -576,7 +578,7 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params, misd
 	r.mu.Unlock()
 	if rt != nil {
 		r.ps.N = ps.N // only the wildcards the match filled, not the whole array
-		copy(r.ps.Names[:ps.N], ps.Names[:ps.N])
+		r.ps.Names = ps.Names
 		copy(r.ps.Values[:ps.N], ps.Values[:ps.N])
 	}
 	// The Input reads its header, cookie and plain path and query values out of the copy of the

@@ -37,29 +37,28 @@ func BodyTooLarge(max int64) *h1.Error {
 	return &h1.Error{Status: 413, Close: true, Reason: "request body too large: this route reads at most " + strconv.FormatInt(max, 10) + " bytes"}
 }
 
-// Exchange is one request in flight. The engine owns it and reuses it for the next request on
-// the connection, so it never reaches user code (ADR 0008): the framework copies what users
-// see into the slab.
+// Exchange is one request in flight. The engine owns it inside the pooled scratch and reuses it
+// for the next request on the connection, so an idle connection carries none of it and it never
+// reaches user code (ADR 0008): the framework copies what users see into the slab.
 type Exchange struct {
-	c          *conn
-	slab       wire.Slab
-	ctx        *reqctx.Ctx
-	headLen    int
-	bodyState  uint8
-	sent100    bool
-	closeAfter bool
-	body       []byte
-	slabSize   int  // what the slab will be made with, until the first call of Slab
-	slabReady  bool // the slab has its buffer
-	reqID      string
-	ws         *WS // the WebSocket the route is opening, between NewWS and the end of the request (ws.go)
+	// Pointer-bearing fields first so GC stops scanning before the trailing scalar fields.
+	c     *conn
+	ctx   *reqctx.Ctx
+	ws    *WS   // the WebSocket the route is opening, between NewWS and the end of the request (ws.go)
+	ender Ender // set by the framework with Observe (ADR 0051)
+	slab  wire.Slab
+	body  []byte
+	reqID string
 
-	// What an Observer is told when the request has ended (ADR 0051): set by the framework with
-	// Observe, and counted by the engine as the body is read and the answer written.
-	ender       Ender
 	readN       int64 // body bytes read from the client
 	wrote       int64 // body bytes written, after gzip
-	writeFailed bool  // a write of the answer failed: the client left or stopped reading
+	headLen     int
+	slabSize    int // what the slab will be made with, until the first call of Slab
+	bodyState   uint8
+	sent100     bool
+	closeAfter  bool
+	slabReady   bool // the slab has its buffer
+	writeFailed bool // a write of the answer failed: the client left or stopped reading
 }
 
 // Ender is told once that an observed request has really ended (ADR 0051): after the last byte
@@ -110,7 +109,8 @@ func (ex *Exchange) NoteError(err error) {
 // when End has run.
 func (ex *Exchange) Observe(e Ender) { ex.ender = e }
 
-func (ex *Exchange) begin(headLen int) {
+func (ex *Exchange) begin(c *conn, headLen int) {
+	ex.c = c
 	ex.headLen = headLen
 	ex.reqID = ""
 	ex.body = nil
