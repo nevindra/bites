@@ -66,7 +66,11 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 	if err != nil {
 		return nil, err
 	}
-	defer sub.Rollback(context.WithoutCancel(ctx))
+	defer func() {
+		c, cancel := cleanupCtx(ctx)
+		defer cancel()
+		sub.Rollback(c)
+	}()
 	conn := sub.Conn()
 	desc, err := conn.PgConn().Prepare(ctx, "", s.sql, nil)
 	if err != nil {

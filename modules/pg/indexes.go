@@ -85,7 +85,11 @@ func orderIndexProblem(ctx context.Context, db DB, sql string, o Order) (problem
 	if err != nil {
 		return "", "", err
 	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
+	defer func() {
+		c, cancel := cleanupCtx(ctx)
+		defer cancel()
+		tx.Rollback(c)
+	}()
 	desc, err := tx.Conn().PgConn().Prepare(ctx, "", sql, nil)
 	if err != nil {
 		return "", "", nil // Check reports a statement that does not prepare

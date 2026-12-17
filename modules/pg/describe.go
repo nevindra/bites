@@ -83,7 +83,11 @@ func Describe(ctx context.Context, db DB, sql string) (Description, error) {
 	if err != nil {
 		return Description{}, fmt.Errorf("pg: Describe: %w", err)
 	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
+	defer func() {
+		c, cancel := cleanupCtx(ctx)
+		defer cancel()
+		tx.Rollback(c)
+	}()
 	conn := tx.Conn()
 	desc, err := conn.PgConn().Prepare(ctx, "", sql, nil)
 	if err != nil {

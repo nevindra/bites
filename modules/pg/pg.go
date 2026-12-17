@@ -207,7 +207,8 @@ func translate(err error, where string, sql ...string) error {
 	}
 	var ce *ConstraintError
 	var ct *contentionError
-	if errors.As(err, &ce) || errors.As(err, &ct) {
+	var te *timeoutError
+	if errors.As(err, &ce) || errors.As(err, &ct) || errors.As(err, &te) {
 		return err
 	}
 	var pe *pgconn.PgError

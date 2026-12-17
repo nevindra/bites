@@ -1440,3 +1440,170 @@ func TestAStatementCancelledBecauseItsContextEndedIsTheContextsErrorAndNotStatem
 		t.Fatalf("err = %v; want context.DeadlineExceeded and not ErrStatementTimeout", err)
 	}
 }
+
+func TestRowTypeOfAndIsValueAreSafeUnderConcurrentAccess(t *testing.T) {
+	type r0 struct{ A int64 }
+	type r1 struct{ B string }
+	type r2 struct{ C time.Time }
+	type r3 struct{ D bool }
+	type r4 struct{ E float64 }
+	type r5 struct{ F []byte }
+	type r6 struct{ G int32 }
+	type r7 struct{ H bites.Opt[string] }
+	types := []reflect.Type{
+		reflect.TypeFor[r0](),
+		reflect.TypeFor[r1](),
+		reflect.TypeFor[r2](),
+		reflect.TypeFor[r3](),
+		reflect.TypeFor[r4](),
+		reflect.TypeFor[r5](),
+		reflect.TypeFor[r6](),
+		reflect.TypeFor[r7](),
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, rt := range types {
+		for range 4 {
+			wg.Add(1)
+			go func(ty reflect.Type) {
+				defer wg.Done()
+				<-start
+				_ = isValue(ty)
+				if _, err := rowTypeOf(ty); err != nil {
+					t.Errorf("rowTypeOf(%s): %v", ty, err)
+				}
+			}(rt)
+		}
+	}
+	close(start)
+	wg.Wait()
+}
+
+type fakeTxDB struct {
+	beginErr            error
+	commitErr           error
+	execErr             error
+	rollbackCalled      bool
+	rollbackErrAtCall   error
+	rollbackHasDeadline bool
+}
+
+func (f *fakeTxDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	if f.beginErr != nil {
+		return nil, f.beginErr
+	}
+	return &fakeTx{db: f}, nil
+}
+func (f *fakeTxDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, f.execErr
+}
+func (f *fakeTxDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeTxDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return errRow{errors.New("unused")}
+}
+
+type fakeTx struct {
+	pgx.Tx
+	db                  *fakeTxDB
+	execCalls           int
+	failOnExecN         int
+	rollbackCalled      bool
+	rollbackErrAtCall   error
+	rollbackHasDeadline bool
+}
+
+func (f *fakeTx) Commit(ctx context.Context) error { return f.db.commitErr }
+func (f *fakeTx) Rollback(ctx context.Context) error {
+	f.db.rollbackCalled = true
+	f.db.rollbackErrAtCall = ctx.Err()
+	_, f.db.rollbackHasDeadline = ctx.Deadline()
+	f.rollbackCalled = true
+	f.rollbackErrAtCall = ctx.Err()
+	_, f.rollbackHasDeadline = ctx.Deadline()
+	return nil
+}
+func (f *fakeTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.execCalls++
+	if strings.HasPrefix(sql, "ROLLBACK TO SAVEPOINT") {
+		f.rollbackCalled = true
+		f.rollbackErrAtCall = ctx.Err()
+		_, f.rollbackHasDeadline = ctx.Deadline()
+		return pgconn.CommandTag{}, nil
+	}
+	if strings.HasPrefix(sql, "RELEASE SAVEPOINT") && f.rollbackCalled {
+		return pgconn.CommandTag{}, nil
+	}
+	if f.failOnExecN == 0 || f.execCalls == f.failOnExecN {
+		return pgconn.CommandTag{}, f.db.execErr
+	}
+	return pgconn.CommandTag{}, nil
+}
+
+func TestWithTxContextCancellationIsNotMisclassifiedAsStatementTimeout(t *testing.T) {
+	cancel57014 := &pgconn.PgError{Code: "57014", Message: "canceling statement due to user request"}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("begin", func(t *testing.T) {
+		db := &fakeTxDB{beginErr: cancel57014}
+		err := WithTx(canceledCtx, db, TxOptions{}, func(tx Tx) error { return nil })
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrStatementTimeout) {
+			t.Fatalf("begin err = %v; want context.Canceled and not ErrStatementTimeout", err)
+		}
+	})
+
+	t.Run("commit and bounded rollback", func(t *testing.T) {
+		db := &fakeTxDB{commitErr: cancel57014}
+		err := WithTx(canceledCtx, db, TxOptions{}, func(tx Tx) error { return nil })
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrStatementTimeout) {
+			t.Fatalf("commit err = %v; want context.Canceled and not ErrStatementTimeout", err)
+		}
+		if !db.rollbackCalled {
+			t.Fatal("rollback was not called")
+		}
+		if db.rollbackErrAtCall != nil {
+			t.Fatalf("rollback ctx already ended at call: %v", db.rollbackErrAtCall)
+		}
+		if !db.rollbackHasDeadline {
+			t.Fatal("rollback ctx has no deadline; expected bounded cleanup timeout")
+		}
+	})
+
+	t.Run("savepoint", func(t *testing.T) {
+		outer := &fakeTx{db: &fakeTxDB{execErr: cancel57014}, failOnExecN: 1}
+		err := WithTx(canceledCtx, outer, TxOptions{}, func(tx Tx) error { return nil })
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrStatementTimeout) {
+			t.Fatalf("savepoint err = %v; want context.Canceled and not ErrStatementTimeout", err)
+		}
+	})
+
+	t.Run("release savepoint and bounded rollback", func(t *testing.T) {
+		outer := &fakeTx{db: &fakeTxDB{execErr: cancel57014}, failOnExecN: 2}
+		err := WithTx(canceledCtx, outer, TxOptions{}, func(tx Tx) error { return nil })
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrStatementTimeout) {
+			t.Fatalf("release savepoint err = %v; want context.Canceled and not ErrStatementTimeout", err)
+		}
+		if !outer.rollbackCalled {
+			t.Fatal("savepoint rollback was not called")
+		}
+		if outer.rollbackErrAtCall != nil {
+			t.Fatalf("savepoint rollback ctx already ended at call: %v", outer.rollbackErrAtCall)
+		}
+		if !outer.rollbackHasDeadline {
+			t.Fatal("savepoint rollback ctx has no deadline; expected bounded cleanup timeout")
+		}
+	})
+}
+
+func TestTranslateDoesNotDoubleWrapTimeoutError(t *testing.T) {
+	orig := translate(&pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}, "first.go:10 query")
+	if !errors.Is(orig, ErrStatementTimeout) {
+		t.Fatalf("orig = %v; want ErrStatementTimeout", orig)
+	}
+	again := translate(orig, "second.go:20 outer")
+	if again != orig {
+		t.Fatalf("translate double-wrapped timeoutError: got %q, want %q", again.Error(), orig.Error())
+	}
+}

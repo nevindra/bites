@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -107,10 +108,12 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (e
 		tx, err = b.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.TxIsoLevel(opts.Isolation), AccessMode: mode})
 	}
 	if err != nil {
-		return translate(err, where+": begin")
+		return translate(ended(ctx, err), where+": begin")
 	}
 	rollback := func() {
-		tx.Rollback(context.WithoutCancel(ctx))
+		c, cancel := cleanupCtx(ctx)
+		defer cancel()
+		tx.Rollback(c)
 	}
 	// returned stays false when fn panics or calls runtime.Goexit; a deferred call runs for both.
 	returned := false
@@ -133,7 +136,7 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (e
 		if errors.Is(err, pgx.ErrTxCommitRollback) {
 			return fmt.Errorf("pg: %s: the transaction was rolled back at commit, because a statement in it failed and fn returned nil: return the statement's error from fn: %w", where, err)
 		}
-		return translate(err, where+": commit")
+		return translate(ended(ctx, err), where+": commit")
 	}
 	return nil
 }
@@ -152,10 +155,11 @@ var savepoints atomic.Uint64
 func savepoint(ctx context.Context, outer Tx, where string, fn func(tx Tx) error) error {
 	name := "bites_pg_" + strconv.FormatUint(savepoints.Add(1), 10)
 	if _, err := outer.Exec(ctx, "SAVEPOINT "+name); err != nil {
-		return translate(err, where+": savepoint")
+		return translate(ended(ctx, err), where+": savepoint")
 	}
 	back := func() {
-		c := context.WithoutCancel(ctx)
+		c, cancel := cleanupCtx(ctx)
+		defer cancel()
 		outer.Exec(c, "ROLLBACK TO SAVEPOINT "+name)
 		outer.Exec(c, "RELEASE SAVEPOINT "+name)
 	}
@@ -180,7 +184,15 @@ func savepoint(ctx context.Context, outer Tx, where string, fn func(tx Tx) error
 		if errors.As(err, &pe) && pe.Code == "25P02" {
 			return fmt.Errorf("pg: %s: the savepoint was rolled back, because a statement in it failed and fn returned nil: return the statement's error from fn: %w", where, err)
 		}
-		return translate(err, where+": release savepoint")
+		return translate(ended(ctx, err), where+": release savepoint")
 	}
 	return nil
+}
+
+const cleanupTimeout = 5 * time.Second
+
+// cleanupCtx returns a bounded context for rollback, close, or unlock cleanup that must still run
+// after ctx has been cancelled, without hanging indefinitely if the database stops answering.
+func cleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 }

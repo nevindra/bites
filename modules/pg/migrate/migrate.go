@@ -88,7 +88,11 @@ func (m migrator) Migrate(ctx context.Context, sets ...migrate.Set) error {
 		if err != nil {
 			return fmt.Errorf("pg/migrate: cannot open the connection the migrations run on: %w", err)
 		}
-		defer conn.Close(context.WithoutCancel(ctx))
+		defer func() {
+			c, cancel := cleanupCtx(ctx)
+			defer cancel()
+			conn.Close(c)
+		}()
 		db = conn
 	}
 	err := Run(ctx, db, sets...)
@@ -114,7 +118,13 @@ const (
 	// recordTimeout bounds the record of a version that ran outside a transaction, which is written
 	// even when the caller's context has ended: the statement is done and only the row says so.
 	recordTimeout = 10 * time.Second
+	// cleanupTimeout bounds rollback, close and unlock calls after ctx has ended.
+	cleanupTimeout = 5 * time.Second
 )
+
+func cleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+}
 
 // lockKey is the advisory lock every Run takes, whatever its Sets: migrations of one database are
 // applied one at a time.
@@ -199,7 +209,11 @@ func step(ctx context.Context, db DB, s migrate.Set) (done bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
+	defer func() {
+		c, cancel := cleanupCtx(ctx)
+		defer cancel()
+		tx.Rollback(c)
+	}()
 	if _, err := tx.Exec(ctx, qLockTimeout); err != nil {
 		return false, fmt.Errorf("pg/migrate: set %q: setting lock_timeout: %w", s.Name, err)
 	}
@@ -248,13 +262,17 @@ func lockedTx(ctx context.Context, db DB, s migrate.Set) (pgx.Tx, error) {
 		}
 		var got bool
 		if err := tx.QueryRow(ctx, qLock, lockKey).Scan(&got); err != nil {
-			tx.Rollback(context.WithoutCancel(ctx))
+			c, cancel := cleanupCtx(ctx)
+			tx.Rollback(c)
+			cancel()
 			return nil, fmt.Errorf("pg/migrate: set %q: taking the lock: %w", s.Name, err)
 		}
 		if got {
 			return tx, nil
 		}
-		tx.Rollback(context.WithoutCancel(ctx))
+		c, cancel := cleanupCtx(ctx)
+		tx.Rollback(c)
+		cancel()
 		select {
 		case <-time.After(20 * time.Millisecond):
 		case <-ctx.Done():
@@ -328,7 +346,11 @@ func upToDate(ctx context.Context, db DB, sets []migrate.Set) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("pg/migrate: %w", err)
 	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
+	defer func() {
+		c, cancel := cleanupCtx(ctx)
+		defer cancel()
+		tx.Rollback(c)
+	}()
 	var exists bool
 	if err := tx.QueryRow(ctx, qExists, migrate.Table).Scan(&exists); err != nil {
 		return false, fmt.Errorf("pg/migrate: looking for %s: %w", migrate.Table, err)
@@ -369,7 +391,11 @@ func outsideTransaction(ctx context.Context, db DB, s migrate.Set, m migrate.Mig
 	if _, err := c.Exec(ctx, qSessionLock, lockKey); err != nil {
 		return fmt.Errorf("pg/migrate: set %q version %d: taking the lock: %w", s.Name, m.Version, err)
 	}
-	defer c.Exec(context.WithoutCancel(ctx), qSessionUnlock, lockKey)
+	defer func() {
+		uctx, cancel := cleanupCtx(ctx)
+		defer cancel()
+		c.Exec(uctx, qSessionUnlock, lockKey)
+	}()
 	at, err := applied(ctx, c, qApplied, s)
 	if err != nil {
 		return err

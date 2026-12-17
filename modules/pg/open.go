@@ -336,7 +336,11 @@ func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error {
 	if err != nil {
 		return fmt.Errorf("pg: cannot open the connection the migrations run on: %w", err)
 	}
-	defer conn.Close(context.WithoutCancel(ctx))
+	defer func() {
+		c, cancel := cleanupCtx(ctx)
+		defer cancel()
+		conn.Close(c)
+	}()
 	err = pgmigrate.Run(ctx, conn, sets...)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("pg: the migrations did not finish in the time the app gives a Component to migrate (Options.ComponentTimeout, 30 seconds unless set): raise it for a migration that takes longer, or apply the migrations before the deploy with pg/migrate.Run in a job, and the app finds them applied: %w", err)

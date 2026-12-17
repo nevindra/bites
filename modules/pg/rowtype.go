@@ -122,9 +122,15 @@ var (
 	boolType    = reflect.TypeFor[bool]()
 	stringType  = reflect.TypeFor[string]()
 	bytesType   = reflect.TypeFor[[]byte]()
+	typeMapMu   sync.Mutex
 	typeMap     = pgtype.NewMap()
 	optPkg      = reflect.TypeFor[bites.Opt[int]]().PkgPath()
 )
+
+func init() {
+	// Prime pgx's lazy reflectTypeToType map before any concurrent rowTypeOf call.
+	typeMap.TypeForValue(nil)
+}
 
 // isValue reports whether a struct type is read as one column, not as a row: time.Time, a type pgx
 // knows (pgtype.Numeric, pgtype.Interval ...), a sql.Scanner, or a bites.Opt.
@@ -135,7 +141,9 @@ func isValue(t reflect.Type) bool {
 	if reflect.PointerTo(t).Implements(scannerType) {
 		return true
 	}
+	typeMapMu.Lock()
 	_, ok := typeMap.TypeForValue(reflect.New(t).Interface())
+	typeMapMu.Unlock()
 	return ok
 }
 
