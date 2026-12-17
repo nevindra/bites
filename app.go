@@ -520,7 +520,8 @@ type App struct {
 	docWhere  string
 	doc       []byte // the document, built once when the app starts serving
 
-	mw []Middleware // App.Use, outermost first; read at request time (ADR 0048)
+	mw         []Middleware // App.Use, outermost first; read at request time (ADR 0048)
+	hasRouteMW bool         // true if any route registered route-level middleware (Use)
 	// The slab room of a request served through the chain (slabRoom): routeRoom is the largest of
 	// any route's, room is the app middleware's plus routeRoom, set when the app starts serving.
 	routeRoom, room int

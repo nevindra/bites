@@ -69,8 +69,9 @@ type scratch struct {
 	aux  []byte // chunked input and body draining; made on first use
 	req  h1.Request
 	resp Response
-	ex   Exchange   // the request in flight; in scratch so idle connections carry none of it
-	mp   *Multipart // the upload being read, set by OpenMultipart; in the pooled scratch so an idle connection carries nothing for it (ADR 0044)
+	ex   Exchange     // the request in flight; in scratch so idle connections carry none of it
+	sw   StreamWriter // reused only by framework-owned sized streams (File) that never expose it to user code
+	mp   *Multipart   // the upload being read, set by OpenMultipart; in the pooled scratch so an idle connection carries nothing for it (ADR 0044)
 	slab wire.Slab  // the header a WebSocket message is decoded with; cleared after each message (ADR 0046)
 	// wdl is the write deadline the connection's goroutine last set while it held this scratch,
 	// in Unix nanoseconds, or 0 for none: write re-arms it only when less than half of

@@ -644,6 +644,9 @@ func slabRoom(mw []Middleware) int {
 // sized.
 func (a *App) useOn(rt *route, mw []Middleware) {
 	rt.mw = mw
+	if len(mw) > 0 {
+		a.hasRouteMW = true
+	}
 	rt.room = slabRoom(mw)
 	a.routeRoom = max(a.routeRoom, rt.room)
 }

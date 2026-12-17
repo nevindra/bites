@@ -1135,11 +1135,10 @@ func TestAFileAnswerAllocatesWhatTheStatTheOpenAndTheStreamNeed(t *testing.T) {
 	})
 	got := keepAlive(t, c, []byte("GET /f HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request, a File of 10 bytes from an os.Root: %v", got)
-	// A ceiling, not an exact count: the row is not a design target, and most of it is os.Root's
-	// own walk and open, which measured 16 and later 14 on the same machine on the same day, a
-	// difference not traced (ADR 0003). The stream's 4 are exact in their own test.
-	if got > 16 {
-		t.Errorf("allocs/request = %v, want at most 16", got)
+	// Single root.Open + fstat on 200/206 plus pooled fileRun and scratch StreamWriter keep a
+	// 10-byte os.Root File at 6 allocs (down from 14-16); a small ceiling covers stdlib drift.
+	if got > 8 {
+		t.Errorf("allocs/request = %v, want at most 8", got)
 	}
 }
 
@@ -1227,11 +1226,11 @@ func TestAStaticAnswerCostsWhatTheFileAnswerCostsAndATwinLookupItsStats(t *testi
 		name, req string
 		max       float64
 	}{
-		{"os.Root, no Accept-Encoding", "GET /r/plain.js HTTP/1.1\r\nHost: x\r\n\r\n", 16},
-		{"os.Root, a browser, no twin (remembered after the first request)", "GET /r/plain.js HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n", 16},
-		{"os.Root, a browser, the br twin", "GET /r/app-3f2a1b9c.js HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n", 21},
-		{"embed.FS, a browser, the br twin", "GET /e/testdata/static/app-3f2a1b9c.js HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n", 7},
-		{"embed.FS, no twin", "GET /e/testdata/static/style.css HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n", 5},
+		{"os.Root, no Accept-Encoding", "GET /r/plain.js HTTP/1.1\r\nHost: x\r\n\r\n", 9},
+		{"os.Root, a browser, no twin (remembered after the first request)", "GET /r/plain.js HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n", 9},
+		{"os.Root, a browser, the br twin", "GET /r/app-3f2a1b9c.js HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n", 16},
+		{"embed.FS, a browser, the br twin", "GET /e/testdata/static/app-3f2a1b9c.js HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n", 5},
+		{"embed.FS, no twin", "GET /e/testdata/static/style.css HTTP/1.1\r\nHost: x\r\n" + browser + "\r\n", 3},
 	} {
 		got := keepAlive(t, c, []byte(tc.req), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)

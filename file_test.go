@@ -1,6 +1,7 @@
 package bites_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1079,5 +1081,211 @@ func TestATwinThatGoesAwayIsNotServedAndATwinAddedIsFoundWhenItsFileChanges(t *t
 	os.WriteFile(filepath.Join(dir, "pub", "plain.txt"), []byte("plain, v2"), 0o644) // a new version of the file
 	if r := doStatic(t, srv, "/s/plain.txt", gz); r.Text() != "PGZ" {
 		t.Fatalf("a twin added with a new version of its file: %q", r.Text())
+	}
+}
+
+func readHTTP11(t *testing.T, br *bufio.Reader) (status int, headers map[string]string, body []byte) {
+	t.Helper()
+	line, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status line: %v", err)
+	}
+	parts := strings.SplitN(strings.TrimRight(line, "\r\n"), " ", 3)
+	if len(parts) < 2 {
+		t.Fatalf("bad status line %q", line)
+	}
+	status, err = strconv.Atoi(parts[1])
+	if err != nil {
+		t.Fatalf("bad status %q: %v", line, err)
+	}
+	headers = map[string]string{}
+	for {
+		hl, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read header: %v", err)
+		}
+		hl = strings.TrimRight(hl, "\r\n")
+		if hl == "" {
+			break
+		}
+		k, v, ok := strings.Cut(hl, ":")
+		if !ok {
+			t.Fatalf("bad header %q", hl)
+		}
+		headers[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	}
+	cl, err := strconv.Atoi(headers["content-length"])
+	if err != nil {
+		t.Fatalf("bad content-length %q: %v", headers["content-length"], err)
+	}
+	body = make([]byte, cl)
+	if _, err := io.ReadFull(br, body); err != nil {
+		t.Fatalf("read body (%d bytes): %v", cl, err)
+	}
+	return status, headers, body
+}
+
+type writtenObserver struct{ total *atomic.Int64 }
+
+func (writtenObserver) Start(ctx context.Context, _ bites.Request) context.Context { return ctx }
+func (o writtenObserver) End(_ context.Context, _ bites.Request, out bites.Outcome) {
+	o.total.Add(out.Written)
+}
+
+func TestALargeFileAndRangeAreSentOverRealTCPWithSendfile(t *testing.T) {
+	dir := t.TempDir()
+	large := make([]byte, 300<<10) // 300 KiB: spans >1 sendfileChunk (256 KiB)
+	for i := range large {
+		large[i] = byte((i*31 + 7) & 0xff)
+	}
+	small := []byte("small-file-coalesced")
+	if err := os.WriteFile(filepath.Join(dir, "large.bin"), large, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "small.txt"), small, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	var observedWritten atomic.Int64
+	app := bites.New(bites.Options{
+		Logger:    quiet(),
+		Observers: []bites.Observer{writtenObserver{total: &observedWritten}},
+	})
+	app.Public().Get("/files/{name}", func(_ context.Context, in FileIn) (bites.File, error) {
+		return bites.FileRoot(root, in.Name), nil
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- app.Serve(context.Background(), ln) }()
+	defer func() {
+		bites.CloseForTest(app)
+		<-done
+	}()
+
+	nc, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	br := bufio.NewReaderSize(nc, 64<<10)
+
+	// 1. Full 300 KiB file via kernel sendfile(2) on plain TCP, keep-alive preserved.
+	if _, err := io.WriteString(nc, "GET /files/large.bin HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	status, hdrs, body := readHTTP11(t, br)
+	if status != 200 || hdrs["content-length"] != strconv.Itoa(len(large)) || !bytes.Equal(body, large) {
+		t.Fatalf("full file: status=%d cl=%q len=%d match=%v", status, hdrs["content-length"], len(body), bytes.Equal(body, large))
+	}
+
+	// 2. 206 Partial Content range (> sendfileMin) on the same keep-alive connection.
+	const off, length = 10000, 70000
+	req := fmt.Sprintf("GET /files/large.bin HTTP/1.1\r\nHost: x\r\nRange: bytes=%d-%d\r\n\r\n", off, off+length-1)
+	if _, err := io.WriteString(nc, req); err != nil {
+		t.Fatal(err)
+	}
+	status, hdrs, body = readHTTP11(t, br)
+	wantCR := fmt.Sprintf("bytes %d-%d/%d", off, off+length-1, len(large))
+	if status != 206 || hdrs["content-range"] != wantCR || !bytes.Equal(body, large[off:off+length]) {
+		t.Fatalf("range: status=%d cr=%q len=%d match=%v", status, hdrs["content-range"], len(body), bytes.Equal(body, large[off:off+length]))
+	}
+
+	// 3. Small file (<= sendfileMin) coalesced with response head on the same connection.
+	if _, err := io.WriteString(nc, "GET /files/small.txt HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body = readHTTP11(t, br)
+	if status != 200 || !bytes.Equal(body, small) {
+		t.Fatalf("small file: status=%d body=%q", status, body)
+	}
+
+	// Close the client so the server finishes End callbacks, then check total written bytes.
+	nc.Close()
+	wantWritten := int64(len(large) + length + len(small))
+	deadline := time.Now().Add(2 * time.Second)
+	for observedWritten.Load() != wantWritten && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := observedWritten.Load(); got != wantWritten {
+		t.Fatalf("observed written = %d, want %d", got, wantWritten)
+	}
+}
+
+func BenchmarkFileOverTCP(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"64KiB", 64 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			dir := b.TempDir()
+			data := bytes.Repeat([]byte("bites-sendfile!"), tc.size/15+1)[:tc.size]
+			if err := os.WriteFile(filepath.Join(dir, "blob.bin"), data, 0o644); err != nil {
+				b.Fatal(err)
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { root.Close() })
+
+			app := bites.New(bites.Options{Logger: quiet()})
+			app.Public().Get("/blob", func(context.Context, struct{}) (bites.File, error) {
+				return bites.FileRoot(root, "blob.bin"), nil
+			})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				b.Fatal(err)
+			}
+			go app.Serve(context.Background(), ln)
+			b.Cleanup(func() { bites.CloseForTest(app) })
+
+			nc, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { nc.Close() })
+			br := bufio.NewReaderSize(nc, 256<<10)
+			req := []byte("GET /blob HTTP/1.1\r\nHost: x\r\n\r\n")
+			discard := make([]byte, tc.size)
+
+			readOne := func() error {
+				if _, err := nc.Write(req); err != nil {
+					return err
+				}
+				for {
+					line, err := br.ReadSlice('\n')
+					if err != nil {
+						return err
+					}
+					if len(line) == 2 && line[0] == '\r' && line[1] == '\n' {
+						break
+					}
+				}
+				_, err := io.ReadFull(br, discard)
+				return err
+			}
+			if err := readOne(); err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(tc.size))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := readOne(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

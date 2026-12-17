@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"runtime/debug"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/nevindra/bites/internal/reqctx"
@@ -29,6 +31,13 @@ const (
 	// streamReserve is the room kept in front of a chunk for "XXXXX\r\n", the chunk size in hex.
 	streamReserve = 8
 	terminator    = "0\r\n\r\n"
+
+	// sendfileMin is the smallest remaining body for which ReadFrom flushes the head and hands
+	// the body to kernel sendfile(2) instead of coalescing head and body into one Write.
+	sendfileMin = 4 << 10
+	// sendfileChunk bounds how many bytes one sendfile call moves under one write deadline,
+	// matching the slow-client timeout posture of StreamChunk (ADR 0030).
+	sendfileChunk = 256 << 10
 )
 
 // ErrStreamClosed is what a write to a StreamWriter returns once the function it was given to has
@@ -115,6 +124,7 @@ type StreamWriter struct {
 	deadline time.Time
 	lowat    bool
 	sized    bool  // Content-Length instead of chunks
+	internal bool  // framework-owned sized stream (File): single-goroutine, never exposed to user code
 	length   int64 // the declared length, when sized
 	accepted int64 // bytes accepted so far, when sized
 	sent     int64 // body bytes that reached the socket, without the chunk framing (ADR 0051)
@@ -183,6 +193,14 @@ func (w *StreamWriter) WriteString(s string) (int, error) {
 // of the declared length and then returns, without waiting to see r end; if another goroutine
 // wrote while r was read and the piece no longer fits, it returns ErrStreamOverrun.
 func (w *StreamWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w.sized && !w.chunked {
+		if n, err, used := w.readFromSendFile(r); used {
+			return n, err
+		}
+		if w.internal {
+			return w.readFromDirect(r)
+		}
+	}
 	bp := readBufs.Get().(*[]byte)
 	defer readBufs.Put(bp)
 	var total int64
@@ -197,6 +215,138 @@ func (w *StreamWriter) ReadFrom(r io.Reader) (int64, error) {
 			total += int64(m)
 			if werr != nil {
 				return total, werr
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
+	}
+}
+
+// plainTCP returns the underlying *net.TCPConn when nc is plain TCP (direct or under PROXY
+// protocol), and nil for TLS, memconn or any other wrapper that must process bytes in user space.
+func plainTCP(nc net.Conn) *net.TCPConn {
+	if pc, ok := nc.(*proxyConn); ok {
+		nc = pc.Conn
+	}
+	tc, _ := nc.(*net.TCPConn)
+	return tc
+}
+
+// readFromSendFile transfers a sized, unchunked body directly from an OS file descriptor to a
+// plain TCP socket via (*net.TCPConn).ReadFrom (kernel sendfile(2) on Linux/Unix), refreshing
+// the write deadline between chunks. It returns used=false when either end is not eligible or
+// when an unstarted body is small enough to coalesce with the response head in one Write.
+func (w *StreamWriter) readFromSendFile(r io.Reader) (int64, error, bool) {
+	src := r
+	var lr *io.LimitedReader
+	if l, ok := r.(*io.LimitedReader); ok {
+		lr, src = l, l.R
+	}
+	if _, ok := src.(syscall.Conn); !ok {
+		return 0, nil, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.c == nil {
+		return 0, ErrStreamClosed, true
+	}
+	if w.err != nil {
+		return 0, w.err, true
+	}
+	tcp := plainTCP(w.c.nc)
+	if tcp == nil {
+		return 0, nil, false
+	}
+	left := w.length - w.accepted
+	if lr != nil && lr.N < left {
+		left = lr.N
+	}
+	if left <= 0 {
+		return 0, nil, true
+	}
+	if !w.started && len(w.buf) == streamReserve && left <= sendfileMin {
+		return 0, nil, false
+	}
+	if err := w.sendLocked(false); err != nil {
+		return 0, err, true
+	}
+	c := w.c
+	s := c.srv
+	var total int64
+	for left > 0 {
+		if now := s.now(); w.deadline.IsZero() || w.deadline.Sub(now) < s.o.WriteTimeout/2 {
+			w.deadline = now.Add(s.o.WriteTimeout)
+			c.setWriteDeadline(w.deadline)
+		}
+		chunk := min(left, int64(sendfileChunk))
+		lim := io.LimitedReader{R: src, N: chunk}
+		k, err := tcp.ReadFrom(&lim)
+		if k > 0 {
+			total += k
+			w.accepted += k
+			w.sent += k
+			left -= k
+			if lr != nil {
+				lr.N -= k
+			}
+		}
+		if err != nil {
+			w.err = err
+			return total, err, true
+		}
+		if k == 0 {
+			return total, nil, true
+		}
+	}
+	return total, nil, true
+}
+
+// readFromDirect reads directly into w.buf for a framework-owned sized stream (File) when
+// sendfile(2) is not used (small files, TLS, memconn, non-OS fs.FS), skipping the readBufs pool
+// round-trip and the second copy into w.buf.
+func (w *StreamWriter) readFromDirect(r io.Reader) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.c == nil {
+		return 0, ErrStreamClosed
+	}
+	if w.err != nil {
+		return 0, w.err
+	}
+	var total int64
+	for {
+		left := w.length - w.accepted
+		if left <= 0 {
+			return total, nil
+		}
+		buffered := len(w.buf) - streamReserve
+		space := int(min(int64(StreamChunk-buffered), left))
+		if space <= 0 {
+			if err := w.sendLocked(false); err != nil {
+				return total, err
+			}
+			continue
+		}
+		need := len(w.buf) + space
+		if cap(w.buf) < need {
+			grow := min(int(left)+len(w.buf), streamReserve+StreamChunk)
+			nb := make([]byte, len(w.buf), max(grow, need))
+			copy(nb, w.buf)
+			w.buf = nb
+		}
+		n, rerr := r.Read(w.buf[len(w.buf):need])
+		if n > 0 {
+			w.buf = w.buf[:len(w.buf)+n]
+			w.accepted += int64(n)
+			total += int64(n)
+			if len(w.buf)-streamReserve >= StreamChunk {
+				if err := w.sendLocked(false); err != nil {
+					return total, err
+				}
 			}
 		}
 		if rerr == io.EOF {
@@ -355,7 +505,7 @@ func (w *StreamWriter) close(clean bool) bool {
 	}
 	c.sc.resp.body = w.buf[:0]
 	c.sc.ex.wrote, c.sc.ex.writeFailed = w.sent, w.err != nil
-	w.c, w.buf = nil, nil
+	w.c, w.buf, w.err, w.internal = nil, nil, nil, false
 	return ok
 }
 
@@ -395,7 +545,13 @@ func (c *conn) runStream(f *fault) (outcome int, panicked bool) {
 		c.sc.ex.writeFailed = err != nil
 		return endOf(err == nil, keep), false
 	}
-	w := &StreamWriter{c: c, chunked: chunked, keep: keep, live: live, sized: sized, length: length}
+	var w *StreamWriter
+	if is, ok := run.(interface{ InternalStream() bool }); ok && is.InternalStream() {
+		w = &c.sc.sw
+		*w = StreamWriter{c: c, chunked: chunked, keep: keep, live: live, sized: sized, internal: true, length: length}
+	} else {
+		w = &StreamWriter{c: c, chunked: chunked, keep: keep, live: live, sized: sized, length: length}
+	}
 	w.buf = r.body[:0]
 	if cap(w.buf) < streamReserve {
 		w.buf = make([]byte, 0, 512)

@@ -166,8 +166,10 @@ func isFileType(t reflect.Type) bool {
 // fileAnswer is what a file answer is built from: the fields of a File, or what Static chose for
 // a request (static.go).
 type fileAnswer struct {
-	root     *os.Root
-	fsys     fs.FS
+	root      *os.Root
+	fsys      fs.FS
+	opened    fs.File // opened once for an unconditional GET; closed by sendFile or fileRun.Done
+	checkSize bool    // re-stat opened in fileRun.Run when middleware ran between writeFile and stream start
 	open     func(ctx context.Context) (io.ReadSeekCloser, error)
 	content  []byte
 	hasBytes bool // the File was made by FileBytes
@@ -194,20 +196,79 @@ func (fa *fileAnswer) stat() (fs.FileInfo, error) {
 	return fs.Stat(fa.fsys, fa.name)
 }
 
+// openAndStat opens the file once and reads its metadata from the open descriptor.
+func (fa *fileAnswer) openAndStat() (fs.File, bool, int64, time.Time, error) {
+	var file fs.File
+	var err error
+	if fa.root != nil {
+		file, err = fa.root.Open(fa.name)
+	} else {
+		file, err = fa.fsys.Open(fa.name)
+	}
+	if err != nil {
+		return nil, false, 0, time.Time{}, err
+	}
+	regular, size, mod, err := statOpenedFile(file)
+	if err != nil {
+		file.Close()
+		return nil, false, 0, time.Time{}, err
+	}
+	return file, regular, size, mod, nil
+}
+
+// hasConditional reports whether hs carries any HTTP conditional precondition header.
+// Conditional requests stat without opening so 304 and 412 open nothing.
+func hasConditional(hs []h1.Header) bool {
+	for i := range hs {
+		n := hs[i].Name
+		if len(n) < 8 || (n[0] != 'I' && n[0] != 'i') || (n[1] != 'f' && n[1] != 'F') || n[2] != '-' {
+			continue
+		}
+		if bytes.EqualFold(n, []byte("if-none-match")) ||
+			bytes.EqualFold(n, []byte("if-modified-since")) ||
+			bytes.EqualFold(n, []byte("if-match")) ||
+			bytes.EqualFold(n, []byte("if-unmodified-since")) {
+			return true
+		}
+	}
+	return false
+}
+
+// fileRunPool recycles fileRun structs, which are strictly framework-internal and never reach
+// user code (ADR 0008). Done returns them once the stream ends or is dropped.
+var fileRunPool = sync.Pool{New: func() any { return new(fileRun) }}
+
 // fileRun is what the engine runs after the handler and the middleware have returned: it opens
-// the file and sends n bytes from off.
+// the file (or uses the descriptor opened at stat time) and sends n bytes from off.
 type fileRun struct {
-	a    *App
-	root *os.Root
-	fsys fs.FS
-	open func(ctx context.Context) (io.ReadSeekCloser, error)
-	ctx  context.Context
-	data []byte // Content, when the source is bytes
-	mem  bool
-	name string
-	size int64 // the whole file, as the stat saw it
-	off  int64
-	n    int64
+	a         *App
+	root      *os.Root
+	fsys      fs.FS
+	opened    fs.File // already-open descriptor from writeFile/staticRoute.serve; nil when opened lazily
+	open      func(ctx context.Context) (io.ReadSeekCloser, error)
+	ctx       context.Context
+	data      []byte // Content, when the source is bytes
+	mem       bool
+	checkSize bool // re-stat opened before streaming (middleware may have modified the file)
+	name      string
+	size      int64 // the whole file, as the stat saw it
+	off       int64
+	n         int64
+}
+
+// InternalStream marks fileRun as a framework-owned sized stream that never exposes its
+// StreamWriter to user code, letting the engine reuse its scratch StreamWriter and read directly.
+func (*fileRun) InternalStream() bool { return true }
+
+// Done closes any unconsumed file descriptor (for example if middleware replaced the answer or
+// panicked) and returns the runner to fileRunPool.
+func (f *fileRun) Done() {
+	if f.opened != nil {
+		f.opened.Close()
+		f.opened = nil
+	}
+	*f = fileRun{}
+	fileRunPool.Put(f)
 }
 
 func (f *fileRun) Run(w *StreamWriter) error {
@@ -220,26 +281,44 @@ func (f *fileRun) Run(w *StreamWriter) error {
 	}
 	var file fs.File
 	var err error
-	if f.root != nil {
-		file, err = f.root.Open(f.name)
+	if f.opened != nil {
+		file = f.opened
+		f.opened = nil
+		defer file.Close()
+		if f.checkSize {
+			regular, size, _, err := statOpenedFile(file)
+			if err != nil {
+				return err
+			}
+			if !regular || size != f.size {
+				return errFileChanged
+			}
+		}
 	} else {
-		file, err = f.fsys.Open(f.name)
-	}
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	fi, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !fi.Mode().IsRegular() || fi.Size() != f.size {
-		return errFileChanged
+		if f.root != nil {
+			file, err = f.root.Open(f.name)
+		} else {
+			file, err = f.fsys.Open(f.name)
+		}
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		regular, size, _, err := statOpenedFile(file)
+		if err != nil {
+			return err
+		}
+		if !regular || size != f.size {
+			return errFileChanged
+		}
 	}
 	if f.off > 0 {
 		if err := skipTo(file, f.off); err != nil {
 			return err
 		}
+	}
+	if f.n == 0 {
+		return nil
 	}
 	n, err := w.ReadFrom(file)
 	if err == nil && n != f.n {
@@ -358,6 +437,27 @@ func (p *outPlan) writeFile(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx
 		problem(ex, 404, "")
 		return
 	}
+	head := ex.Head()
+	if string(head.Method) == "GET" && !hasConditional(head.Headers) {
+		file, regular, size, mod, err := fa.openAndStat()
+		if err != nil {
+			if notThere(err) {
+				problem(ex, 404, "")
+				return
+			}
+			a.internalError(ex, err)
+			return
+		}
+		if !regular {
+			file.Close()
+			problem(ex, 404, "")
+			return
+		}
+		fa.opened = file
+		fa.checkSize = len(a.mw) > 0 || a.hasRouteMW
+		a.sendFile(ex, &fa, size, mod)
+		return
+	}
 	fi, err := fa.stat()
 	if err != nil {
 		if notThere(err) {
@@ -377,6 +477,14 @@ func (p *outPlan) writeFile(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx
 // sendFile answers a file that exists and is regular, of size bytes modified at mod: the
 // preconditions, the range, then the head and the function that sends the body (ADR 0064).
 func (a *App) sendFile(ex *engine.Exchange, fa *fileAnswer, size int64, mod time.Time) {
+	if fa.opened != nil {
+		defer func() {
+			if fa.opened != nil {
+				fa.opened.Close()
+				fa.opened = nil
+			}
+		}()
+	}
 	head := ex.Head()
 	hs := head.Headers
 	method := head.Method
@@ -463,7 +571,14 @@ func (a *App) sendFile(ex *engine.Exchange, fa *fileAnswer, size int64, mod time
 	if !a.writeCookies(ex, r, fa.cookies) {
 		return
 	}
-	ex.StreamSized(n, &fileRun{a: a, root: fa.root, fsys: fa.fsys, open: fa.open, ctx: fa.ctx, data: fa.content, mem: fa.hasBytes, name: fa.name, size: size, off: off, n: n})
+	fr := fileRunPool.Get().(*fileRun)
+	*fr = fileRun{
+		a: a, root: fa.root, fsys: fa.fsys, opened: fa.opened,
+		open: fa.open, ctx: fa.ctx, data: fa.content, mem: fa.hasBytes,
+		checkSize: fa.checkSize, name: fa.name, size: size, off: off, n: n,
+	}
+	fa.opened = nil
+	ex.StreamSized(n, fr)
 }
 
 // notModified writes the 304 of RFC 9110 section 15.4.5: the validators and the headers a cache
@@ -974,6 +1089,26 @@ func (st *staticRoute) lookup(name string) (meta, bool) {
 	return meta{size: fi.Size(), mod: fi.ModTime()}, true
 }
 
+// openLookup opens a regular file once and reads its metadata from the open descriptor.
+func (st *staticRoute) openLookup(name string) (fs.File, meta, bool) {
+	var file fs.File
+	var err error
+	if st.root != nil {
+		file, err = st.root.Open(name)
+	} else {
+		file, err = st.fsys.Open(name)
+	}
+	if err != nil {
+		return nil, meta{}, false
+	}
+	regular, size, mod, err := statOpenedFile(file)
+	if err != nil || !regular {
+		file.Close()
+		return nil, meta{}, false
+	}
+	return file, meta{size: size, mod: mod}, true
+}
+
 // serve answers one request for a static file.
 func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ context.Context, _ *Request) {
 	raw := ps.Values[0]
@@ -991,20 +1126,34 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 		problem(ex, 404, "")
 		return
 	}
-	m, ok := st.lookup(name)
+	head := ex.Head()
+	canOpen := st.embedded == nil && string(head.Method) == "GET" && !hasConditional(head.Headers)
+	var opened fs.File
+	var m meta
+	var ok bool
+	if canOpen {
+		opened, m, ok = st.openLookup(name)
+	} else {
+		m, ok = st.lookup(name)
+	}
 	if !ok {
-		if st.fallback == "" || !st.navigation(ex.Head().Headers, rel) {
+		if st.fallback == "" || !st.navigation(head.Headers, rel) {
 			problem(ex, 404, "")
 			return
 		}
 		name, entry = st.fallback, true
-		if m, ok = st.lookup(name); !ok {
+		if canOpen {
+			opened, m, ok = st.openLookup(name)
+		} else {
+			m, ok = st.lookup(name)
+		}
+		if !ok {
 			problem(ex, 404, "")
 			return
 		}
 	}
 	nf := st.factsOf(name)
-	fa := fileAnswer{root: st.root, fsys: st.fsys, name: name, etag: m.etag, ctype: nf.ctype}
+	fa := fileAnswer{root: st.root, fsys: st.fsys, opened: opened, checkSize: len(a.mw) > 0 || st.rt.chain, name: name, etag: m.etag, ctype: nf.ctype}
 	switch {
 	case entry:
 		fa.cache = cacheNone
@@ -1019,7 +1168,11 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 		fa.vary = nf.compressible
 	}
 	if fa.vary {
-		if t, tm, ok := st.twin(ex.Head().Headers, name, m); ok {
+		if t, tf, tm, ok := st.twin(head.Headers, name, m, canOpen); ok {
+			if fa.opened != nil {
+				fa.opened.Close()
+			}
+			fa.opened = tf
 			fa.name, fa.typeName, fa.encoding, m = name+t.ext, name, t.enc, tm
 			fa.etag = tm.etag
 		}
@@ -1051,11 +1204,11 @@ func (st *staticRoute) factsOf(name string) *nameFacts {
 }
 
 // twin picks the precompressed twin the client weighs highest, among those that exist.
-func (st *staticRoute) twin(hs []h1.Header, name string, orig meta) (t twinKind, m meta, ok bool) {
+func (st *staticRoute) twin(hs []h1.Header, name string, orig meta, open bool) (t twinKind, f fs.File, m meta, ok bool) {
 	have, known := orig.twins, st.embedded != nil
 	var w [len(twinExt) + 1]int // the weights of br, zstd, gzip, then identity
 	if !acceptEncodingWeights(hs, &w) {
-		return t, m, false
+		return t, nil, m, false
 	}
 	for range twinExt {
 		best := -1
@@ -1065,7 +1218,7 @@ func (st *staticRoute) twin(hs []h1.Header, name string, orig meta) (t twinKind,
 			}
 		}
 		if best < 0 || w[len(twinExt)] > w[best] {
-			return t, m, false // nothing acceptable is left, or the client prefers no coding
+			return t, nil, m, false // nothing acceptable is left, or the client prefers no coding
 		}
 		cand := twinExt[best]
 		w[best] = 0
@@ -1077,14 +1230,18 @@ func (st *staticRoute) twin(hs []h1.Header, name string, orig meta) (t twinKind,
 		}
 		if st.embedded != nil {
 			e := st.embedded[name+cand.ext]
-			return cand, meta{size: e.size, etag: e.etag}, true
+			return cand, nil, meta{size: e.size, etag: e.etag}, true
 		}
-		if tm, ok := st.lookup(name + cand.ext); ok {
-			return cand, tm, true
+		if open {
+			if tf, tm, ok := st.openLookup(name + cand.ext); ok {
+				return cand, tf, tm, true
+			}
+		} else if tm, ok := st.lookup(name + cand.ext); ok {
+			return cand, nil, tm, true
 		}
 		st.seen.Delete(name) // the twin went away: look again next time
 	}
-	return t, m, false
+	return t, nil, m, false
 }
 
 // seenTwins is which twins a file of an os.Root or an fs.FS had, the last time it was looked at
