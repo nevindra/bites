@@ -155,8 +155,8 @@ func (b *Broker) Peer() *Broker { return &Broker{bus: b.bus} }
 
 // Async makes every subscription on the bus deliver on a goroutine of its own, in the order of the
 // Publish calls for that subscription, as modules/pg/notify does: Publish returns before the
-// Sockets have the message, so a test reads the frame it expects (or waits with WS.Pending after
-// a ping of the receiving socket) instead of assuming it arrived. Without it, the state of a new
+// Sockets have the message, so a test reads the frame it expects (with WS.Read or WS.TryRead)
+// instead of assuming it arrived. Without it, the state of a new
 // bus, Publish delivers on the calling goroutine and the test needs no wait. Call it before the
 // first Publish: payloads already delivered are not reordered, and one already queued keeps its
 // goroutine. A subscription that stopped is delivered nothing more, queued payloads included.
@@ -168,7 +168,7 @@ func (b *Broker) Async() {
 
 // Settle returns once the bus is idle: no payload is queued and none is being delivered, under
 // Async. It is how a test asserts that something did not arrive without a real-time wait: publish,
-// Settle, then ask the receiving side (WS.Quiet, a counter the subscriber would have bumped).
+// Settle, then ask the receiving side (WS.ExpectNothing, a counter the subscriber would have bumped).
 //
 // It waits for every delivery queued before the call, and for the deliveries those publish in
 // turn (a callback that calls Publish again), because it returns only when nothing is queued or
@@ -177,8 +177,8 @@ func (b *Broker) Async() {
 // the publisher's goroutine and has finished when Publish returns, so Settle returns at once.
 //
 // It does not wait for what a delivery causes after the callback returned: a frame the Topics
-// wrote to a Socket still travels through the in-memory connection to the client, which WS.Quiet
-// and WS.Pending wait for with a ping (call Settle first, then Quiet). Gap callbacks, which run on
+// wrote to a Socket still travels through the in-memory connection to the client, which
+// WS.ExpectNothing waits for with a ping (call Settle first, then ExpectNothing). Gap callbacks, which run on
 // the caller of Gap, are not deliveries.
 //
 // Settle called from inside a subscription's callback, under Async, would wait for the delivery

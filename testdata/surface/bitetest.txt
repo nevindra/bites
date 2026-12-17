@@ -106,6 +106,7 @@ method Clock.Settle func()
 method EventStream.Close func()
 method EventStream.Next func() Event
 method EventStream.TryNext func(d time.Duration) (Event, error)
+method Frame.JSON func[T any]() T
 method Frame.Text func() string
 method FrameKind.String func() string
 method Response.Expect func(status int) *Response

@@ -228,6 +228,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`bitetest.WS.ExpectNothing`](./bitetest.md#bitetestwsexpectnothing)
 - [`bitetest.Frame`](./bitetest.md#bitetestframe)
 - [`bitetest.Frame.Text`](./bitetest.md#bitetestframetext)
+- [`bitetest.Frame.JSON`](./bitetest.md#bitetestframejson)
 - [`bitetest.FrameKind`](./bitetest.md#bitetestframekind)
 - [`bitetest.FrameKind.String`](./bitetest.md#bitetestframekindstring)
 - [`bitetest.Text`](./bitetest.md#bitetesttext)

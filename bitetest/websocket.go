@@ -63,10 +63,32 @@ type Frame struct {
 	Code uint16
 	// Reason is the reason the server sent with a Close.
 	Reason string
+
+	tb  testing.TB // the test that read the frame, which JSON fails; nil for a Frame built by hand
+	app *bites.App // the app that sent the frame, whose codec JSON reads with; nil for a Frame built by hand
 }
 
 // Text is Data as a string.
 func (m Frame) Text() string { return string(m.Data) }
+
+// JSON decodes the payload of m as a T and returns it, failing the test with the payload when it is
+// not JSON of that shape. It reads as the app's clients do, with its codec and naming policy (an
+// Opt, a Null and a tagged union included), with the leniency and the fallback of Response.JSON. A
+// Frame built by hand has no test to fail and panics, as Response.JSON does.
+//
+//	f, err := ws.TryRead(time.Second)
+//	msg := f.JSON[ServerFrame]()
+func (m Frame) JSON[T any]() T {
+	if m.tb == nil {
+		panic("bitetest: a Frame a test built by hand has no test to fail: take it from WS.TryRead")
+	}
+	m.tb.Helper()
+	var v T
+	if err := decodeJSON(m.app, m.Data, &v); err != nil {
+		m.tb.Fatalf("bitetest: decoding %q as %T: %v", m.Data, v, err)
+	}
+	return v
+}
 
 // WS is a WebSocket client over an in-memory connection, after a successful handshake. It reads
 // on its own goroutine from the moment it is dialled, so a server that writes never waits on the
@@ -330,7 +352,7 @@ func (w *WS) Leave() { w.c.Close() }
 
 // TryRead returns the next message the server sent, or the error that ended the connection
 // (io.EOF when the server closed it) or a timeout error when nothing came in the real time given
-// (the WSRequest's Timeout when d is zero). After the connection ended every call returns the
+// (the socket's ReadTimeout when d is zero). After the connection ended every call returns the
 // same error.
 func (w *WS) TryRead(d time.Duration) (Frame, error) {
 	if w.ended != nil {
@@ -345,6 +367,7 @@ func (w *WS) TryRead(d time.Duration) (Frame, error) {
 			w.ended = f.err
 			return Frame{}, f.err
 		}
+		f.m.tb, f.m.app = w.tb, w.app
 		return f.m, nil
 	case <-time.After(d):
 		return Frame{}, errTimeout

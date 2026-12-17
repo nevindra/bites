@@ -670,6 +670,14 @@ func (m Frame) Text() string
 
 Text is `Data` as a string.
 
+### `bitetest.Frame.JSON`
+
+```go
+func (m Frame) JSON[T any]() T
+```
+
+JSON decodes `Data` as a `T` and returns it, failing the test with the payload when it is not JSON of that shape. It reads with the app's codec and naming policy (an `Opt`, a `Null` and a tagged union included), with the leniency and fallback of [`Response.JSON`](#bitetestresponsejson). A `Frame` built by hand has no test to fail and panics.
+
 ### `bitetest.FrameKind`
 
 ```go

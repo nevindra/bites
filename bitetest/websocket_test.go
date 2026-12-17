@@ -324,3 +324,64 @@ func TestAWebSocketMessageReadsIntoATaggedUnionWithTheAppsCodecWhateverVariantAr
 		t.Errorf("map: %v", m)
 	}
 }
+
+func TestFrameFromTryReadDecodesTaggedUnionOptAndNullWithTheAppsCodec(t *testing.T) {
+	type detail struct {
+		Note   bites.Opt[string]
+		Label  bites.Null[string]
+		Author bites.Null[string]
+	}
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[serverFrame]) (bites.Inbox[clientFrame], error) {
+		return bites.Inbox[clientFrame]{OnMessage: func(_ context.Context, f clientFrame) error {
+			j, _ := f.Join.Get()
+			return s.Send(serverFrame{Joined: bites.Some(joinedMsg{RoomID: j.RoomID})})
+		}}, nil
+	})
+	app.Public().WebSocket("/detail", func(_ context.Context, _ struct{}, s *bites.Socket[detail]) (bites.Inbox[struct{}], error) {
+		return bites.Inbox[struct{}]{OnMessage: func(_ context.Context, _ struct{}) error {
+			return s.Send(detail{Note: bites.Some("hi"), Author: bites.NonNull("ada")})
+		}}, nil
+	})
+
+	c := bitetest.New(t, app)
+	w := c.Dial("/ws")
+	w.Send(clientFrame{Join: bites.Some(joinMsg{RoomID: 42})})
+	fr, err := w.TryRead(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fr.Kind != bitetest.Text {
+		t.Fatalf("kind = %v, want text", fr.Kind)
+	}
+	decoded := fr.JSON[serverFrame]()
+	if j, ok := decoded.Joined.Get(); !ok || j.RoomID != 42 {
+		t.Fatalf("Frame.JSON[serverFrame] = %+v, want joined room 42", decoded)
+	}
+
+	wd := c.Dial("/detail")
+	wd.SendText(`{}`)
+	fd, err := wd.TryRead(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fd.JSON[detail]()
+	if n, ok := got.Note.Get(); !ok || n != "hi" || !got.Label.IsNull() {
+		t.Fatalf("Frame.JSON[detail] = %+v, want Note=hi and Label=null", got)
+	}
+	if a, ok := got.Author.Get(); !ok || a != "ada" {
+		t.Fatalf("Frame.JSON[detail].Author = %+v, want ada", got.Author)
+	}
+
+	// A Frame built by hand panics on JSON, as Response.JSON does.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("hand-built Frame.JSON did not panic")
+			}
+		}()
+		(bitetest.Frame{Kind: bitetest.Text, Data: []byte(`{}`)}).JSON[detail]()
+	}()
+}
