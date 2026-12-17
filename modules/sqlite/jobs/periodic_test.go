@@ -134,3 +134,43 @@ func TestAPeriodWhoseUniqueKeyIsHeldSaysNoJobWasEnqueued(t *testing.T) {
 		t.Fatalf("the log does not say that no job was enqueued for the period, and why:\n%s", log)
 	}
 }
+
+func TestKindCronRunsInWorkAndCatchesUpMissedOccurrenceAfterRestart(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock() // 2026-01-01 00:00:00 UTC
+	var mu sync.Mutex
+	var ran []time.Time
+	h := func(_ context.Context, j jobs.Job[report]) error {
+		mu.Lock()
+		ran = append(ran, j.ScheduledAt.UTC())
+		mu.Unlock()
+		return nil
+	}
+	c := w.client(jobs.Options{Clock: clk})
+	c.Kind("digest", h).Cron("CRON_TZ=UTC */5 * * * *", report{Name: "a"})
+
+	if n := work(t, c); n != 0 {
+		t.Fatalf("Work at registration time ran %d jobs, want 0", n)
+	}
+	clk.Advance(5 * time.Minute)
+	if n := work(t, c); n != 1 {
+		t.Fatalf("Work at 00:05 ran %d jobs, want 1", n)
+	}
+	// Simulate >1m downtime (00:05 -> 00:17): restarted process must catch up 00:15 once.
+	clk.Advance(12 * time.Minute)
+	restarted := w.clientOn(w.open(), jobs.Options{Clock: clk})
+	restarted.Kind("digest", h).Cron("CRON_TZ=UTC */5 * * * *", report{Name: "a"})
+	if n := work(t, restarted); n != 1 {
+		t.Fatalf("Work after >1m downtime ran %d jobs, want 1 catch-up for 00:15", n)
+	}
+	if n := work(t, restarted); n != 0 {
+		t.Fatalf("second Work at 00:17 ran %d jobs, want 0", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want0 := time.Date(2026, 1, 1, 0, 5, 0, 0, time.UTC)
+	want1 := time.Date(2026, 1, 1, 0, 15, 0, 0, time.UTC)
+	if len(ran) != 2 || !ran[0].Equal(want0) || !ran[1].Equal(want1) {
+		t.Fatalf("ran = %v; want [%v, %v]", ran, want0, want1)
+	}
+}

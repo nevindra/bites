@@ -258,7 +258,7 @@ type Queue struct {
 	mu        sync.Mutex
 	kinds     map[string]*kind
 	schedules map[string]*schedule
-	crons     []cron
+	crons     []*schedule
 	started   bool    // the Worker has started: registration is closed
 	run       *runner // the running Worker, or nil
 
@@ -267,11 +267,11 @@ type Queue struct {
 }
 
 type queries struct {
-	insert, existing, claim, complete, retry, fail, snooze, release, heartbeat     string
+	insert, existing, claim, complete, retry, fail, snooze, release, heartbeat                    string
 	fence, completeIn, failIn, clearClaim, ensureQueues, pauseOf, makeQueue, pause, resume, pauses string
-	claimLock, claimLimited                                                        string
-	rescue, prune, period, get, state, stateOwn, counts, retryJob, cancel, version string
-	migrations                                                                     []string // the SQL of version i+1
+	claimLock, claimLimited                                                                       string
+	rescue, prune, period, periodGet, dbNow, get, state, stateOwn, counts, retryJob, cancel, version string
+	migrations                                                                                    []string // the SQL of version i+1
 }
 
 // New returns a Queue on db with the defaults of Options: the table "bites_jobs", one queue of ten
@@ -395,7 +395,7 @@ RETURNING ` + cols,
 		// retry, snooze and release return the run time they wrote, for Outcome.Next.
 		complete: `UPDATE ` + t + ` SET state = 'completed', finished_at = coalesce(finished_at, ` + at(3) + `), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'completed')`,
 		retry:    `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + ` + ` + us(5) + `, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
-		fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = coalesce(finished_at, ` + at(3) + `), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'failed')`,
+		fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = coalesce(finished_at, ` + at(3) + `), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'failed') RETURNING finished_at`,
 		snooze:   `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + ` + ` + us(4) + `, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
 		release:  `UPDATE ` + t + ` SET state = 'available', run_at = ` + at(3) + `, attempt = attempt - 1, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING run_at`,
 		// FOR KEY SHARE is the weakest row lock, and the one the rescue's FOR UPDATE SKIP LOCKED
@@ -404,7 +404,7 @@ RETURNING ` + cols,
 		fence:      `SELECT true FROM ` + t + ` WHERE id = $1 AND claim = $2 AND state = 'running' FOR KEY SHARE`,
 		completeIn: `UPDATE ` + t + ` SET state = 'completed', finished_at = ` + at(3) + `, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
 		failIn:     `UPDATE ` + t + ` SET state = 'failed', finished_at = ` + at(3) + `, last_error = $4, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`,
-		clearClaim: `UPDATE ` + t + ` SET claim = NULL WHERE id = $1 AND claim = $2 AND state = 'failed'`,
+		clearClaim: `UPDATE ` + t + ` SET claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('completed', 'failed')`,
 		// The claim of a queue with a kind whose jobs are limited per limit key. claimLock, in a
 		// statement of its own, serialises these claims of the queue across instances; the claim
 		// that follows in the same transaction takes its snapshot after the lock, so it counts the
@@ -466,7 +466,7 @@ ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(q.paused_at, EXCLUDED.pau
 		rescue: `UPDATE ` + t + ` SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
 	finished_at = CASE WHEN attempt >= max_attempts THEN ` + at(1) + ` END,
-	run_at = ` + at(1) + ` + make_interval(secs => least(2 ^ least(attempt - 1, 12) - 1, 3600)), lease_until = NULL, claim = NULL,
+	run_at = ` + at(1) + ` + make_interval(secs => least(2 ^ least(attempt - 1, 12) - 1, 3600) * (1.0 + random() * 0.2)), lease_until = NULL, claim = NULL,
 	last_error = 'the lease ran out during attempt ' || attempt || ': the instance that ran it stopped without finishing it (a crash, a lost connection to the database, or a stop that could not wait)'
 WHERE id IN (
 	SELECT id FROM ` + t + ` WHERE state = 'running' AND lease_until < ` + at(1) + `
@@ -475,10 +475,12 @@ RETURNING ` + cols,
 		prune: `DELETE FROM ` + t + ` WHERE id IN (
 	SELECT id FROM ` + t + ` WHERE state = $1 AND finished_at IS NOT NULL AND finished_at < ` + at(2) + ` - ` + us(3) + `
 	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED)`,
-		period:   `INSERT INTO ` + p + ` (name, period) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET period = EXCLUDED.period WHERE ` + p + `.period < EXCLUDED.period RETURNING true`,
-		get:      `SELECT ` + cols + ` FROM ` + t + ` WHERE id = $1`,
-		state:    `SELECT state FROM ` + t + ` WHERE id = $1`,
-		stateOwn: `SELECT state, claim IS NOT DISTINCT FROM $2, coalesce(last_error, '') FROM ` + t + ` WHERE id = $1`,
+		period:    `INSERT INTO ` + p + ` (name, period) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET period = EXCLUDED.period WHERE ` + p + `.period < EXCLUDED.period RETURNING true`,
+		periodGet: `SELECT period FROM ` + p + ` WHERE name = $1`,
+		dbNow:     `SELECT statement_timestamp()`,
+		get:       `SELECT ` + cols + ` FROM ` + t + ` WHERE id = $1`,
+		state:     `SELECT state FROM ` + t + ` WHERE id = $1`,
+		stateOwn:  `SELECT state, claim IS NOT DISTINCT FROM $2, coalesce(last_error, ''), finished_at FROM ` + t + ` WHERE id = $1`,
 		counts:   `SELECT queue, state, count(*), count(*) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `), min(run_at) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
 		retryJob: `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = ` + at(2) + `, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
 		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,

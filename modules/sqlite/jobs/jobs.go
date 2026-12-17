@@ -245,7 +245,7 @@ type Queue struct {
 	mu        sync.Mutex
 	kinds     map[string]*kind
 	schedules map[string]*schedule
-	crons     []cron
+	crons     []*schedule
 	started   bool    // the Worker has started: registration is closed
 	run       *runner // the running Worker, or nil
 
@@ -394,6 +394,7 @@ type statements struct {
 	qRelease       *sqlite.Statement
 	qFence         *sqlite.Query[int64]
 	qCompleteIn    *sqlite.Statement
+	qClearClaim    *sqlite.Statement
 	qPauseOf       *sqlite.Query[Paused]
 	qPause         *sqlite.Statement
 	qResume        *sqlite.Statement
@@ -402,6 +403,7 @@ type statements struct {
 	qRescue        *sqlite.Query[rescued]
 	qPrune         *sqlite.Statement
 	qPeriod        *sqlite.Query[int64]
+	qPeriodGet     *sqlite.Query[time.Time]
 	qGet           *sqlite.Query[jobRow]
 	qState         *sqlite.Query[string]
 	qStateOwn      *sqlite.Query[stateOwn]
@@ -495,6 +497,7 @@ RETURNING `+cols, on...)
 		// other connection writes, the rescue included.
 		qFence      = sqlite.NewQuery[int64](`UPDATE bites_jobs SET lease_until = lease_until WHERE id = $1 AND claim = $2 AND state = 'running' RETURNING 1`, on...)
 		qCompleteIn = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = $3, lease_until = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)
+		qClearClaim = sqlite.NewStatement(`UPDATE bites_jobs SET claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('completed', 'failed')`, on...)
 
 		// qPauseOf reads the queue's pause; no row is a queue that is not paused. SQLite has no row
 		// lock: in the caller's transaction, begun IMMEDIATE, the write lock it holds from its BEGIN
@@ -514,7 +517,7 @@ RETURNING id`, on...)
 		qRescue = sqlite.NewQuery[rescued](`UPDATE bites_jobs SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
 	finished_at = CASE WHEN attempt >= max_attempts THEN $1 END,
-	run_at = strftime('%Y-%m-%dT%H:%M:%fZ', $1, '+' || min((1 << min(attempt - 1, 12)) - 1, 3600) || ' seconds'), lease_until = NULL, claim = NULL,
+	run_at = strftime('%Y-%m-%dT%H:%M:%fZ', $1, '+' || (min((1 << min(attempt - 1, 12)) - 1, 3600) * (1.0 + abs(random() % 1000) / 5000.0)) || ' seconds'), lease_until = NULL, claim = NULL,
 	last_error = 'the lease ran out during attempt ' || attempt || ': the process that ran it stopped without finishing it (a crash, a kill, or a stop that could not wait)'
 WHERE id IN (SELECT id FROM bites_jobs WHERE state = 'running' AND lease_until < $1 LIMIT 1000)
 RETURNING id, kind, queue, state, attempt`, on...)
@@ -523,6 +526,7 @@ RETURNING id, kind, queue, state, attempt`, on...)
 		qPeriod = sqlite.NewQuery[int64](`INSERT INTO bites_jobs_periodic (name, period) VALUES ($1, $2)
 ON CONFLICT (name) DO UPDATE SET period = excluded.period WHERE bites_jobs_periodic.period < excluded.period
 RETURNING 1`, on...)
+		qPeriodGet = sqlite.NewQuery[time.Time](`SELECT period FROM bites_jobs_periodic WHERE name = $1`, on...)
 		qGet      = sqlite.NewQuery[jobRow](`SELECT `+cols+` FROM bites_jobs WHERE id = $1`, on...)
 		qState    = sqlite.NewQuery[string](`SELECT state FROM bites_jobs WHERE id = $1`, on...)
 		qStateOwn = sqlite.NewQuery[stateOwn](`SELECT state, claim IS $2 AS ours FROM bites_jobs WHERE id = $1`, on...)
@@ -550,6 +554,7 @@ ORDER BY id DESC LIMIT $5`, on...)
 		qRelease:       qRelease,
 		qFence:         qFence,
 		qCompleteIn:    qCompleteIn,
+		qClearClaim:    qClearClaim,
 		qPauseOf:       qPauseOf,
 		qPause:         qPause,
 		qResume:        qResume,
@@ -558,6 +563,7 @@ ORDER BY id DESC LIMIT $5`, on...)
 		qRescue:        qRescue,
 		qPrune:         qPrune,
 		qPeriod:        qPeriod,
+		qPeriodGet:     qPeriodGet,
 		qGet:           qGet,
 		qState:         qState,
 		qStateOwn:      qStateOwn,

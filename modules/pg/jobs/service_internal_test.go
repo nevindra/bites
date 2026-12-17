@@ -102,3 +102,21 @@ func TestAClaimThatWaitedForTheLimitsLockLeasesFromTheTimeItGotIt(t *testing.T) 
 		t.Fatalf("the claim is at %v with a lease until %v, want %v and %v: both count from when the claim got the lock", recs[0].AttemptedAt, recs[0].LeaseUntil, clk.Now(), want)
 	}
 }
+
+func TestLocalLeaseTimerCancelsContextPromptlyAtExpiryWithoutWaitingForBeat(t *testing.T) {
+	clk := bitetest.NewClock()
+	c := NewWith(lostBeatDB{during: func() {}}, Options{Clock: clk, Lease: 6 * time.Second, Log: slog.New(slog.DiscardHandler)})
+	ctx, cancel := context.WithCancelCause(context.Background())
+	h := &held{cancel: cancel}
+	h.armLocked(c, clk.Now().Add(6*time.Second))
+	defer h.stopTimerLocked()
+
+	clk.Advance(5 * time.Second)
+	if ctx.Err() != nil {
+		t.Fatalf("ctx cancelled early at 5s: %v", context.Cause(ctx))
+	}
+	clk.Advance(time.Second)
+	if !errors.Is(context.Cause(ctx), ErrLost) {
+		t.Fatalf("ctx cause at lease expiry = %v; want ErrLost promptly at h.until", context.Cause(ctx))
+	}
+}

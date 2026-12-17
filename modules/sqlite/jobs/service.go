@@ -12,7 +12,6 @@ import (
 	"uuid"
 
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/modules/sqlite"
 	"github.com/nevindra/bites/observe"
 )
@@ -81,12 +80,6 @@ func (w *Worker) Run(ctx context.Context) error {
 	return err
 }
 
-// cron is the schedule of a Kind.Cron: a job.Cron task the Worker runs.
-type cron struct {
-	name string
-	task job.Task
-}
-
 // runner is a started Worker.
 type runner struct {
 	c      *Queue
@@ -96,21 +89,22 @@ type runner struct {
 	cancel context.CancelCauseFunc // cancels base
 	kinds  []string
 
-	crons      []cron
+	crons      []*schedule
 	cronCancel context.CancelFunc
 	cronsDone  sync.WaitGroup
 	wake       chan struct{}
 	leaving    chan struct{}
 	leaveOnce  sync.Once
 	loops      sync.WaitGroup // the claim loop and the housekeeping loop
-	jobs       sync.WaitGroup // the running attempts
 	hbStop     chan struct{}
 	hbDone     chan struct{}
 
-	mu   sync.Mutex
-	held map[uuid.UUID]*held
-	free map[string]int  // the workers of each queue not running a job
-	more map[string]bool // the last claim of the queue took all it asked for
+	mu      sync.Mutex
+	held    map[uuid.UUID]*held
+	active  int
+	allDone chan struct{} // closed when active drops to 0 during stop
+	free    map[string]int  // the workers of each queue not running a job
+	more    map[string]bool // the last claim of the queue took all it asked for
 }
 
 // held is a job this process runs.
@@ -118,6 +112,29 @@ type held struct {
 	claim  uuid.UUID
 	until  time.Time // the end of its lease as last written
 	cancel context.CancelCauseFunc
+	timer  timer // cancels ctx with ErrLost promptly when until is reached
+}
+
+func (h *held) armLocked(c *Queue, until time.Time) {
+	h.until = until
+	if h.timer != nil {
+		h.timer.Stop()
+		h.timer = nil
+	}
+	d := until.Sub(c.now())
+	if d <= 0 {
+		h.cancel(ErrLost)
+		return
+	}
+	cancel := h.cancel
+	h.timer = c.afterFunc(d, func() { cancel(ErrLost) })
+}
+
+func (h *held) stopTimerLocked() {
+	if h.timer != nil {
+		h.timer.Stop()
+		h.timer = nil
+	}
 }
 
 func (c *Queue) start(life context.Context) (*runner, error) {
@@ -143,14 +160,8 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	c.mu.Unlock()
 	cronCtx, cronCancel := context.WithCancel(life)
 	r.cronCancel = cronCancel
-	for _, cr := range r.crons {
-		r.cronsDone.Add(1)
-		go func() {
-			defer r.cronsDone.Done()
-			if err := cr.task.Run(cronCtx); err != nil && cronCtx.Err() == nil {
-				c.log().Error("sqlite/jobs: a schedule stopped with an error and is not restarted in this process", "schedule", cr.name, "err", err)
-			}
-		}()
+	for _, s := range r.crons {
+		r.startCron(cronCtx, s)
 	}
 	r.loops.Add(2)
 	go r.claimLoop()
@@ -187,18 +198,86 @@ func (r *runner) isLeaving() bool {
 	}
 }
 
+// startCron arms the first timer of s synchronously before start returns (on Options.Clock when
+// set) and launches its loop.
+func (r *runner) startCron(ctx context.Context, s *schedule) {
+	now := r.c.now().UTC()
+	first, ok := s.cron.next(now, s.loc)
+	if !ok {
+		r.c.log().Error("sqlite/jobs: a schedule has no further time to run at and is not scheduled", "schedule", s.name, "spec", s.specText, "zone", s.loc.String())
+		return
+	}
+	fired := make(chan struct{}, 1)
+	arm := func(d time.Duration) timer {
+		return r.c.afterFunc(max(d, 0), func() {
+			select {
+			case fired <- struct{}{}:
+			default:
+			}
+		})
+	}
+	t := arm(first.Sub(now))
+	r.cronsDone.Add(1)
+	go func() {
+		defer r.cronsDone.Done()
+		due := first
+		for {
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-fired:
+			}
+			cctx, cancel := context.WithTimeout(ctx, writeWait)
+			_, err := r.c.claimPeriod(cctx, s, due)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					r.c.log().Warn("sqlite/jobs: enqueueing a cron job failed; trying again at the next poll", "schedule", s.name, "err", err)
+				}
+			} else {
+				r.c.mu.Lock()
+				s.cronLoaded = true
+				if due.After(s.last) {
+					s.last = due
+				}
+				r.c.mu.Unlock()
+			}
+			now := r.c.now().UTC()
+			from := now
+			if from.Before(due) {
+				from = due
+			}
+			next, ok := s.cron.next(from, s.loc)
+			if !ok {
+				return
+			}
+			due = next
+			t = arm(due.Sub(now))
+		}
+	}()
+}
+
 func (r *runner) stop(wait time.Duration) error {
 	r.leave()
+	r.cronCancel()
 	r.loops.Wait()
-	done := make(chan struct{})
-	go func() { r.jobs.Wait(); close(done) }()
-	t := time.NewTimer(wait)
-	defer t.Stop()
-	finished := false
-	select {
-	case <-done:
-		finished = true
-	case <-t.C:
+	r.mu.Lock()
+	var done chan struct{}
+	if r.active > 0 {
+		done = make(chan struct{})
+		r.allDone = done
+	}
+	r.mu.Unlock()
+	finished := done == nil
+	if !finished {
+		t := time.NewTimer(wait)
+		select {
+		case <-done:
+			finished = true
+		case <-t.C:
+		}
+		t.Stop()
 	}
 	if !finished {
 		r.mu.Lock()
@@ -206,20 +285,23 @@ func (r *runner) stop(wait time.Duration) error {
 		r.mu.Unlock()
 		r.c.log().Info("sqlite/jobs: stopping: cancelling the jobs still running so they can be put back", "running", n, "stopWait", wait)
 		r.cancel(ErrStopping)
+		ct := time.NewTimer(cancelWait)
 		select {
 		case <-done:
-		case <-time.After(cancelWait):
+		case <-ct.C:
 			r.mu.Lock()
-			for id := range r.held {
+			r.allDone = nil
+			for id, h := range r.held {
+				h.stopTimerLocked()
 				r.c.log().Warn("sqlite/jobs: a job did not return after its ctx was cancelled at shutdown; it is left to its lease and runs again once that has run out", "id", id.String(), "lease", r.c.opt.Lease)
 			}
 			r.mu.Unlock()
 		}
+		ct.Stop()
 	}
 	close(r.hbStop)
 	<-r.hbDone
 	r.cancel(ErrStopping)
-	r.cronCancel()
 	r.cronsDone.Wait()
 	return nil
 }
@@ -310,25 +392,37 @@ func (r *runner) claimOnce(q string) (again bool) {
 		keyed = keyed || rec.LimitKey != ""
 		r.begin(rec, claim)
 	}
-	return keyed && len(recs) < n
+	r.mu.Lock()
+	free := r.free[q]
+	r.mu.Unlock()
+	return (len(recs) == maxBatch && free > 0) || (keyed && len(recs) < n)
 }
 
 // begin runs one claimed job on its own goroutine.
 func (r *runner) begin(rec Record, claim uuid.UUID) {
 	k := r.c.kindOf(rec.Kind)
 	ctx, cancel := context.WithCancelCause(r.base)
+	h := &held{claim: claim, cancel: cancel}
 	r.mu.Lock()
-	r.held[rec.ID] = &held{claim: claim, until: rec.LeaseUntil, cancel: cancel}
+	h.armLocked(r.c, rec.LeaseUntil)
+	r.held[rec.ID] = h
+	r.active++
 	r.free[rec.Queue]--
 	r.mu.Unlock()
-	r.jobs.Add(1)
 	go func() {
-		defer r.jobs.Done()
 		r.c.attempt(ctx, r.base, k, rec, claim)
 		cancel(nil)
 		r.mu.Lock()
-		delete(r.held, rec.ID)
+		if cur := r.held[rec.ID]; cur != nil {
+			cur.stopTimerLocked()
+			delete(r.held, rec.ID)
+		}
 		r.free[rec.Queue]++
+		r.active--
+		if r.active == 0 && r.allDone != nil {
+			close(r.allDone)
+			r.allDone = nil
+		}
 		// A job with a limit key frees its key's place, so a job that waited for it can be claimed.
 		more := r.more[rec.Queue] || rec.LimitKey != ""
 		r.mu.Unlock()
@@ -401,6 +495,7 @@ func (r *runner) beat() {
 		failed := r.c.now()
 		for id, h := range r.held {
 			if !h.until.After(failed) {
+				h.stopTimerLocked()
 				lost = append(lost, h)
 				r.c.log().Warn("sqlite/jobs: the heartbeat failed and the job's lease has run out, so it may be taken back; its ctx is cancelled", "id", id.String(), "err", err)
 			}
@@ -412,8 +507,9 @@ func (r *runner) beat() {
 				continue
 			}
 			if slices.Contains(kept, id) {
-				h.until = until
+				h.armLocked(r.c, until)
 			} else {
+				h.stopTimerLocked()
 				lost = append(lost, h)
 			}
 		}
@@ -433,17 +529,24 @@ func (r *runner) houseLoop() {
 	defer stop()
 	nextPrune := r.c.now()
 	for {
-		ctx, cancel := context.WithTimeout(r.vals, writeWait)
-		if _, err := r.c.rescue(ctx); err != nil {
+		if r.isLeaving() || r.life.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.life, writeWait)
+		if _, err := r.c.rescue(ctx); err != nil && r.life.Err() == nil {
 			r.c.log().Warn("sqlite/jobs: taking back the jobs whose lease ran out failed; trying again at the next poll", "err", err)
 		}
-		if err := r.c.enqueuePeriodic(ctx); err != nil {
-			r.c.log().Warn("sqlite/jobs: enqueueing a periodic job failed; trying again at the next poll", "err", err)
+		if !r.isLeaving() && r.life.Err() == nil {
+			if err := r.c.enqueuePeriodic(ctx); err != nil && r.life.Err() == nil {
+				r.c.log().Warn("sqlite/jobs: enqueueing a periodic job failed; trying again at the next poll", "err", err)
+			}
 		}
-		if now := r.c.now(); !now.Before(nextPrune) {
-			nextPrune = now.Add(pruneEvery)
-			if _, err := r.c.Prune(ctx); err != nil {
-				r.c.log().Warn("sqlite/jobs: deleting the old jobs failed; trying again in a minute", "err", err)
+		if !r.isLeaving() && r.life.Err() == nil {
+			if now := r.c.now(); !now.Before(nextPrune) {
+				nextPrune = now.Add(pruneEvery)
+				if _, err := r.c.Prune(ctx); err != nil && r.life.Err() == nil {
+					r.c.log().Warn("sqlite/jobs: deleting the old jobs failed; trying again in a minute", "err", err)
+				}
 			}
 		}
 		cancel()
@@ -656,7 +759,14 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		}
 		// Job.Complete keeps the claim on the row it completes, so a completed row that still
 		// carries this attempt's claim was completed by this handler's transaction, committed.
+		// Clear the claim so the finished row carries none.
 		if serr == nil && so.Ours && out.State == StateCompleted {
+			_ = busy(ctx, func() error {
+				return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+					_, err := c.st.qClearClaim.Exec(ctx, tx, rec.ID, claim)
+					return err
+				})
+			})
 			// The handler completed the job in its own transaction, which committed, and then
 			// returned an error: the job is done, and the error is said here rather than lost.
 			if snz != nil {

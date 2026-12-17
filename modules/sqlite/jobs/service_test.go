@@ -150,9 +150,9 @@ func TestTheWorkerStopsCleanlyOnCloseAndPutsBackTheJobStillRunning(t *testing.T)
 	client := serve(t, c)
 	<-started
 	began := time.Now()
-	client.Close()
+	client.Shutdown()
 	if took := time.Since(began); took < 250*time.Millisecond || took > 5*time.Second {
-		t.Fatalf("Close took %v; want the Worker to wait StopWait (300ms) for the job, cancel it and return within a second more", took)
+		t.Fatalf("Shutdown took %v; want the Worker to wait StopWait (300ms) for the job, cancel it and return within a second more", took)
 	}
 	if got, _ := cause.Load().(error); !errors.Is(got, jobs.ErrStopping) {
 		t.Fatalf("the job's ctx was cancelled with %v, want ErrStopping", got)
@@ -185,9 +185,9 @@ func TestTheWorkerWaitsForARunningJobToFinishWhenItStops(t *testing.T) {
 	e := enqueue(t, k, w.pool, mail{})
 	client := serve(t, c)
 	<-started
-	client.Close()
+	client.Shutdown()
 	if r := get(t, c, e.ID); r.State != jobs.StateCompleted {
-		t.Fatalf("after Close the job is %s, want completed: the Worker waits for it", r.State)
+		t.Fatalf("after Shutdown the job is %s, want completed: the Worker waits for it", r.State)
 	}
 }
 

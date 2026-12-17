@@ -18,9 +18,18 @@ type schedule struct {
 	name     string
 	k        *kind
 	args     []byte
-	interval time.Duration // zero for a cron schedule, which job.Cron drives
+	interval time.Duration // > 0 for Every, 0 for Cron
 
-	last time.Time // the last period this instance looked at; read and written by one goroutine at a time under Queue.mu
+	cron     *cronSpec      // non-nil for Cron schedules
+	loc      *time.Location // timezone for Cron schedules
+	specText string
+
+	// last is the last period/occurrence this instance looked at or loaded from the periodic table;
+	// since is the baseline for a brand-new Cron schedule with no row in the periodic table yet.
+	// Read and written under Queue.mu.
+	last       time.Time
+	since      time.Time
+	cronLoaded bool
 }
 
 // ScheduleOptions are the settings of one schedule, given to Kind.Every and Kind.Cron. The zero
@@ -77,7 +86,7 @@ func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 	if interval < k.c.opt.PollEvery {
 		panic(fmt.Sprintf("pg/jobs: Kind(%q).Every(%q): the interval %v is under PollEvery (%v): give at least PollEvery, which is how often the periods are looked at\n\tregistered at %s", k.k.name, name, interval, k.c.opt.PollEvery, where))
 	}
-	k.c.addSchedule(where, "Every", k.k, name, opts, args, interval, nil)
+	k.c.addSchedule(where, "Every", k.k, name, opts, args, interval, "", nil, nil)
 }
 
 // Cron makes a job of the kind with args be enqueued at each time of spec, across every instance
@@ -104,25 +113,24 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 	if bad != "" {
 		panic(fmt.Sprintf("pg/jobs: Kind(%q).Cron: %s\n\tregistered at %s", k.k.name, bad, where))
 	}
-	k.c.addSchedule(where, "Cron", k.k, name, opts, args, 0, func(s *schedule) job.Task {
-		var task job.Task
-		func() {
-			defer func() {
-				if v := recover(); v != nil {
-					msg, _, _ := strings.Cut(fmt.Sprint(v), "\n\tregistered at ")
-					panic(fmt.Sprintf("pg/jobs: Kind(%q).Cron(%q): %s\n\tregistered at %s", k.k.name, name, msg, where))
-				}
-			}()
-			task = job.Cron("pgjobs-"+name, spec, func(ctx context.Context) error {
-				_, err := k.c.claimPeriod(ctx, s, job.ScheduledAt(ctx))
-				return err
-			})
+	// Validate spec with job.Cron so every refusal message matches job.Cron verbatim.
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				msg, _, _ := strings.Cut(fmt.Sprint(v), "\n\tregistered at ")
+				panic(fmt.Sprintf("pg/jobs: Kind(%q).Cron(%q): %s\n\tregistered at %s", k.k.name, name, msg, where))
+			}
 		}()
-		return task
-	})
+		_ = job.Cron("pgjobs-"+name, spec, func(context.Context) error { return nil })
+	}()
+	sched, loc, fields, err := parseCronZone(spec)
+	if err != nil {
+		panic(fmt.Sprintf("pg/jobs: Kind(%q).Cron(%q): spec %q is not a schedule: %v\n\tregistered at %s", k.k.name, name, spec, err, where))
+	}
+	k.c.addSchedule(where, "Cron", k.k, name, opts, args, 0, fields, sched, loc)
 }
 
-func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []ScheduleOptions, args any, interval time.Duration, cron func(*schedule) job.Task) {
+func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []ScheduleOptions, args any, interval time.Duration, specText string, cron *cronSpec, loc *time.Location) {
 	fail := func(format string, a ...any) {
 		panic(fmt.Sprintf("pg/jobs: Kind(%q).%s(%q): %s\n\tregistered at %s", k.name, method, name, fmt.Sprintf(format, a...), where))
 	}
@@ -136,10 +144,9 @@ func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []S
 	if len(b) > MaxArgs {
 		fail("the arguments are %d bytes of JSON, over MaxArgs (%d)", len(b), MaxArgs)
 	}
-	s := &schedule{name: name, k: k, args: b, interval: interval}
-	var task job.Task
-	if cron != nil {
-		task = cron(s)
+	s := &schedule{name: name, k: k, args: b, interval: interval, cron: cron, loc: loc, specText: specText}
+	if cron != nil && c.clk != nil {
+		s.since = c.clk.Now().UTC()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -154,32 +161,100 @@ func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []S
 	}
 	c.schedules[name] = s
 	if cron != nil {
-		c.crons = append(c.crons, cronOf("pgjobs-"+name, task))
+		c.crons = append(c.crons, s)
 	}
 }
 
-// enqueuePeriodic enqueues the job of each interval schedule whose current period this instance has
-// not looked at yet.
+// periodicNow returns the current UTC time for periodic scheduling: Options.Clock when provided,
+// else Postgres's statement_timestamp() so instances with forward clock skew do not skip periods.
+func (c *Queue) periodicNow(ctx context.Context) (time.Time, error) {
+	if c.clk != nil {
+		return c.clk.Now().UTC(), nil
+	}
+	var now time.Time
+	if err := c.db.QueryRow(ctx, c.q.dbNow).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("pg/jobs: periodic clock: %w", err)
+	}
+	return now.UTC(), nil
+}
+
+// enqueuePeriodic enqueues the job of each interval or cron schedule whose current/missed period
+// this instance has not recorded yet.
 func (c *Queue) enqueuePeriodic(ctx context.Context) error {
 	c.mu.Lock()
-	var due []*schedule
-	now := c.now().UTC()
+	hasSchedules := len(c.schedules) > 0
+	c.mu.Unlock()
+	if !hasSchedules {
+		return nil
+	}
+	now, err := c.periodicNow(ctx)
+	if err != nil {
+		return err
+	}
+	type duePeriod struct {
+		s      *schedule
+		period time.Time
+	}
+	var due []duePeriod
+	var needLoad []*schedule
+	c.mu.Lock()
 	for _, s := range c.schedules {
-		if s.interval > 0 && now.Truncate(s.interval).After(s.last) {
-			due = append(due, s)
+		if s.interval > 0 {
+			if period := now.Truncate(s.interval); period.After(s.last) {
+				due = append(due, duePeriod{s: s, period: period})
+			}
+			continue
+		}
+		if s.cron != nil {
+			if !s.cronLoaded {
+				needLoad = append(needLoad, s)
+				continue
+			}
+			after := s.last
+			if after.IsZero() {
+				after = s.since
+			}
+			if occ, ok := s.cron.latestIn(after, now, s.loc); ok {
+				due = append(due, duePeriod{s: s, period: occ})
+			}
 		}
 	}
 	c.mu.Unlock()
+
 	var errs []error
-	for _, s := range due {
-		period := now.Truncate(s.interval)
-		if _, err := c.claimPeriod(ctx, s, period); err != nil {
+	for _, s := range needLoad {
+		var dbPeriod time.Time
+		err := c.db.QueryRow(ctx, c.q.periodGet, s.name).Scan(&dbPeriod)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			errs = append(errs, fmt.Errorf("pg/jobs: schedule %s: %w", s.name, schemaBehind(c, err)))
+			continue
+		}
+		c.mu.Lock()
+		s.cronLoaded = true
+		if err == nil && dbPeriod.After(s.last) {
+			s.last = dbPeriod.UTC()
+		}
+		if s.since.IsZero() {
+			s.since = now
+		}
+		after := s.last
+		if after.IsZero() {
+			after = s.since
+		}
+		c.mu.Unlock()
+		if occ, ok := s.cron.latestIn(after, now, s.loc); ok {
+			due = append(due, duePeriod{s: s, period: occ})
+		}
+	}
+
+	for _, d := range due {
+		if _, err := c.claimPeriod(ctx, d.s, d.period); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		c.mu.Lock()
-		if period.After(s.last) {
-			s.last = period
+		if d.period.After(d.s.last) {
+			d.s.last = d.period
 		}
 		c.mu.Unlock()
 	}
@@ -217,8 +292,6 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	c.log().Debug("pg/jobs: periodic job enqueued", "schedule", s.name, "kind", s.k.name, "period", period)
 	return true, nil
 }
-
-func cronOf(name string, t job.Task) cron { return cron{name: name, task: t} }
 
 // periodKey is the UniqueKey of the job of a period: the schedule's name, "@" and the period's Unix
 // seconds, with the fraction of a second when the period does not start on a whole one, so that the

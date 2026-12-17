@@ -18,9 +18,18 @@ type schedule struct {
 	name     string
 	k        *kind
 	args     []byte
-	interval time.Duration // zero for a cron schedule, which job.Cron drives
+	interval time.Duration // > 0 for Every, 0 for Cron
 
-	last time.Time // the last period this process looked at; read and written by one goroutine at a time under Queue.mu
+	cron     *cronSpec      // non-nil for Cron schedules
+	loc      *time.Location // timezone for Cron schedules
+	specText string
+
+	// last is the last period/occurrence this process looked at or loaded from the periodic table;
+	// since is the baseline for a brand-new Cron schedule with no row in the periodic table yet.
+	// Read and written under Queue.mu.
+	last       time.Time
+	since      time.Time
+	cronLoaded bool
 }
 
 // ScheduleOptions are the settings of one schedule, given to Kind.Every and Kind.Cron. The zero
@@ -77,7 +86,7 @@ func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 	if interval < k.c.opt.PollEvery {
 		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Every(%q): the interval %v is under PollEvery (%v): give at least PollEvery, which is how often the periods are looked at\n\tregistered at %s", k.k.name, name, interval, k.c.opt.PollEvery, where))
 	}
-	k.c.addSchedule(where, "Every", k.k, name, opts, args, interval, nil)
+	k.c.addSchedule(where, "Every", k.k, name, opts, args, interval, "", nil, nil)
 }
 
 // Cron makes a job of the kind with args be enqueued at each time of spec: the Worker runs a
@@ -106,25 +115,24 @@ func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 	if bad != "" {
 		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Cron: %s\n\tregistered at %s", k.k.name, bad, where))
 	}
-	k.c.addSchedule(where, "Cron", k.k, name, opts, args, 0, func(s *schedule) job.Task {
-		var task job.Task
-		func() {
-			defer func() {
-				if v := recover(); v != nil {
-					msg, _, _ := strings.Cut(fmt.Sprint(v), "\n\tregistered at ")
-					panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Cron(%q): %s\n\tregistered at %s", k.k.name, name, msg, where))
-				}
-			}()
-			task = job.Cron("sqlitejobs-"+name, spec, func(ctx context.Context) error {
-				_, err := k.c.claimPeriod(ctx, s, job.ScheduledAt(ctx))
-				return err
-			})
+	// Validate spec with job.Cron so every refusal message matches job.Cron verbatim.
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				msg, _, _ := strings.Cut(fmt.Sprint(v), "\n\tregistered at ")
+				panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Cron(%q): %s\n\tregistered at %s", k.k.name, name, msg, where))
+			}
 		}()
-		return task
-	})
+		_ = job.Cron("sqlitejobs-"+name, spec, func(context.Context) error { return nil })
+	}()
+	sched, loc, fields, err := parseCronZone(spec)
+	if err != nil {
+		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Cron(%q): spec %q is not a schedule: %v\n\tregistered at %s", k.k.name, name, spec, err, where))
+	}
+	k.c.addSchedule(where, "Cron", k.k, name, opts, args, 0, fields, sched, loc)
 }
 
-func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []ScheduleOptions, args any, interval time.Duration, cron func(*schedule) job.Task) {
+func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []ScheduleOptions, args any, interval time.Duration, specText string, cron *cronSpec, loc *time.Location) {
 	fail := func(format string, a ...any) {
 		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).%s(%q): %s\n\tregistered at %s", k.name, method, name, fmt.Sprintf(format, a...), where))
 	}
@@ -138,10 +146,9 @@ func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []S
 	if len(b) > MaxArgs {
 		fail("the arguments are %d bytes of JSON, over MaxArgs (%d)", len(b), MaxArgs)
 	}
-	s := &schedule{name: name, k: k, args: b, interval: interval}
-	var task job.Task
+	s := &schedule{name: name, k: k, args: b, interval: interval, cron: cron, loc: loc, specText: specText}
 	if cron != nil {
-		task = cron(s)
+		s.since = c.now().UTC()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -156,32 +163,77 @@ func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []S
 	}
 	c.schedules[name] = s
 	if cron != nil {
-		c.crons = append(c.crons, cronOf("sqlitejobs-"+name, task))
+		c.crons = append(c.crons, s)
 	}
 }
 
-// enqueuePeriodic enqueues the job of each interval schedule whose current period this process has
-// not looked at yet.
+// enqueuePeriodic enqueues the job of each interval or cron schedule whose current/missed period
+// this process has not recorded yet.
 func (c *Queue) enqueuePeriodic(ctx context.Context) error {
-	c.mu.Lock()
-	var due []*schedule
+	type duePeriod struct {
+		s      *schedule
+		period time.Time
+	}
+	var due []duePeriod
+	var needLoad []*schedule
 	now := c.now().UTC()
+	c.mu.Lock()
 	for _, s := range c.schedules {
-		if s.interval > 0 && now.Truncate(s.interval).After(s.last) {
-			due = append(due, s)
+		if s.interval > 0 {
+			if period := now.Truncate(s.interval); period.After(s.last) {
+				due = append(due, duePeriod{s: s, period: period})
+			}
+			continue
+		}
+		if s.cron != nil {
+			if !s.cronLoaded {
+				needLoad = append(needLoad, s)
+				continue
+			}
+			after := s.last
+			if after.IsZero() {
+				after = s.since
+			}
+			if occ, ok := s.cron.latestIn(after, now, s.loc); ok {
+				due = append(due, duePeriod{s: s, period: occ})
+			}
 		}
 	}
 	c.mu.Unlock()
+
 	var errs []error
-	for _, s := range due {
-		period := now.Truncate(s.interval)
-		if _, err := c.claimPeriod(ctx, s, period); err != nil {
+	for _, s := range needLoad {
+		dbPeriod, err := c.st.qPeriodGet.One(ctx, c.db, s.name)
+		if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("sqlite/jobs: schedule %s: %w", s.name, schemaBehind(err)))
+			continue
+		}
+		c.mu.Lock()
+		s.cronLoaded = true
+		if err == nil && dbPeriod.After(s.last) {
+			s.last = dbPeriod.UTC()
+		}
+		if s.since.IsZero() {
+			s.since = now
+		}
+		after := s.last
+		if after.IsZero() {
+			after = s.since
+		}
+		c.mu.Unlock()
+		if occ, ok := s.cron.latestIn(after, now, s.loc); ok {
+			due = append(due, duePeriod{s: s, period: occ})
+		}
+	}
+
+	for _, d := range due {
+		if _, err := c.claimPeriod(ctx, d.s, d.period); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		c.mu.Lock()
-		if period.After(s.last) {
-			s.last = period
+		if d.period.After(d.s.last) {
+			d.s.last = d.period
 		}
 		c.mu.Unlock()
 	}
@@ -222,8 +274,6 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	}
 	return won, nil
 }
-
-func cronOf(name string, t job.Task) cron { return cron{name: name, task: t} }
 
 // periodKey is the UniqueKey of the job of a period: the schedule's name, "@" and the period's Unix
 // seconds, with the fraction of a second when the period does not start on a whole one, so that the

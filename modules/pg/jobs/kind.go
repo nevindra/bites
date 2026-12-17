@@ -413,7 +413,7 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 		return Enqueued{}, fmt.Errorf("pg/jobs: enqueue %s: %s", k.name, fmt.Sprintf(format, a...))
 	}
 	switch {
-	case q == nil:
+	case q == nil || nilPointer(q):
 		return bad("q is nil: give the transaction the job belongs to, or the pool")
 	case len(args) > MaxArgs:
 		return bad("the arguments are %d bytes of JSON, over MaxArgs (%d): store the data in a table of the application and give the job its id", len(args), MaxArgs)
@@ -468,7 +468,7 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 		trace = &s
 	}
 	id := newID(c.now())
-	for range 3 {
+	for attempt := range 3 {
 		var got [16]byte
 		var due bool
 		err := q.QueryRow(ctx, c.q.insert, [16]byte(id), k.name, queue, args, o.Priority, maxAttempts, key, runAt, c.at(), trace, ckey, micros(o.Delay)).Scan(&got, &due)
@@ -491,6 +491,16 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return Enqueued{}, fmt.Errorf("pg/jobs: enqueue %s: %w", k.name, err)
+		}
+		// Under REPEATABLE READ or SERIALIZABLE, a concurrent transaction that committed the
+		// conflicting unique key after this transaction's snapshot began conflicts in INSERT but
+		// is invisible to SELECT. After one retry confirms the key is still held, report Duplicate
+		// instead of looping into a misleading "taken and freed three times" error.
+		if attempt >= 1 && inTransaction(c.db, q) {
+			var iso string
+			if err := q.QueryRow(ctx, `SELECT current_setting('transaction_isolation')`).Scan(&iso); err == nil && (iso == "repeatable read" || iso == "serializable") {
+				return Enqueued{Duplicate: true}, nil
+			}
 		}
 	}
 	return bad("the unique key %q was taken and freed three times while this enqueue looked; try again", o.UniqueKey)

@@ -1008,3 +1008,128 @@ func TestOnFailedRunsWithAFreshBoundedContextOnTerminalRecordAndRescueFailures(t
 		t.Fatalf("expected panic log for OnFailed, got:\n%s", logs)
 	}
 }
+
+func TestJobCompleteWithErrorReturnClearsClaimAndRescueHasJitter(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	c := w.client(jobs.Options{Clock: clk, Lease: time.Second})
+	k := c.Kind("complete-then-err", func(hctx context.Context, j jobs.Job[mail]) error {
+		if err := pg.WithTx(hctx, w.pool, pg.TxOptions{}, func(tx pg.Tx) error {
+			return j.Complete(hctx, tx)
+		}); err != nil {
+			return err
+		}
+		return errors.New("after commit")
+	})
+	e := enqueue(t, k, w.pool, mail{To: "a@b"})
+	work(t, c)
+	var claim *string
+	if err := w.pool.QueryRow(ctx, `SELECT claim::text FROM "`+w.table+`" WHERE id = $1`, [16]byte(e.ID)).Scan(&claim); err != nil {
+		t.Fatal(err)
+	}
+	if claim != nil {
+		t.Fatalf("claim = %q after Job.Complete + non-nil error; want NULL", *claim)
+	}
+
+	// Verify rescue backoff for attempt >= 2 applies [0%, +20%] jitter.
+	k2 := c.Kind("jitter", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{MaxAttempts: 5})
+	var ids []uuid.UUID
+	for range 10 {
+		ej := enqueue(t, k2, w.pool, mail{To: "j@b"})
+		ids = append(ids, ej.ID)
+	}
+	// Mark all 10 as running on attempt 4 with expired lease (base backoff = 2^3 - 1 = 7s; jitter in [7s, 8.4s]).
+	now := clk.Now()
+	if _, err := w.pool.Exec(ctx, `UPDATE "`+w.table+`" SET state = 'running', attempt = 4, lease_until = $1 WHERE kind = 'jitter'`, now.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := c.Rescue(ctx)
+	if err != nil || n != 10 {
+		t.Fatalf("Rescue = (%d, %v); want (10, nil)", n, err)
+	}
+	seen := map[time.Duration]bool{}
+	for _, id := range ids {
+		r := get(t, c, id)
+		d := r.RunAt.Sub(now)
+		if d < 7*time.Second || d > 8500*time.Millisecond {
+			t.Fatalf("rescued RunAt offset = %v; want in [7s, 8.4s]", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("all 10 rescued jobs got identical RunAt offset %v; want jitter", seen)
+	}
+}
+
+func TestClaimOnceDrainsMoreThanMaxBatchWorkersWithoutPollingStall(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	// 120 workers (> maxBatch=100) with a long PollEvery so stalling for PollEvery would fail the test.
+	c := w.client(jobs.Options{
+		Queues:    map[string]int{jobs.DefaultQueue: 120},
+		PollEvery: 30 * time.Second,
+	})
+	var ran atomic.Int32
+	k := c.Kind("bulk", func(context.Context, jobs.Job[mail]) error {
+		ran.Add(1)
+		return nil
+	})
+	for range 115 {
+		enqueue(t, k, w.pool, mail{To: "x@b"})
+	}
+	serve(t, c)
+	deadline := time.Now().Add(5 * time.Second)
+	for ran.Load() < 115 {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/115 jobs ran within 5s (stalled waiting for PollEvery=30s after first 100)", ran.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSlowOnFailedDoesNotStarveHouseLoop(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	releaseOnFailed := make(chan struct{})
+	onFailedStarted := make(chan struct{}, 1)
+	var periodicRan atomic.Int32
+	c := w.client(jobs.Options{
+		Clock:     clk,
+		PollEvery: 50 * time.Millisecond,
+		Lease:     time.Second,
+		OnFailed: func(context.Context, jobs.Record, error) {
+			select {
+			case onFailedStarted <- struct{}{}:
+			default:
+			}
+			<-releaseOnFailed
+		},
+	})
+	kFail := c.Kind("fail", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{MaxAttempts: 1})
+	c.Kind("tick", func(context.Context, jobs.Job[mail]) error {
+		periodicRan.Add(1)
+		return nil
+	}).Every(time.Minute, mail{To: "p@b"})
+
+	// Insert an already-expired running job on its last attempt so houseLoop's rescue triggers OnFailed.
+	e := enqueue(t, kFail, w.pool, mail{To: "f@b"})
+	if _, err := w.pool.Exec(ctx, `UPDATE "`+w.table+`" SET state = 'running', attempt = 1, lease_until = $1 WHERE id = $2`, clk.Now().Add(-time.Second), [16]byte(e.ID)); err != nil {
+		t.Fatal(err)
+	}
+	app := serve(t, c, func(o *bites.Options) { o.Clock = clk })
+	defer func() {
+		close(releaseOnFailed)
+		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_ = servehook.Shutdown(app, sctx)
+	}()
+	// Wait for OnFailed to block, and verify houseLoop STILL enqueues and runs the periodic job!
+	select {
+	case <-onFailedStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnFailed did not start")
+	}
+	waitFor(t, "periodic job to run while OnFailed is blocked", func() bool { return periodicRan.Load() >= 1 })
+}

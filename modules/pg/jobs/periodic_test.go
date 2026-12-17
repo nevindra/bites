@@ -185,3 +185,64 @@ func TestAPeriodWhoseUniqueKeyIsHeldSaysNoJobWasEnqueued(t *testing.T) {
 		t.Fatalf("the log does not say that no job was enqueued for the period, and why:\n%s", log)
 	}
 }
+
+func TestKindCronRunsInWorkAndCatchesUpMissedOccurrenceAfterDeploy(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	clk := bitetest.NewClock() // 2026-01-01 00:00:00 UTC
+	var mu sync.Mutex
+	var ran []time.Time
+	h := func(_ context.Context, j jobs.Job[report]) error {
+		mu.Lock()
+		ran = append(ran, j.ScheduledAt.UTC())
+		mu.Unlock()
+		return nil
+	}
+	c := w.client(jobs.Options{Clock: clk})
+	c.Kind("digest", h).Cron("CRON_TZ=UTC */5 * * * *", report{Name: "a"})
+
+	// At 00:00 (registration instant), no occurrence is due yet.
+	if n := work(t, c); n != 0 {
+		t.Fatalf("Work at registration time ran %d jobs, want 0", n)
+	}
+	// Advance to 00:05 and call Work (no Worker running): Kind.Cron must run in Work.
+	clk.Advance(5 * time.Minute)
+	if n := work(t, c); n != 1 {
+		t.Fatalf("Work at 00:05 ran %d jobs, want 1", n)
+	}
+	// Simulate a 12-minute deploy downtime (missing 00:10 and 00:15; restarting at 00:17, >1m past 00:15).
+	clk.Advance(12 * time.Minute)
+	restarted := w.client(jobs.Options{Clock: clk})
+	restarted.Kind("digest", h).Cron("CRON_TZ=UTC */5 * * * *", report{Name: "a"})
+	if n := work(t, restarted); n != 1 {
+		t.Fatalf("Work after >1m deploy downtime ran %d jobs, want 1 catch-up for 00:15", n)
+	}
+	// A second Work at 00:17 must not enqueue 00:15 again.
+	if n := work(t, restarted); n != 0 {
+		t.Fatalf("second Work at 00:17 ran %d jobs, want 0", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want0 := time.Date(2026, 1, 1, 0, 5, 0, 0, time.UTC)
+	want1 := time.Date(2026, 1, 1, 0, 15, 0, 0, time.UTC)
+	if len(ran) != 2 || !ran[0].Equal(want0) || !ran[1].Equal(want1) {
+		t.Fatalf("ran = %v; want [%v, %v]", ran, want0, want1)
+	}
+}
+
+func TestKindEveryUsesDatabaseClockWhenNoClockIsGiven(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	// aheadDB (from service_test.go) shifts statement_timestamp() +1 hour ahead of local time.Now().
+	c := w.clientOn(aheadDB{w.pool}, jobs.Options{})
+	var gotScheduled time.Time
+	c.Kind("hourly", func(_ context.Context, j jobs.Job[report]) error {
+		gotScheduled = j.ScheduledAt
+		return nil
+	}).Every(time.Hour, report{})
+	localPeriod := time.Now().UTC().Truncate(time.Hour)
+	work(t, c)
+	if d := gotScheduled.Sub(localPeriod); d < 50*time.Minute || d > 70*time.Minute {
+		t.Fatalf("Kind.Every ScheduledAt = %v (local hour = %v, diff = %v); want +1h from Postgres statement_timestamp()", gotScheduled, localPeriod, d)
+	}
+}

@@ -8,7 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/jobs"
 )
 
@@ -283,4 +286,83 @@ func TestPriorityAndRunTimeOrderTheJobsOfAQueue(t *testing.T) {
 	if order[len(order)-1] != "later-but-urgent" {
 		t.Fatalf("ran %v", order)
 	}
+}
+
+func TestEnqueueRefusesTypedNilQuerierAndHandlesRepeatableReadUniqueKeyConflict(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	k := c.Kind("order", func(context.Context, jobs.Job[string]) error { return nil })
+
+	// Typed nil *pg.Pool must return an error instead of panicking.
+	var nilPool *pg.Pool
+	if _, err := k.Enqueue(ctx, nilPool, "x"); err == nil || !strings.Contains(err.Error(), "q is nil") {
+		t.Fatalf("Enqueue with typed nil *pg.Pool = %v; want q is nil error", err)
+	}
+
+	// Under REPEATABLE READ, a conflicting UniqueKey committed by another tx after this tx's
+	// snapshot began must never fail with the misleading "taken and freed three times" error:
+	// Postgres 18 raises SQLSTATE 40001 (serialization failure), while older Postgres returns
+	// zero rows from ON CONFLICT DO NOTHING and zero rows from the invisible SELECT (which
+	// Enqueue reports as Duplicate: true).
+	tx1, err := w.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx1.Rollback(ctx)
+	var one int
+	if err := tx1.QueryRow(ctx, `SELECT 1`).Scan(&one); err != nil {
+		t.Fatal(err)
+	}
+	e2, err := k.Enqueue(ctx, w.pool, "first", jobs.EnqueueOptions{UniqueKey: "order:42"})
+	if err != nil || e2.Duplicate {
+		t.Fatalf("tx2 Enqueue = (%+v, %v)", e2, err)
+	}
+	e1, err := k.Enqueue(ctx, tx1, "second", jobs.EnqueueOptions{UniqueKey: "order:42"})
+	if err != nil {
+		var pe *pgconn.PgError
+		if !errors.As(err, &pe) || pe.Code != "40001" {
+			t.Fatalf("REPEATABLE READ Enqueue on invisible conflict = (%+v, %v); want Duplicate or 40001, never misleading retry error", e1, err)
+		}
+	} else if !e1.Duplicate {
+		t.Fatalf("REPEATABLE READ Enqueue on invisible conflict = (%+v, nil); want Duplicate: true", e1)
+	}
+
+	// Simulate the PG <=17 REPEATABLE READ path directly where INSERT ON CONFLICT DO NOTHING
+	// returns ErrNoRows and SELECT existing also returns ErrNoRows under repeatable read.
+	e3, err := k.Enqueue(ctx, rrInvisibleQuerier{}, "third", jobs.EnqueueOptions{UniqueKey: "order:99"})
+	if err != nil || !e3.Duplicate {
+		t.Fatalf("snapshot-invisible REPEATABLE READ Enqueue = (%+v, %v); want (Duplicate: true, nil)", e3, err)
+	}
+}
+
+type rrInvisibleQuerier struct{}
+
+func (rrInvisibleQuerier) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func (rrInvisibleQuerier) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	if strings.Contains(sql, "transaction_isolation") {
+		return rrRow{iso: "repeatable read"}
+	}
+	return rrRow{err: pgx.ErrNoRows}
+}
+
+type rrRow struct {
+	iso string
+	err error
+}
+
+func (r rrRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if len(dest) == 1 {
+		if p, ok := dest[0].(*string); ok {
+			*p = r.iso
+			return nil
+		}
+	}
+	return errors.New("unexpected scan")
 }

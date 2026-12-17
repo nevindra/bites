@@ -14,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/observe"
 	"github.com/nevindra/bites/realtime"
 )
@@ -74,10 +73,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	return err
 }
 
-// cron is the schedule of a Kind.Cron: a job.Cron task the Worker runs.
-type cron struct {
-	name string
-	task job.Task
+const maxFailWorkers = 8
+
+type failedEvent struct {
+	rec Record
+	err error
 }
 
 // runner is a started Worker.
@@ -89,22 +89,28 @@ type runner struct {
 	cancel context.CancelCauseFunc // cancels base
 	kinds  []string
 
-	crons      []cron
+	crons      []*schedule
 	cronCancel context.CancelFunc
 	cronsDone  sync.WaitGroup
 	wake       chan struct{}
 	leaving    chan struct{}
 	leaveOnce  sync.Once
 	loops      sync.WaitGroup // the claim loop and the housekeeping loop
-	jobs       sync.WaitGroup // the running attempts
 	hbStop     chan struct{}
 	hbDone     chan struct{}
 	unsub      func()
 
-	mu   sync.Mutex
-	held map[uuid.UUID]*held
-	free map[string]int  // the workers of each queue not running a job
-	more map[string]bool // the last claim of the queue took all it asked for
+	failMu      sync.Mutex
+	failQueue   []failedEvent
+	failWorkers int
+	failWG      sync.WaitGroup
+
+	mu      sync.Mutex
+	held    map[uuid.UUID]*held
+	active  int
+	allDone chan struct{} // closed when active drops to 0 during stop
+	free    map[string]int  // the workers of each queue not running a job
+	more    map[string]bool // the last claim of the queue took all it asked for
 }
 
 // held is a job this instance runs.
@@ -112,6 +118,29 @@ type held struct {
 	claim  [16]byte
 	until  time.Time // the end of its lease as last written
 	cancel context.CancelCauseFunc
+	timer  timer // cancels ctx with ErrLost promptly when until is reached
+}
+
+func (h *held) armLocked(c *Queue, until time.Time) {
+	h.until = until
+	if h.timer != nil {
+		h.timer.Stop()
+		h.timer = nil
+	}
+	d := until.Sub(c.now())
+	if d <= 0 {
+		h.cancel(ErrLost)
+		return
+	}
+	cancel := h.cancel
+	h.timer = c.afterFunc(d, func() { cancel(ErrLost) })
+}
+
+func (h *held) stopTimerLocked() {
+	if h.timer != nil {
+		h.timer.Stop()
+		h.timer = nil
+	}
 }
 
 func (c *Queue) start(life context.Context) (*runner, error) {
@@ -137,14 +166,8 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	c.mu.Unlock()
 	cronCtx, cronCancel := context.WithCancel(life)
 	r.cronCancel = cronCancel
-	for _, cr := range r.crons {
-		r.cronsDone.Add(1)
-		go func() {
-			defer r.cronsDone.Done()
-			if err := cr.task.Run(cronCtx); err != nil && cronCtx.Err() == nil {
-				c.log().Error("pg/jobs: a schedule stopped with an error and is not restarted on this instance", "schedule", cr.name, "err", err)
-			}
-		}()
+	for _, s := range r.crons {
+		r.startCron(cronCtx, s)
 	}
 	if c.opt.Notify != nil {
 		r.unsub = c.opt.Notify.Subscribe(c.topic, realtime.Subscriber{
@@ -200,18 +223,121 @@ func (r *runner) isLeaving() bool {
 	}
 }
 
+// startCron arms the first timer of s synchronously before start returns (on Options.Clock when
+// set) and launches its loop.
+func (r *runner) startCron(ctx context.Context, s *schedule) {
+	now := r.c.now().UTC()
+	first, ok := s.cron.next(now, s.loc)
+	if !ok {
+		r.c.log().Error("pg/jobs: a schedule has no further time to run at and is not scheduled", "schedule", s.name, "spec", s.specText, "zone", s.loc.String())
+		return
+	}
+	fired := make(chan struct{}, 1)
+	arm := func(d time.Duration) timer {
+		return r.c.afterFunc(max(d, 0), func() {
+			select {
+			case fired <- struct{}{}:
+			default:
+			}
+		})
+	}
+	t := arm(first.Sub(now))
+	r.cronsDone.Add(1)
+	go func() {
+		defer r.cronsDone.Done()
+		due := first
+		for {
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-fired:
+			}
+			cctx, cancel := context.WithTimeout(ctx, writeWait)
+			_, err := r.c.claimPeriod(cctx, s, due)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					r.c.log().Warn("pg/jobs: enqueueing a cron job failed; trying again at the next poll", "schedule", s.name, "err", err)
+				}
+			} else {
+				r.c.mu.Lock()
+				s.cronLoaded = true
+				if due.After(s.last) {
+					s.last = due
+				}
+				r.c.mu.Unlock()
+			}
+			now := r.c.now().UTC()
+			from := now
+			if from.Before(due) {
+				from = due
+			}
+			next, ok := s.cron.next(from, s.loc)
+			if !ok {
+				return
+			}
+			due = next
+			t = arm(due.Sub(now))
+		}
+	}()
+}
+
+// dispatchFailed queues a terminal failure callback off houseLoop with bounded worker concurrency.
+func (r *runner) dispatchFailed(rec Record, err error) {
+	if r.c.opt.OnFailed == nil {
+		return
+	}
+	r.failMu.Lock()
+	r.failQueue = append(r.failQueue, failedEvent{rec: rec, err: err})
+	if r.failWorkers < maxFailWorkers {
+		r.failWorkers++
+		r.failWG.Add(1)
+		go r.failWorker()
+	}
+	r.failMu.Unlock()
+}
+
+func (r *runner) failWorker() {
+	defer r.failWG.Done()
+	for {
+		r.failMu.Lock()
+		if len(r.failQueue) == 0 {
+			r.failWorkers--
+			r.failMu.Unlock()
+			return
+		}
+		ev := r.failQueue[0]
+		r.failQueue[0] = failedEvent{}
+		r.failQueue = r.failQueue[1:]
+		if len(r.failQueue) == 0 {
+			r.failQueue = nil
+		}
+		r.failMu.Unlock()
+		r.c.notifyFailed(r.vals, ev.rec, ev.err)
+	}
+}
+
 func (r *runner) stop(wait time.Duration) error {
 	r.leave()
+	r.cronCancel()
 	r.loops.Wait()
-	done := make(chan struct{})
-	go func() { r.jobs.Wait(); close(done) }()
-	t := time.NewTimer(wait)
-	defer t.Stop()
-	finished := false
-	select {
-	case <-done:
-		finished = true
-	case <-t.C:
+	r.mu.Lock()
+	var done chan struct{}
+	if r.active > 0 {
+		done = make(chan struct{})
+		r.allDone = done
+	}
+	r.mu.Unlock()
+	finished := done == nil
+	if !finished {
+		t := time.NewTimer(wait)
+		select {
+		case <-done:
+			finished = true
+		case <-t.C:
+		}
+		t.Stop()
 	}
 	if !finished {
 		r.mu.Lock()
@@ -219,20 +345,23 @@ func (r *runner) stop(wait time.Duration) error {
 		r.mu.Unlock()
 		r.c.log().Info("pg/jobs: stopping: cancelling the jobs still running so they can be put back", "running", n, "stopWait", wait)
 		r.cancel(ErrStopping)
+		ct := time.NewTimer(cancelWait)
 		select {
 		case <-done:
-		case <-time.After(cancelWait):
+		case <-ct.C:
 			r.mu.Lock()
-			for id := range r.held {
+			r.allDone = nil
+			for id, h := range r.held {
+				h.stopTimerLocked()
 				r.c.log().Warn("pg/jobs: a job did not return after its ctx was cancelled at shutdown; it is left to its lease and runs again once that has run out", "id", id.String(), "lease", r.c.opt.Lease)
 			}
 			r.mu.Unlock()
 		}
+		ct.Stop()
 	}
 	close(r.hbStop)
 	<-r.hbDone
 	r.cancel(ErrStopping)
-	r.cronCancel()
 	r.cronsDone.Wait()
 	return nil
 }
@@ -326,7 +455,10 @@ func (r *runner) claimOnce(q string) (again bool) {
 		keyed = keyed || rec.LimitKey != ""
 		r.begin(rec, claim, until)
 	}
-	return keyed && len(recs) < n
+	r.mu.Lock()
+	free := r.free[q]
+	r.mu.Unlock()
+	return (len(recs) == maxBatch && free > 0) || (keyed && len(recs) < n)
 }
 
 // begin runs one claimed job on its own goroutine; until is when its lease ends on this instance's
@@ -334,18 +466,27 @@ func (r *runner) claimOnce(q string) (again bool) {
 func (r *runner) begin(rec Record, claim [16]byte, until time.Time) {
 	k := r.c.kindOf(rec.Kind)
 	ctx, cancel := context.WithCancelCause(r.base)
+	h := &held{claim: claim, cancel: cancel}
 	r.mu.Lock()
-	r.held[rec.ID] = &held{claim: claim, until: until, cancel: cancel}
+	h.armLocked(r.c, until)
+	r.held[rec.ID] = h
+	r.active++
 	r.free[rec.Queue]--
 	r.mu.Unlock()
-	r.jobs.Add(1)
 	go func() {
-		defer r.jobs.Done()
 		r.c.attempt(ctx, r.base, k, rec, claim)
 		cancel(nil)
 		r.mu.Lock()
-		delete(r.held, rec.ID)
+		if cur := r.held[rec.ID]; cur != nil {
+			cur.stopTimerLocked()
+			delete(r.held, rec.ID)
+		}
 		r.free[rec.Queue]++
+		r.active--
+		if r.active == 0 && r.allDone != nil {
+			close(r.allDone)
+			r.allDone = nil
+		}
 		// A job with a limit key frees its key's place, so a job that waited for it can be claimed.
 		more := r.more[rec.Queue] || rec.LimitKey != ""
 		r.mu.Unlock()
@@ -416,6 +557,7 @@ func (r *runner) beat() {
 		failed := r.c.now()
 		for id, h := range r.held {
 			if !h.until.After(failed) {
+				h.stopTimerLocked()
 				lost = append(lost, h)
 				r.c.log().Warn("pg/jobs: the heartbeat failed and the job's lease has run out, so another worker may take it; its ctx is cancelled", "id", id.String(), "err", err)
 			}
@@ -427,8 +569,9 @@ func (r *runner) beat() {
 				continue
 			}
 			if slices.Contains(kept, uuid.UUID(id)) {
-				h.until = until
+				h.armLocked(r.c, until)
 			} else {
+				h.stopTimerLocked()
 				lost = append(lost, h)
 			}
 		}
@@ -448,17 +591,24 @@ func (r *runner) houseLoop() {
 	defer stop()
 	nextPrune := r.c.now()
 	for {
-		ctx, cancel := context.WithTimeout(r.vals, writeWait)
-		if _, err := r.c.rescue(ctx); err != nil {
+		if r.isLeaving() || r.life.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.life, writeWait)
+		if _, err := r.c.rescue(ctx, r.dispatchFailed); err != nil && r.life.Err() == nil {
 			r.c.log().Warn("pg/jobs: taking back the jobs whose lease ran out failed; trying again at the next poll", "err", err)
 		}
-		if err := r.c.enqueuePeriodic(ctx); err != nil {
-			r.c.log().Warn("pg/jobs: enqueueing a periodic job failed; trying again at the next poll", "err", err)
+		if !r.isLeaving() && r.life.Err() == nil {
+			if err := r.c.enqueuePeriodic(ctx); err != nil && r.life.Err() == nil {
+				r.c.log().Warn("pg/jobs: enqueueing a periodic job failed; trying again at the next poll", "err", err)
+			}
 		}
-		if now := r.c.now(); !now.Before(nextPrune) {
-			nextPrune = now.Add(pruneEvery)
-			if _, err := r.c.Prune(ctx); err != nil {
-				r.c.log().Warn("pg/jobs: deleting the old jobs failed; trying again in a minute", "err", err)
+		if !r.isLeaving() && r.life.Err() == nil {
+			if now := r.c.now(); !now.Before(nextPrune) {
+				nextPrune = now.Add(pruneEvery)
+				if _, err := r.c.Prune(ctx); err != nil && r.life.Err() == nil {
+					r.c.log().Warn("pg/jobs: deleting the old jobs failed; trying again in a minute", "err", err)
+				}
 			}
 		}
 		cancel()
@@ -665,7 +815,11 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		next(c.q.snooze, id, claim, at, micros(snz.d))
 	case failed || rec.Attempt >= rec.MaxAttempts:
 		out.State = StateFailed
-		exec(c.q.fail, id, claim, at, clean(err.Error()))
+		werr = c.db.QueryRow(ctx, c.q.fail, id, claim, at, clean(err.Error())).Scan(&rec.FinishedAt)
+		written = werr == nil
+		if errors.Is(werr, pgx.ErrNoRows) {
+			werr = nil
+		}
 	default:
 		out.State = StateAvailable
 		next(c.q.retry, id, claim, at, clean(err.Error()), micros(max(k.backoff(rec.Attempt), 0)))
@@ -687,13 +841,19 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	case !written:
 		var st, lastErr string
 		var ours bool
+		var finishedAt *time.Time
 		out.State = "" // stays empty when the row cannot be read
-		if c.db.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours, &lastErr) == nil {
+		if c.db.QueryRow(ctx, c.q.stateOwn, id, claim).Scan(&st, &ours, &lastErr, &finishedAt) == nil {
 			out.State = State(st)
+			if finishedAt != nil {
+				rec.FinishedAt = *finishedAt
+			}
 		}
 		// Job.Complete keeps the claim on the row it completes, so a completed row that still
 		// carries this attempt's claim was completed by this handler's transaction, committed.
+		// Clear the claim so the finished row carries none.
 		if ours && out.State == StateCompleted {
+			_, _ = c.db.Exec(ctx, c.q.clearClaim, id, claim)
 			// The handler completed the job in its own transaction, which committed, and then
 			// returned an error: the job is done, and the error is said here rather than lost.
 			if snz != nil {
@@ -764,12 +924,12 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 // directly in tests (or via jobstest.Rescue) to rescue expired leases without claiming and running
 // due jobs yet.
 func (c *Queue) Rescue(ctx context.Context) (int, error) {
-	return c.rescue(ctx)
+	return c.rescue(ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) })
 }
 
 // rescue takes back the jobs whose lease ran out: each is available again, or failed when that was
 // its last attempt, and is logged.
-func (c *Queue) rescue(ctx context.Context) (int, error) {
+func (c *Queue) rescue(ctx context.Context, onFailed func(Record, error)) (int, error) {
 	total := 0
 	for {
 		rows, err := c.db.Query(ctx, c.q.rescue, c.at())
@@ -793,9 +953,11 @@ func (c *Queue) rescue(ctx context.Context) (int, error) {
 		for _, rec := range rescued {
 			c.log().Warn("pg/jobs: a job's lease ran out: the instance that ran it stopped without finishing it", "id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt, "now", string(rec.State))
 		}
-		for _, rec := range rescued {
-			if rec.State == StateFailed {
-				c.notifyFailed(ctx, rec, errors.New(rec.LastError))
+		if onFailed != nil {
+			for _, rec := range rescued {
+				if rec.State == StateFailed {
+					onFailed(rec, errors.New(rec.LastError))
+				}
 			}
 		}
 		n := len(rescued)
@@ -849,7 +1011,7 @@ func (c *Queue) Prune(ctx context.Context) (int, error) {
 // cancels the running job, which is put back without counting the attempt, and Work returns the
 // count so far with ctx's error.
 func (c *Queue) Work(ctx context.Context) (int, error) {
-	if _, err := c.rescue(ctx); err != nil {
+	if _, err := c.rescue(ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) }); err != nil {
 		return 0, err
 	}
 	if err := c.enqueuePeriodic(ctx); err != nil {
