@@ -47,6 +47,8 @@ That refuses two attacks:
 
 Build such a link from your configured public URL all the same. The list is the second wall.
 
+With `Options.Hosts` empty, start-up logs a warning. If a reverse proxy in front of the app validates `Host` before forwarding, set [`Options.TrustProxyHost`](../reference/app.md#options) to `true` to acknowledge it and silence the warning. `New` refuses `TrustProxyHost` beside a non-empty `Hosts` list, and routes behind `SignedURL` still require `Options.Hosts`.
+
 For how to list the names, the pod network a metrics scraper calls and `localhost` for `kubectl port-forward`, see [deploying](./deploying.md#serving-only-your-own-hosts).
 
 ## Security headers on every answer

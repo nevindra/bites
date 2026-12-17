@@ -150,24 +150,19 @@ func routes(app *bites.App, audit bites.Middleware) {
 }
 ```
 
-A group has no route options. What one route needs is a [`RouteOption`](../reference/app.md#routeoption) given to the route:
-
-- [`MaxBody`](../reference/input.md#maxbody)
-- [`BodyTimeout`](../reference/input.md#bodytimeout)
-- [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers)
-- [`Tag`](../reference/openapi.md#tag)
-
-Routes that share some keep them in a variable and pass it to each:
+[`Router.Defaults`](../reference/app.md#routerdefaults) sets [`RouteOption`](../reference/app.md#routeoption)s for every route on the Router and its sub-groups, such as [`MaxBody`](../reference/input.md#maxbody), [`BodyTimeout`](../reference/input.md#bodytimeout), [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers), [`Tag`](../reference/openapi.md#tag) or [`ErrorStatuses`](../reference/openapi.md#errorstatuses):
 
 <!-- compiles: decls -->
 ```go
 func pages(app *bites.App) {
-	page := []bites.RouteOption{bites.Tag("pages")}
 	r := app.Public()
-	r.Get("/{$}", root, page...)
-	r.Post("/login", root, page...)
+	r.Defaults(bites.Tag("pages"), bites.MaxBody(4<<20))
+	r.Get("/{$}", root)
+	r.Post("/login", root, bites.MaxBody(64<<10)) // overrides the Router's MaxBody
 }
 ```
+
+An option on an inner Router or on the route itself overrides the default. Per-route options that cannot be shared (`Summary`, `Description`, `OperationID`, `Returns`), an empty call or a nil option panic at the call.
 
 A route pattern that ends in `/` is refused, since it matches every path below it. Write `""` for the group's own path, `/{$}` for the path with its slash, and `/{rest...}` with a `path` field for a path and everything under it:
 
@@ -184,9 +179,9 @@ func collection(app *bites.App) {
 
 Versioned APIs with different naming are separate apps. A `/v1` and `/v2` with one convention are two groups.
 
-`Use` and `Provide` on a Router apply to its routes and to its groups', in any order relative to the routes. Registration is deferred, so a `Use` called after a route still wraps it.
+`Use`, `Provide` and `Defaults` on a Router apply to its routes and to its groups', in any order relative to the routes. Registration is deferred, so a `Use` or `Defaults` called after a route still applies to it.
 
-A route, a group, `Use` or `Provide` added after [`App.Check`](../reference/app.md#appcheck) panics.
+A route, a group, `Use`, `Provide` or `Defaults` added after [`App.Check`](../reference/app.md#appcheck) panics.
 
 ## Listing the routes
 

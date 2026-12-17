@@ -78,6 +78,8 @@ func (n *Notes) List(ctx context.Context, in sqlite.FeedQuery) (sqlite.FeedPage[
 
 Placeholders are `$1`, `$2`, as in `pg`. SQLite's other spellings (`?`, `:name`, `@name`) are refused when declared. A call with more or fewer arguments than the SQL's placeholders is an error.
 
+Nullable columns scan into `bites.Opt[T]` or pointer fields (`*T`, including `*time.Time` and `*bites.Date`). For a non-`id` generated primary key, tag the field `` `db:",key,default"` ``.
+
 ## What differs from pg
 
 | | `pg` | `sqlite` |
@@ -117,12 +119,12 @@ app.Manage(db, migrations, store, queue, queue.Worker())
 session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
-They have the names of [`pg/session`](../reference/pgsession.md) and [`pg/jobs`](./background-jobs.md). The differences:
+They have the names of [`pg/session`](../reference/pgsession.md) and [`pg/jobs`](./background-jobs.md). `sqlite/jobs` shares the `pg/jobs` API, including `Options.OnFailed`, `Job.Fail`, transactional `Cancel(ctx, db, id)` and `Retry(ctx, db, id)`, `Queue.Rescue`, and package-level `Migrations()`. The differences:
 
 - Their tables are fixed: `bites_sessions` and `bites_jobs`.
 - Linking either package adds its statements to every `Check`, so give the pool its migrations through `app.Manage`.
 - A job enqueued in a transaction runs at the Worker's next poll, within **1 second**. One enqueued on the pool wakes the Worker at once.
-- `Job.Complete` and `Job.Fence` take a [`sqlite.Tx`](../reference/sqlite.md#sqlitetx): the `tx` of `sqlite.WithTx`, or of `pool.BeginTx(ctx, nil)`. A pool does not compile.
+- `Job.Complete`, `Job.Fail` and `Job.Fence` take a [`sqlite.Tx`](../reference/sqlite.md#sqlitetx): the `tx` of `sqlite.WithTx`, or of `pool.BeginTx(ctx, nil)`. A pool does not compile.
 
 A rate limit, a cache and an idempotency key on one instance need no table: use the core's in-memory stores.
 

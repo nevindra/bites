@@ -118,7 +118,7 @@ server -> {"from":"ada","text":"hello"}
 
 ### `OnMessage`
 
-`OnMessage` runs one message at a time, in order, on the connection's own goroutine, and may block. A database call in it pauses reading from this socket alone, which is the inbound backpressure.
+`OnMessage` runs one message at a time, in order, on the connection's own goroutine, and may block. A database call in it pauses reading from this socket alone, which is the inbound backpressure. While `OnMessage` blocks, Pong frames cannot be read, so Pong-timeout counting pauses until it returns.
 
 - An error it returns closes the socket with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) (1011). So does a panic, which is recovered. The error text is not sent to the client.
 - To close with a status of your own, return a [`*bites.CloseError`](../reference/websocket.md#closeerror), wrapped or not: `&bites.CloseError{Status: 4001, Reason: "token expired"}` sends 4001 and that reason.
@@ -232,7 +232,7 @@ A [`Socket`](../reference/websocket.md#socket) is a handle that is safe to keep 
 
 - [`Send(v)`](../reference/websocket.md#socketsend) encodes `v` on the calling goroutine and queues the frame. It never blocks.
 - [`Close(status, reason)`](../reference/websocket.md#socketclose) starts the close handshake. The connection ends when the client answers or after **five seconds**.
-- [`Context()`](../reference/websocket.md#socketcontext) is cancelled when the socket starts to close.
+- [`Context()`](../reference/websocket.md#socketcontext) is cancelled when the socket starts to close. It carries the app's clock and logger (`bites.Now`, `bites.Logger`), and `bites.Cause(ctx)` returns the close cause.
 
 The status of `Close` is one of the named ones ([`CloseNormal`](../reference/websocket.md#closenormal) and the others) or one of your own from 3000 to 4999. It must be one a server may send: 1000 to 1003, 1007 to 1014, 3000 to 4999. The reason is at most **123 bytes**.
 
@@ -351,7 +351,8 @@ func newChatApp() *bites.App {
 - It is off by default and keeps no memory for a socket. Every message is compressed on its own (no context takeover), so a thousand idle sockets cost what they did.
 - A message under `MinSize` is sent plain.
 - A topic compresses a message once for all its sockets.
-- A message a client sends compressed is held to the route's [`MaxMessage`](../reference/websocket.md#maxmessage) once inflated, so a small message cannot hold more than a plain one.
+- When a client offers `server_max_window_bits=15`, the handshake echoes `server_max_window_bits=15` back (smaller window sizes are declined).
+- A message a client sends compressed is held to the route's [`MaxMessage`](../reference/websocket.md#maxmessage) once inflated, and its inflated size is charged against `Limits.ReassemblyBudget`, so a small compressed frame cannot bypass either limit.
 
 See [`Options.WebSocketCompression`](../reference/websocket.md#optionswebsocketcompression).
 

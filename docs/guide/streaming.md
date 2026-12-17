@@ -76,7 +76,7 @@ data: {"n":2}
 |---|---|
 | `Name` | the event type the browser dispatches |
 | `ID` | the `Last-Event-ID` the browser sends back when it reconnects |
-| `Retry` | how long the browser waits before reconnecting, in whole milliseconds |
+| `Retry` | how long the browser waits before reconnecting, in whole milliseconds (0 omits it; negative or under **1 ms** returns `ErrBadEvent`) |
 
 The fields go out in the order `id`, `event`, `retry`, `data`, flushed at once. The value is one line of JSON, so it is one `data:` field. It is encoded with the field names of [`Options.Naming`](../reference/app.md#options) by the encoder compiled for `T` at Registration. An event allocates nothing, where a `json.Marshal` and a `string` of its result cost about 4 allocations an event and twice the time.
 
@@ -104,7 +104,7 @@ An `Events` is a `Stream` that is live, has the content type `text/event-stream`
 
 - The function returns `nil` to end the response cleanly.
 - Use `Header` and `Cookies` on the `Events` value to add headers and cookies to the head. A status other than 200 needs a `Stream`.
-- A name or an ID with a line break fails with [`ErrBadEvent`](../reference/responses.md#errbadevent) and sends nothing. It would end the field and let the sender begin another.
+- A name or an ID with a line break, or a negative or sub-millisecond `Retry`, fails with [`ErrBadEvent`](../reference/responses.md#errbadevent) and sends nothing.
 - A value JSON cannot hold, a NaN, fails with the encoder's error and sends nothing.
 - The sender is safe to use from several goroutines, each event written whole.
 

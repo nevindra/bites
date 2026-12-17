@@ -61,7 +61,7 @@ level=INFO msg="bites: settings" setting="write timeout" value=10s source=custom
 
 ## Raising the body limit for one route
 
-`MaxBody` and `BodyTimeout` are options of a route, and only of a route. A group has no route options, so routes that share a limit keep it in a `[]bites.RouteOption` and pass it to each ([routing](./routing.md#grouping-routes)).
+`MaxBody` and `BodyTimeout` are route options. Set them on one route, or for every route on a Router with [`Router.Defaults`](./routing.md#grouping-routes).
 
 <!-- compiles: decls -->
 ```go
@@ -225,6 +225,8 @@ Four timeouts bound a connection, and a fifth bounds the handler.
 - `WriteTimeout` is the time one write may take. A [stream](./streaming.md#slow-clients-and-write-deadlines) applies it to every chunk of at most 64 KiB and lifts only the total duration, so a long download is not cut and a client that never reads is.
 
 The handler deadline never fires early and fires on time, so `clk.Advance(d)` reaches it in a test. When several pass close together, one fires at most an eighth of `HandlerTimeout` late: **1 second** at the default.
+
+Both `HandlerTimeout` and `bites.Timeout` set a real `ctx.Deadline()` on the handler's context, so downstream database queries and HTTP calls inherit the remaining budget automatically.
 
 A test moves these on a `bitetest.Clock` and never waits: see [testing](./testing.md#moving-time).
 

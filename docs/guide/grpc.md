@@ -29,6 +29,7 @@ app.ListenAndServe(ctx, ":8080") // HTTP on 8080, gRPC on 9090
 
 - It starts listening after `app.Check` and after the HTTP listener is bound.
 - It stops after the app's drain, letting the calls in flight finish within the shutdown grace.
+- `reflection.Register(srv.Public())` (or `srv.Require(...)`) works as usual because [`Registrar.GetServiceInfo`](../reference/grpcbites.md#grpcbitesregistrargetserviceinfo) implements `reflection.GRPCServer`.
 
 ## Who may call a service
 
@@ -70,7 +71,7 @@ onlyOrders := bites.Allow(func(_ context.Context, r bites.Request) error {
 billingpb.RegisterBillingServer(srv.Require(onlyOrders), billing)
 ```
 
-With `grpcbites.Options{Addr: ":9090", TLS: &tls.Config{Certificates: certs, ClientCAs: pool, ClientAuth: tls.VerifyClientCertIfGiven}}`.
+With `grpcbites.Options{Addr: ":9090", TLS: &tls.Config{Certificates: certs, ClientCAs: pool, ClientAuth: tls.VerifyClientCertIfGiven}}`. `New` refuses a `TLS` with no server certificate, client-certificate verification without `ClientCAs` (or `GetConfigForClient`), or a `MinVersion` below TLS 1.2.
 
 ### A refusal
 
@@ -81,7 +82,7 @@ A refusal is the policy's answer as a status.
 | 401 | `Unauthenticated`, with the policy's message |
 | 403 | `PermissionDenied`, with the policy's message |
 
-The call's log record names the policy. The handler is not called, for a unary call or a stream.
+The call's log record names the policy. The handler is not called, for a unary call or a stream. For a unary call, policies run before the request message is decoded.
 
 A policy applies to every method of the service. A method open to more callers belongs in a service of its own in the `.proto`.
 
@@ -106,10 +107,12 @@ Return the errors you return from an HTTP handler. The client gets the status an
 | `bites.Conflict(...)` | `Aborted` |
 | `bites.TooManyRequests(...)` | `ResourceExhausted` |
 | `bites.InvalidAt("sku", "must name a product")`, joined | `InvalidArgument`, with an `errdetails.BadRequest` naming each field |
-| `status.Error(codes.X, ...)` | as it is |
-| anything else, a panic | `Internal`, `internal error`, the cause logged with the method |
+| `status.Error(codes.X, ...)` (direct, unwrapped) | as it is (`Internal` redacted to `internal error`) |
+| anything else, a wrapped gRPC status, a panic | `Internal`, `internal error`, the cause logged with the method |
 
-`Options.ErrorMapper` is not asked for a gRPC method's error. Map a driver's error to a `bites.StatusError` in the method (`pgx.ErrNoRows` to `bites.NotFound`).
+`Options.ErrorMapper` is consulted when a handler returns an unmapped error, so one mapper covers HTTP and gRPC alike. A `StatusError` code (`WithCode`) reaches the client as an `errdetails.ErrorInfo` detail (domain `bites`).
+
+A wrapped downstream gRPC status (`fmt.Errorf("billing: %w", err)`) does not pass through as its code, so internal details never leak.
 
 ## Limits, logs and traces
 
@@ -117,15 +120,18 @@ The limits are on by default. `New` refuses a negative one.
 
 | Limit | Default |
 |---|---|
-| Calls in flight on a connection | **100** |
-| Metadata | **8 KiB** |
-| A message received | **4 MiB** |
-| A connection's handshake | **10 seconds** |
-| Keepalive pings | no more often than every **5 minutes** |
+| Calls in flight on a connection (`MaxConcurrentStreams`) | **100** |
+| Metadata (`MaxHeaderListSize`) | **8 KiB** |
+| A message received (`MaxRecvMsgSize`) | **4 MiB** |
+| A message sent (`MaxSendMsgSize`) | **4 MiB** |
+| Simultaneous connections (`MaxConns`) | **90%** of the open-file limit |
+| A connection's handshake (`ConnectionTimeout`) | **10 seconds** |
+| Keepalive pings (`KeepaliveMinTime`) | no more often than every **5 minutes** |
+| Idle connection (`MaxConnectionIdle`) | **5 minutes** |
 
-Each call is one record, `grpc`, through the app's logger. It has `method`, `code`, `duration` and `peer`. It has `request_id`, `trace_id` and `span_id` when the caller sent `x-request-id` and `traceparent`.
+Each call is one record, `grpc`, through the app's logger. It has `method`, `code`, `duration` and `peer`. It has `request_id` when the caller sent `x-request-id`, and `trace_id` and `span_id` when `Options.TraceContext` is enabled.
 
-In the method, `bites.Logger(ctx)`, `bites.Now(ctx)` and `observe.TraceFrom(ctx)` work as in an HTTP handler. An outgoing call with `bites/httpclient` carries the trace on.
+In the method, `bites.Logger(ctx)`, `bites.Now(ctx)`, `bites.AddLogAttrs(ctx, ...)`, `middleware.RequestIDFrom(ctx)` and `observe.TraceFrom(ctx)` work as in an HTTP handler. An outgoing call with `bites/httpclient` carries the trace on.
 
 For metrics and spans, give otelgrpc's handler:
 

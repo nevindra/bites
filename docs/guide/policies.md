@@ -82,7 +82,7 @@ func jobRoutes(app *bites.App, key bites.Secret) {
 
 ### Several ways in
 
-`bites.AnyOf(first, second, more...)` tries the policies in order.
+`bites.AnyOf(first, second, more...)` tries the policies in order. Giving fewer than two policies does not compile.
 
 - A policy whose credential is absent passes to the next.
 - A policy whose credential is present and not good is the answer. A wrong signature is a 403 and never falls back to the token.
@@ -276,6 +276,21 @@ adminRoutes(r.Require(bites.Allow(isAdmin)))
 A `Provide` called after the policy's Router was made, on that Router or on one under it, replaces nothing the policy sees and is refused at `Check`: it would change who the policy lets in. To give a policy a different `User`, call `Provide` on the Router before `Require`.
 
 A test of something else, a handler's answers or a limit, adds its routes to `app.Public()`. There is no way to replace a policy: replacing one is a way to open a route.
+
+## Checking policies outside HTTP
+
+To run the app's policies on a request outside an HTTP route (such as gRPC), compile a [`Guard`](../reference/policies.md#guard) with [`App.Guard`](../reference/policies.md#appguard).
+
+<!-- compiles: decls -->
+```go
+func checkCaller(ctx context.Context, guard bites.Guard, req bites.GuardRequest) (User, error) {
+	return guard.Resolve[User](ctx, req) // runs the policies and returns the User their Provider resolved
+}
+```
+
+- [`Guard.Check`](../reference/policies.md#guardcheck) decides allow or deny only, returning a `*bites.GuardError` on refusal.
+- [`Guard.Resolve`](../reference/policies.md#guardresolve)`[T]` runs `Check` and returns the provided value `T` resolved by the Guard's Providers, so the caller does not verify the credential a second time.
+- With `AnyOf`, ask for `bites.Opt[T]` when another alternative may allow without resolving `T`. Asking for a type the Guard's policies do not provide panics, naming the available types.
 
 ## Reading a 403
 

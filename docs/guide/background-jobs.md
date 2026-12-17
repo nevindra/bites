@@ -118,9 +118,11 @@ digest.Cron("CRON_TZ=Asia/Jakarta 0 9 * * mon-fri", Digest{})
 - The time zone is the first word of a `Cron` spec and is required: `CRON_TZ=Asia/Jakarta` or `CRON_TZ=UTC`. `Local` and a spec with no zone are refused at start.
 - The zone is read from the machine's zoneinfo. A binary that runs on a slim image imports `time/tzdata` in its main package, and the refusal for a zone that does not load says so.
 - A second schedule of one kind takes a name, and is refused without it: `digest.Every(time.Hour, Digest{}, jobs.ScheduleOptions{Name: "digest-hourly"})`.
-- A schedule runs only in a process that adds the Worker.
+- A schedule runs only in a process that adds the Worker (or when a test or drainer calls `Queue.Work`).
+- `Kind.Every` reads Postgres's database clock (or `Options.Clock` in tests).
+- `Kind.Cron` persists its last period in `bites_jobs_periodic`, catching up missed ticks after deploys or blips, honoring `Options.Clock`, and running in `Queue.Work` as well as in the Worker.
 
-The instance that first records a period enqueues its job, in one transaction, so a period is one job however many instances look. The job then runs, retries and fails as any other. A period that every instance missed while they were all stopped runs once when the first starts.
+The instance that first records a period in `bites_jobs_periodic` enqueues its job, in one transaction, so a period is one job however many instances look. The job then runs, retries and fails as any other.
 
 ## A change that has several reactions
 
@@ -225,7 +227,7 @@ Return nil after a committed `Complete`. A `Snooze` then does not run the job ag
 
 To settle a domain row as failed atomically with the job, call `Job.Fail(ctx, tx, cause)` last in the same transaction instead of returning `jobs.Fail(cause)` after the commit. The handler can return `nil` from `pg.WithTx` and the job stays failed.
 
-If a job reaches `StateFailed` outside the handler (a timeout or a lease expiry on the final attempt), no callback runs because an out-of-transaction callback cannot commit atomically with the state change. Reconcile stuck domain rows with a periodic job that checks `Queue.List` for `StateFailed` rows of that kind.
+Set `Options.OnFailed` to react after any terminal transition to `StateFailed` (exhausting `MaxAttempts`, `jobs.Fail`, `Job.Fail`, a timeout or panic on the final attempt, or rescue on a lost lease). It receives a fresh bounded context detached from the handler's and runs asynchronously off the housekeeping loop, so a slow callback never stalls rescues or pruning. Because it runs outside the transaction, also reconcile critical domain rows with `Queue.List` if a crash between the two matters.
 
 A handler whose job must go on after its write (a snooze, a call made after) fences the write with `Job.Fence` instead. The transaction's writes commit only while this run holds the job, because the fence keeps the job from being taken back until the transaction ends. Without one, a run whose lease ran out while it was slow can write after the run that replaced it.
 
@@ -333,7 +335,7 @@ An [`Observer`](../reference/pgjobs.md#pgjobsobserver) sees each attempt, with t
 
 ## On SQLite
 
-An application on one SQLite file uses [`sqlite/jobs`](../reference/sqlitejobs.md), with the same names: `jobs.New(db)`, `jobs.Kind`, `Enqueue`, `Cron`, the Worker. A job enqueued in a transaction runs at the next poll, within **1 second**, since SQLite has no notification. `PauseOf` takes no lock there: your transaction holds the database's write lock from its BEGIN, so what it read holds until the commit. See [SQLite](./sqlite.md#sessions-and-jobs).
+An application on one SQLite file uses [`sqlite/jobs`](../reference/sqlitejobs.md), with the same API: `jobs.New(db)`, `jobs.Kind`, `Enqueue`, `Cron`, `Options.OnFailed`, `Job.Fail`, transactional `Cancel` and `Retry`, `Queue.Rescue`, `Migrations()`, and the Worker. A job enqueued in a transaction runs at the next poll, within **1 second**, since SQLite has no notification. `PauseOf` takes no lock there: your transaction holds the database's write lock from its BEGIN, so what it read holds until the commit. See [SQLite](./sqlite.md#sessions-and-jobs).
 
 ## Testing
 

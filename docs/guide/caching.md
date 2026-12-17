@@ -12,7 +12,7 @@ The package `github.com/nevindra/bites/cache` keeps typed values with a lifetime
 c := cache.New(cache.Options{Store: cache.NewMemory(cache.MemoryOptions{})}) // one process
 ```
 
-A memory store is private to one process, so two instances each have their own. It is bounded to **10,000 entries and 64 MiB** unless you say otherwise.
+A memory store is private to one process, so two instances each have their own. It is bounded to **10,000 entries and 64 MiB** unless you say otherwise. Under LRU eviction pressure, active locks and `Forget` notes are protected so value churn never drops them.
 
 When the cache must be one for the application, use one of two stores:
 
@@ -41,6 +41,8 @@ The Store is named `pgcache/<table>`:
 - Stores that share a table are swept by one `Run`, so give `Manage` only one of them. A second `Run` is refused at start.
 
 Give the `Prefix` an application name when a Redis or a table is shared. Never put an email or a secret in a key: keys are readable in the store.
+
+**Time:** `pg/cache` and `redis/cache` judge every TTL and lock lease on Postgres's (`statement_timestamp()`) or Redis's (`TIME`) server clock by default, so instances with skewed clocks agree. Under a `bitetest.Clock`, both switch to the test clock.
 
 ## Compute a value once
 

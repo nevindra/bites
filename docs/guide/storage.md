@@ -173,9 +173,9 @@ func (h *Handlers) Invoice(ctx context.Context, in GetInvoice) (bites.File, erro
 }
 ```
 
-A key that holds nothing is a 404 with the message `no such file`, never the key.
+A key that holds nothing is a 404 with the message `no such file`, never the key. If the object is replaced between `Stat` and `Open` (even with a same-size file), `Serve` checks the ETag and fails that response with `ErrChanged` (a 500, logged) instead of mixing versions.
 
-**What the browser shows.** An image other than SVG, a PDF, a video and an audio are shown in the page. Any other type, HTML and SVG included, is sent as a download.
+**What the browser shows.** Safe raster images (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `image/bmp`, `image/x-icon`), PDF, video and audio are shown in the page. Any other type, HTML and SVG included, is sent as a download.
 
 | Answer | Sent for a type outside the list |
 |---|---|
@@ -197,9 +197,9 @@ func (h *Handlers) AvatarLink(ctx context.Context, in GetAvatar) (Link, error) {
 }
 ```
 
-A download URL works until `Expires`: **15 minutes** when zero, never more than **7 days**. With `Attachment` the browser saves the file under that name.
+A temporary URL works until `Expires`: **15 minutes** when zero, and at least **1 second** up to **7 days** when set. With `Attachment`, the browser saves a download under that name.
 
-An upload URL signs the exact size and the type of the key. The client must send the `Header` the answer carries, and a body of another length is refused by the store.
+`PresignPut` requires `Size > 0` (up to `MaxSize`) and `Expires` of 0 or at least **1 second**. It signs the exact size and the key's `Content-Type`, returning both in `Signed.Header` on S3, Local and Memory. The client must send those headers, and a body of another length is refused by the store.
 
 ```go
 s, err := p.PresignPut(ctx, "uploads/"+id+".pdf", storage.PutURL{Size: in.Body.Size, Expires: 10 * time.Minute})
