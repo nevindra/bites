@@ -132,7 +132,15 @@ Require returns a Registrar whose services run `p` and every policy in `more`, i
 type Registrar struct{ /* unexported */ }
 ```
 
-Registrar is where gRPC services are registered: `Server.Public` and `Server.Require` return one, and nothing else does, so a service states who may call it or that anyone may. It is a `grpc.ServiceRegistrar`, so the `RegisterXServer` function protoc-gen-go-grpc generates takes it.
+Registrar is where gRPC services are registered: `Server.Public` and `Server.Require` return one, and nothing else does, so a service states who may call it or that anyone may. It implements `grpc.ServiceRegistrar` and `reflection.GRPCServer`, so both the generated `RegisterXServer` functions and `reflection.Register` take it.
+
+### `grpcbites.Registrar.GetServiceInfo`
+
+```go
+func (r *Registrar) GetServiceInfo() map[string]grpc.ServiceInfo
+```
+
+GetServiceInfo returns the metadata of every service registered on the Server, implementing `reflection.GRPCServer` so `reflection.Register(srv.Public())` and `reflection.Register(srv.Require(...))` compile and work. It panics for a nil Registrar.
 
 ### `grpcbites.Registrar.RegisterService`
 
@@ -140,4 +148,4 @@ Registrar is where gRPC services are registered: `Server.Public` and `Server.Req
 func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any)
 ```
 
-RegisterService registers the service `desc` describes, served by `impl`, under the Registrar's policies or as public; the generated `orderpb.RegisterOrdersServer(registrar, orders)` calls it. It panics, naming the line of the call, for a nil Registrar, a nil `desc` or a nil `impl`, an `impl` that does not implement `desc.HandlerType` (`grpcbites: RegisterService(orders.v1.Orders): *main.orders does not implement orderpb.OrdersServer: it has no method Cancel; embed the generated UnimplementedOrdersServer to serve only some methods`), a service whose name is already registered on the server (naming the first line), and a call once the server has started. grpc-go itself ends the process for the last three.
+RegisterService registers the service `desc` describes, served by `impl`, under the Registrar's policies or as public; the generated `orderpb.RegisterOrdersServer(registrar, orders)` calls it. It panics, naming the line of the call, for a nil Registrar, a nil `desc` or a nil `impl`, a `desc.HandlerType` that is not a pointer to an interface, an `impl` that does not implement `desc.HandlerType` (`grpcbites: RegisterService(orders.v1.Orders): *main.orders does not implement orderpb.OrdersServer: it has no method Cancel; embed the generated UnimplementedOrdersServer to serve only some methods`), a service whose name is already registered on the server (naming the first line), and a call after `app.Check` or once the server has started. grpc-go itself ends the process for the first three.

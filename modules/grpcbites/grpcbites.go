@@ -37,6 +37,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nevindra/bites"
@@ -126,9 +127,14 @@ type Server struct {
 	mu       sync.Mutex
 	services map[string]*service // by the full service name, "orders.v1.Orders"
 	started  bool
+	ln       net.Listener
+	lnOnce   sync.Once
 	life     context.Context // the Component's life: it carries the app's logger and clock
 	log      *slog.Logger
 }
+
+// listenerSeq gives each Server made with Options.Listener (empty Addr) a unique Component name.
+var listenerSeq atomic.Uint64
 
 // service is one registered gRPC service: who may call it and where it was registered.
 type service struct {
@@ -148,10 +154,11 @@ func New(app *bites.App, o Options) *Server {
 	if err := o.fill(); err != nil {
 		panic(refusal("New", where, "%s", err))
 	}
-	s := &Server{app: app, o: o, services: map[string]*service{}}
-	s.name = "grpc"
+	s := &Server{app: app, o: o, ln: o.Listener, services: map[string]*service{}}
 	if o.Addr != "" {
 		s.name = "grpc" + o.Addr
+	} else {
+		s.name = fmt.Sprintf("grpc-%d", listenerSeq.Add(1))
 	}
 	opts := []grpc.ServerOption{
 		grpc.MaxConcurrentStreams(uint32(o.MaxConcurrentStreams)),
@@ -177,6 +184,12 @@ func New(app *bites.App, o Options) *Server {
 	}
 	s.g = grpc.NewServer(opts...)
 	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				s.closeListener()
+				panic(v)
+			}
+		}()
 		defer rewhere(where)
 		app.Manage(bites.Service{Name: s.name, Start: s.start, Stop: s.stop})
 	}()
@@ -191,11 +204,17 @@ func (o *Options) fill() error {
 	case o.Addr != "" && o.Listener != nil:
 		return fmt.Errorf("Options sets both Addr (%q) and Listener: set one", o.Addr)
 	}
+	if o.Addr != "" {
+		_, port, err := net.SplitHostPort(o.Addr)
+		if err != nil || port == "" || strings.ContainsFunc(o.Addr, func(r rune) bool { return r == ' ' || r == '"' || r == '\'' || r == '`' || r < 0x20 || r == 0x7f }) {
+			return fmt.Errorf("Options.Addr %q is not a valid host:port address: give an address like \":9090\" or \"127.0.0.1:9090\"", o.Addr)
+		}
+	}
 	for _, l := range []struct {
 		name string
 		v    *int
 		def  int
-		max  int
+		max  int64
 	}{
 		{"MaxConcurrentStreams", &o.MaxConcurrentStreams, DefaultMaxConcurrentStreams, math.MaxUint32},
 		{"MaxHeaderListSize", &o.MaxHeaderListSize, DefaultMaxHeaderListSize, math.MaxUint32},
@@ -205,7 +224,7 @@ func (o *Options) fill() error {
 		switch {
 		case *l.v < 0:
 			return fmt.Errorf("Options.%s is %d: a limit cannot be turned off; leave it 0 for its default (%d) or give a positive number", l.name, *l.v, l.def)
-		case *l.v > l.max:
+		case int64(*l.v) > l.max:
 			return fmt.Errorf("Options.%s is %d, past the most HTTP/2 can state (%d)", l.name, *l.v, l.max)
 		case *l.v == 0:
 			*l.v = l.def
@@ -285,12 +304,23 @@ func (s *Server) Require(p bites.Policy, more ...bites.Policy) *Registrar {
 	return &Registrar{s: s, guard: s.app.Guard(p, more...)}
 }
 
+// GetServiceInfo returns the metadata of every service registered on the Server, implementing
+// reflection.GRPCServer so reflection.Register(srv.Public()) and reflection.Register(srv.Require(...))
+// compile and work. It panics for a nil Registrar.
+func (r *Registrar) GetServiceInfo() map[string]grpc.ServiceInfo {
+	where := callerWhere(1)
+	if r == nil || r.s == nil {
+		panic(refusal("GetServiceInfo", where, "the Registrar is nil: get one from srv.Public() or srv.Require(policy)"))
+	}
+	return r.s.g.GetServiceInfo()
+}
+
 // RegisterService registers the gRPC service desc describes, served by impl, under the Registrar's
 // policies or as public. It is the method of grpc.ServiceRegistrar that the generated
 // RegisterXServer functions call. It panics, naming the line of the call, for a nil desc or impl,
 // an impl that does not implement desc.HandlerType (naming a method it lacks), a service whose name
-// is already registered on this Server, and a call once the Server has started: grpc-go itself
-// would end the process for the first three.
+// is already registered on this Server, and a call after app.Check or once the Server has started:
+// grpc-go itself would end the process for the first three.
 func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
 	where := callerWhere(1)
 	if r == nil || r.s == nil {
@@ -304,7 +334,11 @@ func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
 		panic(refusal(label, where, "the implementation is nil: give the value whose methods serve the service"))
 	}
 	if desc.HandlerType != nil {
-		ht := reflect.TypeOf(desc.HandlerType).Elem()
+		raw := reflect.TypeOf(desc.HandlerType)
+		if raw.Kind() != reflect.Pointer || raw.Elem().Kind() != reflect.Interface {
+			panic(refusal(label, where, "desc.HandlerType has type %v, which is not a pointer to an interface (such as (*OrdersServer)(nil)): pass a generated grpc.ServiceDesc", raw))
+		}
+		ht := raw.Elem()
 		it := reflect.TypeOf(impl)
 		if !it.Implements(ht) {
 			missing := ""
@@ -327,6 +361,9 @@ func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
 	defer s.mu.Unlock()
 	if s.started {
 		panic(refusal(label, where, "called after the server started: register every service before app.Check, ListenAndServe or Serve"))
+	}
+	if appChecked(s.app) {
+		panic(refusal(label, where, "called after app.Check: register every service before app.Check, ListenAndServe or Serve"))
 	}
 	if prev, ok := s.services[desc.ServiceName]; ok {
 		panic(refusal(label, where, "the service is already registered (at %s): a service is registered once, under one Registrar", prev.where))
@@ -376,6 +413,10 @@ func (s *Server) mustServer(method, where string) {
 
 // start is the Component's Start: listen, then serve on a goroutine of its own.
 func (s *Server) start(life context.Context) error {
+	if err := life.Err(); err != nil {
+		s.closeListener()
+		return err
+	}
 	s.mu.Lock()
 	s.started = true
 	s.life = life
@@ -389,8 +430,12 @@ func (s *Server) start(life context.Context) error {
 		}
 	}
 	ln = newLimitListener(ln, s.o.MaxConns)
+	s.mu.Lock()
+	s.ln = ln
+	s.mu.Unlock()
 	s.log.Info("bites: gRPC listening", "addr", ln.Addr().String(), "tls", s.o.TLS != nil, "services", len(s.services))
 	go func() {
+		defer s.closeListener()
 		if err := s.g.Serve(ln); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			s.log.Error("bites: the gRPC server stopped serving", "addr", ln.Addr().String(), "err", err)
 		}
@@ -398,9 +443,32 @@ func (s *Server) start(life context.Context) error {
 	return nil
 }
 
+func (s *Server) closeListener() {
+	s.lnOnce.Do(func() {
+		s.mu.Lock()
+		ln := s.ln
+		s.mu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
+		}
+	})
+}
+
+// appChecked reports whether app.Check has already frozen app, without mutating app.
+func appChecked(app *bites.App) (checked bool) {
+	defer func() {
+		if recover() != nil {
+			checked = true
+		}
+	}()
+	app.Manage()
+	return false
+}
+
 // stop is the Component's Stop, after the app's drain: GracefulStop lets the calls in flight end
 // within ctx, the drain's grace, and Stop cuts what is left.
 func (s *Server) stop(ctx context.Context) error {
+	defer s.closeListener()
 	if ctx.Err() != nil {
 		// app.Close, or a test's end: no grace was given, so nothing is waited for or reported.
 		s.g.Stop()

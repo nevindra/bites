@@ -15,6 +15,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/grpcbites"
 	"github.com/nevindra/bites/seal"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
@@ -122,6 +123,31 @@ func TestEveryMistakeIsRefusedWithTheMessageWrittenForIt(t *testing.T) {
 			"Guard: policy 1 is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey or bites.BearerToken\n\tregistered at refusal_test.go:%d"},
 		{"a nil Server", func(*bites.App) { var s *grpcbites.Server; here(); s.Public() },
 			"grpcbites: Public: the Server is nil: make one with grpcbites.New(app, options)\n\tregistered at refusal_test.go:%d"},
+		{"a nil Registrar GetServiceInfo", func(*bites.App) { var r *grpcbites.Registrar; here(); r.GetServiceInfo() },
+			"grpcbites: GetServiceInfo: the Registrar is nil: get one from srv.Public() or srv.Require(policy)\n\tregistered at refusal_test.go:%d"},
+		{"an invalid Options.Addr", func(a *bites.App) { here(); grpcbites.New(a, grpcbites.Options{Addr: "bad addr"}) },
+			"grpcbites: New: Options.Addr \"bad addr\" is not a valid host:port address: give an address like \":9090\" or \"127.0.0.1:9090\"\n\tregistered at refusal_test.go:%d"},
+		{"a non-pointer HandlerType", func(a *bites.App) {
+			s := newServer(a)
+			d := grpc.ServiceDesc{ServiceName: "test.Bad", HandlerType: "not-a-ptr"}
+			here()
+			s.Public().RegisterService(&d, &echo{})
+		}, "grpcbites: RegisterService(test.Bad): desc.HandlerType has type string, which is not a pointer to an interface (such as (*OrdersServer)(nil)): pass a generated grpc.ServiceDesc\n\tregistered at refusal_test.go:%d"},
+		{"a pointer to non-interface HandlerType", func(a *bites.App) {
+			s := newServer(a)
+			d := grpc.ServiceDesc{ServiceName: "test.Bad", HandlerType: (*int)(nil)}
+			here()
+			s.Public().RegisterService(&d, &echo{})
+		}, "grpcbites: RegisterService(test.Bad): desc.HandlerType has type *int, which is not a pointer to an interface (such as (*OrdersServer)(nil)): pass a generated grpc.ServiceDesc\n\tregistered at refusal_test.go:%d"},
+		{"RegisterService after app.Check", func(a *bites.App) {
+			s := newServer(a)
+			reg := s.Public()
+			if err := a.Check(); err != nil {
+				panic(err)
+			}
+			here()
+			reg.RegisterService(&echoDesc, &echo{})
+		}, "grpcbites: RegisterService(test.Echo): called after app.Check: register every service before app.Check, ListenAndServe or Serve\n\tregistered at refusal_test.go:%d"},
 		{"Require after app.Check", func(a *bites.App) {
 			s := newServer(a)
 			if err := a.Check(); err != nil {

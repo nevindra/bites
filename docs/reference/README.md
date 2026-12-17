@@ -387,6 +387,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`grpcbites.Server.Public`](./grpcbites.md#grpcbitesserverpublic)
 - [`grpcbites.Server.Require`](./grpcbites.md#grpcbitesserverrequire)
 - [`grpcbites.Registrar`](./grpcbites.md#grpcbitesregistrar)
+- [`grpcbites.Registrar.GetServiceInfo`](./grpcbites.md#grpcbitesregistrargetserviceinfo)
 - [`grpcbites.Registrar.RegisterService`](./grpcbites.md#grpcbitesregistrarregisterservice)
 - [`httpclient.New`](./httpclient.md#httpclientnew)
 - [`httpclient.Options`](./httpclient.md#httpclientoptions)

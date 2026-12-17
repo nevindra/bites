@@ -26,6 +26,8 @@ import (
 	"google.golang.org/grpc/health"
 	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/reflection"
+	reflectionpb "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -475,6 +477,89 @@ func TestMaxSendMsgSizeAndMaxConnsAreEnforced(t *testing.T) {
 		defer cancel3()
 		if got, err := c2.Echo(ctx3, "two"); err != nil || got != "two" {
 			t.Fatalf("second connection after first closed: %q, %v", got, err)
+		}
+	})
+}
+
+func TestReflectionRegisterCompilesAndServesServiceList(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, func(srv *grpcbites.Server, e *echo) {
+		srv.Public().RegisterService(&echoDesc, e)
+		reflection.Register(srv.Public())
+	})
+	st, err := reflectionpb.NewServerReflectionClient(s.conn).ServerReflectionInfo(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Send(&reflectionpb.ServerReflectionRequest{
+		MessageRequest: &reflectionpb.ServerReflectionRequest_ListServices{ListServices: "*"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := st.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, svc := range resp.GetListServicesResponse().GetService() {
+		names = append(names, svc.GetName())
+	}
+	var hasEcho bool
+	for _, n := range names {
+		if n == "test.Echo" {
+			hasEcho = true
+		}
+	}
+	if !hasEcho {
+		t.Fatalf("reflection listed %v, want test.Echo among them", names)
+	}
+	_ = st.CloseSend()
+}
+
+type closeTrackingListener struct {
+	net.Listener
+	closed atomic.Bool
+}
+
+func (l *closeTrackingListener) Close() error {
+	l.closed.Store(true)
+	return l.Listener.Close()
+}
+
+func TestTwoServersWithOptionsListenerCoexistAndListenerClosesOnFailedRegistration(t *testing.T) {
+	t.Run("two servers with Options.Listener get unique Component names and both serve", func(t *testing.T) {
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+		lis1 := bufconn.Listen(1 << 20)
+		lis2 := bufconn.Listen(1 << 20)
+		s1 := grpcbites.New(app, grpcbites.Options{Listener: lis1})
+		s2 := grpcbites.New(app, grpcbites.Options{Listener: lis2})
+		s1.Public().RegisterService(&echoDesc, &echo{})
+		s2.Public().RegisterService(&echoDesc, &echo{})
+		bitetest.New(t, app)
+
+		for i, lis := range []*bufconn.Listener{lis1, lis2} {
+			conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			got, err := (echoClient{conn}).Echo(context.Background(), fmt.Sprintf("srv%d", i+1))
+			if err != nil || got != fmt.Sprintf("srv%d", i+1) {
+				t.Fatalf("server %d: got %q, %v", i+1, got, err)
+			}
+		}
+	})
+	t.Run("Options.Listener is closed if New fails during app.Manage after Check", func(t *testing.T) {
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+		if err := app.Check(); err != nil {
+			t.Fatal(err)
+		}
+		ln := &closeTrackingListener{Listener: bufconn.Listen(1024)}
+		func() {
+			defer func() { _ = recover() }()
+			grpcbites.New(app, grpcbites.Options{Listener: ln})
+		}()
+		if !ln.closed.Load() {
+			t.Fatal("Options.Listener was not closed when New panicked in app.Manage")
 		}
 	})
 }
