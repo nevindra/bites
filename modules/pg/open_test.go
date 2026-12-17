@@ -449,3 +449,70 @@ func TestOfTwoPoolsOfOneDatabaseCheckedAtOnceOnlyOnePasses(t *testing.T) {
 		}
 	}
 }
+
+func TestDisableReadinessOptsPoolAndSecondaryOutOfReadyzWhileKeepingCheckAndMigrate(t *testing.T) {
+	t.Run("before Check and after Close without a database", func(t *testing.T) {
+		p := Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), Options{
+			ConnectTimeout:   200 * time.Millisecond,
+			DisableReadiness: true,
+		})
+		if !p.Ready() {
+			t.Fatal("a pool with DisableReadiness is not ready before Check")
+		}
+		if err := p.Check(ctx); err == nil {
+			t.Fatal("Check on an unreachable database succeeded")
+		}
+		if !p.Ready() {
+			t.Fatal("a pool with DisableReadiness stopped being ready after a failed Check")
+		}
+		p.Close()
+		if !p.Ready() {
+			t.Fatal("a pool with DisableReadiness stopped being ready after Close")
+		}
+		var nilPool *Pool
+		if nilPool.Ready() {
+			t.Fatal("a nil pool is ready")
+		}
+	})
+
+	t.Run("with an app and Secondary", func(t *testing.T) {
+		if noDB != "" {
+			t.Skip(noDB)
+		}
+		name := fmt.Sprintf("pooltest_disableready_%d_%d", os.Getpid(), time.Now().UnixNano())
+		if _, err := pool.Exec(ctx, `CREATE SCHEMA `+name); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { pool.Exec(context.Background(), `DROP SCHEMA `+name+` CASCADE`) })
+		u, err := url.Parse(os.Getenv("BITES_PG_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		q.Set("search_path", name)
+		u.RawQuery = q.Encode()
+		p := Open(bites.NewSecret(u.String()), Options{DisableReadiness: true})
+		t.Cleanup(func() { p.Close() })
+
+		secDB := NewDatabase(fmt.Sprintf("noready_%d", time.Now().UnixNano()))
+		secPool := Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), Options{
+			Database:         secDB,
+			DisableReadiness: true,
+		})
+		defer secPool.Close()
+		if !secPool.Secondary().Ready() {
+			t.Fatal("Secondary.Ready is false when Options.DisableReadiness is true")
+		}
+
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		app.Manage(p, notesSet("disable-readiness"))
+		insert := NewStatement(`INSERT INTO pool_notes (id) VALUES ($1)`)
+		withOnly(t, []declared{insert}, func() {
+			srv := bitetest.New(t, app)
+			srv.Get("/readyz").Expect(200)
+			// Even if the pool is closed directly, /readyz does not flip to 503 because this pool opted out.
+			p.Close()
+			srv.Get("/readyz").Expect(200)
+		})
+	})
+}

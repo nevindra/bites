@@ -823,7 +823,7 @@ It is a finding, not a refusal at start: [`pgtest.Check`](#pgtestcheck) runs it,
 func (p *Pool) Ready() bool
 ```
 
-Ready is true once `Check` has passed and until `Close`: what `/readyz` reads. It reads a flag and does no I/O, so a database that goes down later does not take every replica out of the balancer at once ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
+Ready is true once `Check` has passed and until `Close`: what `/readyz` reads. When [`Options.DisableReadiness`](#pgoptions) is true, `Ready` always returns true for a non-nil pool so `/readyz` does not depend on it. It reads a flag and does no I/O, so a database that goes down later does not take every replica out of the balancer at once ([ADR 0052](../adr/0052-health-and-readiness-follow-shutdown.md)).
 
 ### `pg.Pool.Migrate`
 
@@ -920,6 +920,7 @@ type Options struct {
 	Log                      *slog.Logger
 	Observers                []Observer
 	Database                 *Database
+	DisableReadiness         bool
 }
 ```
 
@@ -928,6 +929,7 @@ Options are the limits of the [`Pool`](#pgpool) `Open` makes and what it reports
 - **`SlowQuery`** is how long a statement may take before the pool logs it at Warn; 0 is 500 milliseconds, negative none. The line is written on the logger of the request (`bites.Logger` of the statement's context, so it carries `request_id` and the route) with `where` (the declaration), `verb`, `duration`, `rows`, `args` (how many), `threshold`, the `sqlstate` of an error and never its text, and never an argument. A statement not declared with `pg` says so in the line.
 - **`Log`** is the logger the lines go to. Nil writes the slow statements on the request's logger and nothing else. A logger given here receives the slow statements and also every statement as a Debug line, which its handler shows or drops; Debug lines are written only to a logger given here, because asking the request's logger whether Debug is on would cost an allocation for each statement.
 - **`Database`** is the database the pool reaches, the [`Database`](#pgdatabase) a declaration's `pg.On` names; nil is the default. See [A second database](../guide/database.md#a-second-database).
+- **`DisableReadiness`** opts the pool (and its [`Secondary`](#pgpoolsecondary)) out of gating `/readyz`: when true, `Ready` always returns true for a non-nil pool instead of waiting for `Check` or flipping false on `Close`, while `Check`, `Migrate`, `Close` and every pool limit and timeout still run as usual. The zero value (false) keeps `/readyz` gated on the pool. Use it in HA topologies where multiple nodes share one Postgres behind a floating IP or keepalived health probe on `/readyz`.
 - **`Observers`** are told of every statement (see [`pg.Observer`](#pgobserver)), in the order given, after the logging above, which they do not replace: for metrics, OpenTelemetry spans ([`otelpg.Statements`](./otelpg.md#otelpgstatements)) or a log of the application's own. `Open` panics for a nil one, naming its index ([ADR 0116](../adr/0116-statements-and-job-attempts-are-spans-of-a-module-of-their-own-and-the-pools-log-stays.md)).
 
 With `SlowQuery` negative, no `Log` and no `Observers`, no tracer is installed and nothing is paid. Reporting costs one allocation for each statement, the same with the log alone, with `Observers` alone or with both, since they are joined into one function at `Open` ([ADR 0099](../adr/0099-sql-is-declared-at-package-level-checked-against-the-database-and-read-into-structs-by-name.md)).

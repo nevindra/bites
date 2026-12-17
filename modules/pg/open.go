@@ -64,6 +64,13 @@ type Options struct {
 	// refuses a second pool for one database. The default database's pool is the app's Migrator,
 	// given to app.Manage itself; the pool of another database is given as Pool.Secondary.
 	Database *Database
+	// DisableReadiness opts this pool out of gating /readyz: when true, Ready (and Secondary.Ready)
+	// always returns true for a non-nil pool instead of waiting for Check or flipping false on
+	// Close. The zero value (false) keeps /readyz gated on the pool. Use this in HA deployments
+	// where multiple nodes share one Postgres behind a floating IP or keepalived probe on /readyz,
+	// so apps keep Open's pool limits, timeouts, slow-query logging and Migrator without tying
+	// /readyz to the shared database. Check, Migrate and Close still run as usual.
+	DisableReadiness bool
 }
 
 // Pool is the database of an application: a pg.DB that opens its connections as the statements
@@ -88,9 +95,10 @@ type Pool struct {
 	ready   atomic.Bool
 	closed  atomic.Bool
 
-	database *Database // the database it reaches; nil is the default
-	test     bool      // opened by pgtest: not counted for the refusal of two pools of one database
-	checked  bool      // its Check passed; held by pools.mu
+	database         *Database // the database it reaches; nil is the default
+	disableReadiness bool      // Options.DisableReadiness: Ready always answers true
+	test             bool      // opened by pgtest: not counted for the refusal of two pools of one database
+	checked          bool      // its Check passed; held by pools.mu
 }
 
 // ComponentName is how the log and the errors of the app call the Pool, which makes it a Component:
@@ -144,7 +152,10 @@ func openPool(url bites.Secret, o Options, where string) *Pool {
 	if err != nil {
 		// pgx's own words can quote the URL with its password (a malformed one is the case where they
 		// do), so the message is ours and says what usually makes a URL malformed.
-		return &Pool{err: fmt.Errorf("pg.Open: the database URL (%s) is not a Postgres connection string: give postgres://user:password@host:5432/database; a user or password that holds @ : / ? # or a space must be percent-encoded (%%40 %%3A %%2F %%3F %%23 %%20), and the port must be a number", where)}
+		return &Pool{
+			err:              fmt.Errorf("pg.Open: the database URL (%s) is not a Postgres connection string: give postgres://user:password@host:5432/database; a user or password that holds @ : / ? # or a space must be percent-encoded (%%40 %%3A %%2F %%3F %%23 %%20), and the port must be a number", where),
+			disableReadiness: o.DisableReadiness,
+		}
 	}
 	switch {
 	case o.MaxConns > 0:
@@ -175,9 +186,12 @@ func openPool(url bites.Secret, o Options, where string) *Pool {
 	}
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
-		return &Pool{err: fmt.Errorf("pg.Open: the pool could not be made from the database URL and Options given at %s: %v", where, err)}
+		return &Pool{
+			err:              fmt.Errorf("pg.Open: the pool could not be made from the database URL and Options given at %s: %v", where, err),
+			disableReadiness: o.DisableReadiness,
+		}
 	}
-	return &Pool{pool: pool, acquire: acquire, max: cfg.MaxConns}
+	return &Pool{pool: pool, acquire: acquire, max: cfg.MaxConns, disableReadiness: o.DisableReadiness}
 }
 
 // givesMaxConns reports whether the URL has the setting pool_max_conns, as opposed to the text in
@@ -294,8 +308,9 @@ func (p *Pool) warnMaxConns(ctx context.Context) {
 
 // Ready is whether the database was reachable and every declaration fitted it when Check ran, and
 // the pool has not been closed: what /readyz reads, so no traffic is sent to an app whose
-// database was never reached. It reads a flag and does no I/O.
-func (p *Pool) Ready() bool { return p != nil && p.ready.Load() }
+// database was never reached. When Options.DisableReadiness is true, Ready always returns true for
+// a non-nil pool so /readyz does not depend on it. It reads a flag and does no I/O.
+func (p *Pool) Ready() bool { return p != nil && (p.disableReadiness || p.ready.Load()) }
 
 // Migrate applies the migration sets in order, each version in a transaction of its own under an
 // advisory lock, so instances that start together apply it once (see pg/migrate.Run, which it
