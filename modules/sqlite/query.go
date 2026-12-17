@@ -24,8 +24,9 @@ type stmt struct {
 	sql   string
 	rt    *rowType    // the row its result fills; nil for a statement that answers no rows
 	extra int         // trailing columns read apart (Page's total)
-	table *tableFacts // a Table's insert, whose table Check also reads
-	order []string    // a Feed's order columns, which the table must hold NOT NULL
+	table    *tableFacts // a Table's insert, whose table Check also reads
+	order    []string    // a Feed's order columns, which the table must hold NOT NULL
+	orderSQL string      // the unwrapped Feed SQL, for outer-join / WHERE IS NOT NULL checks
 }
 
 // declared is a declaration Pool.Check knows.

@@ -4,14 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Schema is the shape of a database as an agent or a tool reads it: every table with its columns,
 // keys, indexes and checks. It is what ReadSchema returns and encodes as JSON with the member names
 // of its tags; the order of every list is fixed, so the same database gives the same bytes.
 type Schema struct {
-	// Tables are the ordinary and partitioned tables of every schema but information_schema and
-	// Postgres's own pg_* schemas, ordered by schema then name. The tables of the modules
+	// Tables are the ordinary and partitioned tables of the schemas on the connection's search_path
+	// (excluding pg_catalog and pg_temp), ordered by schema then name. The tables of the modules
 	// (migrations, sessions, jobs) are among them: a table is a table.
 	Tables []SchemaTable `json:"tables"`
 }
@@ -102,15 +104,34 @@ type SchemaCheck struct {
 // for a tool that needs the tables and columns without a connection of its own: the generated
 // application's schema command prints it as JSON. It reads the tables of the schemas on the
 // connection's search_path, the ones the application's statements see, so another schema being
-// made or dropped at the same time (another service, another test) neither shows nor fails it. It only reads, in four queries, and returns the
+// made or dropped at the same time (another service, another test) neither shows nor fails it. It
+// only reads, in four queries inside a read-only REPEATABLE READ transaction (or directly on db
+// when db is already a transaction), so all four see one consistent snapshot, and returns the
 // error of the first that fails. A nil db is an error saying to give the pool.
 func ReadSchema(ctx context.Context, db DB) (Schema, error) {
 	if db == nil {
 		return Schema{}, errors.New("pg.ReadSchema: the DB is nil: give the pool")
 	}
+	q := db
+	if _, inTx := db.(Tx); !inTx {
+		if b, ok := db.(interface {
+			BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+		}); ok {
+			tx, err := b.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+			if err != nil {
+				return Schema{}, fmt.Errorf("pg.ReadSchema: begin: %w", err)
+			}
+			defer func() {
+				c, cancel := cleanupCtx(ctx)
+				defer cancel()
+				tx.Rollback(c)
+			}()
+			q = tx
+		}
+	}
 	byOID := map[int64]*SchemaTable{}
 	var order []int64
-	rows, err := db.Query(ctx, `
+	rows, err := q.Query(ctx, `
 SELECT c.oid::int8, n.nspname, c.relname
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(current_schemas(false))
@@ -132,7 +153,7 @@ ORDER BY n.nspname, c.relname`)
 		return Schema{}, fmt.Errorf("pg.ReadSchema: tables: %w", err)
 	}
 
-	rows, err = db.Query(ctx, `
+	rows, err = q.Query(ctx, `
 SELECT a.attrelid::int8, a.attname::text, COALESCE(format_type(a.atttypid, a.atttypmod), ''), NOT a.attnotnull, COALESCE(pg_get_expr(d.adbin, d.adrelid), '')
 FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attrelid IN (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(current_schemas(false)))
@@ -156,7 +177,7 @@ ORDER BY a.attrelid, a.attnum`)
 	}
 
 	// Constraints: the columns of each come from its conkey and confkey, in constraint order.
-	rows, err = db.Query(ctx, `
+	rows, err = q.Query(ctx, `
 SELECT k.conrelid::int8, k.contype::text, k.conname::text,
   COALESCE((SELECT array_agg(a.attname::text ORDER BY u.ord) FROM unnest(k.conkey) WITH ORDINALITY u(attnum, ord) JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.attnum), '{}'::text[]),
   COALESCE(rn.nspname::text, ''), COALESCE(rc.relname::text, ''),
@@ -196,7 +217,7 @@ ORDER BY k.conrelid, k.conname`)
 		return Schema{}, fmt.Errorf("pg.ReadSchema: constraints: %w", err)
 	}
 
-	rows, err = db.Query(ctx, `
+	rows, err = q.Query(ctx, `
 SELECT i.indrelid::int8, ic.relname::text, i.indisunique, i.indisprimary, COALESCE(pg_get_indexdef(i.indexrelid), ''),
   COALESCE((SELECT array_agg(a.attname::text ORDER BY u.ord) FROM unnest(i.indkey::int2[]) WITH ORDINALITY u(attnum, ord) JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = u.attnum WHERE u.attnum > 0), '{}'::text[])
 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid

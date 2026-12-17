@@ -108,8 +108,32 @@ func ours(sql string) bool {
 }
 
 func verbOf(sql string) string {
-	s := strings.TrimLeft(sql, " \t\r\n")
-	end := strings.IndexAny(s, " \t\r\n(")
+	i, n := 0, len(sql)
+	for i < n {
+		c := sql[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '-' && i+1 < n && sql[i+1] == '-' {
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && sql[i+1] == '*' {
+			if end := strings.Index(sql[i+2:], "*/"); end >= 0 {
+				i += 2 + end + 2
+			} else {
+				i = n
+			}
+			continue
+		}
+		break
+	}
+	s := sql[i:]
+	end := strings.IndexAny(s, " \t\r\n(;")
 	if end < 0 {
 		end = len(s)
 	}

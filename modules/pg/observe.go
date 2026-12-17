@@ -103,8 +103,40 @@ func ours(sql string) bool {
 }
 
 func verbOf(sql string) string {
-	s := strings.TrimLeft(sql, " \t\r\n")
-	end := strings.IndexAny(s, " \t\r\n(")
+	i, n := 0, len(sql)
+	for i < n {
+		c := sql[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '-' && i+1 < n && sql[i+1] == '-' {
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && sql[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if sql[i] == '/' && i+1 < n && sql[i+1] == '*' {
+					depth++
+					i += 2
+				} else if sql[i] == '*' && i+1 < n && sql[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			continue
+		}
+		break
+	}
+	s := sql[i:]
+	end := strings.IndexAny(s, " \t\r\n(;")
 	if end < 0 {
 		end = len(s)
 	}
@@ -339,9 +371,9 @@ func (t *tracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQuer
 		return
 	}
 	e := eventOf(s.sql, s.nargs, time.Since(s.t), d.CommandTag.RowsAffected(), d.Err)
+	t.fn(ctx, e)
 	*s = traceStart{}
 	traceStarts.Put(s)
-	t.fn(ctx, e)
 }
 
 // observeAll is one Observer that tells each of obs in order, nil for none: the one itself when

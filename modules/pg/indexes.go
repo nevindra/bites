@@ -29,7 +29,7 @@ func (f *Feed[T]) indexOrder() (string, Order) { return f.first, f.order }
 // (created_at, id) and by one on (user_id, created_at, id), the second being the one a feed
 // WHERE user_id = $1 wants. A key column with NULLS FIRST while ascending (or NULLS LAST while
 // descending), an operator class other than the type's default (text_pattern_ops) or a collation
-// other than the column's does not count, since Postgres sorts past it. A partial index counts. What cannot be checked is skipped: an order
+// other than the column's does not count, since Postgres sorts past it. A partial index does not count, since it covers only rows matching its predicate. What cannot be checked is skipped: an order
 // column that is an expression, comes from a view, or comes from another table than the rest of
 // the order. A Page is not checked, since its total counts every matching row whatever the index.
 //
@@ -123,7 +123,7 @@ func orderIndexProblem(ctx context.Context, db DB, sql string, o Order) (problem
 			LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[n-1]
 			ORDER BY n)::int2[], i.indoption::int2[]
 		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam
-		WHERE i.indrelid = $1 AND i.indisvalid AND am.amname = 'btree'`, oid)
+		WHERE i.indrelid = $1 AND i.indisvalid AND i.indpred IS NULL AND am.amname = 'btree'`, oid)
 	if err != nil {
 		return "", "", err
 	}

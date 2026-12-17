@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nevindra/bites/migrate"
 )
 
 type wrongTypes struct {
@@ -173,5 +175,101 @@ CREATE TABLE keyed_events (id TEXT, at TEXT NOT NULL, PRIMARY KEY (at, id)) STRI
 	})
 	if err != nil {
 		t.Fatalf("a NOT NULL order, a primary key and a SQL that keeps the NULLs out are accepted: %v", err)
+	}
+}
+
+func TestCheckOrderColumnRejectsOuterJoinAndFalseNotNullMatches(t *testing.T) {
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE oj_parent (id INTEGER PRIMARY KEY) STRICT;
+CREATE TABLE oj_child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, at TEXT NOT NULL) STRICT;
+CREATE TABLE oj_null (id INTEGER PRIMARY KEY, at TEXT, flag INTEGER NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	withOnly(t, nil, func() {
+		NewFeed[nullableEvent](`SELECT p.id, c.at FROM oj_parent p LEFT JOIN oj_child c ON c.parent_id = p.id`, Asc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, `the order's column "at"`, "outer join", "at IS NOT NULL")
+
+	withOnly(t, nil, func() {
+		NewFeed[nullableEvent](`SELECT p.id, c.at FROM oj_parent p LEFT JOIN oj_child c ON c.parent_id = p.id WHERE c.at IS NOT NULL AND p.id IS NOT NULL`, Asc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("outer WHERE IS NOT NULL should pass: %v", err)
+	}
+
+	for _, sql := range []string{
+		`SELECT id, at FROM oj_null -- at IS NOT NULL`,
+		`SELECT id, at FROM oj_null WHERE 'at IS NOT NULL' <> ''`,
+		`SELECT id, at FROM oj_null WHERE at IS NOT NULL OR flag = 1`,
+		`SELECT p.id, c.at FROM oj_parent p LEFT JOIN oj_child c ON c.parent_id = p.id AND c.at IS NOT NULL`,
+	} {
+		withOnly(t, nil, func() {
+			NewFeed[nullableEvent](sql, Asc("at", "id"))
+			err = checkDecls(ctx, db)
+		})
+		if err == nil {
+			t.Errorf("Check accepted unsafe order column for %q", sql)
+		}
+	}
+
+	withOnly(t, nil, func() {
+		NewFeed[nullableEvent](`SELECT id, at FROM oj_null WHERE at IS NOT NULL AND (flag = 1 OR id > 0)`, Asc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("top-level IS NOT NULL AND (a OR b) should pass: %v", err)
+	}
+}
+
+func TestSetsOnUpdateAcceptsWhitespaceOptionalBeginAndVerbOfSkipsComments(t *testing.T) {
+	t.Parallel()
+	trig := `CREATE TRIGGER t_upd AFTER UPDATE ON t FOR EACH ROW WHEN (NEW.updated_at IS OLD.updated_at)BEGIN UPDATE t SET updated_at = 'x' WHERE id = NEW.id; END`
+	if !setsOnUpdate(trig, "updated_at") {
+		t.Fatalf("setsOnUpdate rejected valid trigger with )BEGIN: %s", trig)
+	}
+	for sql, want := range map[string]string{
+		"SELECT 1":                               "SELECT",
+		"-- note\nselect 1":                      "SELECT",
+		"/* tag */ /* second */ INSERT INTO t":   "INSERT",
+		"/* unclosed":                            "",
+	} {
+		if got := verbOf(sql); got != want {
+			t.Errorf("verbOf(%q) = %q; want %q", sql, got, want)
+		}
+	}
+}
+
+func TestSQLiteMigrateValidatesAllSetChecksumsBeforeApplyingSet1(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	s1 := migrate.Set{Name: "s1", Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE mig_s1a (id INTEGER PRIMARY KEY) STRICT`},
+	}}
+	s2 := migrate.Set{Name: "s2", Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE mig_s2a (id INTEGER PRIMARY KEY) STRICT`},
+	}}
+	if err := db.Migrate(ctx, s1, s2); err != nil {
+		t.Fatal(err)
+	}
+	s1Next := migrate.Set{Name: "s1", Migrations: []migrate.Migration{
+		s1.Migrations[0],
+		{Version: 2, SQL: `CREATE TABLE mig_s1b (id INTEGER PRIMARY KEY) STRICT`},
+	}}
+	s2Tampered := migrate.Set{Name: "s2", Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE mig_s2a (id INTEGER PRIMARY KEY, x TEXT) STRICT`},
+	}}
+	err := db.Migrate(ctx, s1Next, s2Tampered)
+	mustContain(t, err, "was changed after it was applied")
+
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM bites_migrations WHERE set_name = 's1'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("s1 has %d applied versions; version 2 must not be applied when s2 checksum is invalid", n)
 	}
 }

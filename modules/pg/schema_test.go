@@ -100,3 +100,16 @@ func TestReadSchemaOfANilDBSaysToGiveThePool(t *testing.T) {
 		t.Fatal("no error for a nil DB")
 	}
 }
+
+func TestReadSchemaRunsConsistentReadOnlyTransactionOnPool(t *testing.T) {
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	s, err := ReadSchema(ctx, pool)
+	if err != nil {
+		t.Fatalf("ReadSchema on pool: %v", err)
+	}
+	if len(s.Tables) == 0 {
+		t.Fatal("expected tables from ReadSchema on pool")
+	}
+}

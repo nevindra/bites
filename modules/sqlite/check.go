@@ -192,17 +192,24 @@ func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems 
 		}
 		problems = append(problems, ps...)
 	}
-	for _, name := range s.order {
-		for _, c := range cols {
-			if c.name != name || c.table == "" {
-				continue
-			}
-			p, err := checkOrderColumn(ctx, db, tables, s.sql, c)
-			if err != nil {
-				return nil, err
-			}
-			if p != "" {
-				problems = append(problems, p)
+	if len(s.order) > 0 {
+		osql := s.orderSQL
+		if osql == "" {
+			osql = s.sql
+		}
+		facts := readSQL(osql)
+		for _, name := range s.order {
+			for _, c := range cols {
+				if c.name != name || c.table == "" {
+					continue
+				}
+				p, err := checkOrderColumn(ctx, db, tables, osql, facts, c)
+				if err != nil {
+					return nil, err
+				}
+				if p != "" {
+					problems = append(problems, p)
+				}
 			}
 		}
 	}
@@ -280,28 +287,168 @@ func fieldClass(t reflect.Type, kind destKind) class {
 	return classNone
 }
 
-// checkOrderColumn refuses a Feed's order column that its table allows to be NULL: the next page
-// starts where (columns) > (the last row's), which is not true of a row with a NULL, so such a row
-// is skipped with no word. A SQL that holds "column IS NOT NULL" keeps the NULLs out itself. A
-// primary key column is never NULL: the rowid cannot be, and a STRICT table holds every other one
-// NOT NULL.
-func checkOrderColumn(ctx context.Context, db DB, tables tableCache, sql string, c column) (string, error) {
+// checkOrderColumn refuses a Feed's order column that may be NULL in the query result: the next
+// page starts where (columns) > (the last row's), which is not true of a row with a NULL, so such
+// a row is skipped with no word. When the query has an outer join or grouping sets, a table's NOT
+// NULL or PRIMARY KEY does not guarantee the result column is non-null unless the outer WHERE holds
+// "column IS NOT NULL".
+func checkOrderColumn(ctx context.Context, db DB, tables tableCache, sql string, facts sqlFacts, c column) (string, error) {
 	cols, err := tables.columns(ctx, db, c.table)
 	if err != nil {
 		return "", fmt.Errorf("reading the order's column %q: %w", c.name, err)
 	}
 	for _, tc := range cols {
-		if tc.name != c.origin || tc.notNull || tc.pk > 0 || saysNotNull(sql, c.origin) || saysNotNull(sql, c.name) {
+		if tc.name != c.origin {
 			continue
+		}
+		if saysNotNull(sql, c.origin) || saysNotNull(sql, c.name) {
+			continue
+		}
+		notNull := tc.notNull || tc.pk > 0
+		if notNull && !facts.outer && !facts.sets {
+			continue
+		}
+		if notNull && (facts.outer || facts.sets) {
+			why := "the SQL has an outer join"
+			if !facts.outer {
+				why = "the SQL groups by ROLLUP, CUBE or GROUPING SETS"
+			}
+			return fmt.Sprintf("the order's column %q is %s.%s, which may be NULL because %s, and a row with NULL there is never paged past: add %s IS NOT NULL to the WHERE, or order by a non-nullable column", c.name, c.table, c.origin, why, c.origin), nil
 		}
 		return fmt.Sprintf("the order's column %q is %s.%s, which may be NULL, and a row with NULL there is never paged past: make it NOT NULL in a migration (SQLite has no ALTER COLUMN, so rebuild the table), add %s IS NOT NULL to the WHERE, or order by a NOT NULL column", c.name, c.table, c.origin, c.origin), nil
 	}
 	return "", nil
 }
 
-// saysNotNull reports whether sql holds "column IS NOT NULL", the column quoted or not.
+// outerWhereTop returns the top-level (depth 0) text of the outer WHERE clause of sql with SQL
+// comments, string literals, and parenthesized sub-expressions replaced by spaces.
+func outerWhereTop(sql string) string {
+	var b strings.Builder
+	n := len(sql)
+	depth := 0
+	inWhere := false
+	for i := 0; i < n; {
+		c := sql[i]
+		switch {
+		case c == '-' && i+1 < n && sql[i+1] == '-':
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			if inWhere && depth == 0 {
+				b.WriteByte(' ')
+			}
+		case c == '/' && i+1 < n && sql[i+1] == '*':
+			if end := strings.Index(sql[i+2:], "*/"); end >= 0 {
+				i += 2 + end + 2
+			} else {
+				i = n
+			}
+			if inWhere && depth == 0 {
+				b.WriteByte(' ')
+			}
+		case c == '\'':
+			i++
+			for i < n {
+				if sql[i] == '\'' {
+					if i+1 < n && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			if inWhere && depth == 0 {
+				b.WriteByte(' ')
+			}
+		case c == '"' || c == '`':
+			start := i
+			q := c
+			i++
+			for i < n {
+				if sql[i] == q {
+					if i+1 < n && sql[i+1] == q {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			if inWhere && depth == 0 {
+				b.WriteString(sql[start:i])
+			}
+		case c == '[':
+			start := i
+			if end := strings.IndexByte(sql[i+1:], ']'); end >= 0 {
+				i += 1 + end + 1
+			} else {
+				i = n
+			}
+			if inWhere && depth == 0 {
+				b.WriteString(sql[start:i])
+			}
+		case c == '(':
+			depth++
+			if inWhere && depth == 1 {
+				b.WriteByte(' ')
+			}
+			i++
+		case c == ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case isWordStart(c):
+			j := i
+			for j < n && isWordByte(sql[j]) {
+				j++
+			}
+			w := strings.ToUpper(sql[i:j])
+			if depth == 0 {
+				if !inWhere {
+					if w == "WHERE" {
+						inWhere = true
+						i = j
+						continue
+					}
+				} else {
+					switch w {
+					case "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW":
+						return b.String()
+					}
+					b.WriteString(sql[i:j])
+				}
+			}
+			i = j
+		case c == ';':
+			if inWhere && depth == 0 {
+				return b.String()
+			}
+			i++
+		default:
+			if inWhere && depth == 0 {
+				b.WriteByte(c)
+			}
+			i++
+		}
+	}
+	return b.String()
+}
+
+var topOrRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_$])or(?:[^a-z0-9_$]|$)`)
+
+// saysNotNull reports whether the outer WHERE clause of sql holds a top-level conjunct
+// "column IS NOT NULL" (quoted or not), with no top-level OR that could admit NULL rows,
+// ignoring comments and string literals.
 func saysNotNull(sql, column string) bool {
-	return regexp.MustCompile(`(?i)(^|[^a-z0-9_$])"?` + regexp.QuoteMeta(column) + `"?\s+is\s+not\s+null\b`).MatchString(sql)
+	where := outerWhereTop(sql)
+	if where == "" || topOrRe.MatchString(where) {
+		return false
+	}
+	return regexp.MustCompile(`(?i)(^|[^a-z0-9_$])["` + "`" + `\[]?` + regexp.QuoteMeta(column) + `["` + "`" + `\]]?\s+is\s+not\s+null\b`).MatchString(where)
 }
 
 // fitType says what is wrong with reading the column c into a value of t, or "": a type no column
@@ -451,19 +598,21 @@ func checkUpdatedTrigger(ctx context.Context, db DB, t *tableFacts, f field) (st
 	return fmt.Sprintf("%s is tagged updated, and %s has no UPDATE trigger that sets the column %q, so a declared statement that updates a row would leave it as it was (Table.Update sets it itself): add one in a migration, CREATE TRIGGER %s_%s AFTER UPDATE ON %s FOR EACH ROW WHEN NEW.%s IS OLD.%s BEGIN UPDATE %s SET %s = %s WHERE %s; END;", f.goName, t.name, f.column, t.name, f.column, t.name, f.column, f.column, t.name, f.column, nowSQL, strings.Join(match, " AND ")), nil
 }
 
+var triggerBeginRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_$])(begin)(?:[^a-z0-9_$]|$)`)
+
 // setsOnUpdate reports whether a trigger's SQL fires on every UPDATE of its table and names column
 // in its body.
 func setsOnUpdate(text, column string) bool {
 	norm := strings.Join(strings.Fields(text), " ")
-	begin := strings.Index(strings.ToUpper(norm), " BEGIN ")
-	if begin < 0 {
+	loc := triggerBeginRe.FindStringSubmatchIndex(norm)
+	if loc == nil {
 		return false
 	}
-	head := " " + strings.ToUpper(norm[:begin]) + " "
+	head := " " + strings.ToUpper(norm[:loc[2]]) + " "
 	if !strings.Contains(head, " UPDATE ON ") {
 		return false // not an UPDATE trigger, or UPDATE OF some columns
 	}
-	body := strings.ToLower(norm[begin:])
+	body := strings.ToLower(norm[loc[3]:])
 	for i := 0; ; {
 		j := strings.Index(body[i:], column)
 		if j < 0 {

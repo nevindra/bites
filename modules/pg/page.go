@@ -207,7 +207,7 @@ func newFeed[T any](kind, sql string, order Order, db *Database) *Feed[T] {
 
 func (f *Feed[T]) declaredAt() string { return f.where }
 func (f *Feed[T]) statements() []stmt {
-	return []stmt{{sql: f.first, rt: f.rt, order: f.order.cols}, {sql: f.after, rt: f.rt}}
+	return []stmt{{sql: f.first, rt: f.rt, order: f.order.cols, orderSQL: f.sql}, {sql: f.after, rt: f.rt}}
 }
 
 // Fetch reads the page q asks for: the rows after q.After (absent: the first page), at most

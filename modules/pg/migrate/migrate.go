@@ -140,7 +140,7 @@ const (
 	PRIMARY KEY (set_name, version)
 )`
 	qLockTimeout = `SET LOCAL lock_timeout = '` + lockTimeout + `'`
-	qExists      = `SELECT to_regclass(format('%I.%I', current_schema(), $1::text)) IS NOT NULL`
+	qExists      = `SELECT to_regclass($1::text) IS NOT NULL`
 	qApplied     = `SELECT version, checksum FROM ` + migrate.Table + ` WHERE set_name = $1 ORDER BY version`
 	// qAppliedUnlocked is qApplied with other text, so a connection keeps a prepared statement of its
 	// own for the read before the lock: its table name is resolved once, and a table of this name
@@ -358,17 +358,30 @@ func upToDate(ctx context.Context, db DB, sets []migrate.Set) (bool, error) {
 	if !exists {
 		return false, nil
 	}
+	allUpToDate := true
+	type newerSet struct {
+		name     string
+		at, code int
+	}
+	var newer []newerSet
 	for _, s := range sets {
 		at, err := applied(ctx, tx, qAppliedUnlocked, s)
 		if err != nil {
 			return false, err
 		}
 		if at < s.Version() {
-			return false, nil
+			allUpToDate = false
+			continue
 		}
 		if at > s.Version() {
-			bites.Logger(ctx).Info("pg/migrate: the database is at a higher version of the set than this code (an older instance during a rolling deploy?), so nothing is applied", "set", s.Name, "database", at, "code", s.Version())
+			newer = append(newer, newerSet{name: s.Name, at: at, code: s.Version()})
 		}
+	}
+	if !allUpToDate {
+		return false, nil
+	}
+	for _, n := range newer {
+		bites.Logger(ctx).Info("pg/migrate: the database is at a higher version of the set than this code (an older instance during a rolling deploy?), so nothing is applied", "set", n.name, "database", n.at, "code", n.code)
 	}
 	return true, tx.Commit(ctx)
 }

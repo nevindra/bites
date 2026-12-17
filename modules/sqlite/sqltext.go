@@ -11,6 +11,8 @@ type sqlFacts struct {
 	params   int    // the highest $n outside literals, quoted names and comments
 	lock     string // "FOR UPDATE" and the like, as written; "" when the statement asks for none
 	verb     string // the statement's verb in upper case, after a WITH clause: SELECT, INSERT, UPDATE, DELETE ...
+	outer    bool   // a LEFT, RIGHT or FULL join, after which a NOT NULL column may be NULL
+	sets     bool   // ROLLUP, CUBE or GROUPING SETS, whose subtotal rows hold NULL in a NOT NULL column
 	jsonEach bool   // json_each($1) appears in the SQL, which is how a Keyed reads its keys
 	tail     string // "ORDER BY" or "LIMIT" when the statement itself has one, outside parentheses
 	problem  string // an unterminated literal, quoted name or comment, a placeholder that is not $n, a second statement
@@ -146,6 +148,12 @@ func readSQL(sql string) sqlFacts {
 			}
 			if f.lock == "" {
 				f.lock = lockIn(words)
+			}
+			if k := len(words); k >= 2 && (words[k-1] == "JOIN" || words[k-1] == "OUTER") && (words[k-2] == "LEFT" || words[k-2] == "RIGHT" || words[k-2] == "FULL") {
+				f.outer = true
+			}
+			if k := len(words); words[k-1] == "ROLLUP" || words[k-1] == "CUBE" || (k >= 2 && words[k-2] == "GROUPING" && words[k-1] == "SETS") {
+				f.sets = true
 			}
 			i = j
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':

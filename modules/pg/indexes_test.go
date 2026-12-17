@@ -75,12 +75,12 @@ CREATE VIEW idx_v AS SELECT id, user_id, name, created_at FROM idx_c`); err != n
 		NewFeed[idxRow](`SELECT id, user_id, name, created_at FROM idx_v`, Asc("name", "id"))
 		NewFeed[idxRow](`SELECT id, user_id, lower(name) AS name, created_at FROM idx_c`, Asc("name", "id"))
 	})
-	if strings.Contains(msg, "idx_a ") || strings.Contains(msg, "idx_d ") {
-		t.Errorf("an index after an equality column, and a partial one read backwards, serve the order:\n%s", msg)
+	if strings.Contains(msg, "idx_a ") {
+		t.Errorf("an index after an equality column serves the order:\n%s", msg)
 	}
-	for _, want := range []string{"orders the rows of idx_b by (created_at, id) ascending", "orders the rows of idx_c by (created_at, id)", "orders the rows of idx_c by (name, id)", "3 Feeds have no index that serve"} {
+	for _, want := range []string{"orders the rows of idx_b by (created_at, id) ascending", "orders the rows of idx_c by (created_at, id)", "orders the rows of idx_c by (name, id)", "orders the rows of idx_d by (created_at, id) ascending", "4 Feeds have no index that serve"} {
 		if !strings.Contains(msg, want) {
-			t.Errorf("mixed directions, columns apart and an expression index do not serve the order; the error lacks %q:\n%s", want, msg)
+			t.Errorf("mixed directions, columns apart, partial indexes and expression indexes do not serve the order; the error lacks %q:\n%s", want, msg)
 		}
 	}
 	if strings.Contains(msg, "idx_v") {

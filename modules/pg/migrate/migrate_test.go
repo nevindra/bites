@@ -468,3 +468,58 @@ func TestAVersionMarkedNoTransactionThatRanIsRecordedThoughTheContextEndsAfterIt
 		t.Fatalf("recorded %v after the version ran (Run = %v); want version 1", got, err)
 	}
 }
+
+func TestUpToDateWorksWithMultiSchemaSearchPathAndValidatesAllSetsBeforeApplying(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s1 := migrate.Set{Name: "test/" + w.name + "_s1", Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE ` + w.name + `_s1a (n int);`},
+	}}
+	s2 := migrate.Set{Name: "test/" + w.name + "_s2", Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE ` + w.name + `_s2a (n int);`},
+	}}
+	if err := pgmigrate.Run(ctx, w.pool, s1, s2); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Multi-schema search_path where current_schema() is an empty schema (or nonexistent) and
+	// bites_migrations lives in public: Run on a read-only tx must detect upToDate via to_regclass.
+	emptySchema := w.name + "_empty"
+	if _, err := w.pool.Exec(ctx, `CREATE SCHEMA `+emptySchema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.pool.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+emptySchema+` CASCADE`) })
+
+	for _, sp := range []string{emptySchema + ", public", "nonexistent_" + w.name + ", public"} {
+		tx, err := w.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL search_path = `+sp); err != nil {
+			tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		if err := pgmigrate.Run(ctx, tx, s1, s2); err != nil {
+			tx.Rollback(ctx)
+			t.Fatalf("Run on read-only tx with search_path=%q failed: %v", sp, err)
+		}
+		tx.Rollback(ctx)
+	}
+
+	// 2. If s1 has a new pending migration AND s2 has a tampered checksum, Run must reject s2's
+	// checksum BEFORE applying s1's version 2.
+	s1Next := migrate.Set{Name: s1.Name, Migrations: []migrate.Migration{
+		s1.Migrations[0],
+		{Version: 2, SQL: `CREATE TABLE ` + w.name + `_s1b (n int);`},
+	}}
+	s2Tampered := migrate.Set{Name: s2.Name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: `CREATE TABLE ` + w.name + `_s2a (n bigint);`}, // changed!
+	}}
+	err := pgmigrate.Run(ctx, w.pool, s1Next, s2Tampered)
+	if err == nil || !strings.Contains(err.Error(), "was changed after it was applied") {
+		t.Fatalf("Run with tampered s2 = %v; want checksum mismatch error", err)
+	}
+	if got := w.recorded(s1.Name); len(got) != 1 {
+		t.Fatalf("s1 recorded %v; s1 version 2 must not be applied when s2 checksum is invalid", got)
+	}
+}

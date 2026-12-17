@@ -166,3 +166,39 @@ func TestATagOfUpdatedWithKeyOrDefaultIsRefusedNamingTheField(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckAcceptsGenericUpdatedTriggerUsingTriggerArgs(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `
+CREATE TABLE gen_docs (
+	id         bigserial PRIMARY KEY,
+	title      text NOT NULL,
+	created_at timestamptz NOT NULL DEFAULT now(),
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE FUNCTION set_timestamp_arg() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	-- Generic function referencing TG_ARGV[0] rather than the column name directly.
+	IF TG_ARGV[0] = 'updated_at' THEN
+		NEW := jsonb_populate_record(NEW, jsonb_build_object(TG_ARGV[0], clock_timestamp()));
+	END IF;
+	RETURN NEW;
+END $$;
+CREATE FUNCTION set_timestamp_generic() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	NEW := jsonb_populate_record(NEW, jsonb_build_object(TG_ARGV[0], clock_timestamp()));
+	RETURN NEW;
+END $$;
+CREATE TRIGGER gen_docs_upd BEFORE UPDATE ON gen_docs FOR EACH ROW EXECUTE FUNCTION set_timestamp_generic('updated_at');
+`); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	withOnly(t, nil, func() {
+		NewTable[Doc]("gen_docs")
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("Check refused generic updated trigger passing column via trigger args: %v", err)
+	}
+}

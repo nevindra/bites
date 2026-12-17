@@ -1833,3 +1833,106 @@ func TestEmbeddedStructFieldShadowingFollowsGoPromotionRules(t *testing.T) {
 		t.Fatal("same-depth duplicate embedded fields should be refused")
 	}
 }
+
+func TestCheckAcceptsNewKeyedOverCustomPostgresEnumColumn(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `
+CREATE TYPE ticket_status AS ENUM ('open', 'closed');
+CREATE TEMP TABLE enum_tickets (id bigint PRIMARY KEY, status ticket_status NOT NULL);
+INSERT INTO enum_tickets VALUES (1, 'open'), (2, 'closed')`); err != nil {
+		t.Fatal(err)
+	}
+	type ticket struct {
+		ID     int64
+		Status string
+	}
+	var err error
+	withOnly(t, nil, func() {
+		NewKeyed[string, ticket](`SELECT id, status FROM enum_tickets WHERE status = ANY($1) ORDER BY id`, "status")
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("Check refused NewKeyed on custom ENUM column: %v", err)
+	}
+
+	// Wrong key type (int64) on an ENUM array must still be refused.
+	type badTicket struct {
+		ID     int64
+		Status int64
+	}
+	withOnly(t, nil, func() {
+		NewKeyed[int64, badTicket](`SELECT id, status FROM enum_tickets WHERE status = ANY($1) ORDER BY id`, "status")
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, "$1 is an array of ticket_status", "cannot be written to it")
+}
+
+func TestCheckOrderColumnRejectsOuterJoinAndFalseNotNullMatches(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `
+CREATE TEMP TABLE oj_parent (id bigint PRIMARY KEY);
+CREATE TEMP TABLE oj_child (id bigint PRIMARY KEY, parent_id bigint NOT NULL, at timestamptz NOT NULL);
+CREATE TEMP TABLE oj_null (id bigint PRIMARY KEY, at timestamptz, flag boolean NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	type ojRow struct {
+		ID int64
+		At time.Time
+	}
+	// LEFT JOIN makes child.at nullable even though oj_child.at is NOT NULL.
+	var err error
+	withOnly(t, nil, func() {
+		NewFeed[ojRow](`SELECT p.id, c.at FROM oj_parent p LEFT JOIN oj_child c ON c.parent_id = p.id`, Asc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, `the order's column "at"`, "outer join", "at IS NOT NULL")
+
+	// Outer WHERE c.at IS NOT NULL AND p.id IS NOT NULL satisfies the outer-join check.
+	withOnly(t, nil, func() {
+		NewFeed[ojRow](`SELECT p.id, c.at FROM oj_parent p LEFT JOIN oj_child c ON c.parent_id = p.id WHERE c.at IS NOT NULL AND p.id IS NOT NULL`, Asc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("outer WHERE IS NOT NULL should pass: %v", err)
+	}
+
+	// Comments, string literals, JOIN ON, and top-level OR must NOT satisfy saysNotNull.
+	for _, sql := range []string{
+		`SELECT id, at FROM oj_null -- at IS NOT NULL`,
+		`SELECT id, at FROM oj_null WHERE 'at IS NOT NULL' <> ''`,
+		`SELECT id, at FROM oj_null WHERE at IS NOT NULL OR flag`,
+		`SELECT p.id, c.at FROM oj_parent p LEFT JOIN oj_child c ON c.parent_id = p.id AND c.at IS NOT NULL`,
+	} {
+		withOnly(t, nil, func() {
+			NewFeed[ojRow](sql, Asc("at", "id"))
+			err = checkDecls(ctx, db)
+		})
+		if err == nil {
+			t.Errorf("Check accepted unsafe order column for %q", sql)
+		}
+	}
+
+	// Top-level IS NOT NULL combined with a parenthesized OR is still safe.
+	withOnly(t, nil, func() {
+		NewFeed[ojRow](`SELECT id, at FROM oj_null WHERE at IS NOT NULL AND (flag OR id > 0)`, Asc("at", "id"))
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("top-level IS NOT NULL AND (a OR b) should pass: %v", err)
+	}
+}
+
+func TestVerbOfSkipsLeadingComments(t *testing.T) {
+	t.Parallel()
+	for sql, want := range map[string]string{
+		"SELECT 1":                                        "SELECT",
+		"-- find user\nselect * from users":               "SELECT",
+		"/* tag */ /* /* nested */ */ INSERT INTO t":      "INSERT",
+		"  -- a\n  /* b */\n  update t set x = 1":         "UPDATE",
+		"/* unclosed":                                     "",
+	} {
+		if got := verbOf(sql); got != want {
+			t.Errorf("verbOf(%q) = %q; want %q", sql, got, want)
+		}
+	}
+}
