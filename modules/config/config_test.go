@@ -1268,6 +1268,72 @@ func TestCollidingGroupAndFieldFileKeysArePanicsAtLoad(t *testing.T) {
 	})
 }
 
+func TestPrefixedEnvRootFieldsAcceptSnakeCaseNamesBesideNestedGroups(t *testing.T) {
+	type prefixed struct {
+		Listen   string `env:"ATHENA_LISTEN" default:":8080"`
+		LogLevel string `env:"ATHENA_LOG_LEVEL" default:"info"`
+		Database struct {
+			PoolMax int `env:"ATHENA_DATABASE_POOL_MAX" default:"10"`
+		}
+	}
+
+	// Unprefixed snake-case root keys work alongside nested group keys in YAML and JSON.
+	yamlText := "listen: \":7000\"\nlog_level: debug\ndatabase:\n  pool_max: 5\n"
+	c := mustLoad[prefixed](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": yamlText}), Name: "app.yaml"}},
+	})
+	if c.Listen != ":7000" || c.LogLevel != "debug" || c.Database.PoolMax != 5 {
+		t.Fatalf("yaml root snake-case: %+v", c)
+	}
+
+	jsonText := `{"listen": ":7001", "database": {"pool_max": 7}}`
+	c = mustLoad[prefixed](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.json": jsonText}), Name: "app.json"}},
+	})
+	if c.Listen != ":7001" || c.Database.PoolMax != 7 {
+		t.Fatalf("json root snake-case: %+v", c)
+	}
+
+	// Flat prefixed keys still work and layer across files with snake-case root keys.
+	fsys := files(map[string]string{
+		"base.yaml":  "listen: \":7000\"\n",
+		"local.yaml": "athena_listen: \":9000\"\n",
+	})
+	c = mustLoad[prefixed](t, config.Sources{
+		Files: []config.File{{FS: fsys, Name: "base.yaml"}, {FS: fsys, Name: "local.yaml"}},
+	})
+	if c.Listen != ":9000" {
+		t.Fatalf("layered override: %+v", c)
+	}
+
+	// Setting both the flat key and the snake-case root key in the same file is refused.
+	conflict := "athena_listen: \":7000\"\nlisten: \":8000\"\n"
+	e := loadErr[prefixed](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": conflict}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), `ATHENA_LISTEN: set by both "athena_listen" (line 1) and "listen" (line 2); set one (file app.yaml, line 2)`)
+
+	// A typo suggests the snake-case root key.
+	typo := "lisen: \":7000\"\n"
+	e = loadErr[prefixed](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": typo}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), `lisen: unknown setting (file app.yaml, line 1); did you mean listen?`)
+
+	// A root field whose snake-case name collides with another field's flat key keeps the flat key
+	// owner unambiguous and does not panic.
+	type colliding struct {
+		Other  string `env:"LISTEN" default:"other"`
+		Listen string `env:"APP_LISTEN" default:"app"`
+	}
+	cc := mustLoad[colliding](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": "listen: from-flat\napp_listen: from-app\n"}), Name: "app.yaml"}},
+	})
+	if cc.Other != "from-flat" || cc.Listen != "from-app" {
+		t.Fatalf("colliding root alias: %+v", cc)
+	}
+}
+
 func TestSecretFilesReadsEnvFileVariablesForSecretAndKeyAndTrimsOneTrailingNewline(t *testing.T) {
 	hexKey := strings.Repeat("0123456789abcdef", 4)
 	type S struct {

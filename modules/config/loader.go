@@ -573,6 +573,10 @@ func (l *loader) indexTree(i int, ly *layer, root *node, file string) {
 				l.walkGroup(i, g, k, val, file, nestedHit)
 				continue
 			}
+			if f := l.sc.root.fields[k]; f != nil {
+				nestedHit[f] = fileValue{n: val, line: kline}
+				continue
+			}
 		}
 		msg := "unknown setting"
 		if near, ok := nearest(k, topCandidates); ok {

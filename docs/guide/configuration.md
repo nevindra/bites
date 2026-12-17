@@ -33,7 +33,7 @@ A tag names the variable, the flag, the default and the rules of a field. Nothin
 
 `env:"POOL_MAX"` is the variable. `flag:"pool-max"` is `-pool-max`. A field has one or both. A field with neither is refused when `Load` is called, so a setting nobody can set never exists.
 
-In a JSON or YAML file the key is the variable name in lower case (`pool_max`), or nested objects matching the struct groups with snake-case field names (`database: { url: "..." }`). Setting the same field both flat and nested in one file is refused.
+In a JSON or YAML file the key is the variable name in lower case (`pool_max`), or the snake-case Go field name at the root and in nested struct groups (`listen: ":7000"`, `database: { url: "..." }`). Setting the same field both ways in one file is refused.
 
 | Type | Filled from | Printed as |
 |---|---|---|
@@ -161,7 +161,7 @@ A map and a list of structs are read from a file only, and so is their default. 
 
 The file is JSON or YAML by its extension:
 
-- A setting may be written as its flat key (`database_url`) or nested to match struct groups (`database: { url: "..." }`).
+- A setting may be written as its flat key (`app_listen`, `database_url`) or by its snake-case Go field name at the root and in nested struct groups (`listen`, `database: { url: "..." }`).
 - A scalar is the text written, so `no` is the string `no` and never the false of YAML 1.1.
 - A duplicate key, a flat-and-nested conflict in one file, a non-object for a struct group, and a `null` are errors.
 - A YAML tag, anchor or merge key is refused, because it is a second way to write a value.

@@ -288,4 +288,29 @@ func (c *compiler) checkNames(leaves []*field, root *groupNode) {
 			}
 		}
 	}
+	// Register the snake-case Go field name on the root group when it differs from the flat key
+	// and does not collide with another flat key, root group, or another root field's snake-case
+	// name, so prefixed env tags (env:"APP_LISTEN") accept listen: ":7000" beside nested groups.
+	if root != nil {
+		rootCounts := map[string]int{}
+		for _, f := range leaves {
+			if f.rootName != "" && f.rootName != f.fkey {
+				rootCounts[f.rootName]++
+			}
+		}
+		for _, f := range leaves {
+			if f.rootName == "" || f.rootName == f.fkey || rootCounts[f.rootName] != 1 {
+				continue
+			}
+			if _, used := keys[f.rootName]; used {
+				continue
+			}
+			if _, used := root.groups[f.rootName]; used {
+				continue
+			}
+			f.nestedKey = f.rootName
+			root.fields[f.rootName] = f
+			root.keyOrder = append(root.keyOrder, f.rootName)
+		}
+	}
 }

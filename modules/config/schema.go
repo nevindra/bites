@@ -18,7 +18,8 @@ type field struct {
 	env    string       // the env tag, "" when the field has none
 	flag   string       // the flag tag, "" when the field has none
 	fkey      string       // the flat key in a JSON or YAML file: the env name in lower case
-	nestedKey string       // the dotted nested key inside a struct group (e.g. "database.url"), "" at root
+	nestedKey string       // the snake-case file key: dotted inside a group ("database.url"), or at root when it differs from fkey ("listen")
+	rootName  string       // snake-case Go field name for a field directly on the root struct (or embedded at root)
 	key       string       // what a problem calls the setting: the variable, else -flag
 	index  []int        // from the root struct
 	typ    reflect.Type // the declared type
@@ -170,17 +171,21 @@ func (c *compiler) compileStruct(t reflect.Type, goPrefix, nestedPrefix string, 
 			f.key = f.fkey
 		} else {
 			c.nameTags(f, sf, envTag, hasEnv, flagTag, hasFlag)
-			if nestedPrefix != "" && group != nil {
-				nkey := bites.SnakeCase(sf.Name)
-				f.nestedKey = joinKey(nestedPrefix, nkey)
-				if prev, ok := group.fields[nkey]; ok {
-					c.fail("%s and %s are both the nested key %q of a JSON or YAML file; rename one of the fields", prev.goPath, f.goPath, f.nestedKey)
+			if group != nil {
+				if nestedPrefix != "" {
+					nkey := bites.SnakeCase(sf.Name)
+					f.nestedKey = joinKey(nestedPrefix, nkey)
+					if prev, ok := group.fields[nkey]; ok {
+						c.fail("%s and %s are both the nested key %q of a JSON or YAML file; rename one of the fields", prev.goPath, f.goPath, f.nestedKey)
+					}
+					if prev, ok := group.groups[nkey]; ok {
+						c.fail("the group %s and %s are both the nested key %q of a JSON or YAML file; rename one of the fields", prev.goPath, f.goPath, f.nestedKey)
+					}
+					group.fields[nkey] = f
+					group.keyOrder = append(group.keyOrder, nkey)
+				} else {
+					f.rootName = bites.SnakeCase(sf.Name)
 				}
-				if prev, ok := group.groups[nkey]; ok {
-					c.fail("the group %s and %s are both the nested key %q of a JSON or YAML file; rename one of the fields", prev.goPath, f.goPath, f.nestedKey)
-				}
-				group.fields[nkey] = f
-				group.keyOrder = append(group.keyOrder, nkey)
 			}
 		}
 		c.classify(f)
