@@ -255,7 +255,7 @@ type PutURL struct {
 	// Expires is how long the URL works, from now. Zero is DefaultExpires (15 minutes); a negative
 	// value or one over MaxExpires (7 days) is refused.
 	Expires time.Duration
-	// Size is the exact number of bytes the client will send, from 0 to the disk's MaxSize. It is
+	// Size is the exact number of bytes the client will send, from 1 to the disk's MaxSize. It is
 	// part of the signature: a client that sends another length is refused by the store. There is
 	// no "unknown": an upload whose size the application cannot state goes through a Put in a handler.
 	Size int64
@@ -577,6 +577,16 @@ func limitOf(o ListOptions) int {
 	return o.Limit
 }
 
+func checkPutURLSize(key string, size, max int64) error {
+	if size <= 0 {
+		return refused("presign", key, fmt.Errorf("PutURL.Size %d must be at least 1: a direct upload states the exact byte count (1 to %d)", size, max))
+	}
+	if size > max {
+		return refused("presign", key, fmt.Errorf("%w: Size %d is over %d (MaxSize): a direct upload states the exact size", ErrTooLarge, size, max))
+	}
+	return nil
+}
+
 func checkExpires(d time.Duration) (time.Duration, error) {
 	if d == 0 {
 		return DefaultExpires, nil
@@ -662,9 +672,9 @@ func Serve(ctx context.Context, s Store, key string) (bites.File, error) {
 }
 
 // inlineSafe says whether an object of this stored type (or, when none is stored, the type of the
-// key's extension) may be shown by the browser on the application's origin: an image other than
-// SVG, a PDF, a video or an audio. Anything else, including a type that is empty or does not
-// parse, is a download.
+// key's extension) may be shown by the browser on the application's origin: an explicit raster
+// image type, a PDF, a video or an audio. Anything else, including SVG or a type that is empty or
+// does not parse, is a download.
 func inlineSafe(contentType, key string) bool {
 	if contentType == "" {
 		contentType = mime.TypeByExtension(path.Ext(key))
@@ -673,13 +683,11 @@ func inlineSafe(contentType, key string) bool {
 	if err != nil {
 		return false
 	}
-	switch {
-	case mt == "image/svg+xml":
-		return false
-	case mt == "application/pdf", strings.HasPrefix(mt, "image/"), strings.HasPrefix(mt, "video/"), strings.HasPrefix(mt, "audio/"):
+	switch mt {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/x-icon", "application/pdf":
 		return true
 	}
-	return false
+	return strings.HasPrefix(mt, "video/") || strings.HasPrefix(mt, "audio/")
 }
 
 // ctxReader stops a read when the context is done, so a Put whose caller left stops copying.

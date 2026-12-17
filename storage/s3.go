@@ -947,8 +947,8 @@ func (s *S3) PresignPut(ctx context.Context, key string, o PutURL) (Signed, erro
 	if err != nil {
 		return Signed{}, err
 	}
-	if o.Size < 0 || o.Size > s.max {
-		return Signed{}, refused("presign", key, fmt.Errorf("%w: Size %d is outside 0 to %d (MaxSize): a direct upload states the exact size", ErrTooLarge, o.Size, s.max))
+	if err := checkPutURLSize(key, o.Size, s.max); err != nil {
+		return Signed{}, err
 	}
 	sg, err := s.signer(ctx, "presign", key)
 	if err != nil {

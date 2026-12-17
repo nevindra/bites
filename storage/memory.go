@@ -102,11 +102,12 @@ func (m *Memory) Put(ctx context.Context, key string, r io.Reader, po PutOptions
 			return Object{}, newErr("put", key, ErrExists)
 		}
 	}
+	const maxInitialGrow = 64 << 10
 	size := sizeOf(po)
 	b := newBody(ctx, r, size, m.max)
 	var buf bytes.Buffer
 	if size > 0 {
-		buf.Grow(int(size))
+		buf.Grow(int(min(size, maxInitialGrow)))
 	}
 	if _, err := io.Copy(&buf, b); err != nil {
 		return Object{}, newErr("put", key, err)
@@ -289,7 +290,7 @@ func (m *Memory) PresignGet(ctx context.Context, key string, o GetURL) (Signed, 
 	if name := attachmentName(o.Attachment); name != "" {
 		q.Set("attachment", name)
 	}
-	return Signed{Method: "GET", URL: "memory://" + key + "?" + q.Encode(), Expires: exp}, nil
+	return Signed{Method: "GET", URL: "memory://" + uriEncode(key, true) + "?" + q.Encode(), Expires: exp}, nil
 }
 
 // PresignPut implements Presigner. The URL is "memory://" and the key with the query method=PUT,
@@ -302,14 +303,14 @@ func (m *Memory) PresignPut(ctx context.Context, key string, o PutURL) (Signed, 
 	if err != nil {
 		return Signed{}, err
 	}
-	if o.Size < 0 || o.Size > m.max {
-		return Signed{}, refused("presign", key, fmt.Errorf("%w: Size %d is outside 0 to %d (MaxSize): a direct upload states the exact size", ErrTooLarge, o.Size, m.max))
+	if err := checkPutURLSize(key, o.Size, m.max); err != nil {
+		return Signed{}, err
 	}
 	exp := m.now().Add(d)
 	q := url.Values{"method": {"PUT"}, "expires": {strconv.FormatInt(exp.Unix(), 10)}, "size": {strconv.FormatInt(o.Size, 10)}}
 	return Signed{
 		Method:  "PUT",
-		URL:     "memory://" + key + "?" + q.Encode(),
+		URL:     "memory://" + uriEncode(key, true) + "?" + q.Encode(),
 		Header:  map[string]string{"Content-Type": typeOf(key), "Content-Length": strconv.FormatInt(o.Size, 10)},
 		Expires: exp,
 	}, nil

@@ -94,9 +94,10 @@ type Local struct {
 	putLink func(key string, size int64, expires time.Time) (string, error)
 	clock   bites.Clock
 
-	mu     sync.Mutex
-	root   *os.Root // opened by the first call; read only after open() returned nil, and never set to nil again
-	closed bool
+	mu       sync.Mutex
+	root     *os.Root // opened by the first call; read only after open() returned nil, and never set to nil again
+	closed   bool
+	commitMu sync.RWMutex // orders object+sidecar rename/delete/stat swaps without holding across slow I/O
 }
 
 // ComponentName is "storage", which makes it a Component of the app.
@@ -170,6 +171,9 @@ func (l *Local) ready(op, key string) error {
 // Check implements bites.Checker: the directory exists and a file can be created in it. It leaves
 // nothing behind.
 func (l *Local) Check(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("storage: %w", err)
+	}
 	if err := l.open(); err != nil {
 		return fmt.Errorf("storage: %w", err)
 	}
@@ -200,6 +204,9 @@ func notFound(err error) bool {
 }
 
 func (l *Local) etag(fi fs.FileInfo) string {
+	if ino, ok := fileIno(fi); ok {
+		return fmt.Sprintf("%x-%x-%x", fi.ModTime().UnixNano(), fi.Size(), ino)
+	}
 	return fmt.Sprintf("%x-%x", fi.ModTime().UnixNano(), fi.Size())
 }
 
@@ -221,31 +228,31 @@ func metaPath(key string) string {
 	return ".meta/" + dir + "." + base + ".json"
 }
 
-func (l *Local) writeSidecar(key string, sc sidecar) error {
+// stageSidecar writes and fsyncs the sidecar JSON to a temp file in the sidecar's directory
+// without touching any existing sidecar until the object rename/link succeeds.
+func (l *Local) stageSidecar(key string, sc sidecar) (tmp, target, dir string, err error) {
 	b, err := json.Marshal(sc)
 	if err != nil {
-		return err
+		return "", "", "", err
 	}
 	p := metaPath(key)
-	dir := path.Dir(p)
-	if err := l.root.MkdirAll(dir, 0o750); err != nil {
-		return err
-	}
-	tmp, f, err := l.createTemp(dir)
+	dir = path.Dir(p)
+	tmp, f, err := l.createTempIn(dir)
 	if err != nil {
-		return err
+		return "", "", "", err
 	}
 	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil {
-		err = l.root.Rename(tmp, p)
-	}
 	if err != nil {
 		l.root.Remove(tmp)
+		return "", "", "", err
 	}
-	return err
+	return tmp, p, dir, nil
 }
 
 // withSidecar fills the stored fields of o from its sidecar, when there is one that is o's.
@@ -283,16 +290,16 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, po PutOptions)
 		}
 	}
 	dir := path.Dir(key)
-	if dir != "." {
-		if err := l.root.MkdirAll(dir, 0o750); err != nil {
-			return Object{}, l.putErr(key, err)
+	// The key must not already be a non-empty folder, and no part of it a file.
+	if fi, err := l.root.Stat(key); err == nil && fi.IsDir() {
+		l.commitMu.Lock()
+		rerr := l.root.Remove(key)
+		l.commitMu.Unlock()
+		if rerr != nil && !notFound(rerr) {
+			return Object{}, newErr("put", key, fmt.Errorf("%w: %q is a folder holding other objects", ErrConflict, key))
 		}
 	}
-	// The key must not already be a folder, and no part of it a file.
-	if fi, err := l.root.Stat(key); err == nil && fi.IsDir() {
-		return Object{}, newErr("put", key, fmt.Errorf("%w: %q is a folder holding other objects", ErrConflict, key))
-	}
-	tmp, f, err := l.createTemp(dir)
+	tmp, f, err := l.createTempIn(dir)
 	if err != nil {
 		return Object{}, l.putErr(key, err)
 	}
@@ -305,10 +312,11 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, po PutOptions)
 	if err == nil {
 		err = f.Sync()
 	}
+	var fi fs.FileInfo
 	var etag string
 	if err == nil {
-		// A rename keeps the modification time, so the ETag the object will have is known now.
-		var fi fs.FileInfo
+		// A rename keeps the modification time, size and inode, so the object's Stat info and ETag
+		// are known now without a racy post-rename Stat.
 		if fi, err = f.Stat(); err == nil {
 			etag = l.etag(fi)
 		}
@@ -318,6 +326,9 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, po PutOptions)
 	}
 	if err != nil {
 		l.root.Remove(tmp)
+		l.commitMu.Lock()
+		l.pruneEmptyDirs(dir, ".")
+		l.commitMu.Unlock()
 		var e *Error
 		if errors.As(err, &e) {
 			return Object{}, err
@@ -325,32 +336,59 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, po PutOptions)
 		return Object{}, newErr("put", key, err)
 	}
 	sc := sidecar{ETag: etag, Type: po.ContentType, Cache: po.CacheControl, Meta: po.Metadata}
+	scTmp, scTarget, scDir, err := l.stageSidecar(key, sc)
+	if err != nil {
+		l.root.Remove(tmp)
+		l.commitMu.Lock()
+		l.pruneEmptyDirs(dir, ".")
+		l.commitMu.Unlock()
+		return Object{}, newErr("put", key, fmt.Errorf("the content type and metadata could not be stored: %w", err))
+	}
+	l.commitMu.Lock()
+	if kfi, kerr := l.root.Lstat(key); kerr == nil && kfi.IsDir() {
+		l.root.Remove(key) // succeeds only if empty
+	}
 	if po.IfNoneMatch {
 		// Create-only: the link fails when the key is taken, which a rename would not.
 		err := l.root.Link(tmp, key)
 		l.root.Remove(tmp)
 		switch {
 		case errors.Is(err, fs.ErrExist):
+			l.root.Remove(scTmp)
+			l.commitMu.Unlock()
 			return Object{}, newErr("put", key, ErrExists)
 		case err != nil:
+			l.root.Remove(scTmp)
+			l.commitMu.Unlock()
 			return Object{}, l.putErr(key, fmt.Errorf("IfNoneMatch needs hard links and this file system refused one: %w", err))
 		}
-		if err := l.writeSidecar(key, sc); err != nil {
-			l.root.Remove(key)
+		if err := l.root.Rename(scTmp, scTarget); err != nil {
+			l.root.Remove(scTmp)
+			// Only remove key if it is still the exact object we just linked.
+			if cur, serr := l.root.Lstat(key); serr == nil && l.etag(cur) == etag {
+				l.root.Remove(key)
+			}
+			l.commitMu.Unlock()
 			return Object{}, newErr("put", key, fmt.Errorf("the content type and metadata could not be stored: %w", err))
 		}
 	} else {
-		if err := l.writeSidecar(key, sc); err != nil {
-			l.root.Remove(tmp)
-			return Object{}, newErr("put", key, fmt.Errorf("the content type and metadata could not be stored: %w", err))
-		}
 		if err := l.root.Rename(tmp, key); err != nil {
 			l.root.Remove(tmp)
+			l.root.Remove(scTmp)
+			l.commitMu.Unlock()
 			return Object{}, l.putErr(key, err)
 		}
+		if err := l.root.Rename(scTmp, scTarget); err != nil {
+			l.root.Remove(scTmp)
+			l.commitMu.Unlock()
+			return Object{}, newErr("put", key, fmt.Errorf("the content type and metadata could not be stored: %w", err))
+		}
 	}
-	fi, err := l.root.Stat(key)
-	if err != nil {
+	l.commitMu.Unlock()
+	if err := syncDir(l.root, dir); err != nil && !notFound(err) {
+		return Object{}, newErr("put", key, err)
+	}
+	if err := syncDir(l.root, scDir); err != nil && !notFound(err) {
 		return Object{}, newErr("put", key, err)
 	}
 	o := l.object(key, fi)
@@ -369,6 +407,24 @@ func (l *Local) putErr(key string, err error) error {
 		return newErr("put", key, fmt.Errorf("%w: a part of %q is an object, or %q is a folder (%v)", ErrConflict, key, key, err))
 	}
 	return newErr("put", key, err)
+}
+
+// createTempIn ensures dir exists and creates a temp file in it, retrying if a concurrent Delete
+// pruned dir between MkdirAll and OpenFile.
+func (l *Local) createTempIn(dir string) (string, *os.File, error) {
+	for range 4 {
+		if dir != "." {
+			if err := l.root.MkdirAll(dir, 0o750); err != nil {
+				return "", nil, err
+			}
+		}
+		name, f, err := l.createTemp(dir)
+		if err != nil && errors.Is(err, fs.ErrNotExist) && dir != "." {
+			continue
+		}
+		return name, f, err
+	}
+	return l.createTemp(dir)
 }
 
 func (l *Local) createTemp(dir string) (string, *os.File, error) {
@@ -446,6 +502,8 @@ func (l *Local) Stat(ctx context.Context, key string) (Object, error) {
 	if err := l.ready("stat", key); err != nil {
 		return Object{}, err
 	}
+	l.commitMu.RLock()
+	defer l.commitMu.RUnlock()
 	fi, err := l.root.Stat(key)
 	if err != nil {
 		return Object{}, l.readErr("stat", key, err)
@@ -456,8 +514,8 @@ func (l *Local) Stat(ctx context.Context, key string) (Object, error) {
 	return l.withSidecar(l.object(key, fi)), nil
 }
 
-// Delete implements Store. A folder it leaves empty stays: removing it would race with a Put into
-// the same folder.
+// Delete implements Store, pruning empty parent directories so a later Put can reuse a former
+// folder name as an object key.
 func (l *Local) Delete(ctx context.Context, key string) error {
 	if err := checkKey("delete", key); err != nil {
 		return err
@@ -468,6 +526,8 @@ func (l *Local) Delete(ctx context.Context, key string) error {
 	if err := l.ready("delete", key); err != nil {
 		return err
 	}
+	l.commitMu.Lock()
+	defer l.commitMu.Unlock()
 	fi, err := l.root.Lstat(key)
 	if err != nil {
 		if notFound(err) {
@@ -481,16 +541,31 @@ func (l *Local) Delete(ctx context.Context, key string) error {
 	if err := l.root.Remove(key); err != nil && !notFound(err) {
 		return newErr("delete", key, err)
 	}
-	if err := l.root.Remove(metaPath(key)); err != nil && !notFound(err) {
+	mp := metaPath(key)
+	if err := l.root.Remove(mp); err != nil && !notFound(err) {
 		return newErr("delete", key, err)
 	}
+	l.pruneEmptyDirs(path.Dir(key), ".")
+	l.pruneEmptyDirs(path.Dir(mp), ".meta")
 	return nil
+}
+
+func (l *Local) pruneEmptyDirs(dir, stop string) {
+	for dir != "" && dir != "." && dir != "/" && dir != stop {
+		if err := l.root.Remove(dir); err != nil {
+			return
+		}
+		dir = path.Dir(dir)
+	}
 }
 
 // List implements Store.
 func (l *Local) List(ctx context.Context, o ListOptions) (Page, error) {
 	if err := checkList(o); err != nil {
 		return Page{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Page{}, refused("list", "", err)
 	}
 	if err := l.ready("list", ""); err != nil {
 		return Page{}, err
@@ -529,6 +604,9 @@ func (l *Local) List(ctx context.Context, o ListOptions) (Page, error) {
 			key := e.Name()
 			if dir != "" {
 				key = dir + "/" + e.Name()
+			}
+			if keyProblem(key, false) != "" {
+				continue
 			}
 			switch {
 			case e.IsDir():
@@ -624,15 +702,20 @@ func (l *Local) PresignPut(ctx context.Context, key string, o PutURL) (Signed, e
 	if err != nil {
 		return Signed{}, err
 	}
-	if o.Size < 0 || o.Size > l.max {
-		return Signed{}, refused("presign", key, fmt.Errorf("%w: Size %d is outside 0 to %d (MaxSize): a direct upload states the exact size", ErrTooLarge, o.Size, l.max))
+	if err := checkPutURLSize(key, o.Size, l.max); err != nil {
+		return Signed{}, err
 	}
 	exp := l.now().Add(d)
 	u, err := l.putLink(key, o.Size, exp)
 	if err != nil {
 		return Signed{}, refused("presign", key, fmt.Errorf("PutLink failed: %w", err))
 	}
-	return Signed{Method: "PUT", URL: u, Header: map[string]string{"Content-Length": strconv.FormatInt(o.Size, 10)}, Expires: exp}, nil
+	return Signed{
+		Method:  "PUT",
+		URL:     u,
+		Header:  map[string]string{"Content-Type": typeOf(key), "Content-Length": strconv.FormatInt(o.Size, 10)},
+		Expires: exp,
+	}, nil
 }
 
 var _ Presigner = (*Local)(nil)
