@@ -602,6 +602,25 @@ func (c *Queue) observeEnd(ob Observer, ctx context.Context, rec Record, o Outco
 	ob.End(ctx, rec, o)
 }
 
+// notifyFailed invokes Options.OnFailed with a fresh bounded context carrying the job's trace,
+// recovering any panic so domain reconciliation cannot crash the worker or interrupt rescue.
+func (c *Queue) notifyFailed(parent context.Context, rec Record, err error) {
+	if c.opt.OnFailed == nil {
+		return
+	}
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(parent), writeWait)
+	defer cancel()
+	if rec.Trace.ID != (observe.TraceID{}) {
+		fctx = observe.ContextWithTrace(fctx, observe.Trace{ID: rec.Trace.ID, Span: rec.Trace.Parent, Flags: rec.Trace.Flags}.Child())
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			c.log().Error("pg/jobs: panic in Options.OnFailed", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt, "panic", v, "stack", string(debug.Stack()))
+		}
+	}()
+	c.opt.OnFailed(fctx, rec, err)
+}
+
 // record writes what an attempt came to, guarded by its claim, so a worker that lost the job
 // writes nothing.
 func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned, err error) Outcome {
@@ -656,6 +675,8 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		out.Snoozed, out.Released, out.Next = false, false, time.Time{}
 	}
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
+	terminalFailed := false
+	var terminalErr error
 	switch {
 	case werr != nil:
 		if snz != nil {
@@ -692,12 +713,23 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 			if snz != nil {
 				out.Err = fmt.Errorf("pg/jobs: the handler failed the job with Job.Fail and then returned jobs.Snooze(%v): a failed job does not run again; return nil after Job.Fail, or call it only in the run that ends the job", snz.d)
 				log.Warn("pg/jobs: the handler failed the job in its transaction and then returned a snooze, which is not recorded: a failed job does not run again", "err", out.Err)
-				break
+			} else {
+				if out.Err == nil && lastErr != "" {
+					out.Err = errors.New(lastErr)
+				}
+				log.Error("pg/jobs: job failed for good", "max_attempts", rec.MaxAttempts, "err", out.Err)
 			}
-			if out.Err == nil && lastErr != "" {
-				out.Err = errors.New(lastErr)
+			rec.State = StateFailed
+			rec.LastError = lastErr
+			rec.LeaseUntil = time.Time{}
+			if rec.FinishedAt.IsZero() {
+				rec.FinishedAt = c.now()
 			}
-			log.Error("pg/jobs: job failed for good", "max_attempts", rec.MaxAttempts, "err", out.Err)
+			terminalErr = out.Err
+			if lastErr != "" {
+				terminalErr = errors.New(lastErr)
+			}
+			terminalFailed = true
 			break
 		}
 		out.Lost = true
@@ -710,8 +742,18 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		log.Debug("pg/jobs: job snoozed", "next", out.Next)
 	case out.State == StateFailed:
 		log.Error("pg/jobs: job failed for good", "max_attempts", rec.MaxAttempts, "err", err)
+		rec.State = StateFailed
+		rec.LastError = clean(err.Error())
+		rec.LeaseUntil = time.Time{}
+		if rec.FinishedAt.IsZero() {
+			rec.FinishedAt = c.now()
+		}
+		terminalFailed, terminalErr = true, out.Err
 	default:
 		log.Warn("pg/jobs: job failed; it is tried again later", "max_attempts", rec.MaxAttempts, "next", out.Next, "err", err)
+	}
+	if terminalFailed {
+		c.notifyFailed(stopping, rec, terminalErr)
 	}
 	return out
 }
@@ -723,20 +765,31 @@ func (c *Queue) rescue(ctx context.Context) (int, error) {
 	for {
 		rows, err := c.db.Query(ctx, c.q.rescue, c.at())
 		if err != nil {
-			return total, fmt.Errorf("pg/jobs: rescue: %w", err)
+			return total, fmt.Errorf("pg/jobs: rescue: %w", schemaBehind(c, err))
 		}
-		var id [16]byte
-		var kind, queue, state string
-		var attempt int
-		n := 0
-		_, err = pgx.ForEachRow(rows, []any{&id, &kind, &queue, &state, &attempt}, func() error {
-			n++
-			c.log().Warn("pg/jobs: a job's lease ran out: the instance that ran it stopped without finishing it", "id", uuid.UUID(id).String(), "kind", kind, "queue", queue, "attempt", attempt, "now", state)
-			return nil
-		})
+		var rescued []Record
+		for rows.Next() {
+			rec, err := scanRecord(rows)
+			if err != nil {
+				rows.Close()
+				return total, fmt.Errorf("pg/jobs: rescue: %w", err)
+			}
+			rescued = append(rescued, rec)
+		}
+		err = rows.Err()
+		rows.Close()
 		if err != nil {
 			return total, fmt.Errorf("pg/jobs: rescue: %w", err)
 		}
+		for _, rec := range rescued {
+			c.log().Warn("pg/jobs: a job's lease ran out: the instance that ran it stopped without finishing it", "id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt, "now", string(rec.State))
+		}
+		for _, rec := range rescued {
+			if rec.State == StateFailed {
+				c.notifyFailed(ctx, rec, errors.New(rec.LastError))
+			}
+		}
+		n := len(rescued)
 		total += n
 		if n < pruneBatch {
 			return total, nil

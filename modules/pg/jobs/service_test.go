@@ -881,3 +881,130 @@ func TestASnoozeThatCannotBeWrittenIsAnErrorSayingTheJobRunsAgainAfterItsLease(t
 		t.Fatalf("outcome %+v, want a running job and an error that starts %q and wraps the write's", out, want)
 	}
 }
+
+func TestOnFailedRunsWithAFreshBoundedContextOnTerminalRecordAndRescueFailures(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newWorld(t)
+
+	type call struct {
+		rec      jobs.Record
+		err      error
+		ctxErr   error
+		deadline bool
+	}
+	var mu sync.Mutex
+	var calls []call
+	var shouldPanic atomic.Bool
+
+	c := w.client(jobs.Options{
+		OnFailed: func(fctx context.Context, rec jobs.Record, err error) {
+			if shouldPanic.Load() {
+				panic("onfailed boom")
+			}
+			_, hasDeadline := fctx.Deadline()
+			mu.Lock()
+			calls = append(calls, call{rec: rec, err: err, ctxErr: fctx.Err(), deadline: hasDeadline})
+			mu.Unlock()
+		},
+	})
+
+	// 1. Retries do not fire OnFailed; final attempt timeout fires OnFailed with a live bounded context.
+	var tries atomic.Int32
+	slow := c.Kind("slow", func(hctx context.Context, j jobs.Job[mail]) error {
+		if tries.Add(1) == 1 {
+			return errors.New("transient")
+		}
+		<-hctx.Done()
+		return hctx.Err()
+	}, jobs.KindOptions{
+		MaxAttempts: 2,
+		Timeout:     30 * time.Millisecond,
+		Backoff:     func(int) time.Duration { return 0 },
+	})
+
+	e1 := enqueue(t, slow, w.pool, mail{To: "a@example.com"})
+	if _, err := c.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(calls) != 0 {
+		t.Fatalf("OnFailed ran after non-terminal retry: %+v", calls)
+	}
+	mu.Unlock()
+
+	// Second (final) attempt times out; handler ctx is DeadlineExceeded, OnFailed ctx must be live & bounded.
+	if _, err := c.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(calls) != 1 {
+		t.Fatalf("got %d OnFailed calls, want 1", len(calls))
+	}
+	got := calls[0]
+	mu.Unlock()
+	if got.rec.ID != e1.ID || got.rec.State != jobs.StateFailed || got.rec.Kind != "slow" {
+		t.Fatalf("OnFailed record = %+v", got.rec)
+	}
+	if got.ctxErr != nil || !got.deadline {
+		t.Fatalf("OnFailed ctxErr=%v deadline=%v, want live bounded context", got.ctxErr, got.deadline)
+	}
+	if got.err == nil || !strings.Contains(got.err.Error(), "ran past its timeout") {
+		t.Fatalf("OnFailed err = %v, want timeout error", got.err)
+	}
+
+	// 2. Rescue on final attempt fires OnFailed; rescue on non-final attempt does not.
+	dummy := c.Kind("dummy", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{MaxAttempts: 2})
+	e2 := enqueue(t, dummy, w.pool, mail{To: "b@example.com"})
+	e3 := enqueue(t, dummy, w.pool, mail{To: "c@example.com"}, jobs.EnqueueOptions{MaxAttempts: 1})
+	// Simulate both jobs running with expired leases: e2 on attempt 1/2 (will retry), e3 on attempt 1/1 (will fail).
+	if _, err := w.pool.Exec(ctx, `UPDATE "`+w.table+`" SET state = 'running', attempt = 1, lease_until = now() - interval '1 minute' WHERE id IN ($1, $2)`, [16]byte(e2.ID), [16]byte(e3.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(calls) != 2 {
+		t.Fatalf("got %d OnFailed calls after rescue, want 2 (only e3)", len(calls))
+	}
+	gotRescue := calls[1]
+	mu.Unlock()
+	if gotRescue.rec.ID != e3.ID || gotRescue.rec.State != jobs.StateFailed || !strings.Contains(gotRescue.rec.LastError, "the lease ran out during attempt 1") {
+		t.Fatalf("rescue OnFailed record = %+v", gotRescue.rec)
+	}
+	if gotRescue.err == nil || !strings.Contains(gotRescue.err.Error(), "the lease ran out during attempt 1") || gotRescue.ctxErr != nil || !gotRescue.deadline {
+		t.Fatalf("rescue OnFailed err=%v ctxErr=%v deadline=%v", gotRescue.err, gotRescue.ctxErr, gotRescue.deadline)
+	}
+
+	// 3. Job.Fail inside a handler transaction also fires OnFailed once.
+	inTx := c.Kind("intx", func(hctx context.Context, j jobs.Job[mail]) error {
+		return pg.WithTx(hctx, w.pool, pg.TxOptions{}, func(tx pg.Tx) error {
+			return j.Fail(hctx, tx, errors.New("tx terminal"))
+		})
+	}, jobs.KindOptions{MaxAttempts: 3})
+	e4 := enqueue(t, inTx, w.pool, mail{To: "tx@example.com"})
+	if _, err := c.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(calls) != 3 {
+		t.Fatalf("got %d OnFailed calls after Job.Fail, want 3", len(calls))
+	}
+	gotTx := calls[2]
+	mu.Unlock()
+	if gotTx.rec.ID != e4.ID || gotTx.rec.State != jobs.StateFailed || gotTx.rec.LastError != "tx terminal" {
+		t.Fatalf("Job.Fail OnFailed record = %+v", gotTx.rec)
+	}
+
+	// 4. Panic in OnFailed is recovered and logged without crashing Work.
+	shouldPanic.Store(true)
+	boom := c.Kind("boom", func(context.Context, jobs.Job[mail]) error { return jobs.Fail(errors.New("permanent")) })
+	enqueue(t, boom, w.pool, mail{To: "d@example.com"})
+	if _, err := c.Work(ctx); err != nil {
+		t.Fatalf("Work failed after panicking OnFailed: %v", err)
+	}
+	if logs := w.logs.String(); !strings.Contains(logs, "pg/jobs: panic in Options.OnFailed") {
+		t.Fatalf("expected panic log for OnFailed, got:\n%s", logs)
+	}
+}

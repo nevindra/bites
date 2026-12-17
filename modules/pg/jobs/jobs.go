@@ -219,6 +219,14 @@ type Options struct {
 	// Observers see each attempt start and end, in the order given (the first is the outermost):
 	// for logs, metrics and traces.
 	Observers []Observer
+	// OnFailed, when set, is called after a job transitions to terminal StateFailed, whether from
+	// an attempt spending its MaxAttempts, a handler returning jobs.Fail or calling Job.Fail, a
+	// timeout or panic on the final attempt, or rescue taking back a job whose lease ran out on
+	// its final attempt. It runs with a fresh bounded context (detached from the handler's timed-out
+	// or cancelled context) carrying the job's trace when present, so an application can release
+	// domain locks or mark a domain row failed. A panic in OnFailed is recovered and logged. Nil
+	// does nothing.
+	OnFailed func(ctx context.Context, job Record, err error)
 	// StopWait is how long the Worker lets the running jobs finish once the app stops it, before it
 	// cancels their contexts with the cause ErrStopping and puts back the jobs whose handler then
 	// returns, so another instance takes them at once. The app waits ComponentTimeout (30 seconds by
@@ -463,7 +471,7 @@ ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(q.paused_at, EXCLUDED.pau
 WHERE id IN (
 	SELECT id FROM ` + t + ` WHERE state = 'running' AND lease_until < ` + at(1) + `
 	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED)
-RETURNING id, kind, queue, state, attempt`,
+RETURNING ` + cols,
 		prune: `DELETE FROM ` + t + ` WHERE id IN (
 	SELECT id FROM ` + t + ` WHERE state = $1 AND finished_at IS NOT NULL AND finished_at < ` + at(2) + ` - ` + us(3) + `
 	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED)`,
