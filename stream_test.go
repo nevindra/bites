@@ -1026,3 +1026,93 @@ func TestAStreamErrorBeforeFirstByteKeepsMiddlewareFaultHeaders(t *testing.T) {
 		t.Fatalf("Access-Control-Allow-Origin = %q, want https://app.example.com", got)
 	}
 }
+
+func TestALiveEventsStreamNonCancelErrorBeforeFirstByteDuringShutdownReturnsErrorNot200(t *testing.T) {
+	entered := make(chan struct{})
+	s, app := startApp(t, func(a *bites.App) {
+		a.Public().Get("/feed", func(context.Context, Empty) (bites.Events[Tick], error) {
+			return bites.Events[Tick]{Run: func(ctx context.Context, _ bites.EventSender[Tick]) error {
+				close(entered)
+				<-ctx.Done()
+				// Simulate a non-cancellation application/DB error before any byte is written.
+				return bites.NotFound("upstream gone")
+			}}, nil
+		})
+	})
+	c := s.Conn("203.0.113.9:4000")
+	c.Write([]byte("GET /feed HTTP/1.1\r\nHost: t\r\n\r\n"))
+	<-entered
+	done := make(chan error, 1)
+	go func() { done <- bites.ShutdownForTest(app, context.Background()) }()
+	rp := s.ReadResponse(c, false)
+	if rp.Status != 404 {
+		t.Fatalf("status = %d body=%q, want 404 problem+json", rp.Status, rp.Text())
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Shutdown returned %v", err)
+	}
+}
+
+func TestEventSenderRejectsNegativeAndSubMillisecondRetryWithErrBadEvent(t *testing.T) {
+	badRetries := []time.Duration{-time.Second, -1, 1, 500 * time.Microsecond, time.Millisecond - 1}
+	t.Run("JSON events", func(t *testing.T) {
+		errs := make(chan error, len(badRetries)+2)
+		s := start(t, func(a *bites.App) {
+			a.Public().Get("/ev", func(context.Context, Empty) (bites.Events[Tick], error) {
+				return bites.Events[Tick]{Run: func(_ context.Context, e bites.EventSender[Tick]) error {
+					for _, d := range badRetries {
+						errs <- e.SendEvent(bites.Event{Retry: d}, Tick{N: 1})
+					}
+					errs <- e.SendEvent(bites.Event{Retry: 0}, Tick{N: 2})
+					errs <- e.SendEvent(bites.Event{Retry: time.Millisecond}, Tick{N: 3})
+					return nil
+				}}, nil
+			})
+		})
+		rp := s.Get("/ev").Expect(200)
+		for _, d := range badRetries {
+			if err := <-errs; !errors.Is(err, bites.ErrBadEvent) {
+				t.Errorf("JSON SendEvent(Retry=%v) = %v, want ErrBadEvent", d, err)
+			}
+		}
+		if err := <-errs; err != nil {
+			t.Errorf("JSON SendEvent(Retry=0) = %v, want nil", err)
+		}
+		if err := <-errs; err != nil {
+			t.Errorf("JSON SendEvent(Retry=1ms) = %v, want nil", err)
+		}
+		if want := "data: {\"n\":2}\n\nretry: 1\ndata: {\"n\":3}\n\n"; rp.Text() != want {
+			t.Fatalf("body = %q, want %q", rp.Text(), want)
+		}
+	})
+	t.Run("text events", func(t *testing.T) {
+		errs := make(chan error, len(badRetries)+2)
+		s := start(t, func(a *bites.App) {
+			a.Public().Get("/txt", func(context.Context, Empty) (bites.Events[string], error) {
+				return bites.Events[string]{Run: func(_ context.Context, e bites.EventSender[string]) error {
+					for _, d := range badRetries {
+						errs <- e.SendEvent(bites.Event{Retry: d}, "bad")
+					}
+					errs <- e.SendEvent(bites.Event{Retry: 0}, "ok0")
+					errs <- e.SendEvent(bites.Event{Retry: 2 * time.Millisecond}, "ok2")
+					return nil
+				}}, nil
+			})
+		})
+		rp := s.Get("/txt").Expect(200)
+		for _, d := range badRetries {
+			if err := <-errs; !errors.Is(err, bites.ErrBadEvent) {
+				t.Errorf("text SendEvent(Retry=%v) = %v, want ErrBadEvent", d, err)
+			}
+		}
+		if err := <-errs; err != nil {
+			t.Errorf("text SendEvent(Retry=0) = %v, want nil", err)
+		}
+		if err := <-errs; err != nil {
+			t.Errorf("text SendEvent(Retry=2ms) = %v, want nil", err)
+		}
+		if want := "data: ok0\n\nretry: 2\ndata: ok2\n\n"; rp.Text() != want {
+			t.Fatalf("body = %q, want %q", rp.Text(), want)
+		}
+	})
+}

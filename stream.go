@@ -111,14 +111,13 @@ type Event struct {
 	// Name is the event type; the browser's default, "message", when empty.
 	Name string
 	// Retry is how long the browser waits before reconnecting, in whole milliseconds; zero sends
-	// nothing.
+	// nothing, and a negative or sub-millisecond value is ErrBadEvent.
 	Retry time.Duration
 }
 
 // ErrBadEvent is returned by EventSender.SendEvent for an ID or Name with a line break (or a NUL
-// in the ID), which would end the field and start another one of the sender's choosing. Nothing
-// is sent.
-var ErrBadEvent = errors.New("bites: an event id or name contains a line break")
+// in the ID), or a Retry that is negative or positive under 1 ms. Nothing is sent.
+var ErrBadEvent = errors.New("bites: invalid event head (line break in id/name, or negative/sub-millisecond retry)")
 
 // Events is a Server-Sent Events response whose events carry a T, written as JSON (ADR 0030). T
 // is known at Registration, so its encoder is compiled there with the framework's codec, a T that
@@ -179,7 +178,7 @@ func (e EventSender[T]) sendText(ev Event, text string) error {
 	if e.s == nil {
 		return ErrStreamClosed
 	}
-	if realtimehook.BadHead(ev.ID, ev.Name) {
+	if realtimehook.BadHead(ev.ID, ev.Name, ev.Retry) {
 		return ErrBadEvent
 	}
 	var arr [256]byte

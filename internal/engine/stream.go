@@ -575,7 +575,7 @@ func (c *conn) runStream(f *fault) (outcome int, panicked bool) {
 	// reconnects either way, and the client is told the server ended it. Any other live stream
 	// that returns an error ends like a cut stream, with no terminating chunk, so a client cannot
 	// take it for a complete body. A panic is still a panic.
-	if live && !panicked && err != nil && ex.ctx.Cause() == ErrServerClosed {
+	if live && !panicked && err != nil && ex.ctx.Cause() == ErrServerClosed && errors.Is(err, context.Canceled) {
 		if e, ok := run.(interface{ EndsCleanlyAtShutdown() bool }); ok && e.EndsCleanlyAtShutdown() {
 			w.mu.Lock()
 			werr := w.err

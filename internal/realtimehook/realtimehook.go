@@ -141,9 +141,11 @@ func (e *Events) Reset(enc *jsoncodec.Encoder) {
 	e.buf = e.arr[:0]
 }
 
-// BadHead reports an ID or a name that would end its field early.
-func BadHead(id, name string) bool {
-	return strings.ContainsAny(name, "\r\n") || strings.ContainsAny(id, "\r\n\x00")
+// BadHead reports an ID, name or retry that cannot be sent as SSE head fields: a name with a line
+// break, an ID with a line break or NUL, or a negative or sub-millisecond Retry.
+func BadHead(id, name string, retry time.Duration) bool {
+	return strings.ContainsAny(name, "\r\n") || strings.ContainsAny(id, "\r\n\x00") ||
+		retry < 0 || (retry > 0 && retry < time.Millisecond)
 }
 
 // appendHead appends the id, event and retry fields an event has, in that order.
@@ -204,7 +206,7 @@ func (e *Events) Send(id, name string, retry time.Duration, v unsafe.Pointer) er
 	if e == nil || e.W == nil {
 		return ErrClosed
 	}
-	if BadHead(id, name) {
+	if BadHead(id, name, retry) {
 		return ErrBadEvent
 	}
 	e.mu.Lock()
