@@ -13,7 +13,7 @@
 | `path-params` | a `{name}` of a route's pattern, its Router's prefix included, with no `path:"name"` field, and a field with no `{name}` |
 | `invalid-at` | a constant `InvalidAt` location the route's Input does not have, in the handler or in `Validate` |
 | `invalid-outside-validate` | `bites.Invalid` called outside a `Validate` method, where the Input is a copy and the pointer turns into a 500 |
-| `context-cause` | `context.Cause` called instead of `bites.Cause`, which hides `bites.ErrClientGone` |
+| `context-cause` | `context.Cause` called instead of `bites.Cause` in an HTTP handler, middleware, provider, policy, or a callee reachable from them in a package importing `bites` (ignoring non-HTTP packages, background job handlers, and comparisons against `pg/jobs.ErrStopping` or `sqlite/jobs.ErrStopping`), which hides `bites.ErrClientGone` |
 | `oneof-zero` | a `OneOf` returned with a nil error as a zero literal or a variable never written |
 | `error-status` | an error status a handler returns, by constructor, `WithCode` chain, `%w` wrap, package variable or a single-status helper in the checked packages, that its route does not state (once per route and status) |
 | `content-type` | a `bites.File` literal, which names no file, and a `bites.Bytes` literal with no `ContentType` |

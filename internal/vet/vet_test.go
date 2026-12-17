@@ -166,3 +166,57 @@ func LoadAll() {
 		}
 	}
 }
+
+func TestContextCauseIgnoresNonHTTPPackagesAndJobsErrStopping(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, src string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("stubpgjobs/go.mod", "module github.com/nevindra/bites/modules/pg/jobs\n\ngo 1.27\n")
+	write("stubpgjobs/jobs.go", `package jobs
+
+import "errors"
+
+var ErrStopping = errors.New("stopping")
+`)
+	write("go.mod", `module example.com/causeapp
+
+go 1.27
+
+require github.com/nevindra/bites/modules/pg/jobs v0.0.0
+
+replace github.com/nevindra/bites/modules/pg/jobs => ./stubpgjobs
+`)
+	write("worker/worker.go", `package worker
+
+import (
+	"context"
+	"errors"
+
+	pgjobs "github.com/nevindra/bites/modules/pg/jobs"
+)
+
+func RunJob(ctx context.Context) error {
+	if context.Cause(ctx) == pgjobs.ErrStopping {
+		return nil
+	}
+	if errors.Is(context.Cause(ctx), pgjobs.ErrStopping) {
+		return nil
+	}
+	return context.Cause(ctx)
+}
+`)
+	got, err := Run(context.Background(), dir, []string{"./..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range got {
+		t.Errorf("unexpected finding in non-HTTP/jobs package: %s", f)
+	}
+}

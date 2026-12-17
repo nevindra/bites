@@ -69,7 +69,7 @@ Reads the source of an application and reports the mistakes the compiler and `ap
 | `path-params` | a `{name}` of a route's pattern and a `path:"name"` field that do not pair up, the Router's prefix included |
 | `invalid-at` | a constant [`InvalidAt`](./errors.md#invalidat) location the route's Input does not have |
 | `invalid-outside-validate` | [`Invalid`](./errors.md#invalid) called outside a `Validate` method |
-| `context-cause` | `context.Cause` called instead of `bites.Cause` |
+| `context-cause` | `context.Cause` called instead of `bites.Cause` in an HTTP handler, middleware, provider, policy, or a callee reachable from them in a package importing `bites` (skipping checks against `pg/jobs.ErrStopping` or `sqlite/jobs.ErrStopping`) |
 | `oneof-zero` | a `OneOf` returned with no variant chosen and a nil error |
 | `error-status` | an error status a handler returns that its route does not state with [`ErrorStatuses`](./openapi.md#errorstatuses) or `ErrorStatus[T]`; the statuses the framework states itself are never reported |
 | `content-type` | a `File` literal, which names no file, and a `Bytes` literal with no `ContentType` |
