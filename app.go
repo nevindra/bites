@@ -116,6 +116,10 @@ type Limits struct {
 	// unlinked temporary file. Empty is os.TempDir(). It must exist and be writable, which New
 	// checks; one on tmpfs holds the file in memory, which the start-up log warns about.
 	UploadDir string
+	// UploadRetryAfter is the Retry-After duration sent on a 503 (code "upload_busy") when an
+	// Upload, BodyReader or multipart Form route reaches MaxInFlight, 5 s (rounded up to whole
+	// seconds, at least 1 s).
+	UploadRetryAfter time.Duration
 }
 
 // check panics with a RegistrationError for a negative field (ADR 0024, ADR 0007): zero takes
@@ -150,6 +154,7 @@ func (l Limits) check(where string) {
 	neg("MaxFieldBytes", l.MaxFieldBytes < 0, l.MaxFieldBytes, "number of bytes", "64 KiB")
 	neg("MaxFormBytes", l.MaxFormBytes < 0, l.MaxFormBytes, "number of bytes", "1 MiB")
 	neg("UploadMemory", l.UploadMemory < 0, l.UploadMemory, "number of bytes", "32 MiB")
+	neg("UploadRetryAfter", l.UploadRetryAfter < 0, l.UploadRetryAfter, "duration", "5 s")
 	if l.UploadDir != "" {
 		if err := checkUploadDir(l.UploadDir); err != nil {
 			panic(&RegistrationError{msg: fmt.Sprintf("Options.Limits: Limits.UploadDir is %q, which cannot hold an upload: %v; it is where a file too large for memory waits while a handler runs, so give a directory that exists and the process can write, or leave it empty for os.TempDir()\n\tregistered at %s", l.UploadDir, err, where)})
@@ -206,6 +211,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.UploadMemory <= 0 {
 		l.UploadMemory = 32 << 20
+	}
+	if l.UploadRetryAfter <= 0 {
+		l.UploadRetryAfter = 5 * time.Second
 	}
 	if l.MaxMessage <= 0 {
 		l.MaxMessage = 64 << 10
@@ -1290,6 +1298,7 @@ func (a *App) logSettings() {
 		}
 		log("websocket shutdown close spread, at most", spread, a.webSocketCloseSpread > 0)
 	}
+	hasInFlight := g.UploadRetryAfter > 0
 	for _, u := range a.uploads {
 		if u.plain {
 			log("route "+u.label+": max body bytes", u.maxBody, true)
@@ -1303,6 +1312,7 @@ func (a *App) logSettings() {
 		}
 		log("upload "+u.label+": body timeout", u.timeout, u.timeoutExplicit)
 		if u.maxInFlight > 0 {
+			hasInFlight = true
 			log("upload "+u.label+": in flight", u.maxInFlight, true)
 		} else {
 			log("upload "+u.label+": in flight", "unlimited", false)
@@ -1316,6 +1326,9 @@ func (a *App) logSettings() {
 			}
 			log("upload "+u.label+": worst case", worst, false)
 		}
+	}
+	if hasInFlight {
+		log("upload retry after", l.UploadRetryAfter, g.UploadRetryAfter > 0)
 	}
 	if a.multiparts() {
 		log("upload files in memory, bytes", l.UploadMemory, g.UploadMemory > 0)

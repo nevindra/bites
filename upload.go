@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"strconv"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -171,19 +172,30 @@ func (b *bodyPlan) readUpload(a *App, ex *engine.Exchange, in unsafe.Pointer, er
 		InFlight: cfg.inflight, Limit: int64(cfg.maxInFlight),
 	})
 	if err != nil {
-		var he *h1.Error
-		if errors.As(err, &he) {
-			r := problem(ex, he.Status, he.Reason)
-			if he == engine.ErrUploadBusy {
-				r.Header("Retry-After", "5")
-			}
-		} else {
-			problem(ex, 400, "")
-		}
+		a.answerUploadOpenError(ex, err)
 		return false
 	}
 	*(*Upload)(unsafe.Add(in, b.off)) = Upload{m}
 	return true
+}
+
+// answerUploadOpenError writes the problem+json answer when opening an Upload, BodyReader or
+// multipart Form fails before reading the body. ErrUploadBusy carries code "upload_busy" and
+// Retry-After from Limits.UploadRetryAfter (rounded up to whole seconds, at least 1).
+func (a *App) answerUploadOpenError(ex *engine.Exchange, err error) {
+	var he *h1.Error
+	if errors.As(err, &he) {
+		if he == engine.ErrUploadBusy {
+			secs := max(int64((a.limits.UploadRetryAfter+time.Second-1)/time.Second), 1)
+			a.statusAnswer(ex, ServiceUnavailable("%s", he.Reason).
+				WithCode("upload_busy").
+				WithHeader("Retry-After", strconv.FormatInt(secs, 10)))
+			return
+		}
+		problem(ex, he.Status, he.Reason)
+		return
+	}
+	problem(ex, 400, "")
 }
 
 // uploadRoute is what the start-up log says about an Upload route (ADR 0026).
@@ -322,20 +334,12 @@ func containsType(t, target reflect.Type, seen map[reflect.Type]bool) bool {
 
 // readBodyReader opens the request body to be read by the handler. It reads none of it. It
 // reports false when it has answered (413 or 503).
-func (b *bodyPlan) readBodyReader(ex *engine.Exchange, in unsafe.Pointer, _ *jsoncodec.Errors, cfg *routeConfig) bool {
+func (b *bodyPlan) readBodyReader(a *App, ex *engine.Exchange, in unsafe.Pointer, _ *jsoncodec.Errors, cfg *routeConfig) bool {
 	m, err := ex.OpenBody(engine.UploadOptions{
 		Max: cfg.maxBody, Timeout: cfg.bodyTimeout, InFlight: cfg.inflight, Limit: int64(cfg.maxInFlight),
 	})
 	if err != nil {
-		var he *h1.Error
-		if errors.As(err, &he) {
-			r := problem(ex, he.Status, he.Reason)
-			if he == engine.ErrUploadBusy {
-				r.Header("Retry-After", "5")
-			}
-		} else {
-			problem(ex, 400, "")
-		}
+		a.answerUploadOpenError(ex, err)
 		return false
 	}
 	*(*BodyReader)(unsafe.Add(in, b.off)) = BodyReader{m}

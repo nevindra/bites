@@ -674,8 +674,9 @@ func TestAClientThatSendsFilesAndStopsHoldsNoMoreThanMaxInFlightUploadsOnDisk(t 
 	c3 := srv.Conn("203.0.113.9:6002")
 	defer c3.Close()
 	fmt.Fprint(c3, head(100)+"x")
-	if r := srv.ReadResponse(c3, false); r.Status != 503 {
-		t.Fatalf("a third upload of a route with MaxInFlight 2: %d %s", r.Status, r.Text())
+	if r := srv.ReadResponse(c3, false); r.Status != 503 || r.Get("retry-after") != "5" ||
+		r.Text() != `{"title":"Service Unavailable","status":503,"detail":"too many uploads in progress","code":"upload_busy"}` {
+		t.Fatalf("a third upload of a route with MaxInFlight 2: %d %v %s", r.Status, r.Header, r.Text())
 	}
 	if n := spills(t, dir); n != 2 {
 		t.Fatalf("%d files on disk, want 2", n)

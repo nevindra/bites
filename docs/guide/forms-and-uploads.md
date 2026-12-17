@@ -281,7 +281,7 @@ upload.Post("/users/{id}/avatar", setAvatar(func(string) io.Writer { return io.D
 
 - [`MaxBody`](../reference/input.md#maxbody): a `Content-Length` over it is a 413 before `100 Continue`. A chunked body over it is a 413 when the byte past the limit arrives.
 - [`MaxParts`](../reference/input.md#maxparts): more parts than allowed is a 413. The default is **128**.
-- [`MaxInFlight`](../reference/input.md#maxinflight): a request over the count is a 503 with `Retry-After` and the connection closed, before `100 Continue`, so the client never sends the body. There is no default, and it is counted per route even when given to a group.
+- [`MaxInFlight`](../reference/input.md#maxinflight): a request over the count is a 503 with `code: "upload_busy"`, `Retry-After` (**5 s** by default via `Limits.UploadRetryAfter`), and the connection closed, before `100 Continue`, so the client never sends the body. There is no default, and it is counted per route even when given to a group.
 - [`BodyTimeout`](../reference/input.md#bodytimeout): optional. It defaults to the larger of **30 s** and `MaxBody` at **128 KiB/s**, and covers the whole body, started when the handler first asks for a part. A client that is slow but steady is cut when it passes.
 
 Other limits of the parser:

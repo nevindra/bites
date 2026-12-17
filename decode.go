@@ -596,7 +596,7 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, st *reqS
 	}
 	if b.kind == bodyReader {
 		st = needState(st)
-		return b.readBodyReader(ex, in, &st.errs, cfg), st
+		return b.readBodyReader(a, ex, in, &st.errs, cfg), st
 	}
 	if b.kind == bodyMultipart {
 		// The other sections are decoded first, and a mistake in one is answered before a byte of

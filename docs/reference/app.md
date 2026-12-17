@@ -1198,10 +1198,11 @@ type Limits struct {
 	HeartbeatInterval time.Duration
 	MissedPongs       int
 
-	MaxFieldBytes int
-	MaxFormBytes  int
-	UploadMemory  int64
-	UploadDir     string
+	MaxFieldBytes    int
+	MaxFormBytes     int
+	UploadMemory     int64
+	UploadDir        string
+	UploadRetryAfter time.Duration
 }
 ```
 
@@ -1233,6 +1234,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `MaxFormBytes` | 1 MiB, all the text of one multipart `Form` request | 413 at the field that passed it |
 | `UploadMemory` | 32 MiB of multipart `Form` file bytes in memory, all requests together (one request keeps at most 256 KiB, fixed in code) | the file goes to a temporary file, with no answer |
 | `UploadDir` | `os.TempDir()`, where those files go, unlinked | `New` panics when it does not exist or is not writable |
+| `UploadRetryAfter` | 5 s, sent as `Retry-After` (rounded up to whole seconds, at least 1) on a 503 with `code: "upload_busy"` when `MaxInFlight` is reached | 503 with `code: "upload_busy"`, `Retry-After`, and connection closed |
 
 At most 20 errors are listed in a 400 and a message echoes at most 64 bytes of the client's value; these are fixed ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)). An `Upload` route has no default `MaxBody` ([input](./input.md#upload)), and a multipart `Form` route has one derived from its types ([input](./input.md#a-multipart-form)); the 256 KiB and 32 MiB of `UploadMemory` are judgements, not measurements of a workload, and a spill directory on tmpfs is memory, which the start-up log warns about. The `MaxMessage` option sets the WebSocket limit for a route, and may not exceed `ReassemblyBudget`.
 

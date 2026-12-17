@@ -599,15 +599,7 @@ func (b *bodyPlan) readMultipart(a *App, ex *engine.Exchange, in unsafe.Pointer,
 		Share: &a.uploadMem, ShareMax: a.limits.UploadMemory, MemRequest: uploadRequestMemory, Dir: a.limits.UploadDir,
 	})
 	if err != nil {
-		var he *h1.Error
-		if errors.As(err, &he) {
-			r := problem(ex, he.Status, he.Reason)
-			if he == engine.ErrUploadBusy {
-				r.Header("Retry-After", "5")
-			}
-		} else {
-			problem(ex, 400, "")
-		}
+		a.answerUploadOpenError(ex, err)
 		return false, st
 	}
 	return decodeMultipart(b, a, m, ex, in, st, cfg)

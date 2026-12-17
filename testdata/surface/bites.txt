@@ -137,6 +137,7 @@ field Limits.SendBudget int64
 field Limits.SendQueue int64
 field Limits.UploadDir string
 field Limits.UploadMemory int64
+field Limits.UploadRetryAfter time.Duration
 field Limits.WriteTimeout time.Duration
 field LinkError.Field string
 field LinkError.Reason string

@@ -49,6 +49,7 @@ Give [`Limits`](../reference/app.md#limits) to [`Options.Limits`](../reference/a
 | `MaxFormBytes` | 1 MiB, all the text of a multipart `Form` | a 413 located at the field that passed it |
 | `UploadMemory` | 32 MiB of multipart `Form` file bytes in memory, all requests together | the file goes to a temporary file, and the client is told nothing |
 | `UploadDir` | `os.TempDir()` | (where those temporary files go; `New` panics when it does not exist or is not writable) |
+| `UploadRetryAfter` | 5 s | `Retry-After` (rounded up to whole seconds) on a `MaxInFlight` 503 (`code: "upload_busy"`) |
 
 The values are in `Limits.withDefaults`. The errors listed in one 400 are capped at **20**, not configurable.
 
@@ -138,7 +139,7 @@ Connection: close
   - A urlencoded `Form` with more fields than `MaxFields`, or an upload with more parts than `MaxParts`, is also a 413 with its own detail (`request body has too many fields`, `the upload has more parts than this route allows`).
 - **408, `request body too slow`.** The body did not arrive within the route's `BodyTimeout`; a client that sends a byte a second is caught here. The connection closes.
 - **431, `request head too large` or `too many header fields`.** The head is over `MaxHead`, or has more than `MaxFields` fields. The connection closes.
-- **503 with `Retry-After: 5`.** The upload route already has `MaxInFlight` uploads running, answered after the head and before `100 Continue`, so the client never sends the body. The connection closes.
+- **503 with `code: "upload_busy"` and `Retry-After`.** The upload route already has `MaxInFlight` uploads running, answered after the head and before `100 Continue`, so the client never sends the body. `Retry-After` defaults to **5 s** and is configured with `Limits.UploadRetryAfter`. The connection closes.
 - **503 with `Retry-After: 1`, from a `limit.Concurrency`.** The route's limit on requests running is reached and its backlog is full, or the request waited `MaxWait`, or the server is shutting down. See [Capping the requests a route runs at once](#capping-the-requests-a-route-runs-at-once). The connection stays open.
 - **400.** JSON nested deeper than `MaxDepth`.
 - **Nothing.** A head that does not arrive within `HeadTimeout`, a TLS handshake over `HandshakeTimeout`, an idle connection over `IdleTimeout`, and a write that takes longer than `WriteTimeout` close the connection with no answer, because there is nobody to answer or nothing the client would read. A connection over `MaxConns` is not accepted: the engine stops calling `accept` and the kernel's backlog holds the rest.

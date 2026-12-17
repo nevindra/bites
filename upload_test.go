@@ -565,7 +565,8 @@ func TestAnUploadRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBody(
 	defer c3.Close()
 	fmt.Fprint(c3, upHead("POST", "/up", "Expect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"))
 	r := srv.ReadResponse(c3, false)
-	if r.Status != 503 || r.Get("retry-after") != "5" || r.Get("connection") != "close" || r.Get("content-type") != "application/problem+json" {
+	if r.Status != 503 || r.Get("retry-after") != "5" || r.Get("connection") != "close" || r.Get("content-type") != "application/problem+json" ||
+		r.Text() != `{"title":"Service Unavailable","status":503,"detail":"too many uploads in progress","code":"upload_busy"}` {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
 	close(release)
@@ -581,6 +582,88 @@ func TestAnUploadRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBody(
 	fmt.Fprint(c4, upRequest("/up", body))
 	if r := srv.ReadResponse(c4, false); r.Status != 200 {
 		t.Fatalf("after the uploads finished: %d", r.Status)
+	}
+}
+
+func TestLimitsUploadRetryAfterConfiguresRetryAfterAndCodeAcrossUploadAndMultipartForm(t *testing.T) {
+	for _, tc := range []struct {
+		dur  time.Duration
+		want string
+	}{
+		{12 * time.Second, "12"},
+		{1500 * time.Millisecond, "2"},
+		{250 * time.Millisecond, "1"},
+	} {
+		t.Run(tc.dur.String(), func(t *testing.T) {
+			release := make(chan struct{})
+			enteredUp := make(chan struct{}, 2)
+			enteredBR := make(chan struct{}, 2)
+			enteredMP := make(chan struct{}, 2)
+			dir := t.TempDir()
+			srv := startWith(t, func(a *bites.App) {
+				a.Public().Post("/up", func(_ context.Context, in UpIn) (bites.NoContent, error) {
+					enteredUp <- struct{}{}
+					<-release
+					return bites.NoContent{}, nil
+				}, bites.MaxBody(1<<20), bites.MaxInFlight(1))
+				a.Public().Put("/files/{name}", func(_ context.Context, in putIn) (bites.NoContent, error) {
+					enteredBR <- struct{}{}
+					<-release
+					return bites.NoContent{}, nil
+				}, bites.MaxBody(1<<20), bites.MaxInFlight(1))
+				a.Public().Post("/mp", func(_ context.Context, in mpIn) (bites.NoContent, error) {
+					enteredMP <- struct{}{}
+					<-release
+					return bites.NoContent{}, nil
+				}, bites.MaxBody(8<<20), bites.MaxInFlight(1))
+			}, func(o *bites.Options) {
+				o.Limits = bites.Limits{UploadDir: dir, UploadRetryAfter: tc.dur}
+			})
+
+			body := field("a", "1") + closing()
+			wantBody := `{"title":"Service Unavailable","status":503,"detail":"too many uploads in progress","code":"upload_busy"}`
+
+			// Streaming Upload
+			c1 := srv.Conn("203.0.113.9:5100")
+			defer c1.Close()
+			fmt.Fprint(c1, upRequest("/up", body))
+			<-enteredUp
+			c2 := srv.Conn("203.0.113.9:5101")
+			defer c2.Close()
+			fmt.Fprint(c2, upHead("POST", "/up", "Expect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"))
+			if r := srv.ReadResponse(c2, false); r.Status != 503 || r.Get("retry-after") != tc.want || r.Text() != wantBody {
+				t.Fatalf("Upload 503 = %d retry-after=%q body=%s, want %q", r.Status, r.Get("retry-after"), r.Text(), tc.want)
+			}
+
+			// BodyReader
+			b1 := srv.Conn("203.0.113.9:5102")
+			defer b1.Close()
+			fmt.Fprint(b1, putHead("/files/a", "Content-Length: 1\r\n\r\nx"))
+			<-enteredBR
+			b2 := srv.Conn("203.0.113.9:5103")
+			defer b2.Close()
+			fmt.Fprint(b2, putHead("/files/a", "Expect: 100-continue\r\nContent-Length: 1\r\n\r\n"))
+			if r := srv.ReadResponse(b2, false); r.Status != 503 || r.Get("retry-after") != tc.want || r.Text() != wantBody {
+				t.Fatalf("BodyReader 503 = %d retry-after=%q body=%s, want %q", r.Status, r.Get("retry-after"), r.Text(), tc.want)
+			}
+
+			// Buffered multipart Form
+			m1 := srv.Conn("203.0.113.9:5104")
+			defer m1.Close()
+			fmt.Fprint(m1, mpRequest("/mp", base()))
+			<-enteredMP
+			m2 := srv.Conn("203.0.113.9:5105")
+			defer m2.Close()
+			fmt.Fprint(m2, upHead("POST", "/mp", "Expect: 100-continue\r\nContent-Length: 100\r\n\r\n"))
+			if r := srv.ReadResponse(m2, false); r.Status != 503 || r.Get("retry-after") != tc.want || r.Text() != wantBody {
+				t.Fatalf("Form 503 = %d retry-after=%q body=%s, want %q", r.Status, r.Get("retry-after"), r.Text(), tc.want)
+			}
+
+			close(release)
+			srv.ReadResponse(c1, false)
+			srv.ReadResponse(b1, false)
+			srv.ReadResponse(m1, false)
+		})
 	}
 }
 
@@ -1022,7 +1105,8 @@ func TestABodyReaderRouteBoundedByMaxInFlightAnswers503WithRetryAfterBeforeTheBo
 	defer c2.Close()
 	fmt.Fprint(c2, putHead("/files/a", "Expect: 100-continue\r\nContent-Length: 1\r\n\r\n"))
 	r := srv.ReadResponse(c2, false)
-	if r.Status != 503 || r.Get("retry-after") != "5" || r.Get("connection") != "close" {
+	if r.Status != 503 || r.Get("retry-after") != "5" || r.Get("connection") != "close" ||
+		r.Text() != `{"title":"Service Unavailable","status":503,"detail":"too many uploads in progress","code":"upload_busy"}` {
 		t.Fatalf("%d %v %s", r.Status, r.Header, r.Text())
 	}
 	close(release)
