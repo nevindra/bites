@@ -30,7 +30,7 @@ err = sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 | `Options.Table`, `DefaultTable` | [`sqlite/jobs.Table`](#sqlitejobstable), fixed: `bites_jobs`, `bites_jobs_periodic`, `bites_jobs_queues` | every statement is a `sqlite` declaration that `Pool.Check` prepares, made once by the first `New` |
 | `FOR UPDATE SKIP LOCKED`, an advisory lock for `MaxRunningPerKey` | an `UPDATE ... RETURNING` inside `sqlite.WithTx`, whose `BEGIN IMMEDIATE` holds the write lock | SQLite has no row lock; it has one writer |
 | `Querier` (pgx) | [`sqlite.DB`](./sqlite.md) | the database/sql surface `sqlite` shares |
-| `Job.Fence`, `Job.Complete` take a `pg.Tx` | they take a `sqlite.Tx` | the transaction of a `*sqlite.Pool` |
+| `Job.Fence`, `Job.Complete`, `Job.Fail` take a `pg.Tx` | they take a `sqlite.Tx` | the transaction of a `*sqlite.Pool` |
 | `Fence` keeps a `FOR KEY SHARE` lock on the row | `Fence` is a write, so its transaction holds the database's write lock | the only lock SQLite has |
 | times to the microsecond | times to the millisecond, UTC text | what `sqlite` binds and reads |
 
@@ -117,6 +117,7 @@ type Options struct {
 	Observers     []Observer
 	StopWait      time.Duration
 	Log           *slog.Logger
+	OnFailed      func(ctx context.Context, job Record, err error)
 }
 ```
 
@@ -133,6 +134,7 @@ There is no `Table` (the names are fixed, see [`sqlite/jobs.Table`](#sqlitejobst
 | `Observers` | none | see each attempt |
 | `StopWait` | **20 seconds** | how long the Worker lets running jobs finish once the app stops it, before it cancels them with `ErrStopping`; it and the second after must stay under the app's `ComponentTimeout` (**30 seconds**) |
 | `Log` | the app's logger once the Worker started, else `slog.Default()` | the Queue's own lines |
+| `OnFailed` | none | called after a job transitions to `StateFailed` (final attempt failure, `Fail`, `Job.Fail`, or final-attempt `Rescue`), outside the transaction with the final `Record` and cause; panics are recovered and logged |
 
 With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, so such a test gives a longer `Lease` or runs its jobs with `Work`. SQLite has one writer, so the jobs that run at once write one after another; more workers help jobs that wait on something else.
 
@@ -143,6 +145,14 @@ type Queue struct { /* unexported */ }
 ```
 
 Queue is the job queue of one application on its SQLite file: its kinds, Enqueue, its Worker, `Work`, and what an operator page reads and changes. It is a Component with `Migrations`, `Check` and `Name`: give it to `app.Manage` beside the pool. Make one with `New` or `NewWith`; the zero value is not usable. Safe for concurrent use.
+
+### `sqlite/jobs.Migrations`
+
+```go
+func Migrations() migrate.Set
+```
+
+Migrations is the schema of the `sqlite/jobs` tables as the [`migrate.Set`](./migrate.md#migrateset) named `sqlitejobs`: version 1 creates `bites_jobs`, its indexes, `bites_jobs_periodic` and `bites_jobs_queues`, all `STRICT`. Pass it to `sqlitetest.Migrate` or a migration tool without constructing a `Queue`; [`Queue.Migrations`](#sqlitejobsqueuemigrations) returns the same set for `app.Manage`.
 
 ### `sqlite/jobs.Queue.Migrations`
 
@@ -212,6 +222,14 @@ func (c *Queue) Work(ctx context.Context) (int, error)
 
 Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`sqlite/jobs/jobstest.RunDue`](#sqlitejobsjobstestrundue); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
 
+### `sqlite/jobs.Queue.Rescue`
+
+```go
+func (c *Queue) Rescue(ctx context.Context) (int, error)
+```
+
+Rescue takes back every job whose lease has run out on the Queue's clock: each becomes available again with jittered exponential back-off, or failed when that was its final attempt (invoking `Options.OnFailed` if set), and returns how many jobs were rescued. The Worker and `Queue.Work` call it automatically; call it directly in tests (or through [`sqlite/jobs/jobstest.Rescue`](#sqlitejobsjobstestrescue)) to rescue expired leases without claiming due jobs yet.
+
 ### `sqlite/jobs.Queue.Prune`
 
 ```go
@@ -247,18 +265,18 @@ Get returns one job, or `ErrNotFound`.
 ### `sqlite/jobs.Queue.Retry`
 
 ```go
-func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error
+func (c *Queue) Retry(ctx context.Context, db sqlite.DB, id uuid.UUID) error
 ```
 
-Retry makes a job due now with a fresh set of attempts: a failed or cancelled job runs again, a completed one runs once more, an available one stops waiting. Its last error stays until an attempt replaces it. It wakes this process's Worker. It returns `ErrNotFound`, `ErrRunning`, or `sqlite/jobs: retry <id>: another available or running job of its kind holds its unique key; ...`.
+Retry makes a job due now with a fresh set of attempts through `db` (the pool, or the caller's transaction so the retry commits with the caller's own domain writes, as `Enqueue`, `Pause` and `Resume` do): a failed or cancelled job runs again, a completed one runs once more, an available one stops waiting. Its last error stays until an attempt replaces it. Through the pool it wakes this process's Worker; through a transaction it does not, since the commit is not known yet. It returns `ErrNotFound`, `ErrRunning`, a nil `db` error, or `sqlite/jobs: retry <id>: another available or running job of its kind holds its unique key; ...`.
 
 ### `sqlite/jobs.Queue.Cancel`
 
 ```go
-func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error
+func (c *Queue) Cancel(ctx context.Context, db sqlite.DB, id uuid.UUID) error
 ```
 
-Cancel makes a job cancelled so it never runs again: an available one at once; a running one is told through its `ctx`, cause `ErrLost`, at once in this process and at the next heartbeat in another process on the file. What its handler returns afterwards is not recorded. Cancel is a write, so it waits for a handler's transaction that holds `Job.Fence` or `Job.Complete`: a fenced write never commits after Cancel returned, and when that transaction completed the job Cancel returns `ErrFinished`. A transaction open past the pool's busy timeout makes Cancel return `sqlite.ErrContention`, a 503. It returns `ErrNotFound`, and `ErrFinished` for a job that has completed, failed or been cancelled.
+Cancel makes a job cancelled through `db` (the pool, or the caller's transaction) so it never runs again: an available one at once; a running one is told through its `ctx`, cause `ErrLost`, at once when Cancel runs on the pool for a job in this process, and at its next `Fence`, `Complete`, `Fail` or heartbeat otherwise (through a transaction Cancel does not cancel the in-memory worker before commit, so a rollback leaves a running job untouched). What its handler returns afterwards is not recorded. Cancel is a write, so it waits for a handler's transaction that holds `Job.Fence`, `Job.Complete` or `Job.Fail`: a fenced write never commits after Cancel returned, and when that transaction completed or failed the job Cancel returns `ErrFinished`. Through the pool it retries on `sqlite.ErrContention` until `ctx` ends. It returns `ErrNotFound`, a nil `db` error, and `ErrFinished` for a job that has completed, failed or been cancelled.
 
 ### `sqlite/jobs.Queue.Pause`
 
@@ -474,6 +492,14 @@ func (j Job[T]) Complete(ctx context.Context, tx sqlite.Tx) error
 ```
 
 Complete marks the job completed in `tx`, the handler's own transaction, so its effect and its completion commit together: a crash after the commit does not run it again, and a rollback leaves it running. It is a `Fence` too, and returns an error wrapping `ErrLost` when the job is no longer this attempt's. Call it last, just before `tx.Commit()`. The completed job's `LeaseUntil` is zero. After a commit the handler returns nil; an error it returns then is logged at Warn and not recorded, and a [`Snooze`](#sqlitejobssnooze) returned then does not run the job again. Begin `tx` as for [`Job.Fence`](#sqlitejobsjobfence).
+
+### `sqlite/jobs.Job.Fail`
+
+```go
+func (j Job[T]) Fail(ctx context.Context, tx sqlite.Tx, cause error) error
+```
+
+Fail marks the job permanently failed in `tx`, the handler's own transaction, so its domain writes and its terminal failure commit or roll back together under lease fencing. It keeps the claim until the handler returns so the Worker clears `claim`, never overwrites `StateFailed` with `StateCompleted` if the handler returns nil (for example from `sqlite.WithTx`), and invokes `Options.OnFailed` with the recorded cause. It returns an error wrapping `ErrLost` when the job is no longer this attempt's, and refuses a `Job` a test made, a nil `tx` and a nil `cause`. Begin `tx` as for [`Job.Fence`](#sqlitejobsjobfence).
 
 ### `sqlite/jobs.EnqueueOptions`
 
@@ -831,6 +857,62 @@ func RunDue(t testing.TB, c *jobs.Queue) int
 ```
 
 RunDue runs every job of `c` that is due on its clock, on the test's goroutine, as [`Queue.Work`](#sqlitejobsqueuework) does, and returns how many attempts ran. Unlike `Work` it fails the test when an attempt it ran ended in an error (a handler's error, a panic, a timeout), naming the kind, the job id, the attempt and the error. A job that failed in an earlier call and succeeds in this one does not fail it. A test that expects a failure calls `Work` and reads the job with [`Queue.Get`](#sqlitejobsqueueget). Give the Queue a `bitetest.Clock` and `Advance` it to reach a delay or a back-off.
+
+### `sqlite/jobs/jobstest.Rescue`
+
+```go
+func Rescue(t testing.TB, c *jobs.Queue) int
+```
+
+Rescue takes back every job of `c` whose lease has run out on `c`'s clock, without claiming or running any due jobs, and returns how many were rescued. Use it with `bitetest.Clock` and [`Pause`](#sqlitejobsjobstestpause) to test lost-lease fencing and terminal rescue transitions directly against SQLite. It fails the test if the database query fails.
+
+### `sqlite/jobs/jobstest.Pause`
+
+```go
+type Pause struct { /* unexported */ }
+```
+
+Pause is a [`jobs.Observer`](#sqlitejobsobserver) that holds one matching attempt right after SQLite claims the job and before the handler runs, so a test can advance the clock, rescue the lease and run a second attempt without modifying the production handler. Make one with [`NewPause`](#sqlitejobsjobstestnewpause) and pass it in `jobs.Options.Observers`. It fires at most once.
+
+### `sqlite/jobs/jobstest.NewPause`
+
+```go
+func NewPause(kind string, attempt int) *Pause
+```
+
+NewPause returns a [`Pause`](#sqlitejobsjobstestpause) observer that holds the first attempt matching `kind` (empty matches any kind) and `attempt` (0 matches any attempt, positive matches that exact attempt number). It panics, naming the call line, when `attempt` is negative.
+
+### `sqlite/jobs/jobstest.Pause.Start`
+
+```go
+func (p *Pause) Start(ctx context.Context, job jobs.Record) context.Context
+```
+
+Start implements [`jobs.Observer`](#sqlitejobsobserver): if `job` matches `kind` and `attempt` and `Pause` has not fired yet, it delivers `job` to [`Wait`](#sqlitejobsjobstestpausewait) and blocks until [`Release`](#sqlitejobsjobstestpauserelease) is called or `ctx` is cancelled.
+
+### `sqlite/jobs/jobstest.Pause.End`
+
+```go
+func (p *Pause) End(context.Context, jobs.Record, jobs.Outcome)
+```
+
+End implements [`jobs.Observer`](#sqlitejobsobserver) and does nothing.
+
+### `sqlite/jobs/jobstest.Pause.Wait`
+
+```go
+func (p *Pause) Wait(t testing.TB) jobs.Record
+```
+
+Wait blocks until the matching attempt is claimed and paused, returning its claimed `jobs.Record`. It fails the test if `t.Context()` ends before the attempt arrives.
+
+### `sqlite/jobs/jobstest.Pause.Release`
+
+```go
+func (p *Pause) Release()
+```
+
+Release resumes the paused attempt. Calling Release more than once or before Wait is harmless, so it is safe to register with `t.Cleanup(pause.Release)`.
 
 ### `sqlite/jobs.NewWith`
 

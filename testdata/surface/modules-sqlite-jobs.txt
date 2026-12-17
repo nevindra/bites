@@ -56,6 +56,7 @@ field Options.KeepFailed time.Duration
 field Options.Lease time.Duration
 field Options.Log *slog.Logger
 field Options.Observers []Observer
+field Options.OnFailed func(ctx context.Context, job Record, err error)
 field Options.PollEvery time.Duration
 field Options.Queues map[string]int
 field Options.StopWait time.Duration
@@ -91,10 +92,12 @@ field Record.UniqueKey string
 field ScheduleOptions.Name string
 func DefaultBackoff(attempt int) time.Duration
 func Fail(err error) error
+func Migrations() migrate.Set
 func New(db sqlite.DB) *Queue
 func NewWith(db sqlite.DB, o Options) *Queue
 func Snooze(d time.Duration) error
 method Job.Complete func(ctx context.Context, tx sqlite.Tx) error
+method Job.Fail func(ctx context.Context, tx sqlite.Tx, cause error) error
 method Job.Fence func(ctx context.Context, tx sqlite.Tx) error
 method Kind.Cron func(spec string, args T, opts ...ScheduleOptions)
 method Kind.Enqueue func(ctx context.Context, db sqlite.DB, args T, opts ...EnqueueOptions) (Enqueued, error)
@@ -103,7 +106,7 @@ method Kind.Name func() string
 method NamedQueue.String func() string
 method Observer.End func(ctx context.Context, job Record, out Outcome)
 method Observer.Start func(ctx context.Context, job Record) context.Context
-method Queue.Cancel func(ctx context.Context, id uuid.UUID) error
+method Queue.Cancel func(ctx context.Context, db sqlite.DB, id uuid.UUID) error
 method Queue.Check func(ctx context.Context) error
 method Queue.ComponentName func() string
 method Queue.Counts func(ctx context.Context) ([]Count, error)
@@ -117,8 +120,9 @@ method Queue.Pause func(ctx context.Context, db sqlite.DB, queue, reason string)
 method Queue.PauseOf func(ctx context.Context, db sqlite.DB, queue string) (p Paused, paused bool, err error)
 method Queue.Pauses func(ctx context.Context, db sqlite.DB) ([]Paused, error)
 method Queue.Prune func(ctx context.Context) (int, error)
+method Queue.Rescue func(ctx context.Context) (int, error)
 method Queue.Resume func(ctx context.Context, db sqlite.DB, queue string) error
-method Queue.Retry func(ctx context.Context, id uuid.UUID) error
+method Queue.Retry func(ctx context.Context, db sqlite.DB, id uuid.UUID) error
 method Queue.Work func(ctx context.Context) (int, error)
 method Queue.Worker func() *Worker
 method Worker.Check func(ctx context.Context) error

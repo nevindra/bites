@@ -386,14 +386,14 @@ func TestAnOutcomeDoesNotSayAJobWasSnoozedOrPutBackWhenThatWasNotRecorded(t *tes
 		state jobs.State
 		lost  bool
 	}{
-		{"a job cancelled while it ran and then snoozed", func(_ *world, c *jobs.Queue, job jobs.Job[mail], _ context.CancelFunc) error {
-			if err := c.Cancel(context.Background(), job.ID); err != nil {
+		{"a job cancelled while it ran and then snoozed", func(w *world, c *jobs.Queue, job jobs.Job[mail], _ context.CancelFunc) error {
+			if err := c.Cancel(context.Background(), w.pool, job.ID); err != nil {
 				return err
 			}
 			return jobs.Snooze(time.Minute)
 		}, jobs.StateCancelled, true},
-		{"a job cancelled while it ran at shutdown", func(_ *world, c *jobs.Queue, job jobs.Job[mail], stop context.CancelFunc) error {
-			if err := c.Cancel(context.Background(), job.ID); err != nil {
+		{"a job cancelled while it ran at shutdown", func(w *world, c *jobs.Queue, job jobs.Job[mail], stop context.CancelFunc) error {
+			if err := c.Cancel(context.Background(), w.pool, job.ID); err != nil {
 				return err
 			}
 			stop()

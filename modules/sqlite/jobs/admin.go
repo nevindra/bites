@@ -210,24 +210,44 @@ func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error) {
 	return r.record(), nil
 }
 
-// Retry makes the job id names due now with a fresh set of attempts: a failed or cancelled job runs
-// again, a completed one runs once more, and an available one stops waiting for its time. Its last
-// error is kept until an attempt replaces it. It wakes this process's Worker. It returns
-// ErrNotFound, ErrRunning for a running job, and an error naming the key when the job has a unique
-// key that another available or running job of its kind now holds.
-func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error {
-	_, err := c.st.qRetryJob.One(ctx, c.db, id, c.now())
+// Retry makes the job id names due now with a fresh set of attempts through db (the pool, or the
+// caller's transaction so the retry commits with the caller's own domain writes, as Enqueue, Pause
+// and Resume do): a failed or cancelled job runs again, a completed one runs once more, and an
+// available one stops waiting for its time. Its last error is kept until an attempt replaces it.
+// Through the pool it wakes this process's Worker; through a transaction it does not, since the
+// commit is not known yet. It returns ErrNotFound, ErrRunning for a running job, a nil db error,
+// and an error naming the key when the job has a unique key that another available or running job
+// of its kind now holds.
+func (c *Queue) Retry(ctx context.Context, db sqlite.DB, id uuid.UUID) error {
+	if db == nil || nilPointer(db) {
+		return fmt.Errorf("sqlite/jobs: retry %s: db is nil: give the transaction the retry belongs to, or the pool", id)
+	}
+	committed := c.committed(db)
+	var notFound bool
+	err := busyWhen(ctx, committed, func() error {
+		notFound = false
+		return sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			_, err := c.st.qRetryJob.One(ctx, tx, id, c.now())
+			if errors.Is(err, sqlite.ErrNotFound) {
+				notFound = true
+				return nil
+			}
+			return err
+		})
+	})
 	var ce *sqlite.ConstraintError
 	switch {
-	case err == nil:
-		c.poke()
+	case err == nil && !notFound:
+		if committed {
+			c.poke()
+		}
 		return nil
 	case errors.As(err, &ce) && ce.Kind == sqlite.KindUnique:
 		return fmt.Errorf("sqlite/jobs: retry %s: another available or running job of its kind holds its unique key; cancel that one first, or let it finish", id)
-	case !errors.Is(err, sqlite.ErrNotFound):
+	case err != nil:
 		return fmt.Errorf("sqlite/jobs: retry %s: %w", id, err)
 	}
-	st, err := c.stateOf(ctx, id)
+	st, err := c.stateOf(ctx, db, id)
 	if err != nil {
 		return err
 	}
@@ -237,38 +257,56 @@ func (c *Queue) Retry(ctx context.Context, id uuid.UUID) error {
 	return fmt.Errorf("sqlite/jobs: retry %s: the job is %s and was not changed; try again", id, st)
 }
 
-// Cancel makes the job id names cancelled, so it never runs again: an available job at once; a
-// running one is told through its ctx (cause ErrLost) at once when this process runs it, and at
-// its next heartbeat when another process on the file does, and what its handler returns
-// afterwards is not recorded. Cancel is a write, so it waits for a handler's transaction that holds
-// Job.Fence or Job.Complete (it holds SQLite's write lock): a fenced write never commits after
-// Cancel has returned, and Cancel returns ErrFinished when that transaction completed the job. A
-// transaction open past the pool's busy timeout makes Cancel return sqlite.ErrContention, a 503. It
-// returns ErrNotFound, and ErrFinished for a job that has already completed, failed or been
-// cancelled.
-func (c *Queue) Cancel(ctx context.Context, id uuid.UUID) error {
-	_, err := c.st.qCancel.One(ctx, c.db, id, c.now())
-	if err == nil {
-		c.mu.Lock()
-		r := c.run
-		c.mu.Unlock()
-		if r != nil {
-			r.lose(id)
+// Cancel makes the job id names cancelled through db (the pool, or the caller's transaction so the
+// cancellation commits with the caller's own domain writes, as Enqueue, Pause and Resume do), so it
+// never runs again: an available job at once; a running one is told through its ctx (cause ErrLost)
+// at once when Cancel runs on the pool for a job in this process, and at its next Fence, Complete,
+// Fail or heartbeat otherwise (through a transaction Cancel does not cancel the in-memory worker
+// before commit, so a rollback leaves a running job untouched). Cancel is a write, so it waits for
+// a handler's transaction that holds Job.Fence, Job.Complete or Job.Fail (it holds SQLite's write
+// lock): a fenced write never commits after Cancel has returned, and Cancel returns ErrFinished
+// when that transaction completed or failed the job. It returns ErrNotFound, a nil db error, and
+// ErrFinished for a job that has already completed, failed or been cancelled.
+func (c *Queue) Cancel(ctx context.Context, db sqlite.DB, id uuid.UUID) error {
+	if db == nil || nilPointer(db) {
+		return fmt.Errorf("sqlite/jobs: cancel %s: db is nil: give the transaction the cancel belongs to, or the pool", id)
+	}
+	committed := c.committed(db)
+	var notFound bool
+	err := busyWhen(ctx, committed, func() error {
+		notFound = false
+		return sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			_, err := c.st.qCancel.One(ctx, tx, id, c.now())
+			if errors.Is(err, sqlite.ErrNotFound) {
+				notFound = true
+				return nil
+			}
+			return err
+		})
+	})
+	if err == nil && !notFound {
+		if committed {
+			c.mu.Lock()
+			r := c.run
+			c.mu.Unlock()
+			if r != nil {
+				r.lose(id)
+			}
 		}
 		return nil
 	}
-	if !errors.Is(err, sqlite.ErrNotFound) {
+	if err != nil {
 		return fmt.Errorf("sqlite/jobs: cancel %s: %w", id, err)
 	}
-	if _, err := c.stateOf(ctx, id); err != nil {
+	if _, err := c.stateOf(ctx, db, id); err != nil {
 		return err
 	}
 	return ErrFinished
 }
 
-// stateOf is the state of the job id names, or ErrNotFound.
-func (c *Queue) stateOf(ctx context.Context, id uuid.UUID) (State, error) {
-	st, err := c.st.qState.One(ctx, c.db, id)
+// stateOf is the state of the job id names, read through db, or ErrNotFound.
+func (c *Queue) stateOf(ctx context.Context, db sqlite.DB, id uuid.UUID) (State, error) {
+	st, err := c.st.qState.One(ctx, db, id)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return "", ErrNotFound
 	}
@@ -323,13 +361,16 @@ func (c *Queue) Pause(ctx context.Context, db sqlite.DB, queue, reason string) (
 		return false, fmt.Errorf("sqlite/jobs: Pause(%q): db is nil: give the transaction the pause belongs to, or the pool", queue)
 	}
 	var old Paused
-	err = sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
-		var err error
-		if old, wasPaused, err = c.pauseOf(ctx, tx, queue); err != nil {
+	committed := c.committed(db)
+	err = busyWhen(ctx, committed, func() error {
+		return sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			var err error
+			if old, wasPaused, err = c.pauseOf(ctx, tx, queue); err != nil {
+				return err
+			}
+			_, err = c.st.qPause.Exec(ctx, tx, queue, c.now(), clean(reason))
 			return err
-		}
-		_, err = c.st.qPause.Exec(ctx, tx, queue, c.now(), clean(reason))
-		return err
+		})
 	})
 	if err != nil {
 		return false, fmt.Errorf("sqlite/jobs: Pause(%q): %w", queue, schemaBehind(err))
@@ -399,11 +440,17 @@ func (c *Queue) Resume(ctx context.Context, db sqlite.DB, queue string) error {
 	if db == nil || nilPointer(db) {
 		return fmt.Errorf("sqlite/jobs: Resume(%q): db is nil: give the transaction the resume belongs to, or the pool", queue)
 	}
-	n, err := c.st.qResume.Exec(ctx, db, queue)
+	committed := c.committed(db)
+	var n int64
+	err := busyWhen(ctx, committed, func() error {
+		var err error
+		n, err = c.st.qResume.Exec(ctx, db, queue)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("sqlite/jobs: Resume(%q): %w", queue, err)
 	}
-	if n == 0 || !c.committed(db) {
+	if n == 0 || !committed {
 		return nil
 	}
 	c.log().Info("sqlite/jobs: the queue is resumed", "queue", queue)

@@ -247,20 +247,24 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	won := false
 	var e Enqueued
 	var key string
-	err := sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
-		_, err := c.st.qPeriod.One(ctx, tx, s.name, period)
-		if errors.Is(err, sqlite.ErrNotFound) {
+	err := busy(ctx, func() error {
+		won = false
+		e = Enqueued{}
+		return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			_, err := c.st.qPeriod.One(ctx, tx, s.name, period)
+			if errors.Is(err, sqlite.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return schemaBehind(err)
+			}
+			key = periodKey(s.name, period)
+			if e, _, err = c.enqueue(ctx, tx, s.k, s.args, EnqueueOptions{RunAt: period, UniqueKey: key}); err != nil {
+				return err
+			}
+			won = !e.Duplicate
 			return nil
-		}
-		if err != nil {
-			return schemaBehind(err)
-		}
-		key = periodKey(s.name, period)
-		if e, _, err = c.enqueue(ctx, tx, s.k, s.args, EnqueueOptions{RunAt: period, UniqueKey: key}); err != nil {
-			return err
-		}
-		won = !e.Duplicate
-		return nil
+		})
 	})
 	if err != nil {
 		return false, fmt.Errorf("sqlite/jobs: schedule %s: %w", s.name, err)

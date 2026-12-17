@@ -80,6 +80,13 @@ func (w *Worker) Run(ctx context.Context) error {
 	return err
 }
 
+const maxFailWorkers = 8
+
+type failedEvent struct {
+	rec Record
+	err error
+}
+
 // runner is a started Worker.
 type runner struct {
 	c      *Queue
@@ -98,6 +105,11 @@ type runner struct {
 	loops      sync.WaitGroup // the claim loop and the housekeeping loop
 	hbStop     chan struct{}
 	hbDone     chan struct{}
+
+	failMu      sync.Mutex
+	failQueue   []failedEvent
+	failWorkers int
+	failWG      sync.WaitGroup
 
 	mu      sync.Mutex
 	held    map[uuid.UUID]*held
@@ -256,6 +268,41 @@ func (r *runner) startCron(ctx context.Context, s *schedule) {
 			t = arm(due.Sub(now))
 		}
 	}()
+}
+
+// dispatchFailed queues a terminal failure callback off houseLoop with bounded worker concurrency.
+func (r *runner) dispatchFailed(rec Record, err error) {
+	if r.c.opt.OnFailed == nil {
+		return
+	}
+	r.failMu.Lock()
+	r.failQueue = append(r.failQueue, failedEvent{rec: rec, err: err})
+	if r.failWorkers < maxFailWorkers {
+		r.failWorkers++
+		r.failWG.Add(1)
+		go r.failWorker()
+	}
+	r.failMu.Unlock()
+}
+
+func (r *runner) failWorker() {
+	defer r.failWG.Done()
+	for {
+		r.failMu.Lock()
+		if len(r.failQueue) == 0 {
+			r.failWorkers--
+			r.failMu.Unlock()
+			return
+		}
+		ev := r.failQueue[0]
+		r.failQueue[0] = failedEvent{}
+		r.failQueue = r.failQueue[1:]
+		if len(r.failQueue) == 0 {
+			r.failQueue = nil
+		}
+		r.failMu.Unlock()
+		r.c.notifyFailed(r.vals, ev.rec, ev.err)
+	}
 }
 
 func (r *runner) stop(wait time.Duration) error {
@@ -533,7 +580,7 @@ func (r *runner) houseLoop() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.life, writeWait)
-		if _, err := r.c.rescue(ctx); err != nil && r.life.Err() == nil {
+		if _, err := r.c.rescue(ctx, r.dispatchFailed); err != nil && r.life.Err() == nil {
 			r.c.log().Warn("sqlite/jobs: taking back the jobs whose lease ran out failed; trying again at the next poll", "err", err)
 		}
 		if !r.isLeaving() && r.life.Err() == nil {
@@ -587,12 +634,14 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		return nil, token, err
 	}
 	var rows []jobRow
-	err = sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
-		var err error
-		// Read under the write lock: the lease counts from here, not from before the wait for it.
-		at := c.now()
-		rows, err = c.st.qClaim.All(ctx, tx, at, at.Add(c.opt.Lease), token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
-		return err
+	err = busy(ctx, func() error {
+		return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			var err error
+			// Read under the write lock: the lease counts from here, not from before the wait for it.
+			at := c.now()
+			rows, err = c.st.qClaim.All(ctx, tx, at, at.Add(c.opt.Lease), token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
+			return err
+		})
 	})
 	if err != nil {
 		return nil, token, err
@@ -680,6 +729,25 @@ func (c *Queue) observeEnd(ob Observer, ctx context.Context, rec Record, o Outco
 	ob.End(ctx, rec, o)
 }
 
+// notifyFailed invokes Options.OnFailed with a fresh bounded context carrying the job's trace,
+// recovering any panic so domain reconciliation cannot crash the worker or interrupt rescue.
+func (c *Queue) notifyFailed(parent context.Context, rec Record, err error) {
+	if c.opt.OnFailed == nil {
+		return
+	}
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(parent), writeWait)
+	defer cancel()
+	if rec.Trace.ID != (observe.TraceID{}) {
+		fctx = observe.ContextWithTrace(fctx, observe.Trace{ID: rec.Trace.ID, Span: rec.Trace.Parent, Flags: rec.Trace.Flags}.Child())
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			c.log().Error("sqlite/jobs: panic in Options.OnFailed", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt, "panic", v, "stack", string(debug.Stack()))
+		}
+	}()
+	c.opt.OnFailed(fctx, rec, err)
+}
+
 // record writes what an attempt came to, guarded by its claim, so a worker that lost the job
 // writes nothing. A write that waited for the lock past the busy timeout is tried again for up to
 // writeWait, since a job whose outcome is not written runs again once its lease has run out.
@@ -699,6 +767,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	// is read once the write lock is held, not before the wait for it. What calls the handler's
 	// code (the error's text, the Backoff) is computed here, outside the lock.
 	var write func(tx sqlite.Tx, ended time.Time) (int64, error)
+	var writtenAt time.Time
 	switch {
 	case err == nil:
 		out.State = StateCompleted
@@ -721,6 +790,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		out.State = StateFailed
 		msg := clean(err.Error())
 		write = func(tx sqlite.Tx, ended time.Time) (int64, error) {
+			writtenAt = ended
 			return c.st.qFail.Exec(ctx, tx, rec.ID, claim, ended, msg)
 		}
 	default:
@@ -744,6 +814,8 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		out.Snoozed, out.Released, out.Next = false, false, time.Time{}
 	}
 	log := c.log().With("id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt)
+	terminalFailed := false
+	var terminalErr error
 	switch {
 	case werr != nil:
 		if snz != nil {
@@ -756,6 +828,9 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		out.State = "" // stays empty when the row cannot be read
 		if serr == nil {
 			out.State = State(so.State)
+			if ft, ok := so.FinishedAt.Get(); ok {
+				rec.FinishedAt = ft
+			}
 		}
 		// Job.Complete keeps the claim on the row it completes, so a completed row that still
 		// carries this attempt's claim was completed by this handler's transaction, committed.
@@ -778,6 +853,38 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 			log.Warn("sqlite/jobs: the handler completed the job in its transaction and then returned an error, which is not recorded", "handler_err", err)
 			break
 		}
+		// Job.Fail keeps the claim on the row it fails, so a failed row that still carries this
+		// attempt's claim was failed by this handler's transaction, committed. Clear the claim so
+		// the finished row carries none.
+		if serr == nil && so.Ours && out.State == StateFailed {
+			_ = busy(ctx, func() error {
+				return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+					_, err := c.st.qClearClaim.Exec(ctx, tx, rec.ID, claim)
+					return err
+				})
+			})
+			if snz != nil {
+				out.Err = fmt.Errorf("sqlite/jobs: the handler failed the job with Job.Fail and then returned jobs.Snooze(%v): a failed job does not run again; return nil after Job.Fail, or call it only in the run that ends the job", snz.d)
+				log.Warn("sqlite/jobs: the handler failed the job in its transaction and then returned a snooze, which is not recorded: a failed job does not run again", "err", out.Err)
+			} else {
+				if out.Err == nil && so.LastError != "" {
+					out.Err = errors.New(so.LastError)
+				}
+				log.Error("sqlite/jobs: job failed for good", "max_attempts", rec.MaxAttempts, "err", out.Err)
+			}
+			rec.State = StateFailed
+			rec.LastError = so.LastError
+			rec.LeaseUntil = time.Time{}
+			if rec.FinishedAt.IsZero() {
+				rec.FinishedAt = c.now()
+			}
+			terminalErr = out.Err
+			if so.LastError != "" {
+				terminalErr = errors.New(so.LastError)
+			}
+			terminalFailed = true
+			break
+		}
 		out.Lost = true
 		log.Warn("sqlite/jobs: the job was no longer this worker's when its attempt ended, so nothing was recorded", "state", out.State, "handler_err", err)
 	case out.Released:
@@ -788,10 +895,31 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		log.Debug("sqlite/jobs: job snoozed", "next", out.Next)
 	case out.State == StateFailed:
 		log.Error("sqlite/jobs: job failed for good", "max_attempts", rec.MaxAttempts, "err", err)
+		rec.State = StateFailed
+		rec.LastError = clean(err.Error())
+		rec.LeaseUntil = time.Time{}
+		if !writtenAt.IsZero() {
+			rec.FinishedAt = writtenAt
+		} else if rec.FinishedAt.IsZero() {
+			rec.FinishedAt = c.now()
+		}
+		terminalFailed, terminalErr = true, out.Err
 	default:
 		log.Warn("sqlite/jobs: job failed; it is tried again later", "max_attempts", rec.MaxAttempts, "next", out.Next, "err", err)
 	}
+	if terminalFailed {
+		c.notifyFailed(stopping, rec, terminalErr)
+	}
 	return out
+}
+
+// Rescue takes back every job whose lease has run out on the Queue's clock: each becomes available
+// again with back-off, or failed when that was its final attempt (invoking Options.OnFailed if set),
+// and returns how many jobs were rescued. The Worker and Queue.Work call it automatically; call it
+// directly in tests (or via jobstest.Rescue) to rescue expired leases without claiming and running
+// due jobs yet.
+func (c *Queue) Rescue(ctx context.Context) (int, error) {
+	return c.rescue(ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) })
 }
 
 // schemaBehindRescue is the error of rescue's first read, nil when there is none.
@@ -804,22 +932,39 @@ func schemaBehindRescue(err error) error {
 
 // rescue takes back the jobs whose lease ran out: each is available again, or failed when that was
 // its last attempt, and is logged.
-func (c *Queue) rescue(ctx context.Context) (int, error) {
+func (c *Queue) rescue(ctx context.Context, onFailed func(Record, error)) (int, error) {
 	total := 0
 	for {
 		expired, err := c.st.qExpired.One(ctx, c.db, c.now())
 		if err != nil || expired == 0 {
 			return total, schemaBehindRescue(err)
 		}
-		got, err := c.st.qRescue.All(ctx, c.db, c.now())
+		var rows []jobRow
+		err = busy(ctx, func() error {
+			return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+				var err error
+				rows, err = c.st.qRescue.All(ctx, tx, c.now())
+				return err
+			})
+		})
 		if err != nil {
 			return total, fmt.Errorf("sqlite/jobs: rescue: %w", schemaBehind(err))
 		}
-		for _, r := range got {
-			c.log().Warn("sqlite/jobs: a job's lease ran out: the process that ran it stopped without finishing it", "id", r.ID.String(), "kind", r.Kind, "queue", r.Queue, "attempt", r.Attempt, "now", r.State)
+		rescued := make([]Record, len(rows))
+		for i, row := range rows {
+			rec := row.record()
+			rescued[i] = rec
+			c.log().Warn("sqlite/jobs: a job's lease ran out: the process that ran it stopped without finishing it", "id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt, "now", string(rec.State))
 		}
-		total += len(got)
-		if len(got) < pruneBatch {
+		if onFailed != nil {
+			for _, rec := range rescued {
+				if rec.State == StateFailed {
+					onFailed(rec, errors.New(rec.LastError))
+				}
+			}
+		}
+		total += len(rescued)
+		if len(rescued) < pruneBatch {
 			return total, nil
 		}
 	}
@@ -830,14 +975,20 @@ func (c *Queue) rescue(ctx context.Context) (int, error) {
 // how many. The Worker runs it once a minute; call it directly to prune at a moment of the
 // application's choosing.
 func (c *Queue) Prune(ctx context.Context) (int, error) {
-	now := c.now()
 	total := 0
 	for _, p := range []struct {
 		state State
 		keep  time.Duration
 	}{{StateCompleted, c.opt.KeepCompleted}, {StateFailed, c.opt.KeepFailed}, {StateCancelled, c.opt.KeepFailed}} {
 		for {
-			n, err := c.st.qPrune.Exec(ctx, c.db, string(p.state), now.Add(-p.keep))
+			var n int64
+			err := busy(ctx, func() error {
+				return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+					var err error
+					n, err = c.st.qPrune.Exec(ctx, tx, string(p.state), c.now().Add(-p.keep))
+					return err
+				})
+			})
 			if err != nil {
 				return total, fmt.Errorf("sqlite/jobs: prune %s jobs: %w (%d deleted before it failed)", p.state, err, total)
 			}
@@ -866,7 +1017,7 @@ func (c *Queue) Prune(ctx context.Context) (int, error) {
 // cancels the running job, which is put back without counting the attempt, and Work returns the
 // count so far with ctx's error.
 func (c *Queue) Work(ctx context.Context) (int, error) {
-	if _, err := c.rescue(ctx); err != nil {
+	if _, err := c.rescue(ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) }); err != nil {
 		return 0, err
 	}
 	if err := c.enqueuePeriodic(ctx); err != nil {

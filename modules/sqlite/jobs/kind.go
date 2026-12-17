@@ -117,6 +117,42 @@ func (j Job[T]) Complete(ctx context.Context, tx sqlite.Tx) error {
 	return nil
 }
 
+// Fail marks the job failed for good in tx, the handler's own transaction, with cause as its last
+// error, so the domain row's failure state and the job's terminal failure commit together or not
+// at all: a concurrent Retry never sees a window where the domain row is failed while the job is
+// still running, and a rollback leaves the job running as if Fail had not been called. It is a
+// Fence too: an error wrapping ErrLost means the job is no longer this attempt's, and tx must be
+// rolled back.
+//
+// Call it last, just before the commit (the return of sqlite.WithTx's function), for the same
+// reason as Complete: tx holds the database's one write lock until it ends. After a commit the
+// handler returns nil (the return value of sqlite.WithTx) or jobs.Fail(cause); the job stays failed
+// either way, and a Snooze returned then does not run it again. A nil cause is refused with an
+// error naming Job.Complete.
+//
+// tx is a sqlite.Tx, so a pool given by mistake does not compile:
+//
+//	return sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+//		// mark the domain row failed on tx
+//		return job.Fail(ctx, tx, cause)
+//	})
+func (j Job[T]) Fail(ctx context.Context, tx sqlite.Tx, cause error) error {
+	if err := j.own.check("Fail", tx); err != nil {
+		return err
+	}
+	if cause == nil {
+		return fmt.Errorf("sqlite/jobs: Job.Fail: job %s: err is nil: give the error that says why the job failed, or call Job.Complete when it succeeded", j.ID)
+	}
+	n, err := j.own.c.st.qFailIn.Exec(ctx, tx, j.ID, j.own.claim, j.own.c.now(), clean(cause.Error()))
+	if err != nil {
+		return fmt.Errorf("sqlite/jobs: Job.Fail: job %s: %w", j.ID, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("sqlite/jobs: Job.Fail: job %s: %w", j.ID, ErrLost)
+	}
+	return nil
+}
+
 // check refuses a Job that was not given to a handler by sqlite/jobs, and a nil tx.
 func (o *owned) check(method string, tx sqlite.Tx) error {
 	if o == nil {

@@ -350,7 +350,7 @@ func (r *rig) runStep(action string, n int) {
 // it returns at once.
 func (r *rig) cancel() {
 	done := make(chan error, 1)
-	go func() { done <- r.c.Cancel(context.Background(), r.id) }()
+	go func() { done <- r.c.Cancel(context.Background(), r.pool, r.id) }()
 	select {
 	case err := <-done:
 		switch {

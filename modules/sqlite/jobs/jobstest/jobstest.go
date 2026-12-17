@@ -16,9 +16,14 @@
 package jobstest
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"uuid"
 
@@ -94,6 +99,108 @@ func RunDue(t testing.TB, c *jobs.Queue) int {
 		t.Fatalf("sqlite/jobs/jobstest: %d job(s) ended an attempt in an error:\n%s\nfix the handler, or call Queue.Work and read the job with Queue.Get when the test expects a failure", len(bad), strings.Join(bad, "\n"))
 	}
 	return n
+}
+
+// Rescue takes back every job of c whose lease has run out on c's clock, without claiming or
+// running any due jobs, and returns how many were rescued. Use it with bitetest.Clock and Pause to
+// test lost-lease fencing and terminal rescue transitions directly against SQLite. It fails the
+// test if the database query fails.
+func Rescue(t testing.TB, c *jobs.Queue) int {
+	t.Helper()
+	n, err := c.Rescue(t.Context())
+	if err != nil {
+		t.Fatalf("sqlite/jobs/jobstest: rescue expired leases: %v; give the Queue the test's own database (sqlitetest.Open) and run its Migrations first (sqlitetest.Migrate)", err)
+	}
+	return n
+}
+
+// Pause is a jobs.Observer that holds one matching attempt right after SQLite claims the job and
+// before the handler runs, so a test can advance the clock, rescue the lease and run a second
+// attempt without modifying or mocking the production handler. Make one with NewPause and pass it
+// in jobs.Options.Observers. It fires at most once; subsequent attempts run unimpeded.
+type Pause struct {
+	kind    string
+	attempt int
+
+	mu      sync.Mutex
+	tripped bool
+	paused  chan jobs.Record
+	release chan struct{}
+	once    sync.Once
+}
+
+var _ jobs.Observer = (*Pause)(nil)
+
+// NewPause returns a Pause observer that holds the first attempt matching kind (empty matches any
+// kind) and attempt (0 matches any attempt, positive matches that exact attempt number). It panics,
+// naming the line that called it, when attempt is negative.
+//
+//	pause := jobstest.NewPause("send-invoice", 1)
+//	t.Cleanup(pause.Release)
+//	queue := jobs.NewWith(pool, jobs.Options{Clock: clk, Lease: time.Second, Observers: []jobs.Observer{pause}})
+//	// start run A in a goroutine calling queue.Work(ctx), then:
+//	rec := pause.Wait(t)          // run A holds claim 1 and is paused before the handler runs
+//	clk.Advance(2 * time.Second)  // lease expires
+//	jobstest.Rescue(t, queue)     // job returns to available
+//	jobstest.RunDue(t, queue)     // run B claims attempt 2, fences and completes
+//	pause.Release()               // run A resumes with its stale claim and hits jobs.ErrLost
+func NewPause(kind string, attempt int) *Pause {
+	if attempt < 0 {
+		_, file, line, _ := runtime.Caller(1)
+		panic(fmt.Sprintf("sqlite/jobs/jobstest.NewPause: attempt is %d: give 0 for any attempt, or a positive attempt number such as 1\n\tregistered at %s:%d", attempt, filepath.Base(file), line))
+	}
+	return &Pause{
+		kind:    kind,
+		attempt: attempt,
+		paused:  make(chan jobs.Record, 1),
+		release: make(chan struct{}),
+	}
+}
+
+// Start implements jobs.Observer: if job matches kind and attempt and Pause has not fired yet, it
+// delivers job to Wait and blocks until Release is called or ctx is cancelled.
+func (p *Pause) Start(ctx context.Context, job jobs.Record) context.Context {
+	if p.kind != "" && job.Kind != p.kind {
+		return ctx
+	}
+	if p.attempt > 0 && job.Attempt != p.attempt {
+		return ctx
+	}
+	p.mu.Lock()
+	if p.tripped {
+		p.mu.Unlock()
+		return ctx
+	}
+	p.tripped = true
+	p.mu.Unlock()
+	p.paused <- job
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+	}
+	return ctx
+}
+
+// End implements jobs.Observer.
+func (p *Pause) End(context.Context, jobs.Record, jobs.Outcome) {}
+
+// Wait blocks until the matching attempt is claimed and paused, returning its claimed Record. It
+// fails the test if t.Context() ends before the attempt arrives.
+func (p *Pause) Wait(t testing.TB) jobs.Record {
+	t.Helper()
+	select {
+	case rec := <-p.paused:
+		return rec
+	case <-t.Context().Done():
+		t.Fatalf("sqlite/jobs/jobstest: Pause.Wait(%q, %d) timed out waiting for a matching attempt: %v", p.kind, p.attempt, t.Context().Err())
+		return jobs.Record{}
+	}
+}
+
+// Release resumes the paused attempt. Calling Release more than once (or before Wait) is harmless,
+// so it is safe to register with t.Cleanup(pause.Release).
+func (p *Pause) Release() {
+	p.once.Do(func() { close(p.release) })
 }
 
 // snapshot reads every job of c's table by id.

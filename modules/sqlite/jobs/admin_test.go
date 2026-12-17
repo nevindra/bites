@@ -29,7 +29,7 @@ func TestRetryRunsAFailedJobAgainAndCancelStopsAnAvailableOne(t *testing.T) {
 		t.Fatalf("the job is %s", r.State)
 	}
 	fail = false
-	if err := c.Retry(ctx, e.ID); err != nil {
+	if err := c.Retry(ctx, w.pool, e.ID); err != nil {
 		t.Fatal(err)
 	}
 	work(t, c)
@@ -37,19 +37,19 @@ func TestRetryRunsAFailedJobAgainAndCancelStopsAnAvailableOne(t *testing.T) {
 		t.Fatalf("the retried job is %s, attempt %d", r.State, r.Attempt)
 	}
 	other := enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{Delay: time.Hour})
-	if err := c.Cancel(ctx, other.ID); err != nil {
+	if err := c.Cancel(ctx, w.pool, other.ID); err != nil {
 		t.Fatal(err)
 	}
 	if r := get(t, c, other.ID); r.State != jobs.StateCancelled || r.FinishedAt.IsZero() {
 		t.Fatalf("the cancelled job is %s", r.State)
 	}
-	if err := c.Cancel(ctx, other.ID); !errors.Is(err, jobs.ErrFinished) {
+	if err := c.Cancel(ctx, w.pool, other.ID); !errors.Is(err, jobs.ErrFinished) {
 		t.Fatalf("a second Cancel: %v", err)
 	}
-	if err := c.Cancel(ctx, uuid.New()); !errors.Is(err, jobs.ErrNotFound) {
+	if err := c.Cancel(ctx, w.pool, uuid.New()); !errors.Is(err, jobs.ErrNotFound) {
 		t.Fatalf("Cancel of no job: %v", err)
 	}
-	if err := c.Retry(ctx, uuid.New()); !errors.Is(err, jobs.ErrNotFound) {
+	if err := c.Retry(ctx, w.pool, uuid.New()); !errors.Is(err, jobs.ErrNotFound) {
 		t.Fatalf("Retry of no job: %v", err)
 	}
 	if _, err := c.Get(ctx, uuid.New()); !errors.Is(err, jobs.ErrNotFound) {
@@ -64,7 +64,7 @@ func TestRetryRefusesAJobWhoseUniqueKeyAnotherJobNowHolds(t *testing.T) {
 	first := enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{UniqueKey: "u"})
 	work(t, c)
 	enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{UniqueKey: "u", Delay: time.Hour})
-	if err := c.Retry(ctx, first.ID); err == nil || !strings.Contains(err.Error(), "holds its unique key") {
+	if err := c.Retry(ctx, w.pool, first.ID); err == nil || !strings.Contains(err.Error(), "holds its unique key") {
 		t.Fatalf("Retry: %v", err)
 	}
 }
@@ -85,7 +85,7 @@ func TestCancelTellsARunningJobThroughItsContextAndItsResultIsNotRecorded(t *tes
 	enqueue(t, k, w.pool, mail{})
 	serve(t, c)
 	id := <-started
-	if err := c.Cancel(ctx, id); err != nil {
+	if err := c.Cancel(ctx, w.pool, id); err != nil {
 		t.Fatal(err)
 	}
 	<-done

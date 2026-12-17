@@ -221,4 +221,54 @@ func TestADatabaseThatWasNeverMigratedFailsTheTestSayingToRunTheMigrations(t *te
 	k := bare.Kind("welcome-mail", func(context.Context, jobs.Job[welcome]) error { return nil })
 	mustContain(t, failure(t, func(tb testing.TB) { jobstest.Enqueued(tb, bare, k) }), "Migrations")
 	mustContain(t, failure(t, func(tb testing.TB) { jobstest.RunDue(tb, bare) }), "Migrations")
+	mustContain(t, failure(t, func(tb testing.TB) { jobstest.Rescue(tb, bare) }), "Migrations")
+}
+
+func TestRescueAndPauseDriveALostLeaseWithoutRunningTheNextAttemptYet(t *testing.T) {
+	t.Parallel()
+	clk := bitetest.NewClock()
+	pool := sqlitetest.Open(t)
+	sqlitetest.Migrate(t, pool, jobs.Migrations())
+	pause := jobstest.NewPause("welcome-mail", 1)
+	c := jobs.NewWith(pool, jobs.Options{
+		Clock:     clk,
+		Lease:     time.Second,
+		Observers: []jobs.Observer{pause},
+	})
+	var fenceErr error
+	var attempts int
+	k := c.Kind("welcome-mail", func(ctx context.Context, job jobs.Job[welcome]) error {
+		attempts++
+		if job.Attempt == 1 {
+			return sqlite.WithTx(ctx, pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+				fenceErr = job.Fence(ctx, tx)
+				return fenceErr
+			})
+		}
+		return nil
+	})
+	if _, err := k.Enqueue(t.Context(), pool, welcome{Email: "a@b"}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Work(t.Context())
+		done <- err
+	}()
+	pause.Wait(t)
+	clk.Advance(2 * time.Second)
+	if n := jobstest.Rescue(t, c); n != 1 {
+		t.Fatalf("Rescue = %d, want 1", n)
+	}
+	pause.Release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(fenceErr, jobs.ErrLost) {
+		t.Fatalf("attempt 1 Fence = %v, want ErrLost after Rescue", fenceErr)
+	}
+	clk.Advance(time.Minute)
+	if n := jobstest.RunDue(t, c); n != 1 || attempts != 2 {
+		t.Fatalf("RunDue = %d, attempts = %d; want 1, 2", n, attempts)
+	}
 }

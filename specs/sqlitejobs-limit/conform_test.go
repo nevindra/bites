@@ -270,7 +270,7 @@ func (r *rig) step(action, who string) {
 		c.state = "done"
 		r.observe("Claim")
 	case "End":
-		if err := r.admin.Cancel(context.Background(), r.ids[who]); err != nil {
+		if err := r.admin.Cancel(context.Background(), r.pool, r.ids[who]); err != nil {
 			r.t.Fatal(err)
 		}
 		r.observe("End")

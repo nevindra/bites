@@ -8,8 +8,8 @@
     "edits": [
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2`, on...)",
-        "replace": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL`, on...)"
+        "find": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'completed')`, on...)",
+        "replace": "qComplete = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'completed', finished_at = coalesce(finished_at, $3), lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state IN ('running', 'completed')`, on...)"
       },
       {
         "file": "modules/sqlite/jobs/jobs.go",
@@ -18,8 +18,8 @@
       },
       {
         "file": "modules/sqlite/jobs/jobs.go",
-        "find": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state = 'running'`, on...)",
-        "replace": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = $3, last_error = $4, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state = 'running'`, on...)"
+        "find": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = coalesce(finished_at, $3), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'failed')`, on...)",
+        "replace": "qFail     = sqlite.NewStatement(`UPDATE bites_jobs SET state = 'failed', finished_at = coalesce(finished_at, $3), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND $2 IS NOT NULL AND state IN ('running', 'failed')`, on...)"
       },
       {
         "file": "modules/sqlite/jobs/jobs.go",

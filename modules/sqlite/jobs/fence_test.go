@@ -108,7 +108,7 @@ func TestARunThatLostItsJobCannotFenceOrCompleteAndAReadOnlyTransactionCannotFen
 		}
 		readOnly = job.Fence(ctx, ro)
 		ro.Rollback()
-		if err := c.Cancel(ctx, job.ID); err != nil {
+		if err := c.Cancel(ctx, w.pool, job.ID); err != nil {
 			return err
 		}
 		tx, err := w.pool.BeginTx(ctx, nil)
