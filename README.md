@@ -19,7 +19,7 @@ AI agents write Go fast, and get it subtly wrong: a missing auth check, a field 
 - **Fast and lean.** 2 allocations a request, and no dependencies in the core.
 
 > [!WARNING]
-> bites is pre-1.0 (`v0.1.0`). The API may change before 1.0, and every breaking change says what to change ([ADR 0034](docs/adr/0034-versioning-before-1-0.md)).
+> bites is pre-1.0 (`v0.2.0`). The API may change before 1.0, and every breaking change says what to change ([ADR 0034](docs/adr/0034-versioning-before-1-0.md)).
 
 ## Quick start
 

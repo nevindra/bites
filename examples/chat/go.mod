@@ -3,9 +3,9 @@ module github.com/nevindra/bites/examples/chat
 go 1.27
 
 require (
-	github.com/nevindra/bites v0.1.0
-	github.com/nevindra/bites/modules/config v0.1.0
-	github.com/nevindra/bites/modules/pg v0.1.0
+	github.com/nevindra/bites v0.2.0
+	github.com/nevindra/bites/modules/config v0.2.0
+	github.com/nevindra/bites/modules/pg v0.2.0
 )
 
 require (

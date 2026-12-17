@@ -3,7 +3,7 @@ module github.com/nevindra/bites/modules/otel
 go 1.27
 
 require (
-	github.com/nevindra/bites v0.1.0
+	github.com/nevindra/bites v0.2.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0
