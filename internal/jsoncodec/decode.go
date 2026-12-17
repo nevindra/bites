@@ -71,8 +71,9 @@ type dnode struct {
 	arrLen int
 	arrMsg string
 
-	fields []dfield // struct
-	byName map[string]int
+	fields  []dfield // struct
+	byName  map[string]int
+	fastReq uint64 // required field bitmask for fast path (fast.go)
 
 	valOff, flagOff uintptr // opt, null
 
@@ -125,10 +126,7 @@ func CompileDecoder(t reflect.Type, o Options) (*Decoder, error) {
 		}
 	}
 	d := &Decoder{root: n, opt: o}
-	d.required, d.fast = flatFields(n)
-	if o.Undescribed {
-		d.required = 0 // what the codec left out (an empty Opt, an omitempty member) is the zero value
-	}
+	d.fast = prepareFast(n, o.Undescribed)
 	return d, nil
 }
 
@@ -443,6 +441,13 @@ type state struct {
 	// skipName is the member a union's variant leaves to the union, at the depth of its object.
 	skipName  string
 	skipDepth int
+
+	// Scratch targets for common map[string]V values so mapValue allocates nothing per entry.
+	mapStr  string
+	mapInt  int
+	mapI64  int64
+	mapF64  float64
+	mapBool bool
 }
 
 type seg struct {
@@ -514,7 +519,7 @@ const maxPooled = 64 << 10
 // release drops every reference to the request, and every buffer past maxPooled, then puts s back
 // in the pool.
 func (s *state) release() {
-	s.plan, s.body, s.slab, s.errs, s.skipName = nil, nil, nil, nil, ""
+	s.plan, s.body, s.slab, s.errs, s.skipName, s.mapStr = nil, nil, nil, nil, "", ""
 	s.buf = bytes.Buffer{}
 	s.dec.Reset(emptyReader)
 	s.trim()
@@ -1166,6 +1171,7 @@ func (s *state) slice(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 	}
 	s.dec.ReadToken()
 	hdr := (*sliceHeader)(dst)
+	dirty := hdr.cap // elements in a reused backing array may be non-zero; freshly grown ones are already zero
 	sv := reflect.NewAt(n.typ, noescape(dst)).Elem()
 	cnt, over, badItem := 0, false, false
 	for {
@@ -1193,7 +1199,9 @@ func (s *state) slice(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 		}
 		sv.SetLen(cnt + 1)
 		elem := unsafe.Add(hdr.data, uintptr(cnt)*n.size)
-		sv.Index(cnt).SetZero() // a reused backing array holds the last request's element
+		if cnt < dirty {
+			sv.Index(cnt).SetZero() // a reused backing array holds the last request's element
+		}
 		s.path = append(s.path, seg{idx: cnt, isIx: true})
 		ok, err := s.value(n.elem, elem)
 		s.path = s.path[:len(s.path)-1]
@@ -1278,11 +1286,59 @@ func (s *state) mapValue(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, e
 		return false, err
 	}
 	s.dec.ReadToken()
-	mv := reflect.NewAt(n.typ, noescape(dst)).Elem()
-	if mv.IsNil() {
-		mv.Set(reflect.MakeMap(n.typ))
-	}
 	kt, et := n.typ.Key(), n.typ.Elem()
+	// Fast typed paths for common map[string]V avoid 2*N reflect allocations per entry.
+	var (
+		mv   reflect.Value
+		tmp  reflect.Value
+		kv   reflect.Value
+		fast uint8 // 1: string, 2: int, 3: int64, 4: float64, 5: bool
+	)
+	if kt == stringType {
+		switch et {
+		case stringType:
+			m := *(*map[string]string)(dst)
+			if m == nil {
+				m = make(map[string]string)
+				*(*map[string]string)(dst) = m
+			}
+			fast = 1
+		case intType:
+			m := *(*map[string]int)(dst)
+			if m == nil {
+				m = make(map[string]int)
+				*(*map[string]int)(dst) = m
+			}
+			fast = 2
+		case int64Type:
+			m := *(*map[string]int64)(dst)
+			if m == nil {
+				m = make(map[string]int64)
+				*(*map[string]int64)(dst) = m
+			}
+			fast = 3
+		case float64Type:
+			m := *(*map[string]float64)(dst)
+			if m == nil {
+				m = make(map[string]float64)
+				*(*map[string]float64)(dst) = m
+			}
+			fast = 4
+		case boolType:
+			m := *(*map[string]bool)(dst)
+			if m == nil {
+				m = make(map[string]bool)
+				*(*map[string]bool)(dst) = m
+			}
+			fast = 5
+		}
+	}
+	if fast == 0 {
+		mv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+		if mv.IsNil() {
+			mv.Set(reflect.MakeMap(n.typ))
+		}
+	}
 	cnt, over := 0, false
 	for {
 		nk := s.dec.PeekKind()
@@ -1309,17 +1365,55 @@ func (s *state) mapValue(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, e
 		cnt++
 		nb, inBody := s.text(rawName)
 		key := s.str(nb, inBody)
-		tmp := reflect.New(et)
 		s.path = append(s.path, seg{name: key})
-		ok, err := s.value(n.elem, tmp.UnsafePointer())
+		var ok bool
+		switch fast {
+		case 1:
+			s.mapStr = ""
+			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapStr))
+			if ok && err == nil {
+				(*(*map[string]string)(dst))[key] = s.mapStr
+			}
+		case 2:
+			s.mapInt = 0
+			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapInt))
+			if ok && err == nil {
+				(*(*map[string]int)(dst))[key] = s.mapInt
+			}
+		case 3:
+			s.mapI64 = 0
+			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapI64))
+			if ok && err == nil {
+				(*(*map[string]int64)(dst))[key] = s.mapI64
+			}
+		case 4:
+			s.mapF64 = 0
+			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapF64))
+			if ok && err == nil {
+				(*(*map[string]float64)(dst))[key] = s.mapF64
+			}
+		case 5:
+			s.mapBool = false
+			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapBool))
+			if ok && err == nil {
+				(*(*map[string]bool)(dst))[key] = s.mapBool
+			}
+		default:
+			if !tmp.IsValid() {
+				tmp = reflect.New(et)
+				kv = reflect.New(kt).Elem()
+			} else {
+				tmp.Elem().SetZero()
+			}
+			ok, err = s.value(n.elem, tmp.UnsafePointer())
+			if ok && err == nil {
+				kv.SetString(key)
+				mv.SetMapIndex(kv, tmp.Elem())
+			}
+		}
 		s.path = s.path[:len(s.path)-1]
 		if err != nil {
 			return false, err
-		}
-		if ok {
-			kv := reflect.New(kt).Elem()
-			kv.SetString(key)
-			mv.SetMapIndex(kv, tmp.Elem())
 		}
 	}
 	s.depth--

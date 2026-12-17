@@ -131,12 +131,20 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 	}
 	*req = Request{Headers: req.Headers[:0], ContentLength: -1}
 
-	line, pos, e := readLine(buf, 0, lim.MaxHead)
+	end := min(len(buf), lim.MaxHead)
+	pos, targetParsed, e := parseRequestLineFast(buf, end, req)
 	if e != nil {
 		return 0, e
 	}
-	if e := parseRequestLine(line, req); e != nil {
-		return 0, e
+	if pos == 0 {
+		var line []byte
+		line, pos, e = readLine(buf, 0, lim.MaxHead)
+		if e != nil {
+			return 0, e
+		}
+		if err := parseRequestLine(line, req); err != nil {
+			return 0, err
+		}
 	}
 
 	var (
@@ -151,36 +159,75 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 		expectOther bool
 	)
 	for {
-		line, pos, e = readLine(buf, pos, lim.MaxHead)
-		if e != nil {
-			return 0, e
-		}
-		if len(line) == 0 {
+		if pos+1 < end && buf[pos] == '\r' && buf[pos+1] == '\n' {
+			pos += 2
 			break
 		}
-		if line[0] == ' ' || line[0] == '\t' {
-			return 0, errFold
+		// Fused single-pass header scan: name (with tchar check) + ':' + OWS + value (with ctrl check) + "\r\n".
+		var name, val []byte
+		lineStart := pos
+		for pos < end && tchar[buf[pos]] {
+			pos++
 		}
-		colon := bytes.IndexByte(line, ':')
-		if colon < 0 {
-			return 0, errNoColon
-		}
-		if colon == 0 {
-			return 0, errFieldName
-		}
-		name := line[:colon]
-		for _, b := range name {
-			if !tchar[b] {
-				return 0, errFieldName
+		if pos > lineStart && pos < end && buf[pos] == ':' {
+			name = buf[lineStart:pos]
+			pos++ // skip ':'
+			for pos < end && (buf[pos] == ' ' || buf[pos] == '\t') {
+				pos++
+			}
+			valStart := pos
+			for pos < end {
+				b := buf[pos]
+				if (b >= 0x20 && b != 0x7f) || b == '\t' {
+					pos++
+					continue
+				}
+				break
+			}
+			if pos+1 < end && buf[pos] == '\r' && buf[pos+1] == '\n' {
+				valEnd := pos
+				for valEnd > valStart && (buf[valEnd-1] == ' ' || buf[valEnd-1] == '\t') {
+					valEnd--
+				}
+				val = buf[valStart:valEnd]
+				pos += 2
+			} else {
+				name = nil
 			}
 		}
-		val := trimOWS(line[colon+1:])
-		for _, b := range val {
-			if (b < 0x20 && b != '\t') || b == 0x7f {
-				if b == '\r' {
-					return 0, errBareCR
+		if name == nil {
+			var line []byte
+			line, pos, e = readLine(buf, lineStart, lim.MaxHead)
+			if e != nil {
+				return 0, e
+			}
+			if len(line) == 0 {
+				break
+			}
+			if line[0] == ' ' || line[0] == '\t' {
+				return 0, errFold
+			}
+			colon := bytes.IndexByte(line, ':')
+			if colon < 0 {
+				return 0, errNoColon
+			}
+			if colon == 0 {
+				return 0, errFieldName
+			}
+			name = line[:colon]
+			for _, b := range name {
+				if !tchar[b] {
+					return 0, errFieldName
 				}
-				return 0, errFieldValue
+			}
+			val = trimOWS(line[colon+1:])
+			for _, b := range val {
+				if (b < 0x20 && b != '\t') || b == 0x7f {
+					if b == '\r' {
+						return 0, errBareCR
+					}
+					return 0, errFieldValue
+				}
 			}
 		}
 		if len(req.Headers) >= lim.MaxFields {
@@ -289,8 +336,10 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 		req.KeepAlive = connKeep && !connClose
 	}
 
-	if e := parseTarget(req); e != nil {
-		return 0, e
+	if !targetParsed {
+		if e := parseTarget(req); e != nil {
+			return 0, e
+		}
 	}
 
 	// Host checks come last, so a head refused for its Host still reports
@@ -313,6 +362,68 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 }
 
 var connectMethod = []byte("CONNECT")
+
+// parseRequestLineFast fuses method token check, origin-form target validation + path/query split,
+// and HTTP/1.x version check into a single forward pass over buf[:end]. It returns pos == 0 to
+// fall back to readLine + parseRequestLine + parseTarget for any non-origin target or error case
+// so exact RFC 9112 error precedence is preserved.
+func parseRequestLineFast(buf []byte, end int, req *Request) (pos int, targetParsed bool, err error) {
+	i := 0
+	for i < end && tchar[buf[i]] {
+		i++
+	}
+	if i == 0 || i >= end || buf[i] != ' ' {
+		return 0, false, nil
+	}
+	method := buf[:i]
+	if len(method) == 7 && string(method) == "CONNECT" {
+		return 0, false, nil
+	}
+	i++ // skip ' '
+	tStart := i
+	if i >= end || buf[i] != '/' {
+		return 0, false, nil
+	}
+	qPos := -1
+	for i < end {
+		b := buf[i]
+		if b > 0x20 && b != 0x7f {
+			if b == '?' && qPos < 0 {
+				qPos = i
+			} else if b == '#' {
+				return 0, false, nil
+			}
+			i++
+			continue
+		}
+		break
+	}
+	if i == tStart || i+11 > end || buf[i] != ' ' {
+		return 0, false, nil
+	}
+	target := buf[tStart:i]
+	v := buf[i+1 : i+11]
+	if v[0] != 'H' || v[1] != 'T' || v[2] != 'T' || v[3] != 'P' || v[4] != '/' || v[5] != '1' || v[6] != '.' || v[8] != '\r' || v[9] != '\n' {
+		return 0, false, nil
+	}
+	switch v[7] {
+	case '1':
+		req.Minor = 1
+	case '0':
+		req.Minor = 0
+	default:
+		return 0, false, nil
+	}
+	req.Method = method
+	req.Target = target
+	if qPos >= 0 {
+		req.Path = buf[tStart:qPos]
+		req.RawQuery = buf[qPos+1 : i]
+	} else {
+		req.Path = target
+	}
+	return i + 11, true, nil
+}
 
 // readLine returns the line starting at pos without its CRLF, and the
 // position after it. Bytes past maxHead are never looked at, so a head that

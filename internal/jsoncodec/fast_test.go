@@ -104,14 +104,39 @@ func TestABodyOutsideTheSubsetFallsBackAndTheTokenizerAnswersAsBefore(t *testing
 	}
 }
 
-func TestAStructWithANestedObjectOrAListIsNotOnTheFastPath(t *testing.T) {
-	for _, typ := range []reflect.Type{reflect.TypeFor[Small](), reflect.TypeFor[Order](), reflect.TypeFor[constrained]()} {
+func TestFastPathCoversNestedStructsSlicesAndFormatsWhileMapsStayOnTokenizer(t *testing.T) {
+	for _, typ := range []reflect.Type{reflect.TypeFor[Small](), reflect.TypeFor[constrained]()} {
 		d, err := CompileDecoder(typ, Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d.fast {
-			t.Errorf("%v is on the fast path", typ)
+		if !d.fast {
+			t.Errorf("%v is not on the fast path", typ)
+		}
+	}
+	type withMap struct {
+		Meta map[string]string
+	}
+	dm, err := CompileDecoder(reflect.TypeFor[withMap](), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dm.fast {
+		t.Errorf("withMap is on the fast path, want tokenizer")
+	}
+	if !raceEnabled {
+		body := []byte(`{"meta":{"a":"1","b":"2","c":"3","d":"4","e":"5","f":"6","g":"7","h":"8"}}`)
+		slab := wire.NewSlab(64)
+		var errs Errors
+		n := testing.AllocsPerRun(100, func() {
+			var v withMap
+			errs.Reset()
+			if err := dm.Decode(body, unsafe.Pointer(&v), slab, &errs); err != nil || len(errs.List) > 0 || len(v.Meta) != 8 {
+				t.Fatal(err, errs.List, len(v.Meta))
+			}
+		})
+		if n > 2 {
+			t.Fatalf("map[string]string of 8 entries allocated %v times, want <= 2", n)
 		}
 	}
 }

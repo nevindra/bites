@@ -104,20 +104,27 @@ type lit[H any] struct {
 }
 
 type node[H any] struct {
-	lits    []lit[H]
-	single  *node[H]
-	entries []*entry[H] // patterns ending exactly here
-	rest    []*entry[H] // patterns whose last segment is a rest wildcard here
+	lits         []lit[H]
+	single       *node[H]
+	entries      []*entry[H] // patterns ending exactly here
+	rest         []*entry[H] // patterns whose last segment is a rest wildcard here
+	byMethod     []*entry[H] // O(1) method index -> entry for entries
+	mount        *entry[H]   // method-less mount entry (mi == -1) for entries
+	entryMask    uint64      // bitmask of methods in entries
+	restByMethod []*entry[H] // O(1) method index -> entry for rest
+	restMount    *entry[H]   // method-less mount entry (mi == -1) for rest
+	restMask     uint64      // bitmask of methods in rest
 }
 
 // Router is the route table, generic over the handler type.
 type Router[H any] struct {
-	root    *node[H]
-	all     []*entry[H]
-	methods []string
-	stdSlot [9]int // O(1) index into methods for the 9 standard methods (-1 if unregistered)
-	frozen  bool
-	allow   map[uint64]string // Allow headers for every reachable method set; built at Freeze
+	root      *node[H]
+	all       []*entry[H]
+	methods   []string
+	stdSlot   [9]int // O(1) index into methods for the 9 standard methods (-1 if unregistered)
+	hasMounts bool   // true if any method-less mount (method == "") was registered
+	frozen    bool
+	allow     map[uint64]string // Allow headers for every reachable method set; built at Freeze
 }
 
 // New returns an empty table.
@@ -177,12 +184,26 @@ func (r *Router[H]) Add(method, pattern string, h H, where string) error {
 			}
 		}
 	}
+	if method == "" {
+		r.hasMounts = true
+	}
 	r.all = append(r.all, e)
 	n := r.root
 	for _, s := range segs {
 		switch s.kind {
 		case segMulti:
 			n.rest = append(n.rest, e)
+			if e.mi < 0 {
+				n.restMount = e
+			} else {
+				if e.mi >= len(n.restByMethod) {
+					grown := make([]*entry[H], e.mi+1)
+					copy(grown, n.restByMethod)
+					n.restByMethod = grown
+				}
+				n.restByMethod[e.mi] = e
+				n.restMask |= uint64(1) << e.mi
+			}
 			return nil
 		case segSingle:
 			if n.single == nil {
@@ -204,6 +225,17 @@ func (r *Router[H]) Add(method, pattern string, h H, where string) error {
 		}
 	}
 	n.entries = append(n.entries, e)
+	if e.mi < 0 {
+		n.mount = e
+	} else {
+		if e.mi >= len(n.byMethod) {
+			grown := make([]*entry[H], e.mi+1)
+			copy(grown, n.byMethod)
+			n.byMethod = grown
+		}
+		n.byMethod[e.mi] = e
+		n.entryMask |= uint64(1) << e.mi
+	}
 	return nil
 }
 
@@ -329,9 +361,6 @@ func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, 
 	if len(rawPath) == 0 || rawPath[0] != '/' {
 		return h, NotFound, ""
 	}
-	if !normalised(rawPath) {
-		return h, BadPath, ""
-	}
 	mi := -2 // a method nobody registered matches only mounts
 	si := stdMethodIdx(method)
 	if si >= 0 {
@@ -347,23 +376,40 @@ func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, 
 		}
 	}
 	m := matcher[H]{p: p}
-	passes := [3]int{mi, -2, -1}
-	if si == 1 && r.stdSlot[0] >= 0 { // HEAD falls back to GET
-		passes[1] = r.stdSlot[0]
-	}
-	for _, want := range passes {
-		if want == -2 {
-			continue
-		}
-		m.want = want
+	if mi >= 0 {
+		m.want = mi
 		if e := m.walk(r.root, rawPath, 1, 0); e != nil {
+			p.N = len(e.names)
+			p.Names = e.names
+			return e.h, Found, ""
+		}
+		if m.badPath {
+			return h, BadPath, ""
+		}
+	}
+	// If the fast fused pass did not match, validate the entire path once before fallback/404/405
+	// so BadPath always wins over NotFound, MethodNotAllowed, or a fallback match.
+	if !normalised(rawPath) {
+		return h, BadPath, ""
+	}
+	if si == 1 && r.stdSlot[0] >= 0 { // HEAD falls back to GET
+		m.want = r.stdSlot[0]
+		if e := m.walkClean(r.root, rawPath, 1, 0); e != nil {
+			p.N = len(e.names)
+			p.Names = e.names
+			return e.h, Found, ""
+		}
+	}
+	if r.hasMounts {
+		m.want = -1
+		if e := m.walkClean(r.root, rawPath, 1, 0); e != nil {
 			p.N = len(e.names)
 			p.Names = e.names
 			return e.h, Found, ""
 		}
 	}
 	m.want = collectAll
-	m.walk(r.root, rawPath, 1, 0)
+	m.walkClean(r.root, rawPath, 1, 0)
 	p.N = 0
 	p.Names = nil
 	if m.mask == 0 {
@@ -378,7 +424,11 @@ func (r *Router[H]) Lookup(method, rawPath []byte, p *Params) (h H, res Result, 
 // normalised reports whether the path has no empty segment but a last one
 // (a trailing slash is a path of its own) and no "." or ".." segment.
 func normalised(p []byte) bool {
-	for s := 1; s <= len(p); {
+	return normalisedFrom(p, 1)
+}
+
+func normalisedFrom(p []byte, s int) bool {
+	for s <= len(p) {
 		e := s
 		for e < len(p) && p[e] != '/' {
 			e++
@@ -408,38 +458,59 @@ const collectAll = -3
 // mounts, or collectAll to gather the methods of every pattern the path
 // matches (the 405 pass).
 type matcher[H any] struct {
-	p    *Params
-	want int
-	mask uint64
+	p       *Params
+	want    int
+	mask    uint64
+	badPath bool
 }
 
-// walk matches the segment of path starting at i and below, n being the node
-// the segments before it led to.
+// walk matches the segment of path starting at i and below while checking path normalisation in
+// the same pass.
 func (m *matcher[H]) walk(n *node[H], path []byte, i, depth int) *entry[H] {
 	j := i
 	for j < len(path) && path[j] != '/' {
 		j++
 	}
-	seg := path[i:j]
+	segLen := j - i
 	last := j == len(path)
+	if segLen == 0 {
+		if !last {
+			m.badPath = true
+			return nil
+		}
+	} else if path[i] == '.' && (segLen == 1 || (segLen == 2 && path[i+1] == '.')) {
+		m.badPath = true
+		return nil
+	}
+	seg := path[i:j]
 	for k := range n.lits {
 		if n.lits[k].text == string(seg) {
 			if e := m.visit(n.lits[k].node, path, j+1, depth, last); e != nil {
 				return e
 			}
+			if m.badPath {
+				return nil
+			}
 		}
 	}
-	if n.single != nil && len(seg) > 0 {
+	if n.single != nil && segLen > 0 {
 		m.p.Values[depth] = seg
 		if e := m.visit(n.single, path, j+1, depth+1, last); e != nil {
 			return e
 		}
+		if m.badPath {
+			return nil
+		}
 	}
 	if len(n.rest) > 0 {
-		if depth < MaxParams { // an anonymous rest after 16 wildcards captures nothing
-			m.p.Values[depth] = path[i:]
-		}
-		if e := m.pick(n.rest); e != nil {
+		if e := m.pick(n.restByMethod, n.restMount, n.restMask); e != nil {
+			if !last && !normalisedFrom(path, j+1) {
+				m.badPath = true
+				return nil
+			}
+			if depth < MaxParams { // an anonymous rest after 16 wildcards captures nothing
+				m.p.Values[depth] = path[i:]
+			}
 			return e
 		}
 	}
@@ -448,20 +519,60 @@ func (m *matcher[H]) walk(n *node[H], path []byte, i, depth int) *entry[H] {
 
 func (m *matcher[H]) visit(c *node[H], path []byte, next, depth int, last bool) *entry[H] {
 	if last {
-		return m.pick(c.entries)
+		return m.pick(c.byMethod, c.mount, c.entryMask)
 	}
 	return m.walk(c, path, next, depth)
 }
 
-func (m *matcher[H]) pick(es []*entry[H]) *entry[H] {
-	for _, e := range es {
-		if m.want == collectAll {
-			if e.mi >= 0 {
-				m.mask |= uint64(1) << e.mi
+// walkClean walks a path already validated by normalised(rawPath) for HEAD fallback, mounts, and 405.
+func (m *matcher[H]) walkClean(n *node[H], path []byte, i, depth int) *entry[H] {
+	j := i
+	for j < len(path) && path[j] != '/' {
+		j++
+	}
+	seg := path[i:j]
+	last := j == len(path)
+	for k := range n.lits {
+		if n.lits[k].text == string(seg) {
+			if e := m.visitClean(n.lits[k].node, path, j+1, depth, last); e != nil {
+				return e
 			}
-		} else if e.mi == m.want {
+		}
+	}
+	if n.single != nil && len(seg) > 0 {
+		m.p.Values[depth] = seg
+		if e := m.visitClean(n.single, path, j+1, depth+1, last); e != nil {
 			return e
 		}
+	}
+	if len(n.rest) > 0 {
+		if depth < MaxParams {
+			m.p.Values[depth] = path[i:]
+		}
+		if e := m.pick(n.restByMethod, n.restMount, n.restMask); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func (m *matcher[H]) visitClean(c *node[H], path []byte, next, depth int, last bool) *entry[H] {
+	if last {
+		return m.pick(c.byMethod, c.mount, c.entryMask)
+	}
+	return m.walkClean(c, path, next, depth)
+}
+
+func (m *matcher[H]) pick(byMethod []*entry[H], mount *entry[H], mask uint64) *entry[H] {
+	if m.want == collectAll {
+		m.mask |= mask
+		return nil
+	}
+	if m.want < 0 {
+		return mount
+	}
+	if m.want < len(byMethod) {
+		return byMethod[m.want]
 	}
 	return nil
 }

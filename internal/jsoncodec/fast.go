@@ -3,52 +3,97 @@ package jsoncodec
 import (
 	"encoding/binary"
 	"math/bits"
+	"reflect"
 	"slices"
 	"strconv"
+	"time"
 	"unsafe"
+	"uuid"
 
 	"github.com/nevindra/bites/internal/wire"
 )
 
-// The fast path decodes the common body, a flat object of scalars, without the tokenizer: no
-// pooled state, no Reset, one pass over the bytes. It accepts only a strict subset of JSON whose
-// meaning it is sure of (strings of printable ASCII with no escape, integers with no fraction or
-// exponent, each member once, every member known, every required member present) and gives up on
-// anything else, leaving the tokenizer to decode the body again from its first byte. So every
-// error, and every body outside the subset, is answered by the one decoder that always was;
-// FuzzTheFastPathAgreesWithTheTokenizer holds the two to the same result (docs/research/hotpath-mac at 4d6702c).
+// The fast path decodes common bodies (objects with scalars, UUID/ULID/Date/time.Time, nested
+// structs, and slices) without the tokenizer: no pooled state, no Reset, one pass over the bytes.
+// It accepts only a strict subset of JSON whose meaning it is sure of (strings of printable ASCII
+// with no escape, integers with no fraction or exponent, each member once, every member known,
+// every required member present) and gives up on anything else, leaving the tokenizer to decode
+// the body again from its first byte. So every error, and every body outside the subset, is
+// answered by the one decoder that always was; FuzzTheFastPathAgreesWithTheTokenizer holds the two
+// to the same result (docs/research/hotpath-mac at 4d6702c).
 
-// flatFields reports whether n is a struct the fast path can decode whole, and the mask of its
-// required members: at most 64 fields, each a bool, a number, a string or an enum, or an Opt of
-// one.
-func flatFields(n *dnode) (required uint64, ok bool) {
-	if n.kind != dStruct || len(n.fields) == 0 || len(n.fields) > 64 {
-		return 0, false
+var (
+	stringType  = reflect.TypeFor[string]()
+	intType     = reflect.TypeFor[int]()
+	int64Type   = reflect.TypeFor[int64]()
+	float64Type = reflect.TypeFor[float64]()
+	boolType    = reflect.TypeFor[bool]()
+)
+
+// prepareFast marks whether n can be decoded by the fast path and computes n.fastReq on every
+// reachable dStruct node.
+func prepareFast(n *dnode, undescribed bool) bool {
+	if n.kind != dStruct {
+		return false
 	}
-	for i, f := range n.fields {
-		k := f.node
-		if k.kind == dOpt {
-			k = k.elem
-		} else if !f.readOnly {
-			required |= 1 << i
+	seen := map[*dnode]bool{}
+	return canFastNode(n, undescribed, seen)
+}
+
+func canFastNode(n *dnode, undescribed bool, seen map[*dnode]bool) bool {
+	switch n.kind {
+	case dBool, dInt, dUint, dFloat, dString, dEnum, dUUID, dULID, dDate, dTime:
+		return true
+	case dOpt:
+		return canFastNode(n.elem, undescribed, seen)
+	case dSlice:
+		return canFastNode(n.elem, undescribed, seen)
+	case dStruct:
+		if len(n.fields) == 0 || len(n.fields) > 64 {
+			return false
 		}
-		switch k.kind {
-		case dBool, dInt, dUint, dFloat, dString, dEnum:
-		default:
-			return 0, false
+		if seen[n] {
+			return true
 		}
+		seen[n] = true
+		var req uint64
+		for i, f := range n.fields {
+			k := f.node
+			if k.kind == dOpt {
+				k = k.elem
+			} else if !f.readOnly && !undescribed {
+				req |= 1 << i
+			}
+			if !canFastNode(k, undescribed, seen) {
+				return false
+			}
+		}
+		n.fastReq = req
+		return true
+	default:
+		return false
 	}
-	return required, true
 }
 
 // decodeFast decodes body into dst when it is inside the subset, and reports whether it did.
 // When it gives up dst may hold some members; the tokenizer then stores every member the body
 // has, and the fast path never stores one the body lacks, so what it left is overwritten.
 func (d *Decoder) decodeFast(body []byte, dst unsafe.Pointer) bool {
-	n := d.root
 	i := skipSpace(body, 0)
-	if i >= len(body) || body[i] != '{' {
+	i, ok := fastStruct(d.root, body, i, dst, 0, d.opt.MaxDepth)
+	if !ok {
 		return false
+	}
+	return skipSpace(body, i) == len(body)
+}
+
+func fastStruct(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDepth int) (int, bool) {
+	depth++
+	if depth > maxDepth {
+		return i, false
+	}
+	if i >= len(body) || body[i] != '{' {
+		return i, false
 	}
 	i = skipSpace(body, i+1)
 	var seen uint64
@@ -57,25 +102,25 @@ func (d *Decoder) decodeFast(body []byte, dst unsafe.Pointer) bool {
 	} else {
 		for {
 			if i >= len(body) || body[i] != '"' {
-				return false
+				return i, false
 			}
 			end, ok := plainString(body, i+1)
 			if !ok {
-				return false
+				return i, false
 			}
 			fi := n.lookup(body[i+1 : end])
 			if fi < 0 || seen&(1<<fi) != 0 {
-				return false
+				return i, false
 			}
 			seen |= 1 << fi
 			i = skipSpace(body, end+1)
 			if i >= len(body) || body[i] != ':' {
-				return false
+				return i, false
 			}
 			i = skipSpace(body, i+1)
 			f := &n.fields[fi]
 			if f.readOnly {
-				return false // the tokenizer answers it with a 400 naming it
+				return i, false // the tokenizer answers it with a 400 naming it
 			}
 			vn, p := f.node, unsafe.Add(dst, f.off)
 			var flag *bool
@@ -83,33 +128,109 @@ func (d *Decoder) decodeFast(body []byte, dst unsafe.Pointer) bool {
 				flag = (*bool)(unsafe.Add(p, vn.flagOff))
 				p, vn = unsafe.Add(p, vn.valOff), vn.elem
 			}
-			if i, ok = fastScalar(vn, body, i, p); !ok {
-				return false
+			if i, ok = fastValue(vn, body, i, p, depth, maxDepth); !ok {
+				return i, false
 			}
 			if flag != nil {
 				*flag = true
 			}
 			i = skipSpace(body, i)
 			if i >= len(body) {
-				return false
+				return i, false
 			}
 			if body[i] == '}' {
 				i++
 				break
 			}
 			if body[i] != ',' {
-				return false
+				return i, false
 			}
 			i = skipSpace(body, i+1)
 		}
 	}
-	return skipSpace(body, i) == len(body) && seen&d.required == d.required
+	if seen&n.fastReq != n.fastReq {
+		return i, false
+	}
+	return i, true
 }
 
-// fastScalar stores the value at b[i:] in p, as n says, and returns the index after it. A value
+func fastSlice(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDepth int) (int, bool) {
+	depth++
+	if depth > maxDepth {
+		return i, false
+	}
+	if i >= len(body) || body[i] != '[' {
+		return i, false
+	}
+	i = skipSpace(body, i+1)
+	hdr := (*sliceHeader)(dst)
+	dirty := hdr.cap
+	cnt := 0
+	if i < len(body) && body[i] == ']' {
+		i++
+	} else {
+		var sv reflect.Value
+		elemKind := n.elem.kind
+		for {
+			if n.items != nil && cnt >= n.items.Max {
+				return i, false
+			}
+			if cnt == hdr.cap {
+				if !sv.IsValid() {
+					sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+				}
+				sv.SetLen(cnt)
+				sv.Grow(max(cnt, 4))
+			}
+			hdr.len = cnt + 1
+			elem := unsafe.Add(hdr.data, uintptr(cnt)*n.size)
+			if cnt < dirty {
+				if elemKind == dStruct || elemKind == dSlice {
+					if !sv.IsValid() {
+						sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+					}
+					sv.Index(cnt).SetZero()
+				}
+			}
+			var ok bool
+			i, ok = fastValue(n.elem, body, i, elem, depth, maxDepth)
+			if !ok {
+				return i, false
+			}
+			cnt++
+			i = skipSpace(body, i)
+			if i >= len(body) {
+				return i, false
+			}
+			if body[i] == ']' {
+				i++
+				break
+			}
+			if body[i] != ',' {
+				return i, false
+			}
+			i = skipSpace(body, i+1)
+		}
+	}
+	if hdr.data == nil {
+		hdr.data = unsafe.Pointer(&emptyBase)
+	}
+	hdr.len = cnt
+	if n.items != nil {
+		if cnt < n.items.Min {
+			return i, false
+		}
+		if n.items.Dup != nil && n.items.Dup(hdr.data, cnt) >= 0 {
+			return i, false
+		}
+	}
+	return i, true
+}
+
+// fastValue stores the value at b[i:] in p, as n says, and returns the index after it. A value
 // the next byte does not end (a number followed by '.', "truex") is refused by the caller, which
-// wants space, ',' or '}' there.
-func fastScalar(n *dnode, b []byte, i int, p unsafe.Pointer) (int, bool) {
+// wants space, ',' or '}'/']' there.
+func fastValue(n *dnode, b []byte, i int, p unsafe.Pointer, depth, maxDepth int) (int, bool) {
 	if i >= len(b) {
 		return i, false
 	}
@@ -149,12 +270,8 @@ func fastScalar(n *dnode, b []byte, i int, p unsafe.Pointer) (int, bool) {
 		}
 		return i, false
 	case dInt:
-		end := intEnd(b, i)
-		if end < 0 {
-			return i, false
-		}
-		v, err := strconv.ParseInt(asString(b[i:end]), 10, n.bits)
-		if err != nil || (n.con.Kind != wire.ConNone && !n.con.OKInt(v)) || (n.ivals != nil && !slices.Contains(n.ivals, v)) {
+		v, end, ok := fastInt(b, i, n.bits)
+		if !ok || (n.con.Kind != wire.ConNone && !n.con.OKInt(v)) || (n.ivals != nil && !slices.Contains(n.ivals, v)) {
 			return i, false
 		}
 		switch n.bits {
@@ -169,15 +286,8 @@ func fastScalar(n *dnode, b []byte, i int, p unsafe.Pointer) (int, bool) {
 		}
 		return end, true
 	case dUint:
-		if b[i] == '-' {
-			return i, false
-		}
-		end := intEnd(b, i)
-		if end < 0 {
-			return i, false
-		}
-		v, err := strconv.ParseUint(asString(b[i:end]), 10, n.bits)
-		if err != nil || (n.con.Kind != wire.ConNone && !n.con.OKUint(v)) || (n.uvals != nil && !slices.Contains(n.uvals, v)) {
+		v, end, ok := fastUint(b, i, n.bits)
+		if !ok || (n.con.Kind != wire.ConNone && !n.con.OKUint(v)) || (n.uvals != nil && !slices.Contains(n.uvals, v)) {
 			return i, false
 		}
 		switch n.bits {
@@ -212,8 +322,143 @@ func fastScalar(n *dnode, b []byte, i int, p unsafe.Pointer) (int, bool) {
 			*(*float64)(p) = v
 		}
 		return end, true
+	case dUUID:
+		if b[i] != '"' {
+			return i, false
+		}
+		end, ok := plainString(b, i+1)
+		if !ok {
+			return i, false
+		}
+		var u uuid.UUID
+		if u.UnmarshalText(b[i+1:end]) != nil {
+			return i, false
+		}
+		*(*uuid.UUID)(p) = u
+		return end + 1, true
+	case dULID:
+		if b[i] != '"' {
+			return i, false
+		}
+		end, ok := plainString(b, i+1)
+		if !ok {
+			return i, false
+		}
+		u, err := wire.ParseULID(asString(b[i+1 : end]))
+		if err != nil {
+			return i, false
+		}
+		*(*wire.ULID)(p) = u
+		return end + 1, true
+	case dDate:
+		if b[i] != '"' {
+			return i, false
+		}
+		end, ok := plainString(b, i+1)
+		if !ok {
+			return i, false
+		}
+		d, err := wire.ParseDate(asString(b[i+1 : end]))
+		if err != nil {
+			return i, false
+		}
+		*(*wire.Date)(p) = d
+		return end + 1, true
+	case dTime:
+		if b[i] != '"' {
+			return i, false
+		}
+		end, ok := plainString(b, i+1)
+		if !ok {
+			return i, false
+		}
+		t, ok := wire.ParseRFC3339(b[i+1 : end])
+		if !ok {
+			return i, false
+		}
+		*(*time.Time)(p) = t
+		return end + 1, true
+	case dStruct:
+		return fastStruct(n, b, i, p, depth, maxDepth)
+	case dSlice:
+		return fastSlice(n, b, i, p, depth, maxDepth)
 	}
 	return i, false
+}
+
+// fastInt parses a signed JSON integer -?(0|[1-9][0-9]*) fitting in bitSize bits in a single pass.
+func fastInt(b []byte, i, bitSize int) (int64, int, bool) {
+	neg := false
+	if b[i] == '-' {
+		neg = true
+		i++
+		if i >= len(b) {
+			return 0, i, false
+		}
+	}
+	c := b[i]
+	if c == '0' {
+		return 0, i + 1, true
+	}
+	if c < '1' || c > '9' {
+		return 0, i, false
+	}
+	maxVal := uint64(1)<<(bitSize-1) - 1
+	if neg {
+		maxVal++
+	}
+	cutoff := maxVal / 10
+	u := uint64(c - '0')
+	for i++; i < len(b); i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			break
+		}
+		if u > cutoff {
+			return 0, i, false
+		}
+		u = u*10 + uint64(d)
+		if u > maxVal {
+			return 0, i, false
+		}
+	}
+	if neg {
+		return -int64(u), i, true
+	}
+	return int64(u), i, true
+}
+
+// fastUint parses an unsigned JSON integer (0|[1-9][0-9]*) fitting in bitSize bits in a single pass.
+func fastUint(b []byte, i, bitSize int) (uint64, int, bool) {
+	c := b[i]
+	if c == '0' {
+		return 0, i + 1, true
+	}
+	if c < '1' || c > '9' {
+		return 0, i, false
+	}
+	var maxVal uint64
+	if bitSize == 64 {
+		maxVal = ^uint64(0)
+	} else {
+		maxVal = uint64(1)<<bitSize - 1
+	}
+	cutoff := maxVal / 10
+	u := uint64(c - '0')
+	for i++; i < len(b); i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			break
+		}
+		if u > cutoff {
+			return 0, i, false
+		}
+		u = u*10 + uint64(d)
+		if u > maxVal {
+			return 0, i, false
+		}
+	}
+	return u, i, true
 }
 
 // skipSpace returns the index of the first byte at or after i that is not JSON whitespace.
