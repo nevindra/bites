@@ -1063,8 +1063,8 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 		rt.in.fillRequest(unsafe.Pointer(&in), req)
 	}
 	if steps := rt.in.provs; steps != nil {
-		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: unsafe.Pointer(&in), steps: steps, tail: rt, key: key}
-		f.runFrom(0)
+		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, in: noescapeP(unsafe.Pointer(&in)), steps: steps, tail: rt, key: key}
+		noescape(&f).runFrom(0)
 		return
 	}
 	if !rt.in.decode(a, ex, ps, unsafe.Pointer(&in), &rt.cfg) {

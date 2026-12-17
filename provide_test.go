@@ -492,3 +492,72 @@ func TestAProviderReadsATicketFromTheQueryOfAWebSocketAndAnEventStreamRoute(t *t
 		t.Fatalf("the document states the ticket on the stream and the WebSocket: %s", doc)
 	}
 }
+
+// growStack forces Go's copystack to relocate the goroutine's stack and runs GC so any dangling
+// heap-to-stack pointer inside a heap-escaped provFrame trips the runtime immediately.
+func forceStackGrowth(depth int) int {
+	var buf [512]byte
+	buf[0] = byte(depth)
+	if depth <= 0 {
+		runtime.GC()
+		return int(buf[0])
+	}
+	return int(buf[0]) + forceStackGrowth(depth-1)
+}
+
+func TestWebSocketAndGuardProvidersSurviveStackGrowthAndGC(t *testing.T) {
+	type wsTok struct{ Value string }
+	type wsActor struct {
+		Name string
+		Tags []string
+	}
+	var guard bites.Guard
+	srv := start(t, func(app *bites.App) {
+		app.Provide(func(_ context.Context, req bites.Request) (wsTok, error) {
+			_ = forceStackGrowth(64)
+			return wsTok{Value: req.Header("X-Tok")}, nil
+		})
+		app.Provide(func(_ context.Context, in struct {
+			Tok wsTok
+		}) (wsActor, error) {
+			_ = forceStackGrowth(96)
+			return wsActor{Name: "user-" + in.Tok.Value, Tags: []string{in.Tok.Value}}, nil
+		})
+		pol := bites.Allow(func(_ context.Context, in struct {
+			Actor wsActor
+		}) error {
+			_ = forceStackGrowth(96)
+			if in.Actor.Name != "user-ok" || len(in.Actor.Tags) != 1 || in.Actor.Tags[0] != "ok" {
+				return bites.Forbidden("bad actor")
+			}
+			return nil
+		})
+		guard = app.Guard(pol)
+		app.Require(pol).WebSocket("/ws", func(_ context.Context, in struct {
+			Actor wsActor
+		}, s *bites.Socket[string]) (bites.SendOnly, error) {
+			_ = forceStackGrowth(64)
+			if err := s.Send(in.Actor.Name); err != nil {
+				return bites.SendOnly{}, err
+			}
+			return bites.SendOnly{}, nil
+		})
+	})
+
+	authed := srv.WithHeader("X-Tok", "ok")
+	for range 20 {
+		w := authed.Dial("/ws")
+		if got := w.Read[string](); got != "user-ok" {
+			t.Fatalf("ws actor = %q, want user-ok", got)
+		}
+		w.Leave()
+		if err := guard.Check(context.Background(), bites.GuardRequest{
+			Method: "GET",
+			Path:   "/ws",
+			Header: bites.Header{"X-Tok": {"ok"}},
+		}); err != nil {
+			t.Fatalf("guard.Check: %v", err)
+		}
+		runtime.GC()
+	}
+}

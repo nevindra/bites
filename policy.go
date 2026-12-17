@@ -920,7 +920,7 @@ func (g Guard) run(d *guardDef, comp *guardCompiled, ctx context.Context, r Guar
 		// whose request has ended.
 		defer run.release()
 		f := provFrame{a: a, ctx: ctx, req: &req, steps: comp.steps, tail: tail, guard: &out}
-		f.runFrom(0)
+		noescape(&f).runFrom(0)
 	}()
 	if out.allowed && out.err == nil {
 		return nil
