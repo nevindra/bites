@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -122,19 +123,83 @@ func (m *Memory) remove(el *list.Element) {
 	m.bytes -= e.size()
 }
 
+// isControlKey reports whether key belongs to a non-value control namespace (locks "l:",
+// Remember Exclusive locks "r:", or Forget notes "t:") rather than cached values ("v:").
+func isControlKey(key string) bool {
+	if len(key) >= 2 && key[1] == ':' {
+		switch key[0] {
+		case 'l', 'r', 't':
+			return true
+		case 'v':
+			return false
+		}
+	}
+	best := len(key)
+	control := false
+	if i := strings.Index(key, ":v:"); i >= 0 && i < best {
+		best = i
+		control = false
+	}
+	if i := strings.Index(key, ":l:"); i >= 0 && i < best {
+		best = i
+		control = true
+	}
+	if i := strings.Index(key, ":r:"); i >= 0 && i < best {
+		best = i
+		control = true
+	}
+	if i := strings.Index(key, ":t:"); i >= 0 && i < best {
+		best = i
+		control = true
+	}
+	return control
+}
+
+// evict drops entries from the tail until the store is within MaxEntries and MaxBytes. Expired
+// entries are purged without counting as live evictions; unexpired control entries (locks and
+// Forget notes) and keep are skipped so value-cache churn never drops an active lock or note. The
+// caller holds mu.
+func (m *Memory) evict(now time.Time, keep *list.Element) {
+	for el := m.order.Back(); el != nil && (len(m.items) > m.maxEntries || m.bytes > m.maxBytes); {
+		prev := el.Prev()
+		if el == keep {
+			el = prev
+			continue
+		}
+		e := el.Value.(*memEntry)
+		if !e.expires.After(now) {
+			m.remove(el)
+			el = prev
+			continue
+		}
+		if isControlKey(e.key) {
+			el = prev
+			continue
+		}
+		m.remove(el)
+		m.evictions++
+		el = prev
+	}
+}
+
 // put stores value under key, which has no live entry or is being replaced, and evicts what no
 // longer fits. The caller holds mu and has checked that the entry fits alone.
-func (m *Memory) put(key string, value []byte, expires time.Time) {
+func (m *Memory) put(key string, value []byte, now, expires time.Time) {
 	if el, ok := m.items[key]; ok {
 		m.remove(el)
 	}
 	e := &memEntry{key: key, value: bytes.Clone(value), expires: expires}
-	m.items[key] = m.order.PushFront(e)
+	el := m.order.PushFront(e)
+	m.items[key] = el
 	m.bytes += e.size()
-	for (len(m.items) > m.maxEntries || m.bytes > m.maxBytes) && m.order.Len() > 1 {
-		m.remove(m.order.Back())
-		m.evictions++
+	m.evict(now, el)
+}
+
+func (m *Memory) checkSize(key string, value []byte) error {
+	if n := int64(len(key)+len(value)) + entryOverhead; n > m.maxBytes {
+		return fmt.Errorf("cache: an entry of %d bytes (key %q and its value, counted with %d of bookkeeping) is larger than the memory store's MaxBytes of %d: cache a smaller value or raise MaxBytes", n, key, entryOverhead, m.maxBytes)
 	}
+	return nil
 }
 
 func (m *Memory) check(ctx context.Context, key string, value []byte, ttl time.Duration) error {
@@ -144,10 +209,7 @@ func (m *Memory) check(ctx context.Context, key string, value []byte, ttl time.D
 	if ttl <= 0 {
 		return fmt.Errorf("cache: ttl is %v: an entry must live a positive time", ttl)
 	}
-	if n := int64(len(key)+len(value)) + entryOverhead; n > m.maxBytes {
-		return fmt.Errorf("cache: an entry of %d bytes (key %q and its value, counted with %d of bookkeeping) is larger than the memory store's MaxBytes of %d: cache a smaller value or raise MaxBytes", n, key, entryOverhead, m.maxBytes)
-	}
-	return nil
+	return m.checkSize(key, value)
 }
 
 // Get returns the live entry under key and marks it recently used. The Value is the slice the store
@@ -175,7 +237,7 @@ func (m *Memory) Set(ctx context.Context, key string, value []byte, ttl time.Dur
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.put(key, value, now.Add(ttl))
+	m.put(key, value, now, now.Add(ttl))
 	return nil
 }
 
@@ -190,7 +252,7 @@ func (m *Memory) Add(ctx context.Context, key string, value []byte, ttl time.Dur
 	if _, e := m.live(key, now); e != nil {
 		return false, nil
 	}
-	m.put(key, value, now.Add(ttl))
+	m.put(key, value, now, now.Add(ttl))
 	return true, nil
 }
 
@@ -229,8 +291,11 @@ func (m *Memory) DeleteIf(ctx context.Context, key string, value []byte) (bool, 
 // ExtendIf makes key's live entry end ttl from now when it holds exactly value; see
 // Store.ExtendIf.
 func (m *Memory) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
-	if err := m.check(ctx, key, nil, ttl); err != nil {
+	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if ttl <= 0 {
+		return false, fmt.Errorf("cache: ttl is %v: an entry must live a positive time", ttl)
 	}
 	now := bites.Now(ctx)
 	m.mu.Lock()
@@ -249,15 +314,22 @@ func (m *Memory) ExtendIf(ctx context.Context, key string, value []byte, ttl tim
 
 // Increment adds delta to the integer under key; see Store.Increment.
 func (m *Memory) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error) {
-	if err := m.check(ctx, key, nil, ttl); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if ttl <= 0 {
+		return 0, fmt.Errorf("cache: ttl is %v: an entry must live a positive time", ttl)
 	}
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	el, e := m.live(key, now)
 	if e == nil {
-		m.put(key, strconv.AppendInt(nil, delta, 10), now.Add(ttl))
+		encoded := strconv.AppendInt(nil, delta, 10)
+		if err := m.checkSize(key, encoded); err != nil {
+			return 0, err
+		}
+		m.put(key, encoded, now, now.Add(ttl))
 		return delta, nil
 	}
 	cur, err := strconv.ParseInt(string(e.value), 10, 64)
@@ -268,9 +340,14 @@ func (m *Memory) Increment(ctx context.Context, key string, delta int64, ttl tim
 	if (delta > 0 && sum < cur) || (delta < 0 && sum > cur) {
 		return 0, fmt.Errorf("cache: Increment of %q: %d plus %d overflows an int64", key, cur, delta)
 	}
+	encoded := strconv.AppendInt(nil, sum, 10)
+	if err := m.checkSize(key, encoded); err != nil {
+		return 0, err
+	}
 	m.bytes -= e.size()
-	e.value = strconv.AppendInt(nil, sum, 10)
+	e.value = encoded
 	m.bytes += e.size()
 	m.order.MoveToFront(el)
+	m.evict(now, el)
 	return sum, nil
 }
