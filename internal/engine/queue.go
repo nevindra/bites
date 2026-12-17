@@ -2,6 +2,7 @@ package engine
 
 import (
 	"sync"
+	"time"
 
 	"github.com/nevindra/bites/internal/clock"
 )
@@ -98,7 +99,7 @@ func (q *EventQueue) push(f []byte, retried bool) {
 	q.mu.Unlock()
 	if !retried {
 		if v := s.largest(q, own); v != nil {
-			v.evict()
+			v.evict(n)
 			q.push(f, true)
 			return
 		}
@@ -168,8 +169,10 @@ func (q *EventQueue) Done(batch [][]byte) {
 	clear(batch)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.s.sendUsed.Add(-q.writing)
-	q.writing = 0
+	if q.writing > 0 {
+		q.s.sendUsed.Add(-q.writing)
+		q.writing = 0
+	}
 	if q.spare == nil && q.end == QueueOpen && cap(batch) <= maxSpare {
 		q.spare = batch[:0]
 	}
@@ -203,7 +206,41 @@ func (q *EventQueue) signal() {
 func (q *EventQueue) held() (int64, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.queued + q.writing, q.end == QueueOpen && !q.closed
+	if q.closed {
+		return 0, false
+	}
+	if q.end == QueueOpen {
+		return q.queued + q.writing, true
+	}
+	if q.writing > 0 {
+		return q.writing, true
+	}
+	return 0, false
 }
 
-func (q *EventQueue) evict() { q.End(QueueOverBudget) }
+func (q *EventQueue) evict(need int64) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	if q.end == QueueOpen {
+		q.end = QueueOverBudget
+		q.s.sendUsed.Add(-q.queued)
+		q.q, q.queued = nil, 0
+	}
+	if need > 0 && q.writing > 0 && q.s.sendUsed.Load()+need > q.s.o.WS.SendBudget {
+		q.s.sendUsed.Add(-q.writing)
+		q.writing = 0
+		if q.cut != nil {
+			q.cut.Stop()
+			q.cut = nil
+		}
+		q.c.raw().SetWriteDeadline(time.Unix(1, 0))
+		q.c.closeFromOutside(q.c.raw())
+	} else if q.cut == nil {
+		q.cut = q.s.o.Clock.AfterFunc(q.s.o.WS.CloseTimeout, q.drop)
+	}
+	q.mu.Unlock()
+	q.signal()
+}

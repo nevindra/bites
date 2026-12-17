@@ -1621,6 +1621,54 @@ func TestAFrameThatWouldPassSendBudgetClosesTheSenderWhenItHoldsTheMost(t *testi
 	}
 }
 
+func TestAnInflightHogIsAbortedImmediatelyWithoutKillingHealthySenders(t *testing.T) {
+	hog, honest := newRoom(), newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/hog/{id}", hog.join)
+		app.Public().WebSocket("/honest/{id}", honest.join)
+	}, func(o *bites.Options) { o.Limits = bites.Limits{SendBudget: 120 << 10} })
+	_ = memWS(t, srv, "/hog/1")
+	h := hog.sock(t)
+	var bws []*wsc
+	var bs []*bites.Socket[wsOut]
+	for i := range 4 {
+		bw := memWS(t, srv, fmt.Sprintf("/honest/%d", i))
+		bws = append(bws, bw)
+		bs = append(bs, honest.sock(t))
+	}
+	// Send one 100 KiB frame to hog: memconn holds 64 KiB, so all 100 KiB sit inflight in the
+	// flusher with zero frames left in hog's queue.
+	if err := h.Send(wsOut{Text: strings.Repeat("x", 100<<10)}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// Each honest sender sends 25 KiB: the first evicts the inflight hog immediately (no 5 s wait
+	// and no cascade killing the other healthy sockets).
+	start := time.Now()
+	for i, s := range bs {
+		if err := s.Send(wsOut{Text: strings.Repeat("y", 25<<10)}); err != nil {
+			t.Fatalf("honest sender %d failed: %v", i, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("honest sends waited %v for inflight hog eviction", elapsed)
+	}
+	for i, bw := range bws {
+		if op, p := bw.next(); op != ws.OpText || len(p) < 25<<10 {
+			t.Fatalf("honest %d got opcode %d len %d", i, op, len(p))
+		}
+	}
+	if info := hog.waitClosed(t); info.Status != 1013 || info.Cause != bites.CauseQueueFull {
+		t.Fatalf("hog closed with %+v, want status 1013 CauseQueueFull", info)
+	}
+	select {
+	case info := <-honest.closed:
+		t.Fatalf("an honest socket was closed: %+v", info)
+	default:
+	}
+}
+
 func TestTheStartUpLogListsTheSocketsPerAddressLimitAndSaysWhetherItIsTheDefault(t *testing.T) {
 	route := func(app *bites.App) {
 		app.Public().WebSocket("/rooms/{id}", newRoom().join)

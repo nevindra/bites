@@ -489,3 +489,97 @@ func TestASocketWhose101CannotBeWrittenNeverOpensAndIsNotLeftAsAWebSocket(t *tes
 	default:
 	}
 }
+
+func TestControlFramesCoalescePendingPongsAndRespectSendBudget(t *testing.T) {
+	srv := New(nil, Options{
+		Clock:  clock.NewFake(epoch),
+		Logger: quietLogger(),
+		WS:     WSConfig{SendBudget: 1024, SendQueue: 1024},
+	})
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	c := &conn{srv: srv, nc: c1}
+	w := &WS{c: c, active: true, flushing: true} // flushing=true keeps queued frames in w.q for inspection
+	w.node.Init(w.tick)
+
+	// Send 50 pings of 100 bytes each (5,000 bytes total >> SendBudget 1024): pongs must coalesce
+	// to a single frame holding the last ping's payload.
+	var lastPayload []byte
+	for i := range 50 {
+		p := bytes.Repeat([]byte{byte('a' + i%26)}, 100)
+		lastPayload = p
+		f, err := ws.AppendPong(nil, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.control(f)
+	}
+	w.mu.Lock()
+	qlen := len(w.q)
+	qbytes := w.qbytes
+	gotFrame := w.q[0]
+	w.mu.Unlock()
+	if qlen != 1 {
+		t.Fatalf("queued %d pongs, want 1 (coalesced)", qlen)
+	}
+	if qbytes != int64(len(gotFrame)) || srv.sendUsed.Load() != qbytes {
+		t.Fatalf("qbytes=%d sendUsed=%d, want %d", qbytes, srv.sendUsed.Load(), len(gotFrame))
+	}
+	if !bytes.Equal(gotFrame[2:], lastPayload) {
+		t.Fatalf("coalesced pong payload did not keep the latest ping")
+	}
+
+	// Duplicate heartbeat pings also coalesce to 1.
+	w.control(emptyPingFrame)
+	w.control(emptyPingFrame)
+	w.mu.Lock()
+	qlen = len(w.q)
+	w.mu.Unlock()
+	if qlen != 2 {
+		t.Fatalf("queued %d frames after two pings, want 2 (1 pong + 1 ping)", qlen)
+	}
+
+	// When SendBudget is full, a new control frame must not overdraw srv.sendUsed.
+	w2 := &WS{c: c, active: true, flushing: true}
+	w2.node.Init(w2.tick)
+	srv.sendUsed.Store(1024)
+	f, _ := ws.AppendPong(nil, []byte("over-budget"))
+	w2.control(f)
+	if used := srv.sendUsed.Load(); used != 1024 {
+		t.Fatalf("control frame overdrew SendBudget: sendUsed=%d, want 1024", used)
+	}
+}
+
+func TestEventQueueEvictImmediatelyReleasesInFlightWritingBytes(t *testing.T) {
+	srv := New(nil, Options{
+		Clock:  clock.NewFake(epoch),
+		Logger: quietLogger(),
+		WS:     WSConfig{SendBudget: 100, SendQueue: 1024, CloseTimeout: 5 * time.Second},
+	})
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	c := &conn{srv: srv, nc: c1}
+	sw := &StreamWriter{c: c}
+	q := NewEventQueue(sw, 1024)
+	defer q.Close()
+
+	q.Push(bytes.Repeat([]byte("x"), 90))
+	batch, _ := q.Take() // all 90 bytes are now in-flight (q.writing == 90, q.queued == 0)
+	if srv.sendUsed.Load() != 90 {
+		t.Fatalf("sendUsed = %d, want 90", srv.sendUsed.Load())
+	}
+	// Evict to make room for 20 bytes: dropping queued (0) is not enough, so evict must release
+	// the 90 in-flight bytes immediately and close the connection.
+	q.evict(20)
+	if used := srv.sendUsed.Load(); used != 0 {
+		t.Fatalf("sendUsed after inflight EventQueue eviction = %d, want 0", used)
+	}
+	// Done and Close must not double-subtract.
+	q.Done(batch)
+	q.Close()
+	if used := srv.sendUsed.Load(); used != 0 {
+		t.Fatalf("sendUsed after Done+Close = %d, want 0", used)
+	}
+}

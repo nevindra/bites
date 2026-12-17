@@ -272,6 +272,8 @@ type WS struct {
 	hooks      uint8 // entries of leave that are no set, so Joined leaves them out
 	infoSet    bool
 	inTried    bool
+	hasPong    bool
+	hasPing    bool
 }
 
 // NewWS makes the WS of a route whose handshake the framework has accepted. If the user's
@@ -299,6 +301,7 @@ func (w *WS) Abort() {
 		s.sendUsed.Add(-d)
 	}
 	w.q, w.qbytes, w.partial = nil, w.inflight, false
+	w.hasPong, w.hasPing = false, false
 	w.mu.Unlock()
 	w.ctx.Cancel(ErrWSClosed)
 	for _, l := range leave {
@@ -846,6 +849,7 @@ func (w *WS) end() {
 		s.sendUsed.Add(-drop)
 	}
 	w.q, w.qbytes, w.partial = nil, w.inflight, false
+	w.hasPong, w.hasPing = false, false
 	w.mu.Unlock()
 	for _, l := range leave {
 		l.fn(w)
@@ -901,6 +905,7 @@ func (w *WS) beginClose(code uint16, reason string, info WSCloseInfo, drop, afte
 		w.qbytes -= d
 		clear(w.q[keep:])
 		w.q = w.q[:keep]
+		w.hasPong, w.hasPing = false, false
 	}
 	start := w.queue(frame)
 	if w.active {
@@ -1051,20 +1056,23 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 			w.mu.Unlock()
 			return false, nil
 		}
-		// Part of the frame is on the wire: the rest must follow it whole, before anything else,
-		// so it is queued whatever the budget says, and marked so that a close dropping the queue
-		// keeps it. A budget it overdraws refuses the next Send instead.
-		rest := frame[n:]
-		w.q = append(w.q, rest)
-		w.qbytes += int64(len(rest))
-		w.partial = true
-		s.sendUsed.Add(int64(len(rest)))
-		start := w.wantFlusher()
-		w.mu.Unlock()
-		if start {
-			go w.flush()
+		if n > 0 {
+			// Part of the frame is on the wire: the rest must follow it whole, before anything else,
+			// so it is queued whatever the budget says, and marked so that a close dropping the queue
+			// keeps it. A budget it overdraws refuses the next Send instead.
+			rest := frame[n:]
+			w.q = append(w.q, rest)
+			w.qbytes += int64(len(rest))
+			w.partial = true
+			s.sendUsed.Add(int64(len(rest)))
+			start := w.wantFlusher()
+			w.mu.Unlock()
+			if start {
+				go w.flush()
+			}
+			return true, nil
 		}
-		return true, nil
+		// n == 0 (EAGAIN): nothing went on the wire, so fall through to the budgeted queue path.
 	}
 	if !s.charge(&s.sendUsed, size, s.o.WS.SendBudget) {
 		w.mu.Unlock()
@@ -1086,35 +1094,68 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 // closed. The scan runs here and in EventQueue.Push and nowhere else, so a send that fits never
 // looks at another queue.
 func (w *WS) overBudget(frame []byte, retried bool) (bool, error) {
+	need := int64(len(frame))
 	if !retried {
 		w.mu.Lock()
 		own := w.qbytes
 		w.mu.Unlock()
 		if v := w.c.srv.largest(w, own); v != nil {
-			v.evict()
+			v.evict(need)
 			return w.send(frame, true)
 		}
 	}
-	w.evict()
+	w.evict(0)
 	return false, ErrWSQueueFull
 }
 
 // budgeted is a queue charged to SendBudget: a WebSocket's, or an event reader's.
 type budgeted interface {
-	// held is the bytes queued and in flight, and whether closing the queue would still help.
+	// held is the bytes queued and in flight, and whether evicting the queue can still free bytes.
 	held() (int64, bool)
-	// evict closes the queue for the budget, dropping what is queued.
-	evict()
+	// evict closes the queue for the budget, dropping what is queued; when need > 0 and dropping
+	// queued frames does not leave room for need, it also aborts any blocked in-flight write
+	// immediately so those bytes return to SendBudget without waiting CloseTimeout.
+	evict(need int64)
 }
 
 func (w *WS) held() (int64, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.qbytes, !w.closeSent && !w.done
+	if w.done {
+		return 0, false
+	}
+	if !w.closeSent {
+		return w.qbytes, true
+	}
+	if w.inflight > 0 || w.partial {
+		return w.qbytes, true
+	}
+	return 0, false
 }
 
-func (w *WS) evict() {
+func (w *WS) evict(need int64) {
+	s := w.c.srv
 	w.beginClose(ws.CloseTryAgain, "too many messages are waiting to be sent", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseQueueFull, Reason: "send budget"}, true, false)
+	if need <= 0 || s.sendUsed.Load()+need <= s.o.WS.SendBudget {
+		return
+	}
+	w.mu.Lock()
+	if s.sendUsed.Load()+need <= s.o.WS.SendBudget || w.qbytes == 0 {
+		w.mu.Unlock()
+		return
+	}
+	freed := w.qbytes
+	clear(w.q)
+	w.q = nil
+	w.qbytes = 0
+	w.inflight = 0
+	w.partial = false
+	w.hasPong = false
+	w.hasPing = false
+	s.sendUsed.Add(-freed)
+	w.mu.Unlock()
+	w.c.raw().SetWriteDeadline(time.Unix(1, 0))
+	w.c.closeFromOutside(w.c.raw())
 }
 
 // largest is the open queue other than self that holds more than own bytes and the most of all, or
@@ -1154,12 +1195,75 @@ func (s *Server) largest(self budgeted, own int64) budgeted {
 	return best
 }
 
-// control queues a ping, pong or other control frame: not counted against the queue's bound,
-// not written inline. A closed socket drops it.
+// control queues a ping or pong frame, bounded by SendQueue and SendBudget and never written
+// inline. Pending Pongs are coalesced to the most recent Ping (RFC 6455 section 5.5.2), and a
+// duplicate heartbeat Ping is skipped while one is already queued, so a stalled peer sending pings
+// cannot grow the queue or overdraw SendBudget. A closed socket drops it.
 func (w *WS) control(frame []byte) {
+	if len(frame) == 0 {
+		return
+	}
+	s := w.c.srv
+	op := ws.Opcode(frame[0] & 0x0f)
 	w.mu.Lock()
 	if w.closeSent || w.done {
 		w.mu.Unlock()
+		return
+	}
+	switch op {
+	case ws.OpPing:
+		if w.hasPing {
+			w.mu.Unlock()
+			return
+		}
+		size := int64(len(frame))
+		if w.qbytes+size > s.o.WS.SendQueue || !s.charge(&s.sendUsed, size, s.o.WS.SendBudget) {
+			w.mu.Unlock()
+			return
+		}
+		w.hasPing = true
+		start := w.queueCharged(frame, size)
+		w.mu.Unlock()
+		if start {
+			go w.flush()
+		}
+		return
+	case ws.OpPong:
+		if w.hasPong {
+			startIdx := 0
+			if w.partial && len(w.q) > 0 {
+				startIdx = 1
+			}
+			for i := len(w.q) - 1; i >= startIdx; i-- {
+				if len(w.q[i]) > 0 && ws.Opcode(w.q[i][0]&0x0f) == ws.OpPong {
+					delta := int64(len(frame)) - int64(len(w.q[i]))
+					if delta > 0 {
+						if w.qbytes+delta > s.o.WS.SendQueue || !s.charge(&s.sendUsed, delta, s.o.WS.SendBudget) {
+							w.mu.Unlock()
+							return
+						}
+					} else if delta < 0 {
+						s.sendUsed.Add(delta)
+					}
+					w.q[i] = frame
+					w.qbytes += delta
+					w.mu.Unlock()
+					return
+				}
+			}
+			w.hasPong = false
+		}
+		size := int64(len(frame))
+		if w.qbytes+size > s.o.WS.SendQueue || !s.charge(&s.sendUsed, size, s.o.WS.SendBudget) {
+			w.mu.Unlock()
+			return
+		}
+		w.hasPong = true
+		start := w.queueCharged(frame, size)
+		w.mu.Unlock()
+		if start {
+			go w.flush()
+		}
 		return
 	}
 	start := w.queue(frame)
@@ -1227,6 +1331,7 @@ func (w *WS) flush() {
 		}
 		w.q, w.spare = w.spare[:0], nil
 		w.partial = false // the head, partial or not, is in this batch and is written whole
+		w.hasPong, w.hasPing = false, false
 		var bytes int64
 		for _, f := range batch {
 			bytes += int64(len(f))
@@ -1246,13 +1351,16 @@ func (w *WS) flush() {
 		clear(batch)
 
 		w.mu.Lock()
-		w.qbytes -= bytes
+		release := w.inflight
+		w.qbytes -= release
 		w.inflight = 0
 		if cap(batch) <= 64 {
 			w.spare = batch[:0]
 		}
 		w.mu.Unlock()
-		s.sendUsed.Add(-bytes)
+		if release > 0 {
+			s.sendUsed.Add(-release)
+		}
 		if err != nil {
 			w.mu.Lock()
 			w.flushing = false
@@ -1261,6 +1369,7 @@ func (w *WS) flush() {
 				w.qbytes = 0
 			}
 			w.q = nil
+			w.hasPong, w.hasPing = false, false
 			w.mu.Unlock()
 			c.closeFromOutside(c.raw()) // a write that failed or timed out ends the socket; the read loop sees it
 			return
