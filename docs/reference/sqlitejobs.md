@@ -134,7 +134,7 @@ There is no `Table` (the names are fixed, see [`sqlite/jobs.Table`](#sqlitejobst
 | `Observers` | none | see each attempt |
 | `StopWait` | **20 seconds** | how long the Worker lets running jobs finish once the app stops it, before it cancels them with `ErrStopping`; it and the second after must stay under the app's `ComponentTimeout` (**30 seconds**) |
 | `Log` | the app's logger once the Worker started, else `slog.Default()` | the Queue's own lines |
-| `OnFailed` | none | called after a job transitions to `StateFailed` (final attempt failure, `Fail`, `Job.Fail`, or final-attempt `Rescue`), outside the transaction with the final `Record` and cause; panics are recovered and logged |
+| `OnFailed` | none | called after a job transitions to `StateFailed` (final attempt failure, `Fail`, `Job.Fail`, or final-attempt `Rescue`), outside the transaction with the final `Record` and cause; during Worker housekeeping, rescue hooks run asynchronously off `houseLoop` on a dedicated queue drained at shutdown; panics are recovered and logged |
 
 With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, so such a test gives a longer `Lease` or runs its jobs with `Work`. SQLite has one writer, so the jobs that run at once write one after another; more workers help jobs that wait on something else.
 
@@ -220,7 +220,7 @@ Worker is the Component that runs the jobs of a Queue and the schedules of its k
 func (c *Queue) Work(ctx context.Context) (int, error)
 ```
 
-Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`sqlite/jobs/jobstest.RunDue`](#sqlitejobsjobstestrundue); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
+Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due `Kind.Every` and `Kind.Cron` periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`sqlite/jobs/jobstest.RunDue`](#sqlitejobsjobstestrundue); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
 
 ### `sqlite/jobs.Queue.Rescue`
 
@@ -435,7 +435,7 @@ Every enqueues a job of the kind with `args` once in every period of `interval`.
 func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions)
 ```
 
-Cron enqueues a job of the kind with `args` at each time of `spec`. `spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 0 2 * * *"` (`TZ=` is read too), required and never `Local`, as [`job.Cron`](./app.md#jobcron) reads it: a binary on an image with no zoneinfo imports `time/tzdata` or is built with `-tags timetzdata`. The Worker runs a `job.Cron` named `sqlitejobs-<schedule>` on the app's clock, and each occurrence is recorded in the periodic table in the transaction that enqueues its job, so an occurrence is enqueued once across a restart and when the next release starts while the last still runs. An occurrence that came while no Worker ran is not made up. A process that registers the kind and does not add the Worker runs no schedule. The job's `ScheduledAt` is the occurrence and its `UniqueKey` is `<schedule>@<Unix seconds>`. It panics with `job.Cron`'s message for a spec, zone or missing zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
+Cron enqueues a job of the kind with `args` at each time of `spec`. `spec` starts with its time zone, `"CRON_TZ=Asia/Jakarta 0 2 * * *"` (`TZ=` is read too), required and never `Local`, as [`job.Cron`](./app.md#jobcron) reads it: a binary on an image with no zoneinfo imports `time/tzdata` or is built with `-tags timetzdata`. Schedules follow `Options.Clock` (or the real clock when nil) and persist the last recorded occurrence in `bites_jobs_periodic` in the transaction that enqueues the job, so an occurrence is enqueued once across a restart and an occurrence missed while no Worker ran is caught up once (enqueuing the latest missed occurrence and skipping older ones) when a Worker starts or polls. Both the Worker and [`Queue.Work`](#sqlitejobsqueuework) evaluate due cron schedules, so `Work` and `jobstest.RunDue` exercise `Kind.Cron` without a running Worker. A process that registers the kind and does not run the Worker or `Work` runs no schedule. The job's `ScheduledAt` is the occurrence and its `UniqueKey` is `<schedule>@<Unix seconds>`. It panics with `job.Cron`'s message for a spec, zone or missing zone it refuses, and as `Every` does for the rest, naming the line of the `Kind.Cron` call.
 
 ### `sqlite/jobs.ScheduleOptions`
 
@@ -465,7 +465,7 @@ type Job[T any] struct {
 }
 ```
 
-Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does, and the job then waits `2^(attempt-1) - 1` seconds, at most an hour, before it is claimed again (the first rescue is due at once), so a job that kills its process does not run its attempts one after another. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start), to the millisecond, and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own.
+Job is what a handler gets. `Attempt` is 1 on the first run; a snooze and a release at shutdown do not count, a lease that ran out does, and the job then waits `2^(attempt-1) - 1` seconds, at most an hour, plus up to 20% random jitter before it is claimed again (the first rescue is due at once), so a job that kills its process does not run its attempts one after another. When `Attempt` equals `MaxAttempts` and the handler returns an error, the job fails for good. `ScheduledAt` is when the job was first due (enqueued, its `RunAt` or `Delay`, or its period's start), to the millisecond, and does not change on a retry or a snooze: the value to key an idempotent write on. The attempt's `ctx` carries the trace the job was enqueued under, with a span of its own.
 
 ### `sqlite/jobs.Job.Fence`
 

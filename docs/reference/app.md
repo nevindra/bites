@@ -885,7 +885,7 @@ ComponentName is the name `Every`, `Cron` or `Worker` was given, and empty for t
 func (t Task) Run(ctx context.Context) error
 ```
 
-Run runs the task until `ctx` ends and returns once its work in progress has returned. A module that runs a Task inside its own Component calls it from that Component's `Run`; a Task given to `Manage` directly is run by the app, so an application does not call it. On the zero Task it returns an error saying to make one with `Every`, `Cron` or `Worker`.
+Run runs the task until `ctx` ends and returns once its work in progress has returned. A module that runs a Task inside its own Component calls it from that Component's `Run`; a Task given to `Manage` directly is run by the app, so an application does not call it. Every Task (`Worker`, `Every`, and `Cron`) can be restarted cleanly after a previous `Run` has returned. On the zero Task it returns an error saying to make one with `Every`, `Cron` or `Worker`.
 
 ### `job.Worker`
 

@@ -53,13 +53,14 @@ CREATE TABLE users (
 | `pg/migrate` | [`Pool.Migrate`](#sqlitepoolmigrate), in this module | no program runs migrations without the pool yet |
 | `pgtest.Open` needs `BITES_PG_URL` | [`sqlitetest.Open`](#sqlitetestopen) makes a file, never skips | SQLite is a file |
 
-**Rows and fields.** A result's columns fill the exported fields of `T` by name: a field's column is its name in snake_case (`bites.SnakeCase`: `CreatedAt` is `created_at`, `UserID` is `user_id`), or the name its `db` tag gives (`` `db:"mail"` ``). `db:"-"` leaves a field out; unexported fields are not columns; an embedded struct's fields are the row's. The tag's options are `key`, `default` and `updated` (see [`sqlite.NewTable`](#sqlitenewtable)). A field that may be NULL is a `bites.Opt` (absent for NULL). `T` may instead be one scalar (`int64`, `string`, `bool`, `time.Time`, `uuid.UUID`, a `sql.Scanner`) for a statement of one column. A field is read by `database/sql`, but for:
+**Rows and fields.** A result's columns fill the exported fields of `T` by name: a field's column is its name in snake_case (`bites.SnakeCase`: `CreatedAt` is `created_at`, `UserID` is `user_id`), or the name its `db` tag gives (`` `db:"mail"` ``). `db:"-"` leaves a field out; unexported fields are not columns; an embedded struct's fields are the row's, with field shadowing following Go's promotion rules (a shallower field shadows deeper embedded fields of the same Go name). The tag's options are `key`, `default` and `updated` (see [`sqlite.NewTable`](#sqlitenewtable)). A field that may be NULL is a `bites.Opt` (absent for NULL) or a pointer (`*string`, `*int64`, `*time.Time`, `*uuid.UUID`, `*bites.Date`, etc., supported in both `Check` and scanning). `T` may instead be one scalar (`int64`, `string`, `bool`, `time.Time`, `uuid.UUID`, a `sql.Scanner`) for a statement of one column. A field is read by `database/sql`, but for:
 
 | Field | Read from |
 |---|---|
 | `time.Time` | text in the stored form, any RFC 3339 time, SQLite's own `YYYY-MM-DD HH:MM:SS[.SSS]` and `YYYY-MM-DD` (what `datetime('now')` and `date('now')` give, read as UTC); always UTC |
 | a type whose pointer is an `encoding.TextUnmarshaler` and not a `sql.Scanner` (`uuid.UUID`, `bites.Date`) | its text form |
 | `bites.Opt[E]` | NULL as absent, else as `E` is read |
+| `*E` (a single pointer, such as `*string`, `*int64`, `*time.Time`, `*uuid.UUID`, `*bites.Date`) | NULL as nil, else as `E` is read |
 
 Errors that a result does not fit begin with the declaration:
 
@@ -131,7 +132,7 @@ It panics, naming the file and line, for:
 | a struct with no exported field | `has no exported field` |
 | two fields of one column | `User.UserID and User.User are both the column "user_id"` |
 | a `db` tag whose name is not a lower-case SQL name, or whose option is not `key`, `default` or `updated` | `option "auto" is not one sqlite knows` |
-| a field tagged both `key` and `default`, or `updated` with either | `tagged both key and default` |
+| a field tagged `updated` with `key` or `default` | `tagged updated with key or default` |
 
 ### `sqlite.Query`
 
@@ -197,7 +198,7 @@ func NewTable[T any](name string, opts ...DeclOption) *Table[T]
 
 NewTable declares the table `name` (a lower-case name), which rows of `T` are written to, at package level so the pool's `Check` prepares its insert, update and delete and reads its columns. Every exported field of `T` is a column, named as in a query.
 
-- **The key** is the fields tagged `` `db:",key"` ``, or else the field whose column is `id`. `Update` finds the row by it.
+- **The key** is the fields tagged `` `db:",key"` ``, or else the field whose column is `id`. `Update` finds the row by it. A non-`id` identity or default primary key may be tagged `` `db:",key,default"` `` so `Insert` leaves it out while zero (letting the column's default apply) while `Update` still uses it to find the row.
 - **A field tagged `` `db:",default"` `` is left out of `Insert` and `Update` while it holds its zero value**, so the column's default applies on an insert (an `INTEGER PRIMARY KEY`'s is the next rowid, a time's `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`) and the stored value stays on an update. `Check` refuses the tag on a column that has no default.
 - **A field tagged `` `db:",updated"` `` is never written from the field.** `Insert` leaves it to the column's default. `Update` sets it to SQLite's clock, `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`, in its `SET`, so the row it returns holds the new time: SQLite's `RETURNING` does not see what a trigger changed, which is why `Update` sets it where `pg` leaves it to the trigger. A declared `Statement` that updates the row is covered by an `AFTER UPDATE` trigger.
 - **`Check` refuses an `updated` tag** on a column with no default, and on a table with no `UPDATE` trigger on every column (not `UPDATE OF`) whose body names the column, giving the trigger to add:

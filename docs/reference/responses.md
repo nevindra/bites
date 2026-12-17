@@ -856,12 +856,12 @@ type Event struct {
 	// Name is the event type; the browser's default, "message", when empty.
 	Name string
 	// Retry is how long the browser waits before reconnecting, in whole milliseconds; zero sends
-	// nothing.
+	// nothing, and a negative or sub-millisecond value is ErrBadEvent.
 	Retry time.Duration
 }
 ```
 
-Event is the head of one Server-Sent Event that [`EventSender.SendEvent`](#eventsendersendevent) sends: the fields that come before its data, which is the value sent. The zero value is an event of the browser's default type, `message`, with no id. There is no `Data` field: the data of an event is always the value, written as JSON, or as it is for a `string`.
+Event is the head of one Server-Sent Event that [`EventSender.SendEvent`](#eventsendersendevent) sends: the fields that come before its data, which is the value sent. The zero value is an event of the browser's default type, `message`, with no id. A negative `Retry` or one under a millisecond (`0 < Retry < 1ms`) is refused with [`ErrBadEvent`](#errbadevent). There is no `Data` field: the data of an event is always the value, written as JSON, or as it is for a `string`.
 
 ### `Events`
 
@@ -940,7 +940,7 @@ Send writes `v` as the data of one event of the browser's default type, `message
 func (e EventSender[T]) SendEvent(ev Event, v T) error
 ```
 
-SendEvent is `Send` with the `ID`, `Name` and `Retry` of `ev`, written in the order `id`, `event`, `retry`, `data`: the `Name` is the event type a browser's `addEventListener` names, and the `ID` becomes the `Last-Event-ID` the browser sends when it reconnects. An `ID` or `Name` with a line break is an [`ErrBadEvent`](#errbadevent) and nothing is sent.
+SendEvent is `Send` with the `ID`, `Name` and `Retry` of `ev`, written in the order `id`, `event`, `retry`, `data`: the `Name` is the event type a browser's `addEventListener` names, and the `ID` becomes the `Last-Event-ID` the browser sends when it reconnects. An `ID` or `Name` with a line break (or a NUL in `ID`), or a `Retry` that is negative or positive under 1 millisecond (`0 < Retry < 1ms`), is an [`ErrBadEvent`](#errbadevent) and nothing is sent.
 
 ### `EventSender.Comment`
 
@@ -953,7 +953,7 @@ Comment writes a comment line, which the browser ignores, and flushes it: the he
 ### `ErrBadEvent`
 
 ```go
-var ErrBadEvent = errors.New("bites: an event id or name contains a line break")
+var ErrBadEvent = errors.New("bites: invalid event head (line break in id/name, or negative/sub-millisecond retry)")
 ```
 
-ErrBadEvent is returned by `EventSender.SendEvent` for an `ID` or `Name` with a line break (or a NUL in the `ID`), which would end the field and start another one of the sender's choosing. Nothing is sent. Test with `errors.Is(err, bites.ErrBadEvent)`.
+ErrBadEvent is returned by `EventSender.SendEvent` for an `ID` or `Name` with a line break (or a NUL in the `ID`), which would end the field and start another one of the sender's choosing, or for a `Retry` that is negative or sub-millisecond (`0 < Retry < 1ms`). Nothing is sent. Test with `errors.Is(err, bites.ErrBadEvent)`.

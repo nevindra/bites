@@ -21,7 +21,7 @@ What to know before using it:
 - **An error is not cached; a value that means nothing is.** `Remember[*User]` returning `nil, nil` stores `null`.
 - **Limits are on by default**: 250 bytes a key, 1 MiB a value, 30 seconds for the function of a `Remember`, 10,000 entries and 64 MiB for the memory store. Each is an error that says what to change.
 - **A store that fails returns its error**; no function runs on top of a store that is down. A lock that cannot be taken because the store is down is that error, never `ErrLocked`.
-- **Time is the app's clock** (`bites.Now(ctx)`): a test on a `bitetest.Clock` moves every store.
+- **Time follows the server in production and the test clock in tests**: `Memory` reads `bites.Now(ctx)`, while distributed stores (`pg/cache`, `redis/cache`) use the server clock (`statement_timestamp()` or Redis `TIME`) by default so instances agree, and switch to `bites.Now(ctx)` whenever `ctx` carries a `bitetest.Clock` so tests move every store.
 
 ### `cache.New`
 
@@ -138,7 +138,7 @@ RememberOption changes what `Remember` does: `StaleFor`, `Exclusive`, or both.
 func StaleFor(d time.Duration) RememberOption
 ```
 
-StaleFor lets `Remember` serve a value that has outlived its `ttl` for up to `d` longer while one refresh runs in the background. The entry is kept for `ttl` plus `d`. Give every call for one key the same `d`: a `Get`, or a `Remember` without `StaleFor`, treats the stale window as live time. A negative `d` is an error: `StaleFor is -1s: give a positive duration, or leave StaleFor out`.
+StaleFor lets `Remember` serve a value that has outlived its `ttl` for up to `d` longer while one refresh runs in the background. The entry is kept for `ttl` plus `d`. When combined with `Exclusive`, a background refresh that finds another instance already holding the refresh lock steps aside instead of polling or logging a warning, avoiding background refresh storms. Give every call for one key the same `d`: a `Get`, or a `Remember` without `StaleFor`, treats the stale window as live time. A negative `d` is an error: `StaleFor is -1s: give a positive duration, or leave StaleFor out`.
 
 ### `cache.Exclusive`
 
@@ -156,7 +156,7 @@ It costs a round trip to the Store for the lock on every miss. The function's co
 func (c *Cache) Forget(ctx context.Context, key string) (bool, error)
 ```
 
-Forget removes the value or counter under `key` and says whether there was one. Forgetting what is not there is `(false, nil)`. It first leaves a note under the key, for twice `ComputeTimeout` plus a second, that a `Remember` already running for the key checks after it stores: a run that began before the Forget and stored the value it read before the write has that value removed again (and only that value), so a Forget after a commit is not undone by a fill that was in flight. Between the fill's store and its check the old value can be read; a `Remember` that began after the Forget is not touched. It costs one more round trip to the Store.
+Forget removes the value or counter under `key` and says whether there was one. Forgetting what is not there is `(false, nil)`. It first leaves a note under the key, for twice `ComputeTimeout` plus a second, that a `Remember` already running for the key checks after it stores: a run that began before the Forget and stored the value it read before the write has that value removed again (and only that value), so a Forget after a commit is not undone by a fill that was in flight. It also detaches any in-flight `Remember` singleflight for the key in this process, so callers arriving after the Forget start a fresh run instead of joining the stale flight and receiving its pre-Forget value. Between the fill's store and its check the old value can be read; a `Remember` that began after the Forget is not touched. It costs one more round trip to the Store.
 
 ### `cache.Cache.Increment`
 
@@ -214,7 +214,7 @@ Extend makes the lock end `ttl` from now, for work that turned out longer than t
 func (l *Lock) Release(ctx context.Context) error
 ```
 
-Release gives the lock back. It removes the lock only while the Store still holds this holder's token, so a holder whose `ttl` ended never frees the lock of the one that took it after. When the lock was no longer this holder's, nothing is removed and the error satisfies `errors.Is(err, ErrLockLost)`. A second `Release` does nothing and returns nil. With a done `ctx` nothing is removed and the lock ends by its `ttl`; release on a context that outlives the request (`context.WithoutCancel`) to avoid that.
+Release gives the lock back. It removes the lock only while the Store still holds this holder's token, so a holder whose `ttl` ended never frees the lock of the one that took it after. When the lock was no longer this holder's, nothing is removed and the error satisfies `errors.Is(err, ErrLockLost)`. `Release` is serialized and concurrency-safe: concurrent or repeated `Release` calls on the same `*Lock` do not race or return a false `ErrLockLost`, and any call after the first does nothing and returns nil. With a done `ctx` nothing is removed and the lock ends by its `ttl`; release on a context that outlives the request (`context.WithoutCancel`) to avoid that.
 
 ### `cache.ErrLocked`
 
@@ -246,7 +246,7 @@ type Store interface {
 }
 ```
 
-Store is where a Cache keeps its bytes. It knows keys, bytes and time, and nothing of types. Every method is safe for concurrent use, and every method that changes a key is atomic for that key across every instance that shares the Store. Every method judges an entry with `bites.Now(ctx)`, never the clock of the database or the server. A `ttl` that is not positive is an error. A call with a done `ctx` changes nothing and returns its error. An error is an infrastructure failure, never "not found" or "not acquired".
+Store is where a Cache keeps its bytes. It knows keys, bytes and time, and nothing of types. Every method is safe for concurrent use, and every method that changes a key is atomic for that key across every instance that shares the Store. When `ctx` carries a test clock (`bitetest.Clock`), every Store judges entries with `bites.Now(ctx)` so tests move time without sleeping; without a test clock, distributed stores (`pg/cache`, `redis/cache`) use the server's clock (`statement_timestamp()` or Redis `TIME`) so instances agree on TTLs and locks. A `ttl` that is not positive is an error. A call with a done `ctx` changes nothing and returns its error. An error is an infrastructure failure, never "not found" or "not acquired".
 
 `Get` returns the live entry, and `(Entry{}, false, nil)` for none. `Set` replaces what the key held. `Add` sets the key only when no live entry holds it, and of any number of callers racing exactly one gets true. `Delete` says whether a live entry was removed. `DeleteIf` removes the key only when its live entry holds exactly `value`, and is how a lock is released by its owner and by no one else. `ExtendIf` makes the live entry end `ttl` from now only when it holds exactly `value`, keeping the value; a different value, a missing key and an entry that ended are `(false, nil)` and change nothing, so an entry that ended is never brought back: it is how a lock's holder extends its own lease. `Increment` adds to the integer under the key, stored as decimal text, starting an absent or expired key at the delta with the new `ttl` and keeping the end of a live one. Test an implementation with [`cachetest.TestStore`](#cachetestteststore) and [`cachetest.TestLock`](#cachetesttestlock).
 
@@ -277,7 +277,7 @@ NewMemory returns a Memory. It panics, `cache.NewMemory: <reason>` and `register
 type Memory struct { /* unexported */ }
 ```
 
-Memory is a Store in the process's memory, bounded by entries and bytes, dropping the least recently used. It is private to one process: two instances do not share it, so use it for a cache that may differ between instances and for tests, and a [`pg/cache`](./pgcache.md) or [`redis/cache`](./rediscache.md) store for one that must not. It starts no goroutine: an expired entry is dropped when it is read, written over, or reached by an eviction. A `Set` of an entry larger than `MaxBytes` is an error: `an entry of N bytes (...) is larger than the memory store's MaxBytes of M: cache a smaller value or raise MaxBytes`.
+Memory is a Store in the process's memory, bounded by entries and bytes, dropping the least recently used. It is private to one process: two instances do not share it, so use it for a cache that may differ between instances and for tests, and a [`pg/cache`](./pgcache.md) or [`redis/cache`](./rediscache.md) store for one that must not. It starts no goroutine: an expired entry is dropped when it is read, written over, or reached by an eviction (and purged expired entries are not counted in `MemoryStats.Evictions`). Active control entries, namely locks (`l:`), `Remember` `Exclusive` locks (`r:`), and `Forget` notes (`t:`), are protected from LRU eviction so value-cache churn never drops an active lock or note. A `Set`, `Add`, or `Increment` of an entry larger than `MaxBytes` is an error: `an entry of N bytes (...) is larger than the memory store's MaxBytes of M: cache a smaller value or raise MaxBytes`.
 
 ### `cache.Memory.Stats`
 
@@ -308,7 +308,7 @@ type MemoryStats struct {
 }
 ```
 
-`Entries` is how many entries are held, expired ones that have not been touched included. `Bytes` is what they count against `MaxBytes`. `Evictions` is how many live entries were dropped to stay inside the limits since the store was made; a rising number is a cache too small for its working set.
+`Entries` is how many entries are held, expired ones that have not been touched included. `Bytes` is what they count against `MaxBytes`. `Evictions` is how many live entries were dropped to stay inside the limits since the store was made (expired entries purged during eviction are not counted); a rising number is a cache too small for its working set.
 
 ### `cache.DefaultMemoryEntries`
 

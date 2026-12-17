@@ -1,6 +1,6 @@
 # redis/cache
 
-**The module that keeps a Cache in Redis or Valkey as a `cache.Store`: one hash a key, every change one Lua script and one round trip, atomic across every instance, with the end of each entry on the app's clock.**
+**The module that keeps a Cache in Redis or Valkey as a `cache.Store`: one hash a key, every change one Lua script and one round trip, atomic across every instance, with the end of each entry judged on the Redis server's clock by default (or the test clock in tests).**
 
 **Guide:** [Caching and locks](../guide/caching.md) · **Design:** [Caching](../design/caching.md)
 
@@ -17,7 +17,7 @@ There is no table to create and no sweep to run: Redis deletes a key when its TT
 
 What to know before using it:
 
-- **An entry is a hash of `e`, its end in microseconds on the app's clock, and `d`, its bytes.** The TTL only frees the space: an entry is judged by `e` against `bites.Now(ctx)`, so a test that moves a clock moves it and a Redis whose clock drifts does not disagree with the application.
+- **An entry is a hash of `e`, its end in microseconds, and `d`, its bytes.** By default `e` is judged against Redis's server clock (`redis.call('TIME')`), so instances whose local clocks differ agree on every lock and TTL; when `ctx` carries a test clock (`bitetest.Clock`), `bites.Now(ctx)` is passed instead so advancing the test clock moves the store. Redis's own TTL frees the space.
 - **Keys are written as the `Cache` gives them**, its `Prefix` first, so they can be read and deleted with `redis-cli`. They are not hashed: never put an email or a secret in a key.
 - **One key a script**, so a cluster spreads the cache over its shards.
 - **A lock is one script at each step**: `DeleteIf` deletes and `ExtendIf` moves `e` and the TTL of a hash only when `e` is after now and `d` is the token, so a holder whose ttl ended neither removes nor extends the next holder's lock, nor brings its own back (`specs/cache-lock`).
@@ -68,4 +68,4 @@ func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time
 func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error)
 ```
 
-The seven methods of [`cache.Store`](./cache.md#cachestore) on Redis and Valkey, each one Lua script on one key, so each is atomic across every instance and a cluster spreads the cache over its shards. Time is the app's clock (`bites.Now(ctx)`): the end of an entry is a field of its hash, and Redis's own TTL only frees space.
+The seven methods of [`cache.Store`](./cache.md#cachestore) on Redis and Valkey, each one Lua script on one key, so each is atomic across every instance and a cluster spreads the cache over its shards. Time is Redis's `TIME` by default (so instances agree on TTLs and locks), or `bites.Now(ctx)` when `ctx` carries a test clock (`bitetest.Clock`): the end of an entry is a field of its hash, and Redis's own TTL frees space. A ttl that is not positive is an error; a positive ttl under 1 microsecond is clamped to 1 microsecond.

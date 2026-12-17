@@ -106,7 +106,7 @@ type GetURL struct {
 }
 ```
 
-`Expires` is how long the URL works, from now: zero is `DefaultExpires` (15 minutes), a negative value or one over `MaxExpires` (7 days) is refused. `Attachment`, when not empty, makes the browser save the file under that name (only the part after the last `/` or `\` is used); empty sends no `Content-Disposition` and the browser shows the file when it can.
+`Expires` is how long the URL works, from now: zero is `DefaultExpires` (15 minutes), and a value below 1 second (including negative) or over `MaxExpires` (7 days) is refused. `Attachment`, when not empty, makes the browser save the file under that name (only the part after the last `/` or `\` is used); empty sends no `Content-Disposition` and the browser shows the file when it can.
 
 ### `storage.PutURL`
 
@@ -117,7 +117,7 @@ type PutURL struct {
 }
 ```
 
-`Expires` is as for `GetURL`. `Size` is the exact number of bytes the client will send, from 0 to the disk's `MaxSize`; it is part of the signature, so a client that sends another length is refused by the store. There is no "unknown": an upload whose size the application cannot state goes through a `Put` in a handler.
+`Expires` is as for `GetURL` (zero for `DefaultExpires`, otherwise 1 second to `MaxExpires`). `Size` is the exact number of bytes the client will send, from 1 to the disk's `MaxSize`: a `Size` of 0 or less is refused across Local, Memory and S3, and one over `MaxSize` is `ErrTooLarge`. `Size` is part of the signature, so a client that sends another length is refused by the store. There is no "unknown": an upload whose size the application cannot state goes through a `Put` in a handler.
 
 ### `storage.Signed`
 
@@ -130,7 +130,7 @@ type Signed struct {
 }
 ```
 
-A request the client makes against the store itself. `Method` is `GET` or `PUT`. `URL` is the whole address with its query string and works only with `Method` and `Header`; treat it as a secret until `Expires`. `Header` holds the headers the client must send exactly as given (an upload's `Content-Type` and `Content-Length`), and is empty for a download. S3's `PUT` URL signs both headers; Local's signs the `size` in its query.
+A request the client makes against the store itself. `Method` is `GET` or `PUT`. `URL` is the whole address with its query string and works only with `Method` and `Header`; treat it as a secret until `Expires`. `Header` holds the headers the client must send exactly as given (an upload's `Content-Type` and `Content-Length`), and is empty for a download. S3's `PUT` URL signs both headers; Local and Memory return the same `Content-Type` and `Content-Length` in `Header`, with Local signing the `size` in its query.
 
 ### `storage.Object`
 
@@ -177,7 +177,7 @@ One page of a listing, in the order of the keys as bytes. Every key in `Objects`
 func Serve(ctx context.Context, s Store, key string) (bites.File, error)
 ```
 
-The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type and Cache-Control are the ones stored with the object; an object with no stored type (one put in a Local directory by hand) gets the type of the key's extension, or `application/octet-stream`. Set `ContentType` on the result to say another. An object whose type is not an image other than SVG, a PDF, a video or an audio is a download: the result has `Attachment` set to the last element of the key and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file cannot run a script on the application's origin, and every result has `X-Content-Type-Options: nosniff`. Set `Attachment` to another name to save under it, or to `""` to show the object (it stays sandboxed); delete `Content-Security-Policy` from `Header` only for objects that people you trust put. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent; an object replaced between them fails that one answer with `ErrChanged`.
+The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type and Cache-Control are the ones stored with the object; an object with no stored type (one put in a Local directory by hand) gets the type of the key's extension, or `application/octet-stream`. Set `ContentType` on the result to say another. Only an explicit raster image allowlist (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `image/bmp`, `image/x-icon`), `application/pdf`, `video/*` or `audio/*` is shown inline; anything else (including SVG and other `image/*` types) is a download, so the result has `Attachment` set to the last element of the key and `Content-Security-Policy: sandbox`, preventing an uploaded HTML or SVG file from running a script on the application's origin, and every result has `X-Content-Type-Options: nosniff`. Set `Attachment` to another name to save under it, or to `""` to show the object (it stays sandboxed); delete `Content-Security-Policy` from `Header` only for objects that people you trust put. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent, and `Serve` checks ETag consistency between the two (via `If-Match` on S3, or comparing the opened reader's ETag on Local and Memory): an object replaced between them, even with an overwrite of the same size, fails that one answer with `ErrChanged`.
 
 ### `storage.MaxMetadataSize`
 
@@ -293,7 +293,7 @@ type LocalOptions struct {
 
 ### `storage.Local`
 
-A disk that keeps objects as files in one directory: the key `a/b.png` is the file `b.png` in the folder `a`. It opens the directory as an `os.Root`, so a name that leaves it, a symbolic link that points out included, is refused by the operating system. `Put` writes a temporary file in the target's folder (named `.put-...`), writes it to disk and renames it over the key; a crash leaves a `.put-` file that no listing shows. Files are created `0640`, folders `0750`. A key that is also a folder is `ErrConflict`. `Delete` leaves an emptied folder. `List` is in the order of the keys as bytes whatever the file system's order is, and holds one folder's listing for each level of depth. It implements `Store`, `Presigner` (with `GetLink` and `PutLink`), `bites.Checker` and `io.Closer`. The content type, Cache-Control and metadata of an object are kept in a JSON sidecar at `.meta/<dir>/.<name>.json` (no key can name it), which records the ETag of the object it describes: `Stat` ignores a sidecar that does not match (a crash between two renames, a file replaced by hand), and the object then has no stored type and `File` sends the extension's. `Delete` removes both. `IfNoneMatch` hard-links the new file to the key, so it needs a file system with hard links.
+A disk that keeps objects as files in one directory: the key `a/b.png` is the file `b.png` in the folder `a`. It opens the directory as an `os.Root`, so a name that leaves it, a symbolic link that points out included, is refused by the operating system. `Put` writes a temporary file in the target's folder (named `.put-...`), writes it to disk and renames it over the key; a crash leaves a `.put-` file that no listing shows. Files are created `0640`, folders `0750`. A key that is also a folder is `ErrConflict`. On Unix, the ETag includes the file's inode alongside its modification time and size, so a same-size overwrite within one timestamp tick still changes the ETag. `Delete` removes both the object and its sidecar and prunes empty parent folders up to the root and `.meta`. `List` is in the order of the keys as bytes whatever the file system's order is, and holds one folder's listing for each level of depth. It implements `Store`, `Presigner` (with `GetLink` and `PutLink`), `bites.Checker` and `io.Closer`. The content type, Cache-Control and metadata of an object are kept in a JSON sidecar at `.meta/<dir>/.<name>.json` (no key can name it), which records the ETag of the object it describes: `Stat` ignores a sidecar that does not match (a crash between two renames, a file replaced by hand), and the object then has no stored type and `File` sends the extension's. `IfNoneMatch` hard-links the new file to the key, so it needs a file system with hard links.
 
 ### `storage.Local.ComponentName`
 
@@ -445,7 +445,7 @@ The methods of [`storage.Store`](#storagestore) on a folder of the file system, 
 
 ### `storage.Local.PresignGet`, `storage.Local.PresignPut`
 
-The methods of [`storage.Presigner`](#storagepresigner) on a folder. `PresignGet` signs the URL, and `Attachment`, when given, is the name it is asked to carry, for the application's route to set `File.Attachment` from. `PresignPut` signs the URL with the size, which the application's route passes to `Put`, so a body of another length is `ErrSizeMismatch`.
+The methods of [`storage.Presigner`](#storagepresigner) on a folder. `PresignGet` signs the URL, and `Attachment`, when given, is the name it is asked to carry, for the application's route to set `File.Attachment` from. `PresignPut` signs the URL with the size, which the application's route passes to `Put`, so a body of another length is `ErrSizeMismatch`; it includes `Content-Type` (the type of the key's extension) and `Content-Length` in `Signed.Header`, matching S3 and Memory.
 
 ### `storage.Memory.Put`, `storage.Memory.Open`, `storage.Memory.Stat`, `storage.Memory.Delete`, `storage.Memory.List`, `storage.Memory.Copy`
 
