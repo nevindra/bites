@@ -8,6 +8,7 @@ field Problem.Origin string
 field Sources.Args []string
 field Sources.Env []string
 field Sources.Files []File
+field Sources.SecretFiles fs.FS
 func Load[T any](src Sources) (T, error)
 func Process() Sources
 method Error.Error func() string

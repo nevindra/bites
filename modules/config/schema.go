@@ -17,8 +17,9 @@ type field struct {
 	goPath string       // from the root: DB.PoolMax
 	env    string       // the env tag, "" when the field has none
 	flag   string       // the flag tag, "" when the field has none
-	fkey   string       // the key in a JSON or YAML file: the env name in lower case
-	key    string       // what a problem calls the setting: the variable, else -flag
+	fkey      string       // the flat key in a JSON or YAML file: the env name in lower case
+	nestedKey string       // the dotted nested key inside a struct group (e.g. "database.url"), "" at root
+	key       string       // what a problem calls the setting: the variable, else -flag
 	index  []int        // from the root struct
 	typ    reflect.Type // the declared type
 	elem   reflect.Type // the type after Opt is removed
@@ -35,10 +36,27 @@ type field struct {
 	deprec bool   // the field's doc comment has a Deprecated: paragraph
 }
 
-// schema is the settings of a struct, groups flattened.
+// groupNode is one level of the Go struct group hierarchy for nested JSON and YAML files.
+type groupNode struct {
+	goPath   string
+	groups   map[string]*groupNode // child struct groups, keyed by snake_case Go field name
+	fields   map[string]*field     // direct settings in this group, keyed by snake_case Go field name
+	keyOrder []string              // child group and field names in declaration order
+}
+
+func newGroupNode(goPath string) *groupNode {
+	return &groupNode{
+		goPath: goPath,
+		groups: map[string]*groupNode{},
+		fields: map[string]*field{},
+	}
+}
+
+// schema is the settings of a struct, groups flattened, plus the group hierarchy for nested files.
 type schema struct {
 	typ    reflect.Type
 	fields []*field
+	root   *groupNode
 }
 
 type compiler struct {
@@ -82,7 +100,7 @@ func hasRuleTag(tag reflect.StructTag) bool {
 // compileStruct reads the settings of struct t. At the top (elem false) a field is a setting by
 // its env or flag tag and a struct without a tag groups the fields it holds; inside a map or a
 // list of structs (elem true) a field has no tag, its key in the file being its snake-case name.
-func (c *compiler) compileStruct(t reflect.Type, goPrefix string, index []int, elem bool) *schema {
+func (c *compiler) compileStruct(t reflect.Type, goPrefix, nestedPrefix string, index []int, elem bool, group *groupNode) *schema {
 	sc := &schema{typ: t}
 	desc, deprec := c.documentation(t, goPrefix)
 	defer func() {
@@ -119,10 +137,25 @@ func (c *compiler) compileStruct(t reflect.Type, goPrefix string, index []int, e
 				c.fail("field %s has a Validate method, which is never called; declare it on %s", path, c.root)
 			}
 			sub := goPrefix
+			subNested := nestedPrefix
+			subGroup := group
 			if !sf.Anonymous {
 				sub = path + "."
+				if !elem && group != nil {
+					gkey := bites.SnakeCase(sf.Name)
+					subNested = joinKey(nestedPrefix, gkey)
+					if prev, ok := group.groups[gkey]; ok {
+						c.fail("%s and %s are both the nested group %q of a JSON or YAML file; rename one of the fields", prev.goPath, path, subNested)
+					}
+					if prev, ok := group.fields[gkey]; ok {
+						c.fail("%s and the group %s are both the nested key %q of a JSON or YAML file; rename one of the fields", prev.goPath, path, subNested)
+					}
+					subGroup = newGroupNode(path)
+					group.groups[gkey] = subGroup
+					group.keyOrder = append(group.keyOrder, gkey)
+				}
 			}
-			sc.fields = append(sc.fields, c.compileStruct(ft, sub, idx, elem).fields...)
+			sc.fields = append(sc.fields, c.compileStruct(ft, sub, subNested, idx, elem, subGroup).fields...)
 			continue
 		}
 		f := &field{goName: sf.Name, goPath: path, index: idx, typ: ft, elem: ft}
@@ -137,6 +170,18 @@ func (c *compiler) compileStruct(t reflect.Type, goPrefix string, index []int, e
 			f.key = f.fkey
 		} else {
 			c.nameTags(f, sf, envTag, hasEnv, flagTag, hasFlag)
+			if nestedPrefix != "" && group != nil {
+				nkey := bites.SnakeCase(sf.Name)
+				f.nestedKey = joinKey(nestedPrefix, nkey)
+				if prev, ok := group.fields[nkey]; ok {
+					c.fail("%s and %s are both the nested key %q of a JSON or YAML file; rename one of the fields", prev.goPath, f.goPath, f.nestedKey)
+				}
+				if prev, ok := group.groups[nkey]; ok {
+					c.fail("the group %s and %s are both the nested key %q of a JSON or YAML file; rename one of the fields", prev.goPath, f.goPath, f.nestedKey)
+				}
+				group.fields[nkey] = f
+				group.keyOrder = append(group.keyOrder, nkey)
+			}
 		}
 		c.classify(f)
 		if !elem {
@@ -215,7 +260,7 @@ func (c *compiler) classify(f *field) {
 		if f.env != "" || f.flag != "" {
 			c.fail("field %s is a struct, a group of settings, so it takes no env or flag tag: put them on the fields it holds", f.goPath)
 		}
-		f.sub = c.compileStruct(t, f.goPath+".", f.index, true)
+		f.sub = c.compileStruct(t, f.goPath+".", "", f.index, true, nil)
 		return
 	case reflect.Slice:
 		el := t.Elem()
@@ -264,7 +309,7 @@ func (c *compiler) complexOK(f *field, el reflect.Type) {
 		if o, n, _ := presence(el); o || n {
 			c.fail("field %s has type %s, which cannot be read from text; use a plain struct", f.goPath, el)
 		}
-		c.compileStruct(el, f.goPath+".", f.index, true)
+		c.compileStruct(el, f.goPath+".", "", f.index, true, nil)
 	case reflect.Slice:
 		c.complexOK(f, el.Elem())
 	case reflect.Map:

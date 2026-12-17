@@ -880,7 +880,7 @@ func TestASecretHasNoFlagSoItsNameOnTheCommandLineIsAnUnknownFlagWithoutItsValue
 
 func TestAFileVariableIsRefusedNamingTheWayOutBecauseLoadReadsNoPathOfTheEnvironment(t *testing.T) {
 	e := loadErr[secrets](t, config.Sources{Env: []string{"NAME=n", "KEY_FILE=/run/secrets/key"}})
-	has(t, e.Error(), "KEY: KEY_FILE names a file, which Load does not read: put the value in KEY, or in a dotenv file given as a File (env KEY_FILE)")
+	has(t, e.Error(), "KEY: KEY_FILE names a file, which Load does not read without Sources.SecretFiles: set Sources.SecretFiles, put the value in KEY, or in a dotenv file given as a File (env KEY_FILE)")
 	if strings.Contains(e.Error(), "/run/secrets") {
 		t.Fatalf("the path is printed:\n%s", e)
 	}
@@ -1088,4 +1088,294 @@ func TestAnUnsignedSettingIsHeldToItsRules(t *testing.T) {
 	has(t, msg, "expected an integer between 1 and 1000")
 	has(t, msg, "expected a multiple of 4")
 	has(t, msg, "expected one of: 1, 2")
+}
+
+type NestedConnOpts struct {
+	MaxIdle int `env:"DATABASE_MAX_IDLE" default:"2"`
+}
+
+type nestedSettings struct {
+	Listen   string `env:"LISTEN" default:":8080"`
+	Database struct {
+		NestedConnOpts
+		URL      bites.Secret      `env:"DATABASE_URL"`
+		PoolMax  int               `env:"DATABASE_POOL_MAX" default:"10" validate:"min=1,max=100"`
+		ReadOnly bool              `env:"DATABASE_READ_ONLY" default:"false"`
+		Peers    []string          `env:"DATABASE_PEERS" default:"a:1"`
+		Trace    bites.Opt[string] `env:"DATABASE_TRACE"`
+		TLS      struct {
+			Enabled bool `env:"DATABASE_TLS_ENABLED" default:"false"`
+		}
+	}
+}
+
+func TestNestedYAMLAndJSONMatchTheStructHierarchyAlongsideFlatKeys(t *testing.T) {
+	yamlText := `listen: ":9090"
+database:
+  url: "postgres://u:p@h/d"
+  pool_max: 25
+  read_only: true
+  max_idle: 5
+  peers:
+    - "p1:5432"
+    - "p2:5432"
+  trace: "sql"
+  tls:
+    enabled: true
+`
+	c := mustLoad[nestedSettings](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": yamlText}), Name: "app.yaml"}},
+	})
+	if c.Listen != ":9090" || c.Database.URL.Reveal() != "postgres://u:p@h/d" || c.Database.PoolMax != 25 || !c.Database.ReadOnly || c.Database.MaxIdle != 5 || !reflect.DeepEqual(c.Database.Peers, []string{"p1:5432", "p2:5432"}) || c.Database.Trace.Or("") != "sql" || !c.Database.TLS.Enabled {
+		t.Fatalf("yaml nested: %+v", c)
+	}
+
+	jsonText := `{"listen": ":7070", "database": {"url": "postgres://j", "pool_max": 30, "tls": {"enabled": true}}}`
+	c = mustLoad[nestedSettings](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.json": jsonText}), Name: "app.json"}},
+	})
+	if c.Listen != ":7070" || c.Database.URL.Reveal() != "postgres://j" || c.Database.PoolMax != 30 || !c.Database.TLS.Enabled {
+		t.Fatalf("json nested: %+v", c)
+	}
+
+	// Flat keys continue to work for the same struct, and mixed flat + nested for distinct fields work.
+	mixed := "database_url: postgres://flat\ndatabase:\n  pool_max: 40\n"
+	c = mustLoad[nestedSettings](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": mixed}), Name: "app.yaml"}},
+	})
+	if c.Database.URL.Reveal() != "postgres://flat" || c.Database.PoolMax != 40 {
+		t.Fatalf("mixed distinct: %+v", c)
+	}
+
+	// A later file may override an earlier file regardless of whether either uses flat or nested form.
+	fsys := files(map[string]string{
+		"base.yaml":  "database:\n  url: postgres://base\n  pool_max: 10\n",
+		"local.yaml": "database_pool_max: 50\n",
+	})
+	c = mustLoad[nestedSettings](t, config.Sources{
+		Files: []config.File{{FS: fsys, Name: "base.yaml"}, {FS: fsys, Name: "local.yaml"}},
+	})
+	if c.Database.URL.Reveal() != "postgres://base" || c.Database.PoolMax != 50 {
+		t.Fatalf("layer override: %+v", c)
+	}
+}
+
+func TestFlatAndNestedKeysForTheSameSettingInOneFileAreRefusedNamingBoth(t *testing.T) {
+	conflict := "database_url: postgres://flat\ndatabase:\n  url: postgres://nested\n"
+	e := loadErr[nestedSettings](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": conflict}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), `DATABASE_URL: set by both "database_url" (line 1) and "database.url" (line 3); set one (file app.yaml, line 3)`)
+	if strings.Contains(e.Error(), "missing") {
+		t.Fatalf("conflicted field must not also be reported missing:\n%s", e)
+	}
+
+	// Still refused even when the environment provides DATABASE_URL.
+	e = loadErr[nestedSettings](t, config.Sources{
+		Env:   []string{"DATABASE_URL=postgres://env"},
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": conflict}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), `DATABASE_URL: set by both "database_url" (line 1) and "database.url" (line 3); set one (file app.yaml, line 3)`)
+}
+
+func TestUnknownKeysAndNonObjectValuesInNestedGroupsAreRefused(t *testing.T) {
+	badUnknown := "database:\n  url: postgres://a\n  typo: 1\n  pol_max: 20\n  tls:\n    enbled: true\n"
+	e := loadErr[nestedSettings](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": badUnknown}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), "database.typo: unknown setting (file app.yaml, line 3)")
+	has(t, e.Error(), "database.pol_max: unknown setting (file app.yaml, line 4); did you mean database.pool_max?")
+	has(t, e.Error(), "database.tls.enbled: unknown setting (file app.yaml, line 6); did you mean database.tls.enabled?")
+
+	badScalar := "database: postgres://a\n"
+	e = loadErr[nestedSettings](t, config.Sources{
+		Env:   []string{"DATABASE_URL=postgres://env"},
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": badScalar}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), "database: expected an object, not a value (file app.yaml, line 1)")
+
+	badList := "database:\n  tls:\n    - true\n"
+	e = loadErr[nestedSettings](t, config.Sources{
+		Env:   []string{"DATABASE_URL=postgres://env"},
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": badList}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), "database.tls: expected an object, not a list (file app.yaml, line 3)")
+
+	nearGroup := "databas:\n  url: postgres://a\n"
+	e = loadErr[nestedSettings](t, config.Sources{
+		Env:   []string{"DATABASE_URL=postgres://env"},
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": nearGroup}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), "databas: unknown setting (file app.yaml, line 1); did you mean database?")
+}
+
+func TestMapsAndSlicesOfStructsInsideNestedGroupsAreDistinguishedFromGroupObjects(t *testing.T) {
+	type S struct {
+		Labels   map[string]string `env:"LABELS"`
+		Database struct {
+			URL    string            `env:"DB_URL"`
+			Labels map[string]string `env:"DB_LABELS"`
+			Hosts  []Host            `env:"DB_HOSTS" validate:"min=1"`
+		}
+	}
+	yamlText := `labels:
+  env: prod
+database:
+  url: postgres://db
+  labels:
+    team: core
+    tier: "1"
+  hosts:
+    - name: primary
+      port: 5432
+    - name: replica
+`
+	c := mustLoad[S](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": yamlText}), Name: "app.yaml"}},
+	})
+	if c.Labels["env"] != "prod" || c.Database.URL != "postgres://db" || c.Database.Labels["team"] != "core" || len(c.Database.Hosts) != 2 || c.Database.Hosts[0].Port.Or(0) != 5432 || c.Database.Hosts[1].Name != "replica" {
+		t.Fatalf("%+v", c)
+	}
+
+	// Conflict between flat map key and nested map key in the same file is refused.
+	conflict := "labels: {env: prod}\ndb_labels: {a: b}\ndatabase:\n  url: postgres://db\n  labels: {c: d}\n  hosts: [{name: primary}]\n"
+	e := loadErr[S](t, config.Sources{
+		Files: []config.File{{FS: files(map[string]string{"app.yaml": conflict}), Name: "app.yaml"}},
+	})
+	has(t, e.Error(), `DB_LABELS: set by both "db_labels" (line 2) and "database.labels" (line 5); set one (file app.yaml, line 5)`)
+}
+
+type groupCollidesWithField struct {
+	DBName string `env:"DB"`
+	DB     struct {
+		URL string `env:"DB_URL"`
+	}
+}
+
+type dupNestedField struct {
+	DB struct {
+		URL string `env:"DB_URL"`
+		Url string `env:"DB_URL_2"`
+	}
+}
+
+func TestCollidingGroupAndFieldFileKeysArePanicsAtLoad(t *testing.T) {
+	mustPanic(t, `DBName and the group DB are both the key "db" of a JSON or YAML file`, func() {
+		config.Load[groupCollidesWithField](config.Sources{})
+	})
+	mustPanic(t, `DB.URL and DB.Url are both the nested key "db.url" of a JSON or YAML file`, func() {
+		config.Load[dupNestedField](config.Sources{})
+	})
+}
+
+func TestSecretFilesReadsEnvFileVariablesForSecretAndKeyAndTrimsOneTrailingNewline(t *testing.T) {
+	hexKey := strings.Repeat("0123456789abcdef", 4)
+	type S struct {
+		DBURL      bites.Secret `env:"DATABASE_URL"`
+		SessionKey bites.Key    `env:"SESSION_KEY"`
+		PEM        bites.Secret `env:"TLS_KEY"`
+		Listen     string       `env:"LISTEN" default:":8080"`
+	}
+	secretFS := fstest.MapFS{
+		"run/secrets/db_url":      {Data: []byte("postgres://u:hunter2@h/d\n")},
+		"run/secrets/session_key": {Data: []byte(hexKey + "\r\n")},
+		"tls_key":                 {Data: []byte("line1\nline2\n\n")},
+	}
+	// Leading slash works (os.DirFS("/") + Docker /run/secrets/...), and relative path works (os.DirFS("/run/secrets") + name).
+	c := mustLoad[S](t, config.Sources{
+		Env: []string{
+			"DATABASE_URL_FILE=/run/secrets/db_url",
+			"SESSION_KEY_FILE=/run/secrets/session_key",
+			"TLS_KEY_FILE=tls_key",
+		},
+		Files:       []config.File{{FS: files(map[string]string{"app.yaml": "database_url: postgres://from-file\n"}), Name: "app.yaml"}},
+		SecretFiles: secretFS,
+	})
+	if c.DBURL.Reveal() != "postgres://u:hunter2@h/d" {
+		t.Fatalf("DBURL = %q", c.DBURL.Reveal())
+	}
+	wantKey, _ := bites.ParseKey(hexKey)
+	if c.SessionKey != wantKey {
+		t.Fatalf("SessionKey mismatch")
+	}
+	if c.PEM.Reveal() != "line1\nline2\n" {
+		t.Fatalf("expected only one trailing newline trimmed, got %q", c.PEM.Reveal())
+	}
+}
+
+func TestSecretFilesRefusesConflictMissingInvalidPathOversizedFileAndNeverLeaksValues(t *testing.T) {
+	type S struct {
+		DBURL      bites.Secret `env:"DATABASE_URL"`
+		SessionKey bites.Key    `env:"SESSION_KEY"`
+	}
+	secretFS := fstest.MapFS{
+		"good":    {Data: []byte("hunter2\n")},
+		"bad_key": {Data: []byte("hunter2-not-a-key\n")},
+		"huge":    {Data: bytes.Repeat([]byte("a"), 64<<10+1)},
+	}
+
+	// Both NAME and NAME_FILE set simultaneously.
+	e := loadErr[S](t, config.Sources{
+		Env: []string{
+			"DATABASE_URL=postgres://inline",
+			"DATABASE_URL_FILE=good",
+			"SESSION_KEY=" + strings.Repeat("0123456789abcdef", 4),
+		},
+		SecretFiles: secretFS,
+	})
+	has(t, e.Error(), "DATABASE_URL: DATABASE_URL and DATABASE_URL_FILE are both set; set one (env DATABASE_URL_FILE)")
+
+	// Missing secret file, bad key value from file, oversized file, invalid traversal path.
+	e = loadErr[S](t, config.Sources{
+		Env: []string{
+			"DATABASE_URL_FILE=/run/secrets/missing",
+			"SESSION_KEY_FILE=bad_key",
+		},
+		SecretFiles: secretFS,
+	})
+	has(t, e.Error(), "DATABASE_URL: the secret file does not exist (env DATABASE_URL_FILE)")
+	has(t, e.Error(), "SESSION_KEY: the key is not 64 hexadecimal characters or base64")
+	has(t, e.Error(), "(env SESSION_KEY_FILE)")
+	if strings.Contains(e.Error(), "/run/secrets/missing") || strings.Contains(e.Error(), "hunter2") {
+		t.Fatalf("secret path or value leaked:\n%s", e)
+	}
+
+	// Oversized file.
+	e = loadErr[S](t, config.Sources{
+		Env: []string{
+			"DATABASE_URL_FILE=huge",
+			"SESSION_KEY=" + strings.Repeat("0123456789abcdef", 4),
+		},
+		SecretFiles: secretFS,
+	})
+	has(t, e.Error(), "DATABASE_URL: the secret file is over 65536 bytes, which a secret is not (env DATABASE_URL_FILE)")
+
+	// Traversal and invalid paths.
+	for _, badPath := range []string{"../etc/passwd", "/../etc/passwd", "", "/", ".", "//etc/passwd", "a//b"} {
+		e = loadErr[S](t, config.Sources{
+			Env: []string{
+				"DATABASE_URL_FILE=" + badPath,
+				"SESSION_KEY=" + strings.Repeat("0123456789abcdef", 4),
+			},
+			SecretFiles: secretFS,
+		})
+		has(t, e.Error(), `DATABASE_URL: the path is not valid for Sources.SecretFiles (no "..", no empty element) (env DATABASE_URL_FILE)`)
+		if badPath != "" && strings.Contains(e.Error(), badPath) && badPath != "." && badPath != "/" {
+			t.Fatalf("path %q leaked:\n%s", badPath, e)
+		}
+	}
+
+	// Missing message and usage mention _FILE when SecretFiles is set.
+	e = loadErr[S](t, config.Sources{SecretFiles: secretFS})
+	has(t, e.Error(), "DATABASE_URL: missing; set DATABASE_URL or DATABASE_URL_FILE")
+	has(t, e.Error(), "SESSION_KEY: missing; set SESSION_KEY or SESSION_KEY_FILE")
+
+	// Declared KEY_FILE field still wins as its own setting even when SecretFiles is set.
+	c := mustLoad[fileNamedSettings](t, config.Sources{
+		Env:         []string{"LOG=a", "LOG_FILE=/var/log/x", "KEY=k", "KEY_FILE=/run/key"},
+		SecretFiles: secretFS,
+	})
+	if c.KeyFile != "/run/key" || c.Key.Reveal() != "k" {
+		t.Fatalf("%+v", c)
+	}
 }

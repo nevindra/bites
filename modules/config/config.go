@@ -58,13 +58,26 @@ type Sources struct {
 	// flags, and a later file overrides an earlier one, so a base file comes first and a local one
 	// after it.
 	Files []File
+
+	// SecretFiles is the file system from which <NAME>_FILE variables in Env are read for
+	// bites.Secret and bites.Key fields, as Docker and Kubernetes mount secrets (for example,
+	// os.DirFS("/") when DATABASE_URL_FILE=/run/secrets/db_url, or os.DirFS("/run/secrets") when
+	// DATABASE_URL_FILE=db_url; an fstest.MapFS in a test). A single leading slash is removed
+	// before validating the path with fs.ValidPath, a single trailing \r\n or \n is trimmed from
+	// the file's contents, and each file is bounded to 64 KiB. Setting both NAME and NAME_FILE is
+	// an error.
+	//
+	// The zero value (nil) reads no path named by the environment and refuses <NAME>_FILE for a
+	// Secret or Key field.
+	SecretFiles fs.FS
 }
 
 // File is one file of settings: a dotenv file (".env", ".env.local", "prod.env"), a JSON file or a
 // YAML file, told apart by its name. A dotenv file holds the variables the env tags name; a JSON
-// or YAML file is one flat object whose keys are the env names in lower case (database_url), or
-// the flag name with _ for - when a field has no env tag. A map or a list of structs is written
-// in a JSON or YAML file only.
+// or YAML file is an object whose keys are the env names in lower case (database_url), or the flag
+// name with _ for - when a field has no env tag, and may also nest objects matching the Go struct
+// hierarchy using snake_case field names (database: {url: "..."}). A map or a list of structs is
+// written in a JSON or YAML file only.
 type File struct {
 	// FS is the file system the file is read from: os.DirFS(dir) for the disk, an fstest.MapFS in
 	// a test. Load panics for a nil FS, naming the line of the call.
@@ -215,9 +228,11 @@ func Load[T any](src Sources) (T, error) {
 			c.fail("Files[%d] is %q, which is not a path inside the FS (no leading slash, no \"..\"); pass os.DirFS(dir) and \".env\"", i, f.Name)
 		}
 	}
-	sc := c.compileStruct(t, "", nil, false)
+	rootGroup := newGroupNode("")
+	sc := c.compileStruct(t, "", "", nil, false, rootGroup)
+	sc.root = rootGroup
 	leaves := sc.fields
-	c.checkNames(leaves)
+	c.checkNames(leaves, sc.root)
 	if _, ok := t.MethodByName("Validate"); ok {
 		c.fail("%s has a Validate method on its value receiver, which Load does not call; declare it on the pointer receiver, func (s *%s) Validate() error", t.Name(), t.Name())
 	}
@@ -243,8 +258,8 @@ func Load[T any](src Sources) (T, error) {
 }
 
 // checkNames refuses two fields that no origin could tell apart: the same variable, the same
-// flag, or the same key in a JSON or YAML file.
-func (c *compiler) checkNames(leaves []*field) {
+// flag, the same key in a JSON or YAML file, or a flat key that collides with a struct group.
+func (c *compiler) checkNames(leaves []*field, root *groupNode) {
 	envs, flags, keys := map[string]*field{}, map[string]*field{}, map[string]*field{}
 	for _, f := range leaves {
 		if f.env != "" {
@@ -263,5 +278,14 @@ func (c *compiler) checkNames(leaves []*field) {
 			c.fail("%s and %s are both the key %q of a JSON or YAML file; give one another env tag", prev.goPath, f.goPath, f.fkey)
 		}
 		keys[f.fkey] = f
+		if root != nil {
+			if g, ok := root.groups[f.fkey]; ok {
+				tagKind := "env"
+				if f.env == "" {
+					tagKind = "flag"
+				}
+				c.fail("%s and the group %s are both the key %q of a JSON or YAML file; give %s another %s tag", f.goPath, g.goPath, f.fkey, f.goPath, tagKind)
+			}
+		}
 	}
 }

@@ -17,6 +17,9 @@ func (l *loader) usage() string {
 		}
 		if f.env != "" && !f.cplx {
 			ways = append(ways, f.env)
+			if f.secret && l.src.SecretFiles != nil && !l.declared(f.env+"_FILE") {
+				ways = append(ways, f.env+"_FILE")
+			}
 		}
 		if len(l.src.Files) > 0 {
 			ways = append(ways, fmt.Sprintf("%q in a file", f.fkey))

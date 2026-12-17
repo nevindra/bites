@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"reflect"
 	"strconv"
@@ -11,12 +12,21 @@ import (
 	"github.com/nevindra/bites"
 )
 
+const maxSecretFile = 64 << 10 // 64 KiB
+
+type fileValue struct {
+	n    *node
+	line int
+}
+
 // layer is one File, read: a dotenv file as the variables it holds, or a JSON or YAML file as a
 // tree. Both are nil for an optional file that does not exist, or one that is wrong (reported).
 type layer struct {
-	name string
-	dot  *envLayer
-	tree *node
+	name      string
+	dot       *envLayer
+	tree      *node
+	values    map[*field]fileValue
+	conflicts map[*field]bool
 }
 
 type loader struct {
@@ -111,8 +121,9 @@ func (l *loader) readFile(i int, f File) {
 	for _, p := range probs {
 		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: p.key, Origin: fileOrigin(f.Name, p.line), Message: p.msg})
 	}
-	l.layers[i] = layer{name: f.Name, tree: root}
-	l.walkUnknown(i, root, f.Name)
+	ly := layer{name: f.Name, tree: root}
+	l.indexTree(i, &ly, root, f.Name)
+	l.layers[i] = ly
 }
 
 func trimPath(err error, name string) string {
@@ -198,11 +209,28 @@ func (l *loader) resolve(f *field) {
 		src = &source{origin: "flag -" + f.flag, text: v}
 	}
 	if f.env != "" {
-		if _, ok := l.procEnv[f.env+"_FILE"]; ok && f.secret && !l.declared(f.env+"_FILE") {
-			l.add(f.key, "env "+f.env+"_FILE", f.env+"_FILE names a file, which Load does not read: put the value in "+f.env+", or in a dotenv file given as a File")
-			bad = true
+		fileVar := f.env + "_FILE"
+		fv, hasFile := l.procEnv[fileVar]
+		if !f.secret || l.declared(fileVar) {
+			hasFile = false
 		}
-		if v, ok := l.procEnv[f.env]; ok {
+		v, hasVal := l.procEnv[f.env]
+		switch {
+		case hasFile && l.src.SecretFiles == nil:
+			l.add(f.key, "env "+fileVar, fileVar+" names a file, which Load does not read without Sources.SecretFiles: set Sources.SecretFiles, put the value in "+f.env+", or in a dotenv file given as a File")
+			bad = true
+		case hasFile && hasVal:
+			l.add(f.key, "env "+fileVar, fmt.Sprintf("%s and %s are both set; set one", f.env, fileVar))
+			bad = true
+		case hasFile:
+			text, msg := l.readSecretFile(fv)
+			if msg != "" {
+				l.add(f.key, "env "+fileVar, msg)
+				bad = true
+			} else if src == nil && !bad {
+				src = &source{origin: "env " + fileVar, text: text}
+			}
+		case hasVal:
 			if f.cplx {
 				l.add(f.key, "env "+f.env, "a map or a list of structs is read from a file only; set "+strconv.Quote(f.fkey)+" in a JSON or YAML file")
 				bad = true
@@ -224,12 +252,14 @@ func (l *loader) resolve(f *field) {
 				}
 			}
 		case ly.tree != nil:
-			if n, line := lookup(ly.tree, f.fkey); n != nil {
-				switch n.kind {
+			if ly.conflicts[f] {
+				bad = true // reported with the file
+			} else if fv, ok := ly.values[f]; ok {
+				switch fv.n.kind {
 				case nNull, nRefused:
 					bad = true // reported with the file
 				default:
-					src = &source{origin: fileOrigin(ly.name, line), n: n, line: line}
+					src = &source{origin: fileOrigin(ly.name, fv.line), n: fv.n, line: fv.line}
 				}
 			}
 		}
@@ -258,6 +288,9 @@ func (l *loader) ways(f *field) string {
 	}
 	if f.env != "" && !f.cplx {
 		parts = append(parts, f.env)
+		if f.secret && l.src.SecretFiles != nil && !l.declared(f.env+"_FILE") {
+			parts = append(parts, f.env+"_FILE")
+		}
 	}
 	for _, fo := range l.src.Files {
 		if kindOf(fo.Name) == kindDotenv {
@@ -277,11 +310,36 @@ func (l *loader) ways(f *field) string {
 	return "; set " + strings.Join(parts[:len(parts)-1], ", ") + " or " + parts[len(parts)-1]
 }
 
-func lookup(root *node, key string) (*node, int) {
-	if root.kind != nMap {
-		return nil, 0
+// readSecretFile reads the secret at path p from Sources.SecretFiles, stripping at most one
+// leading slash, validating the path, bounding the read to maxSecretFile bytes, and trimming a
+// single trailing \r\n or \n. Neither the path nor the contents ever appear in an error message.
+func (l *loader) readSecretFile(p string) (string, string) {
+	p = strings.TrimPrefix(p, "/")
+	if !fs.ValidPath(p) || p == "." {
+		return "", `the path is not valid for Sources.SecretFiles (no "..", no empty element)`
 	}
-	return root.child(key)
+	f, err := l.src.SecretFiles.Open(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", "the secret file does not exist"
+		}
+		return "", "the secret file cannot be read: " + trimPath(err, p)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxSecretFile+1))
+	if err != nil {
+		return "", "the secret file cannot be read: " + trimPath(err, p)
+	}
+	if len(b) > maxSecretFile {
+		return "", fmt.Sprintf("the secret file is over %d bytes, which a secret is not", maxSecretFile)
+	}
+	s := string(b)
+	if strings.HasSuffix(s, "\r\n") {
+		s = s[:len(s)-2]
+	} else if strings.HasSuffix(s, "\n") {
+		s = s[:len(s)-1]
+	}
+	return s, ""
 }
 
 // fill decodes src into f's place in the struct.
@@ -426,7 +484,7 @@ func (l *loader) fillTree(n *node, dst reflect.Value, key, file string) bool {
 			return false
 		}
 		sub := &compiler{root: l.c.root, site: l.c.site}
-		sc := sub.compileStruct(t, "", nil, true)
+		sc := sub.compileStruct(t, "", "", nil, true, nil)
 		ok = l.fillStruct(sc, n, dst, key, file)
 	}
 	return ok
@@ -489,23 +547,88 @@ func (l *loader) fillStruct(sc *schema, n *node, dst reflect.Value, key, file st
 	return ok
 }
 
-// walkUnknown lists the keys of a JSON or YAML file that no setting has.
-func (l *loader) walkUnknown(i int, root *node, file string) {
-	var keys []string
+// indexTree indexes every flat and nested setting value in a JSON or YAML file, checks that
+// struct groups are objects, refuses unknown keys at every level, and refuses conflicts when both
+// a flat key and a nested key set the same setting in the same file.
+func (l *loader) indexTree(i int, ly *layer, root *node, file string) {
 	byKey := map[string]*field{}
+	topCandidates := make([]string, 0, len(l.leaves)+len(l.sc.root.keyOrder))
 	for _, f := range l.leaves {
-		keys = append(keys, f.fkey)
+		topCandidates = append(topCandidates, f.fkey)
 		byKey[f.fkey] = f
 	}
+	if l.sc.root != nil {
+		topCandidates = append(topCandidates, l.sc.root.keyOrder...)
+	}
+	flatHit := map[*field]fileValue{}
+	nestedHit := map[*field]fileValue{}
 	for j, k := range root.keys {
-		if byKey[k] != nil {
+		val, kline := root.vals[j], root.keyLines[j]
+		if f := byKey[k]; f != nil {
+			flatHit[f] = fileValue{n: val, line: kline}
+			continue
+		}
+		if l.sc.root != nil {
+			if g := l.sc.root.groups[k]; g != nil {
+				l.walkGroup(i, g, k, val, file, nestedHit)
+				continue
+			}
+		}
+		msg := "unknown setting"
+		if near, ok := nearest(k, topCandidates); ok {
+			msg += "; did you mean " + near + "?"
+		}
+		l.fileUnknown[i] = append(l.fileUnknown[i], Problem{Key: k, Origin: fileOrigin(file, kline), Message: msg, unknown: true})
+	}
+	ly.values = map[*field]fileValue{}
+	ly.conflicts = map[*field]bool{}
+	for _, f := range l.leaves {
+		flat, hasFlat := flatHit[f]
+		nested, hasNested := nestedHit[f]
+		switch {
+		case hasFlat && hasNested:
+			ly.conflicts[f] = true
+			line := nested.line
+			if flat.line > line {
+				line = flat.line
+			}
+			l.fileProbs[i] = append(l.fileProbs[i], Problem{
+				Key:     f.key,
+				Origin:  fileOrigin(file, line),
+				Message: fmt.Sprintf("set by both %q (line %d) and %q (line %d); set one", f.fkey, flat.line, f.nestedKey, nested.line),
+			})
+		case hasFlat:
+			ly.values[f] = flat
+		case hasNested:
+			ly.values[f] = nested
+		}
+	}
+}
+
+func (l *loader) walkGroup(i int, g *groupNode, prefix string, val *node, file string, nestedHit map[*field]fileValue) {
+	if val.kind == nNull || val.kind == nRefused {
+		return // already reported with the file
+	}
+	if val.kind != nMap {
+		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: prefix, Origin: fileOrigin(file, val.line), Message: "expected an object, not " + kindName(val.kind)})
+		return
+	}
+	for j, k := range val.keys {
+		child, kline := val.vals[j], val.keyLines[j]
+		dotted := joinKey(prefix, k)
+		if sub := g.groups[k]; sub != nil {
+			l.walkGroup(i, sub, dotted, child, file, nestedHit)
+			continue
+		}
+		if f := g.fields[k]; f != nil {
+			nestedHit[f] = fileValue{n: child, line: kline}
 			continue
 		}
 		msg := "unknown setting"
-		if near, ok := nearest(k, keys); ok {
-			msg += "; did you mean " + near + "?"
+		if near, ok := nearest(k, g.keyOrder); ok {
+			msg += "; did you mean " + joinKey(prefix, near) + "?"
 		}
-		l.fileUnknown[i] = append(l.fileUnknown[i], Problem{Key: k, Origin: fileOrigin(file, root.keyLines[j]), Message: msg, unknown: true})
+		l.fileUnknown[i] = append(l.fileUnknown[i], Problem{Key: dotted, Origin: fileOrigin(file, kline), Message: msg, unknown: true})
 	}
 }
 
@@ -595,7 +718,7 @@ func (l *loader) validate(cfg any) {
 // locate names the setting a location of InvalidAt means: its variable, its -flag or its file key.
 func (l *loader) locate(loc string) string {
 	for _, f := range l.leaves {
-		if loc == f.env || loc == f.fkey || loc == "-"+f.flag && f.flag != "" || loc == f.goPath {
+		if loc == f.env || loc == f.fkey || loc == f.nestedKey && f.nestedKey != "" || loc == "-"+f.flag && f.flag != "" || loc == f.goPath {
 			return f.key
 		}
 	}

@@ -33,7 +33,7 @@ A tag names the variable, the flag, the default and the rules of a field. Nothin
 
 `env:"POOL_MAX"` is the variable. `flag:"pool-max"` is `-pool-max`. A field has one or both. A field with neither is refused when `Load` is called, so a setting nobody can set never exists.
 
-In a JSON or YAML file the key is the variable name in lower case (`pool_max`). A file is one flat object.
+In a JSON or YAML file the key is the variable name in lower case (`pool_max`), or nested objects matching the struct groups with snake-case field names (`database: { url: "..." }`). Setting the same field both flat and nested in one file is refused.
 
 | Type | Filled from | Printed as |
 |---|---|---|
@@ -133,9 +133,17 @@ A `bites.Secret` prints `[secret]` in `Println`, `%+v`, `log/slog` and a JSON en
 
 A secret has no flag, because the command line is visible in `ps` and `/proc`. Put `flag` on one and `Load` panics. Set it in the environment or in a file.
 
-A `NAME_FILE` variable (`DATABASE_URL_FILE=/run/secrets/db_url`) is not read, because `Load` reads no path the environment names. One for a secret is refused, naming the way out. A field that declares `DATABASE_URL_FILE` itself is a setting like another.
+A `NAME_FILE` variable (`DATABASE_URL_FILE=/run/secrets/db_url`) is refused by default, because `Load` reads no path the environment names unless you opt in. To read `*_FILE` variables for `Secret` and `Key` fields, set `Sources.SecretFiles`:
 
-To use a secret a platform mounts as a file, mount a dotenv file (`DATABASE_URL=...`) and pass it as a `File`:
+```go
+src := config.Process()
+src.SecretFiles = os.DirFS("/") // or os.DirFS("/run/secrets") for relative names
+s, err := config.Load[Settings](src)
+```
+
+Each secret file is capped at **64 KiB**, and one trailing `\r\n` or `\n` is trimmed. Setting both `NAME` and `NAME_FILE` is refused. A field that declares `DATABASE_URL_FILE` itself stays a plain setting.
+
+Alternatively, mount a dotenv file (`DATABASE_URL=...`) and pass it as a `File`:
 
 ```go
 File{FS: os.DirFS("/run/secrets"), Name: "app.env"}
@@ -153,8 +161,9 @@ A map and a list of structs are read from a file only, and so is their default. 
 
 The file is JSON or YAML by its extension:
 
+- A setting may be written as its flat key (`database_url`) or nested to match struct groups (`database: { url: "..." }`).
 - A scalar is the text written, so `no` is the string `no` and never the false of YAML 1.1.
-- A duplicate key and a `null` are errors.
+- A duplicate key, a flat-and-nested conflict in one file, a non-object for a struct group, and a `null` are errors.
 - A YAML tag, anchor or merge key is refused, because it is a second way to write a value.
 
 ## A `.env` file for development
