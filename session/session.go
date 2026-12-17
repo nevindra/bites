@@ -43,9 +43,9 @@ var (
 	appLog          = appAPI.Log
 	appClock        = appAPI.Clock
 	checked         = appAPI.Checked
-	providerByOwner = appAPI.ProviderByOwner
+	providerOf      = appAPI.ProviderOf
+	sessionByCookie = appAPI.SessionByCookie
 	uses            = appAPI.Uses
-	crossSite       = appAPI.CrossSite
 	amendProvider   = appAPI.AmendProvider
 	appContext      = appAPI.Context
 	cookieText      = coreapi.GetCookies[bites.SetCookie]().CookieText
@@ -425,8 +425,9 @@ func (k *sessionKey) aead(name string, epoch, lo uint32) cipher.AEAD {
 //
 // It panics, naming where it was called, when app is nil or has been checked, when T is not a
 // named type (every untagged Input field of that type would ask for the Provider, so a string or a
-// struct{...} would be taken for it), when app already has sessions (an answer carries one session
-// cookie: keep what both need in one T), when there is no key, a Key is all zeros or is given
+// struct{...} would be taken for it), when app already has sessions of T or another Provider of T
+// or Session[T], when another NewSessions on app already uses the same resolved cookie name (set a
+// distinct SessionOptions.Cookie on each), when there is no key, a Key is all zeros or is given
 // twice, the cookie name is not a token or its prefix cannot hold with the other options, MaxAge
 // is negative or not whole seconds, RefreshAfter is not under MaxAge, SameSite is None without
 // Secure, T cannot be encoded as JSON, or T states an owner (a SessionOwner method) and Store is
@@ -441,22 +442,25 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 	if checked(app) {
 		refuse(fn, "called after Check, which has compiled every route already, so the routes that ask for Session[%[1]s] would not have it: call NewSessions before Check, ListenAndServe, Serve or bitetest.New", coreapi.TypeLabel(t))
 	}
-	if owner, at, ok := providerByOwner(app, "NewSessions["); ok {
-		refuse(fn, "the app already has sessions, %s registered at %s, and an answer carries one session cookie, so a second would lose the cookie of one of them: keep what both need in one session type", owner, at)
-	}
 	switch {
 	case t.Name() == "" || t.PkgPath() == "":
 		refuse(fn, "the session's type %s is not a type of your own, and every untagged field of that type in an Input would ask for the session: give it a name, as type Login struct{ UserID string }", t)
 	case t.Kind() == reflect.Interface:
 		refuse(fn, "the session's type %s is an interface, which cannot be decoded from a cookie: give a struct of plain fields", coreapi.TypeLabel(t))
 	}
+	if owner, at, ok := providerOf(app, t); ok {
+		if strings.HasPrefix(owner, "NewSessions[") {
+			refuse(fn, "the app already has sessions of %s, registered at %s: use a distinct session type and SessionOptions.Cookie for each NewSessions", coreapi.TypeLabel(t), at)
+		}
+		refuse(fn, "the app already has a Provider of %s (at %s); NewSessions provides both Session[%[1]s] and %[1]s, so remove that Provide or use a distinct session type", coreapi.TypeLabel(t), at)
+	}
+	if _, at, ok := providerOf(app, reflect.TypeFor[Session[T]]()); ok {
+		refuse(fn, "the app already has a Provider of Session[%s] (at %s); NewSessions provides Session[%[1]s] itself, so remove that Provide", coreapi.TypeLabel(t), at)
+	}
 	if len(o.Keys) == 0 {
 		refuse(fn, "Keys is empty: give at least one Key of 32 random bytes (crypto/rand), kept outside the source")
 	}
 	s := &Sessions[T]{a: app, store: o.Store, label: fn}
-	if o.Store != nil {
-		uses(app, o.Store, fn+": Store", where)
-	}
 	for i, k := range o.Keys {
 		if k == (bites.Key{}) {
 			refuse(fn, "Keys[%d] is all zeros, a placeholder and not a key: generate 32 random bytes with crypto/rand, or read one from your settings with bites.ParseKey", i)
@@ -487,6 +491,9 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 	}
 	if strings.HasPrefix(name, "__Secure-") && o.NotSecure {
 		refuse(fn, "Cookie %q has the __Secure- prefix, which browsers accept only with Secure: drop the prefix or NotSecure", name)
+	}
+	if owner, at, ok := sessionByCookie(app, name); ok {
+		refuse(fn, "Cookie %q is already used by %s (at %s), so the two sessions would overwrite each other's cookie: set a distinct SessionOptions.Cookie on each NewSessions", name, owner, at)
 	}
 	if o.SameSite == bites.NoSameSite && o.NotSecure {
 		refuse(fn, "SameSite is None without Secure, which browsers reject: drop NotSecure")
@@ -534,9 +541,10 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 		}
 		s.socks = o.Sockets
 	}
-	if o.SameSite == bites.NoSameSite {
-		crossSite(app)
+	if o.Store != nil {
+		uses(app, o.Store, fn+": Store", where)
 	}
+	isCrossSite := o.SameSite == bites.NoSameSite
 	s.name = name
 	s.cookie = bites.SetCookie{Name: name, Path: path, Domain: o.Domain, SameSite: o.SameSite, NotSecure: o.NotSecure}
 	s.aad = []byte(name)
@@ -551,9 +559,9 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 		Description: "The session cookie, set by the route that signs in.",
 	}
 	app.Provide(s.load)
-	amendProvider(app, reflect.TypeFor[Session[T]](), contract.ProviderExtras{Owner: fn, Where: where, After: s.after, PolicyScheme: scheme})
+	amendProvider(app, reflect.TypeFor[Session[T]](), contract.ProviderExtras{Owner: fn, Where: where, After: s.after, PolicyScheme: scheme, CrossSite: isCrossSite})
 	app.Provide(s.value)
-	amendProvider(app, t, contract.ProviderExtras{Owner: fn, Where: where, Scheme: scheme})
+	amendProvider(app, t, contract.ProviderExtras{Owner: fn, Where: where, Scheme: scheme, CrossSite: isCrossSite})
 	return s
 }
 

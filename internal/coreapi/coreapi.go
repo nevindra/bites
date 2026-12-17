@@ -85,9 +85,9 @@ type AppHooks[A any] struct {
 	Context         func(*A) context.Context
 	Checked         func(*A) bool
 	OriginList      func(*A) (list []string, anyOrigin, set bool)
-	ProviderByOwner func(*A, string) (owner, where string, ok bool)
+	ProviderOf      func(*A, reflect.Type) (owner, where string, ok bool)
+	SessionByCookie func(*A, string) (owner, where string, ok bool)
 	Uses            func(*A, any, string, string)
-	CrossSite       func(*A)
 	AmendProvider   func(*A, reflect.Type, contract.ProviderExtras)
 	OnShutdown      func(*A, func()) (drained bool)
 }

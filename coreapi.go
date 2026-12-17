@@ -57,22 +57,32 @@ func init() {
 			}
 			return a.origin.list, a.origin.any, true
 		},
-		ProviderByOwner: func(a *App, prefix string) (string, string, bool) {
+		ProviderOf: func(a *App, t reflect.Type) (string, string, bool) {
 			a.mu.Lock()
 			defer a.mu.Unlock()
 			for _, d := range a.provDefs {
-				if d.extras != nil && strings.HasPrefix(d.extras.Owner, prefix) {
+				if d.t == t {
+					owner := ""
+					if d.extras != nil {
+						owner = d.extras.Owner
+					}
+					return owner, d.where, true
+				}
+			}
+			return "", "", false
+		},
+		SessionByCookie: func(a *App, cookie string) (string, string, bool) {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			for _, d := range a.provDefs {
+				if d.extras != nil && strings.HasPrefix(d.extras.Owner, "NewSessions[") &&
+					d.extras.PolicyScheme != nil && d.extras.PolicyScheme.Name == cookie {
 					return d.extras.Owner, d.where, true
 				}
 			}
 			return "", "", false
 		},
-		Uses: (*App).uses,
-		CrossSite: func(a *App) {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			a.crossSite = true
-		},
+		Uses:          (*App).uses,
 		AmendProvider: (*App).amendProvider,
 		Context: func(a *App) context.Context {
 			return context.WithValue(context.Background(), serviceAppKey{}, &a.info)

@@ -127,6 +127,10 @@ type ProviderExtras struct {
 	// After runs once the handler has returned and before its answer is written, on the requests
 	// of a route that asked for the provided type, and on no other. Nil runs nothing.
 	After AfterHandler
+
+	// CrossSite reports whether the session's cookie is SameSite=None, so a state-changing route
+	// that reads it needs CSRF protection (ADR 0057).
+	CrossSite bool
 }
 
 // AfterHandler is a step the engine runs after a route's handler returns and before the first

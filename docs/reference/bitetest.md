@@ -315,7 +315,7 @@ func (c *Client) ActingAs[T any](sessions *session.Sessions[T], value T) *Client
 
 ActingAs returns a Client that is signed in as `value`, with no sign-in request. It makes the cookie a sign-in handler's `Set` of `value` on `sessions` makes, so the cookie is sealed with the app's keys and a `SessionStore` holds a real row; the app then opens it with the Providers `NewSessions` registered, and every Provider, Policy and middleware runs on it. A route whose Policy refuses that user answers 403, and one that needs a user the Provider cannot find answers as it does for a deleted one. It skips the sign-in and nothing after it.
 
-- The result is another browser of `c`'s app, with `c`'s header fields and its own cookies; `c` keeps its cookies, so one test holds a signed-out Client and the Clients of several users.
+- The result is another browser of `c`'s app, with `c`'s header fields and a copy of `c`'s cookies plus this session cookie (replacing any cookie of the same name). `c` keeps its own cookies untouched, so one test holds a signed-out Client and the Clients of several users, and chaining `c.ActingAs(users, u).ActingAs(ops, op)` gives a Client signed in to both sessions. Call `c.Fresh().ActingAs(...)` for a browser with no earlier cookies.
 - `value` is what the sign-in handler saves (`Login{UserID: 7}`).
 - `sessions` must be the `Sessions` the app loads, or made with the same `Keys`, `Cookie` name and `Store`: with others the cookie does not open and the Client is a signed-out browser.
 - The cookie is as old as the app's clock says, so advancing the `Clock` past the session's `MaxAge` signs it out.

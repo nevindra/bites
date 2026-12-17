@@ -439,11 +439,11 @@ func hostLabelByte(c byte) bool {
 // session and a forged request. A Lax or Strict cookie is not sent on one, and a safe method
 // changes nothing. provs are the Providers the route runs.
 func (a *App) checkCrossSiteSession(method string, mw []Middleware, provs []*providerDef) error {
-	if !a.crossSite || safeMethod(method) {
+	if safeMethod(method) {
 		return nil
 	}
 	reads := slices.ContainsFunc(provs, func(d *providerDef) bool {
-		return d.extras != nil && strings.HasPrefix(d.extras.Owner, "NewSessions[")
+		return d.extras != nil && d.extras.CrossSite
 	})
 	if !reads {
 		return nil

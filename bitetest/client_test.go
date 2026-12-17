@@ -3,6 +3,7 @@ package bitetest_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -299,6 +300,62 @@ func TestActingAsWithNoSessionsFailsTheTestSayingWhatToGive(t *testing.T) {
 	if !strings.Contains(tb.msg, "sessions is nil: give the *session.Sessions the app loads") {
 		t.Fatalf("the failure was %q", tb.msg)
 	}
+}
+
+type opLogin struct {
+	OpID string `json:"op_id"`
+}
+
+func TestActingAsWorksWithMultipleSessionsIndependentlyAndChained(t *testing.T) {
+	t.Parallel()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	users := session.NewSessions[login](app, session.SessionOptions{
+		Keys:  []bites.Key{bites.Key(bytes.Repeat([]byte{1}, 32))},
+		Store: &memStore{},
+	})
+	ops := session.NewSessions[opLogin](app, session.SessionOptions{
+		Keys:   []bites.Key{bites.Key(bytes.Repeat([]byte{2}, 32))},
+		Cookie: "__Host-operator",
+		Store:  &memStore{},
+	})
+
+	app.Require(bites.Authenticated[login]()).Get("/user", func(_ context.Context, in struct{ L login }) (who, error) {
+		return who{ID: in.L.UserID}, nil
+	})
+	app.Require(bites.Authenticated[opLogin]()).Get("/op", func(_ context.Context, in struct{ O opLogin }) (bites.Text, error) {
+		return bites.Text{Body: in.O.OpID}, nil
+	})
+	app.Require(bites.Authenticated[login](), bites.Authenticated[opLogin]()).Get("/both", func(_ context.Context, in struct {
+		L login
+		O opLogin
+	}) (bites.Text, error) {
+		return bites.Text{Body: fmt.Sprintf("%d:%s", in.L.UserID, in.O.OpID)}, nil
+	})
+
+	srv := bitetest.New(t, app)
+	uClient := srv.ActingAs(users, login{UserID: 7})
+	oClient := srv.ActingAs(ops, opLogin{OpID: "op-9"})
+	both := uClient.ActingAs(ops, opLogin{OpID: "op-9"})
+
+	if got := uClient.Get("/user").Expect(200).JSON[who](); got.ID != 7 {
+		t.Fatalf("uClient /user = %+v", got)
+	}
+	uClient.Get("/op").Expect(401)
+	uClient.Get("/both").Expect(401)
+
+	if got := oClient.Get("/op").Expect(200).Text(); got != "op-9" {
+		t.Fatalf("oClient /op = %q", got)
+	}
+	oClient.Get("/user").Expect(401)
+	oClient.Get("/both").Expect(401)
+
+	if got := both.Get("/both").Expect(200).Text(); got != "7:op-9" {
+		t.Fatalf("both /both = %q", got)
+	}
+	// Chaining did not mutate uClient or srv.
+	uClient.Get("/op").Expect(401)
+	srv.Get("/user").Expect(401)
+	srv.Get("/op").Expect(401)
 }
 
 func TestACookieIsSentOnlyToTheHostAndPathItIsFor(t *testing.T) {

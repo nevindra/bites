@@ -3,6 +3,7 @@ package bitetest
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +65,12 @@ type jar struct {
 type jarEntry struct {
 	c   Cookie
 	seq int // creation order, which breaks a tie between cookies of one path length
+}
+
+func (j *jar) clone() *jar {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return &jar{entries: slices.Clone(j.entries), seq: j.seq}
 }
 
 // defaultHeader is what a Client sends before WithHeader changes it: the Sec-Fetch-Site a page's
@@ -137,12 +144,15 @@ func (c *Client) ExpectMistake(contains string) {
 // Login{UserID: 7}); whatever the app's Provider looks up from it (the user's row) must exist,
 // or the request is refused as it would be for a user who was deleted.
 //
-// The result is another browser of c's app, with c's header fields and its own cookies: c itself
-// keeps its cookies, so one test can hold a signed-out Client and the Clients of several users.
-// sessions must be the Sessions the app loads (the one the app's Providers read), or one made with
-// the same Keys, Cookie name and Store, since the cookie opens only with those: a Client made with
-// other Sessions is a signed-out browser, and its requests are answered as for one. The cookie
-// is as old as the app's clock says: advance the Clock past MaxAge and it has expired.
+// The result is another browser of c's app, with c's header fields and a copy of c's cookies plus
+// this session cookie (replacing any cookie of the same name): c itself keeps its cookies, so one
+// test can hold a signed-out Client and the Clients of several users, and chaining ActingAs across
+// distinct Sessions gives a Client signed in to both (use Fresh().ActingAs for a browser with no
+// earlier cookies). sessions must be the Sessions the app loads (the one the app's Providers read),
+// or one made with the same Keys, Cookie name and Store, since the cookie opens only with those: a
+// Client made with other Sessions is a signed-out browser, and its requests are answered as for
+// one. The cookie is as old as the app's clock says: advance the Clock past MaxAge and it has
+// expired.
 //
 // ActingAs runs only inside a test binary and panics anywhere else, and the framework has no
 // switch that lets a request in without a credential: this makes a real one. A route that reads
@@ -160,7 +170,7 @@ func (c *Client) ActingAs[T any](sessions *session.Sessions[T], value T) *Client
 	if err != nil {
 		c.tb.Fatalf("bitetest: Client.ActingAs: the session cookie was not made: %v", err)
 	}
-	out := &Client{tb: c.tb, srv: c.srv, jar: &jar{}, hdr: c.hdr, noContract: c.noContract}
+	out := &Client{tb: c.tb, srv: c.srv, jar: c.jar.clone(), hdr: c.hdr, noContract: c.noContract}
 	now := clockOf(c.srv.app).Now()
 	e := Cookie{Name: ck.Name, Value: ck.Value, Domain: hostOf(nil), HostOnly: ck.Domain == "", Path: ck.Path, Secure: !ck.NotSecure, HttpOnly: !ck.NotHttpOnly}
 	if ck.Domain != "" {

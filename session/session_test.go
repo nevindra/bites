@@ -1708,3 +1708,308 @@ func TestCustomUserProviderReadingSessionDirectlyDocumentsCookieSecuritySchemeUn
 		t.Fatalf("components.securitySchemes = %#v, want cookieAuth.app_sid", schemes)
 	}
 }
+
+type operatorLogin struct {
+	OpID string `json:"op_id"`
+}
+
+func (o operatorLogin) SessionOwner() string { return o.OpID }
+
+func TestMultipleNewSessionsWithDistinctTypesAndCookiesWorkIndependently(t *testing.T) {
+	t.Parallel()
+	clk := bitetest.NewClock()
+	userStore := newMemStore()
+	opStore := newMemStore()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	users := session.NewSessions[Login](app, session.SessionOptions{
+		Keys:   []bites.Key{key(1)},
+		Store:  userStore,
+		MaxAge: time.Hour,
+	})
+	ops := session.NewSessions[operatorLogin](app, session.SessionOptions{
+		Keys:   []bites.Key{key(2)},
+		Cookie: "__Host-operator",
+		Store:  opStore,
+		MaxAge: 10 * time.Minute,
+	})
+
+	app.Public().Post("/user/login", func(_ context.Context, in struct {
+		S    session.Session[Login]
+		Body struct{ User string }
+	}) (bites.NoContent, error) {
+		in.S.Set(Login{UserID: in.Body.User})
+		return bites.NoContent{}, nil
+	})
+	app.Public().Post("/op/login", func(_ context.Context, in struct {
+		S    session.Session[operatorLogin]
+		Body struct{ OpID string }
+	}) (bites.NoContent, error) {
+		in.S.Set(operatorLogin{OpID: in.Body.OpID})
+		return bites.NoContent{}, nil
+	})
+	app.Require(bites.Authenticated[Login]()).Get("/user/me", func(_ context.Context, in struct{ L Login }) (string, error) {
+		return in.L.UserID, nil
+	})
+	app.Require(bites.Authenticated[operatorLogin]()).Get("/op/me", func(_ context.Context, in struct{ O operatorLogin }) (string, error) {
+		return in.O.OpID, nil
+	})
+
+	srv := bitetest.New(t, app)
+	browser := srv.Fresh()
+
+	browser.Post("/user/login", map[string]string{"user": "ada"}).Expect(204)
+	browser.Post("/op/login", map[string]string{"op_id": "op-7"}).Expect(204)
+
+	if got := browser.Get("/user/me").Expect(200).Text(); got != `"ada"` {
+		t.Fatalf("/user/me = %s", got)
+	}
+	if got := browser.Get("/op/me").Expect(200).Text(); got != `"op-7"` {
+		t.Fatalf("/op/me = %s", got)
+	}
+
+	// Cross-cookie isolation: sending the user cookie under the operator cookie name does not open.
+	userCK, ok := browser.Cookie("__Host-session")
+	if !ok {
+		t.Fatalf("missing __Host-session cookie")
+	}
+	opCK, ok := browser.Cookie("__Host-operator")
+	if !ok {
+		t.Fatalf("missing __Host-operator cookie")
+	}
+	srv.Fresh().Do(bitetest.Request{
+		Method: "GET",
+		Target: "/op/me",
+		Header: map[string][]string{"Cookie": {"__Host-operator=" + userCK.Value}},
+	}).Expect(401)
+	srv.Fresh().Do(bitetest.Request{
+		Method: "GET",
+		Target: "/user/me",
+		Header: map[string][]string{"Cookie": {"__Host-session=" + opCK.Value}},
+	}).Expect(401)
+
+	// Separate TTLs: after 11 minutes, operator session expires while user session stays valid.
+	clk.Advance(11 * time.Minute)
+	browser.Get("/op/me").Expect(401)
+	if got := browser.Get("/user/me").Expect(200).Text(); got != `"ada"` {
+		t.Fatalf("/user/me after 11m = %s", got)
+	}
+
+	// Separate stores and revocation: revoking operator does not affect user, and revoking user ends user.
+	browser.Post("/op/login", map[string]string{"op_id": "op-8"}).Expect(204)
+	if n, err := ops.RevokeOwner(context.Background(), "op-8"); err != nil || n != 1 {
+		t.Fatalf("ops.RevokeOwner = (%d, %v)", n, err)
+	}
+	browser.Get("/op/me").Expect(401)
+	browser.Get("/user/me").Expect(200)
+	if n, err := users.RevokeOwner(context.Background(), "ada"); err != nil || n != 1 {
+		t.Fatalf("users.RevokeOwner = (%d, %v)", n, err)
+	}
+	browser.Get("/user/me").Expect(401)
+}
+
+func TestARouteUsingTwoSessionsEmitsBothCookiesAndRollsBackOnAfterFailure(t *testing.T) {
+	t.Parallel()
+	clk := bitetest.NewClock()
+	userStore := &failingStore{memStore: newMemStore()}
+	opStore := newMemStore()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	session.NewSessions[Login](app, session.SessionOptions{
+		Keys:         []bites.Key{key(1)},
+		Store:        userStore,
+		MaxAge:       2 * time.Hour,
+		RefreshAfter: time.Hour,
+	})
+	session.NewSessions[operatorLogin](app, session.SessionOptions{
+		Keys:         []bites.Key{key(1)}, // same key, distinct cookie name: HKDF/AAD keep them isolated
+		Cookie:       "__Host-operator",
+		Store:        opStore,
+		MaxAge:       2 * time.Hour,
+		RefreshAfter: time.Hour,
+	})
+
+	app.Public().Post("/both/set", func(_ context.Context, in struct {
+		U session.Session[Login]
+		O session.Session[operatorLogin]
+	}) (bites.NoContent, error) {
+		in.U.Set(Login{UserID: "ada"})
+		in.O.Set(operatorLogin{OpID: "op-1"})
+		return bites.NoContent{}, nil
+	})
+	app.Public().Post("/both/swap", func(_ context.Context, in struct {
+		U session.Session[Login]
+		O session.Session[operatorLogin]
+	}) (bites.NoContent, error) {
+		in.U.Set(Login{UserID: "grace"})
+		in.O.Clear()
+		return bites.NoContent{}, nil
+	})
+	app.Public().Get("/both/read", func(_ context.Context, in struct {
+		U session.Session[Login]
+		O session.Session[operatorLogin]
+	}) (struct {
+		User string `json:"user"`
+		Op   string `json:"op"`
+	}, error) {
+		u, _ := in.U.Get()
+		o, _ := in.O.Get()
+		return struct {
+			User string `json:"user"`
+			Op   string `json:"op"`
+		}{User: u.UserID, Op: o.OpID}, nil
+	})
+
+	srv := bitetest.New(t, app)
+	browser := srv.Fresh()
+
+	// Both Set in one handler emit two Set-Cookie headers and one Cache-Control/Vary.
+	r := browser.Post("/both/set", nil).Expect(204)
+	cookies := r.Header["set-cookie"]
+	if len(cookies) != 2 {
+		t.Fatalf("Set-Cookie count = %d, want 2: %q", len(cookies), cookies)
+	}
+	if len(r.Header["cache-control"]) != 1 || r.Header["cache-control"][0] != "private, no-store" {
+		t.Fatalf("Cache-Control = %q", r.Header["cache-control"])
+	}
+	if len(r.Header["vary"]) != 1 || r.Header["vary"][0] != "Cookie" {
+		t.Fatalf("Vary = %q", r.Header["vary"])
+	}
+	if got := browser.Get("/both/read").Expect(200).Text(); got != `{"user":"ada","op":"op-1"}` {
+		t.Fatalf("after both set: %s", got)
+	}
+
+	// Both due for RefreshAfter slide together and emit two Set-Cookie headers.
+	clk.Advance(61 * time.Minute)
+	refreshed := browser.Get("/both/read").Expect(200)
+	if len(refreshed.Header["set-cookie"]) != 2 {
+		t.Fatalf("refreshed Set-Cookie count = %d, want 2: %q", len(refreshed.Header["set-cookie"]), refreshed.Header["set-cookie"])
+	}
+
+	// Even with the same Keys, swapping cookie values between cookie names fails to open (HKDF/AAD).
+	uCK, _ := browser.Cookie("__Host-session")
+	srv.Fresh().Do(bitetest.Request{
+		Method: "GET",
+		Target: "/both/read",
+		Header: map[string][]string{"Cookie": {"__Host-operator=" + uCK.Value}},
+	}).Expect(200)
+	if got := srv.Fresh().Do(bitetest.Request{
+		Method: "GET",
+		Target: "/both/read",
+		Header: map[string][]string{"Cookie": {"__Host-operator=" + uCK.Value}},
+	}).Text(); got != `{"user":"","op":""}` {
+		t.Fatalf("swapped cookie opened: %s", got)
+	}
+
+	// If one session's after fails (store error), the other session's store save is rolled back via settle(false).
+	userStore.save.Store(true)
+	browser.Post("/both/set", nil).Expect(500)
+	userStore.save.Store(false)
+	if got := browser.Get("/both/read").Expect(200).Text(); got != `{"user":"ada","op":"op-1"}` {
+		t.Fatalf("after failed second after, sessions changed: %s", got)
+	}
+	if len(opStore.data) != 1 {
+		t.Fatalf("opStore leaked row after rollback: %d rows", len(opStore.data))
+	}
+
+	// Set one and Clear the other in one handler.
+	swap := browser.Post("/both/swap", nil).Expect(204)
+	if len(swap.Header["set-cookie"]) != 2 {
+		t.Fatalf("swap Set-Cookie count = %d, want 2: %q", len(swap.Header["set-cookie"]), swap.Header["set-cookie"])
+	}
+	if got := browser.Get("/both/read").Expect(200).Text(); got != `{"user":"grace","op":""}` {
+		t.Fatalf("after swap: %s", got)
+	}
+}
+
+func TestMultipleNewSessionsDocumentDistinctCookieSchemesInOpenAPI(t *testing.T) {
+	t.Parallel()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	session.NewSessions[Login](app, session.SessionOptions{
+		Keys:  []bites.Key{key(1)},
+		Store: newMemStore(),
+	})
+	session.NewSessions[operatorLogin](app, session.SessionOptions{
+		Keys:   []bites.Key{key(2)},
+		Cookie: "__Host-operator",
+		Store:  newMemStore(),
+	})
+
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "multi", Version: "1"})
+	app.Public().Post("/user/login", func(_ context.Context, in struct{ S session.Session[Login] }) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	})
+	app.Require(bites.Authenticated[Login]()).Get("/user/me", func(_ context.Context, in struct{ L Login }) (string, error) {
+		return in.L.UserID, nil
+	})
+	app.Require(bites.Authenticated[operatorLogin]()).Get("/op/me", func(_ context.Context, in struct{ O operatorLogin }) (string, error) {
+		return in.O.OpID, nil
+	})
+	app.Require(bites.Authenticated[Login](), bites.Authenticated[operatorLogin]()).Get("/both", func(_ context.Context, in struct {
+		L Login
+		O operatorLogin
+	}) (string, error) {
+		return in.L.UserID + ":" + in.O.OpID, nil
+	})
+	app.Require(bites.AnyOf(bites.Authenticated[Login](), bites.Authenticated[operatorLogin]())).Get("/either", func(_ context.Context, _ struct{}) (string, error) {
+		return "ok", nil
+	})
+
+	c := bitetest.New(t, app)
+	var doc map[string]any
+	if err := json.Unmarshal(c.Get("/openapi.json").Expect(200).Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	schemes := doc["components"].(map[string]any)["securitySchemes"].(map[string]any)
+	for _, want := range []struct{ key, name string }{
+		{"cookieAuth.__Host-session", "__Host-session"},
+		{"cookieAuth.__Host-operator", "__Host-operator"},
+	} {
+		m, ok := schemes[want.key].(map[string]any)
+		if !ok || m["type"] != "apiKey" || m["in"] != "cookie" || m["name"] != want.name {
+			t.Fatalf("securitySchemes[%q] = %#v", want.key, schemes[want.key])
+		}
+	}
+
+	paths := doc["paths"].(map[string]any)
+	opSec := func(path, method string) string {
+		b, _ := json.Marshal(paths[path].(map[string]any)[method].(map[string]any)["security"])
+		return string(b)
+	}
+	if got := opSec("/user/login", "post"); got != "null" {
+		t.Fatalf("/user/login security = %s, want null", got)
+	}
+	if got := opSec("/user/me", "get"); got != `[{"cookieAuth.__Host-session":[]}]` {
+		t.Fatalf("/user/me security = %s", got)
+	}
+	if got := opSec("/op/me", "get"); got != `[{"cookieAuth.__Host-operator":[]}]` {
+		t.Fatalf("/op/me security = %s", got)
+	}
+	if got := opSec("/both", "get"); got != `[{"cookieAuth.__Host-operator":[],"cookieAuth.__Host-session":[]}]` {
+		t.Fatalf("/both security = %s", got)
+	}
+	if got := opSec("/either", "get"); got != `[{"cookieAuth.__Host-session":[]},{"cookieAuth.__Host-operator":[]}]` {
+		t.Fatalf("/either security = %s", got)
+	}
+}
+
+func TestCrossSiteSessionRequiresCSRFOnlyOnRoutesThatReadTheCrossSiteSession(t *testing.T) {
+	t.Parallel()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	session.NewSessions[Cart](app, session.SessionOptions{
+		Keys:     []bites.Key{key(1)},
+		SameSite: bites.NoSameSite,
+	})
+	session.NewSessions[operatorLogin](app, session.SessionOptions{
+		Keys:   []bites.Key{key(2)},
+		Cookie: "__Host-operator",
+		Store:  newMemStore(),
+	})
+	app.Public().Post("/op/action", func(_ context.Context, in struct{ O session.Session[operatorLogin] }) (bites.NoContent, error) {
+		in.O.Set(operatorLogin{OpID: "op-1"})
+		return bites.NoContent{}, nil
+	})
+	if err := app.Check(); err != nil {
+		t.Fatalf("route reading only the Lax session was refused: %v", err)
+	}
+}

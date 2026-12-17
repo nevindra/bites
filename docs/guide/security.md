@@ -635,7 +635,7 @@ Give the server `maxmemory-policy noeviction` (or room). A Redis that evicts buc
 
 A [`Session`](../reference/security.md#sessionsession) is a value of your type kept for a browser in a cookie sealed with AES-256-GCM.
 
-Call [`NewSessions`](../reference/security.md#sessionnewsessions) once, with the app and your keys. An Input field of type `Session[T]` then holds the session. A field of type `T` holds its value for a request that has one.
+Call [`NewSessions`](../reference/security.md#sessionnewsessions) with the app and your keys. An Input field of type `Session[T]` then holds the session. A field of type `T` holds its value for a request that has one.
 
 <!-- compiles: decls -->
 ```go
@@ -839,7 +839,7 @@ An answer that carries a session cookie, or was made for an open session, is sen
 
 Every answer of a route that asks for the session is sent `Vary: Cookie`, signed in or not.
 
-An app has one `NewSessions`. An answer carries one session cookie, so a second call is refused at its line, naming the first. Keep what both need in one session type.
+An app may register more than one `NewSessions` when each uses a distinct session type `T` and a distinct resolved cookie name via `SessionOptions.Cookie`. Each keeps its own keys, store, TTL and OpenAPI cookie scheme, and a single route can read and update both. Calling `NewSessions` twice with the same type or the same resolved cookie name is refused at its line.
 
 A type that is not a type of your own (`string`, an unnamed struct) is refused too, since every untagged Input field of that type would ask for the session.
 

@@ -912,11 +912,26 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Store: migratingStore{newMemStore()}}))
 		},
 			"app: NewSessions[Cart]: Store: fake/sessions brings migrations (the set \"fake/sessions\") but was never given to app.Manage, so its table is not created and the first request that uses it fails with relation does not exist: give it to Manage beside the database pool, as app.Manage(db, store)\n\tregistered at refusal_policy_test.go:%d", true},
-		{"a second NewSessions on one app is refused at construction", func(a *bites.App) {
+		{"a second NewSessions with the same default cookie name is refused at construction", func(a *bites.App) {
 			session.NewSessions[Cart](a, atFirst(session.SessionOptions{Keys: []bites.Key{key(1)}}))
 			session.NewSessions[Login](a, at(session.SessionOptions{Keys: []bites.Key{key(2)}, Store: newMemStore()}))
 		},
-			"NewSessions[Login]: the app already has sessions, NewSessions[Cart] registered at refusal_policy_test.go:%[2]d, and an answer carries one session cookie, so a second would lose the cookie of one of them: keep what both need in one session type\n\tregistered at refusal_policy_test.go:%[1]d", true},
+			"NewSessions[Login]: Cookie \"__Host-session\" is already used by NewSessions[Cart] (at refusal_policy_test.go:%[2]d), so the two sessions would overwrite each other's cookie: set a distinct SessionOptions.Cookie on each NewSessions\n\tregistered at refusal_policy_test.go:%[1]d", true},
+		{"a second NewSessions with the same explicit cookie name is refused at construction", func(a *bites.App) {
+			session.NewSessions[Cart](a, atFirst(session.SessionOptions{Keys: []bites.Key{key(1)}, Cookie: "sid"}))
+			session.NewSessions[Login](a, at(session.SessionOptions{Keys: []bites.Key{key(2)}, Cookie: "sid", Store: newMemStore()}))
+		},
+			"NewSessions[Login]: Cookie \"sid\" is already used by NewSessions[Cart] (at refusal_policy_test.go:%[2]d), so the two sessions would overwrite each other's cookie: set a distinct SessionOptions.Cookie on each NewSessions\n\tregistered at refusal_policy_test.go:%[1]d", true},
+		{"a second NewSessions with the same session type is refused at construction", func(a *bites.App) {
+			session.NewSessions[Cart](a, atFirst(session.SessionOptions{Keys: []bites.Key{key(1)}, Cookie: "cart_a"}))
+			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(2)}, Cookie: "cart_b"}))
+		},
+			"NewSessions[Cart]: the app already has sessions of Cart, registered at refusal_policy_test.go:%[2]d: use a distinct session type and SessionOptions.Cookie for each NewSessions\n\tregistered at refusal_policy_test.go:%[1]d", true},
+		{"NewSessions of a type already provided by app.Provide is refused at construction", func(a *bites.App) {
+			a.Provide(atFirst(func(context.Context, struct{}) (Cart, error) { return Cart{}, nil }))
+			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			"NewSessions[Cart]: the app already has a Provider of Cart (at refusal_policy_test.go:%[2]d); NewSessions provides both Session[Cart] and Cart, so remove that Provide or use a distinct session type\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"NewSessions of a type that is not named is refused at construction", func(a *bites.App) {
 			session.NewSessions[string](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
 		},
