@@ -253,3 +253,33 @@ func TestAnExtendAfterReleaseIsLostAndTakesNothing(t *testing.T) {
 		t.Fatalf("Lock after Release and Extend = %v; want it free", err)
 	}
 }
+
+func TestConcurrentReleaseNeverProducesFalseErrLockLost(t *testing.T) {
+	c, ctx, _ := newCache(t, cache.Options{})
+	for range 50 {
+		l, err := c.TryLock(ctx, "job", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const callers = 8
+		start := make(chan struct{})
+		errs := make(chan error, callers)
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs <- l.Release(ctx)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent Release = %v; want nil for every caller", err)
+			}
+		}
+	}
+}

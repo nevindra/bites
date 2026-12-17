@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -21,6 +22,7 @@ type Lock struct {
 	key      string // the caller's
 	k        string // the store's
 	token    []byte
+	mu       sync.Mutex
 	released atomic.Bool
 }
 
@@ -126,6 +128,11 @@ func (l *Lock) Extend(ctx context.Context, ttl time.Duration) error {
 // removes nothing and returns the ctx's error, and the lock then ends by its ttl; release on a
 // context that outlives the request (context.WithoutCancel) to avoid that.
 func (l *Lock) Release(ctx context.Context) error {
+	if l.released.Load() {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.released.Load() {
 		return nil
 	}

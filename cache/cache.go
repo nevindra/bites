@@ -248,6 +248,11 @@ func (c *Cache) Forget(ctx context.Context, key string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("cache: forget %q: %w", key, err)
 	}
+	// Detach any in-flight Remember so callers arriving after Forget start a fresh run instead of
+	// joining the stale flight and receiving its pre-Forget value.
+	c.mu.Lock()
+	delete(c.in, k)
+	c.mu.Unlock()
 	return ok, nil
 }
 
@@ -397,8 +402,9 @@ type job struct {
 	// ran is Cache.ran before the caller read the Store, and reread is set by start when a run
 	// ended since: only then may the Store hold a value this process stored after the caller's
 	// miss, and the run reads it again before it computes.
-	ran    uint64
-	reread bool
+	ran        uint64
+	reread     bool
+	background bool
 }
 
 // compute runs fn and encodes its value; a panic is its error.
@@ -480,7 +486,9 @@ func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 		defer cancel()
 		f.b, f.err = c.run(runCtx, j)
 		c.mu.Lock()
-		delete(c.in, j.k)
+		if c.in[j.k] == f {
+			delete(c.in, j.k)
+		}
 		c.ran.Add(1)
 		c.mu.Unlock()
 		close(f.done)
@@ -532,7 +540,9 @@ func (c *Cache) undoIfForgotten(ctx context.Context, j *job, b []byte) {
 	if err != nil {
 		return
 	}
-	e, ok, err := c.o.Store.Get(ctx, tk)
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	e, ok, err := c.o.Store.Get(cleanCtx, tk)
 	if err != nil {
 		c.o.Log.Warn("cache: could not check whether the key was forgotten while its value was computed", "key", j.key, "err", err)
 		return
@@ -541,15 +551,19 @@ func (c *Cache) undoIfForgotten(ctx context.Context, j *job, b []byte) {
 		return
 	}
 	n, err := strconv.ParseInt(string(e.Value), 10, 64)
-	if err != nil || !time.Unix(0, n).After(j.started) {
+	if err != nil || time.Unix(0, n).Before(j.started) {
 		return
 	}
-	if _, err := c.o.Store.DeleteIf(ctx, j.k, b); err != nil {
+	if _, err := c.o.Store.DeleteIf(cleanCtx, j.k, b); err != nil {
 		c.o.Log.Warn("cache: the key was forgotten while its value was computed, and the value could not be removed", "key", j.key, "err", err)
 		return
 	}
 	c.o.Log.Info("cache: the key was forgotten while its value was being computed, so the computed value was removed from the cache and only its callers got it", "key", j.key)
 }
+
+// errRefreshHeld marks a background Exclusive refresh that stepped aside because another instance
+// already holds the refresh lock.
+var errRefreshHeld = errors.New("cache: another instance holds the exclusive refresh lock")
 
 // runExclusive is the run of a Remember with Exclusive: it runs the function only while it holds the
 // key's lock in the Store, and otherwise waits for the value the holder stores. ctx is the run's,
@@ -569,6 +583,9 @@ func (c *Cache) runExclusive(ctx context.Context, j *job) ([]byte, error) {
 		cancel()
 		if !errors.Is(err, ErrLocked) {
 			return nil, fmt.Errorf("cache: remember %q with Exclusive: %w", j.key, err)
+		}
+		if j.background {
+			return nil, errRefreshHeld
 		}
 		t := time.NewTimer(delay)
 		select {
@@ -605,24 +622,30 @@ func (c *Cache) holding(ctx, fnCtx context.Context, j *job, l *Lock) ([]byte, er
 // wait joins the run for j's key and returns its result, or the ctx's error when ctx ends first (the
 // run goes on and fills the cache).
 func (c *Cache) wait(ctx context.Context, j *job) ([]byte, error) {
-	f, _ := c.start(ctx, j)
-	select {
-	case <-f.done:
-		return f.b, f.err
-	case <-ctx.Done():
-		return nil, fmt.Errorf("cache: waiting for the value of %q: %w", j.key, ctx.Err())
+	for {
+		f, _ := c.start(ctx, j)
+		select {
+		case <-f.done:
+			if errors.Is(f.err, errRefreshHeld) {
+				continue
+			}
+			return f.b, f.err
+		case <-ctx.Done():
+			return nil, fmt.Errorf("cache: waiting for the value of %q: %w", j.key, ctx.Err())
+		}
 	}
 }
 
 // refresh starts the background refresh of a stale entry and logs its failure.
 func (c *Cache) refresh(ctx context.Context, j *job) {
+	j.background = true
 	f, started := c.start(ctx, j)
 	if !started {
 		return
 	}
 	go func() {
 		<-f.done
-		if f.err != nil {
+		if f.err != nil && !errors.Is(f.err, errRefreshHeld) {
 			c.o.Log.Warn("cache: refreshing a stale entry failed; the stale value is served until its window ends", "key", j.key, "err", f.err)
 		}
 	}()
@@ -673,8 +696,14 @@ func writeShape(sb *strings.Builder, t reflect.Type, seen map[reflect.Type]bool)
 		sb.WriteString("]")
 		return r
 	case reflect.Map:
-		sb.WriteString("map[" + t.Key().Kind().String() + "]")
-		return writeShape(sb, t.Elem(), seen)
+		sb.WriteString("map[")
+		kStruct := writeShape(sb, t.Key(), seen)
+		if t.Key().PkgPath() != "" {
+			sb.WriteString("(" + t.Key().PkgPath() + "." + t.Key().Name() + ")")
+		}
+		sb.WriteString("]")
+		eStruct := writeShape(sb, t.Elem(), seen)
+		return kStruct || eStruct
 	case reflect.Interface:
 		sb.WriteString("any;")
 		return false
@@ -725,17 +754,26 @@ func marshal[T any](v T) ([]byte, error) {
 }
 
 // unmarshal decodes b as T. A b that carries a tag and a T that has another is an error satisfying
-// errors.Is(err, errShape); an untagged b (a counter, a scalar, a value of another type) and a T
-// without a tag are read as JSON, and fail as before when they do not decode.
+// errors.Is(err, errShape). An untagged b that decodes as a tagged T (such as JSON written before
+// shape tags or through map[string]any) is also errShape, while an untagged b that does not decode
+// as T (a counter or scalar read as a struct) returns the JSON decode error.
 func unmarshal[T any](b []byte) (T, error) {
 	var v T
 	have := ""
 	if len(b) >= 18 && b[0] == '~' && b[17] == '~' {
 		have, b = string(b[:18]), b[18:]
 	}
-	if want := shapeTag[T](); want != "" && have != "" && want != have {
+	want := shapeTag[T]()
+	if want != "" && have != "" && want != have {
 		return v, errShape
 	}
 	err := json.Unmarshal(b, &v)
-	return v, err
+	if err != nil {
+		return v, err
+	}
+	if want != "" && have == "" {
+		var zero T
+		return zero, errShape
+	}
+	return v, nil
 }

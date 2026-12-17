@@ -891,3 +891,177 @@ func TestACounterAndAScalarCarryNoShapeTag(t *testing.T) {
 		t.Fatalf("a reader that names no struct reads a struct entry as before: (%v, %v, %v)", got, ok, err)
 	}
 }
+
+func TestForgetDetachesInFlightRememberSoLaterCallersStartFresh(t *testing.T) {
+	c, ctx, clk := newCache(t, cache.Options{})
+	f1Started := make(chan struct{})
+	f1Release := make(chan struct{})
+	f1Done := make(chan int, 1)
+
+	go func() {
+		v, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) {
+			close(f1Started)
+			<-f1Release
+			return 1, nil
+		})
+		if err != nil {
+			t.Errorf("F1 Remember = %v", err)
+		}
+		f1Done <- v
+	}()
+
+	<-f1Started
+	clk.Advance(time.Millisecond)
+	if _, err := c.Forget(ctx, "k"); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Millisecond)
+
+	// Caller arriving after Forget must NOT join F1 (which is still blocked); it starts F2 and gets 2.
+	v2, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) {
+		return 2, nil
+	})
+	if err != nil || v2 != 2 {
+		t.Fatalf("Remember after Forget = (%d, %v); want fresh (2, nil)", v2, err)
+	}
+
+	close(f1Release)
+	if v1 := <-f1Done; v1 != 1 {
+		t.Fatalf("F1 returned %d; want 1", v1)
+	}
+	// F1 must not leave V_old (1) in the cache.
+	if v, ok, err := c.Get[int](ctx, "k"); err != nil || (ok && v == 1) {
+		t.Fatalf("Get after F1 ended = (%d, %v, %v); must never serve stale 1", v, ok, err)
+	}
+}
+
+func TestForgetSameInstantAndNearComputeTimeoutStillUndoesStaleWrite(t *testing.T) {
+	// Same-instant tick (clock does not advance between Remember start and Forget).
+	c, ctx, _ := newCache(t, cache.Options{})
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		v, _ := c.Remember(ctx, "same", time.Minute, func(context.Context) (int, error) {
+			close(started)
+			<-release
+			return 1, nil
+		})
+		done <- v
+	}()
+	<-started
+	if _, err := c.Forget(ctx, "same"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	<-done
+	if v, ok, _ := c.Get[int](ctx, "same"); ok {
+		t.Fatalf("Get after same-instant Forget = (%d, true); want evicted", v)
+	}
+
+	// fn finishes right as ComputeTimeout expires; undoIfForgotten still cleans up on an independent context.
+	c2, ctx2, clk2 := newCache(t, cache.Options{ComputeTimeout: 40 * time.Millisecond})
+	started2 := make(chan struct{})
+	done2 := make(chan int, 1)
+	go func() {
+		v, _ := c2.Remember(ctx2, "near", time.Minute, func(fnCtx context.Context) (int, error) {
+			close(started2)
+			<-fnCtx.Done() // fn ignores cancellation and returns a stale value right at ComputeTimeout
+			return 99, nil
+		})
+		done2 <- v
+	}()
+	<-started2
+	clk2.Advance(time.Millisecond)
+	if _, err := c2.Forget(ctx2, "near"); err != nil {
+		t.Fatal(err)
+	}
+	<-done2
+	if v, ok, _ := c2.Get[int](ctx2, "near"); ok {
+		t.Fatalf("Get after Forget near ComputeTimeout = (%d, true); want stale write undone", v)
+	}
+}
+
+func TestStaleForExclusiveBackgroundRefreshDoesNotStormAcrossInstances(t *testing.T) {
+	ctx, clk := cachetest.Context(t)
+	st := &counting{Store: cache.NewMemory(cache.MemoryOptions{})}
+	const instances = 5
+	caches := make([]*cache.Cache, instances)
+	for i := range instances {
+		caches[i] = cache.New(cache.Options{Store: st, Log: slog.New(slog.DiscardHandler)})
+	}
+	opts := []cache.RememberOption{cache.StaleFor(time.Hour), cache.Exclusive()}
+	if v, err := caches[0].Remember(ctx, "k", time.Minute, func(context.Context) (int, error) { return 1, nil }, opts...); err != nil || v != 1 {
+		t.Fatalf("initial Remember = (%d, %v)", v, err)
+	}
+
+	clk.Advance(2 * time.Minute) // now in stale window
+
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	failingFn := func(context.Context) (int, error) {
+		calls.Add(1)
+		once.Do(func() { close(entered) })
+		<-release
+		return 0, errors.New("upstream down")
+	}
+
+	// Instance 0 starts the exclusive background refresh and holds the lock.
+	if v, err := caches[0].Remember(ctx, "k", time.Minute, failingFn, opts...); err != nil || v != 1 {
+		t.Fatalf("stale hit on instance 0 = (%d, %v)", v, err)
+	}
+	<-entered
+	tripsBefore := st.trips()
+
+	// Instances 1..4 also get stale hits; they must NOT poll or retry when instance 0 holds the lock.
+	for i := 1; i < instances; i++ {
+		if v, err := caches[i].Remember(ctx, "k", time.Minute, failingFn, opts...); err != nil || v != 1 {
+			t.Fatalf("stale hit on instance %d = (%d, %v)", i, v, err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	time.Sleep(50 * time.Millisecond)
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("failing refresh fn ran %d times across %d instances; want 1 (no retry storm)", got, instances)
+	}
+	// Each of instances 1..4 should have made at most 1 Get + 1 Add (2 trips) and NOT polled repeatedly.
+	if delta := st.trips() - tripsBefore; delta > int(instances)*3 {
+		t.Fatalf("store round trips during background refresh = %d; want no polling storm", delta)
+	}
+}
+
+type mapKeyA string
+type mapKeyB string
+
+func TestUntaggedJSONObjectAndDifferentMapKeyTypesAreShapeMismatches(t *testing.T) {
+	var buf bytes.Buffer
+	c, ctx, _ := newCache(t, cache.Options{Log: slog.New(slog.NewTextHandler(&buf, nil))})
+
+	// Untagged JSON object (e.g. written via map[string]any) must be a shape mismatch for a struct type.
+	if err := c.Set(ctx, "p", map[string]any{"name": "ana"}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := c.Get[profileV2](ctx, "p"); ok || err != nil {
+		t.Fatalf("Get[profileV2] of untagged JSON object = (%v, %v); want shape miss (false, nil)", ok, err)
+	}
+	v, err := c.Remember(ctx, "p", time.Minute, func(context.Context) (profileV2, error) {
+		return profileV2{Name: "ana", Admin: true}, nil
+	})
+	if err != nil || !v.Admin {
+		t.Fatalf("Remember[profileV2] = (%+v, %v); want recomputed entry", v, err)
+	}
+
+	// Maps with different key types carrying a struct value must have distinct shape tags.
+	if err := c.Set(ctx, "m", map[mapKeyA]profile{"a": {Name: "ana"}}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := c.Get[map[mapKeyB]profile](ctx, "m"); ok || err != nil {
+		t.Fatalf("Get[map[mapKeyB]profile] of map[mapKeyA]profile = (%v, %v); want shape miss (false, nil)", ok, err)
+	}
+	if got, ok, err := c.Get[map[mapKeyA]profile](ctx, "m"); err != nil || !ok || got["a"].Name != "ana" {
+		t.Fatalf("Get[map[mapKeyA]profile] = (%+v, %v, %v); want hit", got, ok, err)
+	}
+}
