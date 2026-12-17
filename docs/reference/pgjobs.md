@@ -199,6 +199,14 @@ func (c *Queue) Work(ctx context.Context) (int, error)
 
 Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`pg/jobs/jobstest.RunDue`](#pgjobsjobstestrundue), which a test that expects success calls instead (with `bitetest.Clock`, `Advance` reaches a delay or a back-off); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
 
+### `pg/jobs.Queue.Rescue`
+
+```go
+func (c *Queue) Rescue(ctx context.Context) (int, error)
+```
+
+Rescue takes back every job whose lease has run out on the Queue's clock, without claiming or running due jobs: each becomes available again with back-off, or failed when that was its final attempt (calling `Options.OnFailed` when set), and returns how many jobs were rescued. The Worker and `Work` call it automatically; tests call it directly (or via [`pg/jobs/jobstest.Rescue`](#pgjobsjobstestrescue)) to control lost-lease interleavings.
+
 ### `pg/jobs.Queue.Prune`
 
 ```go
@@ -808,6 +816,22 @@ func RunDue(t testing.TB, c *jobs.Queue) int
 ```
 
 RunDue runs every job of `c` that is due on its clock, on the test's goroutine, as [`Queue.Work`](#pgjobsqueuework) does, and returns how many attempts ran. Unlike `Work` it fails the test when an attempt it ran ended in an error (a handler's error, a panic, a timeout), naming the kind, the job id, the attempt and the error, since `Work` leaves the job to its back-off and the test would otherwise pass with the job's work undone. A job that failed in an earlier call and succeeds in this one does not fail it. A test that expects a failure calls `Work` and reads the job with [`Queue.Get`](#pgjobsqueueget). Give the Queue a `bitetest.Clock` and `Advance` it to reach a delay or a back-off.
+
+### `pg/jobs/jobstest.Rescue`
+
+```go
+func Rescue(t testing.TB, c *jobs.Queue) int
+```
+
+Rescue takes back every job of `c` whose lease has run out on `c`'s clock, without claiming or running due jobs, and returns how many were rescued. Fails the test on a database error.
+
+### `pg/jobs/jobstest.NewPause`
+
+```go
+func NewPause(kind string, attempt int) *Pause
+```
+
+NewPause returns a `*Pause` (`jobs.Observer`) that holds the first attempt matching `kind` (empty matches any kind) and `attempt` (`0` matches any attempt, positive matches that attempt number) right after Postgres claims the job and before the handler runs. Pass it in `jobs.Options.Observers`, call `Wait(t)` to receive the claimed `Record`, advance `bitetest.Clock` and call `Rescue`/`RunDue` to let a second attempt take over, then call `Release()` so the original unmodified handler resumes with its stale claim and hits `jobs.ErrLost`. Panics, naming the line, when `attempt` is negative. `Release()` is idempotent and safe in `t.Cleanup`.
 
 ### `pg/jobs.NewWith`
 

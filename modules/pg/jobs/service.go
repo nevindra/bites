@@ -758,6 +758,15 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 	return out
 }
 
+// Rescue takes back every job whose lease has run out on the Queue's clock: each becomes available
+// again with back-off, or failed when that was its final attempt (invoking Options.OnFailed if set),
+// and returns how many jobs were rescued. The Worker and Queue.Work call it automatically; call it
+// directly in tests (or via jobstest.Rescue) to rescue expired leases without claiming and running
+// due jobs yet.
+func (c *Queue) Rescue(ctx context.Context) (int, error) {
+	return c.rescue(ctx)
+}
+
 // rescue takes back the jobs whose lease ran out: each is available again, or failed when that was
 // its last attempt, and is logged.
 func (c *Queue) rescue(ctx context.Context) (int, error) {

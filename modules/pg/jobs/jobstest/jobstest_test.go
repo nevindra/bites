@@ -228,3 +228,113 @@ func TestATableThatWasNeverMigratedFailsTheTestSayingToRunTheMigrations(t *testi
 	mustContain(t, failure(t, func(tb testing.TB) { jobstest.Enqueued(tb, bare, k) }), "Migrations")
 	mustContain(t, failure(t, func(tb testing.TB) { jobstest.RunDue(tb, bare) }), "Migrations")
 }
+
+func TestPauseAndRescueExerciseLostLeaseFencingEndToEndAgainstPostgres(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Open(t)
+	clk := bitetest.NewClock()
+	table := fmt.Sprintf("t_jobstest_%d_%d", os.Getpid(), tableSeq.Add(1))
+	pause := jobstest.NewPause("send", 1)
+	t.Cleanup(pause.Release)
+
+	c := jobs.NewWith(pool, jobs.Options{
+		Table:     table,
+		Clock:     clk,
+		Lease:     time.Second,
+		Observers: []jobs.Observer{pause},
+	})
+	pgtest.Migrate(t, pool, c.Migrations())
+	if _, err := pool.Exec(t.Context(), `CREATE TABLE domain_writes (job_id uuid NOT NULL, attempt int NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var errs []error
+	// Unmodified production-style handler using Fence + Complete in a transaction.
+	k := c.Kind("send", func(ctx context.Context, job jobs.Job[welcome]) error {
+		err := pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
+			if err := job.Fence(ctx, tx); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO domain_writes (job_id, attempt) VALUES ($1, $2)`, job.ID.String(), job.Attempt); err != nil {
+				return err
+			}
+			return job.Complete(ctx, tx)
+		})
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+		return err
+	}, jobs.KindOptions{MaxAttempts: 2})
+
+	e, err := k.Enqueue(t.Context(), pool, welcome{Email: "ada@x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run A claims attempt 1 and pauses right before the handler runs.
+	doneA := make(chan error, 1)
+	go func() {
+		_, err := c.Work(t.Context())
+		doneA <- err
+	}()
+	rec := pause.Wait(t)
+	if rec.ID != e.ID || rec.Attempt != 1 {
+		t.Fatalf("paused record = %+v, want %s attempt 1", rec, e.ID)
+	}
+
+	// Lease expires -> Rescue returns it to available without running it yet.
+	clk.Advance(2 * time.Second)
+	if rescued := jobstest.Rescue(t, c); rescued != 1 {
+		t.Fatalf("Rescue = %d, want 1", rescued)
+	}
+	got, err := c.Get(t.Context(), e.ID)
+	if err != nil || got.State != jobs.StateAvailable {
+		t.Fatalf("after Rescue: state=%s err=%v, want available", got.State, err)
+	}
+
+	// Run B claims attempt 2, fences, writes, and completes.
+	if n := jobstest.RunDue(t, c); n != 1 {
+		t.Fatalf("RunDue = %d, want 1", n)
+	}
+
+	// Resume Run A: its stale claim hits real ErrLost from Postgres.
+	pause.Release()
+	if err := <-doneA; err != nil {
+		t.Fatalf("run A Work = %v", err)
+	}
+
+	mu.Lock()
+	if len(errs) != 2 || errs[0] != nil || !errors.Is(errs[1], jobs.ErrLost) {
+		t.Fatalf("handler errors = %v, want [nil, ErrLost]", errs)
+	}
+	mu.Unlock()
+
+	var attempts []int
+	rows, err := pool.Query(t.Context(), `SELECT attempt FROM domain_writes`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a int
+		if err := rows.Scan(&a); err != nil {
+			t.Fatal(err)
+		}
+		attempts = append(attempts, a)
+	}
+	if len(attempts) != 1 || attempts[0] != 2 {
+		t.Fatalf("domain_writes attempts = %v, want [2]", attempts)
+	}
+}
+
+func TestNewPauseRefusesNegativeAttemptNamingTheLine(t *testing.T) {
+	t.Parallel()
+	defer func() {
+		r := recover()
+		if r == nil || !strings.Contains(fmt.Sprint(r), "jobstest_test.go:") {
+			t.Fatalf("recover = %v, want panic naming jobstest_test.go", r)
+		}
+	}()
+	jobstest.NewPause("send", -1)
+}
