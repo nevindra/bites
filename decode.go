@@ -878,29 +878,40 @@ func jsonContentType(head *h1.Request) string {
 // the chain has none, the app's error mappers are asked (Options.ErrorMapper); anything still without
 // one is a 500 with no message, logged with the request.
 func (a *App) answerError(ex *engine.Exchange, err error) {
+	if a.tryAnswerError(ex, err) {
+		return
+	}
+	a.internalError(ex, err)
+}
+
+// tryAnswerError resolves err through the app's standard error path: client cancellation, located
+// field errors, *StatusError or HasStatus in the chain, and Options.ErrorMapper. It writes the
+// answer and reports true when handled, or reports false when err is unmapped so the caller can
+// apply its own fallback (500, or 404 for missing files).
+func (a *App) tryAnswerError(ex *engine.Exchange, err error) bool {
 	if ex.Context().Cause() == reqctx.ErrClientGone {
 		// Nobody is waiting. The engine writes its own 500 if nothing is set; to a closed
 		// connection that is a failed write and nothing else.
-		return
+		return true
 	}
 	ex.NoteError(err) // told to the Observers as Outcome.Err (ADR 0051)
 	if a.answerLocated(ex, err) {
-		return
+		return true
 	}
 	if se := findStatus(err); se != nil {
 		a.answerStatus(ex, err, se)
-		return
+		return true
 	}
 	if se := a.mapError(err); se != nil {
 		if se.Status < 400 || se.Status > 599 {
 			a.log.Error("bites: an error mapper answered with a status that is not an error status; the answer is a 500", "err", err, "status", se.Status)
 			problem(ex, 500, "")
-			return
+			return true
 		}
 		a.answerStatus(ex, err, se)
-		return
+		return true
 	}
-	a.internalError(ex, err)
+	return false
 }
 
 // answerStatus answers with the status error se that was found in err or mapped from it. A 4xx is

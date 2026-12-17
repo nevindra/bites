@@ -707,6 +707,131 @@ func TestAnOpenThatFailsIsA404WhenTheObjectIsGoneAndA500OtherwiseAndAWrongSizeIs
 	}
 }
 
+type fileOpenStatusErr struct{ msg string }
+
+func (e fileOpenStatusErr) Error() string { return e.msg }
+func (e fileOpenStatusErr) HTTPError() *bites.StatusError {
+	return bites.Forbidden("access revoked: %s", e.msg).WithCode("access_revoked")
+}
+
+func TestAFileOpenCallbackHonorsStatusErrorHasStatusErrorMapperLocatedErrorsAndNotExist(t *testing.T) {
+	errUpstream := errors.New("upstream timeout")
+	var opens atomic.Int32
+	type unprocMembers struct {
+		Reason string `json:"reason"`
+	}
+	mod := time.Unix(1700000000, 0).UTC()
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/503", func(context.Context, Empty) (bites.File, error) {
+			f := bites.FileOpen("doc.pdf", 128, mod, func(context.Context) (io.ReadSeekCloser, error) {
+				opens.Add(1)
+				return nil, bites.ServiceUnavailable("layout down").WithCode("layout_unavailable").WithHeader("Retry-After", "30")
+			})
+			f.Header = bites.Header{"ETag": {`"v1"`}}
+			return f, nil
+		})
+		app.Public().Get("/422", func(context.Context, Empty) (bites.File, error) {
+			return bites.FileOpen("doc.pdf", 128, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) {
+				return nil, bites.UnprocessableEntity("corrupt layout").WithMembers(unprocMembers{Reason: "bad_header"})
+			}), nil
+		}, bites.ErrorStatus[unprocMembers](422))
+		app.Public().Get("/has-status", func(context.Context, Empty) (bites.File, error) {
+			return bites.FileOpen("doc.pdf", 128, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) {
+				return nil, fmt.Errorf("fetch: %w", fileOpenStatusErr{msg: "expired"})
+			}), nil
+		})
+		app.Public().Get("/mapped", func(context.Context, Empty) (bites.File, error) {
+			return bites.FileOpen("doc.pdf", 128, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) {
+				return nil, fmt.Errorf("read: %w", errUpstream)
+			}), nil
+		})
+		app.Public().Get("/500-redact", func(context.Context, Empty) (bites.File, error) {
+			return bites.FileOpen("doc.pdf", 128, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) {
+				return nil, bites.InternalServerError("secret dsn leaked")
+			}), nil
+		})
+		app.Public().Get("/located", func(context.Context, Empty) (bites.File, error) {
+			return bites.FileOpen("doc.pdf", 128, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) {
+				return nil, bites.InvalidAt("query.page", "must be positive")
+			}), nil
+		})
+		app.Public().Get("/gone", func(context.Context, Empty) (bites.File, error) {
+			return bites.FileOpen("doc.pdf", 128, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) {
+				return nil, fs.ErrNotExist
+			}), nil
+		})
+	}, func(o *bites.Options) {
+		o.ErrorMapper = func(err error) *bites.StatusError {
+			if errors.Is(err, errUpstream) {
+				return bites.BadGateway("storage backend timed out").WithCode("storage_timeout").WithHeader("Retry-After", "10")
+			}
+			return nil
+		}
+	})
+
+	// HEAD and 304 must still skip calling open.
+	if r := doFile(t, srv, "HEAD", "/503", nil); r.Status != 200 || r.Get("content-length") != "128" || len(r.Body) != 0 {
+		t.Fatalf("HEAD /503 = %d %v", r.Status, r.Header)
+	}
+	if r := doFile(t, srv, "GET", "/503", map[string]string{"If-None-Match": `"v1"`}); r.Status != 304 || len(r.Body) != 0 {
+		t.Fatalf("304 /503 = %d %v", r.Status, r.Header)
+	}
+	if opens.Load() != 0 {
+		t.Fatalf("HEAD and 304 called open %d times, want 0", opens.Load())
+	}
+
+	// GET calls open and honors *StatusError with code and header.
+	r := get(t, srv, "/503")
+	if r.Status != 503 || r.Get("content-type") != "application/problem+json" || r.Get("retry-after") != "30" ||
+		r.Text() != `{"title":"Service Unavailable","status":503,"detail":"layout down","code":"layout_unavailable"}` {
+		t.Fatalf("/503: %d %v %s", r.Status, r.Header, r.Text())
+	}
+	if opens.Load() != 1 {
+		t.Fatalf("GET /503 called open %d times, want 1", opens.Load())
+	}
+
+	// 422 with WithMembers.
+	r = get(t, srv, "/422")
+	if r.Status != 422 || r.Get("content-type") != "application/problem+json" ||
+		r.Text() != `{"title":"Unprocessable Content","status":422,"detail":"corrupt layout","reason":"bad_header"}` {
+		t.Fatalf("/422: %d %s", r.Status, r.Text())
+	}
+
+	// HasStatus wrapped with %w.
+	r = get(t, srv, "/has-status")
+	if r.Status != 403 || r.Text() != `{"title":"Forbidden","status":403,"detail":"access revoked: expired","code":"access_revoked"}` {
+		t.Fatalf("/has-status: %d %s", r.Status, r.Text())
+	}
+
+	// Options.ErrorMapper.
+	r = get(t, srv, "/mapped")
+	if r.Status != 502 || r.Get("retry-after") != "10" ||
+		r.Text() != `{"title":"Bad Gateway","status":502,"detail":"storage backend timed out","code":"storage_timeout"}` {
+		t.Fatalf("/mapped: %d %v %s", r.Status, r.Header, r.Text())
+	}
+
+	// 500 detail redaction.
+	r = get(t, srv, "/500-redact")
+	if r.Status != 500 || r.Text() != `{"title":"Internal Server Error","status":500}` || strings.Contains(r.Text(), "secret") {
+		t.Fatalf("/500-redact: %d %s", r.Status, r.Text())
+	}
+	if !strings.Contains(lb.String(), "secret dsn leaked") {
+		t.Fatalf("500 detail not logged: %s", lb.String())
+	}
+
+	// Located *FieldError.
+	r = get(t, srv, "/located")
+	if r.Status != 400 || r.Text() != `{"title":"Bad Request","status":400,"errors":[{"location":"query.page","message":"must be positive"}]}` {
+		t.Fatalf("/located: %d %s", r.Status, r.Text())
+	}
+
+	// Unmapped fs.ErrNotExist stays 404.
+	r = get(t, srv, "/gone")
+	if r.Status != 404 || r.Text() != `{"title":"Not Found","status":404}` {
+		t.Fatalf("/gone: %d %s", r.Status, r.Text())
+	}
+}
+
 func TestAFileNoConstructorMadeANilSourceOrANegativeSizeIsA500AndLoggedSayingWhatToChange(t *testing.T) {
 	srv, lb := startLogged(t, func(a *bites.App) {
 		a.Public().Get("/zero", func(context.Context, Empty) (bites.File, error) { return bites.File{ContentType: "text/plain"}, nil })

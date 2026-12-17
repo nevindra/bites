@@ -114,6 +114,7 @@ Neither is a file system, so neither needs a fake one. Both get the ranges, vali
 - The open function is called only when a body is sent, with the request's context. The context is cancelled when the client leaves, so a viewer who closes a 2 GB video stops the read from the store. The store call can carry the request's deadline and trace.
 - The size and the modification time come from the row you already read, so a HEAD, a 304 and a 412 open nothing.
 - The size given to `FileOpen` must be the length of what its function returns. A reader of another length is a 500 that names both numbers, found when the body is written (a HEAD cannot tell).
+- Errors returned from `open` honour `*StatusError`, `HasStatus` and `Options.ErrorMapper`, including codes, members and headers. Unmapped `fs.ErrNotExist` is a 404, and any other error is a 500.
 - The name is not looked up for either. It only gives the content type through its extension and the saved name for `Attachment`.
 
 For bytes in memory, `bites.FileBytes("snapshot.json", snapshot, built)` is the whole answer. Do not change the slice until the answer is sent. A nil slice is an empty body.

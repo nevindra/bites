@@ -144,9 +144,11 @@ func FileFS(fsys fs.FS, name string) File {
 // called with the request's context, which is cancelled when the client leaves (ADR 0016), so a
 // store call can carry it; it returns a reader positioned at the start, which the answer Seeks for
 // a range and closes. A reader whose length differs from size is a 500 naming both, and so is a
-// negative size; an error that Is fs.ErrNotExist is a 404, any other a 500, logged. name is not
-// looked up: it gives the type by its extension and a name for Attachment, and may be empty. A
-// zero modTime gives no Last-Modified and no made ETag. A nil open is a logged 500.
+// negative size; an error returned by open honors located field errors, *StatusError, HasStatus
+// and Options.ErrorMapper just like a handler return, otherwise an error that Is fs.ErrNotExist,
+// fs.ErrInvalid or fs.ErrPermission is a 404, and any other is a 500, logged. name is not looked
+// up: it gives the type by its extension and a name for Attachment, and may be empty. A zero
+// modTime gives no Last-Modified and no made ETag. A nil open is a logged 500.
 func FileOpen(name string, size int64, modTime time.Time, open func(ctx context.Context) (io.ReadSeekCloser, error)) File {
 	return File{src: fileSource{kind: srcOpen, open: open, size: size, mod: modTime, name: name}}
 }
@@ -365,8 +367,14 @@ func skipTo(file fs.File, off int64) error {
 
 var errFileChanged = errors.New("bites: the file changed between the stat that sized the answer and the open")
 
-// Fail answers a file that was there at the stat and was not when it was opened.
+// Fail answers an error returned before the first byte of the file is sent, such as from a lazy
+// FileOpen callback or a file that was removed between stat and open. Located errors, *StatusError,
+// HasStatus and Options.ErrorMapper are answered as from a handler; otherwise fs.ErrNotExist,
+// fs.ErrInvalid and fs.ErrPermission become 404, and anything else is a logged 500.
 func (f *fileRun) Fail(ex *engine.Exchange, err error) {
+	if f.a.tryAnswerError(ex, err) {
+		return
+	}
 	if notThere(err) {
 		problem(ex, 404, "")
 		return
