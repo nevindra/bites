@@ -57,10 +57,6 @@ type twoOfOneColumn struct {
 
 type noKey struct{ Email string }
 
-type keyAndDefault struct {
-	ID int64 `db:",key,default"`
-}
-
 type updatedKey struct {
 	ID int64 `db:",key,updated"`
 }
@@ -91,7 +87,6 @@ func TestDeclarationsThatCannotWorkPanicNamingTheLineAndTheFix(t *testing.T) {
 		{"two fields of one column", func() { NewQuery[twoOfOneColumn](`SELECT 1`) }, []string{`are both the column "user_id"`}},
 		{"a tag in capitals", func() { NewQuery[badTag](`SELECT 1`) }, []string{`column "Id" is not a lower-case SQL name`}},
 		{"an unknown option", func() { NewQuery[badOption](`SELECT 1`) }, []string{`option "auto" is not one sqlite knows`}},
-		{"key and default", func() { NewTable[keyAndDefault]("t") }, []string{"tagged both key and default"}},
 		{"key and updated", func() { NewTable[updatedKey]("t") }, []string{"tagged updated with key or default"}},
 		{"a table name in capitals", func() { NewTable[User]("Users") }, []string{`the table name "Users" is not a lower-case SQL name`}},
 		{"a table with no key", func() { NewTable[noKey]("t") }, []string{"has no key", `db:",key"`}},
@@ -114,6 +109,22 @@ func TestANumberedNamedPlaceholderAndADollarNameAreRefused(t *testing.T) {
 	} {
 		if got := readSQL(sql).problem; (want == "") != (got == "") || !strings.Contains(got, want) {
 			t.Errorf("%q: problem %q; want %q", sql, got, want)
+		}
+	}
+}
+
+func TestReadSQLAllowsLimitAndOrderByAsColumnLabels(t *testing.T) {
+	t.Parallel()
+	for sql, want := range map[string]string{
+		`SELECT id, t.limit, x AS limit FROM t`:   "",
+		`SELECT id, t.order, x AS by FROM t`:      "",
+		`SELECT id FROM t LIMIT 10`:               "LIMIT",
+		`SELECT id FROM t ORDER BY id`:            "ORDER BY",
+		`SELECT id FROM t ORDER BY id LIMIT 10`:   "LIMIT",
+		`SELECT id, t.limit FROM t ORDER BY id`:   "ORDER BY",
+	} {
+		if got := readSQL(sql).tail; got != want {
+			t.Errorf("readSQL(%q).tail = %q; want %q", sql, got, want)
 		}
 	}
 }

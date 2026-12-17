@@ -251,6 +251,13 @@ func columnClass(decl string) class {
 
 // fieldClass is the class a Go value is read from: classNone for a type no column can be read into.
 func fieldClass(t reflect.Type, kind destKind) class {
+	if t.Kind() == reflect.Pointer {
+		elem := t.Elem()
+		if elem.Kind() == reflect.Pointer {
+			return classNone
+		}
+		return fieldClass(elem, kindOf(elem))
+	}
 	if reflect.PointerTo(t).Implements(scannerType) {
 		return classAny
 	}

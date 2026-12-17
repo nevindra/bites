@@ -1,6 +1,8 @@
 package pg
 
 import (
+	"database/sql"
+	"encoding"
 	"errors"
 	"fmt"
 	"reflect"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/nevindra/bites"
 )
 
 // scanPlan is how the columns of one result fill a T: for each column, the field it fills. It is
@@ -163,12 +166,13 @@ func (o *optSlot) clear(fk fastKind) {
 // scanner fills Ts from rows with one plan, reusing its argument slice and Opt slots across calls
 // via scanPlan.pool.
 type scanner struct {
-	rt    *rowType
-	p     *scanPlan
-	dests []any
-	opts  []optSlot // per column when p.hasOpt
-	total int64     // the trailing count of a Page, when p.extra is 1
-	where string
+	rt      *rowType
+	p       *scanPlan
+	dests   []any
+	opts    []optSlot     // per column when p.hasOpt
+	readers []*textReader // per column when any column is an encoding.TextUnmarshaler
+	total   int64         // the trailing count of a Page, when p.extra is 1
+	where   string
 }
 
 func getScanner(rt *rowType, p *scanPlan, where string) *scanner {
@@ -186,7 +190,11 @@ func putScanner(s *scanner) {
 		return
 	}
 	for i, fi := range s.p.field {
-		if fi >= 0 && s.rt.fields[fi].opt {
+		if s.readers != nil && s.readers[i] != nil {
+			s.readers[i].u = nil
+			s.readers[i].dstPtr = nil
+			s.readers[i].null = false
+		} else if fi >= 0 && s.rt.fields[fi].opt {
 			s.opts[i].clear(s.rt.fields[fi].fast)
 		} else {
 			s.dests[i] = nil
@@ -201,40 +209,59 @@ func newScanner(rt *rowType, p *scanPlan, where string) *scanner {
 	s := &scanner{rt: rt, p: p, dests: make([]any, len(p.names)), where: where}
 	if p.hasOpt {
 		s.opts = make([]optSlot, len(p.field))
-		for i, fi := range p.field {
-			if fi < 0 || !rt.fields[fi].opt {
-				continue
+	}
+	for i, fi := range p.field {
+		if fi < 0 {
+			if rt.text {
+				s.readers = make([]*textReader, len(p.field))
+				r := &textReader{}
+				s.readers[i] = r
+				s.dests[i] = r
 			}
-			slot := &s.opts[i]
-			switch rt.fields[fi].fast {
-			case fastInt64:
-				s.dests[i] = &slot.pInt64
-			case fastInt:
-				s.dests[i] = &slot.pInt
-			case fastInt32:
-				s.dests[i] = &slot.pInt32
-			case fastInt16:
-				s.dests[i] = &slot.pInt16
-			case fastUint64:
-				s.dests[i] = &slot.pUint64
-			case fastUint32:
-				s.dests[i] = &slot.pUint32
-			case fastFloat64:
-				s.dests[i] = &slot.pFloat64
-			case fastFloat32:
-				s.dests[i] = &slot.pFloat32
-			case fastBool:
-				s.dests[i] = &slot.pBool
-			case fastString:
-				s.dests[i] = &slot.pString
-			case fastBytes:
-				s.dests[i] = &slot.pBytes
-			case fastTime:
-				s.dests[i] = &slot.pTime
-			default:
-				slot.generic = reflect.New(reflect.PointerTo(rt.fields[fi].optElem))
-				s.dests[i] = slot.generic.Interface()
+			continue
+		}
+		f := &rt.fields[fi]
+		if f.text {
+			if s.readers == nil {
+				s.readers = make([]*textReader, len(p.field))
 			}
+			r := &textReader{opt: f.opt, ptr: f.ptr, elem: f.ptrElem}
+			s.readers[i] = r
+			s.dests[i] = r
+			continue
+		}
+		if !f.opt {
+			continue
+		}
+		slot := &s.opts[i]
+		switch f.fast {
+		case fastInt64:
+			s.dests[i] = &slot.pInt64
+		case fastInt:
+			s.dests[i] = &slot.pInt
+		case fastInt32:
+			s.dests[i] = &slot.pInt32
+		case fastInt16:
+			s.dests[i] = &slot.pInt16
+		case fastUint64:
+			s.dests[i] = &slot.pUint64
+		case fastUint32:
+			s.dests[i] = &slot.pUint32
+		case fastFloat64:
+			s.dests[i] = &slot.pFloat64
+		case fastFloat32:
+			s.dests[i] = &slot.pFloat32
+		case fastBool:
+			s.dests[i] = &slot.pBool
+		case fastString:
+			s.dests[i] = &slot.pString
+		case fastBytes:
+			s.dests[i] = &slot.pBytes
+		case fastTime:
+			s.dests[i] = &slot.pTime
+		default:
+			slot.generic = reflect.New(reflect.PointerTo(f.optElem))
+			s.dests[i] = slot.generic.Interface()
 		}
 	}
 	if p.extra == 1 {
@@ -247,13 +274,26 @@ func newScanner(rt *rowType, p *scanPlan, where string) *scanner {
 func (s *scanner) scan(rows pgx.Rows, base unsafe.Pointer, scalarDst any) error {
 	fields := s.rt.fields
 	for i, fi := range s.p.field {
+		var r *textReader
+		if s.readers != nil {
+			r = s.readers[i]
+		}
 		if fi < 0 {
-			s.dests[i] = scalarDst
+			if r != nil {
+				r.u = scalarDst.(encoding.TextUnmarshaler)
+			} else {
+				s.dests[i] = scalarDst
+			}
 			continue
 		}
 		f := &fields[fi]
 		if f.opt {
 			p := unsafe.Add(base, f.optValOffset)
+			if r != nil {
+				r.null = false
+				r.u = reflect.NewAt(f.optElem, p).Interface().(encoding.TextUnmarshaler)
+				continue
+			}
 			slot := &s.opts[i]
 			switch f.fast {
 			case fastInt64:
@@ -286,6 +326,14 @@ func (s *scanner) scan(rows pgx.Rows, base unsafe.Pointer, scalarDst any) error 
 			continue
 		}
 		p := unsafe.Add(base, f.offset)
+		if r != nil {
+			if f.ptr {
+				r.dstPtr = p
+			} else {
+				r.u = reflect.NewAt(f.typ, p).Interface().(encoding.TextUnmarshaler)
+			}
+			continue
+		}
 		switch f.fast {
 		case fastInt64:
 			s.dests[i] = (*int64)(p)
@@ -331,6 +379,15 @@ func (s *scanner) scan(rows pgx.Rows, base unsafe.Pointer, scalarDst any) error 
 		}
 		p := unsafe.Add(base, f.optValOffset)
 		setPtr := (*bool)(unsafe.Add(base, f.optSetOffset))
+		if s.readers != nil && s.readers[i] != nil {
+			if s.readers[i].null {
+				reflect.NewAt(f.optElem, p).Elem().SetZero()
+				*setPtr = false
+			} else {
+				*setPtr = true
+			}
+			continue
+		}
 		slot := &s.opts[i]
 		switch f.fast {
 		case fastInt64:
@@ -485,3 +542,61 @@ func (s *scanner) scanError(err error) error {
 	}
 	return fmt.Errorf("pg: %s: %w", s.where, err)
 }
+
+// textReader is the sql.Scanner through which pgx scans a column into an encoding.TextUnmarshaler
+// value type (bites.Date or an application value type). Postgres date columns decode to time.Time
+// via pgx's DateCodec; text columns decode to string or []byte.
+type textReader struct {
+	opt    bool
+	ptr    bool
+	elem   reflect.Type
+	dstPtr unsafe.Pointer
+	null   bool
+	u      encoding.TextUnmarshaler
+}
+
+func (r *textReader) Scan(src any) error {
+	if src == nil {
+		if r.ptr {
+			*(*unsafe.Pointer)(r.dstPtr) = nil
+			return nil
+		}
+		if r.opt {
+			r.null = true
+			return nil
+		}
+		return errors.New("cannot scan NULL into value")
+	}
+	u := r.u
+	var allocated reflect.Value
+	if r.ptr {
+		allocated = reflect.New(r.elem)
+		u = allocated.Interface().(encoding.TextUnmarshaler)
+	}
+	var err error
+	switch v := src.(type) {
+	case string:
+		err = u.UnmarshalText([]byte(v))
+	case []byte:
+		err = u.UnmarshalText(v)
+	case time.Time:
+		if d, ok := u.(*bites.Date); ok {
+			*d = bites.DateOf(v)
+		} else if v.Hour() == 0 && v.Minute() == 0 && v.Second() == 0 && v.Nanosecond() == 0 {
+			err = u.UnmarshalText([]byte(v.Format(time.DateOnly)))
+		} else {
+			err = u.UnmarshalText([]byte(v.Format(time.RFC3339Nano)))
+		}
+	default:
+		return fmt.Errorf("cannot scan %T into text value", src)
+	}
+	if err != nil {
+		return err
+	}
+	if r.ptr {
+		reflect.NewAt(reflect.PointerTo(r.elem), r.dstPtr).Elem().Set(allocated)
+	}
+	return nil
+}
+
+var _ sql.Scanner = (*textReader)(nil)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -267,5 +268,178 @@ func TestUpdateOfAKeyThatFindsMoreThanOneRowIsAnErrorAndATransactionRollsItBack(
 	var n int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM dup_rows WHERE name = 'c'`).Scan(&n); err != nil || n != 0 {
 		t.Errorf("rows changed after the rollback: %d, %v", n, err)
+	}
+}
+
+func TestKeyAndDefaultAllowsNonIDPrimaryKey(t *testing.T) {
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE custom_events (event_id INTEGER PRIMARY KEY, label TEXT NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	type customEvent struct {
+		EventID int64 `db:",key,default"`
+		Label   string
+	}
+	var tbl *Table[customEvent]
+	var err error
+	withOnly(t, nil, func() {
+		tbl = NewTable[customEvent]("custom_events")
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("Check failed for key+default non-id PK: %v", err)
+	}
+	got, err := tbl.Insert(ctx, db, customEvent{Label: "first"})
+	if err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if got.EventID <= 0 || got.Label != "first" {
+		t.Fatalf("Insert = %+v; want generated EventID > 0", got)
+	}
+	got.Label = "updated"
+	upd, err := tbl.Update(ctx, db, got)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if upd.EventID != got.EventID || upd.Label != "updated" {
+		t.Fatalf("Update = %+v", upd)
+	}
+	if err := tbl.Delete(ctx, db, got.EventID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+}
+
+func TestPointerFieldsPassCheckAndRoundTripInSQLite(t *testing.T) {
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE ptr_rows (
+		id INTEGER PRIMARY KEY,
+		s TEXT,
+		n INTEGER,
+		f REAL,
+		b INTEGER,
+		raw BLOB,
+		at TEXT,
+		uid TEXT,
+		day TEXT
+	) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	type ptrRow struct {
+		ID  int64 `db:",default"`
+		S   *string
+		N   *int64
+		F   *float64
+		B   *bool
+		Raw *[]byte
+		At  *time.Time
+		UID *uuid.UUID
+		Day *bites.Date
+	}
+	var tbl *Table[ptrRow]
+	var q *Query[ptrRow]
+	var err error
+	withOnly(t, nil, func() {
+		tbl = NewTable[ptrRow]("ptr_rows")
+		q = NewQuery[ptrRow](`SELECT id, s, n, f, b, raw, at, uid, day FROM ptr_rows WHERE id = $1`)
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("Check failed for pointer fields: %v", err)
+	}
+
+	// Non-nil round trip.
+	sVal := "hello"
+	nVal := int64(42)
+	fVal := 3.5
+	bVal := true
+	rawVal := []byte{1, 2, 3}
+	atVal := time.Date(2026, 4, 5, 6, 7, 8, 123000000, time.UTC)
+	uidVal := bites.NewID(ctx)
+	dayVal, err := bites.NewDate(2026, 4, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, err := tbl.Insert(ctx, db, ptrRow{
+		S: &sVal, N: &nVal, F: &fVal, B: &bVal, Raw: &rawVal, At: &atVal, UID: &uidVal, Day: &dayVal,
+	})
+	if err != nil {
+		t.Fatalf("Insert non-nil: %v", err)
+	}
+	got, err := q.One(ctx, db, ins.ID)
+	if err != nil {
+		t.Fatalf("One non-nil: %v", err)
+	}
+	if got.S == nil || *got.S != sVal || got.N == nil || *got.N != nVal || got.F == nil || *got.F != fVal ||
+		got.B == nil || !*got.B || got.Raw == nil || string(*got.Raw) != string(rawVal) ||
+		got.At == nil || !got.At.Equal(atVal) || got.UID == nil || *got.UID != uidVal ||
+		got.Day == nil || *got.Day != dayVal {
+		t.Fatalf("non-nil round trip mismatch: %+v", got)
+	}
+
+	// Nil/NULL round trip.
+	insNil, err := tbl.Insert(ctx, db, ptrRow{})
+	if err != nil {
+		t.Fatalf("Insert nil: %v", err)
+	}
+	gotNil, err := q.One(ctx, db, insNil.ID)
+	if err != nil {
+		t.Fatalf("One nil: %v", err)
+	}
+	if gotNil.S != nil || gotNil.N != nil || gotNil.F != nil || gotNil.B != nil ||
+		gotNil.Raw != nil || gotNil.At != nil || gotNil.UID != nil || gotNil.Day != nil {
+		t.Fatalf("expected all nil pointers for NULLs, got %+v", gotNil)
+	}
+
+	// Check refuses mismatched pointer type (e.g. *int64 on TEXT column) and double pointer.
+	type badPtr struct{ S *int64 }
+	withOnly(t, nil, func() {
+		NewQuery[badPtr](`SELECT s FROM ptr_rows`)
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, `the column "s" is TEXT and cannot be read into badPtr.S (*int64)`)
+
+	type doublePtr struct{ S **string }
+	withOnly(t, nil, func() {
+		NewQuery[doublePtr](`SELECT s FROM ptr_rows`)
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, `cannot be read into doublePtr.S (**string)`)
+}
+
+func TestEmbeddedStructFieldShadowingFollowsGoPromotionRules(t *testing.T) {
+	t.Parallel()
+	type inner struct {
+		ID   int64
+		Name string
+		Drop string
+	}
+	type outer struct {
+		inner
+		ID   int64  `db:",key,default"`
+		Drop string `db:"-"`
+	}
+	rt, err := rowTypeOf(reflect.TypeFor[outer]())
+	if err != nil {
+		t.Fatalf("outer shadowing inner failed: %v", err)
+	}
+	if len(rt.fields) != 2 {
+		t.Fatalf("fields = %+v; want 2 (name, id)", rt.fields)
+	}
+	idIdx, ok := rt.byCol["id"]
+	if !ok || !rt.fields[idIdx].key || !rt.fields[idIdx].def || len(rt.fields[idIdx].index) != 1 {
+		t.Fatalf("expected outer ID to shadow inner ID, got %+v", rt.fields[idIdx])
+	}
+	if _, hasDrop := rt.byCol["drop"]; hasDrop {
+		t.Fatal("outer db:\"-\" should shadow and drop inner Drop")
+	}
+
+	type a struct{ ID int64 }
+	type b struct{ ID int64 }
+	type both struct {
+		a
+		b
+	}
+	if _, err := rowTypeOf(reflect.TypeFor[both]()); err == nil {
+		t.Fatal("same-depth duplicate embedded fields should be refused")
 	}
 }

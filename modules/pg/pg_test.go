@@ -1032,10 +1032,6 @@ type twoOfOneColumn struct {
 
 type noKey struct{ Email string }
 
-type keyAndDefault struct {
-	ID int64 `db:",key,default"`
-}
-
 type badTag struct {
 	ID int64 `db:"Id"`
 }
@@ -1060,7 +1056,6 @@ func TestDeclarationsThatCannotWorkPanicNamingTheLineAndTheFix(t *testing.T) {
 		{"two fields of one column", func() { NewQuery[twoOfOneColumn](`SELECT 1`) }, []string{`are both the column "user_id"`}},
 		{"a tag in capitals", func() { NewQuery[badTag](`SELECT 1`) }, []string{`column "Id" is not a lower-case SQL name`}},
 		{"an unknown option", func() { NewQuery[badOption](`SELECT 1`) }, []string{`option "auto" is not one pg knows`}},
-		{"key and default", func() { NewTable[keyAndDefault]("t") }, []string{"tagged both key and default"}},
 		{"a table name in capitals", func() { NewTable[User]("Users") }, []string{`the table name "Users" is not a lower-case SQL name`}},
 		{"a table with no key", func() { NewTable[noKey]("t") }, []string{"has no key", `db:",key"`}},
 		{"a scalar table", func() { NewTable[int64]("t") }, []string{"is one value, not a row"}},
@@ -1605,5 +1600,236 @@ func TestTranslateDoesNotDoubleWrapTimeoutError(t *testing.T) {
 	again := translate(orig, "second.go:20 outer")
 	if again != orig {
 		t.Fatalf("translate double-wrapped timeoutError: got %q, want %q", again.Error(), orig.Error())
+	}
+}
+
+func TestKeyAndDefaultAllowsNonIDIdentityPrimaryKey(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `CREATE TEMP TABLE custom_events (event_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label text NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	type customEvent struct {
+		EventID int64 `db:",key,default"`
+		Label   string
+	}
+	var tbl *Table[customEvent]
+	var err error
+	withOnly(t, nil, func() {
+		tbl = NewTable[customEvent]("custom_events")
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("Check failed for key+default non-id identity PK: %v", err)
+	}
+	got, err := tbl.Insert(ctx, db, customEvent{Label: "first"})
+	if err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if got.EventID <= 0 || got.Label != "first" {
+		t.Fatalf("Insert = %+v; want generated EventID > 0 and label first", got)
+	}
+	got.Label = "updated"
+	upd, err := tbl.Update(ctx, db, got)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if upd.EventID != got.EventID || upd.Label != "updated" {
+		t.Fatalf("Update = %+v; want label updated", upd)
+	}
+	if err := tbl.Delete(ctx, db, got.EventID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+}
+
+func TestGeneratedStoredColumnWorksWithUpdatedTagAndRefusesWritableTag(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `CREATE TEMP TABLE gen_items (
+		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+		first_name text NOT NULL,
+		last_name text NOT NULL,
+		full_name text GENERATED ALWAYS AS (first_name || ' ' || last_name) STORED NOT NULL
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	type genItem struct {
+		ID        int64  `db:",default"`
+		FirstName string
+		LastName  string
+		FullName  string `db:",updated"`
+	}
+	var tbl *Table[genItem]
+	var err error
+	withOnly(t, nil, func() {
+		tbl = NewTable[genItem]("gen_items")
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("Check refused GENERATED ALWAYS AS (...) STORED tagged updated: %v", err)
+	}
+	row, err := tbl.Insert(ctx, db, genItem{FirstName: "Ada", LastName: "Lovelace"})
+	if err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if row.FullName != "Ada Lovelace" {
+		t.Fatalf("Insert full_name = %q; want Ada Lovelace", row.FullName)
+	}
+	row.LastName = "Byron"
+	row, err = tbl.Update(ctx, db, row)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if row.FullName != "Ada Byron" {
+		t.Fatalf("Update full_name = %q; want Ada Byron", row.FullName)
+	}
+
+	// Tagging a generated column default (or leaving it untagged) must be refused by Check.
+	type badGenItem struct {
+		ID        int64  `db:",default"`
+		FirstName string
+		LastName  string
+		FullName  string `db:",default"`
+	}
+	withOnly(t, nil, func() {
+		NewTable[badGenItem]("gen_items")
+		err = checkDecls(ctx, db)
+	})
+	if err == nil {
+		t.Fatal("Check accepted GENERATED ALWAYS AS (...) STORED tagged default; want refusal")
+	}
+}
+
+type customTagText struct {
+	v string
+}
+
+func (c customTagText) MarshalText() ([]byte, error) { return []byte(c.v), nil }
+func (c *customTagText) UnmarshalText(b []byte) error {
+	c.v = string(b)
+	return nil
+}
+
+func TestBitesDateAndTextMarshalerRoundTripInPostgres(t *testing.T) {
+	db := begin(t)
+	if _, err := db.Exec(ctx, `CREATE TEMP TABLE date_rows (
+		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+		day date NOT NULL,
+		opt_day date,
+		ptr_day date,
+		tag text NOT NULL
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	type dateRow struct {
+		ID     int64                   `db:",default"`
+		Day    bites.Date
+		OptDay bites.Opt[bites.Date]
+		PtrDay *bites.Date
+		Tag    customTagText
+	}
+	var tbl *Table[dateRow]
+	var findByDay *Query[dateRow]
+	var scalarDay *Query[bites.Date]
+	var err error
+	withOnly(t, nil, func() {
+		tbl = NewTable[dateRow]("date_rows")
+		findByDay = NewQuery[dateRow](`SELECT id, day, opt_day, ptr_day, tag FROM date_rows WHERE day = $1 AND tag = $2`)
+		scalarDay = NewQuery[bites.Date](`SELECT day FROM date_rows WHERE id = $1`)
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("Check failed for bites.Date / TextMarshaler: %v", err)
+	}
+	d1, err := bites.NewDate(2026, 3, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := bites.NewDate(2026, 12, 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := dateRow{
+		Day:    d1,
+		OptDay: bites.Some(d2),
+		PtrDay: &d2,
+		Tag:    customTagText{v: "alpha"},
+	}
+	got, err := tbl.Insert(ctx, db, in)
+	if err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if got.Day != d1 || !got.OptDay.IsSet() || got.OptDay.Or(bites.Date{}) != d2 || got.PtrDay == nil || *got.PtrDay != d2 || got.Tag.v != "alpha" {
+		t.Fatalf("Insert = %+v", got)
+	}
+	found, err := findByDay.One(ctx, db, d1, customTagText{v: "alpha"})
+	if err != nil {
+		t.Fatalf("One: %v", err)
+	}
+	if found.ID != got.ID || found.Day != d1 {
+		t.Fatalf("One = %+v", found)
+	}
+	sd, err := scalarDay.One(ctx, db, got.ID)
+	if err != nil {
+		t.Fatalf("scalar One: %v", err)
+	}
+	if sd != d1 {
+		t.Fatalf("scalar date = %v; want %v", sd, d1)
+	}
+
+	// NULL OptDay and nil PtrDay round-trip cleanly.
+	gotNull, err := tbl.Insert(ctx, db, dateRow{Day: d1, Tag: customTagText{v: "beta"}})
+	if err != nil {
+		t.Fatalf("Insert NULL: %v", err)
+	}
+	if gotNull.OptDay.IsSet() || gotNull.PtrDay != nil {
+		t.Fatalf("expected absent OptDay and nil PtrDay, got %+v", gotNull)
+	}
+
+	// Check refuses bites.Date on an integer column.
+	type wrongDateRow struct {
+		ID bites.Date
+	}
+	withOnly(t, nil, func() {
+		NewQuery[wrongDateRow](`SELECT id FROM date_rows`)
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, `column "id"`, "cannot be read into")
+}
+
+func TestEmbeddedStructFieldShadowingFollowsGoPromotionRules(t *testing.T) {
+	t.Parallel()
+	type inner struct {
+		ID   int64
+		Name string
+		Drop string
+	}
+	type outer struct {
+		inner
+		ID   int64  `db:",key,default"`
+		Drop string `db:"-"`
+	}
+	rt, err := rowTypeOf(reflect.TypeFor[outer]())
+	if err != nil {
+		t.Fatalf("outer shadowing inner failed: %v", err)
+	}
+	if len(rt.fields) != 2 {
+		t.Fatalf("fields = %+v; want 2 (name, id)", rt.fields)
+	}
+	idIdx, ok := rt.byCol["id"]
+	if !ok || !rt.fields[idIdx].key || !rt.fields[idIdx].def || len(rt.fields[idIdx].index) != 1 {
+		t.Fatalf("expected outer ID to shadow inner ID, got %+v", rt.fields[idIdx])
+	}
+	if _, hasDrop := rt.byCol["drop"]; hasDrop {
+		t.Fatal("outer db:\"-\" should shadow and drop inner Drop")
+	}
+
+	// Same-depth embedded conflict must still be refused.
+	type a struct{ ID int64 }
+	type b struct{ ID int64 }
+	type both struct {
+		a
+		b
+	}
+	if _, err := rowTypeOf(reflect.TypeFor[both]()); err == nil {
+		t.Fatal("same-depth duplicate embedded fields should be refused")
 	}
 }

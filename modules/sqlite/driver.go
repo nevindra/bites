@@ -333,7 +333,10 @@ func bindValue(a any) (v any, ok bool, err error) {
 			return nil, true, nil // MarshalText of a value receiver would panic on it
 		}
 		// A *time.Time is stored as a time.Time is, not in its text form.
-		if t := p.Type().Elem(); t == timeType || t.Implements(marshalType) {
+		if t := p.Type().Elem(); t == timeType || t == bytesType || t.Implements(marshalType) {
+			if t == bytesType {
+				return p.Elem().Interface(), true, nil
+			}
 			return bindValue(p.Elem().Interface())
 		}
 	}

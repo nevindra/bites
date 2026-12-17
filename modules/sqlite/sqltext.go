@@ -132,7 +132,7 @@ func readSQL(sql string) sqlFacts {
 				}
 			}
 			first = false
-			if depth == 0 {
+			if label := (i > 0 && sql[i-1] == '.') || (len(words) > 0 && words[len(words)-1] == "AS"); depth == 0 && !label {
 				switch {
 				case w == "LIMIT":
 					f.tail = "LIMIT"

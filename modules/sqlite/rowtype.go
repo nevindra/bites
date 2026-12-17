@@ -91,7 +91,9 @@ type field struct {
 	optSetOffset uintptr      // byte offset of Opt.set from struct base
 	opt          bool         // a bites.Opt[E]: read as NULL or E, written as NULL or E
 	optElem      reflect.Type // E
-	kind         destKind     // of typ, or of E for an Opt
+	ptr          bool         // typ is *E where E is scanned via reader (destTime or destText)
+	ptrElem      reflect.Type // E when ptr
+	kind         destKind     // of typ, or of E for an Opt or ptr
 	fast         fastKind     // fastKind of typ, or of optElem when opt (for destPlain)
 	key          bool         // tag option key
 	def          bool         // tag option default
@@ -191,7 +193,11 @@ func buildRowType(t reflect.Type) (*rowType, error) {
 		}
 		return rt, nil
 	}
-	if err := rt.addFields(t, nil, 0); err != nil {
+	var cands []fieldCandidate
+	if err := rt.collectFields(t, nil, 0, &cands); err != nil {
+		return nil, err
+	}
+	if err := rt.resolveFields(cands); err != nil {
 		return nil, err
 	}
 	if len(rt.fields) == 0 {
@@ -200,7 +206,15 @@ func buildRowType(t reflect.Type) (*rowType, error) {
 	return rt, nil
 }
 
-func (rt *rowType) addFields(t reflect.Type, index []int, baseOffset uintptr) error {
+type fieldCandidate struct {
+	sf      reflect.StructField
+	index   []int
+	offset  uintptr
+	tag     string
+	skipped bool
+}
+
+func (rt *rowType) collectFields(t reflect.Type, index []int, baseOffset uintptr, out *[]fieldCandidate) error {
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 		idx := append(index[:len(index):len(index)], i)
@@ -212,7 +226,7 @@ func (rt *rowType) addFields(t reflect.Type, index []int, baseOffset uintptr) er
 				return fmt.Errorf("%s.%s is an embedded pointer: embed the struct itself, so its columns always have somewhere to go", rt.t, sf.Name)
 			}
 			if ft.Kind() == reflect.Struct && !isValue(ft) {
-				if err := rt.addFields(ft, idx, off); err != nil {
+				if err := rt.collectFields(ft, idx, off, out); err != nil {
 					return err
 				}
 				continue
@@ -221,9 +235,26 @@ func (rt *rowType) addFields(t reflect.Type, index []int, baseOffset uintptr) er
 		if !sf.IsExported() {
 			continue
 		}
-		if tag == "-" {
+		*out = append(*out, fieldCandidate{sf: sf, index: idx, offset: off, tag: tag, skipped: tag == "-"})
+	}
+	return nil
+}
+
+// resolveFields applies Go's struct field promotion rules (a shallower field shadows deeper
+// embedded fields of the same Go name) while preserving declaration order.
+func (rt *rowType) resolveFields(cands []fieldCandidate) error {
+	minDepth := make(map[string]int, len(cands))
+	for _, c := range cands {
+		d := len(c.index)
+		if prev, ok := minDepth[c.sf.Name]; !ok || d < prev {
+			minDepth[c.sf.Name] = d
+		}
+	}
+	for _, c := range cands {
+		if len(c.index) > minDepth[c.sf.Name] || c.skipped {
 			continue
 		}
+		sf, idx, off, tag := c.sf, c.index, c.offset, c.tag
 		name, opts, _ := strings.Cut(tag, ",")
 		f := field{column: name, goName: rt.t.Name() + "." + sf.Name, index: idx, typ: sf.Type, offset: off}
 		if f.column == "" {
@@ -244,23 +275,32 @@ func (rt *rowType) addFields(t reflect.Type, index []int, baseOffset uintptr) er
 				return fmt.Errorf("%s has the tag db:%q, whose option %q is not one sqlite knows: the options are key (the column Update finds the row by), default (left out of Insert and Update while the field is zero, so the column's default applies) and updated (never written by Insert, set to the database's clock by Update and by a trigger)", f.goName, tag, o)
 			}
 		}
-		if f.key && f.def {
-			return fmt.Errorf("%s is tagged both key and default: a key is what Update finds the row by, so it is always written; tag it key only", f.goName)
-		}
 		if f.upd && (f.key || f.def) {
 			return fmt.Errorf("%s is tagged updated with key or default: an updated column is set by the database, so it cannot be the key and is never written from the field; tag it updated only", f.goName)
 		}
-		elem := sf.Type
 		if isOpt(sf.Type) {
 			f.opt = true
 			f.optElem = sf.Type.Field(0).Type
 			f.optValOffset = off + sf.Type.Field(0).Offset
 			f.optSetOffset = off + sf.Type.Field(1).Offset
-			elem = f.optElem
-		}
-		f.kind = kindOf(elem)
-		if f.kind == destPlain {
-			f.fast = fastKindOf(elem)
+			f.kind = kindOf(f.optElem)
+			if f.kind == destPlain {
+				f.fast = fastKindOf(f.optElem)
+			}
+		} else if sf.Type.Kind() == reflect.Pointer {
+			elem := sf.Type.Elem()
+			if k := kindOf(elem); k != destPlain {
+				f.ptr = true
+				f.ptrElem = elem
+				f.kind = k
+			} else {
+				f.kind = destPlain
+			}
+		} else {
+			f.kind = kindOf(sf.Type)
+			if f.kind == destPlain {
+				f.fast = fastKindOf(sf.Type)
+			}
 		}
 		if j, dup := rt.byCol[f.column]; dup {
 			return fmt.Errorf("%s and %s are both the column %q: rename one with a db tag, or leave one out with db:\"-\"", rt.fields[j].goName, f.goName, f.column)

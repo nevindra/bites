@@ -103,7 +103,7 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 		if len(fields) != 1 {
 			return []string{fmt.Sprintf("answers %d columns (%s) and reads them into %s, which holds one: select one column, or declare it with a struct whose fields are the columns", len(fields), fieldNames(fields), s.rt.t)}, nil
 		}
-		if !canScan(tm, fields[0].DataTypeOID, reflect.New(s.rt.t).Interface()) {
+		if !canScanType(tm, fields[0].DataTypeOID, s.rt.t, s.rt.text) {
 			problems = append(problems, fmt.Sprintf("the column %q is %s and cannot be read into %s: change the type, or cast the column in the SQL", fields[0].Name, typeName0(tm, fields[0].DataTypeOID), s.rt.t))
 		}
 		return problems, nil
@@ -121,7 +121,7 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 			continue
 		}
 		fi := s.rt.fields[i]
-		if !canScan(tm, f.DataTypeOID, scanTarget(fi)) {
+		if !canScanField(tm, f.DataTypeOID, fi) {
 			problems = append(problems, fmt.Sprintf("the column %q is %s and cannot be read into %s (%s): change the field's type, or cast the column in the SQL", f.Name, typeName0(tm, f.DataTypeOID), fi.goName, fi.typ))
 		}
 	}
@@ -197,30 +197,40 @@ func checkTable(ctx context.Context, tx pgx.Tx, tm *pgtype.Map, t *tableFacts, p
 			break
 		}
 		f := written[i]
-		if !canEncode(tm, oid, encodeSample(f)) {
+		if !canEncodeField(tm, oid, f) {
 			problems = append(problems, fmt.Sprintf("%s (%s) cannot be written to the column %q, which is %s: change the field's type", f.goName, f.typ, f.column, typeName0(tm, oid)))
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT attname, attnotnull, (atthasdef OR attidentity <> '' OR attgenerated <> ''), attidentity = 'a' FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum`, t.ref)
+	rows, err := tx.Query(ctx, `SELECT attname, attnotnull, (atthasdef OR attidentity <> '' OR attgenerated <> ''), attidentity = 'a', attgenerated <> '' FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum`, t.ref)
 	if err != nil {
 		return append(problems, "reading its columns: "+err.Error())
 	}
 	defer rows.Close()
+	generatedCols := map[string]bool{}
 	for rows.Next() {
 		var name string
-		var notNull, hasDefault, always bool
-		if err := rows.Scan(&name, &notNull, &hasDefault, &always); err != nil {
+		var notNull, hasDefault, always, generated bool
+		if err := rows.Scan(&name, &notNull, &hasDefault, &always, &generated); err != nil {
 			return append(problems, "reading its columns: "+err.Error())
+		}
+		if generated {
+			generatedCols[name] = true
 		}
 		i, ok := t.rt.byCol[name]
 		switch {
 		case !ok && notNull && !hasDefault:
 			problems = append(problems, fmt.Sprintf("the column %q of %s is NOT NULL with no default, and %s has no field for it, so Insert cannot write a row: add the field", name, t.name, t.rt.t))
+		case ok && generated && !t.rt.fields[i].upd:
+			problems = append(problems, fmt.Sprintf("the column %q of %s is GENERATED ALWAYS, which refuses a written value, and %s is not tagged updated: tag the field db:\",updated\" so Insert and Update leave it to Postgres and read it back", name, t.name, t.rt.fields[i].goName))
 		case ok && always && !t.rt.fields[i].def:
-			problems = append(problems, fmt.Sprintf("the column %q of %s is GENERATED ALWAYS AS IDENTITY, which refuses a value, and %s is not tagged default, so Insert would write it and Postgres would refuse the row: tag the field db:\",default\"", name, t.name, t.rt.fields[i].goName))
+			hint := `db:",default"`
+			if t.rt.fields[i].key {
+				hint = `db:",key,default"`
+			}
+			problems = append(problems, fmt.Sprintf("the column %q of %s is GENERATED ALWAYS AS IDENTITY, which refuses a value, and %s is not tagged default, so Insert would write it and Postgres would refuse the row: tag the field %s", name, t.name, t.rt.fields[i].goName, hint))
 		case ok && t.rt.fields[i].def && !hasDefault:
 			problems = append(problems, fmt.Sprintf("%s is tagged default, and the column %q of %s has no default, so a zero %s would be written as NULL: give the column a DEFAULT in a migration, or drop the tag", t.rt.fields[i].goName, name, t.name, t.rt.fields[i].goName))
-		case ok && t.rt.fields[i].upd && !hasDefault:
+		case ok && t.rt.fields[i].upd && !generated && !hasDefault:
 			problems = append(problems, fmt.Sprintf("%s is tagged updated, and the column %q of %s has no default, so Insert, which never writes it, would leave it NULL: give the column DEFAULT now() in a migration", t.rt.fields[i].goName, name, t.name))
 		}
 	}
@@ -229,7 +239,7 @@ func checkTable(ctx context.Context, tx pgx.Tx, tm *pgtype.Map, t *tableFacts, p
 	}
 	rows.Close()
 	for _, f := range t.rt.fields {
-		if f.upd {
+		if f.upd && !generatedCols[f.column] {
 			problems = append(problems, checkUpdatedTrigger(ctx, tx, t, f)...)
 		}
 	}
@@ -301,8 +311,56 @@ func canScan(tm *pgtype.Map, oid uint32, target any) bool {
 	return !failed(tm.PlanScan(oid, tm.FormatCodeForOID(oid), target))
 }
 
+func isTextOID(tm *pgtype.Map, oid uint32, isDate bool) bool {
+	if isDate && oid == pgtype.DateOID {
+		return true
+	}
+	switch oid {
+	case pgtype.TextOID, pgtype.VarcharOID, pgtype.BPCharOID, pgtype.NameOID:
+		return true
+	}
+	if _, known := tm.TypeForOID(oid); !known {
+		return canScan(tm, oid, new(string))
+	}
+	return false
+}
+
+func canScanType(tm *pgtype.Map, oid uint32, t reflect.Type, text bool) bool {
+	if text {
+		return isTextOID(tm, oid, t == dateType)
+	}
+	return canScan(tm, oid, reflect.New(t).Interface())
+}
+
+func canScanField(tm *pgtype.Map, oid uint32, f field) bool {
+	if f.text {
+		elem := f.typ
+		if f.opt {
+			elem = f.optElem
+		} else if f.ptr {
+			elem = f.ptrElem
+		}
+		return canScanType(tm, oid, elem, true)
+	}
+	return canScan(tm, oid, scanTarget(f))
+}
+
 func canEncode(tm *pgtype.Map, oid uint32, v any) bool {
 	return tm.PlanEncode(oid, pgtype.BinaryFormatCode, v) != nil || tm.PlanEncode(oid, pgtype.TextFormatCode, v) != nil
+}
+
+func canEncodeField(tm *pgtype.Map, oid uint32, f field) bool {
+	t := f.typ
+	if f.opt {
+		t = f.optElem
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if isTextMarshaler(t) {
+		return isTextOID(tm, oid, t == dateType)
+	}
+	return canEncode(tm, oid, encodeSample(f))
 }
 
 // failed reports pgx's plan for a scan it cannot do. pgx does not export the type, so it is known

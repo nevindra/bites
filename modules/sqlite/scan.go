@@ -184,6 +184,7 @@ func putScanner(s *scanner) {
 		if s.readers != nil && s.readers[i] != nil {
 			s.readers[i].t = nil
 			s.readers[i].u = nil
+			s.readers[i].dstPtr = nil
 			s.readers[i].null = false
 		} else if fi >= 0 && s.rt.fields[fi].opt {
 			s.opts[i].clear(s.rt.fields[fi].fast)
@@ -203,20 +204,20 @@ func newScanner(rt *rowType, p *scanPlan, where string) *scanner {
 	}
 	for i, fi := range p.field {
 		var kind destKind
-		var opt bool
-		var elem reflect.Type
+		var opt, ptr bool
+		var elem, ptrElem reflect.Type
 		var fk fastKind
 		if fi < 0 {
 			kind = rt.kind
 		} else {
 			f := &rt.fields[fi]
-			kind, opt, elem, fk = f.kind, f.opt, f.optElem, f.fast
+			kind, opt, ptr, elem, ptrElem, fk = f.kind, f.opt, f.ptr, f.optElem, f.ptrElem, f.fast
 		}
 		if kind != destPlain {
 			if s.readers == nil {
 				s.readers = make([]*reader, len(p.field))
 			}
-			r := &reader{kind: kind, opt: opt}
+			r := &reader{kind: kind, opt: opt, ptr: ptr, elem: ptrElem}
 			s.readers[i] = r
 			s.dests[i] = r
 		} else if opt {
@@ -316,7 +317,11 @@ func (s *scanner) scan(rows rowScanner, base unsafe.Pointer, scalarDst any) erro
 		}
 		p := unsafe.Add(base, f.offset)
 		if r != nil {
-			r.pointPtr(p, f.typ)
+			if f.ptr {
+				r.dstPtr = p
+			} else {
+				r.pointPtr(p, f.typ)
+			}
 			continue
 		}
 		switch f.fast {
@@ -532,11 +537,14 @@ func (s *scanner) scanError(err error) error {
 // reader is the sql.Scanner a column is read through when database/sql cannot read it into its
 // field: a time.Time from SQLite's text, or a type from its text form (uuid.UUID, bites.Date).
 type reader struct {
-	kind destKind
-	opt  bool // a NULL is the absent Opt (null is set), not an error
-	null bool
-	t    *time.Time
-	u    encoding.TextUnmarshaler
+	kind   destKind
+	opt    bool // a NULL is the absent Opt (null is set), not an error
+	ptr    bool // destination is *E: NULL sets nil, non-NULL allocates E
+	elem   reflect.Type
+	dstPtr unsafe.Pointer
+	null   bool
+	t      *time.Time
+	u      encoding.TextUnmarshaler
 }
 
 // pointPtr aims the reader directly at the field storage p points to.
@@ -550,6 +558,10 @@ func (r *reader) pointPtr(p unsafe.Pointer, typ reflect.Type) {
 
 func (r *reader) Scan(src any) error {
 	if src == nil {
+		if r.ptr {
+			*(*unsafe.Pointer)(r.dstPtr) = nil
+			return nil
+		}
 		if r.opt {
 			r.null = true
 			return nil
@@ -557,33 +569,54 @@ func (r *reader) Scan(src any) error {
 		return errors.New("converting NULL to a value is unsupported")
 	}
 	if r.kind == destTime {
+		var parsed time.Time
 		switch v := src.(type) {
 		case string:
 			t, err := readTime(v)
 			if err != nil {
 				return err
 			}
-			*r.t = t
+			parsed = t
 		case []byte:
 			t, err := readTime(string(v))
 			if err != nil {
 				return err
 			}
-			*r.t = t
+			parsed = t
 		case time.Time:
-			*r.t = v.UTC()
+			parsed = v.UTC()
 		default:
 			return fmt.Errorf("the column holds %T, and a time is stored as text (%s)", src, timeLayout)
 		}
+		if r.ptr {
+			*(**time.Time)(r.dstPtr) = &parsed
+		} else {
+			*r.t = parsed
+		}
 		return nil
 	}
+	u := r.u
+	var allocated reflect.Value
+	if r.ptr {
+		allocated = reflect.New(r.elem)
+		u = allocated.Interface().(encoding.TextUnmarshaler)
+	}
+	var err error
 	switch v := src.(type) {
 	case string:
-		return r.u.UnmarshalText([]byte(v))
+		err = u.UnmarshalText([]byte(v))
 	case []byte:
-		return r.u.UnmarshalText(v)
+		err = u.UnmarshalText(v)
+	default:
+		return fmt.Errorf("the column holds %T, and the field is read from its text form", src)
 	}
-	return fmt.Errorf("the column holds %T, and the field is read from its text form", src)
+	if err != nil {
+		return err
+	}
+	if r.ptr {
+		reflect.NewAt(reflect.PointerTo(r.elem), r.dstPtr).Elem().Set(allocated)
+	}
+	return nil
 }
 
 var _ sql.Scanner = (*reader)(nil)
