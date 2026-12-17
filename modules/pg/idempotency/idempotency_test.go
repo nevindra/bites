@@ -495,3 +495,43 @@ func BenchmarkComplete(b *testing.B) {
 		st.Complete(ctx, idempotency.Completion{Key: fmt.Sprint("k", i), Fingerprint: "fp", Answer: benchAnswer, TTL: time.Hour})
 	}
 }
+
+func TestPackageMigrationsMatchesStoreMigrationsAndRefusesInvalidTable(t *testing.T) {
+	pool := pg.Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), pg.Options{})
+	defer pool.Close()
+
+	def := pgidempotency.Migrations()
+	wantDef := pgidempotency.New(pool).Migrations()
+	if def.Name != wantDef.Name || len(def.Migrations) != len(wantDef.Migrations) {
+		t.Fatalf("Migrations() = %+v, want %+v", def, wantDef)
+	}
+	for i := range def.Migrations {
+		if def.Migrations[i] != wantDef.Migrations[i] {
+			t.Fatalf("migration %d mismatch", i)
+		}
+	}
+	custom := pgidempotency.Migrations("custom_idem")
+	wantCustom := pgidempotency.NewWith(pool, pgidempotency.Options{Table: "custom_idem"}).Migrations()
+	if custom.Name != wantCustom.Name || len(custom.Migrations) != len(wantCustom.Migrations) {
+		t.Fatalf("Migrations(\"custom_idem\") = %+v, want %+v", custom, wantCustom)
+	}
+	for i := range custom.Migrations {
+		if custom.Migrations[i] != wantCustom.Migrations[i] {
+			t.Fatalf("custom migration %d mismatch", i)
+		}
+	}
+	for name, fn := range map[string]func(){
+		"too many":  func() { pgidempotency.Migrations("a", "b") },
+		"bad table": func() { pgidempotency.Migrations("1bad") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(fmt.Sprint(r), "idempotency_test.go:") {
+					t.Fatalf("recover = %v, want panic naming idempotency_test.go", r)
+				}
+			}()
+			fn()
+		})
+	}
+}

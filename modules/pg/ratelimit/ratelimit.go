@@ -167,13 +167,8 @@ func newStore(fn string, db DB, o Options) *Store {
 	RETURNING tat`,
 		read:  `SELECT tat FROM ` + t + ` WHERE key_hash = $1`,
 		reset: `DELETE FROM ` + t + ` WHERE key_hash = $1`,
-		sweep: fmt.Sprintf(`DELETE FROM %[1]s WHERE key_hash IN (SELECT key_hash FROM %[1]s WHERE tat < $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
-		schema: fmt.Sprintf(`CREATE UNLOGGED TABLE IF NOT EXISTS %[1]s (
-	key_hash bytea PRIMARY KEY,
-	tat      bigint NOT NULL
-);
-CREATE INDEX IF NOT EXISTS "%[2]s_tat_idx" ON %[1]s (tat);
-`, t, o.Table),
+		sweep:  fmt.Sprintf(`DELETE FROM %[1]s WHERE key_hash IN (SELECT key_hash FROM %[1]s WHERE tat < $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
+		schema: schemaSQL(o.Table),
 	}
 	s.sweeper = job.Every(s.ComponentName(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
@@ -186,6 +181,38 @@ CREATE INDEX IF NOT EXISTS "%[2]s_tat_idx" ON %[1]s (tat);
 		return nil
 	})
 	return s
+}
+
+func schemaSQL(table string) string {
+	t := `"` + table + `"`
+	return fmt.Sprintf(`CREATE UNLOGGED TABLE IF NOT EXISTS %[1]s (
+	key_hash bytea PRIMARY KEY,
+	tat      bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "%[2]s_tat_idx" ON %[1]s (tat);
+`, t, table)
+}
+
+// Migrations returns the schema of the rate limit table as a migrate.Set named
+// "pgratelimit/<table>" without instantiating a Store, for tools and startup paths that run
+// pg/migrate.Run before constructing Components. Omit table (or pass "") for the default table
+// ("bites_ratelimit"), or pass one plain identifier matching Options.Table. It panics, naming the
+// line that called it, if more than one table is given or the table name is not a plain identifier
+// of at most 50 bytes.
+func Migrations(table ...string) migrate.Set {
+	_, file, line, _ := runtime.Caller(1)
+	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
+	if len(table) > 1 {
+		panic(fmt.Sprintf("pg/ratelimit.Migrations: takes at most one table name, got %d: omit it for %q, or give one table name\n\tregistered at %s", len(table), defaultTable, where))
+	}
+	name := defaultTable
+	if len(table) == 1 && table[0] != "" {
+		name = table[0]
+	}
+	if len(name) > maxTable || !tableName.MatchString(name) {
+		panic(fmt.Sprintf("pg/ratelimit.Migrations: Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q\n\tregistered at %s", name, maxTable, defaultTable, where))
+	}
+	return migrate.Set{Name: "pgratelimit/" + name, Migrations: []migrate.Migration{{Version: 1, SQL: schemaSQL(name)}}}
 }
 
 // Migrations is the schema of the Store's table as a migrate.Set named "pgratelimit/<table>": version

@@ -569,3 +569,46 @@ func optionsOf(fs ...func(*bites.Options)) bites.Options {
 	}
 	return o
 }
+
+func TestPackageMigrationsMatchesQueueMigrationsAndRefusesInvalidTable(t *testing.T) {
+	pool := pg.Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), pg.Options{})
+	defer pool.Close()
+
+	def := jobs.Migrations()
+	wantDef := jobs.New(pool).Migrations()
+	if def.Name != wantDef.Name || len(def.Migrations) != len(wantDef.Migrations) {
+		t.Fatalf("Migrations() = %+v, want %+v", def, wantDef)
+	}
+	for i := range def.Migrations {
+		if def.Migrations[i] != wantDef.Migrations[i] {
+			t.Fatalf("migration %d mismatch", i)
+		}
+	}
+	if empty := jobs.Migrations(""); empty.Name != def.Name || len(empty.Migrations) != len(def.Migrations) {
+		t.Fatalf("Migrations(\"\") = %+v, want %+v", empty, def)
+	}
+	custom := jobs.Migrations("custom_jobs")
+	wantCustom := jobs.NewWith(pool, jobs.Options{Table: "custom_jobs"}).Migrations()
+	if custom.Name != wantCustom.Name || len(custom.Migrations) != len(wantCustom.Migrations) {
+		t.Fatalf("Migrations(\"custom_jobs\") = %+v, want %+v", custom, wantCustom)
+	}
+	for i := range custom.Migrations {
+		if custom.Migrations[i] != wantCustom.Migrations[i] {
+			t.Fatalf("custom migration %d mismatch", i)
+		}
+	}
+	for name, fn := range map[string]func(){
+		"too many":  func() { jobs.Migrations("a", "b") },
+		"bad table": func() { jobs.Migrations("1bad") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(fmt.Sprint(r), "jobs_test.go:") {
+					t.Fatalf("recover = %v, want panic naming jobs_test.go", r)
+				}
+			}()
+			fn()
+		})
+	}
+}

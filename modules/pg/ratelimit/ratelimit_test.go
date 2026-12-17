@@ -679,3 +679,36 @@ func TestAStoreNeverGivenToManageFailsItsFirstUseSayingToGiveItToManage(t *testi
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestPackageMigrationsMatchesStoreMigrationsAndRefusesInvalidTable(t *testing.T) {
+	pool := lazyPool()
+	defer pool.Close()
+
+	def := ratelimit.Migrations()
+	wantDef := ratelimit.New(pool).Migrations()
+	if def.Name != wantDef.Name || len(def.Migrations) != len(wantDef.Migrations) || def.Migrations[0] != wantDef.Migrations[0] {
+		t.Fatalf("Migrations() = %+v, want %+v", def, wantDef)
+	}
+	if empty := ratelimit.Migrations(""); empty.Name != def.Name || empty.Migrations[0] != def.Migrations[0] {
+		t.Fatalf("Migrations(\"\") = %+v, want %+v", empty, def)
+	}
+	custom := ratelimit.Migrations("custom_limits")
+	wantCustom := ratelimit.NewWith(pool, ratelimit.Options{Table: "custom_limits"}).Migrations()
+	if custom.Name != wantCustom.Name || custom.Migrations[0] != wantCustom.Migrations[0] {
+		t.Fatalf("Migrations(\"custom_limits\") = %+v, want %+v", custom, wantCustom)
+	}
+	for name, fn := range map[string]func(){
+		"too many":  func() { ratelimit.Migrations("a", "b") },
+		"bad table": func() { ratelimit.Migrations("bad-table") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(fmt.Sprint(r), "ratelimit_test.go:") {
+					t.Fatalf("recover = %v, want panic naming ratelimit_test.go", r)
+				}
+			}()
+			fn()
+		})
+	}
+}

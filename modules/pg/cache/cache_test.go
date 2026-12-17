@@ -251,3 +251,33 @@ func TestCheckRefusesAStoreWhoseTableIsNotInTheCurrentSchema(t *testing.T) {
 		t.Fatalf("Check = %v", err)
 	}
 }
+
+func TestPackageMigrationsMatchesStoreMigrationsAndRefusesInvalidTable(t *testing.T) {
+	pool := pg.Open(bites.NewSecret("postgres://u:p@127.0.0.1:1/app"), pg.Options{})
+	defer pool.Close()
+
+	def := pgcache.Migrations()
+	wantDef := pgcache.New(pool).Migrations()
+	if def.Name != wantDef.Name || len(def.Migrations) != len(wantDef.Migrations) || def.Migrations[0] != wantDef.Migrations[0] {
+		t.Fatalf("Migrations() = %+v, want %+v", def, wantDef)
+	}
+	custom := pgcache.Migrations("custom_cache")
+	wantCustom := pgcache.NewWith(pool, pgcache.Options{Table: "custom_cache"}).Migrations()
+	if custom.Name != wantCustom.Name || custom.Migrations[0] != wantCustom.Migrations[0] {
+		t.Fatalf("Migrations(\"custom_cache\") = %+v, want %+v", custom, wantCustom)
+	}
+	for name, fn := range map[string]func(){
+		"too many":  func() { pgcache.Migrations("a", "b") },
+		"bad table": func() { pgcache.Migrations("1bad") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(fmt.Sprint(r), "cache_test.go:") {
+					t.Fatalf("recover = %v, want panic naming cache_test.go", r)
+				}
+			}()
+			fn()
+		})
+	}
+}

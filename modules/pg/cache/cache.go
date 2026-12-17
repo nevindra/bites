@@ -163,16 +163,42 @@ ON CONFLICT (key) DO UPDATE SET
 	value = CASE WHEN t.expires <= $3 THEN excluded.value ELSE convert_to((convert_from(t.value, 'UTF8')::bigint + $2::bigint)::text, 'UTF8') END,
 	expires = CASE WHEN t.expires <= $3 THEN excluded.expires ELSE t.expires END
 RETURNING convert_from(value, 'UTF8')::bigint`,
-		sweep: fmt.Sprintf(`DELETE FROM %[1]s WHERE key IN (SELECT key FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
-		schema: fmt.Sprintf(`CREATE UNLOGGED TABLE IF NOT EXISTS %[1]s (
+		sweep:  fmt.Sprintf(`DELETE FROM %[1]s WHERE key IN (SELECT key FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
+		schema: schemaSQL(o.Table),
+	}
+	return s
+}
+
+func schemaSQL(table string) string {
+	t := `"` + table + `"`
+	return fmt.Sprintf(`CREATE UNLOGGED TABLE IF NOT EXISTS %[1]s (
 	key     text PRIMARY KEY,
 	value   bytea NOT NULL,
 	expires bigint NOT NULL
 );
 CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
-`, t, o.Table),
+`, t, table)
+}
+
+// Migrations returns the schema of the cache table as a migrate.Set named "pgcache/<table>"
+// without instantiating a Store, for tools and startup paths that run pg/migrate.Run before
+// constructing Components. Omit table (or pass "") for the default table ("bites_cache"), or pass
+// one plain identifier matching Options.Table. It panics, naming the line that called it, if more
+// than one table is given or the table name is not a plain identifier of at most 50 bytes.
+func Migrations(table ...string) migrate.Set {
+	_, file, line, _ := runtime.Caller(1)
+	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
+	if len(table) > 1 {
+		panic(fmt.Sprintf("pg/cache.Migrations: takes at most one table name, got %d: omit it for %q, or give one table name\n\tregistered at %s", len(table), DefaultTable, where))
 	}
-	return s
+	name := DefaultTable
+	if len(table) == 1 && table[0] != "" {
+		name = table[0]
+	}
+	if len(name) > maxTable || !tableName.MatchString(name) {
+		panic(fmt.Sprintf("pg/cache.Migrations: Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q\n\tregistered at %s", name, maxTable, DefaultTable, where))
+	}
+	return migrate.Set{Name: "pgcache/" + name, Migrations: []migrate.Migration{{Version: 1, SQL: schemaSQL(name)}}}
 }
 
 // Migrations is the schema of the Store's table as a migrate.Set named "pgcache/<table>": version 1

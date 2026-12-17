@@ -90,6 +90,14 @@ type Store struct { /* unexported */ }
 
 Store implements `limit.Store` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, any number of limiters may share it, and any number of instances may share a table. A Postgres error is returned wrapped, `pg/ratelimit: <operation>: <pgx error>`, with `errors.Is` and `errors.As` working through it; a limiter answers a store error with a 500 and so fails closed.
 
+### `pg/ratelimit.Migrations`
+
+```go
+func Migrations(table ...string) migrate.Set
+```
+
+Migrations returns the schema of the rate limit table as the [`migrate.Set`](./migrate.md#migrateset) named `pgratelimit/<table>`, without instantiating a `Store`, for startup paths and tools that run `pg/migrate.Run` before constructing Components. Omit `table` (or pass `""`) for `"bites_ratelimit"`, or pass one plain identifier matching `Options.Table`. It panics, naming the line, when more than one table is given or the name is not a plain identifier of at most 50 bytes.
+
 ### `pg/ratelimit.Store.Migrations`
 
 ```go

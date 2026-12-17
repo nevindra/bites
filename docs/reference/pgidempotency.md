@@ -124,6 +124,14 @@ func (s *Store) Release(ctx context.Context, key string, token idempotency.Token
 
 Release removes the claim of `key` when it holds `token`, and nothing else: one `DELETE`. A key held by another claim, a key that holds an answer and a key that holds nothing are left as they are, and none is an error.
 
+### `pg/idempotency.Migrations`
+
+```go
+func Migrations(table ...string) migrate.Set
+```
+
+Migrations returns the schema of the idempotency table as the [`migrate.Set`](./migrate.md#migrateset) named `pgidempotency/<table>`, without instantiating a `Store`, for startup paths and tools that run `pg/migrate.Run` before constructing Components. Omit `table` (or pass `""`) for `"bites_idempotency"`, or pass one plain identifier matching `Options.Table`. It panics, naming the line, when more than one table is given or the name is not a plain identifier of at most 50 bytes.
+
 ### `pg/idempotency.Store.Migrations`
 
 ```go

@@ -131,6 +131,14 @@ type Queue struct { /* unexported */ }
 
 Queue is the job queue of one application on one table: its kinds, Enqueue, its Worker, `Work`, and what an operator page reads and changes. It is a Component with `Migrations`, `Check` and `Name`: give it to `app.Manage` beside the pool. Make one with `New` or `NewWith`; the zero value is not usable. Safe for concurrent use; any number of instances may share a table.
 
+### `pg/jobs.Migrations`
+
+```go
+func Migrations(table ...string) migrate.Set
+```
+
+Migrations returns the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`, without instantiating a `Queue`, for startup paths and tools that run `pg/migrate.Run` before constructing Components. Omit `table` (or pass `""`) for `DefaultTable` (`"bites_jobs"`), or pass one plain identifier matching `Options.Table`. It panics, naming the line, when more than one table is given or the name is not a plain identifier of at most 40 bytes.
+
 ### `pg/jobs.Queue.Migrations`
 
 ```go

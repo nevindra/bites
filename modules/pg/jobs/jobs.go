@@ -476,11 +476,20 @@ RETURNING id, kind, queue, state, attempt`,
 		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,
 		version:  `SELECT coalesce(max(version), 0) FROM ` + migrate.Table + ` WHERE set_name = $1`,
 	}
+	q.migrations = migrationSQLs(table)
+	return q
+}
+
+func migrationSQLs(table string) []string {
+	t := `"` + table + `"`
+	p := `"` + table + `_periodic"`
+	qs := `"` + table + `_queues"`
+	const unique = `(kind, unique_key) WHERE unique_key IS NOT NULL AND state IN ('available', 'running')`
 	// Version 1 is the schema of before versions existed, with IF NOT EXISTS, so a table made by it
 	// is taken up as version 1. The later versions are written to run again on tables they already
 	// changed, since the tables of a commit before the runner (pg/jobs' own Migrate) were changed
 	// without a record in migrate.Table.
-	q.migrations = []string{
+	return []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
 	id           uuid PRIMARY KEY,
 	kind         text NOT NULL,
@@ -524,7 +533,31 @@ CREATE TABLE IF NOT EXISTS %[3]s (
 CREATE INDEX IF NOT EXISTS "` + table + `_limit_idx" ON ` + t + ` (kind, limit_key) WHERE state = 'running' AND limit_key IS NOT NULL;
 `,
 	}
-	return q
+}
+
+// Migrations returns the schema of the Queue's tables as a migrate.Set named "pgjobs/<table>"
+// without instantiating a Queue, for tools and startup paths that run pg/migrate.Run before
+// constructing Components. Omit table (or pass "") for DefaultTable ("bites_jobs"), or pass one
+// plain identifier matching Options.Table. It panics, naming the line that called it, if more than
+// one table is given or the table name is not a plain identifier of at most 40 bytes.
+func Migrations(table ...string) migrate.Set {
+	where := callerWhere(2)
+	if len(table) > 1 {
+		panic(fmt.Sprintf("pg/jobs.Migrations: takes at most one table name, got %d: omit it for %q, or give one table name\n\tregistered at %s", len(table), DefaultTable, where))
+	}
+	name := DefaultTable
+	if len(table) == 1 && table[0] != "" {
+		name = table[0]
+	}
+	if len(name) > maxTable || !tableName.MatchString(name) {
+		panic(fmt.Sprintf("pg/jobs.Migrations: Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q\n\tregistered at %s", name, maxTable, DefaultTable, where))
+	}
+	sqls := migrationSQLs(name)
+	s := migrate.Set{Name: "pgjobs/" + name, Migrations: make([]migrate.Migration, len(sqls))}
+	for i, sql := range sqls {
+		s.Migrations[i] = migrate.Migration{Version: i + 1, SQL: sql}
+	}
+	return s
 }
 
 // Migrations is the schema of the Queue's tables as a migrate.Set named "pgjobs/<table>": the

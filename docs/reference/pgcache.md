@@ -87,6 +87,14 @@ Store implements `cache.Store` over Postgres. Make one with `New`; the zero valu
 
 **`Increment` errors:** a value that is not an integer, or a sum past an int64, returns `pg/cache: increment: the entry is not an integer, or the sum overflows an int64, so nothing changed: ...`. Any other failure returns `pg/cache: increment: <error>`, as the other methods do.
 
+### `pg/cache.Migrations`
+
+```go
+func Migrations(table ...string) migrate.Set
+```
+
+Migrations returns the schema of the cache table as the [`migrate.Set`](./migrate.md#migrateset) named `pgcache/<table>`, without instantiating a `Store`, for startup paths and tools that run `pg/migrate.Run` before constructing Components. Omit `table` (or pass `""`) for `"bites_cache"`, or pass one plain identifier matching `Options.Table`. It panics, naming the line, when more than one table is given or the name is not a plain identifier of at most 50 bytes.
+
 ### `pg/cache.Store.Migrations`
 
 ```go

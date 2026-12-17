@@ -162,15 +162,7 @@ func newStore(fn string, db DB, o Options) *Store {
 		del:       `DELETE FROM ` + t + ` WHERE id_hash = $1`,
 		delOwner:  `DELETE FROM ` + t + ` WHERE owner = $1 AND ($2::bytea IS NULL OR id_hash <> $2)`,
 		sweep:     fmt.Sprintf(`DELETE FROM %[1]s WHERE id_hash IN (SELECT id_hash FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
-		schema: fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
-	id_hash bytea PRIMARY KEY,
-	owner   text,
-	data    bytea NOT NULL,
-	expires timestamptz NOT NULL
-);
-CREATE INDEX IF NOT EXISTS "%[2]s_owner_idx" ON %[1]s (owner) WHERE owner IS NOT NULL;
-CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
-`, t, o.Table),
+		schema:    schemaSQL(o.Table),
 	}
 	s.sweeper = job.Every(s.ComponentName(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)
@@ -183,6 +175,40 @@ CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
 		return nil
 	})
 	return s
+}
+
+func schemaSQL(table string) string {
+	t := `"` + table + `"`
+	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
+	id_hash bytea PRIMARY KEY,
+	owner   text,
+	data    bytea NOT NULL,
+	expires timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "%[2]s_owner_idx" ON %[1]s (owner) WHERE owner IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
+`, t, table)
+}
+
+// Migrations returns the schema of the session table as a migrate.Set named "pgsession/<table>"
+// without instantiating a Store, for tools and startup paths that run pg/migrate.Run before
+// constructing Components. Omit table (or pass "") for the default table ("bites_sessions"), or
+// pass one plain identifier matching Options.Table. It panics, naming the line that called it, if
+// more than one table is given or the table name is not a plain identifier of at most 50 bytes.
+func Migrations(table ...string) migrate.Set {
+	_, file, line, _ := runtime.Caller(1)
+	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
+	if len(table) > 1 {
+		panic(fmt.Sprintf("pg/session.Migrations: takes at most one table name, got %d: omit it for %q, or give one table name\n\tregistered at %s", len(table), defaultTable, where))
+	}
+	name := defaultTable
+	if len(table) == 1 && table[0] != "" {
+		name = table[0]
+	}
+	if len(name) > maxTable || !tableName.MatchString(name) {
+		panic(fmt.Sprintf("pg/session.Migrations: Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q\n\tregistered at %s", name, maxTable, defaultTable, where))
+	}
+	return migrate.Set{Name: "pgsession/" + name, Migrations: []migrate.Migration{{Version: 1, SQL: schemaSQL(name)}}}
 }
 
 // Migrations is the schema of the Store's table as a migrate.Set named "pgsession/<table>": version

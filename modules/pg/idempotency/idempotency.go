@@ -161,8 +161,16 @@ ON CONFLICT (key) DO UPDATE SET fingerprint = excluded.fingerprint, token = NULL
 	status = excluded.status, content_type = excluded.content_type, headers = excluded.headers, body = excluded.body, too_large = excluded.too_large`,
 		// $1 key, $2 token: a kept answer has no token, so it is never removed.
 		release: `DELETE FROM ` + t + ` WHERE key = $1 AND token = $2`,
-		sweep:   fmt.Sprintf(`DELETE FROM %[1]s WHERE key IN (SELECT key FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
-		schema: fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
+		sweep:      fmt.Sprintf(`DELETE FROM %[1]s WHERE key IN (SELECT key FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
+		schema:     schemaSQL(o.Table),
+		rawAnswers: rawAnswersSQL(o.Table),
+	}
+	return s
+}
+
+func schemaSQL(table string) string {
+	t := `"` + table + `"`
+	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (
 	key          bytea PRIMARY KEY,
 	fingerprint  text NOT NULL,
 	token        bytea NULL,
@@ -174,19 +182,46 @@ ON CONFLICT (key) DO UPDATE SET fingerprint = excluded.fingerprint, token = NULL
 	too_large    boolean NOT NULL DEFAULT false
 );
 CREATE INDEX IF NOT EXISTS "%[2]s_expires_idx" ON %[1]s (expires);
-`, t, o.Table),
-		// Version 2: the Content-Type and the headers become bytes, as text refuses a NUL byte and
-		// bytes that are not UTF-8. A kept header list is rewritten in the encoding of
-		// appendHeaders (a 4-byte big-endian length, then the bytes, for each name and value), so
-		// no claim and no answer is lost.
-		rawAnswers: fmt.Sprintf(`ALTER TABLE %[1]s ADD COLUMN headers_raw bytea;
+`, t, table)
+}
+
+// Version 2: the Content-Type and the headers become bytes, as text refuses a NUL byte and
+// bytes that are not UTF-8. A kept header list is rewritten in the encoding of
+// appendHeaders (a 4-byte big-endian length, then the bytes, for each name and value), so
+// no claim and no answer is lost.
+func rawAnswersSQL(table string) string {
+	t := `"` + table + `"`
+	return fmt.Sprintf(`ALTER TABLE %[1]s ADD COLUMN headers_raw bytea;
 UPDATE %[1]s AS r SET headers_raw = coalesce((SELECT string_agg(int4send(octet_length(convert_to(h.v, 'UTF8'))) || convert_to(h.v, 'UTF8'), ''::bytea ORDER BY h.n) FROM unnest(r.headers) WITH ORDINALITY AS h(v, n)), ''::bytea) WHERE headers IS NOT NULL;
 ALTER TABLE %[1]s DROP COLUMN headers;
 ALTER TABLE %[1]s RENAME COLUMN headers_raw TO headers;
 ALTER TABLE %[1]s ALTER COLUMN content_type DROP DEFAULT, ALTER COLUMN content_type TYPE bytea USING convert_to(content_type, 'UTF8'), ALTER COLUMN content_type SET DEFAULT ''::bytea;
-`, t),
+`, t)
+}
+
+// Migrations returns the schema of the idempotency table as a migrate.Set named
+// "pgidempotency/<table>" without instantiating a Store, for tools and startup paths that run
+// pg/migrate.Run before constructing Components. Omit table (or pass "") for the default table
+// ("bites_idempotency"), or pass one plain identifier matching Options.Table. It panics, naming the
+// line that called it, if more than one table is given or the table name is not a plain identifier
+// of at most 50 bytes.
+func Migrations(table ...string) migrate.Set {
+	_, file, line, _ := runtime.Caller(1)
+	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
+	if len(table) > 1 {
+		panic(fmt.Sprintf("pg/idempotency.Migrations: takes at most one table name, got %d: omit it for %q, or give one table name\n\tregistered at %s", len(table), DefaultTable, where))
 	}
-	return s
+	name := DefaultTable
+	if len(table) == 1 && table[0] != "" {
+		name = table[0]
+	}
+	if len(name) > maxTable || !tableName.MatchString(name) {
+		panic(fmt.Sprintf("pg/idempotency.Migrations: Table %q is not a plain identifier: give letters, digits and underscores, not starting with a digit, at most %d bytes, or leave it empty for %q\n\tregistered at %s", name, maxTable, DefaultTable, where))
+	}
+	return migrate.Set{Name: "pgidempotency/" + name, Migrations: []migrate.Migration{
+		{Version: 1, SQL: schemaSQL(name)},
+		{Version: 2, SQL: rawAnswersSQL(name)},
+	}}
 }
 
 // Migrations is the schema of the Store's table as a migrate.Set named "pgidempotency/<table>":

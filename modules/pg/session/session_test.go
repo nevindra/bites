@@ -1011,3 +1011,36 @@ func TestAStoreNeverGivenToManageFailsItsFirstUseSayingToGiveItToManage(t *testi
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestPackageMigrationsMatchesStoreMigrationsAndRefusesInvalidTable(t *testing.T) {
+	pool := lazyPool()
+	defer pool.Close()
+
+	def := session.Migrations()
+	wantDef := session.New(pool).Migrations()
+	if def.Name != wantDef.Name || len(def.Migrations) != len(wantDef.Migrations) || def.Migrations[0] != wantDef.Migrations[0] {
+		t.Fatalf("Migrations() = %+v, want %+v", def, wantDef)
+	}
+	if empty := session.Migrations(""); empty.Name != def.Name || empty.Migrations[0] != def.Migrations[0] {
+		t.Fatalf("Migrations(\"\") = %+v, want %+v", empty, def)
+	}
+	custom := session.Migrations("custom_sessions")
+	wantCustom := session.NewWith(pool, session.Options{Table: "custom_sessions"}).Migrations()
+	if custom.Name != wantCustom.Name || custom.Migrations[0] != wantCustom.Migrations[0] {
+		t.Fatalf("Migrations(\"custom_sessions\") = %+v, want %+v", custom, wantCustom)
+	}
+	for name, fn := range map[string]func(){
+		"too many":  func() { session.Migrations("a", "b") },
+		"bad table": func() { session.Migrations("1bad") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil || !strings.Contains(fmt.Sprint(r), "session_test.go:") {
+					t.Fatalf("recover = %v, want panic naming session_test.go", r)
+				}
+			}()
+			fn()
+		})
+	}
+}
