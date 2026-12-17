@@ -51,6 +51,7 @@ field ListOptions.Limit int
 field ListOptions.Queue string
 field ListOptions.State State
 field Options.Clock bites.Clock
+field Options.ExternalSchema bool
 field Options.KeepCompleted time.Duration
 field Options.KeepFailed time.Duration
 field Options.Lease time.Duration

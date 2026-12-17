@@ -48,10 +48,14 @@ func (c *Queue) Worker() *Worker { return &Worker{c: c} }
 // table, "pgjobs/<table> worker" for another.
 func (w *Worker) ComponentName() string { return w.c.ComponentName() + " worker" }
 
-// Check refuses tables behind the Queue's Migrations: the Worker cannot claim from tables that were
-// never made. The error says to give the Queue to app.Manage beside the pool and before the Worker.
+// Check refuses tables behind the Queue's Migrations (or missing tables and columns when
+// Options.ExternalSchema is true): the Worker cannot claim from tables that were never made. The
+// error says to give the Queue to app.Manage beside the pool and before the Worker.
 func (w *Worker) Check(ctx context.Context) error {
 	if err := w.c.checkVersion(ctx); err != nil {
+		if w.c.opt.ExternalSchema {
+			return err
+		}
 		return fmt.Errorf("%w; the Worker works on the tables of its Queue: give the Queue to app.Manage, before the Worker", err)
 	}
 	return nil
@@ -1063,6 +1067,9 @@ func (c *Queue) kindNamesLocked() []string {
 func schemaBehind(c *Queue, err error) error {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && (pe.Code == "42703" || pe.Code == "42P01") {
+		if c.opt.ExternalSchema {
+			return fmt.Errorf("%w; ExternalSchema is true, so update your external migrations for %q to match pg/jobs.Migrations()", err, c.table)
+		}
 		return fmt.Errorf("%w; the tables of %q may be at an older schema version than this pg/jobs needs (%d): give the Queue to app.Manage beside the pool, which migrates its tables when the app starts", err, c.table, len(c.q.migrations))
 	}
 	return err

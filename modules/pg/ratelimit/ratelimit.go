@@ -100,6 +100,14 @@ type Options struct {
 	// Log receives each sweep that deleted rows, at Info. A failed sweep is logged by job.Every at
 	// Warn on the app's logger, not here. Nil means slog.Default().
 	Log *slog.Logger
+	// ExternalSchema tells the Store that its table is created and migrated outside bites (for
+	// example by goose, atlas or sqlc). When true, Store.Migrations returns the zero migrate.Set{}
+	// so app.Manage does not run bites migrations or create bites_migrations, and Check verifies
+	// via Postgres catalogs that the table and every required column exist instead of reading
+	// bites_migrations. Use the package-level Migrations function to obtain the DDL for your
+	// migration tool. Zero (false) lets app.Manage apply Migrations and checks bites_migrations at
+	// start.
+	ExternalSchema bool
 }
 
 // Store implements limit.Store over Postgres. Make one with New; the zero value is not usable. It
@@ -218,10 +226,15 @@ func Migrations(table ...string) migrate.Set {
 // Migrations is the schema of the Store's table as a migrate.Set named "pgratelimit/<table>": version
 // 1 creates the table (UNLOGGED, so a crash of Postgres empties it and every bucket is full again) and its index, each statement with IF NOT EXISTS, so a table made before versions existed
 // is taken up as version 1. It makes the Store a bites.MigrationSource: app.Manage gives the set to
-// the pg.Pool, which applies it at start, beside the application's own. A tool that is not an app
-// runs it with pg/migrate.Run. A release that changes the table adds a version and never changes
-// one that was released.
+// the pg.Pool, which applies it at start, beside the application's own. When Options.ExternalSchema
+// is true, it returns the zero migrate.Set{} so app.Manage does not run bites migrations or create
+// bites_migrations; use the package-level Migrations function to obtain the DDL. A tool that is not
+// an app runs it with pg/migrate.Run. A release that changes the table adds a version and never
+// changes one that was released.
 func (s *Store) Migrations() migrate.Set {
+	if s.opt.ExternalSchema {
+		return migrate.Set{}
+	}
 	return migrate.Set{Name: "pgratelimit/" + s.opt.Table, Migrations: []migrate.Migration{{Version: 1, SQL: s.q.schema}}}
 }
 
@@ -235,12 +248,18 @@ func (s *Store) MigrationTarget() bites.Migrator { return s.target }
 // (Options.Table, so "pgratelimit/bites_ratelimit" by default).
 func (s *Store) ComponentName() string { return "pgratelimit/" + s.opt.Table }
 
+var requiredColumns = []string{"key_hash", "tat"}
+
 // Check is the Store's check at start, run by app.Manage after the pool has migrated: it reads the
 // schema version of the table and looks for the table in the current schema, and fails the start,
 // naming the Store, for a table behind Migrations (the Store was not given to app.Manage beside the
-// pool, or the pool is not the one the Store runs on) or one that is not there. It returns nil
-// otherwise.
+// pool, or the pool is not the one the Store runs on) or one that is not there. When
+// Options.ExternalSchema is true, it verifies via Postgres catalogs that the table and every
+// required column exist instead of reading bites_migrations. It returns nil otherwise.
 func (s *Store) Check(ctx context.Context) error {
+	if s.opt.ExternalSchema {
+		return store.CheckExternal(ctx, s.db, "pg/ratelimit", store.TableSpec{Name: s.opt.Table, Columns: requiredColumns})
+	}
 	return store.Check(ctx, s.db, "pg/ratelimit", s.Migrations(), s.opt.Table)
 }
 
@@ -368,6 +387,9 @@ func (s *Store) Run(ctx context.Context) error {
 func (s *Store) unmanaged(err error) error {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "42P01" {
+		if s.opt.ExternalSchema {
+			return fmt.Errorf("%w; ExternalSchema is true, so apply the DDL from pg/ratelimit.Migrations() with your external migration tool for table %s", err, s.opt.Table)
+		}
 		return fmt.Errorf("%w; the table %s is made by the Store's migrations: give the Store to app.Manage beside the pool, as app.Manage(db, store)", err, s.opt.Table)
 	}
 	return err

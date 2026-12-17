@@ -94,22 +94,23 @@ New returns a Queue on `db` with the defaults of [`pg/jobs.Options`](#pgjobsopti
 
 ```go
 type Options struct {
-	Table         string
-	Queues        map[string]int
-	Notify        Notifier
-	Clock         bites.Clock
-	PollEvery     time.Duration
-	Lease         time.Duration
-	KeepCompleted time.Duration
-	KeepFailed    time.Duration
-	Observers     []Observer
-	OnFailed      func(ctx context.Context, job Record, err error)
-	StopWait      time.Duration
-	Log           *slog.Logger
+	Table          string
+	Queues         map[string]int
+	Notify         Notifier
+	Clock          bites.Clock
+	PollEvery      time.Duration
+	Lease          time.Duration
+	KeepCompleted  time.Duration
+	KeepFailed     time.Duration
+	Observers      []Observer
+	OnFailed       func(ctx context.Context, job Record, err error)
+	StopWait       time.Duration
+	Log            *slog.Logger
+	ExternalSchema bool
 }
 ```
 
-`Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pg/jobs.Notifier`](#pgjobsnotifier), which a `*notify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Worker hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Worker logs it at Error and goes on polling. `Clock` is the clock the Queue's times are read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`. Nil uses Postgres's time (`statement_timestamp()`) for every time stored or compared in a job's row and for `Kind.Every` and `Kind.Cron` periodic scheduling, so instances whose clocks differ agree on leases, run times and periods, and the machine's clock for timers and a job's id. With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Worker claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Worker extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `OnFailed`, when set, runs after a job transitions to terminal `StateFailed`, whether from an attempt exhausting `MaxAttempts`, `jobs.Fail`, `Job.Fail`, a timeout or panic on the final attempt, or `rescue` taking back a job whose lease ran out on its final attempt; it receives a fresh bounded context detached from the handler's timed-out or cancelled context (with the job's trace when present) so domain state or locks can be reconciled safely, and any panic is recovered and logged. During Worker housekeeping, `OnFailed` callbacks from rescued jobs are dispatched asynchronously off `houseLoop` on a dedicated queue (drained at shutdown) so a slow hook never stalls lease rescues, periodic scheduling, or pruning. `StopWait` (20 seconds, [`pg/jobs.DefaultStopWait`](#pgjobsdefaultstopwait)) is how long the Worker lets running jobs finish once the app stops it before it cancels them with `ErrStopping`; it and the second the Worker allows after cancelling must stay under the app's `ComponentTimeout` (30 seconds) or the app abandons the Worker with its jobs held to their lease; negative is refused. `Log` receives the Queue's lines; nil is the app's logger once the Worker started, else `slog.Default()`.
+`Table` is the jobs table, `bites_jobs` when empty, and the periodic jobs use the same name with `_periodic`. `Queues` names each queue and how many of its jobs one instance runs at once; empty is `{"default": 10}`; a kind's queue and an enqueue's must be one of them. `Notify` is a [`pg/jobs.Notifier`](#pgjobsnotifier), which a `*notify.Broker` the application runs satisfies: Enqueue sends a wake-up in the caller's transaction and the Worker hears it, so a job starts as soon as it commits; nil leaves the workers to poll. If the Notifier ends the subscription for good (`Fail`), the Worker logs it at Error and goes on polling. `Clock` is the clock the Queue's times are read on (run times, leases, back-offs, periods, retentions) and its timers run on; give the test's `bitetest.Clock`. Nil uses Postgres's time (`statement_timestamp()`) for every time stored or compared in a job's row and for `Kind.Every` and `Kind.Cron` periodic scheduling, so instances whose clocks differ agree on leases, run times and periods, and the machine's clock for timers and a job's id. With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, as a dead instance's would be, so such a test gives a longer `Lease` or runs its jobs with `Work`. `PollEvery` (one second) is how often the Worker claims without a notification, takes back expired leases and enqueues due periods. `Lease` (30 s) is how long a claim holds a job without a heartbeat; the Worker extends it every third. `KeepCompleted` (24 hours) and `KeepFailed` (7 days, for failed and cancelled jobs) are the retentions `Prune` applies. `Observers` see each attempt. `OnFailed`, when set, runs after a job transitions to terminal `StateFailed`, whether from an attempt exhausting `MaxAttempts`, `jobs.Fail`, `Job.Fail`, a timeout or panic on the final attempt, or `rescue` taking back a job whose lease ran out on its final attempt; it receives a fresh bounded context detached from the handler's timed-out or cancelled context (with the job's trace when present) so domain state or locks can be reconciled safely, and any panic is recovered and logged. During Worker housekeeping, `OnFailed` callbacks from rescued jobs are dispatched asynchronously off `houseLoop` on a dedicated queue (drained at shutdown) so a slow hook never stalls lease rescues, periodic scheduling, or pruning. `StopWait` (20 seconds, [`pg/jobs.DefaultStopWait`](#pgjobsdefaultstopwait)) is how long the Worker lets running jobs finish once the app stops it before it cancels them with `ErrStopping`; it and the second the Worker allows after cancelling must stay under the app's `ComponentTimeout` (30 seconds) or the app abandons the Worker with its jobs held to their lease; negative is refused. `Log` receives the Queue's lines; nil is the app's logger once the Worker started, else `slog.Default()`. `ExternalSchema`, when true, tells the Queue that its tables are created and migrated outside bites (for example by goose, Atlas or sqlc): `Queue.Migrations` returns the zero `migrate.Set{}` so `app.Manage` does not run bites migrations or create `bites_migrations`, and `Check` verifies via Postgres catalogs that the jobs, queues and periodic tables and all required columns exist instead of reading `bites_migrations`. Zero (`false`) lets `app.Manage` apply `Migrations` and checks `bites_migrations` at start.
 
 ### `pg/jobs.Notifier`
 
@@ -146,7 +147,7 @@ Migrations returns the schema of the Queue's tables as the [`migrate.Set`](./mig
 func (c *Queue) Migrations() migrate.Set
 ```
 
-Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the limit key. Versions 2 and 3 run again on tables they already changed. The app applies it at start when the Queue is given to `Manage` beside the pool; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the limit key. Versions 2 and 3 run again on tables they already changed. The app applies it at start when the Queue is given to `Manage` beside the pool; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. When `Options.ExternalSchema` is true, it returns the zero `migrate.Set{}` so `app.Manage` does not run bites migrations or create `bites_migrations`; use [`pg/jobs.Migrations`](#pgjobsmigrations) to obtain the DDL for an external tool. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
 ### `pg/jobs.Queue.MigrationTarget`
 
@@ -162,7 +163,7 @@ MigrationTarget returns the pool of the second database (`pg.Options.Database`) 
 func (c *Queue) Check(ctx context.Context) error
 ```
 
-Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pg/jobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`, logs tables ahead of this pg/jobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait.
+Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pg/jobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`, logs tables ahead of this pg/jobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait. When `Options.ExternalSchema` is true, it skips `bites_migrations` and verifies via Postgres catalogs (`to_regclass` and `pg_attribute`) that `<table>`, `<table>_queues` and `<table>_periodic` and every required column exist on the current `search_path`, returning an error naming the table and any missing columns if not.
 
 ### `pg/jobs.Queue.ComponentName`
 

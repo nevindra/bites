@@ -1,5 +1,6 @@
 const DefaultSweepEvery
 const DefaultTable
+field Options.ExternalSchema bool
 field Options.Log *slog.Logger
 field Options.SweepEvery time.Duration
 field Options.Table string

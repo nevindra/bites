@@ -68,13 +68,14 @@ NewWith is `New` with the knobs of `Options`. It panics, `pg/idempotency.NewWith
 
 ```go
 type Options struct {
-	Table      string
-	SweepEvery time.Duration
-	Log        *slog.Logger
+	Table          string
+	SweepEvery     time.Duration
+	Log            *slog.Logger
+	ExternalSchema bool
 }
 ```
 
-`Table` is the table the claims and answers are kept in, `bites_idempotency` when empty; two Stores on one table share their keys, which the middleware already keeps apart by route and scope. `SweepEvery` is how often `Run` deletes the rows whose entry has ended, 10 minutes when zero; an ended row is never returned, so the sweep only frees space. `Log` receives each sweep that deleted rows, at Info; nil means `slog.Default()`. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger.
+`Table` is the table the claims and answers are kept in, `bites_idempotency` when empty; two Stores on one table share their keys, which the middleware already keeps apart by route and scope. `SweepEvery` is how often `Run` deletes the rows whose entry has ended, 10 minutes when zero; an ended row is never returned, so the sweep only frees space. `Log` receives each sweep that deleted rows, at Info; nil means `slog.Default()`. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger. `ExternalSchema`, when true, tells the Store that its table is created and migrated outside bites (for example by goose, Atlas or sqlc): `Store.Migrations` returns the zero `migrate.Set{}` so `app.Manage` does not run bites migrations or create `bites_migrations`, and `Check` verifies via Postgres catalogs that the table and every required column exist instead of reading `bites_migrations`; zero (`false`) lets `app.Manage` apply `Migrations` and checks `bites_migrations`.
 
 ### `pg/idempotency.DefaultTable`
 
@@ -138,7 +139,7 @@ Migrations returns the schema of the idempotency table as the [`migrate.Set`](./
 func (s *Store) Migrations() migrate.Set
 ```
 
-Migrations is the schema of the Store's table as a `migrate.Set` named `pgidempotency/<table>`: version 1 creates the table and its index on `expires`, each statement with `IF NOT EXISTS`, and version 2 makes `content_type` and `headers` `bytea`, rewriting the rows that are there, so no claim and no answer is lost. An instance of code that knows only version 1 cannot keep an answer in a table at version 2: upgrade every instance together. The app applies the set at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+Migrations is the schema of the Store's table as a `migrate.Set` named `pgidempotency/<table>`: version 1 creates the table and its index on `expires`, each statement with `IF NOT EXISTS`, and version 2 makes `content_type` and `headers` `bytea`, rewriting the rows that are there, so no claim and no answer is lost. An instance of code that knows only version 1 cannot keep an answer in a table at version 2: upgrade every instance together. The app applies the set at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). When `Options.ExternalSchema` is true, it returns the zero `migrate.Set{}` so `app.Manage` skips bites migrations; use [`pg/idempotency.Migrations`](#pgidempotencymigrations) to obtain the DDL.
 
 ### `pg/idempotency.Store.MigrationTarget`
 
@@ -169,7 +170,7 @@ Check is the Store's start-up check, which the app runs after it has run the mig
 | the table is behind `Migrations` | `pg/idempotency: the tables of set "pgidempotency/bites_idempotency" are at version 0 and this code needs version 2: give the set to app.Manage beside the database pool, ...` |
 | the version is recorded but the table is not in the current schema: it was dropped, or the `search_path` changed | `pg/idempotency: the table bites_idempotency is not in the schema "<schema>", though ...`, and says how to fix it |
 
-A table of the same name in a schema further down the `search_path` does not count.
+A table of the same name in a schema further down the `search_path` does not count. When `Options.ExternalSchema` is true, `Check` skips `bites_migrations` and instead verifies via Postgres catalogs (`to_regclass` and `pg_attribute`) that the table and every required column (`key`, `fingerprint`, `token`, `expires`, `status`, `content_type`, `headers`, `body`, `too_large`) exist on the current `search_path`, failing with the table and any missing columns if not.
 
 ### `pg/idempotency.Store.Sweep`
 

@@ -63,13 +63,14 @@ NewWith is `New` with the settings of `o`; the rows above are its refusals.
 
 ```go
 type Options struct {
-	Table      string
-	SweepEvery time.Duration
-	Log        *slog.Logger
+	Table          string
+	SweepEvery     time.Duration
+	Log            *slog.Logger
+	ExternalSchema bool
 }
 ```
 
-`Table` is the table the buckets are kept in, `bites_ratelimit` when empty: a plain identifier, at most 50 bytes so the index name fits Postgres's 63. `SweepEvery` is how often `Run` deletes idle rows, 10 minutes when zero; a row that is idle is the same as no row. `Log` receives each sweep that deleted rows, at Info; `slog.Default()` when nil. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger. The database is not an option: it is the first argument, the Store never closes it, and the sweep and the schema check run on it too, so give a pool or a connection, not a transaction that ends before the app does.
+`Table` is the table the buckets are kept in, `bites_ratelimit` when empty: a plain identifier, at most 50 bytes so the index name fits Postgres's 63. `SweepEvery` is how often `Run` deletes idle rows, 10 minutes when zero; a row that is idle is the same as no row. `Log` receives each sweep that deleted rows, at Info; `slog.Default()` when nil. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger. `ExternalSchema`, when true, tells the Store that its table is created and migrated outside bites (for example by goose, Atlas or sqlc): `Store.Migrations` returns the zero `migrate.Set{}` so `app.Manage` does not run bites migrations or create `bites_migrations`, and `Check` verifies via Postgres catalogs that the table and every required column exist instead of reading `bites_migrations`; zero (`false`) lets `app.Manage` apply `Migrations` and checks `bites_migrations`. The database is not an option: it is the first argument, the Store never closes it, and the sweep and the schema check run on it too, so give a pool or a connection, not a transaction that ends before the app does.
 
 ### `pg/ratelimit.DB`
 
@@ -104,7 +105,7 @@ Migrations returns the schema of the rate limit table as the [`migrate.Set`](./m
 func (s *Store) Migrations() migrate.Set
 ```
 
-Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgratelimit/<table>`: version 1 is the SQL above, the unlogged table and its index, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. `IF NOT EXISTS` never converts a table that exists to or from `UNLOGGED`. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `pg.Pool`, which applies it at start beside the application's own set; a tool that is not an app runs it with [`pg/migrate.Run`](./pgmigrate.md#pgmigraterun) ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Check` refuses to start on a table behind it.
+Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgratelimit/<table>`: version 1 is the SQL above, the unlogged table and its index, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. `IF NOT EXISTS` never converts a table that exists to or from `UNLOGGED`. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `pg.Pool`, which applies it at start beside the application's own set; a tool that is not an app runs it with [`pg/migrate.Run`](./pgmigrate.md#pgmigraterun) ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). When `Options.ExternalSchema` is true, it returns the zero `migrate.Set{}` so `app.Manage` skips bites migrations; use [`pg/ratelimit.Migrations`](#pgratelimitmigrations) to obtain the DDL. `Check` refuses to start on a table behind it.
 
 ### `pg/ratelimit.Store.MigrationTarget`
 
@@ -135,7 +136,7 @@ Check is the Store's check at start, run by `app.Manage` after the pool has migr
 | the table is behind `Migrations` | names the set and says `give the set to app.Manage beside the database pool` |
 | the version is recorded but the table is not in the current schema: it was dropped, or the `search_path` changed | `pg/ratelimit: the table bites_ratelimit is not in the schema "<schema>", though ...`, and says how to fix it |
 
-A table of the same name in a schema further down the `search_path` does not count.
+A table of the same name in a schema further down the `search_path` does not count. When `Options.ExternalSchema` is true, `Check` skips `bites_migrations` and instead verifies via Postgres catalogs (`to_regclass` and `pg_attribute`) that the table and every required column (`key_hash`, `tat`) exist on the current `search_path`, failing with the table and any missing columns if not.
 
 ### `pg/ratelimit.Store.Take`
 

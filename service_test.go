@@ -1140,7 +1140,7 @@ func (c orderedComponent) Migrate(context.Context, ...migrate.Set) error {
 	c.log.add(c.name + " migrate")
 	return nil
 }
-func (c orderedComponent) Migrations() migrate.Set { return migrate.Set{} }
+func (c orderedComponent) Migrations() migrate.Set { return migrate.Set{Name: c.name} }
 func (c orderedComponent) Check(context.Context) error {
 	c.log.add(c.name + " check")
 	return c.checkErr
@@ -1225,6 +1225,37 @@ func TestAnAppWhoseOnlySetsAreOnASecondDatabaseNeedsNoMigratorOfItsOwn(t *testin
 	bitetest.New(t, app)
 	if want := []string{"other a"}; !slices.Equal(got, want) {
 		t.Fatalf("sets run %q, want %q", got, want)
+	}
+}
+
+type emptySource struct {
+	checked *bool
+}
+
+func (e emptySource) ComponentName() string           { return "ext" }
+func (e emptySource) Migrations() migrate.Set         { return migrate.Set{} }
+func (e emptySource) Check(context.Context) error     { *e.checked = true; return nil }
+
+func TestAMigrationSourceReturningZeroSetSkipsMigrateAndNeedsNoMigrator(t *testing.T) {
+	var got []string
+	main := &setsDB{"main", &got}
+	checked := false
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(main, emptySource{checked: &checked})
+	bitetest.New(t, app)
+	if len(got) != 0 {
+		t.Fatalf("Migrate was called with %q, want no calls", got)
+	}
+	if !checked {
+		t.Fatal("Check was not called")
+	}
+
+	checked2 := false
+	noMig := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	noMig.Manage(emptySource{checked: &checked2})
+	bitetest.New(t, noMig)
+	if !checked2 {
+		t.Fatal("Check was not called without a Migrator")
 	}
 }
 

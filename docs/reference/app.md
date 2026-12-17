@@ -808,7 +808,7 @@ type MigrationSource interface {
 }
 ```
 
-A MigrationSource is a Component that brings a set of migrations: a store's tables, the app's own set. A `migrate.Set` given to `Manage` is one itself. An app with a MigrationSource and no Migrator is refused by `Check`, naming the source.
+A MigrationSource is a Component that brings a set of migrations: a store's tables, the app's own set. A `migrate.Set` given to `Manage` is one itself. Returning the zero `migrate.Set{}` (empty `Name` and no `Migrations`) brings no migrations to run, so the app skips it and requires no Migrator for it (used by stores configured with `ExternalSchema`). An app with a non-empty MigrationSource and no Migrator is refused by `Check`, naming the source.
 
 ### `MigrationTarget`
 

@@ -612,3 +612,78 @@ func TestPackageMigrationsMatchesQueueMigrationsAndRefusesInvalidTable(t *testin
 		})
 	}
 }
+
+func TestExternalSchemaVerifiesTablesAndColumnsWithoutBitesMigrations(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Open(t)
+	ctx := context.Background()
+
+	ext := jobs.NewWith(pool, jobs.Options{ExternalSchema: true, Log: slog.New(slog.DiscardHandler)})
+	if m := ext.Migrations(); m.Name != "" || len(m.Migrations) != 0 {
+		t.Fatalf("ExternalSchema Migrations() = %+v, want zero Set", m)
+	}
+	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/jobs") || !strings.Contains(err.Error(), jobs.DefaultTable) {
+		t.Fatalf("Check before DDL = %v, want missing table error", err)
+	}
+	if err := ext.Worker().Check(ctx); err == nil || !strings.Contains(err.Error(), jobs.DefaultTable) {
+		t.Fatalf("Worker.Check before DDL = %v, want missing table error", err)
+	}
+
+	// Apply raw DDL directly (as goose/atlas would), without creating bites_migrations.
+	for _, m := range jobs.Migrations().Migrations {
+		if _, err := pool.Exec(ctx, m.SQL); err != nil {
+			t.Fatalf("apply migration %d: %v", m.Version, err)
+		}
+	}
+
+	// ExternalSchema: false fails because bites_migrations has no record.
+	managed := jobs.NewWith(pool, jobs.Options{Log: slog.New(slog.DiscardHandler)})
+	if err := managed.Check(ctx); err == nil || !strings.Contains(err.Error(), "at version 0") {
+		t.Fatalf("ExternalSchema: false Check = %v, want version 0 error", err)
+	}
+
+	// ExternalSchema: true passes Check and works under app.Manage without creating bites_migrations.
+	if err := ext.Check(ctx); err != nil {
+		t.Fatalf("ExternalSchema: true Check = %v", err)
+	}
+	if err := ext.Worker().Check(ctx); err != nil {
+		t.Fatalf("ExternalSchema: true Worker.Check = %v", err)
+	}
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(pool, ext, ext.Worker())
+	bitetest.New(t, app)
+
+	var hasMigTable bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('bites_migrations') IS NOT NULL`).Scan(&hasMigTable); err != nil {
+		t.Fatal(err)
+	}
+	if hasMigTable {
+		t.Fatal("bites_migrations was created despite ExternalSchema: true")
+	}
+
+	// Dropping a required column on any of the three tables fails Check naming the table and column.
+	if _, err := pool.Exec(ctx, `ALTER TABLE bites_jobs DROP COLUMN limit_key`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/jobs") || !strings.Contains(err.Error(), "bites_jobs") || !strings.Contains(err.Error(), "limit_key") {
+		t.Fatalf("Check after dropping limit_key = %v, want error naming table and limit_key", err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE bites_jobs ADD COLUMN limit_key text`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE bites_jobs_queues DROP COLUMN reason`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "bites_jobs_queues") || !strings.Contains(err.Error(), "reason") {
+		t.Fatalf("Check after dropping queues.reason = %v, want error naming bites_jobs_queues and reason", err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE bites_jobs_queues ADD COLUMN reason text`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE bites_jobs_periodic DROP COLUMN period`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "bites_jobs_periodic") || !strings.Contains(err.Error(), "period") {
+		t.Fatalf("Check after dropping periodic.period = %v, want error naming bites_jobs_periodic and period", err)
+	}
+}

@@ -56,13 +56,14 @@ NewWith is `New` with the settings of `o`; the rows above are its refusals.
 
 ```go
 type Options struct {
-	Table      string
-	SweepEvery time.Duration
-	Log        *slog.Logger
+	Table          string
+	SweepEvery     time.Duration
+	Log            *slog.Logger
+	ExternalSchema bool
 }
 ```
 
-`Table` is the table the sessions are kept in, `bites_sessions` when empty: a plain identifier, at most 50 bytes so the index names fit Postgres's 63; applications that share a database and want separate sessions use different tables. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each sweep that deleted rows, at Info; `slog.Default()` when nil. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger. The database is not an option: it is the first argument of `New` and `NewWith`, and `Sweep` and the schema check always run on it, as does every other call of the Store itself; a call that must run on a transaction is made on [`Store.On(tx)`](#pgsessionstoreon).
+`Table` is the table the sessions are kept in, `bites_sessions` when empty: a plain identifier, at most 50 bytes so the index names fit Postgres's 63; applications that share a database and want separate sessions use different tables. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never loaded whether or not it was swept. `Log` receives each sweep that deleted rows, at Info; `slog.Default()` when nil. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger. `ExternalSchema`, when true, tells the Store that its table is created and migrated outside bites (for example by goose, Atlas or sqlc): `Store.Migrations` returns the zero `migrate.Set{}` so `app.Manage` does not run bites migrations or create `bites_migrations`, and `Check` verifies via Postgres catalogs that the table and every required column exist instead of reading `bites_migrations`; zero (`false`) lets `app.Manage` apply `Migrations` and checks `bites_migrations`. The database is not an option: it is the first argument of `New` and `NewWith`, and `Sweep` and the schema check always run on it, as does every other call of the Store itself; a call that must run on a transaction is made on [`Store.On(tx)`](#pgsessionstoreon).
 
 ### `pg/session.Store`
 
@@ -86,7 +87,7 @@ Migrations returns the schema of the session table as the [`migrate.Set`](./migr
 func (s *Store) Migrations() migrate.Set
 ```
 
-Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgsession/<table>`: version 1 is the SQL above, the table and its two indexes, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `pg.Pool`, which applies it at start beside the application's own set; a tool that is not an app runs it with [`pg/migrate.Run`](./pgmigrate.md#pgmigraterun) ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Check` refuses to start on a table behind it.
+Migrations is the schema of this Store's table as the [`migrate.Set`](./migrate.md#migrateset) named `pgsession/<table>`: version 1 is the SQL above, the table and its two indexes, each statement with `IF NOT EXISTS`, so a table made before versions existed is taken up as version 1. It makes the Store a `bites.MigrationSource`: `app.Manage(db, store)` hands the set to the `pg.Pool`, which applies it at start beside the application's own set; a tool that is not an app runs it with [`pg/migrate.Run`](./pgmigrate.md#pgmigraterun) ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). When `Options.ExternalSchema` is true, it returns the zero `migrate.Set{}` so `app.Manage` skips bites migrations; use [`pg/session.Migrations`](#pgsessionmigrations) to obtain the DDL. `Check` refuses to start on a table behind it.
 
 ### `pg/session.Store.MigrationTarget`
 
@@ -117,7 +118,7 @@ Check is the Store's check at start, run by `app.Manage` after the pool has migr
 | the table is behind `Migrations`: the Store was not given to `Manage` beside the pool it runs on, or the pool is another one | names the set and says `give the set to app.Manage beside the database pool` |
 | the version is recorded but the table is not in the current schema: it was dropped, or the `search_path` changed | `pg/session: the table bites_sessions is not in the schema "<schema>", though ...`, and says how to fix it |
 
-A table of the same name in a schema further down the `search_path` does not count.
+A table of the same name in a schema further down the `search_path` does not count. When `Options.ExternalSchema` is true, `Check` skips `bites_migrations` and instead verifies via Postgres catalogs (`to_regclass` and `pg_attribute`) that the table and every required column (`id_hash`, `owner`, `data`, `expires`) exist on the current `search_path`, failing with the table and any missing columns if not.
 
 ### `pg/session.Store.Load`
 

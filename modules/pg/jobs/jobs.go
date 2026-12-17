@@ -56,6 +56,7 @@ import (
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/internal/checkhook"
+	"github.com/nevindra/bites/modules/pg/internal/store"
 	"github.com/nevindra/bites/realtime"
 )
 
@@ -239,6 +240,14 @@ type Options struct {
 	// the app's logger once the Worker has started (bites.Logger of its context), and
 	// slog.Default() before.
 	Log *slog.Logger
+	// ExternalSchema tells the Queue that its tables are created and migrated outside bites (for
+	// example by goose, atlas or sqlc). When true, Queue.Migrations returns the zero migrate.Set{}
+	// so app.Manage does not run bites migrations or create bites_migrations, and Check verifies
+	// via Postgres catalogs that the jobs, queues and periodic tables and every required column
+	// exist instead of reading bites_migrations. Use the package-level Migrations function to
+	// obtain the DDL for your migration tool. Zero (false) lets app.Manage apply Migrations and
+	// checks bites_migrations at start.
+	ExternalSchema bool
 }
 
 // Queue is the job queue of one application on one table: the kinds registered on it, Enqueue,
@@ -573,9 +582,15 @@ func Migrations(table ...string) migrate.Set {
 // Migrations is the schema of the Queue's tables as a migrate.Set named "pgjobs/<table>": the
 // first version creates the jobs table, its indexes and the table of the periodic jobs, the
 // second the table of queues (Pause), the third the limit key. The app runs it at start when the
-// Queue is given to Manage beside the pool; Check refuses to go on with tables behind it. A release
-// of pg/jobs that needs a new column adds a version and never changes one that was released.
+// Queue is given to Manage beside the pool; Check refuses to go on with tables behind it. When
+// Options.ExternalSchema is true, it returns the zero migrate.Set{} so app.Manage does not run
+// bites migrations or create bites_migrations; use the package-level Migrations function to obtain
+// the DDL. A release of pg/jobs that needs a new column adds a version and never changes one that
+// was released.
 func (c *Queue) Migrations() migrate.Set {
+	if c.opt.ExternalSchema {
+		return migrate.Set{}
+	}
 	s := migrate.Set{Name: "pgjobs/" + c.table}
 	for i, sql := range c.q.migrations {
 		s.Migrations = append(s.Migrations, migrate.Migration{Version: i + 1, SQL: sql})
@@ -620,8 +635,27 @@ func (c *Queue) Check(ctx context.Context) error {
 	return nil
 }
 
+var (
+	jobTableColumns = []string{
+		"id", "kind", "queue", "state", "args", "priority", "attempt", "max_attempts",
+		"unique_key", "scheduled_at", "run_at", "created_at", "attempted_at", "finished_at",
+		"lease_until", "claim", "last_error", "trace", "limit_key",
+	}
+	queueTableColumns    = []string{"queue", "paused_at", "reason"}
+	periodicTableColumns = []string{"name", "period"}
+)
+
 // checkVersion refuses tables behind the code, naming what to run, and logs tables ahead of it.
+// When Options.ExternalSchema is true, it verifies the three tables and every required column
+// directly against Postgres catalogs instead of reading bites_migrations.
 func (c *Queue) checkVersion(ctx context.Context) error {
+	if c.opt.ExternalSchema {
+		return store.CheckExternal(ctx, c.db, "pg/jobs",
+			store.TableSpec{Name: c.table, Columns: jobTableColumns},
+			store.TableSpec{Name: c.table + "_queues", Columns: queueTableColumns},
+			store.TableSpec{Name: c.table + "_periodic", Columns: periodicTableColumns},
+		)
+	}
 	set := c.Migrations()
 	var exists bool
 	if err := c.db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, migrate.Table).Scan(&exists); err != nil {

@@ -97,7 +97,21 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_created_at_id_idx ON orders (crea
 - More than one statement fails: Postgres runs them in a transaction.
 - `pg/migrate.Run` needs a `*pgx.Conn` or a `*pgxpool.Pool` for it. `pgtest.Check` and the `check` command advise exactly this file for a Feed with no index.
 
+## External migration tools
+
+To manage module tables with goose, Atlas or sqlc instead of `bites_migrations`, set `ExternalSchema: true` on each Postgres store (`pg/jobs`, `pg/ratelimit`, `pg/session`, `pg/cache`, `pg/idempotency`).
+
+```go
+queue := jobs.NewWith(pool, jobs.Options{ExternalSchema: true})
+sessions := session.NewWith(pool, session.Options{ExternalSchema: true})
+app.Manage(pool, queue, queue.Worker(), sessions)
+```
+
+- `app.Manage` skips bites migrations for stores with `ExternalSchema: true` and never creates `bites_migrations`.
+- At startup, `Check` verifies via Postgres catalogs that every required table and column exists, failing fast with the table and missing columns if not.
+- Read the DDL for your migration files from the package-level `Migrations()` function, such as `jobs.Migrations()` or `session.Migrations()`.
+
 ## What it does not do
 
 - **Another database than Postgres** has no runner yet.
-- **A migration tool you already use** (goose, Atlas) keeps your own tables. Give the modules' sets to `app.Manage` beside it, since their record is the runner's.
+- **External tools for your own tables** keep managing your tables alongside `bites_migrations`, or manage module tables too with `ExternalSchema: true`.

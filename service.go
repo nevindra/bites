@@ -72,7 +72,9 @@ type Migrator interface {
 }
 
 // MigrationSource is a Component that brings a set of migrations: a store's tables, the app's own
-// set. A migrate.Set given to Manage is one itself.
+// set. A migrate.Set given to Manage is one itself. Returning the zero migrate.Set{} (empty Name
+// and no Migrations) brings no migrations to run, so Manage skips it and requires no Migrator for
+// it (used by stores configured with ExternalSchema).
 type MigrationSource interface {
 	Component
 	Migrations() migrate.Set
@@ -337,8 +339,12 @@ func (a *App) uses(v any, what, where string) {
 	if !ok || v == nil {
 		return
 	}
+	m := src.Migrations()
+	if m.Name == "" && len(m.Migrations) == 0 {
+		return
+	}
 	a.mu.Lock()
-	a.life.used = append(a.life.used, usedValue{v: v, what: what, where: where, migrations: src.Migrations()})
+	a.life.used = append(a.life.used, usedValue{v: v, what: what, where: where, migrations: m})
 	a.mu.Unlock()
 }
 
@@ -422,10 +428,16 @@ func migrationRuns(services []serviceEntry) ([]migrationRun, []*RegistrationErro
 		sets := e.sets
 		var target Migrator
 		if e.source != nil {
-			sets = append(sets[:len(sets):len(sets)], e.source.Migrations())
-			if t, ok := e.source.(MigrationTarget); ok {
-				target = t.MigrationTarget()
+			s := e.source.Migrations()
+			if s.Name != "" || len(s.Migrations) > 0 {
+				sets = append(sets[:len(sets):len(sets)], s)
+				if t, ok := e.source.(MigrationTarget); ok {
+					target = t.MigrationTarget()
+				}
 			}
+		}
+		if len(sets) == 0 {
+			continue
 		}
 		at := own
 		if target != nil {

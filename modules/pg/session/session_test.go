@@ -1044,3 +1044,50 @@ func TestPackageMigrationsMatchesStoreMigrationsAndRefusesInvalidTable(t *testin
 		})
 	}
 }
+
+func TestExternalSchemaVerifiesTableAndColumnsWithoutBitesMigrations(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Open(t)
+	ctx := context.Background()
+
+	ext := session.NewWith(pool, session.Options{ExternalSchema: true, Log: quiet})
+	if m := ext.Migrations(); m.Name != "" || len(m.Migrations) != 0 {
+		t.Fatalf("ExternalSchema Migrations() = %+v, want zero Set", m)
+	}
+	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/session") || !strings.Contains(err.Error(), "bites_sessions") {
+		t.Fatalf("Check before DDL = %v, want missing table error", err)
+	}
+
+	for _, m := range session.Migrations().Migrations {
+		if _, err := pool.Exec(ctx, m.SQL); err != nil {
+			t.Fatalf("apply migration %d: %v", m.Version, err)
+		}
+	}
+
+	managed := session.NewWith(pool, session.Options{Log: quiet})
+	if err := managed.Check(ctx); err == nil || !strings.Contains(err.Error(), "at version 0") {
+		t.Fatalf("ExternalSchema: false Check = %v, want version 0 error", err)
+	}
+
+	if err := ext.Check(ctx); err != nil {
+		t.Fatalf("ExternalSchema: true Check = %v", err)
+	}
+	app := bites.New(bites.Options{Logger: quiet})
+	app.Manage(pool, ext)
+	bitetest.New(t, app)
+
+	var hasMigTable bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('bites_migrations') IS NOT NULL`).Scan(&hasMigTable); err != nil {
+		t.Fatal(err)
+	}
+	if hasMigTable {
+		t.Fatal("bites_migrations was created despite ExternalSchema: true")
+	}
+
+	if _, err := pool.Exec(ctx, `ALTER TABLE bites_sessions DROP COLUMN owner`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/session") || !strings.Contains(err.Error(), "bites_sessions") || !strings.Contains(err.Error(), "owner") {
+		t.Fatalf("Check after dropping owner = %v, want error naming table and owner", err)
+	}
+}

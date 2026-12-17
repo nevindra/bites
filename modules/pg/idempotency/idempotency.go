@@ -91,6 +91,14 @@ type Options struct {
 	// Log receives each sweep that deleted rows, at Info. A failed sweep is logged by job.Every at
 	// Warn on the app's logger, not here. Nil means slog.Default().
 	Log *slog.Logger
+	// ExternalSchema tells the Store that its table is created and migrated outside bites (for
+	// example by goose, atlas or sqlc). When true, Store.Migrations returns the zero migrate.Set{}
+	// so app.Manage does not run bites migrations or create bites_migrations, and Check verifies
+	// via Postgres catalogs that the table and every required column exist instead of reading
+	// bites_migrations. Use the package-level Migrations function to obtain the DDL for your
+	// migration tool. Zero (false) lets app.Manage apply Migrations and checks bites_migrations at
+	// start.
+	ExternalSchema bool
 }
 
 // Store implements idempotency.Store over Postgres. Make one with New; the zero value is not usable.
@@ -229,9 +237,14 @@ func Migrations(table ...string) migrate.Set {
 // the end of each entry, and version 2 makes the Content-Type and the headers of a kept answer
 // bytea, rewriting the rows that are there. An instance of code that knows only version 1 cannot
 // keep an answer in a table at version 2, so upgrade every instance together. The app runs the set
-// at start when the Store is given to Manage beside the pool. A release that changes the table adds
-// a version and never changes one that was released.
+// at start when the Store is given to Manage beside the pool. When Options.ExternalSchema is true,
+// it returns the zero migrate.Set{} so app.Manage does not run bites migrations or create
+// bites_migrations; use the package-level Migrations function to obtain the DDL. A release that
+// changes the table adds a version and never changes one that was released.
 func (s *Store) Migrations() migrate.Set {
+	if s.opt.ExternalSchema {
+		return migrate.Set{}
+	}
 	return migrate.Set{Name: "pgidempotency/" + s.opt.Table, Migrations: []migrate.Migration{
 		{Version: 1, SQL: s.q.schema},
 		{Version: 2, SQL: s.q.rawAnswers},
@@ -248,12 +261,18 @@ func (s *Store) MigrationTarget() bites.Migrator { return s.target }
 // (Options.Table, so "pgidempotency/bites_idempotency" by default).
 func (s *Store) ComponentName() string { return "pgidempotency/" + s.opt.Table }
 
+var requiredColumns = []string{"key", "fingerprint", "token", "expires", "status", "content_type", "headers", "body", "too_large"}
+
 // Check is the Store's start-up check, run by the app after it has run the migrations: it reads the
 // table's schema version and looks for the table in the current schema, and refuses a table behind
 // Migrations, with the error of migrate.Set.Behind, which says to give the Store to app.Manage
-// beside the pool, or one that is not there. A Store that is not given to Manage at all fails at its
-// first call, saying so.
+// beside the pool, or one that is not there. When Options.ExternalSchema is true, it verifies via
+// Postgres catalogs that the table and every required column exist instead of reading
+// bites_migrations. A Store that is not given to Manage at all fails at its first call, saying so.
 func (s *Store) Check(ctx context.Context) error {
+	if s.opt.ExternalSchema {
+		return store.CheckExternal(ctx, s.db, "pg/idempotency", store.TableSpec{Name: s.opt.Table, Columns: requiredColumns})
+	}
 	return store.Check(ctx, s.db, "pg/idempotency", s.Migrations(), s.opt.Table)
 }
 
@@ -449,6 +468,9 @@ func (s *Store) explain(err error) error {
 	if errors.As(err, &pe) {
 		switch pe.Code {
 		case "42P01":
+			if s.opt.ExternalSchema {
+				return fmt.Errorf("%w; ExternalSchema is true, so apply the DDL from pg/idempotency.Migrations() with your external migration tool for table %s", err, s.opt.Table)
+			}
 			return fmt.Errorf("%w; the table %s is made by the Store's migrations: give the Store to app.Manage beside the pool, as app.Manage(db, store)", err, s.opt.Table)
 		case "53100":
 			return fmt.Errorf("%w: %w", idempotency.ErrStoreFull, err)

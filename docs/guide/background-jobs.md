@@ -59,6 +59,7 @@ func newApp(pool *pg.Pool, broker *notify.Broker, mail Mailer) *bites.App {
 - **Every instance that adds the Worker runs jobs.** Each claims due jobs with `FOR UPDATE SKIP LOCKED`, so two never take the same one, and holds each under a lease its heartbeat extends.
 - An instance that only enqueues (the web role, a migration tool, a CLI) registers the kinds, which it needs to enqueue them, and does not add the Worker. A schedule on a kind runs only where the Worker does.
 - **Register every kind before the app starts.** A `Kind` after the Worker started, a kind registered twice, or a queue not in `Options.Queues` is a panic naming the line.
+- **External migration tools:** set `Options.ExternalSchema: true` when goose, Atlas or sqlc owns the tables. `app.Manage` skips `bites_migrations`, and `Check` verifies all three tables and their required columns via Postgres catalogs. See [Migrating the database](./migrations.md#external-migration-tools).
 
 ## When a job fails
 

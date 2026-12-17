@@ -53,13 +53,14 @@ New returns a Store on `db` with the defaults of [`pg/cache.Options`](#pgcacheop
 
 ```go
 type Options struct {
-	Table      string
-	SweepEvery time.Duration
-	Log        *slog.Logger
+	Table          string
+	SweepEvery     time.Duration
+	Log            *slog.Logger
+	ExternalSchema bool
 }
 ```
 
-`Table` is the table the entries are kept in, `bites_cache` when empty. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never read, so the sweep only frees space. `Log` receives each sweep that deleted rows, at Info; nil means `slog.Default()`. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger.
+`Table` is the table the entries are kept in, `bites_cache` when empty. `SweepEvery` is how often `Run` deletes expired rows, 10 minutes when zero; an expired row is never read, so the sweep only frees space. `Log` receives each sweep that deleted rows, at Info; nil means `slog.Default()`. A failed sweep is not logged here: [`job.Every`](./app.md#jobevery) logs it at Warn on the app's logger. `ExternalSchema`, when true, tells the Store that its table is created and migrated outside bites (for example by goose, Atlas or sqlc): `Store.Migrations` returns the zero `migrate.Set{}` so `app.Manage` does not run bites migrations or create `bites_migrations`, and `Check` verifies via Postgres catalogs that the table and every required column exist instead of reading `bites_migrations`; zero (`false`) lets `app.Manage` apply `Migrations` and checks `bites_migrations`.
 
 ### `pg/cache.DefaultTable`
 
@@ -101,7 +102,7 @@ Migrations returns the schema of the cache table as the [`migrate.Set`](./migrat
 func (s *Store) Migrations() migrate.Set
 ```
 
-Migrations is the schema of the Store's table as a `migrate.Set` named `pgcache/<table>`: version 1 creates the table and its index, each statement with `IF NOT EXISTS`. The app applies it at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+Migrations is the schema of the Store's table as a `migrate.Set` named `pgcache/<table>`: version 1 creates the table and its index, each statement with `IF NOT EXISTS`. The app applies it at start when the Store is given to `Manage` beside the pool ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). When `Options.ExternalSchema` is true, it returns the zero `migrate.Set{}` so `app.Manage` skips bites migrations; use [`pg/cache.Migrations`](#pgcachemigrations) to obtain the DDL.
 
 ### `pg/cache.Store.MigrationTarget`
 
@@ -132,7 +133,7 @@ Check is the Store's start-up check, which the app runs after it has run the mig
 | the table is behind `Migrations` | `pg/cache: the tables of set "pgcache/bites_cache" are at version 0 and this code needs version 1: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 1 to 1 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)` |
 | the version is recorded but the table is not in the current schema: it was dropped, or the `search_path` changed | `pg/cache: the table bites_cache is not in the schema "<schema>", though ...`, and says how to fix it |
 
-A table of the same name in a schema further down the `search_path` does not count.
+A table of the same name in a schema further down the `search_path` does not count. When `Options.ExternalSchema` is true, `Check` skips `bites_migrations` and instead verifies via Postgres catalogs (`to_regclass` and `pg_attribute`) that the table and every required column (`key`, `value`, `expires`) exist on the current `search_path`, failing with the table and any missing columns if not.
 
 ### `pg/cache.Store.Sweep`
 

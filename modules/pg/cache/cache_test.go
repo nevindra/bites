@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/cache"
 	"github.com/nevindra/bites/cache/cachetest"
 	"github.com/nevindra/bites/modules/pg"
@@ -281,6 +282,52 @@ func TestPackageMigrationsMatchesStoreMigrationsAndRefusesInvalidTable(t *testin
 			}()
 			fn()
 		})
+	}
+}
+
+func TestExternalSchemaVerifiesTableAndColumnsWithoutBitesMigrations(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.Open(t)
+
+	ext := pgcache.NewWith(pool, pgcache.Options{ExternalSchema: true, Log: quiet})
+	if m := ext.Migrations(); m.Name != "" || len(m.Migrations) != 0 {
+		t.Fatalf("ExternalSchema Migrations() = %+v, want zero Set", m)
+	}
+	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/cache") || !strings.Contains(err.Error(), pgcache.DefaultTable) {
+		t.Fatalf("Check before DDL = %v, want missing table error", err)
+	}
+
+	for _, m := range pgcache.Migrations().Migrations {
+		if _, err := pool.Exec(ctx, m.SQL); err != nil {
+			t.Fatalf("apply migration %d: %v", m.Version, err)
+		}
+	}
+
+	managed := pgcache.NewWith(pool, pgcache.Options{Log: quiet})
+	if err := managed.Check(ctx); err == nil || !strings.Contains(err.Error(), "at version 0") {
+		t.Fatalf("ExternalSchema: false Check = %v, want version 0 error", err)
+	}
+
+	if err := ext.Check(ctx); err != nil {
+		t.Fatalf("ExternalSchema: true Check = %v", err)
+	}
+	app := bites.New(bites.Options{Logger: quiet})
+	app.Manage(pool, ext)
+	bitetest.New(t, app)
+
+	var hasMigTable bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('bites_migrations') IS NOT NULL`).Scan(&hasMigTable); err != nil {
+		t.Fatal(err)
+	}
+	if hasMigTable {
+		t.Fatal("bites_migrations was created despite ExternalSchema: true")
+	}
+
+	if _, err := pool.Exec(ctx, `ALTER TABLE bites_cache DROP COLUMN expires`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "pg/cache") || !strings.Contains(err.Error(), "bites_cache") || !strings.Contains(err.Error(), "expires") {
+		t.Fatalf("Check after dropping expires = %v, want error naming table and expires", err)
 	}
 }
 

@@ -986,9 +986,9 @@ func (migratorA) Migrate(context.Context, ...migrate.Set) error { return nil }
 func (migratorB) ComponentName() string                         { return "b" }
 func (migratorB) Migrate(context.Context, ...migrate.Set) error { return nil }
 func (sourceOnly) ComponentName() string                        { return "src" }
-func (sourceOnly) Migrations() migrate.Set                      { return migrate.Set{} }
+func (sourceOnly) Migrations() migrate.Set                      { return migrate.Set{Name: "src"} }
 func (targeted) ComponentName() string                          { return "targeted" }
-func (targeted) Migrations() migrate.Set                        { return migrate.Set{} }
+func (targeted) Migrations() migrate.Set                        { return migrate.Set{Name: "targeted"} }
 func (t targeted) MigrationTarget() bites.Migrator              { return t.to }
 
 // The rows of the refusal table of ADR 0007 for bites/limit and bites/idempotency. The harness
