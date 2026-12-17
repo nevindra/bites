@@ -485,7 +485,7 @@ func encodeString[T any](t *testing.T, v *T) string {
 
 // rootTagged is a struct whose XMLName has the xml tag v.
 func rootTagged(v string) reflect.Type {
-	return reflect.StructOf([]reflect.StructField{{Name: "XMLName", Type: xmlNameType, Tag: reflect.StructTag(`xml:"` + v + `"`)}})
+	return reflect.StructOf([]reflect.StructField{{Name: "XMLName", Type: reflect.TypeFor[xml.Name](), Tag: reflect.StructTag(`xml:"` + v + `"`)}})
 }
 
 func TestANameAnEncoderCannotWriteIsRefused(t *testing.T) {
@@ -752,14 +752,19 @@ func TestAPooledStateKeepsNoBufferABodyGrewLarge(t *testing.T) {
 	s := &state{
 		text:   make([]byte, 0, maxPooled+1),
 		locBuf: make([]byte, 0, maxPooled+1),
+		nsBuf:  make([]byte, 0, maxPooled+1),
 		ns:     make([]binding, 0, maxPooledItems+1),
-		open:   make([]xml.Name, 0, maxPooledItems+1),
+		open:   make([]rawName, 0, maxPooledItems+1),
 		marks:  make([]int, 0, maxPooledItems+1),
 		path:   make([]seg, 0, maxPooledItems+1),
 	}
+	s.tok.attrs = make([]rawAttr, 0, maxPooledItems+1)
+	s.tok.attrBuf = make([]byte, 0, maxPooled+1)
+	s.tok.charBuf = make([]byte, 0, maxPooled+1)
 	s.reset()
-	if cap(s.text) != 0 || cap(s.locBuf) != 0 || cap(s.ns) != 0 || cap(s.open) != 0 || cap(s.marks) != 0 || cap(s.path) != 0 {
-		t.Errorf("kept %d %d %d %d %d %d", cap(s.text), cap(s.locBuf), cap(s.ns), cap(s.open), cap(s.marks), cap(s.path))
+	if cap(s.text) != 0 || cap(s.locBuf) != 0 || cap(s.nsBuf) != 0 || cap(s.ns) != 0 || cap(s.open) != 0 || cap(s.marks) != 0 || cap(s.path) != 0 ||
+		cap(s.tok.attrs) != 0 || cap(s.tok.attrBuf) != 0 || cap(s.tok.charBuf) != 0 {
+		t.Errorf("kept %d %d %d %d %d %d %d %d %d %d", cap(s.text), cap(s.locBuf), cap(s.nsBuf), cap(s.ns), cap(s.open), cap(s.marks), cap(s.path), cap(s.tok.attrs), cap(s.tok.attrBuf), cap(s.tok.charBuf))
 	}
 	small := &state{text: make([]byte, 3, 128), ns: []binding{{"p", "u"}}}
 	popped := small.ns
@@ -805,6 +810,111 @@ func TestXMLReadOnlyChardataAndPostRootDeclAndReservedNSAndListUniqueAreHandled(
 	for _, e := range errs {
 		if e.Rule == wire.RuleUnique {
 			t.Fatalf("unexpected false RuleUnique: %+v", errs)
+		}
+	}
+}
+
+func TestPullTokenizerHandlesEntitiesNormalizationCDATAAndRejectsMalformedXML(t *testing.T) {
+	type doc struct {
+		XMLName xml.Name `xml:"urn:a&b Doc"`
+		A       string   `xml:"a,attr"`
+		B       string   `xml:"b,attr"`
+		Text    string   `xml:"T"`
+	}
+	// Entities in xmlns, single-quoted and double-quoted attrs, attr whitespace normalization vs
+	// numeric char refs, CRLF normalization in chardata and CDATA, and comments splitting chardata.
+	body := "<?xml version='1.0' encoding='utf-8'?><!-- lead -->\r\n" +
+		`<Doc xmlns="urn:a&amp;b" a='x&lt;y&#x20;&#65;' b="p` + "\r\n\tq&#x9;r" + `">` +
+		`<T>one` + "\r\n" + `<!-- mid -->two&#xD;<![CDATA[three` + "\r\n" + `four]]></T></Doc><!-- tail -->`
+	v, errs, err := decode[doc](t, Options{}, body)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("err=%v errs=%s", err, locs(errs))
+	}
+	if v.A != "x<y A" {
+		t.Errorf("A = %q, want %q", v.A, "x<y A")
+	}
+	if v.B != "p  q\tr" {
+		t.Errorf("B = %q, want %q", v.B, "p  q\tr")
+	}
+	if v.Text != "one\ntwo\rthree\nfour" {
+		t.Errorf("Text = %q, want %q", v.Text, "one\ntwo\rthree\nfour")
+	}
+
+	// Malformed XML cases that must fail with a 400 BodyError.
+	for name, bad := range map[string]string{
+		"double dash in comment":  `<Doc xmlns="urn:a&amp;b"><!-- a--b --></Doc>`,
+		"cdata close in chardata": `<Doc xmlns="urn:a&amp;b"><T>a]]>b</T></Doc>`,
+		"lt in attribute":         `<Doc xmlns="urn:a&amp;b" a="x<y"/>`,
+		"null char ref":           `<Doc xmlns="urn:a&amp;b"><T>&#0;</T></Doc>`,
+		"surrogate char ref":      `<Doc xmlns="urn:a&amp;b"><T>&#xD800;</T></Doc>`,
+		"control char in text":    "<Doc xmlns=\"urn:a&amp;b\"><T>\x01</T></Doc>",
+		"invalid utf8 in text":    "<Doc xmlns=\"urn:a&amp;b\"><T>\xff</T></Doc>",
+		"invalid utf8 in attr":    "<Doc xmlns=\"urn:a&amp;b\" a=\"\xff\"/>",
+		"double colon qname":      `<a:b:c/>`,
+		"missing attr whitespace": `<Doc xmlns="urn:a&amp;b"a="1"/>`,
+		"unterminated comment":    `<Doc xmlns="urn:a&amp;b"><!-- oops`,
+		"unterminated cdata":      `<Doc xmlns="urn:a&amp;b"><T><![CDATA[oops`,
+		"unterminated entity":     `<Doc xmlns="urn:a&amp;b"><T>&amp</T></Doc>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := decode[doc](t, Options{}, bad)
+			be, ok := err.(*BodyError)
+			if !ok || be.Status != 400 {
+				t.Errorf("%s: got %v, want 400 BodyError", name, err)
+			}
+		})
+	}
+}
+
+func BenchmarkDecodeUser(b *testing.B) {
+	type user struct {
+		XMLName xml.Name `xml:"urn:users User"`
+		Name    string   `xml:"Name"`
+		Email   string   `xml:"Email"`
+		Age     int      `xml:"Age"`
+	}
+	d, err := CompileDecoder(reflect.TypeFor[user](), Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	body := []byte(`<User xmlns="urn:users"><Name>Ada Lovelace</Name><Email>ada@example.com</Email><Age>36</Age></User>`)
+	buf := make([]byte, 4096)
+	var slab wire.Slab
+	var errs jsoncodec.Errors
+	var dst user
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		slab.Adopt(buf, 0)
+		errs.List = errs.List[:0]
+		errs.Truncated = false
+		dst = user{}
+		if err := d.Decode(body, unsafe.Pointer(&dst), &slab, &errs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecodeOrder(b *testing.B) {
+	d, err := CompileDecoder(reflect.TypeFor[order](), Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	body := []byte(good)
+	buf := make([]byte, 4096)
+	var slab wire.Slab
+	var errs jsoncodec.Errors
+	var dst order
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		slab.Adopt(buf, 0)
+		errs.List = errs.List[:0]
+		errs.Truncated = false
+		dst.Lines = dst.Lines[:0]
+		dst.Tags = dst.Tags[:0]
+		if err := d.Decode(body, unsafe.Pointer(&dst), &slab, &errs); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

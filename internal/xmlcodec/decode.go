@@ -2,7 +2,6 @@ package xmlcodec
 
 import (
 	"bytes"
-	"encoding/xml"
 	"errors"
 	"io"
 	"reflect"
@@ -78,43 +77,40 @@ type binding struct{ prefix, uri string }
 // state is the scratch of one Decode call. It is pooled; what it hands out is copied into the
 // slab, so nothing in it reaches user code (ADR 0008).
 type state struct {
-	d       *xml.Decoder
-	plan    *Decoder
-	slab    *wire.Slab
-	errs    *jsoncodec.Errors
-	depth   int
-	open    []xml.Name // the raw names of the open elements, to match their end tags
-	marks   []int      // len(ns) when each open element started
-	ns      []binding
-	path    []seg
-	text    []byte
-	locBuf  []byte
-	charset string
-	// rd and csr are made once for the pooled state: the reader over the body, and the
-	// CharsetReader method value, which would otherwise cost an allocation each per request.
-	rd  bytes.Reader
-	csr func(string, io.Reader) (io.Reader, error)
+	tok    tokenizer
+	plan   *Decoder
+	slab   *wire.Slab
+	errs   *jsoncodec.Errors
+	depth  int
+	open   []rawName // the raw names of the open elements, to match their end tags
+	marks  []int     // len(ns) when each open element started
+	ns     []binding
+	nsBuf  []byte // backing buffer for unescaped xmlns attribute values during one Decode
+	path   []seg
+	text   []byte
+	locBuf []byte
 }
 
 var statePool = sync.Pool{New: func() any {
-	s := new(state)
-	s.csr = s.charsetReader
-	return s
+	return new(state)
 }}
 
 func (s *state) reset() {
-	s.d, s.plan, s.slab, s.errs = nil, nil, nil, nil
-	s.rd.Reset(nil) // the body is the request's; the pool keeps no reference to it
-	s.depth, s.charset = 0, ""
+	s.tok.reset()
+	s.plan, s.slab, s.errs = nil, nil, nil
+	s.depth = 0
 	s.open, s.marks = emptied(s.open), emptied(s.marks)
 	s.ns, s.path = emptied(s.ns), emptied(s.path)
+	if cap(s.nsBuf) > maxPooled {
+		s.nsBuf = nil
+	}
 	if cap(s.text) > maxPooled {
 		s.text = nil
 	}
 	if cap(s.locBuf) > maxPooled {
 		s.locBuf = nil
 	}
-	s.text, s.locBuf = s.text[:0], s.locBuf[:0]
+	s.nsBuf, s.text, s.locBuf = s.nsBuf[:0], s.text[:0], s.locBuf[:0]
 }
 
 // emptied is s with no entries, its popped ones cleared too, or nil when a body grew it past what
@@ -140,29 +136,25 @@ func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs 
 		statePool.Put(s)
 	}()
 	s.plan, s.slab, s.errs = d, slab, errs
-	s.rd.Reset(bytes.TrimPrefix(body, bom))
-	s.d = xml.NewDecoder(&s.rd)
-	s.d.CharsetReader = s.csr
-	var start xml.StartElement
+	s.tok.init(bytes.TrimPrefix(body, bom))
 	for {
-		tok, err := s.next()
+		kind, err := s.next()
 		if err == io.EOF {
 			return &BodyError{Status: 400, Message: msgNoRoot}
 		}
 		if err != nil {
 			return err
 		}
-		if st, ok := tok.(xml.StartElement); ok {
-			start = st
+		if kind == tokStart {
 			break
 		}
-		if cd, ok := tok.(xml.CharData); ok && !isSpace(cd) {
+		if kind == tokCharData && !isSpace(s.tok.text) {
 			return s.syntax(errors.New("text before the root element"))
 		}
 	}
 	root := d.root
-	space := s.elemSpace(start.Name)
-	if start.Name.Local != root.local || (root.space != "" && space != root.space) {
+	space := s.elemSpace(s.tok.name)
+	if s.tok.name.Local != root.local || (root.space != "" && space != root.space) {
 		msg := "expected the element " + root.local
 		if root.space != "" {
 			msg += " in the namespace " + root.space
@@ -170,25 +162,25 @@ func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs 
 		return &BodyError{Status: 400, Message: msg}
 	}
 	s.setName(root, dst)
-	if err := s.structContent(root, dst, &start); err != nil {
+	if err := s.structContent(root, dst); err != nil {
 		return err
 	}
 	for {
-		tok, err := s.next()
+		kind, err := s.next()
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		switch t := tok.(type) {
-		case xml.Comment:
-		case xml.ProcInst:
-			if strings.EqualFold(t.Target, "xml") {
+		switch kind {
+		case tokComment:
+		case tokProcInst:
+			if strings.EqualFold(bstr(s.tok.text), "xml") {
 				return s.syntax(errors.New("XML declaration after the root element"))
 			}
-		case xml.CharData:
-			if !isSpace(t) {
+		case tokCharData:
+			if !isSpace(s.tok.text) {
 				return &BodyError{Status: 400, Message: msgTrailing}
 			}
 		default:
@@ -197,92 +189,103 @@ func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs 
 	}
 }
 
-// charsetReader is called by the tokenizer for an encoding declared other than UTF-8: it records
-// the label for the 415 and refuses.
-func (s *state) charsetReader(label string, _ io.Reader) (io.Reader, error) {
-	s.charset = label
-	return nil, errors.New("xmlcodec: only UTF-8 is read")
+// copyNS returns a string for an xmlns attribute value valid for the whole Decode call without
+// allocating on the heap. When v slices into s.tok.src it is used directly; otherwise (unescaped
+// entity in attrBuf) it is appended to s.nsBuf.
+func (s *state) copyNS(v []byte) string {
+	if len(v) == 0 {
+		return ""
+	}
+	if len(s.tok.attrBuf) > 0 {
+		base := uintptr(unsafe.Pointer(unsafe.SliceData(s.tok.attrBuf)))
+		end := base + uintptr(cap(s.tok.attrBuf))
+		p := uintptr(unsafe.Pointer(unsafe.SliceData(v)))
+		if p >= base && p < end {
+			start := len(s.nsBuf)
+			s.nsBuf = append(s.nsBuf, v...)
+			return bstr(s.nsBuf[start:])
+		}
+	}
+	return bstr(v)
 }
 
-// next returns the next token, keeping the open elements, their namespaces and the depth. An
+// next returns the next token kind, keeping the open elements, their namespaces and the depth. An
 // end tag that does not match its start, a DTD, an encoding other than UTF-8 and a body that ends
 // inside an element are its errors; io.EOF is returned as it is only outside every element.
-func (s *state) next() (xml.Token, error) {
-	tok, err := s.d.RawToken()
+func (s *state) next() (tokKind, error) {
+	kind, err := s.tok.next()
 	if err != nil {
-		if s.charset != "" {
-			label := s.charset
+		if s.tok.charset != "" {
+			label := s.tok.charset
 			if len(label) > maxEchoed {
 				label = label[:maxEchoed]
 			}
-			return nil, &BodyError{Status: 415, Message: "the body must be encoded as UTF-8, not " + strconv.Quote(label), cause: err}
+			return tokEOF, &BodyError{Status: 415, Message: "the body must be encoded as UTF-8, not " + strconv.Quote(label), cause: err}
 		}
 		if err == io.EOF {
 			if len(s.open) > 0 {
-				return nil, s.syntax(io.ErrUnexpectedEOF)
+				return tokEOF, s.syntax(io.ErrUnexpectedEOF)
 			}
-			return nil, io.EOF
+			return tokEOF, io.EOF
 		}
-		return nil, s.syntax(err)
+		return tokEOF, s.syntax(err)
 	}
-	switch t := tok.(type) {
-	case xml.StartElement:
+	switch kind {
+	case tokStart:
 		s.depth++
 		if s.depth > s.plan.o.MaxDepth {
-			return nil, &BodyError{Status: 400, Message: msgNested, cause: ErrDepth}
+			return tokEOF, &BodyError{Status: 400, Message: msgNested, cause: ErrDepth}
 		}
-		s.open = append(s.open, t.Name)
+		s.open = append(s.open, s.tok.name)
 		s.marks = append(s.marks, len(s.ns))
-		const (
-			xmlNS   = "http://www.w3.org/XML/1998/namespace"
-			xmlnsNS = "http://www.w3.org/2000/xmlns/"
-		)
-		for _, a := range t.Attr {
+		for _, a := range s.tok.attrs {
 			switch {
 			case a.Name.Space == "" && a.Name.Local == "xmlns":
-				if a.Value == xmlNS || a.Value == xmlnsNS {
-					return nil, s.syntax(errors.New("a reserved namespace cannot be bound as the default namespace"))
+				val := s.copyNS(a.Value)
+				if val == xmlNS || val == xmlnsNS {
+					return tokEOF, s.syntax(errors.New("a reserved namespace cannot be bound as the default namespace"))
 				}
-				s.ns = append(s.ns, binding{"", a.Value})
+				s.ns = append(s.ns, binding{"", val})
 			case a.Name.Space == "xmlns":
-				if a.Value == "" {
+				val := s.copyNS(a.Value)
+				if val == "" {
 					// XML Namespaces 1.0 has no way to undeclare a prefix.
-					return nil, s.syntax(errors.New("a namespace prefix bound to nothing"))
+					return tokEOF, s.syntax(errors.New("a namespace prefix bound to nothing"))
 				}
-				if a.Name.Local == "xmlns" || a.Value == xmlnsNS {
-					return nil, s.syntax(errors.New("the xmlns prefix and namespace cannot be declared or bound"))
+				if a.Name.Local == "xmlns" || val == xmlnsNS {
+					return tokEOF, s.syntax(errors.New("the xmlns prefix and namespace cannot be declared or bound"))
 				}
-				if a.Name.Local == "xml" && a.Value != xmlNS {
-					return nil, s.syntax(errors.New("the xml prefix cannot be bound to another namespace"))
+				if a.Name.Local == "xml" && val != xmlNS {
+					return tokEOF, s.syntax(errors.New("the xml prefix cannot be bound to another namespace"))
 				}
-				if a.Name.Local != "xml" && a.Value == xmlNS {
-					return nil, s.syntax(errors.New("the xml namespace cannot be bound to another prefix"))
+				if a.Name.Local != "xml" && val == xmlNS {
+					return tokEOF, s.syntax(errors.New("the xml namespace cannot be bound to another prefix"))
 				}
-				s.ns = append(s.ns, binding{a.Name.Local, a.Value})
+				s.ns = append(s.ns, binding{a.Name.Local, val})
 			}
 		}
 		// Checked once every declaration of the element is in scope, since they cover it too.
-		if !s.declared(t.Name.Space) {
-			return nil, s.syntax(errors.New("an undeclared namespace prefix"))
+		if !s.declared(s.tok.name.Space) {
+			return tokEOF, s.syntax(errors.New("an undeclared namespace prefix"))
 		}
-		for _, a := range t.Attr {
+		for _, a := range s.tok.attrs {
 			if a.Name.Space != "xmlns" && !s.declared(a.Name.Space) {
-				return nil, s.syntax(errors.New("an undeclared namespace prefix"))
+				return tokEOF, s.syntax(errors.New("an undeclared namespace prefix"))
 			}
 		}
-	case xml.EndElement:
+	case tokEnd:
 		top := len(s.open) - 1
-		if top < 0 || s.open[top] != t.Name {
-			return nil, s.syntax(errors.New("an end tag that does not match its start tag"))
+		if top < 0 || s.open[top] != s.tok.name {
+			return tokEOF, s.syntax(errors.New("an end tag that does not match its start tag"))
 		}
 		s.open = s.open[:top]
 		s.ns = s.ns[:s.marks[top]]
 		s.marks = s.marks[:top]
 		s.depth--
-	case xml.Directive:
-		return nil, &BodyError{Status: 400, Message: msgDTD}
+	case tokDirective:
+		return tokEOF, &BodyError{Status: 400, Message: msgDTD}
 	}
-	return tok, nil
+	return kind, nil
 }
 
 func (s *state) syntax(cause error) error {
@@ -290,7 +293,7 @@ func (s *state) syntax(cause error) error {
 	if errors.Is(cause, io.ErrUnexpectedEOF) {
 		msg = "unexpected end of XML at byte "
 	}
-	return &BodyError{Status: 400, Message: msg + strconv.FormatInt(s.d.InputOffset(), 10), cause: cause}
+	return &BodyError{Status: 400, Message: msg + s.tok.offset(), cause: cause}
 }
 
 func (s *state) lookup(prefix string) *binding {
@@ -310,7 +313,7 @@ func (s *state) declared(prefix string) bool {
 
 // elemSpace is the namespace of an element's name: its prefix's, or the default namespace in
 // scope when it has none.
-func (s *state) elemSpace(n xml.Name) string {
+func (s *state) elemSpace(n rawName) string {
 	if n.Space == "xml" {
 		return xmlNS
 	}
@@ -321,7 +324,7 @@ func (s *state) elemSpace(n xml.Name) string {
 }
 
 // attrSpace is the namespace of an attribute's name: an attribute with no prefix has none.
-func (s *state) attrSpace(n xml.Name) string {
+func (s *state) attrSpace(n rawName) string {
 	if n.Space == "" {
 		return ""
 	}
@@ -330,7 +333,7 @@ func (s *state) attrSpace(n xml.Name) string {
 
 // ignored reports an attribute no member reads and none is counted as unknown: a namespace
 // declaration, or one in the xsi namespace.
-func (s *state) ignored(a xml.Attr) bool {
+func (s *state) ignored(a rawAttr) bool {
 	if (a.Name.Space == "" && a.Name.Local == "xmlns") || a.Name.Space == "xmlns" {
 		return true
 	}
@@ -414,9 +417,10 @@ func (s *state) failText(extra string, err error) {
 }
 
 // setName fills a struct's XMLName with the name the plan expects, which is the name it read.
+// rawName has the exact same layout as encoding/xml.Name ({Space, Local string}).
 func (s *state) setName(n *node, base unsafe.Pointer) {
 	if n.hasName {
-		*(*xml.Name)(unsafe.Add(base, n.nameOff)) = xml.Name{Space: n.space, Local: n.local}
+		*(*rawName)(unsafe.Add(base, n.nameOff)) = rawName{Space: n.space, Local: n.local}
 	}
 }
 
@@ -448,35 +452,56 @@ func (s *state) skip() error {
 }
 
 // leafText reads the text of the element whose start was just read, up to its end: the text is
-// s.text[from:]. A child element is a mistake at the element, and is skipped; mixed reports one,
-// and then the text is not the element's value and is not to be decoded.
-func (s *state) leafText(start *xml.StartElement) (from int, mixed bool, err error) {
+// returned as a byte slice (zero-copy when a single CharData token precedes the end tag, or
+// buffered in s.text[from:] when split across multiple CharData/CDATA/comment tokens). A child
+// element is a mistake at the element, and is skipped; mixed reports one, and then the text is
+// not the element's value and is not to be decoded.
+func (s *state) leafText() (raw []byte, from int, mixed bool, err error) {
 	if !s.plan.o.AllowUnknown {
-		for _, a := range start.Attr {
+		for _, a := range s.tok.attrs {
 			if !s.ignored(a) {
 				s.fail("@"+clip(a.Name.Local), msgUnknown, "")
 			}
 		}
 	}
 	from = len(s.text)
+	var single []byte
+	haveSingle := false
+	buffered := false
 	for {
-		tok, err := s.next()
+		kind, err := s.next()
 		if err != nil {
-			return from, mixed, err
+			return nil, from, mixed, err
 		}
-		switch t := tok.(type) {
-		case xml.CharData:
-			s.text = append(s.text, t...)
-		case xml.StartElement:
+		switch kind {
+		case tokCharData:
+			if !buffered {
+				if !haveSingle && !s.tok.fromBuf {
+					single = s.tok.text
+					haveSingle = true
+				} else {
+					if haveSingle {
+						s.text = append(s.text, single...)
+					}
+					s.text = append(s.text, s.tok.text...)
+					buffered = true
+				}
+			} else {
+				s.text = append(s.text, s.tok.text...)
+			}
+		case tokStart:
 			if !mixed {
 				s.fail("", msgNotText, wire.RuleType)
 				mixed = true
 			}
 			if err := s.skip(); err != nil {
-				return from, mixed, err
+				return nil, from, mixed, err
 			}
-		case xml.EndElement:
-			return from, mixed, nil
+		case tokEnd:
+			if buffered {
+				return s.text[from:], from, mixed, nil
+			}
+			return single, from, mixed, nil
 		}
 	}
 }
@@ -499,12 +524,12 @@ func grow(m *member, p unsafe.Pointer) unsafe.Pointer {
 	return unsafe.Add(hdr.data, uintptr(n)*m.elemSize)
 }
 
-// structContent reads the attributes and the content of the element start into the struct (or
-// group) n whose fields count from base, up to the element's end tag.
-func (s *state) structContent(n *node, base unsafe.Pointer, start *xml.StartElement) error {
+// structContent reads the attributes and the content of the current start element into the
+// struct (or group) n whose fields count from base, up to the element's end tag.
+func (s *state) structContent(n *node, base unsafe.Pointer) error {
 	var seen, over, badList uint64
 	allow := s.plan.o.AllowUnknown
-	for _, a := range start.Attr {
+	for _, a := range s.tok.attrs {
 		if s.ignored(a) {
 			continue
 		}
@@ -524,29 +549,29 @@ func (s *state) structContent(n *node, base unsafe.Pointer, start *xml.StartElem
 			s.fail(m.loc, msgReadOnly, wire.RuleReadOnly)
 			continue
 		}
-		s.decodeAttr(m, unsafe.Add(base, m.off), a.Value)
+		s.decodeText(m, unsafe.Add(base, m.off), a.Value, m.loc)
 	}
 	from := len(s.text)
 	toldText := false
 	for {
-		tok, err := s.next()
+		kind, err := s.next()
 		if err != nil {
 			return err
 		}
-		switch t := tok.(type) {
-		case xml.CharData:
+		switch kind {
+		case tokCharData:
 			switch {
 			case n.text != nil:
-				s.text = append(s.text, t...)
-			case !toldText && !isSpace(t):
+				s.text = append(s.text, s.tok.text...)
+			case !toldText && !isSpace(s.tok.text):
 				s.fail("", msgText, wire.RuleType)
 				toldText = true
 			}
-		case xml.StartElement:
-			m := n.elem(s.elemSpace(t.Name), t.Name.Local)
+		case tokStart:
+			m := n.elem(s.elemSpace(s.tok.name), s.tok.name.Local)
 			if m == nil {
 				if !allow {
-					s.fail(clip(t.Name.Local), msgUnknown, "")
+					s.fail(clip(s.tok.name.Local), msgUnknown, "")
 				}
 				if err := s.skip(); err != nil {
 					return err
@@ -579,13 +604,13 @@ func (s *state) structContent(n *node, base unsafe.Pointer, start *xml.StartElem
 				continue
 			}
 			beforeErrs, beforeTrunc := len(s.errs.List), s.errs.Truncated
-			if err := s.member(m, base, &t); err != nil {
+			if err := s.member(m, base); err != nil {
 				return err
 			}
 			if list && (len(s.errs.List) > beforeErrs || (s.errs.Truncated && !beforeTrunc)) {
 				badList |= 1 << m.idx
 			}
-		case xml.EndElement:
+		case tokEnd:
 			if m := n.text; m != nil {
 				raw := s.text[from:]
 				switch {
@@ -605,29 +630,18 @@ func (s *state) structContent(n *node, base unsafe.Pointer, start *xml.StartElem
 	}
 }
 
-// decodeAttr decodes an attribute's value, located at the member.
-func (s *state) decodeAttr(m *member, dst unsafe.Pointer, v string) {
-	if m.trim {
-		v = strings.Trim(v, " \t\r\n")
-	}
-	// The value is a string the tokenizer made for this attribute alone: it is kept as it is.
-	if err := m.dec(dst, v); err != nil {
-		s.failText(m.loc, err)
-	}
-}
-
-// member reads the element start, which m reads, into the struct at base.
-func (s *state) member(m *member, base unsafe.Pointer, start *xml.StartElement) error {
+// member reads the current start element, which m reads, into the struct at base.
+func (s *state) member(m *member, base unsafe.Pointer) error {
 	p := unsafe.Add(base, m.off)
 	switch m.kind {
 	case mLeaf:
 		s.path = append(s.path, seg{name: m.loc})
-		from, mixed, err := s.leafText(start)
+		raw, from, mixed, err := s.leafText()
 		if err != nil {
 			return err
 		}
 		if !mixed {
-			s.decodeText(m, p, s.text[from:], "")
+			s.decodeText(m, p, raw, "")
 		}
 		s.text = s.text[:from]
 		s.path = s.path[:len(s.path)-1]
@@ -638,13 +652,13 @@ func (s *state) member(m *member, base unsafe.Pointer, start *xml.StartElement) 
 		}
 		s.setName(m.sub, p)
 		s.path = append(s.path, seg{name: m.loc})
-		if err := s.structContent(m.sub, p, start); err != nil {
+		if err := s.structContent(m.sub, p); err != nil {
 			return err
 		}
 		s.path = s.path[:len(s.path)-1]
 	case mGroup:
 		s.path = append(s.path, seg{name: m.loc})
-		if err := s.structContent(m.sub, base, start); err != nil {
+		if err := s.structContent(m.sub, base); err != nil {
 			return err
 		}
 		s.path = s.path[:len(s.path)-1]
@@ -653,17 +667,17 @@ func (s *state) member(m *member, base unsafe.Pointer, start *xml.StartElement) 
 		elem := grow(m, p)
 		s.path = append(s.path, seg{name: m.loc}, seg{idx: idx, isIdx: true})
 		if m.kind == mList {
-			from, mixed, err := s.leafText(start)
+			raw, from, mixed, err := s.leafText()
 			if err != nil {
 				return err
 			}
 			if !mixed {
-				s.decodeText(m, elem, s.text[from:], "")
+				s.decodeText(m, elem, raw, "")
 			}
 			s.text = s.text[:from]
 		} else {
 			s.setName(m.sub, elem)
-			if err := s.structContent(m.sub, elem, start); err != nil {
+			if err := s.structContent(m.sub, elem); err != nil {
 				return err
 			}
 		}

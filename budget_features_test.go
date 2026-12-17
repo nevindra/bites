@@ -83,9 +83,8 @@ func TestAMapInTheQueryCostsAFixedNumberOfAllocationsWhateverItsSize(t *testing.
 }
 
 // The XML row of ADR 0003 (ADR 0120): the typed POST of budgetIn with its body and its answer in
-// XML. encoding/xml's tokenizer allocates for its reader and for each token, so the row is a
-// number of its own, measured here; the JSON row's 2 does not change, since the decoder is chosen
-// per route at Registration.
+// XML. The custom pull-tokenizer in internal/xmlcodec allocates nothing on the request path, so
+// XML matches the JSON row's 2 allocations (the context and the slab).
 
 type budgetXMLIn struct {
 	ID     int64     `path:"id"`
@@ -119,7 +118,7 @@ const typedXMLBody = `<User xmlns="urn:users"><Name>Ada Lovelace</Name><Email>ad
 
 // xmlBudgetAllocs is the number in the XML row of ADR 0003, measured by the test below on the
 // request of the JSON row with its body and answer in XML.
-const xmlBudgetAllocs = 30
+const xmlBudgetAllocs = 2
 
 func TestATypedXMLPOSTCostsTheNumberInItsRowOfADR0003(t *testing.T) {
 	if raceEnabled {

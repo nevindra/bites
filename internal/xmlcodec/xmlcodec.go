@@ -1,28 +1,26 @@
 // Package xmlcodec is the XML codec of ADR 0120: a struct with an XMLName field is compiled once,
 // at Registration, into a plan of element and attribute names, offsets and the text decoders of
-// internal/wire, and a body is read through the plan over encoding/xml's RawToken, never with
-// xml.Unmarshal.
+// internal/wire, and a body is read through the plan over a zero-allocation streaming pull-tokenizer
+// (tok.go), never with encoding/xml.
 //
-// Why not xml.Unmarshal: it ignores an element or an attribute the type does not have, lets the
-// last of two elements win, accepts anything after the root element, skips unknown elements to
-// any depth and names no field in its errors (docs/research/xml-decode). What stays in the
-// standard library is the grammar: RawToken checks the syntax and UTF-8, refuses an entity it
-// does not know (so a DTD's entities are never expanded) and an encoding other than UTF-8. What
-// this package adds is what RawToken leaves to its caller: that an end tag matches its start tag,
-// that a document ends with its root, namespaces, and the meaning of every value.
+// Why not encoding/xml: xml.Unmarshal ignores an element or an attribute the type does not have,
+// lets the last of two elements win, accepts anything after the root element, skips unknown
+// elements to any depth and names no field in its errors (docs/research/xml-decode), and RawToken
+// allocates per token and links ~124 KiB of encoding/xml into every binary. Our own pull-tokenizer
+// checks XML 1.0 syntax and UTF-8, refuses DTDs, undefined entities and non-UTF-8 encodings, and
+// borrows slices from the request buffer with zero allocations.
 //
 // The rules of a member are the core's own: its validate, pattern and example tags are parsed by
 // wire.ParseFieldRules for a Body member, and a scalar is decoded by wire.CompileTextRules, so
 // an XML value and a query value fail with the same sentence and rule code (ADR 0012, ADR 0021).
 //
-// Allocation: the tokenizer allocates for each token (names, attributes); text is copied into
-// the request's slab, never kept from the tokenizer's buffer, so nothing pooled reaches user code
-// (ADR 0008). The cost of a route is measured by the budget test of ADR 0003's XML row.
+// Allocation: nothing in the pooled decoder state escapes to user code (ADR 0008): string values
+// from elements and attributes are copied into the request's slab, so a typed XML POST allocates
+// the same 2 objects as a typed JSON POST (ADR 0003).
 package xmlcodec
 
 import (
 	"encoding"
-	"encoding/xml"
 	"fmt"
 	"reflect"
 	"slices"
@@ -60,10 +58,14 @@ func (o Options) withDefaults() Options {
 const maxMembers = 64
 
 var (
-	xmlNameType = reflect.TypeFor[xml.Name]()
 	timeType    = reflect.TypeFor[time.Time]()
 	textUnmarsh = reflect.TypeFor[encoding.TextUnmarshaler]()
 )
+
+// isXMLName reports whether t is encoding/xml.Name without importing encoding/xml into the core.
+func isXMLName(t reflect.Type) bool {
+	return t.Kind() == reflect.Struct && t.PkgPath() == "encoding/xml" && t.Name() == "Name"
+}
 
 // writesText reports whether a value of t writes itself as text, with AppendText or MarshalText.
 func writesText(t reflect.Type) bool {
@@ -308,7 +310,7 @@ func rootName(t reflect.Type, goPath string) (space, local string, off uintptr, 
 	if !ok || len(f.Index) != 1 {
 		return "", "", 0, refusal(goPath, "has no XMLName field: an XML struct names its element with XMLName xml.Name `xml:\"Name\"`")
 	}
-	if f.Type != xmlNameType {
+	if !isXMLName(f.Type) {
 		return "", "", 0, refusal(goPath+".XMLName", "is %s; XMLName names the element and is an xml.Name, as XMLName xml.Name `xml:\"%s\"`", sourceName(f.Type), typeName(t))
 	}
 	v, ok := f.Tag.Lookup("xml")
@@ -332,8 +334,7 @@ func rootName(t reflect.Type, goPath string) (space, local string, off uintptr, 
 }
 
 // checkName refuses a name a tag gives that is not an XML NCName, which the encoder would write
-// into a document no parser reads. What a name is, is what encoding/xml's tokenizer reads back,
-// so a member an encoder writes is one a decoder can be sent.
+// into a document no parser reads.
 func checkName(goPath, name string) error {
 	if before, after, ok := strings.Cut(name, ":"); ok {
 		want := "urn:example " + after
@@ -342,8 +343,7 @@ func checkName(goPath, name string) error {
 		}
 		return refusal(goPath, "has the name %q: a tag takes no prefix, so give the namespace itself, as xml:%q", name, want)
 	}
-	tok, err := xml.NewDecoder(strings.NewReader("<" + name + "/>")).RawToken()
-	if start, ok := tok.(xml.StartElement); err != nil || !ok || start.Name.Local != name {
+	if !isValidNCName(name) {
 		return refusal(goPath, "has the name %q, which is not an XML name: it starts with a letter or _ and holds letters, digits, _, - and . only, so write the name the integration's schema gives", name)
 	}
 	return nil
