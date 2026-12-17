@@ -153,8 +153,10 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			a.Public().Static("/s", at(bites.Static{FS: fstest.MapFS{}}), bites.ErrorStatuses(404))
 		},
 			"Static /s: ErrorStatuses states answers in the API document, which leaves static files out: give it to the typed routes instead", false},
-		{"ErrorStatus given 400, 401 or 429", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[staleBlocks](429)) },
-			"GET /x: ErrorStatus[staleBlocks] is given 429, which the framework answers in a shape of its own (400 lists the Input's mistakes, 401 and 429 carry headers): use a status the handler decides, such as 409 or 422", false},
+		{"ErrorStatus given 401 or 429", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[staleBlocks](429)) },
+			"GET /x: ErrorStatus[staleBlocks] is given 429, which the framework answers in a shape of its own (401 and 429 carry headers): use a status the handler decides, such as 400, 409 or 422", false},
+		{"ErrorStatus given 401", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[staleBlocks](401)) },
+			"GET /x: ErrorStatus[staleBlocks] is given 401, which the framework answers in a shape of its own (401 and 429 carry headers): use a status the handler decides, such as 400, 409 or 422", false},
 		{"ErrorStatus given a status that is not an error", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[staleBlocks](302)) },
 			"GET /x: ErrorStatus[staleBlocks] is given 302, which is not an error status: give a status from 400 to 599 the handler returns", false},
 		{"ErrorStatus given a type that is not a struct", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[string](409)) },
@@ -179,6 +181,18 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			"GET /g/x: ErrorStatus is given 409 twice: state the members of a status once, on the route", false},
 		{"ErrorStatus with a field that is a member of the problem", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorStatus[clashingMembers](409)) },
 			`GET /x: ErrorStatus[clashingMembers](409): a field of clashingMembers is written as "title", a member the problem body already has (type, title, status, detail, instance, errors, truncated, request_id): give the field another wire name with a json tag`, false},
+		{"ErrorStatus(400) with a field written as errors", func(a *bites.App) {
+			type clashingErrors struct{ Errors []string }
+			here()
+			a.Public().Get("/x", ok[Empty], bites.ErrorStatus[clashingErrors](400))
+		},
+			`GET /x: ErrorStatus[clashingErrors](400): a field of clashingErrors is written as "errors", a member the problem body already has (type, title, status, detail, instance, errors, truncated, request_id): give the field another wire name with a json tag`, false},
+		{"ErrorStatus(400) with a field written as truncated", func(a *bites.App) {
+			type clashingTruncated struct{ Truncated bool }
+			here()
+			a.Public().Get("/x", ok[Empty], bites.ErrorStatus[clashingTruncated](400))
+		},
+			`GET /x: ErrorStatus[clashingTruncated](400): a field of clashingTruncated is written as "truncated", a member the problem body already has (type, title, status, detail, instance, errors, truncated, request_id): give the field another wire name with a json tag`, false},
 		{"ErrorStatus for a status the framework answers on the route", func(a *bites.App) {
 			a.Public().Post(at("/x"), ok[struct{ Body struct{ N int } }], bites.ErrorStatus[staleBlocks](413))
 		},

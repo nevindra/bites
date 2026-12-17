@@ -205,11 +205,13 @@ func ErrorStatuses(statuses ...int) RouteOption {
 //	bites.ErrorStatus[StaleBlocks](409)
 //
 // The document's response for that status is application/problem+json with the problem's members
-// and the fields of T. The handler sends the data with bites.Conflict("...").WithMembers(StaleBlocks{...}),
+// and the fields of T. On a route that already has a 400 (from its Input or a credential),
+// ErrorStatus[T](400) describes both the validation 400 and the typed 400 as alternatives (anyOf).
+// The handler sends the data with bites.Conflict("...").WithMembers(StaleBlocks{...}),
 // which writes T with the response codec. T is a struct whose wire names do not clash with the
 // problem's own (type, title, status, detail, instance, errors, truncated, request_id). It
 // replaces ErrorStatuses for its status: do not name the status in both on one route. It is
-// refused for 400, 401 and 429, which the framework answers in a shape of its own, for a status the
+// refused for 401 and 429, which the framework answers with headers of their own, for a status the
 // framework already answers on the route (for example 413 on a route with a body), for a T that
 // is not a struct, cannot be written as JSON or is not written as an object with members of its own
 // (a time.Time, an Opt, a union), for 503 on a route with a limit.Concurrency, for a status named twice on a route,
@@ -221,8 +223,8 @@ func ErrorStatus[T any](status int) RouteOption {
 		switch {
 		case status < 400 || status > 599:
 			c.refuse("ErrorStatus[%s] is given %d, which is not an error status: give a status from 400 to 599 the handler returns", typeLabel(t), status)
-		case status == 400 || status == 401 || status == 429:
-			c.refuse("ErrorStatus[%s] is given %d, which the framework answers in a shape of its own (400 lists the Input's mistakes, 401 and 429 carry headers): use a status the handler decides, such as 409 or 422", typeLabel(t), status)
+		case status == 401 || status == 429:
+			c.refuse("ErrorStatus[%s] is given %d, which the framework answers in a shape of its own (401 and 429 carry headers): use a status the handler decides, such as 400, 409 or 422", typeLabel(t), status)
 		case t.Kind() != reflect.Struct:
 			c.refuse("ErrorStatus[%s](%d): the members of an error are the fields of a struct, so T must be a struct type, as ErrorStatus[StaleBlocks](%d)", typeLabel(t), status, status)
 		default:
@@ -260,9 +262,11 @@ type statedError struct {
 var problemMembers = []string{"type", "title", "status", "detail", "instance", "errors", "truncated", "request_id"}
 
 // typedErrorResponse is the response the document states for an ErrorStatus: the problem body
-// and the fields of T. A field of T that is a member of the problem is refused here, at
-// Registration, with the wire name that clashes.
-func (a *App) typedErrorResponse(reg *openapi.Registry, method, pattern string, te typedError) (map[string]any, error) {
+// and the fields of T. When withInvalidInput is true (a 400 on a route that also has framework
+// 400 answers), the schema accepts either the framework's validation 400 or the typed 400. A field
+// of T that is a member of the problem is refused here, at Registration, with the wire name that
+// clashes.
+func (a *App) typedErrorResponse(reg *openapi.Registry, method, pattern string, te typedError, withInvalidInput bool) (map[string]any, error) {
 	mp, err := a.memberPlanOf(te.typ)
 	if err != nil {
 		return nil, refusalf("ErrorStatus[%s](%d): the type cannot be written as JSON: %v", typeLabel(te.typ), te.status, err)
@@ -284,11 +288,24 @@ func (a *App) typedErrorResponse(reg *openapi.Registry, method, pattern string, 
 		a.statedErrors = map[statedError]bool{}
 	}
 	a.statedErrors[statedError{method, pattern, te.status, te.typ}] = true
+	typed := map[string]any{"allOf": []any{problemSchema(), schema}}
+	if withInvalidInput {
+		invalid := map[string]any{
+			"type":                 "object",
+			"required":             []any{"title", "status", "errors"},
+			"properties":           problemProps(),
+			"additionalProperties": false,
+		}
+		return map[string]any{
+			"description": "The request does not fit the route's input, or an error answer (problem+json) that also carries the members of " + typeLabel(te.typ) + ".",
+			"content": map[string]any{problemType: map[string]any{"schema": map[string]any{
+				"anyOf": []any{invalid, typed},
+			}}},
+		}, nil
+	}
 	return map[string]any{
 		"description": "An error answer (problem+json) that also carries the members of " + typeLabel(te.typ) + ".",
-		"content": map[string]any{problemType: map[string]any{"schema": map[string]any{
-			"allOf": []any{problemSchema(), schema},
-		}}},
+		"content":     map[string]any{problemType: map[string]any{"schema": typed}},
 	}, nil
 }
 
@@ -1187,16 +1204,19 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 		return nil, err
 	}
 	// The error statuses with members (ErrorStatus[T]) come first, so a status the framework
-	// already answers on the route is refused rather than quietly replaced.
+	// already answers on the route is refused rather than quietly replaced. Status 400 is the
+	// exception on an HTTP route: the handler may declare typed 400 members alongside the
+	// framework's validation 400, described together as anyOf.
 	for _, te := range cfg.typedErrors {
 		key := strconv.Itoa(te.status)
-		if _, ok := responses[key]; ok {
+		_, exists := responses[key]
+		if exists && (te.status != 400 || out == nil) {
 			return nil, refusalf("ErrorStatus[%s](%d): the framework already answers %d on this route with a shape of its own, so the document cannot state members for it: use a status the handler decides, such as 409 or 422", typeLabel(te.typ), te.status, te.status)
 		}
 		if te.status == 503 && sheds(declaredAnswers(cfg.mw), method) {
 			return nil, shedError(te.typ)
 		}
-		r, err := a.typedErrorResponse(reg, method, full, te)
+		r, err := a.typedErrorResponse(reg, method, full, te, exists && te.status == 400)
 		if err != nil {
 			return nil, err
 		}

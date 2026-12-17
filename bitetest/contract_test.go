@@ -243,3 +243,41 @@ func TestAnEventReadFromAStreamIsHeldToTheDocument(t *testing.T) {
 		t.Errorf("%q", tb.msgs)
 	}
 }
+
+func TestErrorStatus400ContractAcceptsValidation400AndValidTyped400AndRejectsBrokenTyped400(t *testing.T) {
+	type oauthErr struct {
+		Error    string `validate:"oneof=authorization_pending slow_down"`
+		Interval int    `validate:"min=1"`
+	}
+	type pollIn struct {
+		Body struct {
+			DeviceCode string `validate:"min=1"`
+		}
+	}
+	app := bites.New()
+	app.Public().Post("/device/token", func(_ context.Context, in pollIn) (bites.NoContent, error) {
+		switch in.Body.DeviceCode {
+		case "pending":
+			return bites.NoContent{}, bites.BadRequest("pending").WithMembers(oauthErr{Error: "authorization_pending", Interval: 5})
+		case "broken":
+			return bites.NoContent{}, bites.BadRequest("broken").WithMembers(oauthErr{Error: "bogus", Interval: 0})
+		default:
+			return bites.NoContent{}, nil
+		}
+	}, bites.ErrorStatus[oauthErr](400))
+
+	tb := &errorTB{TB: t}
+	c := bitetest.New(t, app).For(tb)
+	c.Post("/device/token", map[string]any{}) // validation 400
+	if len(tb.msgs) != 0 {
+		t.Fatalf("validation 400 should pass contract check, got %q", tb.msgs)
+	}
+	c.Post("/device/token", map[string]any{"device_code": "pending"}) // valid typed 400
+	if len(tb.msgs) != 0 {
+		t.Fatalf("valid typed 400 should pass contract check, got %q", tb.msgs)
+	}
+	c.Post("/device/token", map[string]any{"device_code": "broken"}) // invalid typed 400
+	if len(tb.msgs) != 1 {
+		t.Fatalf("broken typed 400 should fail contract check, got %q", tb.msgs)
+	}
+}

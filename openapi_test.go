@@ -2401,3 +2401,84 @@ func TestRouterDefaultsRefusesInvalidAndPerRouteOptions(t *testing.T) {
 		})
 	}
 }
+
+type oauthTokenErr struct {
+	Error    string `validate:"oneof=authorization_pending slow_down expired_token"`
+	Interval int    `validate:"min=1"`
+}
+
+func TestErrorStatus400OnARouteWithInputAllowsBothValidation400AndTyped400(t *testing.T) {
+	type tokenReq struct {
+		Body struct {
+			GrantType  string `validate:"min=1"`
+			DeviceCode string `validate:"min=1"`
+		}
+	}
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "OAuth", Version: "1"})
+		app.Public().Post("/oauth/token", func(ctx context.Context, in tokenReq) (bites.NoContent, error) {
+			switch in.Body.DeviceCode {
+			case "pending":
+				return bites.NoContent{}, bites.BadRequest("authorization pending").WithMembers(oauthTokenErr{
+					Error:    "authorization_pending",
+					Interval: 5,
+				})
+			case "plain":
+				return bites.NoContent{}, bites.BadRequest("bad request")
+			default:
+				return bites.NoContent{}, nil
+			}
+		}, bites.ErrorStatus[oauthTokenErr](400))
+		app.Public().Get("/oauth/no-input", func(ctx context.Context, _ Empty) (bites.NoContent, error) {
+			return bites.NoContent{}, bites.BadRequest("expired").WithMembers(oauthTokenErr{
+				Error:    "expired_token",
+				Interval: 1,
+			})
+		}, bites.AcceptUnknownQueryKeys(), bites.ErrorStatus[oauthTokenErr](400))
+	})
+
+	// 1. Check generated OpenAPI schemas for both routes.
+	doc := map[string]any{}
+	if err := json.Unmarshal(srv.Get("/openapi.json").Expect(200).Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	r400 := dig(doc, "paths", "/oauth/token", "post", "responses", "400")
+	alts, ok := dig(r400, "content", "application/problem+json", "schema", "anyOf").([]any)
+	if !ok || len(alts) != 2 {
+		t.Fatalf("400 on route with input should use anyOf with 2 branches: %s", jsonOf(r400))
+	}
+	if dig(alts[0], "additionalProperties") != false || dig(alts[0], "properties", "errors") == nil {
+		t.Fatalf("first branch must be the closed validation 400 schema: %s", jsonOf(alts[0]))
+	}
+	all, ok := dig(alts[1], "allOf").([]any)
+	if !ok || len(all) != 2 || dig(all[1], "$ref") != "#/components/schemas/oauthTokenErr" {
+		t.Fatalf("second branch must be allOf [problem, oauthTokenErr]: %s", jsonOf(alts[1]))
+	}
+	noIn400 := dig(doc, "paths", "/oauth/no-input", "get", "responses", "400")
+	if dig(noIn400, "content", "application/problem+json", "schema", "allOf") == nil {
+		t.Fatalf("400 on route without input should use allOf directly: %s", jsonOf(noIn400))
+	}
+
+	// 2. End-to-end contract validation via bitetest for validation 400, typed 400, plain 400, and no-input typed 400.
+	srv.Post("/oauth/token", map[string]any{"grant_type": "urn:ietf:params:oauth:grant-type:device_code"}).
+		Expect(400).ExpectInvalid("body.device_code")
+
+	r := srv.Post("/oauth/token", map[string]any{
+		"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
+		"device_code": "pending",
+	}).Expect(400)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"authorization pending","error":"authorization_pending","interval":5,"errors":[]}`)
+
+	rPlain := srv.Post("/oauth/token", map[string]any{
+		"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
+		"device_code": "plain",
+	}).Expect(400)
+	wantProblem(t, rPlain, 400, `{"title":"Bad Request","status":400,"detail":"bad request","errors":[]}`)
+
+	rNoIn := srv.Get("/oauth/no-input").Expect(400)
+	wantProblem(t, rNoIn, 400, `{"title":"Bad Request","status":400,"detail":"expired","error":"expired_token","interval":1,"errors":[]}`)
+
+	if strings.Contains(lb.String(), "does not state") {
+		t.Fatalf("typed 400 must not warn about undeclared members:\n%s", lb.String())
+	}
+}
