@@ -747,3 +747,13 @@ func nilPointer(v any) bool {
 	r := reflect.ValueOf(v)
 	return r.Kind() == reflect.Pointer && r.IsNil()
 }
+
+// poke wakes the running Worker of the Queue, if there is one, to claim at once.
+func (c *Queue) poke() {
+	c.mu.Lock()
+	r := c.run
+	c.mu.Unlock()
+	if r != nil {
+		r.poke()
+	}
+}

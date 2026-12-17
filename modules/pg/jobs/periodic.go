@@ -289,6 +289,7 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 		c.log().Warn("pg/jobs: a periodic job was not enqueued: a job of the kind that has not finished holds its unique key, so this period is that job's", "schedule", s.name, "kind", s.k.name, "period", period, "key", key, "id", e.ID.String())
 		return false, nil
 	}
+	c.poke()
 	c.log().Debug("pg/jobs: periodic job enqueued", "schedule", s.name, "kind", s.k.name, "period", period)
 	return true, nil
 }
