@@ -1,6 +1,6 @@
 # The redesign plan: phases, gates and the decisions taken
 
-Decided on 2026-12-03, from [`redesign.md`](redesign.md) (the issues), [`target/API.md`](target/API.md) (the target changes T1 to T22) and [`report.md`](report.md) (what they buy). Every proposal in those documents is taken; this page orders the work and says what each phase must hold before the next starts. The ADRs are edited in place by the phase that changes their rule, never ahead of the code, since an ADR's Decision says the rule as it holds now.
+Decided on 2026-12-03, from [`redesign.md`](redesign.md) (the issues), `target/API.md` (the target changes T1 to T22) and [`report.md`](report.md) (what they buy). Every proposal in those documents is taken; this page orders the work and says what each phase must hold before the next starts. The ADRs are edited in place by the phase that changes their rule, never ahead of the code, since an ADR's Decision says the rule as it holds now.
 
 ## The four decisions
 

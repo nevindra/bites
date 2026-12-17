@@ -2,7 +2,7 @@
 
 **What was asked:** compare the developer experience, the syntax and how enjoyable each framework is to build with, and say which is better and where. Read and run on 2026-12-03.
 
-**Read:** Laravel for Go, the framework `github.com/laravel/go-framework` at commit `75a68687cebc4d996d1615b210d33f5819f1127a` (2026-12-03 00:32:19 -0800; the clone was shallow, so one commit was visible) and its application skeleton `github.com/laravel/go` at `37f23314e35af2cbd8ee928cb2bb922aaa2207ce` (2026-12-03 01:44:01 +0000). The framework's `docs/` (about 38,000 lines of Markdown, 70 pages) was read at that commit. bites at commit `c472e9c` plus the uncommitted working tree of the same day (the API redesign: part built, part only in [`target/API.md`](../api-redesign/target/API.md)).
+**Read:** Laravel for Go, the framework `github.com/laravel/go-framework` at commit `75a68687cebc4d996d1615b210d33f5819f1127a` (2026-12-03 00:32:19 -0800; the clone was shallow, so one commit was visible) and its application skeleton `github.com/laravel/go` at `37f23314e35af2cbd8ee928cb2bb922aaa2207ce` (2026-12-03 01:44:01 +0000). The framework's `docs/` (about 38,000 lines of Markdown, 70 pages) was read at that commit. bites at commit `c472e9c` plus the uncommitted working tree of the same day (the API redesign: part built, part only in `target/API.md`).
 
 **Run:** the Laravel probes ran against `go.laravel.com v0.1.1`, the version the skeleton's `go.mod` requires and the module proxy served, which may differ from the commit read. The bites probes ran against the working tree through a `replace` line, Go 1.27.4, Linux. Nothing here is a benchmark; a number that was not run here is written as a claim. The probe programs stayed in the session scratchpad.
 

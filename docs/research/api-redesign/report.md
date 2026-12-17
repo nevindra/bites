@@ -8,7 +8,7 @@ Six programs were specified, each a common shape of service: `hello` (two routes
 
 `current/<app>/` holds each program written against the API at `e0aa12a` by a separate agent (Claude Sonnet) that knew the API only from the guides, the reference, `go doc` and the skeleton, and was told to write the shortest idiomatic correct program. Every one builds, passes `go vet`, and passes its tests with and without `-race`; `crud`, `auth` and `jobs` were also run against Postgres 18 (`BITES_PG_URL`). Each agent kept a log of every lookup, error, refusal and unwritten rule in `current/<app>/FRICTION.md` [probe].
 
-`target/<app>/` holds the same programs rewritten by hand against the target API of [`target/API.md`](target/API.md), keeping every behaviour of the current version. They carry `//go:build ignore`: the API does not exist, so they are read, not built, and a mistake in them is possible. `measure.sh` counts, per program, the lines of code without blanks, comments and tests, the distinct imports, and the distinct exported framework names spelled.
+`target/<app>/` holds the same programs rewritten by hand against the target API of `target/API.md`, keeping every behaviour of the current version. They carry `//go:build ignore`: the API does not exist, so they are read, not built, and a mistake in them is possible. `measure.sh` counts, per program, the lines of code without blanks, comments and tests, the distinct imports, and the distinct exported framework names spelled.
 
 ## Results
 
@@ -51,7 +51,7 @@ Most changes are at Registration or start-up and cost nothing per request. Three
 ## Files
 
 - [`redesign.md`](redesign.md): the 112 issues, ranked.
-- [`target/API.md`](target/API.md): the 22 changes the target programs use, with the issues they answer and their cost.
+- `target/API.md`: the 22 changes the target programs use, with the issues they answer and their cost.
 - `current/<app>/`: the six programs on the current API, their tests and `FRICTION.md`; `current/deps/` pins every module so they build with no `go mod tidy`.
 - `target/<app>/`: the same programs on the target API.
 - `measure.sh`: the counts of the table.
