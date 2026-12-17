@@ -342,6 +342,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`StatusError.Member`](./errors.md#statuserrormember)
 - [`StatusError.WithCode`](./errors.md#statuserrorwithcode)
 - [`StatusError.WithMembers`](./errors.md#statuserrorwithmembers)
+- [`StatusError.Header`](./errors.md#statuserrorheader)
 - [`StatusError.WithHeader`](./errors.md#statuserrorwithheader)
 - [`HasStatus`](./errors.md#hasstatus)
 - [`RegistrationErrors.Unwrap`](./errors.md#registrationerrorsunwrap)

@@ -603,3 +603,38 @@ func TestStatusErrorMemberMatchesGoNameAndPromotedEmbeddedFields(t *testing.T) {
 		t.Fatalf("outer field must shadow embedded: %v %v", v, ok)
 	}
 }
+
+func TestStatusErrorHeaderReadsBackWithHeaderCaseInsensitivelyAndHandlesNilAndAbsent(t *testing.T) {
+	var nilErr *bites.StatusError
+	if v, ok := nilErr.Header("Retry-After"); ok || v != "" {
+		t.Fatalf("nil receiver: %q %v", v, ok)
+	}
+
+	plain := bites.TooManyRequests("slow down")
+	if v, ok := plain.Header("Retry-After"); ok || v != "" {
+		t.Fatalf("no headers: %q %v", v, ok)
+	}
+
+	e := plain.WithHeader("Retry-After", "30").WithHeader("X-Custom", "first").WithHeader("x-custom", "second")
+	if v, ok := e.Header("Retry-After"); !ok || v != "30" {
+		t.Fatalf("Retry-After: %q %v", v, ok)
+	}
+	if v, ok := e.Header("retry-after"); !ok || v != "30" {
+		t.Fatalf("retry-after: %q %v", v, ok)
+	}
+	if v, ok := e.Header("RETRY-AFTER"); !ok || v != "30" {
+		t.Fatalf("RETRY-AFTER: %q %v", v, ok)
+	}
+	if v, ok := e.Header("X-Custom"); !ok || v != "first" {
+		t.Fatalf("duplicate header should return first: %q %v", v, ok)
+	}
+	if v, ok := e.Header("X-Missing"); ok || v != "" {
+		t.Fatalf("missing header: %q %v", v, ok)
+	}
+	if v, ok := e.Header(""); ok || v != "" {
+		t.Fatalf("empty name: %q %v", v, ok)
+	}
+	if v, ok := plain.Header("Retry-After"); ok || v != "" {
+		t.Fatalf("original error must stay unchanged: %q %v", v, ok)
+	}
+}

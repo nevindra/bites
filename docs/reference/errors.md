@@ -150,6 +150,14 @@ func apply(ctx context.Context, in struct{}) (bites.NoContent, error) {
 }
 ```
 
+### `StatusError.Header`
+
+```go
+func (e *StatusError) Header(name string) (string, bool)
+```
+
+Header returns the first value of the header called `name` that [`WithHeader`](#statuserrorwithheader) added, matched without regard to case, and whether there is one. The zero value is `""` and `false`: a nil receiver, an empty name, an error with no headers, and a name none of its headers has all return `""` and `false`. It is how a test, an `ErrorMapper` or a middleware reads back a header such as `Retry-After` or `WWW-Authenticate` without running the error through HTTP.
+
 ### `StatusError.WithHeader`
 
 ```go

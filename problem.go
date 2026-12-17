@@ -177,6 +177,23 @@ func (e *StatusError) WithHeader(name, value string) *StatusError {
 	return &c
 }
 
+// Header returns the first value of the header called name that WithHeader added (matched without
+// regard to case), and whether there is one. The zero value is "" and false: a nil receiver, an
+// empty name, an error with no headers, or a name none of its headers has all return "", false. It
+// is how a test, an ErrorMapper or a middleware reads back a header such as Retry-After or
+// WWW-Authenticate without running the error through HTTP.
+func (e *StatusError) Header(name string) (string, bool) {
+	if e == nil || name == "" {
+		return "", false
+	}
+	for _, h := range e.headers {
+		if foldEq(h.name, name) {
+			return h.value, true
+		}
+	}
+	return "", false
+}
+
 // HasStatus is implemented by an application's own error type to say which HTTP answer it is,
 // so a handler returns it, wrapped or not, without converting it (ADR 0049):
 //
