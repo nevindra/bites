@@ -689,8 +689,9 @@ func (s *S3) Copy(ctx context.Context, from, to string) error {
 }
 
 type s3List struct {
-	IsTruncated bool `xml:"IsTruncated"`
-	Contents    []struct {
+	IsTruncated           bool   `xml:"IsTruncated"`
+	NextContinuationToken string `xml:"NextContinuationToken"`
+	Contents              []struct {
 		Key          string    `xml:"Key"`
 		Size         int64     `xml:"Size"`
 		LastModified time.Time `xml:"LastModified"`
@@ -707,39 +708,79 @@ func (s *S3) List(ctx context.Context, o ListOptions) (Page, error) {
 		return Page{}, refused("list", "", err)
 	}
 	limit := limitOf(o)
-	q := url.Values{"list-type": {"2"}, "encoding-type": {"url"}, "max-keys": {strconv.Itoa(limit)}}
-	if o.Prefix != "" {
-		q.Set("prefix", o.Prefix)
-	}
-	if o.After != "" {
-		q.Set("start-after", o.After)
-	}
-	resp, err := s.send(ctx, call{op: "list", method: "GET", query: q})
-	if err != nil {
-		return Page{}, err
-	}
-	defer resp.Body.Close()
-	var l s3List
-	if err := xml.NewDecoder(resp.Body).Decode(&l); err != nil {
-		return Page{}, newErr("list", "", fmt.Errorf("the listing is not the XML of a ListObjectsV2 answer: %w", err))
-	}
 	var page Page
-	last := ""
-	for _, c := range l.Contents {
-		k, err := url.QueryUnescape(strings.ReplaceAll(c.Key, "+", "%2B")) // encoding-type=url writes a space as "+"
+	token := ""
+	prevToken := ""
+	prevRaw := o.After
+	after := o.After
+	for {
+		q := url.Values{"list-type": {"2"}, "encoding-type": {"url"}, "max-keys": {strconv.Itoa(limit)}}
+		if o.Prefix != "" {
+			q.Set("prefix", o.Prefix)
+		}
+		if token != "" {
+			q.Set("continuation-token", token)
+		} else if after != "" {
+			q.Set("start-after", after)
+		}
+		resp, err := s.send(ctx, call{op: "list", method: "GET", query: q})
 		if err != nil {
-			continue
+			return Page{}, err
 		}
-		last = k
-		if keyProblem(k, false) != "" {
-			continue
+		var l s3List
+		err = xml.NewDecoder(resp.Body).Decode(&l)
+		resp.Body.Close()
+		if err != nil {
+			return Page{}, newErr("list", "", fmt.Errorf("the listing is not the XML of a ListObjectsV2 answer: %w", err))
 		}
-		page.Objects = append(page.Objects, Object{Key: k, Size: c.Size, ModTime: c.LastModified, ETag: strings.Trim(c.ETag, `"`)})
+		lastRaw := ""
+		hasMore := false
+		for _, c := range l.Contents {
+			k, err := url.QueryUnescape(c.Key)
+			if err != nil {
+				continue
+			}
+			lastRaw = k
+			if keyProblem(k, false) != "" {
+				continue
+			}
+			if len(page.Objects) == limit {
+				hasMore = true
+				break
+			}
+			page.Objects = append(page.Objects, Object{Key: k, Size: c.Size, ModTime: c.LastModified, ETag: strings.Trim(c.ETag, `"`)})
+		}
+		if hasMore {
+			page.Next = page.Objects[len(page.Objects)-1].Key
+			return page, nil
+		}
+		if !l.IsTruncated {
+			return page, nil
+		}
+		if len(page.Objects) == limit {
+			page.Next = page.Objects[len(page.Objects)-1].Key
+			return page, nil
+		}
+		if l.NextContinuationToken != "" {
+			if l.NextContinuationToken == prevToken {
+				if len(page.Objects) > 0 {
+					page.Next = page.Objects[len(page.Objects)-1].Key
+				}
+				return page, nil
+			}
+			prevToken = l.NextContinuationToken
+			token = l.NextContinuationToken
+		} else {
+			if lastRaw == "" || lastRaw == prevRaw {
+				if len(page.Objects) > 0 {
+					page.Next = page.Objects[len(page.Objects)-1].Key
+				}
+				return page, nil
+			}
+			prevRaw = lastRaw
+			after = lastRaw
+		}
 	}
-	if l.IsTruncated && last != "" {
-		page.Next = last
-	}
-	return page, nil
 }
 
 // PresignGet implements Presigner. The store answers with the content type stored with the object,
