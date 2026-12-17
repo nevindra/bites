@@ -249,9 +249,6 @@ func (c *compiler) multipartForm(goPath string, t reflect.Type, off uintptr) (*b
 		return nil, err
 	}
 	s.unknown = c.cfg.unknown
-	if err := c.formMaxBody(goPath, s); err != nil {
-		return nil, err
-	}
 	return &bodyPlan{kind: bodyMultipart, off: off, form: s}, nil
 }
 

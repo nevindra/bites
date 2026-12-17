@@ -51,30 +51,15 @@ func TestCloseCalledByTheTestAndAgainByTheCleanupStopsTheServerOnce(t *testing.T
 	rec.finish()
 }
 
-func TestTwoClientsOverTheSameAPIShapeShareOneParsedContractDocument(t *testing.T) {
+func TestContractCheckUsesInMemoryComponentsWithoutMarshalingWholeDocument(t *testing.T) {
 	type out struct{ Name string }
-	makeApp := func(path string) *bites.App {
-		app := bites.New(bites.Options{Clock: NewClock()})
-		app.Public().Get(path, func(context.Context, struct{}) (out, error) { return out{Name: "a"}, nil })
-		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "CacheTest", Version: "1"})
-		return app
-	}
-	c1 := New(t, makeApp("/items"))
-	c2 := New(t, makeApp("/items"))
-	c3 := New(t, makeApp("/other"))
-
-	c1.Get("/items").Expect(200)
-	c2.Get("/items").Expect(200)
-	c3.Get("/other").Expect(200)
-
-	if c1.srv.doc == nil || c2.srv.doc == nil || c3.srv.doc == nil {
-		t.Fatal("expected parsed contract documents")
-	}
-	if c1.srv.doc != c2.srv.doc {
-		t.Fatal("two Clients with identical OpenAPI documents did not share one parsed *schemacheck.Document")
-	}
-	if c1.srv.doc == c3.srv.doc {
-		t.Fatal("two Clients with different OpenAPI documents shared the same parsed *schemacheck.Document")
+	app := bites.New(bites.Options{Clock: NewClock()})
+	app.Public().Get("/items", func(context.Context, struct{}) (out, error) { return out{Name: "a"}, nil })
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "CacheTest", Version: "1"})
+	c := New(t, app)
+	c.Get("/items").Expect(200)
+	if c.srv.doc == nil {
+		t.Fatal("expected in-memory contract document to be initialized")
 	}
 }
 

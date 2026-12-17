@@ -293,7 +293,7 @@ func (r *Router) checkRoutePattern(method, pattern, where string, subtree bool) 
 // checkPattern refuses, at the call, a method or a pattern the route table would refuse whatever
 // else is registered.
 func checkPattern(method, full, where string) {
-	if err := router.New[struct{}]().Add(method, full, struct{}{}, where); err != nil {
+	if err := router.CheckPattern(method, full, where); err != nil {
 		panic(&RegistrationError{msg: err.Error()})
 	}
 }

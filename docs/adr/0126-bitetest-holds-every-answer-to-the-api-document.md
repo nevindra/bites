@@ -5,7 +5,7 @@ The document says what a route answers, and nothing checked that it did. A clien
 **Decision.**
 
 - **Every answer a `bitetest.Client` reads from a route the document describes is validated against it**, on by default. A difference fails the test, naming the request, the status, the JSON path, what was expected and what came, and what to change.
-- **The document is the app's own**, rendered lazily on the first request that needs it (`GET /openapi.json`, `OpenAPIDocument`, or the first checked answer in `bitetest`, while `App.Check` still validates document-wide naming and shedding rules), with a placeholder `Info` when the app states none. Parsed immutable `*schemacheck.Document` trees are cached in `bitetest` by SHA-256 of the document JSON bytes so parallel tests over the same application share one parsed document instead of unmarshaling per `Client`, and `bitetest`'s test cleanup drops the server's references to the `App` and parsed document once the test ends.
+- **The document is the app's own**, rendered to JSON lazily on the first request that needs bytes (`GET /openapi.json` or `OpenAPIDocument`, while `App.Check` still validates document-wide naming and shedding rules), with a placeholder `Info` when the app states none. `bitetest` checks each answer directly against the single matched route's resolved in-memory operation and shared finalized component maps without marshaling or parsing the whole OpenAPI JSON, and `bitetest`'s test cleanup drops the server's references to the `App` and contract document once the test ends.
 - **Held:** the status, the required headers and each listed header's schema, the media type, a JSON body against its schema, and the `data` of each event of an `Events[T]`. A status of 400 or more that is not listed is held to the `default` response, which is every other problem+json answer.
 - **Lenient where the document cannot say.** An unlisted 2xx passes when the listed success body is not JSON, since a `Stream`, `Bytes` or `File` states its status at run time. A `+json` media type is held to the `application/json` entry. A 304 to a conditional request passes.
 - **`c.WithoutContractCheck()`** is the opt-out, for a test that provokes an undescribed answer on purpose. There is no option of `New` and no environment variable: the opt-out is at the request that needs it, where a reader sees it.
@@ -18,7 +18,7 @@ The document says what a route answers, and nothing checked that it did. A clien
 - The document said the data of an `Events[string]` is JSON; it is the text as written ([ADR 0030](0030-streaming-is-a-return-type.md)).
 - The generated application with `-auth`, `examples/users` and `examples/shop` returned statuses their routes did not state.
 
-**What it costs** ([ADR 0003](0003-the-trade-budget.md)): none of the four axes. A test run pays for rendering the document when first needed, parsing each distinct document once per test binary (cached by content hash), and decoding each answer.
+**What it costs** ([ADR 0003](0003-the-trade-budget.md)): none of the four axes. A test run pays only for resolving the routes it hits against the finalized component schemas in memory and for decoding each answer, never marshaling or parsing the full OpenAPI document.
 
 **Refusals**: none. A failed check is a test failure that says what to change.
 

@@ -51,6 +51,11 @@ var Document func(app any) ([]byte, error)
 // method and path, and whether a route does. path is a request target's path, without its query.
 var Operation func(app any, method, path string) (template string, ok bool)
 
+// ContractOp returns the in-memory components root and the resolved OpenAPI operation for the
+// route of app answering method and path, without marshaling or parsing the whole document.
+// ok is false when no documented route answers method and path.
+var ContractOp func(app any, method, path string) (root map[string]any, op map[string]any, ok bool, err error)
+
 // DecodeContent decodes a response body compressed with coding (such as "br" or "zstd") using
 // app's configured decoders or encoders that also implement Decode. ok is false when app knows no
 // decoder for coding.

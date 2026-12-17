@@ -515,6 +515,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 			return fail(err)
 		}
 		if op != nil {
+			rt.doc = op
 			a.docs = append(a.docs, op)
 			stated = statedStatuses(op)
 		}
@@ -736,22 +737,40 @@ func frameworkFile(file string) bool {
 	return dir == pkgDir || slices.Contains(firstPartyDirs, dir)
 }
 
+var pcWhereCache sync.Map // uintptr -> string ("" means framework file)
+
+func whereForPC(pc uintptr) string {
+	if v, ok := pcWhereCache.Load(pc); ok {
+		return v.(string)
+	}
+	frames := runtime.CallersFrames([]uintptr{pc})
+	var res string
+	for {
+		f, more := frames.Next()
+		if f.File != "" && !frameworkFile(f.File) {
+			res = fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
+			break
+		}
+		if !more {
+			break
+		}
+	}
+	pcWhereCache.Store(pc, res)
+	return res
+}
+
 // callerWhere is "file.go:line" of the first frame outside this package's own non-test files
 // and those of the first-party middleware packages: the application's call to Get, Group or
 // idempotency.New, however many generic wrappers sit between.
 func callerWhere() string {
 	var pcs [16]uintptr
 	n := runtime.Callers(2, pcs[:])
-	frames := runtime.CallersFrames(pcs[:n])
-	for {
-		f, more := frames.Next()
-		if f.File != "" && !frameworkFile(f.File) {
-			return fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
-		}
-		if !more {
-			return "unknown"
+	for _, pc := range pcs[:n] {
+		if w := whereForPC(pc); w != "" {
+			return w
 		}
 	}
+	return "unknown"
 }
 
 // noescape hides p from escape analysis. The framework fills an Input that lives on the stack of

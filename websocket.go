@@ -908,6 +908,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 		if err := a.describeMessages(op, reflect.TypeFor[Out](), reflect.TypeFor[Msg](), cfg.unknown); err != nil {
 			return fail(err)
 		}
+		rt.doc = op
 		a.docs = append(a.docs, op)
 	}
 	a.methods["GET"] = true

@@ -96,6 +96,9 @@ type Options struct {
 	// Files, when set, reports the types that are a file of a multipart form (ADR 0044): each is
 	// described as {"type": "string", "format": "binary"}.
 	Files func(reflect.Type) bool
+	// CacheDescriptions says Descriptions and DeprecatedFields are pure functions of reflect.Type
+	// (no per-Registry mutable state), so named component schemas may be shared across Registries.
+	CacheDescriptions bool
 }
 
 // DescriptionError is a field description that names a field its struct does not have on the
@@ -229,10 +232,12 @@ type entry struct {
 // Registry collects the components of the schemas built through it. It is not safe for
 // concurrent use: Registration is single-threaded.
 type Registry struct {
-	opt     Options
-	entries map[key]*entry
-	named   map[key]*entry // components, a subset of entries
-	final   *finalized
+	opt       Options
+	entries   map[key]*entry
+	named     map[key]*entry // components, a subset of entries
+	final     *finalized
+	cacheBase compBaseKey
+	cacheable bool
 }
 
 // New returns an empty Registry.
@@ -240,7 +245,8 @@ func New(o Options) *Registry {
 	if o.Names == nil {
 		o.Names = wire.SnakeCase
 	}
-	return &Registry{opt: o, entries: map[key]*entry{}, named: map[key]*entry{}}
+	base, ok := makeCompBaseKey(o)
+	return &Registry{opt: o, entries: map[key]*entry{}, named: map[key]*entry{}, cacheBase: base, cacheable: ok}
 }
 
 func (r *Registry) codecOptions(m Mode, form bool) jsoncodec.Options {
@@ -264,6 +270,12 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, 
 	if r.opt.Body != nil {
 		if bt, ok := r.opt.Body(t); ok {
 			t = bt
+		}
+	}
+	if !form && docs.empty() && (t.Name() != "" || owner != nil) {
+		k := key{t: t, owner: owner, suf: suf, m: m}
+		if _, ok := r.named[k]; ok {
+			return Schema{"$ref": refTo{k}}, nil
 		}
 	}
 	o := r.codecOptions(m, form)
@@ -293,7 +305,16 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, 
 			return nil, err
 		}
 	}
+	if len(g.built) > 0 && r.cacheable && !form && g.docs == nil {
+		g.publishBuilt()
+	}
 	return sch, nil
+}
+
+type builtComp struct {
+	k        key
+	entry    *entry
+	variants []*entry
 }
 
 type gen struct {
@@ -303,6 +324,7 @@ type gen struct {
 	section reflect.Type // the anonymous section struct that is a component here, or nil
 	owner   reflect.Type // the named Input owning section, or nil
 	suf     string       // "Body" or "Form" when owner != nil
+	built   []builtComp  // newly built cacheable components, published once the top-level schema succeeds
 
 	// docs are the descriptions of the fields of the unnamed structs of a Body or Form (SectionDocs);
 	// path is the dotted name of the struct being described from the section's, and docSeen the dotted
@@ -424,6 +446,10 @@ func (g *gen) component(k key, t reflect.Type, sh jsoncodec.Shape) (Schema, erro
 	if _, ok := g.r.named[k]; ok {
 		return g.ref(k), nil
 	}
+	canCache := g.r.cacheable && !g.o.Form && g.docs == nil && k.d == "" && k.v == ""
+	if canCache && g.attachCached(k) {
+		return g.ref(k), nil
+	}
 	e := &entry{k: k}
 	g.r.entries[k], g.r.named[k] = e, e // before the fields, so a recursive type finds itself
 	s, err := g.build(t, sh)
@@ -433,7 +459,66 @@ func (g *gen) component(k key, t reflect.Type, sh jsoncodec.Shape) (Schema, erro
 		return nil, err
 	}
 	e.schema, e.done = s, true
+	if canCache {
+		var variants []*entry
+		if sh.Kind == jsoncodec.KindUnion {
+			for _, f := range sh.Fields {
+				vk := key{t: t, m: g.m, v: f.Name, f: g.o.Form}
+				if ve, ok := g.r.named[vk]; ok {
+					variants = append(variants, ve)
+				}
+			}
+		}
+		g.built = append(g.built, builtComp{k: k, entry: e, variants: variants})
+	}
 	return g.ref(k), nil
+}
+
+// attachCached installs k and its transitive cached dependencies into g.r when present in globalCompCache.
+func (g *gen) attachCached(k key) bool {
+	v, ok := globalCompCache.Load(compCacheKey{base: g.r.cacheBase, k: k})
+	if !ok {
+		return false
+	}
+	cc := v.(*cachedComp)
+	g.r.entries[k], g.r.named[k] = cc.entry, cc.entry
+	for _, ve := range cc.variants {
+		if _, has := g.r.named[ve.k]; !has {
+			g.r.entries[ve.k], g.r.named[ve.k] = ve, ve
+		}
+	}
+	for _, dk := range cc.deps {
+		if _, has := g.r.named[dk]; !has {
+			g.attachCached(dk)
+		}
+	}
+	return true
+}
+
+func (g *gen) publishBuilt() {
+	for _, bc := range g.built {
+		ck := compCacheKey{base: g.r.cacheBase, k: bc.k}
+		if _, ok := globalCompCache.Load(ck); ok {
+			continue
+		}
+		seen := map[key]bool{}
+		var deps []key
+		if len(bc.variants) > 0 {
+			for _, ve := range bc.variants {
+				seen[ve.k] = true
+			}
+			for _, ve := range bc.variants {
+				collectDirectRefs(ve.schema, bc.k, seen, &deps)
+			}
+		} else {
+			collectDirectRefs(bc.entry.schema, bc.k, seen, &deps)
+		}
+		globalCompCache.LoadOrStore(ck, &cachedComp{
+			entry:    bc.entry,
+			variants: bc.variants,
+			deps:     deps,
+		})
+	}
 }
 
 // build describes t by its kind. What a field states about its value (its rules and its

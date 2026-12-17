@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/coreapi"
@@ -211,22 +212,59 @@ var bodyless = map[string]bool{"GET": true, "HEAD": true, "DELETE": true}
 // source are gathered into one textSection whose offsets count from the Input, so the plan the
 // decoder reads has the shape the sections of earlier versions gave it, and nothing is read by
 // reflection per request (decisions D2).
-func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
-	if t.Kind() == reflect.Pointer {
-		return nil, refusalf("the handler takes %s, a pointer; an Input is taken by value, because a pointer cannot say whether nil meant absent or null (use Opt[T] or Null[T] for a field)", t)
+type parsedInputKey struct {
+	t        reflect.Type
+	policy   uint8
+	typesKey string
+	unknown  bool
+	maxDepth int
+}
+
+// parsedInput is the pure type-level reflection of an Input struct, shared across routes and Apps.
+// Route-specific fields (pathMap, query strict/elsewhere, providers, method bodyless and MaxBody
+// checks) are applied onto a shallow copy per route.
+type parsedInput struct {
+	path, query, header, cookie *textSection
+	body                        *bodyPlan
+	bodyAt                      string
+	untagged                    []providedField
+	ifMatch                     []ifMatchField
+	reqOffs                     []uintptr
+	validates                   bool
+	spots                       []fieldSpot
+}
+
+var parsedInputCache sync.Map // parsedInputKey -> *parsedInput
+
+// parseInput runs the pure type-level reflection of Input struct t (cached across Apps).
+func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
+	pid, cacheable := c.a.codecCachePolicy()
+	var ck parsedInputKey
+	if cacheable {
+		ck = parsedInputKey{
+			t:        t,
+			policy:   pid,
+			typesKey: c.a.typesFingerprint(),
+			unknown:  c.cfg.unknown,
+			maxDepth: c.a.limits.MaxDepth,
+		}
+		if v, ok := parsedInputCache.Load(ck); ok {
+			return v.(*parsedInput), nil
+		}
 	}
-	if t.Kind() != reflect.Struct {
-		return nil, refusalf("the handler's input must be a struct whose fields say where each value comes from (a path, query, header or cookie tag, a field named Body or Form, or a provided type), not %s", t)
-	}
-	c.inName = typeLabel(t)
-	if t == requestType {
-		return nil, refusalf("the handler takes bites.Request as its Input, which is a field of an Input, not the Input: take struct{ Request bites.Request }, or a named struct with that field")
-	}
-	p := &inputPlan{}
-	var provided []providedField
-	var bodyAt string // the Body or Form field that read the body, for the refusal of a second one
+	pi := &parsedInput{}
 	sec := func(kind secKind) *textSection {
-		at := map[secKind]**textSection{secPath: &p.path, secQuery: &p.query, secHeader: &p.header, secCookie: &p.cookie}[kind]
+		var at **textSection
+		switch kind {
+		case secPath:
+			at = &pi.path
+		case secQuery:
+			at = &pi.query
+		case secHeader:
+			at = &pi.header
+		case secCookie:
+			at = &pi.cookie
+		}
 		if *at == nil {
 			*at = &textSection{kind: kind, byName: map[string]int{}, typ: t, goPath: c.inName}
 		}
@@ -257,7 +295,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 				if err := refuseRequestField(where, f); err != nil {
 					return err
 				}
-				p.reqOffs = append(p.reqOffs, off)
+				pi.reqOffs = append(pi.reqOffs, off)
 				continue
 			}
 			src, err := inputTag(where, f)
@@ -275,7 +313,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 					return err
 				}
 				if src.kind == secHeader && tf.ifMatch {
-					p.ifMatch = append(p.ifMatch, ifMatchField{off: tf.off, goPath: tf.goPath})
+					pi.ifMatch = append(pi.ifMatch, ifMatchField{off: tf.off, goPath: tf.goPath})
 				}
 			case f.Name == "Body" || f.Name == "Form":
 				if hasValidate(f.Type) {
@@ -284,10 +322,10 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 				if at, vt := nestedValidate(f.Type, where, map[reflect.Type]bool{}); vt != nil {
 					return refusalf("%s: %s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", at, typeLabel(vt), c.inName)
 				}
-				if bodyAt != "" {
-					return refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, bodyAt, where)
+				if pi.bodyAt != "" {
+					return refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, pi.bodyAt, where)
 				}
-				bodyAt = where
+				pi.bodyAt = where
 				if holdsRequest(f.Type, map[reflect.Type]bool{}) {
 					return refusalf("%s holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside %s", where, f.Name)
 				}
@@ -319,23 +357,9 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 					return err
 				}
 				b.rules = bodyRules
-				if b.kind == bodyReader && !c.cfg.maxBodySet {
-					return refusalf("%s is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)", where)
-				}
-				if b.kind == bodyUpload && !c.cfg.maxBodySet {
-					return refusalf("%s is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)", where)
-				}
-				if c.cfg.decodersSet && (b.kind == bodyReader || b.kind == bodyUpload || b.kind == bodyMultipart) {
-					return refusalf("%s is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide Options.Decompression leaves such a route alone)", where)
-				}
-				p.body = b
-			case (f.Type == uploadType || f.Type == bodyReaderType) && c.providerOf(f.Type) == nil:
-				return refusalf("%s has type %s, which reads the request body, but only the field named Body is the body: rename it Body", where, typeLabel(f.Type))
+				pi.body = b
 			default:
-				if c.providerOf(f.Type) == nil && !c.optOfProvided(f.Type) {
-					return refusalf("%s has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type %s with app.Provide", where, typeLabel(f.Type))
-				}
-				provided = append(provided, providedField{goPath: where, t: f.Type, off: off})
+				pi.untagged = append(pi.untagged, providedField{goPath: where, t: f.Type, off: off})
 			}
 		}
 		return nil
@@ -343,21 +367,103 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	if err := walk(t, 0, c.inName); err != nil {
 		return nil, err
 	}
-	for _, s := range []*textSection{p.path, p.query, p.header, p.cookie} {
+	for _, s := range []*textSection{pi.path, pi.query, pi.header, pi.cookie} {
 		if s != nil && len(s.fields) > maxSectionFields {
 			return nil, refusalf("%s has more than %d %s fields", c.inName, maxSectionFields, secNames[s.kind])
 		}
+	}
+	if err := refuseNearRuleNames(t, c.inName); err != nil {
+		return nil, err
+	}
+	v, err := validateOf(t)
+	if err != nil {
+		return nil, err
+	}
+	pi.validates = v
+	if v {
+		tmp := &inputPlan{
+			path: pi.path, query: pi.query, header: pi.header, cookie: pi.cookie,
+			body: pi.body, inT: t,
+		}
+		pi.spots = c.spotsOf(tmp)
+	}
+	if cacheable {
+		actual, _ := parsedInputCache.LoadOrStore(ck, pi)
+		return actual.(*parsedInput), nil
+	}
+	return pi, nil
+}
+
+func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
+	if t.Kind() == reflect.Pointer {
+		return nil, refusalf("the handler takes %s, a pointer; an Input is taken by value, because a pointer cannot say whether nil meant absent or null (use Opt[T] or Null[T] for a field)", t)
+	}
+	if t.Kind() != reflect.Struct {
+		return nil, refusalf("the handler's input must be a struct whose fields say where each value comes from (a path, query, header or cookie tag, a field named Body or Form, or a provided type), not %s", t)
+	}
+	c.inName = typeLabel(t)
+	if t == requestType {
+		return nil, refusalf("the handler takes bites.Request as its Input, which is a field of an Input, not the Input: take struct{ Request bites.Request }, or a named struct with that field")
+	}
+	pi, err := c.parseInput(t)
+	if err != nil {
+		return nil, err
+	}
+	if pi.body != nil {
+		if bodyless[c.method] {
+			return nil, refusalf("%s is the request body, but a %s route has no request body", pi.bodyAt, c.method)
+		}
+		if pi.body.kind == bodyReader && !c.cfg.maxBodySet {
+			return nil, refusalf("%s is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)", pi.bodyAt)
+		}
+		if pi.body.kind == bodyUpload && !c.cfg.maxBodySet {
+			return nil, refusalf("%s is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)", pi.bodyAt)
+		}
+		if c.cfg.decodersSet && (pi.body.kind == bodyReader || pi.body.kind == bodyUpload || pi.body.kind == bodyMultipart) {
+			return nil, refusalf("%s is read as a stream, which the framework does not decode, but the route is given Decompress: a compressed multipart Form, Upload or BodyReader body is not supported, so drop Decompress from this route (an app-wide Options.Decompression leaves such a route alone)", pi.bodyAt)
+		}
+		if pi.body.kind == bodyMultipart {
+			if err := c.formMaxBody(pi.bodyAt, pi.body.form); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, f := range pi.untagged {
+		if (f.t == uploadType || f.t == bodyReaderType) && c.providerOf(f.t) == nil {
+			return nil, refusalf("%s has type %s, which reads the request body, but only the field named Body is the body: rename it Body", f.goPath, typeLabel(f.t))
+		}
+		if c.providerOf(f.t) == nil && !c.optOfProvided(f.t) {
+			return nil, refusalf("%s has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type %s with app.Provide", f.goPath, typeLabel(f.t))
+		}
+	}
+	p := &inputPlan{
+		header:    pi.header,
+		cookie:    pi.cookie,
+		body:      pi.body,
+		ifMatch:   pi.ifMatch,
+		reqOffs:   pi.reqOffs,
+		validates: pi.validates,
+		spots:     pi.spots,
+		inT:       t,
+	}
+	if pi.path != nil {
+		cp := *pi.path
+		p.path = &cp
+	}
+	if pi.query != nil {
+		cp := *pi.query
+		p.query = &cp
 	}
 	if c.cfg.unknownQuery == queryReject || (c.cfg.unknownQuery == queryInherit && !c.a.acceptUnknownQuery) {
 		if p.query == nil {
 			// A route without a query field takes no query: an empty section makes the same check,
 			// so a misspelled key is no more welcome here than where it has neighbours.
-			p.query = &textSection{kind: secQuery, byName: map[string]int{}, typ: t, goPath: c.inName}
+			p.query = &textSection{kind: secQuery, typ: t, goPath: c.inName}
 		}
 		p.query.strict = true
 	}
 	if p.body != nil && (p.body.kind == bodyMultipart || p.body.kind == bodyForm) {
-		for _, f := range provided {
+		for _, f := range pi.untagged {
 			if containsUpload(f.t, map[reflect.Type]bool{}) {
 				return nil, refusalf("%s holds a Form and an Upload; a request body is read one way", typeLabel(t))
 			}
@@ -366,7 +472,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	if err := c.matchPattern(p); err != nil {
 		return nil, err
 	}
-	steps, err := c.planProviders(provided)
+	steps, err := c.planProviders(pi.untagged)
 	if err != nil {
 		return nil, err
 	}
@@ -388,19 +494,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 			p.query.elsewhere = append(slices.Clone(c.provQueryKeys), coreapi.SignExpiresParam, coreapi.SignSignatureParam)
 		}
 	}
-	if err := refuseNearRuleNames(t, c.inName); err != nil {
-		return nil, err
-	}
-	v, err := validateOf(t)
-	if err != nil {
-		return nil, err
-	}
-	p.validates = v
-	p.inT = t
 	p.needsSlab = p.needsText()
-	if v {
-		p.spots = c.spotsOf(p)
-	}
 	return p, nil
 }
 

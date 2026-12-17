@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/nevindra/bites/internal/coreapi"
 
@@ -462,6 +463,10 @@ type routeDoc struct {
 	// shedConflict is the type ErrorStatus gave this route's 503, nil when none: a
 	// limit.Concurrency given to App.Use, which may come after the route, would replace it.
 	shedConflict reflect.Type
+
+	resolveOnce sync.Once
+	resolved    map[string]any // op with middleware answers and $refs resolved, built lazily for bitetest
+	resolveErr  error
 }
 
 // sheds reports whether one of answers is a concurrency limit's 503 on an operation of method.
@@ -836,6 +841,7 @@ func (a *App) registry() *openapi.Registry {
 			DeprecatedFields: func(t reflect.Type) []string {
 				return slices.Sorted(maps.Keys(structFieldMap(t, fieldDeprecated)))
 			},
+			CacheDescriptions: true,
 			Namer: func(pkgPath, name string) string {
 				if a.docInfo == nil || a.docInfo.SchemaName == nil {
 					return ""
@@ -1016,6 +1022,52 @@ func docPath(p string) (template, shape string) {
 
 var docMethods = map[string]bool{"GET": true, "PUT": true, "POST": true, "DELETE": true, "OPTIONS": true, "HEAD": true, "PATCH": true, "TRACE": true}
 
+type docShape struct {
+	template string
+	where    string
+}
+
+type docRouteKey struct {
+	method   string
+	template string
+}
+
+var (
+	refRespError        = map[string]any{"$ref": "#/components/responses/Error"}
+	refRespInvalidInput = map[string]any{"$ref": "#/components/responses/InvalidInput"}
+	refRespUnauthorized = map[string]any{"$ref": "#/components/responses/Unauthorized"}
+	refRespTooMany      = map[string]any{"$ref": "#/components/responses/TooManyRequests"}
+
+	schemaString  = map[string]any{"type": "string"}
+	schemaBool    = map[string]any{"type": "boolean"}
+	schemaInt32   = map[string]any{"type": "integer", "format": "int32"}
+	schemaInt64   = map[string]any{"type": "integer", "format": "int64"}
+	schemaFloat32 = map[string]any{"type": "number", "format": "float"}
+	schemaFloat64 = map[string]any{"type": "number", "format": "double"}
+)
+
+// builtinTextSchema returns a shared read-only schema for unruled Go builtin scalar types.
+func builtinTextSchema(t reflect.Type) map[string]any {
+	if t.PkgPath() != "" {
+		return nil
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return schemaString
+	case reflect.Bool:
+		return schemaBool
+	case reflect.Int32:
+		return schemaInt32
+	case reflect.Int, reflect.Int64:
+		return schemaInt64
+	case reflect.Float32:
+		return schemaFloat32
+	case reflect.Float64:
+		return schemaFloat64
+	}
+	return nil
+}
+
 // checkShape refuses a route the document cannot hold: one path template that differs from an
 // earlier one only in its wildcard names, or one operation twice.
 func (a *App) checkShape(method, full, where string) error {
@@ -1023,22 +1075,22 @@ func (a *App) checkShape(method, full, where string) error {
 		return nil
 	}
 	template, shape := docPath(full)
-	if a.docShapes == nil {
-		a.docShapes = map[string]string{}
+	if a.docTemplates == nil {
+		a.docTemplates = map[string]docShape{}
+		a.docRoutes = map[docRouteKey]string{}
 	}
-	if prev, ok := a.docShapes[shape]; ok {
-		pt, pw, _ := strings.Cut(prev, "\x00")
-		if pt != template {
-			return refusalf("the API document would hold %s and %s as two paths, but OpenAPI treats paths that differ only in the names of their wildcards as one: use the same wildcard names in both (the other is registered at %s)", template, pt, pw)
+	if prev, ok := a.docTemplates[shape]; ok {
+		if prev.template != template {
+			return refusalf("the API document would hold %s and %s as two paths, but OpenAPI treats paths that differ only in the names of their wildcards as one: use the same wildcard names in both (the other is registered at %s)", template, prev.template, prev.where)
 		}
 	} else {
-		a.docShapes[shape] = template + "\x00" + where
+		a.docTemplates[shape] = docShape{template: template, where: where}
 	}
-	key := method + " " + template
-	if prev, ok := a.docShapes[key]; ok {
-		return refusalf("the API document would hold %s twice: the route registered at %s already describes it", key, prev)
+	rk := docRouteKey{method: method, template: template}
+	if prev, ok := a.docRoutes[rk]; ok {
+		return refusalf("the API document would hold %s %s twice: the route registered at %s already describes it", method, template, prev)
 	}
-	a.docShapes[key] = where
+	a.docRoutes[rk] = where
 	return nil
 }
 
@@ -1101,10 +1153,12 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 	}
 	// A wildcard of the route's group prefix that neither the Input nor a Provider reads is still a
 	// parameter of the operation (ADR 0023): the path says it, so the document does.
-	for _, name := range patternParams(full) {
-		p := map[string]any{"name": name, "in": "path", "required": true, "schema": map[string]any{"type": "string"}}
-		if sameParameter(params, p) == nil {
-			params = append(params, p)
+	if in.path == nil || slices.Contains(in.path.pathMap, -1) {
+		for _, name := range patternParams(full) {
+			p := map[string]any{"name": name, "in": "path", "required": true, "schema": schemaString}
+			if sameParameter(params, p) == nil {
+				params = append(params, p)
+			}
 		}
 	}
 	if cfg.signer != nil {
@@ -1179,25 +1233,25 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 	statedValidators(responses, method, in, out)
 	hasInput := in.path != nil || in.query != nil || in.header != nil || in.cookie != nil || in.body != nil || in.validates || len(provSecs) > 0
 	if hasInput {
-		responses["400"] = map[string]any{"$ref": "#/components/responses/InvalidInput"}
+		responses["400"] = refRespInvalidInput
 	}
 	if in.body != nil {
-		responses["413"] = map[string]any{"$ref": "#/components/responses/Error"}
+		responses["413"] = refRespError
 		if in.body.kind != bodyReader && in.body.kind != bodyBytes {
-			responses["415"] = map[string]any{"$ref": "#/components/responses/Error"}
+			responses["415"] = refRespError
 		}
 	}
 	// The credentials the route's Providers read (ADR 0069).
 	if sec := a.security(provs); sec != nil {
 		op["security"] = sec
-		responses["401"] = map[string]any{"$ref": "#/components/responses/Unauthorized"}
+		responses["401"] = refRespUnauthorized
 		if _, ok := responses["400"]; !ok {
-			responses["400"] = map[string]any{"$ref": "#/components/responses/Error"}
+			responses["400"] = refRespError
 		}
 	}
 	if cfg.signer != nil {
-		responses["401"] = map[string]any{"$ref": "#/components/responses/Unauthorized"}
-		responses["403"] = map[string]any{"$ref": "#/components/responses/Error"}
+		responses["401"] = refRespUnauthorized
+		responses["403"] = refRespError
 	}
 	if err := a.statedAnswers(reg, responses, cfg); err != nil {
 		return nil, err
@@ -1225,21 +1279,21 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 	// since the policy's error is the application's own and ErrorStatus may state its members.
 	if len(cfg.policies) > 0 {
 		if _, ok := responses["403"]; !ok {
-			responses["403"] = map[string]any{"$ref": "#/components/responses/Error"}
+			responses["403"] = refRespError
 		}
 	}
 	// The error statuses the route says its handler returns (ErrorStatuses). A 429 is the
 	// rate limit's answer, with its headers, since limit.Rate.Allow in a Provider sends it.
 	for _, st := range cfg.errorStatuses {
 		if _, ok := responses[strconv.Itoa(st)]; !ok {
-			ref := "#/components/responses/Error"
 			if st == 429 {
-				ref = "#/components/responses/TooManyRequests"
+				responses[strconv.Itoa(st)] = refRespTooMany
+			} else {
+				responses[strconv.Itoa(st)] = refRespError
 			}
-			responses[strconv.Itoa(st)] = map[string]any{"$ref": ref}
 		}
 	}
-	responses["default"] = map[string]any{"$ref": "#/components/responses/Error"}
+	responses["default"] = refRespError
 	op["responses"] = responses
 	rd := &routeDoc{method: method, path: template, op: op, tags: cfg.tags}
 	for _, te := range cfg.typedErrors {
@@ -1313,6 +1367,16 @@ func (a *App) parameters(reg *openapi.Registry, s *textSection, in string) ([]an
 				return nil, err
 			}
 			schema = ls
+		} else if !f.rules.Checks() && !f.rules.HasExample && !f.hasDef {
+			if bs := builtinTextSchema(f.typ); bs != nil {
+				schema = bs
+			} else {
+				ts, err := a.textSchema(reg, f.typ)
+				if err != nil {
+					return nil, err
+				}
+				schema = ts
+			}
 		} else {
 			ts, err := a.textSchema(reg, f.typ)
 			if err != nil {
@@ -1682,6 +1746,23 @@ func (a *App) responses(reg *openapi.Registry, t reflect.Type, p *outPlan) (map[
 		}
 		answers = as
 	}
+	if len(answers) == 1 && len(answers[0].headers) == 0 {
+		an := answers[0]
+		r := map[string]any{"description": engine.StatusText(an.status)}
+		if an.media != "" {
+			var mt map[string]any
+			if an.schema == nil {
+				mt = map[string]any{}
+			} else {
+				mt = map[string]any{"schema": an.schema}
+			}
+			if an.item != nil {
+				mt["x-itemSchema"] = an.item
+			}
+			r["content"] = map[string]any{an.media: mt}
+		}
+		return map[string]any{strconv.Itoa(an.status): r}, nil
+	}
 	type bucket struct {
 		media   []string
 		schemas map[string][]any
@@ -1969,6 +2050,52 @@ func (a *App) operation(method, path string) (string, bool) {
 	return template, true
 }
 
+// contractOp returns the in-memory components root and resolved OpenAPI operation for the single
+// route matching method and path, avoiding whole-document JSON marshaling and parsing in bitetest.
+func (a *App) contractOp(method, path string) (map[string]any, map[string]any, bool, error) {
+	var ps router.Params
+	rt, res, _ := a.router.Lookup([]byte(method), []byte(path), &ps)
+	if res != router.Found || rt.doc == nil {
+		return nil, nil, false, nil
+	}
+	a.contractOnce.Do(func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		reg := a.registry()
+		schemas, err := reg.SharedComponents()
+		if err != nil {
+			a.contractErr = err
+			return
+		}
+		comps := map[string]any{"responses": sharedErrorResponses}
+		if len(schemas) > 0 {
+			comps["schemas"] = schemas
+		}
+		a.contractRoot = map[string]any{"components": comps}
+		a.contractApp = declaredAnswers(a.mw)
+	})
+	if a.contractErr != nil {
+		return nil, nil, true, a.contractErr
+	}
+	d := rt.doc
+	d.resolveOnce.Do(func() {
+		if d.shedConflict != nil && sheds(a.contractApp, d.method) {
+			d.resolveErr = fmt.Errorf("%s %s: %w", d.method, d.path, shedError(d.shedConflict))
+			return
+		}
+		op := maps.Clone(d.op)
+		rs := maps.Clone(d.op["responses"].(map[string]any))
+		op["responses"] = rs
+		addAnswers(rs, d.method, d.answers)
+		addAnswers(rs, d.method, a.contractApp)
+		d.resolved, d.resolveErr = a.registry().Resolve(op)
+	})
+	if d.resolveErr != nil {
+		return nil, nil, true, d.resolveErr
+	}
+	return a.contractRoot, d.resolved, true, nil
+}
+
 func (a *App) marshalDocument() ([]byte, error) {
 	reg := a.registry()
 	about := a.docInfo
@@ -2126,6 +2253,10 @@ func problemProps() map[string]any {
 func problemSchema() map[string]any {
 	return map[string]any{"type": "object", "required": []any{"title", "status"}, "properties": problemProps()}
 }
+
+// sharedErrorResponses is the immutable full set of error responses reused by per-route bitetest
+// contract checks without reallocating the schema maps per App.
+var sharedErrorResponses = errorResponses()
 
 // errorResponses are the problem+json answers of ADR 0012, shared by every operation. They are
 // components of their own kind, so a type of the application named Error or InvalidInput cannot

@@ -26,6 +26,16 @@ func (r *Registry) Check() error {
 	return err
 }
 
+// SharedComponents returns the finalized component schemas map directly without copying.
+// Callers must treat the returned map as read-only.
+func (r *Registry) SharedComponents() (map[string]Schema, error) {
+	f, err := r.finalize()
+	if err != nil {
+		return nil, err
+	}
+	return f.comps, nil
+}
+
 // Components returns every component schema by name, with references resolved.
 //
 // Names are decided here, from the set of types and not from the order they were added in:

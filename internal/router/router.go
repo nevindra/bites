@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // MaxParams is the most wildcards one pattern may have.
@@ -135,6 +136,37 @@ func New[H any]() *Router[H] {
 	}
 }
 
+type parsedPattern struct {
+	segs  []seg
+	names []string
+}
+
+var patternCache sync.Map // string -> parsedPattern (only valid patterns)
+
+func cachedParsePattern(pattern string) ([]seg, []string, error) {
+	if v, ok := patternCache.Load(pattern); ok {
+		p := v.(parsedPattern)
+		return p.segs, p.names, nil
+	}
+	segs, names, err := parsePattern(pattern)
+	if err != nil {
+		return nil, nil, err
+	}
+	patternCache.Store(pattern, parsedPattern{segs: segs, names: names})
+	return segs, names, nil
+}
+
+// CheckPattern validates method and pattern as Add does, without allocating a route table.
+func CheckPattern(method, pattern, where string) error {
+	if !validMethod(method) {
+		return fmt.Errorf("invalid method %q registered at %s: a method is a token", method, where)
+	}
+	if _, _, err := cachedParsePattern(pattern); err != nil {
+		return fmt.Errorf("invalid pattern %q registered at %s: %v", pattern, where, err)
+	}
+	return nil
+}
+
 // Add registers pattern for method. method is a token like "GET"; "" means a
 // method-less mount (only for the slow path, ADR 0018/0019). where is the
 // caller's file:line, used in messages. An error is a Registration mistake;
@@ -146,26 +178,14 @@ func (r *Router[H]) Add(method, pattern string, h H, where string) error {
 	if !validMethod(method) {
 		return fmt.Errorf("invalid method %q registered at %s: a method is a token", method, where)
 	}
-	segs, names, err := parsePattern(pattern)
+	segs, names, err := cachedParsePattern(pattern)
 	if err != nil {
 		return fmt.Errorf("invalid pattern %q registered at %s: %v", pattern, where, err)
 	}
-	e := &entry[H]{method: method, pattern: pattern, where: where, segs: segs, names: names, h: h}
-	for _, o := range r.all {
-		mr := compareMethods(method, o.method)
-		if mr == relDisjoint {
-			continue
-		}
-		pr, ex := comparePaths(segs, o.segs)
-		switch combine(mr, pr) {
-		case relEqual:
-			return fmt.Errorf("pattern %q (registered at %s) conflicts with pattern %q (registered at %s): they match the same requests",
-				display(method, pattern), where, display(o.method, o.pattern), o.where)
-		case relOverlap:
-			return fmt.Errorf("pattern %q (registered at %s) conflicts with pattern %q (registered at %s): both match %q, and neither is more specific",
-				display(method, pattern), where, display(o.method, o.pattern), o.where, display(moreSpecificMethod(method, o.method), ex))
-		}
+	if err := r.checkNode(r.root, method, pattern, where, segs, 0); err != nil {
+		return err
 	}
+	e := &entry[H]{method: method, pattern: pattern, where: where, segs: segs, names: names, h: h}
 	e.mi = -1
 	if method != "" {
 		for i, m := range r.methods {
@@ -237,6 +257,98 @@ func (r *Router[H]) Add(method, pattern string, h H, where string) error {
 		n.entryMask |= uint64(1) << e.mi
 	}
 	return nil
+}
+
+func (r *Router[H]) checkEntry(o *entry[H], method, pattern, where string, segs []seg) error {
+	mr := compareMethods(method, o.method)
+	if mr == relDisjoint {
+		return nil
+	}
+	pr, ex := comparePaths(segs, o.segs)
+	switch combine(mr, pr) {
+	case relEqual:
+		return fmt.Errorf("pattern %q (registered at %s) conflicts with pattern %q (registered at %s): they match the same requests",
+			display(method, pattern), where, display(o.method, o.pattern), o.where)
+	case relOverlap:
+		return fmt.Errorf("pattern %q (registered at %s) conflicts with pattern %q (registered at %s): both match %q, and neither is more specific",
+			display(method, pattern), where, display(o.method, o.pattern), o.where, display(moreSpecificMethod(method, o.method), ex))
+	}
+	return nil
+}
+
+func (r *Router[H]) checkSubtree(n *node[H], method, pattern, where string, segs []seg) error {
+	for _, o := range n.entries {
+		if err := r.checkEntry(o, method, pattern, where, segs); err != nil {
+			return err
+		}
+	}
+	for _, o := range n.rest {
+		if err := r.checkEntry(o, method, pattern, where, segs); err != nil {
+			return err
+		}
+	}
+	if n.single != nil {
+		if err := r.checkSubtree(n.single, method, pattern, where, segs); err != nil {
+			return err
+		}
+	}
+	for _, l := range n.lits {
+		if err := r.checkSubtree(l.node, method, pattern, where, segs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Router[H]) checkNode(n *node[H], method, pattern, where string, segs []seg, i int) error {
+	for _, o := range n.rest {
+		if err := r.checkEntry(o, method, pattern, where, segs); err != nil {
+			return err
+		}
+	}
+	if i == len(segs) {
+		for _, o := range n.entries {
+			if err := r.checkEntry(o, method, pattern, where, segs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	s := segs[i]
+	switch s.kind {
+	case segMulti:
+		return r.checkSubtree(n, method, pattern, where, segs)
+	case segSingle:
+		if n.single != nil {
+			if err := r.checkNode(n.single, method, pattern, where, segs, i+1); err != nil {
+				return err
+			}
+		}
+		for _, l := range n.lits {
+			if l.text == "" {
+				continue
+			}
+			if err := r.checkNode(l.node, method, pattern, where, segs, i+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		for _, l := range n.lits {
+			if l.text == s.text {
+				if err := r.checkNode(l.node, method, pattern, where, segs, i+1); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if s.text != "" && n.single != nil {
+			if err := r.checkNode(n.single, method, pattern, where, segs, i+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 }
 
 // moreSpecificMethod picks the method to show in an example request: the one

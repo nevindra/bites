@@ -4,12 +4,15 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/jsoncodec"
+	"github.com/nevindra/bites/internal/wire"
 	"github.com/nevindra/bites/internal/xmlcodec"
 )
 
@@ -81,11 +84,147 @@ var wrapperNames = []struct {
 	{"File", wrapFile}, {"Stream", wrapStream}, {"Events[", wrapEvents},
 }
 
+type outPlanKey struct {
+	t        reflect.Type
+	policy   uint8
+	typesKey string
+}
+
+var outPlanCache sync.Map // outPlanKey -> *outPlan (template, never mutated)
+
+func (a *App) codecCachePolicy() (uint8, bool) {
+	switch reflect.ValueOf(a.naming).Pointer() {
+	case wireSnakePtr:
+		return 1, true
+	case wireCamelPtr:
+		return 2, true
+	default:
+		return 0, false
+	}
+}
+
+func (a *App) typesFingerprint() string {
+	if len(a.formats) == 0 && len(a.jsonSchemas) == 0 {
+		return ""
+	}
+	a.typesKeyOnce.Do(func() {
+		a.typesKeyVal = buildTypesFingerprint(a.formats, a.jsonSchemas)
+	})
+	return a.typesKeyVal
+}
+
+func typeIdentity(t reflect.Type) string {
+	rv := reflect.ValueOf(t)
+	if rv.Kind() == reflect.Pointer {
+		return strconv.FormatUint(uint64(rv.Pointer()), 16)
+	}
+	return t.PkgPath() + "." + t.String()
+}
+
+func buildTypesFingerprint(f wire.Formats, s wire.JSONSchemas) string {
+	var b strings.Builder
+	if len(f) > 0 {
+		type fp struct{ id, name string }
+		ps := make([]fp, 0, len(f))
+		for t, name := range f {
+			ps = append(ps, fp{typeIdentity(t), name})
+		}
+		slices.SortFunc(ps, func(x, y fp) int { return strings.Compare(x.id, y.id) })
+		for _, p := range ps {
+			b.WriteString(p.id)
+			b.WriteByte('=')
+			b.WriteString(p.name)
+			b.WriteByte(';')
+		}
+	}
+	b.WriteByte('#')
+	if len(s) > 0 {
+		type sp struct {
+			id string
+			js wire.JSONSchema
+		}
+		ps := make([]sp, 0, len(s))
+		for t, js := range s {
+			ps = append(ps, sp{typeIdentity(t), js})
+		}
+		slices.SortFunc(ps, func(x, y sp) int { return strings.Compare(x.id, y.id) })
+		for _, p := range ps {
+			b.WriteString(p.id)
+			b.WriteByte('=')
+			appendJSONSchemaKey(&b, p.js)
+			b.WriteByte(';')
+		}
+	}
+	return b.String()
+}
+
+func appendJSONSchemaKey(b *strings.Builder, s wire.JSONSchema) {
+	b.WriteByte('{')
+	b.WriteString(s.Type)
+	b.WriteByte('|')
+	for i, t := range s.Types {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(t)
+	}
+	b.WriteByte('|')
+	b.WriteString(s.Format)
+	b.WriteByte('|')
+	if s.Nullable {
+		b.WriteByte('N')
+	}
+	if s.Open {
+		b.WriteByte('O')
+	}
+	b.WriteByte('|')
+	for _, p := range s.Properties {
+		b.WriteString(p.Name)
+		if p.Required {
+			b.WriteByte('!')
+		}
+		b.WriteByte(':')
+		appendJSONSchemaKey(b, p.Schema)
+		b.WriteByte(',')
+	}
+	b.WriteByte('|')
+	if s.Items != nil {
+		appendJSONSchemaKey(b, *s.Items)
+	}
+	b.WriteByte('|')
+	for _, o := range s.OneOf {
+		appendJSONSchemaKey(b, o)
+		b.WriteByte(',')
+	}
+	b.WriteByte('}')
+}
+
 // compileOutput builds the plan for the Output type t.
 func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 	if t.Kind() == reflect.Interface {
 		return &outPlan{dynamic: true}, nil
 	}
+	pid, cacheable := a.codecCachePolicy()
+	var ck outPlanKey
+	if cacheable {
+		ck = outPlanKey{t: t, policy: pid, typesKey: a.typesFingerprint()}
+		if v, ok := outPlanCache.Load(ck); ok {
+			cp := *v.(*outPlan)
+			return &cp, nil
+		}
+	}
+	p, err := a.compileOutputUncached(t)
+	if err != nil {
+		return nil, err
+	}
+	if cacheable {
+		tmpl := *p
+		outPlanCache.LoadOrStore(ck, &tmpl)
+	}
+	return p, nil
+}
+
+func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 	p := &outPlan{ptr: t.Kind() == reflect.Pointer}
 	if t.Kind() == reflect.Pointer && isOneOf(t.Elem()) {
 		return nil, refusalf("the handler returns a pointer to a %s; a OneOf is returned by value, its variant chosen with the method of its letter", oneOfName(t.Elem()))

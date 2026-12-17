@@ -27,6 +27,12 @@ type Document struct {
 	patterns sync.Map // pattern -> *regexp.Regexp, nil when Go cannot compile it
 }
 
+// FromRoot wraps an already-built in-memory OpenAPI document or components root map without
+// JSON serialization or parsing. The map must not be mutated after this call.
+func FromRoot(root map[string]any) *Document {
+	return &Document{root: root}
+}
+
 // Parse reads the JSON of a document, keeping numbers as written.
 func Parse(b []byte) (*Document, error) {
 	v, err := Decode(b)
@@ -71,8 +77,14 @@ func (d *Document) Deref(m map[string]any) map[string]any {
 		}
 		var at any = d.root
 		for part := range strings.SplitSeq(strings.TrimPrefix(ref, "#/"), "/") {
-			obj, _ := at.(map[string]any)
-			at = obj[part]
+			switch obj := at.(type) {
+			case map[string]any:
+				at = obj[part]
+			case map[string]map[string]any:
+				at = obj[part]
+			default:
+				at = nil
+			}
 		}
 		next, ok := at.(map[string]any)
 		if !ok {
@@ -204,6 +216,8 @@ func typesOf(s map[string]any) []string {
 	switch t := s["type"].(type) {
 	case string:
 		return []string{t}
+	case []string:
+		return t
 	case []any:
 		var out []string
 		for _, x := range t {
@@ -267,12 +281,11 @@ func show(v any) string {
 }
 
 func equal(a, b any) bool {
-	an, aok := a.(json.Number)
-	bn, bok := b.(json.Number)
-	if aok && bok {
-		x, ok1 := new(big.Rat).SetString(an.String())
-		y, ok2 := new(big.Rat).SetString(bn.String())
-		return ok1 && ok2 && x.Cmp(y) == 0
+	if x, ok1 := rat(a); ok1 {
+		if y, ok2 := rat(b); ok2 {
+			return x.Cmp(y) == 0
+		}
+		return false
 	}
 	switch av := a.(type) {
 	case nil, bool, string:
@@ -297,11 +310,20 @@ func equal(a, b any) bool {
 }
 
 func rat(v any) (*big.Rat, bool) {
-	n, ok := v.(json.Number)
-	if !ok {
-		return nil, false
+	switch n := v.(type) {
+	case json.Number:
+		return new(big.Rat).SetString(n.String())
+	case int:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int64:
+		return new(big.Rat).SetInt64(n), true
+	case uint64:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(n)), true
+	case float64:
+		r := new(big.Rat).SetFloat64(n)
+		return r, r != nil
 	}
-	return new(big.Rat).SetString(n.String())
+	return nil, false
 }
 
 func checkNumber(s map[string]any, n json.Number, fail func(string, ...any)) {
@@ -401,12 +423,19 @@ func (d *Document) checkObject(s map[string]any, x map[string]any, path string, 
 	if m, ok := intKeyword(s, "maxProperties"); ok && len(x) > m {
 		fail("expected at most %d members, got %d", m, len(x))
 	}
-	if req, ok := s["required"].([]any); ok {
+	switch req := s["required"].(type) {
+	case []any:
 		for _, r := range req {
 			if name, ok := r.(string); ok {
 				if _, have := x[name]; !have {
 					fail("the required member %q is missing", name)
 				}
+			}
+		}
+	case []string:
+		for _, name := range req {
+			if _, have := x[name]; !have {
+				fail("the required member %q is missing", name)
 			}
 		}
 	}
