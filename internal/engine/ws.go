@@ -319,10 +319,12 @@ func (ex *Exchange) Upgrade(w *WS, key []byte, h WSHandler) {
 	r.line("Connection", "Upgrade") // the engine's own, which Header refuses
 	var acc [32]byte
 	r.Header("Sec-WebSocket-Accept", string(ws.AppendAccept(acc[:0], key)))
-	if ex.c.srv.o.WS.Deflate.On && negotiateDeflate(ex.Head()) {
-		w.deflate = true
-		w.rd.AllowDeflate()
-		r.Header("Sec-WebSocket-Extensions", wsDeflateResponse)
+	if ex.c.srv.o.WS.Deflate.On {
+		if ext := negotiateDeflate(ex.Head()); ext != "" {
+			w.deflate = true
+			w.rd.AllowDeflate()
+			r.Header("Sec-WebSocket-Extensions", ext)
+		}
 	}
 	r.upgrade = w
 }
@@ -673,6 +675,10 @@ func (w *WS) data(ev ws.Event) {
 		return
 	}
 	if ev.Start && ev.End {
+		if w.cmsg {
+			w.deliverMessage(ev.Opcode, ev.Payload)
+			return
+		}
 		// The handler's own copy (ADR 0008), made by append so the bytes are copied in without
 		// being zeroed first: make then copy writes the message twice.
 		msg := append([]byte(nil), ev.Payload...)
@@ -709,8 +715,11 @@ func (w *WS) deliverMessage(op ws.Opcode, msg []byte) {
 		return
 	}
 	w.cmsg = false
-	plain, err := inflate(msg, w.lim.MaxMessage)
+	plain, err := inflate(msg, w.lim.MaxMessage, w.c.srv)
 	switch {
+	case errors.Is(err, errInflateBudget):
+		w.beginClose(ws.CloseTryAgain, "too many messages are being received", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseServer, Reason: "reassembly budget"}, false, false)
+		return
 	case errors.Is(err, errInflateTooBig):
 		w.beginClose(ws.CloseTooBig, "message too big", WSCloseInfo{Status: ws.CloseTooBig, Cause: WSCauseClientFault, Reason: "message too big once inflated"}, false, false)
 		return
@@ -745,7 +754,7 @@ func (w *WS) grow(need int) bool {
 	if d := charge - w.asmCharge; d > 0 && !s.charge(&s.asmUsed, d, s.o.WS.ReassemblyBudget) {
 		s.asmUsed.Add(-w.asmCharge)
 		w.asmCharge, w.asm, w.msgDue = 0, nil, 0
-		w.beginClose(ws.CloseTryAgain, "too many messages are being received", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseClientFault, Reason: "reassembly budget"}, false, false)
+		w.beginClose(ws.CloseTryAgain, "too many messages are being received", WSCloseInfo{Status: ws.CloseTryAgain, Cause: WSCauseServer, Reason: "reassembly budget"}, false, false)
 		return false
 	} else if d < 0 {
 		s.asmUsed.Add(d)

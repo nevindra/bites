@@ -35,7 +35,7 @@ func TestADeflatedFrameInflatesToItsPayloadAndALongOneUsesAnExtendedLength(t *te
 			t.Fatalf("first byte %#x, %d bytes from %d", cf[0], len(cf), len(f))
 		}
 		payload := payloadOf(cf)
-		got, err := inflate(payload, 1<<24)
+		got, err := inflate(payload, 1<<24, nil)
 		if err != nil || !bytes.Equal(got, f[len(f)-len(got):]) {
 			t.Fatalf("inflate: %v, %d bytes want the payload of %d", err, len(got), len(f))
 		}
@@ -62,11 +62,49 @@ func TestAFrameUnderTheFloorOrThatDoesNotShrinkOrIsNotADataFrameIsNotCompressed(
 func TestInflateStopsAtTheLimitAndRefusesWhatIsNotDeflate(t *testing.T) {
 	f := jsonFrame(2000)
 	cf, _ := deflateFrame(f, 64)
-	if _, err := inflate(payloadOf(cf), 1000); err != errInflateTooBig {
+	if _, err := inflate(payloadOf(cf), 1000, nil); err != errInflateTooBig {
 		t.Fatalf("over the limit: %v", err)
 	}
-	if _, err := inflate([]byte{0xff, 0xff, 0xff}, 1000); err == nil {
+	// Exact max length succeeds without allocating past max.
+	small := jsonFrame(5)
+	cs, ok := deflateFrame(small, 1)
+	if !ok {
+		t.Fatal("small frame did not compress")
+	}
+	wantPlain := payloadOf(small)
+	got, err := inflate(payloadOf(cs), len(wantPlain), nil)
+	if err != nil || !bytes.Equal(got, wantPlain) {
+		t.Fatalf("exact max length: err=%v len=%d want %d", err, len(got), len(wantPlain))
+	}
+	if _, err := inflate(payloadOf(cs), len(wantPlain)-1, nil); err != errInflateTooBig {
+		t.Fatalf("one byte over max: %v", err)
+	}
+	if _, err := inflate([]byte{0xff, 0xff, 0xff}, 1000, nil); err == nil {
 		t.Fatal("garbage inflated")
+	}
+}
+
+func TestInflateChargesReassemblyBudgetAndReleasesIt(t *testing.T) {
+	f := jsonFrame(400) // ~24 KiB plain, well over firstClass (4 KiB)
+	cf, ok := deflateFrame(f, 64)
+	if !ok {
+		t.Fatal("frame did not compress")
+	}
+	plain := payloadOf(f)
+	srv := &Server{o: Options{WS: WSConfig{ReassemblyBudget: 8 << 10}}}
+	if _, err := inflate(payloadOf(cf), len(plain)+1024, srv); err != errInflateBudget {
+		t.Fatalf("inflate past ReassemblyBudget returned %v, want errInflateBudget", err)
+	}
+	if used := srv.asmUsed.Load(); used != 0 {
+		t.Fatalf("asmUsed after failed inflate = %d, want 0", used)
+	}
+	srv.o.WS.ReassemblyBudget = int64(len(plain))
+	got, err := inflate(payloadOf(cf), len(plain), srv)
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("inflate with budget == max: err=%v len=%d want %d", err, len(got), len(plain))
+	}
+	if used := srv.asmUsed.Load(); used != 0 {
+		t.Fatalf("asmUsed after successful inflate = %d, want 0", used)
 	}
 }
 
@@ -86,6 +124,6 @@ func BenchmarkInflateAMessageOf4KiB(b *testing.B) {
 	b.SetBytes(int64(len(f)))
 	b.ReportAllocs()
 	for b.Loop() {
-		inflate(payload, 64<<10)
+		inflate(payload, 64<<10, nil)
 	}
 }

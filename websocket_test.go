@@ -1025,9 +1025,42 @@ func TestAReassemblyBudgetThatIsSpentClosesTheNextSocketThatSpillsWith1013AndIts
 	second.expectClose(1013)
 	second.closeWith(1013, "") // the echo of the status the server sent: not a protocol error
 	second.expectEOF()
+	if info := e.waitClosed(t); info.Status != 1013 || info.Cause != bites.CauseServer {
+		t.Fatalf("reassembly budget close reported %+v, want status 1013 and CauseServer", info)
+	}
 	// The first socket still has its share, and finishing its message gives it back.
 	first.write(true, ws.OpContinuation, []byte(`"`))
 	first.expectClose(1007) // the 8,001 bytes are not JSON: a decoded message, and a refused one
+}
+
+func TestACompressedMessageThatSpillsReassemblyBudgetClosesWith1013AndCauseServer(t *testing.T) {
+	e := newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/rooms/{id}", e.join, bites.MaxMessage(16<<10))
+	}, func(o *bites.Options) {
+		o.Limits = bites.Limits{ReassemblyBudget: 20 << 10}
+		o.WebSocketCompression = &bites.WebSocketCompression{MinSize: 64}
+	})
+	chunk := []byte(strings.Repeat("a", 8000))
+	first := memWS(t, srv, "/rooms/1")
+	first.write(false, ws.OpText, chunk) // 8,000 bytes: charges 16 KiB, leaving 4 KiB
+	first.write(true, ws.OpPing, []byte("sync"))
+	if op, _ := first.next(); op != ws.OpPong {
+		t.Fatalf("opcode %d", op)
+	}
+	second := memWS(t, srv, "/rooms/2", offerDeflate)
+	// A tiny compressed payload that inflates to ~12 KiB (under MaxMessage=16 KiB, over the 4 KiB left).
+	compressed := compressMessage(t, `{"text":"`+strings.Repeat("a", 12000)+`"}`)
+	if len(compressed) > 1024 {
+		t.Fatalf("compressed payload is %d bytes, expected tiny", len(compressed))
+	}
+	second.writeCompressed(ws.OpText, compressed)
+	second.expectClose(1013)
+	second.closeWith(1013, "")
+	second.expectEOF()
+	if info := e.waitClosed(t); info.Status != 1013 || info.Cause != bites.CauseServer {
+		t.Fatalf("compressed reassembly budget close reported %+v, want status 1013 and CauseServer", info)
+	}
 }
 
 func TestARouteWhoseMaxMessageIsAboveTheReassemblyBudgetIsRefusedAtRegistration(t *testing.T) {

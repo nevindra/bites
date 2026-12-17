@@ -25,7 +25,10 @@ type WSDeflate struct {
 	MinSize int
 }
 
-const wsDeflateResponse = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+const (
+	wsDeflateResponse          = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+	wsDeflateResponseMaxWindow = "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=15"
+)
 
 // deflateTailFinal is the sync-flush tail RFC 7692 section 7.2.2 appends, followed by an empty
 // final stored DEFLATE block (BFINAL=1, BTYPE=00, LEN=0, NLEN=0xffff). A valid sync-flushed
@@ -35,38 +38,42 @@ const wsDeflateResponse = "permessage-deflate; server_no_context_takeover; clien
 var deflateTailFinal = []byte{0x00, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff}
 var emptyDeflateReader = bytes.NewReader(nil)
 
-// negotiateDeflate reports whether the request's Sec-WebSocket-Extensions holds an offer of
-// permessage-deflate this server can accept. It reads every offer in order and takes the first
-// whose parameters it knows: client_no_context_takeover, server_no_context_takeover and
-// client_max_window_bits (a value or none), which it need not answer, and server_max_window_bits
-// only as 15, the window flate has. An offer with another parameter, one given twice or with a
-// value it cannot meet is declined (RFC 7692 section 5.1), and the next is tried.
-func negotiateDeflate(head *h1.Request) bool {
+// negotiateDeflate returns the Sec-WebSocket-Extensions response header value for the first
+// permessage-deflate offer this server can accept, or "" if none is acceptable. It reads every
+// offer in order and takes the first whose parameters it knows: client_no_context_takeover,
+// server_no_context_takeover and client_max_window_bits (a value or none), which it need not
+// answer, and server_max_window_bits only as 15, the window flate has (which RFC 7692 section
+// 7.1.2.1 requires the response to echo when offered). An offer with another parameter, one given
+// twice or with a value it cannot meet is declined (RFC 7692 section 5.1), and the next is tried.
+func negotiateDeflate(head *h1.Request) string {
 	for i := range head.Headers {
 		h := &head.Headers[i]
 		if !equalFoldASCII(h.Name, "sec-websocket-extensions") {
 			continue
 		}
 		for _, offer := range bytes.Split(h.Value, []byte(",")) {
-			if acceptableOffer(offer) {
-				return true
+			if serverMaxWindow, ok := acceptableOffer(offer); ok {
+				if serverMaxWindow {
+					return wsDeflateResponseMaxWindow
+				}
+				return wsDeflateResponse
 			}
 		}
 	}
-	return false
+	return ""
 }
 
-func acceptableOffer(offer []byte) bool {
+func acceptableOffer(offer []byte) (serverMaxWindow, ok bool) {
 	parts := bytes.Split(offer, []byte(";"))
 	if !equalFoldASCII(bytes.TrimSpace(parts[0]), "permessage-deflate") {
-		return false
+		return false, false
 	}
 	seen := map[string]bool{}
 	for _, p := range parts[1:] {
 		name, val, hasVal := bytes.Cut(bytes.TrimSpace(p), []byte("="))
 		n := string(bytes.ToLower(bytes.TrimSpace(name)))
 		if seen[n] {
-			return false
+			return false, false
 		}
 		seen[n] = true
 		val = bytes.TrimSpace(val)
@@ -76,21 +83,22 @@ func acceptableOffer(offer []byte) bool {
 		switch n {
 		case "client_no_context_takeover", "server_no_context_takeover":
 			if hasVal {
-				return false
+				return false, false
 			}
 		case "client_max_window_bits":
 			if hasVal && !validWindowBits(val) {
-				return false
+				return false, false
 			}
 		case "server_max_window_bits":
 			if !hasVal || string(val) != "15" {
-				return false
+				return false, false
 			}
+			serverMaxWindow = true
 		default:
-			return false
+			return false, false
 		}
 	}
-	return true
+	return serverMaxWindow, true
 }
 
 // validWindowBits reports whether v is a decimal integer in 8..15 (RFC 7692 section 7.1.2).
@@ -230,12 +238,17 @@ type inflateState struct {
 
 var inflateStates sync.Pool // *inflateState
 
-var errInflateTooBig = errors.New("ws: the inflated message is over the limit")
+var (
+	errInflateTooBig = errors.New("ws: the inflated message is over the limit")
+	errInflateBudget = errors.New("ws: the reassembly budget is spent")
+)
 
 // inflate returns the message that the deflate data of a compressed message holds, at most max
-// bytes of it. errInflateTooBig says it would be more, and any other error that data is not
-// valid deflate.
-func inflate(data []byte, max int) ([]byte, error) {
+// bytes of it. When s is non-nil, any output buffer capacity over firstClass is charged against
+// s.o.WS.ReassemblyBudget while inflating and released before inflate returns. errInflateBudget
+// says the budget was spent, errInflateTooBig says the message would be over max, and any other
+// error that data is not valid deflate.
+func inflate(data []byte, max int, s *Server) ([]byte, error) {
 	is, _ := inflateStates.Get().(*inflateState)
 	if is == nil {
 		is = &inflateState{}
@@ -250,33 +263,59 @@ func inflate(data []byte, max int) ([]byte, error) {
 			return nil, err
 		}
 	}
+	var charged int64
 	defer func() {
+		if charged > 0 && s != nil {
+			s.asmUsed.Add(-charged)
+		}
 		is.src = inflateSrc{}
 		_ = is.fr.(flate.Resetter).Reset(emptyDeflateReader, nil)
 		inflateStates.Put(is)
 	}()
-	// One byte more than max tells a message of exactly max from one over it.
-	limit := max + 1
-	initCap := min(limit, len(data)*4+64)
+	initCap := min(max, len(data)*4+64)
 	if initCap < 64 {
-		initCap = min(limit, 64)
+		initCap = min(max, 64)
+	}
+	if initCap > firstClass && s != nil {
+		if !s.charge(&s.asmUsed, int64(initCap), s.o.WS.ReassemblyBudget) {
+			return nil, errInflateBudget
+		}
+		charged = int64(initCap)
 	}
 	out := make([]byte, 0, initCap)
 	for {
 		if len(out) == cap(out) {
-			if len(out) >= limit {
-				return nil, errInflateTooBig
+			if len(out) >= max {
+				// Probe one more byte to tell a message of exactly max from one over it
+				// without growing out past max (and past ReassemblyBudget).
+				var probe [1]byte
+				n, err := is.fr.Read(probe[:])
+				if n > 0 {
+					return nil, errInflateTooBig
+				}
+				if err == io.EOF {
+					return out, nil
+				}
+				if err != nil {
+					return nil, err
+				}
+				continue
 			}
-			newCap := min(limit, cap(out)*2)
+			newCap := min(max, cap(out)*2)
+			if newCap > firstClass && s != nil {
+				if d := int64(newCap) - charged; d > 0 {
+					if !s.charge(&s.asmUsed, d, s.o.WS.ReassemblyBudget) {
+						return nil, errInflateBudget
+					}
+					charged = int64(newCap)
+				}
+			}
 			grown := make([]byte, len(out), newCap)
 			copy(grown, out)
 			out = grown
 		}
 		n, err := is.fr.Read(out[len(out):cap(out)])
 		out = out[:len(out)+n]
-		if len(out) > max {
-			return nil, errInflateTooBig
-		}
 		if err != nil {
 			if err == io.EOF {
 				return out, nil

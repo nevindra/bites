@@ -483,8 +483,18 @@ func TestTheHandshakeAcceptsAnOfferOfPermessageDeflateWithNoContextTakeoverAndOn
 	}
 	// A second offer the server can meet is taken when the first it cannot.
 	w = memWS(t, srv, "/rooms/1", "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=10, permessage-deflate")
-	if w.hdr["sec-websocket-extensions"] == "" {
-		t.Error("the second offer was not taken")
+	if got := w.hdr["sec-websocket-extensions"]; got != "permessage-deflate; server_no_context_takeover; client_no_context_takeover" {
+		t.Errorf("the second offer answered %q", got)
+	}
+	// RFC 7692 section 7.1.2.1: when the accepted offer carries server_max_window_bits=15, the
+	// response must echo it.
+	w = memWS(t, srv, "/rooms/1", "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=15")
+	if got := w.hdr["sec-websocket-extensions"]; got != "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=15" {
+		t.Errorf("server_max_window_bits=15 answered %q", got)
+	}
+	w = memWS(t, srv, "/rooms/1", "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=15")
+	if got := w.hdr["sec-websocket-extensions"]; got != "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=15" {
+		t.Errorf("fallback server_max_window_bits=15 answered %q", got)
 	}
 	off, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", echoRoute) })
 	if w = memWS(t, off, "/rooms/1", offerDeflate); w.hdr["sec-websocket-extensions"] != "" {
