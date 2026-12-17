@@ -144,6 +144,7 @@ type server struct {
 // held every one of them until its last test ended.
 type stopper struct {
 	mu   sync.Mutex
+	srv  *server
 	app  *bites.App
 	ln   *memconn.Listener
 	logs *testLog
@@ -161,6 +162,24 @@ func (st *stopper) close() {
 	ln.Close()
 	logs.s.report()
 	logs.stop()
+}
+
+// cleanup runs when the test ends: it stops the server and drops the server's references to the
+// App and parsed API document, so even a user cleanup that accidentally retains a Client does not
+// pin the App in memory until the package's last parallel test finishes.
+func (st *stopper) cleanup() {
+	st.close()
+	st.mu.Lock()
+	srv := st.srv
+	st.srv = nil
+	st.mu.Unlock()
+	if srv != nil {
+		srv.app = nil
+		srv.doc = nil
+		srv.ln = nil
+		srv.logs = nil
+		srv.done = nil
+	}
 }
 
 // New runs the app's Check, starts its Components, serves app on an in-memory listener and stops
@@ -204,15 +223,16 @@ func New(t testing.TB, app *bites.App) *Client {
 	s := &server{app: app, ln: memconn.Listen(clockOf(app)), done: make(chan error, 1)}
 	s.logs = newTestLog(t)
 	s.watched = testlog.Set(app, slog.New(s.logs))
-	s.stop = &stopper{app: app, ln: s.ln, logs: s.logs}
-	// Not Client.Close: the cleanup must not hold the Client, and through it the App (see stopper).
-	t.Cleanup(s.stop.close)
+	s.stop = &stopper{srv: s, app: app, ln: s.ln, logs: s.logs}
+	// Not Client.Close: the cleanup releases the App and document once the test ends (see stopper).
+	t.Cleanup(s.stop.cleanup)
 	servehook.ByHand(app)
 	serve, err := servehook.Start(app, s.ln) // the server is built now, so a Shutdown right after New stops it
 	if err != nil {
 		t.Fatalf("bitetest.New: the app did not start: %v", err)
 	}
-	go func() { s.done <- serve() }()
+	done := s.done
+	go func() { done <- serve() }()
 	waitReady(t, app)
 	return &Client{tb: t, srv: s, jar: &jar{}, hdr: defaultHeader()}
 }

@@ -243,8 +243,12 @@ func New(o Options) *Registry {
 	return &Registry{opt: o, entries: map[key]*entry{}, named: map[key]*entry{}}
 }
 
-func (r *Registry) codecOptions(m Mode) jsoncodec.Options {
-	return jsoncodec.Options{Names: r.opt.Names, AllowUnknown: m == RequestOpen, Formats: r.opt.Formats, JSONSchemas: r.opt.JSONSchemas, Binary: r.opt.Files}
+func (r *Registry) codecOptions(m Mode, form bool) jsoncodec.Options {
+	o := jsoncodec.Options{Names: r.opt.Names, AllowUnknown: m == RequestOpen, Formats: r.opt.Formats, JSONSchemas: r.opt.JSONSchemas, Form: form}
+	if form {
+		o.Binary = r.opt.Files
+	}
+	return o
 }
 
 // Schema returns the schema of t for mode m. The codec compiles t first: whatever it refuses
@@ -262,8 +266,7 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, 
 			t = bt
 		}
 	}
-	o := r.codecOptions(m)
-	o.Form = form
+	o := r.codecOptions(m, form)
 	var err error
 	if m == Response {
 		_, err = jsoncodec.CompileEncoder(t, o)

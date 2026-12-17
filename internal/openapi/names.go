@@ -20,6 +20,12 @@ func (f *finalized) ref(k key) string {
 	return "#/components/schemas/" + f.names[k]
 }
 
+// Check validates component naming and collisions without rendering the full document.
+func (r *Registry) Check() error {
+	_, err := r.finalize()
+	return err
+}
+
 // Components returns every component schema by name, with references resolved.
 //
 // Names are decided here, from the set of types and not from the order they were added in:

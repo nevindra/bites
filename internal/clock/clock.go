@@ -153,6 +153,7 @@ func (f *Fake) Advance(d time.Duration) {
 	target := f.now.Add(d)
 	for len(f.timers) > 0 && !f.timers[0].when.After(target) {
 		t := f.timers[0]
+		f.timers[0] = nil
 		f.timers = f.timers[1:]
 		t.active = false
 		if t.when.After(f.now) {
@@ -188,7 +189,9 @@ func (f *Fake) disarm(t *fakeTimer) bool {
 	}
 	for i, o := range f.timers {
 		if o == t {
-			f.timers = append(f.timers[:i], f.timers[i+1:]...)
+			copy(f.timers[i:], f.timers[i+1:])
+			f.timers[len(f.timers)-1] = nil
+			f.timers = f.timers[:len(f.timers)-1]
 			break
 		}
 	}

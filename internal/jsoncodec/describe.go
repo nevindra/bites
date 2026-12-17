@@ -94,6 +94,20 @@ type Shape struct {
 // the whole tree. It is for Registration and is not used on the request path.
 func Describe(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	o = o.withDefaults()
+	k, cacheable := descKeyOf(t, o, dir)
+	if cacheable {
+		if v, ok := descCache.Load(k); ok {
+			return v.(Shape), nil
+		}
+	}
+	sh, err := describeUncached(t, o, dir)
+	if err == nil && cacheable {
+		descCache.LoadOrStore(k, sh)
+	}
+	return sh, err
+}
+
+func describeUncached(t reflect.Type, o Options, dir Direction) (Shape, error) {
 	path := typeName(t)
 	if kind, elem, _, _ := wire.PresenceOf(t); kind != wire.None {
 		if kind == wire.Optional {

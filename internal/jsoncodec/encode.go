@@ -82,18 +82,42 @@ type Encoder struct {
 }
 
 type ecompiler struct {
-	opt  Options
-	memo map[reflect.Type]*enode
+	opt       Options
+	memo      map[reflect.Type]*enode
+	baseKey   encKey
+	cacheable bool
 }
 
 // CompileEncoder builds the plan for t. The error is a Registration refusal reason naming
 // the offending field path in Go terms.
 func CompileEncoder(t reflect.Type, o Options) (*Encoder, error) {
 	o = o.withDefaults()
-	c := &ecompiler{opt: o, memo: map[reflect.Type]*enode{}}
+	bk, cacheable := encBaseKey(o)
+	if cacheable {
+		if k, _, _, _ := wire.PresenceOf(t); k == wire.None {
+			k := bk
+			k.t = t
+			if v, ok := encNodeCache.Load(k); ok {
+				return &Encoder{root: v.(*enode)}, nil
+			}
+		}
+	}
+	c := &ecompiler{opt: o, memo: map[reflect.Type]*enode{}, baseKey: bk, cacheable: cacheable}
 	n, err := c.compile(t, typeName(t), false)
 	if err != nil {
 		return nil, err
+	}
+	if cacheable {
+		for kt, kn := range c.memo {
+			k := bk
+			k.t = kt
+			encNodeCache.LoadOrStore(k, kn)
+		}
+		if pk, _, _, _ := wire.PresenceOf(t); pk == wire.None {
+			k := bk
+			k.t = t
+			encNodeCache.LoadOrStore(k, n)
+		}
 	}
 	return &Encoder{root: n}, nil
 }
@@ -124,6 +148,13 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 	}
 	if n, ok := c.memo[t]; ok {
 		return n, nil
+	}
+	if c.cacheable {
+		k := c.baseKey
+		k.t = t
+		if v, ok := encNodeCache.Load(k); ok {
+			return v.(*enode), nil
+		}
 	}
 	switch wire.Canonical(t) {
 	case timeType:

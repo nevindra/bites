@@ -3,6 +3,7 @@ package bitetest
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/nevindra/bites/internal/schemacheck"
 	"github.com/nevindra/bites/internal/servehook"
@@ -33,14 +35,33 @@ func (c *Client) WithoutContractCheck() *Client {
 	return &out
 }
 
+// parsedDocs caches immutable parsed API documents by SHA-256 of their JSON bytes, so parallel
+// tests over the same application share one *schemacheck.Document instead of unmarshaling the whole
+// document tree per Client.
+var parsedDocs sync.Map // [32]byte -> *schemacheck.Document
+
 // document is the app's API document, read on the first answer it is needed for. It is nil when
 // the set of types has none, which is logged once.
 func (c *Client) document() *schemacheck.Document {
 	s := c.srv
 	s.docOnce.Do(func() {
-		b, err := servehook.Document(s.app)
+		app := s.app
+		if app == nil {
+			return
+		}
+		b, err := servehook.Document(app)
 		if err == nil {
-			s.doc, err = schemacheck.Parse(b)
+			sum := sha256.Sum256(b)
+			if cached, ok := parsedDocs.Load(sum); ok {
+				s.doc = cached.(*schemacheck.Document)
+			} else {
+				var parsed *schemacheck.Document
+				parsed, err = schemacheck.Parse(b)
+				if err == nil {
+					actual, _ := parsedDocs.LoadOrStore(sum, parsed)
+					s.doc = actual.(*schemacheck.Document)
+				}
+			}
 		}
 		if err != nil {
 			c.tb.Logf("bitetest: answers are not checked against the API document, which cannot be built: %v", err)
@@ -52,7 +73,7 @@ func (c *Client) document() *schemacheck.Document {
 // operationOf is the document's operation for the request, or nil for a request no route of the
 // document answers: an unmatched path, a mounted http.Handler, a Static or an Undocumented route.
 func (c *Client) operationOf(method, target string) (*schemacheck.Document, map[string]any) {
-	if c.noContract || c.srv == nil {
+	if c.noContract || c.srv == nil || c.srv.app == nil {
 		return nil, nil
 	}
 	path, _, _ := strings.Cut(target, "?")

@@ -746,10 +746,11 @@ func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where s
 	a.methods["GET"] = true
 	a.docInfo, a.docPath, a.docWhere = &info, path, where
 	rt.serve = func(a *App, ex *engine.Exchange, _ *router.Params, _ context.Context, _ *Request) {
+		doc, _ := a.renderedDocument()
 		r := ex.Respond(200)
 		r.Header("Content-Type", "application/json")
 		b := r.Body()
-		*b = append(*b, a.doc...)
+		*b = append(*b, doc...)
 	}
 	if err := a.eachBuiltin(rt, BuiltinOpenAPI, path, label, where, opts); err != nil {
 		return err
@@ -769,18 +770,16 @@ func (a *App) OpenAPIDocument() ([]byte, error) {
 		return nil, err
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.docInfo == nil {
+	hasInfo, path, where := a.docInfo != nil, a.docPath, a.docWhere
+	a.mu.Unlock()
+	if !hasInfo {
 		return nil, fmt.Errorf("bites: OpenAPIDocument is called, but OpenAPI was never called: there is no document to return")
 	}
-	if a.doc != nil {
-		return slices.Clone(a.doc), nil
-	}
-	doc, err := a.marshalDocument()
+	doc, err := a.renderedDocument()
 	if err != nil {
-		return nil, fmt.Errorf("OpenAPI %s: the API document cannot be built: %w\n\tregistered at %s", a.docPath, err, a.docWhere)
+		return nil, fmt.Errorf("OpenAPI %s: the API document cannot be built: %w\n\tregistered at %s", path, err, where)
 	}
-	return doc, nil
+	return slices.Clone(doc), nil
 }
 
 // checkServerURL says why u cannot be the URL of a Server in the document, or "" (ADR 0025).
@@ -1900,47 +1899,63 @@ func (a *App) answersOf(reg *openapi.Registry, t reflect.Type, p *outPlan) ([]an
 	return []answer{{status: 200, media: "*/*"}}, nil
 }
 
-// buildDocument puts the document together and keeps its bytes, once, when the app starts
-// serving. The Registration lock is held. A failure here is a Registration mistake that only the
-// whole set of types can show (two types that cannot be told apart by name), so it panics with
-// the line that asked for the document.
-func (a *App) buildDocument() {
-	if a.docInfo == nil || a.doc != nil {
-		return
+// validateDocument checks the document-wide rules that only the whole set of routes and types can
+// show (component naming collisions, shedding middleware conflicts), without marshaling the JSON.
+// The Registration lock is held.
+func (a *App) validateDocument() error {
+	appAnswers := declaredAnswers(a.mw)
+	for _, d := range a.docs {
+		if d.shedConflict != nil && sheds(appAnswers, d.method) {
+			return fmt.Errorf("%s %s: %w", d.method, d.path, shedError(d.shedConflict))
+		}
 	}
-	doc, err := a.marshalDocument()
-	if err != nil {
-		panic(&RegistrationError{msg: "OpenAPI " + a.docPath + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere})
-	}
-	a.doc = doc
+	return a.registry().Check()
 }
 
-// checkDocument builds the document once Check has compiled every route, and keeps its bytes, so
-// a mistake of the whole set of types is a RegistrationError naming the line of the OpenAPI call
-// (ADR 0007), and the start does not build it again.
+// buildDocument validates the document-wide rules once when the app starts serving if Check did not
+// run first. The Registration lock is held. Rendering the JSON bytes waits for the first request
+// that needs them (renderedDocument).
+func (a *App) buildDocument() {
+	if a.docInfo == nil || a.docChecked {
+		return
+	}
+	if err := a.validateDocument(); err != nil {
+		panic(&RegistrationError{msg: "OpenAPI " + a.docPath + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere})
+	}
+	a.docChecked = true
+}
+
+// checkDocument validates the document-wide rules once Check has compiled every route, so a mistake
+// of the whole set of types is a RegistrationError naming the line of the OpenAPI call (ADR 0007),
+// without paying to marshal the JSON until the document is requested.
 func (a *App) checkDocument() []*RegistrationError {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.docInfo == nil || a.doc != nil {
+	if a.docInfo == nil || a.docChecked {
 		return nil
 	}
-	doc, err := a.marshalDocument()
-	if err != nil {
+	if err := a.validateDocument(); err != nil {
 		return []*RegistrationError{{msg: "OpenAPI " + a.docPath + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere}}
 	}
-	a.doc = doc
+	a.docChecked = true
 	return nil
+}
+
+// renderedDocument marshals the document once and returns the cached bytes. Safe for concurrent use
+// after Check or start has frozen the routes and middleware.
+func (a *App) renderedDocument() ([]byte, error) {
+	a.docOnce.Do(func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.doc, a.docErr = a.marshalDocument()
+	})
+	return a.doc, a.docErr
 }
 
 // contractDocument is the bytes of the document bitetest holds answers to (ADR 0126), for an app
 // that serves one and for one that does not. It runs after Check, never on a request.
 func (a *App) contractDocument() ([]byte, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.doc != nil {
-		return a.doc, nil
-	}
-	return a.marshalDocument()
+	return a.renderedDocument()
 }
 
 // operation is the path template of the route that answers method and path, for bitetest.

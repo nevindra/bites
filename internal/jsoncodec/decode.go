@@ -107,27 +107,67 @@ type Decoder struct {
 }
 
 type dcompiler struct {
-	opt  Options
-	memo map[reflect.Type]*dnode
+	opt       Options
+	memo      map[reflect.Type]*dnode
+	baseKey   decKey
+	cacheable bool
+}
+
+func decNodeCacheable(t reflect.Type) bool {
+	if k, _, _, _ := wire.PresenceOf(t); k != wire.None {
+		return false
+	}
+	if t.Kind() == reflect.Pointer {
+		if k, _, _, _ := wire.PresenceOf(t.Elem()); k != wire.None {
+			return false
+		}
+	}
+	return true
 }
 
 // CompileDecoder builds the plan for t. The error is a Registration refusal reason naming the
 // offending field path in Go terms.
 func CompileDecoder(t reflect.Type, o Options) (*Decoder, error) {
 	o = o.withDefaults()
-	c := &dcompiler{opt: o, memo: map[reflect.Type]*dnode{}}
+	bk, cacheable := decBaseKey(o)
+	if cacheable && !o.Rules.Checks() && decNodeCacheable(t) {
+		k := bk
+		k.t = t
+		if v, ok := decNodeCache.Load(k); ok {
+			cd := v.(cachedDec)
+			return &Decoder{root: cd.node, opt: o, fast: cd.fast}, nil
+		}
+	}
+	c := &dcompiler{opt: o, memo: map[reflect.Type]*dnode{}, baseKey: bk, cacheable: cacheable}
 	n, err := c.compile(t, typeName(t), false)
 	if err != nil {
 		return nil, err
 	}
+	var rootFast bool
 	if o.Rules.Checks() {
 		if n, err = c.ruled(t, o.Rules, typeName(t), false); err != nil {
 			return nil, err
 		}
+		rootFast = prepareFast(n, o.Undescribed)
+	} else {
+		rootFast = prepareFast(n, o.Undescribed)
 	}
-	d := &Decoder{root: n, opt: o}
-	d.fast = prepareFast(n, o.Undescribed)
-	return d, nil
+	if cacheable {
+		for kt, kn := range c.memo {
+			if !decNodeCacheable(kt) {
+				continue
+			}
+			k := bk
+			k.t = kt
+			decNodeCache.LoadOrStore(k, cachedDec{node: kn, fast: prepareFast(kn, o.Undescribed)})
+		}
+		if !o.Rules.Checks() && decNodeCacheable(t) {
+			k := bk
+			k.t = t
+			decNodeCache.LoadOrStore(k, cachedDec{node: n, fast: rootFast})
+		}
+	}
+	return &Decoder{root: n, opt: o, fast: rootFast}, nil
 }
 
 // compile builds the node for t. inField says t is the type of a struct field, the only
@@ -216,6 +256,13 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	}
 	if n, ok := c.memo[t]; ok {
 		return n, nil
+	}
+	if c.cacheable && decNodeCacheable(t) {
+		k := c.baseKey
+		k.t = t
+		if v, ok := decNodeCache.Load(k); ok {
+			return v.(cachedDec).node, nil
+		}
 	}
 	if c.opt.Binary != nil && c.opt.Binary(t) {
 		return &dnode{kind: dDelegate, typ: t, delMsg: msgValid}, nil
@@ -339,7 +386,8 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 			delete(c.memo, t)
 			return nil, err
 		}
-		for _, sp := range specs {
+		var fastReq uint64
+		for i, sp := range specs {
 			fn, err := c.ruled(sp.typ, &sp.rules, joinPath(path, goFieldName(sp.goPath)), true)
 			if err != nil {
 				delete(c.memo, t)
@@ -347,7 +395,11 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 			}
 			ro := sp.rules.ReadOnly && !c.opt.ServerVariants && !c.opt.Undescribed
 			n.fields = append(n.fields, dfield{name: sp.name, off: sp.offset, node: fn, readOnly: ro})
+			if i < 64 && fn.kind != dOpt && !ro && !c.opt.Undescribed {
+				fastReq |= 1 << i
+			}
 		}
+		n.fastReq = fastReq
 		if len(n.fields) > 8 {
 			n.byName = make(map[string]int, len(n.fields))
 			for i, f := range n.fields {

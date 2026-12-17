@@ -30,8 +30,8 @@ var (
 	boolType    = reflect.TypeFor[bool]()
 )
 
-// prepareFast marks whether n can be decoded by the fast path and computes n.fastReq on every
-// reachable dStruct node.
+// prepareFast reports whether n can be decoded by the fast path. It does not mutate n, so cached
+// nodes stay safe for concurrent use.
 func prepareFast(n *dnode, undescribed bool) bool {
 	if n.kind != dStruct {
 		return false
@@ -56,19 +56,15 @@ func canFastNode(n *dnode, undescribed bool, seen map[*dnode]bool) bool {
 			return true
 		}
 		seen[n] = true
-		var req uint64
-		for i, f := range n.fields {
+		for _, f := range n.fields {
 			k := f.node
 			if k.kind == dOpt {
 				k = k.elem
-			} else if !f.readOnly && !undescribed {
-				req |= 1 << i
 			}
 			if !canFastNode(k, undescribed, seen) {
 				return false
 			}
 		}
-		n.fastReq = req
 		return true
 	default:
 		return false

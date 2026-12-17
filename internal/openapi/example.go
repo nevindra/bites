@@ -222,7 +222,7 @@ func (r *Registry) exampleValue(goPath string, t reflect.Type, rules *wire.Field
 	} else if !json.Valid(raw) {
 		return fail("is not JSON, and a Body member that is not a string has its example written as JSON (a number, true, an object or a list)")
 	}
-	o := r.codecOptions(Request)
+	o := r.codecOptions(Request, false)
 	if err := jsoncodec.CheckValue(t, rules, raw, o); err != nil {
 		if m == Response && (writesOnly(unwrapPresence(t)) || !r.readable(t)) {
 			return json.RawMessage(raw), nil
@@ -303,7 +303,7 @@ func writesOnly(t reflect.Type) bool {
 
 // readable reports whether the codec can read a t at all.
 func (r *Registry) readable(t reflect.Type) bool {
-	_, err := jsoncodec.CompileDecoder(t, r.codecOptions(Request))
+	_, err := jsoncodec.CompileDecoder(t, r.codecOptions(Request, false))
 	return err == nil
 }
 
@@ -319,7 +319,7 @@ func unwrapPresence(t reflect.Type) reflect.Type {
 
 // stringish reports whether a value of t (an Opt's or a Null's T) is a JSON string on the wire.
 func (r *Registry) stringish(t reflect.Type, m Mode) bool {
-	o := r.codecOptions(m)
+	o := r.codecOptions(m, false)
 	for {
 		sh, err := jsoncodec.Describe(t, o, m.dir())
 		if err != nil {

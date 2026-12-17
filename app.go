@@ -532,10 +532,13 @@ type App struct {
 	docShapes map[string]string           // an OpenAPI path template -> the pattern that made it
 	docAuth   []docScheme                 // the security schemes the routes' Providers use, named in order (ADR 0069)
 	docOps    map[string]docOp            // the operationIds, by what a client generator keeps of them (ADR 0020)
-	docInfo   *Info                       // set by OpenAPI
-	docPath   string
-	docWhere  string
-	doc       []byte // the document, built once when the app starts serving
+	docInfo    *Info // set by OpenAPI
+	docPath    string
+	docWhere   string
+	docChecked bool      // document-wide rules (naming, shedding) validated by Check or start
+	docOnce    sync.Once // guards lazy rendering of doc and docErr
+	doc        []byte    // the document, rendered once on first request (OpenAPI, OpenAPIDocument, bitetest)
+	docErr     error     // any error from rendering doc
 
 	mw         []Middleware // App.Use, outermost first; read at request time (ADR 0048)
 	hasRouteMW bool         // true if any route registered route-level middleware (Use)
