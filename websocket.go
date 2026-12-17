@@ -96,16 +96,22 @@ func (e *MalformedError) Is(target error) bool { return target == ErrMalformedMe
 
 // CloseInfo says how a WebSocket ended: the status and reason (the client's when it closed, the
 // server's when the server did, 1006 for a connection that ended with no close handshake), whether
-// the client started the close, and the error that ended an abnormal one.
-//
-// Its fields (go doc does not list a field through an alias, so they are here):
-//
-//	Status uint16   the close status: the client's when it closed, the server's when it did, 1006 with no close handshake
-//	Reason string   the text that came with the status
-//	Remote bool     true when the client started the close
-//	Cause  CloseCause  why it ended: CauseClient, CauseServer, CauseHandlerError, CauseQueueFull, CausePongTimeout, CauseShutdown, CauseClientFault or CauseLost
-//	Err    error    why a connection ended with no close handshake: the read or write error
-type CloseInfo = engine.WSCloseInfo
+// the client started the close, the fixed Cause (ADR 0063), and the error that ended an abnormal
+// one.
+type CloseInfo struct {
+	// Status is the close status: the client's when it closed, the server's when it did, 1006
+	// when the connection ended with no close handshake.
+	Status uint16
+	// Cause is why it ended: CauseClient, CauseServer, CauseHandlerError, CauseQueueFull,
+	// CausePongTimeout, CauseShutdown, CauseClientFault or CauseLost.
+	Cause CloseCause
+	// Reason is the text that came with the status.
+	Reason string
+	// Remote is true when the client started the close.
+	Remote bool
+	// Err is why a connection ended with no close handshake: the read or write error.
+	Err error
+}
 
 // CloseCause says why a WebSocket ended (ADR 0063): it is CloseInfo.Cause, and what an Observer's
 // SocketClosed is told. The set is fixed, so String, its one method, is safe as a metric label:
@@ -237,7 +243,7 @@ func (s *Socket[Out]) hookSocket() *realtimehook.Socket {
 // is sent as a binary frame and every other Out as a text frame holding its JSON (ADR 0036). It
 // fails with ErrSocketClosed once the socket is closing or closed, and with ErrSendQueueFull,
 // closing the socket with ClosePolicyViolation (1008), when its queue would pass Limits.SendQueue (ADR 0037). A value of
-// a tagged union whose present variant its ServerOnly method names is an error and nothing is
+// a tagged union whose present variant is marked with a readonly struct tag is an error and nothing is
 // sent: that variant is only the server's (ADR 0083).
 func (s *Socket[Out]) Send(v Out) error {
 	if s == nil || s.c.W == nil {
@@ -509,8 +515,15 @@ func closeReason(prefix string, e FieldError) string {
 	return r
 }
 
-func (h *wsHandler[Out, Msg]) Closed(w *engine.WS, info engine.WSCloseInfo) {
+func (h *wsHandler[Out, Msg]) Closed(w *engine.WS, raw engine.WSCloseInfo) {
 	h.plan.addrs.release(&h.sock.c.Slot)
+	info := CloseInfo{
+		Status: raw.Status,
+		Cause:  raw.Cause,
+		Reason: raw.Reason,
+		Remote: raw.Remote,
+		Err:    raw.Err,
+	}
 	if sw := h.plan.watch; sw != nil {
 		defer sw.closed(info) // after OnClose, whether it returns or panics
 	}

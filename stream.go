@@ -3,6 +3,7 @@ package bites
 import (
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"runtime/debug"
 	"strconv"
@@ -16,7 +17,7 @@ import (
 )
 
 // StreamWriter is the writer a Stream's function receives (ADR 0030). It is valid only while that
-// function runs: once the function has returned, Write, WriteString and Flush fail with
+// function runs: once the function has returned, Write, WriteString, ReadFrom and Flush fail with
 // ErrStreamClosed and touch nothing, so a goroutine that kept the writer cannot write into
 // whatever connection owns it next (ADR 0008). It is safe for concurrent use.
 //
@@ -25,15 +26,54 @@ import (
 // an error returned or a panic before it is still an ordinary 500. A write that fails (the client
 // left, or took longer than the write timeout for one chunk) fails every later write too; the
 // connection is closed when the function returns.
-//
-// Its methods (go doc does not list a method through an alias, so they are here):
-//
-//	Write(p []byte) (int, error)              buffers p, as io.Writer
-//	WriteString(s string) (int, error)        buffers s, as io.StringWriter
-//	ReadFrom(r io.Reader) (int64, error)      reads r into the buffer until it ends (at most the declared Length), as io.ReaderFrom
-//	Flush() error                             sends what is buffered now, as one chunk
-//	Live() bool                               whether the Stream was declared Live (a feed Shutdown cancels)
-type StreamWriter = engine.StreamWriter
+type StreamWriter struct {
+	w *engine.StreamWriter
+}
+
+// Write buffers p and flushes full chunks as needed, implementing io.Writer. It returns
+// ErrStreamClosed once the Stream's function has returned.
+func (w *StreamWriter) Write(p []byte) (int, error) {
+	if w == nil || w.w == nil {
+		return 0, ErrStreamClosed
+	}
+	return w.w.Write(p)
+}
+
+// WriteString buffers s and flushes full chunks as needed, implementing io.StringWriter. It
+// returns ErrStreamClosed once the Stream's function has returned.
+func (w *StreamWriter) WriteString(s string) (int, error) {
+	if w == nil || w.w == nil {
+		return 0, ErrStreamClosed
+	}
+	return w.w.WriteString(s)
+}
+
+// ReadFrom reads r until EOF and writes what it read (at most the declared Length on a sized
+// stream), implementing io.ReaderFrom so io.Copy needs no extra buffer. It returns
+// ErrStreamClosed once the Stream's function has returned.
+func (w *StreamWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w == nil || w.w == nil {
+		return 0, ErrStreamClosed
+	}
+	return w.w.ReadFrom(r)
+}
+
+// Flush sends whatever is buffered now as one chunk. It returns ErrStreamClosed once the Stream's
+// function has returned.
+func (w *StreamWriter) Flush() error {
+	if w == nil || w.w == nil {
+		return ErrStreamClosed
+	}
+	return w.w.Flush()
+}
+
+// Live reports whether the Stream was declared Live (a feed Shutdown cancels).
+func (w *StreamWriter) Live() bool {
+	if w == nil || w.w == nil {
+		return false
+	}
+	return w.w.Live()
+}
 
 // ErrStreamClosed is returned by a StreamWriter after its function has returned.
 var ErrStreamClosed = engine.ErrStreamClosed
@@ -236,7 +276,7 @@ type eventsRun[T any] struct {
 
 func (r *eventsRun[T]) Done() { callDone(r.a, r.done) }
 
-func (r *eventsRun[T]) Run(w *StreamWriter) error {
+func (r *eventsRun[T]) Run(w *engine.StreamWriter) error {
 	r.s.W = w
 	return r.fn(r.ctx, EventSender[T]{s: &r.s})
 }
@@ -309,11 +349,15 @@ type streamRun struct {
 	ctx  context.Context
 	fn   func(context.Context, *StreamWriter) error
 	done func()
+	sw   StreamWriter
 }
 
 func (s *streamRun) Done() { callDone(s.a, s.done) }
 
-func (s *streamRun) Run(w *StreamWriter) error { return s.fn(s.ctx, w) }
+func (s *streamRun) Run(w *engine.StreamWriter) error {
+	s.sw.w = w
+	return s.fn(s.ctx, &s.sw)
+}
 
 // EndsCleanlyAtShutdown is the engine's question when Shutdown cut this stream: a live Stream
 // does not end cleanly, so a client cannot take a cut feed for a whole one.

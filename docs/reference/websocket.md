@@ -270,7 +270,13 @@ CloseNormal (1000): the purpose of the connection is fulfilled. The close status
 ### `CloseInfo`
 
 ```go
-type CloseInfo = engine.WSCloseInfo
+type CloseInfo struct {
+	Status uint16
+	Cause  CloseCause
+	Reason string
+	Remote bool
+	Err    error
+}
 ```
 
 CloseInfo says how a WebSocket ended. Its fields are:

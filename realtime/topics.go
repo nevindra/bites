@@ -69,7 +69,7 @@ type TopicsOptions[Out any] struct {
 	// here. It runs on the broker's delivery goroutine, one message after another, so its work must
 	// be bounded (a query with a timeout); a panic in it is recovered, logged at Error with the
 	// topic's name, and drops that message. When Out is a tagged union (ADR 0083), the reference
-	// is best a variant its ServerOnly method names: it crosses the broker, Resolve turns it into a
+	// is best a variant marked with a readonly struct tag: it crosses the broker, Resolve turns it into a
 	// variant a client is sent, and a message that still holds it after Resolve, or in a family
 	// with no Resolve, is not sent to the Sockets and readers (a Warn names the topic and the
 	// variant) while Listen functions get it. PublishLocal does not run it. Nil means a message is

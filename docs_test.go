@@ -716,8 +716,6 @@ func TestEveryGoBlockMarkedCompilesCompiles(t *testing.T) {
 // the codec's error, and Timer, which names an interface literal go doc prints whole.
 var aliasTypes = map[string]reflect.Type{
 	"Timer":           reflect.TypeFor[bites.Timer](),
-	"StreamWriter":    reflect.TypeFor[bites.StreamWriter](),
-	"CloseInfo":       reflect.TypeFor[bites.CloseInfo](),
 	"ServerOnlyError": reflect.TypeFor[bites.ServerOnlyError](),
 	"CloseCause":      reflect.TypeFor[bites.CloseCause](),
 	"SendOnly":        reflect.TypeFor[bites.SendOnly](),

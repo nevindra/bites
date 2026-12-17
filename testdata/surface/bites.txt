@@ -48,6 +48,11 @@ field Bytes.Cookies []SetCookie
 field Bytes.Header Header
 field CloseError.Reason string
 field CloseError.Status uint16
+field CloseInfo.Cause CloseCause
+field CloseInfo.Err error
+field CloseInfo.Reason string
+field CloseInfo.Remote bool
+field CloseInfo.Status uint16
 field Compression.Encoders []Encoder
 field Compression.MinSize int
 field Created.Body T
@@ -523,6 +528,11 @@ method StatusError.Member func(name string) (any, bool)
 method StatusError.WithCode func(code string) *StatusError
 method StatusError.WithHeader func(name, value string) *StatusError
 method StatusError.WithMembers func[T any](members T) *StatusError
+method StreamWriter.Flush func() error
+method StreamWriter.Live func() bool
+method StreamWriter.ReadFrom func(r io.Reader) (int64, error)
+method StreamWriter.Write func(p []byte) (int, error)
+method StreamWriter.WriteString func(s string) (int, error)
 method ULID.AppendText func(b []byte) []byte
 method ULID.Compare func(v ULID) int
 method ULID.IsZero func() bool
@@ -545,7 +555,7 @@ type Checker interface
 type Clock interface
 type CloseCause = engine.WSCause
 type CloseError struct
-type CloseInfo = engine.WSCloseInfo
+type CloseInfo struct
 type Component interface
 type Compression struct
 type Created[T any] struct
@@ -626,7 +636,7 @@ type Socket[Out any] struct
 type Static struct
 type StatusError struct
 type Stream struct
-type StreamWriter = engine.StreamWriter
+type StreamWriter struct
 type Text struct
 type Timer = interface{ Stop() bool }
 type TraceContext struct

@@ -790,12 +790,52 @@ func feed(ctx context.Context, in struct{}) (bites.Stream, error) {
 ### `StreamWriter`
 
 ```go
-type StreamWriter = engine.StreamWriter
+type StreamWriter struct { ... }
 ```
 
-StreamWriter is the writer a Stream's function receives. It is valid only while that function runs: once the function has returned, `Write`, `WriteString` and `Flush` fail with [`ErrStreamClosed`](#errstreamclosed) and touch nothing, so a goroutine that kept the writer cannot write into whatever connection owns it next ([ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)). It is safe for concurrent use.
+StreamWriter is the writer a Stream's function receives. It is valid only while that function runs: once the function has returned, `Write`, `WriteString`, `ReadFrom` and `Flush` fail with [`ErrStreamClosed`](#errstreamclosed) and touch nothing, so a goroutine that kept the writer cannot write into whatever connection owns it next ([ADR 0008](../adr/0008-no-pooled-object-reaches-the-user.md)). It is safe for concurrent use.
 
-Methods: `Write(p []byte) (int, error)`, `WriteString(s string) (int, error)`, `Flush() error`, `ReadFrom(r io.Reader) (int64, error)` (so `io.Copy` into it needs no buffer of its own; the writer is not locked while `r` is read, so a `Write` or a `Flush` from another goroutine goes ahead), and `Live() bool`. Writes are buffered up to 64 KiB and sent as one chunk when the buffer fills, on `Flush`, and when the function returns. Nothing is sent before the first of those, not even the headers, so an error or a panic before it is still an ordinary 500. A write that fails (the client left, or took longer than `Limits.WriteTimeout` for one chunk) fails every later write too.
+Writes are buffered up to 64 KiB and sent as one chunk when the buffer fills, on `Flush`, and when the function returns. Nothing is sent before the first of those, not even the headers, so an error or a panic before it is still an ordinary 500. A write that fails (the client left, or took longer than `Limits.WriteTimeout` for one chunk) fails every later write too.
+
+### `StreamWriter.Write`
+
+```go
+func (w *StreamWriter) Write(p []byte) (int, error)
+```
+
+Buffers `p` and flushes full chunks as needed, implementing `io.Writer`. Returns [`ErrStreamClosed`](#errstreamclosed) once the Stream's function has returned.
+
+### `StreamWriter.WriteString`
+
+```go
+func (w *StreamWriter) WriteString(s string) (int, error)
+```
+
+Buffers `s` and flushes full chunks as needed, implementing `io.StringWriter`. Returns [`ErrStreamClosed`](#errstreamclosed) once the Stream's function has returned.
+
+### `StreamWriter.ReadFrom`
+
+```go
+func (w *StreamWriter) ReadFrom(r io.Reader) (int64, error)
+```
+
+Reads `r` until EOF and writes what it read (at most the declared `Length` on a sized stream), implementing `io.ReaderFrom` so `io.Copy` needs no extra buffer. The writer is not locked while `r` is read, so a `Write` or `Flush` from another goroutine goes ahead. Returns [`ErrStreamClosed`](#errstreamclosed) once the Stream's function has returned.
+
+### `StreamWriter.Flush`
+
+```go
+func (w *StreamWriter) Flush() error
+```
+
+Sends whatever is buffered now as one chunk. Returns [`ErrStreamClosed`](#errstreamclosed) once the Stream's function has returned.
+
+### `StreamWriter.Live`
+
+```go
+func (w *StreamWriter) Live() bool
+```
+
+Reports whether the Stream was declared `Live` (a feed `Shutdown` cancels).
 
 ### `ErrStreamClosed`
 

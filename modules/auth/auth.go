@@ -9,8 +9,9 @@
 //		PerEmail:  limit.NewRate(limit.RateOptions{Name: "login-email", Limit: 50, Period: time.Minute}),
 //	})
 //
-//	acct, err := accounts.Attempt(ctx, in.Client.Addr, in.Body.Email, in.Body.Password) // a 401, a 429 or the account
-//	in.Session.Set(Login{UserID: acct.ID})                              // the session stays in the handler
+//	// With Req bites.Request on the handler's Input struct:
+//	acct, err := accounts.Attempt(ctx, in.Req.ClientAddr(), in.Body.Email, in.Body.Password) // a 401, a 429 or the account
+//	in.Session.Set(Login{UserID: acct.ID})                                                   // the session stays in the handler
 //
 // The module owns the steps of a sign-in that an application gets wrong by leaving one out, and
 // Attempt's doc comment lists each. It owns no table, no route and no session: the application

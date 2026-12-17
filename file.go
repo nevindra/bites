@@ -271,7 +271,7 @@ func (f *fileRun) Done() {
 	fileRunPool.Put(f)
 }
 
-func (f *fileRun) Run(w *StreamWriter) error {
+func (f *fileRun) Run(w *engine.StreamWriter) error {
 	if f.mem {
 		_, err := w.Write(f.data[f.off : f.off+f.n])
 		return err
@@ -329,7 +329,7 @@ func (f *fileRun) Run(w *StreamWriter) error {
 
 // runOpen sends n bytes from off of what the File's Open returns, opened with the request's
 // context. It checks the length against Size first, which catches an Open that was given no Size.
-func (f *fileRun) runOpen(w *StreamWriter) error {
+func (f *fileRun) runOpen(w *engine.StreamWriter) error {
 	rc, err := f.open(f.ctx)
 	if err != nil {
 		return err
