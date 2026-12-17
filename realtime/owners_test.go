@@ -298,13 +298,47 @@ func TestASignOutWithAStatusAServerMayNotSendIsRefusedWithoutPublishing(t *testi
 
 func TestAGapClosesEverySocketOfASocketOwnersWith1012ByDefault(t *testing.T) {
 	bus := bitetest.NewBroker()
-	_, _, sa, sb := twoInstances(t, bus, realtime.SocketOwnersOptions{}, realtime.SocketOwnersOptions{})
+	oa := realtime.NewSocketOwners("signout", bus, realtime.SocketOwnersOptions{})
+	ob := realtime.NewSocketOwners("signout", bus.Peer(), realtime.SocketOwnersOptions{})
+	closed := make(chan bites.CloseInfo, 16)
+	sa, clkA, _ := startWS(t, ownedRoutes(oa, closed))
+	sb, clkB, _ := startWS(t, ownedRoutes(ob, closed))
 	a1, a2 := memWS(t, sa, "/rooms/1"), memWS(t, sa, "/rooms/2")
 	b1 := memWS(t, sb, "/rooms/1")
 	bus.Gap()
+	// spreadClose schedules timers on each app's clock; advance clkA past the 2 ms spread window.
+	clkA.Advance(10 * time.Millisecond)
+	clkB.Advance(10 * time.Millisecond)
 	for _, w := range []*wsc{a1, a2, b1} {
 		w.expectClose(bites.CloseServiceRestart)
 	}
+}
+
+func TestSpreadCloseCancelsItsTimerWhenASocketClosesEarly(t *testing.T) {
+	bus := bitetest.NewBroker()
+	oa := realtime.NewSocketOwners("signout", bus, realtime.SocketOwnersOptions{})
+	closed := make(chan bites.CloseInfo, 8)
+	sa, clk, _ := startWS(t, ownedRoutes(oa, closed))
+	// Open 20 sockets so the spread window is 20 ms (> 0).
+	socks := make([]*wsc, 20)
+	for i := range socks {
+		socks[i] = memWS(t, sa, fmt.Sprintf("/rooms/%d", i))
+	}
+	bus.Gap()
+	// Close every socket from the client side before advancing clk: each spreadClose CloseAt timer
+	// must be stopped automatically when the socket ends instead of pinning the closed *engine.WS.
+	for _, w := range socks {
+		w.closeWith(1000, "client left")
+	}
+	for range socks {
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("socket did not close")
+		}
+	}
+	// Advancing the clock after all sockets ended must not panic or hang.
+	clk.Advance(5 * time.Second)
 }
 
 func TestOnGapReplacesTheDefaultCloseOfEverySocket(t *testing.T) {

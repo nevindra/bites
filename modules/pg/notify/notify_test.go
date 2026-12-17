@@ -934,3 +934,55 @@ func TestAFamilyWhosePrefixOverlapsAnotherOnTheSameBrokerIsRefused(t *testing.T)
 	}()
 	realtime.NewTopics[line]("room.", b, realtime.TopicsOptions[line]{})
 }
+
+func TestAuthRefusalCallsSubscriberFailAndRefusesLaterSubscribes(t *testing.T) {
+	u, err := url.Parse(pgURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword("postgres", "wrong-password-for-refusal-test")
+	logs := &logBuf{}
+	b := notify.New(notify.Options{
+		URL:        bites.NewSecret(u.String()),
+		Log:        logs.logger(),
+		MinBackoff: 50 * time.Millisecond,
+		MaxBackoff: 200 * time.Millisecond,
+	})
+	failed := make(chan error, 4)
+	stop := b.Subscribe("room.1", realtime.Subscriber{
+		Deliver: func([]byte) {},
+		Fail:    func(err error) { failed <- err },
+	})
+	defer stop()
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+
+	select {
+	case err := <-failed:
+		if !errors.Is(err, realtime.ErrBrokerDown) {
+			t.Fatalf("existing subscriber Fail got %v, want realtime.ErrBrokerDown", err)
+		}
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || (pg.Code != "28P01" && pg.Code != "28000") {
+			t.Fatalf("Fail error did not carry Postgres auth SQLSTATE: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Subscriber.Fail was not called on auth refusal; logs:\n%s", logs.String())
+	}
+
+	// A subsequent Subscribe while refused fails immediately with ErrBrokerDown.
+	laterFailed := make(chan error, 1)
+	b.Subscribe("room.2", realtime.Subscriber{
+		Deliver: func([]byte) {},
+		Fail:    func(err error) { laterFailed <- err },
+	})()
+	select {
+	case err := <-laterFailed:
+		if !errors.Is(err, realtime.ErrBrokerDown) {
+			t.Fatalf("later Subscribe Fail got %v, want realtime.ErrBrokerDown", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("later Subscribe did not fail immediately while refused")
+	}
+	waitFor(t, "auth refusal logged at Error", func() bool { return strings.Contains(logs.String(), "level=ERROR") })
+}

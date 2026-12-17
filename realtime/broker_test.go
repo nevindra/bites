@@ -791,3 +791,100 @@ func TestAFamilyWhosePrefixBeginsOrIsBegunByAnotherOnTheSameBrokerIsRefused(t *t
 		t.Errorf("the prefix of a refused family was held: %s", m)
 	}
 }
+
+func TestLocalBrokerRingPreservesOrderAndPostPanicRespectsBacklogAndDeliversGapBeforeNext(t *testing.T) {
+	t.Run("ring buffer wrap-around preserves strict FIFO order", func(t *testing.T) {
+		b := realtime.NewLocalBroker()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var mu sync.Mutex
+		var got []string
+		var first atomic.Bool
+		stop := b.Subscribe("ring", realtime.Subscriber{
+			Deliver: func(p []byte) {
+				if first.CompareAndSwap(false, true) {
+					close(entered)
+					<-release
+				}
+				mu.Lock()
+				got = append(got, string(p))
+				mu.Unlock()
+			},
+		})
+		defer stop()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = b.Publish(context.Background(), "ring", []byte("0"))
+		}()
+		<-entered
+		// Fill half the backlog while blocked, then drain and wrap around several times.
+		for i := 1; i <= 500; i++ {
+			_ = b.Publish(context.Background(), "ring", []byte(fmt.Sprintf("%d", i)))
+		}
+		close(release)
+		<-done
+		for i := 501; i <= 1500; i++ {
+			_ = b.Publish(context.Background(), "ring", []byte(fmt.Sprintf("%d", i)))
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(got) != 1501 {
+			t.Fatalf("got %d messages, want 1501", len(got))
+		}
+		for i, s := range got {
+			if want := fmt.Sprintf("%d", i); s != want {
+				t.Fatalf("got[%d] = %q, want %q", i, s, want)
+			}
+		}
+	})
+
+	t.Run("post-panic calls pending Gap before delivering next message", func(t *testing.T) {
+		b := realtime.NewLocalBroker()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var events []string
+		var calls atomic.Int32
+		stop := b.Subscribe("panicgap", realtime.Subscriber{
+			Deliver: func(p []byte) {
+				c := calls.Add(1)
+				if c == 1 {
+					close(entered)
+					<-release
+					events = append(events, "deliver:"+string(p))
+					return
+				}
+				if c == 1025 {
+					// Panic on the very last pre-drop queued message so ls.lost=true and ls.ahead=0
+					// when the panic unwinds before Gap runs.
+					panic("boom on last pre-drop")
+				}
+				events = append(events, "deliver:"+string(p))
+			},
+			Gap: func() {
+				events = append(events, "gap")
+			},
+		})
+		defer stop()
+		panicked := make(chan any, 1)
+		go func() {
+			defer func() { panicked <- recover() }()
+			_ = b.Publish(context.Background(), "panicgap", []byte("first"))
+		}()
+		<-entered
+		// Queue 1024 items (fills localBacklog) + 1 dropped item (sets ls.lost=true, ls.ahead=1024).
+		for i := range 1025 {
+			_ = b.Publish(context.Background(), "panicgap", []byte(fmt.Sprintf("q%d", i)))
+		}
+		close(release)
+		if r := <-panicked; r == nil {
+			t.Fatal("expected Deliver panic")
+		}
+		// Now ls.lost == true and ls.ahead == 0; next Publish must invoke Gap BEFORE delivering "after".
+		_ = b.Publish(context.Background(), "panicgap", []byte("after"))
+		n := len(events)
+		if n < 2 || events[n-2] != "gap" || events[n-1] != "deliver:after" {
+			t.Fatalf("tail events = %v, want [gap deliver:after]", events[max(0, n-4):])
+		}
+	})
+}

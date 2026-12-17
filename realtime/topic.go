@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/realtimehook"
@@ -40,7 +41,9 @@ type topic[Out any] struct {
 	stop   func()
 	failed *atomic.Bool // set by the Fail of the subscription stop ends
 
-	delay time.Duration // guarded by mu: the last wait before subscribing again for Listen, 0 at first
+	delay      time.Duration // guarded by mu: the last wait before subscribing again for Listen, 0 at first
+	clk        clock.Clock   // guarded by mu: app clock captured from a Socket or EventStream, nil until seen
+	retryTimer clock.Timer   // guarded by mu: pending retryListeners timer, stopped when listeners leave or topic stops
 }
 
 // The waits before a key that only Listen holds is subscribed again after its broker ended the
@@ -71,6 +74,14 @@ type skipBuf struct {
 }
 
 func (t *topic[Out]) log() *slog.Logger { return t.ts.o.Log }
+
+// clockLocked returns the topic's app clock if one has been seen, else the real clock. Caller holds mu.
+func (t *topic[Out]) clockLocked() clock.Clock {
+	if t.clk != nil {
+		return t.clk
+	}
+	return clock.Real()
+}
 
 func (t *topic[Out]) leave() func(*engine.WS) {
 	if t.leaveFn == nil {
@@ -110,6 +121,9 @@ func (t *topic[Out]) len() int {
 
 func (t *topic[Out]) subscribe(s *realtimehook.Socket, skip func(Out) bool) {
 	t.mu.Lock()
+	if t.clk == nil && s.W != nil {
+		t.clk = s.W.Clock()
+	}
 	if t.subs == nil {
 		t.subs = map[*engine.WS]*realtimehook.Socket{}
 	}
@@ -171,6 +185,10 @@ func (t *topic[Out]) listen(fn func(Out)) (stop func()) {
 		once.Do(func() {
 			t.mu.Lock()
 			delete(t.fns, l)
+			if len(t.fns) == 0 && t.retryTimer != nil {
+				t.retryTimer.Stop()
+				t.retryTimer = nil
+			}
 			t.snap.Store(nil)
 			t.mu.Unlock()
 			t.changed()
@@ -180,6 +198,9 @@ func (t *topic[Out]) listen(fn func(Out)) (stop func()) {
 
 func (t *topic[Out]) addReader(q *engine.EventQueue, ev *realtimehook.Events) {
 	t.mu.Lock()
+	if t.clk == nil && ev.Clock != nil {
+		t.clk = ev.Clock
+	}
 	if t.readers == nil {
 		t.readers = map[*engine.EventQueue]*realtimehook.Events{}
 	}
@@ -436,15 +457,23 @@ func (t *topic[Out]) fail(failed *atomic.Bool, born int64, err error) {
 func (t *topic[Out]) retryListeners(failed *atomic.Bool, born int64, err error) (retrying, again bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if time.Duration(time.Now().UnixNano()-born) >= resubscribeMost {
+	clk := t.clockLocked()
+	if time.Duration(clk.Now().UnixNano()-born) >= resubscribeMost {
 		t.delay = 0
 	}
 	again = t.delay > 0
 	if len(t.fns) == 0 || errors.Is(err, ErrBrokerClosed) {
+		if t.retryTimer != nil {
+			t.retryTimer.Stop()
+			t.retryTimer = nil
+		}
 		return false, again
 	}
 	t.delay = min(max(2*t.delay, resubscribeFirst), resubscribeMost)
-	time.AfterFunc(t.delay+rand.N(t.delay/5+1), func() { t.resubscribe(failed) })
+	if t.retryTimer != nil {
+		t.retryTimer.Stop()
+	}
+	t.retryTimer = clk.AfterFunc(t.delay+rand.N(t.delay/5+1), func() { t.resubscribe(failed) })
 	return true, again
 }
 
@@ -471,7 +500,10 @@ func (t *topic[Out]) resubscribe(failed *atomic.Bool) {
 
 // listenToBroker makes the topic's subscription; the caller holds lmu.
 func (t *topic[Out]) listenToBroker() {
-	failed, born := new(atomic.Bool), time.Now().UnixNano()
+	t.mu.RLock()
+	born := t.clockLocked().Now().UnixNano()
+	t.mu.RUnlock()
+	failed := new(atomic.Bool)
 	t.failed = failed
 	t.stop = t.ts.broker.Subscribe(t.name, Subscriber{Deliver: t.deliver, Gap: t.gap, Fail: func(err error) { t.fail(failed, born, err) }})
 }
@@ -512,6 +544,12 @@ func (t *topic[Out]) sync(joining bool) {
 	defer t.lmu.Unlock()
 	n := t.count()
 	if t.stop != nil && (n == 0 || joining && t.failed.Load()) {
+		t.mu.Lock()
+		if t.retryTimer != nil {
+			t.retryTimer.Stop()
+			t.retryTimer = nil
+		}
+		t.mu.Unlock()
 		t.stop()
 		t.stop = nil
 	}
@@ -522,15 +560,24 @@ func (t *topic[Out]) sync(joining bool) {
 
 // spreadClose closes every socket in targets with status, each after a random share of the window
 // the server allows (1 ms a socket, at most the app's go-away spread), so the clients do not
-// reconnect together; it returns the window. targets must not be empty.
+// reconnect together; it returns the window. targets must not be empty. Each timer runs on its
+// socket's app clock through CloseAt and is stopped automatically if the socket ends early so
+// closed sockets are never pinned.
 func spreadClose(targets []*engine.WS, status uint16, reason string) time.Duration {
 	win := targets[0].GoAwayWindow(len(targets))
+	if win <= 0 || len(targets) == 1 {
+		for _, w := range targets {
+			_ = w.Close(status, reason)
+		}
+		return win
+	}
 	for _, w := range targets {
-		if win <= 0 {
-			w.Close(status, reason)
+		delay := rand.N(win)
+		if delay <= 0 {
+			_ = w.Close(status, reason)
 			continue
 		}
-		time.AfterFunc(rand.N(win), func() { w.Close(status, reason) })
+		_ = w.CloseAt(w.Clock().Now().Add(delay), status, reason)
 	}
 	return win
 }

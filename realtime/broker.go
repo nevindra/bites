@@ -233,8 +233,9 @@ type localSub struct {
 	name string
 
 	mu            sync.Mutex // guards what follows; never held while Deliver or Gap runs
-	waiting       [][]byte   // published while Deliver ran, at most localBacklog
-	ahead         int        // while lost, how many of waiting were published before the first drop
+	ring          [][]byte   // ring buffer of payloads published while Deliver ran, len <= localBacklog
+	head, count   int        // index of oldest queued payload and number of queued payloads
+	ahead         int        // while lost, how many queued payloads were published before the first drop
 	busy, stopped bool
 	lost          bool // a payload was dropped and Gap has not been called for it
 }
@@ -247,10 +248,10 @@ func (ls *localSub) deliver(p []byte) {
 	case ls.stopped:
 		ls.mu.Unlock()
 		return
-	case ls.busy && len(ls.waiting) >= localBacklog:
+	case ls.busy && ls.count >= localBacklog:
 		first := !ls.lost
 		if first {
-			ls.lost, ls.ahead = true, len(ls.waiting)
+			ls.lost, ls.ahead = true, ls.count
 		}
 		ls.mu.Unlock()
 		if first {
@@ -258,14 +259,22 @@ func (ls *localSub) deliver(p []byte) {
 		}
 		return
 	case ls.busy:
-		ls.waiting = append(ls.waiting, p)
+		ls.push(p)
 		ls.mu.Unlock()
 		return
 	}
 	ls.busy = true
-	if len(ls.waiting) > 0 { // left by a Deliver that panicked
-		ls.waiting = append(ls.waiting, p)
-		p = ls.next()
+	var warnDrop bool
+	if ls.count > 0 { // left by a Deliver that panicked
+		if ls.count >= localBacklog {
+			if !ls.lost {
+				ls.lost, ls.ahead = true, ls.count
+				warnDrop = true
+			}
+		} else {
+			ls.push(p)
+		}
+		p = nil
 	}
 	done := false
 	defer func() {
@@ -275,11 +284,14 @@ func (ls *localSub) deliver(p []byte) {
 			ls.mu.Unlock()
 		}
 	}()
-	for {
+	if warnDrop {
 		ls.mu.Unlock()
-		ls.s.Deliver(p)
+		slog.Default().Warn("realtime: a subscription of a LocalBroker fell behind and lost messages: its Deliver is slower than what is published to it, so hand the work off there or publish less", "name", ls.name, "waiting", localBacklog)
 		ls.mu.Lock()
-		// The Gap goes where the loss was: after what was queued before the first drop.
+	}
+	for {
+		// The Gap goes where the loss was: after what was queued before the first drop, including
+		// when a prior Deliver panicked with a Gap already due.
 		if ls.lost && ls.ahead == 0 && !ls.stopped {
 			ls.lost = false
 			if ls.s.Gap != nil {
@@ -288,21 +300,50 @@ func (ls *localSub) deliver(p []byte) {
 				ls.mu.Lock()
 			}
 		}
-		if ls.stopped || len(ls.waiting) == 0 {
+		if ls.stopped {
 			break
 		}
-		p = ls.next()
+		if p == nil {
+			if ls.count == 0 {
+				break
+			}
+			p = ls.next()
+		}
+		cur := p
+		p = nil
+		ls.mu.Unlock()
+		ls.s.Deliver(cur)
+		ls.mu.Lock()
 	}
 	done = true
-	ls.busy, ls.waiting = false, nil
+	clear(ls.ring)
+	ls.busy, ls.ring, ls.head, ls.count = false, nil, 0, 0
 	ls.mu.Unlock()
 }
 
-// next takes the oldest waiting payload; the caller holds ls.mu and has seen that there is one.
+// push appends p to the ring buffer; the caller holds ls.mu and has checked ls.count < localBacklog.
+func (ls *localSub) push(p []byte) {
+	if ls.count == len(ls.ring) {
+		n := min(max(len(ls.ring)*2, 8), localBacklog)
+		grown := make([][]byte, n)
+		first := copy(grown, ls.ring[ls.head:])
+		copy(grown[first:], ls.ring[:ls.head])
+		ls.ring = grown
+		ls.head = 0
+	}
+	ls.ring[(ls.head+ls.count)%len(ls.ring)] = p
+	ls.count++
+}
+
+// next takes the oldest waiting payload; the caller holds ls.mu and has seen that ls.count > 0.
 func (ls *localSub) next() []byte {
-	p := ls.waiting[0]
-	ls.waiting[0] = nil
-	ls.waiting = ls.waiting[1:]
+	p := ls.ring[ls.head]
+	ls.ring[ls.head] = nil
+	ls.head = (ls.head + 1) % len(ls.ring)
+	ls.count--
+	if ls.count == 0 {
+		ls.head = 0
+	}
 	if ls.ahead > 0 {
 		ls.ahead--
 	}
@@ -365,7 +406,9 @@ func (b *LocalBroker) Subscribe(name string, s Subscriber) (stop func()) {
 	b.mu.Unlock()
 	return func() {
 		ls.mu.Lock()
-		ls.stopped, ls.waiting = true, nil
+		ls.stopped = true
+		clear(ls.ring)
+		ls.ring, ls.head, ls.count = nil, 0, 0
 		ls.mu.Unlock()
 		b.mu.Lock()
 		if set := b.subs[name]; set != nil {

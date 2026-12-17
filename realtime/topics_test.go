@@ -652,6 +652,37 @@ func TestAKeyThatOnlyListenHoldsStaysUnsubscribedWhenTheBrokerWasClosedOrTheList
 	}
 }
 
+func TestRetryListenersUsesAppClockAndCancelsTimerWhenListenerStops(t *testing.T) {
+	bus := bitetest.NewBroker()
+	rooms := realtime.NewTopics[wsOut]("room.", bus, realtime.TopicsOptions[wsOut]{Log: quiet()})
+	srv, clk, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, rooms.Subscribe("1", s)
+		})
+	})
+	c := memWS(t, srv, "/feed")
+	waitFor(t, "socket joined", func() bool { return rooms.Len("1") == 1 })
+	stop, err := rooms.Listen("1", func(wsOut) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus.FailSubscriptions(errors.New("revoked"))
+	c.expectClose(bites.CloseInternalError)
+	c.closeWith(1011, "")
+	// Without advancing the app clock, retryListeners must not have resubscribed yet.
+	time.Sleep(150 * time.Millisecond)
+	if n := bus.Subscriptions("room.1"); n != 0 {
+		t.Fatalf("resubscribed before app clock advanced: %d", n)
+	}
+	// Stopping the listener cancels the pending retry timer.
+	stop()
+	clk.Advance(time.Second)
+	time.Sleep(20 * time.Millisecond)
+	if n := bus.Subscriptions("room.1"); n != 0 {
+		t.Fatalf("resubscribed after listener stopped: %d", n)
+	}
+}
+
 // deadBroker ends every subscription as it is made, with a failure that is not ErrBrokerClosed.
 type deadBroker struct {
 	refusalBroker

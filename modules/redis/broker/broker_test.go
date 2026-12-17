@@ -1,6 +1,7 @@
 package broker_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -1175,4 +1176,147 @@ func TestAConnectionThatDiesAsSoonAsItSubscribesIsRetriedWithAGrowingPauseThatSt
 	if line := logs.String()[before:]; !strings.Contains(line, "retry_in=2") {
 		t.Fatalf("after a connection that held for MaxBackoff the pause did not start over at MinBackoff: %s", line)
 	}
+}
+
+// fakeRESP is a minimal in-process RESP2 server for testing subscribe disconnect and ping timeout
+// behaviour without requiring an external Redis process.
+func startFakeRESP(t *testing.T, onConn func(c net.Conn, r *bufio.Reader)) (addr string, accepts *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var n atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				onConn(c, bufio.NewReader(c))
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), &n
+}
+
+// readRESPArray reads one RESP array command (e.g. *2\r\n$10\r\nPSUBSCRIBE\r\n$7\r\nbites:*\r\n).
+func readRESPArray(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(line, "*") {
+		return nil, fmt.Errorf("unexpected RESP line %q", line)
+	}
+	var count int
+	if _, err := fmt.Sscanf(line, "*%d", &count); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, count)
+	for range count {
+		hdr, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		var sz int
+		if _, err := fmt.Sscanf(hdr, "$%d", &sz); err != nil {
+			return nil, err
+		}
+		buf := make([]byte, sz+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		out = append(out, string(buf[:sz]))
+	}
+	return out, nil
+}
+
+func TestDisconnectDoesNotTriggerHiddenZeroBackoffReconnectAndSetsReadyFalseImmediately(t *testing.T) {
+	dropFirst := make(chan struct{})
+	addr, accepts := startFakeRESP(t, func(c net.Conn, r *bufio.Reader) {
+		for {
+			cmd, err := readRESPArray(r)
+			if err != nil || len(cmd) == 0 {
+				return
+			}
+			switch strings.ToUpper(cmd[0]) {
+			case "HELLO":
+				fmt.Fprint(c, "-ERR unknown command HELLO\r\n")
+			case "CLIENT":
+				fmt.Fprint(c, "+OK\r\n")
+			case "PSUBSCRIBE":
+				pat := cmd[1]
+				fmt.Fprintf(c, "*3\r\n$10\r\npsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(pat), pat)
+				<-dropFirst
+				return
+			}
+		}
+	})
+	client := redis.NewClient(&redis.Options{Addr: addr, Protocol: 2, MaxRetries: -1})
+	t.Cleanup(func() { client.Close() })
+	logs := &logBuf{}
+	b := broker.NewWith(client, broker.Options{
+		Prefix:     "test",
+		Log:        logs.logger(),
+		MinBackoff: 400 * time.Millisecond,
+		MaxBackoff: time.Second,
+		KeepAlive:  time.Second,
+	})
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+
+	waitFor(t, "broker ready on fake RESP", b.Ready)
+	before := accepts.Load()
+	close(dropFirst)
+	waitFor(t, "broker not ready after drop", func() bool { return !b.Ready() })
+	// During MinBackoff (400ms), go-redis must NOT perform a hidden zero-backoff reconnect.
+	time.Sleep(150 * time.Millisecond)
+	if got := accepts.Load(); got != before {
+		t.Fatalf("accepted %d connections after drop during MinBackoff (before=%d): hidden reconnect occurred", got, before)
+	}
+}
+
+func TestBlackholedPingIsBoundedAndMarksBrokerNotReady(t *testing.T) {
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+	addr, _ := startFakeRESP(t, func(c net.Conn, r *bufio.Reader) {
+		for {
+			cmd, err := readRESPArray(r)
+			if err != nil || len(cmd) == 0 {
+				return
+			}
+			switch strings.ToUpper(cmd[0]) {
+			case "HELLO":
+				fmt.Fprint(c, "-ERR unknown command HELLO\r\n")
+			case "CLIENT":
+				fmt.Fprint(c, "+OK\r\n")
+			case "PSUBSCRIBE":
+				pat := cmd[1]
+				fmt.Fprintf(c, "*3\r\n$10\r\npsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(pat), pat)
+				// Stop answering any PING (blackhole).
+				<-unblock
+				return
+			}
+		}
+	})
+	client := redis.NewClient(&redis.Options{Addr: addr, Protocol: 2, MaxRetries: -1})
+	t.Cleanup(func() { client.Close() })
+	logs := &logBuf{}
+	b := broker.NewWith(client, broker.Options{
+		Prefix:     "pingtest",
+		Log:        logs.logger(),
+		MinBackoff: 500 * time.Millisecond,
+		MaxBackoff: time.Second,
+		KeepAlive:  80 * time.Millisecond,
+	})
+	go b.Run(context.Background())
+	t.Cleanup(func() { b.Close() })
+
+	waitFor(t, "broker ready before blackhole", b.Ready)
+	waitFor(t, "watchdog detects silent connection and marks not ready", func() bool { return !b.Ready() })
 }

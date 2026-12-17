@@ -554,7 +554,7 @@ func (b *Broker) takeLocked() (failed []func(error)) {
 // listen holds one subscription connection until it fails; since is when the subscription was
 // confirmed, zero if it never was.
 func (b *Broker) listen(ctx context.Context) (since time.Time, err error) {
-	ps := b.c.PSubscribe(ctx, b.pattern) // the error of the write is the error of the first Receive
+	ps := b.c.PSubscribe(ctx) // no patterns yet: dial and send PSUBSCRIBE explicitly below so errors are not swallowed
 	b.mu.Lock()
 	if ctx.Err() != nil {
 		b.mu.Unlock()
@@ -569,10 +569,22 @@ func (b *Broker) listen(ctx context.Context) (since time.Time, err error) {
 		b.mu.Unlock()
 		_ = ps.Close()
 	}()
+	subCtx, subCancel := context.WithTimeout(ctx, b.opt.KeepAlive)
+	err = ps.PSubscribe(subCtx, b.pattern)
+	subCancel()
+	if err != nil {
+		return since, err
+	}
+	// Pass a cancelled, deadline-free context to ReceiveTimeout once the connection is open:
+	// go-redis reads from the open connection with no extra deadline, and if the connection drops,
+	// its internal releaseConnWithLock reconnect attempt aborts immediately instead of dialing
+	// Redis with zero backoff behind listen's back.
+	noReconnect, cancelNoReconnect := context.WithCancel(context.Background())
+	cancelNoReconnect()
 	// The subscription counts only once Redis confirms it: a message published after Ready is
 	// true is heard.
 	for {
-		msg, err := ps.ReceiveTimeout(ctx, b.opt.KeepAlive)
+		msg, err := ps.ReceiveTimeout(noReconnect, b.opt.KeepAlive)
 		if err != nil {
 			if timeout(err) {
 				return since, fmt.Errorf("Redis did not confirm PSUBSCRIBE %s within %v: %w", b.pattern, b.opt.KeepAlive, err)
@@ -593,6 +605,7 @@ func (b *Broker) listen(ctx context.Context) (since time.Time, err error) {
 	var delivering, silent atomic.Bool
 	done := make(chan struct{})
 	defer close(done)
+	pingTimeout := min(b.opt.KeepAlive, 5*time.Second)
 	go func() {
 		tick := time.NewTicker(b.opt.KeepAlive)
 		defer tick.Stop()
@@ -608,20 +621,25 @@ func (b *Broker) listen(ctx context.Context) (since time.Time, err error) {
 				continue
 			}
 			if !pinged {
-				if ps.Ping(ctx) == nil {
+				pctx, pcancel := context.WithTimeout(ctx, pingTimeout)
+				perr := ps.Ping(pctx)
+				pcancel()
+				if perr == nil {
 					pinged = true
 					continue
 				}
 			}
+			b.setUp(false)
 			silent.Store(true)
 			_ = ps.Close()
 			return
 		}
 	}()
 	for {
-		msg, err := ps.ReceiveTimeout(ctx, 0)
+		msg, err := ps.ReceiveTimeout(noReconnect, 0)
 		reads.Add(1)
 		if err != nil {
+			b.setUp(false)
 			if silent.Load() {
 				return since, fmt.Errorf("Redis did not answer a PING on the subscription connection within %v, so the connection is taken as lost: %w", b.opt.KeepAlive, err)
 			}

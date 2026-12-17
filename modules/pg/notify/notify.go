@@ -98,6 +98,7 @@ type Broker struct {
 	subs      map[string]map[*subscriber]struct{}
 	listening bool
 	closed    bool
+	refused   error    // why Postgres refused auth/permission on the LISTEN connection; nil while live
 	prefixes  []string // of the Topics made on this Broker
 
 	running   atomic.Bool
@@ -332,6 +333,13 @@ func (b *Broker) Subscribe(name string, sub realtime.Subscriber) func() {
 		}
 		return func() {}
 	}
+	if err := b.refused; err != nil {
+		b.mu.Unlock()
+		if s.fail != nil {
+			s.fail(err)
+		}
+		return func() {}
+	}
 	s.missed = !b.listening
 	if b.subs[name] == nil {
 		b.subs[name] = map[*subscriber]struct{}{}
@@ -411,7 +419,12 @@ func (b *Broker) Run(ctx context.Context) error {
 			pause = b.opt.MinBackoff
 		}
 		wait := pause + time.Duration(rand.Int64N(int64(pause)/5+1))
-		b.opt.Log.Warn("pg/notify: the LISTEN connection ended", "err", err, "retry_in", wait)
+		if refusal(err) {
+			err = b.refuse(err)
+			b.opt.Log.Error("pg/notify: Postgres refused the LISTEN connection, so this instance hears nothing; retrying", "err", err, "channel", b.opt.Channel, "retry_in", wait)
+		} else {
+			b.opt.Log.Warn("pg/notify: the LISTEN connection ended", "err", err, "retry_in", wait)
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -420,6 +433,47 @@ func (b *Broker) Run(ctx context.Context) error {
 		pause = min(pause*2, b.opt.MaxBackoff)
 	}
 	return nil
+}
+
+// refusal reports whether Postgres refused authentication or permission on the LISTEN connection
+// (SQLSTATE 28P01 invalid_password, 28000 invalid_authorization_specification, 42501
+// insufficient_privilege), matching redis/broker and natsbroker.
+func refusal(err error) bool {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) {
+		return false
+	}
+	switch pg.Code {
+	case "28P01", "28000", "42501":
+		return true
+	}
+	return false
+}
+
+// refuse ends every subscription because Postgres refused the LISTEN connection, and returns the
+// error they were ended with, which a Subscribe fails with until LISTEN succeeds again.
+func (b *Broker) refuse(cause error) error {
+	err := fmt.Errorf("pg/notify: Postgres refused the LISTEN connection for channel %q, so this instance hears nothing: check the role credentials and permissions: %w: %w", b.opt.Channel, realtime.ErrBrokerDown, cause)
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return err
+	}
+	b.refused = err
+	var failed []func(error)
+	for _, set := range b.subs {
+		for s := range set {
+			if s.fail != nil {
+				failed = append(failed, s.fail)
+			}
+		}
+	}
+	b.subs = map[string]map[*subscriber]struct{}{}
+	b.mu.Unlock()
+	for _, f := range failed {
+		f(err)
+	}
+	return err
 }
 
 // shutdown closes the Broker: Publish and Subscribe are refused from now on, Ready is false and
@@ -447,6 +501,9 @@ func (b *Broker) shutdown() {
 func (b *Broker) setListening(up bool) {
 	b.mu.Lock()
 	b.listening = up
+	if up {
+		b.refused = nil
+	}
 	var gaps []func()
 	if up {
 		for _, set := range b.subs {
@@ -486,7 +543,11 @@ func (b *Broker) listen(ctx context.Context) (since time.Time, err error) {
 	if err != nil {
 		return since, err
 	}
-	defer conn.Close(context.WithoutCancel(ctx))
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = conn.Close(cctx)
+		ccancel()
+	}()
 	lctx, lcancel := context.WithTimeout(ctx, b.opt.KeepAlive)
 	_, err = conn.Exec(lctx, "LISTEN "+pgx.Identifier{b.opt.Channel}.Sanitize())
 	lcancel()
