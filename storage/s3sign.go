@@ -80,6 +80,27 @@ func canonicalQuery(q url.Values) string {
 	return strings.Join(parts, "&")
 }
 
+// trimAll implements AWS SigV4 Trimall: trims outer whitespace and collapses sequential spaces
+// and tabs to a single space.
+func trimAll(v string) string {
+	v = strings.TrimSpace(v)
+	var b strings.Builder
+	inSpace := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == ' ' || c == '\t' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 // signature computes the signature of a canonical request. headers are lowercase names to values,
 // and include host.
 func (s signer) signature(method, canonPath, canonQuery string, headers map[string]string, payload string, t time.Time) (sig, signedHeaders, scope string) {
@@ -90,7 +111,7 @@ func (s signer) signature(method, canonPath, canonQuery string, headers map[stri
 	sort.Strings(names)
 	var ch strings.Builder
 	for _, n := range names {
-		ch.WriteString(n + ":" + strings.TrimSpace(headers[n]) + "\n")
+		ch.WriteString(n + ":" + trimAll(headers[n]) + "\n")
 	}
 	signedHeaders = strings.Join(names, ";")
 	canonical := strings.Join([]string{method, canonPath, canonQuery, ch.String(), signedHeaders, payload}, "\n")

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -361,5 +362,148 @@ func TestS3OpenHandlesUnknownContentLengthAndEmptyETag(t *testing.T) {
 	}
 	if sawEmptyIfMatch.Load() {
 		t.Fatal("sent an empty If-Match header when ETag was empty")
+	}
+}
+
+type captureDoer struct {
+	mu  sync.Mutex
+	req *http.Request
+}
+
+func (d *captureDoer) Do(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+	}
+	d.mu.Lock()
+	d.req = r.Clone(r.Context())
+	d.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Etag": {`"e"`}},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}, nil
+}
+
+func TestS3SigV4CollapsesSequentialSpacesInCanonicalHeaders(t *testing.T) {
+	clk := bitetest.NewClock()
+
+	signFor := func(metaVal string) string {
+		d := &captureDoer{}
+		s := storage.NewS3(storage.S3Options{
+			Endpoint:    "https://s3.example.com",
+			Region:      "us-east-1",
+			Bucket:      "b",
+			Credentials: storage.StaticCredentials("AKIAEXAMPLE", "SECRETEXAMPLE", ""),
+			HTTPClient:  d,
+			Clock:       clk,
+		})
+		_, err := s.Put(context.Background(), "k.txt", strings.NewReader("hi"), storage.PutOptions{
+			Size:     2,
+			Metadata: map[string]string{"note": metaVal},
+		})
+		if err != nil {
+			t.Fatalf("Put(%q): %v", metaVal, err)
+		}
+		return d.req.Header.Get("Authorization")
+	}
+
+	base := signFor("a b")
+	for _, v := range []string{"a  b", "a    b", "  a   b  "} {
+		if got := signFor(v); got != base {
+			t.Fatalf("Authorization for metadata %q = %q, want %q (same as collapsed \"a b\")", v, got, base)
+		}
+	}
+}
+
+func TestS3SigV4LowercasesHostAndStripsDefaultPorts(t *testing.T) {
+	clk := bitetest.NewClock()
+	ctx := context.Background()
+
+	makeStore := func(endpoint string) (*storage.S3, *captureDoer) {
+		d := &captureDoer{}
+		return storage.NewS3(storage.S3Options{
+			Endpoint:    endpoint,
+			Region:      "us-east-1",
+			Bucket:      "b",
+			Credentials: storage.StaticCredentials("AKIAEXAMPLE", "SECRETEXAMPLE", ""),
+			HTTPClient:  d,
+			Clock:       clk,
+		}), d
+	}
+
+	for _, tc := range []struct {
+		name      string
+		canonical string
+		variants  []string
+		wantHost  string
+	}{
+		{
+			name:      "https default port 443",
+			canonical: "https://s3.example.com",
+			variants:  []string{"https://S3.EXAMPLE.COM", "https://S3.Example.Com:443", "https://s3.example.com:443"},
+			wantHost:  "s3.example.com",
+		},
+		{
+			name:      "http default port 80",
+			canonical: "http://s3.example.com",
+			variants:  []string{"http://S3.EXAMPLE.COM", "http://S3.Example.Com:80", "http://s3.example.com:80"},
+			wantHost:  "s3.example.com",
+		},
+		{
+			name:      "https non-default port preserved and lowercased",
+			canonical: "https://s3.example.com:8443",
+			variants:  []string{"https://S3.EXAMPLE.COM:8443"},
+			wantHost:  "s3.example.com:8443",
+		},
+		{
+			name:      "http non-default port preserved and lowercased",
+			canonical: "http://s3.example.com:443",
+			variants:  []string{"http://S3.EXAMPLE.COM:443"},
+			wantHost:  "s3.example.com:443",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			canonS, canonD := makeStore(tc.canonical)
+			if _, err := canonS.Stat(ctx, "k.txt"); err != nil {
+				t.Fatal(err)
+			}
+			canonAuth := canonD.req.Header.Get("Authorization")
+			canonGet, err := canonS.PresignGet(ctx, "k.txt", storage.GetURL{Expires: time.Minute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonPut, err := canonS.PresignPut(ctx, "k.txt", storage.PutURL{Expires: time.Minute, Size: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, ep := range tc.variants {
+				s, d := makeStore(ep)
+				if _, err := s.Stat(ctx, "k.txt"); err != nil {
+					t.Fatal(err)
+				}
+				if d.req.URL.Host != tc.wantHost {
+					t.Errorf("%s: request URL host = %q, want %q", ep, d.req.URL.Host, tc.wantHost)
+				}
+				if got := d.req.Header.Get("Authorization"); got != canonAuth {
+					t.Errorf("%s: Authorization = %q, want %q", ep, got, canonAuth)
+				}
+				g, err := s.PresignGet(ctx, "k.txt", storage.GetURL{Expires: time.Minute})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if g.URL != canonGet.URL {
+					t.Errorf("%s: PresignGet URL = %q, want %q", ep, g.URL, canonGet.URL)
+				}
+				p, err := s.PresignPut(ctx, "k.txt", storage.PutURL{Expires: time.Minute, Size: 5})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p.URL != canonPut.URL {
+					t.Errorf("%s: PresignPut URL = %q, want %q", ep, p.URL, canonPut.URL)
+				}
+			}
+		})
 	}
 }

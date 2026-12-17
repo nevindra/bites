@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -150,6 +151,7 @@ func NewS3(o S3Options) *S3 {
 		refuse("Endpoint %q is not an address: give it as https://host or http://host:port, with no path", o.Endpoint)
 	}
 	u.Path = ""
+	u.Host = canonicalHost(u.Scheme, u.Host)
 	hc := o.HTTPClient
 	if hc == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -173,6 +175,21 @@ func NewS3(o S3Options) *S3 {
 		hc:     hc,
 		clock:  o.Clock,
 	}
+}
+
+func canonicalHost(scheme, host string) string {
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return strings.ToLower(host)
+	}
+	h = strings.ToLower(h)
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		if strings.Contains(h, ":") {
+			return "[" + h + "]"
+		}
+		return h
+	}
+	return net.JoinHostPort(h, port)
 }
 
 func capText(n int64) string {
