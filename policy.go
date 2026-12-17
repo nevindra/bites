@@ -952,16 +952,12 @@ func (a *App) guardError(err error, policy string) *GuardError {
 		se = a.mapError(err)
 	}
 	if se == nil || se.Status < 400 || se.Status > 599 {
-		a.log.Error("bites: guard error", "err", err, "policy", policy)
 		ge.Status = 500
 		return ge
 	}
 	ge.Status, ge.Message, ge.Code = se.Status, se.Message, se.code
 	if se.Status == 500 {
 		ge.Message = "" // InternalServerError's text is for the log, as on an HTTP route
-	}
-	if se.Status >= 500 {
-		a.log.Error("bites: guard error", "err", err, "status", se.Status, "policy", policy)
 	}
 	return ge
 }

@@ -1400,3 +1400,27 @@ func NewRegistrationError(msg string) *RegistrationError
 ```
 
 NewRegistrationError returns a `*RegistrationError` carrying `msg`, so modules outside the core package report registration mistakes with the same `*RegistrationError` type that `errors.As` finds.
+
+### `App.MapError`
+
+```go
+func (a *App) MapError(err error) *StatusError
+```
+
+MapError runs the app's `Options.ErrorMapper` on `err`, recovering and logging any panic as an HTTP route does, and returns the mapped `*StatusError` or nil when no mapper is set or it returns nil. Transport modules such as `modules/grpcbites` call it to apply the app's error mapper to handler errors.
+
+### `App.TraceContext`
+
+```go
+func (a *App) TraceContext() TraceContext
+```
+
+TraceContext returns the W3C Trace Context setting configured in `Options.TraceContext`, so transport modules such as `modules/grpcbites` read incoming `traceparent` metadata or begin a root trace under the same rule as HTTP routes.
+
+### `App.CallContext`
+
+```go
+func (a *App) CallContext(ctx context.Context, method, requestID string) (context.Context, func([]slog.Attr) []slog.Attr)
+```
+
+CallContext returns a child of `ctx` carrying the app's logger, clock, `method` and `requestID` so `Logger`, `Now`, `AddLogAttrs` and `middleware.RequestIDFrom` work in a transport module such as `modules/grpcbites` the way they do in an HTTP handler. Call the returned finish function when the call ends to append any attributes added with `AddLogAttrs` to `dst` and release the context's link to its parent.

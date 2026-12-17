@@ -17,6 +17,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/middleware"
 	"github.com/nevindra/bites/modules/grpcbites"
 	"github.com/nevindra/bites/observe"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -73,6 +74,25 @@ func (e *echo) Echo(ctx context.Context, in *wrapperspb.StringValue) (*wrappersp
 		return nil, status.Error(codes.Aborted, "try again")
 	case "wrapped":
 		return nil, fmt.Errorf("charge: %w", status.Error(codes.Aborted, "try again"))
+	case "coded":
+		return nil, bites.Conflict("order already exists").WithCode("ORDER_EXISTS")
+	case "unlocated":
+		var sku string
+		return nil, bites.Invalid(&sku, "must not be empty")
+	case "manyfields":
+		errs := make([]error, 25)
+		for i := range errs {
+			errs[i] = bites.InvalidAt(fmt.Sprintf("body.f%d", i), "bad")
+		}
+		return nil, errors.Join(errs...)
+	case "joined-status":
+		return nil, errors.Join(status.Error(codes.Unavailable, "downstream"), bites.NotFound("explicit not found").WithCode("MISSING"))
+	case "direct-internal":
+		return nil, status.Error(codes.Internal, "secret-internal-detail")
+	case "direct-unknown":
+		return nil, status.Error(codes.Unknown, "unknown-detail")
+	case "mapped":
+		return nil, errForeignNotFound
 	case "limited":
 		return nil, bites.TooManyRequests("slow down")
 	case "deadline":
@@ -84,12 +104,15 @@ func (e *echo) Echo(ctx context.Context, in *wrapperspb.StringValue) (*wrappersp
 		return nil, fmt.Errorf("query db-7.internal as app_rw: %w", ctx.Err())
 	case "trace":
 		t, ok := observe.TraceFrom(ctx)
+		bites.AddLogAttrs(ctx, slog.String("order", "ord-9"))
 		bites.Logger(ctx).Info("from the handler")
-		return wrapperspb.String(fmt.Sprint(ok, " ", t.ID.String())), nil
+		return wrapperspb.String(fmt.Sprint(ok, " ", t.ID.String(), " ", middleware.RequestIDFrom(ctx))), nil
 	default:
 		return wrapperspb.String(v), nil
 	}
 }
+
+var errForeignNotFound = errors.New("sql: no rows in result set")
 
 func (e *echo) Count(in *wrapperspb.StringValue, st grpc.ServerStreamingServer[wrapperspb.StringValue]) error {
 	e.counted.Add(1)
@@ -235,7 +258,10 @@ func TestAHandlersErrorIsTheStatusAnHTTPRouteWouldAnswer(t *testing.T) {
 		{"notfound", codes.NotFound, "no order 7"},
 		{"limited", codes.ResourceExhausted, "slow down"},
 		{"status", codes.Aborted, "try again"},
-		{"wrapped", codes.Aborted, "charge: rpc error: code = Aborted desc = try again"}, // grpc-go's status.FromError: the whole text
+		{"wrapped", codes.Internal, "internal error"}, // wrapped downstream gRPC status never leaks internal wrapping text
+		{"unlocated", codes.Internal, "internal error"},
+		{"direct-internal", codes.Internal, "internal error"},
+		{"direct-unknown", codes.Unknown, "unknown-detail"},
 		{"boom", codes.Internal, "internal error"},
 		{"panic", codes.Internal, "internal error"},
 	} {
@@ -282,29 +308,45 @@ func TestAHandlersErrorIsTheStatusAnHTTPRouteWouldAnswer(t *testing.T) {
 }
 
 func TestEachCallIsOneLogRecordWithItsMethodCodeDurationRequestIDAndTrace(t *testing.T) {
-	s := serve(t, grpcbites.Options{}, nil)
-	ctx := metadata.AppendToOutgoingContext(withToken("ada"), "x-request-id", "req-42", "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-	got, err := echoClient{s.conn}.Echo(ctx, "trace")
-	if err != nil || got != "true 4bf92f3577b34da6a3ce929d0e0e4736" {
-		t.Fatalf("the handler saw the trace %q, %v", got, err)
-	}
-	if _, err := (echoClient{s.conn}).Echo(withToken("bob"), "hi"); status.Code(err) != codes.PermissionDenied {
+	log := &syncBuffer{}
+	app := bites.New(bites.Options{
+		Logger:       slog.New(slog.NewJSONHandler(log, nil)),
+		TraceContext: bites.TraceContext{On: true},
+	})
+	app.Provide(userOf)
+	lis := bufconn.Listen(1 << 20)
+	srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+	srv.Require(adminOnly).RegisterService(&echoDesc, &echo{})
+	bitetest.New(t, app)
+	conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
 		t.Fatal(err)
 	}
-	recs := s.log.records(t, "grpc")
+	t.Cleanup(func() { conn.Close() })
+
+	ctx := metadata.AppendToOutgoingContext(withToken("ada"), "x-request-id", "req-42", "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	got, err := echoClient{conn}.Echo(ctx, "trace")
+	if err != nil || got != "true 4bf92f3577b34da6a3ce929d0e0e4736 req-42" {
+		t.Fatalf("the handler saw %q, %v", got, err)
+	}
+	if _, err := (echoClient{conn}).Echo(withToken("bob"), "hi"); status.Code(err) != codes.PermissionDenied {
+		t.Fatal(err)
+	}
+	recs := log.records(t, "grpc")
 	if len(recs) != 2 {
 		t.Fatalf("%d records, want 2", len(recs))
 	}
 	ok := recs[0]
-	if ok["method"] != "/test.Echo/Echo" || ok["code"] != "OK" || ok["request_id"] != "req-42" || ok["trace_id"] != "4bf92f3577b34da6a3ce929d0e0e4736" || (ok["span_id"] == "00f067aa0ba902b7" || ok["span_id"] == "0000000000000000") || ok["duration"] == nil {
+	if ok["method"] != "/test.Echo/Echo" || ok["code"] != "OK" || ok["request_id"] != "req-42" || ok["trace_id"] != "4bf92f3577b34da6a3ce929d0e0e4736" || (ok["span_id"] == "00f067aa0ba902b7" || ok["span_id"] == "0000000000000000") || ok["duration"] == nil || ok["order"] != "ord-9" {
 		t.Fatalf("the allowed call's record: %v", ok)
 	}
 	denied := recs[1]
 	if denied["code"] != "PermissionDenied" || !strings.HasPrefix(fmt.Sprint(denied["policy"]), "grpcbites_test.init.func1 (at grpcbites_test.go:") {
 		t.Fatalf("the refused call's record: %v", denied)
 	}
-	if len(s.log.records(t, "from the handler")) != 1 {
-		t.Fatal("bites.Logger(ctx) in the handler did not write to the app's logger")
+	handlerLogs := log.records(t, "from the handler")
+	if len(handlerLogs) != 1 || handlerLogs[0]["method"] != "/test.Echo/Echo" || handlerLogs[0]["request_id"] != "req-42" {
+		t.Fatalf("bites.Logger(ctx) in handler: %v, want method and request_id", handlerLogs)
 	}
 }
 
@@ -688,6 +730,151 @@ func TestShutdownDoesNotDeadlockOnWedgedHandlerAndSurfacesFatalServeFailure(t *t
 		}
 		if !ln.closed.Load() {
 			t.Fatal("Options.Listener was leaked when an earlier Component failed to start")
+		}
+	})
+}
+
+func TestHandlerErrorCodeErrorMapperFieldCapTraceContextClockAndGuardSingleLog(t *testing.T) {
+	t.Run("StatusError.WithCode, ErrorMapper, field cap, explicit bites precedence, and Unknown/Internal logging", func(t *testing.T) {
+		log := &syncBuffer{}
+		app := bites.New(bites.Options{
+			Logger: slog.New(slog.NewJSONHandler(log, nil)),
+			ErrorMapper: func(err error) *bites.StatusError {
+				if errors.Is(err, errForeignNotFound) {
+					return bites.NotFound("row not found").WithCode("ROW_MISSING")
+				}
+				return nil
+			},
+		})
+		lis := bufconn.Listen(1 << 20)
+		srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+		srv.Public().RegisterService(&echoDesc, &echo{})
+		bitetest.New(t, app)
+		conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		c := echoClient{conn}
+
+		reasonOf := func(err error) string {
+			for _, d := range status.Convert(err).Details() {
+				if ei, ok := d.(*errdetails.ErrorInfo); ok && ei.GetDomain() == "bites" {
+					return ei.GetReason()
+				}
+			}
+			return ""
+		}
+
+		// StatusError.WithCode reaches ErrorInfo.
+		if _, err := c.Echo(context.Background(), "coded"); status.Code(err) != codes.Aborted || reasonOf(err) != "ORDER_EXISTS" {
+			t.Fatalf("coded: err=%v reason=%q, want Aborted + ORDER_EXISTS", err, reasonOf(err))
+		}
+		// Options.ErrorMapper maps foreign errors and preserves WithCode.
+		if _, err := c.Echo(context.Background(), "mapped"); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "row not found" || reasonOf(err) != "ROW_MISSING" {
+			t.Fatalf("mapped: err=%v reason=%q, want NotFound + ROW_MISSING", err, reasonOf(err))
+		}
+		// Explicit bites.StatusError wins over joined downstream gRPC status.
+		if _, err := c.Echo(context.Background(), "joined-status"); status.Code(err) != codes.NotFound || reasonOf(err) != "MISSING" {
+			t.Fatalf("joined-status: err=%v reason=%q, want NotFound + MISSING", err, reasonOf(err))
+		}
+		// Located field violations are capped at 20.
+		if _, err := c.Echo(context.Background(), "manyfields"); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("manyfields: err=%v, want InvalidArgument", err)
+		} else {
+			var n int
+			for _, d := range status.Convert(err).Details() {
+				if br, ok := d.(*errdetails.BadRequest); ok {
+					n = len(br.GetFieldViolations())
+				}
+			}
+			if n != 20 {
+				t.Fatalf("manyfields violations = %d, want 20", n)
+			}
+		}
+		// Direct Internal and Unknown log at ERROR with their cause.
+		_, _ = c.Echo(context.Background(), "direct-internal")
+		_, _ = c.Echo(context.Background(), "direct-unknown")
+		var sawInternal, sawUnknown bool
+		for _, r := range log.records(t, "grpc") {
+			if r["level"] == "ERROR" && strings.Contains(fmt.Sprint(r["error"]), "secret-internal-detail") {
+				sawInternal = true
+			}
+			if r["level"] == "ERROR" && strings.Contains(fmt.Sprint(r["error"]), "unknown-detail") {
+				sawUnknown = true
+			}
+		}
+		if !sawInternal || !sawUnknown {
+			t.Fatalf("expected ERROR logs for direct Internal (%v) and Unknown (%v)", sawInternal, sawUnknown)
+		}
+	})
+
+	t.Run("zero TraceContext ignores traceparent and TraceContext.Begin starts root trace", func(t *testing.T) {
+		// Zero TraceContext ignores incoming traceparent.
+		sOff := serve(t, grpcbites.Options{}, func(srv *grpcbites.Server, e *echo) {
+			srv.Public().RegisterService(&echoDesc, e)
+		})
+		ctx := metadata.AppendToOutgoingContext(context.Background(), "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+		got, err := (echoClient{sOff.conn}).Echo(ctx, "trace")
+		if err != nil || !strings.HasPrefix(got, "false ") {
+			t.Fatalf("zero TraceContext saw %q, %v; want false (no trace)", got, err)
+		}
+		if recs := sOff.log.records(t, "grpc"); len(recs) != 1 || recs[0]["trace_id"] != nil {
+			t.Fatalf("zero TraceContext logged trace_id: %v", recs)
+		}
+
+		// TraceContext{Begin: true} starts a root trace when none was sent.
+		log := &syncBuffer{}
+		app := bites.New(bites.Options{
+			Logger:       slog.New(slog.NewJSONHandler(log, nil)),
+			TraceContext: bites.TraceContext{Begin: true},
+		})
+		lis := bufconn.Listen(1 << 20)
+		srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+		srv.Public().RegisterService(&echoDesc, &echo{})
+		bitetest.New(t, app)
+		conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		got2, err := (echoClient{conn}).Echo(context.Background(), "trace")
+		if err != nil || !strings.HasPrefix(got2, "true ") {
+			t.Fatalf("TraceContext.Begin saw %q, %v; want true + root trace id", got2, err)
+		}
+		if recs := log.records(t, "grpc"); len(recs) != 1 || recs[0]["trace_id"] == nil || recs[0]["span_id"] == nil {
+			t.Fatalf("TraceContext.Begin did not log root trace: %v", recs)
+		}
+	})
+
+	t.Run("fake Clock measures duration and Guard 5xx logs once", func(t *testing.T) {
+		clk := bitetest.NewClock()
+		log := &syncBuffer{}
+		app := bites.New(bites.Options{
+			Clock:  clk,
+			Logger: slog.New(slog.NewJSONHandler(log, nil)),
+		})
+		lis := bufconn.Listen(1 << 20)
+		srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+		boomPolicy := bites.Allow(func(_ context.Context, _ struct{}) error {
+			return errors.New("idp down")
+		})
+		srv.Require(boomPolicy).RegisterService(&echoDesc, &echo{})
+		bitetest.New(t, app)
+		conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := (echoClient{conn}).Echo(context.Background(), "hi"); status.Code(err) != codes.Internal {
+			t.Fatalf("got %v, want Internal", err)
+		}
+		if dup := log.records(t, "bites: guard error"); len(dup) != 0 {
+			t.Fatalf("Guard 5xx double-logged 'bites: guard error': %v", dup)
+		}
+		recs := log.records(t, "grpc")
+		if len(recs) != 1 || recs[0]["level"] != "ERROR" || !strings.Contains(fmt.Sprint(recs[0]["error"]), "idp down") || recs[0]["duration"] != float64(0) {
+			t.Fatalf("want one ERROR grpc record with fake-clock duration 0: %v", recs)
 		}
 	})
 }

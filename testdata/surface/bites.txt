@@ -337,16 +337,19 @@ func Use(mw ...Middleware) RouteOption
 func UseEach(build func(r RouteInfo) (Middleware, error)) RouteOption
 func WeakETagOf(version string) ETag
 func Wrap(inner Middleware, fn func(ctx context.Context, req Request, next Next) (Response, error)) Middleware
+method App.CallContext func(ctx context.Context, method, requestID string) (context.Context, func([]slog.Attr) []slog.Attr)
 method App.Check func() error
 method App.Guard func(p Policy, more ...Policy) Guard
 method App.ListenAndServe func(ctx context.Context, addr string, opts ...ListenOption) error
 method App.Manage func(components ...Component)
+method App.MapError func(err error) *StatusError
 method App.OpenAPIDocument func() ([]byte, error)
 method App.Provide func[T, D any](fn func(ctx context.Context, d D) (T, error))
 method App.Public func() *Router
 method App.Require func(p Policy, more ...Policy) *Router
 method App.Routes func() []RouteInfo
 method App.Serve func(ctx context.Context, ln net.Listener, opts ...ListenOption) error
+method App.TraceContext func() TraceContext
 method App.Use func(mw ...Middleware)
 method App.UseEach func(build func(r RouteInfo) (Middleware, error))
 method App.WriteWireTable func(w io.Writer) error

@@ -249,6 +249,41 @@ func withTraceContext(tc TraceContext, where string) option {
 	}
 }
 
+// TraceContext returns the W3C Trace Context setting configured in Options.TraceContext (ADR 0059),
+// so a transport module such as modules/grpcbites reads incoming traceparent metadata or begins a
+// root trace under the same rule as HTTP routes.
+func (a *App) TraceContext() TraceContext {
+	if a == nil {
+		return TraceContext{}
+	}
+	return TraceContext{On: a.traceOn, Begin: a.traceBegin}
+}
+
+// CallContext returns a child of ctx carrying the app's logger, clock, method and request ID so
+// bites.Logger, bites.Now, bites.AddLogAttrs and middleware.RequestIDFrom work in a transport
+// module such as modules/grpcbites the way they do in an HTTP handler (ADR 0121). Call the
+// returned finish function when the call ends to append any attributes added with bites.AddLogAttrs
+// to dst and release the context's link to its parent.
+func (a *App) CallContext(ctx context.Context, method, requestID string) (context.Context, func([]slog.Attr) []slog.Attr) {
+	if a == nil {
+		return ctx, func(dst []slog.Attr) []slog.Attr { return dst }
+	}
+	info := a.info
+	info.Observed = true
+	c := reqctx.New(ctx, nil)
+	c.SetRequest(&info, &reqctx.Origin{Method: method})
+	if requestID != "" {
+		c.SetRequestID(requestID)
+	}
+	return c, func(dst []slog.Attr) []slog.Attr {
+		if dst != nil {
+			dst = c.AppendLogAttrs(dst)
+		}
+		c.Finish()
+		return dst
+	}
+}
+
 // beginTrace reads the request's trace context into its context (ADR 0059). The slab is made
 // here when it is not yet, so callers size it first with AddSlab.
 func (a *App) beginTrace(ex *engine.Exchange) {

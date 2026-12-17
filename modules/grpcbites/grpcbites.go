@@ -404,7 +404,13 @@ func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
 					return nil, checkErr
 				}
 				c.checked = true
-				return orig(srv, ctx, dec, interceptor)
+				resp, err := orig(srv, ctx, dec, interceptor)
+				if c.finish != nil {
+					f := c.finish
+					c.finish = nil
+					f(nil)
+				}
+				return resp, err
 			}
 		}
 		regDesc.Methods = methods

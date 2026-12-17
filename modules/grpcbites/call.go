@@ -2,6 +2,7 @@ package grpcbites
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"log/slog"
 	"net"
@@ -34,6 +35,7 @@ type call struct {
 	policy  string      // the policy that refused the call, when one did
 	cause   error       // the error behind an Internal or a context error, for the record
 	md      metadata.MD // the call's metadata, grpc-go's copy, read once
+	finish  func([]slog.Attr) []slog.Attr
 }
 
 type checkedCallKey struct{}
@@ -103,47 +105,86 @@ func (c *callStream) Context() context.Context { return c.ctx }
 
 // begin reads what the record needs from the call's context.
 func (s *Server) begin(ctx context.Context, method string) *call {
-	c := &call{method: method, begin: time.Now()}
+	c := &call{method: method, begin: s.now()}
 	if p, ok := peer.FromContext(ctx); ok {
 		c.peer = addrPort(p.Addr)
 	}
+	tc := s.app.TraceContext()
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		c.md = md
 		if v := md.Get("x-request-id"); len(v) == 1 && validID(v[0]) {
 			c.reqID = v[0]
 		}
-		if v := md.Get("traceparent"); len(v) == 1 {
-			if t, ok := observe.ParseTraceparent(v[0]); ok {
-				// The caller's span is the parent of this call's own, as on an HTTP request.
-				t.State = strings.Join(md.Get("tracestate"), ",")
-				c.trace, c.traced = observe.Trace{ID: t.ID, Span: t.Parent, Flags: t.Flags, State: t.State}.Child(), true
+		if tc.On || tc.Begin {
+			if v := md.Get("traceparent"); len(v) == 1 {
+				if t, ok := observe.ParseTraceparent(v[0]); ok {
+					// The caller's span is the parent of this call's own, as on an HTTP request.
+					t.State = strings.Join(md.Get("tracestate"), ",")
+					c.trace, c.traced = observe.Trace{ID: t.ID, Span: t.Parent, Flags: t.Flags, State: t.State}.Child(), true
+				}
 			}
 		}
+	}
+	if !c.traced && tc.Begin {
+		c.trace, c.traced = newRootTrace(), true
 	}
 	return c
 }
 
+func newRootTrace() observe.Trace {
+	var id observe.TraceID
+	for id == (observe.TraceID{}) {
+		_, _ = rand.Read(id[:])
+	}
+	var span observe.SpanID
+	for span == (observe.SpanID{}) {
+		_, _ = rand.Read(span[:])
+	}
+	return observe.Trace{ID: id, Span: span}
+}
+
+func (s *Server) now() time.Time {
+	if s.life != nil {
+		return bites.Now(s.life)
+	}
+	return time.Now()
+}
+
 // callContext is the context the policies and the handler get: the call's, which also answers
-// with the app's logger and clock (bites.Logger, bites.Now) and the caller's trace (observe.TraceFrom).
+// with the app's logger, clock, method, request ID, AddLogAttrs (bites.Logger, bites.Now,
+// bites.AddLogAttrs, middleware.RequestIDFrom) and the caller's trace (observe.TraceFrom).
 func (s *Server) callContext(ctx context.Context, c *call) context.Context {
+	if s.app != nil {
+		ctx, c.finish = s.app.CallContext(ctx, c.method, c.reqID)
+	} else if s.life != nil {
+		ctx = appContext{Context: ctx, app: s.life}
+	}
 	if c.traced {
 		ctx = observe.ContextWithTrace(ctx, c.trace)
 	}
-	return appContext{Context: ctx, app: s.life, call: c}
+	return callCtx{Context: ctx, call: c}
 }
 
-// appContext is a call's context that falls back to the Component's life for a value it does not
-// hold: the app's logger and clock, which the core keeps under a key of its own.
-type appContext struct {
+// callCtx carries the prechecked *call through MethodDesc.Handler to the unary interceptor.
+type callCtx struct {
 	context.Context
-	app  context.Context
 	call *call
 }
 
-func (c appContext) Value(key any) any {
+func (c callCtx) Value(key any) any {
 	if key == (checkedCallKey{}) {
 		return c.call
 	}
+	return c.Context.Value(key)
+}
+
+// appContext is a fallback context when Server has no *bites.App (e.g. unit tests).
+type appContext struct {
+	context.Context
+	app context.Context
+}
+
+func (c appContext) Value(key any) any {
 	if v := c.Context.Value(key); v != nil {
 		return v
 	}
@@ -207,11 +248,60 @@ func serviceOf(method string) string {
 	return m
 }
 
+// maxFieldErrors matches core's default Limits.MaxErrors (ADR 0012).
+const maxFieldErrors = 20
+
 // toStatus is the gRPC status of a handler's error, as an HTTP route answers it (ADR 0121).
 func (s *Server) toStatus(c *call, err error) error {
-	// A gRPC status, wrapped or not, as grpc-go itself reads it (its message is the whole text).
-	if st, ok := status.FromError(err); ok {
-		return st.Err()
+	// Located field errors first (matching core answerError). An unlocated bites.Invalid
+	// (Location == "") is a programming mistake and becomes Internal.
+	var fields []bites.FieldError
+	if lost := collectFields(err, &fields); lost {
+		c.cause = err
+		return status.Error(codes.Internal, "internal error")
+	}
+	if len(fields) > 0 {
+		return statusOf(400, "the request is not valid", "", fields)
+	}
+	// Explicit bites.StatusError / HasStatus next, preserving WithCode.
+	if se := findStatus(err); se != nil {
+		if se.Status < 400 || se.Status > 599 {
+			c.cause = err
+			return status.Error(codes.Internal, "internal error")
+		}
+		if se.Status >= 500 || codeOf(se.Status) == codes.Internal {
+			c.cause = err
+		}
+		return statusOf(se.Status, se.Message, se.Code(), nil)
+	}
+	// Direct, unwrapped gRPC status error: pass through without leaking wrapped downstream errors.
+	if gs, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
+		st := gs.GRPCStatus()
+		if st == nil {
+			c.cause = err
+			return status.Error(codes.Internal, "internal error")
+		}
+		switch st.Code() {
+		case codes.Internal:
+			c.cause = err
+			return status.Error(codes.Internal, "internal error")
+		case codes.Unknown:
+			c.cause = err
+			return st.Err()
+		default:
+			return st.Err()
+		}
+	}
+	// App's Options.ErrorMapper next, matching HTTP routes.
+	if se := s.app.MapError(err); se != nil {
+		if se.Status < 400 || se.Status > 599 {
+			c.cause = err
+			return status.Error(codes.Internal, "internal error")
+		}
+		if se.Status >= 500 || codeOf(se.Status) == codes.Internal {
+			c.cause = err
+		}
+		return statusOf(se.Status, se.Message, se.Code(), nil)
 	}
 	// A context error keeps its code and loses its text, which may name a host or a query that the
 	// wrapping added: the client reads a fixed message and the record holds the text.
@@ -222,17 +312,6 @@ func (s *Server) toStatus(c *call, err error) error {
 	if errors.Is(err, context.Canceled) {
 		c.cause = err
 		return status.Error(codes.Canceled, "the call was canceled")
-	}
-	var fields []bites.FieldError
-	collectFields(err, &fields)
-	if len(fields) > 0 {
-		return statusOf(400, "the request is not valid", "", fields)
-	}
-	if se := findStatus(err); se != nil && se.Status >= 400 && se.Status <= 599 {
-		if se.Status >= 500 {
-			c.cause = err
-		}
-		return statusOf(se.Status, se.Message, "", nil)
 	}
 	c.cause = err
 	return status.Error(codes.Internal, "internal error")
@@ -267,19 +346,31 @@ func findStatus(err error) *bites.StatusError {
 	return nil
 }
 
-// collectFields appends every located field error in err's tree.
-func collectFields(err error, out *[]bites.FieldError) {
+// collectFields appends up to maxFieldErrors located field errors in err's tree and reports
+// whether any FieldError was unlocated (Location == ""), matching core validate.go.
+func collectFields(err error, out *[]bites.FieldError) (lost bool) {
 	switch e := err.(type) {
 	case nil:
+		return false
 	case *bites.FieldError:
-		*out = append(*out, *e)
+		if e.Location == "" {
+			return true
+		}
+		if len(*out) < maxFieldErrors {
+			*out = append(*out, *e)
+		}
+		return false
 	case interface{ Unwrap() []error }:
 		for _, c := range e.Unwrap() {
-			collectFields(c, out)
+			if collectFields(c, out) {
+				lost = true
+			}
 		}
+		return lost
 	case interface{ Unwrap() error }:
-		collectFields(e.Unwrap(), out)
+		return collectFields(e.Unwrap(), out)
 	}
+	return false
 }
 
 // statusOf is the gRPC status of an HTTP status and its detail: field violations as an
@@ -361,7 +452,12 @@ func (s *Server) end(ctx context.Context, c *call, err error) {
 		level = slog.LevelError
 	}
 	lg := s.logger()
+	finish := c.finish
+	c.finish = nil
 	if !lg.Enabled(ctx, level) {
+		if finish != nil {
+			finish(nil)
+		}
 		return
 	}
 	code := status.Code(err)
@@ -369,7 +465,7 @@ func (s *Server) end(ctx context.Context, c *call, err error) {
 	at = append(at,
 		slog.String("method", c.method),
 		slog.String("code", code.String()),
-		slog.Duration("duration", time.Since(c.begin)),
+		slog.Duration("duration", s.now().Sub(c.begin)),
 	)
 	if c.peer.IsValid() {
 		at = append(at, slog.String("peer", c.peer.String()))
@@ -385,6 +481,9 @@ func (s *Server) end(ctx context.Context, c *call, err error) {
 	}
 	if c.cause != nil {
 		at = append(at, slog.String("error", c.cause.Error()))
+	}
+	if finish != nil {
+		at = finish(at)
 	}
 	lg.LogAttrs(ctx, level, "grpc", at...)
 }

@@ -243,6 +243,17 @@ func (a *App) mapError(err error) (se *StatusError) {
 	return a.errMapper(err)
 }
 
+// MapError runs the app's Options.ErrorMapper on err, recovering and logging any panic as an HTTP
+// route does, and returns the mapped *StatusError or nil when no mapper is set or it returns nil.
+// It lets a transport module such as modules/grpcbites apply the app's ErrorMapper to handler
+// errors (ADR 0121).
+func (a *App) MapError(err error) *StatusError {
+	if a == nil || err == nil {
+		return nil
+	}
+	return a.mapError(err)
+}
+
 // NewError returns a StatusError for status, which should be 400 or above; any other status is
 // answered as a 500 and logged, because it can only be a mistake. The message is format formatted
 // with args as fmt.Sprintf does, and the client reads it as the problem's detail; with no args it
