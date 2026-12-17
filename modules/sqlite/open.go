@@ -256,8 +256,8 @@ func dsn(path string, o Options, reader bool) string {
 // counted). Check does not hold a Feed to an index
 // (CheckIndexes does, in sqlitetest.Check), so a missing index never stops the app from starting.
 func (p *Pool) Check(ctx context.Context) error {
-	if p == nil || p.db == nil {
-		return errors.New("sqlite: the Pool is the zero value: make one with sqlite.Open")
+	if err := p.unopened(); err != nil {
+		return err
 	}
 	if err := p.ping(ctx); err != nil {
 		return err
@@ -323,9 +323,23 @@ func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error {
 	return runMigrations(ctx, p, sets)
 }
 
+// unopened is the error of a Pool that Open did not make.
+func (p *Pool) unopened() error {
+	if p == nil {
+		return errors.New("sqlite: the Pool is nil: make one with sqlite.Open")
+	}
+	if p.db == nil {
+		return errors.New("sqlite: the Pool is the zero value: make one with sqlite.Open")
+	}
+	return nil
+}
+
 // ping is the error of a pool whose file cannot be opened. Migrate runs before Check, so it says
 // what Check says.
 func (p *Pool) ping(ctx context.Context) error {
+	if err := p.unopened(); err != nil {
+		return err
+	}
 	// The writer first, so a new file is made a WAL database by the connection that writes. A turn
 	// that is taken means the writer is open and in use, so there is nothing to ping.
 	if turn, free := p.gate.try(); free {
@@ -346,6 +360,9 @@ func (p *Pool) ping(ctx context.Context) error {
 // Close closes the connections once the statements running on them have finished, after which
 // Ready is false. The app calls it last, once it has drained; calling it again is harmless.
 func (p *Pool) Close() error {
+	if p == nil {
+		return nil
+	}
 	pools.mu.Lock()
 	p.closed.Store(true)
 	p.ready.Store(false)
@@ -367,6 +384,9 @@ func (p *Pool) Close() error {
 // up to Options.BusyTimeout for the writer. sqlite.WithTx calls it, and is what an application
 // calls.
 func (p *Pool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	if err := p.unopened(); err != nil {
+		return nil, err
+	}
 	if opts != nil && opts.ReadOnly && p.rdb != nil {
 		return p.rdb.BeginTx(ctx, opts)
 	}
@@ -383,6 +403,9 @@ func (p *Pool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error
 
 // ExecContext runs a statement that answers no rows, on the writer.
 func (p *Pool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if err := p.unopened(); err != nil {
+		return nil, err
+	}
 	turn, err := p.gate.take(ctx)
 	if err != nil {
 		return nil, err
@@ -394,6 +417,9 @@ func (p *Pool) ExecContext(ctx context.Context, query string, args ...any) (sql.
 // QueryContext runs a statement and answers its rows: on a reader for a statement that only
 // reads, and on the writer, which it holds until the rows are closed, for every other.
 func (p *Pool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if err := p.unopened(); err != nil {
+		return nil, err
+	}
 	if p.rdb != nil && readsOnly(query) {
 		return p.rdb.QueryContext(ctx, query, args...)
 	}
@@ -411,6 +437,12 @@ func (p *Pool) QueryContext(ctx context.Context, query string, args ...any) (*sq
 // QueryRowContext runs a statement and answers its first row, on the connection QueryContext
 // would.
 func (p *Pool) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if p == nil {
+		return nilPoolDB().QueryRowContext(ctx, query)
+	}
+	if p.db == nil {
+		return zeroPoolDB().QueryRowContext(ctx, query)
+	}
 	if p.rdb != nil && readsOnly(query) {
 		return p.rdb.QueryRowContext(ctx, query, args...)
 	}

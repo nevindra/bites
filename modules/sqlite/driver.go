@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding"
+	"errors"
 	"io"
 	"reflect"
 	"strings"
@@ -33,7 +34,7 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &conn{inner: dc.(innerConn), obs: c.obs, gate: c.gate, readOnly: c.readOnly}, nil
+	return &conn{inner: dc.(innerConn), obs: c.obs, gate: c.gate, readOnly: c.readOnly, turn: c.gate.current()}, nil
 }
 
 func (c *connector) Driver() driver.Driver { return c.inner.Driver() }
@@ -64,9 +65,11 @@ type conn struct {
 	gate     *writeGate  // given back when database/sql hands this connection back or closes it
 	readOnly bool        // query_only is on for good
 	bad      atomic.Bool // a read-only transaction's query_only could not be turned off: discard it
-	// discarded is set as IsValid answers false, after which database/sql closes the connection,
-	// whose turn IsValid gave back already. database/sql calls both under the connection's lock.
-	discarded bool
+	// turn is the writeGate take currently bound to this connection, or 0 while idle, discarded, or
+	// returning driver.ErrBadConn to database/sql's retry loop. database/sql serializes all methods
+	// on a connection under its own lock.
+	turn uint64
+	inTx bool
 }
 
 var (
@@ -84,16 +87,48 @@ var (
 // Unwrap is modernc's connection, which its Limit reaches through a wrapper.
 func (c *conn) Unwrap() driver.Conn { return c.inner }
 
-func (c *conn) Prepare(query string) (driver.Stmt, error) { return c.inner.Prepare(query) }
+func (c *conn) bindTurn() {
+	if c.turn == 0 {
+		c.turn = c.gate.current()
+	}
+}
+
+func (c *conn) releaseTurn() {
+	turn := c.turn
+	c.turn = 0
+	c.gate.done(turn)
+}
+
+// retryBad drops this connection's turn when a non-transactional call answers driver.ErrBadConn:
+// database/sql closes the connection and retries on a new one in the same call (or returns the
+// error to Pool, which calls writeGate.done), so Close must not release the caller's turn early.
+func (c *conn) retryBad(err error) {
+	if !c.inTx && errors.Is(err, driver.ErrBadConn) {
+		c.turn = 0
+	}
+}
+
+func (c *conn) Prepare(query string) (driver.Stmt, error) {
+	c.bindTurn()
+	st, err := c.inner.Prepare(query)
+	c.retryBad(err)
+	return st, err
+}
+
 func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	return c.inner.PrepareContext(ctx, query)
+	c.bindTurn()
+	st, err := c.inner.PrepareContext(ctx, query)
+	c.retryBad(err)
+	return st, err
 }
 
 // Close gives the writer's turn back for a connection database/sql discards without asking IsValid,
-// as it does one that answered driver.ErrBadConn.
+// as it does an active connection (tx, rows, or Raw) that answered driver.ErrBadConn, while leaving
+// the turn intact when closing an idle connection or one failing a retryable call.
 func (c *conn) Close() error {
-	if !c.discarded {
-		defer c.gate.release() // after the close, or a panic of it
+	c.inTx = false
+	if c.turn != 0 {
+		defer c.releaseTurn() // after the close, or a panic of it
 	}
 	return c.inner.Close()
 }
@@ -101,22 +136,33 @@ func (c *conn) Close() error {
 // Begin is driver.Conn's; database/sql calls BeginTx.
 func (c *conn) Begin() (driver.Tx, error) { return c.BeginTx(context.Background(), driver.TxOptions{}) }
 
-func (c *conn) Ping(ctx context.Context) error { return c.inner.Ping(ctx) }
+func (c *conn) Ping(ctx context.Context) error {
+	c.bindTurn()
+	err := c.inner.Ping(ctx)
+	c.retryBad(err)
+	return err
+}
 
 func (c *conn) ResetSession(ctx context.Context) error {
 	if c.bad.Load() {
+		c.turn = 0
 		return driver.ErrBadConn
 	}
-	return c.inner.ResetSession(ctx)
+	err := c.inner.ResetSession(ctx)
+	if errors.Is(err, driver.ErrBadConn) {
+		c.turn = 0
+		return err
+	}
+	c.turn = c.gate.current()
+	return err
 }
 
 // IsValid is what database/sql calls as it hands a connection back to its pool, so it is where the
 // writer's turn is given back.
 func (c *conn) IsValid() bool {
-	c.gate.release()
-	ok := !c.bad.Load() && c.inner.IsValid()
-	c.discarded = !ok
-	return ok
+	c.inTx = false
+	c.releaseTurn()
+	return !c.bad.Load() && c.inner.IsValid()
 }
 
 // BeginTx begins IMMEDIATE (the DSN's _txlock), so a write transaction waits for the database's
@@ -126,18 +172,46 @@ func (c *conn) IsValid() bool {
 // and a connection where that fails is discarded. A reader of the Pool, where a read-only one runs,
 // has query_only on for good.
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.bindTurn()
 	if !opts.ReadOnly || c.readOnly {
-		return c.inner.BeginTx(ctx, opts)
+		tx, err := c.inner.BeginTx(ctx, opts)
+		if err != nil {
+			c.retryBad(err)
+			return nil, err
+		}
+		if c.gate != nil {
+			c.inTx = true
+			return &writerTx{inner: tx, c: c}, nil
+		}
+		return tx, nil
 	}
 	if _, err := c.inner.ExecContext(ctx, "PRAGMA query_only = 1", nil); err != nil {
+		c.retryBad(err)
 		return nil, err
 	}
 	tx, err := c.inner.BeginTx(ctx, opts)
 	if err != nil {
 		c.writable()
+		c.retryBad(err)
 		return nil, err
 	}
+	c.inTx = true
 	return &readOnlyTx{inner: tx, c: c}, nil
+}
+
+type writerTx struct {
+	inner driver.Tx
+	c     *conn
+}
+
+func (t *writerTx) Commit() error {
+	t.c.inTx = false
+	return t.inner.Commit()
+}
+
+func (t *writerTx) Rollback() error {
+	t.c.inTx = false
+	return t.inner.Rollback()
 }
 
 // writable turns query_only off again, or marks the connection to be discarded.
@@ -153,12 +227,14 @@ type readOnlyTx struct {
 }
 
 func (t *readOnlyTx) Commit() error {
+	t.c.inTx = false
 	err := t.inner.Commit()
 	t.c.writable()
 	return err
 }
 
 func (t *readOnlyTx) Rollback() error {
+	t.c.inTx = false
 	err := t.inner.Rollback()
 	t.c.writable()
 	return err
@@ -171,11 +247,15 @@ func (t *readOnlyTx) Rollback() error {
 const describePrefix = "\x00bites-sqlite-describe\x00"
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.bindTurn()
 	if c.obs == nil || ours(query) {
-		return c.inner.ExecContext(ctx, query, args)
+		r, err := c.inner.ExecContext(ctx, query, args)
+		c.retryBad(err)
+		return r, err
 	}
 	start := time.Now()
 	r, err := c.inner.ExecContext(ctx, query, args)
+	c.retryBad(err)
 	var n int64
 	if err == nil {
 		n, _ = r.RowsAffected()
@@ -185,19 +265,24 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.bindTurn()
 	if strings.HasPrefix(query, describePrefix) {
 		info, err := c.inner.ColumnInfo(query[len(describePrefix):])
 		if err != nil {
+			c.retryBad(err)
 			return nil, err
 		}
 		return &infoRows{info: info}, nil
 	}
 	if c.obs == nil || ours(query) {
-		return c.inner.QueryContext(ctx, query, args)
+		rows, err := c.inner.QueryContext(ctx, query, args)
+		c.retryBad(err)
+		return rows, err
 	}
 	start := time.Now()
 	rows, err := c.inner.QueryContext(ctx, query, args)
 	if err != nil {
+		c.retryBad(err)
 		c.obs(ctx, eventOf(query, len(args), time.Since(start), 0, err))
 		return nil, err
 	}

@@ -82,6 +82,14 @@ func (g *writeGate) await(ctx context.Context) error {
 	}
 }
 
+// current is the number of the take that holds the turn now, or 0 when nobody does.
+func (g *writeGate) current() uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.owner.Load()
+}
+
 // release gives the turn back: the writer connection is being handed back or closed.
 func (g *writeGate) release() {
 	if g != nil && g.owner.Swap(0) != 0 {
@@ -111,3 +119,8 @@ func busyStatus() *bites.StatusError {
 // turnedAway answers a QueryRowContext that did not get the writer. A *sql.Row cannot be made with
 // an error of one's own, and the only answer of this database is that error (or the context's).
 var turnedAway = sync.OnceValue(func() *sql.DB { return sql.OpenDB(errConnector{writerBusy()}) })
+
+var (
+	nilPoolDB  = sync.OnceValue(func() *sql.DB { return sql.OpenDB(errConnector{(*Pool)(nil).unopened()}) })
+	zeroPoolDB = sync.OnceValue(func() *sql.DB { return sql.OpenDB(errConnector{(&Pool{}).unopened()}) })
+)

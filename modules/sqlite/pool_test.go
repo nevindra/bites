@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -310,4 +312,145 @@ func TestOnlyAStatementThatCanOnlyReadIsGivenToAReader(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { readsOnly("WITH a AS (SELECT 'x' FROM t) select * FROM a") }); n != 0 {
 		t.Errorf("readsOnly allocates %v times", n)
 	}
+}
+
+// When ResetSession returns driver.ErrBadConn, database/sql closes the idle connection and retries
+// on a fresh one in the same call. Closing the discarded idle connection must not release the
+// caller's writeGate turn early while concurrent writers are waiting.
+func TestResetSessionErrBadConnKeepsWriterTurnUnderConcurrentWriters(t *testing.T) {
+	t.Parallel()
+	p := openWith(t, Options{BusyTimeout: 5 * time.Second, SlowQuery: -1})
+
+	// Capture the idle writer *conn and mark it bad while it is idle in freeConn.
+	getIdleConn := func() *conn {
+		turn, err := p.gate.take(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := p.db.Conn(ctx)
+		if err != nil {
+			p.gate.done(turn)
+			t.Fatal(err)
+		}
+		var got *conn
+		if err := raw.Raw(func(dc any) error {
+			got = dc.(*conn)
+			return nil
+		}); err != nil {
+			raw.Close()
+			p.gate.done(turn)
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			p.gate.done(turn)
+			t.Fatal(err)
+		}
+		p.gate.done(turn)
+		return got
+	}
+
+	// Single deterministic check: ResetSession -> ErrBadConn -> retry -> BeginTx keeps turn held.
+	idle := getIdleConn()
+	idle.bad.Store(true)
+	tx, err := p.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx after ResetSession ErrBadConn: %v", err)
+	}
+	if _, free := p.gate.try(); free {
+		tx.Rollback()
+		t.Fatal("writeGate turn was released prematurely when ResetSession returned ErrBadConn")
+	}
+	// A concurrent writer waits on the gate until tx commits, then succeeds cleanly.
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.ExecContext(ctx, `UPDATE users SET name = name`)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		tx.Rollback()
+		t.Fatalf("concurrent writer finished before tx committed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("concurrent writer after commit: %v", err)
+	}
+
+	// Concurrent stress with -race: repeatedly poison the idle connection while writers contend.
+	for range 10 {
+		c := getIdleConn()
+		c.bad.Store(true)
+		var wg sync.WaitGroup
+		errs := make(chan error, 6)
+		for range 6 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tx, err := p.BeginTx(ctx, nil)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE users SET name = name`); err != nil {
+					tx.Rollback()
+					errs <- err
+					return
+				}
+				if err := tx.Commit(); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent write failed across ResetSession ErrBadConn retry: %v", err)
+		}
+	}
+}
+
+func TestNilPoolGuardsDoNotPanic(t *testing.T) {
+	t.Parallel()
+	var p *Pool
+	if err := p.Close(); err != nil {
+		t.Fatalf("(*Pool)(nil).Close() = %v; want nil", err)
+	}
+	if p.Ready() {
+		t.Fatal("(*Pool)(nil).Ready() = true; want false")
+	}
+	if p.ComponentName() != "sqlite" {
+		t.Fatalf("(*Pool)(nil).ComponentName() = %q; want sqlite", p.ComponentName())
+	}
+	if got, ok := databaseOf(p); got != nil || ok {
+		t.Fatalf("databaseOf((*Pool)(nil)) = (%v, %v); want (nil, false)", got, ok)
+	}
+	mustContain(t, p.Check(ctx), "the Pool is nil")
+	mustContain(t, p.Migrate(ctx), "the Pool is nil")
+	if _, err := p.BeginTx(ctx, nil); err == nil {
+		t.Fatal("(*Pool)(nil).BeginTx succeeded; want error")
+	}
+	if _, err := p.ExecContext(ctx, `SELECT 1`); err == nil {
+		t.Fatal("(*Pool)(nil).ExecContext succeeded; want error")
+	}
+	if _, err := p.QueryContext(ctx, `SELECT 1`); err == nil {
+		t.Fatal("(*Pool)(nil).QueryContext succeeded; want error")
+	}
+	if err := p.QueryRowContext(ctx, `SELECT 1`).Scan(new(int)); err == nil {
+		t.Fatal("(*Pool)(nil).QueryRowContext.Scan succeeded; want error")
+	}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("(*Pool)(nil).Secondary() did not panic")
+			}
+			if !strings.Contains(fmt.Sprint(r), "Pool.Secondary") {
+				t.Fatalf("(*Pool)(nil).Secondary() panic = %v; want Pool.Secondary", r)
+			}
+		}()
+		_ = p.Secondary()
+	}()
 }

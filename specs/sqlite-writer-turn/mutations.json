@@ -8,8 +8,8 @@
     "edits": [
       {
         "file": "modules/sqlite/driver.go",
-        "find": "\tc.gate.release()\n\tok := !c.bad.Load() && c.inner.IsValid()\n",
-        "replace": "\tok := !c.bad.Load() && c.inner.IsValid()\n"
+        "find": "\tc.releaseTurn()\n\treturn !c.bad.Load() && c.inner.IsValid()\n",
+        "replace": "\treturn !c.bad.Load() && c.inner.IsValid()\n"
       }
     ]
   },
@@ -22,7 +22,7 @@
     "edits": [
       {
         "file": "modules/sqlite/driver.go",
-        "find": "\t\tdefer c.gate.release() // after the close, or a panic of it\n",
+        "find": "\t\tdefer c.releaseTurn() // after the close, or a panic of it\n",
         "replace": ""
       }
     ]
@@ -64,8 +64,8 @@
     "edits": [
       {
         "file": "modules/sqlite/driver.go",
-        "find": "\tif !c.discarded {\n",
-        "replace": "\tif true {\n"
+        "find": "\tif c.turn != 0 {\n\t\tdefer c.releaseTurn() // after the close, or a panic of it\n\t}\n",
+        "replace": "\tdefer c.gate.release()\n"
       }
     ]
   }
