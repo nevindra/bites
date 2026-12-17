@@ -81,9 +81,11 @@ const (
 	DefaultBodyLimit = 1 << 20
 	// DefaultBodyTimeout is the time to read a body when the caller gives none (ADR 0024).
 	DefaultBodyTimeout = 30 * time.Second
+	// DefaultMaxRefusedDrain is the most unread request body bytes drained after an early
+	// response or refusal so clients read the answer before the socket closes (ADR 0024).
+	DefaultMaxRefusedDrain = 256 << 10
 
 	bufSize      = 4096
-	maxDrain     = 64 << 10
 	drainTimeout = time.Second
 	lingerTime   = 500 * time.Millisecond
 	moveAfter    = 100 * time.Millisecond // idle this long, a connection waits on a fresh goroutine (ADR 0005)
@@ -99,7 +101,10 @@ type Options struct {
 	WriteTimeout time.Duration // 30s
 	// HandshakeTimeout bounds a TLS handshake, from accept to its end (10s). Only ServeTLS uses it.
 	HandshakeTimeout time.Duration
-	MaxConns         int         // 0: 90% of RLIMIT_NOFILE
+	// MaxRefusedDrain is the most unread request body bytes drained on an early response or
+	// refusal before closing the socket (256 KiB by default).
+	MaxRefusedDrain int64
+	MaxConns        int         // 0: 90% of RLIMIT_NOFILE
 	Clock            clock.Clock // clock.Real() if nil
 	Logger           *slog.Logger
 	WS               WSConfig       // the WebSocket limits of ADR 0037, ADR 0039 and ADR 0046
@@ -203,6 +208,9 @@ func New(h Handler, o Options) *Server {
 	}
 	if o.HandshakeTimeout <= 0 {
 		o.HandshakeTimeout = 10 * time.Second
+	}
+	if o.MaxRefusedDrain <= 0 {
+		o.MaxRefusedDrain = DefaultMaxRefusedDrain
 	}
 	if o.MaxConns <= 0 {
 		o.MaxConns = fileLimit() / 10 * 9

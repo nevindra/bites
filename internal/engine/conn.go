@@ -886,7 +886,7 @@ func (c *conn) handle() bool {
 			keep = false // the rest of the body cannot be found, or was never invited
 		default:
 			rest := req.ContentLength - min(int64(c.r1-c.r0), req.ContentLength)
-			if rest > maxDrain {
+			if rest > s.o.MaxRefusedDrain {
 				keep = false
 			}
 			drain = rest
@@ -939,7 +939,7 @@ func (c *conn) ended(e Ended) (ok bool) {
 }
 
 // skipBody discards the rest of an unread Content-Length body so the next request starts at
-// its head: what is buffered first, then up to maxDrain more, briefly (ADR 0045).
+// its head: what is buffered first, then up to MaxRefusedDrain more, briefly (ADR 0045).
 func (c *conn) skipBody(rest int64) bool {
 	sc := c.sc
 	cl := sc.req.ContentLength
@@ -1076,6 +1076,7 @@ var headMethod = []byte("HEAD")
 // the response before the client reads it, so a TCP connection half-closes and discards for a
 // moment first. An in-memory connection has no reset to fear.
 func (c *conn) lingerClose() {
+	limit := c.srv.o.MaxRefusedDrain
 	until := c.srv.now().Add(lingerTime)
 	if t, ok := c.nc.(*tls.Conn); ok {
 		t.SetWriteDeadline(until) // bounded: a closed stream cleared the write deadline
@@ -1089,9 +1090,9 @@ func (c *conn) lingerClose() {
 		sk.CloseWrite()
 		sk.SetReadDeadline(until)
 		var b [512]byte
-		for total := 0; total < maxDrain; {
-			n, err := sk.Read(b[:])
-			total += n
+		for total := int64(0); total < limit; {
+			n, err := sk.Read(b[:min(int64(len(b)), limit-total)])
+			total += int64(n)
 			if err != nil {
 				return
 			}
@@ -1100,9 +1101,9 @@ func (c *conn) lingerClose() {
 		sk.CloseWrite()
 		sk.SetReadDeadline(until)
 		var b [512]byte
-		for total := 0; total < maxDrain; {
-			n, err := sk.Read(b[:])
-			total += n
+		for total := int64(0); total < limit; {
+			n, err := sk.Read(b[:min(int64(len(b)), limit-total)])
+			total += int64(n)
 			if err != nil {
 				return
 			}

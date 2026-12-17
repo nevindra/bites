@@ -1182,8 +1182,9 @@ type Limits struct {
 	BodyTimeout  time.Duration // time to read a body per route, 30 s; over it is a 408
 	IdleTimeout  time.Duration // idle keep-alive, 60 s
 	WriteTimeout time.Duration // write, 30 s
-	MaxConns     int           // connections, 90% of the file descriptor limit
-	MaxDepth     int           // JSON nesting, 64; over it is a 400
+	MaxConns        int           // connections, 90% of the file descriptor limit
+	MaxDepth        int           // JSON nesting, 64; over it is a 400
+	MaxRefusedDrain int64         // unread body bytes drained after an early response or refusal, 256 KiB
 
 	HandshakeTimeout time.Duration
 	HandlerTimeout   time.Duration
@@ -1217,6 +1218,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `WriteTimeout` | 30 s | connection closed (applies to every chunk of at most 64 KiB of a stream) |
 | `MaxConns` | 90% of the process's file descriptor limit | not accepted: the engine stops calling accept |
 | `MaxDepth` | 64 levels of JSON nesting | 400 |
+| `MaxRefusedDrain` | 256 KiB of unread request body drained after an early response or refusal (time-bounded) | draining stops and the connection closes |
 | `HandshakeTimeout` | 10 s, from accept to the end of a TLS handshake | connection closed |
 | `HandlerTimeout` | 30 s, how long a typed route's handler may run when the route states no `Timeout`; a route that reads its own body (`BodyReader`, `Upload`) gets its `BodyTimeout` on top | context cancelled with `context.DeadlineExceeded`, never early and on time, or at most an eighth of it late when several pass close together; an error or nothing returned after it is a 503, a success is kept and logged |
 | `MaxMessage` | 64 KiB, one WebSocket message reassembled | socket closed with `CloseMessageTooBig` (1009) |

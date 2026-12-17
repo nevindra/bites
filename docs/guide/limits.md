@@ -34,6 +34,7 @@ Give [`Limits`](../reference/app.md#limits) to [`Options.Limits`](../reference/a
 | `WriteTimeout` | 30 s | the connection is closed |
 | `MaxConns` | 90% of the file descriptor limit | the connection is not accepted |
 | `MaxDepth` | 64 levels of JSON nesting | a 400 |
+| `MaxRefusedDrain` | 256 KiB of unread body drained after an early response or refusal (time-bounded) | draining stops and the connection closes |
 | `HandshakeTimeout` | 10 s | the TLS handshake fails and the connection is closed |
 | `HandlerTimeout` | 30 s, per route, for a route that states no `Timeout` | the handler's context is cancelled; a 503 unless the handler returned a success |
 | `MaxMessage` | 64 KiB | the WebSocket is closed with 1009 |

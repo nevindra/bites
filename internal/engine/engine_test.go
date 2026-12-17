@@ -1,8 +1,11 @@
 package engine
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"runtime"
@@ -880,5 +883,121 @@ func TestAResponseReportsItsStatusSizeAndContentTypeAndTakesANewStatus(t *testin
 	}
 	if rp.status != 203 || rp.headers["x-a"] != "1" || rp.body != `{"a":1}` {
 		t.Fatalf("%+v", rp)
+	}
+}
+
+func TestEarly413RefusalDrains150KiBOverTCPWithoutReset(t *testing.T) {
+	body := bytes.Repeat([]byte("a"), 150<<10)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(handlerFunc(func(ex *Exchange) {
+		if _, err := ex.ReadBody(1024, time.Second); err != nil {
+			w := ex.Respond(413)
+			w.Header("Content-Type", "application/problem+json")
+			*w.Body() = append(*w.Body(), `{"title":"Content Too Large","status":413}`...)
+			return
+		}
+		ex.Respond(200)
+	}), Options{})
+	go s.Serve(ln)
+	t.Cleanup(func() { s.Close(); ln.Close() })
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	head := fmt.Sprintf("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", len(body))
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatalf("write head: %v", err)
+	}
+	// Write the full 150 KiB body as a browser or HTTP client does before reading the response.
+	if _, err := conn.Write(body); err != nil {
+		t.Fatalf("write 150 KiB body (expected clean drain without RST): %v", err)
+	}
+	br := bufio.NewReader(conn)
+	status, respBody := readReply(t, br)
+	if status != 413 || respBody != `{"title":"Content Too Large","status":413}` {
+		t.Fatalf("got %d %q, want 413 problem+json", status, respBody)
+	}
+}
+
+func TestCustomMaxRefusedDrainControlsKeepAliveDrainThreshold(t *testing.T) {
+	// With MaxRefusedDrain=1024, an unread 2 KiB body closes the connection instead of draining.
+	r := newRig(t, func(ex *Exchange) { ex.Respond(204) }, func(o *Options) { o.MaxRefusedDrain = 1024 })
+	c := r.dial()
+	c.send("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 2048\r\n\r\n")
+	if rp := c.read(); rp.headers["connection"] != "close" {
+		t.Fatalf("expected connection: close above custom MaxRefusedDrain, got %+v", rp)
+	}
+	c.expectClosed()
+
+	// With default MaxRefusedDrain (256 KiB), an unread 150 KiB body is drained and keeps alive.
+	r2 := newRig(t, func(ex *Exchange) {
+		if ex.Head().Method[0] == 'P' {
+			ex.Respond(204)
+			return
+		}
+		okHandler("after")(ex)
+	}, nil)
+	c2 := r2.dial()
+	body := strings.Repeat("b", 150<<10)
+	c2.send(fmt.Sprintf("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", len(body)) + body[:512])
+	if rp := c2.read(); rp.status != 204 || rp.headers["connection"] == "close" {
+		t.Fatalf("expected keep-alive under default 256 KiB MaxRefusedDrain, got %+v", rp)
+	}
+	c2.send(body[512:] + get)
+	if rp := c2.read(); rp.body != "after" {
+		t.Fatalf("next request after 150 KiB drain: %+v", rp)
+	}
+}
+
+func TestLingerCloseDrainIsTimeBoundedForSlowClient(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	s := New(handlerFunc(func(ex *Exchange) {
+		ex.ReadBody(1024, time.Second)
+		ex.Respond(413)
+	}), Options{MaxRefusedDrain: 256 << 10})
+	go s.Serve(ln)
+	t.Cleanup(func() { s.Close(); ln.Close() })
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Declare 150 KiB body and stall without sending it.
+	if _, err := conn.Write([]byte("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 153600\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	status, _ := readReply(t, bufio.NewReader(conn))
+	if status != 413 {
+		t.Fatalf("status = %d, want 413", status)
+	}
+	// Server's lingerClose must expire within lingerTime (500ms) and release the connection.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		s.Shutdown(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("linger drain took %v, expected bounded by lingerTime", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("slowloris client pinned linger drain past timeout")
 	}
 }

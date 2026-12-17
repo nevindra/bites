@@ -51,6 +51,11 @@ type Limits struct {
 	WriteTimeout time.Duration // write, 30 s
 	MaxConns     int           // connections, 90% of the file descriptor limit
 	MaxDepth     int           // JSON nesting, 64; over it is a 400
+	// MaxRefusedDrain is the most unread request body bytes the engine drains after an early
+	// response or refusal before closing the socket, 256 KiB (matching Go's net/http), so browsers
+	// and HTTP clients read a 413 or 401 problem+json answer without hitting a TCP RST. The drain
+	// is also time-bounded so a slow client cannot pin a connection.
+	MaxRefusedDrain int64
 
 	// HandshakeTimeout is the time a TLS handshake may take, 10 s; over it the connection is
 	// closed.
@@ -131,6 +136,7 @@ func (l Limits) check(where string) {
 	neg("WriteTimeout", l.WriteTimeout < 0, l.WriteTimeout, "duration", "30 s")
 	neg("MaxConns", l.MaxConns < 0, l.MaxConns, "number of connections", "90% of the file descriptor limit")
 	neg("MaxDepth", l.MaxDepth < 0, l.MaxDepth, "number of levels", "64")
+	neg("MaxRefusedDrain", l.MaxRefusedDrain < 0, l.MaxRefusedDrain, "number of bytes", "256 KiB")
 	neg("HandshakeTimeout", l.HandshakeTimeout < 0, l.HandshakeTimeout, "duration", "10 s")
 	neg("HandlerTimeout", l.HandlerTimeout < 0, l.HandlerTimeout, "duration", "30 s")
 	neg("MaxMessage", l.MaxMessage < 0, l.MaxMessage, "number of bytes", "64 KiB")
@@ -182,6 +188,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxDepth <= 0 {
 		l.MaxDepth = 64
+	}
+	if l.MaxRefusedDrain <= 0 {
+		l.MaxRefusedDrain = engine.DefaultMaxRefusedDrain
 	}
 	if l.HandshakeTimeout <= 0 {
 		l.HandshakeTimeout = 10 * time.Second
@@ -1165,6 +1174,7 @@ func (a *App) start() *engine.Server {
 		IdleTimeout:      a.limits.IdleTimeout,
 		WriteTimeout:     a.limits.WriteTimeout,
 		HandshakeTimeout: a.limits.HandshakeTimeout,
+		MaxRefusedDrain:  a.limits.MaxRefusedDrain,
 		MaxConns:         a.limits.MaxConns,
 		Clock:            a.clk,
 		Logger:           a.log,
@@ -1213,6 +1223,7 @@ func (a *App) logSettings() {
 	log("handler timeout", l.HandlerTimeout, g.HandlerTimeout > 0)
 	log("max connections", l.MaxConns, g.MaxConns > 0)
 	log("json depth", l.MaxDepth, g.MaxDepth > 0)
+	log("max refused drain bytes", l.MaxRefusedDrain, g.MaxRefusedDrain > 0)
 	log("errors listed in a 400", maxErrors, false)
 	a.formatless.Range(func(k, v any) bool {
 		t := k.(reflect.Type)

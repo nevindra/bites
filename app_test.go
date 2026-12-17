@@ -581,3 +581,45 @@ func TestAHandlerThatTimesOutUnderADerivedDeadlineSeesDeadlineExceeded(t *testin
 		t.Fatalf("Cause = %v, want the derived context's own deadline", c)
 	}
 }
+
+func TestEarly413OverTCPDrains150KiBAndLogsMaxRefusedDrain(t *testing.T) {
+	lb := &logBuf{}
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil))})
+	app.Public().Post("/small", func(_ context.Context, in struct{ Body []byte }) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	}, bites.MaxBody(1024))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { bites.CloseForTest(app); ln.Close() })
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	payload := strings.Repeat("x", 150<<10)
+	head := fmt.Sprintf("POST /small HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", len(payload))
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatalf("write head: %v", err)
+	}
+	if _, err := io.WriteString(conn, payload); err != nil {
+		t.Fatalf("write 150 KiB body: %v", err)
+	}
+	raw, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read 413 response without TCP RST: %v (partial=%q)", err, string(raw))
+	}
+	resp := string(raw)
+	if !strings.HasPrefix(resp, "HTTP/1.1 413 ") || !strings.Contains(resp, `"status":413`) ||
+		!strings.Contains(resp, `request body too large: this route reads at most 1024 bytes`) {
+		t.Fatalf("got response:\n%s", resp)
+	}
+	if !strings.Contains(lb.String(), `setting="max refused drain bytes" value=262144 source=default`) {
+		t.Fatalf("start-up log missing default max refused drain:\n%s", lb.String())
+	}
+}

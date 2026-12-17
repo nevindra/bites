@@ -362,6 +362,8 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 			"Options.Limits: Limits.HeartbeatInterval is -1ns, which is not a limit: a limit cannot be switched off, so give a positive duration, or zero for the default of 30 s", false},
 		{"a negative MissedPongs in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{MissedPongs: -1}}) },
 			"Options.Limits: Limits.MissedPongs is -1, which is not a limit: a limit cannot be switched off, so give a positive number of pongs, or zero for the default of 2", false},
+		{"a negative MaxRefusedDrain in Options.Limits is refused naming the field", func(*bites.App) { here(); bites.New(bites.Options{Limits: bites.Limits{MaxRefusedDrain: -1}}) },
+			"Options.Limits: Limits.MaxRefusedDrain is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 256 KiB", false},
 		{"realtime.NewSocketOwners with an empty name is refused at construction", func(*bites.App) {
 			realtime.NewSocketOwners("", at(refusalBroker{}), realtime.SocketOwnersOptions{})
 		},
