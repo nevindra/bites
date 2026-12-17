@@ -20,7 +20,6 @@ import (
 
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/h1"
-	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/mpart"
 	"github.com/nevindra/bites/internal/sniff"
 	"github.com/nevindra/bites/internal/testcodec"
@@ -563,11 +562,11 @@ type mpRun struct {
 
 // readMultipart reads the whole body as a multipart form and decodes it into the Input. It
 // reports false when it has answered (415, 413, or a body that cannot be read).
-func (b *bodyPlan) readMultipart(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *jsoncodec.Errors, cfg *routeConfig) bool {
+func (b *bodyPlan) readMultipart(a *App, ex *engine.Exchange, in unsafe.Pointer, st *reqState, cfg *routeConfig) (bool, *reqState) {
 	head := ex.Head()
 	if !head.Chunked && head.ContentLength == 0 {
-		decodeMultipart(b, a, nil, ex, in, errs, cfg)
-		return true
+		_, st = decodeMultipart(b, a, nil, ex, in, st, cfg)
+		return true, st
 	}
 	var boundary []byte
 	var cerr error = mpart.ErrNotMultipart
@@ -581,7 +580,7 @@ func (b *bodyPlan) readMultipart(a *App, ex *engine.Exchange, in unsafe.Pointer,
 		var he *h1.Error
 		errors.As(cerr, &he)
 		problem(ex, he.Status, he.Reason)
-		return false
+		return false, st
 	}
 	m, err := ex.OpenMultipart(engine.UploadOptions{
 		Boundary: boundary, Max: cfg.maxBody, Timeout: cfg.bodyTimeout, MaxParts: cfg.maxParts,
@@ -598,9 +597,9 @@ func (b *bodyPlan) readMultipart(a *App, ex *engine.Exchange, in unsafe.Pointer,
 		} else {
 			problem(ex, 400, "")
 		}
-		return false
+		return false, st
 	}
-	return decodeMultipart(b, a, m, ex, in, errs, cfg)
+	return decodeMultipart(b, a, m, ex, in, st, cfg)
 }
 
 // uploadRequestMemory is the file bytes one request may keep in memory (ADR 0044): a judgement,
@@ -611,15 +610,15 @@ const uploadRequestMemory = 256 << 10
 // inlined, for the reason the other sections' decoders are.
 //
 //go:noinline
-func decodeMultipart(b *bodyPlan, a *App, m *engine.Multipart, ex *engine.Exchange, in unsafe.Pointer, errs *jsoncodec.Errors, cfg *routeConfig) bool {
+func decodeMultipart(b *bodyPlan, a *App, m *engine.Multipart, ex *engine.Exchange, in unsafe.Pointer, st *reqState, cfg *routeConfig) (bool, *reqState) {
 	s := b.form
 	r := mpRun{ex: ex, m: m, cfg: cfg, a: a}
-	r.textRun = textRun{sec: s, base: unsafe.Add(in, s.off), slab: ex.Slab(), errs: errs, phase: 1}
+	r.textRun = textRun{sec: s, base: unsafe.Add(in, s.off), slab: ex.Slab(), st: st, phase: 1}
 	if m != nil && !r.parts() {
-		return false
+		return false, r.st
 	}
 	r.finishMP()
-	return true
+	return true, r.st
 }
 
 // fail answers a part the framework cannot read. It returns false for the caller to return.
@@ -635,8 +634,8 @@ func (r *mpRun) fail(err error) bool {
 
 // tooLarge answers a 413 that names the field.
 func (r *mpRun) tooLarge(loc, msg string) bool {
-	addError(r.errs, loc, msg)
-	invalidInputAs(r.ex, 413, r.errs)
+	addError(r.errList(), loc, msg)
+	invalidInputAs(r.ex, 413, r.errList())
 	return false
 }
 
@@ -654,14 +653,14 @@ func (r *mpRun) parts() bool {
 		idx, ok := s.lookup(h.Name)
 		if !ok {
 			if !s.unknown {
-				addError(r.errs, "form."+clipKey(string(h.Name)), msgUnknownField)
+				addError(r.errList(), "form."+clipKey(string(h.Name)), msgUnknownField)
 			}
 			continue
 		}
 		f := &s.fields[idx]
 		if f.file == nil {
 			if h.HasFileName {
-				addError(r.errs, f.loc, msgTextSentAsFile)
+				addError(r.errList(), f.loc, msgTextSentAsFile)
 				r.seen |= 1 << idx
 				continue
 			}
@@ -682,7 +681,7 @@ func (r *mpRun) parts() bool {
 		}
 		spec := f.file
 		if !h.HasFileName {
-			addError(r.errs, f.loc, msgFileNeedsName)
+			addError(r.errList(), f.loc, msgFileNeedsName)
 			r.seen |= 1 << idx
 			continue
 		}
@@ -712,7 +711,7 @@ func (r *mpRun) parts() bool {
 			}
 			var rej *fileReject
 			if errors.As(err, &rej) {
-				addError(r.errs, f.loc, rej.msg)
+				addError(r.errList(), f.loc, rej.msg)
 				r.seen |= 1 << idx
 				continue
 			}
@@ -720,7 +719,7 @@ func (r *mpRun) parts() bool {
 		}
 		if spec.dims != nil {
 			if msg := spec.checkDimensions(u); msg != "" {
-				addError(r.errs, f.loc, msg)
+				addError(r.errList(), f.loc, msg)
 				r.seen |= 1 << idx
 				continue
 			}
@@ -737,13 +736,13 @@ func (r *mpRun) storeText(idx int, s string) {
 		if r.seen&bit != 0 {
 			if r.dup&bit == 0 {
 				r.dup |= bit
-				addError(r.errs, f.loc, msgRepeated)
+				addError(r.errList(), f.loc, msgRepeated)
 			}
 			return
 		}
 		r.seen |= bit
 		if err := f.dec(unsafe.Add(r.base, f.off), s); err != nil {
-			addText(r.errs, f.loc, err)
+			addText(r.errList(), f.loc, err)
 		}
 		return
 	}
@@ -761,7 +760,7 @@ func (r *mpRun) storeText(idx int, s string) {
 	}
 	if err := f.dec(unsafe.Add(v.UnsafePointer(), uintptr(n)*f.elemSize), s); err != nil {
 		r.badList |= bit
-		addText(r.errs, f.loc+"["+strconv.Itoa(n)+"]", err)
+		addText(r.errList(), f.loc+"["+strconv.Itoa(n)+"]", err)
 	}
 }
 
@@ -792,11 +791,11 @@ func (r *mpRun) finishMP() {
 		f := &r.sec.fields[i]
 		if f.file != nil {
 			if f.file.kind != fileMany && r.fileN[i] > 1 {
-				addError(r.errs, f.loc, fmt.Sprintf("expected one file, got %d", r.fileN[i]))
+				addError(r.errList(), f.loc, fmt.Sprintf("expected one file, got %d", r.fileN[i]))
 				r.seen |= 1 << i
 			}
 			if it := f.file.items; it != nil && r.fileN[i] > 0 && !it.OK(int(r.fileN[i])) {
-				addRule(r.errs, f.loc, it.Message, wire.RuleItems, int64(it.Min), int64(it.Max))
+				addRule(r.errList(), f.loc, it.Message, wire.RuleItems, int64(it.Min), int64(it.Max))
 			}
 			continue
 		}
@@ -804,10 +803,10 @@ func (r *mpRun) finishMP() {
 			v := reflect.NewAt(f.sliceT, unsafe.Add(r.base, f.listOff)).Elem()
 			n := v.Len()
 			if r.over&(1<<i) != 0 || !f.items.OK(n) {
-				addRule(r.errs, f.loc, f.items.Message, wire.RuleItems, int64(f.items.Min), int64(f.items.Max))
+				addRule(r.errList(), f.loc, f.items.Message, wire.RuleItems, int64(f.items.Min), int64(f.items.Max))
 			} else if f.items.Dup != nil && n > 1 && r.badList&(1<<i) == 0 {
 				if dup := f.items.Dup(v.UnsafePointer(), n); dup >= 0 {
-					addRule(r.errs, f.loc+"["+strconv.Itoa(dup)+"]", wire.UniqueMessage, wire.RuleUnique, 0, 0)
+					addRule(r.errList(), f.loc+"["+strconv.Itoa(dup)+"]", wire.UniqueMessage, wire.RuleUnique, 0, 0)
 				}
 			}
 		}
@@ -896,12 +895,12 @@ func (c *compiler) formSection(goPath string, t reflect.Type, off uintptr) (*bod
 // readForm reads and decodes a urlencoded Form body. It answers 415 for another media type, 413 for a body
 // over the limit or a form with more than maxFields fields, and collects every field error.
 // It reports false when it has already answered.
-func (b *bodyPlan) readForm(ex *engine.Exchange, in unsafe.Pointer, errs *jsoncodec.Errors, cfg *routeConfig, maxFields int) bool {
+func (b *bodyPlan) readForm(ex *engine.Exchange, in unsafe.Pointer, st *reqState, cfg *routeConfig, maxFields int) (bool, *reqState) {
 	head := ex.Head()
 	if head.Chunked || head.ContentLength > 0 {
 		if msg := formContentType(head); msg != "" {
 			problem(ex, 415, msg)
-			return false
+			return false, st
 		}
 	}
 	body, err := ex.ReadBody(cfg.maxBody, cfg.bodyTimeout)
@@ -912,27 +911,27 @@ func (b *bodyPlan) readForm(ex *engine.Exchange, in unsafe.Pointer, errs *jsonco
 		} else {
 			problem(ex, 400, "")
 		}
-		return false
+		return false, st
 	}
 	body, ok := decoded(ex, body, cfg)
 	if !ok {
-		return false
+		return false, st
 	}
 	// Counted before anything is decoded, so a body of a million '&' costs one scan. n separators
 	// bound n+1 fields, so the form is over the limit when the separators reach it.
 	if maxFields > 0 && bytes.Count(body, ampersand) >= maxFields {
 		problem(ex, 413, msgFormFields)
-		return false
+		return false, st
 	}
-	decodeForm(b.form, body, in, ex.Slab(), errs)
-	return true
+	st = decodeForm(b.form, body, in, ex.Slab(), st)
+	return true, st
 }
 
 var ampersand = []byte{'&'}
 
 //go:noinline
-func decodeForm(s *textSection, body []byte, in unsafe.Pointer, slab *wire.Slab, errs *jsoncodec.Errors) {
-	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, errs: errs}
+func decodeForm(s *textSection, body []byte, in unsafe.Pointer, slab *wire.Slab, st *reqState) *reqState {
+	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, st: st}
 	for r.phase = 0; r.phase < 2; r.phase++ {
 		if r.phase == 0 && s.lists == 0 {
 			continue
@@ -940,6 +939,7 @@ func decodeForm(s *textSection, body []byte, in unsafe.Pointer, slab *wire.Slab,
 		wire.EachQuery(body, r.formPair)
 	}
 	r.finish()
+	return r.st
 }
 
 // formPair looks up one key and hands its value to the field. A key the type does not have is an
@@ -958,7 +958,7 @@ func (r *textRun) formPair(key, value []byte) bool {
 		name = k
 	} else {
 		if r.phase == 1 {
-			addError(r.errs, "form", msgEscape)
+			addError(r.errList(), "form", msgEscape)
 		}
 		return true
 	}
@@ -966,7 +966,7 @@ func (r *textRun) formPair(key, value []byte) bool {
 	case ok:
 		r.offer(idx, value)
 	case r.phase == 1 && !r.sec.unknown:
-		addError(r.errs, "form."+clipKey(name), msgUnknownField)
+		addError(r.errList(), "form."+clipKey(name), msgUnknownField)
 	}
 	return true
 }

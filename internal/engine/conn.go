@@ -859,6 +859,7 @@ func (c *conn) handle() bool {
 		r.start(500)
 		r.Header("Content-Type", "application/problem+json")
 		r.head = append(r.head, r.fault...) // what the middleware left would have added on the way out
+		r.hdrFlags |= r.faultFlags
 		r.body = appendProblem(r.body, 500, ex.reqID)
 	}
 
@@ -1037,7 +1038,7 @@ func (c *conn) write(keep bool) bool {
 		c.setWriteDeadline(now.Add(s.o.WriteTimeout))
 	}
 	var err error
-	if len(body) <= 32<<10 {
+	if len(body) <= 4<<10 {
 		head = append(head, body...)
 		var waited bool
 		if waited, err = c.writeAnswer(head); !waited && err == nil {

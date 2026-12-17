@@ -26,14 +26,15 @@ type topic[Out any] struct {
 	key  string
 	name string // the prefix and the key: the name on the broker
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	subs    map[*engine.WS]*realtimehook.Socket
 	skips   map[*engine.WS]func(Out) bool // SubscribeUnless's functions, only for the Sockets that have one
 	fns     map[*listener[Out]]struct{}
 	readers map[*engine.EventQueue]*realtimehook.Events
 	leaveFn func(*engine.WS)
-	pool    sync.Pool // *snapshot[Out], the list of sockets a publish walks
-	onEmpty func()    // the family's: called when the last Socket, reader or function leaves
+	snap    atomic.Pointer[topicSnap[Out]] // immutable copy-on-write snapshot for lock-free publishLocal
+	pool    sync.Pool                      // *skipBuf, scratch slice used only when SubscribeUnless filters targets
+	onEmpty func()                         // the family's: called when the last Socket, reader or function leaves
 
 	lmu    sync.Mutex // guards stop and failed: the topic listens to the broker while it has a subscriber
 	stop   func()
@@ -54,12 +55,19 @@ var (
 // listened to twice is two listeners, each stopped by its own stop.
 type listener[Out any] struct{ fn func(Out) }
 
-// snapshot is held by pointer so putting it back in the pool does not allocate. skip is filled,
-// beside ws, only when a Socket of the topic has a SubscribeUnless function.
-type snapshot[Out any] struct {
+// topicSnap is an immutable copy-on-write snapshot rebuilt lazily after membership changes so
+// steady-state publishLocal reads subscribers lock-free without map iteration.
+type topicSnap[Out any] struct {
 	ws      []*engine.WS
-	skip    []func(Out) bool
+	skip    []func(Out) bool // non-nil only when at least one subscriber has SubscribeUnless
+	first   *realtimehook.Socket
 	readers []*engine.EventQueue
+	ev      *realtimehook.Events
+	hasFns  bool
+}
+
+type skipBuf struct {
+	ws []*engine.WS
 }
 
 func (t *topic[Out]) log() *slog.Logger { return t.ts.o.Log }
@@ -70,6 +78,7 @@ func (t *topic[Out]) leave() func(*engine.WS) {
 			t.mu.Lock()
 			delete(t.subs, w)
 			delete(t.skips, w)
+			t.snap.Store(nil)
 			t.mu.Unlock()
 			t.changed()
 		}
@@ -88,14 +97,14 @@ func (t *topic[Out]) changed() {
 
 // count is what keeps a topic listening and held: its Sockets, its readers and its functions.
 func (t *topic[Out]) count() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return len(t.subs) + len(t.fns) + len(t.readers)
 }
 
 func (t *topic[Out]) len() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return len(t.subs)
 }
 
@@ -114,6 +123,7 @@ func (t *topic[Out]) subscribe(s *realtimehook.Socket, skip func(Out) bool) {
 	} else if t.skips != nil {
 		delete(t.skips, s.W)
 	}
+	t.snap.Store(nil)
 	// The map and the socket's own list change under one lock, so an Unsubscribe on another
 	// goroutine never forgets before the join it undoes (t.mu, then the socket's: the socket calls
 	// a leave function with no lock of its own held).
@@ -127,9 +137,9 @@ func (t *topic[Out]) subscribe(s *realtimehook.Socket, skip func(Out) bool) {
 
 // has reports whether the socket is in the topic.
 func (t *topic[Out]) has(s *realtimehook.Socket) bool {
-	t.mu.Lock()
+	t.mu.RLock()
 	_, ok := t.subs[s.W]
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	return ok
 }
 
@@ -138,6 +148,7 @@ func (t *topic[Out]) unsubscribe(s *realtimehook.Socket) {
 	_, had := t.subs[s.W]
 	delete(t.subs, s.W)
 	delete(t.skips, s.W)
+	t.snap.Store(nil)
 	if had {
 		s.W.Forget(t)
 	}
@@ -152,6 +163,7 @@ func (t *topic[Out]) listen(fn func(Out)) (stop func()) {
 		t.fns = map[*listener[Out]]struct{}{}
 	}
 	t.fns[l] = struct{}{}
+	t.snap.Store(nil)
 	t.mu.Unlock()
 	t.sync(true)
 	var once sync.Once
@@ -159,6 +171,7 @@ func (t *topic[Out]) listen(fn func(Out)) (stop func()) {
 		once.Do(func() {
 			t.mu.Lock()
 			delete(t.fns, l)
+			t.snap.Store(nil)
 			t.mu.Unlock()
 			t.changed()
 		})
@@ -171,6 +184,7 @@ func (t *topic[Out]) addReader(q *engine.EventQueue, ev *realtimehook.Events) {
 		t.readers = map[*engine.EventQueue]*realtimehook.Events{}
 	}
 	t.readers[q] = ev
+	t.snap.Store(nil)
 	t.mu.Unlock()
 	t.sync(true)
 }
@@ -178,8 +192,44 @@ func (t *topic[Out]) addReader(q *engine.EventQueue, ev *realtimehook.Events) {
 func (t *topic[Out]) removeReader(q *engine.EventQueue) {
 	t.mu.Lock()
 	delete(t.readers, q)
+	t.snap.Store(nil)
 	t.mu.Unlock()
 	t.changed()
+}
+
+func (t *topic[Out]) loadSnap() *topicSnap[Out] {
+	if s := t.snap.Load(); s != nil {
+		return s
+	}
+	t.mu.Lock()
+	if s := t.snap.Load(); s != nil {
+		t.mu.Unlock()
+		return s
+	}
+	s := &topicSnap[Out]{hasFns: len(t.fns) > 0}
+	if len(t.subs) > 0 {
+		s.ws = make([]*engine.WS, 0, len(t.subs))
+		for w, sock := range t.subs {
+			s.ws = append(s.ws, w)
+			s.first = sock
+		}
+		if len(t.skips) > 0 {
+			s.skip = make([]func(Out) bool, len(s.ws))
+			for i, w := range s.ws {
+				s.skip[i] = t.skips[w]
+			}
+		}
+	}
+	if len(t.readers) > 0 {
+		s.readers = make([]*engine.EventQueue, 0, len(t.readers))
+		for r, e := range t.readers {
+			s.readers = append(s.readers, r)
+			s.ev = e
+		}
+	}
+	t.snap.Store(s)
+	t.mu.Unlock()
+	return s
 }
 
 // publishLocal sends v to the Sockets and the readers of this instance and never blocks: a Socket
@@ -187,74 +237,60 @@ func (t *topic[Out]) removeReader(q *engine.EventQueue) {
 // Listen added are called with v too, after the Sockets and readers have it queued. The error is
 // the encoding's.
 func (t *topic[Out]) publishLocal(v Out) error {
-	t.mu.Lock()
-	if len(t.fns) > 0 {
+	snap := t.loadSnap()
+	if snap.hasFns {
 		defer t.callListeners(v)
 	}
-	if len(t.subs) == 0 && len(t.readers) == 0 {
-		t.mu.Unlock()
+	if len(snap.ws) == 0 && len(snap.readers) == 0 {
 		return nil
 	}
-	snap, ok := t.pool.Get().(*snapshot[Out])
-	if !ok {
-		snap = &snapshot[Out]{}
-	}
-	targets, skips, rs := snap.ws[:0], snap.skip[:0], snap.readers[:0]
-	var first *realtimehook.Socket
-	for w, s := range t.subs {
-		targets = append(targets, w)
-		first = s
-	}
-	if len(t.skips) > 0 {
-		for _, w := range targets {
-			skips = append(skips, t.skips[w])
-		}
-	}
-	var ev *realtimehook.Events
-	for r, e := range t.readers {
-		rs = append(rs, r)
-		ev = e
-	}
-	t.mu.Unlock()
 	var err error
-	if kept := t.unskipped(targets, skips, v); len(kept) > 0 {
-		var f []byte
-		f, _, err = first.Frame(nil, noescapeP(unsafe.Pointer(&v))) // its own buffer: every subscriber's queue may keep it
-		if err == nil {
-			engine.Broadcast(kept, f)
+	if len(snap.ws) > 0 {
+		if len(snap.skip) == 0 {
+			var f []byte
+			f, _, err = snap.first.Frame(nil, noescapeP(unsafe.Pointer(&v))) // its own buffer: every subscriber's queue may keep it
+			if err == nil {
+				engine.Broadcast(snap.ws, f)
+			}
+		} else {
+			sb, _ := t.pool.Get().(*skipBuf)
+			if sb == nil {
+				sb = &skipBuf{}
+			}
+			kept := t.unskipped(sb.ws[:0], snap.ws, snap.skip, v)
+			if len(kept) > 0 {
+				var f []byte
+				f, _, err = snap.first.Frame(nil, noescapeP(unsafe.Pointer(&v)))
+				if err == nil {
+					engine.Broadcast(kept, f)
+				}
+			}
+			clear(kept)
+			sb.ws = kept[:0]
+			t.pool.Put(sb)
 		}
 	}
-	if len(rs) > 0 {
-		f, rerr := ev.Frame(noescapeP(unsafe.Pointer(&v))) // one buffer every reader's queue shares
+	if len(snap.readers) > 0 {
+		f, rerr := snap.ev.Frame(noescapeP(unsafe.Pointer(&v))) // one buffer every reader's queue shares
 		if rerr == nil {
-			for _, r := range rs {
+			for _, r := range snap.readers {
 				r.Push(f)
 			}
 		} else if err == nil {
 			err = rerr
 		}
 	}
-	clear(targets)
-	clear(skips)
-	clear(rs)
-	snap.ws, snap.skip, snap.readers = targets, skips, rs
-	t.pool.Put(snap)
 	return err
 }
 
-// unskipped is targets without the Sockets whose SubscribeUnless function leaves them out of v,
-// in place; skips is empty when no Socket has one, or holds each target's function or nil.
-func (t *topic[Out]) unskipped(targets []*engine.WS, skips []func(Out) bool, v Out) []*engine.WS {
-	if len(skips) == 0 {
-		return targets
-	}
-	kept := targets[:0]
+// unskipped appends to dst the Sockets of targets whose SubscribeUnless function keeps them in v.
+func (t *topic[Out]) unskipped(dst, targets []*engine.WS, skips []func(Out) bool, v Out) []*engine.WS {
 	for i, w := range targets {
 		if f := skips[i]; f == nil || !t.runSkip(f, v) {
-			kept = append(kept, w)
+			dst = append(dst, w)
 		}
 	}
-	return kept
+	return dst
 }
 
 // runSkip calls a SubscribeUnless function; a panic is logged and leaves the Socket out.
@@ -272,16 +308,16 @@ func (t *topic[Out]) runSkip(f func(Out) bool, v Out) (skip bool) {
 // calling outside it, so a function may call Listen, stop or Publish.
 func (t *topic[Out]) callListeners(v Out) {
 	var buf [4]*listener[Out]
-	t.mu.Lock()
+	t.mu.RLock()
 	ls := buf[:0]
 	for l := range t.fns {
 		ls = append(ls, l)
 	}
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	for _, l := range ls {
-		t.mu.Lock()
+		t.mu.RLock()
 		_, live := t.fns[l]
-		t.mu.Unlock()
+		t.mu.RUnlock()
 		if live {
 			t.callOne(l, v)
 		}

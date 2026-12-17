@@ -128,6 +128,7 @@ func (ex *Exchange) begin(headLen int) {
 	ex.c.sc.resp.extraLate = ex.c.sc.resp.extraLate[:0]
 	ex.c.sc.resp.private, ex.c.sc.resp.varyCookie = false, false
 	ex.c.sc.resp.fault = ex.c.sc.resp.fault[:0]
+	ex.c.sc.resp.faultFlags = 0
 }
 
 // AddFaultHeader records a header line for the 500 the engine writes after a panic, which no
@@ -140,6 +141,7 @@ func (ex *Exchange) AddFaultHeader(name, value string) {
 		return
 	}
 	r := &ex.c.sc.resp
+	r.faultFlags |= headerFlag(name, value)
 	r.fault = appendClean(r.fault, name)
 	r.fault = append(r.fault, ':', ' ')
 	r.fault = appendClean(r.fault, value)
@@ -189,14 +191,18 @@ func (ex *Exchange) VaryCookie() { ex.c.sc.resp.varyCookie = true }
 // MarkPrivate marked, also gets Cache-Control: private, no-store when it has no Cache-Control, and
 // one that VaryCookie marked gets Vary: Cookie.
 func (r *Response) appendLate(head []byte) []byte {
+	if r.lateName == "" && r.lateSent == nil && len(r.extraLate) == 0 && !r.private && !r.varyCookie {
+		return head
+	}
 	anyCookie := false
 	applyOne := func(name, value string, sent func(bool)) {
-		ok := name != "" && r.status < 400 && !setsCookie(head, name)
+		ok := name != "" && r.status < 400 && (r.hdrFlags&hdrSetCookie == 0 || !setsCookie(head, name))
 		if sent != nil {
 			sent(ok)
 		}
 		if ok {
 			anyCookie = true
+			r.hdrFlags |= hdrSetCookie
 			head = append(head, "Set-Cookie: "...)
 			head = appendClean(head, value)
 			head = append(head, '\r', '\n')
@@ -213,53 +219,15 @@ func (r *Response) appendLate(head []byte) []byte {
 		applyOne(lc.name, lc.value, lc.sent)
 	}
 	r.extraLate = r.extraLate[:0]
-	if (anyCookie || r.private) && r.status >= 200 && !hasHeader(head, "cache-control:") {
+	if (anyCookie || r.private) && r.status >= 200 && r.hdrFlags&hdrCacheControl == 0 {
+		r.hdrFlags |= hdrCacheControl
 		head = append(head, "Cache-Control: private, no-store\r\n"...)
 	}
-	if r.varyCookie && r.status >= 200 && !variesOnCookie(head) {
+	if r.varyCookie && r.status >= 200 && r.hdrFlags&hdrVaryCookie == 0 {
+		r.hdrFlags |= hdrVaryCookie
 		head = append(head, "Vary: Cookie\r\n"...)
 	}
 	return head
-}
-
-// variesOnCookie reports whether head has a Vary line that lists Cookie or *.
-func variesOnCookie(head []byte) bool {
-	const key = "vary:"
-	for len(head) > 0 {
-		i := bytes.IndexByte(head, '\n')
-		if i < 0 {
-			break
-		}
-		line := head[:i]
-		head = head[i+1:]
-		if len(line) < len(key) || !strings.EqualFold(string(line[:len(key)]), key) {
-			continue
-		}
-		for list := line[len(key):]; len(list) > 0; {
-			var name []byte
-			name, list, _ = bytes.Cut(list, []byte(","))
-			if name = bytes.TrimSpace(name); string(name) == "*" || strings.EqualFold(string(name), "cookie") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hasHeader reports whether head has a header line whose name and colon are key (lower case).
-func hasHeader(head []byte, key string) bool {
-	for len(head) > 0 {
-		i := bytes.IndexByte(head, '\n')
-		if i < 0 {
-			break
-		}
-		line := head[:i]
-		head = head[i+1:]
-		if len(line) >= len(key) && strings.EqualFold(string(line[:len(key)]), key) {
-			return true
-		}
-	}
-	return false
 }
 
 // setsCookie reports whether head has a Set-Cookie line for the cookie called name.
@@ -549,11 +517,127 @@ func (ex *Exchange) readChunked(limit int64) ([]byte, error) {
 	return body[:len(body):len(body)], nil
 }
 
+// Header presence bitmask maintained on Response.hdrFlags as headers are appended so appendLate
+// and negotiate skip rescanning Response.head on the hot path.
+const (
+	hdrSetCookie uint8 = 1 << iota
+	hdrCacheControl
+	hdrNoTransform
+	hdrVaryCookie
+	hdrVaryAcceptEncoding
+	hdrContentEncoding
+	hdrContentRange
+	hdrETag
+)
+
+func headerFlag(name, value string) uint8 {
+	switch len(name) {
+	case 4:
+		if strings.EqualFold(name, "vary") {
+			var f uint8
+			if hasTokenStr(value, "*") {
+				return hdrVaryCookie | hdrVaryAcceptEncoding
+			}
+			if hasTokenStr(value, "cookie") {
+				f |= hdrVaryCookie
+			}
+			if hasTokenStr(value, "accept-encoding") {
+				f |= hdrVaryAcceptEncoding
+			}
+			return f
+		}
+		if strings.EqualFold(name, "etag") {
+			return hdrETag
+		}
+	case 10:
+		if strings.EqualFold(name, "set-cookie") {
+			return hdrSetCookie
+		}
+	case 13:
+		if strings.EqualFold(name, "cache-control") {
+			if hasTokenStr(value, "no-transform") {
+				return hdrCacheControl | hdrNoTransform
+			}
+			return hdrCacheControl
+		}
+		if strings.EqualFold(name, "content-range") {
+			return hdrContentRange
+		}
+	case 16:
+		if strings.EqualFold(name, "content-encoding") {
+			return hdrContentEncoding
+		}
+	}
+	return 0
+}
+
+func headerFlagBytes(name string, value []byte) uint8 {
+	switch len(name) {
+	case 4:
+		if strings.EqualFold(name, "vary") {
+			var f uint8
+			if hasToken(value, "*") {
+				return hdrVaryCookie | hdrVaryAcceptEncoding
+			}
+			if hasToken(value, "cookie") {
+				f |= hdrVaryCookie
+			}
+			if hasToken(value, "accept-encoding") {
+				f |= hdrVaryAcceptEncoding
+			}
+			return f
+		}
+		if strings.EqualFold(name, "etag") {
+			return hdrETag
+		}
+	case 10:
+		if strings.EqualFold(name, "set-cookie") {
+			return hdrSetCookie
+		}
+	case 13:
+		if strings.EqualFold(name, "cache-control") {
+			if hasToken(value, "no-transform") {
+				return hdrCacheControl | hdrNoTransform
+			}
+			return hdrCacheControl
+		}
+		if strings.EqualFold(name, "content-range") {
+			return hdrContentRange
+		}
+	case 16:
+		if strings.EqualFold(name, "content-encoding") {
+			return hdrContentEncoding
+		}
+	}
+	return 0
+}
+
+func hasTokenStr(v, want string) bool {
+	for len(v) > 0 {
+		var item string
+		if i := strings.IndexByte(v, ','); i >= 0 {
+			item, v = v[:i], v[i+1:]
+		} else {
+			item, v = v, ""
+		}
+		if i := strings.IndexAny(item, ";="); i >= 0 {
+			item = item[:i]
+		}
+		item = strings.TrimSpace(item)
+		if len(item) == len(want) && strings.EqualFold(item, want) {
+			return true
+		}
+	}
+	return false
+}
+
 // Response is the answer being built. It lives in the pooled scratch, so the framework fills
 // it and returns; the engine writes it once after Serve returns (ADR 0009).
 type Response struct {
-	status int
-	set    bool
+	status     int
+	set        bool
+	hdrFlags   uint8
+	faultFlags uint8
 	head   []byte
 	body   []byte
 	spare  []byte       // the scratch's own body buffer while Reserve has put a large one in body
@@ -590,7 +674,7 @@ type Response struct {
 
 func (r *Response) reset() {
 	r.dropStream()
-	r.set, r.status, r.head, r.body, r.ctype = false, 0, r.head[:0], r.body[:0], ""
+	r.set, r.status, r.hdrFlags, r.head, r.body, r.ctype = false, 0, 0, r.head[:0], r.body[:0], ""
 	r.stream, r.live, r.sized, r.length = nil, false, false, 0
 	r.upgrade = nil
 	r.dropped = ""
@@ -667,6 +751,8 @@ func (c *conn) logDropped() {
 func (r *Response) line(name, value string) {
 	if len(name) == 12 && strings.EqualFold(name, "content-type") {
 		r.ctype = value
+	} else {
+		r.hdrFlags |= headerFlag(name, value)
 	}
 	r.head = appendClean(r.head, name)
 	r.head = append(r.head, ':', ' ')

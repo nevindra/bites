@@ -69,14 +69,14 @@ func (c *conn) negotiate(head []byte) ([]byte, *encBuf) {
 	s := c.srv
 	r := &c.sc.resp
 	req := &c.sc.req
-	hs := scanHead(head)
-	if !hs.varyCovers {
+	if r.hdrFlags&hdrVaryAcceptEncoding == 0 {
+		r.hdrFlags |= hdrVaryAcceptEncoding
 		head = append(head, varyLine...)
 	}
 	// Anything the head says that makes the body unfit moves nothing: Vary is still right.
 	if r.status < 200 || r.status == 204 || r.status == 304 || r.status == 206 || r.stream != nil ||
 		len(r.body) < s.o.Compress.MinSize ||
-		hs.encoded || hs.noTransform || hs.ranged || incompressible(r.ctype) {
+		r.hdrFlags&(hdrContentEncoding|hdrNoTransform|hdrContentRange) != 0 || incompressible(r.ctype) {
 		return head, nil
 	}
 	i := pick(req.Headers, s.coders)
@@ -91,12 +91,15 @@ func (c *conn) negotiate(head []byte) ([]byte, *encBuf) {
 		s.putEncBuf(eb)
 		return head, nil
 	}
-	if hs.etag >= 0 {
-		// A strong tag names the exact bytes; the compressed ones are another representation.
-		head = append(head, 0, 0)
-		copy(head[hs.etag+2:], head[hs.etag:])
-		head[hs.etag], head[hs.etag+1] = 'W', '/'
+	if r.hdrFlags&hdrETag != 0 {
+		if etag := scanHead(head).etag; etag >= 0 {
+			// A strong tag names the exact bytes; the compressed ones are another representation.
+			head = append(head, 0, 0)
+			copy(head[etag+2:], head[etag:])
+			head[etag], head[etag+1] = 'W', '/'
+		}
 	}
+	r.hdrFlags |= hdrContentEncoding
 	head = append(head, cd.line...)
 	return head, eb
 }

@@ -186,7 +186,49 @@ func deflateFrame(frame []byte, min int) ([]byte, bool) {
 	return append(out, c...), true
 }
 
-var flateReaders sync.Pool // io.ReadCloser that is a flate.Resetter
+// inflateSrc streams data followed by deflateTailFinal while implementing io.ByteReader so
+// compress/flate reads directly without allocating a 4 KiB bufio.Reader or io.MultiReader.
+type inflateSrc struct {
+	data []byte
+	pos  int
+}
+
+func (s *inflateSrc) Read(p []byte) (int, error) {
+	if s.pos < len(s.data) {
+		n := copy(p, s.data[s.pos:])
+		s.pos += n
+		return n, nil
+	}
+	tpos := s.pos - len(s.data)
+	if tpos < len(deflateTailFinal) {
+		n := copy(p, deflateTailFinal[tpos:])
+		s.pos += n
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func (s *inflateSrc) ReadByte() (byte, error) {
+	if s.pos < len(s.data) {
+		b := s.data[s.pos]
+		s.pos++
+		return b, nil
+	}
+	tpos := s.pos - len(s.data)
+	if tpos < len(deflateTailFinal) {
+		b := deflateTailFinal[tpos]
+		s.pos++
+		return b, nil
+	}
+	return 0, io.EOF
+}
+
+type inflateState struct {
+	src inflateSrc
+	fr  io.ReadCloser
+}
+
+var inflateStates sync.Pool // *inflateState
 
 var errInflateTooBig = errors.New("ws: the inflated message is over the limit")
 
@@ -194,30 +236,52 @@ var errInflateTooBig = errors.New("ws: the inflated message is over the limit")
 // bytes of it. errInflateTooBig says it would be more, and any other error that data is not
 // valid deflate.
 func inflate(data []byte, max int) ([]byte, error) {
-	src := io.MultiReader(bytes.NewReader(data), bytes.NewReader(deflateTailFinal))
-	var fr io.ReadCloser
-	if v := flateReaders.Get(); v != nil {
-		fr = v.(io.ReadCloser)
-		if err := fr.(flate.Resetter).Reset(src, nil); err != nil {
-			_ = fr.(flate.Resetter).Reset(emptyDeflateReader, nil)
-			flateReaders.Put(fr)
+	is, _ := inflateStates.Get().(*inflateState)
+	if is == nil {
+		is = &inflateState{}
+		is.src = inflateSrc{data: data}
+		is.fr = flate.NewReader(&is.src)
+	} else {
+		is.src = inflateSrc{data: data}
+		if err := is.fr.(flate.Resetter).Reset(&is.src, nil); err != nil {
+			is.src = inflateSrc{}
+			_ = is.fr.(flate.Resetter).Reset(emptyDeflateReader, nil)
+			inflateStates.Put(is)
 			return nil, err
 		}
-	} else {
-		fr = flate.NewReader(src)
 	}
 	defer func() {
-		_ = fr.(flate.Resetter).Reset(emptyDeflateReader, nil)
-		flateReaders.Put(fr)
+		is.src = inflateSrc{}
+		_ = is.fr.(flate.Resetter).Reset(emptyDeflateReader, nil)
+		inflateStates.Put(is)
 	}()
 	// One byte more than max tells a message of exactly max from one over it.
-	var buf bytes.Buffer
-	buf.Grow(min(max, len(data)*4+64))
-	if _, err := buf.ReadFrom(io.LimitReader(fr, int64(max)+1)); err != nil {
-		return nil, err
+	limit := max + 1
+	initCap := min(limit, len(data)*4+64)
+	if initCap < 64 {
+		initCap = min(limit, 64)
 	}
-	if buf.Len() > max {
-		return nil, errInflateTooBig
+	out := make([]byte, 0, initCap)
+	for {
+		if len(out) == cap(out) {
+			if len(out) >= limit {
+				return nil, errInflateTooBig
+			}
+			newCap := min(limit, cap(out)*2)
+			grown := make([]byte, len(out), newCap)
+			copy(grown, out)
+			out = grown
+		}
+		n, err := is.fr.Read(out[len(out):cap(out)])
+		out = out[:len(out)+n]
+		if len(out) > max {
+			return nil, errInflateTooBig
+		}
+		if err != nil {
+			if err == io.EOF {
+				return out, nil
+			}
+			return nil, err
+		}
 	}
-	return buf.Bytes(), nil
 }

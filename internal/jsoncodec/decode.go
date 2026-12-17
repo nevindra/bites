@@ -476,6 +476,17 @@ func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs 
 	return d.decodeTokens(body, dst, slab, errs)
 }
 
+// DecodeFast attempts the zero-error fast path without touching any Errors list; it returns false
+// when the body or type needs DecodeTokens.
+func (d *Decoder) DecodeFast(body []byte, dst unsafe.Pointer) bool {
+	return d.fast && d.decodeFast(body, dst)
+}
+
+// DecodeTokens runs the full tokenizer path and records semantic errors into errs.
+func (d *Decoder) DecodeTokens(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs *Errors) error {
+	return d.decodeTokens(body, dst, slab, errs)
+}
+
 // decodeTokens is Decode through the tokenizer: every body, and the only path that reports an
 // error.
 func (d *Decoder) decodeTokens(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs *Errors) error {

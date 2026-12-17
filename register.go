@@ -558,11 +558,8 @@ func (rt *typedRoute[In, Out]) serve(a *App, ex *engine.Exchange, ps *router.Par
 		noescape(&f).runFrom(0)
 		return
 	}
-	st := getState()
 	inp := noescapeP(unsafe.Pointer(&in))
-	ok := rt.in.decode(a, ex, ps, inp, st, &rt.cfg)
-	putState(st)
-	if !ok {
+	if !rt.in.decode(a, ex, ps, inp, &rt.cfg) {
 		return
 	}
 	rt.call(a, ex, ctx, *(*In)(inp))
@@ -574,10 +571,7 @@ func (rt *typedRoute[In, Out]) afterProviders(f *provFrame) {
 }
 
 func (rt *typedRoute[In, Out]) body(a *App, ex *engine.Exchange, ps *router.Params, ctx context.Context, in *In) {
-	st := getState()
-	ok := rt.in.decode(a, ex, ps, unsafe.Pointer(in), st, &rt.cfg)
-	putState(st)
-	if !ok {
+	if !rt.in.decode(a, ex, ps, unsafe.Pointer(in), &rt.cfg) {
 		return
 	}
 	rt.call(a, ex, ctx, *in)

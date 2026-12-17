@@ -77,11 +77,25 @@ const (
 	msgUnsupport = "expected a JSON content type"
 )
 
+func (p *inputPlan) hasSources() bool {
+	return p.path != nil || p.query != nil || p.header != nil || p.cookie != nil || p.body != nil
+}
+
+func needState(st *reqState) *reqState {
+	if st == nil {
+		return getState()
+	}
+	return st
+}
+
 // decode fills the Input at in from the request, in the order of ADR 0048: path, query, header,
 // cookie, then the body. Every mistake is collected and answered as one 400; the exceptions are
 // the ones about the request's form (415, 413, 408), which are answered at once. It reports
 // whether the handler should run.
-func (p *inputPlan) decode(a *App, ex *engine.Exchange, ps *router.Params, in unsafe.Pointer, st *reqState, cfg *routeConfig) bool {
+func (p *inputPlan) decode(a *App, ex *engine.Exchange, ps *router.Params, in unsafe.Pointer, cfg *routeConfig) bool {
+	if !p.hasSources() {
+		return true
+	}
 	head := ex.Head()
 	var slab *wire.Slab
 	if p.needsSlab {
@@ -89,30 +103,39 @@ func (p *inputPlan) decode(a *App, ex *engine.Exchange, ps *router.Params, in un
 	} else {
 		slab = ex.SlabIfUsed() // a zero slab: plain numbers are parsed where they lie, an escape or an error falls back to the heap
 	}
-	errs := &st.errs
+	var st *reqState
 	if s := p.path; s != nil {
-		decodePath(s, ps, in, slab, errs)
+		st = decodePath(s, ps, in, slab, st)
 	}
 	if s := p.query; s != nil {
-		decodeQuery(s, head.RawQuery, in, slab, errs)
+		st = decodeQuery(s, head.RawQuery, in, slab, st)
 	}
 	if s := p.header; s != nil {
-		decodeHeaders(s, head, in, slab, errs)
+		st = decodeHeaders(s, head, in, slab, st)
 		if p.ifMatch != nil {
 			p.armIfMatch(in, slab)
 		}
 	}
 	if s := p.cookie; s != nil {
-		decodeCookies(s, head, in, slab, errs)
+		st = decodeCookies(s, head, in, slab, st)
 	}
 	if b := p.body; b != nil {
-		if !b.read(a, ex, in, errs, cfg) {
+		var ok bool
+		ok, st = b.read(a, ex, in, st, cfg)
+		if !ok {
+			if st != nil {
+				putState(st)
+			}
 			return false
 		}
 	}
-	if len(errs.List) > 0 {
-		invalidInput(ex, errs)
-		return false
+	if st != nil {
+		hasErr := len(st.errs.List) > 0
+		if hasErr {
+			invalidInput(ex, &st.errs)
+		}
+		putState(st)
+		return !hasErr
 	}
 	return true
 }
@@ -123,18 +146,19 @@ func (p *inputPlan) decode(a *App, ex *engine.Exchange, ps *router.Params, in un
 // stack while it idles, which is memory per idle connection, a guarded axis (ADR 0003, ADR 0005).
 
 //go:noinline
-func decodePath(s *textSection, ps *router.Params, in unsafe.Pointer, slab *wire.Slab, errs *jsoncodec.Errors) {
-	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, errs: errs, phase: 1}
+func decodePath(s *textSection, ps *router.Params, in unsafe.Pointer, slab *wire.Slab, st *reqState) *reqState {
+	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, st: st, phase: 1}
 	for pi := 0; pi < ps.N && pi < len(s.pathMap); pi++ {
 		if idx := s.pathMap[pi]; idx >= 0 { // -1: a wildcard of the Router's prefix this section does not read
 			r.offer(idx, ps.Values[pi])
 		}
 	}
+	return r.st
 }
 
 //go:noinline
-func decodeQuery(s *textSection, raw []byte, in unsafe.Pointer, slab *wire.Slab, errs *jsoncodec.Errors) {
-	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, errs: errs}
+func decodeQuery(s *textSection, raw []byte, in unsafe.Pointer, slab *wire.Slab, st *reqState) *reqState {
+	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, st: st}
 	for r.phase = 0; r.phase < 2; r.phase++ {
 		if r.phase == 0 && s.lists == 0 && s.maps == 0 {
 			continue
@@ -142,11 +166,12 @@ func decodeQuery(s *textSection, raw []byte, in unsafe.Pointer, slab *wire.Slab,
 		wire.EachQuery(raw, r.queryPair)
 	}
 	r.finish()
+	return r.st
 }
 
 //go:noinline
-func decodeHeaders(s *textSection, head *h1.Request, in unsafe.Pointer, slab *wire.Slab, errs *jsoncodec.Errors) {
-	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, errs: errs}
+func decodeHeaders(s *textSection, head *h1.Request, in unsafe.Pointer, slab *wire.Slab, st *reqState) *reqState {
+	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, st: st}
 	for r.phase = 0; r.phase < 2; r.phase++ {
 		if r.phase == 0 && s.lists == 0 {
 			continue
@@ -156,11 +181,12 @@ func decodeHeaders(s *textSection, head *h1.Request, in unsafe.Pointer, slab *wi
 		}
 	}
 	r.finish()
+	return r.st
 }
 
 //go:noinline
-func decodeCookies(s *textSection, head *h1.Request, in unsafe.Pointer, slab *wire.Slab, errs *jsoncodec.Errors) {
-	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, errs: errs}
+func decodeCookies(s *textSection, head *h1.Request, in unsafe.Pointer, slab *wire.Slab, st *reqState) *reqState {
+	r := textRun{sec: s, base: unsafe.Add(in, s.off), slab: slab, st: st}
 	for r.phase = 0; r.phase < 2; r.phase++ {
 		if r.phase == 0 && s.lists == 0 {
 			continue
@@ -172,6 +198,7 @@ func decodeCookies(s *textSection, head *h1.Request, in unsafe.Pointer, slab *wi
 		}
 	}
 	r.finish()
+	return r.st
 }
 
 // textRun walks one text section's source (the query, the headers, the cookies) and fills the
@@ -181,7 +208,7 @@ type textRun struct {
 	sec    *textSection
 	base   unsafe.Pointer
 	slab   *wire.Slab
-	errs   *jsoncodec.Errors
+	st     *reqState
 	phase  int
 	seen   uint64
 	dup    uint64
@@ -191,6 +218,13 @@ type textRun struct {
 	badEl  uint8 // lists with an item that did not decode, which Unique does not compare
 	data   [maxLists]unsafe.Pointer
 	mr     *mapRun // a Query's maps (ADR 0042), made at the first key of one
+}
+
+func (r *textRun) errList() *jsoncodec.Errors {
+	if r.st == nil {
+		r.st = getState()
+	}
+	return &r.st.errs
 }
 
 // offer hands the value raw to field idx. Percent-decoding goes into the slab, once.
@@ -220,7 +254,7 @@ func (r *textRun) offer(idx int, raw []byte) {
 		}
 		v, err := r.slab.Unescape(raw, false)
 		if err != nil {
-			addError(r.errs, f.loc, msgEscape)
+			addError(r.errList(), f.loc, msgEscape)
 			return
 		}
 		s = v
@@ -231,7 +265,7 @@ func (r *textRun) offer(idx int, raw []byte) {
 		}
 		v, err := r.slab.Unescape(raw, true)
 		if err != nil {
-			addError(r.errs, f.loc, msgEscape)
+			addError(r.errList(), f.loc, msgEscape)
 			return
 		}
 		s = v
@@ -239,7 +273,7 @@ func (r *textRun) offer(idx int, raw []byte) {
 		// The body is this request's own and nothing reads it again: decode where it lies.
 		v, err := wire.UnescapeInPlace(raw, true)
 		if err != nil {
-			addError(r.errs, f.loc, msgEscape)
+			addError(r.errList(), f.loc, msgEscape)
 			return
 		}
 		s = v
@@ -272,7 +306,7 @@ func (r *textRun) offer(idx int, raw []byte) {
 			}
 			if r.dup&bit == 0 {
 				r.dup |= bit
-				addError(r.errs, f.loc, msgRepeated)
+				addError(r.errList(), f.loc, msgRepeated)
 			}
 			return
 		}
@@ -282,7 +316,7 @@ func (r *textRun) offer(idx int, raw []byte) {
 			return
 		}
 		if err := f.dec(unsafe.Add(r.base, f.off), s); err != nil {
-			addText(r.errs, f.loc, err)
+			addText(r.errList(), f.loc, err)
 		}
 		return
 	}
@@ -320,7 +354,7 @@ func (r *textRun) listItem(f *textField, bit uint64, s string) {
 			// Counted before anything is allocated or decoded, so a long list costs nothing.
 			r.bad |= 1 << li
 			r.seen |= bit
-			addRule(r.errs, f.loc, f.items.Message, wire.RuleItems, int64(f.items.Min), int64(f.items.Max))
+			addRule(r.errList(), f.loc, f.items.Message, wire.RuleItems, int64(f.items.Min), int64(f.items.Max))
 			return
 		}
 		// Grown in place: reflect.MakeSlice would also allocate the slice header it returns.
@@ -337,7 +371,7 @@ func (r *textRun) listItem(f *textField, bit uint64, s string) {
 	r.seen |= bit
 	if err := f.dec(unsafe.Add(r.data[li], uintptr(i)*f.elemSize), s); err != nil {
 		r.badEl |= 1 << li
-		addText(r.errs, f.loc+"["+strconv.Itoa(int(i))+"]", err)
+		addText(r.errList(), f.loc+"["+strconv.Itoa(int(i))+"]", err)
 	}
 	if i+1 == r.counts[li] && r.badEl&(1<<li) == 0 {
 		r.unique(f, r.data[li], int(i)+1)
@@ -352,7 +386,7 @@ func (r *textRun) unique(f *textField, data unsafe.Pointer, n int) {
 		return
 	}
 	if i := f.items.Dup(data, n); i >= 0 {
-		addRule(r.errs, f.loc+"["+strconv.Itoa(i)+"]", wire.UniqueMessage, wire.RuleUnique, 0, 0)
+		addRule(r.errList(), f.loc+"["+strconv.Itoa(i)+"]", wire.UniqueMessage, wire.RuleUnique, 0, 0)
 	}
 }
 
@@ -367,7 +401,7 @@ func (r *textRun) csv(f *textField, s string) {
 		n = strings.Count(s, ",") + 1
 	}
 	if f.items != nil && !f.items.OK(n) {
-		addRule(r.errs, f.loc, f.items.Message, wire.RuleItems, int64(f.items.Min), int64(f.items.Max))
+		addRule(r.errList(), f.loc, f.items.Message, wire.RuleItems, int64(f.items.Min), int64(f.items.Max))
 		return
 	}
 	v := reflect.NewAt(f.sliceT, unsafe.Add(r.base, f.listOff)).Elem()
@@ -388,7 +422,7 @@ func (r *textRun) csv(f *textField, s string) {
 		}
 		if err := f.dec(unsafe.Add(data, uintptr(i)*f.elemSize), part); err != nil {
 			bad = true
-			addText(r.errs, f.loc+"["+strconv.Itoa(i)+"]", err)
+			addText(r.errList(), f.loc+"["+strconv.Itoa(i)+"]", err)
 		}
 	}
 	if !bad {
@@ -408,12 +442,12 @@ func (r *textRun) finish() {
 			// The default is text, decoded as a sent value would be: no value is shared between
 			// requests and the type's own rules run once more (ADR 0041).
 			if err := f.dec(unsafe.Add(r.base, f.off), f.def); err != nil {
-				addText(r.errs, f.loc, err)
+				addText(r.errList(), f.loc, err)
 			}
 			continue
 		}
 		if f.required {
-			addRequired(r.errs, f.loc)
+			addRequired(r.errList(), f.loc)
 		}
 	}
 }
@@ -433,7 +467,7 @@ func (r *textRun) queryPair(key, value []byte) bool {
 		name = k
 	} else {
 		if (r.sec.strict || r.sec.maps != 0) && r.phase == 1 {
-			addError(r.errs, "query", msgEscape)
+			addError(r.errList(), "query", msgEscape)
 		}
 		return true
 	}
@@ -446,7 +480,7 @@ func (r *textRun) queryPair(key, value []byte) bool {
 		// Reported in the second pass only, so a list's count pass does not report it twice.
 		// The key's name is the one thing echoed, cut to 64 bytes as a form's is (ADR 0012).
 		key := clipKey(name)
-		addError(r.errs, "query."+key, r.sec.unknownQueryMessage(key))
+		addError(r.errList(), "query."+key, r.sec.unknownQueryMessage(key))
 	}
 	return true
 }
@@ -555,39 +589,43 @@ func equalFold(b []byte, lower string) bool {
 
 // read reads the body and fills the Body section (ADR 0044). It reports false when it has
 // already answered: 415, or the 413, 408 or 400 of a body that could not be read.
-func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *jsoncodec.Errors, cfg *routeConfig) bool {
+func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, st *reqState, cfg *routeConfig) (bool, *reqState) {
 	if b.kind == bodyUpload {
-		return b.readUpload(a, ex, in, errs, cfg)
+		st = needState(st)
+		return b.readUpload(a, ex, in, &st.errs, cfg), st
 	}
 	if b.kind == bodyReader {
-		return b.readBodyReader(ex, in, errs, cfg)
+		st = needState(st)
+		return b.readBodyReader(ex, in, &st.errs, cfg), st
 	}
 	if b.kind == bodyMultipart {
 		// The other sections are decoded first, and a mistake in one is answered before a byte of
 		// the body is read (so a client that sent Expect: 100-continue never sends it).
-		if len(errs.List) > 0 {
-			return true
+		if st != nil && len(st.errs.List) > 0 {
+			return true, st
 		}
-		return b.readMultipart(a, ex, in, errs, cfg)
+		return b.readMultipart(a, ex, in, st, cfg)
 	}
 	if b.xdec != nil {
-		return b.readXML(ex, in, errs, cfg)
+		st = needState(st)
+		return b.readXML(ex, in, &st.errs, cfg), st
 	}
 	head := ex.Head()
 	if b.kind == bodyForm {
-		return b.readForm(ex, in, errs, cfg, a.limits.MaxFields)
+		return b.readForm(ex, in, st, cfg, a.limits.MaxFields)
 	}
 	hasBody := head.Chunked || head.ContentLength > 0
 	if b.kind != bodyBytes {
 		if !hasBody {
 			if !b.opt {
-				addRequired(errs, "body")
+				st = needState(st)
+				addRequired(&st.errs, "body")
 			}
-			return true
+			return true, st
 		}
 		if msg := jsonContentType(head); msg != "" {
 			problem(ex, 415, msg)
-			return false
+			return false, st
 		}
 	}
 	body, err := ex.ReadBody(cfg.maxBody, cfg.bodyTimeout)
@@ -598,24 +636,25 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *js
 		} else {
 			problem(ex, 400, "")
 		}
-		return false
+		return false, st
 	}
 	body, ok := decoded(ex, body, cfg)
 	if !ok {
-		return false
+		return false, st
 	}
 	if b.kind != bodyBytes && len(body) == 0 {
 		if !b.opt {
-			addRequired(errs, "body")
+			st = needState(st)
+			addRequired(&st.errs, "body")
 		}
-		return true
+		return true, st
 	}
 	dst := unsafe.Add(in, b.off)
 	if b.kind == bodyBytes {
 		// Capped at its length: the slice shares the slab, and a handler that appends must not
 		// write into the text after it (ADR 0008).
 		*(*[]byte)(dst) = body[:len(body):len(body)]
-		return true
+		return true, st
 	}
 	val := dst
 	if b.kind == bodyRaw {
@@ -625,23 +664,27 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, errs *js
 	if b.opt {
 		*(*bool)(unsafe.Add(in, b.optOff)) = true
 	}
-	n0 := len(errs.List)
-	err = b.dec.Decode(body, val, ex.Slab(), errs)
-	for i := n0; i < len(errs.List); i++ {
-		errs.List[i].Location = bodyLocation(errs.List[i].Location)
-	}
-	if err != nil {
-		var se *jsoncodec.SyntaxError
-		switch {
-		case errors.As(err, &se):
-			addError(errs, "body", se.Error())
-		case errors.Is(err, jsoncodec.ErrDepth):
-			addError(errs, "body", msgNested)
-		default:
-			addError(errs, "body", "expected valid JSON")
+	if !b.dec.DecodeFast(body, val) {
+		st = needState(st)
+		errs := &st.errs
+		n0 := len(errs.List)
+		err = b.dec.DecodeTokens(body, val, ex.Slab(), errs)
+		for i := n0; i < len(errs.List); i++ {
+			errs.List[i].Location = bodyLocation(errs.List[i].Location)
+		}
+		if err != nil {
+			var se *jsoncodec.SyntaxError
+			switch {
+			case errors.As(err, &se):
+				addError(errs, "body", se.Error())
+			case errors.Is(err, jsoncodec.ErrDepth):
+				addError(errs, "body", msgNested)
+			default:
+				addError(errs, "body", "expected valid JSON")
+			}
 		}
 	}
-	return true
+	return true, st
 }
 
 // readXML reads an XML Body, or a Raw[T] of an XML struct (ADR 0120), as read reads a JSON one:
@@ -993,8 +1036,8 @@ func mapMember(rest []byte) (inner []byte, ok bool) {
 // mapMalformed is the 400 for a key of a map written wrongly. It names the key as sent, cut to 64
 // bytes (ADR 0012), and what to send instead.
 func (r *textRun) mapMalformed(f *textField, kb, rest []byte) {
-	if len(r.errs.List) >= maxErrors {
-		r.errs.Truncated = true
+	if len(r.errList().List) >= maxErrors {
+		r.errList().Truncated = true
 		return
 	}
 	want := f.wire + "[key]"
@@ -1007,7 +1050,7 @@ func (r *textRun) mapMalformed(f *textField, kb, rest []byte) {
 	default:
 		msg = "expected the form " + want
 	}
-	addError(r.errs, "query."+clipKey(string(kb)), msg)
+	addError(r.errList(), "query."+clipKey(string(kb)), msg)
 }
 
 // mapBare is the 400 for the name of a map sent with no brackets, `?filter=x`.
@@ -1020,7 +1063,7 @@ func (r *textRun) mapBare(f *textField, idx int) {
 		return
 	}
 	r.seen |= bit
-	addError(r.errs, f.loc, "expected the form "+f.wire+"[key]")
+	addError(r.errList(), f.loc, "expected the form "+f.wire+"[key]")
 }
 
 // mapMember adds one member to its map, decoding the key and the value by their types. The map is
@@ -1036,7 +1079,7 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 	if m.IsNil() {
 		if n := int(mr.counts[f.mapIdx]); !f.members.OK(n) {
 			mr.bad |= bit
-			addRule(r.errs, f.loc, f.members.Message, wire.RuleMembers, int64(f.members.Min), int64(f.members.Max))
+			addRule(r.errList(), f.loc, f.members.Message, wire.RuleMembers, int64(f.members.Min), int64(f.members.Max))
 			return
 		} else {
 			m.Set(reflect.MakeMapWithSize(f.mapT, n))
@@ -1046,8 +1089,8 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 		}
 		mr.pair[f.mapIdx] = reflect.New(f.pairT).UnsafePointer()
 	}
-	if len(r.errs.List) >= maxErrors {
-		r.errs.Truncated = true
+	if len(r.errList().List) >= maxErrors {
+		r.errList().Truncated = true
 		return
 	}
 	kp := mr.pair[f.mapIdx]
@@ -1057,16 +1100,16 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 	key.SetZero()
 	val.SetZero()
 	if err := f.keyDec(kp, ks); err != nil {
-		addText(r.errs, f.mapLoc(ks), err)
+		addText(r.errList(), f.mapLoc(ks), err)
 		return
 	}
 	v, err := r.slab.Unescape(value, true)
 	if err != nil {
-		addError(r.errs, f.mapLoc(ks), msgEscape)
+		addError(r.errList(), f.mapLoc(ks), msgEscape)
 		return
 	}
 	if err := f.dec(vp, v); err != nil {
-		addText(r.errs, f.mapLoc(ks), err)
+		addText(r.errList(), f.mapLoc(ks), err)
 		return
 	}
 	n := m.Len()
@@ -1074,12 +1117,12 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 	if m.Len() == n {
 		// A key sent twice is refused, never first-wins or last-wins (ADR 0042), and said once.
 		loc := f.mapLoc(ks)
-		for i := range r.errs.List {
-			if r.errs.List[i].Location == loc {
+		for i := range r.errList().List {
+			if r.errList().List[i].Location == loc {
 				return
 			}
 		}
-		addError(r.errs, loc, msgRepeated)
+		addError(r.errList(), loc, msgRepeated)
 	}
 }
 

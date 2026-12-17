@@ -852,25 +852,28 @@ var errAnswered = errors.New("bites: answered")
 // answers the 400 that lists what is wrong when something is, as the Input's fields do. It
 // reports whether the step may run.
 func decodeProviderSections(f *provFrame, st *provStep, d unsafe.Pointer) bool {
-	rs := getState()
-	defer putState(rs)
+	var rs *reqState
 	head, slab := f.ex.Head(), f.ex.Slab()
 	if st.path != nil {
-		decodePath(st.path, f.ps, d, slab, &rs.errs)
+		rs = decodePath(st.path, f.ps, d, slab, rs)
 	}
 	if st.header != nil {
-		decodeHeaders(st.header, head, d, slab, &rs.errs)
+		rs = decodeHeaders(st.header, head, d, slab, rs)
 	}
 	if st.cookie != nil {
 		f.ex.MarkPrivate() // a cookie a Provider reads names a browser: the answer is personal
-		decodeCookies(st.cookie, head, d, slab, &rs.errs)
+		rs = decodeCookies(st.cookie, head, d, slab, rs)
 	}
 	if st.query != nil {
-		decodeQuery(st.query, head.RawQuery, d, slab, &rs.errs)
+		rs = decodeQuery(st.query, head.RawQuery, d, slab, rs)
 	}
-	if len(rs.errs.List) > 0 {
-		invalidInput(f.ex, &rs.errs)
-		return false
+	if rs != nil {
+		hasErr := len(rs.errs.List) > 0
+		if hasErr {
+			invalidInput(f.ex, &rs.errs)
+		}
+		putState(rs)
+		return !hasErr
 	}
 	return true
 }

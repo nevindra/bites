@@ -1045,10 +1045,7 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 		f.runFrom(0)
 		return
 	}
-	st := getState()
-	ok := rt.in.decode(a, ex, ps, unsafe.Pointer(&in), st, &rt.cfg)
-	putState(st)
-	if !ok {
+	if !rt.in.decode(a, ex, ps, unsafe.Pointer(&in), &rt.cfg) {
 		return
 	}
 	rt.call(a, ex, ctx, req, in, key)
@@ -1056,10 +1053,7 @@ func (rt *wsRoute[In, Out, Msg]) serve(a *App, ex *engine.Exchange, ps *router.P
 
 func (rt *wsRoute[In, Out, Msg]) afterProviders(f *provFrame) {
 	in := (*In)(f.in)
-	st := getState()
-	ok := rt.in.decode(f.a, f.ex, f.ps, unsafe.Pointer(in), st, &rt.cfg)
-	putState(st)
-	if !ok {
+	if !rt.in.decode(f.a, f.ex, f.ps, unsafe.Pointer(in), &rt.cfg) {
 		return
 	}
 	rt.call(f.a, f.ex, f.ctx, f.req, *in, f.key)

@@ -5,6 +5,7 @@ package engine
 // a buffer on the caller's stack stays there. It is not for Content-Type, which the Response
 // remembers as a string.
 func (r *Response) HeaderBytes(name string, value []byte) {
+	r.hdrFlags |= headerFlagBytes(name, value)
 	r.head = appendClean(r.head, name)
 	r.head = append(r.head, ':', ' ')
 	r.head = appendCleanBytes(r.head, value)
