@@ -131,10 +131,9 @@ const (
 //
 // input is the Input struct that holds the Body. When the body's type is an anonymous struct and
 // the Input is named, the struct becomes a component called after the Input, Body appended
-// (CreateUser's is CreateUserBody). Two Inputs that write the same anonymous struct hold one Go
-// type, and a component named after one of them would name the other's body wrongly (an update's
-// body called CreateRoomBody), so such a struct is written in place in each operation, where a
-// client generator names it after the operation.
+// (CreateUser's is CreateUserBody). Two named Inputs that write the same anonymous struct each get
+// their own component named after their own Input (CreateThingBody and UpdateThingBody), rather
+// than sharing one component or losing their names.
 func (r *Registry) BodySchema(t reflect.Type, m Mode, input reflect.Type, docs *SectionDocs) (Schema, error) {
 	if r.opt.Body != nil {
 		if bt, ok := r.opt.Body(t); ok {
@@ -193,23 +192,12 @@ func (e *DocKeyError) Error() string {
 }
 
 func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suffix string, docs *SectionDocs) (Schema, error) {
+	var owner reflect.Type
+	var suf string
 	if t.Kind() == reflect.Struct && t.Name() == "" && input != nil && input.Name() != "" {
-		id := ident{pkg: input.PkgPath(), name: shortName(input) + suffix, input: input, suffix: suffix}
-		prev, ok := r.anon[t]
-		if ok && prev != id {
-			r.shared[t] = true
-			r.final = nil
-		}
-		if !ok || id.name < prev.name {
-			r.anon[t] = id
-			r.final = nil
-		}
+		owner, suf = input, suffix
 	}
-	var section reflect.Type
-	if _, ok := r.anon[t]; ok && input != nil && input.Name() != "" {
-		section = t
-	}
-	s, err := r.schema(t, m, suffix == "Form", docs, section)
+	s, err := r.schema(t, m, suffix == "Form", docs, owner, suf)
 	var ee *ExampleError
 	if err != nil && t.Name() == "" && input != nil && input.Name() != "" && errors.As(err, &ee) && strings.HasPrefix(ee.Field, t.String()+".") {
 		// An anonymous section's member is named from the Input, as every other refusal names it.
@@ -219,13 +207,17 @@ func (r *Registry) sectionSchema(t reflect.Type, m Mode, input reflect.Type, suf
 }
 
 // key is one component: a type in a mode, or, with v set, the variant of the tagged union t whose
-// tag is v, which the document names as a component of its own (ADR 0083).
+// tag is v, which the document names as a component of its own (ADR 0083). For an anonymous Body
+// or Form struct of a named Input, owner is that Input and suf is "Body" or "Form", so two Inputs
+// with identical anonymous struct shapes keep distinct components named after each Input.
 type key struct {
-	t reflect.Type
-	m Mode
-	v string
-	d string // the fingerprint of the SectionDocs an anonymous Body or Form was described with
-	f bool   // described as a Form, whose member names are form tags and not json tags
+	t     reflect.Type
+	owner reflect.Type
+	suf   string
+	m     Mode
+	v     string
+	d     string // the fingerprint of the SectionDocs an anonymous Body or Form was described with
+	f     bool   // described as a Form, whose member names are form tags and not json tags
 }
 
 type entry struct {
@@ -241,8 +233,6 @@ type Registry struct {
 	entries map[key]*entry
 	named   map[key]*entry // components, a subset of entries
 	final   *finalized
-	anon    map[reflect.Type]ident // anonymous structs given a component name
-	shared  map[reflect.Type]bool  // anonymous Bodies of several Inputs, written in place
 }
 
 // New returns an empty Registry.
@@ -250,7 +240,7 @@ func New(o Options) *Registry {
 	if o.Names == nil {
 		o.Names = wire.SnakeCase
 	}
-	return &Registry{opt: o, entries: map[key]*entry{}, named: map[key]*entry{}, anon: map[reflect.Type]ident{}, shared: map[reflect.Type]bool{}}
+	return &Registry{opt: o, entries: map[key]*entry{}, named: map[key]*entry{}}
 }
 
 func (r *Registry) codecOptions(m Mode) jsoncodec.Options {
@@ -260,13 +250,13 @@ func (r *Registry) codecOptions(m Mode) jsoncodec.Options {
 // Schema returns the schema of t for mode m. The codec compiles t first: whatever it refuses
 // is returned as its error, unchanged. Components the schema needs are added to the Registry.
 func (r *Registry) Schema(t reflect.Type, m Mode) (Schema, error) {
-	return r.schema(t, m, false, nil, nil)
+	return r.schema(t, m, false, nil, nil, "")
 }
 
 // schema is Schema for a Body (form false) or a Form (form true), whose members' rule tags are
-// read as a Form member's. section is the anonymous struct that is a component named after an
-// Input, when t is one.
-func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, section reflect.Type) (Schema, error) {
+// read as a Form member's. owner and suf name the Input and section ("Body" or "Form") when t is
+// an anonymous section struct that becomes a component named after its Input.
+func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, owner reflect.Type, suf string) (Schema, error) {
 	if r.opt.Body != nil {
 		if bt, ok := r.opt.Body(t); ok {
 			t = bt
@@ -284,7 +274,10 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, 
 		return nil, err
 	}
 	r.final = nil
-	g := &gen{r: r, m: m, o: o, section: section}
+	g := &gen{r: r, m: m, o: o, owner: owner, suf: suf}
+	if owner != nil {
+		g.section = t
+	}
 	if !docs.empty() {
 		g.docs, g.docRoot, g.docUsed = docs, t, map[string]bool{}
 	}
@@ -304,7 +297,9 @@ type gen struct {
 	r       *Registry
 	m       Mode
 	o       jsoncodec.Options
-	section reflect.Type // an anonymous struct that is a component here, or nil
+	section reflect.Type // the anonymous section struct that is a component here, or nil
+	owner   reflect.Type // the named Input owning section, or nil
+	suf     string       // "Body" or "Form" when owner != nil
 
 	// docs are the descriptions of the fields of the unnamed structs of a Body or Form (SectionDocs);
 	// path is the dotted name of the struct being described from the section's, and docSeen the dotted
@@ -347,10 +342,17 @@ func (g *gen) schema(t reflect.Type) (Schema, error) {
 		return nil, err
 	}
 	k := key{t: t, m: g.m, f: g.o.Form}
+	if g.owner != nil && t == g.section {
+		k.owner = g.owner
+		k.suf = g.suf
+		// Only the root anonymous section struct inherits the Input's component identity; any
+		// nested anonymous struct stays inline.
+		g.section = nil
+	}
 	if g.docs != nil && t == g.docRoot {
 		k.d = g.docs.fingerprint()
 	}
-	named := t.Name() != "" || t == g.section
+	named := t.Name() != "" || k.owner != nil
 	switch sh.Kind {
 	case jsoncodec.KindOpt, jsoncodec.KindNull, jsoncodec.KindPtr:
 		inner, err := g.schema(sh.Elem)

@@ -11,18 +11,13 @@ import (
 
 // finalized is the naming of every component, computed when the types are all known.
 type finalized struct {
-	names  map[key]string
-	comps  map[string]Schema
-	inline map[key]Schema // an anonymous Body several Inputs share: written in place, not a component
+	names map[key]string
+	comps map[string]Schema
 }
 
-// ref is what a reference to k becomes: the component's "#/components/schemas/Name", or, for a
-// schema written in place, that schema.
-func (f *finalized) ref(k key) (string, Schema) {
-	if s, ok := f.inline[k]; ok {
-		return "", s
-	}
-	return "#/components/schemas/" + f.names[k], nil
+// ref is what a reference to k becomes: the component's "#/components/schemas/Name".
+func (f *finalized) ref(k key) string {
+	return "#/components/schemas/" + f.names[k]
 }
 
 // Components returns every component schema by name, with references resolved.
@@ -65,26 +60,14 @@ func (r *Registry) Resolve(s Schema) (Schema, error) {
 	return render(s, f.ref).(Schema), nil
 }
 
-// render resolves every reference of v: to a component's path, or, for a schema written in
-// place, to that schema with the reference's sibling keywords (a description) kept over it.
-func render(v any, ref func(key) (string, Schema)) any {
+// render resolves every reference of v to its component's path.
+func render(v any, ref func(key) string) any {
 	switch x := v.(type) {
 	case Schema:
-		if r, ok := x["$ref"].(refTo); ok {
-			if _, in := ref(r.k); in != nil {
-				out := render(in, ref).(Schema)
-				for k, e := range x {
-					if k != "$ref" {
-						out[k] = render(e, ref)
-					}
-				}
-				return out
-			}
-		}
 		out := make(Schema, len(x))
 		for k, e := range x {
 			if r, ok := e.(refTo); ok {
-				out[k], _ = ref(r.k) // a "$ref", or a value of a discriminator's mapping
+				out[k] = ref(r.k) // a "$ref", or a value of a discriminator's mapping
 				continue
 			}
 			out[k] = render(e, ref)
@@ -105,19 +88,15 @@ func (r *Registry) finalize() (*finalized, error) {
 		return r.final, nil
 	}
 	keys := make([]key, 0, len(r.named))
-	inline := map[key]Schema{}
-	for k, e := range r.named {
-		if r.shared[k.t] {
-			inline[k] = e.schema
-			continue
-		}
+	for k := range r.named {
 		keys = append(keys, k)
 	}
 	slices.SortFunc(keys, func(a, b key) int {
-		if c := strings.Compare(a.t.String(), b.t.String()); c != 0 {
+		at, bt := a.tid(), b.tid()
+		if c := strings.Compare(at.sortKey(), bt.sortKey()); c != 0 {
 			return c
 		}
-		if c := strings.Compare(r.pkgOf(a.t), r.pkgOf(b.t)); c != 0 {
+		if c := strings.Compare(at.pkg(), bt.pkg()); c != 0 {
 			return c
 		}
 		if c := strings.Compare(a.v, b.v); c != 0 {
@@ -148,9 +127,6 @@ func (r *Registry) finalize() (*finalized, error) {
 	for changed := true; changed; {
 		changed = false
 		groupName := func(k key) string {
-			if _, ok := inline[k]; ok {
-				return fmt.Sprintf("inline %s %d", k.t, k.m)
-			}
 			return fmt.Sprintf("g%d", group[k])
 		}
 		members := map[int][]key{}
@@ -187,27 +163,27 @@ func (r *Registry) finalize() (*finalized, error) {
 		}
 	}
 
-	// Names per type, then per group.
-	types := map[reflect.Type]bool{}
+	// Names per component type identity, then per group.
+	types := map[typeID]bool{}
 	for _, k := range keys {
-		types[k.t] = true
+		types[k.tid()] = true
 	}
-	// The app's namer is asked once per type, in a fixed order, and what it names is out of the
-	// default rules: those then run over the types it left alone.
-	typeName := map[reflect.Type]string{}
-	chosen := map[string]reflect.Type{}
+	// The app's namer is asked once per component type, in a fixed order, and what it names is out
+	// of the default rules: those then run over the types it left alone.
+	typeName := map[typeID]string{}
+	chosen := map[string]typeID{}
 	if r.opt.Namer != nil {
-		sorted := slices.SortedFunc(maps.Keys(types), func(a, b reflect.Type) int {
-			return strings.Compare(r.goTypeOf(a), r.goTypeOf(b))
+		sorted := slices.SortedFunc(maps.Keys(types), func(a, b typeID) int {
+			return strings.Compare(a.goType(), b.goType())
 		})
 		// Instances that share a package and a short name are given to the namer with their type
 		// arguments' packages, so that it can tell them apart.
-		same := map[[2]string][]reflect.Type{}
+		same := map[[2]string][]typeID{}
 		for _, t := range sorted {
-			k := [2]string{r.pkgOf(t), r.shortOf(t)}
+			k := [2]string{t.pkg(), t.short()}
 			same[k] = append(same[k], t)
 		}
-		asked := map[reflect.Type]string{}
+		asked := map[typeID]string{}
 		for k, ts := range same {
 			for _, t := range ts {
 				asked[t] = k[1]
@@ -217,41 +193,41 @@ func (r *Registry) finalize() (*finalized, error) {
 					break
 				}
 				for _, t := range ts {
-					asked[t] = r.nameOf(t, q)
+					asked[t] = t.name(q)
 				}
 			}
 		}
 		for _, t := range sorted {
-			n := r.opt.Namer(r.pkgOf(t), asked[t])
+			n := r.opt.Namer(t.pkg(), asked[t])
 			if n == "" {
 				continue
 			}
 			if n != sanitize(n) {
-				return nil, fmt.Errorf("openapi: the schema namer named %s %q, but a component name may use only A-Z a-z 0-9 . - and _", r.goTypeOf(t), n)
+				return nil, fmt.Errorf("openapi: the schema namer named %s %q, but a component name may use only A-Z a-z 0-9 . - and _", t.goType(), n)
 			}
 			if prev, ok := chosen[n]; ok {
-				return nil, fmt.Errorf("openapi: the schema namer gave %s and %s the same name %q, but each component needs its own", r.goTypeOf(prev), r.goTypeOf(t), n)
+				return nil, fmt.Errorf("openapi: the schema namer gave %s and %s the same name %q, but each component needs its own", prev.goType(), t.goType(), n)
 			}
 			chosen[n], typeName[t] = t, n
 		}
 	}
-	short := map[string][]reflect.Type{}
+	short := map[string][]typeID{}
 	for t := range types {
 		if _, ok := typeName[t]; !ok {
-			short[r.shortOf(t)] = append(short[r.shortOf(t)], t)
+			short[t.short()] = append(short[t.short()], t)
 		}
 	}
 	// A name shared by several types is made longer until each type has one of its own: the
 	// package of the type, then the packages of its type arguments, then both.
-	steps := []func(t reflect.Type) string{
-		func(t reflect.Type) string { return sanitize(lastElem(r.pkgOf(t))) + "." + r.shortOf(t) },
-		func(t reflect.Type) string { return r.nameOf(t, argLast) },
-		func(t reflect.Type) string {
-			return sanitize(strings.ReplaceAll(r.pkgOf(t), "/", ".")) + "." + r.shortOf(t)
+	steps := []func(t typeID) string{
+		func(t typeID) string { return sanitize(lastElem(t.pkg())) + "." + t.short() },
+		func(t typeID) string { return t.name(argLast) },
+		func(t typeID) string {
+			return sanitize(strings.ReplaceAll(t.pkg(), "/", ".")) + "." + t.short()
 		},
-		func(t reflect.Type) string { return sanitize(lastElem(r.pkgOf(t))) + "." + r.nameOf(t, argLast) },
-		func(t reflect.Type) string {
-			return sanitize(strings.ReplaceAll(r.pkgOf(t), "/", ".")) + "." + r.nameOf(t, argFull)
+		func(t typeID) string { return sanitize(lastElem(t.pkg())) + "." + t.name(argLast) },
+		func(t typeID) string {
+			return sanitize(strings.ReplaceAll(t.pkg(), "/", ".")) + "." + t.name(argFull)
 		},
 	}
 	for base, ts := range short {
@@ -261,7 +237,7 @@ func (r *Registry) finalize() (*finalized, error) {
 		}
 		left := ts
 		for _, step := range steps {
-			by := map[string][]reflect.Type{}
+			by := map[string][]typeID{}
 			for _, t := range left {
 				n := step(t)
 				by[n] = append(by[n], t)
@@ -279,15 +255,15 @@ func (r *Registry) finalize() (*finalized, error) {
 			}
 		}
 		if len(left) > 0 {
-			slices.SortFunc(left, func(a, b reflect.Type) int { return strings.Compare(r.goTypeOf(a), r.goTypeOf(b)) })
-			return nil, fmt.Errorf("openapi: two different types are both named %s in package %q, so they cannot get distinct component names; give one of them another name", steps[2](left[0]), r.pkgOf(left[0]))
+			slices.SortFunc(left, func(a, b typeID) int { return strings.Compare(a.goType(), b.goType()) })
+			return nil, fmt.Errorf("openapi: two different types are both named %s in package %q, so they cannot get distinct component names; give one of them another name", steps[2](left[0]), left[0].pkg())
 		}
 	}
-	for _, t := range slices.SortedFunc(maps.Keys(types), func(a, b reflect.Type) int {
-		return strings.Compare(r.goTypeOf(a), r.goTypeOf(b))
+	for _, t := range slices.SortedFunc(maps.Keys(types), func(a, b typeID) int {
+		return strings.Compare(a.goType(), b.goType())
 	}) {
 		if prev, ok := chosen[typeName[t]]; ok && prev != t {
-			return nil, fmt.Errorf("openapi: the schema namer named %s %q, which is the name %s has without it: name both or neither", r.goTypeOf(prev), typeName[t], r.goTypeOf(t))
+			return nil, fmt.Errorf("openapi: the schema namer named %s %q, which is the name %s has without it: name both or neither", prev.goType(), typeName[t], t.goType())
 		}
 	}
 	// A type with more than one group is split; count distinct groups.
@@ -304,10 +280,10 @@ func (r *Registry) finalize() (*finalized, error) {
 			hasPlain[k.id()] = true
 		}
 	}
-	f := &finalized{names: map[key]string{}, comps: map[string]Schema{}, inline: inline}
+	f := &finalized{names: map[key]string{}, comps: map[string]Schema{}}
 	used := map[string]key{}
 	for _, k := range keys {
-		n := typeName[k.t]
+		n := typeName[k.tid()]
 		if k.v != "" {
 			if p := pascal(k.v); p != "" {
 				n += "." + p
@@ -357,7 +333,7 @@ func boolInt(b bool) int {
 }
 
 // duplicated reports whether two of ts have one name in names.
-func duplicated(ts []reflect.Type, names map[reflect.Type]string) bool {
+func duplicated(ts []typeID, names map[typeID]string) bool {
 	seen := map[string]bool{}
 	for _, t := range ts {
 		if seen[names[t]] {
@@ -368,13 +344,58 @@ func duplicated(ts []reflect.Type, names map[reflect.Type]string) bool {
 	return false
 }
 
-// ident2 is what a component is one of: a type, or a variant of a tagged union.
-type ident2 struct {
-	t reflect.Type
-	v string
+// typeID identifies one component type: either a named Go type (owner == nil), or an anonymous
+// Body or Form struct owned by a named Input (owner != nil, suf is "Body" or "Form").
+type typeID struct {
+	t     reflect.Type
+	owner reflect.Type
+	suf   string
 }
 
-func (k key) id() ident2 { return ident2{k.t, k.v} }
+func (k key) tid() typeID { return typeID{t: k.t, owner: k.owner, suf: k.suf} }
+
+func (id typeID) pkg() string {
+	if id.owner != nil {
+		return id.owner.PkgPath()
+	}
+	return id.t.PkgPath()
+}
+
+func (id typeID) short() string { return id.name(argShort) }
+
+// name is the default name of id, with the packages of its type arguments (an anonymous section's
+// are its Input's) kept as q says.
+func (id typeID) name(q argName) string {
+	if id.owner != nil {
+		return genericName(id.owner, q) + id.suf
+	}
+	return genericName(id.t, q)
+}
+
+func (id typeID) goType() string {
+	if id.owner != nil {
+		if id.owner.PkgPath() == "" {
+			return shortName(id.owner) + id.suf
+		}
+		return id.owner.PkgPath() + "." + shortName(id.owner) + id.suf
+	}
+	return goType(id.t)
+}
+
+func (id typeID) sortKey() string {
+	if id.owner != nil {
+		return id.owner.String() + "\x00" + id.suf
+	}
+	return id.t.String()
+}
+
+// ident2 is what a component is one of: a component type identity, or a variant of a tagged union.
+type ident2 struct {
+	id typeID
+	v  string
+}
+
+func (k key) id() ident2 { return ident2{k.tid(), k.v} }
 
 // pascal is a tag written in Pascal case, for the name of a union's variant component: "draft_ref"
 // is DraftRef. Anything outside A-Z a-z 0-9 ends a word.
@@ -399,40 +420,6 @@ func pascal(tag string) string {
 	return b.String()
 }
 
-// An anonymous struct that is a request Body is named after the Input that holds it
-// (CreateUser.Body is CreateUserBody), so a client has a component to import where it would
-// otherwise find the shape inlined at every use.
-type ident struct {
-	pkg, name string
-	input     reflect.Type // the Input, and the suffix (Body, Form) name is made of
-	suffix    string
-}
-
-func (r *Registry) pkgOf(t reflect.Type) string {
-	if id, ok := r.anon[t]; ok {
-		return id.pkg
-	}
-	return t.PkgPath()
-}
-
-func (r *Registry) shortOf(t reflect.Type) string { return r.nameOf(t, argShort) }
-
-// nameOf is the default name of t, with the packages of its type arguments (an anonymous
-// struct's are its Input's) kept as q says.
-func (r *Registry) nameOf(t reflect.Type, q argName) string {
-	if id, ok := r.anon[t]; ok {
-		return genericName(id.input, q) + id.suffix
-	}
-	return genericName(t, q)
-}
-
-func (r *Registry) goTypeOf(t reflect.Type) string {
-	if id, ok := r.anon[t]; ok {
-		return id.pkg + "." + id.name
-	}
-	return goType(t)
-}
-
 // goType says which Go type a message means: its package path and name.
 func goType(t reflect.Type) string {
 	if t.PkgPath() == "" {
@@ -442,7 +429,7 @@ func goType(t reflect.Type) string {
 }
 
 func normal(s Schema, name func(key) string) string {
-	b, _ := json.Marshal(render(s, func(k key) (string, Schema) { return name(k), nil }))
+	b, _ := json.Marshal(render(s, name))
 	return string(b)
 }
 

@@ -1178,7 +1178,7 @@ func TestAnAnonymousBodyStructIsAComponentNamedAfterItsInput(t *testing.T) {
 	}
 }
 
-func TestTwoInputsWithTheSameAnonymousBodyHaveItWrittenInPlaceInEachOperation(t *testing.T) {
+func TestTwoInputsWithTheSameAnonymousBodyKeepDistinctComponentNames(t *testing.T) {
 	var docs []string
 	for _, order := range [][2]string{{"c", "u"}, {"u", "c"}} {
 		srv := start(t, func(app *bites.App) {
@@ -1192,23 +1192,71 @@ func TestTwoInputsWithTheSameAnonymousBodyHaveItWrittenInPlaceInEachOperation(t 
 			}
 		})
 		doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
-		if strings.Contains(doc, "CreateThingBody") || strings.Contains(doc, "UpdateThingBody") {
-			t.Errorf("registration order %v: a body named after one of two Inputs: %s", order, doc)
-		}
 		var d map[string]any
 		if err := json.Unmarshal([]byte(doc), &d); err != nil {
 			t.Fatal(err)
 		}
-		for _, p := range []string{"/c", "/u"} {
-			sch := dig(d, "paths", p, "post", "requestBody", "content", "application/json", "schema")
-			if dig(sch, "properties", "name") == nil || dig(sch, "$ref") != nil {
-				t.Errorf("%s: the body is written in place: %v", p, sch)
+		if got := dig(d, "paths", "/c", "post", "requestBody", "content", "application/json", "schema", "$ref"); got != "#/components/schemas/CreateThingBody" {
+			t.Errorf("registration order %v: /c ref = %v, want #/components/schemas/CreateThingBody", order, got)
+		}
+		if got := dig(d, "paths", "/u", "post", "requestBody", "content", "application/json", "schema", "$ref"); got != "#/components/schemas/UpdateThingBody" {
+			t.Errorf("registration order %v: /u ref = %v, want #/components/schemas/UpdateThingBody", order, got)
+		}
+		for _, name := range []string{"CreateThingBody", "UpdateThingBody"} {
+			if dig(d, "components", "schemas", name, "properties", "name") == nil {
+				t.Errorf("registration order %v: missing component %s", order, name)
 			}
 		}
 		docs = append(docs, doc)
 	}
 	if docs[0] != docs[1] {
 		t.Errorf("the order of Registration changed the document")
+	}
+}
+
+func TestAnonymousBodiesAndFormsKeepDistinctComponentsWhileNamedBodiesShareOne(t *testing.T) {
+	type SharedBody struct{ ID string }
+	type SharedA struct{ Body SharedBody }
+	type SharedB struct{ Body SharedBody }
+	type AnonBodyA struct{ Body struct{ ID string } }
+	type AnonBodyB struct{ Body struct{ ID string } }
+	type AnonFormA struct{ Form struct{ ID string } }
+	type AnonFormB struct{ Form struct{ ID string } }
+
+	doc := docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().Post("/shared-a", ok[SharedA])
+		app.Public().Post("/shared-b", ok[SharedB])
+		app.Public().Post("/anon-body-a", ok[AnonBodyA])
+		app.Public().Post("/anon-body-b", ok[AnonBodyB])
+		app.Public().Post("/anon-form-a", ok[AnonFormA])
+		app.Public().Post("/anon-form-b", ok[AnonFormB])
+	})
+	// Named bodies share one component $ref.
+	for _, p := range []string{"/shared-a", "/shared-b"} {
+		if got := dig(doc, "paths", p, "post", "requestBody", "content", "application/json", "schema", "$ref"); got != "#/components/schemas/SharedBody" {
+			t.Errorf("%s ref = %v, want #/components/schemas/SharedBody", p, got)
+		}
+	}
+	// Identical anonymous Body structs keep distinct named components.
+	if got := dig(doc, "paths", "/anon-body-a", "post", "requestBody", "content", "application/json", "schema", "$ref"); got != "#/components/schemas/AnonBodyABody" {
+		t.Errorf("/anon-body-a ref = %v", got)
+	}
+	if got := dig(doc, "paths", "/anon-body-b", "post", "requestBody", "content", "application/json", "schema", "$ref"); got != "#/components/schemas/AnonBodyBBody" {
+		t.Errorf("/anon-body-b ref = %v", got)
+	}
+	// Identical anonymous Form structs keep distinct named components.
+	if got := dig(doc, "paths", "/anon-form-a", "post", "requestBody", "content", "application/x-www-form-urlencoded", "schema", "$ref"); got != "#/components/schemas/AnonFormAForm" {
+		t.Errorf("/anon-form-a ref = %v", got)
+	}
+	if got := dig(doc, "paths", "/anon-form-b", "post", "requestBody", "content", "application/x-www-form-urlencoded", "schema", "$ref"); got != "#/components/schemas/AnonFormBForm" {
+		t.Errorf("/anon-form-b ref = %v", got)
+	}
+	schemas := dig(doc, "components", "schemas").(map[string]any)
+	for _, want := range []string{"SharedBody", "AnonBodyABody", "AnonBodyBBody", "AnonFormAForm", "AnonFormBForm"} {
+		if schemas[want] == nil {
+			t.Errorf("missing component schema %q in %v", want, schemas)
+		}
 	}
 }
 
@@ -1966,10 +2014,16 @@ func TestTwoInputsOfOneAnonymousBodyTypeEachKeepTheirOwnWords(t *testing.T) {
 		app.Public().Post("/notes/{id}", docEcho[DocAnonBodyIn, bites.NoContent])
 		app.Public().Put("/notes/{id}", docEcho[DocAnonBodyOtherIn, bites.NoContent])
 	})
-	post := dig(doc, "paths", "/notes/{id}", "post", "requestBody", "content", "application/json", "schema", "properties", "title", "description")
-	put := dig(doc, "paths", "/notes/{id}", "put", "requestBody", "content", "application/json", "schema", "properties", "title", "description")
+	if got := dig(doc, "paths", "/notes/{id}", "post", "requestBody", "content", "application/json", "schema", "$ref"); got != "#/components/schemas/DocAnonBodyInBody" {
+		t.Fatalf("post ref = %v", got)
+	}
+	if got := dig(doc, "paths", "/notes/{id}", "put", "requestBody", "content", "application/json", "schema", "$ref"); got != "#/components/schemas/DocAnonBodyOtherInBody" {
+		t.Fatalf("put ref = %v", got)
+	}
+	post := dig(doc, "components", "schemas", "DocAnonBodyInBody", "properties", "title", "description")
+	put := dig(doc, "components", "schemas", "DocAnonBodyOtherInBody", "properties", "title", "description")
 	if post != "The title." || put != "The other title." {
-		t.Errorf("post %v, put %v\n%s", post, put, jsonOf(doc["paths"]))
+		t.Errorf("post %v, put %v\n%s", post, put, jsonOf(doc["components"]))
 	}
 }
 
