@@ -73,6 +73,20 @@ type routeConfig struct {
 	bad               string        // the first option whose value cannot work, as a sentence; empty when none
 }
 
+// checkUndocumented refuses operation-documenting options given alongside Undocumented (ADR 0069).
+func (c *routeConfig) checkUndocumented() error {
+	if !c.undocumented {
+		return nil
+	}
+	if c.summary != "" || c.description != "" || c.operationID != "" {
+		return refusalf("Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other")
+	}
+	if name := c.answerOption(); name != "" {
+		return refusalf("%s states answers in the API document, which Undocumented leaves this route out of: give one or the other", name)
+	}
+	return nil
+}
+
 // answerOption names the first option given in the same scope as Undocumented (or an inner scope)
 // that states answers in the API document (ErrorStatuses, ErrorStatus, MediaType, SendsHeader), or
 // "" when none is. Options inherited from an outer Router's Defaults are ignored on an Undocumented
@@ -442,13 +456,8 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err := applyOptions(&cfg, opts); err != nil {
 		return fail(err)
 	}
-	if cfg.undocumented && (cfg.summary != "" || cfg.description != "" || cfg.operationID != "") {
-		return fail(refusalf("Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other"))
-	}
-	if cfg.undocumented {
-		if name := cfg.answerOption(); name != "" {
-			return fail(refusalf("%s states answers in the API document, which Undocumented leaves this route out of: give one or the other", name))
-		}
+	if err := cfg.checkUndocumented(); err != nil {
+		return fail(err)
 	}
 	info := RouteInfo{Method: method, Pattern: full, OperationID: routeOperationID(&cfg, method, full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated}
 	a.noteRoute(info)

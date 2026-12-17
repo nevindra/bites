@@ -149,6 +149,31 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			a.Public().Get("/x", ok[Empty], bites.ErrorStatuses(404), bites.Undocumented())
 		},
 			"GET /x: ErrorStatuses states answers in the API document, which Undocumented leaves this route out of: give one or the other", false},
+		{"Summary on an Undocumented WebSocket route", func(a *bites.App) {
+			here()
+			a.Public().WebSocket("/ws", wsOK, bites.Summary("chat"), bites.Undocumented())
+		},
+			"WebSocket /ws: Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other", false},
+		{"Description on an Undocumented WebSocket route", func(a *bites.App) {
+			here()
+			a.Public().WebSocket("/ws", wsOK, bites.Description("chat room"), bites.Undocumented())
+		},
+			"WebSocket /ws: Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other", false},
+		{"OperationID on an Undocumented WebSocket route", func(a *bites.App) {
+			here()
+			a.Public().WebSocket("/ws", wsOK, bites.OperationID("chatWS"), bites.Undocumented())
+		},
+			"WebSocket /ws: Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other", false},
+		{"ErrorStatuses on an Undocumented WebSocket route", func(a *bites.App) {
+			here()
+			a.Public().WebSocket("/ws", wsOK, bites.ErrorStatuses(404), bites.Undocumented())
+		},
+			"WebSocket /ws: ErrorStatuses states answers in the API document, which Undocumented leaves this route out of: give one or the other", false},
+		{"ErrorStatus on an Undocumented WebSocket route", func(a *bites.App) {
+			here()
+			a.Public().WebSocket("/ws", wsOK, bites.ErrorStatus[staleBlocks](409), bites.Undocumented())
+		},
+			"WebSocket /ws: ErrorStatus states answers in the API document, which Undocumented leaves this route out of: give one or the other", false},
 		{"ErrorStatuses on a Static route", func(a *bites.App) {
 			a.Public().Static("/s", at(bites.Static{FS: fstest.MapFS{}}), bites.ErrorStatuses(404))
 		},

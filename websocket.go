@@ -868,6 +868,9 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 		}
 		return fail(refusalf("%s states what a handler's answer sends, but a WebSocket route answers 101 with no body, and its messages are the Socket's type", name))
 	}
+	if err := cfg.checkUndocumented(); err != nil {
+		return fail(err)
+	}
 	info := RouteInfo{Method: "GET", Pattern: full, OperationID: routeOperationID(&cfg, "GET", full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, WebSocket: true}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
