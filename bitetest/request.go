@@ -68,7 +68,7 @@ func (c *Client) requestBytes(r Request) []byte {
 		if hint := bodyWrapper(r.JSON); hint != "" {
 			c.tb.Fatalf("bitetest: the JSON of the Request to %s %s is a %T, a Body type of bites and not a JSON value: %s", r.Method, r.Target, r.JSON, hint)
 		}
-		b, err := testcodec.Encode(c.srv.app, r.JSON)
+		b, err := testcodec.Encode(c.srv.getApp(), r.JSON)
 		if err != nil {
 			c.tb.Fatalf("bitetest: writing the JSON of the Request to %s %s, a %T, as the app writes JSON: %v; send hand-written JSON in Body instead", r.Method, r.Target, r.JSON, err)
 		}
@@ -104,7 +104,7 @@ func (c *Client) formRequest(r Request) Request {
 	default:
 		var fileFields []string
 		var err error
-		pairs, fileFields, multipart, err = testcodec.Form(c.srv.app, r.Form)
+		pairs, fileFields, multipart, err = testcodec.Form(c.srv.getApp(), r.Form)
 		if err != nil {
 			c.tb.Fatalf("bitetest: writing the Form of the Request to %s %s, a %T, as a client of the app writes it: %v; send a bitetest.Form to give the fields yourself", r.Method, r.Target, r.Form, err)
 		}

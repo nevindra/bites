@@ -178,7 +178,8 @@ func (c *Client) TryDial(target string) (*WS, *Response) {
 		conn.Close()
 		c.tb.Fatalf("bitetest: reading the handshake answer: %v", c.explain(res.err))
 	}
-	res.resp.app, res.resp.tb, res.resp.req = c.srv.app, c.tb, "GET "+target
+	app := c.srv.getApp()
+	res.resp.app, res.resp.tb, res.resp.req = app, c.tb, "GET "+target
 	c.keep(r, res.resp)
 	if res.resp.Status != 101 {
 		conn.Close()
@@ -189,7 +190,7 @@ func (c *Client) TryDial(target string) (*WS, *Response) {
 		conn.Close()
 		c.tb.Fatalf("bitetest: Sec-WebSocket-Accept is %q, want %q", got, want)
 	}
-	w := &WS{tb: c.tb, app: c.srv.app, c: conn, in: make(chan frame, 64), timeout: timeout, Response: res.resp}
+	w := &WS{tb: c.tb, app: app, c: conn, in: make(chan frame, 64), timeout: timeout, Response: res.resp}
 	w.autoPong.Store(true)
 	c.tb.Cleanup(func() { conn.Close() })
 	go w.read(res.br)

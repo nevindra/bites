@@ -122,7 +122,9 @@ func Key() bites.Key {
 
 // server is an App being served over memory: what every Client of one New shares.
 type server struct {
+	mu   sync.RWMutex
 	app  *bites.App
+	clk  bites.Clock
 	ln   *memconn.Listener
 	done chan error
 	logs *testLog
@@ -134,6 +136,27 @@ type server struct {
 
 	docOnce sync.Once
 	doc     *schemacheck.Document // the API document answers are held to (contract.go)
+}
+
+func (s *server) getApp() *bites.App {
+	s.mu.RLock()
+	app := s.app
+	s.mu.RUnlock()
+	return app
+}
+
+func (s *server) getLn() *memconn.Listener {
+	s.mu.RLock()
+	ln := s.ln
+	s.mu.RUnlock()
+	return ln
+}
+
+func (s *server) getLogs() *testLog {
+	s.mu.RLock()
+	logs := s.logs
+	s.mu.RUnlock()
+	return logs
 }
 
 // stopper is what the cleanup New registers holds of a server: what Close stops, given up once it
@@ -174,11 +197,13 @@ func (st *stopper) cleanup() {
 	st.srv = nil
 	st.mu.Unlock()
 	if srv != nil {
+		srv.mu.Lock()
 		srv.app = nil
 		srv.doc = nil
 		srv.ln = nil
 		srv.logs = nil
 		srv.done = nil
+		srv.mu.Unlock()
 	}
 }
 
@@ -220,7 +245,8 @@ func (st *stopper) cleanup() {
 // Client.ExpectMistake.
 func New(t testing.TB, app *bites.App) *Client {
 	t.Helper()
-	s := &server{app: app, ln: memconn.Listen(clockOf(app)), done: make(chan error, 1)}
+	clk := clockOf(app)
+	s := &server{app: app, clk: clk, ln: memconn.Listen(clk), done: make(chan error, 1)}
 	s.logs = newTestLog(t)
 	s.watched = testlog.Set(app, slog.New(s.logs))
 	s.stop = &stopper{srv: s, app: app, ln: s.ln, logs: s.logs}
@@ -277,7 +303,7 @@ func (c *Client) Shutdown() {
 	c.tb.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), wait(c.tb))
 	defer cancel()
-	if err := servehook.Shutdown(c.srv.app, ctx); err != nil {
+	if err := servehook.Shutdown(c.srv.getApp(), ctx); err != nil {
 		c.tb.Errorf("bitetest: the shutdown ended with an error: %v", err)
 	}
 }
@@ -297,7 +323,7 @@ func clockOf(app *bites.App) bites.Clock { return servehook.Clock(app).(bites.Cl
 // for a handler held on the fake Clock for example, the test fails.
 func (c *Client) WaitEnded() {
 	c.tb.Helper()
-	if d := wait(c.tb); !c.srv.ln.Settled(d) {
+	if d := wait(c.tb); !c.srv.getLn().Settled(d) {
 		c.tb.Fatal("bitetest: a request has not ended in " + waitText(d))
 	}
 }
@@ -308,7 +334,11 @@ func (c *Client) WaitEnded() {
 // say is sent with Do.
 func (c *Client) Conn(remote string) net.Conn {
 	c.tb.Helper()
-	conn, err := c.srv.ln.Dial(memconn.Addr{Name: remote})
+	ln := c.srv.getLn()
+	if ln == nil {
+		c.tb.Fatalf("bitetest: the app is not accepting connections, because the test has ended")
+	}
+	conn, err := ln.Dial(memconn.Addr{Name: remote})
 	if err != nil {
 		c.tb.Fatalf("bitetest: %v", c.explain(err))
 	}
@@ -320,7 +350,8 @@ func (c *Client) Conn(remote string) net.Conn {
 // shutdown with no Options.ShutdownDelay closes the listener at once, so a request after it is
 // refused or its connection closed unanswered.
 func (c *Client) explain(err error) error {
-	if !c.srv.ln.Closed() {
+	ln := c.srv.getLn()
+	if ln != nil && !ln.Closed() {
 		return err
 	}
 	return fmt.Errorf("%w: the app is not accepting connections, because a shutdown has stopped it; "+
@@ -582,7 +613,7 @@ func (c *Client) read(conn net.Conn, head bool) (*Response, error) {
 		if res.err != nil {
 			return nil, fmt.Errorf("reading the response: %w", res.err)
 		}
-		res.r.app, res.r.tb = c.srv.app, c.tb
+		res.r.app, res.r.tb = c.srv.getApp(), c.tb
 		return res.r, nil
 	case <-time.After(d):
 		return nil, errors.New("no response in " + waitText(d))

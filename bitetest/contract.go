@@ -36,14 +36,18 @@ func (c *Client) WithoutContractCheck() *Client {
 // operationOf is the document's operation for the request, or nil for a request no route of the
 // document answers: an unmatched path, a mounted http.Handler, a Static or an Undocumented route.
 func (c *Client) operationOf(method, target string) (*schemacheck.Document, map[string]any) {
-	if c.noContract || c.srv == nil || c.srv.app == nil {
+	if c.noContract || c.srv == nil {
+		return nil, nil
+	}
+	app := c.srv.getApp()
+	if app == nil {
 		return nil, nil
 	}
 	path, _, _ := strings.Cut(target, "?")
 	if !strings.HasPrefix(path, "/") {
 		return nil, nil
 	}
-	root, op, ok, err := servehook.ContractOp(c.srv.app, method, path)
+	root, op, ok, err := servehook.ContractOp(app, method, path)
 	if !ok {
 		return nil, nil
 	}
@@ -55,12 +59,20 @@ func (c *Client) operationOf(method, target string) (*schemacheck.Document, map[
 		return nil, nil
 	}
 	s.docOnce.Do(func() {
-		s.doc = schemacheck.FromRoot(root)
+		d := schemacheck.FromRoot(root)
+		s.mu.Lock()
+		if s.app != nil {
+			s.doc = d
+		}
+		s.mu.Unlock()
 	})
-	if s.doc == nil {
+	s.mu.RLock()
+	doc := s.doc
+	s.mu.RUnlock()
+	if doc == nil {
 		return nil, nil
 	}
-	return s.doc, op
+	return doc, op
 }
 
 // checkContract fails the test when resp, the answer to r, is not one the document describes.
@@ -70,11 +82,15 @@ func (c *Client) checkContract(r Request, resp *Response) {
 	if op == nil || resp.Status < 200 {
 		return
 	}
+	app := c.srv.getApp()
+	if app == nil {
+		return
+	}
 	conditional := false
 	for name := range r.Header {
 		conditional = conditional || strings.EqualFold(name, "If-None-Match") || strings.EqualFold(name, "If-Modified-Since")
 	}
-	if found := contractViolations(c.srv.app, c.tb.Logf, doc, op, r.Method, conditional, resp); len(found) > 0 {
+	if found := contractViolations(app, c.tb.Logf, doc, op, r.Method, conditional, resp); len(found) > 0 {
 		body := resp.Body
 		if len(body) > 2000 {
 			body = append(slices.Clone(body[:2000]), "..."...)

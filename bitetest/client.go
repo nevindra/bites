@@ -133,7 +133,9 @@ func (c *Client) ExpectMistake(contains string) {
 		c.tb.Fatalf("bitetest: ExpectMistake(%q): the app has a logger of its own (Options.Logger), so bitetest cannot read its log; assert on that logger's output instead", contains)
 		return
 	}
-	c.srv.logs.s.expect(contains)
+	if logs := c.srv.getLogs(); logs != nil {
+		logs.s.expect(contains)
+	}
 }
 
 // ActingAs returns a Client that is signed in as value, with no sign-in request: it puts in the
@@ -166,12 +168,12 @@ func (c *Client) ActingAs[T any](sessions *session.Sessions[T], value T) *Client
 	if sessions == nil {
 		c.tb.Fatalf("bitetest: Client.ActingAs: sessions is nil: give the *session.Sessions the app loads, the one its Providers read")
 	}
-	ck, err := coreapi.TryGetSession[bites.App, bites.SetCookie]().Issue(c.srv.app, sessions, value)
+	ck, err := coreapi.TryGetSession[bites.App, bites.SetCookie]().Issue(c.srv.getApp(), sessions, value)
 	if err != nil {
 		c.tb.Fatalf("bitetest: Client.ActingAs: the session cookie was not made: %v", err)
 	}
 	out := &Client{tb: c.tb, srv: c.srv, jar: c.jar.clone(), hdr: c.hdr, noContract: c.noContract}
-	now := clockOf(c.srv.app).Now()
+	now := c.srv.clk.Now()
 	e := Cookie{Name: ck.Name, Value: ck.Value, Domain: hostOf(nil), HostOnly: ck.Domain == "", Path: ck.Path, Secure: !ck.NotSecure, HttpOnly: !ck.NotHttpOnly}
 	if ck.Domain != "" {
 		e.Domain = ck.Domain
@@ -375,7 +377,7 @@ func (c *Client) headers(r Request) map[string][]string {
 		}
 		delete(h, k)
 	}
-	now := clockOf(c.srv.app).Now()
+	now := c.srv.clk.Now()
 	path, _, _ := strings.Cut(r.Target, "?")
 	for _, e := range c.matching(hostHeader(h), path, now) {
 		if !given[e.Name] {
@@ -466,7 +468,7 @@ func (c *Client) keep(r Request, resp *Response) {
 	tb.Helper()
 	host := hostOf(r.Header)
 	reqPath, _, _ := strings.Cut(r.Target, "?")
-	now := clockOf(c.srv.app).Now()
+	now := c.srv.clk.Now()
 	for _, line := range resp.Header["set-cookie"] {
 		e, drop, err := parseSetCookie(line, host, reqPath, now)
 		if err != nil {
@@ -484,7 +486,7 @@ func (c *Client) keep(r Request, resp *Response) {
 // clock, in the order they were first set. It is how a test asserts on what the app set (a
 // cookie that should be gone after a sign-out, a Secure or HttpOnly attribute).
 func (c *Client) Cookies() []Cookie {
-	now := clockOf(c.srv.app).Now()
+	now := c.srv.clk.Now()
 	c.jar.mu.Lock()
 	defer c.jar.mu.Unlock()
 	var out []Cookie
