@@ -128,9 +128,8 @@ type cronJob struct {
 // begin arms the first timer before Start returns, so a test that advances the clock right
 // after bitetest.New cannot miss it.
 func (c *cronJob) begin(ctx context.Context) {
-	c.ctx = ctx
-	c.clk = clockOf(ctx)
-	now := c.clk.Now()
+	clk := clockOf(ctx)
+	now := clk.Now()
 	first, ok := c.sched.next(now, c.loc)
 	if !ok {
 		bites.Logger(ctx).Error("bites: job has no time to run at and is not scheduled", "job", c.name, "spec", c.spec, "zone", c.loc.String())
@@ -138,6 +137,10 @@ func (c *cronJob) begin(ctx context.Context) {
 	}
 	bites.Logger(ctx).Info("bites: job scheduled", "job", c.name, "spec", c.spec, "zone", c.loc.String(), "next", first.In(c.loc))
 	c.mu.Lock()
+	c.ctx = ctx
+	c.clk = clk
+	c.stopped = false
+	c.running = false
 	c.armLocked(first, now)
 	c.mu.Unlock()
 }
@@ -156,13 +159,15 @@ func (c *cronJob) armLocked(due, now time.Time) {
 // fire is the timer: it decides what the occurrence that is due becomes (a run, or a skip that
 // says why) and arms the next one before any run starts, so the schedule never waits for a job.
 func (c *cronJob) fire(g int64) {
-	log := bites.Logger(c.ctx)
 	c.mu.Lock()
 	if c.stopped || g != c.gen || c.ctx.Err() != nil {
 		c.mu.Unlock()
 		return
 	}
-	now := c.clk.Now()
+	ctx := c.ctx
+	clk := c.clk
+	log := bites.Logger(ctx)
+	now := clk.Now()
 	if now.Before(c.due) { // the clock was set back since the timer was armed
 		due := c.due
 		c.armLocked(due, now)
@@ -171,9 +176,16 @@ func (c *cronJob) fire(g int64) {
 		return
 	}
 	due := c.due
-	// The next occurrence is the first at or after now that follows due: a run that overran or
-	// a pause drops what it passed and never queues it.
+	late := now.Sub(due)
+	busy := c.running
+	run := !busy && late <= cronGrace
+	// The next occurrence is the first after now that follows due. When due itself exceeded
+	// cronGrace (a pause or clock jump), look from now-cronGrace so an intermediate occurrence
+	// that IS within cronGrace is not skipped.
 	from := now.Add(-time.Nanosecond)
+	if !busy && late > cronGrace {
+		from = now.Add(-cronGrace)
+	}
 	if from.Before(due) {
 		from = due
 	}
@@ -187,9 +199,6 @@ func (c *cronJob) fire(g int64) {
 	} else {
 		c.due = time.Time{}
 	}
-	late := now.Sub(due)
-	busy := c.running
-	run := !busy && late <= cronGrace
 	if run {
 		c.running = true
 		c.wg.Add(1)
@@ -205,12 +214,12 @@ func (c *cronJob) fire(g int64) {
 	case !run:
 		log.Warn("bites: job skipped: its time passed while the clock jumped or the process was paused", "job", c.name, "due", due.In(c.loc), "late", late.Round(time.Second), "grace", cronGrace, "dropped", skipped+1)
 	default:
-		go c.run(due, coreapi.RunClock(c.clk))
+		go c.run(ctx, due, coreapi.RunClock(clk))
 	}
 }
 
 // run calls fn and logs how it ended; release ends a test clock's hold on it (bitetest.Clock.Settle).
-func (c *cronJob) run(due time.Time, release func()) {
+func (c *cronJob) run(parent context.Context, due time.Time, release func()) {
 	defer release()
 	defer c.wg.Done()
 	defer func() {
@@ -218,9 +227,9 @@ func (c *cronJob) run(due time.Time, release func()) {
 		c.running = false
 		c.mu.Unlock()
 	}()
-	ctx := context.WithValue(c.ctx, scheduledKey{}, due.UTC())
-	if err := guard(ctx, c.name, "job", c.fn); err != nil && c.ctx.Err() == nil {
-		bites.Logger(c.ctx).Warn("bites: job failed, trying again at its next time", "job", c.name, "due", due.In(c.loc), "err", err)
+	ctx := context.WithValue(parent, scheduledKey{}, due.UTC())
+	if err := guard(ctx, c.name, "job", c.fn); err != nil && parent.Err() == nil {
+		bites.Logger(parent).Warn("bites: job failed, trying again at its next time", "job", c.name, "due", due.In(c.loc), "err", err)
 	}
 }
 

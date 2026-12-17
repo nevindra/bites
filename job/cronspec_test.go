@@ -292,7 +292,13 @@ func TestACronSpecThatIsNotASchedulePanicsWithTheFieldAndWhatToWrite(t *testing.
 		{"* */25 * * *", `hour "*/25": the step: 25 is larger than the field 0-23`},
 		{"* * 1-31/32 * *", `day of month "1-31/32": the step: 32 is larger than the field 1-31`},
 		{"* * * */13 *", `month "*/13": the step: 13 is larger than the field 1-12`},
-		{"* * * * */9", `day of week "*/9": the step: 9 is larger than the field 0-7`},
+		{"* * * * */7", `day of week "*/7": the step: 7 is larger than the field 0-6`},
+		{"* * * * */8", `day of week "*/8": the step: 8 is larger than the field 0-6`},
+		{"* * * * */9", `day of week "*/9": the step: 9 is larger than the field 0-6`},
+		{"* * * * mon-sun", `day of week "mon-sun": the range mon-sun runs backwards: 7 is Sunday, so write 1-7 or 1-6,0`},
+		{"* * * * fri-mon", `day of week "fri-mon": the range fri-mon runs backwards: write it as two ranges, such as 5-6,0-1`},
+		{"* * * * 7-2", `day of week "7-2": the range 7-2 runs backwards: 0 is Sunday too, so write 0-2`},
+		{"@every\t5m", `@every is not a cron spec: an interval is job.Every(name, interval, fn)`},
 		{"*/x * * * *", `minute "*/x": the step: "x" is not a number: a step is a count, not a name: write a number from 1 to 60 after the slash, such as */2`},
 		{"* * * */feb *", `month "*/feb": the step: "feb" is not a number: a step is a count, not a name: write a number from 1 to 12 after the slash, such as */2`},
 		{"* * * jan-dec/mar *", `month "jan-dec/mar": the step: "mar" is not a number: a step is a count`},
@@ -326,9 +332,15 @@ func TestACronSpecThatIsNotASchedulePanicsWithTheFieldAndWhatToWrite(t *testing.
 }
 
 func TestACronSpecReadsTheZoneAsCronTZOrTZAndAShortcutFollowsIt(t *testing.T) {
-	for _, spec := range []string{"CRON_TZ=Asia/Jakarta 0 9 * * *", "TZ=Asia/Jakarta 0 9 * * *", "CRON_TZ=Asia/Jakarta @daily"} {
+	for _, spec := range []string{
+		"CRON_TZ=Asia/Jakarta 0 9 * * *",
+		"TZ=Asia/Jakarta 0 9 * * *",
+		"CRON_TZ=Asia/Jakarta @daily",
+		"CRON_TZ=Asia/Jakarta\t0 9 * * *",
+		"TZ=UTC\t@daily",
+	} {
 		s, loc, fields, err := parseCronZone(spec)
-		if err != nil || s == nil || loc.String() != "Asia/Jakarta" || fields == "" {
+		if err != nil || s == nil || fields == "" {
 			t.Errorf("parseCronZone(%q) = %v, %v, %q, %v", spec, s, loc, fields, err)
 		}
 	}
@@ -337,5 +349,22 @@ func TestACronSpecReadsTheZoneAsCronTZOrTZAndAShortcutFollowsIt(t *testing.T) {
 	next, ok := s.next(after, loc)
 	if want := time.Date(2026, 5, 1, 9, 0, 0, 0, loc); !ok || !next.Equal(want) {
 		t.Errorf("the next time of 0 9 * * * in Jakarta after 08:59 is %v, %v; want %v", next, ok, want)
+	}
+}
+
+func TestAFallBackLongerThan64MinutesDoesNotKillTheSchedule(t *testing.T) {
+	// Antarctica/Troll falls back 2 hours (120 minutes, 03:00 +02 -> 01:00 +00) at 2026-10-25 01:00 UTC.
+	troll := cronZone(t, "Antarctica/Troll")
+	s := cronMustParse(t, "* 1,2,3 * * *")
+	// At 01:00 UTC, local time just fell back to 01:00 +00; minutes 01:01..02:59 (119 minutes)
+	// already ran at +02, so next must walk past all 119 repeated minutes and land on 03:00 +00.
+	after := time.Date(2026, 10, 25, 1, 0, 0, 0, time.UTC)
+	next, ok := s.next(after, troll)
+	if !ok {
+		t.Fatalf("next(%v) in Antarctica/Troll returned false; a 2-hour fall-back killed the schedule", after)
+	}
+	want := time.Date(2026, 10, 25, 3, 0, 0, 0, time.UTC)
+	if !next.Equal(want) {
+		t.Fatalf("next(%v) in Antarctica/Troll = %v; want %v", after, next.UTC(), want)
 	}
 }

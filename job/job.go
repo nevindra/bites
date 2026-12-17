@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -64,12 +65,19 @@ func Worker(name string, run func(ctx context.Context) error) Task {
 	if run == nil {
 		refuse("job.Worker", name, where, "run is nil: give the function the worker runs until its ctx is cancelled")
 	}
-	done := make(chan struct{})
+	var (
+		mu   sync.Mutex
+		done chan struct{}
+	)
 	return newTask(coreapi.JobSpec{
 		Name: name,
 		Start: func(ctx context.Context) error {
+			ch := make(chan struct{})
+			mu.Lock()
+			done = ch
+			mu.Unlock()
 			go func() {
-				defer close(done)
+				defer close(ch)
 				err := guard(ctx, name, "worker", run)
 				switch {
 				case ctx.Err() == nil && err != nil:
@@ -83,7 +91,12 @@ func Worker(name string, run func(ctx context.Context) error) Task {
 			return nil
 		},
 		Stop: func(context.Context) error {
-			<-done
+			mu.Lock()
+			ch := done
+			mu.Unlock()
+			if ch != nil {
+				<-ch
+			}
 			return nil
 		},
 	})
@@ -144,10 +157,17 @@ func Every(name string, interval time.Duration, fn func(ctx context.Context) err
 	default:
 		refuse("job.Every", name, where, "%d options values were given; give one EveryOptions", len(opts))
 	}
-	done := make(chan struct{})
+	var (
+		mu   sync.Mutex
+		done chan struct{}
+	)
 	return newTask(coreapi.JobSpec{
 		Name: name,
 		Start: func(ctx context.Context) error {
+			ch := make(chan struct{})
+			mu.Lock()
+			done = ch
+			mu.Unlock()
 			clk := clockOf(ctx)
 			// The first timer is armed before Start returns, so the interval counts from the start
 			// and a test that advances the clock right after Start cannot miss it. Each timer
@@ -170,13 +190,18 @@ func Every(name string, interval time.Duration, fn func(ctx context.Context) err
 			due := clk.Now().Add(interval)
 			first := arm(interval)
 			go func() {
-				defer close(done)
+				defer close(ch)
 				runEvery(ctx, clk, name, interval, fn, o.AtStart, tick, &gen, arm, due, first)
 			}()
 			return nil
 		},
 		Stop: func(context.Context) error {
-			<-done
+			mu.Lock()
+			ch := done
+			mu.Unlock()
+			if ch != nil {
+				<-ch
+			}
 			return nil
 		},
 	})

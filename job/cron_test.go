@@ -217,28 +217,51 @@ func TestACronRunThatIsStillGoingWhenTheNextIsDueIsSkippedAndLoggedNeverOverlapp
 func TestACronTimerThatFiresMinutesAfterItsTimeBecauseTheProcessWasPausedSkipsTheRunAndNeverBursts(t *testing.T) {
 	var runs atomic.Int32
 	start := cronAt("2026-01-01 00:00", time.UTC)
-	clk, lb, _ := startCron(t, start, "* * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil })
+	clk, lb, _ := startCron(t, start, "*/5 * * * *", time.UTC, func(context.Context) error { runs.Add(1); return nil })
 	svcEventually(t, "the timer", func() bool { _, ok := clk.Next(); return ok })
-	clk.setSkew(40*time.Minute + 30*time.Second) // the clock reads 00:41:30 when the 00:01 timer fires
-	clk.Advance(time.Minute)
+	clk.setSkew(41*time.Minute + 30*time.Second) // the clock reads 00:46:30 when the 00:05 timer fires; 00:45 is 1m30s past (> 1m grace)
+	clk.Advance(5 * time.Minute)
 	svcEventually(t, "the skip to be logged", func() bool {
 		return strings.Contains(lb.String(), "its time passed while the clock jumped or the process was paused")
 	})
 	time.Sleep(20 * time.Millisecond)
 	if n := runs.Load(); n != 0 {
-		t.Fatalf("fn ran %d times for a time 40 minutes past; want 0", n)
+		t.Fatalf("fn ran %d times for a time 41 minutes past; want 0", n)
 	}
-	for _, want := range []string{"due=2026-01-01T00:01:00.000Z", "late=40m30s", "dropped=41"} {
+	for _, want := range []string{"due=2026-01-01T00:05:00.000Z", "late=41m30s", "dropped=9"} {
 		if !strings.Contains(lb.String(), want) {
 			t.Fatalf("the skip line lacks %q; log:\n%s", want, lb.String())
 		}
 	}
-	// The next time is 00:42 on the clock as it now reads: the schedule goes on from there, once.
-	clk.Advance(time.Minute)
+	// The next time is 00:50 on the clock as it now reads (3m30s away): the schedule goes on from there, once.
+	clk.Advance(4 * time.Minute)
 	svcEventually(t, "the run after the pause", func() bool { return runs.Load() == 1 })
 	time.Sleep(20 * time.Millisecond)
 	if n := runs.Load(); n != 1 {
 		t.Fatalf("fn ran %d times after the pause; want 1, one run and no burst", n)
+	}
+}
+
+func TestALateWakeUpStillRunsAnIntermediateTickWithinGrace(t *testing.T) {
+	var runs atomic.Int32
+	var gotScheduled atomic.Value
+	start := cronAt("2026-01-01 00:00", time.UTC)
+	clk, lb, _ := startCron(t, start, "*/5 * * * *", time.UTC, func(ctx context.Context) error {
+		runs.Add(1)
+		gotScheduled.Store(job.ScheduledAt(ctx))
+		return nil
+	})
+	svcEventually(t, "the timer", func() bool { _, ok := clk.Next(); return ok })
+	// When the 00:05 timer fires, the clock reads 00:45:30: 00:05..00:40 are past grace and dropped,
+	// while 00:45:00 is only 30s late (inside 1m cronGrace) and must run once.
+	clk.setSkew(40*time.Minute + 30*time.Second)
+	clk.Advance(5 * time.Minute)
+	svcEventually(t, "the within-grace tick to run", func() bool { return runs.Load() == 1 })
+	if got := gotScheduled.Load().(time.Time); !got.Equal(cronAt("2026-01-01 00:45", time.UTC)) {
+		t.Fatalf("ScheduledAt = %v; want 00:45:00Z", got)
+	}
+	if !strings.Contains(lb.String(), "dropped=8") {
+		t.Fatalf("log lacks dropped=8 for 00:05..00:40:\n%s", lb.String())
 	}
 }
 
@@ -405,5 +428,61 @@ func TestACronTimerCallbackThatWasAlreadyStartedWhenTheServiceStoppedStartsNoRun
 	}
 	if n := len(clk.timers()); n != 1 {
 		t.Fatalf("the job armed a timer after the Service stopped (%d set, want 1)", n)
+	}
+}
+
+func TestTasksCanBeStoppedAndRestartedCleanly(t *testing.T) {
+	// 1. job.Worker restart
+	var workerRuns atomic.Int32
+	w := job.Worker("re-worker", func(ctx context.Context) error {
+		workerRuns.Add(1)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	for i := int32(1); i <= 2; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- w.Run(ctx) }()
+		svcEventually(t, "worker run", func() bool { return workerRuns.Load() == i })
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Worker Run #%d = %v", i, err)
+		}
+	}
+
+	// 2. job.Every restart
+	var everyRuns atomic.Int32
+	e := job.Every("re-every", 5*time.Millisecond, func(context.Context) error {
+		everyRuns.Add(1)
+		return nil
+	}, job.EveryOptions{AtStart: true})
+	for i := int32(1); i <= 2; i++ {
+		before := everyRuns.Load()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- e.Run(ctx) }()
+		svcEventually(t, "every tick", func() bool { return everyRuns.Load() > before })
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Every Run #%d = %v", i, err)
+		}
+	}
+
+	// 3. job.Cron restart (must reset stopped = false so ticks fire after restart)
+	var cronRuns atomic.Int32
+	c := job.Cron("re-cron", "CRON_TZ=UTC * * * * *", func(context.Context) error {
+		cronRuns.Add(1)
+		return nil
+	})
+	for i := int32(1); i <= 2; i++ {
+		clk := &cronClock{Fake: clock.NewFake(cronAt("2026-01-01 00:00", time.UTC))}
+		app := bites.New(bites.Options{Clock: clk})
+		app.Manage(c)
+		bitetest.New(t, app)
+		cronAdvanceTo(t, clk, cronAt("2026-01-01 00:01", time.UTC))
+		svcEventually(t, "cron run after start", func() bool { return cronRuns.Load() == i })
+		if err := servehook.Shutdown(app, shutdownCtx(t)); err != nil {
+			t.Fatalf("Shutdown #%d: %v", i, err)
+		}
 	}
 }

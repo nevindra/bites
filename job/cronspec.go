@@ -39,11 +39,20 @@ var cronShortcuts = map[string]string{
 var cronMonthNames = []string{"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
 var cronDayNames = []string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
 
+// cutWord splits s at its first whitespace rune (space, tab, newline, etc.).
+func cutWord(s string) (word, rest string) {
+	i := strings.IndexFunc(s, unicode.IsSpace)
+	if i < 0 {
+		return s, ""
+	}
+	return s[:i], strings.TrimSpace(s[i:])
+}
+
 // parseCronZone reads the zone a spec starts with ("CRON_TZ=Asia/Jakarta" or "TZ=UTC") and parses
 // the rest. The zone is required and never Local; the error says what to write.
 func parseCronZone(spec string) (s *cronSpec, loc *time.Location, fields string, err error) {
 	text := strings.TrimSpace(spec)
-	word, rest, _ := strings.Cut(text, " ")
+	word, rest := cutWord(text)
 	var zone string
 	var found bool
 	for _, prefix := range []string{"CRON_TZ=", "TZ="} {
@@ -89,7 +98,7 @@ func parseCron(spec string) (*cronSpec, error) {
 		return nil, fmt.Errorf("the spec is empty: give five fields (minute hour day-of-month month day-of-week) such as \"30 2 * * *\", or a shortcut such as \"@daily\"")
 	}
 	if strings.HasPrefix(text, "@") {
-		word, rest, _ := strings.Cut(text, " ")
+		word, rest := cutWord(text)
 		switch {
 		case word == "@every":
 			return nil, fmt.Errorf("@every is not a cron spec: an interval is job.Every(name, interval, fn), which has no clock time to line up and so cannot share one run between instances")
@@ -192,10 +201,16 @@ func parseCronField(field, label string, lo, hi int, names []string) (uint64, er
 		step := 1
 		if hasStep {
 			// A step is a count, so it takes no names: */feb is not a step of 2.
+			stepHi := hi
+			maxStep := hi - lo + 1
+			if label == "day of week" && rng == "*" {
+				stepHi = 6
+				maxStep = 6 // 0-6: step 7 or larger would name only Sunday (0)
+			}
 			n, err := number(stepText, nil)
 			if err != nil {
 				if strings.IndexFunc(stepText, unicode.IsLetter) >= 0 {
-					return bad("the step: %v: a step is a count, not a name: write a number from 1 to %d after the slash, such as */2", err, hi-lo+1)
+					return bad("the step: %v: a step is a count, not a name: write a number from 1 to %d after the slash, such as */2", err, maxStep)
 				}
 				return bad("the step: %v", err)
 			}
@@ -204,8 +219,8 @@ func parseCronField(field, label string, lo, hi int, names []string) (uint64, er
 			}
 			// A step past the field's size names only the range's first value (*/90 in the minute
 			// field is minute 0, not every 90 minutes), and one near the largest int overflows the loop.
-			if size := hi - lo + 1; n > size {
-				return bad("the step: %d is larger than the field %d-%d, so it would name only the first value: give %d or less, or list the values; a longer interval is job.Every", n, lo, hi, size)
+			if n > maxStep {
+				return bad("the step: %d is larger than the field %d-%d, so it would name only the first value: give %d or less, or list the values; a longer interval is job.Every", n, lo, stepHi, maxStep)
 			}
 			step = n
 		}
@@ -229,6 +244,19 @@ func parseCronField(field, label string, lo, hi int, names []string) (uint64, er
 				return bad("the range %s is outside %d-%d", rng, lo, hi)
 			}
 			if x > y {
+				if label == "day of week" {
+					switch {
+					case x == 7:
+						return bad("the range %s runs backwards: 0 is Sunday too, so write 0-%d", rng, y)
+					case y == 0:
+						if x == 6 {
+							return bad("the range %s runs backwards: 7 is Sunday, so write 6-7 or 6,0", rng)
+						}
+						return bad("the range %s runs backwards: 7 is Sunday, so write %d-7 or %d-6,0", rng, x, x)
+					default:
+						return bad("the range %s runs backwards: write it as two ranges, such as %d-6,0-%d", rng, x, y)
+					}
+				}
 				return bad("the range %s runs backwards: write it as two ranges, such as %d-%d,%d-%d", rng, x, hi, lo, y)
 			}
 			from, to = x, y
@@ -310,7 +338,9 @@ func (s *cronSpec) next(after time.Time, loc *time.Location) (time.Time, bool) {
 		return s.nextByInstant(after, loc)
 	}
 	w := wall(after, loc)
-	for range 64 {
+	// Walk past any repeated wall-clock minutes during a DST fall-back (e.g., 2 hours in
+	// Antarctica/Troll) or large backward offset shift without prematurely killing the schedule.
+	for range 24*60 + 64 {
 		var ok bool
 		if w, ok = s.nextWall(w); !ok {
 			return time.Time{}, false
