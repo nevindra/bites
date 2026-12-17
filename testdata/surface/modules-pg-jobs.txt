@@ -57,6 +57,7 @@ field Options.Lease time.Duration
 field Options.Log *slog.Logger
 field Options.Notify Notifier
 field Options.Observers []Observer
+field Options.OnFailed func(ctx context.Context, job Record, err error)
 field Options.PollEvery time.Duration
 field Options.Queues map[string]int
 field Options.StopWait time.Duration
@@ -93,6 +94,7 @@ field Record.UniqueKey string
 field ScheduleOptions.Name string
 func DefaultBackoff(attempt int) time.Duration
 func Fail(err error) error
+func Migrations(table ...string) migrate.Set
 func New(db pg.DB) *Queue
 func NewWith(db pg.DB, o Options) *Queue
 func Snooze(d time.Duration) error
@@ -124,6 +126,7 @@ method Queue.Pause func(ctx context.Context, q Querier, queue, reason string) (w
 method Queue.PauseOf func(ctx context.Context, q Querier, queue string) (p Paused, paused bool, err error)
 method Queue.Pauses func(ctx context.Context, q Querier) ([]Paused, error)
 method Queue.Prune func(ctx context.Context) (int, error)
+method Queue.Rescue func(ctx context.Context) (int, error)
 method Queue.Resume func(ctx context.Context, q Querier, queue string) error
 method Queue.Retry func(ctx context.Context, q Querier, id uuid.UUID) error
 method Queue.Work func(ctx context.Context) (int, error)

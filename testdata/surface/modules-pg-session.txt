@@ -1,6 +1,7 @@
 field Options.Log *slog.Logger
 field Options.SweepEvery time.Duration
 field Options.Table string
+func Migrations(table ...string) migrate.Set
 func New(db DB) *Store
 func NewWith(db DB, o Options) *Store
 method Bound.Delete func(ctx context.Context, id string) error

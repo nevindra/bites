@@ -39,6 +39,7 @@ field OffsetPage.Total int64
 field Options.AcquireTimeout time.Duration
 field Options.ConnectTimeout time.Duration
 field Options.Database *Database
+field Options.DisableReadiness bool
 field Options.IdleInTransactionTimeout time.Duration
 field Options.Log *slog.Logger
 field Options.MaxConns int32

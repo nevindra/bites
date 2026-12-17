@@ -1,5 +1,12 @@
 field Entry.Args A
 field Entry.Record jobs.Record
 func Enqueued[A any](t testing.TB, c *jobs.Queue, k *jobs.Kind[A]) []Entry[A]
+func NewPause(kind string, attempt int) *Pause
+func Rescue(t testing.TB, c *jobs.Queue) int
 func RunDue(t testing.TB, c *jobs.Queue) int
+method Pause.End func(context.Context, jobs.Record, jobs.Outcome)
+method Pause.Release func()
+method Pause.Start func(ctx context.Context, job jobs.Record) context.Context
+method Pause.Wait func(t testing.TB) jobs.Record
 type Entry[A any] struct
+type Pause struct

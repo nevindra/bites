@@ -3,6 +3,7 @@ const DefaultTable
 field Options.Log *slog.Logger
 field Options.SweepEvery time.Duration
 field Options.Table string
+func Migrations(table ...string) migrate.Set
 func New(db pg.DB) *Store
 func NewWith(db pg.DB, o Options) *Store
 method Store.Add func(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)

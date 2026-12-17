@@ -831,7 +831,47 @@ Rescue takes back every job of `c` whose lease has run out on `c`'s clock, witho
 func NewPause(kind string, attempt int) *Pause
 ```
 
-NewPause returns a `*Pause` (`jobs.Observer`) that holds the first attempt matching `kind` (empty matches any kind) and `attempt` (`0` matches any attempt, positive matches that attempt number) right after Postgres claims the job and before the handler runs. Pass it in `jobs.Options.Observers`, call `Wait(t)` to receive the claimed `Record`, advance `bitetest.Clock` and call `Rescue`/`RunDue` to let a second attempt take over, then call `Release()` so the original unmodified handler resumes with its stale claim and hits `jobs.ErrLost`. Panics, naming the line, when `attempt` is negative. `Release()` is idempotent and safe in `t.Cleanup`.
+NewPause returns a [`*Pause`](#pgjobsjobstestpause) (`jobs.Observer`) that holds the first attempt matching `kind` (empty matches any kind) and `attempt` (`0` matches any attempt, positive matches that attempt number) right after Postgres claims the job and before the handler runs. Panics, naming the line, when `attempt` is negative.
+
+### `pg/jobs/jobstest.Pause`
+
+```go
+type Pause struct { /* unexported */ }
+```
+
+Pause is a `jobs.Observer` made by [`NewPause`](#pgjobsjobstestnewpause) that pauses one matching attempt right after Postgres claims the job and before the handler runs, so a test can advance `bitetest.Clock`, call `Rescue` and `RunDue`, and let a second attempt take over before calling `Release` so the unmodified handler resumes with its stale claim and hits `jobs.ErrLost`.
+
+### `pg/jobs/jobstest.Pause.Start`
+
+```go
+func (p *Pause) Start(ctx context.Context, job jobs.Record) context.Context
+```
+
+Start implements `jobs.Observer`: if `job` matches `kind` and `attempt` and `Pause` has not fired yet, it delivers `job` to `Wait` and blocks until `Release` is called or `ctx` ends.
+
+### `pg/jobs/jobstest.Pause.End`
+
+```go
+func (p *Pause) End(ctx context.Context, job jobs.Record, out jobs.Outcome)
+```
+
+End implements `jobs.Observer`.
+
+### `pg/jobs/jobstest.Pause.Wait`
+
+```go
+func (p *Pause) Wait(t testing.TB) jobs.Record
+```
+
+Wait blocks until the matching attempt is claimed and paused, returning its claimed `jobs.Record`. Fails the test if `t.Context()` ends before the attempt arrives.
+
+### `pg/jobs/jobstest.Pause.Release`
+
+```go
+func (p *Pause) Release()
+```
+
+Release resumes the paused attempt. Calling `Release` more than once (or before `Wait`) is harmless, so it is safe to register with `t.Cleanup(pause.Release)`.
 
 ### `pg/jobs.NewWith`
 
