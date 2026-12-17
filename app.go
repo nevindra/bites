@@ -512,6 +512,8 @@ type App struct {
 	info               reqctx.App // the logger and the clock, as a request's context holds them
 	formatless         sync.Map   // reflect.Type -> the first field of it: a uuid type read with no format (noteFormatless)
 	custom             map[string]bool
+	typesKeyOnce       sync.Once
+	typesKeyVal        string // cached canonical fingerprint of formats + jsonSchemas for plan caches
 
 	mu      sync.Mutex
 	router  *router.Router[*route]
@@ -528,17 +530,22 @@ type App struct {
 	routeList atomic.Pointer[[]RouteInfo] // routes as Routes reads it without mu, so a UseEach function may call it
 	wires     []*wireRoute                // one record per typed route, for WriteWireTable (ADR 0011)
 	sockets   []socketRules               // one record per WebSocket route, for checkSameRules (ADR 0123)
-	docs      []*routeDoc                 // one record per typed route, kept at Registration (ADR 0020)
-	docShapes map[string]string           // an OpenAPI path template -> the pattern that made it
-	docAuth   []docScheme                 // the security schemes the routes' Providers use, named in order (ADR 0069)
+	docs         []*routeDoc         // one record per typed route, kept at Registration (ADR 0020)
+	docTemplates map[string]docShape // an OpenAPI path shape -> template and where registered
+	docRoutes    map[docRouteKey]string
+	docAuth      []docScheme // the security schemes the routes' Providers use, named in order (ADR 0069)
 	docOps    map[string]docOp            // the operationIds, by what a client generator keeps of them (ADR 0020)
-	docInfo    *Info // set by OpenAPI
-	docPath    string
-	docWhere   string
-	docChecked bool      // document-wide rules (naming, shedding) validated by Check or start
-	docOnce    sync.Once // guards lazy rendering of doc and docErr
-	doc        []byte    // the document, rendered once on first request (OpenAPI, OpenAPIDocument, bitetest)
-	docErr     error     // any error from rendering doc
+	docInfo      *Info // set by OpenAPI
+	docPath      string
+	docWhere     string
+	docChecked   bool           // document-wide rules (naming, shedding) validated by Check or start
+	docOnce      sync.Once      // guards lazy rendering of doc and docErr
+	doc          []byte         // the document, rendered once on first request (OpenAPI, OpenAPIDocument, bitetest)
+	docErr       error          // any error from rendering doc
+	contractOnce sync.Once      // guards lazy building of contractRoot and contractErr for bitetest
+	contractRoot map[string]any // in-memory {"components": ...} for per-route bitetest contract checks
+	contractApp  []docAnswer    // declaredAnswers(a.mw), computed once for per-route bitetest contract checks
+	contractErr  error          // any error from finalizing components for bitetest
 
 	mw         []Middleware // App.Use, outermost first; read at request time (ADR 0048)
 	hasRouteMW bool         // true if any route registered route-level middleware (Use)
@@ -609,7 +616,7 @@ func New(opts ...Options) *App {
 		o = opts[0]
 	}
 	a := &App{
-		naming:  SnakeCase,
+		naming:  wire.SnakeCase,
 		custom:  map[string]bool{},
 		router:  router.New[*route](),
 		methods: map[string]bool{},
@@ -640,7 +647,7 @@ func (o Options) apply(a *App, where string) {
 		a.custom["logger"] = true
 	}
 	if o.Naming != nil {
-		a.naming = wire.Policy(o.Naming)
+		a.naming = normalizeNaming(o.Naming)
 		a.custom["naming"] = true
 	}
 	if o.Clock != nil {
@@ -764,6 +771,9 @@ func init() {
 	servehook.NotReady = func(app any) []string { return app.(*App).notReady() }
 	servehook.Document = func(app any) ([]byte, error) { return app.(*App).contractDocument() }
 	servehook.Operation = func(app any, method, path string) (string, bool) { return app.(*App).operation(method, path) }
+	servehook.ContractOp = func(app any, method, path string) (map[string]any, map[string]any, bool, error) {
+		return app.(*App).contractOp(method, path)
+	}
 	servehook.DecodeContent = func(app any, coding string, body []byte) ([]byte, bool, error) {
 		a := app.(*App)
 		const maxTestDecode = 64 << 20
@@ -880,6 +890,7 @@ type route struct {
 	// timeout.go), 0 for a route that states its own Timeout or has none; dueD is it as a duration.
 	due  uint32
 	dueD time.Duration
+	doc  *routeDoc // the route's OpenAPI record for per-route bitetest contract checks; nil if undocumented
 }
 
 // newRoute returns a route of pattern with its origins made.

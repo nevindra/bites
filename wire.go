@@ -395,3 +395,23 @@ func SnakeCase(goName string) string { return wire.SnakeCase(goName) }
 
 // CamelCase is the lowerCamel naming policy: ItemID is itemId.
 func CamelCase(goName string) string { return wire.CamelCase(goName) }
+
+var (
+	snakeCasePtr = reflect.ValueOf(SnakeCase).Pointer()
+	camelCasePtr = reflect.ValueOf(CamelCase).Pointer()
+	wireSnakePtr = reflect.ValueOf(wire.SnakeCase).Pointer()
+	wireCamelPtr = reflect.ValueOf(wire.CamelCase).Pointer()
+)
+
+// normalizeNaming maps the exported SnakeCase and CamelCase wrappers to wire's own functions so
+// jsoncodec's compiled-plan cache recognizes them across Apps.
+func normalizeNaming(p NamingPolicy) wire.Policy {
+	switch reflect.ValueOf(p).Pointer() {
+	case snakeCasePtr:
+		return wire.SnakeCase
+	case camelCasePtr:
+		return wire.CamelCase
+	default:
+		return wire.Policy(p)
+	}
+}

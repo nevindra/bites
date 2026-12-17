@@ -440,3 +440,40 @@ func serverTLSConfig(t *testing.T) *tls.Config {
 	}
 	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 }
+
+func TestAppNormalizesBuiltInNamingPoliciesForCodecPlanCaching(t *testing.T) {
+	if pid, ok := New().codecCachePolicy(); !ok || pid != 1 {
+		t.Fatalf("default New() codecCachePolicy = (%d, %v), want (1, true)", pid, ok)
+	}
+	if pid, ok := New(Options{Naming: SnakeCase}).codecCachePolicy(); !ok || pid != 1 {
+		t.Fatalf("Options{Naming: SnakeCase} codecCachePolicy = (%d, %v), want (1, true)", pid, ok)
+	}
+	if pid, ok := New(Options{Naming: CamelCase}).codecCachePolicy(); !ok || pid != 2 {
+		t.Fatalf("Options{Naming: CamelCase} codecCachePolicy = (%d, %v), want (2, true)", pid, ok)
+	}
+	custom := func(s string) string { return strings.ToLower(s) }
+	if pid, ok := New(Options{Naming: custom}).codecCachePolicy(); ok || pid != 0 {
+		t.Fatalf("custom Naming codecCachePolicy = (%d, %v), want (0, false)", pid, ok)
+	}
+}
+
+func TestContractOpResolvesSingleRouteWithoutMarshalingWholeOpenAPIDocument(t *testing.T) {
+	type item struct{ Name string }
+	app := New(Options{Logger: quiet()})
+	app.Public().Get("/items", func(context.Context, struct{}) (item, error) { return item{Name: "a"}, nil })
+	app.Public().Get("/other", func(context.Context, struct{}) (item, error) { return item{Name: "b"}, nil })
+	app.Public().OpenAPI("/openapi.json", Info{Title: "T", Version: "1"})
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if app.doc != nil {
+		t.Fatal("Check eagerly marshaled OpenAPI JSON")
+	}
+	root, op, ok, err := app.contractOp("GET", "/items")
+	if err != nil || !ok || root == nil || op == nil {
+		t.Fatalf("contractOp = (root=%v, op=%v, ok=%v, err=%v)", root != nil, op != nil, ok, err)
+	}
+	if app.doc != nil {
+		t.Fatal("contractOp marshaled the full OpenAPI JSON instead of resolving the route in memory")
+	}
+}
