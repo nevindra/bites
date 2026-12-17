@@ -16,12 +16,12 @@ const oTmpfile = 0o20000000 | syscall.O_DIRECTORY
 // and os.Remove are an open, a generated name and an unlink. A file system without O_TMPFILE
 // (some network and overlay mounts), or a dir that cannot be opened that way, falls back to the
 // portable path, which also reports the real error.
-func unlinkedTemp(dir string) (*os.File, error) {
+func unlinkedTemp(dir string) (*spillFile, error) {
 	if dir == "" {
 		dir = os.TempDir()
 	}
 	if fd, err := syscall.Open(dir, syscall.O_RDWR|syscall.O_CLOEXEC|oTmpfile, 0o600); err == nil {
-		return os.NewFile(uintptr(fd), "bites-upload"), nil
+		return &spillFile{File: os.NewFile(uintptr(fd), "bites-upload")}, nil
 	}
 	return createUnlinked(dir)
 }

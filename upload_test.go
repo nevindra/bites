@@ -60,7 +60,7 @@ func collect(_ context.Context, in UpIn) (UpOut, error) {
 		if err != nil {
 			return out, err
 		}
-		out.Parts = append(out.Parts, partSum{p.Name, p.FileName, p.ContentType, string(b)})
+		out.Parts = append(out.Parts, partSum{p.Name, p.FileName, p.DeclaredType, string(b)})
 	}
 }
 
@@ -777,7 +777,7 @@ func collectEach(_ context.Context, in eachIn) (UpOut, error) {
 			continue
 		}
 		b, err := io.ReadAll(p)
-		out.Parts = append(out.Parts, partSum{p.Name, p.FileName, p.ContentType, string(b)})
+		out.Parts = append(out.Parts, partSum{p.Name, p.FileName, p.DeclaredType, string(b)})
 		if err != nil {
 			return out, err
 		}

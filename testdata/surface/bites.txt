@@ -179,7 +179,7 @@ field Outcome.Status int
 field Outcome.Streamed bool
 field Outcome.Upgraded bool
 field Outcome.Written int64
-field Part.ContentType string
+field Part.DeclaredType string
 field Part.FileName string
 field Part.Name string
 field Raw.Value T

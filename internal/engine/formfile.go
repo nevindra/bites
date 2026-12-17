@@ -34,7 +34,7 @@ const memChunk = 64 << 10
 type UploadFile struct {
 	mu     sync.RWMutex
 	mem    []byte
-	f      *os.File
+	f      *spillFile
 	size   int64
 	closed bool
 	next   *UploadFile
@@ -337,8 +337,10 @@ func (m *Multipart) ReceiveFile(gen uint32, max int64, chk FileChecker) (*Upload
 			// Full: grow by doubling while the request and the app have room, else spill.
 			grow := min(int64(cap(buf)), limitPlusOne-int64(cap(buf)), m.opt.MemRequest-m.reqMem)
 			if grow <= 0 || !m.reserve(grow) {
-				m.release(int64(cap(buf)))
-				return m.spill(u, buf, nil, false, max)
+				capBytes := int64(cap(buf))
+				uf, err := m.spill(u, buf, nil, false, max)
+				m.release(capBytes)
+				return uf, err
 			}
 			nb := make([]byte, len(buf), cap(buf)+int(grow))
 			copy(nb, buf)
@@ -356,6 +358,15 @@ func (m *Multipart) ReceiveFile(gen uint32, max int64, chk FileChecker) (*Upload
 			return nil, ErrPartTooLarge
 		}
 		if done {
+			if cap(buf) > len(buf) {
+				excess := int64(cap(buf) - len(buf))
+				if excess > 4096 {
+					exact := make([]byte, len(buf))
+					copy(exact, buf)
+					buf = exact
+				}
+				m.release(excess)
+			}
 			u.mem, u.size = buf, int64(len(buf))
 			m.attach(u)
 			return u, nil

@@ -65,7 +65,7 @@ type Upload struct{ m *engine.Multipart }
 // Part is one part of an Upload. Read reads its body and returns io.EOF at its end. It is valid
 // until NextPart is called again: a Read after that fails with ErrPartClosed.
 //
-// Name, FileName and ContentType are what the client sent, as data. FileName in particular is
+// Name, FileName and DeclaredType are what the client sent, as data. FileName in particular is
 // never a path: it may be "../../etc/passwd" or a Windows path, and the framework never opens
 // it. A handler that stores a file under a name of its choosing (a generated one) is safe; one that
 // joins FileName to a directory has chosen to trust the client. FileName is empty for a plain form
@@ -75,10 +75,11 @@ type Part struct {
 	Name string
 	// FileName is the file name the client sent, as data: never trust it as a path. Empty for a plain form field.
 	FileName string
-	// ContentType is the media type the client sent for the part, as data.
-	ContentType string
-	m           *engine.Multipart
-	gen         uint32
+	// DeclaredType is the media type the client sent for the part, as data: never trust it as the
+	// content's real type; sniff with SniffMediaType when it matters.
+	DeclaredType string
+	m            *engine.Multipart
+	gen          uint32
 }
 
 // ErrUploadClosed is returned by an Upload or a Part used after its handler returned.
@@ -102,11 +103,11 @@ func (u Upload) NextPart() (Part, error) {
 	b := append(append(append(arr[:0], h.Name...), h.FileName...), h.ContentType...)
 	s := string(b)
 	return Part{
-		Name:        s[:len(h.Name)],
-		FileName:    s[len(h.Name) : len(h.Name)+len(h.FileName)],
-		ContentType: s[len(h.Name)+len(h.FileName):],
-		m:           u.m,
-		gen:         h.Gen,
+		Name:         s[:len(h.Name)],
+		FileName:     s[len(h.Name) : len(h.Name)+len(h.FileName)],
+		DeclaredType: s[len(h.Name)+len(h.FileName):],
+		m:            u.m,
+		gen:          h.Gen,
 	}, nil
 }
 

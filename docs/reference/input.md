@@ -1003,15 +1003,15 @@ Allocations: one for the three strings of each part ([ADR 0003](../adr/0003-the-
 
 ```go
 type Part struct {
-	Name        string
-	FileName    string
-	ContentType string
+	Name         string
+	FileName     string
+	DeclaredType string
 
 	// Has unexported fields.
 }
 ```
 
-Part is one part of an Upload. `Name`, `FileName` and `ContentType` are what the client sent, as data. `FileName` in particular is never a path: it may be `../../etc/passwd` or a Windows path, and the framework never opens it. A handler that stores a file under a name of its own choosing is safe; one that joins `FileName` to a directory has chosen to trust the client (`os.Root` refuses it anyway). `FileName` is empty for a plain form field. A Part is an `io.Reader`; it is valid until `NextPart` is called again.
+Part is one part of an Upload. `Name`, `FileName` and `DeclaredType` are what the client sent, as data. `FileName` in particular is never a path: it may be `../../etc/passwd` or a Windows path, and the framework never opens it. A handler that stores a file under a name of its own choosing is safe; one that joins `FileName` to a directory has chosen to trust the client (`os.Root` refuses it anyway). `FileName` is empty for a plain form field. A Part is an `io.Reader`; it is valid until `NextPart` is called again.
 
 ### `Part.Read`
 

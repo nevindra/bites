@@ -62,7 +62,7 @@ Rules of a form without a file field:
 
 A `Body` of type [`Upload`](../reference/input.md#upload) is a `multipart/form-data` request the handler reads one part at a time.
 
-[`in.Body.NextPart()`](../reference/input.md#uploadnextpart) returns the next [`Part`](../reference/input.md#part), and `io.EOF` after the last. A `Part` has `Name`, `FileName` and `ContentType` as strings and a `Read` for its body.
+[`in.Body.NextPart()`](../reference/input.md#uploadnextpart) returns the next [`Part`](../reference/input.md#part), and `io.EOF` after the last. A `Part` has `Name`, `FileName` and `DeclaredType` as strings and a `Read` for its body.
 
 Nothing is buffered whole. The window the bytes pass through is **32 KiB**, so a 2 GiB upload costs the handler's own choices.
 
@@ -87,7 +87,7 @@ func setAvatar(store func(name string) io.Writer) func(context.Context, SetAvata
 			if part.Name != "avatar" {
 				continue // skipped: what the part had left is passed over
 			}
-			if _, err := io.Copy(store(part.ContentType), part); err != nil {
+			if _, err := io.Copy(store(part.DeclaredType), part); err != nil {
 				return bites.NoContent{}, err
 			}
 		}
@@ -105,7 +105,7 @@ The other fields are decoded and `Validate` runs before the handler. The body ha
 
 `Upload` is the whole `Body`. It cannot be a member of a JSON body, a list, or a text field.
 
-`Name`, `FileName` and `ContentType` are data the client sent. `FileName` may be `../../etc/passwd`. The framework never opens it, and a handler that joins it to a directory has chosen to trust the client. Open files through an `os.Root`, which refuses to leave its directory.
+`Name`, `FileName` and `DeclaredType` are data the client sent. `FileName` may be `../../etc/passwd`. The framework never opens it, and a handler that joins it to a directory has chosen to trust the client. Open files through an `os.Root`, which refuses to leave its directory.
 
 ## Receiving a raw body as it arrives
 
