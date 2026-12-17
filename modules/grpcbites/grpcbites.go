@@ -57,12 +57,18 @@ const (
 	DefaultMaxHeaderListSize = 8 << 10
 	// DefaultMaxRecvMsgSize is the bytes of one message a call receives, grpc-go's own 4 MiB.
 	DefaultMaxRecvMsgSize = 4 << 20
+	// DefaultMaxSendMsgSize is the bytes of one message a call sends, matching DefaultMaxRecvMsgSize
+	// (4 MiB); grpc-go's own is math.MaxInt32.
+	DefaultMaxSendMsgSize = 4 << 20
 	// DefaultConnectionTimeout is how long a new connection has to finish its handshake, bites'
 	// HeadTimeout; grpc-go's is 120 s.
 	DefaultConnectionTimeout = 10 * time.Second
 	// DefaultKeepaliveMinTime is the shortest interval between a client's keepalive pings that
 	// the server accepts; a client that pings more often is sent GOAWAY. It is grpc-go's own.
 	DefaultKeepaliveMinTime = 5 * time.Minute
+	// DefaultMaxConnectionIdle is how long an idle connection stays open before the server sends
+	// GOAWAY and closes it; grpc-go's default is infinity.
+	DefaultMaxConnectionIdle = 5 * time.Minute
 )
 
 // Options configures a Server. A zero limit is its default, a negative one panics in New: no limit
@@ -87,12 +93,21 @@ type Options struct {
 	// MaxRecvMsgSize is the bytes of one message a call receives; 0 is DefaultMaxRecvMsgSize
 	// (4 MiB). A larger message is codes.ResourceExhausted.
 	MaxRecvMsgSize int
+	// MaxSendMsgSize is the bytes of one message a call sends; 0 is DefaultMaxSendMsgSize (4 MiB).
+	// A larger message is codes.ResourceExhausted.
+	MaxSendMsgSize int
+	// MaxConns is the most simultaneous connections the listener accepts; 0 is 90% of the
+	// process's file descriptor limit (10000 when unknown), matching bites' Limits.MaxConns.
+	MaxConns int
 	// ConnectionTimeout is how long a new connection has to finish its handshake; 0 is
 	// DefaultConnectionTimeout (10 s).
 	ConnectionTimeout time.Duration
 	// KeepaliveMinTime is the shortest interval between keepalive pings a client may send; one
 	// that pings more often is sent GOAWAY. 0 is DefaultKeepaliveMinTime (5 min).
 	KeepaliveMinTime time.Duration
+	// MaxConnectionIdle is how long an idle connection stays open before the server sends GOAWAY
+	// and closes it; 0 is DefaultMaxConnectionIdle (5 min).
+	MaxConnectionIdle time.Duration
 	// StatsHandlers are given to grpc-go as grpc.StatsHandler, in order: otelgrpc's server
 	// handler records the metrics and spans this module does not. Nil adds none.
 	StatsHandlers []stats.Handler
@@ -142,14 +157,20 @@ func New(app *bites.App, o Options) *Server {
 		grpc.MaxConcurrentStreams(uint32(o.MaxConcurrentStreams)),
 		grpc.MaxHeaderListSize(uint32(o.MaxHeaderListSize)),
 		grpc.MaxRecvMsgSize(o.MaxRecvMsgSize),
+		grpc.MaxSendMsgSize(o.MaxSendMsgSize),
 		grpc.ConnectionTimeout(o.ConnectionTimeout),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: o.KeepaliveMinTime}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: o.MaxConnectionIdle}),
 		grpc.ChainUnaryInterceptor(s.unary),
 		grpc.ChainStreamInterceptor(s.stream),
 		grpc.UnknownServiceHandler(s.unknown),
 	}
 	if o.TLS != nil {
-		opts = append(opts, grpc.Creds(credentials.NewTLS(o.TLS)))
+		tlsCfg := o.TLS.Clone()
+		if tlsCfg.MinVersion == 0 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsCfg)))
 	}
 	for _, h := range o.StatsHandlers {
 		opts = append(opts, grpc.StatsHandler(h))
@@ -179,6 +200,7 @@ func (o *Options) fill() error {
 		{"MaxConcurrentStreams", &o.MaxConcurrentStreams, DefaultMaxConcurrentStreams, math.MaxUint32},
 		{"MaxHeaderListSize", &o.MaxHeaderListSize, DefaultMaxHeaderListSize, math.MaxUint32},
 		{"MaxRecvMsgSize", &o.MaxRecvMsgSize, DefaultMaxRecvMsgSize, math.MaxInt32},
+		{"MaxSendMsgSize", &o.MaxSendMsgSize, DefaultMaxSendMsgSize, math.MaxInt32},
 	} {
 		switch {
 		case *l.v < 0:
@@ -189,6 +211,12 @@ func (o *Options) fill() error {
 			*l.v = l.def
 		}
 	}
+	switch {
+	case o.MaxConns < 0:
+		return fmt.Errorf("Options.MaxConns is %d: a limit cannot be turned off; leave it 0 for the default (90%% of the file descriptor limit) or give a positive number", o.MaxConns)
+	case o.MaxConns == 0:
+		o.MaxConns = defaultMaxConns()
+	}
 	for _, d := range []struct {
 		name string
 		v    *time.Duration
@@ -196,12 +224,24 @@ func (o *Options) fill() error {
 	}{
 		{"ConnectionTimeout", &o.ConnectionTimeout, DefaultConnectionTimeout},
 		{"KeepaliveMinTime", &o.KeepaliveMinTime, DefaultKeepaliveMinTime},
+		{"MaxConnectionIdle", &o.MaxConnectionIdle, DefaultMaxConnectionIdle},
 	} {
 		switch {
 		case *d.v < 0:
 			return fmt.Errorf("Options.%s is %v: a limit cannot be turned off; leave it 0 for its default (%v) or give a positive duration", d.name, *d.v, d.def)
 		case *d.v == 0:
 			*d.v = d.def
+		}
+	}
+	if o.TLS != nil {
+		if len(o.TLS.Certificates) == 0 && o.TLS.GetCertificate == nil && o.TLS.GetConfigForClient == nil {
+			return errors.New("Options.TLS has no certificate: set Certificates, GetCertificate or GetConfigForClient")
+		}
+		if o.TLS.ClientAuth >= tls.VerifyClientCertIfGiven && o.TLS.ClientCAs == nil && o.TLS.GetConfigForClient == nil {
+			return fmt.Errorf("Options.TLS verifies client certificates (ClientAuth %v) but has no ClientCAs, so crypto/tls would accept any certificate the system's roots trust, which is any public CA's: set ClientCAs to the CAs that issue your clients' certificates", o.TLS.ClientAuth)
+		}
+		if o.TLS.MinVersion != 0 && o.TLS.MinVersion < tls.VersionTLS12 {
+			return fmt.Errorf("Options.TLS has MinVersion 0x%04x, below TLS 1.2: leave MinVersion 0 for TLS 1.2 or set tls.VersionTLS12 or tls.VersionTLS13", o.TLS.MinVersion)
 		}
 	}
 	for i, h := range o.StatsHandlers {
@@ -292,7 +332,39 @@ func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
 		panic(refusal(label, where, "the service is already registered (at %s): a service is registered once, under one Registrar", prev.where))
 	}
 	s.services[desc.ServiceName] = &service{guard: r.guard, public: r.public, where: where}
-	s.g.RegisterService(desc, impl)
+	regDesc := *desc
+	if !r.public && len(desc.Methods) > 0 {
+		methods := make([]grpc.MethodDesc, len(desc.Methods))
+		copy(methods, desc.Methods)
+		for i := range methods {
+			orig := methods[i].Handler
+			if orig == nil {
+				continue
+			}
+			methods[i].Handler = func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+				method, _ := grpc.Method(ctx)
+				c := s.begin(ctx, method)
+				ctx = s.callContext(ctx, c)
+				var checkErr error
+				func() {
+					defer func() {
+						if v := recover(); v != nil {
+							checkErr = s.panicked(c, v)
+						}
+					}()
+					checkErr = s.check(ctx, c)
+				}()
+				if checkErr != nil {
+					s.end(ctx, c, checkErr)
+					return nil, checkErr
+				}
+				c.checked = true
+				return orig(srv, ctx, dec, interceptor)
+			}
+		}
+		regDesc.Methods = methods
+	}
+	s.g.RegisterService(&regDesc, impl)
 }
 
 // mustServer panics for a nil Server, naming the method.
@@ -316,6 +388,7 @@ func (s *Server) start(life context.Context) error {
 			return fmt.Errorf("grpcbites: listen on %s: %w", s.o.Addr, err)
 		}
 	}
+	ln = newLimitListener(ln, s.o.MaxConns)
 	s.log.Info("bites: gRPC listening", "addr", ln.Addr().String(), "tls", s.o.TLS != nil, "services", len(s.services))
 	go func() {
 		if err := s.g.Serve(ln); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -384,4 +457,59 @@ func isNilPointer(v any) bool {
 		return rv.IsNil()
 	}
 	return false
+}
+
+func defaultMaxConns() int {
+	n := fileLimit() / 10 * 9
+	if n <= 0 {
+		n = 10000
+	}
+	return n
+}
+
+// limitListener bounds the number of simultaneous open connections accepted from a net.Listener.
+type limitListener struct {
+	net.Listener
+	sem  chan struct{}
+	done chan struct{}
+	once sync.Once
+}
+
+func newLimitListener(l net.Listener, n int) net.Listener {
+	return &limitListener{
+		Listener: l,
+		sem:      make(chan struct{}, n),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.done:
+		return nil, net.ErrClosed
+	case l.sem <- struct{}{}:
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitListenerConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+func (l *limitListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return l.Listener.Close()
+}
+
+type limitListenerConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitListenerConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
 }

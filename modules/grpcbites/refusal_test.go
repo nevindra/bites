@@ -3,6 +3,7 @@ package grpcbites_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"os"
@@ -73,6 +74,32 @@ func TestEveryMistakeIsRefusedWithTheMessageWrittenForIt(t *testing.T) {
 			"grpcbites: New: Options.MaxConcurrentStreams is -1: a limit cannot be turned off; leave it 0 for its default (100) or give a positive number\n\tregistered at refusal_test.go:%d"},
 		{"a negative timeout", func(a *bites.App) { here(); grpcbites.New(a, grpcbites.Options{Addr: ":9090", ConnectionTimeout: -1}) },
 			"grpcbites: New: Options.ConnectionTimeout is -1ns: a limit cannot be turned off; leave it 0 for its default (10s) or give a positive duration\n\tregistered at refusal_test.go:%d"},
+		{"a negative MaxSendMsgSize", func(a *bites.App) { here(); grpcbites.New(a, grpcbites.Options{Addr: ":9090", MaxSendMsgSize: -1}) },
+			"grpcbites: New: Options.MaxSendMsgSize is -1: a limit cannot be turned off; leave it 0 for its default (4194304) or give a positive number\n\tregistered at refusal_test.go:%d"},
+		{"a negative MaxConns", func(a *bites.App) { here(); grpcbites.New(a, grpcbites.Options{Addr: ":9090", MaxConns: -1}) },
+			"grpcbites: New: Options.MaxConns is -1: a limit cannot be turned off; leave it 0 for the default (90%% of the file descriptor limit) or give a positive number\n\tregistered at refusal_test.go:%d"},
+		{"a negative MaxConnectionIdle", func(a *bites.App) {
+			here()
+			grpcbites.New(a, grpcbites.Options{Addr: ":9090", MaxConnectionIdle: -1})
+		}, "grpcbites: New: Options.MaxConnectionIdle is -1ns: a limit cannot be turned off; leave it 0 for its default (5m0s) or give a positive duration\n\tregistered at refusal_test.go:%d"},
+		{"TLS without server certificate", func(a *bites.App) {
+			here()
+			grpcbites.New(a, grpcbites.Options{Addr: ":9090", TLS: &tls.Config{}})
+		}, "grpcbites: New: Options.TLS has no certificate: set Certificates, GetCertificate or GetConfigForClient\n\tregistered at refusal_test.go:%d"},
+		{"TLS verifying client certs without ClientCAs", func(a *bites.App) {
+			here()
+			grpcbites.New(a, grpcbites.Options{Addr: ":9090", TLS: &tls.Config{
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil },
+				ClientAuth:     tls.RequireAndVerifyClientCert,
+			}})
+		}, "grpcbites: New: Options.TLS verifies client certificates (ClientAuth RequireAndVerifyClientCert) but has no ClientCAs, so crypto/tls would accept any certificate the system's roots trust, which is any public CA's: set ClientCAs to the CAs that issue your clients' certificates\n\tregistered at refusal_test.go:%d"},
+		{"TLS with MinVersion below TLS 1.2", func(a *bites.App) {
+			here()
+			grpcbites.New(a, grpcbites.Options{Addr: ":9090", TLS: &tls.Config{
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil },
+				MinVersion:     tls.VersionTLS11,
+			}})
+		}, "grpcbites: New: Options.TLS has MinVersion 0x0302, below TLS 1.2: leave MinVersion 0 for TLS 1.2 or set tls.VersionTLS12 or tls.VersionTLS13\n\tregistered at refusal_test.go:%d"},
 		{"a limit past what HTTP/2 states", func(a *bites.App) {
 			here()
 			grpcbites.New(a, grpcbites.Options{Addr: ":9090", MaxHeaderListSize: 1 << 33})

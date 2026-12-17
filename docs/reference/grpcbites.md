@@ -33,13 +33,16 @@ type Options struct {
 	MaxConcurrentStreams int
 	MaxHeaderListSize    int
 	MaxRecvMsgSize       int
+	MaxSendMsgSize       int
+	MaxConns             int
 	ConnectionTimeout    time.Duration
 	KeepaliveMinTime     time.Duration
+	MaxConnectionIdle    time.Duration
 	StatsHandlers        []stats.Handler
 }
 ```
 
-`Addr` is the TCP address to listen on (`":9090"`); `Listener` is a listener to accept on instead (a test's `bufconn`), closed when the server stops; exactly one is set. `TLS`, when not nil, serves TLS with it, and an mTLS client's verified chains reach the policies as `Request.VerifiedChains`; nil serves plain HTTP/2 (h2c), for a network that encrypts for you. The limits, each 0 for its default and refused when negative: `MaxConcurrentStreams`, the calls one connection may have in flight, 100 (grpc-go's default is no limit); `MaxHeaderListSize`, the bytes of a call's metadata, 8 KiB, the default of bites' `Limits.MaxHead`, which a module cannot read from the app (grpc-go's is 16 MiB); `MaxRecvMsgSize`, the bytes of one message received, 4 MiB, over which a call is `ResourceExhausted`; `ConnectionTimeout`, the time a new connection has to finish its handshake, 10 s (grpc-go's is 120 s); `KeepaliveMinTime`, the shortest interval between a client's keepalive pings, 5 minutes, a client that pings more often being sent GOAWAY. `StatsHandlers` are given to grpc-go as `grpc.StatsHandler`, in order: otelgrpc's server handler records the metrics and spans this module does not.
+`Addr` is the TCP address to listen on (`":9090"`); `Listener` is a listener to accept on instead (a test's `bufconn`), closed when the server stops; exactly one is set. `TLS`, when not nil, serves TLS with it, and an mTLS client's verified chains reach the policies as `Request.VerifiedChains`; nil serves plain HTTP/2 (h2c), for a network that encrypts for you. `New` refuses a `TLS` with no server certificate (`Certificates`, `GetCertificate` or `GetConfigForClient`), with `ClientAuth` verifying client certificates without `ClientCAs` or `GetConfigForClient`, or with an explicit `MinVersion` below TLS 1.2. The limits, each 0 for its default and refused when negative: `MaxConcurrentStreams`, the calls one connection may have in flight, 100 (grpc-go's default is no limit); `MaxHeaderListSize`, the bytes of a call's metadata, 8 KiB, the default of bites' `Limits.MaxHead`, which a module cannot read from the app (grpc-go's is 16 MiB); `MaxRecvMsgSize`, the bytes of one message received, 4 MiB, over which a call is `ResourceExhausted`; `MaxSendMsgSize`, the bytes of one message sent, 4 MiB, over which a call is `ResourceExhausted`; `MaxConns`, the most simultaneous connections accepted, 90% of the process file descriptor limit (10000 when unknown); `ConnectionTimeout`, the time a new connection has to finish its handshake, 10 s (grpc-go's is 120 s); `KeepaliveMinTime`, the shortest interval between a client's keepalive pings, 5 minutes, a client that pings more often being sent GOAWAY; `MaxConnectionIdle`, how long an idle connection stays open before GOAWAY, 5 minutes. `StatsHandlers` are given to grpc-go as `grpc.StatsHandler`, in order: otelgrpc's server handler records the metrics and spans this module does not.
 
 ### `grpcbites.DefaultMaxConcurrentStreams`
 
@@ -65,6 +68,14 @@ const DefaultMaxRecvMsgSize = 4 << 20
 
 The bytes of one message a call receives when `Options.MaxRecvMsgSize` is 0: 4 MiB, grpc-go's own.
 
+### `grpcbites.DefaultMaxSendMsgSize`
+
+```go
+const DefaultMaxSendMsgSize = 4 << 20
+```
+
+The bytes of one message a call sends when `Options.MaxSendMsgSize` is 0: 4 MiB, matching `DefaultMaxRecvMsgSize`.
+
 ### `grpcbites.DefaultConnectionTimeout`
 
 ```go
@@ -80,6 +91,14 @@ const DefaultKeepaliveMinTime = 5 * time.Minute
 ```
 
 The shortest interval between a client's keepalive pings when `Options.KeepaliveMinTime` is 0: grpc-go's own enforcement policy, stated.
+
+### `grpcbites.DefaultMaxConnectionIdle`
+
+```go
+const DefaultMaxConnectionIdle = 5 * time.Minute
+```
+
+How long an idle connection stays open before the server sends GOAWAY when `Options.MaxConnectionIdle` is 0: 5 minutes.
 
 ### `grpcbites.Server`
 

@@ -1,15 +1,20 @@
 const DefaultConnectionTimeout
 const DefaultKeepaliveMinTime
 const DefaultMaxConcurrentStreams
+const DefaultMaxConnectionIdle
 const DefaultMaxHeaderListSize
 const DefaultMaxRecvMsgSize
+const DefaultMaxSendMsgSize
 field Options.Addr string
 field Options.ConnectionTimeout time.Duration
 field Options.KeepaliveMinTime time.Duration
 field Options.Listener net.Listener
 field Options.MaxConcurrentStreams int
+field Options.MaxConnectionIdle time.Duration
+field Options.MaxConns int
 field Options.MaxHeaderListSize int
 field Options.MaxRecvMsgSize int
+field Options.MaxSendMsgSize int
 field Options.StatsHandlers []stats.Handler
 field Options.TLS *tls.Config
 func New(app *bites.App, o Options) *Server

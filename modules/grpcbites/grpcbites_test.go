@@ -388,3 +388,93 @@ func TestAContextErrorOfACallThatIsItselfOverIsNotLoggedAtError(t *testing.T) {
 		t.Fatalf("records %v, want one at INFO with the error's text", rs)
 	}
 }
+
+func TestUnauthenticatedUnaryCallRejectsBeforeUnmarshalingAndChecksOnceWhenAllowed(t *testing.T) {
+	var decCalls, providerCalls atomic.Int64
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+	app.Provide(func(_ context.Context, tok bites.BearerCredential) (User, error) {
+		providerCalls.Add(1)
+		return userOf(context.Background(), tok)
+	})
+	lis := bufconn.Listen(1 << 20)
+	srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+	desc := grpc.ServiceDesc{
+		ServiceName: "test.Echo",
+		HandlerType: (*EchoServer)(nil),
+		Methods: []grpc.MethodDesc{{
+			MethodName: "Echo",
+			Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+				decCalls.Add(1)
+				return echoHandler(srv, ctx, dec, interceptor)
+			},
+		}},
+	}
+	srv.Require(adminOnly).RegisterService(&desc, &echo{})
+	bitetest.New(t, app)
+
+	conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	c := echoClient{conn}
+
+	if _, err := c.Echo(context.Background(), "unauth"); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("unauthenticated call: got %v, want Unauthenticated", err)
+	}
+	if decCalls.Load() != 0 {
+		t.Fatalf("dec(in) ran %d times on unauthenticated call, want 0", decCalls.Load())
+	}
+
+	got, err := c.Echo(withToken("ada"), "ok")
+	if err != nil || got != "ok" {
+		t.Fatalf("authenticated call: got %q, %v", got, err)
+	}
+	if decCalls.Load() != 1 || providerCalls.Load() != 1 {
+		t.Fatalf("after one allowed call: decCalls=%d providerCalls=%d, want 1 and 1", decCalls.Load(), providerCalls.Load())
+	}
+}
+
+func TestMaxSendMsgSizeAndMaxConnsAreEnforced(t *testing.T) {
+	t.Run("MaxSendMsgSize refuses oversized response", func(t *testing.T) {
+		s := serve(t, grpcbites.Options{MaxSendMsgSize: 128}, func(srv *grpcbites.Server, e *echo) {
+			srv.Public().RegisterService(&echoDesc, e)
+		})
+		if _, err := (echoClient{s.conn}).Echo(context.Background(), strings.Repeat("z", 256)); status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("oversized response: got %v, want ResourceExhausted", err)
+		}
+	})
+	t.Run("MaxConns limits simultaneous connections and releases on close", func(t *testing.T) {
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+		lis := bufconn.Listen(1 << 20)
+		srv := grpcbites.New(app, grpcbites.Options{Listener: lis, MaxConns: 1})
+		srv.Public().RegisterService(&echoDesc, &echo{})
+		bitetest.New(t, app)
+
+		dial := func() (*grpc.ClientConn, echoClient) {
+			conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return conn, echoClient{conn}
+		}
+		conn1, c1 := dial()
+		if got, err := c1.Echo(context.Background(), "one"); err != nil || got != "one" {
+			t.Fatalf("first connection: %q, %v", got, err)
+		}
+		conn2, c2 := dial()
+		defer conn2.Close()
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel2()
+		if _, err := c2.Echo(ctx2, "two"); status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("second connection while first holds MaxConns=1: got %v, want DeadlineExceeded", err)
+		}
+		// Closing conn1 frees the slot so conn2 succeeds.
+		conn1.Close()
+		ctx3, cancel3 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel3()
+		if got, err := c2.Echo(ctx3, "two"); err != nil || got != "two" {
+			t.Fatalf("second connection after first closed: %q, %v", got, err)
+		}
+	})
+}

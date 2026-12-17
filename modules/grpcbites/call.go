@@ -24,33 +24,42 @@ import (
 
 // call is what one call knows for its log record.
 type call struct {
-	method string
-	begin  time.Time
-	peer   netip.AddrPort
-	reqID  string
-	trace  observe.Trace
-	traced bool
-	policy string      // the policy that refused the call, when one did
-	cause  error       // the error behind an Internal or a context error, for the record
-	md     metadata.MD // the call's metadata, grpc-go's copy, read once
+	method  string
+	begin   time.Time
+	peer    netip.AddrPort
+	reqID   string
+	trace   observe.Trace
+	traced  bool
+	checked bool        // set when MethodDesc.Handler already ran s.check before unmarshaling
+	policy  string      // the policy that refused the call, when one did
+	cause   error       // the error behind an Internal or a context error, for the record
+	md      metadata.MD // the call's metadata, grpc-go's copy, read once
 }
+
+type checkedCallKey struct{}
 
 // unary is the interceptor of every unary call: recover, check the service's policies, call the
 // handler, translate its error, and log one record.
 func (s *Server) unary(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-	// The method is the one the client called (the :path), not the one the generated handler
-	// names, so a service desc registered under another name is checked under its own.
-	method, _ := grpc.Method(ctx)
-	c := s.begin(ctx, method)
-	ctx = s.callContext(ctx, c)
+	c, _ := ctx.Value(checkedCallKey{}).(*call)
+	prechecked := c != nil && c.checked
+	if !prechecked {
+		// The method is the one the client called (the :path), not the one the generated handler
+		// names, so a service desc registered under another name is checked under its own.
+		method, _ := grpc.Method(ctx)
+		c = s.begin(ctx, method)
+		ctx = s.callContext(ctx, c)
+	}
 	defer func() {
 		if v := recover(); v != nil {
 			err = s.panicked(c, v)
 		}
 		s.end(ctx, c, err)
 	}()
-	if err := s.check(ctx, c); err != nil {
-		return nil, err
+	if !prechecked {
+		if err := s.check(ctx, c); err != nil {
+			return nil, err
+		}
 	}
 	resp, err = handler(ctx, req)
 	if err != nil {
@@ -120,17 +129,21 @@ func (s *Server) callContext(ctx context.Context, c *call) context.Context {
 	if c.traced {
 		ctx = observe.ContextWithTrace(ctx, c.trace)
 	}
-	return appContext{Context: ctx, app: s.life}
+	return appContext{Context: ctx, app: s.life, call: c}
 }
 
 // appContext is a call's context that falls back to the Component's life for a value it does not
 // hold: the app's logger and clock, which the core keeps under a key of its own.
 type appContext struct {
 	context.Context
-	app context.Context
+	app  context.Context
+	call *call
 }
 
 func (c appContext) Value(key any) any {
+	if key == (checkedCallKey{}) {
+		return c.call
+	}
 	if v := c.Context.Value(key); v != nil {
 		return v
 	}

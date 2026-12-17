@@ -720,7 +720,11 @@ func (a *App) Guard(p Policy, more ...Policy) Guard {
 			panic(&RegistrationError{msg: fmt.Sprintf("Guard: policy %d is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey or bites.BearerToken\n\tregistered at %s", i+1, where)})
 		}
 	}
-	d := &guardDef{a: a, pols: all, where: where}
+	gWhere := p.where
+	if gWhere == "" {
+		gWhere = where
+	}
+	d := &guardDef{a: a, pols: all, where: gWhere}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.checked.Load() {
