@@ -286,8 +286,8 @@ func (m *Memory) PresignGet(ctx context.Context, key string, o GetURL) (Signed, 
 	}
 	exp := m.now().Add(d)
 	q := url.Values{"method": {"GET"}, "expires": {strconv.FormatInt(exp.Unix(), 10)}}
-	if o.Attachment != "" {
-		q.Set("attachment", attachmentName(o.Attachment))
+	if name := attachmentName(o.Attachment); name != "" {
+		q.Set("attachment", name)
 	}
 	return Signed{Method: "GET", URL: "memory://" + key + "?" + q.Encode(), Expires: exp}, nil
 }
@@ -315,10 +315,13 @@ func (m *Memory) PresignPut(ctx context.Context, key string, o PutURL) (Signed, 
 	}, nil
 }
 
-// attachmentName is what is after the last "/" or "\" of a name.
+// attachmentName is what is after the last "/" or "\" of a name, or "" for "." and "..".
 func attachmentName(n string) string {
 	if i := strings.LastIndexAny(n, `/\`); i >= 0 {
 		n = n[i+1:]
+	}
+	if n == "." || n == ".." {
+		return ""
 	}
 	return n
 }

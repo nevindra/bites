@@ -581,8 +581,8 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 	if d == 0 {
 		return DefaultExpires, nil
 	}
-	if d < 0 || d > MaxExpires {
-		return 0, refused("presign", "", fmt.Errorf("Expires %s is outside 0 to %s: give 0 for %s", d, MaxExpires, DefaultExpires))
+	if d < time.Second || d > MaxExpires {
+		return 0, refused("presign", "", fmt.Errorf("Expires %s is outside %s to %s: give 0 for %s", d, time.Second, MaxExpires, DefaultExpires))
 	}
 	return d, nil
 }
@@ -746,19 +746,25 @@ func (b *body) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// probe looks for a byte past the limit, once. It reports false, with b.err set, when there is one.
+// probe looks for a byte past the limit, once. It reports false, with b.err set, when there is one
+// or when reading past the limit returns a non-EOF error.
 func (b *body) probe() bool {
 	if b.probed {
-		return true
+		return b.err == nil
 	}
 	b.probed = true
 	var one [1]byte
-	if n, _ := io.ReadFull(b.r, one[:]); n == 1 {
+	n, err := io.ReadFull(b.r, one[:])
+	if n == 1 {
 		if b.size < 0 {
 			b.err = fmt.Errorf("%w: the body is longer than %d bytes (MaxSize)", ErrTooLarge, b.limit)
 		} else {
 			b.err = fmt.Errorf("%w: the reader holds more than the %d bytes said", ErrSizeMismatch, b.size)
 		}
+		return false
+	}
+	if err != nil && err != io.EOF {
+		b.err = err
 		return false
 	}
 	return true

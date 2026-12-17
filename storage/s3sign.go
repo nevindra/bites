@@ -146,7 +146,7 @@ func (s signer) presign(method, canonPath string, q url.Values, headers map[stri
 	qq.Set("X-Amz-Algorithm", sigAlgorithm)
 	qq.Set("X-Amz-Credential", s.access+"/"+date+"/"+s.region+"/s3/aws4_request")
 	qq.Set("X-Amz-Date", t.UTC().Format("20060102T150405Z"))
-	qq.Set("X-Amz-Expires", strconv.FormatInt(int64(d/time.Second), 10))
+	qq.Set("X-Amz-Expires", strconv.FormatInt(max(int64(d/time.Second), 1), 10))
 	qq.Set("X-Amz-SignedHeaders", strings.Join(names, ";"))
 	if s.token != "" {
 		qq.Set("X-Amz-Security-Token", s.token)

@@ -3,6 +3,7 @@ package storage_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -505,5 +506,341 @@ func TestS3SigV4LowercasesHostAndStripsDefaultPorts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestS3CompleteMultipartUploadHandlesErrorsKeepalivesAndAborts(t *testing.T) {
+	payload := make([]byte, (8<<20)+1) // > 1 part triggers multipart upload
+	for _, tc := range []struct {
+		name      string
+		respond   func(w http.ResponseWriter)
+		wantErr   bool
+		wantAbort bool
+	}{
+		{
+			name: "200 embedded XML error aborts upload",
+			respond: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+				io.WriteString(w, `<Error><Code>InternalError</Code><Message>boom</Message></Error>`)
+			},
+			wantErr:   true,
+			wantAbort: true,
+		},
+		{
+			name: "truncated XML body fails and aborts upload",
+			respond: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+				io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"abc"`)
+			},
+			wantErr:   true,
+			wantAbort: true,
+		},
+		{
+			name: "mid-stream disconnect fails and aborts upload",
+			respond: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				io.WriteString(w, "   ")
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						conn.Close()
+					}
+				}
+			},
+			wantErr:   true,
+			wantAbort: true,
+		},
+		{
+			name: "large whitespace keepalive before valid result succeeds",
+			respond: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+				w.Write(bytes.Repeat([]byte(" "), 100<<10))
+				io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"done-etag"</ETag></CompleteMultipartUploadResult>`)
+			},
+			wantErr:   false,
+			wantAbort: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var aborted atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch {
+				case r.Method == http.MethodPost && q.Has("uploads"):
+					w.WriteHeader(http.StatusOK)
+					io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>`)
+				case r.Method == http.MethodPut && q.Get("uploadId") == "u1":
+					io.Copy(io.Discard, r.Body)
+					w.Header().Set("ETag", `"p1"`)
+					w.WriteHeader(http.StatusOK)
+				case r.Method == http.MethodPost && q.Get("uploadId") == "u1":
+					io.Copy(io.Discard, r.Body)
+					tc.respond(w)
+				case r.Method == http.MethodDelete && q.Get("uploadId") == "u1":
+					aborted.Store(true)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.Error(w, "unexpected", 400)
+				}
+			}))
+			defer srv.Close()
+			s := storage.NewS3(storage.S3Options{
+				Endpoint:    srv.URL,
+				Region:      "us-east-1",
+				Bucket:      "b",
+				Credentials: storage.StaticCredentials("a", "s", ""),
+			})
+			obj, err := s.Put(context.Background(), "big.bin", bytes.NewReader(payload), storage.PutOptions{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Put err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if aborted.Load() != tc.wantAbort {
+				t.Fatalf("aborted = %v, want %v", aborted.Load(), tc.wantAbort)
+			}
+			if !tc.wantErr && obj.ETag != "done-etag" {
+				t.Fatalf("ETag = %q, want done-etag", obj.ETag)
+			}
+		})
+	}
+}
+
+func TestS3CopyHandlesReadErrorsTruncatedXMLAndKeepalives(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		respond func(w http.ResponseWriter)
+		wantErr bool
+	}{
+		{
+			name: "truncated XML returns error",
+			respond: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+				io.WriteString(w, `<CopyObjectResult><ETag>"abc"`)
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty 200 body returns error",
+			respond: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+			},
+			wantErr: true,
+		},
+		{
+			name: "mid-stream disconnect returns error",
+			respond: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						conn.Close()
+					}
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "200 embedded error returns error",
+			respond: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+				io.WriteString(w, `<Error><Code>InternalError</Code><Message>copy failed</Message></Error>`)
+			},
+			wantErr: true,
+		},
+		{
+			name: "large whitespace keepalive before CopyObjectResult succeeds",
+			respond: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+				w.Write(bytes.Repeat([]byte(" \n"), 50<<10))
+				io.WriteString(w, `<CopyObjectResult><ETag>"ok"</ETag></CopyObjectResult>`)
+			},
+			wantErr: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tc.respond(w)
+			}))
+			defer srv.Close()
+			s := storage.NewS3(storage.S3Options{
+				Endpoint:    srv.URL,
+				Region:      "us-east-1",
+				Bucket:      "b",
+				Credentials: storage.StaticCredentials("a", "s", ""),
+			})
+			err := s.Copy(context.Background(), "from.txt", "to.txt")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Copy err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestS3Maps409ConditionalRequestConflictToErrExists(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusConflict)
+		io.WriteString(w, `<Error><Code>ConditionalRequestConflict</Code><Message>conflict</Message></Error>`)
+	}))
+	defer srv.Close()
+	s := storage.NewS3(storage.S3Options{
+		Endpoint:    srv.URL,
+		Region:      "us-east-1",
+		Bucket:      "b",
+		Credentials: storage.StaticCredentials("a", "s", ""),
+	})
+	_, err := s.Put(context.Background(), "k.txt", strings.NewReader("hi"), storage.PutOptions{Size: 2, IfNoneMatch: true})
+	if !errors.Is(err, storage.ErrExists) {
+		t.Fatalf("Put 409 ConditionalRequestConflict = %v, want ErrExists", err)
+	}
+}
+
+type concurrentGetBodyDoer struct{}
+
+func (concurrentGetBodyDoer) Do(r *http.Request) (*http.Response, error) {
+	if r.GetBody == nil {
+		return nil, errors.New("expected GetBody to be set")
+	}
+	var wg sync.WaitGroup
+	wg.Add(3)
+	// Concurrently read req.Body and two GetBody clones to expose any shared *bytes.Reader race under -race.
+	go func() {
+		defer wg.Done()
+		io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+	}()
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			rc, err := r.GetBody()
+			if err != nil {
+				return
+			}
+			io.Copy(io.Discard, rc)
+			rc.Close()
+		}()
+	}
+	wg.Wait()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Etag": {`"e"`}},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}, nil
+}
+
+func TestS3GetBodyDoesNotRaceAcrossConcurrentRetries(t *testing.T) {
+	s := storage.NewS3(storage.S3Options{
+		Endpoint:    "https://s3.example.com",
+		Region:      "us-east-1",
+		Bucket:      "b",
+		Credentials: storage.StaticCredentials("a", "s", ""),
+		HTTPClient:  concurrentGetBodyDoer{},
+	})
+	// Unknown size <= 8 MiB buffers into a *bytes.Reader and sets req.GetBody.
+	if _, err := s.Put(context.Background(), "k.txt", strings.NewReader("hello world"), storage.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPresignRejectsSubSecondExpires(t *testing.T) {
+	ctx := context.Background()
+	s3Store := storage.NewS3(storage.S3Options{
+		Endpoint:    "https://s3.example.com",
+		Region:      "us-east-1",
+		Bucket:      "b",
+		Credentials: storage.StaticCredentials("a", "s", ""),
+	})
+	memStore := storage.NewMemory(storage.MemoryOptions{})
+	for name, p := range map[string]storage.Presigner{"s3": s3Store, "memory": memStore} {
+		if _, err := p.PresignGet(ctx, "k.txt", storage.GetURL{Expires: 500 * time.Millisecond}); err == nil {
+			t.Errorf("%s: PresignGet accepted 500ms Expires", name)
+		}
+		if _, err := p.PresignPut(ctx, "k.txt", storage.PutURL{Expires: 500 * time.Millisecond, Size: 1}); err == nil {
+			t.Errorf("%s: PresignPut accepted 500ms Expires", name)
+		}
+	}
+}
+
+type failAtEOFReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failAtEOFReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestPutPropagatesReadErrorAtExactSizeOrMaxSizeBoundary(t *testing.T) {
+	boom := errors.New("connection reset")
+	m := storage.NewMemory(storage.MemoryOptions{MaxSize: 5})
+	ctx := context.Background()
+	if _, err := m.Put(ctx, "exact.txt", &failAtEOFReader{data: []byte("12345"), err: boom}, storage.PutOptions{Size: 5}); !errors.Is(err, boom) {
+		t.Fatalf("Put at exact Size boundary = %v, want %v", err, boom)
+	}
+	if _, err := m.Put(ctx, "max.txt", &failAtEOFReader{data: []byte("12345"), err: boom}, storage.PutOptions{}); !errors.Is(err, boom) {
+		t.Fatalf("Put at exact MaxSize boundary = %v, want %v", err, boom)
+	}
+}
+
+type dummyRoundTripper struct{}
+
+func (dummyRoundTripper) RoundTrip(*http.Request) (*http.Response, error) { return nil, nil }
+
+func TestNewS3HandlesCustomDefaultTransportBucketValidationAndAttachmentDotNames(t *testing.T) {
+	orig := http.DefaultTransport
+	http.DefaultTransport = dummyRoundTripper{}
+	defer func() { http.DefaultTransport = orig }()
+
+	// Must not panic when http.DefaultTransport is not *http.Transport.
+	s := storage.NewS3(storage.S3Options{
+		Endpoint:    "https://s3.example.com",
+		Region:      "us-east-1",
+		Bucket:      "my+bucket",
+		Credentials: storage.StaticCredentials("a", "s", ""),
+	})
+
+	// Bucket is uriEncoded in path.
+	g, err := s.PresignGet(context.Background(), "a.txt", storage.GetURL{Attachment: "dir/.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(g.URL, "/my%2Bbucket/a.txt?") {
+		t.Fatalf("PresignGet URL = %q, want uri-encoded bucket /my%%2Bbucket/", g.URL)
+	}
+	if strings.Contains(g.URL, "filename") {
+		t.Fatalf("PresignGet URL = %q, must not emit filename=.. for Attachment \"dir/..\"", g.URL)
+	}
+
+	// Control chars in Bucket are refused.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("NewS3 accepted control character in Bucket")
+			}
+		}()
+		storage.NewS3(storage.S3Options{
+			Endpoint:    "https://s3.example.com",
+			Region:      "us-east-1",
+			Bucket:      "bad\nbucket",
+			Credentials: storage.StaticCredentials("a", "s", ""),
+		})
+	}()
+
+	// Memory.PresignGet rejects "." and ".." attachment names.
+	m := storage.NewMemory(storage.MemoryOptions{})
+	for _, att := range []string{".", "..", "a/.", "a/..", `a\..`} {
+		sg, err := m.PresignGet(context.Background(), "a.txt", storage.GetURL{Attachment: att})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(sg.URL, "attachment=") {
+			t.Errorf("Memory.PresignGet(Attachment=%q) emitted attachment param: %s", att, sg.URL)
+		}
 	}
 }

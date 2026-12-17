@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -24,9 +25,10 @@ import (
 )
 
 const (
-	s3MaxObject int64 = 5 << 30 // the most one PUT, and one copy, takes
-	s3PartSize        = 8 << 20 // a part of an upload whose size is not known (the least S3 takes is 5 MiB)
-	s3ErrorBody       = 64 << 10
+	s3MaxObject      int64 = 5 << 30 // the most one PUT, and one copy, takes
+	s3PartSize             = 8 << 20 // a part of an upload whose size is not known (the least S3 takes is 5 MiB)
+	s3ErrorBody            = 64 << 10
+	s3KeepaliveBytes       = 1 << 20 // leading whitespace keepalives S3 sends during CompleteMultipartUpload / CopyObject
 )
 
 // Credentials are the keys a request to the store is signed with. The zero value has no keys.
@@ -133,8 +135,8 @@ func NewS3(o S3Options) *S3 {
 	switch {
 	case o.Region == "":
 		refuse(`Region is empty: give the region the bucket is in ("eu-west-1"), "auto" for R2, or "us-east-1" for MinIO`)
-	case o.Bucket == "" || strings.ContainsAny(o.Bucket, "/?#% \\"):
-		refuse("Bucket %q is not a bucket name: give the name alone, without a slash", o.Bucket)
+	case badBucket(o.Bucket):
+		refuse("Bucket %q is not a bucket name: give the name alone, without a slash or control character", o.Bucket)
 	case o.Credentials == nil:
 		refuse("Credentials is nil: give storage.StaticCredentials(accessKey, secretKey, \"\") with the keys from the application's configuration, or a CredentialsFunc")
 	case o.MaxSize < 0 || o.MaxSize > s3MaxObject:
@@ -154,7 +156,12 @@ func NewS3(o S3Options) *S3 {
 	u.Host = canonicalHost(u.Scheme, u.Host)
 	hc := o.HTTPClient
 	if hc == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		var tr *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
 		tr.MaxIdleConnsPerHost = 32
 		tr.ResponseHeaderTimeout = 60 * time.Second
 		hc = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -219,11 +226,24 @@ func (s *S3) now() time.Time {
 	return time.Now()
 }
 
-func (s *S3) path(key string) string {
-	if key == "" {
-		return "/" + s.bucket
+func badBucket(b string) bool {
+	if b == "" || strings.ContainsAny(b, "/?#% \\") {
+		return true
 	}
-	return "/" + s.bucket + "/" + uriEncode(key, true)
+	for _, r := range b {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *S3) path(key string) string {
+	b := uriEncode(s.bucket, false)
+	if key == "" {
+		return "/" + b
+	}
+	return "/" + b + "/" + uriEncode(key, true)
 }
 
 // call is one request to the store.
@@ -267,10 +287,13 @@ func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
 		req.Body = io.NopCloser(c.body)
 		if br, ok := c.body.(*bytes.Reader); ok {
 			// A part held in memory can be sent again, so the retries of an httpclient.Client apply
-			// to it; a body streamed from the caller cannot, and is sent once.
+			// to it; a body streamed from the caller cannot, and is sent once. Snapshot the reader
+			// value before sending so concurrent retries never race on a shared *bytes.Reader.
+			orig := *br
 			req.GetBody = func() (io.ReadCloser, error) {
-				br.Seek(0, io.SeekStart)
-				return io.NopCloser(br), nil
+				cp := orig
+				cp.Seek(0, io.SeekStart)
+				return io.NopCloser(&cp), nil
 			}
 		}
 		req.ContentLength = c.length
@@ -329,7 +352,7 @@ func (s *S3) failure(c call, status int, f s3Failure) error {
 	switch {
 	case status == 404 && (f.Code == "" || f.Code == "NoSuchKey" || f.Code == "NotFound"):
 		e.Err = ErrNotFound
-	case status == 412 && c.op == "put":
+	case (status == 412 || (status == 409 && f.Code == "ConditionalRequestConflict")) && c.op == "put":
 		e.Err = ErrExists
 	case status == 412:
 		e.Err = ErrChanged
@@ -541,17 +564,61 @@ func (s *S3) putUnknown(ctx context.Context, key string, b *body, po PutOptions)
 		return Object{}, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, s3ErrorBody))
+	raw, err := readS3XML(resp.Body, s3ErrorBody)
+	if err != nil {
+		abort()
+		return Object{}, newErr("put", key, fmt.Errorf("reading CompleteMultipartUpload answer: %w", err))
+	}
 	// A 200 can carry an error: the store answers before it has finished.
 	var f s3Failure
 	if xml.Unmarshal(raw, &f) == nil && f.Code != "" {
+		abort()
 		return Object{}, s.failure(call{op: "put", key: key}, 200, f)
 	}
 	var done struct {
-		ETag string `xml:"ETag"`
+		XMLName xml.Name `xml:"CompleteMultipartUploadResult"`
+		ETag    string   `xml:"ETag"`
 	}
-	xml.Unmarshal(raw, &done)
+	if err := xml.Unmarshal(raw, &done); err != nil {
+		abort()
+		return Object{}, newErr("put", key, fmt.Errorf("decoding CompleteMultipartUpload answer: %w", err))
+	}
 	return stored(Object{Key: key, Size: total, ModTime: s.now(), ETag: strings.Trim(done.ETag, `"`)}, po), nil
+}
+
+// readS3XML skips leading ASCII whitespace keepalives that S3 sends while assembling a multipart
+// upload or copying an object, then reads up to maxXML bytes of XML.
+func readS3XML(r io.Reader, maxXML int64) ([]byte, error) {
+	br := bufio.NewReaderSize(r, 4096)
+	var skipped int64
+	for {
+		b, err := br.ReadByte()
+		if err == io.EOF {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			skipped++
+			if skipped > s3KeepaliveBytes {
+				return nil, fmt.Errorf("more than %d bytes of leading whitespace", s3KeepaliveBytes)
+			}
+			continue
+		}
+		if err := br.UnreadByte(); err != nil {
+			return nil, err
+		}
+		break
+	}
+	raw, err := io.ReadAll(io.LimitReader(br, maxXML+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxXML {
+		return nil, fmt.Errorf("XML response exceeded %d bytes", maxXML)
+	}
+	return raw, nil
 }
 
 func xmlEscape(s string) string {
@@ -729,10 +796,19 @@ func (s *S3) Copy(ctx context.Context, from, to string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, s3ErrorBody))
+	raw, err := readS3XML(resp.Body, s3ErrorBody)
+	if err != nil {
+		return newErr("copy", from, fmt.Errorf("reading CopyObject answer: %w", err))
+	}
 	var f s3Failure
 	if xml.Unmarshal(raw, &f) == nil && f.Code != "" { // an error inside a 200
 		return s.failure(call{op: "copy", key: from}, 200, f)
+	}
+	var done struct {
+		XMLName xml.Name `xml:"CopyObjectResult"`
+	}
+	if err := xml.Unmarshal(raw, &done); err != nil {
+		return newErr("copy", from, fmt.Errorf("decoding CopyObject answer: %w", err))
 	}
 	return nil
 }
