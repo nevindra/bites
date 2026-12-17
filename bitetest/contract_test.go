@@ -281,3 +281,60 @@ func TestErrorStatus400ContractAcceptsValidation400AndValidTyped400AndRejectsBro
 		t.Fatalf("broken typed 400 should fail contract check, got %q", tb.msgs)
 	}
 }
+
+type multiTypeVal struct{ raw string }
+
+func (m multiTypeVal) MarshalJSON() ([]byte, error) { return []byte(m.raw), nil }
+func (multiTypeVal) JSONSchema() bites.JSONSchema {
+	return bites.JSONSchema{Types: []string{"number", "string"}}
+}
+
+type oneOfVal struct{ raw string }
+
+func (o oneOfVal) MarshalJSON() ([]byte, error) { return []byte(o.raw), nil }
+func (oneOfVal) JSONSchema() bites.JSONSchema {
+	return bites.JSONSchema{OneOf: []bites.JSONSchema{
+		{Type: "string", Format: "date-time"},
+		{Type: "integer"},
+	}}
+}
+
+func TestContractCheckValidatesCustomJSONSchemaTypesAndOneOf(t *testing.T) {
+	type out struct {
+		Amount multiTypeVal
+		When   oneOfVal
+	}
+	type in struct {
+		Kind string `query:"kind"`
+	}
+	app := bites.New()
+	app.Public().Get("/multi", func(_ context.Context, q in) (out, error) {
+		switch q.Kind {
+		case "num":
+			return out{Amount: multiTypeVal{"42.5"}, When: oneOfVal{"1700000000"}}, nil
+		case "str":
+			return out{Amount: multiTypeVal{`"42.5"`}, When: oneOfVal{`"2026-12-17T00:00:00Z"`}}, nil
+		case "bad-type":
+			return out{Amount: multiTypeVal{"true"}, When: oneOfVal{"1700000000"}}, nil
+		default:
+			return out{Amount: multiTypeVal{"1"}, When: oneOfVal{`"not-a-timestamp"`}}, nil
+		}
+	})
+
+	tb := &errorTB{TB: t}
+	c := bitetest.New(t, app).For(tb)
+	c.Get("/multi?kind=num")
+	c.Get("/multi?kind=str")
+	if len(tb.msgs) != 0 {
+		t.Fatalf("valid Types/OneOf answers failed contract check: %q", tb.msgs)
+	}
+	c.Get("/multi?kind=bad-type")
+	if len(tb.msgs) != 1 || !strings.Contains(tb.msgs[0], "body.amount") {
+		t.Fatalf("boolean for Types:[number,string] should fail on body.amount, got %q", tb.msgs)
+	}
+	tb.msgs = nil
+	c.Get("/multi?kind=bad-oneof")
+	if len(tb.msgs) != 1 || !strings.Contains(tb.msgs[0], "body.when") {
+		t.Fatalf("invalid string for OneOf should fail on body.when, got %q", tb.msgs)
+	}
+}

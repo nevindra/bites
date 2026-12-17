@@ -814,8 +814,16 @@ func nullable(s Schema) Schema {
 	if len(s) == 0 {
 		return s
 	}
-	if ts, ok := s["type"].([]any); ok && slices.Contains(ts, any("null")) {
-		return s // a declared type that already admits null (ADR 0076)
+	if ts, ok := s["type"].([]any); ok {
+		if slices.Contains(ts, any("null")) {
+			return s // a declared type that already admits null (ADR 0076)
+		}
+		out := maps.Clone(s)
+		out["type"] = append(slices.Clone(ts), "null")
+		if enum, ok := s["enum"].([]any); ok {
+			out["enum"] = append(append([]any{}, enum...), nil)
+		}
+		return out
 	}
 	if alts, ok := s["anyOf"].([]any); ok && len(alts) == 2 {
 		if n, ok := alts[1].(Schema); ok && len(n) == 1 && n["type"] == "null" {
@@ -845,7 +853,23 @@ func declaredSchema(d wire.JSONSchema, response, nested bool) Schema {
 	if d.Type == "any" {
 		return Schema{}
 	}
-	s := Schema{"type": d.Type}
+	var s Schema
+	switch {
+	case len(d.OneOf) > 0:
+		alts := make([]any, len(d.OneOf))
+		for i, sub := range d.OneOf {
+			alts[i] = declaredSchema(sub, response, true)
+		}
+		s = Schema{"oneOf": alts}
+	case len(d.Types) > 0:
+		ts := make([]any, len(d.Types))
+		for i, t := range d.Types {
+			ts[i] = t
+		}
+		s = Schema{"type": ts}
+	default:
+		s = Schema{"type": d.Type}
+	}
 	if d.Format != "" {
 		s["format"] = d.Format
 	}

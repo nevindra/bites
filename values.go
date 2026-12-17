@@ -549,13 +549,24 @@ func checkKeys(keys []Key) string {
 // refused by Check.
 type JSONSchema struct {
 	// Type is the JSON type: "string", "number", "integer", "boolean", "object" or "array", or
-	// "any" for a value that is free-form JSON, described as {}.
+	// "any" for a value that is free-form JSON, described as {}. Leave empty when using Types or OneOf.
 	Type string
+	// Types lists several JSON Schema types the value may have ("string", "number", "integer",
+	// "boolean", "object", "array" or "null"), written as an OpenAPI 3.1 type array such as
+	// ["number", "string"]. Needs at least two distinct valid types; setting both Type and Types
+	// is refused. The zero value (nil) uses Type or OneOf.
+	Types []string
+	// OneOf lists alternative schemas the value may match, written as JSON Schema "oneOf". Needs
+	// at least two schemas, each checked by the same rules as a top-level JSONSchema, and cannot
+	// be combined with Type, Types, Format, Properties, Open or Items. The zero value (nil)
+	// states no alternatives.
+	OneOf []JSONSchema
 	// Format is the OpenAPI format of a "string", "number" or "integer" type. Empty states none.
 	Format string
 	// Nullable says the type's own methods can write null (or read it), so the document allows
-	// null beside Type: in a response, and on a member or an element nested in a request's value
-	// (never on the value itself, where a null is refused before the type's method is asked).
+	// null beside Type or Types: in a response, and on a member or an element nested in a
+	// request's value (never on the value itself, where a null is refused before the type's method
+	// is asked). Refused when Types already includes "null".
 	Nullable bool
 	// Properties are the members an "object" has, each with its own schema, in the order the
 	// document lists them. Empty for an object whose members are not stated, described as a bare

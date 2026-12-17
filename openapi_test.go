@@ -2482,3 +2482,63 @@ func TestErrorStatus400OnARouteWithInputAllowsBothValidation400AndTyped400(t *te
 		t.Fatalf("typed 400 must not warn about undeclared members:\n%s", lb.String())
 	}
 }
+
+type flexNumber struct{ raw []byte }
+
+func (f flexNumber) MarshalJSON() ([]byte, error)   { return f.raw, nil }
+func (f *flexNumber) UnmarshalJSON(b []byte) error  { f.raw = append(f.raw[:0], b...); return nil }
+func (flexNumber) JSONSchema() bites.JSONSchema     { return bites.JSONSchema{Types: []string{"number", "string"}} }
+
+type flexTime struct{ raw []byte }
+
+func (f flexTime) MarshalJSON() ([]byte, error)  { return f.raw, nil }
+func (f *flexTime) UnmarshalJSON(b []byte) error { f.raw = append(f.raw[:0], b...); return nil }
+
+func TestCustomJSONSchemaTypesAndOneOfEmitOpenAPI31Schemas(t *testing.T) {
+	type payload struct {
+		Amount   flexNumber
+		OptAmt   bites.Null[flexNumber]
+		When     flexTime
+		Nullable flexTime
+	}
+	app := bites.New(bites.Options{
+		Clock: bitetest.NewClock(),
+		Types: []bites.TypeInfo{
+			bites.JSONSchemaOf[flexTime](bites.JSONSchema{
+				OneOf: []bites.JSONSchema{
+					{Type: "string", Format: "date-time"},
+					{Type: "integer"},
+				},
+			}),
+		},
+	})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+	app.Public().Post("/flex", func(context.Context, struct{ Body payload }) (payload, error) {
+		return payload{}, nil
+	})
+	raw, err := app.OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := map[string]any{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	reqProps := dig(doc, "components", "schemas", "payload.Request", "properties")
+	if got := jsonOf(dig(reqProps, "amount")); got != `{"type":["number","string"]}` {
+		t.Fatalf("amount request schema = %s", got)
+	}
+	if got := jsonOf(dig(reqProps, "opt_amt")); got != `{"type":["number","string","null"]}` {
+		t.Fatalf("opt_amt request schema = %s", got)
+	}
+	if got := jsonOf(dig(reqProps, "when")); got != `{"oneOf":[{"format":"date-time","type":"string"},{"type":"integer"}]}` {
+		t.Fatalf("when request schema = %s", got)
+	}
+	// Cycle through OneOf is caught by JSONSchema.Check.
+	cyc := bites.JSONSchema{OneOf: make([]bites.JSONSchema, 2)}
+	cyc.OneOf[0] = bites.JSONSchema{Type: "string"}
+	cyc.OneOf[1] = cyc
+	if err := cyc.Check(); err == nil || !strings.Contains(err.Error(), "holds itself") {
+		t.Fatalf("cycle in OneOf should be refused, got %v", err)
+	}
+}

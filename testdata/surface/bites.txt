@@ -107,9 +107,11 @@ field JSONProperty.Schema JSONSchema
 field JSONSchema.Format string
 field JSONSchema.Items *JSONSchema
 field JSONSchema.Nullable bool
+field JSONSchema.OneOf []JSONSchema
 field JSONSchema.Open bool
 field JSONSchema.Properties []JSONProperty
 field JSONSchema.Type string
+field JSONSchema.Types []string
 field Limits.BodyTimeout time.Duration
 field Limits.HandlerTimeout time.Duration
 field Limits.HandshakeTimeout time.Duration

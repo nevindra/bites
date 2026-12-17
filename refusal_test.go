@@ -438,6 +438,51 @@ func TestEveryMistakeInTheAppsSettingsOrItsServingIsRefusedAtRegistrationWithThe
 			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "any", Nullable: true})}})
 		},
 			"JSONSchemaOf[stamp]: a free-form value already admits null: drop Nullable", false},
+		{"JSONSchemaOf with both Type and Types", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", Types: []string{"number", "string"}})}})
+		},
+			"JSONSchemaOf[stamp]: both Type and Types are set: give Type for one type or Types for several", false},
+		{"JSONSchemaOf with empty Types", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Types: []string{}})}})
+		},
+			"JSONSchemaOf[stamp]: Types needs at least two types: for one type, set Type instead", false},
+		{"JSONSchemaOf with single-element Types", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Types: []string{"string"}})}})
+		},
+			"JSONSchemaOf[stamp]: Types needs at least two types: for one type, set Type instead", false},
+		{"JSONSchemaOf with unknown type in Types", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Types: []string{"string", "decimal"}})}})
+		},
+			`JSONSchemaOf[stamp]: Types contains "decimal", which is not a JSON Schema type: give one of string, number, integer, boolean, object, array, null`, false},
+		{"JSONSchemaOf with duplicate in Types", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Types: []string{"string", "string"}})}})
+		},
+			`JSONSchemaOf[stamp]: Types lists "string" twice: list each JSON Schema type once`, false},
+		{"JSONSchemaOf with null in Types and Nullable", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Types: []string{"string", "null"}, Nullable: true})}})
+		},
+			`JSONSchemaOf[stamp]: Types already includes "null": drop Nullable`, false},
+		{"JSONSchemaOf with OneOf and Type", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", OneOf: []bites.JSONSchema{{Type: "string"}, {Type: "integer"}}})}})
+		},
+			"JSONSchemaOf[stamp]: OneOf cannot be combined with Type or Types: state the type on each element of OneOf", false},
+		{"JSONSchemaOf with fewer than two OneOf entries", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{OneOf: []bites.JSONSchema{{Type: "string"}}})}})
+		},
+			"JSONSchemaOf[stamp]: OneOf needs at least two schemas: for one schema, write it directly", false},
+		{"JSONSchemaOf with invalid nested OneOf element", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{OneOf: []bites.JSONSchema{{Type: "string"}, {Type: "object", Format: "uuid"}}})}})
+		},
+			`JSONSchemaOf[stamp]: a format belongs to a string, number or integer, and the type is "object" (property "oneOf[1]")`, false},
 		{"JSONSchemaOf for a pointer type", func(*bites.App) {
 			here()
 			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[*stamp](bites.JSONSchema{Type: "string"})}})

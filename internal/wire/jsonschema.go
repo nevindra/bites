@@ -15,12 +15,19 @@ import (
 // type, so the app says what it is once, and the API document states it wherever the type appears.
 type JSONSchema struct {
 	// Type is the JSON type: "string", "number", "integer", "boolean", "object" or "array", or
-	// "any" for a value that is free-form JSON, described as {}.
+	// "any" for a value that is free-form JSON, described as {}. Leave empty when using Types or OneOf.
 	Type string
+	// Types lists several JSON Schema types the value may have ("string", "number", "integer",
+	// "boolean", "object", "array" or "null"), written as an OpenAPI 3.1 type array such as
+	// ["number", "string"]. The zero value (nil) uses Type or OneOf.
+	Types []string
+	// OneOf lists alternative schemas the value may match, written as JSON Schema "oneOf". The
+	// zero value (nil) states no alternatives.
+	OneOf []JSONSchema
 	// Format is the OpenAPI format of a "string", "number" or "integer" type.
 	Format string
 	// Nullable says the type's own methods can write null (or read it), so the document
-	// allows null beside Type (never on a request's value itself).
+	// allows null beside Type or Types (never on a request's value itself).
 	Nullable bool
 	// Properties are the members an "object" has, each with its own schema, in the order the
 	// document lists them. Empty for an object whose members are not stated, described as a bare
@@ -51,32 +58,109 @@ type JSONSchemas map[reflect.Type]JSONSchema
 // JSONTypes lists the Type values a JSONSchema may have.
 var JSONTypes = []string{"string", "number", "integer", "boolean", "object", "array", "any"}
 
-// Check says what is wrong with s, or nil: its own rules, then those of each property and of its
-// items. A message names the property by its path from s, such as properties "meta.tags".
+// JSONMultiTypes lists the JSON Schema type names a JSONSchema.Types slice may hold.
+var JSONMultiTypes = []string{"string", "number", "integer", "boolean", "object", "array", "null"}
+
+// Check says what is wrong with s, or nil: its own rules, then those of each property, of its
+// items, and of each OneOf alternative. A message names the property by its path from s, such as
+// properties "meta.tags".
 func (s JSONSchema) Check() error { return s.check("", map[any]bool{}) }
 
-// check is Check of the schema at path. above holds the Items pointers and Properties arrays of the
-// schemas s is inside, so one that points back at them is refused instead of walked for ever.
+// check is Check of the schema at path. above holds the Items pointers and Properties/OneOf arrays
+// of the schemas s is inside, so one that points back at them is refused instead of walked for ever.
 func (s JSONSchema) check(path string, above map[any]bool) error {
 	at := ""
 	if path != "" {
 		at = " (property " + strconv.Quote(path) + ")"
 	}
+	cycle := errors.New("the schema holds itself through Items, Properties or OneOf, so it never ends: a JSONSchema is a tree, so write each level out, and leave the last one without Items, Properties or OneOf" + at)
+	hasTypes := s.Types != nil
+	hasOneOf := s.OneOf != nil
 	switch {
-	case !slices.Contains(JSONTypes, s.Type):
-		return errors.New("the type is " + strconv.Quote(s.Type) + ", which is not a JSON type: give one of " + strings.Join(JSONTypes, ", ") + at)
-	case s.Format != "" && s.Type != "string" && s.Type != "number" && s.Type != "integer":
-		return errors.New("a format belongs to a string, number or integer, and the type is " + strconv.Quote(s.Type) + at)
-	case s.Type == "any" && s.Nullable:
-		return errors.New("a free-form value already admits null: drop Nullable" + at)
-	case (len(s.Properties) > 0 || s.Open) && s.Type != "object":
-		return errors.New("Properties and Open belong to an object, and the type is " + strconv.Quote(s.Type) + at)
-	case s.Open && len(s.Properties) == 0:
-		return errors.New("Open is set but there are no Properties: Open says an object with Properties has members beyond them; for an object whose members are not stated, give Type \"object\" alone" + at)
-	case s.Items != nil && s.Type != "array":
-		return errors.New("Items belongs to an array, and the type is " + strconv.Quote(s.Type) + at)
+	case s.Type != "" && hasTypes:
+		return errors.New("both Type and Types are set: give Type for one type or Types for several" + at)
+	case hasOneOf && (s.Type != "" || hasTypes):
+		return errors.New("OneOf cannot be combined with Type or Types: state the type on each element of OneOf" + at)
+	case hasOneOf:
+		switch {
+		case len(s.OneOf) < 2:
+			return errors.New("OneOf needs at least two schemas: for one schema, write it directly" + at)
+		case s.Format != "":
+			return errors.New("Format belongs on an element of OneOf, not beside OneOf" + at)
+		case len(s.Properties) > 0 || s.Open:
+			return errors.New("Properties and Open belong on an object element of OneOf, not beside OneOf" + at)
+		case s.Items != nil:
+			return errors.New("Items belongs on an array element of OneOf, not beside OneOf" + at)
+		}
+		key := unsafe.SliceData(s.OneOf)
+		if above[key] {
+			return cycle
+		}
+		above[key] = true
+		defer delete(above, key)
+		for i, sub := range s.OneOf {
+			elem := "oneOf[" + strconv.Itoa(i) + "]"
+			if path != "" {
+				elem = path + "." + elem
+			}
+			if err := sub.check(elem, above); err != nil {
+				return err
+			}
+		}
+		return nil
+	case hasTypes:
+		if len(s.Types) < 2 {
+			return errors.New("Types needs at least two types: for one type, set Type instead" + at)
+		}
+		seen := make(map[string]bool, len(s.Types))
+		var hasScalar, hasObject, hasArray, hasNull bool
+		for _, t := range s.Types {
+			if !slices.Contains(JSONMultiTypes, t) {
+				return fmt.Errorf("Types contains %q, which is not a JSON Schema type: give one of %s%s", t, strings.Join(JSONMultiTypes, ", "), at)
+			}
+			if seen[t] {
+				return fmt.Errorf("Types lists %q twice: list each JSON Schema type once%s", t, at)
+			}
+			seen[t] = true
+			switch t {
+			case "string", "number", "integer":
+				hasScalar = true
+			case "object":
+				hasObject = true
+			case "array":
+				hasArray = true
+			case "null":
+				hasNull = true
+			}
+		}
+		switch {
+		case s.Nullable && hasNull:
+			return errors.New(`Types already includes "null": drop Nullable` + at)
+		case s.Format != "" && !hasScalar:
+			return errors.New("a format belongs to a string, number or integer, and Types has none of them" + at)
+		case (len(s.Properties) > 0 || s.Open) && !hasObject:
+			return errors.New(`Properties and Open belong to an object, and Types does not include "object"` + at)
+		case s.Open && len(s.Properties) == 0:
+			return errors.New("Open is set but there are no Properties: Open says an object with Properties has members beyond them; for an object whose members are not stated, give Type \"object\" alone" + at)
+		case s.Items != nil && !hasArray:
+			return errors.New(`Items belongs to an array, and Types does not include "array"` + at)
+		}
+	default:
+		switch {
+		case !slices.Contains(JSONTypes, s.Type):
+			return errors.New("the type is " + strconv.Quote(s.Type) + ", which is not a JSON type: give one of " + strings.Join(JSONTypes, ", ") + at)
+		case s.Format != "" && s.Type != "string" && s.Type != "number" && s.Type != "integer":
+			return errors.New("a format belongs to a string, number or integer, and the type is " + strconv.Quote(s.Type) + at)
+		case s.Type == "any" && s.Nullable:
+			return errors.New("a free-form value already admits null: drop Nullable" + at)
+		case (len(s.Properties) > 0 || s.Open) && s.Type != "object":
+			return errors.New("Properties and Open belong to an object, and the type is " + strconv.Quote(s.Type) + at)
+		case s.Open && len(s.Properties) == 0:
+			return errors.New("Open is set but there are no Properties: Open says an object with Properties has members beyond them; for an object whose members are not stated, give Type \"object\" alone" + at)
+		case s.Items != nil && s.Type != "array":
+			return errors.New("Items belongs to an array, and the type is " + strconv.Quote(s.Type) + at)
+		}
 	}
-	cycle := errors.New("the schema holds itself through Items or Properties, so it never ends: a JSONSchema is a tree, so write each level out, and leave the last one without Items or Properties" + at)
 	if len(s.Properties) > 0 {
 		key := unsafe.SliceData(s.Properties)
 		if above[key] {
@@ -172,10 +256,11 @@ func isSchemaType(t reflect.Type) bool {
 // refuse.
 func SchemaFrom(v reflect.Value) JSONSchema { return schemaFrom(v, map[schemaPart]reflect.Value{}) }
 
-// schemaPart is an Items pointer (n is -1) or a Properties array of the schema being copied.
+// schemaPart is an Items pointer (kind 0), a Properties slice (kind 1) or a OneOf slice (kind 2).
 type schemaPart struct {
-	p uintptr
-	n int
+	kind uint8
+	p    uintptr
+	n    int
 }
 
 // schemaFrom is SchemaFrom; copied holds the copy of each part already met.
@@ -189,8 +274,30 @@ func schemaFrom(v reflect.Value, copied map[schemaPart]reflect.Value) JSONSchema
 		Nullable: v.FieldByName("Nullable").Bool(),
 		Open:     v.FieldByName("Open").Bool(),
 	}
+	if ts := v.FieldByName("Types"); ts.IsValid() && !ts.IsNil() {
+		s.Types = make([]string, ts.Len())
+		for i := range ts.Len() {
+			s.Types[i] = ts.Index(i).String()
+		}
+	}
+	if oneOf := v.FieldByName("OneOf"); oneOf.IsValid() && !oneOf.IsNil() {
+		if oneOf.Len() == 0 {
+			s.OneOf = []JSONSchema{}
+		} else {
+			key := schemaPart{2, oneOf.Pointer(), oneOf.Len()}
+			if done, ok := copied[key]; ok {
+				s.OneOf = done.Interface().([]JSONSchema)
+			} else {
+				s.OneOf = make([]JSONSchema, oneOf.Len())
+				copied[key] = reflect.ValueOf(s.OneOf)
+				for i := range oneOf.Len() {
+					s.OneOf[i] = schemaFrom(oneOf.Index(i), copied)
+				}
+			}
+		}
+	}
 	if props := v.FieldByName("Properties"); props.Len() > 0 {
-		key := schemaPart{props.Pointer(), props.Len()}
+		key := schemaPart{1, props.Pointer(), props.Len()}
 		if done, ok := copied[key]; ok {
 			s.Properties = done.Interface().([]JSONProperty)
 		} else {
@@ -203,7 +310,7 @@ func schemaFrom(v reflect.Value, copied map[schemaPart]reflect.Value) JSONSchema
 		}
 	}
 	if items := v.FieldByName("Items"); !items.IsNil() {
-		key := schemaPart{items.Pointer(), -1}
+		key := schemaPart{0, items.Pointer(), -1}
 		if done, ok := copied[key]; ok {
 			s.Items = done.Interface().(*JSONSchema)
 		} else {
