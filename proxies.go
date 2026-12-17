@@ -132,7 +132,13 @@ func (p *proxyPolicy) peer(ex *engine.Exchange) (netip.Addr, bool) {
 func (run *chainRun) peerOf(p *proxyPolicy) (netip.Addr, bool) {
 	if g := run.guard; g != nil {
 		a := g.peer.Addr().Unmap()
-		return a, p != nil && a.IsValid() && p.trusts(a)
+		if p == nil {
+			return a, false
+		}
+		if a.IsValid() {
+			return a, p.trusts(a)
+		}
+		return a, p.unix
 	}
 	return p.peer(run.ex)
 }

@@ -812,16 +812,23 @@ type guardOutcome struct {
 
 // guardAllow is the tail of a Guard's steps: every policy allowed.
 type guardAllow struct {
-	dst  unsafe.Pointer
-	slot int
-	copy func(dst, src unsafe.Pointer)
+	dst      unsafe.Pointer
+	slot     int
+	opt      bool
+	typeName string
+	copy     func(dst, src unsafe.Pointer)
 }
 
 func (g guardAllow) afterProviders(f *provFrame) {
-	f.guard.allowed = true
-	if g.dst != nil && f.slots[g.slot] != nil {
-		g.copy(g.dst, f.slots[g.slot])
+	if g.dst != nil {
+		if f.slots[g.slot] != nil {
+			g.copy(g.dst, f.slots[g.slot])
+		} else if !g.opt {
+			f.guard.err = InternalServerError("Guard.Resolve[%s]: the Guard allowed without resolving %s: ask for Opt[%s] when an AnyOf alternative or optional dependency may allow without running its Provider", g.typeName, g.typeName, g.typeName)
+			return
+		}
 	}
+	f.guard.allowed = true
 }
 
 func (g Guard) mustCompiled(verb string) (*guardDef, *guardCompiled) {
@@ -876,7 +883,7 @@ func (g Guard) Resolve[T any](ctx context.Context, r GuardRequest) (T, error) {
 		cp = gs.copyOpt
 	}
 	var val T
-	if err := g.run(d, comp, ctx, r, guardAllow{dst: unsafe.Pointer(&val), slot: gs.slot, copy: cp}); err != nil {
+	if err := g.run(d, comp, ctx, r, guardAllow{dst: unsafe.Pointer(&val), slot: gs.slot, opt: isOpt, typeName: typeLabel(t), copy: cp}); err != nil {
 		return zero, err
 	}
 	return val, nil
@@ -898,16 +905,16 @@ func (g Guard) run(d *guardDef, comp *guardCompiled, ctx context.Context, r Guar
 	// The run is the pooled one an HTTP request's middleware use, never seen by the policies: the
 	// Request they get is a value whose generation ends with the call (ADR 0008).
 	run := a.runs.Get().(*chainRun)
+	run.mu.Lock()
 	run.guard = &guardConn{peer: r.Peer, tls: r.TLS, chains: r.VerifiedChains}
-	req := Request{run: run, gen: run.gen.Load(), method: method, path: r.Path, guardHeaders: headers}
+	gen := run.gen.Load()
+	run.mu.Unlock()
+	req := Request{run: run, gen: gen, method: method, path: r.Path, guardHeaders: headers}
 	var out guardOutcome
 	func() {
 		// Released even when a policy panics: a Request kept past the call is answered as one
 		// whose request has ended.
-		defer func() {
-			run.guard = nil
-			run.release()
-		}()
+		defer run.release()
 		f := provFrame{a: a, ctx: ctx, req: &req, steps: comp.steps, tail: tail, guard: &out}
 		f.runFrom(0)
 	}()
@@ -962,16 +969,19 @@ func validateGuardHeaders(h Header) ([]headerPair, error) {
 	if len(h) == 0 {
 		return nil, nil
 	}
+	names := make([]string, 0, len(h))
 	n := 0
-	for _, vs := range h {
+	for name, vs := range h {
+		names = append(names, name)
 		n += len(vs)
 	}
+	slices.Sort(names)
 	pairs := make([]headerPair, 0, n)
-	for name, vs := range h {
+	for _, name := range names {
 		if !isToken(name) {
 			return nil, fmt.Errorf("the header name %q is not an HTTP token", name)
 		}
-		for _, v := range vs {
+		for _, v := range h[name] {
 			if hasControl(v) {
 				return nil, fmt.Errorf("the header %s has a value with a control character: only a tab is allowed", name)
 			}

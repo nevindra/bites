@@ -1501,6 +1501,19 @@ func TestGuardResolveReturnsTheProvidedValueOnceAndSupportsOptUnderAnyOf(t *test
 		t.Fatalf("AnyOf APIKey branch: got %+v err=%v, want unset Opt", ou2, err)
 	}
 
+	// Non-Opt T under AnyOf returns an explicit error instead of silently returning zero T
+	// when the alternative without T allowed the request.
+	if _, err := anyG.Resolve[polUser](context.Background(), bites.GuardRequest{
+		Header: bites.Header{"X-API-Key": {"k"}},
+	}); err == nil {
+		t.Fatal("expected error for non-Opt Resolve[polUser] when AnyOf allowed without resolving polUser")
+	} else {
+		ge := guardErr(t, err)
+		if ge.Status != 500 || !strings.Contains(ge.Err.Error(), "Opt[") {
+			t.Fatalf("got status=%d err=%v, want 500 suggesting Opt[T]", ge.Status, ge.Err)
+		}
+	}
+
 	// Asking for a type the Guard's policies do not provide panics clearly.
 	defer func() {
 		v := recover()
@@ -1509,4 +1522,99 @@ func TestGuardResolveReturnsTheProvidedValueOnceAndSupportsOptUnderAnyOf(t *test
 		}
 	}()
 	_, _ = g.Resolve[Empty](context.Background(), bites.GuardRequest{})
+}
+
+func TestAGuardRequestKeptConcurrentlyDoesNotRaceOrPanicOnRelease(t *testing.T) {
+	var wg sync.WaitGroup
+	a := bites.New(bites.Options{
+		Clock:  bitetest.NewClock(),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	g := a.Guard(bites.Allow(func(_ context.Context, r bites.Request) error {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 64 {
+				_ = r.RemoteAddr()
+				_ = r.ClientAddr()
+				_ = r.Scheme()
+				_ = r.VerifiedChains()
+				_ = r.Header("x-test")
+				observe.SetTrace(r, observe.Trace{})
+			}
+		}()
+		return nil
+	}))
+	if err := a.Check(); err != nil {
+		t.Fatal(err)
+	}
+	for range 64 {
+		if err := g.Check(context.Background(), bites.GuardRequest{
+			Peer:   netip.MustParseAddrPort("127.0.0.1:4321"),
+			TLS:    true,
+			Header: bites.Header{"X-Test": {"ok"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+}
+
+func TestAGuardRespectsTrustedProxiesUnixSocketsForZeroPeer(t *testing.T) {
+	run := func(t *testing.T, tp bites.TrustedProxies) netip.Addr {
+		t.Helper()
+		var got netip.Addr
+		a := bites.New(bites.Options{
+			Clock:          bitetest.NewClock(),
+			Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+			TrustedProxies: tp,
+		})
+		g := a.Guard(bites.Allow(func(_ context.Context, r bites.Request) error {
+			got = r.ClientAddr()
+			return nil
+		}))
+		if err := a.Check(); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Check(context.Background(), bites.GuardRequest{
+			Header: bites.Header{"X-Forwarded-For": {"198.51.100.7"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := run(t, bites.TrustedProxies{UnixSockets: true}); got != netip.MustParseAddr("198.51.100.7") {
+		t.Fatalf("with UnixSockets: ClientAddr = %v, want 198.51.100.7", got)
+	}
+	if got := run(t, bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}); got.IsValid() {
+		t.Fatalf("without UnixSockets: ClientAddr = %v, want invalid zero Addr", got)
+	}
+}
+
+func TestAGuardHeaderValidationIsDeterministicAcrossMixedCaseKeys(t *testing.T) {
+	var seen string
+	a := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	g := a.Guard(bites.Allow(func(_ context.Context, r bites.Request) error {
+		seen = r.Header("x-dup")
+		return nil
+	}))
+	if err := a.Check(); err != nil {
+		t.Fatal(err)
+	}
+	hdr := bites.Header{
+		"X-Dup": {"upper"},
+		"x-dup": {"lower"},
+		"X-DUP": {"allcaps"},
+	}
+	var first string
+	for i := range 50 {
+		if err := g.Check(context.Background(), bites.GuardRequest{Header: hdr}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = seen
+		} else if seen != first {
+			t.Fatalf("iteration %d: got %q, want deterministic %q", i, seen, first)
+		}
+	}
 }

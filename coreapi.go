@@ -103,31 +103,45 @@ func init() {
 		Logger:         func(req Request) *slog.Logger { return req.run.a.log },
 		AddFaultHeader: Request.addFaultHeader,
 		Reserve: func(req Request, n int) []byte {
-			if !req.live() {
+			run := req.lock()
+			if run == nil {
 				return nil
 			}
-			if req.run.guard != nil {
+			if run.guard != nil {
+				run.mu.Unlock()
 				return make([]byte, n)
 			}
-			return req.run.ex.Slab().Reserve(n)
+			b := run.ex.Slab().Reserve(n)
+			run.mu.Unlock()
+			return b
 		},
 		MarkPrivate: func(req Request) {
-			if req.live() && req.run.ex != nil {
-				req.run.ex.MarkPrivate()
+			if run := req.lock(); run != nil {
+				if run.ex != nil {
+					run.ex.MarkPrivate()
+				}
+				run.mu.Unlock()
 			}
 		},
 		VaryCookie: func(req Request) {
-			if req.run != nil && req.run.ex != nil {
-				req.run.ex.VaryCookie()
+			if run := req.lock(); run != nil {
+				if run.ex != nil {
+					run.ex.VaryCookie()
+				}
+				run.mu.Unlock()
 			}
 		},
 		SetTrace: func(req Request, encoded string) {
-			if !req.live() || req.run.guard != nil {
+			run := req.lock()
+			if run == nil {
 				return
 			}
-			if c := req.run.ex.Context(); c != nil {
-				c.SetTrace(encoded)
+			if run.guard == nil && run.ex != nil {
+				if c := run.ex.Context(); c != nil {
+					c.SetTrace(encoded)
+				}
 			}
+			run.mu.Unlock()
 		},
 		Route: func(req Request) (string, bool) {
 			if !req.live() {

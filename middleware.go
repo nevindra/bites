@@ -546,7 +546,7 @@ func newRun(a *App) func() any {
 func (r *chainRun) release() {
 	r.mu.Lock()
 	r.gen.Add(1)
-	r.ex, r.rt, r.req, r.reqID, r.err, r.rc = nil, nil, Request{}, "", nil, nil
+	r.ex, r.rt, r.req, r.reqID, r.err, r.rc, r.guard = nil, nil, Request{}, "", nil, nil, nil
 	clear(r.ctxs)
 	r.ctxs = r.ctxs[:0]
 	clear(r.ps.Values[:r.ps.N])
