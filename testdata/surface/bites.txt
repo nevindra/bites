@@ -27,6 +27,8 @@ const NoSameSite
 const NotOnApp
 const Strict
 embeds Checker Component
+embeds FormFileReader io.ReadSeekCloser
+embeds FormFileReader io.ReaderAt
 embeds HasStatus error
 embeds MigrationSource Component
 embeds MigrationTarget MigrationSource
@@ -397,7 +399,7 @@ method FieldError.InvalidAddress func() uintptr
 method FieldError.InvalidMessage func() string
 method FieldError.WithRule func(rule string) *FieldError
 method FormFile.Ext func() string
-method FormFile.Open func() (io.ReadSeekCloser, error)
+method FormFile.Open func() (FormFileReader, error)
 method Guard.Check func(ctx context.Context, r GuardRequest) error
 method Guard.Resolve func[T any](ctx context.Context, r GuardRequest) (T, error)
 method GuardError.Error func() string
@@ -573,6 +575,7 @@ type Events[T any] struct
 type FieldError struct
 type File struct
 type FormFile struct
+type FormFileReader interface
 type Guard struct
 type GuardError struct
 type GuardRequest struct

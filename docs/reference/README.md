@@ -543,6 +543,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`FormFile`](./input.md#formfile)
 - [`FormFile.Ext`](./input.md#formfileext)
 - [`FormFile.Open`](./input.md#formfileopen)
+- [`FormFileReader`](./input.md#formfilereader)
 - [`SniffedTypes`](./input.md#sniffedtypes)
 - [`SniffMediaType`](./input.md#sniffmediatype)
 - [Body and upload options](./input.md#body-and-upload-options)

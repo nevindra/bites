@@ -215,6 +215,7 @@ The start-up log says so, as `upload POST /listings: max body bytes, derived fro
 ### What to know about a multipart form
 
 - **A file is valid only while the handler runs.** After the handler returns, `Open` and every reader from it return `ErrUploadClosed`, whether the file is small or large, so a goroutine that kept one fails the same way every time. A handler that wants the file after it returns (a queue, a worker) copies it inside the handler.
+- **`Open` supports random access.** `FormFile.Open` returns a [`FormFileReader`](../reference/input.md#formfilereader) (`io.ReadSeekCloser` and `io.ReaderAt`). Pass it straight to `archive/zip.NewReader(r, f.Size)` without copying the upload into a `[]byte`.
 - **Small files stay in memory and large ones go to a temporary file.** Up to **256 KiB** of files a request, and **32 MiB** for the whole app (`Limits.UploadMemory`), are kept in memory. A file that would pass either goes to an unlinked temporary file in `Limits.UploadDir` (`os.TempDir()` by default), and the client is told nothing.
   - Both figures are judgements, not measurements of your workload. The framework closes the file when the request ends, so a panic or a crash leaves nothing in the directory. If the directory is on `tmpfs`, the start-up log warns that a file written there is memory.
 - **Mistakes are located and listed together.** See the table below.

@@ -99,9 +99,20 @@ var sniffedExt = map[string]string{
 
 var errNoFile = errors.New("bites: FormFile.Open on a FormFile that holds no file; an Opt[FormFile] that was not sent is the zero value")
 
-// Open returns an independent reader over the file each time it is called. The reader is valid
-// while the handler runs; after that its Read returns ErrUploadClosed.
-func (f FormFile) Open() (io.ReadSeekCloser, error) {
+// FormFileReader is the reader returned by FormFile.Open. It supports sequential reading, seeking
+// and random-access reading via io.ReaderAt (for packages such as archive/zip) without changing
+// the seek offset. It is valid only while the handler runs; after that its methods fail with
+// ErrUploadClosed.
+type FormFileReader interface {
+	io.ReadSeekCloser
+	io.ReaderAt
+}
+
+// Open returns an independent reader over the file each time it is called. The reader implements
+// io.ReadSeekCloser and io.ReaderAt so callers such as archive/zip.NewReader can read directly
+// without copying the file into memory. It is valid while the handler runs; after that its Read,
+// ReadAt and Seek return ErrUploadClosed.
+func (f FormFile) Open() (FormFileReader, error) {
 	if f.f == nil {
 		return nil, errNoFile
 	}

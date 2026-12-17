@@ -1,11 +1,13 @@
 package bites_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -1460,5 +1462,231 @@ func TestAStringFromAFormBodyOutlivesItsRequest(t *testing.T) {
 	}
 	if kept[0] != "Ada Lovelace" || kept[1] != "x@y" {
 		t.Fatalf("%q", kept)
+	}
+}
+
+func makeTestZip(t *testing.T, entries map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range entries {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestAFormFileReaderOpensAZipArchiveDirectlyFromMemoryAndFromDisk(t *testing.T) {
+	dir := t.TempDir()
+	type zipIn struct {
+		Form struct {
+			Archive bites.FormFile `validate:"accept=application/zip,maxsize=2MiB"`
+		}
+	}
+	var held []int
+	srv := startMP(t, func(app *bites.App) {
+		app.Public().Post("/zip", func(_ context.Context, in zipIn) (map[string]string, error) {
+			if runtime.GOOS == "linux" {
+				held = append(held, spills(t, dir))
+			}
+			r, err := in.Form.Archive.Open()
+			if err != nil {
+				return nil, err
+			}
+			defer r.Close()
+			zr, err := zip.NewReader(r, in.Form.Archive.Size)
+			if err != nil {
+				return nil, err
+			}
+			out := make(map[string]string, len(zr.File))
+			for _, f := range zr.File {
+				rc, err := f.Open()
+				if err != nil {
+					return nil, err
+				}
+				b, err := io.ReadAll(rc)
+				rc.Close()
+				if err != nil {
+					return nil, err
+				}
+				out[f.Name] = sumOf(string(b))
+			}
+			return out, nil
+		})
+	}, bites.Limits{UploadDir: dir})
+
+	smallEntries := map[string]string{"a.txt": "hello zip", "b.txt": "second entry"}
+	largeEntries := map[string]string{"big.bin": filler(320 << 10), "tail.txt": "at the end"}
+	for _, tc := range []struct {
+		name    string
+		entries map[string]string
+	}{
+		{"memory", smallEntries},
+		{"spilled", largeEntries},
+	} {
+		data := makeTestZip(t, tc.entries)
+		body := fileField("archive", tc.name+".zip", "application/zip", string(data)) + closing()
+		r := doRaw(t, srv, mpRequest("/zip", body))
+		if r.Status != 200 {
+			t.Fatalf("%s: %d %s", tc.name, r.Status, r.Text())
+		}
+		var got map[string]string
+		if err := json.Unmarshal(r.Body, &got); err != nil {
+			t.Fatalf("%s: decode JSON: %v (%s)", tc.name, err, r.Text())
+		}
+		for k, v := range tc.entries {
+			if got[k] != sumOf(v) {
+				t.Fatalf("%s: entry %q sum = %q, want %q", tc.name, k, got[k], sumOf(v))
+			}
+		}
+	}
+	if runtime.GOOS == "linux" && (len(held) != 2 || held[0] != 0 || held[1] != 1) {
+		t.Fatalf("spilled files while handler ran = %v, want [0 1]", held)
+	}
+}
+
+func TestAFormFileReaderReadAtFollowsContractConcurrentlyAndRejectsClosedOrEndedUploads(t *testing.T) {
+	dir := t.TempDir()
+	type rawIn struct {
+		Form struct {
+			File bites.FormFile `validate:"maxsize=2MiB"`
+		}
+	}
+	var leaked []bites.FormFileReader
+	var leakMu sync.Mutex
+
+	srv := startMP(t, func(app *bites.App) {
+		app.Public().Post("/readat", func(_ context.Context, in rawIn) (bites.NoContent, error) {
+			r, err := in.Form.File.Open()
+			if err != nil {
+				return bites.NoContent{}, err
+			}
+			// Keep a second reader to verify ErrUploadClosed after the handler returns.
+			r2, err := in.Form.File.Open()
+			if err != nil {
+				r.Close()
+				return bites.NoContent{}, err
+			}
+			leakMu.Lock()
+			leaked = append(leaked, r2)
+			leakMu.Unlock()
+
+			// Read the whole file via sequential Read as reference, then rewind.
+			all, err := io.ReadAll(r)
+			if err != nil {
+				r.Close()
+				return bites.NoContent{}, err
+			}
+			if _, err := r.Seek(10, io.SeekStart); err != nil {
+				r.Close()
+				return bites.NoContent{}, err
+			}
+
+			// Exact boundary ReadAt, partial EOF ReadAt, past-EOF ReadAt, empty ReadAt, negative offset.
+			size := int64(len(all))
+			buf := make([]byte, 16)
+			if n, err := r.ReadAt(buf, size-16); err != nil || n != 16 || !bytes.Equal(buf, all[size-16:]) {
+				r.Close()
+				return bites.NoContent{}, fmt.Errorf("exact end ReadAt = (%d, %v)", n, err)
+			}
+			if n, err := r.ReadAt(buf, size-5); err != io.EOF || n != 5 || !bytes.Equal(buf[:5], all[size-5:]) {
+				r.Close()
+				return bites.NoContent{}, fmt.Errorf("partial EOF ReadAt = (%d, %v)", n, err)
+			}
+			if n, err := r.ReadAt(buf, size); err != io.EOF || n != 0 {
+				r.Close()
+				return bites.NoContent{}, fmt.Errorf("at-EOF ReadAt = (%d, %v)", n, err)
+			}
+			if n, err := r.ReadAt(buf, size+100); err != io.EOF || n != 0 {
+				r.Close()
+				return bites.NoContent{}, fmt.Errorf("past-EOF ReadAt = (%d, %v)", n, err)
+			}
+			if n, err := r.ReadAt(nil, 0); err != nil || n != 0 {
+				r.Close()
+				return bites.NoContent{}, fmt.Errorf("empty ReadAt = (%d, %v)", n, err)
+			}
+			if _, err := r.ReadAt(buf, -1); err == nil {
+				r.Close()
+				return bites.NoContent{}, fmt.Errorf("negative offset ReadAt returned nil error")
+			}
+
+			// ReadAt must not have changed the seek offset (still at 10).
+			pos, err := r.Seek(0, io.SeekCurrent)
+			if err != nil || pos != 10 {
+				r.Close()
+				return bites.NoContent{}, fmt.Errorf("seek offset after ReadAt = (%d, %v), want 10", pos, err)
+			}
+
+			// Concurrent ReadAt goroutines alongside Read/Seek on the same reader.
+			var wg sync.WaitGroup
+			errCh := make(chan error, 16)
+			for g := range 8 {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					local := make([]byte, 32)
+					for step := range 20 {
+						off := int64((id*37 + step*53) % (len(all) - len(local)))
+						n, err := r.ReadAt(local, off)
+						if err != nil || n != len(local) || !bytes.Equal(local, all[off:off+int64(len(local))]) {
+							errCh <- fmt.Errorf("goroutine %d ReadAt(%d) = (%d, %v)", id, off, n, err)
+							return
+						}
+					}
+				}(g)
+			}
+			seq := make([]byte, 16)
+			for range 10 {
+				if _, err := r.Seek(10, io.SeekStart); err != nil {
+					errCh <- err
+					break
+				}
+				n, err := r.Read(seq)
+				if err != nil || n != 16 || !bytes.Equal(seq, all[10:26]) {
+					errCh <- fmt.Errorf("concurrent Read = (%d, %v)", n, err)
+					break
+				}
+			}
+			wg.Wait()
+			close(errCh)
+			for e := range errCh {
+				r.Close()
+				return bites.NoContent{}, e
+			}
+
+			// Closed reader fails with os.ErrClosed.
+			r.Close()
+			if _, err := r.ReadAt(buf, 0); !errors.Is(err, os.ErrClosed) {
+				return bites.NoContent{}, fmt.Errorf("ReadAt after Close = %v, want os.ErrClosed", err)
+			}
+			return bites.NoContent{}, nil
+		})
+	}, bites.Limits{UploadDir: dir})
+
+	for _, payload := range []string{filler(4096), filler(320 << 10)} {
+		body := fileField("file", "data.bin", "application/octet-stream", payload) + closing()
+		r := doRaw(t, srv, mpRequest("/readat", body))
+		if r.Status != 204 {
+			t.Fatalf("%d %s", r.Status, r.Text())
+		}
+	}
+
+	// After the handler returned, ReadAt on leaked readers returns ErrUploadClosed (both mem and disk).
+	buf := make([]byte, 8)
+	for i, lr := range leaked {
+		if _, err := lr.ReadAt(buf, 0); !errors.Is(err, bites.ErrUploadClosed) {
+			t.Fatalf("leaked[%d].ReadAt after handler = %v, want ErrUploadClosed", i, err)
+		}
+		if _, err := lr.Seek(0, io.SeekStart); !errors.Is(err, bites.ErrUploadClosed) {
+			t.Fatalf("leaked[%d].Seek after handler = %v, want ErrUploadClosed", i, err)
+		}
 	}
 }

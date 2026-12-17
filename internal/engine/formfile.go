@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/h1"
@@ -54,8 +55,15 @@ func (u *UploadFile) Sniffed() string { return u.sniffed }
 // Size is the bytes received.
 func (u *UploadFile) Size() int64 { return u.size }
 
+// UploadFileReader is the reader returned by UploadFile.Open. It supports sequential reading,
+// seeking, and random-access reading via io.ReaderAt without changing the seek offset.
+type UploadFileReader interface {
+	io.ReadSeekCloser
+	io.ReaderAt
+}
+
 // Open returns an independent reader over the file, or ErrUploadClosed once the request is over.
-func (u *UploadFile) Open() (io.ReadSeekCloser, error) {
+func (u *UploadFile) Open() (UploadFileReader, error) {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
 	if u.closed {
@@ -67,11 +75,11 @@ func (u *UploadFile) Open() (io.ReadSeekCloser, error) {
 type fileReader struct {
 	u      *UploadFile
 	off    int64
-	closed bool
+	closed atomic.Bool
 }
 
 func (r *fileReader) Read(p []byte) (int, error) {
-	if r.closed {
+	if r.closed.Load() {
 		return 0, os.ErrClosed
 	}
 	u := r.u
@@ -101,14 +109,50 @@ func (r *fileReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (r *fileReader) Seek(offset int64, whence int) (int64, error) {
-	if r.closed {
+func (r *fileReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.closed.Load() {
 		return 0, os.ErrClosed
 	}
-	r.u.mu.Lock()
+	u := r.u
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	if u.closed {
+		return 0, ErrUploadClosed
+	}
+	if off < 0 {
+		return 0, errors.New("bites: negative offset in ReadAt")
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if off >= u.size {
+		return 0, io.EOF
+	}
+	if u.f == nil {
+		n := copy(p, u.mem[off:])
+		if n < len(p) {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+	want := min(int64(len(p)), u.size-off)
+	n, err := u.f.ReadAt(p[:want], off)
+	if err == nil && n < len(p) {
+		err = io.EOF
+	} else if err == io.EOF && n == len(p) {
+		err = nil
+	}
+	return n, err
+}
+
+func (r *fileReader) Seek(offset int64, whence int) (int64, error) {
+	if r.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	r.u.mu.RLock()
 	closed := r.u.closed
 	size := r.u.size
-	r.u.mu.Unlock()
+	r.u.mu.RUnlock()
 	if closed {
 		return 0, ErrUploadClosed
 	}
@@ -129,7 +173,7 @@ func (r *fileReader) Seek(offset int64, whence int) (int64, error) {
 	return r.off, nil
 }
 
-func (r *fileReader) Close() error { r.closed = true; return nil }
+func (r *fileReader) Close() error { r.closed.Store(true); return nil }
 
 // shutFile makes the file unreadable and drops what holds its bytes.
 func (u *UploadFile) shutFile() {

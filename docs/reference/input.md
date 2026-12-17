@@ -1166,10 +1166,10 @@ func storedKey(id string, f bites.FormFile) string { return id + f.Ext() }
 ### `FormFile.Open`
 
 ```go
-func (f FormFile) Open() (io.ReadSeekCloser, error)
+func (f FormFile) Open() (FormFileReader, error)
 ```
 
-Open returns an independent reader over the file each time it is called. Copy the file out in the handler (to a store, to a decoder): the reader fails with `ErrUploadClosed` once the handler has returned. A file never opened costs only the descriptor's close.
+Open returns an independent [`FormFileReader`](#formfilereader) over the file each time it is called. Because the reader implements `io.ReaderAt` as well as `io.ReadSeekCloser`, packages such as `archive/zip.NewReader` can read uploaded archives directly from memory or the spilled temporary file without copying them into a `[]byte`. Copy the file out in the handler (to a store, to a decoder): the reader fails with `ErrUploadClosed` once the handler has returned. A file never opened costs only the descriptor's close.
 
 <!-- compiles: decls -->
 
@@ -1186,6 +1186,17 @@ func create(ctx context.Context, in NewListing) (bites.Created[string], error) {
 	return bites.Created[string]{Location: "/listings/1"}, nil
 }
 ```
+
+### `FormFileReader`
+
+```go
+type FormFileReader interface {
+	io.ReadSeekCloser
+	io.ReaderAt
+}
+```
+
+FormFileReader is the reader [`FormFile.Open`](#formfileopen) returns. It supports sequential reading (`Read`), seeking (`Seek`), closing (`Close`), and concurrent random-access reading (`ReadAt`) without changing the seek offset, for both in-memory files and files spilled to disk. After the reader is closed, `Read`, `ReadAt` and `Seek` return `os.ErrClosed`; after the handler returns, they return [`ErrUploadClosed`](#erruploadclosed).
 
 ### `SniffedTypes`
 
