@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -581,5 +582,147 @@ func TestEventQueueEvictImmediatelyReleasesInFlightWritingBytes(t *testing.T) {
 	q.Close()
 	if used := srv.sendUsed.Load(); used != 0 {
 		t.Fatalf("sendUsed after Done+Close = %d, want 0", used)
+	}
+}
+
+type failWriteListener struct {
+	net.Listener
+	err error
+}
+
+func (l failWriteListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return failWriteConn{Conn: c, err: l.err}, nil
+}
+
+type failWriteConn struct {
+	net.Conn
+	err error
+}
+
+func (c failWriteConn) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("HTTP/1.1 101")) {
+		return c.Conn.Write(p)
+	}
+	return 0, c.err
+}
+
+func TestFlusherWriteErrorIsSurfacedInCloseInfoErrAndStopsConcurrentSends(t *testing.T) {
+	wantErr := errors.New("synthetic write failure")
+	h := quietWS{closed: make(chan WSCloseInfo, 1)}
+	sockCh := make(chan *WS, 1)
+	clk := clock.NewFake(epoch)
+	ln := memconn.Listen(clk)
+	srv := New(handlerFunc(func(ex *Exchange) {
+		lim := ws.DefaultLimits()
+		w := ex.NewWS(WSSpec{Limits: &lim})
+		sockCh <- w
+		ex.Upgrade(w, []byte("dGhlIHNhbXBsZSBub25jZQ=="), h)
+	}), Options{Clock: clk, Logger: quietLogger()})
+	go srv.Serve(failWriteListener{Listener: ln, err: wantErr})
+	t.Cleanup(func() { srv.Close() })
+
+	r := &rig{t: t, clk: clk, ln: ln, srv: srv}
+	_ = r.dialWS()
+	w := <-sockCh
+	waitSockets(t, r, 1)
+
+	if err := w.Send(ws.AppendFrame(nil, ws.OpText, []byte("boom"))); err != nil {
+		t.Fatalf("initial Send: %v", err)
+	}
+	select {
+	case info := <-h.closed:
+		if info.Status != ws.CloseAbnormal || info.Cause != WSCauseLost || !errors.Is(info.Err, wantErr) {
+			t.Fatalf("CloseInfo = %+v, want Status=1006 Cause=lost Err=%v", info, wantErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnClose did not run")
+	}
+	if err := w.Send(ws.AppendFrame(nil, ws.OpText, []byte("after"))); !errors.Is(err, ErrWSClosed) {
+		t.Fatalf("Send after write failure returned %v, want ErrWSClosed", err)
+	}
+}
+
+type holdCloseListener struct {
+	net.Listener
+	started chan struct{}
+	release chan struct{}
+}
+
+func (l holdCloseListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &holdCloseConn{Conn: c, started: l.started, release: l.release}, nil
+}
+
+type holdCloseConn struct {
+	net.Conn
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *holdCloseConn) Write(p []byte) (int, error) {
+	// Hold the server's Close frame (FIN=1, opcode=0x8 => 0x88) until release is closed.
+	if len(p) >= 2 && p[0] == 0x88 {
+		c.once.Do(func() { close(c.started) })
+		<-c.release
+	}
+	return c.Conn.Write(p)
+}
+
+func TestSimultaneousClientCloseDoesNotTearDownTCPBeforeQueuedServerCloseFlushes(t *testing.T) {
+	h := quietWS{closed: make(chan WSCloseInfo, 1)}
+	sockCh := make(chan *WS, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	clk := clock.NewFake(epoch)
+	ln := memconn.Listen(clk)
+	srv := New(handlerFunc(func(ex *Exchange) {
+		lim := ws.DefaultLimits()
+		w := ex.NewWS(WSSpec{Limits: &lim})
+		sockCh <- w
+		ex.Upgrade(w, []byte("dGhlIHNhbXBsZSBub25jZQ=="), h)
+	}), Options{Clock: clk, Logger: quietLogger()})
+	go srv.Serve(holdCloseListener{Listener: ln, started: started, release: release})
+	t.Cleanup(func() { srv.Close() })
+
+	r := &rig{t: t, clk: clk, ln: ln, srv: srv}
+	cl := r.dialWS()
+	w := <-sockCh
+	waitSockets(t, r, 1)
+
+	// Server starts closing; its Close frame write is blocked inside flusher.
+	if err := w.Close(ws.CloseNormal, "bye"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	// Client sends its own Close frame while the server's Close frame is still flushing.
+	cl.c.Write(ws.AppendClientFrame(nil, true, ws.OpClose, []byte{0x03, 0xe8}, [4]byte{1, 2, 3, 4}))
+	// Give the read loop time to process the client's Close frame.
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case info := <-h.closed:
+		t.Fatalf("connection tore down before server Close flushed: %+v", info)
+	default:
+	}
+	// Release the server's Close write: client must receive status 1000, then connection ends.
+	close(release)
+	code, err := cl.closeStatus()
+	if err != nil || code != ws.CloseNormal {
+		t.Fatalf("client read close status %d, err=%v; want 1000", code, err)
+	}
+	select {
+	case info := <-h.closed:
+		if info.Status != ws.CloseNormal || info.Cause != WSCauseServer {
+			t.Fatalf("OnClose saw %+v, want 1000 WSCauseServer", info)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnClose did not run after server Close flushed")
 	}
 }

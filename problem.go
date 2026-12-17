@@ -661,5 +661,15 @@ func Cause(ctx context.Context) error {
 			return rcause
 		}
 	}
+	if wc := engine.WSContextOf(ctx); wc != nil && wc.Err() != nil {
+		if wcause := wc.Cause(); wcause != nil {
+			return wcause
+		}
+	}
+	if causer, ok := ctx.(interface{ Cause() error }); ok {
+		if cc := causer.Cause(); cc != nil {
+			return cc
+		}
+	}
 	return c
 }

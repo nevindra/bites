@@ -305,7 +305,7 @@ func (r *Reader) dataEvent(chunk []byte) (Event, bool) {
 	if r.remain == 0 {
 		r.st = stHeader
 	}
-	if len(chunk) == 0 && !end {
+	if len(chunk) == 0 && !end && r.started {
 		return Event{}, false
 	}
 	ev := Event{Kind: KindData, Opcode: r.msgOp, Payload: chunk, Start: !r.started, End: end, Compressed: r.compressed}

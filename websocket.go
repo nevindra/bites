@@ -310,17 +310,21 @@ func (s *Socket[Out]) CloseAt(t time.Time, status uint16, reason string) error {
 	return s.c.W.CloseAt(t, status, reason)
 }
 
-// Context is cancelled when the socket starts to close.
+// Context is cancelled when the socket starts to close. It carries the app's clock and logger,
+// just like OnMessage's context, so Now(s.Context()) and Logger(s.Context()) answer with them.
 func (s *Socket[Out]) Context() context.Context {
 	if s == nil || s.c.W == nil {
 		return closedContext
+	}
+	if ctx, ok := s.c.W.Handler().(context.Context); ok {
+		return ctx
 	}
 	return s.c.W.Context()
 }
 
 var closedContext = func() context.Context {
-	c, cancel := context.WithCancel(context.Background())
-	cancel()
+	c, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrSocketClosed)
 	return c
 }()
 
@@ -418,6 +422,7 @@ type wsHandler[Out, Msg any] struct {
 func (h *wsHandler[Out, Msg]) Deadline() (time.Time, bool) { return h.sock.c.W.Context().Deadline() }
 func (h *wsHandler[Out, Msg]) Done() <-chan struct{}       { return h.sock.c.W.Context().Done() }
 func (h *wsHandler[Out, Msg]) Err() error                  { return h.sock.c.W.Context().Err() }
+func (h *wsHandler[Out, Msg]) Cause() error                { return h.sock.c.W.Cause() }
 func (h *wsHandler[Out, Msg]) Value(key any) any {
 	if _, ok := key.(serviceAppKey); ok {
 		return h.plan.app
@@ -1075,10 +1080,11 @@ func (rt *wsRoute[In, Out, Msg]) call(a *App, ex *engine.Exchange, ctx context.C
 	}
 	w := ex.NewWS(p.spec)
 	h := &wsHandler[Out, Msg]{plan: p, sock: Socket[Out]{c: realtimehook.Socket{W: w, Enc: p.enc, Bin: p.outBin, Slot: slot, Hint: &p.hint}}}
+	w.BindHandler(h)
 	handed := false
 	defer func() {
 		if !handed { // the handler failed or panicked: the socket never opens
-			p.addrs.release(&slot)
+			p.addrs.release(&h.sock.c.Slot)
 		}
 	}()
 	inbox, err := rt.h(ctx, in, &h.sock)

@@ -260,6 +260,19 @@ func TestAnEmptyMessageIsOneEventWithStartAndEnd(t *testing.T) {
 	}
 }
 
+func TestAnEmptyInitialFragmentEmitsStartImmediately(t *testing.T) {
+	r := newReader(DefaultLimits())
+	evs := feed(r, frame(false, OpText, ""), 0, t0)
+	if len(evs) != 1 || evs[0].Kind != KindData || evs[0].Opcode != OpText || !evs[0].Start || evs[0].End || evs[0].Payload != "" {
+		t.Fatalf("empty initial fragment gave %+v, want Start=true End=false", evs)
+	}
+	// An empty middle continuation does not emit an extra event, and the final fragment ends it.
+	evs2 := feed(r, cat(frame(false, OpContinuation, ""), frame(true, OpContinuation, "hi")), 0, t0)
+	if len(evs2) != 1 || evs2[0].Start || !evs2[0].End || evs2[0].Payload != "hi" {
+		t.Fatalf("continuations gave %+v, want single End=true payload 'hi'", evs2)
+	}
+}
+
 func TestBinaryFramesAreReportedWithTheirOpcode(t *testing.T) {
 	evs := feed(newReader(DefaultLimits()), frame(true, OpBinary, "\xff\xfe"), 0, t0)
 	if len(evs) != 1 || evs[0].Opcode != OpBinary || evs[0].Payload != "\xff\xfe" {

@@ -1669,6 +1669,121 @@ func TestAnInflightHogIsAbortedImmediatelyWithoutKillingHealthySenders(t *testin
 	}
 }
 
+func TestBlockingOnMessageDoesNotCauseFalsePongTimeout(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	gotSecond := make(chan string, 1)
+	closed := make(chan bites.CloseInfo, 1)
+	var firstDone atomic.Bool
+	srv, clk, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{
+				OnMessage: func(_ context.Context, m wsMsg) error {
+					if firstDone.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+						return nil
+					}
+					gotSecond <- m.Text
+					return nil
+				},
+				OnClose: func(info bites.CloseInfo) { closed <- info },
+			}, nil
+		})
+	}, func(o *bites.Options) {
+		o.Limits = bites.Limits{HeartbeatInterval: 2 * time.Second, MissedPongs: 1}
+	})
+	w := memWS(t, srv, "/rooms/1")
+	w.text(`{"text":"slow"}`)
+	<-entered
+	// Advance clock across several heartbeat intervals while OnMessage is blocking.
+	for range 5 {
+		clk.Advance(2 * time.Second)
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	select {
+	case info := <-closed:
+		t.Fatalf("socket closed during blocking OnMessage: %+v", info)
+	default:
+	}
+	w.text(`{"text":"after"}`)
+	select {
+	case text := <-gotSecond:
+		if text != "after" {
+			t.Fatalf("second message = %q, want after", text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second message never arrived")
+	}
+}
+
+func TestZeroLengthInitialFragmentArmsMessageTimeoutAndRejectsBinaryImmediately(t *testing.T) {
+	t.Run("binary zero-length initial fragment closes with 1003 immediately", func(t *testing.T) {
+		e := newRoom()
+		srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
+		w := memWS(t, srv, "/rooms/1")
+		w.write(false, ws.OpBinary, nil)
+		w.expectClose(1003)
+		w.closeWith(1003, "")
+		if info := e.waitClosed(t); info.Status != 1003 || info.Cause != bites.CauseClientFault {
+			t.Fatalf("closed with %+v, want 1003 CauseClientFault", info)
+		}
+	})
+	t.Run("text zero-length initial fragment arms MessageTimeout", func(t *testing.T) {
+		e := newRoom()
+		srv, clk, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) },
+			func(o *bites.Options) { o.Limits = bites.Limits{MessageTimeout: 5 * time.Second} })
+		w := memWS(t, srv, "/rooms/1")
+		w.write(false, ws.OpText, nil)
+		// Sync with a Ping so the server has processed the initial fragment and armed MessageTimeout.
+		w.write(true, ws.OpPing, []byte("sync"))
+		if op, _ := w.next(); op != ws.OpPong {
+			t.Fatalf("opcode %d, want pong", op)
+		}
+		clk.Advance(6 * time.Second)
+		w.expectClose(1008)
+		w.closeWith(1008, "")
+		if info := e.waitClosed(t); info.Status != 1008 || info.Cause != bites.CauseClientFault {
+			t.Fatalf("closed with %+v, want 1008 CauseClientFault", info)
+		}
+	})
+}
+
+func TestSocketContextCarriesAppValuesAndBitesCauseReportsWSCloseCause(t *testing.T) {
+	e := newRoom()
+	srv, clk, lb := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
+	w := memWS(t, srv, "/rooms/1")
+	s := e.sock(t)
+	sctx := s.Context()
+
+	if got, want := bites.Now(sctx), clk.Now(); !got.Equal(want) {
+		t.Fatalf("bites.Now(s.Context()) = %v, want fake clock %v", got, want)
+	}
+	bites.Logger(sctx).Info("socket-ctx-marker")
+	if !strings.Contains(lb.String(), "socket-ctx-marker") {
+		t.Fatalf("bites.Logger(s.Context()) did not write to app logger: %q", lb.String())
+	}
+	if err := bites.Cause(sctx); err != nil {
+		t.Fatalf("bites.Cause on open socket = %v, want nil", err)
+	}
+	type k struct{}
+	derived := context.WithValue(sctx, k{}, "v")
+	if err := s.Close(4001, "kicked"); err != nil {
+		t.Fatal(err)
+	}
+	w.expectClose(4001)
+	w.closeWith(4001, "")
+	e.waitClosed(t)
+
+	for name, ctx := range map[string]context.Context{"direct": sctx, "derived": derived} {
+		cause := bites.Cause(ctx)
+		if !errors.Is(cause, bites.ErrSocketClosed) || !strings.Contains(cause.Error(), "4001") {
+			t.Fatalf("bites.Cause(%s) = %v, want ErrSocketClosed with status 4001", name, cause)
+		}
+	}
+}
+
 func TestTheStartUpLogListsTheSocketsPerAddressLimitAndSaysWhetherItIsTheDefault(t *testing.T) {
 	route := func(app *bites.App) {
 		app.Public().WebSocket("/rooms/{id}", newRoom().join)

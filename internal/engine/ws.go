@@ -250,12 +250,13 @@ type WS struct {
 	// Non-pointer tail: never scanned by the GC.
 	asmCharge int64
 	msgDue    int64
-	missed    int
 	qbytes    int64 // bytes queued, plus the batch the flusher holds
 	inflight  int64 // bytes in the flusher's batch
 	mu        sync.Mutex
+	missed    int32
 	echo      atomic.Uint32 // the status our Close carried, for AllowEcho
 	pong      atomic.Bool   // a pong came since the last tick (ADR 0039)
+	inHandler atomic.Bool   // true while OnMessage is running on the read goroutine
 	bin       bool
 	// deflate says permessage-deflate was negotiated for this socket; cmsg that the message being
 	// received is compressed (the read loop's alone).
@@ -312,11 +313,20 @@ func (w *WS) Abort() {
 	}
 }
 
+// BindHandler attaches h to w before the handshake handler runs so Socket.Context can return
+// the handler's context (carrying app values) even before Upgrade is called.
+func (w *WS) BindHandler(h WSHandler) { w.h = h }
+
+// Handler returns the WSHandler attached to w, or nil.
+func (w *WS) Handler() WSHandler { return w.h }
+
 // Upgrade answers the handshake: the 101 is written after Serve returns and every middleware has
 // decorated it (the status is checked again then), and the connection becomes a WebSocket served
 // by h. key is the request's Sec-WebSocket-Key (ADR 0036). The WS is the one NewWS made.
 func (ex *Exchange) Upgrade(w *WS, key []byte, h WSHandler) {
-	w.h = h
+	if w.h == nil {
+		w.h = h
+	}
 	r := ex.Respond(101)
 	r.Header("Upgrade", "websocket")
 	r.line("Connection", "Upgrade") // the engine's own, which Header refuses
@@ -334,6 +344,9 @@ func (ex *Exchange) Upgrade(w *WS, key []byte, h WSHandler) {
 
 // Context is cancelled when the socket starts to close (ADR 0047).
 func (w *WS) Context() context.Context { return &w.ctx }
+
+// Cause is why the socket's context was cancelled, or nil.
+func (w *WS) Cause() error { return w.ctx.Cause() }
 
 // Logger is the logger of the server the socket belongs to.
 func (w *WS) Logger() *slog.Logger { return w.c.srv.o.Logger }
@@ -636,9 +649,14 @@ func (w *WS) event(ev ws.Event) bool {
 		// Our Close is out. Only the client's answer matters; data, pings and refusals are dropped.
 		if ev.Kind == ws.KindClose {
 			w.mu.Lock()
+			if !w.closeAfter && (len(w.q) > 0 || w.flushing) {
+				// The client's Close arrived before our queued Close frame finished flushing: let
+				// the flusher finish writing it (bounded by CloseTimeout) before closing TCP.
+				w.closeAfter = true
+			}
 			after := w.closeAfter
 			w.mu.Unlock()
-			return after // answering a Close we did not start is the flusher's to end
+			return after // answering a Close we did not start (or still flushing ours) is the flusher's to end
 		}
 		return true
 	}
@@ -807,7 +825,9 @@ func (w *WS) deliver(op ws.Opcode, msg []byte) {
 var errHandlerPanic = errors.New("bites: a WebSocket handler panicked")
 
 func (w *WS) callMessage(op ws.Opcode, msg []byte, slab *wire.Slab) (err error) {
+	w.inHandler.Store(true)
 	defer func() {
+		w.inHandler.Store(false)
 		if v := recover(); v != nil {
 			w.c.srv.o.Logger.Error("panic in a WebSocket OnMessage", "panic", v, "stack", string(debug.Stack()), "remote", w.c.nc.RemoteAddr().String())
 			err = errHandlerPanic
@@ -970,6 +990,22 @@ func (w *WS) tick() {
 		w.beginClose(ws.CloseGoingAway, "server is shutting down", WSCloseInfo{Status: ws.CloseGoingAway, Reason: "server is shutting down", Cause: WSCauseShutdown}, false, false)
 		return
 	}
+	if w.inHandler.Load() {
+		// OnMessage runs on the connection's read goroutine, so Pongs cannot be read while it
+		// blocks (inbound backpressure). Defer heartbeat counting and clear pingOut so the next
+		// tick sends a fresh ping once OnMessage returns instead of killing a healthy client.
+		w.pingOut = false
+		w.mu.Lock()
+		if !w.done && !w.leaving {
+			if w.closeSent {
+				s.wsWheel().Add(&w.node, s.o.WS.CloseTimeout)
+			} else {
+				s.wsWheel().Add(&w.node, s.o.WS.HeartbeatInterval)
+			}
+		}
+		w.mu.Unlock()
+		return
+	}
 	if w.pingOut {
 		if w.pong.Swap(false) {
 			w.missed = 0
@@ -980,7 +1016,7 @@ func (w *WS) tick() {
 			}
 		}
 	}
-	if w.missed >= s.o.WS.MissedPongs {
+	if int(w.missed) >= s.o.WS.MissedPongs {
 		w.beginClose(ws.ClosePolicy, "no answer to ping", WSCloseInfo{Status: ws.ClosePolicy, Cause: WSCausePongTimeout, Reason: "ping timeout"}, true, false)
 		return
 	}
@@ -1048,7 +1084,13 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 	if w.active && !w.flushing && len(w.q) == 0 && w.canInline() {
 		n, err := w.in.write(frame)
 		if err != nil {
+			if !w.infoSet {
+				w.info = WSCloseInfo{Status: ws.CloseAbnormal, Cause: WSCauseLost, Err: err}
+				w.infoSet = true
+			}
+			w.closeSent = true
 			w.mu.Unlock()
+			w.ctx.Cancel(ErrWSClosed)
 			w.c.closeFromOutside(w.c.raw())
 			return false, ErrWSClosed
 		}
@@ -1364,6 +1406,11 @@ func (w *WS) flush() {
 		if err != nil {
 			w.mu.Lock()
 			w.flushing = false
+			if !w.infoSet {
+				w.info = WSCloseInfo{Status: ws.CloseAbnormal, Cause: WSCauseLost, Err: err}
+				w.infoSet = true
+			}
+			w.closeSent = true
 			if d := w.qbytes; d > 0 {
 				s.sendUsed.Add(-d)
 				w.qbytes = 0
@@ -1371,6 +1418,7 @@ func (w *WS) flush() {
 			w.q = nil
 			w.hasPong, w.hasPing = false, false
 			w.mu.Unlock()
+			w.ctx.Cancel(ErrWSClosed)
 			c.closeFromOutside(c.raw()) // a write that failed or timed out ends the socket; the read loop sees it
 			return
 		}
@@ -1409,8 +1457,21 @@ type WSContext struct {
 	cause error
 }
 
+type wsCtxKey struct{}
+
+// WSContextOf returns the WSContext in ctx's chain, or nil.
+func WSContextOf(ctx context.Context) *WSContext {
+	c, _ := ctx.Value(wsCtxKey{}).(*WSContext)
+	return c
+}
+
 func (c *WSContext) Deadline() (time.Time, bool) { return time.Time{}, false }
-func (c *WSContext) Value(any) any               { return nil }
+func (c *WSContext) Value(key any) any {
+	if _, ok := key.(wsCtxKey); ok {
+		return c
+	}
+	return nil
+}
 
 func (c *WSContext) Err() error {
 	if !c.gone.Load() {
