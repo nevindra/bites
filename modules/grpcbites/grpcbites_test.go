@@ -563,3 +563,131 @@ func TestTwoServersWithOptionsListenerCoexistAndListenerClosesOnFailedRegistrati
 		}
 	})
 }
+
+type wedgedEcho struct {
+	entered chan struct{}
+	unblock chan struct{}
+}
+
+func (w *wedgedEcho) Echo(_ context.Context, in *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	close(w.entered)
+	<-w.unblock
+	return in, nil
+}
+
+func (w *wedgedEcho) Count(*wrapperspb.StringValue, grpc.ServerStreamingServer[wrapperspb.StringValue]) error {
+	return nil
+}
+
+type failingAcceptListener struct {
+	addr net.Addr
+	err  error
+}
+
+func (l *failingAcceptListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l *failingAcceptListener) Close() error              { return nil }
+func (l *failingAcceptListener) Addr() net.Addr            { return l.addr }
+
+func TestShutdownDoesNotDeadlockOnWedgedHandlerAndSurfacesFatalServeFailure(t *testing.T) {
+	t.Run("wedged handler ignoring ctx.Done does not deadlock shutdown", func(t *testing.T) {
+		app := bites.New(bites.Options{
+			Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			ShutdownGrace: 200 * time.Millisecond,
+		})
+		grpcLis := bufconn.Listen(1 << 20)
+		srv := grpcbites.New(app, grpcbites.Options{Listener: grpcLis})
+		wedged := &wedgedEcho{entered: make(chan struct{}), unblock: make(chan struct{})}
+		t.Cleanup(func() { close(wedged.unblock) })
+		srv.Public().RegisterService(&echoDesc, wedged)
+
+		httpLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		serveCtx, cancelServe := context.WithCancel(context.Background())
+		serveErr := make(chan error, 1)
+		go func() {
+			serveErr <- app.Serve(serveCtx, httpLis)
+		}()
+
+		conn, err := grpc.NewClient("passthrough:///bufnet",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return grpcLis.DialContext(ctx) }),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		go func() {
+			_, _ = (echoClient{conn}).Echo(context.Background(), "stick")
+		}()
+
+		select {
+		case <-wedged.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("wedged handler never started")
+		}
+
+		cancelServe()
+
+		select {
+		case err := <-serveErr:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Serve returned %v, want error wrapping DeadlineExceeded", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("shutdown deadlocked on wedged handler")
+		}
+	})
+
+	t.Run("fatal gRPC Serve failure stops the app instead of leaving a zombie", func(t *testing.T) {
+		app := bites.New(bites.Options{
+			Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			ShutdownGrace: time.Second,
+		})
+		fatal := errors.New("fatal accept failure")
+		grpcLis := &failingAcceptListener{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9090}, err: fatal}
+		srv := grpcbites.New(app, grpcbites.Options{Listener: grpcLis})
+		srv.Public().RegisterService(&echoDesc, &echo{})
+
+		httpLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		serveErr := make(chan error, 1)
+		go func() {
+			serveErr <- app.Serve(context.Background(), httpLis)
+		}()
+
+		select {
+		case err := <-serveErr:
+			if err == nil || !strings.Contains(err.Error(), "fatal accept failure") {
+				t.Fatalf("Serve returned %v, want fatal accept failure", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("app stayed alive as a zombie after fatal gRPC Serve failure")
+		}
+	})
+
+	t.Run("Options.Listener is closed when an earlier Component fails to start", func(t *testing.T) {
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+		app.Manage(bites.Service{
+			Name:  "broken",
+			Start: func(context.Context) error { return errors.New("broken start") },
+		})
+		ln := &closeTrackingListener{Listener: bufconn.Listen(1024)}
+		grpcbites.New(app, grpcbites.Options{Listener: ln})
+
+		httpLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := app.Serve(context.Background(), httpLis); err == nil || !strings.Contains(err.Error(), "broken start") {
+			t.Fatalf("Serve = %v, want broken start", err)
+		}
+		if !ln.closed.Load() {
+			t.Fatal("Options.Listener was leaked when an earlier Component failed to start")
+		}
+	})
+}

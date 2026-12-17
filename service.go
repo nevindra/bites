@@ -538,17 +538,17 @@ func (a *App) beginComponents() (err error) {
 		lc.beforeOnce.Do(func() {})
 		ctx, cancel := context.WithTimeout(context.Background(), lc.wait())
 		a.stopServices(ctx)
-		// If Migrate or Check failed before services entered lc.live, close any managed io.Closer
-		// components (such as DB pools) that never reached Start so they are not leaked.
+		// Close any managed io.Closer (or Stop-only Service when Migrate/Check failed) that never
+		// reached Start so resources such as DB pools or pre-bound listeners are not leaked.
 		lc.mu.Lock()
 		nLive := len(lc.live)
 		lc.mu.Unlock()
-		if nLive == 0 {
-			for i := len(lc.services) - 1; i >= 0; i-- {
-				e := lc.services[i]
-				if e.Start == nil && e.Stop != nil {
-					_ = a.invoke(e.Name, "Stop", e.Stop, ctx, false)
-				}
+		for i := len(lc.services) - 1; i >= nLive; i-- {
+			e := lc.services[i]
+			if e.closer != nil {
+				_ = a.invoke(e.Name, "Stop", func(context.Context) error { return e.closer.Close() }, ctx, false)
+			} else if nLive == 0 && e.Start == nil && e.Stop != nil {
+				_ = a.invoke(e.Name, "Stop", e.Stop, ctx, false)
 			}
 		}
 		cancel()

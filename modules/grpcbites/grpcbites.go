@@ -131,6 +131,11 @@ type Server struct {
 	lnOnce   sync.Once
 	life     context.Context // the Component's life: it carries the app's logger and clock
 	log      *slog.Logger
+
+	stopping     atomic.Bool
+	gracefulOnce sync.Once
+	gracefulDone chan struct{}
+	hardStopOnce sync.Once
 }
 
 // listenerSeq gives each Server made with Options.Listener (empty Addr) a unique Component name.
@@ -154,7 +159,7 @@ func New(app *bites.App, o Options) *Server {
 	if err := o.fill(); err != nil {
 		panic(refusal("New", where, "%s", err))
 	}
-	s := &Server{app: app, o: o, ln: o.Listener, services: map[string]*service{}}
+	s := &Server{app: app, o: o, ln: o.Listener, services: map[string]*service{}, gracefulDone: make(chan struct{})}
 	if o.Addr != "" {
 		s.name = "grpc" + o.Addr
 	} else {
@@ -191,7 +196,10 @@ func New(app *bites.App, o Options) *Server {
 			}
 		}()
 		defer rewhere(where)
-		app.Manage(bites.Service{Name: s.name, Start: s.start, Stop: s.stop})
+		app.Manage(
+			grpcRunner{s: s},
+			bites.Service{Name: s.name + ":drain", BeforeShutdown: s.beforeShutdown, Stop: s.stop},
+		)
 	}()
 	return s
 }
@@ -411,17 +419,30 @@ func (s *Server) mustServer(method, where string) {
 	}
 }
 
-// start is the Component's Start: listen, then serve on a goroutine of its own.
-func (s *Server) start(life context.Context) error {
-	if err := life.Err(); err != nil {
+// grpcRunner is the bites.Runner, bites.Checker and io.Closer registered with app.Manage: Check
+// binds the listener before the app accepts traffic, Run serves until shutdown or a fatal Serve
+// error (which stops the app instead of leaving it a zombie), and Close releases the listener if
+// startup failed before Run started.
+type grpcRunner struct{ s *Server }
+
+func (r grpcRunner) ComponentName() string { return r.s.name }
+
+func (r grpcRunner) Check(ctx context.Context) error { return r.s.bind(ctx) }
+
+func (r grpcRunner) Run(life context.Context) error { return r.s.run(life) }
+
+func (r grpcRunner) Close() error {
+	r.s.closeListener()
+	return nil
+}
+
+// bind opens the TCP listener (or wraps Options.Listener) during the app's Check phase so a port
+// conflict refuses startup synchronously and the logger/clock context is ready before the first RPC.
+func (s *Server) bind(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		s.closeListener()
 		return err
 	}
-	s.mu.Lock()
-	s.started = true
-	s.life = life
-	s.log = bites.Logger(life)
-	s.mu.Unlock()
 	ln := s.o.Listener
 	if ln == nil {
 		var err error
@@ -431,15 +452,84 @@ func (s *Server) start(life context.Context) error {
 	}
 	ln = newLimitListener(ln, s.o.MaxConns)
 	s.mu.Lock()
+	s.started = true
 	s.ln = ln
+	s.life = context.WithoutCancel(ctx)
+	s.log = bites.Logger(ctx)
 	s.mu.Unlock()
-	s.log.Info("bites: gRPC listening", "addr", ln.Addr().String(), "tls", s.o.TLS != nil, "services", len(s.services))
+	return nil
+}
+
+// run is the Runner's Run: serves on the bound listener and returns a fatal Serve error while the
+// app is live so app.Serve/ListenAndServe stops instead of becoming a zombie.
+func (s *Server) run(life context.Context) error {
+	s.mu.Lock()
+	ln := s.ln
+	log := s.log
+	s.mu.Unlock()
+	if ln == nil {
+		if err := s.bind(life); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		ln = s.ln
+		log = s.log
+		s.mu.Unlock()
+	}
+	addr := ln.Addr().String()
+	log.Info("bites: gRPC listening", "addr", addr, "tls", s.o.TLS != nil, "services", len(s.services))
+	serveDone := make(chan error, 1)
 	go func() {
 		defer s.closeListener()
-		if err := s.g.Serve(ln); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			s.log.Error("bites: the gRPC server stopped serving", "addr", ln.Addr().String(), "err", err)
-		}
+		serveDone <- s.g.Serve(ln)
 	}()
+	select {
+	case err := <-serveDone:
+		if s.stopping.Load() {
+			<-life.Done()
+			return nil
+		}
+		if life.Err() != nil {
+			return nil
+		}
+		if err == nil {
+			err = errors.New("gRPC server stopped unexpectedly")
+		}
+		log.Error("bites: the gRPC server stopped serving", "addr", addr, "err", err)
+		return err
+	case <-life.Done():
+		s.beginGracefulStop()
+		// Wait briefly for Serve to finish unwinding after Stop/GracefulStop without deadlocking.
+		select {
+		case <-serveDone:
+		case <-time.After(250 * time.Millisecond):
+		}
+		return nil
+	}
+}
+
+func (s *Server) beginGracefulStop() {
+	s.stopping.Store(true)
+	s.gracefulOnce.Do(func() {
+		go func() {
+			defer close(s.gracefulDone)
+			s.g.GracefulStop()
+		}()
+	})
+}
+
+func (s *Server) hardStop() {
+	s.stopping.Store(true)
+	s.hardStopOnce.Do(func() {
+		s.g.Stop()
+		s.closeListener()
+	})
+}
+
+// beforeShutdown starts GracefulStop as soon as readiness fails so gRPC sends GOAWAY and drains
+// in-flight calls in parallel with the HTTP drain.
+func (s *Server) beforeShutdown(context.Context) error {
+	s.beginGracefulStop()
 	return nil
 }
 
@@ -466,27 +556,61 @@ func appChecked(app *bites.App) (checked bool) {
 }
 
 // stop is the Component's Stop, after the app's drain: GracefulStop lets the calls in flight end
-// within ctx, the drain's grace, and Stop cuts what is left.
+// within ctx, the drain's grace, and Stop cuts what is left without deadlocking on wedged handlers.
 func (s *Server) stop(ctx context.Context) error {
 	defer s.closeListener()
 	if ctx.Err() != nil {
-		// app.Close, or a test's end: no grace was given, so nothing is waited for or reported.
-		s.g.Stop()
-		return nil
-	}
-	done := make(chan struct{})
-	go func() {
-		s.g.GracefulStop()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		s.g.Stop()
-		<-done
+		s.hardStop()
+		// app.Close, or a test's end: no grace was given, so nothing is reported.
+		if errors.Is(context.Cause(ctx), bites.ErrServerClosed) {
+			return nil
+		}
+		// Shutdown grace ran out before Stop began: report that in-flight calls were hard-stopped.
 		return fmt.Errorf("grpcbites: the calls in flight did not end within the shutdown grace and were cut: %w", context.Cause(ctx))
 	}
+	s.beginGracefulStop()
+	// If ctx has a deadline, trigger hard-stop slightly before it expires so Stop returns cleanly
+	// inside the deadline instead of racing with the lifecycle runner abandoning Stop.
+	var cutoff <-chan time.Time
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			s.hardStop()
+			return fmt.Errorf("grpcbites: the calls in flight did not end within the shutdown grace and were cut: %w", context.DeadlineExceeded)
+		}
+		margin := min(50*time.Millisecond, rem/5)
+		t := time.NewTimer(rem - margin)
+		defer t.Stop()
+		cutoff = t.C
+	}
+	select {
+	case <-s.gracefulDone:
+		return nil
+	case <-cutoff:
+	case <-ctx.Done():
+	}
+	s.hardStop()
+	// Give GracefulStop a short bounded window to unwind after Stop(), without blocking forever if
+	// a handler ignores ctx.Done().
+	unwind := 250 * time.Millisecond
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl) - 5*time.Millisecond; rem < unwind {
+			unwind = max(rem, 0)
+		}
+	}
+	if unwind > 0 {
+		t := time.NewTimer(unwind)
+		defer t.Stop()
+		select {
+		case <-s.gracefulDone:
+		case <-t.C:
+		}
+	}
+	cause := context.Cause(ctx)
+	if cause == nil {
+		cause = context.DeadlineExceeded
+	}
+	return fmt.Errorf("grpcbites: the calls in flight did not end within the shutdown grace and were cut: %w", cause)
 }
 
 // refusal is the panic value of a mistake at a call: what was called, why, and the line.
