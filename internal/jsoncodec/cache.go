@@ -176,49 +176,8 @@ func schemasFingerprint(s wire.JSONSchemas) string {
 	for _, p := range ps {
 		b.WriteString(p.id)
 		b.WriteByte('=')
-		appendJSONSchemaKey(&b, p.js)
+		wire.AppendJSONSchemaKey(&b, p.js)
 		b.WriteByte(';')
 	}
 	return b.String()
-}
-
-func appendJSONSchemaKey(b *strings.Builder, s wire.JSONSchema) {
-	b.WriteByte('{')
-	b.WriteString(s.Type)
-	b.WriteByte('|')
-	for i, t := range s.Types {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(t)
-	}
-	b.WriteByte('|')
-	b.WriteString(s.Format)
-	b.WriteByte('|')
-	if s.Nullable {
-		b.WriteByte('N')
-	}
-	if s.Open {
-		b.WriteByte('O')
-	}
-	b.WriteByte('|')
-	for _, p := range s.Properties {
-		b.WriteString(p.Name)
-		if p.Required {
-			b.WriteByte('!')
-		}
-		b.WriteByte(':')
-		appendJSONSchemaKey(b, p.Schema)
-		b.WriteByte(',')
-	}
-	b.WriteByte('|')
-	if s.Items != nil {
-		appendJSONSchemaKey(b, *s.Items)
-	}
-	b.WriteByte('|')
-	for _, o := range s.OneOf {
-		appendJSONSchemaKey(b, o)
-		b.WriteByte(',')
-	}
-	b.WriteByte('}')
 }

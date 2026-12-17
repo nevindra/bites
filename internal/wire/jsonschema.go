@@ -3,6 +3,7 @@ package wire
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -24,6 +25,11 @@ type JSONSchema struct {
 	// OneOf lists alternative schemas the value may match, written as JSON Schema "oneOf". The
 	// zero value (nil) states no alternatives.
 	OneOf []JSONSchema
+	// Enum lists the fixed values the schema allows, written as JSON Schema "enum". Each value
+	// must match Type or Types (string, integer, number, boolean or null, with no duplicates) and
+	// cannot be combined with OneOf, Properties, Open, Items or Type "any". The zero value (nil)
+	// states no fixed set of values.
+	Enum []any
 	// Format is the OpenAPI format of a "string", "number" or "integer" type.
 	Format string
 	// Nullable says the type's own methods can write null (or read it), so the document
@@ -76,6 +82,7 @@ func (s JSONSchema) check(path string, above map[any]bool) error {
 	cycle := errors.New("the schema holds itself through Items, Properties or OneOf, so it never ends: a JSONSchema is a tree, so write each level out, and leave the last one without Items, Properties or OneOf" + at)
 	hasTypes := s.Types != nil
 	hasOneOf := s.OneOf != nil
+	hasEnum := s.Enum != nil
 	switch {
 	case s.Type != "" && hasTypes:
 		return errors.New("both Type and Types are set: give Type for one type or Types for several" + at)
@@ -85,6 +92,8 @@ func (s JSONSchema) check(path string, above map[any]bool) error {
 		switch {
 		case len(s.OneOf) < 2:
 			return errors.New("OneOf needs at least two schemas: for one schema, write it directly" + at)
+		case hasEnum:
+			return errors.New("Enum belongs on an element of OneOf, not beside OneOf" + at)
 		case s.Format != "":
 			return errors.New("Format belongs on an element of OneOf, not beside OneOf" + at)
 		case len(s.Properties) > 0 || s.Open:
@@ -144,6 +153,13 @@ func (s JSONSchema) check(path string, above map[any]bool) error {
 			return errors.New("Open is set but there are no Properties: Open says an object with Properties has members beyond them; for an object whose members are not stated, give Type \"object\" alone" + at)
 		case s.Items != nil && !hasArray:
 			return errors.New(`Items belongs to an array, and Types does not include "array"` + at)
+		case hasEnum && (len(s.Properties) > 0 || s.Open || s.Items != nil):
+			return errors.New("Enum cannot be combined with Properties, Open or Items" + at)
+		}
+		if hasEnum {
+			if err := checkEnum(s.Enum, "", s.Types, seen, s.Nullable, at); err != nil {
+				return err
+			}
 		}
 	default:
 		switch {
@@ -159,6 +175,15 @@ func (s JSONSchema) check(path string, above map[any]bool) error {
 			return errors.New("Open is set but there are no Properties: Open says an object with Properties has members beyond them; for an object whose members are not stated, give Type \"object\" alone" + at)
 		case s.Items != nil && s.Type != "array":
 			return errors.New("Items belongs to an array, and the type is " + strconv.Quote(s.Type) + at)
+		case hasEnum && s.Type == "any":
+			return errors.New(`Enum cannot be combined with Type "any": set Type or Types to the JSON type of the values` + at)
+		case hasEnum && (s.Type == "object" || s.Type == "array"):
+			return errors.New("Enum belongs to a string, integer, number or boolean type, and the type is " + strconv.Quote(s.Type) + at)
+		}
+		if hasEnum {
+			if err := checkEnum(s.Enum, s.Type, nil, nil, s.Nullable, at); err != nil {
+				return err
+			}
 		}
 	}
 	if len(s.Properties) > 0 {
@@ -280,6 +305,17 @@ func schemaFrom(v reflect.Value, copied map[schemaPart]reflect.Value) JSONSchema
 			s.Types[i] = ts.Index(i).String()
 		}
 	}
+	if enum := v.FieldByName("Enum"); enum.IsValid() && !enum.IsNil() {
+		s.Enum = make([]any, enum.Len())
+		for i := range enum.Len() {
+			raw := enum.Index(i).Interface()
+			if val, _, _, ok := normalizeEnumValue(raw); ok {
+				s.Enum[i] = val
+			} else {
+				s.Enum[i] = raw
+			}
+		}
+	}
 	if oneOf := v.FieldByName("OneOf"); oneOf.IsValid() && !oneOf.IsNil() {
 		if oneOf.Len() == 0 {
 			s.OneOf = []JSONSchema{}
@@ -320,4 +356,203 @@ func schemaFrom(v reflect.Value, copied map[schemaPart]reflect.Value) JSONSchema
 		}
 	}
 	return s
+}
+
+type (
+	enumNullKey  struct{}
+	enumBoolKey  bool
+	enumStrKey   string
+	enumIntKey   int64
+	enumUintKey  uint64
+	enumFloatKey float64
+)
+
+// normalizeEnumValue turns a Go scalar (including a named scalar type such as type Theme string)
+// into its canonical JSON scalar value, JSON Schema type name, and comparable duplicate key.
+func normalizeEnumValue(v any) (val any, jsonType string, key any, ok bool) {
+	if v == nil {
+		return nil, "null", enumNullKey{}, true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.String:
+		s := rv.String()
+		return s, "string", enumStrKey(s), true
+	case reflect.Bool:
+		b := rv.Bool()
+		return b, "boolean", enumBoolKey(b), true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n := rv.Int()
+		return n, "integer", enumIntKey(n), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		u := rv.Uint()
+		if u <= math.MaxInt64 {
+			n := int64(u)
+			return n, "integer", enumIntKey(n), true
+		}
+		return u, "integer", enumUintKey(u), true
+	case reflect.Float32, reflect.Float64:
+		f := rv.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, "invalid-float", nil, false
+		}
+		if f == 0 {
+			f = 0
+		}
+		if f >= -9223372036854775808.0 && f < 9223372036854775808.0 && math.Trunc(f) == f {
+			return f, "number", enumIntKey(int64(f)), true
+		}
+		return f, "number", enumFloatKey(f), true
+	}
+	return nil, "", nil, false
+}
+
+// NormalizeEnum returns a copy of enum with every named Go scalar normalized to its underlying
+// JSON scalar value (string, bool, int64, uint64, float64 or nil).
+func NormalizeEnum(enum []any) []any {
+	out := make([]any, len(enum))
+	for i, e := range enum {
+		if val, _, _, ok := normalizeEnumValue(e); ok {
+			out[i] = val
+		} else {
+			out[i] = e
+		}
+	}
+	return out
+}
+
+func showEnumVal(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case string:
+		return strconv.Quote(x)
+	case bool:
+		return strconv.FormatBool(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	}
+	return fmt.Sprint(v)
+}
+
+func checkEnum(enum []any, singleType string, multiTypes []string, multiSeen map[string]bool, nullable bool, at string) error {
+	if len(enum) == 0 {
+		return errors.New("Enum is empty: list at least one allowed value, or leave Enum nil" + at)
+	}
+	seen := make(map[any]bool, len(enum))
+	for i, e := range enum {
+		val, jt, key, ok := normalizeEnumValue(e)
+		if !ok {
+			if jt == "invalid-float" {
+				return fmt.Errorf("Enum[%d] is %v, which is not a JSON number: give a finite number%s", i, e, at)
+			}
+			return fmt.Errorf("Enum[%d] has Go type %T, which is not a JSON scalar: give a string, integer, number, boolean or nil%s", i, e, at)
+		}
+		if jt == "null" {
+			if nullable {
+				return errors.New("Enum lists nil, which Nullable already adds: drop nil from Enum" + at)
+			}
+			if multiSeen == nil {
+				return fmt.Errorf("Enum[%d] is nil, which does not match type %q: drop nil, or set Nullable%s", i, singleType, at)
+			}
+			if !multiSeen["null"] {
+				return fmt.Errorf("Enum[%d] is nil, and Types (%s) does not include \"null\"%s", i, strings.Join(multiTypes, ", "), at)
+			}
+		} else if multiSeen != nil {
+			matched := multiSeen[jt] || (jt == "integer" && multiSeen["number"])
+			if !matched {
+				return fmt.Errorf("Enum[%d] (%s) is a JSON %s, which is not in Types (%s)%s", i, showEnumVal(val), jt, strings.Join(multiTypes, ", "), at)
+			}
+		} else {
+			matched := jt == singleType || (jt == "integer" && singleType == "number")
+			if !matched {
+				return fmt.Errorf("Enum[%d] (%s) is a JSON %s, and the type is %q%s", i, showEnumVal(val), jt, singleType, at)
+			}
+		}
+		if seen[key] {
+			return fmt.Errorf("Enum lists %s twice: list each allowed value once%s", showEnumVal(val), at)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+// AppendJSONSchemaKey appends a canonical, injective fingerprint of s to b for cache keys.
+func AppendJSONSchemaKey(b *strings.Builder, s JSONSchema) {
+	b.WriteByte('{')
+	b.WriteString(s.Type)
+	b.WriteByte('|')
+	for i, t := range s.Types {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(t)
+	}
+	b.WriteByte('|')
+	b.WriteString(s.Format)
+	b.WriteByte('|')
+	if s.Nullable {
+		b.WriteByte('N')
+	}
+	if s.Open {
+		b.WriteByte('O')
+	}
+	b.WriteByte('|')
+	for i, e := range s.Enum {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		val, _, _, ok := normalizeEnumValue(e)
+		if !ok {
+			b.WriteByte('?')
+			b.WriteString(fmt.Sprint(e))
+			continue
+		}
+		switch x := val.(type) {
+		case nil:
+			b.WriteByte('N')
+		case bool:
+			if x {
+				b.WriteString("B1")
+			} else {
+				b.WriteString("B0")
+			}
+		case string:
+			b.WriteByte('S')
+			b.WriteString(strconv.Quote(x))
+		case int64:
+			b.WriteByte('I')
+			b.WriteString(strconv.FormatInt(x, 10))
+		case uint64:
+			b.WriteByte('U')
+			b.WriteString(strconv.FormatUint(x, 10))
+		case float64:
+			b.WriteByte('F')
+			b.WriteString(strconv.FormatUint(math.Float64bits(x), 16))
+		}
+	}
+	b.WriteByte('|')
+	for _, p := range s.Properties {
+		b.WriteString(p.Name)
+		if p.Required {
+			b.WriteByte('!')
+		}
+		b.WriteByte(':')
+		AppendJSONSchemaKey(b, p.Schema)
+		b.WriteByte(',')
+	}
+	b.WriteByte('|')
+	if s.Items != nil {
+		AppendJSONSchemaKey(b, *s.Items)
+	}
+	b.WriteByte('|')
+	for _, o := range s.OneOf {
+		AppendJSONSchemaKey(b, o)
+		b.WriteByte(',')
+	}
+	b.WriteByte('}')
 }

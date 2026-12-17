@@ -558,9 +558,16 @@ type JSONSchema struct {
 	Types []string
 	// OneOf lists alternative schemas the value may match, written as JSON Schema "oneOf". Needs
 	// at least two schemas, each checked by the same rules as a top-level JSONSchema, and cannot
-	// be combined with Type, Types, Format, Properties, Open or Items. The zero value (nil)
+	// be combined with Type, Types, Enum, Format, Properties, Open or Items. The zero value (nil)
 	// states no alternatives.
 	OneOf []JSONSchema
+	// Enum lists the fixed values the schema allows, written as JSON Schema "enum". Each value
+	// must match Type or Types (string, integer, number, boolean or null, with no duplicates) and
+	// cannot be combined with OneOf, Properties, Open, Items or Type "any". Named Go scalar values
+	// such as type Theme string constants are normalized to their underlying JSON scalar. A named
+	// type whose JSONSchema sets Enum is emitted once under components.schemas so every field and
+	// parameter references it. The zero value (nil) states no fixed set of values.
+	Enum []any
 	// Format is the OpenAPI format of a "string", "number" or "integer" type. Empty states none.
 	Format string
 	// Nullable says the type's own methods can write null (or read it), so the document allows

@@ -168,6 +168,12 @@ func (o Options) declared(t reflect.Type, dir Direction) (wire.JSONSchema, bool,
 		own = hasUnmarshaler(t)
 	}
 	text := delegateKind(t, decoding) == KindText
+	// A named string type that validates itself through UnmarshalText alone writes as a plain
+	// JSON string on encode, so its string-typed JSONSchema (for example an Enum) applies to
+	// responses too without forcing a boilerplate MarshalText method (ADR 0076, ADR 0123).
+	if !decoding && !own && t.Kind() == reflect.String && hasUnmarshaler(t) && delegateKind(t, true) == KindText {
+		own, text = true, true
+	}
 	switch {
 	case !own:
 		return none, false, nil

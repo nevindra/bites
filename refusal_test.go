@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -483,6 +484,61 @@ func TestEveryMistakeInTheAppsSettingsOrItsServingIsRefusedAtRegistrationWithThe
 			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{OneOf: []bites.JSONSchema{{Type: "string"}, {Type: "object", Format: "uuid"}}})}})
 		},
 			`JSONSchemaOf[stamp]: a format belongs to a string, number or integer, and the type is "object" (property "oneOf[1]")`, false},
+		{"JSONSchemaOf with empty Enum", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", Enum: []any{}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum is empty: list at least one allowed value, or leave Enum nil`, false},
+		{"JSONSchemaOf with Enum on Type any", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "any", Enum: []any{"a"}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum cannot be combined with Type "any": set Type or Types to the JSON type of the values`, false},
+		{"JSONSchemaOf with Enum on object", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "object", Enum: []any{"a"}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum belongs to a string, integer, number or boolean type, and the type is "object"`, false},
+		{"JSONSchemaOf with Enum beside OneOf", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{OneOf: []bites.JSONSchema{{Type: "string"}, {Type: "integer"}}, Enum: []any{"a"}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum belongs on an element of OneOf, not beside OneOf`, false},
+		{"JSONSchemaOf with Enum value mismatched with Type", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", Enum: []any{"a", 1}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum[1] (1) is a JSON integer, and the type is "string"`, false},
+		{"JSONSchemaOf with Enum value not in Types", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Types: []string{"string", "integer"}, Enum: []any{"a", true}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum[1] (true) is a JSON boolean, which is not in Types (string, integer)`, false},
+		{"JSONSchemaOf with nil in Enum on non-nullable Type", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", Enum: []any{"a", nil}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum[1] is nil, which does not match type "string": drop nil, or set Nullable`, false},
+		{"JSONSchemaOf with nil in Enum and Nullable", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", Nullable: true, Enum: []any{"a", nil}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum lists nil, which Nullable already adds: drop nil from Enum`, false},
+		{"JSONSchemaOf with duplicate value in Enum", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "number", Enum: []any{1, 1.0}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum lists 1 twice: list each allowed value once`, false},
+		{"JSONSchemaOf with non-scalar value in Enum", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "string", Enum: []any{struct{}{}}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum[0] has Go type struct {}, which is not a JSON scalar: give a string, integer, number, boolean or nil`, false},
+		{"JSONSchemaOf with NaN in Enum", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[stamp](bites.JSONSchema{Type: "number", Enum: []any{math.NaN()}})}})
+		},
+			`JSONSchemaOf[stamp]: Enum[0] is NaN, which is not a JSON number: give a finite number`, false},
 		{"JSONSchemaOf for a pointer type", func(*bites.App) {
 			here()
 			bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[*stamp](bites.JSONSchema{Type: "string"})}})

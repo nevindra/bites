@@ -166,7 +166,8 @@ They are shared components, so a page that reads the document sees one `Error` a
 
 **Schemas** live in `components`, named once however many routes use a type, and the same whatever order the routes were registered in.
 
-- A type that writes its own JSON (a database timestamp) is described by the schema the app gave it with [`JSONSchemaOf`](../reference/app.md#jsonschemaof).
+- A type that writes its own JSON (a database timestamp) is described by the schema the app gave it with [`JSONSchemaOf`](../reference/app.md#jsonschemaof), or by a `JSONSchema() bites.JSONSchema` method on a type the app owns.
+- A named type whose `JSONSchema` sets `Enum` (such as a domain string enum with `UnmarshalText`) is emitted once under `components.schemas` so every property, parameter and response references it.
 - A field of such a type with no schema is refused at Registration, so the document never says `{}` by accident.
 - `json.RawMessage` is `{}` on purpose.
 - A member whose shape is known but whose JSON the app does not decode is a [`RawJSON[T]`](../reference/input.md#rawjson), described as `T` and allowing `null`.

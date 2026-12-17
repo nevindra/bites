@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2594,5 +2596,151 @@ func TestCustomJSONSchemaTypesAndOneOfEmitOpenAPI31Schemas(t *testing.T) {
 	cyc.OneOf[1] = cyc
 	if err := cyc.Check(); err == nil || !strings.Contains(err.Error(), "holds itself") {
 		t.Fatalf("cycle in OneOf should be refused, got %v", err)
+	}
+}
+
+type uiTheme string
+
+const (
+	uiThemeLight  uiTheme = "light"
+	uiThemeDark   uiTheme = "dark"
+	uiThemeSystem uiTheme = "system"
+)
+
+func (u *uiTheme) UnmarshalText(b []byte) error {
+	switch uiTheme(b) {
+	case uiThemeLight, uiThemeDark, uiThemeSystem:
+		*u = uiTheme(b)
+		return nil
+	}
+	return errors.New("must be light, dark or system")
+}
+
+func (uiTheme) JSONSchema() bites.JSONSchema {
+	return bites.JSONSchema{Type: "string", Enum: []any{uiThemeLight, uiThemeDark, uiThemeSystem}}
+}
+
+type wirePriority int
+
+func (p wirePriority) MarshalJSON() ([]byte, error) { return []byte(strconv.Itoa(int(p))), nil }
+func (p *wirePriority) UnmarshalJSON(b []byte) error {
+	n, err := strconv.Atoi(string(b))
+	if err != nil {
+		return err
+	}
+	*p = wirePriority(n)
+	return nil
+}
+
+func TestNamedTypeWithUnmarshalTextAndJSONSchemaEnumEmitsOneSharedComponent(t *testing.T) {
+	type prefsReq struct {
+		Theme    uiTheme
+		Fallback bites.Opt[uiTheme]
+		Override bites.Null[uiTheme]
+		Choices  []uiTheme
+	}
+	type prefsOut struct {
+		Theme    uiTheme
+		Override bites.Null[uiTheme]
+		Priority wirePriority
+	}
+	app := bites.New(bites.Options{
+		Clock: bitetest.NewClock(),
+		Types: []bites.TypeInfo{
+			bites.JSONSchemaOf[wirePriority](bites.JSONSchema{
+				Type: "integer",
+				Enum: []any{wirePriority(1), wirePriority(2), wirePriority(3)},
+			}),
+		},
+	})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+	app.Public().Post("/prefs", func(_ context.Context, in struct {
+		Filter uiTheme `query:"filter" default:"light" example:"dark"`
+		Body   prefsReq
+	}) (prefsOut, error) {
+		return prefsOut{Theme: in.Body.Theme, Override: in.Body.Override, Priority: 2}, nil
+	})
+	raw, err := app.OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := map[string]any{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	// One shared component for uiTheme (even without MarshalText) and one for wirePriority.
+	if got := jsonOf(dig(doc, "components", "schemas", "uiTheme")); got != `{"enum":["light","dark","system"],"type":"string"}` {
+		t.Fatalf("uiTheme component = %s", got)
+	}
+	if dig(doc, "components", "schemas", "uiTheme.Request") != nil || dig(doc, "components", "schemas", "uiTheme.Response") != nil {
+		t.Fatalf("uiTheme should be one shared component, not split by mode: %v", dig(doc, "components", "schemas"))
+	}
+	if got := jsonOf(dig(doc, "components", "schemas", "wirePriority")); got != `{"enum":[1,2,3],"type":"integer"}` {
+		t.Fatalf("wirePriority component = %s", got)
+	}
+	// Query parameter, request body properties and response body properties all $ref the shared component.
+	params, _ := dig(doc, "paths", "/prefs", "post", "parameters").([]any)
+	if len(params) != 1 {
+		t.Fatalf("expected 1 param, got %v", params)
+	}
+	if got := jsonOf(dig(params[0], "schema")); got != `{"$ref":"#/components/schemas/uiTheme","default":"light","examples":["dark"]}` {
+		t.Fatalf("query param schema = %s", got)
+	}
+	reqProps := dig(doc, "components", "schemas", "prefsReq", "properties")
+	if got := jsonOf(dig(reqProps, "theme")); got != `{"$ref":"#/components/schemas/uiTheme"}` {
+		t.Fatalf("req theme = %s", got)
+	}
+	if got := jsonOf(dig(reqProps, "override")); got != `{"anyOf":[{"$ref":"#/components/schemas/uiTheme"},{"type":"null"}]}` {
+		t.Fatalf("req override = %s", got)
+	}
+	if got := jsonOf(dig(reqProps, "choices")); got != `{"items":{"$ref":"#/components/schemas/uiTheme"},"type":"array"}` {
+		t.Fatalf("req choices = %s", got)
+	}
+	resProps := dig(doc, "components", "schemas", "prefsOut", "properties")
+	if got := jsonOf(dig(resProps, "theme")); got != `{"$ref":"#/components/schemas/uiTheme"}` {
+		t.Fatalf("res theme = %s", got)
+	}
+	if got := jsonOf(dig(resProps, "priority")); got != `{"$ref":"#/components/schemas/wirePriority"}` {
+		t.Fatalf("res priority = %s", got)
+	}
+	// Runtime decoding and bitetest contract validation agree with the schema.
+	c := bitetest.New(t, app)
+	c.Post("/prefs?filter=dark", map[string]any{"theme": "light", "override": nil, "choices": []string{"system"}}).Expect(200)
+	bad := c.Post("/prefs?filter=neon", map[string]any{"theme": "light", "override": nil, "choices": []string{}})
+	if bad.Status != 400 || !strings.Contains(bad.Text(), "query.filter") {
+		t.Fatalf("invalid query enum: %d %s", bad.Status, bad.Text())
+	}
+	badBody := c.Post("/prefs", map[string]any{"theme": "neon", "override": nil, "choices": []string{}})
+	if badBody.Status != 400 || !strings.Contains(badBody.Text(), "body.theme") {
+		t.Fatalf("invalid body enum: %d %s", badBody.Status, badBody.Text())
+	}
+}
+
+func TestJSONSchemaOfEnumCacheDistinguishesDifferentEnumLists(t *testing.T) {
+	type out struct{ P wirePriority }
+	build := func(vals ...any) string {
+		app := bites.New(bites.Options{
+			Clock: bitetest.NewClock(),
+			Types: []bites.TypeInfo{
+				bites.JSONSchemaOf[wirePriority](bites.JSONSchema{Type: "integer", Enum: vals}),
+			},
+		})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "T", Version: "1"})
+		app.Public().Get("/p", func(context.Context, struct{}) (out, error) { return out{P: 1}, nil })
+		raw, err := app.OpenAPIDocument()
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := map[string]any{}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return jsonOf(dig(doc, "components", "schemas", "wirePriority"))
+	}
+	if got := build(1, 2); got != `{"enum":[1,2],"type":"integer"}` {
+		t.Fatalf("first app = %s", got)
+	}
+	if got := build(1, 2, 3); got != `{"enum":[1,2,3],"type":"integer"}` {
+		t.Fatalf("second app = %s", got)
 	}
 }

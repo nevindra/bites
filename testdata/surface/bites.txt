@@ -106,6 +106,7 @@ field Info.Version string
 field JSONProperty.Name string
 field JSONProperty.Required bool
 field JSONProperty.Schema JSONSchema
+field JSONSchema.Enum []any
 field JSONSchema.Format string
 field JSONSchema.Items *JSONSchema
 field JSONSchema.Nullable bool

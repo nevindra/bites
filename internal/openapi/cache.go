@@ -103,51 +103,10 @@ func schemasKey(s wire.JSONSchemas) string {
 	for _, p := range ps {
 		b.WriteString(p.id)
 		b.WriteByte('=')
-		appendSchemaKey(&b, p.js)
+		wire.AppendJSONSchemaKey(&b, p.js)
 		b.WriteByte(';')
 	}
 	return b.String()
-}
-
-func appendSchemaKey(b *strings.Builder, s wire.JSONSchema) {
-	b.WriteByte('{')
-	b.WriteString(s.Type)
-	b.WriteByte('|')
-	for i, t := range s.Types {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(t)
-	}
-	b.WriteByte('|')
-	b.WriteString(s.Format)
-	b.WriteByte('|')
-	if s.Nullable {
-		b.WriteByte('N')
-	}
-	if s.Open {
-		b.WriteByte('O')
-	}
-	b.WriteByte('|')
-	for _, p := range s.Properties {
-		b.WriteString(p.Name)
-		if p.Required {
-			b.WriteByte('!')
-		}
-		b.WriteByte(':')
-		appendSchemaKey(b, p.Schema)
-		b.WriteByte(',')
-	}
-	b.WriteByte('|')
-	if s.Items != nil {
-		appendSchemaKey(b, *s.Items)
-	}
-	b.WriteByte('|')
-	for _, o := range s.OneOf {
-		appendSchemaKey(b, o)
-		b.WriteByte(',')
-	}
-	b.WriteByte('}')
 }
 
 // collectDirectRefs appends every component key referenced inside v (excluding self).

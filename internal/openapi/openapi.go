@@ -400,6 +400,11 @@ func (g *gen) schema(t reflect.Type) (Schema, error) {
 			return g.build(t, sh)
 		}
 		return g.component(k, t, sh)
+	case jsoncodec.KindDeclared:
+		if named && len(sh.Declared.Enum) > 0 {
+			return g.component(k, t, sh)
+		}
+		return g.build(t, sh)
 	case jsoncodec.KindSlice, jsoncodec.KindArray, jsoncodec.KindMap:
 		if !named || !g.recursive(t) {
 			return g.build(t, sh)
@@ -910,7 +915,7 @@ func nullable(s Schema) Schema {
 		}
 		out := maps.Clone(s)
 		out["type"] = append(slices.Clone(ts), "null")
-		if enum, ok := s["enum"].([]any); ok {
+		if enum, ok := s["enum"].([]any); ok && !slices.Contains(enum, any(nil)) {
 			out["enum"] = append(append([]any{}, enum...), nil)
 		}
 		return out
@@ -929,7 +934,7 @@ func nullable(s Schema) Schema {
 		out[k] = v
 	}
 	out["type"] = []any{typ, "null"}
-	if enum, ok := s["enum"].([]any); ok {
+	if enum, ok := s["enum"].([]any); ok && !slices.Contains(enum, any(nil)) {
 		out["enum"] = append(append([]any{}, enum...), nil)
 	}
 	return out
@@ -962,6 +967,9 @@ func declaredSchema(d wire.JSONSchema, response, nested bool) Schema {
 	}
 	if d.Format != "" {
 		s["format"] = d.Format
+	}
+	if len(d.Enum) > 0 {
+		s["enum"] = wire.NormalizeEnum(d.Enum)
 	}
 	if len(d.Properties) > 0 {
 		props := make(Schema, len(d.Properties))
