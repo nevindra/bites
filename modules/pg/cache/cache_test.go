@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/cache"
 	"github.com/nevindra/bites/cache/cachetest"
@@ -279,5 +281,56 @@ func TestPackageMigrationsMatchesStoreMigrationsAndRefusesInvalidTable(t *testin
 			}()
 			fn()
 		})
+	}
+}
+
+// shiftedClockDB rewrites statement_timestamp() in every query to simulate a Postgres server whose
+// clock is shifted ahead of the application instance's wall clock.
+type shiftedClockDB struct {
+	pg.DB
+	shift string
+}
+
+func (d shiftedClockDB) rewrite(sql string) string {
+	return strings.ReplaceAll(sql, "statement_timestamp()", "(statement_timestamp() + interval '"+d.shift+"')")
+}
+
+func (d shiftedClockDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return d.DB.Exec(ctx, d.rewrite(sql), args...)
+}
+
+func (d shiftedClockDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return d.DB.Query(ctx, d.rewrite(sql), args...)
+}
+
+func (d shiftedClockDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return d.DB.QueryRow(ctx, d.rewrite(sql), args...)
+}
+
+func TestServerClockIsUsedByDefaultWhenNoCustomClockIsInjected(t *testing.T) {
+	_, pool := newStore(t, pgcache.Options{})
+	shifted := pgcache.NewWith(shiftedClockDB{DB: pool, shift: "1 hour"}, pgcache.Options{Log: quiet})
+	// Using plain context.Background() (no bitetest.Clock): expiry must be computed on Postgres's
+	// statement_timestamp() (+1h), not local time.Now().
+	before := time.Now()
+	if err := shifted.Set(context.Background(), "srv", []byte("v"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	e, ok, err := shifted.Get(context.Background(), "srv")
+	if err != nil || !ok {
+		t.Fatalf("Get on shifted server clock = (%+v, %v, %v); want hit", e, ok, err)
+	}
+	if d := e.Expires.Sub(before); d < 50*time.Minute || d > 70*time.Minute {
+		t.Fatalf("Expires - localNow = %v; want ~61m (Postgres statement_timestamp() + 1h + 1m TTL)", d)
+	}
+	// Locking and extending also agree on Postgres's clock.
+	if ok, err := shifted.Add(context.Background(), "lock", []byte("tok"), time.Minute); err != nil || !ok {
+		t.Fatalf("Add on server clock = (%v, %v); want (true, nil)", ok, err)
+	}
+	if ok, err := shifted.ExtendIf(context.Background(), "lock", []byte("tok"), 2*time.Minute); err != nil || !ok {
+		t.Fatalf("ExtendIf on server clock = (%v, %v); want (true, nil)", ok, err)
+	}
+	if ok, err := shifted.DeleteIf(context.Background(), "lock", []byte("tok")); err != nil || !ok {
+		t.Fatalf("DeleteIf on server clock = (%v, %v); want (true, nil)", ok, err)
 	}
 }

@@ -2,15 +2,15 @@
 // instances keeps its cache, its counters and its locks in the Redis it already has, so they are
 // one for the application and not one for each instance (ADR 0105, ADR 0093).
 //
-// An entry is a hash of two fields: the end of the entry in microseconds on the app's clock, and its
-// bytes. Every change is one Lua script, so it is one round trip and atomic for the key across every
-// instance that shares the server: two instances adding one key cannot both get it, a counter
-// adds up exactly, and a lock is extended and released only by the token that took it. The end is
-// judged on the app's clock (bites.Now(ctx)), the clock the cache computed it with, and the key's
-// TTL in Redis only frees the space, so a test on a bitetest.Clock moves it and a server whose
-// clock drifts does not disagree with the application. An entry is a key of its own, so a cluster
-// spreads the cache over its shards. The package depends on github.com/redis/go-redis/v9 and works
-// with Valkey as it does with Redis.
+// An entry is a hash of two fields: the end of the entry in microseconds and its bytes. Every
+// change is one Lua script, so it is one round trip and atomic for the key across every instance
+// that shares the server: two instances adding one key cannot both get it, a counter adds up
+// exactly, and a lock is extended and released only by the token that took it. By default the end
+// is judged on the Redis server's clock (redis.call('TIME')) so instances whose clocks differ agree
+// on every lock and TTL; when ctx carries a test clock (bitetest.Clock), bites.Now(ctx) is passed
+// so advancing the test clock moves the store. The key's TTL in Redis frees the space. An entry is
+// a key of its own, so a cluster spreads the cache over its shards. The package depends on
+// github.com/redis/go-redis/v9 and works with Valkey as it does with Redis.
 //
 //	import rediscache "github.com/nevindra/bites/modules/redis/cache"
 //
@@ -22,6 +22,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -82,54 +83,84 @@ func nilPointer(v any) bool {
 	return r.Kind() == reflect.Pointer && r.IsNil()
 }
 
-// ARGV of the scripts: 1 now (microseconds), then each script's own.
+// nowLua resolves now in microseconds: ARGV[1] when a test clock is active, else Redis TIME.
+const nowLuaWrite = `local now
+if ARGV[1] == '' then
+	if redis.replicate_commands then redis.replicate_commands() end
+	local t = redis.call('TIME')
+	now = tonumber(t[1]) * 1000000 + tonumber(t[2])
+else
+	now = tonumber(ARGV[1])
+end
+`
+
+// ARGV of the scripts: 1 now in microseconds (or "" to use Redis TIME), then each script's own.
 var (
-	// set: 2 end, 3 value, 4 ttl in milliseconds.
-	setScript = redis.NewScript(`
-redis.call('HSET', KEYS[1], 'e', ARGV[2], 'd', ARGV[3])
+	// get: returns {end, value} when live (or corrupt end so Go reports it), nil when missing or expired.
+	getScript = redis.NewScript(`
+local r = redis.call('HMGET', KEYS[1], 'e', 'd')
+if not r[1] then return nil end
+local e = tonumber(r[1])
+if not e then return {r[1], r[2] or ''} end
+local now
+if ARGV[1] == '' then
+	local t = redis.call('TIME')
+	now = tonumber(t[1]) * 1000000 + tonumber(t[2])
+else
+	now = tonumber(ARGV[1])
+end
+if e <= now then return nil end
+return {r[1], r[2] or ''}`)
+	// set: 2 ttl in microseconds, 3 value, 4 ttl in milliseconds.
+	setScript = redis.NewScript(nowLuaWrite + `
+local endt = string.format('%.0f', now + tonumber(ARGV[2]))
+redis.call('HSET', KEYS[1], 'e', endt, 'd', ARGV[3])
 redis.call('PEXPIRE', KEYS[1], ARGV[4])
 return 1`)
 	// add: as set; 1 when the key was free.
-	addScript = redis.NewScript(`
+	addScript = redis.NewScript(nowLuaWrite + `
 local e = tonumber(redis.call('HGET', KEYS[1], 'e'))
-if e and e > tonumber(ARGV[1]) then return 0 end
+if e and e > now then return 0 end
+local endt = string.format('%.0f', now + tonumber(ARGV[2]))
 redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[1], 'e', ARGV[2], 'd', ARGV[3])
+redis.call('HSET', KEYS[1], 'e', endt, 'd', ARGV[3])
 redis.call('PEXPIRE', KEYS[1], ARGV[4])
 return 1`)
 	// del: 1 when a live entry was removed. An expired one is removed too, and is 0.
-	delScript = redis.NewScript(`
+	delScript = redis.NewScript(nowLuaWrite + `
 local e = tonumber(redis.call('HGET', KEYS[1], 'e'))
 redis.call('DEL', KEYS[1])
-if e and e > tonumber(ARGV[1]) then return 1 end
+if e and e > now then return 1 end
 return 0`)
 	// delif: 2 value; removes only a live entry holding exactly it.
-	delIfScript = redis.NewScript(`
+	delIfScript = redis.NewScript(nowLuaWrite + `
 local r = redis.call('HMGET', KEYS[1], 'e', 'd')
 local e = tonumber(r[1])
-if e and e > tonumber(ARGV[1]) and r[2] == ARGV[2] then
+if e and e > now and r[2] == ARGV[2] then
 	redis.call('DEL', KEYS[1])
 	return 1
 end
 return 0`)
-	// extendif: 2 end, 3 value, 4 ttl in milliseconds; moves the end of a live entry holding
-	// exactly the value, and only that one.
-	extendIfScript = redis.NewScript(`
+	// extendif: 2 ttl in microseconds, 3 value, 4 ttl in milliseconds; moves the end of a live
+	// entry holding exactly the value, and only that one.
+	extendIfScript = redis.NewScript(nowLuaWrite + `
 local r = redis.call('HMGET', KEYS[1], 'e', 'd')
 local e = tonumber(r[1])
-if e and e > tonumber(ARGV[1]) and r[2] == ARGV[3] then
-	redis.call('HSET', KEYS[1], 'e', ARGV[2])
+if e and e > now and r[2] == ARGV[3] then
+	local endt = string.format('%.0f', now + tonumber(ARGV[2]))
+	redis.call('HSET', KEYS[1], 'e', endt)
 	redis.call('PEXPIRE', KEYS[1], ARGV[4])
 	return 1
 end
 return 0`)
-	// incr: 2 end for a new counter, 3 ttl in milliseconds, 4 delta. HINCRBY refuses a field that is
-	// not an integer and a sum that overflows, and changes nothing then.
-	incrScript = redis.NewScript(`
+	// incr: 2 ttl in microseconds for a new counter, 3 ttl in milliseconds, 4 delta. HINCRBY
+	// refuses a field that is not an integer and a sum that overflows, and changes nothing then.
+	incrScript = redis.NewScript(nowLuaWrite + `
 local e = tonumber(redis.call('HGET', KEYS[1], 'e'))
-if not e or e <= tonumber(ARGV[1]) then
+if not e or e <= now then
+	local endt = string.format('%.0f', now + tonumber(ARGV[2]))
 	redis.call('DEL', KEYS[1])
-	redis.call('HSET', KEYS[1], 'e', ARGV[2], 'd', '0')
+	redis.call('HSET', KEYS[1], 'e', endt, 'd', '0')
 	redis.call('PEXPIRE', KEYS[1], ARGV[3])
 end
 return redis.call('HINCRBY', KEYS[1], 'd', ARGV[4])`)
@@ -137,21 +168,48 @@ return redis.call('HINCRBY', KEYS[1], 'd', ARGV[4])`)
 
 func micros(t time.Time) int64 { return t.UnixMicro() }
 
-// when checks the clock and the ttl and returns now and the end in microseconds and the TTL in
-// whole milliseconds, rounded up.
-func when(ctx context.Context, ttl time.Duration) (now, end, ms int64, err error) {
+// customNow reports whether ctx carries a non-real clock (such as bitetest.Clock, which has no
+// monotonic reading, unlike time.Now()). When true it returns that clock's time; otherwise the
+// store lets Redis decide the time with TIME.
+func customNow(ctx context.Context) (time.Time, bool) {
+	t := bites.Now(ctx)
+	if t == t.Round(0) {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func nowArg(ctx context.Context) any {
+	if t, ok := customNow(ctx); ok {
+		return micros(t)
+	}
+	return ""
+}
+
+// when checks the clock and the ttl and returns the now script argument (microseconds for a test
+// clock, "" for Redis TIME), the ttl in microseconds (clamped to at least 1 microsecond so end > now
+// always holds), and the TTL in whole milliseconds, rounded up.
+func when(ctx context.Context, ttl time.Duration) (now any, ttlUs, ms int64, err error) {
 	if err := ctx.Err(); err != nil {
-		return 0, 0, 0, err
+		return nil, 0, 0, err
 	}
 	if ttl <= 0 {
-		return 0, 0, 0, fmt.Errorf("redis/cache: ttl is %v: an entry must live a positive time", ttl)
+		return nil, 0, 0, fmt.Errorf("redis/cache: ttl is %v: an entry must live a positive time", ttl)
 	}
-	t := bites.Now(ctx)
-	now, end = micros(t), micros(t.Add(ttl))
-	if now < 0 || end > maxExact {
-		return 0, 0, 0, fmt.Errorf("redis/cache: the time %v is outside the years 1970 to 2255 that a Lua number holds exactly in microseconds", t.Add(ttl))
+	ttl = max(ttl, time.Microsecond)
+	ms = (ttl + time.Millisecond - 1).Milliseconds()
+	if t, ok := customNow(ctx); ok {
+		n, end := micros(t), micros(t.Add(ttl))
+		if n < 0 || end > maxExact {
+			return nil, 0, 0, fmt.Errorf("redis/cache: the time %v is outside the years 1970 to 2255 that a Lua number holds exactly in microseconds", t.Add(ttl))
+		}
+		return n, end - n, ms, nil
 	}
-	return now, end, (ttl + time.Millisecond - 1).Milliseconds(), nil
+	ttlUs = ttl.Microseconds()
+	if t := time.Now(); micros(t)+ttlUs > maxExact {
+		return nil, 0, 0, fmt.Errorf("redis/cache: the time %v is outside the years 1970 to 2255 that a Lua number holds exactly in microseconds", t.Add(ttl))
+	}
+	return "", ttlUs, ms, nil
 }
 
 // Get returns the live entry under key.
@@ -159,33 +217,30 @@ func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error) 
 	if err := ctx.Err(); err != nil {
 		return cache.Entry{}, false, err
 	}
-	r, err := s.c.HMGet(ctx, key, "e", "d").Result()
+	r, err := getScript.Run(ctx, s.c, []string{key}, nowArg(ctx)).StringSlice()
+	if errors.Is(err, redis.Nil) {
+		return cache.Entry{}, false, nil
+	}
 	if err != nil {
 		return cache.Entry{}, false, fmt.Errorf("redis/cache: get: %w", err)
 	}
-	es, _ := r[0].(string)
-	d, _ := r[1].(string)
-	if es == "" {
+	if len(r) < 2 || r[0] == "" {
 		return cache.Entry{}, false, nil
 	}
-	e, err := strconv.ParseInt(es, 10, 64)
+	e, err := strconv.ParseInt(r[0], 10, 64)
 	if err != nil {
-		return cache.Entry{}, false, fmt.Errorf("redis/cache: get: the key %q holds %q for its end, which is not a number: it was not written by this store", key, es)
+		return cache.Entry{}, false, fmt.Errorf("redis/cache: get: the key %q holds %q for its end, which is not a number: it was not written by this store", key, r[0])
 	}
-	if e <= micros(bites.Now(ctx)) {
-		return cache.Entry{}, false, nil
-	}
-	return cache.Entry{Value: []byte(d), Expires: time.UnixMicro(e)}, true, nil
+	return cache.Entry{Value: []byte(r[1]), Expires: time.UnixMicro(e)}, true, nil
 }
 
 // Set replaces key with value, ending ttl from now.
 func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
-	now, end, ms, err := when(ctx, ttl)
+	now, ttlUs, ms, err := when(ctx, ttl)
 	if err != nil {
 		return err
 	}
-	_ = now
-	if err := setScript.Run(ctx, s.c, []string{key}, now, end, value, ms).Err(); err != nil {
+	if err := setScript.Run(ctx, s.c, []string{key}, now, ttlUs, value, ms).Err(); err != nil {
 		return fmt.Errorf("redis/cache: set: %w", err)
 	}
 	return nil
@@ -193,11 +248,11 @@ func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 
 // Add sets key only when no live entry holds it, atomically across every instance.
 func (s *Store) Add(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
-	now, end, ms, err := when(ctx, ttl)
+	now, ttlUs, ms, err := when(ctx, ttl)
 	if err != nil {
 		return false, err
 	}
-	n, err := addScript.Run(ctx, s.c, []string{key}, now, end, value, ms).Int()
+	n, err := addScript.Run(ctx, s.c, []string{key}, now, ttlUs, value, ms).Int()
 	if err != nil {
 		return false, fmt.Errorf("redis/cache: add: %w", err)
 	}
@@ -209,7 +264,7 @@ func (s *Store) Delete(ctx context.Context, key string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	n, err := delScript.Run(ctx, s.c, []string{key}, micros(bites.Now(ctx))).Int()
+	n, err := delScript.Run(ctx, s.c, []string{key}, nowArg(ctx)).Int()
 	if err != nil {
 		return false, fmt.Errorf("redis/cache: delete: %w", err)
 	}
@@ -221,7 +276,7 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	n, err := delIfScript.Run(ctx, s.c, []string{key}, micros(bites.Now(ctx)), value).Int()
+	n, err := delIfScript.Run(ctx, s.c, []string{key}, nowArg(ctx), value).Int()
 	if err != nil {
 		return false, fmt.Errorf("redis/cache: delete if: %w", err)
 	}
@@ -231,11 +286,11 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 // ExtendIf makes key's live entry end ttl from now only when it holds exactly value, atomically
 // across every instance.
 func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
-	now, end, ms, err := when(ctx, ttl)
+	now, ttlUs, ms, err := when(ctx, ttl)
 	if err != nil {
 		return false, err
 	}
-	n, err := extendIfScript.Run(ctx, s.c, []string{key}, now, end, value, ms).Int()
+	n, err := extendIfScript.Run(ctx, s.c, []string{key}, now, ttlUs, value, ms).Int()
 	if err != nil {
 		return false, fmt.Errorf("redis/cache: extend if: %w", err)
 	}
@@ -244,11 +299,11 @@ func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time
 
 // Increment adds delta to the integer under key; see cache.Store.Increment.
 func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error) {
-	now, end, ms, err := when(ctx, ttl)
+	now, ttlUs, ms, err := when(ctx, ttl)
 	if err != nil {
 		return 0, err
 	}
-	n, err := incrScript.Run(ctx, s.c, []string{key}, now, end, ms, delta).Int64()
+	n, err := incrScript.Run(ctx, s.c, []string{key}, now, ttlUs, ms, delta).Int64()
 	if err != nil {
 		if strings.Contains(err.Error(), "not an integer") || strings.Contains(err.Error(), "overflow") {
 			return 0, fmt.Errorf("redis/cache: increment: the entry is not an integer, or the sum overflows an int64, so nothing changed: increment only keys that Increment made (%w)", err)

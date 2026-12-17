@@ -2,9 +2,10 @@
 // behind one balancer and has no Redis keeps its cache, its counters and its locks in the Postgres it
 // already has, so they are one for the application and not one for each instance (ADR 0105).
 //
-// An entry is one row: the key, the bytes and the end of the entry in microseconds on the app's clock
-// (bites.Now(ctx)), the clock the cache computed it with, never Postgres's, so a test on a
-// bitetest.Clock moves it and instances whose clocks differ differ in their entries by that skew.
+// An entry is one row: the key, the bytes and the end of the entry in microseconds. By default
+// every expiration is judged on Postgres's clock (statement_timestamp()) so instances whose clocks
+// differ agree on every lock and TTL; when ctx carries a test clock (bitetest.Clock), bites.Now(ctx)
+// is used so advancing the test clock moves the store.
 // Every change is one statement and so one round trip, atomic for the key across every instance: an
 // INSERT ... ON CONFLICT DO UPDATE that takes the row lock decides who adds a free key and how a
 // counter adds up, and a DELETE or an UPDATE that names the value is how a lock is released or
@@ -139,31 +140,39 @@ func newStore(db pg.DB, o Options, where string) *Store {
 	t := `"` + o.Table + `"`
 	s := &Store{db: db, opt: o, table: t}
 	s.target = checkhook.Target(db)
+	// $N is NULL unless ctx carries a custom clock (such as bitetest.Clock), else Postgres's
+	// statement_timestamp() in Unix microseconds, so instances with skewed clocks agree on every
+	// lock and TTL.
+	nowSQL := func(n int) string {
+		return fmt.Sprintf("coalesce($%d::bigint, trunc(extract(epoch from statement_timestamp()) * 1000000)::bigint)", n)
+	}
 	s.q = queries{
-		// $1 key, $2 now, in microseconds; expires is a bigint of microseconds. A row is live
-		// while expires > now.
-		get: `SELECT value, expires FROM ` + t + ` WHERE key = $1 AND expires > $2`,
-		// $1 key, $2 value, $3 expires
-		set: `INSERT INTO ` + t + ` (key, value, expires) VALUES ($1, $2, $3)
+		// $1 key, $2 now (microseconds, or NULL for statement_timestamp()). A row is live while
+		// expires > now.
+		get: `SELECT value, expires FROM ` + t + ` WHERE key = $1 AND expires > ` + nowSQL(2),
+		// $1 key, $2 value, $3 now (or NULL), $4 ttl in microseconds
+		set: `INSERT INTO ` + t + ` (key, value, expires) VALUES ($1, $2, ` + nowSQL(3) + ` + $4)
 ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires`,
-		// $4 now: the conflicting row is replaced only when it has expired; otherwise the
-		// statement holds the row's lock, writes nothing and affects no row.
-		add: `INSERT INTO ` + t + ` AS t (key, value, expires) VALUES ($1, $2, $3)
-ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE t.expires <= $4`,
-		del:   `WITH d AS (DELETE FROM ` + t + ` WHERE key = $1 RETURNING expires) SELECT coalesce(bool_or(expires > $2), false) FROM d`,
-		delIf: `DELETE FROM ` + t + ` WHERE key = $1 AND value = $2 AND expires > $3`,
-		// $1 key, $2 value, $3 now, $4 the new end: only a live row holding the value moves.
-		extendIf: `UPDATE ` + t + ` SET expires = $4 WHERE key = $1 AND expires > $3 AND value = $2`,
-		// $1 key, $2 delta, $3 now, $4 the end of a new counter. A new or expired counter starts
-		// at the delta and takes the new end; a live one adds and keeps its end. The cast refuses
-		// a value that is not an integer and a sum past an int64, and the statement then changes
-		// nothing.
-		incr: `INSERT INTO ` + t + ` AS t (key, value, expires) VALUES ($1, convert_to($2::bigint::text, 'UTF8'), $4)
+		// $1 key, $2 value, $3 now (or NULL), $4 ttl in microseconds: the conflicting row is
+		// replaced only when it has expired; otherwise the statement holds the row's lock, writes
+		// nothing and affects no row.
+		add: `INSERT INTO ` + t + ` AS t (key, value, expires) VALUES ($1, $2, ` + nowSQL(3) + ` + $4)
+ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE t.expires <= ` + nowSQL(3),
+		del:   `WITH d AS (DELETE FROM ` + t + ` WHERE key = $1 RETURNING expires) SELECT coalesce(bool_or(expires > ` + nowSQL(2) + `), false) FROM d`,
+		delIf: `DELETE FROM ` + t + ` WHERE key = $1 AND value = $2 AND expires > ` + nowSQL(3),
+		// $1 key, $2 value, $3 now (or NULL), $4 ttl in microseconds: only a live row holding the
+		// value moves.
+		extendIf: `UPDATE ` + t + ` SET expires = ` + nowSQL(3) + ` + $4 WHERE key = $1 AND expires > ` + nowSQL(3) + ` AND value = $2`,
+		// $1 key, $2 delta, $3 now (or NULL), $4 ttl in microseconds for a new counter. A new or
+		// expired counter starts at the delta and takes the new end; a live one adds and keeps its
+		// end. The cast refuses a value that is not an integer and a sum past an int64, and the
+		// statement then changes nothing.
+		incr: `INSERT INTO ` + t + ` AS t (key, value, expires) VALUES ($1, convert_to($2::bigint::text, 'UTF8'), ` + nowSQL(3) + ` + $4)
 ON CONFLICT (key) DO UPDATE SET
-	value = CASE WHEN t.expires <= $3 THEN excluded.value ELSE convert_to((convert_from(t.value, 'UTF8')::bigint + $2::bigint)::text, 'UTF8') END,
-	expires = CASE WHEN t.expires <= $3 THEN excluded.expires ELSE t.expires END
+	value = CASE WHEN t.expires <= ` + nowSQL(3) + ` THEN excluded.value ELSE convert_to((convert_from(t.value, 'UTF8')::bigint + $2::bigint)::text, 'UTF8') END,
+	expires = CASE WHEN t.expires <= ` + nowSQL(3) + ` THEN excluded.expires ELSE t.expires END
 RETURNING convert_from(value, 'UTF8')::bigint`,
-		sweep:  fmt.Sprintf(`DELETE FROM %[1]s WHERE key IN (SELECT key FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
+		sweep:  fmt.Sprintf(`DELETE FROM %[1]s WHERE key IN (SELECT key FROM %[1]s WHERE expires <= %s LIMIT %d FOR UPDATE SKIP LOCKED)`, t, nowSQL(1), sweepBatch),
 		schema: schemaSQL(o.Table),
 	}
 	return s
@@ -228,18 +237,40 @@ func (s *Store) Check(ctx context.Context) error {
 	return store.Check(ctx, s.db, "pg/cache", s.Migrations(), s.opt.Table)
 }
 
-// when checks the context and the ttl and returns now and the end in microseconds. A ttl under a
+// customNow reports whether ctx carries a non-real clock (such as bitetest.Clock, which has no
+// monotonic reading, unlike time.Now()). When true it returns that clock's time; otherwise the
+// store lets Postgres decide the time with statement_timestamp().
+func customNow(ctx context.Context) (time.Time, bool) {
+	t := bites.Now(ctx)
+	if t == t.Round(0) {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func nowArg(ctx context.Context) any {
+	if t, ok := customNow(ctx); ok {
+		return t.UnixMicro()
+	}
+	return nil
+}
+
+// when checks the context and the ttl and returns the now SQL argument (microseconds when a custom
+// clock is active, nil for statement_timestamp()) and the ttl in microseconds. A ttl under a
 // microsecond is one, so the entry does not end as it is made.
-func when(ctx context.Context, ttl time.Duration) (now, end int64, err error) {
+func when(ctx context.Context, ttl time.Duration) (now any, ttlUs int64, err error) {
 	if err := ctx.Err(); err != nil {
-		return 0, 0, err
+		return nil, 0, err
 	}
 	if ttl <= 0 {
-		return 0, 0, fmt.Errorf("pg/cache: ttl is %v: an entry must live a positive time", ttl)
+		return nil, 0, fmt.Errorf("pg/cache: ttl is %v: an entry must live a positive time", ttl)
 	}
 	ttl = max(ttl, time.Microsecond)
-	t := bites.Now(ctx)
-	return t.UnixMicro(), t.Add(ttl).UnixMicro(), nil
+	if t, ok := customNow(ctx); ok {
+		n := t.UnixMicro()
+		return n, t.Add(ttl).UnixMicro() - n, nil
+	}
+	return nil, ttl.Microseconds(), nil
 }
 
 // Get returns the live entry under key.
@@ -251,7 +282,7 @@ func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error) 
 		v []byte
 		e int64
 	)
-	err := s.db.QueryRow(ctx, s.q.get, key, bites.Now(ctx).UnixMicro()).Scan(&v, &e)
+	err := s.db.QueryRow(ctx, s.q.get, key, nowArg(ctx)).Scan(&v, &e)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return cache.Entry{}, false, nil
 	}
@@ -263,14 +294,14 @@ func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error) 
 
 // Set replaces key with value, ending ttl from now.
 func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
-	_, end, err := when(ctx, ttl)
+	now, ttlUs, err := when(ctx, ttl)
 	if err != nil {
 		return err
 	}
 	if value == nil {
 		value = []byte{}
 	}
-	if _, err := s.db.Exec(ctx, s.q.set, key, value, end); err != nil {
+	if _, err := s.db.Exec(ctx, s.q.set, key, value, now, ttlUs); err != nil {
 		return fmt.Errorf("pg/cache: set: %w", s.unmanaged(err))
 	}
 	return nil
@@ -278,14 +309,14 @@ func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 
 // Add sets key only when no live entry holds it: one statement that locks the row.
 func (s *Store) Add(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
-	now, end, err := when(ctx, ttl)
+	now, ttlUs, err := when(ctx, ttl)
 	if err != nil {
 		return false, err
 	}
 	if value == nil {
 		value = []byte{}
 	}
-	tag, err := s.db.Exec(ctx, s.q.add, key, value, end, now)
+	tag, err := s.db.Exec(ctx, s.q.add, key, value, now, ttlUs)
 	if err != nil {
 		return false, fmt.Errorf("pg/cache: add: %w", s.unmanaged(err))
 	}
@@ -298,7 +329,7 @@ func (s *Store) Delete(ctx context.Context, key string) (bool, error) {
 		return false, err
 	}
 	var live bool
-	if err := s.db.QueryRow(ctx, s.q.del, key, bites.Now(ctx).UnixMicro()).Scan(&live); err != nil {
+	if err := s.db.QueryRow(ctx, s.q.del, key, nowArg(ctx)).Scan(&live); err != nil {
 		return false, fmt.Errorf("pg/cache: delete: %w", s.unmanaged(err))
 	}
 	return live, nil
@@ -312,7 +343,7 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 	if value == nil {
 		value = []byte{}
 	}
-	tag, err := s.db.Exec(ctx, s.q.delIf, key, value, bites.Now(ctx).UnixMicro())
+	tag, err := s.db.Exec(ctx, s.q.delIf, key, value, nowArg(ctx))
 	if err != nil {
 		return false, fmt.Errorf("pg/cache: delete if: %w", s.unmanaged(err))
 	}
@@ -321,14 +352,14 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 
 // ExtendIf makes key's live entry end ttl from now only when it holds exactly value: one UPDATE.
 func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
-	now, end, err := when(ctx, ttl)
+	now, ttlUs, err := when(ctx, ttl)
 	if err != nil {
 		return false, err
 	}
 	if value == nil {
 		value = []byte{}
 	}
-	tag, err := s.db.Exec(ctx, s.q.extendIf, key, value, now, end)
+	tag, err := s.db.Exec(ctx, s.q.extendIf, key, value, now, ttlUs)
 	if err != nil {
 		return false, fmt.Errorf("pg/cache: extend if: %w", s.unmanaged(err))
 	}
@@ -337,12 +368,12 @@ func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time
 
 // Increment adds delta to the integer under key; see cache.Store.Increment.
 func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error) {
-	now, end, err := when(ctx, ttl)
+	now, ttlUs, err := when(ctx, ttl)
 	if err != nil {
 		return 0, err
 	}
 	var n int64
-	if err := s.db.QueryRow(ctx, s.q.incr, key, delta, now, end).Scan(&n); err != nil {
+	if err := s.db.QueryRow(ctx, s.q.incr, key, delta, now, ttlUs).Scan(&n); err != nil {
 		// 22P02 is a value that is not a number, 22003 one past an int64 and 22021 one that is not
 		// text, each from the casts of queries.incr.
 		var pe *pgconn.PgError
@@ -356,9 +387,10 @@ func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time
 
 // Sweep deletes the rows whose entry has ended, in batches of 1000, and returns how many. It is what
 // Run does every SweepEvery. Several instances may sweep at once: a row being deleted by one
-// is skipped by the others. It decides with bites.Now(ctx), the app's clock.
+// is skipped by the others. It uses Postgres's clock (statement_timestamp()), or bites.Now(ctx) when
+// ctx carries a test clock.
 func (s *Store) Sweep(ctx context.Context) (int, error) {
-	now := bites.Now(ctx).UnixMicro()
+	now := nowArg(ctx)
 	total := 0
 	for {
 		tag, err := s.db.Exec(ctx, s.q.sweep, now)

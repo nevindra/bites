@@ -220,3 +220,17 @@ func TestTheStoreHoldsTheLockSpec(t *testing.T) {
 		return s
 	})
 }
+
+func TestATTLUnderAMicrosecondIsClampedToOneMicrosecond(t *testing.T) {
+	st, _, _ := newStore(t)
+	ctx, _ := cachetest.Context(t)
+	if ok, err := st.Add(ctx, "lock", []byte("tok"), time.Nanosecond); err != nil || !ok {
+		t.Fatalf("Add with 1ns TTL = (%v, %v); want (true, nil)", ok, err)
+	}
+	if ok, err := st.Add(ctx, "lock", []byte("other"), time.Minute); err != nil || ok {
+		t.Fatalf("second Add while 1ns lock is live = (%v, %v); want (false, nil)", ok, err)
+	}
+	if _, ok, err := st.Get(ctx, "lock"); err != nil || !ok {
+		t.Fatalf("Get of 1ns entry = (%v, %v); want live", ok, err)
+	}
+}
