@@ -54,6 +54,14 @@ type RateOptions struct {
 	// MaxKeys bounds the in-memory store: 100,000 keys when zero, about 5 MB (50 B a key). It is
 	// refused together with Store.
 	MaxKeys int
+
+	// OnLimit returns the error Serve answers when a request exceeds the limit (for example
+	// bites.NotFound("not found") so a token-lookup route does not act as an existence oracle).
+	// When nil (the default), Serve answers 429 Too Many Requests with Retry-After,
+	// RateLimit-Policy and RateLimit headers. If OnLimit returns nil, Serve falls back to that
+	// default 429 rather than letting an over-limit request through. OnLimit applies to Serve
+	// only; Allow has no Request and always returns the 429.
+	OnLimit func(bites.Request) error
 }
 
 // FailMode is what a Rate does when its Store returns an error (RateOptions.OnStoreError). The
@@ -125,6 +133,7 @@ type Rate struct {
 	interval time.Duration
 	burst    int
 	key      func(bites.Request) string
+	onLimit  func(bites.Request) error
 	store    Store
 	failOpen bool
 	mem      *memoryBuckets
@@ -175,6 +184,7 @@ func NewRate(o RateOptions) *Rate {
 		interval: o.Period / time.Duration(o.Limit),
 		burst:    o.Burst,
 		key:      o.Key,
+		onLimit:  o.OnLimit,
 		store:    o.Store,
 		failOpen: o.OnStoreError == FailOpen,
 		name:     o.Name,
@@ -203,10 +213,10 @@ func NewRate(o RateOptions) *Rate {
 
 // Serve limits the request by the key of RateOptions.Key, the client's address when that is nil.
 // An allowed request goes on, and its answer carries RateLimit-Policy and RateLimit; one over the
-// limit is answered 429 problem+json with Retry-After and the same two headers, and goes no
-// further. Give the Rate to app.Use to count every request, 404s included, or with Use to a group
-// or a route for a limit of their own. With the in-memory store and the default key it allocates
-// nothing for a key it has seen.
+// limit is answered by RateOptions.OnLimit when set and non-nil, or otherwise 429 problem+json
+// with Retry-After and the same two headers, and goes no further. Give the Rate to app.Use to
+// count every request, 404s included, or with Use to a group or a route for a limit of their own.
+// With the in-memory store and the default key it allocates nothing for a key it has seen.
 func (l *Rate) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
 	var d Decision
 	var err error
@@ -223,6 +233,11 @@ func (l *Rate) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 		return next.Call(ctx), nil
 	}
 	if !d.Allowed {
+		if l.onLimit != nil {
+			if err := l.onLimit(req); err != nil {
+				return bites.Response{}, err
+			}
+		}
 		return bites.Response{}, l.refusal(d)
 	}
 	res := next.Call(ctx)
@@ -231,12 +246,16 @@ func (l *Rate) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 	return res, nil
 }
 
-// Describe declares the 429 for the API document (ADR 0069), the room of the RateLimit header in
-// the request's slab (ADR 0055) and the Name no other Rate the app is given may have. It is read
-// at Registration, through bites.Describer.
+// Describe declares the 429 for the API document when RateOptions.OnLimit is nil (ADR 0069), the
+// room of the RateLimit header in the request's slab (ADR 0055) and the Name no other Rate the app
+// is given may have. It is read at Registration, through bites.Describer.
 func (l *Rate) Describe() bites.MiddlewareInfo {
+	var answers []int
+	if l.onLimit == nil {
+		answers = []int{429}
+	}
 	return describe(coreapi.LimitDecl{
-		Name: "limit.Rate", Answers: []int{429}, Room: rateRoom,
+		Name: "limit.Rate", Answers: answers, Room: rateRoom,
 		Kind: "limit.Rate", Limiter: l.name, Same: l,
 		Why: "a Store keeps a limit's buckets under its Name and the RateLimit headers name it, so the two would share buckets and headers",
 	})

@@ -23,6 +23,7 @@ field RateOptions.Key func(bites.Request) string
 field RateOptions.Limit int
 field RateOptions.MaxKeys int
 field RateOptions.Name string
+field RateOptions.OnLimit func(bites.Request) error
 field RateOptions.OnStoreError FailMode
 field RateOptions.Period time.Duration
 field RateOptions.Store Store

@@ -539,6 +539,29 @@ Content-Type: application/problem+json
 {"title":"Too Many Requests","status":429,"detail":"the rate limit is reached; retry after 1 s"}
 ```
 
+### Customising the over-limit response
+
+Set `OnLimit` in [`RateOptions`](../reference/limit.md#limitrateoptions) to return a custom error when a request passes the limit, such as a 404 on a token-lookup route so clients cannot probe whether a token exists:
+
+<!-- compiles: body -->
+```go
+tokenLimit := limit.NewRate(limit.RateOptions{
+	Name:    "tokens",
+	Limit:   10,
+	Period:  time.Minute,
+	OnLimit: func(bites.Request) error { return bites.NotFound("not found") },
+})
+app.Public().Get("/tokens/{tok}", func(context.Context, struct {
+	Tok string `path:"tok"`
+}) (bites.Text, error) {
+	return bites.Text{Body: "ok"}, nil
+}, bites.Use(tokenLimit), bites.ErrorStatuses(404))
+```
+
+- When `OnLimit` is nil (the default), `Serve` answers **429** with `Retry-After`, `RateLimit-Policy` and `RateLimit`.
+- When `OnLimit` returns a non-nil error, `Serve` answers that error without rate-limit headers, and `Describe` omits 429 from the API document.
+- When `OnLimit` returns nil, `Serve` falls back to the default **429** so an over-limit request is never let through.
+
 ### A limit per user
 
 Give the Router a policy that calls [`Allow`](../reference/limit.md#limitrateallow) with the user's id. A policy runs after the user's Provider, so the user is known, and only the routes under that Router are limited:

@@ -2,6 +2,7 @@ package limit_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,5 +313,161 @@ func TestARefusalSaysAtLeastOneSecondAndTheLongestWaitDoesNotWrapAround(t *testi
 		if r := srv.Do(req("GET", "/users/7")); r.Status != 429 || r.Get("retry-after") != want {
 			t.Errorf("a RetryAfter of %v: %d with Retry-After %q, want 429 with %s", retry, r.Status, r.Get("retry-after"), want)
 		}
+	}
+}
+
+func TestOnLimitReturnsCustomErrorWithoutRateLimitHeadersAndOmits429FromOpenAPI(t *testing.T) {
+	t.Parallel()
+	var seenPath atomic.Value
+	var handlerHits atomic.Int32
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "tokens", Version: "1"})
+
+	tokenLimit := limit.NewRate(limit.RateOptions{
+		Name:   "tokens",
+		Limit:  2,
+		Period: time.Minute,
+		OnLimit: func(r bites.Request) error {
+			seenPath.Store(r.Path())
+			return bites.NotFound("not found")
+		},
+	})
+	defaultLimit := limit.NewRate(limit.RateOptions{
+		Name:   "default-api",
+		Limit:  2,
+		Period: time.Minute,
+	})
+
+	app.Public().Get("/tokens/{tok}", func(_ context.Context, in struct {
+		Tok string `path:"tok"`
+	}) (bites.Text, error) {
+		handlerHits.Add(1)
+		return bites.Text{Body: in.Tok}, nil
+	}, bites.Use(tokenLimit), bites.ErrorStatuses(404))
+
+	app.Public().Get("/items", func(_ context.Context, _ struct{}) (bites.Text, error) {
+		return bites.Text{Body: "ok"}, nil
+	}, bites.Use(defaultLimit))
+
+	srv := bitetest.New(t, app)
+	srv.Get("/tokens/abc").Expect(200)
+	srv.Get("/tokens/def").Expect(200)
+	if handlerHits.Load() != 2 {
+		t.Fatalf("handlerHits = %d, want 2", handlerHits.Load())
+	}
+
+	r := srv.Get("/tokens/secret")
+	wantProblem(t, r, 404, `{"title":"Not Found","status":404,"detail":"not found"}`)
+	if r.Get("retry-after") != "" || r.Get("ratelimit") != "" || r.Get("ratelimit-policy") != "" {
+		t.Fatalf("anti-oracle 404 leaked rate-limit headers: %v", r.Header)
+	}
+	if got, _ := seenPath.Load().(string); got != "/tokens/secret" {
+		t.Fatalf("OnLimit received path %q, want /tokens/secret", got)
+	}
+	if handlerHits.Load() != 2 {
+		t.Fatalf("over-limit request reached handler: hits=%d", handlerHits.Load())
+	}
+
+	// OpenAPI omits 429 on routes behind a limiter with OnLimit, and keeps 429 on the default limiter.
+	var doc map[string]any
+	if err := json.Unmarshal(srv.Get("/openapi.json").Expect(200).Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	paths := doc["paths"].(map[string]any)
+	tokenResps := paths["/tokens/{tok}"].(map[string]any)["get"].(map[string]any)["responses"].(map[string]any)
+	if _, has429 := tokenResps["429"]; has429 {
+		t.Fatalf("/tokens/{tok} should not declare 429 when OnLimit is set: %#v", tokenResps)
+	}
+	if _, has404 := tokenResps["404"]; !has404 {
+		t.Fatalf("/tokens/{tok} missing declared 404: %#v", tokenResps)
+	}
+	itemResps := paths["/items"].(map[string]any)["get"].(map[string]any)["responses"].(map[string]any)
+	if _, has429 := itemResps["429"]; !has429 {
+		t.Fatalf("/items should declare 429 when OnLimit is nil: %#v", itemResps)
+	}
+}
+
+func TestOnLimitReturningNilFallsBackToDefault429AndNeverAllowsOverLimitRequest(t *testing.T) {
+	t.Parallel()
+	var handlerHits atomic.Int32
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	rl := limit.NewRate(limit.RateOptions{
+		Name:   "fallback",
+		Limit:  1,
+		Period: time.Minute,
+		OnLimit: func(r bites.Request) error {
+			if r.Header("X-Hide") == "1" {
+				return bites.NotFound("not found")
+			}
+			return nil
+		},
+	})
+	app.Public().Get("/check", func(_ context.Context, _ struct{}) (bites.Text, error) {
+		handlerHits.Add(1)
+		return bites.Text{Body: "ok"}, nil
+	}, bites.Use(rl))
+
+	srv := bitetest.New(t, app)
+	srv.Get("/check").Expect(200)
+
+	// Returning nil falls back to standard 429 with Retry-After and RateLimit headers.
+	r := srv.Get("/check")
+	wantProblem(t, r, 429, `{"title":"Too Many Requests","status":429,"detail":"the rate limit is reached; retry after 60 s"}`)
+	if r.Get("retry-after") != "60" || r.Get("ratelimit") != `"fallback";r=0;t=60` || r.Get("ratelimit-policy") != `"fallback";q=1;w=60` {
+		t.Fatalf("fallback 429 headers = %v", r.Header)
+	}
+
+	// Returning non-nil on the same limiter uses the custom error.
+	r2 := srv.WithHeader("X-Hide", "1").Get("/check")
+	wantProblem(t, r2, 404, `{"title":"Not Found","status":404,"detail":"not found"}`)
+	if r2.Get("retry-after") != "" {
+		t.Fatalf("custom 404 carried Retry-After: %v", r2.Header)
+	}
+
+	if handlerHits.Load() != 1 {
+		t.Fatalf("over-limit requests reached handler: hits=%d", handlerHits.Load())
+	}
+}
+
+func TestOnLimitIsSafeUnderConcurrentRequests(t *testing.T) {
+	t.Parallel()
+	var onLimitCalls atomic.Int32
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	rl := limit.NewRate(limit.RateOptions{
+		Name:   "conc",
+		Limit:  2,
+		Period: time.Minute,
+		OnLimit: func(bites.Request) error {
+			onLimitCalls.Add(1)
+			return bites.NotFound("not found")
+		},
+	})
+	app.Public().Get("/ping", func(_ context.Context, _ struct{}) (bites.Text, error) {
+		return bites.Text{Body: "pong"}, nil
+	}, bites.Use(rl))
+
+	srv := bitetest.New(t, app)
+	var wg sync.WaitGroup
+	var ok200, nf404 atomic.Int32
+	for range 12 {
+		wg.Go(func() {
+			r := srv.Fresh().Get("/ping")
+			switch r.Status {
+			case 200:
+				ok200.Add(1)
+			case 404:
+				nf404.Add(1)
+			default:
+				t.Errorf("unexpected status %d: %s", r.Status, r.Text())
+			}
+		})
+	}
+	wg.Wait()
+	if ok200.Load() != 2 || nf404.Load() != 10 || onLimitCalls.Load() != 10 {
+		t.Fatalf("200=%d 404=%d onLimit=%d, want 2/10/10", ok200.Load(), nf404.Load(), onLimitCalls.Load())
 	}
 }

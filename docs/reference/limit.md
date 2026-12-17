@@ -46,7 +46,7 @@ Rate limits requests by key: a key may make `Burst` requests at once and earns o
 func (l *Rate) Serve(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error)
 ```
 
-Serve limits the request by `RateOptions.Key`, or by `Request.ClientAddr` when that is nil, an IPv6 client keyed by its /64, and a request with no valid address has a bucket of its own. An allowed answer carries `RateLimit-Policy: "api";q=600;w=60` and `RateLimit: "api";r=57;t=3`; a request over the limit is a 429 problem+json with `Retry-After` (at least 1 second) and the same two headers, and goes no further. On the app it also counts 404s. With the in-memory store and the default key it allocates nothing for a key it holds: the `RateLimit` header is written in room the app reserved in the request's slab at Registration. Every operation behind it, on the route, a group or the app, has a 429 in the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
+Serve limits the request by `RateOptions.Key`, or by `Request.ClientAddr` when that is nil, an IPv6 client keyed by its /64, and a request with no valid address has a bucket of its own. An allowed answer carries `RateLimit-Policy: "api";q=600;w=60` and `RateLimit: "api";r=57;t=3`; a request over the limit is answered by `RateOptions.OnLimit(req)` when set and non-nil, or otherwise a 429 problem+json with `Retry-After` (at least 1 second) and the same two headers, and goes no further. On the app it also counts 404s. With the in-memory store and the default key it allocates nothing for a key it holds: the `RateLimit` header is written in room the app reserved in the request's slab at Registration. Every operation behind a limiter whose `OnLimit` is nil, on the route, a group or the app, has a 429 in the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)).
 
 ### `limit.Rate.Describe`
 
@@ -54,7 +54,7 @@ Serve limits the request by `RateOptions.Key`, or by `Request.ClientAddr` when t
 func (l *Rate) Describe() bites.MiddlewareInfo
 ```
 
-Describe is what Registration reads through [`bites.Describer`](./middleware.md#describer): the name `limit.Rate`, the 429 it answers, the room of its header in the request's slab, and its `Name` for the check that no other `Rate` the app is given has it. The last two are fields only the core can set; the limiter reaches them through an internal package, as the design page says.
+Describe is what Registration reads through [`bites.Describer`](./middleware.md#describer): the name `limit.Rate`, the 429 it answers when `RateOptions.OnLimit` is nil (omitted when `OnLimit` is set, so routes document their own status with `ErrorStatuses`), the room of its header in the request's slab, and its `Name` for the check that no other `Rate` the app is given has it. The last two are fields only the core can set; the limiter reaches them through an internal package, as the design page says.
 
 ### `limit.Rate.Allow`
 
@@ -91,18 +91,19 @@ Reset forgets `key`'s bucket, so the key's next request finds the bucket full. I
 
 ```go
 type RateOptions struct {
-	Name    string
-	Limit   int
-	Period  time.Duration
-	Burst   int
-	Key     func(bites.Request) string
-	Store   Store
+	Name         string
+	Limit        int
+	Period       time.Duration
+	Burst        int
+	Key          func(bites.Request) string
+	Store        Store
 	OnStoreError FailMode
-	MaxKeys int
+	MaxKeys      int
+	OnLimit      func(bites.Request) error
 }
 ```
 
-RateOptions configures `NewRate`. `Name` is required: it is the policy's name in the headers, the `Take.Limiter` a `Store` keeps the buckets under, and what the refusal of a second limiter of that name says. `Limit` requests a `Period` (whole seconds) are required. `Burst` is `Limit` when zero. `Key` replaces the client address for `Serve`; a key of `""` is one bucket shared by every request that has it. `Store` is a shared store; `OnStoreError` is required with it and refused without it, and says what the limit does when the store fails ([`FailMode`](#limitfailmode)). Without a `Store` the limiter's own in-memory store holds at most `MaxKeys` keys (100,000 when zero, about 50 B each), dropping first the keys whose bucket is full again.
+RateOptions configures `NewRate`. `Name` is required: it is the policy's name in the headers, the `Take.Limiter` a `Store` keeps the buckets under, and what the refusal of a second limiter of that name says. `Limit` requests a `Period` (whole seconds) are required. `Burst` is `Limit` when zero. `Key` replaces the client address for `Serve`; a key of `""` is one bucket shared by every request that has it. `Store` is a shared store; `OnStoreError` is required with it and refused without it, and says what the limit does when the store fails ([`FailMode`](#limitfailmode)). Without a `Store` the limiter's own in-memory store holds at most `MaxKeys` keys (100,000 when zero, about 50 B each), dropping first the keys whose bucket is full again. `OnLimit` customises the error `Serve` returns when a request exceeds the limit (for example `bites.NotFound("not found")` on an anti-oracle lookup route); when nil (the default), `Serve` answers the standard 429 with `Retry-After`, `RateLimit-Policy` and `RateLimit`, and if `OnLimit` returns nil it falls back to that default 429 rather than letting the request through. `OnLimit` applies to `Serve` only; `Allow` always returns the 429.
 
 ### `limit.FailMode`
 
