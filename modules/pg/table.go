@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 )
 
 // Table is a declared table that rows of T are inserted into and updated in, with SQL built from
@@ -325,8 +326,10 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	if err != nil {
 		return zero, err
 	}
+	s := getScanner(t.rt, p, where)
+	defer putScanner(s)
 	var out T
-	if err := newScanner(t.rt, p, where).scan(rows, &out); err != nil {
+	if err := s.scan(rows, unsafe.Pointer(&out), nil); err != nil {
 		return zero, err
 	}
 	if rows.Next() {

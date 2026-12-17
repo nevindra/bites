@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -185,9 +186,14 @@ func (q *Query[T]) One(ctx context.Context, db DB, args ...any) (T, error) {
 	if err != nil {
 		return zero, err
 	}
-	s := newScanner(q.rt, p, q.named())
+	s := getScanner(q.rt, p, q.named())
+	defer putScanner(s)
 	var out T
-	if err := s.scan(rows, &out); err != nil {
+	var scalarDst any
+	if q.rt.scalar {
+		scalarDst = &out
+	}
+	if err := s.scan(rows, unsafe.Pointer(&out), scalarDst); err != nil {
 		return zero, err
 	}
 	if rows.Next() {
@@ -217,20 +223,27 @@ func readAllSeeing[T any](ctx context.Context, db DB, d *decl, rt *rowType, plan
 	}
 	defer rows.Close()
 	out := []T{}
+	var zero T
 	var s *scanner
+	defer func() { putScanner(s) }()
 	for rows.Next() {
 		if s == nil {
 			p, err := plans.get(rt, rows.FieldDescriptions(), extra, d.named())
 			if err != nil {
 				return nil, err
 			}
-			s = newScanner(rt, p, d.named())
+			s = getScanner(rt, p, d.named())
 			if see != nil {
 				see(rows.FieldDescriptions())
 			}
 		}
-		out = append(out, *new(T))
-		if err := s.scan(rows, &out[len(out)-1]); err != nil {
+		out = append(out, zero)
+		elem := &out[len(out)-1]
+		var scalarDst any
+		if rt.scalar {
+			scalarDst = elem
+		}
+		if err := s.scan(rows, unsafe.Pointer(elem), scalarDst); err != nil {
 			return nil, err
 		}
 	}

@@ -33,18 +33,69 @@ const (
 	destText                  // an encoding.TextUnmarshaler that is not a sql.Scanner (uuid.UUID, bites.Date)
 )
 
+// fastKind identifies concrete field types (or Opt element types) that scan without reflect.NewAt.
+type fastKind uint8
+
+const (
+	fastOther fastKind = iota
+	fastInt64
+	fastInt
+	fastInt32
+	fastInt16
+	fastUint64
+	fastUint32
+	fastFloat64
+	fastFloat32
+	fastBool
+	fastString
+	fastBytes
+)
+
+func fastKindOf(t reflect.Type) fastKind {
+	switch t {
+	case int64Type:
+		return fastInt64
+	case intType:
+		return fastInt
+	case int32Type:
+		return fastInt32
+	case int16Type:
+		return fastInt16
+	case uint64Type:
+		return fastUint64
+	case uint32Type:
+		return fastUint32
+	case float64Type:
+		return fastFloat64
+	case float32Type:
+		return fastFloat32
+	case boolType:
+		return fastBool
+	case stringType:
+		return fastString
+	case bytesType:
+		return fastBytes
+	default:
+		return fastOther
+	}
+}
+
 // field is one column of a row struct.
 type field struct {
-	column  string
-	goName  string // Type.Field, for an error that names it
-	index   []int  // reflect index path, through embedded structs
-	typ     reflect.Type
-	opt     bool         // a bites.Opt[E]: read as NULL or E, written as NULL or E
-	optElem reflect.Type // E
-	kind    destKind     // of typ, or of E for an Opt
-	key     bool         // tag option key
-	def     bool         // tag option default
-	upd     bool         // tag option updated: set by the database, never written by Insert
+	column       string
+	goName       string // Type.Field, for an error that names it
+	index        []int  // reflect index path, through embedded structs
+	typ          reflect.Type
+	offset       uintptr      // byte offset from struct base
+	optValOffset uintptr      // byte offset of Opt.value from struct base
+	optSetOffset uintptr      // byte offset of Opt.set from struct base
+	opt          bool         // a bites.Opt[E]: read as NULL or E, written as NULL or E
+	optElem      reflect.Type // E
+	kind         destKind     // of typ, or of E for an Opt
+	fast         fastKind     // fastKind of typ, or of optElem when opt (for destPlain)
+	key          bool         // tag option key
+	def          bool         // tag option default
+	upd          bool         // tag option updated: set by the database, never written by Insert
 }
 
 var rowTypes sync.Map // reflect.Type -> *rowType or string (the refusal)
@@ -72,6 +123,17 @@ var (
 	unmarshalType = reflect.TypeFor[encoding.TextUnmarshaler]()
 	marshalType   = reflect.TypeFor[encoding.TextMarshaler]()
 	timeType      = reflect.TypeFor[time.Time]()
+	int64Type     = reflect.TypeFor[int64]()
+	intType       = reflect.TypeFor[int]()
+	int32Type     = reflect.TypeFor[int32]()
+	int16Type     = reflect.TypeFor[int16]()
+	uint64Type    = reflect.TypeFor[uint64]()
+	uint32Type    = reflect.TypeFor[uint32]()
+	float64Type   = reflect.TypeFor[float64]()
+	float32Type   = reflect.TypeFor[float32]()
+	boolType      = reflect.TypeFor[bool]()
+	stringType    = reflect.TypeFor[string]()
+	bytesType     = reflect.TypeFor[[]byte]()
 )
 
 // kindOf is how a value of t is read from a column.
@@ -129,7 +191,7 @@ func buildRowType(t reflect.Type) (*rowType, error) {
 		}
 		return rt, nil
 	}
-	if err := rt.addFields(t, nil); err != nil {
+	if err := rt.addFields(t, nil, 0); err != nil {
 		return nil, err
 	}
 	if len(rt.fields) == 0 {
@@ -138,10 +200,11 @@ func buildRowType(t reflect.Type) (*rowType, error) {
 	return rt, nil
 }
 
-func (rt *rowType) addFields(t reflect.Type, index []int) error {
+func (rt *rowType) addFields(t reflect.Type, index []int, baseOffset uintptr) error {
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 		idx := append(index[:len(index):len(index)], i)
+		off := baseOffset + sf.Offset
 		tag, tagged := sf.Tag.Lookup("db")
 		if sf.Anonymous && !tagged {
 			ft := sf.Type
@@ -149,7 +212,7 @@ func (rt *rowType) addFields(t reflect.Type, index []int) error {
 				return fmt.Errorf("%s.%s is an embedded pointer: embed the struct itself, so its columns always have somewhere to go", rt.t, sf.Name)
 			}
 			if ft.Kind() == reflect.Struct && !isValue(ft) {
-				if err := rt.addFields(ft, idx); err != nil {
+				if err := rt.addFields(ft, idx, off); err != nil {
 					return err
 				}
 				continue
@@ -162,7 +225,7 @@ func (rt *rowType) addFields(t reflect.Type, index []int) error {
 			continue
 		}
 		name, opts, _ := strings.Cut(tag, ",")
-		f := field{column: name, goName: rt.t.Name() + "." + sf.Name, index: idx, typ: sf.Type}
+		f := field{column: name, goName: rt.t.Name() + "." + sf.Name, index: idx, typ: sf.Type, offset: off}
 		if f.column == "" {
 			f.column = bites.SnakeCase(sf.Name)
 		} else if !isIdent(f.column) {
@@ -190,11 +253,15 @@ func (rt *rowType) addFields(t reflect.Type, index []int) error {
 		elem := sf.Type
 		if isOpt(sf.Type) {
 			f.opt = true
-			m, _ := sf.Type.MethodByName("Get")
-			f.optElem = m.Type.Out(0)
+			f.optElem = sf.Type.Field(0).Type
+			f.optValOffset = off + sf.Type.Field(0).Offset
+			f.optSetOffset = off + sf.Type.Field(1).Offset
 			elem = f.optElem
 		}
 		f.kind = kindOf(elem)
+		if f.kind == destPlain {
+			f.fast = fastKindOf(elem)
+		}
 		if j, dup := rt.byCol[f.column]; dup {
 			return fmt.Errorf("%s and %s are both the column %q: rename one with a db tag, or leave one out with db:\"-\"", rt.fields[j].goName, f.goName, f.column)
 		}
@@ -224,9 +291,9 @@ func (f *field) value(row reflect.Value) any {
 
 // optArg turns an Opt into its value, nil when absent.
 func optArg(v reflect.Value) any {
-	out := v.MethodByName("Get").Call(nil)
-	if !out[1].Bool() {
+	if !v.Field(1).Bool() {
 		return nil
 	}
+	out := v.MethodByName("Get").Call(nil)
 	return out[0].Interface()
 }
