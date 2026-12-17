@@ -166,8 +166,19 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	for q, n := range c.opt.Queues {
 		r.free[q] = n
 	}
+	var shortEvery []*schedule
+	for _, s := range c.schedules {
+		if s.interval > 0 && s.interval < c.opt.PollEvery {
+			shortEvery = append(shortEvery, s)
+		}
+	}
+	slices.SortFunc(shortEvery, func(a, b *schedule) int { return strings.Compare(a.name, b.name) })
 	c.run = r
 	c.mu.Unlock()
+	for _, s := range shortEvery {
+		c.log().Warn("pg/jobs: periodic Every schedule interval is shorter than Options.PollEvery; the schedule runs at most once per PollEvery unless woken",
+			"table", c.table, "schedule", s.name, "kind", s.k.name, "interval", s.interval, "poll", c.opt.PollEvery)
+	}
 	cronCtx, cronCancel := context.WithCancel(life)
 	r.cronCancel = cronCancel
 	for _, s := range r.crons {

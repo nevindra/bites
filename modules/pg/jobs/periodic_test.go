@@ -246,3 +246,37 @@ func TestKindEveryUsesDatabaseClockWhenNoClockIsGiven(t *testing.T) {
 		t.Fatalf("Kind.Every ScheduledAt = %v (local hour = %v, diff = %v); want +1h from Postgres statement_timestamp()", gotScheduled, localPeriod, d)
 	}
 }
+
+func TestKindEveryShorterThanPollEveryRegistersRunsAndWarnsOnWorkerStart(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	var ran atomic.Int32
+	c := w.client(jobs.Options{Clock: clk, PollEvery: time.Hour, Lease: 2 * time.Hour})
+	c.Kind("fast", func(context.Context, jobs.Job[report]) error {
+		ran.Add(1)
+		return nil
+	}).Every(time.Second, report{Name: "fast"})
+
+	// Runs cleanly via Work across advancing 1s periods despite PollEvery=1h.
+	if n := work(t, c); n != 1 {
+		t.Fatalf("first Work ran %d jobs, want 1", n)
+	}
+	clk.Advance(time.Second)
+	if n := work(t, c); n != 1 {
+		t.Fatalf("second Work after 1s ran %d jobs, want 1", n)
+	}
+	if ran.Load() != 2 {
+		t.Fatalf("ran = %d, want 2", ran.Load())
+	}
+
+	// Starting the Worker warns once that interval < PollEvery.
+	serve(t, c, func(o *bites.Options) { o.Clock = clk })
+	waitFor(t, "startup warning", func() bool {
+		return strings.Contains(w.logs.String(), "periodic Every schedule interval is shorter than Options.PollEvery")
+	})
+	log := w.logs.String()
+	if !strings.Contains(log, "level=WARN") || !strings.Contains(log, "schedule=fast") || !strings.Contains(log, "interval=1s") || !strings.Contains(log, "poll=1h0m0s") {
+		t.Fatalf("unexpected warning log:\n%s", log)
+	}
+}

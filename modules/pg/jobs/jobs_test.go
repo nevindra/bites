@@ -214,7 +214,10 @@ func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
 	c := jobs.NewWith(lazyPool(t), jobs.Options{PollEvery: time.Second})
 	k := c.Kind("report", func(context.Context, jobs.Job[mail]) error { return nil })
 	k.Every(time.Hour, mail{})
-	mustPanic(t, "short", `Kind("report").Every("fast"): the interval 500ms is under PollEvery (1s)`, func() { k.Every(500*time.Millisecond, mail{}, jobs.ScheduleOptions{Name: "fast"}) })
+	mustPanic(t, "zero", `Kind("report").Every("zero"): the interval 0s is not positive: give a positive duration`, func() { k.Every(0, mail{}, jobs.ScheduleOptions{Name: "zero"}) })
+	mustPanic(t, "negative", `Kind("report").Every("neg"): the interval -1s is not positive: give a positive duration`, func() { k.Every(-time.Second, mail{}, jobs.ScheduleOptions{Name: "neg"}) })
+	// An interval shorter than PollEvery is allowed (the Worker warns at start).
+	k.Every(500*time.Millisecond, mail{}, jobs.ScheduleOptions{Name: "fast"})
 	mustPanic(t, "dup", `Kind("report").Every("report"): a schedule named "report" exists: a schedule is named by its kind, so a second schedule of the kind needs its own name: pass ScheduleOptions{Name: "..."}`, func() { k.Every(time.Hour, mail{}) })
 	mustPanic(t, "dup cron", `Kind("report").Cron("report"): a schedule named "report" exists`, func() { k.Cron("CRON_TZ=UTC 0 2 * * *", mail{}) })
 	mustPanic(t, "dup named", `a schedule named "again" exists: a name is one schedule; give this one another ScheduleOptions.Name`, func() {

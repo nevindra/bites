@@ -195,7 +195,10 @@ func TestKindRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
 	c := jobs.New(sqlitetest.Open(t))
 	k := c.Kind("sweep", func(context.Context, jobs.Job[mail]) error { return nil })
-	mustPanic(t, "short", "the interval 10ms is under PollEvery (1s)", func() { k.Every(10*time.Millisecond, mail{}) })
+	mustPanic(t, "zero", "the interval 0s is not positive: give a positive duration", func() { k.Every(0, mail{}) })
+	mustPanic(t, "negative", "the interval -1s is not positive: give a positive duration", func() { k.Every(-time.Second, mail{}) })
+	// An interval shorter than PollEvery is allowed (the Worker warns at start).
+	k.Every(10*time.Millisecond, mail{}, jobs.ScheduleOptions{Name: "fast"})
 	mustPanic(t, "no zone", `sqlite/jobs: Kind("sweep").Cron("sweep")`, func() { k.Cron("0 2 * * *", mail{}) })
 	k.Every(time.Hour, mail{})
 	mustPanic(t, "second", "a second schedule of the kind needs its own name", func() { k.Cron("CRON_TZ=UTC 0 2 * * *", mail{}) })

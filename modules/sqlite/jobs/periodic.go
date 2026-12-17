@@ -69,13 +69,15 @@ func scheduleName(k *kind, opts []ScheduleOptions) (string, string) {
 // part of a second makes the period start between two), and it has the kind's queue and attempts.
 //
 // A period is seen at the Worker's poll (PollEvery) and by Work, so the job is enqueued within a
-// poll of the period's start; a period in which the process was stopped is enqueued when it
-// starts again, once, and the periods before it are not. A new schedule's current period runs at
-// once. For a time of day in a time zone, use Cron.
+// poll of the period's start; when interval is shorter than Options.PollEvery, the Worker logs a
+// warning at start because the schedule runs at most once per PollEvery unless woken. A period in
+// which the process was stopped is enqueued when it starts again, once, and the periods before it
+// are not. A new schedule's current period runs at once. For a time of day in a time zone, use
+// Cron.
 //
 // Every panics, naming the line that called it, when the schedule's name is not a plain name or is
 // the name of another schedule of the Queue (a second schedule of a kind needs its own
-// ScheduleOptions.Name), interval is under PollEvery, args do not encode as JSON, more than one
+// ScheduleOptions.Name), interval is not positive, args do not encode as JSON, more than one
 // ScheduleOptions is given, or the Queue's Worker has started.
 func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions) {
 	where := callerWhere(2)
@@ -83,8 +85,8 @@ func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 	if bad != "" {
 		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Every: %s\n\tregistered at %s", k.k.name, bad, where))
 	}
-	if interval < k.c.opt.PollEvery {
-		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Every(%q): the interval %v is under PollEvery (%v): give at least PollEvery, which is how often the periods are looked at\n\tregistered at %s", k.k.name, name, interval, k.c.opt.PollEvery, where))
+	if interval <= 0 {
+		panic(fmt.Sprintf("sqlite/jobs: Kind(%q).Every(%q): the interval %v is not positive: give a positive duration\n\tregistered at %s", k.k.name, name, interval, where))
 	}
 	k.c.addSchedule(where, "Every", k.k, name, opts, args, interval, "", nil, nil)
 }
