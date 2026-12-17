@@ -2013,3 +2013,159 @@ func TestCrossSiteSessionRequiresCSRFOnlyOnRoutesThatReadTheCrossSiteSession(t *
 		t.Fatalf("route reading only the Lax session was refused: %v", err)
 	}
 }
+
+func TestClearBeforeSetStartsAFreshSessionAfterRevokeOwnerEvenWhenARequestCarriedACookie(t *testing.T) {
+	t.Parallel()
+	mem := newMemStore()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	logins := session.NewSessions[Login](app, session.SessionOptions{Keys: []bites.Key{key(1)}, Store: mem})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
+		S    session.Session[Login]
+		User string `path:"user"`
+	}) (bites.NoContent, error) {
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
+	})
+	app.Public().Get("/me", func(_ context.Context, in struct{ S session.Session[Login] }) (string, error) {
+		l, ok := in.S.Get()
+		if !ok {
+			return "anonymous", nil
+		}
+		return l.UserID, nil
+	})
+	app.Public().Post("/password-reset/{user}", func(ctx context.Context, in struct {
+		S    session.Session[Login]
+		User string `path:"user"`
+	}) (bites.NoContent, error) {
+		if _, err := logins.RevokeOwner(ctx, in.User); err != nil {
+			return bites.NoContent{}, err
+		}
+		in.S.Clear()
+		in.S.Set(Login{UserID: "intermediate"})
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
+	})
+	srv := bitetest.New(t, app)
+	c1 := loginAs(t, srv, "ana")
+	c2 := loginAs(t, srv, "ana")
+	n := mem.callCount()
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/password-reset/ana", Header: map[string][]string{"Cookie": {c1}}})
+	if r.Status != 204 {
+		t.Fatalf("password reset after RevokeOwner with existing cookie: %d %s", r.Status, r.Text())
+	}
+	fresh := sessionCookie(t, r)
+	if got := fmt.Sprint(mem.callsSince(n)); got != "[Load DeleteOwner Save Delete]" {
+		t.Fatalf("calls = %s; want [Load DeleteOwner Save Delete]", got)
+	}
+	if whoAmI(srv, c1) != "anonymous" || whoAmI(srv, c2) != "anonymous" {
+		t.Fatalf("revoked cookies still open: c1=%s c2=%s", whoAmI(srv, c1), whoAmI(srv, c2))
+	}
+	if got := whoAmI(srv, fresh); got != "ana" {
+		t.Fatalf("fresh cookie = %q; want ana", got)
+	}
+	if ids := mem.ids(); len(ids) != 1 {
+		t.Fatalf("store rows = %q; want 1", ids)
+	}
+}
+
+func TestClearBeforeSetReplacesAnExistingSessionDeletingTheOldIdAndRestoringItOnVeto(t *testing.T) {
+	t.Parallel()
+	mem := newMemStore()
+	var veto bool
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	session.NewSessions[Login](app, session.SessionOptions{Keys: []bites.Key{key(1)}, Store: mem})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
+		S    session.Session[Login]
+		User string `path:"user"`
+	}) (bites.NoContent, error) {
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
+	})
+	app.Public().Get("/me", func(_ context.Context, in struct{ S session.Session[Login] }) (string, error) {
+		l, ok := in.S.Get()
+		if !ok {
+			return "anonymous", nil
+		}
+		return l.UserID, nil
+	})
+	vetoWhen := bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		res := next.Call(ctx)
+		if veto {
+			return bites.Response{}, bites.Forbidden("vetoed")
+		}
+		return res, nil
+	})
+	app.Public().Post("/switch/{user}", func(_ context.Context, in struct {
+		S    session.Session[Login]
+		User string `path:"user"`
+	}) (bites.NoContent, error) {
+		in.S.Clear()
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
+	}, bites.Use(vetoWhen))
+	srv := bitetest.New(t, app)
+	cBudi := loginAs(t, srv, "budi")
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/switch/ana", Header: map[string][]string{"Cookie": {cBudi}}})
+	if r.Status != 204 {
+		t.Fatalf("switch = %d %s", r.Status, r.Text())
+	}
+	cAna := sessionCookie(t, r)
+	if whoAmI(srv, cBudi) != "anonymous" || whoAmI(srv, cAna) != "ana" || len(mem.ids()) != 1 {
+		t.Fatalf("after switch: budi=%s ana=%s rows=%d", whoAmI(srv, cBudi), whoAmI(srv, cAna), len(mem.ids()))
+	}
+	// On middleware veto, the newly saved row is deleted and the previous session stays intact.
+	veto = true
+	r = srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/switch/cipta", Header: map[string][]string{"Cookie": {cAna}}})
+	if r.Status != 403 || r.Get("set-cookie") != "" {
+		t.Fatalf("vetoed switch = %d %q", r.Status, r.Get("set-cookie"))
+	}
+	veto = false
+	if whoAmI(srv, cAna) != "ana" || len(mem.ids()) != 1 {
+		t.Fatalf("after veto: ana=%s rows=%d", whoAmI(srv, cAna), len(mem.ids()))
+	}
+}
+
+func TestRevokeOthersAfterClearAndSetEndsExistingSessionsOfTheNewOwner(t *testing.T) {
+	t.Parallel()
+	mem := newMemStore()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	session.NewSessions[Login](app, session.SessionOptions{Keys: []bites.Key{key(1)}, Store: mem})
+	app.Public().Post("/login/{user}", func(_ context.Context, in struct {
+		S    session.Session[Login]
+		User string `path:"user"`
+	}) (bites.NoContent, error) {
+		in.S.Set(Login{UserID: in.User})
+		return bites.NoContent{}, nil
+	})
+	app.Public().Get("/me", func(_ context.Context, in struct{ S session.Session[Login] }) (string, error) {
+		l, ok := in.S.Get()
+		if !ok {
+			return "anonymous", nil
+		}
+		return l.UserID, nil
+	})
+	app.Public().Post("/takeover/{user}", func(ctx context.Context, in struct {
+		S    session.Session[Login]
+		User string `path:"user"`
+	}) (string, error) {
+		in.S.Clear()
+		in.S.Set(Login{UserID: in.User})
+		n, err := in.S.RevokeOthers(ctx)
+		return fmt.Sprint(n), err
+	})
+	srv := bitetest.New(t, app)
+	c1 := loginAs(t, srv, "ana")
+	c2 := loginAs(t, srv, "ana")
+	cBudi := loginAs(t, srv, "budi")
+	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/takeover/ana", Header: map[string][]string{"Cookie": {cBudi}}})
+	if r.Status != 200 || r.Text() != `"2"` {
+		t.Fatalf("takeover = %d %q", r.Status, r.Text())
+	}
+	fresh := sessionCookie(t, r)
+	if whoAmI(srv, c1) != "anonymous" || whoAmI(srv, c2) != "anonymous" || whoAmI(srv, cBudi) != "anonymous" {
+		t.Fatalf("old cookies still open: c1=%s c2=%s budi=%s", whoAmI(srv, c1), whoAmI(srv, c2), whoAmI(srv, cBudi))
+	}
+	if whoAmI(srv, fresh) != "ana" || len(mem.ids()) != 1 {
+		t.Fatalf("fresh=%s rows=%d", whoAmI(srv, fresh), len(mem.ids()))
+	}
+}

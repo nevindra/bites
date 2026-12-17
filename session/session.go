@@ -244,6 +244,7 @@ type sessionOp uint8
 const (
 	opNone sessionOp = iota
 	opSet
+	opSetFresh // Set after Clear: create a fresh session via Store.Save, deleting any old id on settle
 	opClear
 )
 
@@ -284,7 +285,11 @@ func (s Session[T]) Get() (T, bool) {
 // and says the cause is in the log (keep less in the session, or give SessionOptions a Store); a
 // failure to delete the old id, which comes after the answer is decided, is logged at Error.
 // Calling it twice keeps the last value; a Clear after a Set wins, and a Set after a Clear
-// starts a session again. Set on a Session that no NewSessions Provider filled panics, naming what
+// starts a fresh session again: with a Store, a plain Set on a loaded session renews the existing
+// row (Store.Renew) and answers 401 if that row ended while the request ran, whereas Clear before
+// Set saves a new session (Store.Save) regardless of whether the incoming cookie's row still
+// exists (for sign-in or password reset after RevokeOwner) and deletes any remaining old id once
+// the new cookie is sent. Set on a Session that no NewSessions Provider filled panics, naming what
 // to change.
 func (s Session[T]) Set(v T) {
 	st := s.must("Set")
@@ -293,7 +298,12 @@ func (s Session[T]) Set(v T) {
 	if st.late("Set") {
 		return
 	}
-	st.val, st.has, st.op = v, true, opSet
+	if st.op == opClear || st.op == opSetFresh {
+		st.op = opSetFresh
+	} else {
+		st.op = opSet
+	}
+	st.val, st.has = v, true
 }
 
 // Clear ends the session after the handler returns: it deletes it from the Store and sends the
@@ -769,8 +779,12 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 		if st.due != nil && !contract.CookieLost(ctx) {
 			return s.refresh(ctx, st), nil, nil
 		}
-	case opSet:
-		c, id, err := s.save(ctx, appClock(s.a).Now(), st.id, st.val)
+	case opSet, opSetFresh:
+		old := st.id
+		if st.op == opSetFresh {
+			old = ""
+		}
+		c, id, err := s.save(ctx, appClock(s.a).Now(), old, st.val)
 		if errors.Is(err, errSessionEnded) {
 			return "", nil, s.ended()
 		}
@@ -852,12 +866,15 @@ func (s Session[T]) RevokeOthers(ctx context.Context) (int, error) {
 	st.mu.Lock()
 	op, val, keep, done := st.op, st.val, st.id, st.done
 	st.mu.Unlock()
+	if op == opSetFresh {
+		keep = ""
+	}
 	switch {
 	case done:
 		return 0, errors.New("bites: RevokeOthers was called on a Session after its handler returned, when the session is saved already: call it inside the handler, before it returns")
 	case op == opClear:
 		return 0, errors.New("bites: RevokeOthers on a session this request has Cleared, which leaves nothing to keep: call RevokeOthers before Clear, or end every session of the owner with Sessions.RevokeOwner")
-	case op != opSet && keep == "":
+	case op != opSet && op != opSetFresh && keep == "":
 		return 0, errors.New("bites: RevokeOthers on a new session, which is not in the store, so it has nothing to keep: Set the session first, or end every session of the owner with Sessions.RevokeOwner")
 	}
 	owner := ss.owner(val)
