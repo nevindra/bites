@@ -150,6 +150,14 @@ func (m *Memory) conflict(key string) error {
 
 // Open implements Store.
 func (m *Memory) Open(ctx context.Context, key string) (io.ReadSeekCloser, error) {
+	return m.open(ctx, key, "")
+}
+
+func (m *Memory) openIfMatch(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
+	return m.open(ctx, key, wantETag)
+}
+
+func (m *Memory) open(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
 	if err := checkKey("open", key); err != nil {
 		return nil, err
 	}
@@ -162,12 +170,19 @@ func (m *Memory) Open(ctx context.Context, key string) (io.ReadSeekCloser, error
 	if o == nil {
 		return nil, newErr("open", key, ErrNotFound)
 	}
-	return nopCloser{bytes.NewReader(o.data)}, nil // data is never changed, only replaced
+	if wantETag != "" && o.etag != wantETag {
+		return nil, newErr("open", key, ErrChanged)
+	}
+	return nopCloser{Reader: bytes.NewReader(o.data), tag: o.etag}, nil // data is never changed, only replaced
 }
 
-type nopCloser struct{ *bytes.Reader }
+type nopCloser struct {
+	*bytes.Reader
+	tag string
+}
 
-func (nopCloser) Close() error { return nil }
+func (nopCloser) Close() error          { return nil }
+func (n nopCloser) objectETag() string  { return n.tag }
 
 // Stat implements Store.
 func (m *Memory) Stat(ctx context.Context, key string) (Object, error) {

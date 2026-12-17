@@ -545,50 +545,83 @@ func xmlEscape(s string) string {
 
 // Open implements Store.
 func (s *S3) Open(ctx context.Context, key string) (io.ReadSeekCloser, error) {
+	return s.open(ctx, key, "")
+}
+
+func (s *S3) openIfMatch(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
+	return s.open(ctx, key, wantETag)
+}
+
+func (s *S3) open(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
 	if err := checkKey("open", key); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, refused("open", key, err)
 	}
-	resp, err := s.send(ctx, call{op: "open", key: key, method: "GET"})
+	var h map[string]string
+	if wantETag != "" {
+		h = map[string]string{"If-Match": `"` + wantETag + `"`}
+	}
+	resp, err := s.send(ctx, call{op: "open", key: key, method: "GET", header: h})
 	if err != nil {
 		return nil, err
 	}
-	return &s3Reader{s: s, ctx: ctx, key: key, etag: resp.Header.Get("Etag"), size: resp.ContentLength, body: resp.Body}, nil
+	gotRaw := resp.Header.Get("Etag")
+	gotETag := etagOf(resp.Header)
+	if wantETag != "" && gotETag != "" && gotETag != wantETag {
+		resp.Body.Close()
+		return nil, newErr("open", key, ErrChanged)
+	}
+	return &s3Reader{s: s, ctx: ctx, key: key, etag: gotRaw, size: resp.ContentLength, body: resp.Body}, nil
 }
 
-// s3Reader is the object as one request read it: a seek to another place ends the response and
-// the next read asks for the range from there, from the same version of the object.
+// s3Reader is the object as one request read it: Seek only updates the logical offset, and Read
+// closes and reopens the stream at the requested range only when the logical offset diverges from
+// the open response body's offset.
 type s3Reader struct {
-	s    *S3
-	ctx  context.Context
-	key  string
-	etag string // as the store wrote it, quotes included
-	size int64
-	off  int64
-	body io.ReadCloser // positioned at off, or nil
+	s       *S3
+	ctx     context.Context
+	key     string
+	etag    string // as the store wrote it, quotes included
+	size    int64  // resp.ContentLength; -1 when unknown
+	off     int64  // logical offset
+	bodyOff int64  // offset of body stream
+	body    io.ReadCloser
+}
+
+func (r *s3Reader) objectETag() string {
+	return strings.Trim(strings.TrimPrefix(r.etag, "W/"), `"`)
 }
 
 func (r *s3Reader) Read(p []byte) (int, error) {
-	if r.off >= r.size {
+	if r.size >= 0 && r.off >= r.size {
 		return 0, io.EOF
 	}
+	if r.body != nil && r.off != r.bodyOff {
+		r.body.Close()
+		r.body = nil
+	}
 	if r.body == nil {
-		resp, err := r.s.send(r.ctx, call{op: "open", key: r.key, method: "GET",
-			header: map[string]string{"Range": "bytes=" + strconv.FormatInt(r.off, 10) + "-", "If-Match": r.etag}})
+		h := map[string]string{"Range": "bytes=" + strconv.FormatInt(r.off, 10) + "-"}
+		if r.etag != "" {
+			h["If-Match"] = r.etag
+		}
+		resp, err := r.s.send(r.ctx, call{op: "open", key: r.key, method: "GET", header: h})
 		if err != nil {
 			return 0, err
 		}
-		if resp.StatusCode != http.StatusPartialContent {
+		if resp.StatusCode != http.StatusPartialContent && !(r.off == 0 && resp.StatusCode == http.StatusOK) {
 			resp.Body.Close()
 			return 0, newErr("open", r.key, fmt.Errorf("the store answered %d to a range request, not 206", resp.StatusCode))
 		}
 		r.body = resp.Body
+		r.bodyOff = r.off
 	}
 	n, err := r.body.Read(p)
 	r.off += int64(n)
-	if err == io.EOF && r.off < r.size {
+	r.bodyOff += int64(n)
+	if err == io.EOF && r.size >= 0 && r.off < r.size {
 		err = io.ErrUnexpectedEOF
 	}
 	return n, err
@@ -602,16 +635,15 @@ func (r *s3Reader) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		n = r.off + offset
 	case io.SeekEnd:
+		if r.size < 0 {
+			return 0, errors.New("storage: Seek: object length is unknown")
+		}
 		n = r.size + offset
 	default:
 		return 0, errors.New("storage: Seek: invalid whence")
 	}
 	if n < 0 {
 		return 0, errors.New("storage: Seek: negative position")
-	}
-	if n != r.off && r.body != nil {
-		r.body.Close()
-		r.body = nil
 	}
 	r.off = n
 	return n, nil

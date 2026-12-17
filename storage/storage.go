@@ -609,12 +609,43 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 //
 // The Store is asked twice, by Stat now and by Open when the body is sent; an object replaced
 // between them fails that one answer with ErrChanged (a 500, logged) and the next answer is right.
+type conditionalOpener interface {
+	openIfMatch(ctx context.Context, key, etag string) (io.ReadSeekCloser, error)
+}
+
+type etagReader interface {
+	objectETag() string
+}
+
+func openIfMatch(ctx context.Context, s Store, key, etag string) (io.ReadSeekCloser, error) {
+	if etag != "" {
+		if c, ok := s.(conditionalOpener); ok {
+			return c.openIfMatch(ctx, key, etag)
+		}
+	}
+	rc, err := s.Open(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if etag != "" {
+		if er, ok := rc.(etagReader); ok {
+			if got := er.objectETag(); got != "" && got != etag {
+				rc.Close()
+				return nil, newErr("open", key, ErrChanged)
+			}
+		}
+	}
+	return rc, nil
+}
+
 func Serve(ctx context.Context, s Store, key string) (bites.File, error) {
 	o, err := s.Stat(ctx, key)
 	if err != nil {
 		return bites.File{}, err
 	}
-	f := bites.FileOpen(key, o.Size, o.ModTime, func(ctx context.Context) (io.ReadSeekCloser, error) { return s.Open(ctx, key) })
+	f := bites.FileOpen(key, o.Size, o.ModTime, func(ctx context.Context) (io.ReadSeekCloser, error) {
+		return openIfMatch(ctx, s, key, o.ETag)
+	})
 	f.ContentType = o.ContentType
 	f.Header.Set("X-Content-Type-Options", "nosniff")
 	if !inlineSafe(o.ContentType, key) {

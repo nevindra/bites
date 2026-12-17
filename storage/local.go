@@ -387,6 +387,14 @@ func (l *Local) createTemp(dir string) (string, *os.File, error) {
 
 // Open implements Store.
 func (l *Local) Open(ctx context.Context, key string) (io.ReadSeekCloser, error) {
+	return l.openObject(ctx, key, "")
+}
+
+func (l *Local) openIfMatch(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
+	return l.openObject(ctx, key, wantETag)
+}
+
+func (l *Local) openObject(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
 	if err := checkKey("open", key); err != nil {
 		return nil, err
 	}
@@ -405,8 +413,20 @@ func (l *Local) Open(ctx context.Context, key string) (io.ReadSeekCloser, error)
 		f.Close()
 		return nil, newErr("open", key, ErrNotFound)
 	}
-	return f, nil
+	tag := l.etag(fi)
+	if wantETag != "" && tag != wantETag {
+		f.Close()
+		return nil, newErr("open", key, ErrChanged)
+	}
+	return &localFile{File: f, tag: tag}, nil
 }
+
+type localFile struct {
+	*os.File
+	tag string
+}
+
+func (f *localFile) objectETag() string { return f.tag }
 
 func (l *Local) readErr(op, key string, err error) error {
 	if notFound(err) {
