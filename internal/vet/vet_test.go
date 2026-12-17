@@ -75,3 +75,94 @@ func TestAPackageThatDoesNotCompileIsAnErrorAndNotAPass(t *testing.T) {
 		t.Errorf("err = %v, want one naming the compile error", err)
 	}
 }
+
+func TestRetiredConfigMethodsInConfigLoadAreFlagged(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, src string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("stubconfig/go.mod", "module github.com/nevindra/bites/modules/config\n\ngo 1.27\n")
+	write("stubconfig/config.go", `package config
+
+type Sources struct{ Env []string }
+
+func Load[T any](src Sources) (T, error) {
+	var zero T
+	return zero, nil
+}
+`)
+	write("go.mod", `module example.com/cfgapp
+
+go 1.27
+
+require github.com/nevindra/bites/modules/config v0.0.0
+
+replace github.com/nevindra/bites/modules/config => ./stubconfig
+`)
+	write("settings.go", `package cfgapp
+
+import "github.com/nevindra/bites/modules/config"
+
+type AppName string
+
+func (AppName) Length() (int, int) { return 3, 20 }
+
+type DBGroup struct {
+	Host AppName `+"`env:\"DB_HOST\"`"+`
+}
+
+func (DBGroup) Defaults() map[string]string { return map[string]string{"Host": "localhost"} }
+
+type Settings struct {
+	DB DBGroup
+}
+
+func (Settings) Defaults() map[string]string  { return nil }
+func (Settings) WireNames() map[string]string { return nil }
+
+type CleanSettings struct {
+	Listen string `+"`env:\"LISTEN\"`"+`
+}
+
+func (CleanSettings) Defaults() CleanSettings { return CleanSettings{Listen: ":8080"} }
+
+func LoadAll() {
+	_, _ = config.Load[Settings](config.Sources{})
+	_, _ = config.Load[CleanSettings](config.Sources{})
+}
+`)
+	got, err := Run(context.Background(), dir, []string{"."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wants := []string{
+		`AppName has a Length method`,
+		`DBGroup has a Defaults method`,
+		`Settings has a Defaults method`,
+		`Settings has a WireNames method`,
+	}
+	if len(got) != len(wants) {
+		t.Fatalf("got %d findings, want %d:\n%v", len(got), len(wants), got)
+	}
+	for _, w := range wants {
+		if !slices.ContainsFunc(got, func(f Finding) bool {
+			return f.Check == CheckRetiredMethod && strings.Contains(f.Message, w)
+		}) {
+			t.Errorf("missing retired-method finding containing %q in:\n%v", w, got)
+		}
+	}
+	for _, f := range got {
+		if strings.Contains(f.Message, "CleanSettings") {
+			t.Errorf("false positive on CleanSettings: %s", f)
+		}
+		if strings.Contains(f.Message, "WireNames") && !strings.Contains(f.Message, `env:"..."`) {
+			t.Errorf("config WireNames finding should mention env/flag tags: %s", f)
+		}
+	}
+}

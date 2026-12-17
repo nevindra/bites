@@ -88,6 +88,30 @@ func (a *analysis) route(p *pkg, c *ast.CallExpr) {
 	if !ok || sig.Params().Len() < 2 {
 		return
 	}
+	a.checkRetiredInput(sig.Params().At(1).Type(), c.Pos())
+	if fn.Name() == "WebSocket" {
+		if sig.Params().Len() >= 3 {
+			a.checkRetiredType(sig.Params().At(2).Type(), c.Pos(), false)
+		}
+		if sig.Results().Len() >= 1 {
+			a.checkRetiredType(sig.Results().At(0).Type(), c.Pos(), false)
+		}
+	} else {
+		if sig.Results().Len() >= 1 {
+			a.checkRetiredType(sig.Results().At(0).Type(), c.Pos(), false)
+		}
+		for _, opt := range args[2:] {
+			if oc, ok := ast.Unparen(opt).(*ast.CallExpr); ok {
+				if ofn, oid := a.callee(p, oc); ofn != nil && isBites(ofn.Pkg()) && ofn.Name() == "ErrorStatus" {
+					if oid != nil {
+						if inst, ok := p.info.Instances[oid]; ok && inst.TypeArgs != nil && inst.TypeArgs.Len() >= 1 {
+							a.checkRetiredType(inst.TypeArgs.At(0), opt.Pos(), false)
+						}
+					}
+				}
+			}
+		}
+	}
 	in := a.input(sig.Params().At(1).Type())
 	if in == nil {
 		return

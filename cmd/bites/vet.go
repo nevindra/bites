@@ -26,6 +26,7 @@ mistakes of a bites application the compiler and app.Check do not find before th
   oneof-zero                a OneOf returned with no variant chosen and no error
   error-status              an error status a handler returns that its route does not state for the API document
   content-type              a File made without a constructor, or a Bytes with no ContentType
+  retired-method            a retired pre-v0.1.0 constraint or config method (Length, Range, ServerOnly, Defaults, ...)
 
 Test files are not read. Exit 0 with no finding, 1 with findings, 2 when the packages cannot be read.
 `

@@ -3,18 +3,45 @@ package clean
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/nevindra/bites"
 )
 
+// Domain types with methods that share retired names but have domain signatures must not trigger findings.
+type OwnLen string
+
+func (OwnLen) Length() int                 { return 3 }
+func (OwnLen) Format(layout string) string { return layout }
+func (OwnLen) Values() []int               { return []int{1, 2} }
+
+// A Component with Check(context.Context) error and an http.Client must not trigger findings.
+type DepComponent struct {
+	Client *http.Client
+}
+
+func (*DepComponent) Check(ctx context.Context) error { return nil }
+func (*DepComponent) Defaults() DepComponent          { return DepComponent{} }
+
+// An unrelated type never referenced by a route, WebSocket, Topic or config.Load must not trigger findings.
+type UnusedHelper string
+
+func (UnusedHelper) Length() (int, int) { return 1, 2 }
+func (UnusedHelper) Check() error       { return nil }
+
 type Note struct {
 	ID    int64  `json:"id"`
-	Title string `json:"title"`
+	Title OwnLen `json:"title"`
 }
+
+func (Note) Length() (int, int) { return 1, 2 }
+func (Note) ServerOnly() []int  { return nil }
+func (Note) Defaults() Note     { return Note{} }
 
 type ByID struct {
 	Org string `path:"org"`
 	ID  int64  `path:"id"`
+	Dep *DepComponent
 }
 
 type Create struct {

@@ -25,6 +25,7 @@ const (
 	CheckOneOfZero              = "oneof-zero"               // a OneOf returned with no variant chosen
 	CheckErrorStatus            = "error-status"             // an error status the route's API document does not list
 	CheckContentType            = "content-type"             // a File or Bytes built without what the answer needs
+	CheckRetiredMethod          = "retired-method"           // a retired pre-v0.1.0 constraint or config method
 )
 
 // Finding is one mistake, at the file, line and column of the code to change.
@@ -63,6 +64,7 @@ func Run(ctx context.Context, dir string, patterns []string) ([]Finding, error) 
 	a.routes()
 	a.returns()
 	a.callsCheck()
+	a.retiredMethods()
 	slices.SortFunc(a.findings, func(x, y Finding) int {
 		return cmp.Or(cmp.Compare(x.File, y.File), cmp.Compare(x.Line, y.Line), cmp.Compare(x.Column, y.Column), cmp.Compare(x.Message, y.Message))
 	})
@@ -93,8 +95,9 @@ type analysis struct {
 	written   map[types.Object]bool // variables assigned after their declaration, or whose address is taken
 	mwKnown   map[int]bool          // statuses known first-party middleware given to the app or a Router answer
 	unknownMW bool                  // some unrecognized middleware given to the app or a Router may answer statuses of its own
-	custom    bool                  // an app of the packages has a naming policy that is not SnakeCase or CamelCase
-	findings  []Finding
+	custom      bool                  // an app of the packages has a naming policy that is not SnakeCase or CamelCase
+	retiredSeen map[visitedKey]bool   // types already walked for retired methods
+	findings    []Finding
 }
 
 // initExpr is the one expression a variable was declared with.
@@ -105,7 +108,8 @@ type initExpr struct {
 
 func newAnalysis(fset *token.FileSet, dir string, pkgs []*pkg) *analysis {
 	a := &analysis{fset: fset, dir: dir, pkgs: pkgs, funcs: map[string]funcBody{}, calls: map[string][]call{},
-		asValue: map[string]bool{}, inits: map[types.Object]initExpr{}, written: map[types.Object]bool{}, mwKnown: map[int]bool{}}
+		asValue: map[string]bool{}, inits: map[types.Object]initExpr{}, written: map[types.Object]bool{}, mwKnown: map[int]bool{},
+		retiredSeen: map[visitedKey]bool{}}
 	for _, p := range pkgs {
 		for _, f := range p.files {
 			a.index(p, f)
