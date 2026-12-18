@@ -147,10 +147,14 @@ type Server struct {
 	listeners map[net.Listener]struct{}
 	drained   chan struct{}
 	drainOnce sync.Once
-	leaveSet  bool // Shutdown has fixed the window of the 1001 (mu)
-	// queues are the event queues the SendBudget's scan looks at besides the sockets (mu).
+	leaveSet  bool          // Shutdown has fixed the window of the 1001 (mu)
+	leaveWin  time.Duration // the window the 1001 of every WebSocket is spread over (mu)
+
+	// budgetMu guards wsActive and queues: only queues with bytes held in SendBudget live here,
+	// so Server.largest scans active queues alone and never locks s.mu or connection shards.
+	budgetMu sync.Mutex
+	wsActive map[*WS]struct{}
 	queues   map[*EventQueue]struct{}
-	leaveWin time.Duration // the window the 1001 of every WebSocket is spread over (mu)
 
 	shutting atomic.Bool
 	retiring atomic.Bool // every answer says Connection: close, so a pooled connection retires before the listener does

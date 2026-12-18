@@ -2,6 +2,7 @@ package engine
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nevindra/bites/internal/clock"
@@ -22,9 +23,11 @@ type EventQueue struct {
 
 	mu              sync.Mutex // guards what follows
 	q, spare        [][]byte
-	queued, writing int64 // bytes in q, and in the batch Take handed out and Done has not had back
+	queued, writing int64        // bytes in q, and in the batch Take handed out and Done has not had back
+	heldBytes       atomic.Int64 // bytes charged to SendBudget and still evictable; updated under mu
 	end             QueueEnd
 	closed          bool
+	inActive        bool // present in s.queues
 	cut             clock.Timer
 }
 
@@ -56,13 +59,40 @@ func NewEventQueue(w *StreamWriter, limit int64) *EventQueue {
 	}
 	s := c.srv
 	q := &EventQueue{s: s, c: c, limit: limit, wake: make(chan struct{}, 1)}
-	s.mu.Lock()
-	if s.queues == nil {
-		s.queues = map[*EventQueue]struct{}{}
-	}
-	s.queues[q] = struct{}{}
-	s.mu.Unlock()
 	return q
+}
+
+// syncBudgetLocked updates heldBytes and tracks q in s.queues only while it holds SendBudget bytes.
+// Caller holds q.mu; lock order is always q.mu -> s.budgetMu.
+func (q *EventQueue) syncBudgetLocked() {
+	var h int64
+	if !q.closed {
+		if q.end == QueueOpen {
+			h = q.queued + q.writing
+		} else if q.writing > 0 {
+			h = q.writing
+		}
+	}
+	q.heldBytes.Store(h)
+	want := h > 0
+	if want == q.inActive {
+		return
+	}
+	s := q.s
+	s.budgetMu.Lock()
+	if want {
+		if s.queues == nil {
+			s.queues = map[*EventQueue]struct{}{}
+		}
+		s.queues[q] = struct{}{}
+	} else {
+		delete(s.queues, q)
+		if len(s.queues) == 0 {
+			s.queues = nil // a map does not shrink
+		}
+	}
+	s.budgetMu.Unlock()
+	q.inActive = want
 }
 
 // Wake receives when there is something to Take.
@@ -92,6 +122,7 @@ func (q *EventQueue) push(f []byte, retried bool) {
 	if s.charge(&s.sendUsed, n, s.o.WS.SendBudget) {
 		q.q = append(q.q, f)
 		q.queued += n
+		q.syncBudgetLocked()
 		q.mu.Unlock()
 		return
 	}
@@ -128,6 +159,7 @@ func (q *EventQueue) endLocked(why QueueEnd) {
 		q.s.sendUsed.Add(-q.queued)
 		q.q, q.queued = nil, 0
 	}
+	q.syncBudgetLocked()
 	q.cut = q.s.o.Clock.AfterFunc(q.s.o.WS.CloseTimeout, q.drop)
 }
 
@@ -158,6 +190,7 @@ func (q *EventQueue) Take() (batch [][]byte, end QueueEnd) {
 	q.q, q.spare = q.spare, nil
 	q.writing += q.queued
 	q.queued = 0
+	q.syncBudgetLocked()
 	return batch, q.end
 }
 
@@ -172,6 +205,7 @@ func (q *EventQueue) Done(batch [][]byte) {
 	if q.writing > 0 {
 		q.s.sendUsed.Add(-q.writing)
 		q.writing = 0
+		q.syncBudgetLocked()
 	}
 	if q.spare == nil && q.end == QueueOpen && cap(batch) <= maxSpare {
 		q.spare = batch[:0]
@@ -184,16 +218,11 @@ func (q *EventQueue) Close() {
 	q.closed = true
 	q.s.sendUsed.Add(-(q.queued + q.writing))
 	q.q, q.spare, q.queued, q.writing = nil, nil, 0, 0
+	q.syncBudgetLocked()
 	if q.cut != nil {
 		q.cut.Stop()
 	}
 	q.mu.Unlock()
-	q.s.mu.Lock()
-	delete(q.s.queues, q)
-	if len(q.s.queues) == 0 {
-		q.s.queues = nil // a map does not shrink
-	}
-	q.s.mu.Unlock()
 }
 
 func (q *EventQueue) signal() {
@@ -204,18 +233,8 @@ func (q *EventQueue) signal() {
 }
 
 func (q *EventQueue) held() (int64, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return 0, false
-	}
-	if q.end == QueueOpen {
-		return q.queued + q.writing, true
-	}
-	if q.writing > 0 {
-		return q.writing, true
-	}
-	return 0, false
+	h := q.heldBytes.Load()
+	return h, h > 0
 }
 
 func (q *EventQueue) evict(need int64) {
@@ -241,6 +260,7 @@ func (q *EventQueue) evict(need int64) {
 	} else if q.cut == nil {
 		q.cut = q.s.o.Clock.AfterFunc(q.s.o.WS.CloseTimeout, q.drop)
 	}
+	q.syncBudgetLocked()
 	q.mu.Unlock()
 	q.signal()
 }

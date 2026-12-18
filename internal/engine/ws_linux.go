@@ -25,8 +25,8 @@ type inliner struct {
 // tls.Conn cannot be written without blocking, and a write timeout corrupts it for good) and not
 // an in-memory connection. The caller holds mu.
 func (w *WS) canInline() bool {
-	if !w.inTried {
-		w.inTried = true
+	if w.muFlags&wsFlagInTried == 0 {
+		w.muFlags |= wsFlagInTried
 		// c.nc itself, or the TCP socket under a plain PROXY protocol connection (ADR 0058),
 		// which buffers nothing on the way out.
 		nc := w.c.nc

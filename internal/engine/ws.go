@@ -250,31 +250,71 @@ type WS struct {
 	// Non-pointer tail: never scanned by the GC.
 	asmCharge int64
 	msgDue    int64
-	qbytes    int64 // bytes queued, plus the batch the flusher holds
-	inflight  int64 // bytes in the flusher's batch
+	qbytes    int64        // bytes queued, plus the batch the flusher holds
+	inflight  int64        // bytes in the flusher's batch
+	heldBytes atomic.Int64 // bytes charged to SendBudget and still evictable; updated under mu
 	mu        sync.Mutex
-	missed    int32
 	echo      atomic.Uint32 // the status our Close carried, for AllowEcho
 	pong      atomic.Bool   // a pong came since the last tick (ADR 0039)
 	inHandler atomic.Bool   // true while OnMessage is running on the read goroutine
+	missed    int16
 	bin       bool
 	// deflate says permessage-deflate was negotiated for this socket; cmsg that the message being
 	// received is compressed (the read loop's alone).
-	deflate    bool
-	cmsg       bool
-	pingOut    bool
-	flushing   bool
-	partial    bool // q[0] is the rest of a frame already partly written: it is never dropped
-	active     bool // the 101 is out
-	closeSent  bool
-	closeAfter bool  // the flusher drops the connection once the queue is empty
-	done       bool  // the connection has ended
-	leaving    bool  // Shutdown has told the socket to go: its wheel node is the 1001's, not the heartbeat's
-	hooks      uint8 // entries of leave that are no set, so Joined leaves them out
-	infoSet    bool
-	inTried    bool
-	hasPong    bool
-	hasPing    bool
+	deflate   bool
+	cmsg      bool
+	pingOut   bool
+	flushing  bool
+	partial   bool // q[0] is the rest of a frame already partly written: it is never dropped
+	closeSent bool
+	done      bool  // the connection has ended
+	hooks     uint8 // entries of leave that are no set, so Joined leaves them out
+	muFlags   uint8 // mu-guarded flags: wsFlag*
+}
+
+const (
+	wsFlagCloseAfter uint8 = 1 << iota // the flusher drops the connection once the queue is empty
+	wsFlagLeaving                      // Shutdown has told the socket to go: its wheel node is the 1001's, not the heartbeat's
+	wsFlagInfoSet
+	wsFlagHasPong
+	wsFlagHasPing
+	wsFlagInActive // present in s.wsActive
+	wsFlagActive   // the 101 is out
+	wsFlagInTried
+)
+
+// syncBudgetLocked updates heldBytes and tracks w in s.wsActive only while it holds SendBudget bytes.
+// Caller holds w.mu; lock order is always w.mu -> s.budgetMu.
+func (w *WS) syncBudgetLocked() {
+	var h int64
+	if !w.done && (!w.closeSent || w.inflight > 0 || w.partial) {
+		h = w.qbytes
+	}
+	w.heldBytes.Store(h)
+	want := h > 0
+	has := w.muFlags&wsFlagInActive != 0
+	if want == has {
+		return
+	}
+	s := w.c.srv
+	s.budgetMu.Lock()
+	if want {
+		if s.wsActive == nil {
+			s.wsActive = map[*WS]struct{}{}
+		}
+		s.wsActive[w] = struct{}{}
+	} else {
+		delete(s.wsActive, w)
+		if len(s.wsActive) == 0 {
+			s.wsActive = nil
+		}
+	}
+	s.budgetMu.Unlock()
+	if want {
+		w.muFlags |= wsFlagInActive
+	} else {
+		w.muFlags &^= wsFlagInActive
+	}
 }
 
 // NewWS makes the WS of a route whose handshake the framework has accepted. If the user's
@@ -302,7 +342,8 @@ func (w *WS) Abort() {
 		s.sendUsed.Add(-d)
 	}
 	w.q, w.qbytes, w.partial = nil, w.inflight, false
-	w.hasPong, w.hasPing = false, false
+	w.muFlags &^= wsFlagHasPong | wsFlagHasPing
+	w.syncBudgetLocked()
 	w.mu.Unlock()
 	w.ctx.Cancel(ErrWSClosed)
 	for _, l := range leave {
@@ -496,7 +537,7 @@ func (c *conn) upgraded(w *WS) bool {
 	s.setParked(c, true)
 	c.closeWatch()
 	w.mu.Lock()
-	w.active = true
+	w.muFlags |= wsFlagActive
 	if w.closeSent {
 		// Closed before the 101 was out (by the handler, or by a Shutdown): the deadline of the
 		// close handshake starts now, when the Close can leave.
@@ -563,11 +604,11 @@ const goAwayTick = time.Second
 // re-arm it once the socket is leaving. A socket already closing, or ended, is left alone.
 func (w *WS) goAway(delay time.Duration) {
 	w.mu.Lock()
-	if w.leaving || w.closeSent || w.done {
+	if w.muFlags&wsFlagLeaving != 0 || w.closeSent || w.done {
 		w.mu.Unlock()
 		return
 	}
-	w.leaving = true
+	w.muFlags |= wsFlagLeaving
 	if delay >= goAwayTick {
 		w.c.srv.wsWheel().Add(&w.node, delay)
 		w.mu.Unlock()
@@ -649,12 +690,12 @@ func (w *WS) event(ev ws.Event) bool {
 		// Our Close is out. Only the client's answer matters; data, pings and refusals are dropped.
 		if ev.Kind == ws.KindClose {
 			w.mu.Lock()
-			if !w.closeAfter && (len(w.q) > 0 || w.flushing) {
+			if w.muFlags&wsFlagCloseAfter == 0 && (len(w.q) > 0 || w.flushing) {
 				// The client's Close arrived before our queued Close frame finished flushing: let
 				// the flusher finish writing it (bounded by CloseTimeout) before closing TCP.
-				w.closeAfter = true
+				w.muFlags |= wsFlagCloseAfter
 			}
-			after := w.closeAfter
+			after := w.muFlags&wsFlagCloseAfter != 0
 			w.mu.Unlock()
 			return after // answering a Close we did not start (or still flushing ours) is the flusher's to end
 		}
@@ -847,6 +888,7 @@ func (w *WS) end() {
 	w.mu.Lock()
 	already := w.done
 	w.done = true
+	w.syncBudgetLocked()
 	w.mu.Unlock()
 	// Removed after done is set: a tick running now re-arms the node only under mu and only while
 	// the socket is not done, so either it sees done, or it armed before and this removes it.
@@ -855,12 +897,12 @@ func (w *WS) end() {
 		return
 	}
 	w.mu.Lock()
-	if !w.infoSet {
+	if w.muFlags&wsFlagInfoSet == 0 {
 		w.info = WSCloseInfo{Status: ws.CloseAbnormal, Cause: WSCauseLost, Err: w.readErr}
 		if w.readErr == nil {
 			w.info.Err = net.ErrClosed
 		}
-		w.infoSet = true
+		w.muFlags |= wsFlagInfoSet
 	}
 	info := w.info
 	leave := w.leave
@@ -869,7 +911,8 @@ func (w *WS) end() {
 		s.sendUsed.Add(-drop)
 	}
 	w.q, w.qbytes, w.partial = nil, w.inflight, false
-	w.hasPong, w.hasPing = false, false
+	w.muFlags &^= wsFlagHasPong | wsFlagHasPing
+	w.syncBudgetLocked()
 	w.mu.Unlock()
 	for _, l := range leave {
 		l.fn(w)
@@ -906,9 +949,15 @@ func (w *WS) beginClose(code uint16, reason string, info WSCloseInfo, drop, afte
 		w.mu.Unlock()
 		return
 	}
-	w.closeSent, w.closeAfter = true, after
-	if !w.infoSet {
-		w.info, w.infoSet = info, true
+	w.closeSent = true
+	if after {
+		w.muFlags |= wsFlagCloseAfter
+	} else {
+		w.muFlags &^= wsFlagCloseAfter
+	}
+	if w.muFlags&wsFlagInfoSet == 0 {
+		w.info = info
+		w.muFlags |= wsFlagInfoSet
 	}
 	if drop {
 		// A head that is the rest of a frame already partly on the wire stays: dropping it would
@@ -925,10 +974,10 @@ func (w *WS) beginClose(code uint16, reason string, info WSCloseInfo, drop, afte
 		w.qbytes -= d
 		clear(w.q[keep:])
 		w.q = w.q[:keep]
-		w.hasPong, w.hasPing = false, false
+		w.muFlags &^= wsFlagHasPong | wsFlagHasPing
 	}
 	start := w.queue(frame)
-	if w.active {
+	if w.muFlags&wsFlagActive != 0 {
 		// Armed before the frame can leave, and under mu: a client that has read the Close can
 		// rely on the deadline being set.
 		s.wsWheel().Add(&w.node, s.o.WS.CloseTimeout)
@@ -979,7 +1028,7 @@ var emptyPingFrame = []byte{0x89, 0x00}
 func (w *WS) tick() {
 	s := w.c.srv
 	w.mu.Lock()
-	closing, leaving := w.closeSent, w.leaving
+	closing, leaving := w.closeSent, w.muFlags&wsFlagLeaving != 0
 	w.mu.Unlock()
 	if closing {
 		w.c.closeFromOutside(w.c.raw()) // the close handshake did not finish: drop the connection
@@ -996,7 +1045,7 @@ func (w *WS) tick() {
 		// tick sends a fresh ping once OnMessage returns instead of killing a healthy client.
 		w.pingOut = false
 		w.mu.Lock()
-		if !w.done && !w.leaving {
+		if !w.done && w.muFlags&wsFlagLeaving == 0 {
 			if w.closeSent {
 				s.wsWheel().Add(&w.node, s.o.WS.CloseTimeout)
 			} else {
@@ -1025,7 +1074,7 @@ func (w *WS) tick() {
 	// Re-armed under mu and only while the socket is not done: end sets done under mu before it
 	// removes the node, so a tick racing end cannot keep a dead socket on the wheel.
 	w.mu.Lock()
-	if !w.done && !w.leaving {
+	if !w.done && w.muFlags&wsFlagLeaving == 0 {
 		if w.closeSent {
 			// beginClose armed the node for the close handshake while this tick was running.
 			s.wsWheel().Add(&w.node, s.o.WS.CloseTimeout)
@@ -1081,14 +1130,15 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 		w.beginClose(ws.ClosePolicy, "send queue full", WSCloseInfo{Status: ws.ClosePolicy, Cause: WSCauseQueueFull, Reason: "send queue full"}, true, false)
 		return false, ErrWSQueueFull
 	}
-	if w.active && !w.flushing && len(w.q) == 0 && w.canInline() {
+	if w.muFlags&wsFlagActive != 0 && !w.flushing && len(w.q) == 0 && w.canInline() {
 		n, err := w.in.write(frame)
 		if err != nil {
-			if !w.infoSet {
+			if w.muFlags&wsFlagInfoSet == 0 {
 				w.info = WSCloseInfo{Status: ws.CloseAbnormal, Cause: WSCauseLost, Err: err}
-				w.infoSet = true
+				w.muFlags |= wsFlagInfoSet
 			}
 			w.closeSent = true
+			w.syncBudgetLocked()
 			w.mu.Unlock()
 			w.ctx.Cancel(ErrWSClosed)
 			w.c.closeFromOutside(w.c.raw())
@@ -1107,6 +1157,7 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 			w.qbytes += int64(len(rest))
 			w.partial = true
 			s.sendUsed.Add(int64(len(rest)))
+			w.syncBudgetLocked()
 			start := w.wantFlusher()
 			w.mu.Unlock()
 			if start {
@@ -1161,18 +1212,8 @@ type budgeted interface {
 }
 
 func (w *WS) held() (int64, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.done {
-		return 0, false
-	}
-	if !w.closeSent {
-		return w.qbytes, true
-	}
-	if w.inflight > 0 || w.partial {
-		return w.qbytes, true
-	}
-	return 0, false
+	h := w.heldBytes.Load()
+	return h, h > 0
 }
 
 func (w *WS) evict(need int64) {
@@ -1192,18 +1233,18 @@ func (w *WS) evict(need int64) {
 	w.qbytes = 0
 	w.inflight = 0
 	w.partial = false
-	w.hasPong = false
-	w.hasPing = false
+	w.muFlags &^= wsFlagHasPong | wsFlagHasPing
 	s.sendUsed.Add(-freed)
+	w.syncBudgetLocked()
 	w.mu.Unlock()
 	w.c.raw().SetWriteDeadline(time.Unix(1, 0))
 	w.c.closeFromOutside(w.c.raw())
 }
 
 // largest is the open queue other than self that holds more than own bytes and the most of all, or
-// nil when self holds the most (a tie is self's: the sender pays as it did). It walks the
-// connection list and the event queues under the server's lock and each queue's own one at a time,
-// and only a refused frame reaches it.
+// nil when self holds the most (a tie is self's: the sender pays as it did). It walks only the
+// non-empty queues tracked under budgetMu and reads their atomic heldBytes without touching s.mu,
+// connection shard locks, or per-socket locks.
 func (s *Server) largest(self budgeted, own int64) budgeted {
 	var best budgeted
 	most := own
@@ -1215,25 +1256,14 @@ func (s *Server) largest(self budgeted, own int64) budgeted {
 			best, most = x, n
 		}
 	}
-	s.mu.Lock()
-	for i := range s.shards {
-		sh := &s.shards[i]
-		sh.mu.Lock()
-		for _, head := range [2]*conn{sh.parked, sh.active} {
-			for c := head; c != nil; c = c.next {
-				if c.state.Load() == stWS {
-					if w := c.ws.Load(); w != nil {
-						look(w)
-					}
-				}
-			}
-		}
-		sh.mu.Unlock()
+	s.budgetMu.Lock()
+	for w := range s.wsActive {
+		look(w)
 	}
 	for q := range s.queues {
 		look(q)
 	}
-	s.mu.Unlock()
+	s.budgetMu.Unlock()
 	return best
 }
 
@@ -1254,7 +1284,7 @@ func (w *WS) control(frame []byte) {
 	}
 	switch op {
 	case ws.OpPing:
-		if w.hasPing {
+		if w.muFlags&wsFlagHasPing != 0 {
 			w.mu.Unlock()
 			return
 		}
@@ -1263,7 +1293,7 @@ func (w *WS) control(frame []byte) {
 			w.mu.Unlock()
 			return
 		}
-		w.hasPing = true
+		w.muFlags |= wsFlagHasPing
 		start := w.queueCharged(frame, size)
 		w.mu.Unlock()
 		if start {
@@ -1271,7 +1301,7 @@ func (w *WS) control(frame []byte) {
 		}
 		return
 	case ws.OpPong:
-		if w.hasPong {
+		if w.muFlags&wsFlagHasPong != 0 {
 			startIdx := 0
 			if w.partial && len(w.q) > 0 {
 				startIdx = 1
@@ -1289,18 +1319,19 @@ func (w *WS) control(frame []byte) {
 					}
 					w.q[i] = frame
 					w.qbytes += delta
+					w.syncBudgetLocked()
 					w.mu.Unlock()
 					return
 				}
 			}
-			w.hasPong = false
+			w.muFlags &^= wsFlagHasPong
 		}
 		size := int64(len(frame))
 		if w.qbytes+size > s.o.WS.SendQueue || !s.charge(&s.sendUsed, size, s.o.WS.SendBudget) {
 			w.mu.Unlock()
 			return
 		}
-		w.hasPong = true
+		w.muFlags |= wsFlagHasPong
 		start := w.queueCharged(frame, size)
 		w.mu.Unlock()
 		if start {
@@ -1321,17 +1352,19 @@ func (w *WS) queue(frame []byte) bool {
 	w.q = append(w.q, frame)
 	w.qbytes += int64(len(frame))
 	w.c.srv.sendUsed.Add(int64(len(frame)))
+	w.syncBudgetLocked()
 	return w.wantFlusher()
 }
 
 func (w *WS) queueCharged(frame []byte, size int64) bool {
 	w.q = append(w.q, frame)
 	w.qbytes += size
+	w.syncBudgetLocked()
 	return w.wantFlusher()
 }
 
 func (w *WS) wantFlusher() bool {
-	if w.active && !w.flushing {
+	if w.muFlags&wsFlagActive != 0 && !w.flushing {
 		w.flushing = true
 		return true
 	}
@@ -1348,7 +1381,7 @@ func (w *WS) flush() {
 		batch := w.q
 		if len(batch) == 0 {
 			w.flushing = false
-			after := w.closeAfter && w.closeSent
+			after := w.muFlags&wsFlagCloseAfter != 0 && w.closeSent
 			sent := w.closeSent
 			if cap(w.spare) > 64 {
 				w.spare = nil
@@ -1373,12 +1406,13 @@ func (w *WS) flush() {
 		}
 		w.q, w.spare = w.spare[:0], nil
 		w.partial = false // the head, partial or not, is in this batch and is written whole
-		w.hasPong, w.hasPing = false, false
+		w.muFlags &^= wsFlagHasPong | wsFlagHasPing
 		var bytes int64
 		for _, f := range batch {
 			bytes += int64(len(f))
 		}
 		w.inflight = bytes
+		w.syncBudgetLocked()
 		w.mu.Unlock()
 
 		c.nc.SetWriteDeadline(s.now().Add(s.o.WriteTimeout))
@@ -1399,6 +1433,7 @@ func (w *WS) flush() {
 		if cap(batch) <= 64 {
 			w.spare = batch[:0]
 		}
+		w.syncBudgetLocked()
 		w.mu.Unlock()
 		if release > 0 {
 			s.sendUsed.Add(-release)
@@ -1406,9 +1441,9 @@ func (w *WS) flush() {
 		if err != nil {
 			w.mu.Lock()
 			w.flushing = false
-			if !w.infoSet {
+			if w.muFlags&wsFlagInfoSet == 0 {
 				w.info = WSCloseInfo{Status: ws.CloseAbnormal, Cause: WSCauseLost, Err: err}
-				w.infoSet = true
+				w.muFlags |= wsFlagInfoSet
 			}
 			w.closeSent = true
 			if d := w.qbytes; d > 0 {
@@ -1416,7 +1451,8 @@ func (w *WS) flush() {
 				w.qbytes = 0
 			}
 			w.q = nil
-			w.hasPong, w.hasPing = false, false
+			w.muFlags &^= wsFlagHasPong | wsFlagHasPing
+			w.syncBudgetLocked()
 			w.mu.Unlock()
 			w.ctx.Cancel(ErrWSClosed)
 			c.closeFromOutside(c.raw()) // a write that failed or timed out ends the socket; the read loop sees it

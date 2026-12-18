@@ -30,8 +30,7 @@ func TestInlineEAGAINZeroBytesRespectsSendBudgetAndDoesNotSetPartial(t *testing.
 	c := &conn{srv: srv, nc: c1}
 	w := &WS{
 		c:       c,
-		active:  true,
-		inTried: true,
+		muFlags: wsFlagActive | wsFlagInTried,
 		in:      &inliner{rc: eagainRawConn{}},
 	}
 	w.in.fn = w.in.run

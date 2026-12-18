@@ -501,7 +501,7 @@ func TestControlFramesCoalescePendingPongsAndRespectSendBudget(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 	c := &conn{srv: srv, nc: c1}
-	w := &WS{c: c, active: true, flushing: true} // flushing=true keeps queued frames in w.q for inspection
+	w := &WS{c: c, muFlags: wsFlagActive, flushing: true} // flushing=true keeps queued frames in w.q for inspection
 	w.node.Init(w.tick)
 
 	// Send 50 pings of 100 bytes each (5,000 bytes total >> SendBudget 1024): pongs must coalesce
@@ -542,7 +542,7 @@ func TestControlFramesCoalescePendingPongsAndRespectSendBudget(t *testing.T) {
 	}
 
 	// When SendBudget is full, a new control frame must not overdraw srv.sendUsed.
-	w2 := &WS{c: c, active: true, flushing: true}
+	w2 := &WS{c: c, muFlags: wsFlagActive, flushing: true}
 	w2.node.Init(w2.tick)
 	srv.sendUsed.Store(1024)
 	f, _ := ws.AppendPong(nil, []byte("over-budget"))
@@ -724,5 +724,32 @@ func TestSimultaneousClientCloseDoesNotTearDownTCPBeforeQueuedServerCloseFlushes
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("OnClose did not run after server Close flushed")
+	}
+}
+
+func BenchmarkLargest10kIdleWS(b *testing.B) {
+	s := New(handlerFunc(func(*Exchange) {}), Options{Logger: quietLogger()})
+	const total = 10_000
+	var self *WS
+	for i := range total {
+		c := &conn{srv: s}
+		c.state.Store(stWS)
+		w := &WS{c: c, muFlags: wsFlagActive}
+		c.ws.Store(w)
+		s.add(c)
+		if i == 0 {
+			self = w
+		}
+		if i == 1 || i == 2 {
+			w.mu.Lock()
+			w.queue(make([]byte, 1024*i))
+			w.mu.Unlock()
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := s.largest(self, 0); got == nil {
+			b.Fatal("largest returned nil")
+		}
 	}
 }
