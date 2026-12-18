@@ -160,7 +160,8 @@ func (s *statements) observe(ctx context.Context, e pg.Event) {
 		span.End()
 		return
 	}
-	attrs := make([]attribute.KeyValue, 0, 6)
+	var attrBuf [6]attribute.KeyValue
+	attrs := attrBuf[:0]
 	attrs = append(attrs, attribute.String(keyDBSystem, "postgresql"), attribute.String(keyDBOperation, e.Verb))
 	if e.Where != "" {
 		attrs = append(attrs, attribute.String(keyPGWhere, e.Where))
@@ -218,20 +219,39 @@ func Jobs(cfg Config) jobs.Observer {
 
 type jobsObserver struct {
 	tracer trace.Tracer
+	mu     sync.Mutex
+	names  atomic.Pointer[map[string]string] // copy-on-write cache of "job " + kind
+}
+
+func (j *jobsObserver) spanName(kind string) string {
+	if m := j.names.Load(); m != nil {
+		if n, ok := (*m)[kind]; ok {
+			return n
+		}
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	old := j.names.Load()
+	if old != nil {
+		if n, ok := (*old)[kind]; ok {
+			return n
+		}
+	}
+	next := make(map[string]string, 8)
+	if old != nil {
+		for k, v := range *old {
+			next[k] = v
+		}
+	}
+	n := "job " + kind
+	next[kind] = n
+	j.names.Store(&next)
+	return n
 }
 
 func (j *jobsObserver) Start(ctx context.Context, rec jobs.Record) context.Context {
-	attrs := []attribute.KeyValue{
-		attribute.String(keyMsgSystem, "pgjobs"),
-		attribute.String(keyMsgOpType, "process"),
-		attribute.String(keyMsgOpName, "process"),
-		attribute.String(keyMsgDestination, rec.Queue),
-		attribute.String(keyMsgID, rec.ID.String()),
-		attribute.String(keyJobKind, rec.Kind),
-		attribute.Int(keyJobAttempt, rec.Attempt),
-		attribute.Int(keyJobMax, rec.MaxAttempts),
-	}
-	opts := []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...)}
+	var optBuf [2]trace.SpanStartOption
+	opts := append(optBuf[:0], trace.WithSpanKind(trace.SpanKindConsumer))
 	parent := rec.Trace.Parent
 	if rec.Trace.ID != (observe.TraceID{}) && parent != (observe.SpanID{}) {
 		sc := trace.NewSpanContext(trace.SpanContextConfig{
@@ -246,7 +266,20 @@ func (j *jobsObserver) Start(ctx context.Context, rec jobs.Record) context.Conte
 		parent = observe.SpanID{}
 		opts = append(opts, trace.WithNewRoot())
 	}
-	ctx, span := j.tracer.Start(ctx, "job "+rec.Kind, opts...)
+	ctx, span := j.tracer.Start(ctx, j.spanName(rec.Kind), opts...)
+	if span.IsRecording() {
+		attrs := [8]attribute.KeyValue{
+			attribute.String(keyMsgSystem, "pgjobs"),
+			attribute.String(keyMsgOpType, "process"),
+			attribute.String(keyMsgOpName, "process"),
+			attribute.String(keyMsgDestination, rec.Queue),
+			attribute.String(keyMsgID, rec.ID.String()),
+			attribute.String(keyJobKind, rec.Kind),
+			attribute.Int(keyJobAttempt, rec.Attempt),
+			attribute.Int(keyJobMax, rec.MaxAttempts),
+		}
+		span.SetAttributes(attrs[:]...)
+	}
 	sc := span.SpanContext()
 	// A no-op tracer hands back the parent's context as its span's: there is no span of its own to
 	// name, so the attempt keeps the trace pg/jobs gave it.
@@ -262,7 +295,8 @@ func (j *jobsObserver) End(ctx context.Context, rec jobs.Record, out jobs.Outcom
 		span.End()
 		return
 	}
-	attrs := make([]attribute.KeyValue, 0, 5)
+	var attrBuf [5]attribute.KeyValue
+	attrs := attrBuf[:0]
 	if out.State != "" {
 		attrs = append(attrs, attribute.String(keyJobState, string(out.State)))
 	}

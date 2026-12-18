@@ -31,10 +31,17 @@ type node struct {
 	line     int
 	keys     []string // nMap: in the order written
 	keyLines []int
-	vals     []*node // nMap values, or the items of an nList
+	vals     []*node        // nMap values, or the items of an nList
+	index    map[string]int // nMap: lazily populated once len(keys) >= 16
 }
 
 func (n *node) child(key string) (*node, int) {
+	if n.index != nil {
+		if i, ok := n.index[key]; ok {
+			return n.vals[i], n.keyLines[i]
+		}
+		return nil, 0
+	}
 	for i, k := range n.keys {
 		if k == key {
 			return n.vals[i], n.keyLines[i]
@@ -55,9 +62,18 @@ func (n *node) add(key string, line int, v *node, path string, probs *[]fileProb
 		*probs = append(*probs, fileProblem{path, line, fmt.Sprintf("duplicate key; first written at line %d", first)})
 		return
 	}
+	idx := len(n.keys)
 	n.keys = append(n.keys, key)
 	n.keyLines = append(n.keyLines, line)
 	n.vals = append(n.vals, v)
+	if n.index != nil {
+		n.index[key] = idx
+	} else if len(n.keys) == 16 {
+		n.index = make(map[string]int, 32)
+		for i, k := range n.keys {
+			n.index[k] = i
+		}
+	}
 }
 
 func joinKey(prefix, k string) string {
@@ -77,17 +93,35 @@ func parseFile(name string, data []byte) (root *node, probs []fileProblem, fatal
 	return parseYAML(data)
 }
 
-func lineAt(data []byte, off int64) int {
-	if off > int64(len(data)) {
-		off = int64(len(data))
+// lineTracker tracks the 1-based line number incrementally as jsontext advances through data,
+// keeping line lookup O(N) over the file instead of O(N^2).
+type lineTracker struct {
+	data []byte
+	pos  int
+	line int
+}
+
+func (lt *lineTracker) at(off int64) int {
+	o := int(off)
+	if o > len(lt.data) {
+		o = len(lt.data)
 	}
-	return bytes.Count(data[:off], []byte("\n")) + 1
+	if o < 0 {
+		o = 0
+	}
+	if o >= lt.pos {
+		lt.line += bytes.Count(lt.data[lt.pos:o], []byte{'\n'})
+		lt.pos = o
+		return lt.line
+	}
+	return bytes.Count(lt.data[:o], []byte{'\n'}) + 1
 }
 
 func parseJSON(data []byte) (*node, []fileProblem, *fileProblem) {
 	d := jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowDuplicateNames(true))
+	lt := &lineTracker{data: data, line: 1}
 	var probs []fileProblem
-	root, err := readJSON(d, data, "", &probs)
+	root, err := readJSON(d, lt, "", &probs)
 	if err == nil {
 		if _, e := d.ReadToken(); e != io.EOF {
 			err = errors.New("unexpected data after the top-level value")
@@ -97,10 +131,10 @@ func parseJSON(data []byte) (*node, []fileProblem, *fileProblem) {
 		}
 	}
 	if err != nil {
-		line := lineAt(data, d.InputOffset())
+		line := lt.at(d.InputOffset())
 		var se *jsontext.SyntacticError
 		if errors.As(err, &se) {
-			line = lineAt(data, se.ByteOffset)
+			line = lt.at(se.ByteOffset)
 		}
 		return nil, nil, &fileProblem{"", line, "not valid JSON: " + strings.TrimPrefix(err.Error(), "jsontext: ")}
 	}
@@ -110,12 +144,12 @@ func parseJSON(data []byte) (*node, []fileProblem, *fileProblem) {
 	return root, probs, nil
 }
 
-func readJSON(d *jsontext.Decoder, data []byte, at string, probs *[]fileProblem) (*node, error) {
+func readJSON(d *jsontext.Decoder, lt *lineTracker, at string, probs *[]fileProblem) (*node, error) {
 	tok, err := d.ReadToken()
 	if err != nil {
 		return nil, err
 	}
-	line := lineAt(data, d.InputOffset())
+	line := lt.at(d.InputOffset())
 	switch tok.Kind() {
 	case '{':
 		n := &node{kind: nMap, line: line}
@@ -127,8 +161,8 @@ func readJSON(d *jsontext.Decoder, data []byte, at string, probs *[]fileProblem)
 			if kt.Kind() == '}' {
 				return n, nil
 			}
-			key, kline := kt.String(), lineAt(data, d.InputOffset())
-			v, err := readJSON(d, data, joinKey(at, key), probs)
+			key, kline := kt.String(), lt.at(d.InputOffset())
+			v, err := readJSON(d, lt, joinKey(at, key), probs)
 			if err != nil {
 				return nil, err
 			}
@@ -141,7 +175,7 @@ func readJSON(d *jsontext.Decoder, data []byte, at string, probs *[]fileProblem)
 				_, err := d.ReadToken()
 				return n, err
 			}
-			v, err := readJSON(d, data, at+"["+strconv.Itoa(i)+"]", probs)
+			v, err := readJSON(d, lt, at+"["+strconv.Itoa(i)+"]", probs)
 			if err != nil {
 				return nil, err
 			}

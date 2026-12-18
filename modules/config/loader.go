@@ -43,6 +43,7 @@ type loader struct {
 	flagSet     map[string]string
 	flagProbs   []Problem // flag mistakes and unknown flags, in the order found
 	procEnv     map[string]string
+	subSchemas  map[reflect.Type]*schema // cached compiled schemas for structs inside slices/maps
 }
 
 func (l *loader) add(key, origin, msg string) {
@@ -483,8 +484,15 @@ func (l *loader) fillTree(n *node, dst reflect.Value, key, file string) bool {
 			l.add(key, origin, "expected an object, not "+kindName(n.kind))
 			return false
 		}
-		sub := &compiler{root: l.c.root, site: l.c.site}
-		sc := sub.compileStruct(t, "", "", nil, true, nil)
+		sc := l.subSchemas[t]
+		if sc == nil {
+			sub := &compiler{root: l.c.root, site: l.c.site}
+			sc = sub.compileStruct(t, "", "", nil, true, nil)
+			if l.subSchemas == nil {
+				l.subSchemas = map[reflect.Type]*schema{}
+			}
+			l.subSchemas[t] = sc
+		}
 		ok = l.fillStruct(sc, n, dst, key, file)
 	}
 	return ok

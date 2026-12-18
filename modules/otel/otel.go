@@ -30,6 +30,8 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
+	"sync/atomic"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/observe"
@@ -73,9 +75,43 @@ func Tracing(cfg Config) bites.Observer {
 	return &tracing{tracer: tp.Tracer(ScopeName), skip: cfg.Skip}
 }
 
+type spanNameKey struct {
+	method string
+	route  string
+}
+
 type tracing struct {
 	tracer trace.Tracer
 	skip   func(bites.Request) bool
+	mu     sync.Mutex
+	names  atomic.Pointer[map[spanNameKey]string] // copy-on-write cache of "METHOD /route"
+}
+
+func (o *tracing) routeSpanName(method, route string) string {
+	k := spanNameKey{method: method, route: route}
+	if m := o.names.Load(); m != nil {
+		if s, ok := (*m)[k]; ok {
+			return s
+		}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	old := o.names.Load()
+	if old != nil {
+		if s, ok := (*old)[k]; ok {
+			return s
+		}
+	}
+	next := make(map[spanNameKey]string, 16)
+	if old != nil {
+		for ek, ev := range *old {
+			next[ek] = ev
+		}
+	}
+	s := method + " " + route
+	next[k] = s
+	o.names.Store(&next)
+	return s
 }
 
 // skipped marks the context of a request Config.Skip passed over, so End leaves alone any span the
@@ -137,24 +173,32 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 		}))
 	}
 	method := req.Method()
-	attrs := make([]attribute.KeyValue, 0, 8)
-	if knownMethod(method) {
-		attrs = append(attrs, attribute.String(keyMethod, method))
-	} else {
-		attrs = append(attrs, attribute.String(keyMethod, "_OTHER"), attribute.String(keyMethodOriginal, method))
-		method = "HTTP"
+	spanMethod := method
+	known := knownMethod(method)
+	if !known {
+		spanMethod = "HTTP"
 	}
-	attrs = append(attrs, attribute.String(keyPath, req.Path()), attribute.String(keyScheme, req.Scheme()))
-	if a := req.ClientAddr(); a.IsValid() {
-		attrs = append(attrs, attribute.String(keyClient, a.String()))
+	ctx, span := o.tracer.Start(ctx, spanMethod, trace.WithSpanKind(trace.SpanKindServer))
+	if span.IsRecording() {
+		var attrBuf [8]attribute.KeyValue
+		attrs := attrBuf[:0]
+		if known {
+			attrs = append(attrs, attribute.String(keyMethod, method))
+		} else {
+			attrs = append(attrs, attribute.String(keyMethod, "_OTHER"), attribute.String(keyMethodOriginal, method))
+		}
+		attrs = append(attrs, attribute.String(keyPath, req.Path()), attribute.String(keyScheme, req.Scheme()))
+		if a := req.ClientAddr(); a.IsValid() {
+			attrs = append(attrs, attribute.String(keyClient, a.String()))
+		}
+		if h := req.Host(); h != "" {
+			attrs = append(attrs, attribute.String(keyServer, h))
+		}
+		if ua := req.Header("user-agent"); ua != "" {
+			attrs = append(attrs, attribute.String(keyUserAgent, ua))
+		}
+		span.SetAttributes(attrs...)
 	}
-	if h := req.Host(); h != "" {
-		attrs = append(attrs, attribute.String(keyServer, h))
-	}
-	if ua := req.Header("user-agent"); ua != "" {
-		attrs = append(attrs, attribute.String(keyUserAgent, ua))
-	}
-	ctx, span := o.tracer.Start(ctx, method, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attrs...))
 	sc := span.SpanContext()
 	// A no-op tracer hands back the parent's context as its span's: there is no span of its own
 	// to name, so the request keeps the trace the core read.
@@ -186,9 +230,10 @@ func (o *tracing) End(ctx context.Context, req bites.Request, out bites.Outcome)
 	if !knownMethod(method) {
 		method = "HTTP"
 	}
-	attrs := make([]attribute.KeyValue, 0, 8)
+	var attrBuf [8]attribute.KeyValue
+	attrs := attrBuf[:0]
 	if out.Route != "" {
-		span.SetName(method + " " + out.Route)
+		span.SetName(o.routeSpanName(method, out.Route))
 		attrs = append(attrs, attribute.String(keyRoute, out.Route))
 	}
 	if out.Status != 0 {
@@ -291,26 +336,34 @@ func HTTPClient(cfg Config) func(ctx context.Context, req *http.Request, attempt
 		if method == "" {
 			method = "GET"
 		}
-		attrs := make([]attribute.KeyValue, 0, 7)
-		if knownMethod(method) {
-			attrs = append(attrs, attribute.String(keyMethod, method))
-		} else {
-			attrs = append(attrs, attribute.String(keyMethod, "_OTHER"), attribute.String(keyMethodOriginal, method))
-			method = "HTTP"
-		}
-		if u := req.URL; u != nil {
-			attrs = append(attrs, attribute.String(keyScheme, u.Scheme), attribute.String(keyServer, u.Hostname()))
-			if p := u.Port(); p != "" {
-				if n, err := strconv.Atoi(p); err == nil {
-					attrs = append(attrs, attribute.Int(keyServerPort, n))
-				}
-			}
-		}
-		if attempt > 1 {
-			attrs = append(attrs, attribute.Int(keyResend, attempt-1))
+		spanMethod := method
+		known := knownMethod(method)
+		if !known {
+			spanMethod = "HTTP"
 		}
 		parent := trace.SpanContextFromContext(ctx)
-		ctx, span := tracer.Start(ctx, method, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
+		ctx, span := tracer.Start(ctx, spanMethod, trace.WithSpanKind(trace.SpanKindClient))
+		if span.IsRecording() {
+			var attrBuf [7]attribute.KeyValue
+			attrs := attrBuf[:0]
+			if known {
+				attrs = append(attrs, attribute.String(keyMethod, method))
+			} else {
+				attrs = append(attrs, attribute.String(keyMethod, "_OTHER"), attribute.String(keyMethodOriginal, method))
+			}
+			if u := req.URL; u != nil {
+				attrs = append(attrs, attribute.String(keyScheme, u.Scheme), attribute.String(keyServer, u.Hostname()))
+				if p := u.Port(); p != "" {
+					if n, err := strconv.Atoi(p); err == nil {
+						attrs = append(attrs, attribute.Int(keyServerPort, n))
+					}
+				}
+			}
+			if attempt > 1 {
+				attrs = append(attrs, attribute.Int(keyResend, attempt-1))
+			}
+			span.SetAttributes(attrs...)
+		}
 		sc := span.SpanContext()
 		if !sc.IsValid() || sc.SpanID() == parent.SpanID() {
 			// A no-op provider gives back the parent's context as the span's: there is no span of
@@ -319,8 +372,16 @@ func HTTPClient(cfg Config) func(ctx context.Context, req *http.Request, attempt
 			return ctx, func(*http.Response, error) {}
 		}
 		// A span a sampler dropped has ids and no recording: the trace goes on, unsampled.
-		ctx = observe.ContextWithTrace(ctx, observe.Trace{ID: observe.TraceID(sc.TraceID()), Span: observe.SpanID(sc.SpanID()), Flags: byte(sc.TraceFlags()), State: sc.TraceState().String()})
+		var state string
+		if ts := sc.TraceState(); ts.Len() > 0 {
+			state = ts.String()
+		}
+		ctx = observe.ContextWithTrace(ctx, observe.Trace{ID: observe.TraceID(sc.TraceID()), Span: observe.SpanID(sc.SpanID()), Flags: byte(sc.TraceFlags()), State: state})
 		return ctx, func(resp *http.Response, err error) {
+			if !span.IsRecording() {
+				span.End()
+				return
+			}
 			switch {
 			case err != nil:
 				span.SetAttributes(attribute.String(keyErrorType, fmt.Sprintf("%T", err)))

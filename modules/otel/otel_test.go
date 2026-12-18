@@ -567,3 +567,16 @@ func TestASamplerThatDropsAClientSpanStillSendsItsIDUnsampled(t *testing.T) {
 		t.Errorf("trace %+v ok %v, %d spans recorded", tr, ok, len(rec.Ended()))
 	}
 }
+
+func BenchmarkHTTPClientUnsampled(b *testing.B) {
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample()))
+	hook := otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})
+	req, _ := http.NewRequest("GET", "http://payments.example.com:8080/v1/charges", nil)
+	resp := &http.Response{StatusCode: 200}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, done := hook(ctx, req, 1)
+		done(resp, nil)
+	}
+}

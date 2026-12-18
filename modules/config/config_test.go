@@ -1445,3 +1445,42 @@ func TestSecretFilesRefusesConflictMissingInvalidPathOversizedFileAndNeverLeaksV
 		t.Fatalf("%+v", c)
 	}
 }
+
+func BenchmarkLoadLargeJSON(b *testing.B) {
+	type item struct {
+		Name string
+		Port int
+	}
+	type cfg struct {
+		Labels map[string]string `env:"LABELS"`
+		Items  []item            `env:"ITEMS"`
+	}
+	var sb strings.Builder
+	sb.WriteString("{\n  \"labels\": {\n")
+	for i := range 2000 {
+		if i > 0 {
+			sb.WriteString(",\n")
+		}
+		sb.WriteString(fmt.Sprintf("    \"k%d\": \"v%d\"", i, i))
+	}
+	sb.WriteString("\n  },\n  \"items\": [\n")
+	for i := range 200 {
+		if i > 0 {
+			sb.WriteString(",\n")
+		}
+		sb.WriteString(fmt.Sprintf("    {\"name\": \"s%d\", \"port\": %d}", i, 8000+i))
+	}
+	sb.WriteString("\n  ]\n}\n")
+	fsys := fstest.MapFS{"app.json": &fstest.MapFile{Data: []byte(sb.String())}}
+	src := config.Sources{Files: []config.File{{FS: fsys, Name: "app.json"}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := config.Load[cfg](src)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(got.Labels) != 2000 || len(got.Items) != 200 {
+			b.Fatalf("unexpected counts: %d %d", len(got.Labels), len(got.Items))
+		}
+	}
+}

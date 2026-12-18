@@ -1136,6 +1136,39 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 	}
 	head := ex.Head()
 	canOpen := st.embedded == nil && string(head.Method) == "GET" && !hasConditional(head.Headers)
+	// Fast path for a file on os.Root or fs.FS whose precompressed twins are already known: open
+	// (or stat) the preferred twin directly without opening and discarding the uncompressed base.
+	if st.embedded == nil {
+		if v, ok := st.seen.Load(name); ok {
+			if s := v.(*seenTwins); s.twins != 0 {
+				if t, tf, tm, ok := st.openKnownTwin(head.Headers, name, s.twins, canOpen); ok {
+					nf := st.factsOf(name)
+					fa := fileAnswer{
+						root:      st.root,
+						fsys:      st.fsys,
+						opened:    tf,
+						checkSize: len(a.mw) > 0 || st.rt.chain,
+						name:      name + t.ext,
+						typeName:  name,
+						encoding:  t.enc,
+						etag:      tm.etag,
+						ctype:     nf.ctype,
+						vary:      true,
+					}
+					switch {
+					case entry:
+						fa.cache = cacheNone
+					case nf.immutable:
+						fa.cache = cacheImmutable
+					default:
+						fa.cache = st.cache
+					}
+					a.sendFile(ex, &fa, tm.size, tm.mod)
+					return
+				}
+			}
+		}
+	}
 	var opened fs.File
 	var m meta
 	var ok bool
@@ -1209,6 +1242,41 @@ func (st *staticRoute) factsOf(name string) *nameFacts {
 	}
 	st.facts.Store(strings.Clone(name), nf)
 	return nf
+}
+
+// openKnownTwin tries the client's preferred twin among have directly on disk without opening the
+// uncompressed base file first. If a previously seen twin disappeared, it clears the cache entry
+// so the caller falls back to the base file and re-probes.
+func (st *staticRoute) openKnownTwin(hs []h1.Header, name string, have uint8, open bool) (t twinKind, f fs.File, m meta, ok bool) {
+	var w [len(twinExt) + 1]int
+	if !acceptEncodingWeights(hs, &w) {
+		return t, nil, m, false
+	}
+	for range twinExt {
+		best := -1
+		for i := range twinExt {
+			if w[i] > 0 && (best < 0 || w[i] > w[best]) {
+				best = i
+			}
+		}
+		if best < 0 || w[len(twinExt)] > w[best] {
+			return t, nil, m, false
+		}
+		cand := twinExt[best]
+		w[best] = 0
+		if have&cand.bit == 0 {
+			continue
+		}
+		if open {
+			if tf, tm, ok := st.openLookup(name + cand.ext); ok {
+				return cand, tf, tm, true
+			}
+		} else if tm, ok := st.lookup(name + cand.ext); ok {
+			return cand, nil, tm, true
+		}
+		st.seen.Delete(name)
+	}
+	return t, nil, m, false
 }
 
 // twin picks the precompressed twin the client weighs highest, among those that exist.
