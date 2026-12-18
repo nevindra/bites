@@ -969,12 +969,22 @@ func holdsLostInvalid(err error) bool {
 	return false
 }
 
+type mapKind uint8
+
+const (
+	mapKindGeneric mapKind = iota
+	mapKindStringString
+	mapKindStringInt
+	mapKindStringInt64
+)
+
 // mapField is what a text field that is a map in a Query adds (ADR 0042): `filter[name]=x` fills
 // map[K]V, the OpenAPI deepObject style. The key is decoded by K's own text decoding and the value
 // by V's, so a K whose UnmarshalText accepts only some keys lists the keys that are allowed. The zero value is every other field.
 type mapField struct {
 	mapT, keyT, valT reflect.Type
 	mapIdx           int // the index in the section's maps
+	mapKind          mapKind
 	keyDec           wire.TextDecoder
 	members          *wire.Members // the bound on the members: the type's Members, or MaxFields
 	pairT            reflect.Type  // struct{ K; V }: one scratch for a member's key and value
@@ -1086,6 +1096,17 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 	if mr.bad&bit != 0 {
 		return
 	}
+	switch f.mapKind {
+	case mapKindStringString:
+		r.mapMemberStringString(f, bit, ks, value)
+		return
+	case mapKindStringInt:
+		r.mapMemberStringInt(f, bit, ks, value)
+		return
+	case mapKindStringInt64:
+		r.mapMemberStringInt64(f, bit, ks, value)
+		return
+	}
 	m := reflect.NewAt(f.mapT, unsafe.Add(r.base, f.listOff)).Elem()
 	if m.IsNil() {
 		if n := int(mr.counts[f.mapIdx]); !f.members.OK(n) {
@@ -1100,8 +1121,8 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 		}
 		mr.pair[f.mapIdx] = reflect.New(f.pairT).UnsafePointer()
 	}
-	if len(r.errList().List) >= maxErrors {
-		r.errList().Truncated = true
+	if r.st != nil && len(r.st.errs.List) >= maxErrors {
+		r.st.errs.Truncated = true
 		return
 	}
 	kp := mr.pair[f.mapIdx]
@@ -1126,15 +1147,131 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 	n := m.Len()
 	m.SetMapIndex(key, val)
 	if m.Len() == n {
-		// A key sent twice is refused, never first-wins or last-wins (ADR 0042), and said once.
-		loc := f.mapLoc(ks)
-		for i := range r.errList().List {
-			if r.errList().List[i].Location == loc {
-				return
-			}
-		}
-		addError(r.errList(), loc, msgRepeated)
+		r.mapDuplicate(f, ks)
 	}
+}
+
+func (r *textRun) mapDuplicate(f *textField, ks string) {
+	// A key sent twice is refused, never first-wins or last-wins (ADR 0042), and said once.
+	loc := f.mapLoc(ks)
+	list := r.errList().List
+	for i := range list {
+		if list[i].Location == loc {
+			return
+		}
+	}
+	addError(r.errList(), loc, msgRepeated)
+}
+
+func (r *textRun) mapMemberStringString(f *textField, bit uint8, ks string, value []byte) {
+	mp := (*map[string]string)(unsafe.Add(r.base, f.listOff))
+	if *mp == nil {
+		n := int(r.mr.counts[f.mapIdx])
+		if !f.members.OK(n) {
+			r.mr.bad |= bit
+			addRule(r.errList(), f.loc, f.members.Message, wire.RuleMembers, int64(f.members.Min), int64(f.members.Max))
+			return
+		}
+		*mp = make(map[string]string, n)
+		if f.hasFlag {
+			*(*bool)(unsafe.Add(r.base, f.flagOff)) = true
+		}
+	}
+	if r.st != nil && len(r.st.errs.List) >= maxErrors {
+		r.st.errs.Truncated = true
+		return
+	}
+	v, err := r.slab.Unescape(value, true)
+	if err != nil {
+		addError(r.errList(), f.mapLoc(ks), msgEscape)
+		return
+	}
+	var val string
+	if err := f.dec(noescapeP(unsafe.Pointer(&val)), v); err != nil {
+		addText(r.errList(), f.mapLoc(ks), err)
+		return
+	}
+	m := *mp
+	if _, dup := m[ks]; dup {
+		m[ks] = val
+		r.mapDuplicate(f, ks)
+		return
+	}
+	m[ks] = val
+}
+
+func (r *textRun) mapMemberStringInt(f *textField, bit uint8, ks string, value []byte) {
+	mp := (*map[string]int)(unsafe.Add(r.base, f.listOff))
+	if *mp == nil {
+		n := int(r.mr.counts[f.mapIdx])
+		if !f.members.OK(n) {
+			r.mr.bad |= bit
+			addRule(r.errList(), f.loc, f.members.Message, wire.RuleMembers, int64(f.members.Min), int64(f.members.Max))
+			return
+		}
+		*mp = make(map[string]int, n)
+		if f.hasFlag {
+			*(*bool)(unsafe.Add(r.base, f.flagOff)) = true
+		}
+	}
+	if r.st != nil && len(r.st.errs.List) >= maxErrors {
+		r.st.errs.Truncated = true
+		return
+	}
+	v, err := r.slab.Unescape(value, true)
+	if err != nil {
+		addError(r.errList(), f.mapLoc(ks), msgEscape)
+		return
+	}
+	var val int
+	if err := f.dec(noescapeP(unsafe.Pointer(&val)), v); err != nil {
+		addText(r.errList(), f.mapLoc(ks), err)
+		return
+	}
+	m := *mp
+	if _, dup := m[ks]; dup {
+		m[ks] = val
+		r.mapDuplicate(f, ks)
+		return
+	}
+	m[ks] = val
+}
+
+func (r *textRun) mapMemberStringInt64(f *textField, bit uint8, ks string, value []byte) {
+	mp := (*map[string]int64)(unsafe.Add(r.base, f.listOff))
+	if *mp == nil {
+		n := int(r.mr.counts[f.mapIdx])
+		if !f.members.OK(n) {
+			r.mr.bad |= bit
+			addRule(r.errList(), f.loc, f.members.Message, wire.RuleMembers, int64(f.members.Min), int64(f.members.Max))
+			return
+		}
+		*mp = make(map[string]int64, n)
+		if f.hasFlag {
+			*(*bool)(unsafe.Add(r.base, f.flagOff)) = true
+		}
+	}
+	if r.st != nil && len(r.st.errs.List) >= maxErrors {
+		r.st.errs.Truncated = true
+		return
+	}
+	v, err := r.slab.Unescape(value, true)
+	if err != nil {
+		addError(r.errList(), f.mapLoc(ks), msgEscape)
+		return
+	}
+	var val int64
+	if err := f.dec(noescapeP(unsafe.Pointer(&val)), v); err != nil {
+		addText(r.errList(), f.mapLoc(ks), err)
+		return
+	}
+	m := *mp
+	if _, dup := m[ks]; dup {
+		m[ks] = val
+		r.mapDuplicate(f, ks)
+		return
+	}
+	m[ks] = val
 }
 
 // mapLoc is where a member is in a 400: query.filter[name], the key cut to 64 bytes (ADR 0012).

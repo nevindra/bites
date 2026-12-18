@@ -1,6 +1,7 @@
 package bites
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -76,9 +77,58 @@ func TestAMapInTheQueryCostsAFixedNumberOfAllocationsWhateverItsSize(t *testing.
 		})
 	}), get("/x?filter[a]=1&filter[b]=2&filter[c]=3"), "HTTP/1.1 200 OK")
 	t.Logf("allocations per request: map[string]string of 1 member %v, 8 members %v, 9 members %v, 100 members %v; map[string]int of 3 %v", small, eight, nine, hundred, ints)
-	// The slab and the context, then the run's state, the scratch for a member, the map and its table.
-	if small != 6 || eight != 6 || ints != 6 || nine != 8 || hundred != 8 {
-		t.Fatalf("a map of up to 8 members costs 6 allocations and one of 9 to 100 costs 8, whatever its members hold: got %v, %v, %v, %v and %v", small, eight, ints, nine, hundred)
+	// The slab and the context, then the run's state, the map and its table (no reflect scratch pair for map[string]{string,int,int64}).
+	if small != 5 || eight != 5 || ints != 5 || nine != 7 || hundred != 7 {
+		t.Fatalf("a map of up to 8 members costs 5 allocations and one of 9 to 100 costs 7, whatever its members hold: got %v, %v, %v, %v and %v", small, eight, ints, nine, hundred)
+	}
+}
+
+func BenchmarkQueryMap50(b *testing.B) {
+	var q strings.Builder
+	for i := range 50 {
+		if i > 0 {
+			q.WriteByte('&')
+		}
+		q.WriteString("filter[k" + strconv.Itoa(i) + "]=v" + strconv.Itoa(i))
+	}
+	req := []byte("GET /x?" + q.String() + " HTTP/1.1\r\nHost: x\r\n\r\n")
+	app := New(Options{Clock: clock.NewFake(time.Now()), Logger: quiet()})
+	app.Public().Get("/x", func(_ context.Context, in budgetMapIn) (budgetOut, error) {
+		return budgetOut{Age: len(in.Filter)}, nil
+	})
+	ln := memconn.Listen(app.clk)
+	go app.Serve(context.Background(), ln)
+	b.Cleanup(func() { app.close() })
+	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = c.Close() })
+	br := bufio.NewReader(c)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.Write(req); err != nil {
+			b.Fatal(err)
+		}
+		// drain response
+		var cl int
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				b.Fatal(err)
+			}
+			if line == "\r\n" {
+				break
+			}
+			if after, ok := strings.CutPrefix(line, "Content-Length: "); ok {
+				cl, _ = strconv.Atoi(strings.TrimSpace(after))
+			}
+		}
+		if cl > 0 {
+			if _, err := io.CopyN(io.Discard, br, int64(cl)); err != nil {
+				b.Fatal(err)
+			}
+		}
 	}
 }
 

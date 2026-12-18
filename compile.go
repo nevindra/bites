@@ -1222,16 +1222,31 @@ func (c *compiler) mapFieldOf(kind secKind, tf textField, t reflect.Type, pk wir
 		// count is bounded by default, as every limit is (ADR 0024).
 		mem = wire.Members{Max: c.a.limits.MaxFields, Message: wire.CountMessage(0, c.a.limits.MaxFields, "member")}
 	}
-	pair := reflect.StructOf([]reflect.StructField{{Name: "K", Type: kt}, {Name: "V", Type: vt}})
 	tf.dec, tf.typ = dec, t
 	tf.mapT, tf.keyT, tf.valT, tf.keyDec, tf.members = t, kt, vt, keyDec, &mem
-	tf.pairT, tf.pairV = pair, pair.Field(1).Offset
+	switch t {
+	case mapStringStringType:
+		tf.mapKind = mapKindStringString
+	case mapStringIntType:
+		tf.mapKind = mapKindStringInt
+	case mapStringInt64Type:
+		tf.mapKind = mapKindStringInt64
+	default:
+		pair := reflect.StructOf([]reflect.StructField{{Name: "K", Type: kt}, {Name: "V", Type: vt}})
+		tf.pairT, tf.pairV = pair, pair.Field(1).Offset
+	}
 	tf.listOff = off
 	if pk == wire.Optional {
 		tf.listOff, tf.flagOff, tf.hasFlag = off+vOff, off+fOff, true
 	}
 	return tf, nil
 }
+
+var (
+	mapStringStringType = reflect.TypeFor[map[string]string]()
+	mapStringIntType    = reflect.TypeFor[map[string]int]()
+	mapStringInt64Type  = reflect.TypeFor[map[string]int64]()
+)
 
 var textUnmarshalerType = reflect.TypeFor[interface{ UnmarshalText([]byte) error }]()
 

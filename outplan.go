@@ -544,13 +544,18 @@ func (p *outPlan) writeXML(a *App, ex *engine.Exchange, r *engine.Response, src 
 	if ownType {
 		r.Header("Content-Type", mediaXML)
 	}
+	if h := p.sizeHint.Load(); h > 0 {
+		r.Reserve(int(h))
+	}
 	body := r.Body()
+	start := len(*body)
 	nb, err := p.xenc.Append(*body, unsafe.Add(src, p.bodyOff))
 	if err != nil {
 		a.internalError(ex, err)
 		return
 	}
 	*body = nb
+	p.noteSize(len(nb) - start)
 }
 
 // locationOK checks the Location of a redirect before anything is written: an empty one is a

@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 	"unsafe"
+	"uuid"
 
 	"github.com/nevindra/bites/internal/wire"
 )
@@ -20,6 +21,9 @@ type textEncoder func(dst []byte, p unsafe.Pointer) ([]byte, error)
 var (
 	textAppender  = reflect.TypeFor[encoding.TextAppender]()
 	textMarshaler = reflect.TypeFor[encoding.TextMarshaler]()
+	uuidType      = reflect.TypeFor[uuid.UUID]()
+	ulidType      = reflect.TypeFor[wire.ULID]()
+	dateType      = reflect.TypeFor[wire.Date]()
 )
 
 // compileText returns the writer of a leaf of type t, which is not an Opt, in the field goPath,
@@ -28,9 +32,22 @@ func compileText(t reflect.Type, goPath string) (textEncoder, error) {
 	if msg := wire.DurationRefusal(t); msg != "" {
 		return nil, errors.New(msg)
 	}
-	if t == timeType {
+	switch t {
+	case timeType:
 		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
 			return (*time.Time)(p).AppendFormat(dst, time.RFC3339Nano), nil
+		}, nil
+	case uuidType:
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			return (*uuid.UUID)(p).AppendText(dst)
+		}, nil
+	case ulidType:
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			return (*wire.ULID)(p).AppendText(dst), nil
+		}, nil
+	case dateType:
+		return func(dst []byte, p unsafe.Pointer) ([]byte, error) {
+			return (*wire.Date)(p).AppendText(dst), nil
 		}, nil
 	}
 	if pt := reflect.PointerTo(t); pt.Implements(textAppender) || pt.Implements(textMarshaler) {
@@ -120,37 +137,48 @@ func appendFloat(dst []byte, v float64, bits int, goPath string) ([]byte, error)
 func appendEscaped(dst, b []byte) []byte {
 	last := 0
 	for i := 0; i < len(b); {
-		r, width := utf8.DecodeRune(b[i:])
-		var esc string
-		switch r {
-		case '"':
-			esc = "&#34;"
-		case '\'':
-			esc = "&#39;"
-		case '&':
-			esc = "&amp;"
-		case '<':
-			esc = "&lt;"
-		case '>':
-			esc = "&gt;"
-		case '\t':
-			esc = "&#x9;"
-		case '\n':
-			esc = "&#xA;"
-		case '\r':
-			esc = "&#xD;"
-		default:
-			if !inCharRange(r) || (r == utf8.RuneError && width == 1) {
-				esc = "�"
-				break
+		c := b[i]
+		if c < utf8.RuneSelf {
+			var esc string
+			switch c {
+			case '"':
+				esc = "&#34;"
+			case '\'':
+				esc = "&#39;"
+			case '&':
+				esc = "&amp;"
+			case '<':
+				esc = "&lt;"
+			case '>':
+				esc = "&gt;"
+			case '\t':
+				esc = "&#x9;"
+			case '\n':
+				esc = "&#xA;"
+			case '\r':
+				esc = "&#xD;"
+			default:
+				if c >= 0x20 {
+					i++
+					continue
+				}
+				esc = "\uFFFD"
 			}
-			i += width
+			dst = append(dst, b[last:i]...)
+			dst = append(dst, esc...)
+			i++
+			last = i
 			continue
 		}
-		dst = append(dst, b[last:i]...)
-		dst = append(dst, esc...)
+		r, width := utf8.DecodeRune(b[i:])
+		if !inCharRange(r) || (r == utf8.RuneError && width == 1) {
+			dst = append(dst, b[last:i]...)
+			dst = append(dst, "\uFFFD"...)
+			i += width
+			last = i
+			continue
+		}
 		i += width
-		last = i
 	}
 	return append(dst, b[last:]...)
 }

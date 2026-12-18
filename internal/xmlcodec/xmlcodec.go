@@ -137,12 +137,25 @@ type node struct {
 	nameOff      uintptr      // where XMLName is
 	hasName      bool
 	elems        []*member
+	byLocal      map[string]*member // populated when len(elems) > 8; nil entry marks shared local name across namespaces
 	attrs        []*member
 	text         *member
 	all          []*member // every member, by idx
 }
 
 func (n *node) elem(space, local string) *member {
+	if n.byLocal != nil {
+		m, ok := n.byLocal[local]
+		if !ok {
+			return nil
+		}
+		if m != nil {
+			if m.space == "" || m.space == space {
+				return m
+			}
+			return nil
+		}
+	}
 	for _, m := range n.elems {
 		if m.local == local && (m.space == "" || m.space == space) {
 			return m
@@ -662,6 +675,23 @@ func (n *node) push(m *member, fpath string) error {
 		}
 	default:
 		n.elems = append(n.elems, m)
+		if len(n.elems) > 8 {
+			if n.byLocal == nil {
+				n.byLocal = make(map[string]*member, len(n.elems))
+				for _, prev := range n.elems[:len(n.elems)-1] {
+					if _, dup := n.byLocal[prev.local]; dup {
+						n.byLocal[prev.local] = nil
+					} else {
+						n.byLocal[prev.local] = prev
+					}
+				}
+			}
+			if _, dup := n.byLocal[m.local]; dup {
+				n.byLocal[m.local] = nil
+			} else {
+				n.byLocal[m.local] = m
+			}
+		}
 	}
 	return nil
 }

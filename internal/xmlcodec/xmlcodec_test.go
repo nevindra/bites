@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+	"uuid"
 
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/wire"
@@ -914,6 +915,37 @@ func BenchmarkDecodeOrder(b *testing.B) {
 		dst.Lines = dst.Lines[:0]
 		dst.Tags = dst.Tags[:0]
 		if err := d.Decode(body, unsafe.Pointer(&dst), &slab, &errs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncodeOrderAndUUIDDate(b *testing.B) {
+	type doc struct {
+		XMLName xml.Name  `xml:"Doc"`
+		ID      uuid.UUID `xml:"ID"`
+		Date    wire.Date `xml:"Date"`
+		Title   string    `xml:"Title"`
+		Body    string    `xml:"Body"`
+	}
+	e, err := CompileEncoder(reflect.TypeFor[doc]())
+	if err != nil {
+		b.Fatal(err)
+	}
+	id, _ := uuid.Parse("123e4567-e89b-12d3-a456-426614174000")
+	dt, _ := wire.NewDate(2026, 12, 18)
+	v := doc{
+		ID:    id,
+		Date:  dt,
+		Title: "Quarterly Report 2026",
+		Body:  strings.Repeat("The quick brown fox jumps over the lazy dog. ", 8),
+	}
+	buf := make([]byte, 0, 1024)
+	b.ReportAllocs()
+	for b.Loop() {
+		var err error
+		buf, err = e.Append(buf[:0], unsafe.Pointer(&v))
+		if err != nil {
 			b.Fatal(err)
 		}
 	}

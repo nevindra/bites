@@ -511,16 +511,32 @@ type sliceHeader struct {
 	len, cap int
 }
 
+// noescape hides a pointer from escape analysis.
+//
+//go:nosplit
+//go:nocheckptr
+func noescape(p unsafe.Pointer) unsafe.Pointer {
+	x := uintptr(p)
+	return unsafe.Pointer(x ^ 0)
+}
+
 // grow appends a zero element to the slice of m at p and returns its address.
 func grow(m *member, p unsafe.Pointer) unsafe.Pointer {
 	hdr := (*sliceHeader)(p)
-	sv := reflect.NewAt(m.ft, p).Elem()
 	n := hdr.len
+	if n > 0 && n < hdr.cap {
+		hdr.len = n + 1
+		return unsafe.Add(hdr.data, uintptr(n)*m.elemSize)
+	}
+	sv := reflect.NewAt(m.ft, noescape(p)).Elem()
 	if n == hdr.cap {
 		sv.Grow(max(n, 4))
+	} else {
+		// n == 0 && hdr.cap > 0: caller may have passed a reused backing array.
+		hdr.len = hdr.cap
+		sv.Clear()
 	}
-	sv.SetLen(n + 1)
-	sv.Index(n).SetZero()
+	hdr.len = n + 1
 	return unsafe.Add(hdr.data, uintptr(n)*m.elemSize)
 }
 
