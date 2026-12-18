@@ -266,13 +266,13 @@ func New(o Options) *Registry {
 
 func (r *Registry) codecOptions(m Mode, form bool) jsoncodec.Options {
 	o := jsoncodec.Options{
-		Names:       r.opt.Names,
+		Names:        r.opt.Names,
 		AllowUnknown: m == RequestOpen,
-		Formats:     r.opt.Formats,
-		FormatsKey:  r.formatsKey,
-		JSONSchemas: r.opt.JSONSchemas,
-		SchemasKey:  r.schemasKey,
-		Form:        form,
+		Formats:      r.opt.Formats,
+		FormatsKey:   r.formatsKey,
+		JSONSchemas:  r.opt.JSONSchemas,
+		SchemasKey:   r.schemasKey,
+		Form:         form,
 	}
 	if form {
 		o.Binary = r.opt.Files
@@ -342,13 +342,13 @@ type builtComp struct {
 }
 
 type gen struct {
-	r       *Registry
-	m       Mode
-	o       jsoncodec.Options
-	section reflect.Type // the anonymous section struct that is a component here, or nil
-	owner   reflect.Type // the named Input owning section, or nil
-	suf     string       // "Body" or "Form" when owner != nil
-	built     []builtComp               // newly built cacheable components, published once the top-level schema succeeds
+	r         *Registry
+	m         Mode
+	o         jsoncodec.Options
+	section   reflect.Type // the anonymous section struct that is a component here, or nil
+	owner     reflect.Type // the named Input owning section, or nil
+	suf       string       // "Body" or "Form" when owner != nil
+	built     []builtComp  // newly built cacheable components, published once the top-level schema succeeds
 	descCache map[reflect.Type]jsoncodec.Shape
 	recMemo   map[reflect.Type]bool
 

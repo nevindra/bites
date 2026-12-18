@@ -531,10 +531,10 @@ RETURNING `+cols, on...)
 ON CONFLICT (name) DO UPDATE SET period = excluded.period WHERE bites_jobs_periodic.period < excluded.period
 RETURNING 1`, on...)
 		qPeriodGet = sqlite.NewQuery[time.Time](`SELECT period FROM bites_jobs_periodic WHERE name = $1`, on...)
-		qGet      = sqlite.NewQuery[jobRow](`SELECT `+cols+` FROM bites_jobs WHERE id = $1`, on...)
-		qState    = sqlite.NewQuery[string](`SELECT state FROM bites_jobs WHERE id = $1`, on...)
-		qStateOwn = sqlite.NewQuery[stateOwn](`SELECT state, claim IS $2 AS ours, coalesce(last_error, '') AS last_error, finished_at FROM bites_jobs WHERE id = $1`, on...)
-		qCounts   = sqlite.NewQuery[countRow](`SELECT queue, state, count(*) AS jobs, sum(state = 'available' AND run_at <= $1) AS due, min(CASE WHEN state = 'available' AND run_at <= $1 THEN run_at END) AS oldest_due FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`, on...)
+		qGet       = sqlite.NewQuery[jobRow](`SELECT `+cols+` FROM bites_jobs WHERE id = $1`, on...)
+		qState     = sqlite.NewQuery[string](`SELECT state FROM bites_jobs WHERE id = $1`, on...)
+		qStateOwn  = sqlite.NewQuery[stateOwn](`SELECT state, claim IS $2 AS ours, coalesce(last_error, '') AS last_error, finished_at FROM bites_jobs WHERE id = $1`, on...)
+		qCounts    = sqlite.NewQuery[countRow](`SELECT queue, state, count(*) AS jobs, sum(state = 'available' AND run_at <= $1) AS due, min(CASE WHEN state = 'available' AND run_at <= $1 THEN run_at END) AS oldest_due FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`, on...)
 		// qList declares the 16 predicate combinations of (state, queue, kind, before) with only active
 		// WHERE clauses so SQLite uses the PRIMARY KEY index seek for keyset pagination (id < $k) and
 		// partial state indexes instead of scanning under ($x = '' OR col = $x).

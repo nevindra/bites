@@ -276,11 +276,11 @@ type Queue struct {
 }
 
 type queries struct {
-	insert, insertNotify, existing, claim, complete, retry, fail, snooze, release, heartbeat      string
-	fence, completeIn, failIn, clearClaim, ensureQueues, pauseOf, makeQueue, pause, resume, pauses string
-	claimLock, claimLimited                                                                       string
+	insert, insertNotify, existing, claim, complete, retry, fail, snooze, release, heartbeat         string
+	fence, completeIn, failIn, clearClaim, ensureQueues, pauseOf, makeQueue, pause, resume, pauses   string
+	claimLock, claimLimited                                                                          string
 	rescue, prune, period, periodGet, dbNow, get, state, stateOwn, counts, retryJob, cancel, version string
-	migrations                                                                                    []string // the SQL of version i+1
+	migrations                                                                                       []string // the SQL of version i+1
 }
 
 // New returns a Queue on db with the defaults of Options: the table "bites_jobs", one queue of ten
@@ -496,10 +496,10 @@ RETURNING ` + cols,
 		get:       `SELECT ` + cols + ` FROM ` + t + ` WHERE id = $1`,
 		state:     `SELECT state FROM ` + t + ` WHERE id = $1`,
 		stateOwn:  `SELECT state, claim IS NOT DISTINCT FROM $2, coalesce(last_error, ''), finished_at FROM ` + t + ` WHERE id = $1`,
-		counts:   `SELECT queue, state, count(*), count(*) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `), min(run_at) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
-		retryJob: `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = ` + at(2) + `, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
-		cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,
-		version:  `SELECT coalesce(max(version), 0) FROM ` + migrate.Table + ` WHERE set_name = $1`,
+		counts:    `SELECT queue, state, count(*), count(*) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `), min(run_at) FILTER (WHERE state = 'available' AND run_at <= ` + at(1) + `) FROM ` + t + ` GROUP BY queue, state ORDER BY queue, state`,
+		retryJob:  `UPDATE ` + t + ` SET state = 'available', attempt = 0, run_at = ` + at(2) + `, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`,
+		cancel:    `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,
+		version:   `SELECT coalesce(max(version), 0) FROM ` + migrate.Table + ` WHERE set_name = $1`,
 	}
 	q.migrations = migrationSQLs(table)
 	return q

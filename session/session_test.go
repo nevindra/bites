@@ -2005,7 +2005,9 @@ func TestCrossSiteSessionRequiresCSRFOnlyOnRoutesThatReadTheCrossSiteSession(t *
 		Cookie: "__Host-operator",
 		Store:  newMemStore(),
 	})
-	app.Public().Post("/op/action", func(_ context.Context, in struct{ O session.Session[operatorLogin] }) (bites.NoContent, error) {
+	app.Public().Post("/op/action", func(_ context.Context, in struct {
+		O session.Session[operatorLogin]
+	}) (bites.NoContent, error) {
 		in.O.Set(operatorLogin{OpID: "op-1"})
 		return bites.NoContent{}, nil
 	})

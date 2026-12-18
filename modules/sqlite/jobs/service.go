@@ -114,7 +114,7 @@ type runner struct {
 	mu      sync.Mutex
 	held    map[uuid.UUID]*held
 	active  int
-	allDone chan struct{} // closed when active drops to 0 during stop
+	allDone chan struct{}   // closed when active drops to 0 during stop
 	free    map[string]int  // the workers of each queue not running a job
 	more    map[string]bool // the last claim of the queue took all it asked for
 }

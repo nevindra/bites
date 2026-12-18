@@ -2,11 +2,13 @@
 
 **SessionStoreRevoke.tla models a `Renew` of a session beside a `DeleteOwner` that revokes its owner, a `Save` that moves the old id to another owner and a `Touch`, on one Postgres table shared by instances, under READ COMMITTED, so that a session renewed while its owner is revoked does not survive, a revoked session is never renewed, and nothing brings a revoked one back but a `Save` ([ADR 0056](../../docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0082](../../docs/adr/0082-a-postgres-session-store-is-a-module.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: dbfc352 (2026-12-15)
+Last verified against the code: 8f08497 (2026-12-18)
+
+Read again for commit `8f08497` (issue #182), which pipelines `Renew` and `DeleteOwner` through `Store.lockedExec` (`readPoolBatch` / `readTxBatch`). The statements still execute in sequence inside a READ COMMITTED transaction (advisory lock first, mutation second), so each statement takes its snapshot after the advisory lock is held; the model is unchanged and `mutations.json` covers both the pool and `Store.On(tx)` queries.
 
 Verified against the working-tree change of 2026-12-15 (issue #38) that puts `Renew` and `DeleteOwner` under a per-owner advisory lock in a transaction. Before it, `DeleteOwner`'s `DELETE` took its snapshot while a `Renew` was uncommitted, waited for the old row's lock and never saw the new row, so the renewed session outlived the revocation; that is the run of `RenewLocks = FALSE`.
 
-Sources: `modules/pg/session/session.go` (Store.renew, Store.locked, begin, Store.deleteOwner, Store.save, Store.touch), `modules/redis/session/session.go` (Store.Renew, Store.DeleteOwner, Store.Save, Store.Touch)
+Sources: `modules/pg/session/session.go` (Store.renew, Store.lockedExec, readPoolBatch, readTxBatch, begin, Store.deleteOwner, Store.save, Store.touch), `modules/redis/session/session.go` (Store.Renew, Store.DeleteOwner, Store.Save, Store.Touch)
 
 ## What it models
 

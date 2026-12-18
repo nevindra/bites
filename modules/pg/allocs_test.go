@@ -33,6 +33,9 @@ func allocSetup(t *testing.T) DB {
 // the bounds below are the measured numbers, so a change that raises one fails here and states its
 // new number in the ADR.
 func TestTheAllocationsOfAReadAndAWriteStayWhereTheADRStatesThem(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
 	db := allocSetup(t)
 	per := func(fn func(n int64)) (one, perRow float64) {
 		one = testing.AllocsPerRun(50, func() { fn(1) })

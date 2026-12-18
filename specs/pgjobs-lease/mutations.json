@@ -65,8 +65,8 @@
     "edits": [
       {
         "file": "modules/pg/jobs/jobs.go",
-        "find": "cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,",
-        "replace": "cancel:   `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING true`,"
+        "find": "cancel:    `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id IN (SELECT id FROM ` + t + ` WHERE id = $1 AND state IN ('available', 'running') FOR UPDATE) AND state IN ('available', 'running') RETURNING true`,",
+        "replace": "cancel:    `UPDATE ` + t + ` SET state = 'cancelled', finished_at = ` + at(2) + `, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING true`,"
       }
     ]
   },

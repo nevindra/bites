@@ -2,7 +2,9 @@
 
 **JobLease.tla models one job of `modules/pg/jobs` taken by successive runs under a lease, the handler's own transaction fenced with `Job.Fence` or ended atomically with `Job.Complete` or `Job.Fail`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 8b62d2a (2026-12-06)
+Last verified against the code: 8f08497 (2026-12-18)
+
+Read again after `gofmt` alignment of `buildQueries` and commit `8f08497` (rescue index v4 and per-queue wake-up): the claim, fence, complete, retry, fail, snooze and cancel SQL statements are unchanged, so the model is unchanged and `mutations.json` follows the aligned `cancel:` line.
 
 Read again for the working-tree change of 2026-12-16 (issue #54): added `Job.Fail(ctx, tx, err)` as the transactional counterpart to `Job.Complete(ctx, tx)`, and `Queue.Retry(ctx, q, id)` / `Queue.Cancel(ctx, q, id)` taking a `Querier`. `JobLease.tla` gained `FailInTx(r)`, the property `FailedStaysFailed`, and the plant `CompleteGuardsState` (`queries.complete` guards `AND state IN ('running', 'completed')` so a handler returning `nil` after a committed `Job.Fail` never overwrites `failed` with `completed`). `mutations.json` and `conform_test.go` hold `CompleteGuardsState` and the updated `GuardClaim` queries.
 

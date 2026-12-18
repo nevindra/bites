@@ -1232,9 +1232,9 @@ type emptySource struct {
 	checked *bool
 }
 
-func (e emptySource) ComponentName() string           { return "ext" }
-func (e emptySource) Migrations() migrate.Set         { return migrate.Set{} }
-func (e emptySource) Check(context.Context) error     { *e.checked = true; return nil }
+func (e emptySource) ComponentName() string       { return "ext" }
+func (e emptySource) Migrations() migrate.Set     { return migrate.Set{} }
+func (e emptySource) Check(context.Context) error { *e.checked = true; return nil }
 
 func TestAMigrationSourceReturningZeroSetSkipsMigrateAndNeedsNoMigrator(t *testing.T) {
 	var got []string

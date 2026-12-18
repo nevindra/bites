@@ -55,7 +55,7 @@ type tokenizer struct {
 	charBuf       []byte // backing buffer for unescaped/normalized CharData of the current token
 	pendingEnd    rawName
 	hasPendingEnd bool
-	fromBuf       bool // true when t.text aliases t.charBuf instead of immutable t.src
+	fromBuf       bool   // true when t.text aliases t.charBuf instead of immutable t.src
 	charset       string // non-UTF-8 encoding declared in <?xml ...?>
 }
 

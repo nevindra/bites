@@ -10,6 +10,11 @@
         "file": "modules/pg/session/session.go",
         "find": "pg_advisory_xact_lock(k) FROM (",
         "replace": "k FROM ("
+      },
+      {
+        "file": "modules/pg/session/session.go",
+        "find": "THEN pg_advisory_xact_lock(k) IS NOT NULL ELSE false END FROM (",
+        "replace": "THEN true ELSE false END FROM ("
       }
     ]
   },
@@ -22,8 +27,13 @@
     "edits": [
       {
         "file": "modules/pg/session/session.go",
-        "find": "pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))",
-        "replace": "$1::text || $2::text"
+        "find": "lockOwner:   `SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))`,",
+        "replace": "lockOwner:   `SELECT current_setting('transaction_isolation'), $1::text || $2::text`,"
+      },
+      {
+        "file": "modules/pg/session/session.go",
+        "find": "THEN pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0)) IS NOT NULL ELSE false END`,",
+        "replace": "THEN ($1::text || $2::text) IS NOT NULL ELSE false END`,"
       }
     ]
   },
@@ -38,6 +48,11 @@
         "file": "modules/pg/session/session.go",
         "find": "WHERE EXISTS (SELECT 1 FROM ` + t + ` WHERE id_hash = $5 AND expires > $6 FOR SHARE)",
         "replace": "WHERE $5::bytea IS NOT NULL AND $6::timestamptz IS NOT NULL"
+      },
+      {
+        "file": "modules/pg/session/session.go",
+        "find": "AND EXISTS (SELECT 1 FROM ` + t + ` WHERE id_hash = $5 AND expires > $6 FOR SHARE)",
+        "replace": "AND $5::bytea IS NOT NULL AND $6::timestamptz IS NOT NULL"
       }
     ]
   },

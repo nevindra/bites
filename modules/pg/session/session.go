@@ -182,8 +182,8 @@ func newStore(fn string, db DB, o Options) *Store {
 		del:         `DELETE FROM ` + t + ` WHERE id_hash = $1`,
 		delOwner:    `DELETE FROM ` + t + ` WHERE owner = $1 AND ($2::bytea IS NULL OR id_hash <> $2)`,
 		delOwnerTx:  `DELETE FROM ` + t + ` WHERE current_setting('transaction_isolation') IN ('read committed', 'read uncommitted') AND owner = $1 AND ($2::bytea IS NULL OR id_hash <> $2)`,
-		sweep:     fmt.Sprintf(`DELETE FROM %[1]s WHERE id_hash IN (SELECT id_hash FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
-		schema:    schemaSQL(o.Table),
+		sweep:       fmt.Sprintf(`DELETE FROM %[1]s WHERE id_hash IN (SELECT id_hash FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
+		schema:      schemaSQL(o.Table),
 	}
 	s.sweeper = job.Every(s.ComponentName(), o.SweepEvery, func(ctx context.Context) error {
 		n, err := s.Sweep(ctx)

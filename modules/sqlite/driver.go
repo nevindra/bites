@@ -70,6 +70,7 @@ type conn struct {
 	// on a connection under its own lock.
 	turn uint64
 	inTx bool
+	wtx  writerTx // reused across write transactions on this conn (one active tx at a time)
 }
 
 var (
@@ -181,7 +182,9 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		}
 		if c.gate != nil {
 			c.inTx = true
-			return &writerTx{inner: tx, c: c}, nil
+			c.wtx.inner = tx
+			c.wtx.c = c
+			return &c.wtx, nil
 		}
 		return tx, nil
 	}

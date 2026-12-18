@@ -1652,7 +1652,7 @@ func TestGeneratedStoredColumnWorksWithUpdatedTagAndRefusesWritableTag(t *testin
 		t.Fatal(err)
 	}
 	type genItem struct {
-		ID        int64  `db:",default"`
+		ID        int64 `db:",default"`
 		FirstName string
 		LastName  string
 		FullName  string `db:",updated"`
@@ -1684,7 +1684,7 @@ func TestGeneratedStoredColumnWorksWithUpdatedTagAndRefusesWritableTag(t *testin
 
 	// Tagging a generated column default (or leaving it untagged) must be refused by Check.
 	type badGenItem struct {
-		ID        int64  `db:",default"`
+		ID        int64 `db:",default"`
 		FirstName string
 		LastName  string
 		FullName  string `db:",default"`
@@ -1720,7 +1720,7 @@ func TestBitesDateAndTextMarshalerRoundTripInPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	type dateRow struct {
-		ID     int64                   `db:",default"`
+		ID     int64 `db:",default"`
 		Day    bites.Date
 		OptDay bites.Opt[bites.Date]
 		PtrDay *bites.Date
@@ -1925,11 +1925,11 @@ CREATE TEMP TABLE oj_null (id bigint PRIMARY KEY, at timestamptz, flag boolean N
 func TestVerbOfSkipsLeadingComments(t *testing.T) {
 	t.Parallel()
 	for sql, want := range map[string]string{
-		"SELECT 1":                                        "SELECT",
-		"-- find user\nselect * from users":               "SELECT",
-		"/* tag */ /* /* nested */ */ INSERT INTO t":      "INSERT",
-		"  -- a\n  /* b */\n  update t set x = 1":         "UPDATE",
-		"/* unclosed":                                     "",
+		"SELECT 1":                                   "SELECT",
+		"-- find user\nselect * from users":          "SELECT",
+		"/* tag */ /* /* nested */ */ INSERT INTO t": "INSERT",
+		"  -- a\n  /* b */\n  update t set x = 1":    "UPDATE",
+		"/* unclosed":                                "",
 	} {
 		if got := verbOf(sql); got != want {
 			t.Errorf("verbOf(%q) = %q; want %q", sql, got, want)

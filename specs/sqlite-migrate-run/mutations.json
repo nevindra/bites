@@ -50,8 +50,8 @@
     "edits": [
       {
         "file": "modules/sqlite/migrate.go",
-        "find": "\tif err != nil || at < s.Version() {\n",
-        "replace": "\tif err != nil || false && at < s.Version() {\n"
+        "find": "\t\tif at < s.Version() {\n",
+        "replace": "\t\tif false && at < s.Version() {\n"
       }
     ]
   }

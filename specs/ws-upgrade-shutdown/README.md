@@ -2,7 +2,9 @@
 
 **WsUpgradeShutdown.tla models WebSocket handshakes that run while the server shuts down, so that a socket whose client could read the 101 is in the count Shutdown spreads the Close 1001 over, and every socket that opens is told to go ([ADR 0029](../../docs/adr/0029-shutdown-drains-and-then-closes.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 0d0ebbb (2026-12-17)
+Last verified against the code: 8f08497 (2026-12-18)
+
+Read again for commit `ec63b12`, which packed `w.active` into `w.muFlags |= wsFlagActive`. The handshake ordering (`c.ws.Store(w)` and `c.state.Store(stWS)` before writing the 101, then setting `wsFlagActive` under `w.mu`) is unchanged, so the model is unchanged and `mutations.json` follows `w.muFlags |= wsFlagActive`.
 
 Verified against the working-tree change of issues #33 and #34 (the commit holding it does not exist yet; move the line above to it). The change is the rule the spec holds: the connection is a WebSocket before the 101 is written ([#33](https://github.com/nevindra/bites/issues/33) item 1).
 

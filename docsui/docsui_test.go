@@ -140,20 +140,20 @@ func TestAMistakeInTheConfigurationIsAPanicNamingTheLine(t *testing.T) {
 		path string
 		cfg  docsui.Config
 	}{
-		"no spec":             {"/docs", docsui.Config{}},
-		"relative path":       {"docs", docsui.Config{SpecURL: "/o"}},
-		"a wildcard":          {"/d/{x}", docsui.Config{SpecURL: "/o"}},
-		"a trailing /":        {"/docs/", docsui.Config{SpecURL: "/o"}},
-		"a version break":     {"/docs", docsui.Config{SpecURL: "/o", Version: `1"></script><script>x`}},
-		"an http CDN":         {"/docs", docsui.Config{SpecURL: "/o", CDN: "http://cdn.example.com"}},
-		"a scheme-rel CDN":    {"/docs", docsui.Config{SpecURL: "/o", CDN: "//evil.example/npm"}},
-		"a backslash CDN":     {"/docs", docsui.Config{SpecURL: "/o", CDN: `/\evil.example`}},
-		"a query CDN":         {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs/assets?x=1"}},
-		"a whitespace CDN":    {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs assets"}},
-		"a double-slash CDN":  {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs//assets"}},
-		"a bad UI":            {"/docs", docsui.Config{SpecURL: "/o", UI: 9}},
-		"a bad integrity":     {"/docs", docsui.Config{SpecURL: "/o", ScriptIntegrity: `x" onload="y`}},
-		"a javascript: spec":  {"/docs", docsui.Config{SpecURL: "javascript:alert(1)"}},
+		"no spec":            {"/docs", docsui.Config{}},
+		"relative path":      {"docs", docsui.Config{SpecURL: "/o"}},
+		"a wildcard":         {"/d/{x}", docsui.Config{SpecURL: "/o"}},
+		"a trailing /":       {"/docs/", docsui.Config{SpecURL: "/o"}},
+		"a version break":    {"/docs", docsui.Config{SpecURL: "/o", Version: `1"></script><script>x`}},
+		"an http CDN":        {"/docs", docsui.Config{SpecURL: "/o", CDN: "http://cdn.example.com"}},
+		"a scheme-rel CDN":   {"/docs", docsui.Config{SpecURL: "/o", CDN: "//evil.example/npm"}},
+		"a backslash CDN":    {"/docs", docsui.Config{SpecURL: "/o", CDN: `/\evil.example`}},
+		"a query CDN":        {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs/assets?x=1"}},
+		"a whitespace CDN":   {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs assets"}},
+		"a double-slash CDN": {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs//assets"}},
+		"a bad UI":           {"/docs", docsui.Config{SpecURL: "/o", UI: 9}},
+		"a bad integrity":    {"/docs", docsui.Config{SpecURL: "/o", ScriptIntegrity: `x" onload="y`}},
+		"a javascript: spec": {"/docs", docsui.Config{SpecURL: "javascript:alert(1)"}},
 	} {
 		func() {
 			defer func() {

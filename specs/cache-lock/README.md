@@ -2,7 +2,9 @@
 
 **CacheLock.tla models the instances of an application that take one `cache.Cache` lock in a Store they share, each with a token and a ttl on the app's clock, a holder that outlives its ttl, an Extend and a Release by token only ([ADR 0105](../../docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 485e7ec (2026-12-06)
+Last verified against the code: 8f08497 (2026-12-18)
+
+Read again for the server-clock change: `pg/cache` now evaluates expiration with `statement_timestamp()` via `nowSQL` (falling back to a test clock when `ctx` carries one) and `redis/cache` uses `redis.call('TIME')` via `nowLuaWrite` (falling back to `ARGV[1]` for a test clock). Each operation stays a single atomic step with the same owner and liveness guards, so the model is unchanged and `mutations.json` follows the new SQL/Lua text.
 
 Verified against the working-tree change of the 2026-12-06 design review (the commit holding it does not exist yet; move the line above to it). In `cache/cache.go` the lock's own functions (`Cache.runExclusive`, `Cache.holding`) are untouched; the change is to the value path (`Forget`, `Remember`'s `fill`, a shape tag on stored struct values), which uses the Store's `Set`, `Get`, `Delete` and `DeleteIf` on value and note keys, never on a lock's key. The model is unchanged.
 

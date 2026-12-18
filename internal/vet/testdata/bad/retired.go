@@ -36,7 +36,7 @@ func (OldSlug) Pattern() string { return "^[a-z-]+$" } // want retired-method "p
 
 type OldEmail string
 
-func (OldEmail) Format() string   { return "email" }          // want retired-method "validate format tag"
+func (OldEmail) Format() string    { return "email" }           // want retired-method "validate format tag"
 func (OldEmail) Example() OldEmail { return "ada@example.com" } // want retired-method "example:"
 
 type OldStatus string
@@ -65,8 +65,8 @@ type OldInput struct {
 	Body OldBody
 }
 
-func (OldInput) Defaults() map[string]string  { return map[string]string{"Port": "80"} }   // want retired-method "default:"
-func (OldInput) WireNames() map[string]string { return map[string]string{"Port": "p"} }    // want retired-method "json:"
+func (OldInput) Defaults() map[string]string  { return map[string]string{"Port": "80"} } // want retired-method "default:"
+func (OldInput) WireNames() map[string]string { return map[string]string{"Port": "p"} }  // want retired-method "json:"
 
 type OldOut struct {
 	Title OldTitle

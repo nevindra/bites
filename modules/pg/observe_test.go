@@ -286,6 +286,9 @@ func TestAPoolWithObserversStillLogsASlowStatementAndTellsEachObserverInOrder(t 
 // ADR 0099, Seeing the statements: what observing costs, measured with a statement of one row
 // through the pool, so every number includes pgx's own.
 func TestTheAllocationsOfObservingAStatementStayWhereTheADRStatesThem(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
 	if noDB != "" {
 		t.Skip(noDB)
 	}

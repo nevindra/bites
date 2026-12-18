@@ -2,6 +2,7 @@ package bites_test
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"runtime"
 	"strings"
@@ -560,4 +561,74 @@ func TestWebSocketAndGuardProvidersSurviveStackGrowthAndGC(t *testing.T) {
 		}
 		runtime.GC()
 	}
+}
+
+func TestAPostPolicyProviderWithOptDependenciesOnLazyAnyOfProvidersMaterializesThem(t *testing.T) {
+	type sessAuth struct{ User string }
+	type tokAuth struct{ User string }
+	type actor struct{ Who string }
+
+	srv := start(t, func(app *bites.App) {
+		app.Provide(func(_ context.Context, req bites.Request) (sessAuth, error) {
+			v := req.Header("X-Sess")
+			if v == "" {
+				return sessAuth{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("no session"))
+			}
+			if v != "good-sess" {
+				return sessAuth{}, bites.Unauthorized("bad session")
+			}
+			return sessAuth{User: "sess-alice"}, nil
+		})
+		app.Provide(func(_ context.Context, req bites.Request) (tokAuth, error) {
+			v := req.Header("X-Tok")
+			if v == "" {
+				return tokAuth{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("no token"))
+			}
+			if v != "good-tok" {
+				return tokAuth{}, bites.Unauthorized("bad token")
+			}
+			return tokAuth{User: "tok-bob"}, nil
+		})
+		app.Provide(func(_ context.Context, in struct {
+			Sess bites.Opt[sessAuth]
+			Tok  bites.Opt[tokAuth]
+		}) (actor, error) {
+			if tok, ok := in.Tok.Get(); ok {
+				return actor{Who: tok.User}, nil
+			}
+			if sess, ok := in.Sess.Get(); ok {
+				return actor{Who: sess.User}, nil
+			}
+			return actor{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("no auth"))
+		})
+		bySess := bites.Authenticated[sessAuth]()
+		byTok := bites.Authenticated[tokAuth]()
+		app.Require(bites.AnyOf(bySess, byTok)).Get("/me", func(_ context.Context, in struct {
+			Actor actor
+		}) (string, error) {
+			return in.Actor.Who, nil
+		})
+	})
+
+	t.Run("first alternative wins while second is absent", func(t *testing.T) {
+		got := srv.WithHeader("X-Sess", "good-sess").Get("/me").Expect(200).JSON[string]()
+		if got != "sess-alice" {
+			t.Fatalf("got %q, want sess-alice", got)
+		}
+	})
+	t.Run("second alternative wins while first is absent", func(t *testing.T) {
+		got := srv.WithHeader("X-Tok", "good-tok").Get("/me").Expect(200).JSON[string]()
+		if got != "tok-bob" {
+			t.Fatalf("got %q, want tok-bob", got)
+		}
+	})
+	t.Run("a bad second credential beside a good first is still a 401", func(t *testing.T) {
+		srv.WithHeader("X-Sess", "good-sess").WithHeader("X-Tok", "bad-tok").Get("/me").Expect(401)
+	})
+	t.Run("both valid credentials are visible to the post-policy provider", func(t *testing.T) {
+		got := srv.WithHeader("X-Sess", "good-sess").WithHeader("X-Tok", "good-tok").Get("/me").Expect(200).JSON[string]()
+		if got != "tok-bob" {
+			t.Fatalf("got %q, want tok-bob", got)
+		}
+	})
 }

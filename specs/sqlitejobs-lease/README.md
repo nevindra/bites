@@ -2,7 +2,9 @@
 
 **SqliteLease.tla models one job of `modules/sqlite/jobs` taken by successive runs under a lease, in one process or in two sharing the file, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 8b62d2a (2026-12-06)
+Last verified against the code: 8f08497 (2026-12-18)
+
+Read again after `gofmt` alignment of `modules/sqlite/jobs/jobs.go` and commit `8f08497` (indexed `List` queries): the lease, claim, fence, complete, retry, fail and cancel statements did not change, so the model is unchanged.
 
 Read again for the change of 2026-12-15 (issue #50). `Queue.record` runs its statement in a `sqlite.WithTx` and reads the clock once it holds the write lock, so `finished_at` and the back-off's `run_at` count from after the wait, where they counted from before it; neither is a lease, and the model has no run time. The write is still one statement under the lock, so `RecordDone`, `RecordError` and `RecordSnooze` are still one step each. It also replaces `Outcome.Err` for a `Snooze` after a committed `Job.Complete` and for a snooze whose write failed, which the model does not read. So the model is unchanged; `TestAnAttemptRecordedAfterAWaitForTheWriteLockIsTimedFromWhenItGotIt` in `modules/sqlite/jobs/service_internal_test.go` holds the times.
 

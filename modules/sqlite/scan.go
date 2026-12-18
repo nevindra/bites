@@ -589,7 +589,9 @@ func (r *reader) Scan(src any) error {
 			return fmt.Errorf("the column holds %T, and a time is stored as text (%s)", src, timeLayout)
 		}
 		if r.ptr {
-			*(**time.Time)(r.dstPtr) = &parsed
+			p := new(time.Time)
+			*p = parsed
+			*(**time.Time)(r.dstPtr) = p
 		} else {
 			*r.t = parsed
 		}

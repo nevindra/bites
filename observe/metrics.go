@@ -117,15 +117,15 @@ type seriesKey struct {
 }
 
 type series struct {
-	key        seriesKey
-	labelCode  string // `method="...",route="...",code="..."`
-	labelBase  string // `method="...",route="..."`
-	buckets    []atomic.Uint64 // one per bound, then +Inf; not cumulative
-	sum        atomic.Int64    // nanoseconds
-	read       atomic.Uint64
-	written    atomic.Uint64
-	abandoned  atomic.Uint64
-	shed       atomic.Uint64 // answered by a limit.Concurrency's refusal (limit.ErrShed)
+	key       seriesKey
+	labelCode string          // `method="...",route="...",code="..."`
+	labelBase string          // `method="...",route="..."`
+	buckets   []atomic.Uint64 // one per bound, then +Inf; not cumulative
+	sum       atomic.Int64    // nanoseconds
+	read      atomic.Uint64
+	written   atomic.Uint64
+	abandoned atomic.Uint64
+	shed      atomic.Uint64 // answered by a limit.Concurrency's refusal (limit.ErrShed)
 }
 
 // NewMetrics returns a Metrics. It panics when more than one options value is given, a bucket is

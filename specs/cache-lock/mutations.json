@@ -22,8 +22,8 @@
     "edits": [
       {
         "file": "modules/pg/cache/cache.go",
-        "find": "DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE t.expires <= $4`",
-        "replace": "DO UPDATE SET value = excluded.value, expires = excluded.expires`"
+        "find": "DO UPDATE SET value = excluded.value, expires = excluded.expires WHERE t.expires <= ` + nowSQL(3),",
+        "replace": "DO UPDATE SET value = excluded.value, expires = excluded.expires`,"
       }
     ]
   },
@@ -36,7 +36,7 @@
     "edits": [
       {
         "file": "modules/redis/cache/cache.go",
-        "find": "if e and e > tonumber(ARGV[1]) then return 0 end\n",
+        "find": "if e and e > now then return 0 end\n",
         "replace": ""
       }
     ]
@@ -64,8 +64,8 @@
     "edits": [
       {
         "file": "modules/pg/cache/cache.go",
-        "find": "WHERE key = $1 AND value = $2 AND expires > $3`",
-        "replace": "WHERE key = $1 AND ($2::bytea IS NOT NULL) AND expires > $3`"
+        "find": "WHERE key = $1 AND value = $2 AND expires > ` + nowSQL(3),",
+        "replace": "WHERE key = $1 AND ($2::bytea IS NOT NULL) AND expires > ` + nowSQL(3),"
       }
     ]
   },
@@ -120,8 +120,8 @@
     "edits": [
       {
         "file": "modules/pg/cache/cache.go",
-        "find": "AND expires > $3 AND value = $2`",
-        "replace": "AND expires > $3 AND ($2::bytea IS NOT NULL)`"
+        "find": " + nowSQL(3) + ` AND value = $2`,",
+        "replace": " + nowSQL(3) + ` AND ($2::bytea IS NOT NULL)`,"
       }
     ]
   },
@@ -162,8 +162,8 @@
     "edits": [
       {
         "file": "modules/pg/cache/cache.go",
-        "find": "WHERE key = $1 AND expires > $3 AND value = $2`",
-        "replace": "WHERE key = $1 AND ($3::bigint IS NOT NULL) AND value = $2`"
+        "find": "WHERE key = $1 AND expires > ` + nowSQL(3) + ` AND value = $2`,",
+        "replace": "WHERE key = $1 AND value = $2`,"
       }
     ]
   },
@@ -176,7 +176,7 @@
     "edits": [
       {
         "file": "modules/redis/cache/cache.go",
-        "find": "if e and e > tonumber(ARGV[1]) and r[2] == ARGV[3] then",
+        "find": "if e and e > now and r[2] == ARGV[3] then",
         "replace": "if e and r[2] == ARGV[3] then"
       }
     ]

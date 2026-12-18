@@ -14,9 +14,9 @@ import (
 
 type eagainRawConn struct{}
 
-func (eagainRawConn) Control(func(uintptr)) error     { return nil }
-func (eagainRawConn) Read(func(uintptr) bool) error   { return nil }
-func (eagainRawConn) Write(func(uintptr) bool) error  { return nil }
+func (eagainRawConn) Control(func(uintptr)) error    { return nil }
+func (eagainRawConn) Read(func(uintptr) bool) error  { return nil }
+func (eagainRawConn) Write(func(uintptr) bool) error { return nil }
 
 func TestInlineEAGAINZeroBytesRespectsSendBudgetAndDoesNotSetPartial(t *testing.T) {
 	srv := New(nil, Options{

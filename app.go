@@ -527,17 +527,17 @@ type App struct {
 	stopped  chan struct{} // closed when Shutdown or Close has returned, which Listen and Serve wait for (ADR 0029)
 	stopOnce sync.Once
 
-	api       *openapi.Registry           // the schema generator, made when the first route is described
-	routes    []RouteInfo                 // one per route, appended under mu (ADR 0048)
-	routeList atomic.Pointer[[]RouteInfo] // routes as Routes reads it without mu, so a UseEach function may call it
-	wires     []*wireRoute                // one record per typed route, for WriteWireTable (ADR 0011)
-	sockets   []socketRules               // one record per WebSocket route, for checkSameRules (ADR 0123)
-	docs         []*routeDoc         // one record per typed route, kept at Registration (ADR 0020)
-	docTemplates map[string]docShape // an OpenAPI path shape -> template and where registered
+	api          *openapi.Registry           // the schema generator, made when the first route is described
+	routes       []RouteInfo                 // one per route, appended under mu (ADR 0048)
+	routeList    atomic.Pointer[[]RouteInfo] // routes as Routes reads it without mu, so a UseEach function may call it
+	wires        []*wireRoute                // one record per typed route, for WriteWireTable (ADR 0011)
+	sockets      []socketRules               // one record per WebSocket route, for checkSameRules (ADR 0123)
+	docs         []*routeDoc                 // one record per typed route, kept at Registration (ADR 0020)
+	docTemplates map[string]docShape         // an OpenAPI path shape -> template and where registered
 	docRoutes    map[docRouteKey]string
-	docAuth      []docScheme // the security schemes the routes' Providers use, named in order (ADR 0069)
-	docOps    map[string]docOp            // the operationIds, by what a client generator keeps of them (ADR 0020)
-	docInfo      *Info // set by OpenAPI
+	docAuth      []docScheme      // the security schemes the routes' Providers use, named in order (ADR 0069)
+	docOps       map[string]docOp // the operationIds, by what a client generator keeps of them (ADR 0020)
+	docInfo      *Info            // set by OpenAPI
 	docPath      string
 	docWhere     string
 	docChecked   bool           // document-wide rules (naming, shedding) validated by Check or start
@@ -556,9 +556,9 @@ type App struct {
 	routeRoom, room int
 	runs            sync.Pool // *chainRun, for the requests that have middleware or Providers
 
-	provOpts []RouteOption  // App.Provide and App.UseEach, in order: the enclosing scope of every route (ADR 0023)
-	provDefs []*providerDef // the Providers of App.Provide, for Check's log of a Router's replacement
-	pending  []pendingRoute // the routes the Routers recorded, compiled by Check (guarded by mu)
+	provOpts  []RouteOption  // App.Provide and App.UseEach, in order: the enclosing scope of every route (ADR 0023)
+	provDefs  []*providerDef // the Providers of App.Provide, for Check's log of a Router's replacement
+	pending   []pendingRoute // the routes the Routers recorded, compiled by Check (guarded by mu)
 	guards    []*guardDef    // App.Guard, compiled by Check (guarded by mu; ADR 0121)
 	checked   atomic.Bool    // Check has begun: a route or a scope added now is refused
 	inEach    atomic.Int32   // a UseEach function is running, inside Check: Routes lists what is compiled
@@ -569,14 +569,14 @@ type App struct {
 	compressBy string      // "Options.Compression" when it was given; "" for none
 	compress   Compression // what it was given, its Encoders filled in (ADR 0031, ADR 0061)
 	authRealm  string      // Options.AuthRealm; empty makes the realm the API document's title
-	noPark        bool        // Options.NoParking
+	noPark     bool        // Options.NoParking
 
-	statics   []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
-	proxies   *proxyPolicy   // Options.TrustedProxies (ADR 0025); nil when no proxy is trusted
-	fwdWarned atomic.Bool    // the Warn for a forwarding header from an untrusted peer has been logged
+	statics        []*staticRoute // App.Static and Group.Static, prepared when serving starts (ADR 0065)
+	proxies        *proxyPolicy   // Options.TrustedProxies (ADR 0025); nil when no proxy is trusted
+	fwdWarned      atomic.Bool    // the Warn for a forwarding header from an untrusted peer has been logged
 	hosts          *hostPolicy    // Options.Hosts (ADR 0119); nil serves every host
 	trustProxyHost bool           // Options.TrustProxyHost: reverse proxy checks Host, so no startup WARN
-	seq       atomic.Int64   // counts the Require and Router.Provide calls, so Check knows which came first (ADR 0102)
+	seq            atomic.Int64   // counts the Require and Router.Provide calls, so Check knows which came first (ADR 0102)
 
 	origin      *originPolicy // Options.Origins and AnyOrigin: the Origins every WebSocket route allows besides its own host (ADR 0046)
 	originWhere string        // where they were given, for the refusals that name the app's list (ADR 0057)

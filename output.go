@@ -528,7 +528,7 @@ func oneOfName(t reflect.Type) string { return strings.SplitN(t.Name(), "[", 2)[
 // is refused.
 func (a *App) compileOneOf(t reflect.Type, method string) (*outPlan, error) {
 	name := oneOfName(t)
-	p := &outPlan{oneOf: name}
+	p := &outPlan{outPlanSpec: outPlanSpec{oneOf: name}}
 	for i := 1; i < t.NumField(); i++ {
 		f := t.Field(i)
 		vt := f.Type

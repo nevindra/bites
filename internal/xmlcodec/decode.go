@@ -513,11 +513,10 @@ type sliceHeader struct {
 
 // noescape hides a pointer from escape analysis.
 //
-//go:nosplit
-//go:nocheckptr
+//go:noinline
 func noescape(p unsafe.Pointer) unsafe.Pointer {
 	x := uintptr(p)
-	return unsafe.Pointer(x ^ 0)
+	return *(*unsafe.Pointer)(unsafe.Pointer(&x))
 }
 
 // grow appends a zero element to the slice of m at p and returns its address.

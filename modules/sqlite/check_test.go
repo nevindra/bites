@@ -232,10 +232,10 @@ func TestSetsOnUpdateAcceptsWhitespaceOptionalBeginAndVerbOfSkipsComments(t *tes
 		t.Fatalf("setsOnUpdate rejected valid trigger with )BEGIN: %s", trig)
 	}
 	for sql, want := range map[string]string{
-		"SELECT 1":                               "SELECT",
-		"-- note\nselect 1":                      "SELECT",
-		"/* tag */ /* second */ INSERT INTO t":   "INSERT",
-		"/* unclosed":                            "",
+		"SELECT 1":                             "SELECT",
+		"-- note\nselect 1":                    "SELECT",
+		"/* tag */ /* second */ INSERT INTO t": "INSERT",
+		"/* unclosed":                          "",
 	} {
 		if got := verbOf(sql); got != want {
 			t.Errorf("verbOf(%q) = %q; want %q", sql, got, want)

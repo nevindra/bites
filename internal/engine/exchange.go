@@ -658,14 +658,14 @@ type Response struct {
 	set        bool
 	hdrFlags   uint8
 	faultFlags uint8
-	head   []byte
-	body   []byte
-	spare  []byte       // the scratch's own body buffer while Reserve has put a large one in body
-	ctype  string       // the last Content-Type given to Header
-	stream StreamRunner // set when the body is a stream, written after Serve returns (ADR 0030)
-	live   bool
-	sized  bool // the stream has a length it declared, sent as Content-Length (a File, ADR 0043)
-	length int64
+	head       []byte
+	body       []byte
+	spare      []byte       // the scratch's own body buffer while Reserve has put a large one in body
+	ctype      string       // the last Content-Type given to Header
+	stream     StreamRunner // set when the body is a stream, written after Serve returns (ADR 0030)
+	live       bool
+	sized      bool // the stream has a length it declared, sent as Content-Length (a File, ADR 0043)
+	length     int64
 
 	upgrade *WS // set when the answer is the 101 of a WebSocket handshake (ws.go)
 

@@ -2,7 +2,9 @@
 
 **SqliteMigrateRun.tla models the processes of an application that start together on one SQLite file and each call `Pool.Migrate` on a `sqlite.Pool` of their own, so that each version is applied once and none fails on another's work ([ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)). It is the SQLite counterpart of [`pgmigrate-run`](../pgmigrate-run/README.md), and the protocol it keeps is SQLite's, not Postgres's.**
 
-Last verified against the code: f9737d4 (2026-12-13)
+Last verified against the code: 8f08497 (2026-12-18)
+
+Read again for the `upToDate` checksum check across all sets: `upToDate` still reads recorded versions without taking a write lock and falls through to `migrateStep` whenever any set has `at < s.Version()`. The model is unchanged and `mutations.json` follows the updated check in `upToDate`.
 
 Changed for the change of 2026-12-13 (issue #39), made on top of that commit, that reads before it locks: `runMigrations` asks `upToDate` for each set, and a set with every version recorded takes no `BEGIN`. The model gained the step `Check`, the plant `ChecksVersions` and its mutation, and the conformance test holds a process at its check. The new plant also calibrates `DoneMeansApplied`, which held uncalibrated before.
 

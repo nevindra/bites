@@ -68,12 +68,12 @@ type scratch struct {
 	buf    []byte // read buffer; the head and any pipelined bytes live here
 	r0, r1 int    // unconsumed bytes of buf are buf[r0:r1]
 	aux    []byte // chunked input and body draining; made on first use
-	req  h1.Request
-	resp Response
-	ex   Exchange     // the request in flight; in scratch so idle connections carry none of it
-	sw   StreamWriter // reused only by framework-owned sized streams (File) that never expose it to user code
-	mp   *Multipart   // the upload being read, set by OpenMultipart; in the pooled scratch so an idle connection carries nothing for it (ADR 0044)
-	slab wire.Slab  // the header a WebSocket message is decoded with; cleared after each message (ADR 0046)
+	req    h1.Request
+	resp   Response
+	ex     Exchange     // the request in flight; in scratch so idle connections carry none of it
+	sw     StreamWriter // reused only by framework-owned sized streams (File) that never expose it to user code
+	mp     *Multipart   // the upload being read, set by OpenMultipart; in the pooled scratch so an idle connection carries nothing for it (ADR 0044)
+	slab   wire.Slab    // the header a WebSocket message is decoded with; cleared after each message (ADR 0046)
 	// wdl is the write deadline the connection's goroutine last set while it held this scratch,
 	// in monotonic nanoseconds since Server.epoch, or 0 for none: write re-arms it only when less
 	// than half of WriteTimeout is left, and it is cleared when the scratch leaves the connection
@@ -82,8 +82,8 @@ type scratch struct {
 	// rdl is the read deadline await last armed for a hot wait while the connection held this
 	// scratch, in monotonic nanoseconds since Server.epoch, or 0 when another read since set its
 	// own (setReadDeadline): a hot wait re-arms only when less than half of moveAfter is left.
-	rdl int64
-	iov [2][]byte   // the head and body of a large answer, for one writev (write)
+	rdl  int64
+	iov  [2][]byte   // the head and body of a large answer, for one writev (write)
 	bufs net.Buffers // iov while it is written
 	// auxRest is the pipelined bytes left in aux after a chunked body, moved to buf by recycle.
 	auxRest []byte
@@ -145,7 +145,7 @@ type conn struct {
 	parked  bool  // true when on shard.parked instead of shard.active (guarded by shard.mu)
 	shard   uint8 // shard index in Server.shards
 	one     [1]byte
-	pending byte  // the byte the reader goroutine took; used by the next request
+	pending byte // the byte the reader goroutine took; used by the next request
 	hasPend bool
 	px      uint8 // the PROXY protocol: pxNone, pxDue or pxRead (proxy.go)
 	flags   uint8 // owner-goroutine-only wait flags (flagWaiting, flagMoved)

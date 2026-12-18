@@ -2,7 +2,9 @@
 
 **QueuePause.tla models a `Queue.Pause` of a queue racing the claim statements of every instance, under READ COMMITTED, so that once the Pause has committed (through the pool when it returns, through the caller's transaction when that commits) no claim of the queue commits a job ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 8b62d2a (2026-12-06)
+Last verified against the code: 8f08497 (2026-12-18)
+
+Read again after `gofmt` alignment of `buildQueries` and commit `8f08497`: the pause, resume and claim statements did not change, so the model is unchanged.
 
 Read again for the change of 2026-12-15 (issue #50): `Queue.claim` reads `Options.Clock` for a limited claim after `claimLock`, in the same transaction, where it read it before. The queue rows it makes, the sub-select that reads the pause `FOR SHARE` and the order of the statements did not change, so the model is unchanged.
 

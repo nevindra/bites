@@ -94,17 +94,17 @@ func (a *App) addProvider(def *providerDef, err error, where string) {
 // providerDef is one Provide call: the type it provides, what it needs, and the generic step that
 // runs it.
 type providerDef struct {
-	t       reflect.Type
-	dt      reflect.Type // D, the type the bundle's text sections are read into
-	deps    []depField
-	text    []textDep // the header, cookie and query fields of a bundle
-	node    provNode
-	copyT   func(dst, src unsafe.Pointer) // *(*T)(dst) = *(*T)(src)
-	copyOpt func(dst, src unsafe.Pointer) // *(*Opt[T])(dst) = Some(*(*T)(src))
-	where   string
-	replace bool  // Router.Provide: replaces the Provider of an enclosing scope for its routes, or adds one
-	seq     int64 // the order of the Router.Provide call among the app's Registration calls
-	extras  *contract.ProviderExtras
+	t            reflect.Type
+	dt           reflect.Type // D, the type the bundle's text sections are read into
+	deps         []depField
+	text         []textDep // the header, cookie and query fields of a bundle
+	node         provNode
+	copyT        func(dst, src unsafe.Pointer) // *(*T)(dst) = *(*T)(src)
+	copyOpt      func(dst, src unsafe.Pointer) // *(*Opt[T])(dst) = Some(*(*T)(src))
+	where        string
+	replace      bool  // Router.Provide: replaces the Provider of an enclosing scope for its routes, or adds one
+	seq          int64 // the order of the Router.Provide call among the app's Registration calls
+	extras       *contract.ProviderExtras
 	auth         *authDoc // the credentials a route asks for, set only on the entry the API document reads (see planProviders)
 	scheme       *credential
 	policyScheme *credential
@@ -706,6 +706,12 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 		walk(deps)
 		return need
 	}
+	for k, def := range order {
+		idx := stepOf(k)
+		if !steps[idx].lazy {
+			steps[idx].need = lazyDepsOf(def.deps)
+		}
+	}
 	for j, p := range pols {
 		st := provStep{node: p.def.node, label: p.def.label}
 		if p.def.alts == nil {
@@ -966,6 +972,15 @@ func (f *provFrame) runFrom(k int) {
 		st := &f.steps[k]
 		if st.lazy {
 			continue
+		}
+		if len(st.need) > 0 {
+			for _, s := range st.need {
+				if f.done&(1<<s) == 0 {
+					lc := lazyCont{need: st.need, next: k}
+					f.evalLazy(noescape(&lc))
+					return
+				}
+			}
 		}
 		if r, ok := st.node.(policyRunner); ok {
 			if err := r.check(f, st); err != nil {

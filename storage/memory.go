@@ -182,8 +182,8 @@ type nopCloser struct {
 	tag string
 }
 
-func (nopCloser) Close() error          { return nil }
-func (n nopCloser) objectETag() string  { return n.tag }
+func (nopCloser) Close() error         { return nil }
+func (n nopCloser) objectETag() string { return n.tag }
 
 // Stat implements Store.
 func (m *Memory) Stat(ctx context.Context, key string) (Object, error) {

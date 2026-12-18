@@ -173,8 +173,8 @@ func newStore(fn string, db DB, o Options) *Store {
 	ON CONFLICT (key_hash) DO UPDATE SET tat = GREATEST(t.tat, $2::bigint) + $3::bigint
 	WHERE GREATEST(t.tat, $2::bigint) + $3::bigint - $2::bigint <= $4::bigint
 	RETURNING tat`,
-		read:  `SELECT tat FROM ` + t + ` WHERE key_hash = $1`,
-		reset: `DELETE FROM ` + t + ` WHERE key_hash = $1`,
+		read:   `SELECT tat FROM ` + t + ` WHERE key_hash = $1`,
+		reset:  `DELETE FROM ` + t + ` WHERE key_hash = $1`,
 		sweep:  fmt.Sprintf(`DELETE FROM %[1]s WHERE key_hash IN (SELECT key_hash FROM %[1]s WHERE tat < $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
 		schema: schemaSQL(o.Table),
 	}

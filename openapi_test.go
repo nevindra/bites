@@ -2541,9 +2541,11 @@ func TestErrorStatus400OnARouteWithInputAllowsBothValidation400AndTyped400(t *te
 
 type flexNumber struct{ raw []byte }
 
-func (f flexNumber) MarshalJSON() ([]byte, error)   { return f.raw, nil }
-func (f *flexNumber) UnmarshalJSON(b []byte) error  { f.raw = append(f.raw[:0], b...); return nil }
-func (flexNumber) JSONSchema() bites.JSONSchema     { return bites.JSONSchema{Types: []string{"number", "string"}} }
+func (f flexNumber) MarshalJSON() ([]byte, error)  { return f.raw, nil }
+func (f *flexNumber) UnmarshalJSON(b []byte) error { f.raw = append(f.raw[:0], b...); return nil }
+func (flexNumber) JSONSchema() bites.JSONSchema {
+	return bites.JSONSchema{Types: []string{"number", "string"}}
+}
 
 type flexTime struct{ raw []byte }
 

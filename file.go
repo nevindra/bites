@@ -172,22 +172,22 @@ type fileAnswer struct {
 	fsys      fs.FS
 	opened    fs.File // opened once for an unconditional GET; closed by sendFile or fileRun.Done
 	checkSize bool    // re-stat opened in fileRun.Run when middleware ran between writeFile and stream start
-	open     func(ctx context.Context) (io.ReadSeekCloser, error)
-	content  []byte
-	hasBytes bool // the File was made by FileBytes
-	size     int64
-	mod      time.Time
-	ctx      context.Context
-	name     string // the file that is opened
-	typeName string // the name whose extension gives the type; name when empty (a twin's original)
-	ctype    string
-	hdr      Header
-	cookies  []SetCookie
-	download string // the Attachment of a File; "" for Static
-	etag     string // a tag known before the stat (Static over an embed.FS); "" makes one
-	cache    string // the Cache-Control when hdr has none (Static)
-	encoding string // the Content-Encoding of a precompressed twin (Static)
-	vary     bool   // the answer depends on Accept-Encoding (Static, a type that may have twins)
+	open      func(ctx context.Context) (io.ReadSeekCloser, error)
+	content   []byte
+	hasBytes  bool // the File was made by FileBytes
+	size      int64
+	mod       time.Time
+	ctx       context.Context
+	name      string // the file that is opened
+	typeName  string // the name whose extension gives the type; name when empty (a twin's original)
+	ctype     string
+	hdr       Header
+	cookies   []SetCookie
+	download  string // the Attachment of a File; "" for Static
+	etag      string // a tag known before the stat (Static over an embed.FS); "" makes one
+	cache     string // the Cache-Control when hdr has none (Static)
+	encoding  string // the Content-Encoding of a precompressed twin (Static)
+	vary      bool   // the answer depends on Accept-Encoding (Static, a type that may have twins)
 }
 
 // stat looks at the file without opening it.

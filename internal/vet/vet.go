@@ -85,16 +85,16 @@ type call struct {
 
 // analysis is what the checks share.
 type analysis struct {
-	fset     *token.FileSet
-	dir      string
-	pkgs     []*pkg
-	funcs    map[string]funcBody // by types.Func.FullName
-	calls    map[string][]call   // the calls of each function, by FullName
-	asValue  map[string]bool     // functions used other than by calling them, so their callers are unknown
-	inits     map[types.Object]initExpr
-	written   map[types.Object]bool // variables assigned after their declaration, or whose address is taken
-	mwKnown   map[int]bool          // statuses known first-party middleware given to the app or a Router answer
-	unknownMW bool                  // some unrecognized middleware given to the app or a Router may answer statuses of its own
+	fset        *token.FileSet
+	dir         string
+	pkgs        []*pkg
+	funcs       map[string]funcBody // by types.Func.FullName
+	calls       map[string][]call   // the calls of each function, by FullName
+	asValue     map[string]bool     // functions used other than by calling them, so their callers are unknown
+	inits       map[types.Object]initExpr
+	written     map[types.Object]bool // variables assigned after their declaration, or whose address is taken
+	mwKnown     map[int]bool          // statuses known first-party middleware given to the app or a Router answer
+	unknownMW   bool                  // some unrecognized middleware given to the app or a Router may answer statuses of its own
 	custom      bool                  // an app of the packages has a naming policy that is not SnakeCase or CamelCase
 	retiredSeen map[visitedKey]bool   // types already walked for retired methods
 	findings    []Finding

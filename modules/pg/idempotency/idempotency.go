@@ -168,7 +168,7 @@ ON CONFLICT (key) DO UPDATE SET fingerprint = excluded.fingerprint, token = excl
 ON CONFLICT (key) DO UPDATE SET fingerprint = excluded.fingerprint, token = NULL, expires = excluded.expires,
 	status = excluded.status, content_type = excluded.content_type, headers = excluded.headers, body = excluded.body, too_large = excluded.too_large`,
 		// $1 key, $2 token: a kept answer has no token, so it is never removed.
-		release: `DELETE FROM ` + t + ` WHERE key = $1 AND token = $2`,
+		release:    `DELETE FROM ` + t + ` WHERE key = $1 AND token = $2`,
 		sweep:      fmt.Sprintf(`DELETE FROM %[1]s WHERE key IN (SELECT key FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
 		schema:     schemaSQL(o.Table),
 		rawAnswers: rawAnswersSQL(o.Table),

@@ -17,9 +17,9 @@ type benchOpenAPIAddress struct {
 }
 
 type benchOpenAPIUser struct {
-	ID      uuid.UUID           `validate:"readonly"`
-	Name    string              `validate:"min=1,max=100"`
-	Email   string              `validate:"email"`
+	ID      uuid.UUID `validate:"readonly"`
+	Name    string    `validate:"min=1,max=100"`
+	Email   string    `validate:"email"`
 	Address benchOpenAPIAddress
 	Created time.Time `validate:"readonly"`
 }
@@ -31,7 +31,7 @@ type benchOpenAPIOrderItem struct {
 }
 
 type benchOpenAPIOrder struct {
-	ID      uuid.UUID               `validate:"readonly"`
+	ID      uuid.UUID `validate:"readonly"`
 	User    benchOpenAPIUser
 	Items   []benchOpenAPIOrderItem `validate:"min=1,max=50"`
 	Note    bites.Opt[string]       `validate:"max=500"`

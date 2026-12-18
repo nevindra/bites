@@ -13,8 +13,8 @@
       },
       {
         "file": "internal/engine/ws.go",
-        "find": "\tw.mu.Lock()\n\tw.active = true\n",
-        "replace": "\tc.ws.Store(w)\n\tc.state.Store(stWS)\n\tw.mu.Lock()\n\tw.active = true\n"
+        "find": "\tw.mu.Lock()\n\tw.muFlags |= wsFlagActive\n",
+        "replace": "\tc.ws.Store(w)\n\tc.state.Store(stWS)\n\tw.mu.Lock()\n\tw.muFlags |= wsFlagActive\n"
       }
     ]
   },

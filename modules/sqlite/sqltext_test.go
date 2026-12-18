@@ -116,12 +116,12 @@ func TestANumberedNamedPlaceholderAndADollarNameAreRefused(t *testing.T) {
 func TestReadSQLAllowsLimitAndOrderByAsColumnLabels(t *testing.T) {
 	t.Parallel()
 	for sql, want := range map[string]string{
-		`SELECT id, t.limit, x AS limit FROM t`:   "",
-		`SELECT id, t.order, x AS by FROM t`:      "",
-		`SELECT id FROM t LIMIT 10`:               "LIMIT",
-		`SELECT id FROM t ORDER BY id`:            "ORDER BY",
-		`SELECT id FROM t ORDER BY id LIMIT 10`:   "LIMIT",
-		`SELECT id, t.limit FROM t ORDER BY id`:   "ORDER BY",
+		`SELECT id, t.limit, x AS limit FROM t`: "",
+		`SELECT id, t.order, x AS by FROM t`:    "",
+		`SELECT id FROM t LIMIT 10`:             "LIMIT",
+		`SELECT id FROM t ORDER BY id`:          "ORDER BY",
+		`SELECT id FROM t ORDER BY id LIMIT 10`: "LIMIT",
+		`SELECT id, t.limit FROM t ORDER BY id`: "ORDER BY",
 	} {
 		if got := readSQL(sql).tail; got != want {
 			t.Errorf("readSQL(%q).tail = %q; want %q", sql, got, want)

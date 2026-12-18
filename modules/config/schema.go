@@ -13,28 +13,28 @@ import (
 
 // field is one setting, or, inside a map or a list of structs, one member of an element.
 type field struct {
-	goName string       // the field's own Go name
-	goPath string       // from the root: DB.PoolMax
-	env    string       // the env tag, "" when the field has none
-	flag   string       // the flag tag, "" when the field has none
+	goName    string       // the field's own Go name
+	goPath    string       // from the root: DB.PoolMax
+	env       string       // the env tag, "" when the field has none
+	flag      string       // the flag tag, "" when the field has none
 	fkey      string       // the flat key in a JSON or YAML file: the env name in lower case
 	nestedKey string       // the snake-case file key: dotted inside a group ("database.url"), or at root when it differs from fkey ("listen")
 	rootName  string       // snake-case Go field name for a field directly on the root struct (or embedded at root)
 	key       string       // what a problem calls the setting: the variable, else -flag
-	index  []int        // from the root struct
-	typ    reflect.Type // the declared type
-	elem   reflect.Type // the type after Opt is removed
-	opt    bool
-	list   bool    // a slice of leaves: comma-separated in the environment and in a flag
-	cplx   bool    // a map or a slice of structs: read from a file only
-	sub    *schema // a nested struct inside an element
-	lf     *leaf   // the leaf, or the element leaf of a list
-	secret bool    // a Secret or a Key: no flag
-	rules  fieldRules
-	def    string
-	hasDef bool
-	desc   string // the description bites-doc wrote from the field's doc comment, for the usage
-	deprec bool   // the field's doc comment has a Deprecated: paragraph
+	index     []int        // from the root struct
+	typ       reflect.Type // the declared type
+	elem      reflect.Type // the type after Opt is removed
+	opt       bool
+	list      bool    // a slice of leaves: comma-separated in the environment and in a flag
+	cplx      bool    // a map or a slice of structs: read from a file only
+	sub       *schema // a nested struct inside an element
+	lf        *leaf   // the leaf, or the element leaf of a list
+	secret    bool    // a Secret or a Key: no flag
+	rules     fieldRules
+	def       string
+	hasDef    bool
+	desc      string // the description bites-doc wrote from the field's doc comment, for the usage
+	deprec    bool   // the field's doc comment has a Deprecated: paragraph
 }
 
 // groupNode is one level of the Go struct group hierarchy for nested JSON and YAML files.

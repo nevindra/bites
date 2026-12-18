@@ -105,10 +105,10 @@ type Options struct {
 	// refusal before closing the socket (256 KiB by default).
 	MaxRefusedDrain int64
 	MaxConns        int         // 0: 90% of RLIMIT_NOFILE
-	Clock            clock.Clock // clock.Real() if nil
-	Logger           *slog.Logger
-	WS               WSConfig       // the WebSocket limits of ADR 0037, ADR 0039 and ADR 0046
-	Compress         CompressConfig // response compression, off by default (ADR 0031, ADR 0061)
+	Clock           clock.Clock // clock.Real() if nil
+	Logger          *slog.Logger
+	WS              WSConfig       // the WebSocket limits of ADR 0037, ADR 0039 and ADR 0046
+	Compress        CompressConfig // response compression, off by default (ADR 0031, ADR 0061)
 	// DueTick is the least time between two wakes of the watchdog of Exchange.SetDue (1s): a
 	// deadline passing within it of the last wake fires late by at most that much.
 	DueTick time.Duration

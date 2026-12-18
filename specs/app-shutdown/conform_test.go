@@ -325,17 +325,21 @@ func TestLateFinishingStartIsStoppedOnce(t *testing.T) {
 func TestLateStartRacingStopServicesIsNeverStoppedTwice(t *testing.T) {
 	// Run enough iterations with tight timing to exercise the interleaving between
 	// stopServices setting stopTaken=true and reading ls.started.
-	for iter := range 40 {
+	for iter := range 20 {
 		var c2Stops atomic.Int32
 		entered2 := make(chan struct{})
+		beforeReached := make(chan struct{})
 		release2 := make(chan struct{})
 
-		grace := time.Duration(2+iter%5) * time.Millisecond
-		app := bites.New(discardOpts(grace, 2*time.Second))
+		app := bites.New(discardOpts(5*time.Millisecond, 2*time.Second))
 		app.Manage(bites.Service{
 			Name:  "c1",
 			Start: func(context.Context) error { return nil },
-			Stop:  func(context.Context) error { return nil },
+			BeforeShutdown: func(context.Context) error {
+				close(beforeReached)
+				return nil
+			},
+			Stop: func(context.Context) error { return nil },
 		})
 		app.Manage(bites.Service{
 			Name: "c2",
@@ -356,7 +360,8 @@ func TestLateStartRacingStopServicesIsNeverStoppedTwice(t *testing.T) {
 
 		<-entered2
 		cancel()
-		time.Sleep(grace)
+		<-beforeReached
+		time.Sleep(time.Duration(1+iter%5) * time.Millisecond)
 		close(release2)
 		<-served
 

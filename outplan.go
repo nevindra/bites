@@ -35,12 +35,9 @@ const (
 
 var wrapStatus = [...]int{wrapOK: 200, wrapCreated: 201, wrapAccepted: 202, wrapNoContent: 204, wrapNotModified: 304, wrapSeeOther: 303, wrapRedirect: 307, wrapRedirectPermanent: 308, wrapText: 200, wrapBytes: 200}
 
-// outPlan is how an Output type becomes a response (ADR 0009, ADR 0013). A wrapper's status,
-// headers and cookies are read at fixed offsets and its body is encoded by a plan compiled for
-// the type inside it, so a wrapper costs what a plain value costs. A handler that returns an
-// interface (several success statuses) has one plan per type its route declared with Returns,
-// all compiled at Registration.
-type outPlan struct {
+// outPlanSpec holds the immutable compiled fields of an outPlan that are safe to copy from
+// outPlanCache without touching per-route runtime state like sizeHint.
+type outPlanSpec struct {
 	dynamic  bool
 	ptr      bool      // the handler returns *T as its whole value: a nil one with a nil error is a mistake, not a null answer
 	variants []variant // dynamic: the types the route declared with Returns
@@ -49,10 +46,7 @@ type outPlan struct {
 	wk       wrapKind
 	enc      *jsoncodec.Encoder // the value, or a wrapper's Body, or an Events' T; nil when there is no body or it is XML
 	xenc     *xmlcodec.Encoder  // the value or a wrapper's Body when it is an XML struct (ADR 0120); nil otherwise
-	// sizeHint is the length of this route's last large JSON body, with an eighth of slack, or 0:
-	// the next answer reserves it at once rather than growing by doubling (engine.Response.Reserve).
-	sizeHint atomic.Int64
-	events   eventsType // Events[T]: builds its runner and names T
+	events   eventsType         // Events[T]: builds its runner and names T
 	bodyOff  uintptr
 	hdrOff   uintptr
 	cookOff  uintptr
@@ -72,6 +66,18 @@ type outPlan struct {
 	hasAtt   bool
 }
 
+// outPlan is how an Output type becomes a response (ADR 0009, ADR 0013). A wrapper's status,
+// headers and cookies are read at fixed offsets and its body is encoded by a plan compiled for
+// the type inside it, so a wrapper costs what a plain value costs. A handler that returns an
+// interface (several success statuses) has one plan per type its route declared with Returns,
+// all compiled at Registration.
+type outPlan struct {
+	outPlanSpec
+	// sizeHint is the length of this route's last large JSON body, with an eighth of slack, or 0:
+	// the next answer reserves it at once rather than growing by doubling (engine.Response.Reserve).
+	sizeHint atomic.Int64
+}
+
 var wrapperNames = []struct {
 	prefix string
 	kind   wrapKind
@@ -88,7 +94,7 @@ type outPlanKey struct {
 	typesKey string
 }
 
-var outPlanCache sync.Map // outPlanKey -> *outPlan (template, never mutated)
+var outPlanCache sync.Map // outPlanKey -> *outPlanSpec (template, never mutated)
 
 func (a *App) codecCachePolicy() (uint8, bool) {
 	switch reflect.ValueOf(a.naming).Pointer() {
@@ -130,15 +136,14 @@ func (a *App) schemasKey() string {
 // compileOutput builds the plan for the Output type t.
 func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 	if t.Kind() == reflect.Interface {
-		return &outPlan{dynamic: true}, nil
+		return &outPlan{outPlanSpec: outPlanSpec{dynamic: true}}, nil
 	}
 	pid, cacheable := a.codecCachePolicy()
 	var ck outPlanKey
 	if cacheable {
 		ck = outPlanKey{t: t, policy: pid, typesKey: a.typesFingerprint()}
 		if v, ok := outPlanCache.Load(ck); ok {
-			cp := *v.(*outPlan)
-			return &cp, nil
+			return &outPlan{outPlanSpec: *v.(*outPlanSpec)}, nil
 		}
 	}
 	p, err := a.compileOutputUncached(t)
@@ -146,14 +151,14 @@ func (a *App) compileOutput(t reflect.Type) (*outPlan, error) {
 		return nil, err
 	}
 	if cacheable {
-		tmpl := *p
+		tmpl := p.outPlanSpec
 		outPlanCache.LoadOrStore(ck, &tmpl)
 	}
 	return p, nil
 }
 
 func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
-	p := &outPlan{ptr: t.Kind() == reflect.Pointer}
+	p := &outPlan{outPlanSpec: outPlanSpec{ptr: t.Kind() == reflect.Pointer}}
 	if t.Kind() == reflect.Pointer && isOneOf(t.Elem()) {
 		return nil, refusalf("the handler returns a pointer to a %s; a OneOf is returned by value, its variant chosen with the method of its letter", oneOfName(t.Elem()))
 	}

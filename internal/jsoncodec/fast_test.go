@@ -83,11 +83,11 @@ func TestABodyOutsideTheSubsetFallsBackAndTheTokenizerAnswersAsBefore(t *testing
 	d := flatDecoder(t)
 	for _, s := range []string{
 		``, `null`, `[]`, `{}`, `{} x`, `{"name":"a"`, flatBody + `,`,
-		"{\"name\":\"a\tb\"," + flatRest,          // raw control byte 0x09
-		"{\"name\":\"a\xffb\"," + flatRest,        // invalid UTF-8
-		`{"name":"a\xb",` + flatRest,              // invalid escape
-		`{"name":"a","name":"b"}`,                 // a duplicate
-		`{"other":1}`,                             // unknown
+		"{\"name\":\"a\tb\"," + flatRest,   // raw control byte 0x09
+		"{\"name\":\"a\xffb\"," + flatRest, // invalid UTF-8
+		`{"name":"a\xb",` + flatRest,       // invalid escape
+		`{"name":"a","name":"b"}`,          // a duplicate
+		`{"other":1}`,                      // unknown
 		`{"age":1.0}`, `{"age":1e2}`, `{"age":01}`, `{"small":128}`, `{"count":-1}`, `{"ratio":1e999}`,
 		`{"active":tru}`, `{"active":truex}`, `{"level":"mid"}`, `{"code":""}`, `{"n":0}`, `{"nick":null}`,
 		`{"name":"a","small":1,"age":1,"count":1,"big":1,"ratio":1,"score":1,"active":true,"level":"low","code":"a"}`, // n missing
