@@ -37,7 +37,15 @@ var defaultBuckets = []time.Duration{
 	time.Second, 2500 * time.Millisecond, 5 * time.Second, 10 * time.Second,
 }
 
-const defaultMaxSeries = 10000
+const (
+	defaultMaxSeries = 10000
+	metricsShards    = 64
+)
+
+type seriesShard struct {
+	m atomic.Pointer[map[seriesKey]*series]
+	_ [56]byte
+}
 
 // Metrics is an Observer (ADR 0051) that counts requests by method, route pattern and status
 // code and measures their duration, and writes what it counted in the Prometheus text exposition
@@ -76,20 +84,28 @@ type Metrics struct {
 	les    []string // the same, as the le label writes them, in seconds
 	max    int
 
-	series  atomic.Pointer[map[seriesKey]*series] // copied on write, read without a lock
-	mu      sync.Mutex                            // held to add a series
-	active  atomic.Int64
-	dropped atomic.Uint64
+	shards      [metricsShards]seriesShard
+	mu          sync.Mutex // held to add a series or rebuild sorted snapshots
+	seriesCount int        // guarded by mu
+	allSeries   []*series  // guarded by mu
+	sorted      atomic.Pointer[[]*series]
+	dirty       atomic.Bool
+	active      atomic.Int64
+	dropped     atomic.Uint64
 
-	socks atomic.Pointer[map[string]*sockSeries] // by route, copied on write like series
+	socks       atomic.Pointer[map[string]*sockSeries] // by route, copied on write
+	sortedSocks atomic.Pointer[[]*sockSeries]
+	socksDirty  atomic.Bool
 }
 
 // sockSeries is one WebSocket route's counts (ADR 0063).
 type sockSeries struct {
-	open   atomic.Int64
-	opened atomic.Uint64
-	missed atomic.Uint64
-	closed [wsCauses]atomic.Uint64 // by CloseCause - 1
+	route      string
+	routeLabel string // `route="<escaped>"`
+	open       atomic.Int64
+	opened     atomic.Uint64
+	missed     atomic.Uint64
+	closed     [wsCauses]atomic.Uint64 // by CloseCause - 1
 }
 
 // wsCauses is the number of CloseCause values.
@@ -101,12 +117,15 @@ type seriesKey struct {
 }
 
 type series struct {
-	buckets   []atomic.Uint64 // one per bound, then +Inf; not cumulative
-	sum       atomic.Int64    // nanoseconds
-	read      atomic.Uint64
-	written   atomic.Uint64
-	abandoned atomic.Uint64
-	shed      atomic.Uint64 // answered by a limit.Concurrency's refusal (limit.ErrShed)
+	key        seriesKey
+	labelCode  string // `method="...",route="...",code="..."`
+	labelBase  string // `method="...",route="..."`
+	buckets    []atomic.Uint64 // one per bound, then +Inf; not cumulative
+	sum        atomic.Int64    // nanoseconds
+	read       atomic.Uint64
+	written    atomic.Uint64
+	abandoned  atomic.Uint64
+	shed       atomic.Uint64 // answered by a limit.Concurrency's refusal (limit.ErrShed)
 }
 
 // NewMetrics returns a Metrics. It panics when more than one options value is given, a bucket is
@@ -144,10 +163,51 @@ func NewMetrics(opts ...MetricsOptions) *Metrics {
 		m.les = append(m.les, strconv.FormatFloat(b.Seconds(), 'f', -1, 64))
 	}
 	empty := map[seriesKey]*series{}
-	m.series.Store(&empty)
+	for i := range m.shards {
+		m.shards[i].m.Store(&empty)
+	}
+	var noSeries []*series
+	m.sorted.Store(&noSeries)
 	noSocks := map[string]*sockSeries{}
 	m.socks.Store(&noSocks)
+	var noSockList []*sockSeries
+	m.sortedSocks.Store(&noSockList)
 	return m
+}
+
+func seriesShardIdx(k seriesKey) uint32 {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(k.method); i++ {
+		h ^= uint32(k.method[i])
+		h *= prime32
+	}
+	h ^= 0xff
+	h *= prime32
+	for i := 0; i < len(k.route); i++ {
+		h ^= uint32(k.route[i])
+		h *= prime32
+	}
+	h ^= uint32(k.code)
+	h *= prime32
+	return h & (metricsShards - 1)
+}
+
+func formatSeriesLabels(k seriesKey) (base, withCode string) {
+	var buf [128]byte
+	b := append(buf[:0], `method="`...)
+	b = appendLabelValue(b, k.method)
+	b = append(b, `",route="`...)
+	b = appendLabelValue(b, k.route)
+	b = append(b, '"')
+	base = string(b)
+	b = append(b, `,code="`...)
+	b = strconv.AppendInt(b, int64(k.code), 10)
+	b = append(b, '"')
+	return base, string(b)
 }
 
 // sock finds the counts of a WebSocket route, adding them when there is room; nil when MaxSeries is
@@ -166,13 +226,18 @@ func (m *Metrics) sock(route string) *sockSeries {
 		m.dropped.Add(1)
 		return nil
 	}
-	s := &sockSeries{}
+	var buf [64]byte
+	lb := append(buf[:0], `route="`...)
+	lb = appendLabelValue(lb, route)
+	lb = append(lb, '"')
+	s := &sockSeries{route: route, routeLabel: string(lb)}
 	next := make(map[string]*sockSeries, len(old)+1)
 	for k, v := range old {
 		next[k] = v
 	}
 	next[route] = s
 	m.socks.Store(&next)
+	m.socksDirty.Store(true)
 	return s
 }
 
@@ -237,26 +302,77 @@ func (m *Metrics) End(_ context.Context, req bites.Request, out bites.Outcome) {
 
 // lookup finds the series of k, adding it when there is room; nil when MaxSeries is reached.
 func (m *Metrics) lookup(k seriesKey) *series {
-	if s := (*m.series.Load())[k]; s != nil {
+	sh := &m.shards[seriesShardIdx(k)]
+	if s := (*sh.m.Load())[k]; s != nil {
 		return s
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	old := *m.series.Load()
+	old := *sh.m.Load()
 	if s := old[k]; s != nil {
 		return s
 	}
-	if len(old) >= m.max {
+	if m.seriesCount >= m.max {
 		return nil
 	}
-	s := &series{buckets: make([]atomic.Uint64, len(m.bounds)+1)}
+	base, withCode := formatSeriesLabels(k)
+	s := &series{
+		key:       k,
+		labelBase: base,
+		labelCode: withCode,
+		buckets:   make([]atomic.Uint64, len(m.bounds)+1),
+	}
 	next := make(map[seriesKey]*series, len(old)+1)
 	for kk, v := range old {
 		next[kk] = v
 	}
 	next[k] = s
-	m.series.Store(&next)
+	sh.m.Store(&next)
+	m.seriesCount++
+	m.allSeries = append(m.allSeries, s)
+	m.dirty.Store(true)
 	return s
+}
+
+func (m *Metrics) sortedSeries() []*series {
+	if !m.dirty.Load() {
+		return *m.sorted.Load()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.dirty.Load() {
+		return *m.sorted.Load()
+	}
+	list := make([]*series, len(m.allSeries))
+	copy(list, m.allSeries)
+	slices.SortFunc(list, func(a, b *series) int {
+		return cmp.Or(cmp.Compare(a.key.method, b.key.method), cmp.Compare(a.key.route, b.key.route), cmp.Compare(a.key.code, b.key.code))
+	})
+	m.sorted.Store(&list)
+	m.dirty.Store(false)
+	return list
+}
+
+func (m *Metrics) sortedSockSeries() []*sockSeries {
+	if !m.socksDirty.Load() {
+		return *m.sortedSocks.Load()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.socksDirty.Load() {
+		return *m.sortedSocks.Load()
+	}
+	snap := *m.socks.Load()
+	list := make([]*sockSeries, 0, len(snap))
+	for _, s := range snap {
+		list = append(list, s)
+	}
+	slices.SortFunc(list, func(a, b *sockSeries) int {
+		return cmp.Compare(a.route, b.route)
+	})
+	m.sortedSocks.Store(&list)
+	m.socksDirty.Store(false)
+	return list
 }
 
 // metricMethod bounds the method label: a client may send any token as a method.
@@ -279,26 +395,12 @@ func (m *Metrics) WriteTo(w io.Writer) (int64, error) {
 }
 
 func (m *Metrics) appendText(b []byte) []byte {
-	snap := *m.series.Load()
-	keys := make([]seriesKey, 0, len(snap))
-	for k := range snap {
-		keys = append(keys, k)
-	}
-	slices.SortFunc(keys, func(a, b seriesKey) int {
-		return cmp.Or(cmp.Compare(a.method, b.method), cmp.Compare(a.route, b.route), cmp.Compare(a.code, b.code))
-	})
-	labels := func(b []byte, k seriesKey, withCode bool) []byte {
-		b = append(b, `method="`...)
-		b = appendLabelValue(b, k.method)
-		b = append(b, `",route="`...)
-		b = appendLabelValue(b, k.route)
-		b = append(b, '"')
-		if withCode {
-			b = append(b, `,code="`...)
-			b = strconv.AppendInt(b, int64(k.code), 10)
-			b = append(b, '"')
-		}
-		return b
+	list := m.sortedSeries()
+	socks := m.sortedSockSeries()
+	if need := 1024 + len(list)*(len(m.les)*112+512) + len(socks)*768; cap(b)-len(b) < need {
+		nb := make([]byte, len(b), len(b)+need)
+		copy(nb, b)
+		b = nb
 	}
 
 	b = append(b, "# HELP http_server_requests_active Requests being served: their head was parsed and their answer has not ended.\n# TYPE http_server_requests_active gauge\nhttp_server_requests_active "...)
@@ -307,16 +409,15 @@ func (m *Metrics) appendText(b []byte) []byte {
 
 	const dur = "http_server_request_duration_seconds"
 	b = append(b, "# HELP "+dur+" Time from the parsed head to the last byte of the answer.\n# TYPE "+dur+" histogram\n"...)
-	for _, k := range keys {
-		if k.code == 0 {
+	for _, s := range list {
+		if s.key.code == 0 {
 			continue
 		}
-		s := snap[k]
 		var cum uint64
 		for i := range s.buckets {
 			cum += s.buckets[i].Load()
 			b = append(b, dur+"_bucket{"...)
-			b = labels(b, k, true)
+			b = append(b, s.labelCode...)
 			b = append(b, `,le="`...)
 			if i < len(m.les) {
 				b = append(b, m.les[i]...)
@@ -328,47 +429,51 @@ func (m *Metrics) appendText(b []byte) []byte {
 			b = append(b, '\n')
 		}
 		b = append(b, dur+"_sum{"...)
-		b = labels(b, k, true)
+		b = append(b, s.labelCode...)
 		b = append(b, "} "...)
 		b = strconv.AppendFloat(b, float64(s.sum.Load())/1e9, 'f', -1, 64)
 		b = append(b, '\n')
 		b = append(b, dur+"_count{"...)
-		b = labels(b, k, true)
+		b = append(b, s.labelCode...)
 		b = append(b, "} "...)
 		b = strconv.AppendUint(b, cum, 10)
 		b = append(b, '\n')
 	}
 
-	for _, c := range []struct {
-		name, help string
-		get        func(*series) uint64
-	}{
-		{"http_server_request_body_bytes_total", "Body bytes read from the client.", func(s *series) uint64 { return s.read.Load() }},
-		{"http_server_response_body_bytes_total", "Body bytes written to the client, after gzip.", func(s *series) uint64 { return s.written.Load() }},
-	} {
-		b = append(b, "# HELP "+c.name+" "+c.help+"\n# TYPE "+c.name+" counter\n"...)
-		for _, k := range keys {
-			if k.code == 0 {
-				continue
-			}
-			b = append(b, c.name+"{"...)
-			b = labels(b, k, true)
-			b = append(b, "} "...)
-			b = strconv.AppendUint(b, c.get(snap[k]), 10)
-			b = append(b, '\n')
+	b = append(b, "# HELP http_server_request_body_bytes_total Body bytes read from the client.\n# TYPE http_server_request_body_bytes_total counter\n"...)
+	for _, s := range list {
+		if s.key.code == 0 {
+			continue
 		}
+		b = append(b, "http_server_request_body_bytes_total{"...)
+		b = append(b, s.labelCode...)
+		b = append(b, "} "...)
+		b = strconv.AppendUint(b, s.read.Load(), 10)
+		b = append(b, '\n')
+	}
+
+	b = append(b, "# HELP http_server_response_body_bytes_total Body bytes written to the client, after gzip.\n# TYPE http_server_response_body_bytes_total counter\n"...)
+	for _, s := range list {
+		if s.key.code == 0 {
+			continue
+		}
+		b = append(b, "http_server_response_body_bytes_total{"...)
+		b = append(b, s.labelCode...)
+		b = append(b, "} "...)
+		b = strconv.AppendUint(b, s.written.Load(), 10)
+		b = append(b, '\n')
 	}
 
 	const ab = "http_server_abandoned_requests_total"
 	b = append(b, "# HELP "+ab+" Requests whose client left, or stopped reading, before the answer reached it whole.\n# TYPE "+ab+" counter\n"...)
-	for i := 0; i < len(keys); {
-		k := keys[i]
+	for i := 0; i < len(list); {
+		s := list[i]
 		var n uint64
-		for ; i < len(keys) && keys[i].method == k.method && keys[i].route == k.route; i++ {
-			n += snap[keys[i]].abandoned.Load()
+		for ; i < len(list) && list[i].key.method == s.key.method && list[i].key.route == s.key.route; i++ {
+			n += list[i].abandoned.Load()
 		}
 		b = append(b, ab+"{"...)
-		b = labels(b, k, false)
+		b = append(b, s.labelBase...)
 		b = append(b, "} "...)
 		b = strconv.AppendUint(b, n, 10)
 		b = append(b, '\n')
@@ -376,20 +481,20 @@ func (m *Metrics) appendText(b []byte) []byte {
 
 	const sh = "bites_requests_shed_total"
 	b = append(b, "# HELP "+sh+" Requests a limit.Concurrency refused with a 503, because its backlog was full, its MaxWait passed or Shutdown began.\n# TYPE "+sh+" counter\n"...)
-	for i := 0; i < len(keys); {
-		k := keys[i]
+	for i := 0; i < len(list); {
+		s := list[i]
 		var n uint64
-		for ; i < len(keys) && keys[i].method == k.method && keys[i].route == k.route; i++ {
-			n += snap[keys[i]].shed.Load()
+		for ; i < len(list) && list[i].key.method == s.key.method && list[i].key.route == s.key.route; i++ {
+			n += list[i].shed.Load()
 		}
 		b = append(b, sh+"{"...)
-		b = labels(b, k, false)
+		b = append(b, s.labelBase...)
 		b = append(b, "} "...)
 		b = strconv.AppendUint(b, n, 10)
 		b = append(b, '\n')
 	}
 
-	b = m.appendSockets(b)
+	b = m.appendSockets(b, socks)
 
 	b = append(b, "# HELP bites_metrics_dropped_total Requests not counted because MaxSeries was reached.\n# TYPE bites_metrics_dropped_total counter\nbites_metrics_dropped_total "...)
 	b = strconv.AppendUint(b, m.dropped.Load(), 10)
@@ -441,46 +546,43 @@ func ServeMetrics(r *bites.Router, path string, m *Metrics, opts ...bites.RouteO
 
 // appendSockets writes the WebSocket families (ADR 0063), the routes sorted so that two scrapes of
 // the same counts are the same bytes.
-func (m *Metrics) appendSockets(b []byte) []byte {
-	snap := *m.socks.Load()
-	routes := make([]string, 0, len(snap))
-	for r := range snap {
-		routes = append(routes, r)
+func (m *Metrics) appendSockets(b []byte, socks []*sockSeries) []byte {
+	b = append(b, "# HELP bites_websocket_connections_open WebSockets open: their 101 was written and they have not ended.\n# TYPE bites_websocket_connections_open gauge\n"...)
+	for _, s := range socks {
+		b = append(b, "bites_websocket_connections_open{"...)
+		b = append(b, s.routeLabel...)
+		b = append(b, "} "...)
+		b = strconv.AppendInt(b, s.open.Load(), 10)
+		b = append(b, '\n')
 	}
-	slices.Sort(routes)
-	route := func(b []byte, r string) []byte {
-		b = append(b, `route="`...)
-		b = appendLabelValue(b, r)
-		return append(b, '"')
+	b = append(b, "# HELP bites_websocket_connections_opened_total WebSockets opened.\n# TYPE bites_websocket_connections_opened_total counter\n"...)
+	for _, s := range socks {
+		b = append(b, "bites_websocket_connections_opened_total{"...)
+		b = append(b, s.routeLabel...)
+		b = append(b, "} "...)
+		b = strconv.AppendUint(b, s.opened.Load(), 10)
+		b = append(b, '\n')
 	}
-	family := func(b []byte, name, help, kind string, get func(*sockSeries) []byte) []byte {
-		b = append(b, "# HELP "+name+" "+help+"\n# TYPE "+name+" "+kind+"\n"...)
-		for _, r := range routes {
-			b = append(b, name+"{"...)
-			b = route(b, r)
-			b = append(b, "} "...)
-			b = append(b, get(snap[r])...)
-			b = append(b, '\n')
-		}
-		return b
-	}
-	b = family(b, "bites_websocket_connections_open", "WebSockets open: their 101 was written and they have not ended.", "gauge",
-		func(s *sockSeries) []byte { return strconv.AppendInt(nil, s.open.Load(), 10) })
-	b = family(b, "bites_websocket_connections_opened_total", "WebSockets opened.", "counter",
-		func(s *sockSeries) []byte { return strconv.AppendUint(nil, s.opened.Load(), 10) })
 	const cl = "bites_websocket_connections_closed_total"
 	b = append(b, "# HELP "+cl+" WebSockets closed, by why: client, server, handler_error, queue_full, pong_timeout, shutdown, client_fault or lost.\n# TYPE "+cl+" counter\n"...)
-	for _, r := range routes {
-		for i := range snap[r].closed {
+	for _, s := range socks {
+		for i := range s.closed {
 			b = append(b, cl+"{"...)
-			b = route(b, r)
+			b = append(b, s.routeLabel...)
 			b = append(b, `,reason="`...)
 			b = append(b, bites.CloseCause(i+1).String()...)
 			b = append(b, `"} `...)
-			b = strconv.AppendUint(b, snap[r].closed[i].Load(), 10)
+			b = strconv.AppendUint(b, s.closed[i].Load(), 10)
 			b = append(b, '\n')
 		}
 	}
-	return family(b, "bites_websocket_pongs_missed_total", "Pings a WebSocket did not answer before the next heartbeat tick.", "counter",
-		func(s *sockSeries) []byte { return strconv.AppendUint(nil, s.missed.Load(), 10) })
+	b = append(b, "# HELP bites_websocket_pongs_missed_total Pings a WebSocket did not answer before the next heartbeat tick.\n# TYPE bites_websocket_pongs_missed_total counter\n"...)
+	for _, s := range socks {
+		b = append(b, "bites_websocket_pongs_missed_total{"...)
+		b = append(b, s.routeLabel...)
+		b = append(b, "} "...)
+		b = strconv.AppendUint(b, s.missed.Load(), 10)
+		b = append(b, '\n')
+	}
+	return b
 }
