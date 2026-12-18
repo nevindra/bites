@@ -194,3 +194,50 @@ func TestABrotliBodyIsDecodedByARouteThatOptsInAndTheDecodedSizeIsHeldToMaxBody(
 		t.Fatalf("not brotli: %d %s", r.Status, r.Text())
 	}
 }
+
+func TestOneDecoderDecompressesConcurrentlyAndRecoversAfterCorruptInput(t *testing.T) {
+	enc := brotli.Encoder()
+	dec := brotli.Decoder()
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			plain := bytes.Repeat([]byte("goroutine "+strconv.Itoa(g)+" "), 200)
+			compressed := enc.Encode(nil, plain)
+			for i := range 50 {
+				if i%7 == 0 {
+					if _, err := dec.Decode(nil, []byte("corrupt brotli"), 1<<20); err == nil {
+						t.Errorf("goroutine %d: corrupt input succeeded", g)
+						return
+					}
+				}
+				got, err := dec.Decode([]byte("pre:"), compressed, int64(len(plain)))
+				if err != nil || !bytes.HasPrefix(got, []byte("pre:")) || !bytes.Equal(got[4:], plain) {
+					t.Errorf("goroutine %d: err=%v len=%d", g, err, len(got))
+					return
+				}
+				if _, err := dec.Decode(nil, compressed, int64(len(plain)-1)); err != bites.ErrDecodedTooLarge {
+					t.Errorf("goroutine %d: max-1 err=%v, want ErrDecodedTooLarge", g, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkDecode4KiB(b *testing.B) {
+	plain, _ := json.Marshal(list)
+	compressed := brotli.Encoder().Encode(nil, plain)
+	dec := brotli.Decoder()
+	dst := make([]byte, 0, len(plain)+64)
+	b.SetBytes(int64(len(plain)))
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := dec.Decode(dst[:0], compressed, 1<<20)
+		if err != nil || len(out) != len(plain) {
+			b.Fatalf("decode: %v len=%d", err, len(out))
+		}
+	}
+}

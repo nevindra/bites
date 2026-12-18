@@ -10,6 +10,7 @@ package brotli
 import (
 	"bytes"
 	"io"
+	"math"
 	"sync"
 
 	abrotli "github.com/andybalholm/brotli"
@@ -70,26 +71,78 @@ func (*encoder) Decode(dst, src []byte, max int64) ([]byte, error) {
 	return Decoder().Decode(dst, src, max)
 }
 
-// decoder is the module's Decoder.
-type decoder struct{}
+// decoder is the module's Decoder: a pool of brotli readers, each used by one request at a time
+// and never exposed to user code (ADR 0008).
+type decoder struct{ pool sync.Pool }
+
+type decState struct {
+	r   *abrotli.Reader
+	src bytes.Reader
+}
+
+var sharedDec = &decoder{pool: sync.Pool{New: func() any {
+	st := &decState{}
+	st.r = abrotli.NewReader(&st.src)
+	return st
+}}}
 
 // Decoder is the brotli Decoder for bites.Decompress and bites.Options.Decompression: it decodes a
 // request body sent with Content-Encoding: br, stopping at the route's MaxBody of decoded bytes.
-func Decoder() bites.Decoder { return decoder{} }
+func Decoder() bites.Decoder { return sharedDec }
 
 // Coding is "br".
-func (decoder) Coding() string { return "br" }
+func (*decoder) Coding() string { return "br" }
 
 // Decode appends the decoded form of the brotli stream src to dst, and returns
 // bites.ErrDecodedTooLarge when it would hold more than max bytes.
-func (decoder) Decode(dst, src []byte, max int64) ([]byte, error) {
-	buf := bytes.NewBuffer(dst)
-	// One byte more than max tells a body that is exactly max from one that is over it.
-	if _, err := buf.ReadFrom(io.LimitReader(abrotli.NewReader(bytes.NewReader(src)), max+1)); err != nil {
+func (d *decoder) Decode(dst, src []byte, max int64) ([]byte, error) {
+	st := d.pool.Get().(*decState)
+	st.src.Reset(src)
+	if err := st.r.Reset(&st.src); err != nil {
+		st.src.Reset(nil)
+		d.pool.Put(st)
 		return dst, err
 	}
-	if int64(buf.Len()-len(dst)) > max {
-		return dst, bites.ErrDecodedTooLarge
+	start := len(dst)
+	for {
+		decoded := int64(len(dst) - start)
+		allow := int64(math.MaxInt64)
+		if max < math.MaxInt64 {
+			// One byte more than max tells a body that is exactly max from one that is over it.
+			allow = max - decoded + 1
+		}
+		if len(dst) == cap(dst) {
+			grow := cap(dst)
+			if grow < 512 {
+				grow = 512
+			}
+			if int64(grow) > allow {
+				grow = int(allow)
+			}
+			nb := make([]byte, len(dst), len(dst)+grow)
+			copy(nb, dst)
+			dst = nb
+		}
+		lim := cap(dst)
+		if int64(lim-len(dst)) > allow {
+			lim = len(dst) + int(allow)
+		}
+		n, err := st.r.Read(dst[len(dst):lim])
+		dst = dst[:len(dst)+n]
+		if int64(len(dst)-start) > max {
+			st.src.Reset(nil)
+			d.pool.Put(st)
+			return dst[:start], bites.ErrDecodedTooLarge
+		}
+		if err == io.EOF {
+			st.src.Reset(nil)
+			d.pool.Put(st)
+			return dst, nil
+		}
+		if err != nil {
+			st.src.Reset(nil)
+			d.pool.Put(st)
+			return dst[:start], err
+		}
 	}
-	return buf.Bytes(), nil
 }
