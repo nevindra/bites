@@ -3,6 +3,7 @@ package realtime
 import (
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"log/slog"
 	"reflect"
 	"sync"
@@ -31,9 +32,18 @@ import (
 //
 // A key is taken from what the handler knows (a path parameter its Input checked, the User a
 // Provider gave), never from a message a client sent.
+const topicShards = 64
+
+type topicShard[Out any] struct {
+	mu sync.RWMutex
+	m  map[string]*topicEntry[Out]
+	_  [64 - 32]byte // avoid false sharing across shards
+}
+
 type Topics[Out any] struct {
-	mu     sync.Mutex
-	m      map[string]*topicEntry[Out]
+	shards [topicShards]topicShard[Out]
+	seed   maphash.Seed
+	nkeys  atomic.Int64
 	prefix string
 	broker Broker // nil for the zero value
 	local  bool   // broker is a *LocalBroker: Publish reaches the topic directly, with no encoding
@@ -42,6 +52,10 @@ type Topics[Out any] struct {
 	gapLog atomic.Int64 // when a gap was last logged, in Unix nanoseconds, for a family with no GapNotice
 	// failLog is when a subscription ended again after a retry was last logged, as gapLog.
 	failLog atomic.Int64
+}
+
+func (ts *Topics[Out]) shard(key string) *topicShard[Out] {
+	return &ts.shards[maphash.String(ts.seed, key)&(topicShards-1)]
 }
 
 // logDue reports whether a line kept to one a second may be written now, and takes the second.
@@ -165,7 +179,7 @@ func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Top
 		}
 	}
 	_, local := broker.(*LocalBroker)
-	return &Topics[Out]{prefix: prefix, broker: broker, local: local, o: o, codec: pc}
+	return &Topics[Out]{seed: maphash.MakeSeed(), prefix: prefix, broker: broker, local: local, o: o, codec: pc}
 }
 
 // errZeroTopics is the error of every method of a Topics that NewTopics did not make.
@@ -194,50 +208,57 @@ func (ts *Topics[Out]) hold(key string, add func(t *topic[Out])) error {
 	if err := ts.check(key); err != nil {
 		return err
 	}
-	ts.mu.Lock()
-	e := ts.m[key]
+	sh := ts.shard(key)
+	sh.mu.Lock()
+	e := sh.m[key]
 	if e == nil {
-		if len(ts.m) >= ts.o.MaxKeys {
-			n := len(ts.m)
-			ts.mu.Unlock()
-			return fmt.Errorf("%w: Topics %q already holds %d keys, which is TopicsOptions.MaxKeys: a key made from what a client sends lets it make topics without end, so bound what the key can be (a room id the handler checked), or raise MaxKeys", ErrTooManyKeys, ts.prefix, n)
+		for {
+			cur := ts.nkeys.Load()
+			if cur >= int64(ts.o.MaxKeys) {
+				sh.mu.Unlock()
+				return fmt.Errorf("%w: Topics %q already holds %d keys, which is TopicsOptions.MaxKeys: a key made from what a client sends lets it make topics without end, so bound what the key can be (a room id the handler checked), or raise MaxKeys", ErrTooManyKeys, ts.prefix, cur)
+			}
+			if ts.nkeys.CompareAndSwap(cur, cur+1) {
+				break
+			}
 		}
-		e = ts.entry(key)
+		e = ts.entry(sh, key)
 	}
 	e.pending++
-	ts.mu.Unlock()
-	// Outside the family's lock: a Socket that has ended leaves its topic at once, and leaving
+	sh.mu.Unlock()
+	// Outside the shard's lock: a Socket that has ended leaves its topic at once, and leaving
 	// takes that lock to drop the topic.
 	add(e.t)
-	ts.mu.Lock()
+	sh.mu.Lock()
 	e.pending--
-	ts.dropIfEmpty(key, e)
-	ts.mu.Unlock()
+	ts.dropIfEmpty(sh, key, e)
+	sh.mu.Unlock()
 	return nil
 }
 
-// entry makes the topic of key; the caller holds ts.mu.
-func (ts *Topics[Out]) entry(key string) *topicEntry[Out] {
+// entry makes the topic of key; the caller holds sh.mu and has reserved a slot in ts.nkeys.
+func (ts *Topics[Out]) entry(sh *topicShard[Out], key string) *topicEntry[Out] {
 	t := &topic[Out]{ts: ts, key: key, name: ts.prefix + key}
 	e := &topicEntry[Out]{t: t}
 	t.onEmpty = func() {
-		ts.mu.Lock()
-		ts.dropIfEmpty(key, e)
-		ts.mu.Unlock()
+		sh.mu.Lock()
+		ts.dropIfEmpty(sh, key, e)
+		sh.mu.Unlock()
 	}
-	if ts.m == nil {
-		ts.m = map[string]*topicEntry[Out]{}
+	if sh.m == nil {
+		sh.m = map[string]*topicEntry[Out]{}
 	}
-	ts.m[key] = e
+	sh.m[key] = e
 	return e
 }
 
-// dropIfEmpty forgets the topic of key when nothing is in it or joining it; the caller holds ts.mu.
-func (ts *Topics[Out]) dropIfEmpty(key string, e *topicEntry[Out]) {
-	if ts.m[key] == e && e.pending == 0 && e.t.count() == 0 {
-		delete(ts.m, key)
-		if len(ts.m) == 0 {
-			ts.m = nil // a map does not shrink: an empty family gives back what its busiest moment took
+// dropIfEmpty forgets the topic of key when nothing is in it or joining it; the caller holds sh.mu.
+func (ts *Topics[Out]) dropIfEmpty(sh *topicShard[Out], key string, e *topicEntry[Out]) {
+	if sh.m[key] == e && e.pending == 0 && e.t.count() == 0 {
+		delete(sh.m, key)
+		ts.nkeys.Add(-1)
+		if len(sh.m) == 0 {
+			sh.m = nil // a map does not shrink: an empty shard gives back what its busiest moment took
 		}
 	}
 }
@@ -247,9 +268,10 @@ func (ts *Topics[Out]) lookup(key string) *topic[Out] {
 	if ts == nil || ts.broker == nil {
 		return nil
 	}
-	ts.mu.Lock()
-	e := ts.m[key]
-	ts.mu.Unlock()
+	sh := ts.shard(key)
+	sh.mu.RLock()
+	e := sh.m[key]
+	sh.mu.RUnlock()
 	if e == nil {
 		return nil
 	}
@@ -411,7 +433,5 @@ func (ts *Topics[Out]) Keys() int {
 	if ts == nil {
 		return 0
 	}
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	return len(ts.m)
+	return int(ts.nkeys.Load())
 }

@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -382,16 +383,33 @@ const (
 // it, for the epochs a cookie that has not expired can have.
 const keyEpoch = time.Hour
 
+// cachedAEAD holds the two most recent hour epochs for lock-free hot-path lookups.
+type cachedAEAD struct {
+	curEpoch  uint32
+	cur       cipher.AEAD
+	prevEpoch uint32
+	prev      cipher.AEAD
+}
+
 // sessionKey is one SessionOptions key and the AEADs derived from it, one for each hour.
 type sessionKey struct {
-	raw bites.Key
-	mu  sync.RWMutex
-	by  map[uint32]cipher.AEAD
+	raw  bites.Key
+	fast atomic.Pointer[cachedAEAD]
+	mu   sync.RWMutex
+	by   map[uint32]cipher.AEAD
 }
 
 // aead is the AES-256-GCM for epoch under this key and cookie name, derived on first use. lo is
 // the oldest epoch still wanted: older ones are dropped, which bounds the map by the MaxAge.
 func (k *sessionKey) aead(name string, epoch, lo uint32) cipher.AEAD {
+	if c := k.fast.Load(); c != nil {
+		if c.cur != nil && c.curEpoch == epoch {
+			return c.cur
+		}
+		if c.prev != nil && c.prevEpoch == epoch {
+			return c.prev
+		}
+	}
 	k.mu.RLock()
 	g := k.by[epoch]
 	k.mu.RUnlock()
@@ -415,9 +433,26 @@ func (k *sessionKey) aead(name string, epoch, lo uint32) cipher.AEAD {
 			delete(k.by, e)
 		}
 	}
-	k.by[epoch] = g
+	if prev := k.by[epoch]; prev != nil {
+		g = prev
+	} else {
+		k.by[epoch] = g
+	}
+	k.updateFastLocked(epoch, g)
 	k.mu.Unlock()
 	return g
+}
+
+func (k *sessionKey) updateFastLocked(epoch uint32, g cipher.AEAD) {
+	c := k.fast.Load()
+	switch {
+	case c == nil || c.cur == nil:
+		k.fast.Store(&cachedAEAD{curEpoch: epoch, cur: g})
+	case epoch > c.curEpoch:
+		k.fast.Store(&cachedAEAD{curEpoch: epoch, cur: g, prevEpoch: c.curEpoch, prev: c.cur})
+	case epoch < c.curEpoch && (c.prev == nil || epoch > c.prevEpoch):
+		k.fast.Store(&cachedAEAD{curEpoch: c.curEpoch, cur: c.cur, prevEpoch: epoch, prev: g})
+	}
 }
 
 // NewSessions makes the sessions of type T for app, and registers the two Providers a handler

@@ -725,3 +725,31 @@ func TestAKeyThatOnlyListenHoldsOnABrokerThatKeepsRefusingIsRetriedEachTimeLater
 		t.Fatalf("still retried after the listener stopped: %d subscriptions, then %d", made, n)
 	}
 }
+
+func BenchmarkTopicsPublishParallel(b *testing.B) {
+	rooms := realtime.NewTopics[wsOut]("room.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
+	keys := make([]string, 256)
+	stops := make([]func(), len(keys))
+	for i := range keys {
+		keys[i] = strconv.Itoa(i)
+		stop, err := rooms.Listen(keys[i], func(wsOut) {})
+		if err != nil {
+			b.Fatal(err)
+		}
+		stops[i] = stop
+	}
+	b.Cleanup(func() {
+		for _, s := range stops {
+			s()
+		}
+	})
+	msg := wsOut{Text: "hi"}
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			_ = rooms.Publish(keys[i&255], msg)
+			i++
+		}
+	})
+}
