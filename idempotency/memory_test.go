@@ -35,12 +35,12 @@ func TestAClientFloodingUniqueKeysNeverGrowsTheMemoryStorePastItsBounds(t *testi
 		if err := s.Complete(ctx, Completion{Key: key, Fingerprint: "fp", Answer: ans, TTL: time.Hour}); err != nil {
 			t.Fatal(err)
 		}
-		if len(s.m) > 1000 || s.bytes > 1<<20 {
-			t.Fatalf("after %d keys the store holds %d keys and %d bytes", i+1, len(s.m), s.bytes)
+		if s.len() > 1000 || s.totalBytes() > 1<<20 {
+			t.Fatalf("after %d keys the store holds %d keys and %d bytes", i+1, s.len(), s.totalBytes())
 		}
 	}
-	if len(s.m) < 200 {
-		t.Fatalf("the store holds only %d keys: it drops more than it needs to", len(s.m))
+	if s.len() < 200 {
+		t.Fatalf("the store holds only %d keys: it drops more than it needs to", s.len())
 	}
 	if e, _ := s.Claim(ctx, claimOf("key-99999", 1)); e.State != Done {
 		t.Fatal("the newest answer was dropped")
@@ -81,7 +81,7 @@ func TestACompleteThatFindsNoRoomLeavesTheCallersClaimAsItWas(t *testing.T) {
 			t.Fatal(k, e.State, err)
 		}
 	}
-	held := s.bytes
+	held := s.totalBytes()
 	ans := Answer{Status: 201, Body: []byte("x")}
 	if err := s.Complete(ctx, Completion{Key: "a", Fingerprint: "fp", Answer: ans, TTL: time.Hour}); err != ErrStoreFull {
 		t.Fatalf("got %v, want ErrStoreFull", err)
@@ -89,8 +89,8 @@ func TestACompleteThatFindsNoRoomLeavesTheCallersClaimAsItWas(t *testing.T) {
 	if e, _ := s.Claim(ctx, claimOf("a", 2)); e.State != Running {
 		t.Fatalf("the claim was lost: %v", e.State)
 	}
-	if s.bytes != held || len(s.m) != 2 {
-		t.Fatalf("the store holds %d keys and %d bytes, want 2 and %d", len(s.m), s.bytes, held)
+	if s.totalBytes() != held || s.len() != 2 {
+		t.Fatalf("the store holds %d keys and %d bytes, want 2 and %d", s.len(), s.totalBytes(), held)
 	}
 }
 
@@ -106,8 +106,8 @@ func TestACompleteThatReplacesAnAnswerCountsItOnce(t *testing.T) {
 			}
 		}
 	}
-	if want := 2 * (overhead + 1 + 2 + 1); s.bytes != want || len(s.m) != 2 || s.done.Len() != 2 || s.takeEvicted() != 0 {
-		t.Fatalf("%d keys, %d in the list, %d bytes, want 2, 2 and %d", len(s.m), s.done.Len(), s.bytes, want)
+	if want := 2 * (overhead + 1 + 2 + 1); s.totalBytes() != want || s.len() != 2 || s.doneLen() != 2 || s.takeEvicted() != 0 {
+		t.Fatalf("%d keys, %d in the list, %d bytes, want 2, 2 and %d", s.len(), s.doneLen(), s.totalBytes(), want)
 	}
 }
 
@@ -132,7 +132,7 @@ func TestTheMemoryStoreHoldsAnAnswerOfAFewHundredBytesInUnderAKilobyte(t *testin
 	runtime.GC()
 	runtime.ReadMemStats(&after)
 	per := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) / n
-	t.Logf("%d B a key for a 200 B body and two headers (the store counts %d B)", per, s.bytes/n)
+	t.Logf("%d B a key for a 200 B body and two headers (the store counts %d B)", per, s.totalBytes()/n)
 	if per > 1024 {
 		t.Fatalf("%d B a key, want under 1 KiB", per)
 	}
@@ -157,4 +157,67 @@ func BenchmarkNewToken(b *testing.B) {
 	for b.Loop() {
 		_ = newToken()
 	}
+}
+
+func TestSweepClaimsHandlesUnorderedInFlightDurations(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0)
+	s := frozen(2, 1<<20, &now)
+	if e, err := s.Claim(ctx, Claim{Key: "long", Fingerprint: "fp", Token: Token{1}, InFlight: 10 * time.Minute}); err != nil || e.State != Claimed {
+		t.Fatalf("long claim: %v %v", e.State, err)
+	}
+	if e, err := s.Claim(ctx, Claim{Key: "short", Fingerprint: "fp", Token: Token{2}, InFlight: time.Second}); err != nil || e.State != Claimed {
+		t.Fatalf("short claim: %v %v", e.State, err)
+	}
+	now = now.Add(2 * time.Second)
+	if e, err := s.Claim(ctx, Claim{Key: "next", Fingerprint: "fp", Token: Token{3}, InFlight: time.Minute}); err != nil || e.State != Claimed {
+		t.Fatalf("next claim after short expired: %v %v", e.State, err)
+	}
+}
+
+func BenchmarkMemoryClaimSaturated(b *testing.B) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0)
+	const n = 5000
+	// Force a single shard of 5000 active claims to exercise sweepClaims on a 5000-entry shard.
+	s := frozen(n, 64<<20, &now)
+	probe := claimOf("overflow-key", 1)
+	target := s.shard(probe.Key)
+	for i := 0; len(target.m) < target.maxKeys; i++ {
+		k := "active-" + strconv.Itoa(i)
+		if s.shard(k) != target {
+			continue
+		}
+		if _, err := s.Claim(ctx, claimOf(k, 1)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := s.Claim(ctx, probe); err != ErrStoreFull {
+		b.Fatalf("expected ErrStoreFull, got %v", err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = s.Claim(ctx, probe)
+	}
+}
+
+func BenchmarkMemoryParallelClaimComplete(b *testing.B) {
+	ctx := context.Background()
+	s := newMemory(defaultKeys, defaultBytes)
+	ans := Answer{Status: 201, ContentType: "application/json", Body: []byte(`{"ok":true}`)}
+	keys := make([]string, 4096)
+	for i := range keys {
+		keys[i] = "req-key-" + strconv.Itoa(i)
+	}
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			k := keys[i&4095]
+			i++
+			_, _ = s.Claim(ctx, Claim{Key: k, Fingerprint: "fp", Token: newToken(), InFlight: time.Minute})
+			_ = s.Complete(ctx, Completion{Key: k, Fingerprint: "fp", Answer: ans, TTL: time.Hour})
+			_ = s.takeEvicted()
+		}
+	})
 }
