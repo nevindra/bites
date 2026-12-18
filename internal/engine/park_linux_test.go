@@ -28,8 +28,8 @@ func TestStaleGenerationEpollEventIsDropped(t *testing.T) {
 	defer syscall.Close(fds[1])
 
 	var woken atomic.Int32
-	c := &conn{}
-	ps := &parkState{c: c, resumeFn: func() { woken.Add(1) }}
+	c := &conn{srv: &Server{resumeFn: func() { woken.Add(1) }}}
+	ps := &parkState{c: c}
 	ps.gen = 2 // current park generation is 2
 	c.ps = ps
 	c.pk.Store(pkParked)
@@ -94,8 +94,10 @@ func TestPollerCloseWaitsForInFlightControlBeforeClosingEpfd(t *testing.T) {
 			p.close()
 			t.Fatal(err)
 		}
-		c := &conn{}
-		ps := &parkState{c: c, rc: rc}
+		srv := &Server{}
+		srv.poll.Store(p)
+		c := &conn{srv: srv, rc: rc}
+		ps := &parkState{c: c}
 		ps.init()
 		c.ps = ps
 

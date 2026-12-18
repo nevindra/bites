@@ -121,6 +121,52 @@ func StatusText(code int) string { return statusText(code) }
 // appendStatusLine panics for a code that is not three digits, which no client can read: the
 // engine recovers it, logs it with its stack and answers 500.
 func appendStatusLine(b []byte, code int) []byte {
+	switch code {
+	case 200:
+		return append(b, "HTTP/1.1 200 OK\r\n"...)
+	case 201:
+		return append(b, "HTTP/1.1 201 Created\r\n"...)
+	case 202:
+		return append(b, "HTTP/1.1 202 Accepted\r\n"...)
+	case 204:
+		return append(b, "HTTP/1.1 204 No Content\r\n"...)
+	case 206:
+		return append(b, "HTTP/1.1 206 Partial Content\r\n"...)
+	case 301:
+		return append(b, "HTTP/1.1 301 Moved Permanently\r\n"...)
+	case 302:
+		return append(b, "HTTP/1.1 302 Found\r\n"...)
+	case 303:
+		return append(b, "HTTP/1.1 303 See Other\r\n"...)
+	case 304:
+		return append(b, "HTTP/1.1 304 Not Modified\r\n"...)
+	case 307:
+		return append(b, "HTTP/1.1 307 Temporary Redirect\r\n"...)
+	case 308:
+		return append(b, "HTTP/1.1 308 Permanent Redirect\r\n"...)
+	case 400:
+		return append(b, "HTTP/1.1 400 Bad Request\r\n"...)
+	case 401:
+		return append(b, "HTTP/1.1 401 Unauthorized\r\n"...)
+	case 403:
+		return append(b, "HTTP/1.1 403 Forbidden\r\n"...)
+	case 404:
+		return append(b, "HTTP/1.1 404 Not Found\r\n"...)
+	case 405:
+		return append(b, "HTTP/1.1 405 Method Not Allowed\r\n"...)
+	case 409:
+		return append(b, "HTTP/1.1 409 Conflict\r\n"...)
+	case 422:
+		return append(b, "HTTP/1.1 422 Unprocessable Content\r\n"...)
+	case 429:
+		return append(b, "HTTP/1.1 429 Too Many Requests\r\n"...)
+	case 500:
+		return append(b, "HTTP/1.1 500 Internal Server Error\r\n"...)
+	case 502:
+		return append(b, "HTTP/1.1 502 Bad Gateway\r\n"...)
+	case 503:
+		return append(b, "HTTP/1.1 503 Service Unavailable\r\n"...)
+	}
 	if code < 100 || code > 999 {
 		panic("bites: " + strconv.Itoa(code) + " is not an HTTP status: a status is between 100 and 999")
 	}

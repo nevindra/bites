@@ -468,7 +468,7 @@ func (c *conn) streamHead(chunked, keep, sized bool, length int64) []byte {
 		head = append(head, varyLine...) // a stream is never compressed, and a cache must still know the choice was made (ADR 0031)
 	}
 	head = c.sc.resp.appendLate(head)
-	head = append(head, c.srv.dateLine(c.srv.now())...)
+	head = append(head, c.srv.dateLine(c.srv.elapsedNs())...)
 	if chunked {
 		head = append(head, "Transfer-Encoding: chunked\r\n"...)
 	}

@@ -544,7 +544,7 @@ func (w *WS) messageDeadline() time.Time {
 	if w.msgDue == 0 {
 		return time.Time{}
 	}
-	return time.Unix(0, w.msgDue)
+	return w.c.srv.at(w.msgDue)
 }
 
 func (w *WS) closing() bool {
@@ -605,27 +605,27 @@ func (c *conn) wsInput() bool {
 	w := c.ws.Load()
 	s := c.srv
 	sc := c.sc
-	if c.r1-c.r0 == 1 {
+	if sc.r1-sc.r0 == 1 {
 		// One byte woke the socket. The rest of the frame has usually been sent with it: take it
 		// if it is there, and if it is not within a moment feed the byte alone and wait again with
 		// nothing held.
 		c.setReadDeadline(s.now().Add(wsRestWait))
-		m, err := c.nc.Read(sc.buf[c.r1:])
-		c.r1 += m
+		m, err := c.nc.Read(sc.buf[sc.r1:])
+		sc.r1 += m
 		if err != nil && m == 0 && !isTimeout(err) {
 			w.readErr = err
 			return false
 		}
 	}
-	for c.r0 < c.r1 {
+	for sc.r0 < sc.r1 {
 		if e := w.echo.Load(); e != 0 {
 			w.rd.AllowEcho(uint16(e))
 		}
-		n, ev := w.rd.Feed(sc.buf[c.r0:c.r1], s.now())
-		c.r0 += n
+		n, ev := w.rd.Feed(sc.buf[sc.r0:sc.r1], s.now())
+		sc.r0 += n
 		if ev.Kind == ws.KindNeedMore {
 			if n == 0 {
-				c.r0 = c.r1
+				sc.r0 = sc.r1
 			}
 			continue
 		}
@@ -633,12 +633,12 @@ func (c *conn) wsInput() bool {
 			return false
 		}
 		if ev.Kind == ws.KindFail {
-			c.r0 = c.r1 // the Reader repeats its refusal for ever: the rest of the input is not read
+			sc.r0 = sc.r1 // the Reader repeats its refusal for ever: the rest of the input is not read
 		}
 	}
 	// Kept for the next wait, which reads into it for hotWait (await).
 	s.cleanScratch(sc)
-	c.r0, c.r1 = 0, 0
+	sc.r0, sc.r1 = 0, 0
 	return true
 }
 
@@ -708,7 +708,7 @@ func (w *WS) data(ev ws.Event) {
 	}
 	if ev.Start {
 		w.asm = nil
-		w.msgDue = s.now().Add(s.o.WS.MessageTimeout).UnixNano()
+		w.msgDue = nonZeroNs(s.elapsedNs() + int64(s.o.WS.MessageTimeout))
 	}
 	need := len(w.asm) + len(ev.Payload)
 	if need > cap(w.asm) && !w.grow(need) {

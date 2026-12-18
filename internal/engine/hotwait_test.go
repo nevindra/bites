@@ -4,6 +4,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,5 +222,54 @@ func TestAConnectionWhoseRequestsStaySmallWaitsUnderNoPadding(t *testing.T) {
 		if p != 0 {
 			t.Fatalf("tiers %v: a request that grows no stack still got padding", tiers)
 		}
+	}
+}
+
+type countingClock struct {
+	clock.Clock
+	nows atomic.Int64
+}
+
+func (c *countingClock) Now() time.Time {
+	c.nows.Add(1)
+	return c.Clock.Now()
+}
+
+func TestABusyTCPConnectionReusesTheWriteClockReadingForItsNextWait(t *testing.T) {
+	clk := &countingClock{Clock: clock.Real()}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(okHandler("x"), Options{Clock: clk, Logger: quietLogger()})
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() { srv.Close(); <-done })
+
+	cl := dialTCP(t, ln.Addr().String())
+	for range 3 {
+		cl.send(get)
+		if rp := cl.read(); rp.status != 200 {
+			t.Fatalf("warmup: %+v", rp)
+		}
+	}
+	sv := theConn(t, srv)
+	if sv.rcFlags&rcFlagRawOK == 0 {
+		t.Skip("requires Linux rawIO")
+	}
+
+	const n = 20
+	before := clk.nows.Load()
+	for range n {
+		cl.send(get)
+		if rp := cl.read(); rp.status != 200 {
+			t.Fatalf("request: %+v", rp)
+		}
+	}
+	// Each request reads the clock once in write (elapsedNs) and once in dateLine (non-realClock).
+	// waitStartNs reuses the write reading via sc.hasWnow so it adds 0 clock reads; clearing
+	// hasWnow in recycle would raise this to 3*n.
+	if got := clk.nows.Load() - before; got > 2*n+1 {
+		t.Fatalf("%d requests made %d clock reads, want <= %d (waitStartNs must reuse write's clock reading)", n, got, 2*n+1)
 	}
 }

@@ -41,10 +41,11 @@ import (
 
 // Node is one deadline. Embed it in the struct that owns the deadline and call Init once. The
 // zero Node is unarmed. A Node must not be copied while armed, and belongs to one Wheel.
+// Pointer-bearing fields come first so GC stops scanning before the trailing due tick.
 type Node struct {
 	next, prev *Node
-	due        uint64
 	fn         func()
+	due        uint64
 }
 
 // Init sets the function to run when the node fires. Call it before the first Add.

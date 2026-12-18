@@ -184,6 +184,8 @@ type Server struct {
 	asmUsed   atomic.Int64                // bytes charged to the reassembly budget (ADR 0046)
 	sendUsed  atomic.Int64                // bytes queued to be sent, all sockets (ADR 0037)
 	noInline  bool                        // tests: send every frame through the flusher
+	realClock bool                        // true when o.Clock is clock.Real(), enabling monotonic-only hot path
+	resumeFn  func()                      // tests: override for conn.resume
 }
 
 // New returns a Server that hands every request to h.
@@ -234,6 +236,7 @@ func New(h Handler, o Options) *Server {
 		drained:   make(chan struct{}),
 		quit:      make(chan struct{}),
 		sem:       make(chan struct{}, o.MaxConns),
+		realClock: o.Clock == clock.Real(),
 	}
 	s.pool.New = func() any { return newScratch() }
 	s.wd.fire = s.dueWake
@@ -254,6 +257,21 @@ func New(h Handler, o Options) *Server {
 func (s *Server) Epoch() time.Time { return s.epoch }
 
 func (s *Server) now() time.Time { return s.o.Clock.Now() }
+
+// elapsedNs returns nanoseconds elapsed since s.epoch. On clock.Real it reads only the monotonic
+// clock (~half the cost of time.Now) and is immune to wall-clock steps.
+func (s *Server) elapsedNs() int64 { return int64(clock.Since(s.o.Clock, s.epoch)) }
+
+// at converts a monotonic elapsed-nanosecond offset back to a time.Time anchored at s.epoch.
+func (s *Server) at(ns int64) time.Time { return s.epoch.Add(time.Duration(ns)) }
+
+// nonZeroNs avoids 0 (used as "unset" on deadline fields) when an offset lands on exact epoch.
+func nonZeroNs(ns int64) int64 {
+	if ns == 0 {
+		return 1
+	}
+	return ns
+}
 
 // Serve accepts connections on l until Shutdown or Close, and returns ErrServerClosed then.
 // While MaxConns connections are open it does not call Accept, so the kernel's backlog holds
@@ -616,20 +634,32 @@ func (s *Server) getWatcher() *reqctx.Watcher {
 }
 
 type dateEntry struct {
-	sec  int64
-	line []byte // "Date: ...\r\n"
+	until int64  // realClock: monotonic ns since s.epoch when this second ends; fakeClock: Unix seconds
+	line  []byte // "Date: ...\r\n"
 }
 
-// dateLine is the Date header at now, formatted once a second (not once a response). The caller
-// passes the time it already read for its write deadline, so a response reads the clock once.
-func (s *Server) dateLine(now time.Time) []byte {
-	now = now.UTC()
-	if e := s.date.Load(); e != nil && e.sec == now.Unix() {
+// dateLine is the Date header at elapsed ns since s.epoch, formatted once a second. On the real
+// clock, the hot path checks only the monotonic timestamp and calls time.Now once per second at
+// the wall-clock second boundary.
+func (s *Server) dateLine(elapsed int64) []byte {
+	if s.realClock {
+		if e := s.date.Load(); e != nil && elapsed < e.until {
+			return e.line
+		}
+		now := time.Now().UTC()
+		line := append([]byte("Date: "), now.Format("Mon, 02 Jan 2006 15:04:05 GMT")...)
+		line = append(line, '\r', '\n')
+		until := elapsed + int64(time.Second) - int64(now.Nanosecond())
+		s.date.Store(&dateEntry{until: until, line: line})
+		return line
+	}
+	now := s.o.Clock.Now().UTC()
+	sec := now.Unix()
+	if e := s.date.Load(); e != nil && e.until == sec {
 		return e.line
 	}
 	line := append([]byte("Date: "), now.Format("Mon, 02 Jan 2006 15:04:05 GMT")...)
 	line = append(line, '\r', '\n')
-	e := &dateEntry{sec: now.Unix(), line: line}
-	s.date.Store(e)
+	s.date.Store(&dateEntry{until: sec, line: line})
 	return line
 }

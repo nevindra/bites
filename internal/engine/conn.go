@@ -65,8 +65,9 @@ type watchState struct {
 }
 
 type scratch struct {
-	buf  []byte // read buffer; the head and any pipelined bytes live here
-	aux  []byte // chunked input and body draining; made on first use
+	buf    []byte // read buffer; the head and any pipelined bytes live here
+	r0, r1 int    // unconsumed bytes of buf are buf[r0:r1]
+	aux    []byte // chunked input and body draining; made on first use
 	req  h1.Request
 	resp Response
 	ex   Exchange     // the request in flight; in scratch so idle connections carry none of it
@@ -74,22 +75,24 @@ type scratch struct {
 	mp   *Multipart   // the upload being read, set by OpenMultipart; in the pooled scratch so an idle connection carries nothing for it (ADR 0044)
 	slab wire.Slab  // the header a WebSocket message is decoded with; cleared after each message (ADR 0046)
 	// wdl is the write deadline the connection's goroutine last set while it held this scratch,
-	// in Unix nanoseconds, or 0 for none: write re-arms it only when less than half of
-	// WriteTimeout is left, and it is cleared when the scratch leaves the connection (dropScratch).
+	// in monotonic nanoseconds since Server.epoch, or 0 for none: write re-arms it only when less
+	// than half of WriteTimeout is left, and it is cleared when the scratch leaves the connection
+	// (dropScratch).
 	wdl int64
 	// rdl is the read deadline await last armed for a hot wait while the connection held this
-	// scratch, in Unix nanoseconds, or 0 when another read since set its own (setReadDeadline):
-	// a hot wait re-arms only when less than half of moveAfter is left (await).
-	rdl  int64
-	iov  [2][]byte   // the head and body of a large answer, for one writev (write)
+	// scratch, in monotonic nanoseconds since Server.epoch, or 0 when another read since set its
+	// own (setReadDeadline): a hot wait re-arms only when less than half of moveAfter is left.
+	rdl int64
+	iov [2][]byte   // the head and body of a large answer, for one writev (write)
 	bufs net.Buffers // iov while it is written
 	// auxRest is the pipelined bytes left in aux after a chunked body, moved to buf by recycle.
 	auxRest []byte
-	// io is the raw read and write of a bare TCP socket (rawio_linux.go), and wnow the clock
-	// reading of the answer write wrote without waiting, which the next wait takes as its start
-	// instead of reading the clock again (await); zero when nothing since may have taken long.
-	io   rawIO
-	wnow time.Time
+	// io is the raw read and write of a bare TCP socket (rawio_linux.go), and welapsed the
+	// monotonic clock reading of the answer write wrote without waiting (valid when hasWnow is
+	// true), which the next wait takes as its start instead of reading the clock again (await).
+	io       rawIO
+	welapsed int64
+	hasWnow  bool
 	// wsSeen is true when a WebSocket's hot wait has read bytes since rdl was armed: a timeout
 	// then is not a quiet moveAfter, and the wait arms again instead of parking (await).
 	wsSeen bool
@@ -101,17 +104,29 @@ func newScratch() *scratch {
 	return sc
 }
 
+// Owner-goroutine-only bits packed into conn.flags (idle wait state) and conn.rcFlags (set once
+// on first answer) so conn stays in the 128-byte size class while keeping pad and rcFlags in
+// their own bytes, separate from per-wait writes to flags.
+const (
+	flagWaiting uint8 = 1 << iota // an idle wait is in progress: its state and idleUntil are set (ADR 0005)
+	flagMoved                     // the idle wait was handed to this goroutine after moveAfter
+)
+
+const (
+	rcFlagTried uint8 = 1 << iota // c.rc was looked for by findRawConn
+	rcFlagRawOK                   // c.rc may be used by rawIO (bare TCP, !noInline)
+)
+
 // conn is one connection: its goroutine's state and the reqctx.Watch. Pointer-bearing fields come
 // first so GC stops scanning before the trailing scalar fields and idle/parked connections stay
-// compact (Exchange lives in the pooled scratch).
+// compact (Exchange lives in the pooled scratch; conn fits in 128 bytes).
 type conn struct {
 	srv        *Server
 	nc         net.Conn
 	prev, next *conn
 	sc         *scratch
-	// rc is the socket's RawConn when it is a bare TCP connection, for the raw read of a hot wait
-	// and the raw write of an answer (rawio_linux.go); nil for any other kind and off Linux. It is
-	// made at the first answer (rcTried), once the PROXY protocol header and TLS are behind.
+	// rc is the socket's RawConn, shared between rawIO (only when flagRawOK is set, bare TCP
+	// without PROXY or TLS) and parking (any TCP or Unix socket, including TLS and PROXY).
 	rc  syscall.RawConn
 	ws  atomic.Pointer[WS]         // set when the connection has become a WebSocket (ADR 0036); atomic for Shutdown/largest
 	cur atomic.Pointer[reqctx.Ctx] // the request in flight, for onHangup and Shutdown
@@ -121,23 +136,21 @@ type conn struct {
 	ps *parkState // made the first time the connection parks
 
 	// Non-pointer tail: never scanned by the GC.
-	r0, r1    int   // unconsumed bytes of sc.buf are buf[r0:r1]
-	idleUntil int64 // when the idle wait in progress ends (UnixNano, 0 for none)
+	idleUntil int64 // when the idle wait in progress ends (monotonic ns since Server.epoch, 0 for none)
 	state     atomic.Int32
 	pk        atomic.Int32 // who owns the connection: a goroutine, or the poller while it is parked (park.go)
 	// held is set while the request's body is read from the socket (holdBody): the reader-goroutine
 	// fallback must not read then, or it takes a byte of the body.
 	held    atomic.Bool
-	one     [1]byte
-	pending byte // the byte the reader goroutine took; used by the next request
-	hasPend bool
-	waiting bool  // an idle wait is in progress: its state and idleUntil are set (ADR 0005)
-	moved   bool  // the idle wait was handed to this goroutine after moveAfter
-	px      uint8 // the PROXY protocol: pxNone, pxDue or pxRead (proxy.go)
-	rcTried bool  // rc was looked for
-	pad     uint8 // the padding a hot wait blocks under (waitHot): a tier, the goroutine's, so serve resets it
-	shard   uint8 // shard index in Server.shards
 	parked  bool  // true when on shard.parked instead of shard.active (guarded by shard.mu)
+	shard   uint8 // shard index in Server.shards
+	one     [1]byte
+	pending byte  // the byte the reader goroutine took; used by the next request
+	hasPend bool
+	px      uint8 // the PROXY protocol: pxNone, pxDue or pxRead (proxy.go)
+	flags   uint8 // owner-goroutine-only wait flags (flagWaiting, flagMoved)
+	pad     uint8 // the padding a hot wait blocks under (waitHot): a tier, the goroutine's, so serve resets it
+	rcFlags uint8 // set once on the first hot read/answer (rcFlagTried, rcFlagRawOK)
 }
 
 // What awaitRequest found.
@@ -340,24 +353,35 @@ func (s *Server) putScratch(sc *scratch) {
 	if cap(sc.buf) != bufSize {
 		sc.buf = make([]byte, bufSize)
 	}
-	s.cleanScratch(sc)
+	s.trimResponse(sc)
+	clear(sc.req.Headers)
+	sc.req = h1.Request{Headers: sc.req.Headers[:0]}
+	sc.ex = Exchange{}
+	sc.slab = wire.Slab{}
+	sc.r0, sc.r1 = 0, 0
+	sc.auxRest = nil
+	sc.hasWnow = false
+	sc.wsSeen = false
 	sc.wdl, sc.rdl = 0, 0
 	s.pool.Put(sc)
 }
 
-// cleanScratch readies a scratch for another request, kept by its connection (recycle) or back
-// in the pool.
+// cleanScratch readies a scratch for another WebSocket read while kept by its connection.
 func (s *Server) cleanScratch(sc *scratch) {
 	if cap(sc.buf) > wsHotBuf {
 		sc.buf = make([]byte, bufSize) // a head that grew past MaxHead's buffer is not kept
 	}
-	s.cleanResponse(sc)
+	s.trimResponse(sc)
+	sc.slab = wire.Slab{}
+	sc.auxRest = nil
+	sc.hasWnow = false
+	sc.wsSeen = false
 }
 
-// cleanResponse returns oversized response buffers and clears per-request fields without
-// touching sc.buf, so pipelined bytes in sc.buf are preserved while large response bodies are
-// still returned to bigbuf pools.
-func (s *Server) cleanResponse(sc *scratch) {
+// trimResponse returns oversized response buffers without touching sc.buf, sc.ex, sc.req, or
+// sc.hasWnow, so pipelined bytes and the write timestamp survive into the next await and ParseHead
+// / Exchange.begin overwrite per-request fields without an extra wbZero pass.
+func (s *Server) trimResponse(sc *scratch) {
 	if cap(sc.resp.head) > maxPooled {
 		sc.resp.head = nil
 	}
@@ -365,13 +389,9 @@ func (s *Server) cleanResponse(sc *scratch) {
 		putBig(sc.resp.body)
 		sc.resp.body = sc.resp.spare
 	}
-	sc.resp.spare = nil
-	sc.req = h1.Request{Headers: sc.req.Headers[:0]}
-	sc.ex = Exchange{}
-	sc.slab = wire.Slab{}
-	sc.auxRest = nil
-	sc.wnow = time.Time{}
-	sc.wsSeen = false
+	if sc.resp.spare != nil {
+		sc.resp.spare = nil
+	}
 }
 
 // dropScratch gives the connection's scratch back when it goes quiet, clearing the write deadline
@@ -387,26 +407,27 @@ func (c *conn) dropScratch() {
 	c.cur.Store(nil)
 }
 
-// waitStart is when a wait begins: the clock reading of the answer just written, when write took
-// it and nothing since may have taken long (scratch.wnow), or else the clock. A busy connection
-// reads the clock once a request instead of twice; the wait starts the microseconds of one
-// non-blocking write early, which ends it as much earlier.
-func (c *conn) waitStart() time.Time {
-	if sc := c.sc; sc != nil && !sc.wnow.IsZero() {
-		t := sc.wnow
-		sc.wnow = time.Time{}
-		return t
+// waitStartNs is when a wait begins in monotonic nanoseconds since Server.epoch: the reading of
+// the answer just written when write took it without waiting (scratch.hasWnow), or else the clock.
+// A busy TCP connection reads the clock once a request instead of twice.
+func (c *conn) waitStartNs() int64 {
+	if sc := c.sc; sc != nil && sc.hasWnow {
+		sc.hasWnow = false
+		return sc.welapsed
 	}
-	return c.srv.now()
+	return c.srv.elapsedNs()
 }
 
 // findRawConn looks for rc once, at the first hot read or answer: the PROXY protocol header and
 // TLS are behind by then.
 func (c *conn) findRawConn() {
-	if !c.rcTried {
-		c.rcTried = true
+	if c.rcFlags&rcFlagTried == 0 {
+		c.rcFlags |= rcFlagTried
 		if !c.srv.noInline {
-			c.rc = rawConnOf(c.nc)
+			if rc := rawConnOf(c.nc); rc != nil {
+				c.rc = rc
+				c.rcFlags |= rcFlagRawOK
+			}
 		}
 	}
 }
@@ -415,7 +436,7 @@ func (c *conn) findRawConn() {
 // net.Conn's.
 func (c *conn) readHot(b []byte) (int, error) {
 	c.findRawConn()
-	if c.rc == nil {
+	if c.rcFlags&rcFlagRawOK == 0 {
 		return c.nc.Read(b)
 	}
 	o := &c.sc.io
@@ -510,7 +531,7 @@ func (c *conn) readHotPad7(b []byte) (int, error) {
 // whenever it went through the net.Conn, which does not say.
 func (c *conn) writeAnswer(b []byte) (waited bool, err error) {
 	c.findRawConn()
-	if c.rc == nil {
+	if c.rcFlags&rcFlagRawOK == 0 {
 		_, err = c.nc.Write(b)
 		return true, err
 	}
@@ -538,10 +559,19 @@ func (c *conn) setReadDeadline(t time.Time) {
 func (c *conn) setWriteDeadline(t time.Time) {
 	c.nc.SetWriteDeadline(t)
 	if c.sc != nil {
-		c.sc.wdl = 0
-		if !t.IsZero() {
-			c.sc.wdl = t.UnixNano()
+		if t.IsZero() {
+			c.sc.wdl = 0
+		} else {
+			c.sc.wdl = nonZeroNs(int64(t.Sub(c.srv.epoch)))
 		}
+	}
+}
+
+// setWriteDeadlineNs arms the write deadline at monotonic ns since Server.epoch without calling time.Now.
+func (c *conn) setWriteDeadlineNs(ns int64) {
+	c.nc.SetWriteDeadline(c.srv.at(ns))
+	if c.sc != nil {
+		c.sc.wdl = nonZeroNs(ns)
 	}
 }
 
@@ -571,34 +601,33 @@ func (c *conn) await() int {
 	if c.hasPend {
 		if c.sc == nil {
 			c.sc = s.getScratch()
-			c.r0, c.r1 = 0, 0
+			c.sc.r0, c.sc.r1 = 0, 0
 		}
-		if c.r1 == len(c.sc.buf) {
+		if c.sc.r1 == len(c.sc.buf) {
 			c.growBuf()
 		}
-		c.sc.buf[c.r1] = c.pending
-		c.r1++
+		c.sc.buf[c.sc.r1] = c.pending
+		c.sc.r1++
 		c.hasPend = false
 		return waitServe
 	}
-	if c.r1 > c.r0 {
+	if c.sc != nil && c.sc.r1 > c.sc.r0 {
 		return waitServe
 	}
 	untilNs := c.idleUntil
 	hot := false
-	if !c.moved && !c.waiting && w != nil && c.sc != nil && c.sc.rdl != 0 && w.msgDue == 0 {
+	if c.flags&(flagMoved|flagWaiting) == 0 && w != nil && c.sc != nil && c.sc.rdl != 0 && w.msgDue == 0 {
 		// A busy WebSocket between messages: the hot wait keeps the deadline the last one armed
 		// and reads no clock. A timeout with bytes read since it was armed (wsSeen) is not a
 		// quiet moveAfter, and the wait arms again (below), so a quiet socket parks after between
 		// one and two moveAfter, and a busy one reads the clock once a moveAfter, not a message.
 		c.idleUntil = 0
-		c.waiting = true
+		c.flags |= flagWaiting
 		hot = true
 		untilNs = c.sc.rdl
-	} else if !c.moved {
-		now := c.waitStart()
-		nowNs := now.UnixNano()
-		if !c.waiting {
+	} else if c.flags&flagMoved == 0 {
+		nowNs := c.waitStartNs()
+		if c.flags&flagWaiting == 0 {
 			if w == nil {
 				if s.shutting.Load() {
 					return waitEnd
@@ -607,18 +636,18 @@ func (c *conn) await() int {
 				if s.shutting.Load() && c.state.CompareAndSwap(stIdle, stClosing) {
 					return waitEnd
 				}
-				c.idleUntil = nowNs + int64(s.o.IdleTimeout)
+				c.idleUntil = nonZeroNs(nowNs + int64(s.o.IdleTimeout))
 			} else {
 				c.idleUntil = w.msgDue // zero: no deadline, the heartbeat watches
 			}
-			c.waiting = true
+			c.flags |= flagWaiting
 			// A wait that begins with the last request's scratch still held is hot: until it moves
 			// it reads straight into the scratch, one read for the next request instead of a byte
 			// and then the rest. It holds the scratch only for the moveAfter it already holds a
 			// goroutine and its stack for; parked or moved, it holds nothing (ADR 0005).
 			hot = c.sc != nil
 		}
-		untilNs = nowNs + int64(moveAfter)
+		untilNs = nonZeroNs(nowNs + int64(moveAfter))
 		if c.idleUntil != 0 && c.idleUntil < untilNs {
 			untilNs = c.idleUntil
 		}
@@ -630,16 +659,16 @@ func (c *conn) await() int {
 			if d := c.sc.rdl; d != 0 && d <= untilNs && d-nowNs >= int64(moveAfter/2) {
 				untilNs = d
 			} else {
-				c.nc.SetReadDeadline(time.Unix(0, untilNs))
+				c.nc.SetReadDeadline(s.at(untilNs))
 				c.sc.rdl = untilNs
 				c.sc.wsSeen = false
 			}
 		} else {
-			c.setReadDeadline(time.Unix(0, untilNs))
+			c.setReadDeadline(s.at(untilNs))
 		}
 	} else {
 		if untilNs != 0 {
-			c.setReadDeadline(time.Unix(0, untilNs))
+			c.setReadDeadline(s.at(untilNs))
 		} else {
 			c.setReadDeadline(time.Time{})
 		}
@@ -650,7 +679,7 @@ func (c *conn) await() int {
 		n, err = c.waitHot(c.sc.buf)
 		if n == 0 && w != nil && c.sc.wsSeen && errors.Is(err, os.ErrDeadlineExceeded) {
 			c.sc.rdl, c.sc.wsSeen = 0, false
-			c.waiting = false
+			c.flags &^= flagWaiting
 			return c.await() // not quiet: arm from the clock and wait again
 		}
 		if n == 0 {
@@ -661,14 +690,14 @@ func (c *conn) await() int {
 	} else {
 		n, err = c.nc.Read(c.one[:])
 	}
-	if n == 0 && !c.moved && errors.Is(err, os.ErrDeadlineExceeded) && (c.idleUntil == 0 || untilNs < c.idleUntil) {
+	if n == 0 && c.flags&flagMoved == 0 && errors.Is(err, os.ErrDeadlineExceeded) && (c.idleUntil == 0 || untilNs < c.idleUntil) {
 		if c.parkable() {
 			return waitPark
 		}
-		c.moved = true
+		c.flags |= flagMoved
 		return waitMove
 	}
-	c.moved, c.waiting = false, false
+	c.flags &^= flagMoved | flagWaiting
 	if w == nil && !c.state.CompareAndSwap(stIdle, stActive) {
 		return waitEnd // Shutdown claimed it
 	}
@@ -682,7 +711,7 @@ func (c *conn) await() int {
 		return waitEnd
 	}
 	if hot {
-		c.r0, c.r1 = 0, n
+		c.sc.r0, c.sc.r1 = 0, n
 		if w != nil && n == len(c.sc.buf) && n < wsHotBuf {
 			// A WebSocket whose messages fill the buffer reads them in pieces, each piece a read
 			// and the message an assembly: the buffer doubles, up to wsHotBuf, for the next one.
@@ -695,7 +724,7 @@ func (c *conn) await() int {
 	}
 	c.sc = s.getScratch()
 	c.sc.buf[0] = c.one[0]
-	c.r0, c.r1 = 0, 1
+	c.sc.r0, c.sc.r1 = 0, 1
 	return waitServe
 }
 
@@ -703,7 +732,7 @@ func (c *conn) growBuf() {
 	sc := c.sc
 	n := min(len(sc.buf)*2, max(c.srv.o.Limits.MaxHead, len(sc.buf)+1))
 	nb := make([]byte, n)
-	copy(nb, sc.buf[:c.r1])
+	copy(nb, sc.buf[:sc.r1])
 	sc.buf = nb
 }
 
@@ -717,11 +746,11 @@ func (c *conn) readHead() bool {
 	// reader-goroutine watch, the next wait) arms or clears its own.
 	armed := false
 	for {
-		n, err := h1.ParseHead(sc.buf[:c.r1], &sc.req, s.o.Limits)
+		n, err := h1.ParseHead(sc.buf[:sc.r1], &sc.req, s.o.Limits)
 		switch {
 		case err == nil:
 			sc.ex.begin(c, n)
-			c.r0 = n
+			sc.r0 = n
 			if armed {
 				c.setReadDeadline(time.Time{}) // body reads and draining set their own
 			}
@@ -731,7 +760,7 @@ func (c *conn) readHead() bool {
 				c.setReadDeadline(s.now().Add(s.o.HeadTimeout))
 				armed = true
 			}
-			if c.r1 == len(sc.buf) {
+			if sc.r1 == len(sc.buf) {
 				if len(sc.buf) >= s.o.Limits.MaxHead {
 					c.refuse(431)
 					return false
@@ -739,8 +768,8 @@ func (c *conn) readHead() bool {
 				c.growBuf()
 				sc = c.sc
 			}
-			m, rerr := c.nc.Read(sc.buf[c.r1:])
-			c.r1 += m
+			m, rerr := c.nc.Read(sc.buf[sc.r1:])
+			sc.r1 += m
 			if rerr != nil && m == 0 {
 				return false // timeout, EOF or reset: ADR 0024 says closed, not answered
 			}
@@ -795,11 +824,11 @@ func (c *conn) handle() bool {
 	// grows a region of its own as bytes come, so a client that declares 1 MiB and sends nothing
 	// holds nothing, and a route that never reads the body reserves nothing for it.
 	size := ex.headLen
-	if cl := req.ContentLength; cl > 0 && cl <= DefaultBodyLimit && int64(c.r1-c.r0) >= cl {
+	if cl := req.ContentLength; cl > 0 && cl <= DefaultBodyLimit && int64(sc.r1-sc.r0) >= cl {
 		size += int(cl)
 	}
 	ex.slabSize, ex.slabReady = size, false
-	sc.wnow = time.Time{} // only this request's answer may start the next wait (waitStart)
+	sc.hasWnow = false // only this request's answer may start the next wait (waitStartNs)
 	ctx := reqctx.New(context.Background(), c)
 	ex.ctx = ctx
 	c.cur.Store(ctx)
@@ -833,7 +862,7 @@ func (c *conn) handle() bool {
 	if w := ex.ws; w != nil {
 		ex.ws = nil
 		c.cur.Store(nil)
-		sc.wnow = time.Time{}
+		sc.hasWnow = false
 		if !panicked && sc.resp.set && sc.resp.upgrade == w && sc.resp.status == 101 {
 			ok := c.upgraded(w)
 			// An Observer is told at the 101 (ADR 0051): the socket's life is not the request's.
@@ -885,7 +914,7 @@ func (c *conn) handle() bool {
 		case req.Chunked, req.Expect100 && !ex.sent100:
 			keep = false // the rest of the body cannot be found, or was never invited
 		default:
-			rest := req.ContentLength - min(int64(c.r1-c.r0), req.ContentLength)
+			rest := req.ContentLength - min(int64(sc.r1-sc.r0), req.ContentLength)
 			if rest > s.o.MaxRefusedDrain {
 				keep = false
 			}
@@ -920,7 +949,7 @@ func (c *conn) ended(e Ended) (ok bool) {
 		return true
 	}
 	if c.sc != nil {
-		c.sc.wnow = time.Time{} // an Observer's End runs for as long as it runs: the next wait reads the clock
+		c.sc.hasWnow = false // an Observer's End runs for as long as it runs: the next wait reads the clock
 	}
 	ex.ender = nil
 	e.Read, e.Written = ex.readN, ex.wrote
@@ -943,7 +972,7 @@ func (c *conn) ended(e Ended) (ok bool) {
 func (c *conn) skipBody(rest int64) bool {
 	sc := c.sc
 	cl := sc.req.ContentLength
-	c.r0 += int(min(int64(c.r1-c.r0), cl))
+	sc.r0 += int(min(int64(sc.r1-sc.r0), cl))
 	if rest > 0 && c.hasPend {
 		// The reader-goroutine fallback took the byte after the buffer, which is the body's.
 		c.hasPend = false
@@ -952,7 +981,7 @@ func (c *conn) skipBody(rest int64) bool {
 	if rest <= 0 {
 		return true
 	}
-	sc.wnow = time.Time{} // draining waits for the client: the next wait reads the clock
+	sc.hasWnow = false // draining waits for the client: the next wait reads the clock
 	if sc.aux == nil {
 		sc.aux = make([]byte, bufSize)
 	}
@@ -973,25 +1002,39 @@ func (c *conn) skipBody(rest int64) bool {
 func (c *conn) recycle() {
 	sc := c.sc
 	sc.ex.bodyState, sc.ex.sent100, sc.ex.closeAfter = bodyNone, false, false
-	sc.ex.body = nil // would pin the request's slab while the connection idles
-	if len(sc.auxRest) > 0 && c.r0 == c.r1 {
+	if sc.ex.body != nil {
+		sc.ex.body = nil // would pin the request's slab while the connection idles
+	}
+	if len(sc.auxRest) > 0 && sc.r0 == sc.r1 {
 		if len(sc.auxRest) > len(sc.buf) {
 			sc.buf = make([]byte, len(sc.auxRest))
 		}
-		c.r0, c.r1 = 0, copy(sc.buf, sc.auxRest)
-		c.srv.cleanResponse(sc)
+		sc.r0, sc.r1 = 0, copy(sc.buf, sc.auxRest)
+		sc.auxRest = nil
+		sc.wsSeen = false
+		c.srv.trimResponse(sc)
 		return
 	}
-	sc.auxRest = nil
-	if c.r1 > c.r0 {
-		c.r1 = copy(sc.buf, sc.buf[c.r0:c.r1])
-		c.r0 = 0
-		c.srv.cleanResponse(sc)
+	if sc.auxRest != nil {
+		sc.auxRest = nil
+	}
+	if sc.r1 > sc.r0 {
+		sc.r1 = copy(sc.buf, sc.buf[sc.r0:sc.r1])
+		sc.r0 = 0
+		sc.wsSeen = false
+		c.srv.trimResponse(sc)
 		return
 	}
-	// Kept for the next wait, which reads into it for hotWait (await).
-	c.srv.cleanScratch(sc)
-	c.r0, c.r1 = 0, 0
+	// Kept for the next wait, which reads into it for hotWait (await). Preserve sc.hasWnow so
+	// waitStartNs reuses the write clock reading on bare TCP.
+	if cap(sc.buf) > wsHotBuf {
+		sc.buf = make([]byte, bufSize) // a head that grew past MaxHead's buffer is not kept
+		clear(sc.req.Headers)
+		sc.req = h1.Request{Headers: sc.req.Headers[:0]}
+	}
+	sc.wsSeen = false
+	c.srv.trimResponse(sc)
+	sc.r0, sc.r1 = 0, 0
 }
 
 // write builds the response once and writes it with one call (head and a small body in one
@@ -1013,10 +1056,10 @@ func (c *conn) write(keep bool) bool {
 			payload = eb.b
 		}
 	}
-	now := s.now()
+	elapsed := s.elapsedNs()
 	c.logDropped()
 	head = r.appendLate(head)
-	head = append(head, s.dateLine(now)...)
+	head = append(head, s.dateLine(elapsed)...)
 	hasBody := r.status >= 200 && r.status != 204 && r.status != 304
 	if hasBody {
 		head = append(head, "Content-Length: "...)
@@ -1038,15 +1081,15 @@ func (c *conn) write(keep bool) bool {
 	// when less than half of WriteTimeout is left, so a write has between half and all of it; it
 	// is cleared when the connection goes quiet (dropScratch). Arming and clearing it on every
 	// answer was two runtime-timer changes a request.
-	if d := sc.wdl; d == 0 || d-now.UnixNano() < int64(s.o.WriteTimeout/2) {
-		c.setWriteDeadline(now.Add(s.o.WriteTimeout))
+	if d := sc.wdl; d == 0 || d-elapsed < int64(s.o.WriteTimeout/2) {
+		c.setWriteDeadlineNs(elapsed + int64(s.o.WriteTimeout))
 	}
 	var err error
 	if len(body) <= 4<<10 {
 		head = append(head, body...)
 		var waited bool
 		if waited, err = c.writeAnswer(head); !waited && err == nil {
-			sc.wnow = now // the next wait starts from it (waitStart)
+			sc.welapsed, sc.hasWnow = elapsed, true // the next wait starts from it (waitStartNs)
 		}
 	} else {
 		// The two-slice vector lives in the scratch: a local net.Buffers escapes through WriteTo's
@@ -1066,7 +1109,7 @@ func (c *conn) write(keep bool) bool {
 }
 
 func (s *Server) until(deadlineNs int64) time.Duration {
-	return time.Duration(deadlineNs - s.now().UnixNano())
+	return time.Duration(deadlineNs - s.elapsedNs())
 }
 
 var headMethod = []byte("HEAD")
@@ -1212,11 +1255,11 @@ func (c *conn) holdBody() {
 	w.fbDone = nil
 	w.mode = modeHeld
 	if c.hasPend {
-		if c.r1 == len(c.sc.buf) {
+		if c.sc.r1 == len(c.sc.buf) {
 			c.growBuf()
 		}
-		c.sc.buf[c.r1] = c.pending
-		c.r1++
+		c.sc.buf[c.sc.r1] = c.pending
+		c.sc.r1++
 		c.hasPend = false
 	}
 }

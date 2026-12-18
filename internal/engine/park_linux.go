@@ -33,15 +33,16 @@ type poller struct {
 	done   chan struct{}
 }
 
+const errnoPollerClosed int32 = -1
+
 // pollerState is the part of a parkState that only Linux has.
 type pollerState struct {
-	p     *poller
 	ctl   func(fd uintptr) // ps.control, made once
-	fd    int              // the socket's descriptor, known from the first park
+	fd    int32            // the socket's descriptor, known from the first park
 	gen   uint32           // which park an event belongs to; written under p.mu
+	errno int32            // 0 = ok, -1 = errPollerClosed, >0 = syscall.Errno
 	added bool             // the descriptor is in the poller's epoll; later parks re-arm it
 	del   bool             // control removes the descriptor instead of arming it
-	err   error
 }
 
 func (ps *parkState) init() { ps.ctl = ps.control }
@@ -84,11 +85,17 @@ func newPoller() (*poller, error) {
 // connection's: never a number the kernel has given to another connection since this one's
 // socket was closed by another goroutine (Shutdown, a WebSocket's close deadline).
 func (p *poller) arm(ps *parkState) error {
-	ps.p, ps.del, ps.err = p, false, nil
-	if err := ps.rc.Control(ps.ctl); err != nil {
+	ps.del, ps.errno = false, 0
+	if err := ps.c.rc.Control(ps.ctl); err != nil {
 		return err // the socket is closed
 	}
-	return ps.err
+	if ps.errno == errnoPollerClosed {
+		return errPollerClosed
+	}
+	if ps.errno != 0 {
+		return syscall.Errno(ps.errno)
+	}
+	return nil
 }
 
 // drop removes the connection's socket from the epoll for good, while it is still open, and forgets
@@ -97,11 +104,11 @@ func (p *poller) drop(ps *parkState) {
 	if !ps.added {
 		return
 	}
-	ps.p, ps.del = p, true
-	ps.rc.Control(ps.ctl) // a closed socket has left the epoll already
+	ps.del = true
+	ps.c.rc.Control(ps.ctl) // a closed socket has left the epoll already
 	p.mu.Lock()
-	if ps.fd < len(p.conns) && p.conns[ps.fd] == ps.c {
-		p.conns[ps.fd] = nil
+	if fd := int(ps.fd); fd >= 0 && fd < len(p.conns) && p.conns[fd] == ps.c {
+		p.conns[fd] = nil
 	}
 	p.mu.Unlock()
 	ps.added = false
@@ -109,7 +116,7 @@ func (p *poller) drop(ps *parkState) {
 
 // control runs inside rc.Control: fd is the connection's own open descriptor.
 func (ps *parkState) control(fd uintptr) {
-	p := ps.p
+	p := ps.c.srv.poll.Load()
 	n := int(fd)
 	p.closeMu.RLock()
 	defer p.closeMu.RUnlock()
@@ -125,7 +132,7 @@ func (ps *parkState) control(fd uintptr) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		ps.err = errPollerClosed
+		ps.errno = errnoPollerClosed
 		return
 	}
 	if n >= len(p.conns) {
@@ -137,7 +144,7 @@ func (ps *parkState) control(fd uintptr) {
 	ps.gen++
 	ev := syscall.EpollEvent{Events: parkEvents, Fd: int32(n), Pad: int32(ps.gen)}
 	p.mu.Unlock()
-	ps.fd = n
+	ps.fd = int32(n)
 	op := syscall.EPOLL_CTL_MOD
 	if !ps.added {
 		op = syscall.EPOLL_CTL_ADD
@@ -150,7 +157,9 @@ func (ps *parkState) control(fd uintptr) {
 		err = syscall.EpollCtl(p.epfd, syscall.EPOLL_CTL_MOD, n, &ev)
 	}
 	ps.added = err == nil
-	ps.err = err
+	if errno, ok := err.(syscall.Errno); ok {
+		ps.errno = int32(errno)
+	}
 }
 
 func (p *poller) loop() {

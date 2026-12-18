@@ -2,6 +2,7 @@ package h1
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"net/netip"
 )
@@ -117,6 +118,71 @@ var hostChar = func() (t [256]bool) {
 	return
 }()
 
+// regHostChar marks characters allowed in a reg-name or IPv4 host (hostChar without ':', '[' or ']').
+var regHostChar = func() (t [256]bool) {
+	for c := 0; c < 256; c++ {
+		b := byte(c)
+		if hostChar[c] && b != ':' && b != '[' && b != ']' {
+			t[c] = true
+		}
+	}
+	return
+}()
+
+// targetSafe marks origin-form path bytes that need no special handling during the fast request-line
+// scan: visible ASCII + obs-text, excluding '?', '#', space, controls, and DEL.
+var targetSafe = func() (t [256]bool) {
+	for c := 0x21; c < 256; c++ {
+		if c != 0x7f && c != '?' && c != '#' {
+			t[c] = true
+		}
+	}
+	return
+}()
+
+// querySafe marks origin-form query bytes (same as targetSafe, allowing '?').
+var querySafe = func() (t [256]bool) {
+	for c := 0x21; c < 256; c++ {
+		if c != 0x7f && c != '#' {
+			t[c] = true
+		}
+	}
+	return
+}()
+
+// vchar marks valid header field-value bytes: HTAB, SP..~ (0x20..0x7e), and obs-text (0x80..0xff).
+var vchar = func() (t [256]bool) {
+	t['\t'] = true
+	for c := 0x20; c < 256; c++ {
+		if c != 0x7f {
+			t[c] = true
+		}
+	}
+	return
+}()
+
+// Lowercase masks and little-endian patterns for known header names. Because every byte of a
+// parsed header name is already validated against tchar (which excludes all bytes < 0x20),
+// b|0x20 == c is exact for every lowercase ASCII letter 'a'..'z' and for '-' (0x2d).
+const (
+	lc2 uint16 = 0x2020
+	lc4 uint32 = 0x20202020
+	lc8 uint64 = 0x2020202020202020
+
+	hdrHost     uint32 = 'h' | 'o'<<8 | 's'<<16 | 't'<<24
+	hdrExpe     uint32 = 'e' | 'x'<<8 | 'p'<<16 | 'e'<<24
+	hdrCt       uint16 = 'c' | 't'<<8
+	hdrConnecti uint64 = 'c' | 'o'<<8 | 'n'<<16 | 'n'<<24 | 'e'<<32 | 'c'<<40 | 't'<<48 | 'i'<<56
+	hdrOn       uint16 = 'o' | 'n'<<8
+	hdrContent  uint64 = 'c' | 'o'<<8 | 'n'<<16 | 't'<<24 | 'e'<<32 | 'n'<<40 | 't'<<48 | '-'<<56
+	hdrType     uint32 = 't' | 'y'<<8 | 'p'<<16 | 'e'<<24
+	hdrLeng     uint32 = 'l' | 'e'<<8 | 'n'<<16 | 'g'<<24
+	hdrTh       uint16 = 't' | 'h'<<8
+	hdrEncoding uint64 = 'e' | 'n'<<8 | 'c'<<16 | 'o'<<24 | 'd'<<32 | 'i'<<40 | 'n'<<48 | 'g'<<56
+	hdrTransfer uint64 = 't' | 'r'<<8 | 'a'<<16 | 'n'<<24 | 's'<<32 | 'f'<<40 | 'e'<<48 | 'r'<<56
+	hdrDashEnco uint64 = '-' | 'e'<<8 | 'n'<<16 | 'c'<<24 | 'o'<<32 | 'd'<<40 | 'i'<<48 | 'n'<<56
+)
+
 var slash = []byte("/") // shared and read-only: the path of "http://host"
 
 // ParseHead parses one request head at the start of buf and returns the
@@ -132,7 +198,8 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 	*req = Request{Headers: req.Headers[:0], ContentLength: -1}
 
 	end := min(len(buf), lim.MaxHead)
-	pos, targetParsed, e := parseRequestLineFast(buf, end, req)
+	s := buf[:end]
+	pos, targetParsed, e := parseRequestLineFast(s, req)
 	if e != nil {
 		return 0, e
 	}
@@ -158,38 +225,42 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 		expect100   bool
 		expectOther bool
 	)
+	const ones, high, del = 0x0101010101010101, 0x8080808080808080, 0x7f7f7f7f7f7f7f7f
 	for {
-		if pos+1 < end && buf[pos] == '\r' && buf[pos+1] == '\n' {
+		if pos+1 < len(s) && s[pos] == '\r' && s[pos+1] == '\n' {
 			pos += 2
 			break
 		}
 		// Fused single-pass header scan: name (with tchar check) + ':' + OWS + value (with ctrl check) + "\r\n".
 		var name, val []byte
 		lineStart := pos
-		for pos < end && tchar[buf[pos]] {
+		for pos < len(s) && tchar[s[pos]] {
 			pos++
 		}
-		if pos > lineStart && pos < end && buf[pos] == ':' {
-			name = buf[lineStart:pos]
+		if pos > lineStart && pos < len(s) && s[pos] == ':' {
+			name = s[lineStart:pos]
 			pos++ // skip ':'
-			for pos < end && (buf[pos] == ' ' || buf[pos] == '\t') {
+			for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
 				pos++
 			}
 			valStart := pos
-			for pos < end {
-				b := buf[pos]
-				if (b >= 0x20 && b != 0x7f) || b == '\t' {
-					pos++
-					continue
+			for pos+8 <= len(s) {
+				x := binary.LittleEndian.Uint64(s[pos:])
+				z := x ^ del
+				if ((x-ones*0x20)&^x|(z-ones)&^z)&high != 0 {
+					break
 				}
-				break
+				pos += 8
 			}
-			if pos+1 < end && buf[pos] == '\r' && buf[pos+1] == '\n' {
+			for pos < len(s) && vchar[s[pos]] {
+				pos++
+			}
+			if pos+1 < len(s) && s[pos] == '\r' && s[pos+1] == '\n' {
 				valEnd := pos
-				for valEnd > valStart && (buf[valEnd-1] == ' ' || buf[valEnd-1] == '\t') {
+				for valEnd > valStart && (s[valEnd-1] == ' ' || s[valEnd-1] == '\t') {
 					valEnd--
 				}
-				val = buf[valStart:valEnd]
+				val = s[valStart:valEnd]
 				pos += 2
 			} else {
 				name = nil
@@ -237,12 +308,12 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 
 		switch len(name) {
 		case 4:
-			if foldEq(name, "host") {
+			if binary.LittleEndian.Uint32(name)|lc4 == hdrHost {
 				nHost++
 				hostVal = val
 			}
 		case 6:
-			if foldEq(name, "expect") {
+			if binary.LittleEndian.Uint32(name)|lc4 == hdrExpe && binary.LittleEndian.Uint16(name[4:])|lc2 == hdrCt {
 				// Every line counts: one server reads the first and another the last.
 				if foldEq(val, "100-continue") {
 					expect100 = true
@@ -251,7 +322,7 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 				}
 			}
 		case 10:
-			if foldEq(name, "connection") {
+			if binary.LittleEndian.Uint64(name)|lc8 == hdrConnecti && binary.LittleEndian.Uint16(name[8:])|lc2 == hdrOn {
 				for rest := val; ; {
 					var tok []byte
 					tok, rest = nextToken(rest)
@@ -266,18 +337,18 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 				}
 			}
 		case 12:
-			if foldEq(name, "content-type") {
+			if binary.LittleEndian.Uint64(name)|lc8 == hdrContent && binary.LittleEndian.Uint32(name[8:])|lc4 == hdrType {
 				if req.HasContentType {
 					return 0, errDupCT
 				}
 				req.ContentType, req.HasContentType = val, true
 			}
 		case 16:
-			if foldEq(name, "content-encoding") {
+			if binary.LittleEndian.Uint64(name)|lc8 == hdrContent && binary.LittleEndian.Uint64(name[8:])|lc8 == hdrEncoding {
 				req.ContentEncodings++
 			}
 		case 14:
-			if foldEq(name, "content-length") {
+			if binary.LittleEndian.Uint64(name)|lc8 == hdrContent && binary.LittleEndian.Uint32(name[8:])|lc4 == hdrLeng && binary.LittleEndian.Uint16(name[12:])|lc2 == hdrTh {
 				nCL++
 				if nCL > 1 {
 					return 0, errDupCL
@@ -289,7 +360,7 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 				req.ContentLength = cl
 			}
 		case 17:
-			if foldEq(name, "transfer-encoding") {
+			if binary.LittleEndian.Uint64(name)|lc8 == hdrTransfer && binary.LittleEndian.Uint64(name[8:])|lc8 == hdrDashEnco && name[16]|0x20 == 'g' {
 				teSeen = true
 				// Every list element counts, empty ones included: the only
 				// acceptable value is exactly one "chunked" (ADR 0045).
@@ -364,61 +435,54 @@ func ParseHead(buf []byte, req *Request, lim Limits) (n int, err error) {
 var connectMethod = []byte("CONNECT")
 
 // parseRequestLineFast fuses method token check, origin-form target validation + path/query split,
-// and HTTP/1.x version check into a single forward pass over buf[:end]. It returns pos == 0 to
-// fall back to readLine + parseRequestLine + parseTarget for any non-origin target or error case
-// so exact RFC 9112 error precedence is preserved.
-func parseRequestLineFast(buf []byte, end int, req *Request) (pos int, targetParsed bool, err error) {
+// and HTTP/1.x version check into a single forward pass over s. It returns pos == 0 to fall back
+// to readLine + parseRequestLine + parseTarget for any non-origin target or error case so exact
+// RFC 9112 error precedence is preserved.
+func parseRequestLineFast(s []byte, req *Request) (pos int, targetParsed bool, err error) {
 	i := 0
-	for i < end && tchar[buf[i]] {
+	for i < len(s) && tchar[s[i]] {
 		i++
 	}
-	if i == 0 || i >= end || buf[i] != ' ' {
+	if i == 0 || i >= len(s) || s[i] != ' ' {
 		return 0, false, nil
 	}
-	method := buf[:i]
+	method := s[:i]
 	if len(method) == 7 && string(method) == "CONNECT" {
 		return 0, false, nil
 	}
 	i++ // skip ' '
 	tStart := i
-	if i >= end || buf[i] != '/' {
+	if i >= len(s) || s[i] != '/' {
 		return 0, false, nil
+	}
+	for i < len(s) && targetSafe[s[i]] {
+		i++
 	}
 	qPos := -1
-	for i < end {
-		b := buf[i]
-		if b > 0x20 && b != 0x7f {
-			if b == '?' && qPos < 0 {
-				qPos = i
-			} else if b == '#' {
-				return 0, false, nil
-			}
+	if i < len(s) && s[i] == '?' {
+		qPos = i
+		i++
+		for i < len(s) && querySafe[s[i]] {
 			i++
-			continue
 		}
-		break
 	}
-	if i == tStart || i+11 > end || buf[i] != ' ' {
+	if i == tStart || i+11 > len(s) || s[i] != ' ' {
 		return 0, false, nil
 	}
-	target := buf[tStart:i]
-	v := buf[i+1 : i+11]
-	if v[0] != 'H' || v[1] != 'T' || v[2] != 'T' || v[3] != 'P' || v[4] != '/' || v[5] != '1' || v[6] != '.' || v[8] != '\r' || v[9] != '\n' {
-		return 0, false, nil
-	}
-	switch v[7] {
-	case '1':
+	switch string(s[i+1 : i+11]) {
+	case "HTTP/1.1\r\n":
 		req.Minor = 1
-	case '0':
+	case "HTTP/1.0\r\n":
 		req.Minor = 0
 	default:
 		return 0, false, nil
 	}
+	target := s[tStart:i]
 	req.Method = method
 	req.Target = target
 	if qPos >= 0 {
-		req.Path = buf[tStart:qPos]
-		req.RawQuery = buf[qPos+1 : i]
+		req.Path = s[tStart:qPos]
+		req.RawQuery = s[qPos+1 : i]
 	} else {
 		req.Path = target
 	}
@@ -563,39 +627,47 @@ func validAuthority(a []byte) bool {
 	if len(a) == 0 {
 		return false
 	}
-	for _, b := range a {
-		if !hostChar[b] {
-			return false
-		}
-	}
 	var port []byte
 	if a[0] == '[' {
 		end := bytes.IndexByte(a, ']')
 		if end < 0 {
 			return false
 		}
+		for _, b := range a[1:end] {
+			if !hostChar[b] {
+				return false
+			}
+		}
 		ip, err := netip.ParseAddr(string(a[1:end])) // no allocation: the string does not escape
 		if err != nil || !ip.Is6() {
 			return false
 		}
 		port = a[end+1:]
-	} else {
-		host := a
-		if i := bytes.IndexByte(a, ':'); i >= 0 {
-			host, port = a[:i], a[i:]
+		if len(port) == 0 {
+			return true
 		}
-		if len(host) == 0 || bytes.IndexByte(host, '[') >= 0 || bytes.IndexByte(host, ']') >= 0 {
+		if port[0] != ':' {
 			return false
 		}
-	}
-	if len(port) == 0 {
-		return true
-	}
-	if port[0] != ':' {
-		return false
+		port = port[1:]
+	} else {
+		i := 0
+		for i < len(a) && regHostChar[a[i]] {
+			i++
+		}
+		if i == 0 {
+			return false
+		}
+		if i == len(a) {
+			return true
+		}
+		if a[i] != ':' {
+			return false
+		}
+		port = a[i+1:]
 	}
 	n := 0
-	for _, c := range port[1:] {
+	for _, c := range port {
 		if !isDigit(c) {
 			return false
 		}

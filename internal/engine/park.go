@@ -67,12 +67,11 @@ const (
 	pkWoken
 )
 
-// parkState is what a connection that has parked once keeps for its next parks.
+// parkState is what a connection that has parked once keeps for its next parks. The socket's
+// RawConn lives on conn.rc so parkState stays in the 64-byte size class.
 type parkState struct {
-	c        *conn
-	rc       syscall.RawConn
-	resumeFn func()     // test-only override for c.resume; nil in production so parking allocates no closure
-	node     wheel.Node // the idle timeout of a parked HTTP connection
+	c    *conn
+	node wheel.Node // the idle timeout of a parked HTTP connection
 	pollerState
 }
 
@@ -80,7 +79,7 @@ type parkState struct {
 // nothing. The rest (a poller, a socket it can register) is found out by park itself.
 func (c *conn) parkable() bool {
 	s := c.srv
-	if s.o.NoPark || c.hasPend || c.sc != nil || c.r1 > c.r0 {
+	if s.o.NoPark || c.hasPend || c.sc != nil {
 		return false
 	}
 	if w := c.ws.Load(); w != nil && (w.msgDue != 0 || w.asm != nil) {
@@ -119,14 +118,14 @@ func (c *conn) park() bool {
 		if !ok {
 			return c.move()
 		}
-		rc := c.rc // the RawConn of a bare TCP socket, made at its first answer
-		if rc == nil {
-			var err error
-			if rc, err = sk.SyscallConn(); err != nil {
+		if c.rc == nil {
+			rc, err := sk.SyscallConn()
+			if err != nil {
 				return c.move()
 			}
+			c.rc = rc // shared with rawIO when flagRawOK is set; TLS/PROXY leave flagRawOK clear
 		}
-		ps = &parkState{c: c, rc: rc}
+		ps = &parkState{c: c}
 		ps.node.Init(c.wake)
 		ps.init()
 		c.ps = ps
@@ -164,7 +163,7 @@ func (c *conn) park() bool {
 // move hands the rest of the wait to a fresh goroutine, the path of ADR 0005 that parking
 // replaces where it can.
 func (c *conn) move() bool {
-	c.moved = true
+	c.flags |= flagMoved
 	go c.serve()
 	return true
 }
@@ -176,8 +175,8 @@ func (c *conn) wake() {
 		switch c.pk.Load() {
 		case pkParked:
 			if c.pk.CompareAndSwap(pkParked, pkOwned) {
-				if c.ps.resumeFn != nil {
-					go c.ps.resumeFn()
+				if c.srv != nil && c.srv.resumeFn != nil {
+					go c.srv.resumeFn()
 				} else {
 					go c.resume()
 				}

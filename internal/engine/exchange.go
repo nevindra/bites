@@ -112,23 +112,42 @@ func (ex *Exchange) Observe(e Ender) { ex.ender = e }
 func (ex *Exchange) begin(c *conn, headLen int) {
 	ex.c = c
 	ex.headLen = headLen
-	ex.reqID = ""
-	ex.body = nil
-	ex.c.sc.mp = nil
+	if ex.reqID != "" {
+		ex.reqID = ""
+	}
+	if ex.body != nil {
+		ex.body = nil
+	}
+	sc := c.sc
+	if sc.mp != nil {
+		sc.mp = nil
+	}
 	ex.sent100, ex.closeAfter = false, false
-	ex.ws = nil
-	ex.ender, ex.readN, ex.wrote, ex.writeFailed = nil, 0, 0, false
-	req := &ex.c.sc.req
+	if ex.ws != nil {
+		ex.ws = nil
+	}
+	if ex.ender != nil {
+		ex.ender = nil
+	}
+	ex.readN, ex.wrote, ex.writeFailed = 0, 0, false
+	req := &sc.req
 	ex.bodyState = bodyNone
 	if req.Chunked || req.ContentLength > 0 {
 		ex.bodyState = bodyUnread
 	}
-	ex.c.sc.resp.reset()
-	ex.c.sc.resp.lateName, ex.c.sc.resp.late, ex.c.sc.resp.lateSent = "", "", nil
-	ex.c.sc.resp.extraLate = ex.c.sc.resp.extraLate[:0]
-	ex.c.sc.resp.private, ex.c.sc.resp.varyCookie = false, false
-	ex.c.sc.resp.fault = ex.c.sc.resp.fault[:0]
-	ex.c.sc.resp.faultFlags = 0
+	r := &sc.resp
+	r.reset()
+	if r.lateName != "" || r.late != "" || r.lateSent != nil {
+		r.lateName, r.late, r.lateSent = "", "", nil
+	}
+	if len(r.extraLate) > 0 {
+		r.extraLate = r.extraLate[:0]
+	}
+	r.private, r.varyCookie = false, false
+	if len(r.fault) > 0 {
+		r.fault = r.fault[:0]
+	}
+	r.faultFlags = 0
 }
 
 // AddFaultHeader records a header line for the 500 the engine writes after a panic, which no
@@ -360,7 +379,7 @@ func (ex *Exchange) ReadBody(max int64, timeout time.Duration) ([]byte, error) {
 	}
 	// A body already whole in the read buffer is not waited for, so it needs no deadline: the
 	// usual small POST skips a clock read and two timer changes (docs/research/hotpath-mac at 4d6702c).
-	if req.Chunked || int64(c.r1-c.r0) < req.ContentLength {
+	if req.Chunked || int64(c.sc.r1-c.sc.r0) < req.ContentLength {
 		c.holdBody() // before the deadline: stopping a reader goroutine moves it
 		c.setReadDeadline(s.now().Add(timeout))
 	}
@@ -409,15 +428,16 @@ const firstBody = 64 << 10
 // The slab itself never grows, so the head's copies, made before ReadBody, never move (ADR 0008).
 func (ex *Exchange) readLength(n int) ([]byte, error) {
 	c := ex.c
-	have := min(c.r1-c.r0, n)
+	sc := c.sc
+	have := min(sc.r1-sc.r0, n)
 	var dst []byte
 	if slab := ex.Slab(); n <= slab.Remaining() {
 		dst = slab.Reserve(n)
 	} else {
 		dst = make([]byte, min(n, max(firstBody, have)))
 	}
-	got := copy(dst, c.sc.buf[c.r0:c.r0+have])
-	c.r0 += got
+	got := copy(dst, sc.buf[sc.r0:sc.r0+have])
+	sc.r0 += got
 	for got < n {
 		if got == len(dst) {
 			nb := make([]byte, min(n, 2*len(dst)))
@@ -460,7 +480,7 @@ func (c *conn) readAux() ([]byte, error) {
 	if m == 0 {
 		return nil, err
 	}
-	c.r0 = c.r1 // everything in buf is consumed from here on
+	sc.r0 = sc.r1 // everything in buf is consumed from here on
 	return sc.aux[:m], nil
 }
 
@@ -469,7 +489,7 @@ func (c *conn) saveChunkedTail(rest []byte, fromAux bool) {
 	if fromAux {
 		c.sc.auxRest = rest
 	} else {
-		c.r0 = c.r1 - len(rest)
+		c.sc.r0 = c.sc.r1 - len(rest)
 	}
 }
 
@@ -481,7 +501,7 @@ func (ex *Exchange) readChunked(limit int64) ([]byte, error) {
 	maxAlloc := int64(math.MaxInt) - 1
 	lim := int(min(limit, maxAlloc)) + 1
 	var body []byte
-	in := sc.buf[c.r0:c.r1]
+	in := sc.buf[sc.r0:sc.r1]
 	fromAux := false
 	for {
 		if len(in) == 0 {
@@ -673,15 +693,27 @@ type Response struct {
 }
 
 func (r *Response) reset() {
-	r.dropStream()
-	r.set, r.status, r.hdrFlags, r.head, r.body, r.ctype = false, 0, 0, r.head[:0], r.body[:0], ""
-	r.stream, r.live, r.sized, r.length = nil, false, false, 0
-	r.upgrade = nil
-	r.dropped = ""
+	if r.stream != nil {
+		r.dropStream()
+		r.stream = nil
+	}
+	r.set, r.status, r.hdrFlags, r.head, r.body = false, 0, 0, r.head[:0], r.body[:0]
+	if r.ctype != "" {
+		r.ctype = ""
+	}
+	r.live, r.sized, r.length = false, false, 0
+	if r.upgrade != nil {
+		r.upgrade = nil
+	}
+	if r.dropped != "" {
+		r.dropped = ""
+	}
 }
 
 func (r *Response) start(status int) *Response {
-	r.reset()
+	if r.set || len(r.head) != 0 || len(r.body) != 0 {
+		r.reset()
+	}
 	r.set, r.status = true, status
 	r.head = appendStatusLine(r.head, status)
 	return r

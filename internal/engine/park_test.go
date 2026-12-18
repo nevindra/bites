@@ -164,8 +164,8 @@ func TestRequestsSentAroundTheMomentConnectionsParkAreAllAnswered(t *testing.T) 
 
 func TestConcurrentWakesOfAParkedConnectionStartOneGoroutine(t *testing.T) {
 	var started atomic.Int32
-	c := &conn{}
-	c.ps = &parkState{c: c, resumeFn: func() { started.Add(1) }}
+	c := &conn{srv: &Server{resumeFn: func() { started.Add(1) }}}
+	c.ps = &parkState{c: c}
 	c.pk.Store(pkParked)
 	var wg sync.WaitGroup
 	for i := 0; i < 32; i++ {
@@ -186,8 +186,8 @@ func TestConcurrentWakesOfAParkedConnectionStartOneGoroutine(t *testing.T) {
 
 func TestAWakeWhileAConnectionRegistersLeavesItWithTheRegisteringGoroutine(t *testing.T) {
 	var started atomic.Int32
-	c := &conn{}
-	c.ps = &parkState{c: c, resumeFn: func() { started.Add(1) }}
+	c := &conn{srv: &Server{resumeFn: func() { started.Add(1) }}}
+	c.ps = &parkState{c: c}
 	c.pk.Store(pkParking)
 	c.wake()
 	c.wake()

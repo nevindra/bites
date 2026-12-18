@@ -128,23 +128,23 @@ func (c *conn) readProxy() bool {
 	sc := c.sc
 	c.setReadDeadline(s.now().Add(s.o.HeadTimeout))
 	for {
-		h, err := proxyproto.Parse(sc.buf[:c.r1])
+		h, err := proxyproto.Parse(sc.buf[:sc.r1])
 		if err == nil {
 			c.setProxied(h)
-			c.r0, c.r1 = 0, copy(sc.buf, sc.buf[h.Len:c.r1])
+			sc.r0, sc.r1 = 0, copy(sc.buf, sc.buf[h.Len:sc.r1])
 			c.setReadDeadline(time.Time{})
-			if c.r1 == 0 {
+			if sc.r1 == 0 {
 				s.putScratch(sc)
 				c.sc = nil
 			}
 			return true
 		}
-		if err != proxyproto.ErrNeedMore || c.r1 == len(sc.buf) {
+		if err != proxyproto.ErrNeedMore || sc.r1 == len(sc.buf) {
 			s.proxyFailed(c, err)
 			return false
 		}
-		m, rerr := c.nc.Read(sc.buf[c.r1:])
-		c.r1 += m
+		m, rerr := c.nc.Read(sc.buf[sc.r1:])
+		sc.r1 += m
 		if rerr != nil && m == 0 {
 			s.proxyFailed(c, rerr)
 			return false

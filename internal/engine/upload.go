@@ -192,7 +192,7 @@ func (m *Multipart) start() error {
 	c := m.c
 	s := c.srv
 	req := &c.sc.req
-	if req.Chunked || int64(c.r1-c.r0) < req.ContentLength {
+	if req.Chunked || int64(c.sc.r1-c.sc.r0) < req.ContentLength {
 		c.holdBody() // before the chunked input is taken from the buffer, and before the deadline
 	}
 	if err := m.ex.send100Continue(); err != nil {
@@ -202,7 +202,7 @@ func (m *Multipart) start() error {
 	c.setReadDeadline(m.until)
 	if req.Chunked {
 		m.src.dec.Reset(s.o.Limits.MaxHead)
-		m.src.in = c.sc.buf[c.r0:c.r1]
+		m.src.in = c.sc.buf[c.sc.r0:c.sc.r1]
 	}
 	return nil
 }
@@ -227,9 +227,9 @@ func (u *uploadSource) Fill(dst []byte) (int, error) {
 	c := m.c
 	dst = dst[:min(int64(len(dst)), u.remain)]
 	var n int
-	if c.r1 > c.r0 {
-		n = copy(dst, c.sc.buf[c.r0:c.r1])
-		c.r0 += n
+	if c.sc.r1 > c.sc.r0 {
+		n = copy(dst, c.sc.buf[c.sc.r0:c.sc.r1])
+		c.sc.r0 += n
 	} else {
 		var err error
 		n, err = c.nc.Read(dst)
