@@ -1308,3 +1308,42 @@ func TestInvalidLocatesOptBodyAndQuerySliceElementsAndRefusesOptOptBody(t *testi
 		t.Fatal("expected Opt[Opt[T]] Body to be refused")
 	}
 }
+
+type recursiveFilterNode struct {
+	Field string                `json:"field"`
+	And   []recursiveFilterNode `json:"and"`
+	Or    []recursiveFilterNode `json:"or"`
+	Not   []recursiveFilterNode `json:"not"`
+	Else  []recursiveFilterNode `json:"else"`
+}
+
+type recursiveFilterIn struct {
+	Body recursiveFilterNode
+}
+
+func (in *recursiveFilterIn) Validate() error {
+	if len(in.Body.And) > 0 && len(in.Body.And[0].Or) > 1 && in.Body.And[0].Or[1].Field == "" {
+		return bites.Invalid(&in.Body.And[0].Or[1].Field, "field is required")
+	}
+	return nil
+}
+
+func TestRecursiveValidatedInputRegistersFastAndLocatesDeepNestedFields(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/filter", echo[recursiveFilterIn])
+	})
+	body := `{"field":"root","and":[{"field":"a","and":[],"or":[{"field":"ok","and":[],"or":[],"not":[],"else":[]},{"field":"","and":[],"or":[],"not":[],"else":[]}],"not":[],"else":[]}],"or":[],"not":[],"else":[]}`
+	r := srv.Do(jsonReq("POST", "/filter", body))
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.and[0].or[1].field","message":"field is required"}]}`)
+}
+
+func BenchmarkCheckRecursiveValidatedInput(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		app := bites.New(bites.Options{})
+		app.Public().Post("/filter", echo[recursiveFilterIn])
+		if err := app.Check(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

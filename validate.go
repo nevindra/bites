@@ -267,8 +267,15 @@ type fieldSpot struct {
 	off   uintptr
 	typ   reflect.Type
 	loc   string
-	elem  []fieldSpot // a slice: the spots of one element, offsets from the element
+	elem  *spotGroup // a slice: the spots of one element, offsets from the element, locations relative to the element
 	elemT reflect.Type
+}
+
+// spotGroup holds the relative spots of a slice's element type, shared across all slices of that
+// element type so recursive structs build a finite graph in O(types) instead of O(B^depth).
+type spotGroup struct {
+	spots    []fieldSpot
+	hasSlice bool
 }
 
 // locate sets the location of each Invalid in err's tree that points into the Input. The goroutine's
@@ -281,7 +288,7 @@ func (p *inputPlan) locate(err error, before, after uintptr, in unsafe.Pointer) 
 			return
 		}
 		for _, base := range [2]uintptr{after, before} {
-			if loc, ok := findSpot(p.spots, base, e.at, e.typ, in); ok {
+			if loc, ok := findSpot(p.spots, base, e.at, e.typ, in, 0); ok {
 				e.Location = loc
 				return
 			}
@@ -297,7 +304,10 @@ func (p *inputPlan) locate(err error, before, after uintptr, in unsafe.Pointer) 
 
 // findSpot finds the spot at address at whose type is typ, base being where the spots' offsets
 // count from, and mem where the values are read now (a slice's backing array).
-func findSpot(spots []fieldSpot, base, at uintptr, typ reflect.Type, mem unsafe.Pointer) (string, bool) {
+func findSpot(spots []fieldSpot, base, at uintptr, typ reflect.Type, mem unsafe.Pointer, depth int) (string, bool) {
+	if depth > 64 {
+		return "", false
+	}
 	// A slice's elements are elsewhere in memory, below or above base, so a pointer below base is
 	// still looked for in them.
 	if at >= base {
@@ -325,8 +335,27 @@ func findSpot(spots []fieldSpot, base, at uintptr, typ reflect.Type, mem unsafe.
 		if at == elemAt && typ == s.elemT {
 			return loc, true
 		}
-		if sub, ok := findSpot(s.elem, elemAt, at, typ, unsafe.Add(h.data, idx*size)); ok {
-			return loc + sub[len(s.loc):], true
+		if s.elem != nil {
+			if sub, ok := findSpot(s.elem.spots, elemAt, at, typ, unsafe.Add(h.data, idx*size), depth+1); ok {
+				return loc + sub, true
+			}
+		}
+	}
+	for i := range spots {
+		s := &spots[i]
+		if s.elem == nil || !s.elem.hasSlice {
+			continue
+		}
+		h := (*sliceHeader)(unsafe.Add(mem, s.off))
+		size := s.elemT.Size()
+		if h.len == 0 || size == 0 {
+			continue
+		}
+		for idx := range h.len {
+			elemPtr := unsafe.Add(h.data, uintptr(idx)*size)
+			if sub, ok := findSpot(s.elem.spots, uintptr(elemPtr), at, typ, elemPtr, depth+1); ok {
+				return s.loc + "[" + strconv.Itoa(idx) + "]" + sub, true
+			}
 		}
 	}
 	return "", false
@@ -377,7 +406,7 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 		}
 		if sh, err := xmlcodec.Describe(bt, xmlcodec.Options{}); err == nil {
 			out = append(out, fieldSpot{off: b.off, typ: bt, loc: "body"})
-			out = xmlSpots(out, sh, b.off, "body")
+			out = xmlSpots(out, sh, b.off, "body", map[reflect.Type]*spotGroup{})
 		}
 	case bodyJSON:
 		t := p.inT
@@ -388,7 +417,7 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 			bt = elem
 		}
 		if bt != nil {
-			out = c.jsonSpots(out, bt, b.off, "body", 0)
+			out = c.jsonSpots(out, bt, b.off, "body", map[reflect.Type]*spotGroup{}, 0)
 		}
 	case bodyRaw:
 		bt := fieldTypeAt(p.inT, b.off)
@@ -397,10 +426,10 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 		case b.xdec != nil:
 			if sh, err := xmlcodec.Describe(bt.Field(0).Type, xmlcodec.Options{}); err == nil {
 				out = append(out, fieldSpot{off: b.off + b.valOff, typ: bt.Field(0).Type, loc: "body"})
-				out = xmlSpots(out, sh, b.off+b.valOff, "body")
+				out = xmlSpots(out, sh, b.off+b.valOff, "body", map[reflect.Type]*spotGroup{})
 			}
 		default:
-			out = c.jsonSpots(out, bt.Field(0).Type, b.off+b.valOff, "body", 0)
+			out = c.jsonSpots(out, bt.Field(0).Type, b.off+b.valOff, "body", map[reflect.Type]*spotGroup{}, 0)
 		}
 	}
 	return out
@@ -423,15 +452,16 @@ func fieldTypeAt(t reflect.Type, off uintptr) reflect.Type {
 }
 
 // jsonSpots adds the spots of a JSON value of type t at off, located as loc: the value itself, and
-// its members by their json names, the way the codec names them.
-func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc string, depth int) []fieldSpot {
+// its members by their json names, the way the codec names them. Slice element graphs are memoized
+// by element type in memo so branching recursive structs stay O(types) instead of O(B^depth).
+func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc string, memo map[reflect.Type]*spotGroup, depth int) []fieldSpot {
 	out = append(out, fieldSpot{off: off, typ: t, loc: loc})
-	if depth > 16 {
+	if depth > 64 {
 		return out
 	}
 	inner := t
 	if k, elem, vOff, _ := wire.PresenceOf(t); k != wire.None {
-		out = c.jsonSpots(out, elem, off+vOff, loc, depth+1)
+		out = c.jsonSpots(out, elem, off+vOff, loc, memo, depth+1)
 		return out
 	}
 	switch inner.Kind() {
@@ -439,16 +469,29 @@ func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc s
 		if inner == bytesType || implementsText(inner) {
 			return out
 		}
+		et := inner.Elem()
 		last := &out[len(out)-1]
-		last.elemT = inner.Elem()
-		last.elem = c.jsonSpots(nil, inner.Elem(), 0, loc, depth+1)[1:]
+		last.elemT = et
+		g := memo[et]
+		if g == nil {
+			g = &spotGroup{}
+			memo[et] = g
+			g.spots = c.jsonSpots(nil, et, 0, "", memo, depth+1)[1:]
+			for i := range g.spots {
+				if g.spots[i].elemT != nil {
+					g.hasSlice = true
+					break
+				}
+			}
+		}
+		last.elem = g
 	case reflect.Array:
 		if implementsText(inner) || reflect.PointerTo(inner).Implements(jsonUnmarshalerType) || inner.Elem().Kind() == reflect.Uint8 {
 			return out
 		}
 		elemSize := inner.Elem().Size()
 		for i := range inner.Len() {
-			out = c.jsonSpots(out, inner.Elem(), off+uintptr(i)*elemSize, loc+"["+strconv.Itoa(i)+"]", depth+1)
+			out = c.jsonSpots(out, inner.Elem(), off+uintptr(i)*elemSize, loc+"["+strconv.Itoa(i)+"]", memo, depth+1)
 		}
 	case reflect.Struct:
 		sh, err := jsoncodec.Describe(inner, jsoncodec.Options{Names: c.a.naming, Formats: c.a.formats, AllowUnknown: true}, jsoncodec.Decoding)
@@ -468,11 +511,11 @@ func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc s
 			}
 			addInlined(inner, off)
 			for _, f := range sh.Fields {
-				out = c.jsonSpots(out, f.Type, off+f.Offset, loc+"."+f.Name, depth+1)
+				out = c.jsonSpots(out, f.Type, off+f.Offset, loc+"."+f.Name, memo, depth+1)
 			}
 		case jsoncodec.KindUnion:
 			for _, f := range sh.Fields {
-				out = c.jsonSpots(out, f.Type, off+f.Offset, loc, depth+1)
+				out = c.jsonSpots(out, f.Type, off+f.Offset, loc, memo, depth+1)
 			}
 		}
 	}
@@ -481,7 +524,7 @@ func (c *compiler) jsonSpots(out []fieldSpot, t reflect.Type, off uintptr, loc s
 
 // xmlSpots adds the spots of the members of an XML struct at off, located as the XML codec locates
 // them: body.Qty, body.@id, body.Line[1].SKU (ADR 0120).
-func xmlSpots(out []fieldSpot, sh *xmlcodec.Shape, off uintptr, loc string) []fieldSpot {
+func xmlSpots(out []fieldSpot, sh *xmlcodec.Shape, off uintptr, loc string, memo map[reflect.Type]*spotGroup) []fieldSpot {
 	for _, m := range sh.Members {
 		mloc := loc + "." + m.Loc
 		if m.Text {
@@ -490,12 +533,24 @@ func xmlSpots(out []fieldSpot, sh *xmlcodec.Shape, off uintptr, loc string) []fi
 		at := off + m.Offset
 		switch {
 		case m.Group:
-			out = xmlSpots(out, m.Struct, off, mloc)
+			out = xmlSpots(out, m.Struct, off, mloc, memo)
 			continue
 		case m.List:
 			sp := fieldSpot{off: at, typ: m.Field, loc: mloc, elemT: m.Value}
 			if m.Struct != nil {
-				sp.elem = xmlSpots(nil, m.Struct, 0, mloc)
+				g := memo[m.Value]
+				if g == nil {
+					g = &spotGroup{}
+					memo[m.Value] = g
+					g.spots = xmlSpots(nil, m.Struct, 0, "", memo)
+					for i := range g.spots {
+						if g.spots[i].elemT != nil {
+							g.hasSlice = true
+							break
+						}
+					}
+				}
+				sp.elem = g
 			}
 			out = append(out, sp)
 			continue
@@ -506,7 +561,7 @@ func xmlSpots(out []fieldSpot, sh *xmlcodec.Shape, off uintptr, loc string) []fi
 			out = append(out, fieldSpot{off: at, typ: m.Value, loc: mloc})
 		}
 		if m.Struct != nil {
-			out = xmlSpots(out, m.Struct, at, mloc)
+			out = xmlSpots(out, m.Struct, at, mloc, memo)
 		}
 	}
 	return out
