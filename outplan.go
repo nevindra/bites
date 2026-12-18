@@ -4,7 +4,6 @@ import (
 	"context"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/jsoncodec"
-	"github.com/nevindra/bites/internal/wire"
 	"github.com/nevindra/bites/internal/xmlcodec"
 )
 
@@ -103,59 +101,30 @@ func (a *App) codecCachePolicy() (uint8, bool) {
 	}
 }
 
-func (a *App) typesFingerprint() string {
+func (a *App) ensureTypeKeys() {
 	if len(a.formats) == 0 && len(a.jsonSchemas) == 0 {
-		return ""
+		return
 	}
 	a.typesKeyOnce.Do(func() {
-		a.typesKeyVal = buildTypesFingerprint(a.formats, a.jsonSchemas)
+		a.formatsKeyVal = jsoncodec.FormatsFingerprint(a.formats)
+		a.schemasKeyVal = jsoncodec.SchemasFingerprint(a.jsonSchemas)
+		a.typesKeyVal = a.formatsKeyVal + "#" + a.schemasKeyVal
 	})
+}
+
+func (a *App) typesFingerprint() string {
+	a.ensureTypeKeys()
 	return a.typesKeyVal
 }
 
-func typeIdentity(t reflect.Type) string {
-	rv := reflect.ValueOf(t)
-	if rv.Kind() == reflect.Pointer {
-		return strconv.FormatUint(uint64(rv.Pointer()), 16)
-	}
-	return t.PkgPath() + "." + t.String()
+func (a *App) formatsKey() string {
+	a.ensureTypeKeys()
+	return a.formatsKeyVal
 }
 
-func buildTypesFingerprint(f wire.Formats, s wire.JSONSchemas) string {
-	var b strings.Builder
-	if len(f) > 0 {
-		type fp struct{ id, name string }
-		ps := make([]fp, 0, len(f))
-		for t, name := range f {
-			ps = append(ps, fp{typeIdentity(t), name})
-		}
-		slices.SortFunc(ps, func(x, y fp) int { return strings.Compare(x.id, y.id) })
-		for _, p := range ps {
-			b.WriteString(p.id)
-			b.WriteByte('=')
-			b.WriteString(p.name)
-			b.WriteByte(';')
-		}
-	}
-	b.WriteByte('#')
-	if len(s) > 0 {
-		type sp struct {
-			id string
-			js wire.JSONSchema
-		}
-		ps := make([]sp, 0, len(s))
-		for t, js := range s {
-			ps = append(ps, sp{typeIdentity(t), js})
-		}
-		slices.SortFunc(ps, func(x, y sp) int { return strings.Compare(x.id, y.id) })
-		for _, p := range ps {
-			b.WriteString(p.id)
-			b.WriteByte('=')
-			wire.AppendJSONSchemaKey(&b, p.js)
-			b.WriteByte(';')
-		}
-	}
-	return b.String()
+func (a *App) schemasKey() string {
+	a.ensureTypeKeys()
+	return a.schemasKeyVal
 }
 
 // compileOutput builds the plan for the Output type t.
@@ -194,9 +163,9 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 	if t.Kind() == reflect.Pointer && isStreamType(t.Elem()) {
 		return nil, refusalf("the handler returns *%s; a stream is returned by value, because its function and its writer live for one response", streamLabel(t.Elem()))
 	}
-	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, JSONSchemas: a.jsonSchemas}
+	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, FormatsKey: a.formatsKey(), JSONSchemas: a.jsonSchemas, SchemasKey: a.schemasKey()}
 	encode := func(et reflect.Type) (*jsoncodec.Encoder, error) {
-		if o := findOneOf(et, map[reflect.Type]bool{}); o != nil {
+		if o := findOneOf(et); o != nil {
 			return nil, refusalf("the output type %s holds a %s; a OneOf is the handler's whole return type, not a value written as JSON", typeLabel(et), oneOfName(o))
 		}
 		e, err := jsoncodec.CompileEncoder(et, opts)

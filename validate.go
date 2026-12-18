@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"sync"
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/engine"
@@ -580,17 +581,36 @@ func trimRecv(mt reflect.Type) string {
 	return reflect.FuncOf(in, out, mt.IsVariadic()).String()
 }
 
+var cleanNestedValidate sync.Map // reflect.Type -> struct{}
+
 // nestedValidate returns the Go path of the first type below t that has a Validate method, and
 // that type, or "" when none does. Only the Input's Validate runs, so one on a type nested in a
 // Body or a Form would be skipped in silence (design review 2026-12-06 item 18). A type that
 // decodes itself is not looked into: it reads its own value, Validate included if it wants.
-func nestedValidate(t reflect.Type, path string, seen map[reflect.Type]bool) (string, reflect.Type) {
+func nestedValidate(t reflect.Type, path string) (string, reflect.Type) {
+	if _, ok := cleanNestedValidate.Load(t); ok {
+		return "", nil
+	}
+	seen := map[reflect.Type]bool{}
+	if p, vt := nestedValidateWalk(t, path, seen); vt != nil {
+		return p, vt
+	}
+	for u := range seen {
+		cleanNestedValidate.Store(u, struct{}{})
+	}
+	return "", nil
+}
+
+func nestedValidateWalk(t reflect.Type, path string, seen map[reflect.Type]bool) (string, reflect.Type) {
 	if seen[t] {
+		return "", nil
+	}
+	if _, ok := cleanNestedValidate.Load(t); ok {
 		return "", nil
 	}
 	seen[t] = true
 	if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
-		return nestedValidate(elem, path, seen)
+		return nestedValidateWalk(elem, path, seen)
 	}
 	if t.Kind() != reflect.Pointer && hasValidate(t) {
 		return path, t
@@ -600,18 +620,18 @@ func nestedValidate(t reflect.Type, path string, seen map[reflect.Type]bool) (st
 	}
 	switch t.Kind() {
 	case reflect.Pointer:
-		return nestedValidate(t.Elem(), path, seen)
+		return nestedValidateWalk(t.Elem(), path, seen)
 	case reflect.Slice, reflect.Array:
-		return nestedValidate(t.Elem(), path+"[]", seen)
+		return nestedValidateWalk(t.Elem(), path+"[]", seen)
 	case reflect.Map:
-		return nestedValidate(t.Elem(), path+"[key]", seen)
+		return nestedValidateWalk(t.Elem(), path+"[key]", seen)
 	case reflect.Struct:
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
 			if !f.IsExported() && !f.Anonymous {
 				continue
 			}
-			if p, vt := nestedValidate(f.Type, path+"."+f.Name, seen); vt != nil {
+			if p, vt := nestedValidateWalk(f.Type, path+"."+f.Name, seen); vt != nil {
 				return p, vt
 			}
 		}

@@ -973,10 +973,10 @@ func (a *App) compileSocket(p *wsPlan, t reflect.Type) error {
 	if t.PkgPath() == ownPkg && t.Kind() == reflect.Struct {
 		return refusalf("the handler's Socket sends %s, one of the framework's response types; a WebSocket message is a plain value, written as JSON (or []byte, written as a binary frame), and has no status or headers", typeLabel(t))
 	}
-	if o := findOneOf(t, map[reflect.Type]bool{}); o != nil {
+	if o := findOneOf(t); o != nil {
 		return refusalf("the handler's Socket sends %s, which holds a %s; a OneOf is a handler's return type, not a WebSocket message", typeLabel(t), oneOfName(o))
 	}
-	e, err := jsoncodec.CompileEncoder(t, jsoncodec.Options{Names: a.naming, Formats: a.formats, JSONSchemas: a.jsonSchemas})
+	e, err := jsoncodec.CompileEncoder(t, jsoncodec.Options{Names: a.naming, Formats: a.formats, FormatsKey: a.formatsKey(), JSONSchemas: a.jsonSchemas, SchemasKey: a.schemasKey()})
 	if err != nil {
 		return refusalf("the Socket's message type cannot be written as JSON: %v", err)
 	}
@@ -987,14 +987,14 @@ func (a *App) compileSocket(p *wsPlan, t reflect.Type) error {
 // compileMessage reads the Inbox's message type: a struct, slice, map or array read as JSON,
 // []byte, which takes text and binary frames, or Raw[T] (ADR 0036).
 func (a *App) compileMessage(p *wsPlan, t reflect.Type, unknown bool) error {
-	if o := findOneOf(t, map[reflect.Type]bool{}); o != nil {
+	if o := findOneOf(t); o != nil {
 		return refusalf("the Inbox's message type holds a %s; a OneOf is a handler's return type, not a WebSocket message", oneOfName(o))
 	}
 	if isOwn(t, "Raw[") && hasValidate(t.Field(0).Type) || hasValidate(t) {
 		// Only an Input's Validate runs (ADR 0021): one on a message would be skipped in silence.
 		return refusalf("the Inbox's message type %s has a Validate method, which is not run on a message: state a rule of one field in its validate or pattern tag (a message that breaks one is malformed, 1007), and check across fields in OnMessage, returning &bites.CloseError{Status: bites.CloseInvalidData, Reason: \"...\"} to close the socket or sending an answer to keep it", typeLabel(t))
 	}
-	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, JSONSchemas: a.jsonSchemas, AllowUnknown: unknown, MaxDepth: a.limits.MaxDepth}
+	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, FormatsKey: a.formatsKey(), JSONSchemas: a.jsonSchemas, SchemasKey: a.schemasKey(), AllowUnknown: unknown, MaxDepth: a.limits.MaxDepth}
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
 		d, err := jsoncodec.CompileDecoder(dt, opts)
 		if err != nil {
@@ -1013,7 +1013,7 @@ func (a *App) compileMessage(p *wsPlan, t reflect.Type, unknown bool) error {
 		}
 		p.msgKind, p.dec, p.valOff, p.rawOff = bodyRaw, d, t.Field(0).Offset, t.Field(1).Offset
 		return nil
-	case t == uploadType || t == bodyReaderType || containsUpload(t, map[reflect.Type]bool{}):
+	case t == uploadType || t == bodyReaderType || containsUpload(t):
 		return refusalf("the Inbox's message type holds %s, which is a kind of request body; a message is JSON, []byte or Raw[T]", typeLabel(t))
 	}
 	switch t.Kind() {

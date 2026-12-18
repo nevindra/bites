@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/engine"
@@ -207,24 +208,43 @@ func formHoldsFile(t reflect.Type) bool {
 	return false
 }
 
+var cleanFirstFile sync.Map // reflect.Type -> struct{}
+
 // firstFile returns the Go path of the first file field inside t, or "".
-func firstFile(path string, t reflect.Type, seen map[reflect.Type]bool) string {
+func firstFile(path string, t reflect.Type) string {
+	if _, ok := cleanFirstFile.Load(t); ok {
+		return ""
+	}
+	seen := map[reflect.Type]bool{}
+	if p := firstFileWalk(path, t, seen); p != "" {
+		return p
+	}
+	for u := range seen {
+		cleanFirstFile.Store(u, struct{}{})
+	}
+	return ""
+}
+
+func firstFileWalk(path string, t reflect.Type, seen map[reflect.Type]bool) string {
 	if isFormFileType(t) {
 		return path
 	}
 	if seen[t] {
 		return ""
 	}
+	if _, ok := cleanFirstFile.Load(t); ok {
+		return ""
+	}
 	seen[t] = true
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return firstFile(path, t.Elem(), seen)
+		return firstFileWalk(path, t.Elem(), seen)
 	case reflect.Map:
-		return firstFile(path, t.Elem(), seen)
+		return firstFileWalk(path, t.Elem(), seen)
 	case reflect.Struct:
 		for i := range t.NumField() {
 			f := t.Field(i)
-			if p := firstFile(path+"."+f.Name, f.Type, seen); p != "" {
+			if p := firstFileWalk(path+"."+f.Name, f.Type, seen); p != "" {
 				return p
 			}
 		}

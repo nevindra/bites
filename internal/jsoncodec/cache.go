@@ -37,6 +37,7 @@ type encKey struct {
 	undescribed    bool
 	serverVariants bool
 	form           bool
+	binaryKey      string
 	schemasKey     string
 }
 
@@ -46,6 +47,7 @@ type decKey struct {
 	undescribed    bool
 	serverVariants bool
 	form           bool
+	binaryKey      string
 	formatsKey     string
 	schemasKey     string
 }
@@ -56,6 +58,7 @@ type descKey struct {
 	policy      uint8
 	undescribed bool
 	form        bool
+	binaryKey   string
 	formatsKey  string
 	schemasKey  string
 }
@@ -74,8 +77,28 @@ func policyID(p wire.Policy) (uint8, bool) {
 	}
 }
 
+func (o Options) formatsKey() string {
+	if len(o.Formats) == 0 {
+		return ""
+	}
+	if o.FormatsKey != "" {
+		return o.FormatsKey
+	}
+	return FormatsFingerprint(o.Formats)
+}
+
+func (o Options) schemasKey() string {
+	if len(o.JSONSchemas) == 0 {
+		return ""
+	}
+	if o.SchemasKey != "" {
+		return o.SchemasKey
+	}
+	return SchemasFingerprint(o.JSONSchemas)
+}
+
 func encBaseKey(o Options) (encKey, bool) {
-	if o.Binary != nil {
+	if o.Binary != nil && o.BinaryKey == "" {
 		return encKey{}, false
 	}
 	pid, ok := policyID(o.Names)
@@ -87,12 +110,13 @@ func encBaseKey(o Options) (encKey, bool) {
 		undescribed:    o.Undescribed,
 		serverVariants: o.ServerVariants,
 		form:           o.Form,
-		schemasKey:     schemasFingerprint(o.JSONSchemas),
+		binaryKey:      o.BinaryKey,
+		schemasKey:     o.schemasKey(),
 	}, true
 }
 
 func decBaseKey(o Options) (decKey, bool) {
-	if o.Binary != nil {
+	if o.Binary != nil && o.BinaryKey == "" {
 		return decKey{}, false
 	}
 	pid, ok := policyID(o.Names)
@@ -104,13 +128,14 @@ func decBaseKey(o Options) (decKey, bool) {
 		undescribed:    o.Undescribed,
 		serverVariants: o.ServerVariants,
 		form:           o.Form,
-		formatsKey:     formatsFingerprint(o.Formats),
-		schemasKey:     schemasFingerprint(o.JSONSchemas),
+		binaryKey:      o.BinaryKey,
+		formatsKey:     o.formatsKey(),
+		schemasKey:     o.schemasKey(),
 	}, true
 }
 
 func descKeyOf(t reflect.Type, o Options, dir Direction) (descKey, bool) {
-	if o.Binary != nil {
+	if o.Binary != nil && o.BinaryKey == "" {
 		return descKey{}, false
 	}
 	pid, ok := policyID(o.Names)
@@ -123,8 +148,9 @@ func descKeyOf(t reflect.Type, o Options, dir Direction) (descKey, bool) {
 		policy:      pid,
 		undescribed: o.Undescribed,
 		form:        o.Form,
-		formatsKey:  formatsFingerprint(o.Formats),
-		schemasKey:  schemasFingerprint(o.JSONSchemas),
+		binaryKey:   o.BinaryKey,
+		formatsKey:  o.formatsKey(),
+		schemasKey:  o.schemasKey(),
 	}, true
 }
 
@@ -136,7 +162,8 @@ func typeIdentity(t reflect.Type) string {
 	return t.PkgPath() + "." + t.String()
 }
 
-func formatsFingerprint(f wire.Formats) string {
+// FormatsFingerprint returns a stable cache key for f.
+func FormatsFingerprint(f wire.Formats) string {
 	if len(f) == 0 {
 		return ""
 	}
@@ -159,7 +186,8 @@ func formatsFingerprint(f wire.Formats) string {
 	return b.String()
 }
 
-func schemasFingerprint(s wire.JSONSchemas) string {
+// SchemasFingerprint returns a stable cache key for s.
+func SchemasFingerprint(s wire.JSONSchemas) string {
 	if len(s) == 0 {
 		return ""
 	}

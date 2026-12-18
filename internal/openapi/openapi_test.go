@@ -804,3 +804,41 @@ func TestAUnionTagOfPunctuationHasNoTrailingDot(t *testing.T) {
 		t.Fatalf("pascal(_) = %q", got)
 	}
 }
+
+func TestATransitiveModeSplitPropagatesAcrossThreeHops(t *testing.T) {
+	type hopLeaf struct {
+		X int `json:"x,omitempty"`
+	}
+	type hopMid struct {
+		Leaf hopLeaf
+	}
+	type hopOuter struct {
+		Mid hopMid
+	}
+	r := New(Options{})
+	if _, err := r.Schema(reflect.TypeFor[hopOuter](), RequestOpen); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Schema(reflect.TypeFor[hopOuter](), Response); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if r.final == nil || r.final.comps != nil {
+		t.Fatalf("Check materialized comps eagerly: %v", r.final)
+	}
+	comps, err := r.Components()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"hopLeaf.RequestOpen", "hopLeaf.Response",
+		"hopMid.RequestOpen", "hopMid.Response",
+		"hopOuter.RequestOpen", "hopOuter.Response",
+	} {
+		if comps[want] == nil {
+			t.Errorf("missing expected split component %q (have: %v)", want, keysOf(comps))
+		}
+	}
+}

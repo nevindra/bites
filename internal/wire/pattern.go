@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // PatternMessage is the sentence of a value that does not match its type's Pattern. It names
@@ -21,12 +22,17 @@ type Pattern struct {
 	Re  *regexp.Regexp
 }
 
+var patternCache sync.Map // string -> *Pattern
+
 // CompilePattern compiles src, the text of a pattern tag. An empty pattern, one that does not
 // compile, and one that uses a construct outside the common subset are errors that name the
 // construct (docs/research/pattern-dialect at 4d6702c); the caller prefixes the tag.
 func CompilePattern(src string) (*Pattern, error) {
 	if src == "" {
 		return nil, fmt.Errorf("an empty pattern matches every value: remove the tag or write a pattern")
+	}
+	if v, ok := patternCache.Load(src); ok {
+		return v.(*Pattern), nil
 	}
 	if why := dialectRefusal(src); why != "" {
 		return nil, fmt.Errorf("%s", why)
@@ -35,7 +41,9 @@ func CompilePattern(src string) (*Pattern, error) {
 	if err != nil {
 		return nil, fmt.Errorf("does not compile: %v", err)
 	}
-	return &Pattern{Src: src, Re: re}, nil
+	p := &Pattern{Src: src, Re: re}
+	actual, _ := patternCache.LoadOrStore(src, p)
+	return actual.(*Pattern), nil
 }
 
 // dialectRefusal returns why src is outside the subset of RE2 syntax that ECMA-262 (compiled

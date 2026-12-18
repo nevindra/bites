@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -570,29 +571,48 @@ func (p *outPlan) writeOneOf(a *App, ex *engine.Exchange, src unsafe.Pointer, ct
 	al.plan.write(a, ex, unsafe.Add(src, al.off), ctx)
 }
 
+var cleanFindOneOf sync.Map // reflect.Type -> struct{}
+
 // findOneOf returns the first OneOf t holds where JSON would read or write it (t itself, an
 // element, an exported field), or nil. A OneOf's fields are unexported, so the codec would write
 // it as {} and read any object into a zero one: it is only ever a handler's whole return type.
-func findOneOf(t reflect.Type, seen map[reflect.Type]bool) reflect.Type {
+func findOneOf(t reflect.Type) reflect.Type {
+	if _, ok := cleanFindOneOf.Load(t); ok {
+		return nil
+	}
+	seen := map[reflect.Type]bool{}
+	if o := findOneOfWalk(t, seen); o != nil {
+		return o
+	}
+	for u := range seen {
+		cleanFindOneOf.Store(u, struct{}{})
+	}
+	return nil
+}
+
+func findOneOfWalk(t reflect.Type, seen map[reflect.Type]bool) reflect.Type {
 	if isOneOf(t) {
 		return t
 	}
 	if seen[t] {
 		return nil
 	}
+	if _, ok := cleanFindOneOf.Load(t); ok {
+		return nil
+	}
 	seen[t] = true
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return findOneOf(t.Elem(), seen)
+		return findOneOfWalk(t.Elem(), seen)
 	case reflect.Map:
-		if o := findOneOf(t.Key(), seen); o != nil {
+		if o := findOneOfWalk(t.Key(), seen); o != nil {
 			return o
 		}
-		return findOneOf(t.Elem(), seen)
+		return findOneOfWalk(t.Elem(), seen)
 	case reflect.Struct:
 		for i := range t.NumField() {
 			if f := t.Field(i); f.IsExported() || f.Anonymous {
-				if o := findOneOf(f.Type, seen); o != nil {
+				if o := findOneOfWalk(f.Type, seen); o != nil {
 					return o
 				}
 			}

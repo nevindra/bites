@@ -514,6 +514,8 @@ type App struct {
 	custom             map[string]bool
 	typesKeyOnce       sync.Once
 	typesKeyVal        string // cached canonical fingerprint of formats + jsonSchemas for plan caches
+	formatsKeyVal      string // cached canonical fingerprint of formats for jsoncodec caches
+	schemasKeyVal      string // cached canonical fingerprint of jsonSchemas for jsoncodec caches
 
 	mu      sync.Mutex
 	router  *router.Router[*route]

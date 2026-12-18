@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -140,8 +141,8 @@ func uploadError(err error) error {
 var uploadType = reflect.TypeFor[Upload]()
 
 // containsUpload reports whether t is, or holds at any depth, an Upload.
-func containsUpload(t reflect.Type, seen map[reflect.Type]bool) bool {
-	return containsType(t, uploadType, seen)
+func containsUpload(t reflect.Type) bool {
+	return containsType(t, uploadType)
 }
 
 // readUpload opens the request body as an upload. It reads none of it: the handler does. It
@@ -308,23 +309,44 @@ func (r BodyReader) Read(b []byte) (int, error) {
 
 var bodyReaderType = reflect.TypeFor[BodyReader]()
 
+type typePair struct{ t, target reflect.Type }
+
+var cleanContainsType sync.Map // typePair -> struct{}
+
 // containsType reports whether t is target, or holds it at any depth.
-func containsType(t, target reflect.Type, seen map[reflect.Type]bool) bool {
+func containsType(t, target reflect.Type) bool {
+	if _, ok := cleanContainsType.Load(typePair{t, target}); ok {
+		return false
+	}
+	seen := map[reflect.Type]bool{}
+	if containsTypeWalk(t, target, seen) {
+		return true
+	}
+	for u := range seen {
+		cleanContainsType.Store(typePair{u, target}, struct{}{})
+	}
+	return false
+}
+
+func containsTypeWalk(t, target reflect.Type, seen map[reflect.Type]bool) bool {
 	if t == target {
 		return true
 	}
 	if seen[t] {
 		return false
 	}
+	if _, ok := cleanContainsType.Load(typePair{t, target}); ok {
+		return false
+	}
 	seen[t] = true
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return containsType(t.Elem(), target, seen)
+		return containsTypeWalk(t.Elem(), target, seen)
 	case reflect.Map:
-		return containsType(t.Key(), target, seen) || containsType(t.Elem(), target, seen)
+		return containsTypeWalk(t.Key(), target, seen) || containsTypeWalk(t.Elem(), target, seen)
 	case reflect.Struct:
 		for i := range t.NumField() {
-			if containsType(t.Field(i).Type, target, seen) {
+			if containsTypeWalk(t.Field(i).Type, target, seen) {
 				return true
 			}
 		}

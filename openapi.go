@@ -831,6 +831,7 @@ func (a *App) registry() *openapi.Registry {
 			Formats:     a.formats,
 			JSONSchemas: a.jsonSchemas,
 			Files:       isFormFileType,
+			FilesKey:    "bites.FormFile",
 			Body: func(t reflect.Type) (reflect.Type, bool) {
 				if isOwn(t, "Raw[") {
 					return t.Field(0).Type, true
@@ -853,16 +854,23 @@ func (a *App) registry() *openapi.Registry {
 	return a.api
 }
 
+type (
+	describerTypeIface  interface{ Descriptions() map[string]string }
+	deprecatorTypeIface interface{ DeprecatedFields() []string }
+)
+
+var (
+	describerType  = reflect.TypeFor[describerTypeIface]()
+	deprecatorType = reflect.TypeFor[deprecatorTypeIface]()
+)
+
 // fieldDescriptions is the Descriptions method of a struct type, if it has one (ADR 0020): the
 // descriptions of its fields by Go field name.
 func fieldDescriptions(t reflect.Type) map[string]string {
-	if t.Kind() != reflect.Struct {
+	if t.Kind() != reflect.Struct || !reflect.PointerTo(t).Implements(describerType) {
 		return nil
 	}
-	if d, ok := reflect.New(t).Interface().(interface{ Descriptions() map[string]string }); ok {
-		return d.Descriptions()
-	}
-	return nil
+	return reflect.New(t).Interface().(describerTypeIface).Descriptions()
 }
 
 // structDescriptions is the field descriptions of a struct the API document describes as an object:
@@ -877,13 +885,10 @@ func structDescriptions(t reflect.Type) map[string]string {
 // fieldDeprecated is the DeprecatedFields method of a struct type, if it has one (ADR 0020): the
 // Go names of its deprecated fields, as a map so it is found through embedding as Descriptions is.
 func fieldDeprecated(t reflect.Type) map[string]string {
-	if t.Kind() != reflect.Struct {
+	if t.Kind() != reflect.Struct || !reflect.PointerTo(t).Implements(deprecatorType) {
 		return nil
 	}
-	d, ok := reflect.New(t).Interface().(interface{ DeprecatedFields() []string })
-	if !ok {
-		return nil
-	}
+	d := reflect.New(t).Interface().(deprecatorTypeIface)
 	out := map[string]string{}
 	for _, n := range d.DeprecatedFields() {
 		out[n] = ""
@@ -1628,27 +1633,34 @@ func inputSectionDocs(inT reflect.Type) (body, form *openapi.SectionDocs, err er
 	if inT.Kind() != reflect.Struct {
 		return nil, nil, nil
 	}
+	descs := declaredMap(inT, fieldDescriptions)
+	deps := declaredMap(inT, fieldDeprecated)
+	if len(descs) == 0 && len(deps) == 0 {
+		return nil, nil, nil
+	}
 	docs := map[string]*openapi.SectionDocs{}
 	for _, m := range []struct {
 		name string
-		keys []string
+		vals map[string]string
 		add  func(d *openapi.SectionDocs, k, v string)
-		val  func(k string) string
 	}{
-		{"Descriptions", keysOf(declaredMap(inT, fieldDescriptions)), func(d *openapi.SectionDocs, k, v string) {
+		{"Descriptions", descs, func(d *openapi.SectionDocs, k, v string) {
 			if d.Descriptions == nil {
 				d.Descriptions = map[string]string{}
 			}
 			d.Descriptions[k] = v
-		}, func(k string) string { return declaredMap(inT, fieldDescriptions)[k] }},
-		{"DeprecatedFields", keysOf(declaredMap(inT, fieldDeprecated)), func(d *openapi.SectionDocs, k, v string) {
+		}},
+		{"DeprecatedFields", deps, func(d *openapi.SectionDocs, k, v string) {
 			if d.Deprecated == nil {
 				d.Deprecated = map[string]bool{}
 			}
 			d.Deprecated[k] = true
-		}, func(string) string { return "" }},
+		}},
 	} {
-		for _, k := range m.keys {
+		if len(m.vals) == 0 {
+			continue
+		}
+		for _, k := range keysOf(m.vals) {
 			head, rest, dotted := strings.Cut(k, ".")
 			if !dotted {
 				if _, ok := inT.FieldByName(k); !ok {
@@ -1668,7 +1680,7 @@ func inputSectionDocs(inT reflect.Type) (body, form *openapi.SectionDocs, err er
 				d = &openapi.SectionDocs{}
 				docs[head] = d
 			}
-			m.add(d, rest, m.val(k))
+			m.add(d, rest, m.vals[k])
 		}
 	}
 	return docs["Body"], docs["Form"], nil
@@ -2163,7 +2175,7 @@ func (a *App) marshalDocument() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	schemas, err := reg.Components()
+	schemas, err := reg.SharedComponents()
 	if err != nil {
 		return nil, err
 	}

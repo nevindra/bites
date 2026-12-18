@@ -2,9 +2,6 @@ package openapi
 
 import (
 	"reflect"
-	"slices"
-	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/nevindra/bites/internal/wire"
@@ -21,6 +18,7 @@ type compBaseKey struct {
 	policy     uint8
 	hasDescs   bool
 	hasDeprec  bool
+	filesKey   string
 	formatsKey string
 	schemasKey string
 }
@@ -36,7 +34,7 @@ type cachedComp struct {
 	deps     []key
 }
 
-func makeCompBaseKey(o Options) (compBaseKey, bool) {
+func makeCompBaseKey(o Options, formatsKey, schemasKey string) (compBaseKey, bool) {
 	if (o.Descriptions != nil || o.DeprecatedFields != nil) && !o.CacheDescriptions {
 		return compBaseKey{}, false
 	}
@@ -53,60 +51,10 @@ func makeCompBaseKey(o Options) (compBaseKey, bool) {
 		policy:     pid,
 		hasDescs:   o.Descriptions != nil,
 		hasDeprec:  o.DeprecatedFields != nil,
-		formatsKey: formatsKey(o.Formats),
-		schemasKey: schemasKey(o.JSONSchemas),
+		filesKey:   o.FilesKey,
+		formatsKey: formatsKey,
+		schemasKey: schemasKey,
 	}, true
-}
-
-func cacheTypeID(t reflect.Type) string {
-	rv := reflect.ValueOf(t)
-	if rv.Kind() == reflect.Pointer {
-		return strconv.FormatUint(uint64(rv.Pointer()), 16)
-	}
-	return t.PkgPath() + "." + t.String()
-}
-
-func formatsKey(f wire.Formats) string {
-	if len(f) == 0 {
-		return ""
-	}
-	type pair struct{ id, fmt string }
-	ps := make([]pair, 0, len(f))
-	for t, name := range f {
-		ps = append(ps, pair{cacheTypeID(t), name})
-	}
-	slices.SortFunc(ps, func(a, b pair) int { return strings.Compare(a.id, b.id) })
-	var b strings.Builder
-	for _, p := range ps {
-		b.WriteString(p.id)
-		b.WriteByte('=')
-		b.WriteString(p.fmt)
-		b.WriteByte(';')
-	}
-	return b.String()
-}
-
-func schemasKey(s wire.JSONSchemas) string {
-	if len(s) == 0 {
-		return ""
-	}
-	type pair struct {
-		id string
-		js wire.JSONSchema
-	}
-	ps := make([]pair, 0, len(s))
-	for t, js := range s {
-		ps = append(ps, pair{cacheTypeID(t), js})
-	}
-	slices.SortFunc(ps, func(a, b pair) int { return strings.Compare(a.id, b.id) })
-	var b strings.Builder
-	for _, p := range ps {
-		b.WriteString(p.id)
-		b.WriteByte('=')
-		wire.AppendJSONSchemaKey(&b, p.js)
-		b.WriteByte(';')
-	}
-	return b.String()
 }
 
 // collectDirectRefs appends every component key referenced inside v (excluding self).

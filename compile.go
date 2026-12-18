@@ -319,14 +319,14 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 				if hasValidate(f.Type) {
 					return refusalf("%s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", where, c.inName)
 				}
-				if at, vt := nestedValidate(f.Type, where, map[reflect.Type]bool{}); vt != nil {
+				if at, vt := nestedValidate(f.Type, where); vt != nil {
 					return refusalf("%s: %s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", at, typeLabel(vt), c.inName)
 				}
 				if pi.bodyAt != "" {
 					return refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, pi.bodyAt, where)
 				}
 				pi.bodyAt = where
-				if holdsRequest(f.Type, map[reflect.Type]bool{}) {
+				if holdsRequest(f.Type) {
 					return refusalf("%s holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside %s", where, f.Name)
 				}
 				if bodyless[c.method] {
@@ -464,7 +464,7 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	}
 	if p.body != nil && (p.body.kind == bodyMultipart || p.body.kind == bodyForm) {
 		for _, f := range pi.untagged {
-			if containsUpload(f.t, map[reflect.Type]bool{}) {
+			if containsUpload(f.t) {
 				return nil, refusalf("%s holds a Form and an Upload; a request body is read one way", typeLabel(t))
 			}
 		}
@@ -509,27 +509,46 @@ func isRequestField(t reflect.Type) bool {
 	return t == requestType
 }
 
+var cleanHoldsRequest sync.Map // reflect.Type -> struct{}: types proven not to hold Request
+
 // holdsRequest reports whether a value of t read from a body could hold a Request: t is one, or
 // an exported or embedded part of it is.
-func holdsRequest(t reflect.Type, seen map[reflect.Type]bool) bool {
+func holdsRequest(t reflect.Type) bool {
+	if _, ok := cleanHoldsRequest.Load(t); ok {
+		return false
+	}
+	seen := map[reflect.Type]bool{}
+	if holdsRequestWalk(t, seen) {
+		return true
+	}
+	for u := range seen {
+		cleanHoldsRequest.Store(u, struct{}{})
+	}
+	return false
+}
+
+func holdsRequestWalk(t reflect.Type, seen map[reflect.Type]bool) bool {
 	if t == requestType {
 		return true
+	}
+	if _, ok := cleanHoldsRequest.Load(t); ok {
+		return false
 	}
 	if seen[t] {
 		return false
 	}
 	seen[t] = true
 	if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
-		return holdsRequest(elem, seen)
+		return holdsRequestWalk(elem, seen)
 	}
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return holdsRequest(t.Elem(), seen)
+		return holdsRequestWalk(t.Elem(), seen)
 	case reflect.Map:
-		return holdsRequest(t.Key(), seen) || holdsRequest(t.Elem(), seen)
+		return holdsRequestWalk(t.Key(), seen) || holdsRequestWalk(t.Elem(), seen)
 	case reflect.Struct:
 		for i := range t.NumField() {
-			if f := t.Field(i); (f.IsExported() || f.Anonymous) && holdsRequest(f.Type, seen) {
+			if f := t.Field(i); (f.IsExported() || f.Anonymous) && holdsRequestWalk(f.Type, seen) {
 				return true
 			}
 		}
@@ -729,15 +748,14 @@ func exportedName(wireName string) string {
 
 type wireNamer interface{ WireNames() map[string]string }
 
+var wireNamerType = reflect.TypeFor[wireNamer]()
+
 // wireNamesOf is the WireNames method of a struct type, if its method set has one, promoted or not.
 func wireNamesOf(t reflect.Type) map[string]string {
-	if t.Kind() != reflect.Struct {
+	if t.Kind() != reflect.Struct || !reflect.PointerTo(t).Implements(wireNamerType) {
 		return nil
 	}
-	if wn, ok := reflect.New(t).Interface().(wireNamer); ok {
-		return wn.WireNames()
-	}
-	return nil
+	return reflect.New(t).Interface().(wireNamer).WireNames()
 }
 
 // declaredMap is what a map-returning method of t (WireNames, Descriptions) says about t itself:
@@ -907,13 +925,10 @@ var defaulterType = reflect.TypeFor[defaulter]()
 
 // fieldDefaults is the Defaults method of a struct type, if its method set has one.
 func fieldDefaults(t reflect.Type) map[string]string {
-	if t.Kind() != reflect.Struct {
+	if t.Kind() != reflect.Struct || !reflect.PointerTo(t).Implements(defaulterType) {
 		return nil
 	}
-	if d, ok := reflect.New(t).Interface().(defaulter); ok {
-		return d.Defaults()
-	}
-	return nil
+	return reflect.New(t).Interface().(defaulter).Defaults()
 }
 
 // sectionDefaults reads the Defaults methods of a text section's struct and of every struct it
@@ -1338,15 +1353,23 @@ func replacePath(msg, old, new string) string {
 
 // body compiles the Body section; its type decides how the request body is read (ADR 0044).
 func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.FieldRules) (*bodyPlan, error) {
-	if o := findOneOf(t, map[reflect.Type]bool{}); o != nil {
+	if o := findOneOf(t); o != nil {
 		return nil, refusalf("%s holds a %s; a OneOf is a handler's return type, not a request body", goPath, oneOfName(o))
 	}
-	opts := jsoncodec.Options{Formats: c.a.formats, JSONSchemas: c.a.jsonSchemas, Names: c.a.naming, AllowUnknown: c.cfg.unknown, MaxDepth: c.a.limits.MaxDepth}
+	opts := jsoncodec.Options{
+		Formats:      c.a.formats,
+		FormatsKey:   c.a.formatsKey(),
+		JSONSchemas:  c.a.jsonSchemas,
+		SchemasKey:   c.a.schemasKey(),
+		Names:        c.a.naming,
+		AllowUnknown: c.cfg.unknown,
+		MaxDepth:     c.a.limits.MaxDepth,
+	}
 	if rules.Checks() {
 		opts.Rules = rules
 	}
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
-		if err := c.refuseForeignTagsIn(goPath, dt, map[reflect.Type]bool{}, false); err != nil {
+		if err := c.refuseForeignTagsIn(goPath, dt, false); err != nil {
 			return nil, err
 		}
 		d, err := jsoncodec.CompileDecoder(dt, opts)
@@ -1363,7 +1386,7 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		if rules.Checks() {
 			return nil, refusalf("%s is an XML struct, whose Body field takes no rule of its own: put the rules on its members", goPath)
 		}
-		if err := c.refuseForeignTagsIn(goPath, dt, map[reflect.Type]bool{}, true); err != nil {
+		if err := c.refuseForeignTagsIn(goPath, dt, true); err != nil {
 			return nil, err
 		}
 		d, err := xmlcodec.CompileDecoder(dt, xmlcodec.Options{Formats: c.a.formats, AllowUnknown: c.cfg.unknown, MaxDepth: c.a.limits.MaxDepth, MaxErrors: maxErrors})
@@ -1404,9 +1427,9 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		return &bodyPlan{kind: bodyUpload, off: off}, nil
 	case t == bodyReaderType:
 		return &bodyPlan{kind: bodyReader, off: off}, nil
-	case containsType(t, bodyReaderType, map[reflect.Type]bool{}):
+	case containsType(t, bodyReaderType):
 		return nil, refusalf("%s holds a BodyReader; a BodyReader is the whole Body, read as it arrives, not a field of a JSON body", goPath)
-	case containsUpload(t, map[reflect.Type]bool{}):
+	case containsUpload(t):
 		return nil, refusalf("%s holds an Upload; an Upload is the whole Body, read part by part, not a field of a JSON body", goPath)
 	case isOwn(t, "Raw[") && xmlcodec.IsXML(t.Field(0).Type):
 		d, err := compileXML(t.Field(0).Type)
@@ -1427,7 +1450,7 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		}
 		return &bodyPlan{kind: bodyRaw, off: off, dec: d, valOff: t.Field(0).Offset, rawOff: t.Field(1).Offset}, nil
 	}
-	if p := firstFile(goPath, t, map[reflect.Type]bool{}); p != "" {
+	if p := firstFile(goPath, t); p != "" {
 		return nil, refusalf("%s is a FormFile in a JSON body; a file is a part of a multipart body, so move the fields to the Input's Form field, which is read as multipart/form-data when it holds a file", p)
 	}
 	switch t.Kind() {

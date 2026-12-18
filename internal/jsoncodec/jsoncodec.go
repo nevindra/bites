@@ -82,6 +82,13 @@ type Options struct {
 	// reads or writes one; the API document describes it as a string with format binary. Nil means
 	// no type is.
 	Binary func(reflect.Type) bool
+	// BinaryKey identifies a pure Binary matcher so plans with Binary set can still share the
+	// global codec caches. Empty leaves non-nil Binary uncached.
+	BinaryKey string
+	// FormatsKey and SchemasKey, when non-empty, supply precomputed fingerprints of Formats and
+	// JSONSchemas so callers compiling many routes avoid rebuilding the fingerprints on every call.
+	FormatsKey string
+	SchemasKey string
 }
 
 // sourcePlace is the place of a field tagged path, query, header or cookie, PlaceNone for any other.

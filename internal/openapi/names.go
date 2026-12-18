@@ -6,13 +6,15 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 // finalized is the naming of every component, computed when the types are all known.
 type finalized struct {
-	names map[key]string
-	comps map[string]Schema
+	names   map[key]string
+	primary map[string]key    // component name -> representative key (built during finalize)
+	comps   map[string]Schema // materialized lazily when Components / SharedComponents is called
 }
 
 // ref is what a reference to k becomes: the component's "#/components/schemas/Name".
@@ -26,6 +28,18 @@ func (r *Registry) Check() error {
 	return err
 }
 
+func (r *Registry) ensureComps(f *finalized) map[string]Schema {
+	if f.comps != nil {
+		return f.comps
+	}
+	f.comps = make(map[string]Schema, len(f.primary))
+	for n, k := range f.primary {
+		v, _ := renderCOW(r.named[k].schema, f.ref)
+		f.comps[n] = v.(Schema)
+	}
+	return f.comps
+}
+
 // SharedComponents returns the finalized component schemas map directly without copying.
 // Callers must treat the returned map as read-only.
 func (r *Registry) SharedComponents() (map[string]Schema, error) {
@@ -33,7 +47,7 @@ func (r *Registry) SharedComponents() (map[string]Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	return f.comps, nil
+	return r.ensureComps(f), nil
 }
 
 // Components returns every component schema by name, with references resolved.
@@ -59,44 +73,70 @@ func (r *Registry) Components() (map[string]Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]Schema, len(f.comps))
-	for k, v := range f.comps {
+	comps := r.ensureComps(f)
+	out := make(map[string]Schema, len(comps))
+	for k, v := range comps {
 		out[k] = v
 	}
 	return out, nil
 }
 
-// Resolve returns a copy of s with every reference to a component replaced by its
-// "#/components/schemas/Name" form.
+// Resolve returns s with every reference to a component replaced by its
+// "#/components/schemas/Name" form. Subtrees without refTo are reused without cloning.
 func (r *Registry) Resolve(s Schema) (Schema, error) {
 	f, err := r.finalize()
 	if err != nil {
 		return nil, err
 	}
-	return render(s, f.ref).(Schema), nil
+	v, _ := renderCOW(s, f.ref)
+	return v.(Schema), nil
 }
 
-// render resolves every reference of v to its component's path.
-func render(v any, ref func(key) string) any {
+// renderCOW resolves every refTo in v, allocating a new Schema or slice only along paths that
+// actually contain a refTo.
+func renderCOW(v any, ref func(key) string) (any, bool) {
 	switch x := v.(type) {
+	case refTo:
+		return ref(x.k), true
 	case Schema:
-		out := make(Schema, len(x))
+		var out Schema
 		for k, e := range x {
 			if r, ok := e.(refTo); ok {
-				out[k] = ref(r.k) // a "$ref", or a value of a discriminator's mapping
+				if out == nil {
+					out = maps.Clone(x)
+				}
+				out[k] = ref(r.k)
 				continue
 			}
-			out[k] = render(e, ref)
+			nv, changed := renderCOW(e, ref)
+			if changed {
+				if out == nil {
+					out = maps.Clone(x)
+				}
+				out[k] = nv
+			}
 		}
-		return out
+		if out != nil {
+			return out, true
+		}
+		return x, false
 	case []any:
-		out := make([]any, len(x))
+		var out []any
 		for i, e := range x {
-			out[i] = render(e, ref)
+			nv, changed := renderCOW(e, ref)
+			if changed {
+				if out == nil {
+					out = slices.Clone(x)
+				}
+				out[i] = nv
+			}
 		}
-		return out
+		if out != nil {
+			return out, true
+		}
+		return x, false
 	}
-	return v
+	return v, false
 }
 
 func (r *Registry) finalize() (*finalized, error) {
@@ -128,8 +168,8 @@ func (r *Registry) finalize() (*finalized, error) {
 	})
 
 	// Group the modes of one type, then split a group whose members differ, until stable.
-	group := map[key]int{}
-	byType := map[ident2]int{}
+	group := make(map[key]int, len(keys))
+	byType := make(map[ident2]int, len(keys))
 	next := 0
 	for _, k := range keys {
 		g, ok := byType[k.id()]
@@ -140,25 +180,33 @@ func (r *Registry) finalize() (*finalized, error) {
 		}
 		group[k] = g
 	}
-	for changed := true; changed; {
-		changed = false
-		groupName := func(k key) string {
-			return fmt.Sprintf("g%d", group[k])
+	// Build reverse dependencies (which multi-member groups reference which keys) so subsequent
+	// passes only re-check groups that actually reference a group that split.
+	members := make(map[int][]key, next)
+	for _, k := range keys {
+		members[group[k]] = append(members[group[k]], k)
+	}
+	var dirty []int
+	for g := range next {
+		if len(members[g]) >= 2 {
+			dirty = append(dirty, g)
 		}
-		members := map[int][]key{}
-		for _, k := range keys {
-			members[group[k]] = append(members[group[k]], k)
-		}
-		for _, g := range slices.Sorted(maps.Keys(members)) {
+	}
+	var refByKey map[key][]key
+	var buf []byte
+	for len(dirty) > 0 {
+		var splitKeys []key
+		for _, g := range dirty {
 			ms := members[g]
 			if len(ms) < 2 {
 				continue
 			}
-			byNorm := map[string]int{}
+			byNorm := make(map[string]int, len(ms))
 			norms := make([]string, len(ms))
 			parts := 0
 			for i, k := range ms {
-				nm := normal(r.named[k].schema, groupName)
+				buf = appendCanonical(buf[:0], r.named[k].schema, group)
+				nm := string(buf)
 				norms[i] = nm
 				if _, ok := byNorm[nm]; !ok {
 					if parts == 0 {
@@ -171,12 +219,60 @@ func (r *Registry) finalize() (*finalized, error) {
 				}
 			}
 			if parts > 1 {
+				splitKeys = append(splitKeys, ms...)
+				delete(members, g)
 				for i, k := range ms {
-					group[k] = byNorm[norms[i]]
+					ng := byNorm[norms[i]]
+					group[k] = ng
+					members[ng] = append(members[ng], k)
 				}
-				changed = true
 			}
 		}
+		if len(splitKeys) == 0 {
+			break
+		}
+		// Lazily compute reverse key dependencies only when a split actually occurred and
+		// multi-member groups still remain. Keying by immutable component key ensures transitive
+		// splits across newly created group IDs are always caught.
+		hasMulti := false
+		for _, ms := range members {
+			if len(ms) >= 2 {
+				hasMulti = true
+				break
+			}
+		}
+		if !hasMulti {
+			break
+		}
+		if refByKey == nil {
+			refByKey = make(map[key][]key, len(keys))
+			for _, ms := range members {
+				if len(ms) < 2 {
+					continue
+				}
+				for _, src := range ms {
+					seenRef := map[key]bool{}
+					collectRefKeys(r.named[src].schema, seenRef)
+					for dst := range seenRef {
+						refByKey[dst] = append(refByKey[dst], src)
+					}
+				}
+			}
+		}
+		nextDirtySet := map[int]bool{}
+		for _, sk := range splitKeys {
+			for _, src := range refByKey[sk] {
+				g := group[src]
+				if len(members[g]) >= 2 {
+					nextDirtySet[g] = true
+				}
+			}
+		}
+		dirty = dirty[:0]
+		for g := range nextDirtySet {
+			dirty = append(dirty, g)
+		}
+		slices.Sort(dirty)
 	}
 
 	// Names per component type identity, then per group.
@@ -296,7 +392,7 @@ func (r *Registry) finalize() (*finalized, error) {
 			hasPlain[k.id()] = true
 		}
 	}
-	f := &finalized{names: map[key]string{}, comps: map[string]Schema{}}
+	f := &finalized{names: make(map[key]string, len(keys))}
 	used := map[string]key{}
 	for _, k := range keys {
 		n := typeName[k.tid()]
@@ -326,6 +422,7 @@ func (r *Registry) finalize() (*finalized, error) {
 			first[g] = f.names[k]
 		}
 	}
+	f.primary = make(map[string]key, len(keys))
 	for _, k := range keys {
 		n := f.names[k]
 		if prev, ok := used[n]; ok && group[prev] != group[k] {
@@ -335,7 +432,7 @@ func (r *Registry) finalize() (*finalized, error) {
 			continue
 		}
 		used[n] = k
-		f.comps[n] = render(r.named[k].schema, f.ref).(Schema)
+		f.primary[n] = k
 	}
 	r.final = f
 	return f, nil
@@ -444,9 +541,85 @@ func goType(t reflect.Type) string {
 	return t.PkgPath() + "." + t.Name()
 }
 
-func normal(s Schema, name func(key) string) string {
-	b, _ := json.Marshal(render(s, name))
-	return string(b)
+func collectRefKeys(v any, out map[key]bool) {
+	switch x := v.(type) {
+	case refTo:
+		out[x.k] = true
+	case Schema:
+		for _, e := range x {
+			collectRefKeys(e, out)
+		}
+	case []any:
+		for _, e := range x {
+			collectRefKeys(e, out)
+		}
+	}
+}
+
+// appendCanonical appends a deterministic canonical representation of v to dst without cloning
+// maps or invoking encoding/json reflection, replacing each refTo with its current group id.
+func appendCanonical(dst []byte, v any, group map[key]int) []byte {
+	switch x := v.(type) {
+	case nil:
+		return append(dst, "null"...)
+	case refTo:
+		dst = append(dst, `"#g`...)
+		dst = strconv.AppendInt(dst, int64(group[x.k]), 10)
+		return append(dst, '"')
+	case Schema:
+		dst = append(dst, '{')
+		var keyBuf [16]string
+		ks := keyBuf[:0]
+		if len(x) > len(keyBuf) {
+			ks = make([]string, 0, len(x))
+		}
+		for k := range x {
+			ks = append(ks, k)
+		}
+		slices.Sort(ks)
+		for i, k := range ks {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = strconv.AppendQuote(dst, k)
+			dst = append(dst, ':')
+			dst = appendCanonical(dst, x[k], group)
+		}
+		return append(dst, '}')
+	case []any:
+		dst = append(dst, '[')
+		for i, e := range x {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendCanonical(dst, e, group)
+		}
+		return append(dst, ']')
+	case []string:
+		dst = append(dst, '[')
+		for i, s := range x {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = strconv.AppendQuote(dst, s)
+		}
+		return append(dst, ']')
+	case string:
+		return strconv.AppendQuote(dst, x)
+	case bool:
+		return strconv.AppendBool(dst, x)
+	case int:
+		return strconv.AppendInt(dst, int64(x), 10)
+	case int64:
+		return strconv.AppendInt(dst, x, 10)
+	case uint64:
+		return strconv.AppendUint(dst, x, 10)
+	case float64:
+		return strconv.AppendFloat(dst, x, 'g', -1, 64)
+	default:
+		b, _ := json.Marshal(x)
+		return append(dst, b...)
+	}
 }
 
 func lastElem(p string) string {

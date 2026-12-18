@@ -96,6 +96,9 @@ type Options struct {
 	// Files, when set, reports the types that are a file of a multipart form (ADR 0044): each is
 	// described as {"type": "string", "format": "binary"}.
 	Files func(reflect.Type) bool
+	// FilesKey is a stable identifier for Files when Files is a pure, deterministic predicate,
+	// allowing Form schemas and jsoncodec plans to be cached across routes and Registries.
+	FilesKey string
 	// CacheDescriptions says Descriptions and DeprecatedFields are pure functions of reflect.Type
 	// (no per-Registry mutable state), so named component schemas may be shared across Registries.
 	CacheDescriptions bool
@@ -232,12 +235,14 @@ type entry struct {
 // Registry collects the components of the schemas built through it. It is not safe for
 // concurrent use: Registration is single-threaded.
 type Registry struct {
-	opt       Options
-	entries   map[key]*entry
-	named     map[key]*entry // components, a subset of entries
-	final     *finalized
-	cacheBase compBaseKey
-	cacheable bool
+	opt        Options
+	entries    map[key]*entry
+	named      map[key]*entry // components, a subset of entries
+	final      *finalized
+	formatsKey string
+	schemasKey string
+	cacheBase  compBaseKey
+	cacheable  bool
 }
 
 // New returns an empty Registry.
@@ -245,14 +250,33 @@ func New(o Options) *Registry {
 	if o.Names == nil {
 		o.Names = wire.SnakeCase
 	}
-	base, ok := makeCompBaseKey(o)
-	return &Registry{opt: o, entries: map[key]*entry{}, named: map[key]*entry{}, cacheBase: base, cacheable: ok}
+	fk := jsoncodec.FormatsFingerprint(o.Formats)
+	sk := jsoncodec.SchemasFingerprint(o.JSONSchemas)
+	base, ok := makeCompBaseKey(o, fk, sk)
+	return &Registry{
+		opt:        o,
+		entries:    map[key]*entry{},
+		named:      map[key]*entry{},
+		formatsKey: fk,
+		schemasKey: sk,
+		cacheBase:  base,
+		cacheable:  ok,
+	}
 }
 
 func (r *Registry) codecOptions(m Mode, form bool) jsoncodec.Options {
-	o := jsoncodec.Options{Names: r.opt.Names, AllowUnknown: m == RequestOpen, Formats: r.opt.Formats, JSONSchemas: r.opt.JSONSchemas, Form: form}
+	o := jsoncodec.Options{
+		Names:       r.opt.Names,
+		AllowUnknown: m == RequestOpen,
+		Formats:     r.opt.Formats,
+		FormatsKey:  r.formatsKey,
+		JSONSchemas: r.opt.JSONSchemas,
+		SchemasKey:  r.schemasKey,
+		Form:        form,
+	}
 	if form {
 		o.Binary = r.opt.Files
+		o.BinaryKey = r.opt.FilesKey
 	}
 	return o
 }
@@ -272,8 +296,8 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, 
 			t = bt
 		}
 	}
-	if !form && docs.empty() && (t.Name() != "" || owner != nil) {
-		k := key{t: t, owner: owner, suf: suf, m: m}
+	if docs.empty() && (t.Name() != "" || owner != nil) {
+		k := key{t: t, owner: owner, suf: suf, m: m, f: form}
 		if _, ok := r.named[k]; ok {
 			return Schema{"$ref": refTo{k}}, nil
 		}
@@ -305,7 +329,7 @@ func (r *Registry) schema(t reflect.Type, m Mode, form bool, docs *SectionDocs, 
 			return nil, err
 		}
 	}
-	if len(g.built) > 0 && r.cacheable && !form && g.docs == nil {
+	if len(g.built) > 0 && r.cacheable && (!form || r.opt.Files == nil || r.opt.FilesKey != "") && g.docs == nil {
 		g.publishBuilt()
 	}
 	return sch, nil
@@ -324,7 +348,9 @@ type gen struct {
 	section reflect.Type // the anonymous section struct that is a component here, or nil
 	owner   reflect.Type // the named Input owning section, or nil
 	suf     string       // "Body" or "Form" when owner != nil
-	built   []builtComp  // newly built cacheable components, published once the top-level schema succeeds
+	built     []builtComp               // newly built cacheable components, published once the top-level schema succeeds
+	descCache map[reflect.Type]jsoncodec.Shape
+	recMemo   map[reflect.Type]bool
 
 	// docs are the descriptions of the fields of the unnamed structs of a Body or Form (SectionDocs);
 	// path is the dotted name of the struct being described from the section's, and docSeen the dotted
@@ -360,9 +386,26 @@ type refTo struct{ k key }
 
 func (g *gen) ref(k key) Schema { return Schema{"$ref": refTo{k}} }
 
+func (g *gen) describe(t reflect.Type) (jsoncodec.Shape, error) {
+	if g.descCache != nil {
+		if sh, ok := g.descCache[t]; ok {
+			return sh, nil
+		}
+	}
+	sh, err := jsoncodec.Describe(t, g.o, g.m.dir())
+	if err != nil {
+		return sh, err
+	}
+	if g.descCache == nil {
+		g.descCache = make(map[reflect.Type]jsoncodec.Shape, 8)
+	}
+	g.descCache[t] = sh
+	return sh, nil
+}
+
 // schema describes t.
 func (g *gen) schema(t reflect.Type) (Schema, error) {
-	sh, err := jsoncodec.Describe(t, g.o, g.m.dir())
+	sh, err := g.describe(t)
 	if err != nil {
 		return nil, err
 	}
@@ -416,10 +459,15 @@ func (g *gen) schema(t reflect.Type) (Schema, error) {
 
 // recursive reports whether a value of t can hold a value of t, by the shapes the codec reads.
 func (g *gen) recursive(t reflect.Type) bool {
+	if g.recMemo != nil {
+		if res, ok := g.recMemo[t]; ok {
+			return res
+		}
+	}
 	seen := map[reflect.Type]bool{}
 	var reaches func(u reflect.Type) bool
 	reaches = func(u reflect.Type) bool {
-		sh, err := jsoncodec.Describe(u, g.o, g.m.dir())
+		sh, err := g.describe(u)
 		if err != nil {
 			return false // the build of u reports it
 		}
@@ -443,7 +491,12 @@ func (g *gen) recursive(t reflect.Type) bool {
 		}
 		return false
 	}
-	return reaches(t)
+	res := reaches(t)
+	if g.recMemo == nil {
+		g.recMemo = map[reflect.Type]bool{}
+	}
+	g.recMemo[t] = res
+	return res
 }
 
 // component builds a named type once per mode and returns a reference to it.
@@ -451,7 +504,7 @@ func (g *gen) component(k key, t reflect.Type, sh jsoncodec.Shape) (Schema, erro
 	if _, ok := g.r.named[k]; ok {
 		return g.ref(k), nil
 	}
-	canCache := g.r.cacheable && !g.o.Form && g.docs == nil && k.d == "" && k.v == ""
+	canCache := g.r.cacheable && (!g.o.Form || g.r.opt.Files == nil || g.r.opt.FilesKey != "") && g.docs == nil && k.d == "" && k.v == ""
 	if canCache && g.attachCached(k) {
 		return g.ref(k), nil
 	}
@@ -625,7 +678,7 @@ func (g *gen) union(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 		}
 	}()
 	for _, f := range sh.Fields {
-		vsh, err := jsoncodec.Describe(f.Type, g.o, g.m.dir())
+		vsh, err := g.describe(f.Type)
 		if err != nil {
 			return nil, err
 		}
@@ -735,7 +788,7 @@ func (g *gen) object(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 			fs["deprecated"] = true
 		}
 		props[f.Name] = fs
-		fsh, err := jsoncodec.Describe(f.Type, g.o, g.m.dir())
+		fsh, err := g.describe(f.Type)
 		if err != nil {
 			return nil, err
 		}

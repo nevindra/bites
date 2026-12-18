@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/wire"
@@ -313,12 +314,41 @@ func refuseJSONRename(fpath string, kind secKind, tag reflect.StructTag, name st
 
 var jsonUnmarshalerType = reflect.TypeFor[interface{ UnmarshalJSON([]byte) error }]()
 
+var (
+	cleanForeignTagsJSON sync.Map // reflect.Type -> struct{}
+	cleanForeignTagsXML  sync.Map // reflect.Type -> struct{}
+	cleanNearRulesInput  sync.Map // reflect.Type -> struct{} (Input structs passed to refuseNearRuleNames)
+	cleanNearRulesWalk   sync.Map // reflect.Type -> struct{} (section/body/value types walked by walk)
+)
+
 // refuseForeignTagsIn walks a JSON Body's type and refuses the first member, at any depth, whose
 // tag a JSON Body does not read and that would otherwise state something in silence: a source tag
 // (a Body member takes its name from json), a default (a member that may be missing is an
 // Opt[T]), a key of foreignTags, or one an edit or two from a key the Body reads. A type that
 // decodes itself is not walked: its fields are its own.
-func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, seen map[reflect.Type]bool, xmlBody bool) error {
+func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, xmlBody bool) error {
+	cache := &cleanForeignTagsJSON
+	if xmlBody {
+		cache = &cleanForeignTagsXML
+	}
+	if _, ok := cache.Load(t); ok {
+		return nil
+	}
+	seen := map[reflect.Type]bool{}
+	if err := c.refuseForeignTagsWalk(goPath, t, seen, xmlBody, cache); err != nil {
+		return err
+	}
+	cache.Store(t, struct{}{})
+	for u := range seen {
+		cache.Store(u, struct{}{})
+	}
+	return nil
+}
+
+func (c *compiler) refuseForeignTagsWalk(goPath string, t reflect.Type, seen map[reflect.Type]bool, xmlBody bool, cache *sync.Map) error {
+	if _, ok := cache.Load(t); ok {
+		return nil
+	}
 	for {
 		if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
 			t = elem
@@ -333,6 +363,9 @@ func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, seen map[r
 	if t.Kind() != reflect.Struct || seen[t] || implementsText(t) || reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
 		return nil
 	}
+	if _, ok := cache.Load(t); ok {
+		return nil
+	}
 	seen[t] = true
 	for i := range t.NumField() {
 		f := t.Field(i)
@@ -343,7 +376,7 @@ func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, seen map[r
 		if err := refuseBodyTag(fpath, f.Name, f.Tag, xmlBody); err != nil {
 			return err
 		}
-		if err := c.refuseForeignTagsIn(fpath, f.Type, seen, xmlBody); err != nil {
+		if err := c.refuseForeignTagsWalk(fpath, f.Type, seen, xmlBody, cache); err != nil {
 			return err
 		}
 	}
@@ -458,13 +491,21 @@ func nearRule(name string, mt reflect.Type) (string, bool) {
 // what an Opt, a Null or a RawJSON holds. The core's own types are not read, since their methods
 // are known; what they hold is.
 func refuseNearRuleNames(t reflect.Type, label string) error {
+	if _, ok := cleanNearRulesInput.Load(t); ok {
+		return nil
+	}
 	seen := map[reflect.Type]bool{}
+	walked := map[reflect.Type]bool{}
 	var walk func(t reflect.Type, goPath string) error
 	walk = func(t reflect.Type, goPath string) error {
 		if seen[t] {
 			return nil
 		}
+		if _, ok := cleanNearRulesWalk.Load(t); ok {
+			return nil
+		}
 		seen[t] = true
+		walked[t] = true
 		own := t.PkgPath() == wire.PublicPath || strings.HasPrefix(t.PkgPath(), wire.PublicPath+"/internal/")
 		if t.Name() != "" && !own {
 			if err := nearRuleOf(t, goPath); err != nil {
@@ -542,7 +583,14 @@ func refuseNearRuleNames(t reflect.Type, label string) error {
 		}
 		return nil
 	}
-	return fields(t, label)
+	if err := fields(t, label); err != nil {
+		return err
+	}
+	cleanNearRulesInput.Store(t, struct{}{})
+	for u := range walked {
+		cleanNearRulesWalk.Store(u, struct{}{})
+	}
+	return nil
 }
 
 // nearRuleOf refuses the first method of t, in name order, that nearRule finds.
