@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -813,5 +814,46 @@ func TestAnES256SignatureWithAHighSVerifiesAsItsLowSDoes(t *testing.T) {
 		if _, err := v.Verify(context.Background(), each); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestLargeHS256TokenLongSecretAndNoPooledAliasing(t *testing.T) {
+	type rawClaims struct {
+		Sub  string          `json:"sub"`
+		Raw  json.RawMessage `json:"raw"`
+		Val  jsontext.Value  `json:"val"`
+		Blob string          `json:"blob"`
+	}
+	longSecret := []byte(strings.Repeat("0123456789abcdef", 8)) // 128 bytes > sha256.BlockSize
+	v := jwt.New[rawClaims](jwt.Config{
+		AnyAudience: true,
+		Keys:        jwt.Keys(jwt.HS256("k", longSecret)),
+		Clock:       clockAt(base),
+	})
+	tok1 := hsToken(longSecret, hs("k"), good(map[string]any{
+		"sub":  "alice",
+		"raw":  map[string]any{"n": 1},
+		"val":  []string{"a", "b"},
+		"blob": strings.Repeat("x", 3000),
+	}))
+	tok2 := hsToken(longSecret, hs("k"), good(map[string]any{
+		"sub":  "bob",
+		"raw":  map[string]any{"n": 2},
+		"val":  []string{"c", "d"},
+		"blob": strings.Repeat("y", 3000),
+	}))
+	c1, err := v.Verify(context.Background(), tok1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := v.Verify(context.Background(), tok2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.Sub != "alice" || string(c1.Raw) != `{"n":1}` || string(c1.Val) != `["a","b"]` || c1.Blob != strings.Repeat("x", 3000) {
+		t.Fatalf("c1 corrupted after second Verify: %+v", c1)
+	}
+	if c2.Sub != "bob" || string(c2.Raw) != `{"n":2}` || string(c2.Val) != `["c","d"]` || c2.Blob != strings.Repeat("y", 3000) {
+		t.Fatalf("c2 = %+v", c2)
 	}
 }

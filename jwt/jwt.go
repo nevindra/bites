@@ -52,22 +52,25 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"math"
 	"math/big"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/nevindra/bites"
 )
@@ -133,11 +136,70 @@ var (
 // Key is one verification key. Its algorithm is fixed when it is made and never taken from a token.
 // The zero Key is not usable.
 type Key struct {
-	id     string
-	alg    string
-	secret []byte
-	rsa    *rsa.PublicKey
-	ec     *ecdsa.PublicKey
+	id  string
+	alg string
+	hs  *hs256Key
+	rsa *rsa.PublicKey
+	ec  *ecdsa.PublicKey
+}
+
+type hs256Key struct {
+	ipad [sha256.BlockSize]byte
+	opad [sha256.BlockSize]byte
+}
+
+func newHS256Key(secret []byte) *hs256Key {
+	var k [sha256.BlockSize]byte
+	if len(secret) > sha256.BlockSize {
+		sum := sha256.Sum256(secret)
+		copy(k[:], sum[:])
+	} else {
+		copy(k[:], secret)
+	}
+	hk := new(hs256Key)
+	for i := range sha256.BlockSize {
+		hk.ipad[i] = k[i] ^ 0x36
+		hk.opad[i] = k[i] ^ 0x5c
+	}
+	return hk
+}
+
+var sha256Pool = sync.Pool{
+	New: func() any { return sha256.New() },
+}
+
+func (hk *hs256Key) verify(signed, sig []byte) bool {
+	if len(sig) != sha256.Size {
+		return false
+	}
+	const stackLimit = 2048
+	if len(signed) > stackLimit {
+		return hk.verifyLarge(signed, sig)
+	}
+	var inner [sha256.BlockSize + stackLimit]byte
+	copy(inner[:sha256.BlockSize], hk.ipad[:])
+	copy(inner[sha256.BlockSize:], signed)
+	innerSum := sha256.Sum256(inner[:sha256.BlockSize+len(signed)])
+	var outer [sha256.BlockSize + sha256.Size]byte
+	copy(outer[:sha256.BlockSize], hk.opad[:])
+	copy(outer[sha256.BlockSize:], innerSum[:])
+	mac := sha256.Sum256(outer[:])
+	return subtle.ConstantTimeCompare(mac[:], sig) == 1
+}
+
+func (hk *hs256Key) verifyLarge(signed, sig []byte) bool {
+	h := sha256Pool.Get().(hash.Hash)
+	h.Reset()
+	h.Write(hk.ipad[:])
+	h.Write(signed)
+	var innerSum [sha256.Size]byte
+	h.Sum(innerSum[:0])
+	sha256Pool.Put(h)
+	var outer [sha256.BlockSize + sha256.Size]byte
+	copy(outer[:sha256.BlockSize], hk.opad[:])
+	copy(outer[sha256.BlockSize:], innerSum[:])
+	mac := sha256.Sum256(outer[:])
+	return subtle.ConstantTimeCompare(mac[:], sig) == 1
 }
 
 func caller() string {
@@ -155,7 +217,7 @@ func HS256(id string, secret []byte) Key {
 	if len(secret) < 32 {
 		fail("HS256", caller(), "the secret is %d bytes and must be at least 32 (RFC 7518 section 3.2)", len(secret))
 	}
-	return Key{id: id, alg: "HS256", secret: append([]byte(nil), secret...)}
+	return Key{id: id, alg: "HS256", hs: newHS256Key(secret)}
 }
 
 // RS256 returns a key that verifies RSASSA-PKCS1-v1_5 SHA-256 signatures. It panics for a nil key,
@@ -362,13 +424,62 @@ func (e Expiry) ExpiresAt() time.Time {
 	return t
 }
 
-// registered is the part of the claims Verify reads itself.
-type registered struct {
-	Exp *float64       `json:"exp"`
-	Nbf *float64       `json:"nbf"`
-	Iat *float64       `json:"iat"`
-	Iss string         `json:"iss"`
-	Aud jsontext.Value `json:"aud"`
+var allowInvalidUTF8 = jsontext.AllowInvalidUTF8(true)
+
+const maxPooledScratch = 16384
+
+// jwtScratch holds per-Verify temporary buffers that never reach user code.
+type jwtScratch struct {
+	buf      []byte
+	nameBuf  []byte
+	nameEnds []int
+	br       bytes.Reader
+	dec      *jsontext.Decoder
+}
+
+var scratchPool = sync.Pool{
+	New: func() any {
+		s := &jwtScratch{
+			buf:      make([]byte, 0, 2048),
+			nameBuf:  make([]byte, 0, 256),
+			nameEnds: make([]int, 0, 16),
+		}
+		s.dec = jsontext.NewDecoder(&s.br, allowInvalidUTF8)
+		return s
+	},
+}
+
+func getScratch(need int) *jwtScratch {
+	sc := scratchPool.Get().(*jwtScratch)
+	if cap(sc.buf) < need {
+		sc.buf = make([]byte, need)
+	} else {
+		sc.buf = sc.buf[:need]
+	}
+	return sc
+}
+
+func putScratch(sc *jwtScratch) {
+	sc.br.Reset(nil)
+	if cap(sc.buf) > maxPooledScratch {
+		sc.buf = nil
+	}
+	if cap(sc.nameBuf) > maxPooledScratch {
+		sc.nameBuf = nil
+	}
+	if cap(sc.nameEnds) > 256 {
+		sc.nameEnds = nil
+	}
+	scratchPool.Put(sc)
+}
+
+func decodeB64Part(dst []byte, part string) ([]byte, error) {
+	src := unsafe.Slice(unsafe.StringData(part), len(part))
+	n, err := b64.Decode(dst, src)
+	if err != nil {
+		return nil, err
+	}
+	return dst[:n], nil
 }
 
 // Verify checks the token and decodes its claims into a C. Call it from a Provider that asks for a
@@ -396,19 +507,29 @@ func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error) {
 	if strings.IndexByte(token[j+1:], '.') >= 0 {
 		return zero, ErrMalformed
 	}
-	rawHeader, err := b64.DecodeString(token[:i])
+	hPart := token[:i]
+	pPart := token[i+1 : j]
+	sPart := token[j+1:]
+	hMax := b64.DecodedLen(len(hPart))
+	pMax := b64.DecodedLen(len(pPart))
+	sMax := b64.DecodedLen(len(sPart))
+
+	sc := getScratch(hMax + pMax + sMax)
+	defer putScratch(sc)
+
+	rawHeader, err := decodeB64Part(sc.buf[:hMax], hPart)
 	if err != nil {
 		return zero, ErrMalformed
 	}
-	rawPayload, err := b64.DecodeString(token[i+1 : j])
+	rawPayload, err := decodeB64Part(sc.buf[hMax:hMax+pMax], pPart)
 	if err != nil {
 		return zero, ErrMalformed
 	}
-	sig, err := b64.DecodeString(token[j+1:])
+	sig, err := decodeB64Part(sc.buf[hMax+pMax:], sPart)
 	if err != nil {
 		return zero, ErrMalformed
 	}
-	alg, kid, err := parseHeader(rawHeader)
+	alg, kid, err := parseHeader(sc, rawHeader)
 	if err != nil {
 		return zero, err
 	}
@@ -422,53 +543,143 @@ func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error) {
 	if key.alg == "" || alg != key.alg {
 		return zero, ErrAlgorithm
 	}
-	if !key.verify([]byte(token[:j]), sig) {
+	signed := unsafe.Slice(unsafe.StringData(token), j)
+	if !key.verify(signed, sig) {
 		return zero, ErrSignature
 	}
-	if err := v.checkClaims(rawPayload); err != nil {
+	if err := v.checkClaims(sc, rawPayload); err != nil {
 		return zero, err
 	}
 	var c C
 	// v2 matches a name exactly, so no claim fills a field tagged with another spelling.
-	if err := jsonv2.Unmarshal(rawPayload, &c, jsontext.AllowInvalidUTF8(true)); err != nil {
+	sc.br.Reset(rawPayload)
+	sc.dec.Reset(&sc.br, allowInvalidUTF8)
+	if err := jsonv2.UnmarshalDecode(sc.dec, &c); err != nil {
 		return zero, fmt.Errorf("the claims do not fit the claims type: %w", ErrMalformed)
 	}
 	return c, nil
 }
 
-func parseHeader(b []byte) (alg, kid string, err error) {
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 || b[0] != '{' {
+// unquoteJSONString decodes a JSON string token (already validated by jsontext.Decoder) into bytes,
+// avoiding any copy or allocation when there are no backslash escapes.
+func unquoteJSONString(raw []byte, scratch []byte) ([]byte, error) {
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return inner, nil
+	}
+	return jsontext.AppendUnquote(scratch[:0], raw)
+}
+
+func parseHeader(sc *jwtScratch, b []byte) (alg, kid string, err error) {
+	sc.br.Reset(b)
+	sc.dec.Reset(&sc.br, allowInvalidUTF8)
+	if sc.dec.PeekKind() != '{' {
 		return "", "", ErrMalformed
 	}
-	// encoding/json/v2 refuses a name twice in one object, which encoding/json reads as its last.
-	var h map[string]json.RawMessage
-	if jsonv2.Unmarshal(b, &h, jsontext.AllowInvalidUTF8(true)) != nil {
+	if _, err := sc.dec.ReadToken(); err != nil {
 		return "", "", ErrMalformed
 	}
-	if _, ok := h["crit"]; ok {
+	var (
+		hasCrit bool
+		hasAlg  bool
+		badAlg  bool
+		badKid  bool
+		tmp     [64]byte
+	)
+	for sc.dec.PeekKind() != '}' {
+		// jsontext.Decoder refuses a name twice in any object, at any depth.
+		rawKey, err := sc.dec.ReadValue()
+		if err != nil || len(rawKey) < 2 || rawKey[0] != '"' {
+			return "", "", ErrMalformed
+		}
+		key, err := unquoteJSONString(rawKey, tmp[:])
+		if err != nil {
+			return "", "", ErrMalformed
+		}
+		switch string(key) {
+		case "crit":
+			hasCrit = true
+			if err := sc.dec.SkipValue(); err != nil {
+				return "", "", ErrMalformed
+			}
+		case "alg":
+			hasAlg = true
+			if sc.dec.PeekKind() != '"' {
+				badAlg = true
+				if err := sc.dec.SkipValue(); err != nil {
+					return "", "", ErrMalformed
+				}
+				continue
+			}
+			rawVal, err := sc.dec.ReadValue()
+			if err != nil {
+				return "", "", ErrMalformed
+			}
+			val, err := unquoteJSONString(rawVal, tmp[:])
+			if err != nil {
+				badAlg = true
+				continue
+			}
+			switch string(val) {
+			case "HS256":
+				alg = "HS256"
+			case "RS256":
+				alg = "RS256"
+			case "ES256":
+				alg = "ES256"
+			default:
+				alg = string(val)
+			}
+		case "kid":
+			if sc.dec.PeekKind() != '"' {
+				badKid = true
+				if err := sc.dec.SkipValue(); err != nil {
+					return "", "", ErrMalformed
+				}
+				continue
+			}
+			rawVal, err := sc.dec.ReadValue()
+			if err != nil {
+				return "", "", ErrMalformed
+			}
+			val, err := unquoteJSONString(rawVal, tmp[:])
+			if err != nil {
+				badKid = true
+				continue
+			}
+			if len(val) == 0 {
+				kid = ""
+			} else {
+				kid = string(val)
+			}
+		default:
+			if err := sc.dec.SkipValue(); err != nil {
+				return "", "", ErrMalformed
+			}
+		}
+	}
+	if _, err := sc.dec.ReadToken(); err != nil {
+		return "", "", ErrMalformed
+	}
+	if _, err := sc.dec.ReadToken(); err != io.EOF {
+		return "", "", ErrMalformed
+	}
+	if hasCrit {
 		return "", "", fmt.Errorf("the header has a crit member, which is not supported: %w", ErrMalformed)
 	}
-	a, ok := h["alg"]
-	if !ok || !jsonString(a, &alg) {
+	if !hasAlg || badAlg {
 		return "", "", fmt.Errorf("the header has no alg string: %w", ErrMalformed)
 	}
-	if k, ok := h["kid"]; ok && !jsonString(k, &kid) {
+	if badKid {
 		return "", "", fmt.Errorf("the header's kid is not a string: %w", ErrMalformed)
 	}
 	return alg, kid, nil
 }
 
-func jsonString(raw json.RawMessage, out *string) bool {
-	return len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, out) == nil
-}
-
 func (k Key) verify(signed, sig []byte) bool {
 	switch k.alg {
 	case "HS256":
-		m := hmac.New(sha256.New, k.secret)
-		m.Write(signed)
-		return hmac.Equal(m.Sum(nil), sig)
+		return k.hs.verify(signed, sig)
 	case "RS256":
 		h := sha256.Sum256(signed)
 		return rsa.VerifyPKCS1v15(k.rsa, crypto.SHA256, h[:], sig) == nil
@@ -477,141 +688,347 @@ func (k Key) verify(signed, sig []byte) bool {
 			return false
 		}
 		h := sha256.Sum256(signed)
-		r := new(big.Int).SetBytes(sig[:32])
-		s := new(big.Int).SetBytes(sig[32:])
-		return ecdsa.Verify(k.ec, h[:], r, s)
+		return verifyES256Raw(k.ec, h[:], sig)
 	}
 	return false
 }
 
+// verifyES256Raw verifies a 64-byte raw (r || s) P-256 signature by encoding it as ASN.1 DER on the
+// stack so ecdsa.VerifyASN1 runs without allocating big.Int values.
+func verifyES256Raw(pub *ecdsa.PublicKey, hash, sig []byte) bool {
+	r := trimLeadingZeros(sig[:32])
+	s := trimLeadingZeros(sig[32:])
+	if len(r) == 0 || len(s) == 0 {
+		return false
+	}
+	rPad := r[0] >> 7
+	sPad := s[0] >> 7
+	rLen := len(r) + int(rPad)
+	sLen := len(s) + int(sPad)
+	seqLen := 2 + rLen + 2 + sLen
+	var der [72]byte
+	der[0] = 0x30
+	der[1] = byte(seqLen)
+	pos := 2
+	der[pos] = 0x02
+	der[pos+1] = byte(rLen)
+	pos += 2
+	if rPad != 0 {
+		der[pos] = 0
+		pos++
+	}
+	pos += copy(der[pos:], r)
+	der[pos] = 0x02
+	der[pos+1] = byte(sLen)
+	pos += 2
+	if sPad != 0 {
+		der[pos] = 0
+		pos++
+	}
+	pos += copy(der[pos:], s)
+	return ecdsa.VerifyASN1(pub, hash, der[:pos])
+}
+
+func trimLeadingZeros(b []byte) []byte {
+	i := 0
+	for i < len(b) && b[i] == 0 {
+		i++
+	}
+	return b[i:]
+}
+
 func numericDate(f float64) (time.Time, bool) {
-	if math.Abs(f) > 1e14 {
+	if math.IsNaN(f) || math.Abs(f) > 1e14 {
 		return time.Time{}, false
 	}
 	sec := math.Floor(f)
 	return time.Unix(int64(sec), int64((f-sec)*1e9)), true
 }
 
-// namesDifferOnlyInCase reports whether two members of the top level of obj, a JSON object already
-// known to be valid and to hold each name once, have names that fold to one. A claims type that
-// decodes itself may match names without regard to case (encoding/json does), and would then read
-// the claim Verify did not check.
-func namesDifferOnlyInCase(obj []byte) bool {
-	var buf [16][]byte
-	names := buf[:0]
-	depth, atName := 0, false
-	for i := 0; i < len(obj); i++ {
-		switch obj[i] {
-		case '{', '[':
-			depth++
-			atName = depth == 1
-		case '}', ']':
-			depth--
-		case ',':
-			atName = depth == 1
-		case '"':
-			start := i
-			for i++; obj[i] != '"'; i++ {
-				if obj[i] == '\\' {
-					i++
-				}
+// equalFoldBytes reports whether a and b are equal under Unicode case-folding, with a fast ASCII
+// path for the common case of ASCII claim names.
+func equalFoldBytes(a, b []byte) bool {
+	if len(a) == len(b) {
+		ascii := true
+		for i := range a {
+			ca, cb := a[i], b[i]
+			if ca >= 0x80 || cb >= 0x80 {
+				ascii = false
+				break
 			}
-			if !atName || depth != 1 {
+			if ca == cb {
 				continue
 			}
-			atName = false
-			name := obj[start+1 : i]
-			if bytes.IndexByte(name, '\\') >= 0 {
-				name, _ = jsontext.AppendUnquote(nil, obj[start:i+1]) // valid: it was decoded once
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 'a' - 'A'
 			}
-			for _, n := range names {
-				if bytes.EqualFold(n, name) {
-					return true
-				}
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
 			}
-			names = append(names, name)
+			if ca != cb {
+				return false
+			}
+		}
+		if ascii {
+			return true
+		}
+	}
+	return bytes.EqualFold(a, b)
+}
+
+func sliceContainsBytes(list []string, val []byte) bool {
+	for _, s := range list {
+		if len(s) == len(val) && string(val) == s {
+			return true
 		}
 	}
 	return false
 }
 
-// audience is the aud claim as a list: a string, or an array of strings, and nothing for an absent
-// one and for null.
-func audience(raw jsontext.Value) ([]string, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
-	}
-	switch raw[0] {
-	case '"':
-		var s string
-		if json.Unmarshal(raw, &s) != nil {
-			return nil, fmt.Errorf("aud is malformed: %w", ErrMalformed)
-		}
-		return []string{s}, nil
-	case '[':
-		// Pointers, so that a null is seen: a []string would read it as "".
-		var each []*string
-		if json.Unmarshal(raw, &each) != nil || slices.Contains(each, nil) {
-			return nil, fmt.Errorf("aud is not an array of strings: %w", ErrMalformed)
-		}
-		aud := make([]string, len(each))
-		for i, s := range each {
-			aud[i] = *s
-		}
-		return aud, nil
-	}
-	return nil, fmt.Errorf("aud is neither a string nor an array: %w", ErrMalformed)
-}
-
-func (v *Verifier[C]) checkClaims(payload []byte) error {
-	if p := bytes.TrimSpace(payload); len(p) == 0 || p[0] != '{' {
+func (v *Verifier[C]) checkClaims(sc *jwtScratch, payload []byte) error {
+	sc.br.Reset(payload)
+	sc.dec.Reset(&sc.br, allowInvalidUTF8)
+	if sc.dec.PeekKind() != '{' {
 		return fmt.Errorf("the payload is not a JSON object: %w", ErrMalformed)
 	}
-	var r registered
-	// It refuses one name twice in any object, at any depth (RFC 7519 section 4).
-	if jsonv2.Unmarshal(payload, &r, jsontext.AllowInvalidUTF8(true)) != nil {
+	if _, err := sc.dec.ReadToken(); err != nil {
 		return fmt.Errorf("the payload holds a name twice, is not JSON or has a registered claim of the wrong type: %w", ErrMalformed)
 	}
-	if namesDifferOnlyInCase(payload) {
+
+	sc.nameBuf = sc.nameBuf[:0]
+	sc.nameEnds = sc.nameEnds[:0]
+	var (
+		tmp [128]byte
+
+		caseCollision bool
+		hasExp        bool
+		expVal        float64
+		hasNbf        bool
+		nbfVal        float64
+		hasIat        bool
+		iatVal        float64
+		issMatch      bool
+		audMatch      bool
+		audErr        error
+	)
+
+	malformed := func() error {
+		return fmt.Errorf("the payload holds a name twice, is not JSON or has a registered claim of the wrong type: %w", ErrMalformed)
+	}
+
+	for sc.dec.PeekKind() != '}' {
+		// jsontext.Decoder refuses one name twice in any object, at any depth (RFC 7519 section 4).
+		rawKey, err := sc.dec.ReadValue()
+		if err != nil || len(rawKey) < 2 || rawKey[0] != '"' {
+			return malformed()
+		}
+		key, err := unquoteJSONString(rawKey, tmp[:])
+		if err != nil {
+			return malformed()
+		}
+		if !caseCollision {
+			start := 0
+			for _, end := range sc.nameEnds {
+				if equalFoldBytes(sc.nameBuf[start:end], key) {
+					caseCollision = true
+					break
+				}
+				start = end
+			}
+			sc.nameBuf = append(sc.nameBuf, key...)
+			sc.nameEnds = append(sc.nameEnds, len(sc.nameBuf))
+		}
+
+		switch string(key) {
+		case "exp":
+			switch sc.dec.PeekKind() {
+			case 'n':
+				if err := sc.dec.SkipValue(); err != nil {
+					return malformed()
+				}
+			case '0':
+				tok, err := sc.dec.ReadToken()
+				if err != nil {
+					return malformed()
+				}
+				f, err := tok.Float()
+				if err != nil {
+					return malformed()
+				}
+				hasExp = true
+				expVal = f
+			default:
+				return malformed()
+			}
+		case "nbf":
+			switch sc.dec.PeekKind() {
+			case 'n':
+				if err := sc.dec.SkipValue(); err != nil {
+					return malformed()
+				}
+			case '0':
+				tok, err := sc.dec.ReadToken()
+				if err != nil {
+					return malformed()
+				}
+				f, err := tok.Float()
+				if err != nil {
+					return malformed()
+				}
+				hasNbf = true
+				nbfVal = f
+			default:
+				return malformed()
+			}
+		case "iat":
+			switch sc.dec.PeekKind() {
+			case 'n':
+				if err := sc.dec.SkipValue(); err != nil {
+					return malformed()
+				}
+			case '0':
+				tok, err := sc.dec.ReadToken()
+				if err != nil {
+					return malformed()
+				}
+				f, err := tok.Float()
+				if err != nil {
+					return malformed()
+				}
+				hasIat = true
+				iatVal = f
+			default:
+				return malformed()
+			}
+		case "iss":
+			switch sc.dec.PeekKind() {
+			case 'n':
+				if err := sc.dec.SkipValue(); err != nil {
+					return malformed()
+				}
+			case '"':
+				rawVal, err := sc.dec.ReadValue()
+				if err != nil {
+					return malformed()
+				}
+				if len(v.issuers) > 0 {
+					val, err := unquoteJSONString(rawVal, tmp[:])
+					if err != nil {
+						return malformed()
+					}
+					issMatch = sliceContainsBytes(v.issuers, val)
+				}
+			default:
+				return malformed()
+			}
+		case "aud":
+			switch sc.dec.PeekKind() {
+			case 'n':
+				if err := sc.dec.SkipValue(); err != nil {
+					return malformed()
+				}
+			case '"':
+				rawVal, err := sc.dec.ReadValue()
+				if err != nil {
+					return malformed()
+				}
+				val, err := unquoteJSONString(rawVal, tmp[:])
+				if err != nil {
+					audErr = fmt.Errorf("aud is malformed: %w", ErrMalformed)
+				} else if !v.anyAud && !audMatch {
+					audMatch = sliceContainsBytes(v.audiences, val)
+				}
+			case '[':
+				if _, err := sc.dec.ReadToken(); err != nil {
+					return malformed()
+				}
+				for sc.dec.PeekKind() != ']' {
+					if sc.dec.PeekKind() != '"' {
+						if err := sc.dec.SkipValue(); err != nil {
+							return malformed()
+						}
+						if audErr == nil {
+							audErr = fmt.Errorf("aud is not an array of strings: %w", ErrMalformed)
+						}
+						continue
+					}
+					rawElem, err := sc.dec.ReadValue()
+					if err != nil {
+						return malformed()
+					}
+					elem, err := unquoteJSONString(rawElem, tmp[:])
+					if err != nil {
+						if audErr == nil {
+							audErr = fmt.Errorf("aud is not an array of strings: %w", ErrMalformed)
+						}
+						continue
+					}
+					if !v.anyAud && !audMatch {
+						audMatch = sliceContainsBytes(v.audiences, elem)
+					}
+				}
+				if _, err := sc.dec.ReadToken(); err != nil {
+					return malformed()
+				}
+			default:
+				if err := sc.dec.SkipValue(); err != nil {
+					return malformed()
+				}
+				audErr = fmt.Errorf("aud is neither a string nor an array: %w", ErrMalformed)
+			}
+		default:
+			if err := sc.dec.SkipValue(); err != nil {
+				return malformed()
+			}
+		}
+	}
+	if _, err := sc.dec.ReadToken(); err != nil {
+		return malformed()
+	}
+	if _, err := sc.dec.ReadToken(); err != io.EOF {
+		return malformed()
+	}
+	if caseCollision {
 		return fmt.Errorf("two claims of the payload differ only in the case of their name: %w", ErrMalformed)
 	}
 	var exp, nbf, iat time.Time
-	for _, d := range []struct {
-		f   *float64
-		out *time.Time
-	}{{r.Exp, &exp}, {r.Nbf, &nbf}, {r.Iat, &iat}} {
-		if d.f == nil {
-			continue
-		}
-		t, ok := numericDate(*d.f)
+	if hasExp {
+		t, ok := numericDate(expVal)
 		if !ok {
 			return fmt.Errorf("a date claim is out of range: %w", ErrMalformed)
 		}
-		*d.out = t
+		exp = t
 	}
-	aud, err := audience(r.Aud)
-	if err != nil {
-		return err
+	if hasNbf {
+		t, ok := numericDate(nbfVal)
+		if !ok {
+			return fmt.Errorf("a date claim is out of range: %w", ErrMalformed)
+		}
+		nbf = t
+	}
+	if hasIat {
+		t, ok := numericDate(iatVal)
+		if !ok {
+			return fmt.Errorf("a date claim is out of range: %w", ErrMalformed)
+		}
+		iat = t
+	}
+	if audErr != nil {
+		return audErr
 	}
 	now := v.now()
 	switch {
-	case r.Exp == nil:
+	case !hasExp:
 		return ErrNoExpiry
 	case !now.Before(exp.Add(v.leeway)):
 		return ErrExpired
-	case r.Nbf != nil && now.Add(v.leeway).Before(nbf):
+	case hasNbf && now.Add(v.leeway).Before(nbf):
 		return ErrNotYetValid
-	case r.Iat != nil && iat.After(now.Add(v.leeway)):
+	case hasIat && iat.After(now.Add(v.leeway)):
 		return ErrNotYetValid
-	case len(v.issuers) > 0 && !slices.Contains(v.issuers, r.Iss):
+	case len(v.issuers) > 0 && !issMatch:
 		return ErrIssuer
-	}
-	if !v.anyAud {
-		for _, a := range aud {
-			if slices.Contains(v.audiences, a) {
-				return nil
-			}
-		}
+	case !v.anyAud && !audMatch:
 		return ErrAudience
 	}
 	return nil
