@@ -472,3 +472,83 @@ func FuzzParserNeverPanicsAndKeepsItsLimits(f *testing.F) {
 		}
 	})
 }
+
+func TestSmallBufferReadAndSkipBodyPreserveExactFramingAroundFalseBoundaries(t *testing.T) {
+	payload := strings.Repeat("a", 4096) + "\r\n--XyZmore" + strings.Repeat("b", 4096) + "\r\n--Xy" + strings.Repeat("c", 1024)
+	body := part(`form-data; name="skip"`, "", payload) + part(`form-data; name="keep"`, "", payload) + "--XyZ--"
+
+	for _, bufSize := range []int{1, 2, 7, 64, 512} {
+		var p Parser
+		if err := p.Reset([]byte("XyZ"), make([]byte, 32<<10), &trickle{[]byte(body), 32 << 10}, 10); err != nil {
+			t.Fatal(err)
+		}
+		h1, err := p.Next()
+		if err != nil || string(h1.Name) != "skip" {
+			t.Fatalf("bufSize %d first part: %+v %v", bufSize, h1, err)
+		}
+		// Skip first part without reading it (exercises skipBody).
+		h2, err := p.Next()
+		if err != nil || string(h2.Name) != "keep" {
+			t.Fatalf("bufSize %d second part: %+v %v", bufSize, h2, err)
+		}
+		var got []byte
+		tmp := make([]byte, bufSize)
+		for {
+			n, err := p.Read(tmp)
+			got = append(got, tmp[:n]...)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("bufSize %d Read: %v", bufSize, err)
+			}
+		}
+		if string(got) != payload {
+			t.Fatalf("bufSize %d: got %d bytes, want %d bytes", bufSize, len(got), len(payload))
+		}
+		if _, err := p.Next(); err != io.EOF {
+			t.Fatalf("bufSize %d after last part: err = %v, want EOF", bufSize, err)
+		}
+	}
+}
+
+func BenchmarkSkipBody1MiB(b *testing.B) {
+	raw := []byte(part(`form-data; name="big"`, "", strings.Repeat("x", 1<<20)) + part(`form-data; name="tail"`, "", "ok") + "--XyZ--")
+	win := make([]byte, 32<<10)
+	b.SetBytes(1 << 20)
+	b.ReportAllocs()
+	for b.Loop() {
+		var p Parser
+		_ = p.Reset([]byte("XyZ"), win, &trickle{raw, 32 << 10}, 10)
+		if _, err := p.Next(); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := p.Next(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReadSmall64B(b *testing.B) {
+	raw := []byte(part(`form-data; name="big"`, "", strings.Repeat("x", 256<<10)) + "--XyZ--")
+	win := make([]byte, 32<<10)
+	var dst [64]byte
+	b.SetBytes(256 << 10)
+	b.ReportAllocs()
+	for b.Loop() {
+		var p Parser
+		_ = p.Reset([]byte("XyZ"), win, &trickle{raw, 32 << 10}, 10)
+		if _, err := p.Next(); err != nil {
+			b.Fatal(err)
+		}
+		for {
+			_, err := p.Read(dst[:])
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}

@@ -623,11 +623,42 @@ func equalFold(b []byte, lower string) bool {
 	return true
 }
 
-// skipBody discards the rest of the current part.
+// skipBody discards the rest of the current part without copying bytes out of the window.
 func (p *Parser) skipBody() error {
-	var scratch [512]byte
+	d := p.delim[:p.dlen]
 	for p.st == sBody {
-		if _, err := p.Read(scratch[:]); err != nil && err != io.EOF {
+		avail := p.buf[p.r:p.w]
+		i := bytes.Index(avail, d)
+		switch {
+		case i > 0:
+			p.r += i
+			continue
+		case i == 0:
+			switch t, pad := delimTail(avail[p.dlen:]); t {
+			case tailShort:
+				if err := p.need(len(avail) + 1); err != nil {
+					return err
+				}
+				continue
+			case tailDelim:
+				p.r += p.dlen + pad
+				p.st = sAfter
+				return nil
+			case tailOver:
+				return ErrMalformed
+			}
+			// "\r\n--boundary" followed by more boundary characters is data.
+			p.r++
+			continue
+		}
+		if safe := len(avail) - (p.dlen - 1); safe > 0 {
+			p.r += safe
+			continue
+		}
+		if err := p.fill(); err != nil {
+			if err == io.EOF {
+				return ErrTruncated
+			}
 			return err
 		}
 	}
@@ -646,7 +677,13 @@ func (p *Parser) Read(b []byte) (int, error) {
 			return 0, io.EOF
 		}
 		avail := p.buf[p.r:p.w]
-		i := bytes.Index(avail, d)
+		// Only scan far enough to decide up to len(b) bytes: any delimiter starting at or past
+		// len(b) cannot shorten this Read.
+		scan := avail
+		if lim := len(b) + p.dlen - 1; len(scan) > lim {
+			scan = scan[:lim]
+		}
+		i := bytes.Index(scan, d)
 		switch {
 		case i > 0:
 			n := copy(b, avail[:i])
@@ -671,7 +708,7 @@ func (p *Parser) Read(b []byte) (int, error) {
 			p.r++
 			return 1, nil
 		}
-		if safe := len(avail) - (p.dlen - 1); safe > 0 {
+		if safe := len(scan) - (p.dlen - 1); safe > 0 {
 			n := copy(b, avail[:safe])
 			p.r += n
 			return n, nil
