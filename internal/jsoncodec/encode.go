@@ -39,12 +39,30 @@ const (
 	eUnion // a struct with a Discriminator method (union.go)
 )
 
+const (
+	eMapGeneric uint8 = iota
+	eMapStringString
+	eMapStringInt
+	eMapStringInt64
+	eMapStringFloat64
+	eMapStringBool
+)
+
+var (
+	mapStringStringType  = reflect.TypeFor[map[string]string]()
+	mapStringIntType     = reflect.TypeFor[map[string]int]()
+	mapStringInt64Type   = reflect.TypeFor[map[string]int64]()
+	mapStringFloat64Type = reflect.TypeFor[map[string]float64]()
+	mapStringBoolType    = reflect.TypeFor[map[string]bool]()
+)
+
 // enode is one node of an encoding plan.
 type enode struct {
-	kind ekind
-	typ  reflect.Type
-	bits int // int, uint, float: 8, 16, 32 or 64
-	size uintptr
+	kind    ekind
+	mapKind uint8
+	typ     reflect.Type
+	bits    int // int, uint, float: 8, 16, 32 or 64
+	size    uintptr
 
 	elem   *enode // slice, array, map, ptr, opt, null
 	arrLen int
@@ -281,6 +299,18 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 			return nil, err
 		}
 		n.elem = en
+		switch t {
+		case mapStringStringType:
+			n.mapKind = eMapStringString
+		case mapStringIntType:
+			n.mapKind = eMapStringInt
+		case mapStringInt64Type:
+			n.mapKind = eMapStringInt64
+		case mapStringFloat64Type:
+			n.mapKind = eMapStringFloat64
+		case mapStringBoolType:
+			n.mapKind = eMapStringBool
+		}
 	default:
 		return nil, refusal(path, "a field of kind %s cannot be encoded", k)
 	}
@@ -476,9 +506,61 @@ func emptyJSON(b []byte) bool {
 }
 
 // isZero is v2's omitzero test: the type's IsZero method when it has one, else Go's zero
-// value. A nil pointer or interface is zero without calling it. It goes through reflect, which
-// allocates nothing for a pointer to the field.
+// value. A nil pointer or interface is zero without calling it. Built-in kinds avoid reflect.
 func isZero(f *efield, p unsafe.Pointer) bool {
+	switch f.node.kind {
+	case eTime:
+		return (*time.Time)(p).IsZero()
+	case eDate:
+		return (*wire.Date)(p).IsZero()
+	case eULID:
+		return (*wire.ULID)(p).IsZero()
+	case eUUID:
+		return *(*uuid.UUID)(p) == (uuid.UUID{})
+	}
+	if !f.zeroer && !f.zeroerPtr {
+		switch f.node.kind {
+		case eBool:
+			return !*(*bool)(p)
+		case eInt:
+			switch f.node.bits {
+			case 8:
+				return *(*int8)(p) == 0
+			case 16:
+				return *(*int16)(p) == 0
+			case 32:
+				return *(*int32)(p) == 0
+			default:
+				return *(*int64)(p) == 0
+			}
+		case eUint:
+			switch f.node.bits {
+			case 8:
+				return *(*uint8)(p) == 0
+			case 16:
+				return *(*uint16)(p) == 0
+			case 32:
+				return *(*uint32)(p) == 0
+			default:
+				return *(*uint64)(p) == 0
+			}
+		case eFloat:
+			if f.node.bits == 32 {
+				return math.Float32bits(*(*float32)(p)) == 0
+			}
+			return math.Float64bits(*(*float64)(p)) == 0
+		case eString:
+			return *(*string)(p) == ""
+		case eSlice:
+			return (*sliceHeader)(p).data == nil
+		case eMap, ePtr:
+			return *(*unsafe.Pointer)(p) == nil
+		case eNull:
+			if *(*bool)(unsafe.Add(p, f.node.flagOff)) {
+				return false
+			}
+		}
+	}
 	v := reflect.NewAt(f.typ, noescape(p))
 	if f.zeroerPtr {
 		// A pointer-receiver method could keep its receiver, and p may be on a stack
@@ -527,21 +609,44 @@ func appendList(dst []byte, n *enode, data unsafe.Pointer, count int, depth int)
 	return append(dst, ']'), nil
 }
 
-// appendMap writes the members in key order, so equal maps encode to equal bytes. v2's
-// default order is unspecified; sorting costs allocations, and a map is already off the
-// zero-allocation path.
+// appendMap writes the members in key order, so equal maps encode to equal bytes. Common
+// map[string]V shapes take typed fast paths with a stack key buffer for <= 16 keys (0 allocs).
 func appendMap(dst []byte, n *enode, p unsafe.Pointer, depth int) ([]byte, error) {
+	switch n.mapKind {
+	case eMapStringString:
+		return appendMapStringString(dst, *(*map[string]string)(p))
+	case eMapStringInt:
+		return appendMapStringInt(dst, *(*map[string]int)(p))
+	case eMapStringInt64:
+		return appendMapStringInt64(dst, *(*map[string]int64)(p))
+	case eMapStringFloat64:
+		return appendMapStringFloat64(dst, *(*map[string]float64)(p))
+	case eMapStringBool:
+		return appendMapStringBool(dst, *(*map[string]bool)(p))
+	}
 	mv := reflect.NewAt(n.typ, noescape(p)).Elem()
-	if mv.Len() == 0 {
+	ln := mv.Len()
+	if ln == 0 {
 		return append(dst, "{}"...), nil
 	}
-	keys := mv.MapKeys()
-	slices.SortFunc(keys, func(a, b reflect.Value) int {
-		x, y := a.String(), b.String()
+	type mapKV struct {
+		k string
+		v reflect.Value
+	}
+	var entryBuf [16]mapKV
+	entries := entryBuf[:0]
+	if ln > len(entryBuf) {
+		entries = make([]mapKV, 0, ln)
+	}
+	iter := mv.MapRange()
+	for iter.Next() {
+		entries = append(entries, mapKV{k: iter.Key().String(), v: iter.Value()})
+	}
+	slices.SortFunc(entries, func(a, b mapKV) int {
 		switch {
-		case x < y:
+		case a.k < b.k:
 			return -1
-		case x > y:
+		case a.k > b.k:
 			return 1
 		}
 		return 0
@@ -549,21 +654,177 @@ func appendMap(dst []byte, n *enode, p unsafe.Pointer, depth int) ([]byte, error
 	start := len(dst)
 	tmp := reflect.New(n.typ.Elem())
 	dst = append(dst, '{')
+	for i, e := range entries {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		var err error
+		dst, err = appendString(dst, e.k)
+		if err != nil {
+			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+		}
+		dst = append(dst, ':')
+		tmp.Elem().Set(e.v)
+		dst, err = appendValue(dst, n.elem, tmp.UnsafePointer(), depth+1)
+		if err != nil {
+			return dst[:start], err
+		}
+	}
+	return append(dst, '}'), nil
+}
+
+func appendMapStringString(dst []byte, m map[string]string) ([]byte, error) {
+	if len(m) == 0 {
+		return append(dst, "{}"...), nil
+	}
+	var keyBuf [16]string
+	keys := keyBuf[:0]
+	if len(m) > len(keyBuf) {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	start := len(dst)
+	dst = append(dst, '{')
 	for i, k := range keys {
 		if i > 0 {
 			dst = append(dst, ',')
 		}
 		var err error
-		dst, err = appendString(dst, k.String())
+		dst, err = appendString(dst, k)
 		if err != nil {
 			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
 		}
 		dst = append(dst, ':')
-		tmp.Elem().Set(mv.MapIndex(k))
-		dst, err = appendValue(dst, n.elem, tmp.UnsafePointer(), depth+1)
+		dst, err = appendString(dst, m[k])
 		if err != nil {
 			return dst[:start], err
 		}
+	}
+	return append(dst, '}'), nil
+}
+
+func appendMapStringInt(dst []byte, m map[string]int) ([]byte, error) {
+	if len(m) == 0 {
+		return append(dst, "{}"...), nil
+	}
+	var keyBuf [16]string
+	keys := keyBuf[:0]
+	if len(m) > len(keyBuf) {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	start := len(dst)
+	dst = append(dst, '{')
+	for i, k := range keys {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		var err error
+		dst, err = appendString(dst, k)
+		if err != nil {
+			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+		}
+		dst = append(dst, ':')
+		dst = strconv.AppendInt(dst, int64(m[k]), 10)
+	}
+	return append(dst, '}'), nil
+}
+
+func appendMapStringInt64(dst []byte, m map[string]int64) ([]byte, error) {
+	if len(m) == 0 {
+		return append(dst, "{}"...), nil
+	}
+	var keyBuf [16]string
+	keys := keyBuf[:0]
+	if len(m) > len(keyBuf) {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	start := len(dst)
+	dst = append(dst, '{')
+	for i, k := range keys {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		var err error
+		dst, err = appendString(dst, k)
+		if err != nil {
+			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+		}
+		dst = append(dst, ':')
+		dst = strconv.AppendInt(dst, m[k], 10)
+	}
+	return append(dst, '}'), nil
+}
+
+func appendMapStringFloat64(dst []byte, m map[string]float64) ([]byte, error) {
+	if len(m) == 0 {
+		return append(dst, "{}"...), nil
+	}
+	var keyBuf [16]string
+	keys := keyBuf[:0]
+	if len(m) > len(keyBuf) {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	start := len(dst)
+	dst = append(dst, '{')
+	for i, k := range keys {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		var err error
+		dst, err = appendString(dst, k)
+		if err != nil {
+			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+		}
+		dst = append(dst, ':')
+		dst, err = appendFloat(dst, m[k], 64)
+		if err != nil {
+			return dst[:start], err
+		}
+	}
+	return append(dst, '}'), nil
+}
+
+func appendMapStringBool(dst []byte, m map[string]bool) ([]byte, error) {
+	if len(m) == 0 {
+		return append(dst, "{}"...), nil
+	}
+	var keyBuf [16]string
+	keys := keyBuf[:0]
+	if len(m) > len(keyBuf) {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	start := len(dst)
+	dst = append(dst, '{')
+	for i, k := range keys {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		var err error
+		dst, err = appendString(dst, k)
+		if err != nil {
+			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+		}
+		dst = append(dst, ':')
+		dst = strconv.AppendBool(dst, m[k])
 	}
 	return append(dst, '}'), nil
 }

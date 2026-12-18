@@ -271,11 +271,11 @@ func TestTheFastPathHoldsUnsignedRulesAsTheTokenizerDoes(t *testing.T) {
 		t.Fatalf("not on the fast path: %v", err)
 	}
 	var v flatUint
-	if !d.decodeFast([]byte(`{"n":5,"p":443}`), unsafe.Pointer(&v)) || v.N != 5 || v.P != 443 {
+	if !d.decodeFast([]byte(`{"n":5,"p":443}`), unsafe.Pointer(&v), nil) || v.N != 5 || v.P != 443 {
 		t.Fatalf("decoded %+v", v)
 	}
 	for _, body := range []string{`{"n":4,"p":80}`, `{"n":5,"p":81}`} {
-		if d.decodeFast([]byte(body), unsafe.Pointer(&v)) {
+		if d.decodeFast([]byte(body), unsafe.Pointer(&v), nil) {
 			t.Errorf("the fast path accepted %s", body)
 		}
 	}

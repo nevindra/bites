@@ -491,8 +491,9 @@ type state struct {
 	depth int
 
 	// skipName is the member a union's variant leaves to the union, at the depth of its object.
-	skipName  string
-	skipDepth int
+	skipName     string
+	skipDepth    int
+	depthChecked bool // true when an enclosing union/delegate already verified withinDepth for this subtree
 
 	// Scratch targets for common map[string]V values so mapValue allocates nothing per entry.
 	mapStr  string
@@ -527,7 +528,7 @@ var emptyBase struct{}
 //
 // After a fatal error dst holds a partial value and must not be used.
 func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs *Errors) error {
-	if d.fast && d.decodeFast(body, dst) {
+	if d.fast && d.decodeFast(body, dst, slab) {
 		return nil
 	}
 	return d.decodeTokens(body, dst, slab, errs)
@@ -535,8 +536,8 @@ func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs 
 
 // DecodeFast attempts the zero-error fast path without touching any Errors list; it returns false
 // when the body or type needs DecodeTokens.
-func (d *Decoder) DecodeFast(body []byte, dst unsafe.Pointer) bool {
-	return d.fast && d.decodeFast(body, dst)
+func (d *Decoder) DecodeFast(body []byte, dst unsafe.Pointer, slab *wire.Slab) bool {
+	return d.fast && d.decodeFast(body, dst, slab)
 }
 
 // DecodeTokens runs the full tokenizer path and records semantic errors into errs.
@@ -548,7 +549,7 @@ func (d *Decoder) DecodeTokens(body []byte, dst unsafe.Pointer, slab *wire.Slab,
 // error.
 func (d *Decoder) decodeTokens(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs *Errors) error {
 	s := statePool.Get().(*state)
-	s.plan, s.body, s.slab, s.errs, s.depth = d, body, slab, errs, 0
+	s.plan, s.body, s.slab, s.errs, s.depth, s.depthChecked = d, body, slab, errs, 0, false
 	s.buf = *bytes.NewBuffer(body)
 	s.dec.Reset(&s.buf)
 	s.path = s.path[:0]
@@ -571,7 +572,7 @@ const maxPooled = 64 << 10
 // release drops every reference to the request, and every buffer past maxPooled, then puts s back
 // in the pool.
 func (s *state) release() {
-	s.plan, s.body, s.slab, s.errs, s.skipName, s.mapStr = nil, nil, nil, nil, "", ""
+	s.plan, s.body, s.slab, s.errs, s.skipName, s.mapStr, s.depthChecked = nil, nil, nil, nil, "", "", false
 	s.buf = bytes.Buffer{}
 	s.dec.Reset(emptyReader)
 	s.trim()
@@ -738,6 +739,9 @@ func (s *state) scalar() ([]byte, error) {
 // read by jsontext under its own limit of 10000, so it is measured first. It reads only the
 // brackets and the strings: the tokenizer still judges whether the value is JSON.
 func (s *state) withinDepth() bool {
+	if s.depthChecked {
+		return true
+	}
 	b := s.body[s.dec.InputOffset():]
 	level, room := 0, s.plan.opt.MaxDepth-s.depth
 	for i := 0; i < len(b); i++ {
@@ -1224,7 +1228,7 @@ func (s *state) slice(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 	s.dec.ReadToken()
 	hdr := (*sliceHeader)(dst)
 	dirty := hdr.cap // elements in a reused backing array may be non-zero; freshly grown ones are already zero
-	sv := reflect.NewAt(n.typ, noescape(dst)).Elem()
+	var sv reflect.Value
 	cnt, over, badItem := 0, false, false
 	for {
 		ek := s.dec.PeekKind()
@@ -1246,12 +1250,18 @@ func (s *state) slice(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 		}
 		if cnt == hdr.cap {
 			// Double, and start at 4, so three small elements cost one allocation.
+			if !sv.IsValid() {
+				sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+			}
 			sv.SetLen(cnt)
 			sv.Grow(max(cnt, 4))
 		}
-		sv.SetLen(cnt + 1)
+		hdr.len = cnt + 1
 		elem := unsafe.Add(hdr.data, uintptr(cnt)*n.size)
 		if cnt < dirty {
+			if !sv.IsValid() {
+				sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+			}
 			sv.Index(cnt).SetZero() // a reused backing array holds the last request's element
 		}
 		s.path = append(s.path, seg{idx: cnt, isIx: true})
@@ -1516,6 +1526,43 @@ func noescape(p unsafe.Pointer) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&x))
 }
 
+// peekUnionFirstTag checks whether the JSON object at b[i:] starts with the union's discriminator
+// as a plain ASCII string member naming a known variant. When it does, state.union decodes the
+// variant in a single pass directly on the parent state without buffering or re-scanning.
+func peekUnionFirstTag(b []byte, i int, n *dnode) *dvariant {
+	i = skipSpace(b, i)
+	if i >= len(b) || b[i] != '{' {
+		return nil
+	}
+	i = skipSpace(b, i+1)
+	if i >= len(b) || b[i] != '"' {
+		return nil
+	}
+	kend, ok := plainString(b, i+1)
+	if !ok || string(b[i+1:kend]) != n.tagName {
+		return nil
+	}
+	i = skipSpace(b, kend+1)
+	if i >= len(b) || b[i] != ':' {
+		return nil
+	}
+	i = skipSpace(b, i+1)
+	if i >= len(b) || b[i] != '"' {
+		return nil
+	}
+	vend, ok := plainString(b, i+1)
+	if !ok {
+		return nil
+	}
+	tag := b[i+1 : vend]
+	for idx := range n.variants {
+		if string(tag) == n.variants[idx].tag {
+			return &n.variants[idx]
+		}
+	}
+	return nil
+}
+
 // union decodes a union (union.go): the object is read whole, its discriminator member is found
 // wherever it sits, and the object is decoded again as that variant, which reads past the
 // discriminator. A tag that names no variant is a mistake at the discriminator's location, and so
@@ -1523,6 +1570,16 @@ func noescape(p unsafe.Pointer) unsafe.Pointer {
 func (s *state) union(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, error) {
 	if k != '{' {
 		return s.mismatch(msgObject)
+	}
+	if vr := peekUnionFirstTag(s.body, int(s.dec.InputOffset()), n); vr != nil {
+		prevName, prevDepth := s.skipName, s.skipDepth
+		s.skipName, s.skipDepth = n.tagName, s.depth+1
+		ok, err := s.value(vr.node, unsafe.Add(dst, vr.valOff))
+		s.skipName, s.skipDepth = prevName, prevDepth
+		if ok && err == nil {
+			*(*bool)(unsafe.Add(dst, vr.flagOff)) = true
+		}
+		return ok, err
 	}
 	if !s.withinDepth() {
 		return false, ErrDepth
@@ -1578,7 +1635,7 @@ func (s *state) union(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 	}
 	sub.buf = *bytes.NewBuffer(raw)
 	sub.dec.Reset(&sub.buf)
-	sub.plan, sub.body, sub.slab, sub.errs, sub.depth = s.plan, raw, s.slab, s.errs, s.depth
+	sub.plan, sub.body, sub.slab, sub.errs, sub.depth, sub.depthChecked = s.plan, raw, s.slab, s.errs, s.depth, true
 	sub.path = append(sub.path[:0], s.path...)
 	sub.seen = sub.seen[:0]
 	sub.skipName, sub.skipDepth = n.tagName, s.depth+1

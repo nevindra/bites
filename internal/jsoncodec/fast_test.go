@@ -49,7 +49,7 @@ func flatDecoder(tb testing.TB) *Decoder {
 func agree(t *testing.T, d *Decoder, body []byte) (fast bool) {
 	t.Helper()
 	var a, b Flat
-	if !d.decodeFast(body, unsafe.Pointer(&a)) {
+	if !d.decodeFast(body, unsafe.Pointer(&a), wire.NewSlab(len(body)+64)) {
 		return false
 	}
 	var errs Errors
@@ -69,6 +69,9 @@ func TestAFlatBodyInsideTheSubsetIsDecodedOnTheFastPathAndAgreesWithTheTokenizer
 		" \t\r\n" + flatBody + "\n ",
 		`{"name":"","small":0,"age":-0,"count":0,"big":0,"ratio":0,"score":1E+2,"active":false,"level":"low","code":"a","n":1}`,
 		`{ "n" : 1 , "code" : "ab" , "level" : "low" , "active" : true , "score" : 0.5 , "ratio" : 2 , "big" : 1 , "count" : 1 , "age" : 1 , "small" : 127 , "name" : "x~` + "\x7f" + `" }`,
+		`{"name":"` + "\\" + `u0041",` + flatRest,
+		`{"name":"é",` + flatRest,
+		`{"name":"a\tb",` + flatRest,
 	} {
 		if !agree(t, d, []byte(s)) {
 			t.Errorf("%q fell back to the tokenizer, want the fast path", s)
@@ -80,9 +83,9 @@ func TestABodyOutsideTheSubsetFallsBackAndTheTokenizerAnswersAsBefore(t *testing
 	d := flatDecoder(t)
 	for _, s := range []string{
 		``, `null`, `[]`, `{}`, `{} x`, `{"name":"a"`, flatBody + `,`,
-		`{"name":"` + "\\" + `u0041",` + flatRest, // an escape
-		`{"name":"é",` + flatRest,                 // not ASCII
-		`{"name":"a\tb",` + flatRest,              // a control byte
+		"{\"name\":\"a\tb\"," + flatRest,          // raw control byte 0x09
+		"{\"name\":\"a\xffb\"," + flatRest,        // invalid UTF-8
+		`{"name":"a\xb",` + flatRest,              // invalid escape
 		`{"name":"a","name":"b"}`,                 // a duplicate
 		`{"other":1}`,                             // unknown
 		`{"age":1.0}`, `{"age":1e2}`, `{"age":01}`, `{"small":128}`, `{"count":-1}`, `{"ratio":1e999}`,
@@ -210,11 +213,11 @@ func TestAFlatBodyWhoseFieldsHaveRulesStaysOnTheFastPathUntilARuleFails(t *testi
 		t.Fatal("a flat struct whose fields have rules is not on the fast path")
 	}
 	var v CheckedFlat
-	if !d.decodeFast([]byte(`{"mail":"a@b","cc":"c@d","n":2}`), unsafe.Pointer(&v)) || v.Mail != "a@b" || v.Cc.Or("") != "c@d" || v.N != 2 {
+	if !d.decodeFast([]byte(`{"mail":"a@b","cc":"c@d","n":2}`), unsafe.Pointer(&v), nil) || v.Mail != "a@b" || v.Cc.Or("") != "c@d" || v.N != 2 {
 		t.Fatalf("a body whose rules pass was not decoded on the fast path: %+v", v)
 	}
 	for _, body := range []string{`{"mail":"@b","n":1}`, `{"mail":"a","n":3}`, `{"mail":"a","n":1,"id":4}`} {
-		if d.decodeFast([]byte(body), unsafe.Pointer(&v)) {
+		if d.decodeFast([]byte(body), unsafe.Pointer(&v), nil) {
 			t.Fatalf("%s: a body a rule refuses was accepted by the fast path, which reports no errors", body)
 		}
 	}
@@ -239,7 +242,7 @@ func benchFast[T any](b *testing.B) {
 	body := []byte(`{"name":"Ada Lovelace","mail":"ada@example.com"}`)
 	b.ReportAllocs()
 	for b.Loop() {
-		if !d.decodeFast(body, unsafe.Pointer(&v)) {
+		if !d.decodeFast(body, unsafe.Pointer(&v), nil) {
 			b.Fatal("the body left the fast path")
 		}
 	}

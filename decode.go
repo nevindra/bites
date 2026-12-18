@@ -664,7 +664,7 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, st *reqS
 	if b.opt {
 		*(*bool)(unsafe.Add(in, b.optOff)) = true
 	}
-	if !b.dec.DecodeFast(body, val) {
+	if !b.dec.DecodeFast(body, val, ex.Slab()) {
 		st = needState(st)
 		errs := &st.errs
 		n0 := len(errs.List)

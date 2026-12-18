@@ -2,11 +2,13 @@ package jsoncodec
 
 import (
 	"encoding/binary"
+	"encoding/json/jsontext"
 	"math/bits"
 	"reflect"
 	"slices"
 	"strconv"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 	"uuid"
 
@@ -33,7 +35,7 @@ var (
 // prepareFast reports whether n can be decoded by the fast path. It does not mutate n, so cached
 // nodes stay safe for concurrent use.
 func prepareFast(n *dnode, undescribed bool) bool {
-	if n.kind != dStruct {
+	if n.kind != dStruct && n.kind != dSlice {
 		return false
 	}
 	seen := map[*dnode]bool{}
@@ -44,7 +46,7 @@ func canFastNode(n *dnode, undescribed bool, seen map[*dnode]bool) bool {
 	switch n.kind {
 	case dBool, dInt, dUint, dFloat, dString, dEnum, dUUID, dULID, dDate, dTime:
 		return true
-	case dOpt:
+	case dOpt, dNull:
 		return canFastNode(n.elem, undescribed, seen)
 	case dSlice:
 		return canFastNode(n.elem, undescribed, seen)
@@ -74,16 +76,21 @@ func canFastNode(n *dnode, undescribed bool, seen map[*dnode]bool) bool {
 // decodeFast decodes body into dst when it is inside the subset, and reports whether it did.
 // When it gives up dst may hold some members; the tokenizer then stores every member the body
 // has, and the fast path never stores one the body lacks, so what it left is overwritten.
-func (d *Decoder) decodeFast(body []byte, dst unsafe.Pointer) bool {
+func (d *Decoder) decodeFast(body []byte, dst unsafe.Pointer, slab *wire.Slab) bool {
 	i := skipSpace(body, 0)
-	i, ok := fastStruct(d.root, body, i, dst, 0, d.opt.MaxDepth)
+	var ok bool
+	if d.root.kind == dSlice {
+		i, ok = fastSlice(d.root, body, i, dst, slab, 0, d.opt.MaxDepth)
+	} else {
+		i, ok = fastStruct(d.root, body, i, dst, slab, 0, d.opt.MaxDepth)
+	}
 	if !ok {
 		return false
 	}
 	return skipSpace(body, i) == len(body)
 }
 
-func fastStruct(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDepth int) (int, bool) {
+func fastStruct(n *dnode, body []byte, i int, dst unsafe.Pointer, slab *wire.Slab, depth, maxDepth int) (int, bool) {
 	depth++
 	if depth > maxDepth {
 		return i, false
@@ -124,7 +131,7 @@ func fastStruct(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDept
 				flag = (*bool)(unsafe.Add(p, vn.flagOff))
 				p, vn = unsafe.Add(p, vn.valOff), vn.elem
 			}
-			if i, ok = fastValue(vn, body, i, p, depth, maxDepth); !ok {
+			if i, ok = fastValue(vn, body, i, p, slab, depth, maxDepth); !ok {
 				return i, false
 			}
 			if flag != nil {
@@ -150,7 +157,7 @@ func fastStruct(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDept
 	return i, true
 }
 
-func fastSlice(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDepth int) (int, bool) {
+func fastSlice(n *dnode, body []byte, i int, dst unsafe.Pointer, slab *wire.Slab, depth, maxDepth int) (int, bool) {
 	depth++
 	if depth > maxDepth {
 		return i, false
@@ -181,7 +188,7 @@ func fastSlice(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDepth
 			hdr.len = cnt + 1
 			elem := unsafe.Add(hdr.data, uintptr(cnt)*n.size)
 			if cnt < dirty {
-				if elemKind == dStruct || elemKind == dSlice {
+				if elemKind == dStruct || elemKind == dSlice || elemKind == dNull || elemKind == dOpt {
 					if !sv.IsValid() {
 						sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
 					}
@@ -189,7 +196,7 @@ func fastSlice(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDepth
 				}
 			}
 			var ok bool
-			i, ok = fastValue(n.elem, body, i, elem, depth, maxDepth)
+			i, ok = fastValue(n.elem, body, i, elem, slab, depth, maxDepth)
 			if !ok {
 				return i, false
 			}
@@ -226,35 +233,44 @@ func fastSlice(n *dnode, body []byte, i int, dst unsafe.Pointer, depth, maxDepth
 // fastValue stores the value at b[i:] in p, as n says, and returns the index after it. A value
 // the next byte does not end (a number followed by '.', "truex") is refused by the caller, which
 // wants space, ',' or '}'/']' there.
-func fastValue(n *dnode, b []byte, i int, p unsafe.Pointer, depth, maxDepth int) (int, bool) {
+func fastValue(n *dnode, b []byte, i int, p unsafe.Pointer, slab *wire.Slab, depth, maxDepth int) (int, bool) {
 	if i >= len(b) {
 		return i, false
 	}
 	switch n.kind {
+	case dNull:
+		if len(b)-i >= 4 && string(b[i:i+4]) == "null" {
+			*(*bool)(unsafe.Add(p, n.flagOff)) = false
+			return i + 4, true
+		}
+		end, ok := fastValue(n.elem, b, i, unsafe.Add(p, n.valOff), slab, depth, maxDepth)
+		if !ok {
+			return i, false
+		}
+		*(*bool)(unsafe.Add(p, n.flagOff)) = true
+		return end, true
 	case dString, dEnum:
 		if b[i] != '"' {
 			return i, false
 		}
-		end, ok := plainString(b, i+1)
+		s, next, ok := fastString(b, i+1, slab)
 		if !ok {
 			return i, false
 		}
-		v := b[i+1 : end]
 		if n.kind == dEnum {
 			for _, e := range n.vals {
-				if string(v) == e {
+				if s == e {
 					*(*string)(p) = e // the listed string, as the tokenizer's path stores
-					return end + 1, true
+					return next, true
 				}
 			}
 			return i, false
 		}
-		s := asString(v)
 		if n.con.Kind != wire.ConNone && !n.con.OKString(s) {
 			return i, false
 		}
 		*(*string)(p) = s
-		return end + 1, true
+		return next, true
 	case dBool:
 		if len(b)-i >= 4 && string(b[i:i+4]) == "true" {
 			*(*bool)(p) = true
@@ -375,9 +391,9 @@ func fastValue(n *dnode, b []byte, i int, p unsafe.Pointer, depth, maxDepth int)
 		*(*time.Time)(p) = t
 		return end + 1, true
 	case dStruct:
-		return fastStruct(n, b, i, p, depth, maxDepth)
+		return fastStruct(n, b, i, p, slab, depth, maxDepth)
 	case dSlice:
-		return fastSlice(n, b, i, p, depth, maxDepth)
+		return fastSlice(n, b, i, p, slab, depth, maxDepth)
 	}
 	return i, false
 }
@@ -468,6 +484,73 @@ func skipSpace(b []byte, i int) int {
 		}
 	}
 	return i
+}
+
+// fastString reads a JSON string starting right after the opening '"' at b[i:]. Printable ASCII
+// without escapes uses the SWAR fast path; valid multi-byte UTF-8 points directly into b with no
+// copy; escaped strings unquote on the stack and copy into slab.
+func fastString(b []byte, i int, slab *wire.Slab) (string, int, bool) {
+	start := i
+	if i+8 <= len(b) {
+		if m := specialIn(binary.LittleEndian.Uint64(b[i:])); m != 0 {
+			j := i + bits.TrailingZeros64(m)>>3
+			if b[j] == '"' {
+				return asString(b[start:j]), j + 1, true
+			}
+			i = j
+			goto slow
+		}
+		i += 8
+	}
+	if i = plainRun(b, i); i < len(b) && b[i] == '"' {
+		return asString(b[start:i]), i + 1, true
+	}
+slow:
+	hasEscape := false
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			if !hasEscape {
+				return asString(b[start:i]), i + 1, true
+			}
+			s, ok := fastUnquote(b[start-1:i+1], slab)
+			return s, i + 1, ok
+		}
+		if c == '\\' {
+			hasEscape = true
+			i += 2
+			continue
+		}
+		if c < 0x20 {
+			return "", 0, false
+		}
+		if c < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && w == 1 {
+			return "", 0, false
+		}
+		i += w
+	}
+	return "", 0, false
+}
+
+//go:noinline
+func fastUnquote(raw []byte, slab *wire.Slab) (string, bool) {
+	if slab == nil {
+		return "", false
+	}
+	var stackBuf [256]byte
+	unq, err := jsontext.AppendUnquote(stackBuf[:0], raw)
+	if err != nil {
+		return "", false
+	}
+	if len(unq) == 0 {
+		return "", true
+	}
+	return slab.Copy(unq), true
 }
 
 // plainString returns the index of the quote that closes the string whose content starts at i,
