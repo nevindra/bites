@@ -168,61 +168,81 @@ func compareMethods(a, b string) rel {
 	return relDisjoint
 }
 
-// comparePaths relates the sets of paths two segment lists match and, when
-// they share some, returns one path both match (for the conflict message).
-func comparePaths(a, b []seg) (rel, string) {
+// comparePaths relates the sets of paths two segment lists match without allocating.
+func comparePaths(a, b []seg) rel {
 	r := relEqual
-	var ex strings.Builder
 	for k := 0; ; k++ {
 		switch {
 		case k >= len(a) && k >= len(b):
-			return r, ex.String()
+			return r
 		case k >= len(a) || k >= len(b):
-			return relDisjoint, ""
+			return relDisjoint
 		}
 		x, y := a[k], b[k]
 		switch {
 		case x.kind == segMulti && y.kind == segMulti:
-			ex.WriteString("/")
-			return r, ex.String()
+			return r
 		case x.kind == segMulti:
-			renderRest(&ex, b[k:])
-			return combine(r, relGeneral), ex.String()
+			return combine(r, relGeneral)
 		case y.kind == segMulti:
-			renderRest(&ex, a[k:])
-			return combine(r, relSpecific), ex.String()
+			return combine(r, relSpecific)
 		case x.kind == segLit && y.kind == segLit:
 			if x.text != y.text {
-				return relDisjoint, ""
+				return relDisjoint
 			}
-			ex.WriteString("/" + x.text)
 		case x.kind == segLit: // y is single
 			if x.text == "" {
-				return relDisjoint, ""
+				return relDisjoint
 			}
 			r = combine(r, relSpecific)
-			ex.WriteString("/" + x.text)
 		case y.kind == segLit: // x is single
 			if y.text == "" {
-				return relDisjoint, ""
+				return relDisjoint
 			}
 			r = combine(r, relGeneral)
-			ex.WriteString("/" + y.text)
+		}
+	}
+}
+
+// overlapExample constructs one concrete path matched by both a and b, called only when
+// registration refuses an overlapping conflict.
+func overlapExample(a, b []seg) string {
+	var ex strings.Builder
+	for k := 0; k < len(a) && k < len(b); k++ {
+		x, y := a[k], b[k]
+		switch {
+		case x.kind == segMulti && y.kind == segMulti:
+			ex.WriteByte('/')
+			return ex.String()
+		case x.kind == segMulti:
+			renderRest(&ex, b[k:])
+			return ex.String()
+		case y.kind == segMulti:
+			renderRest(&ex, a[k:])
+			return ex.String()
+		case x.kind == segLit:
+			ex.WriteByte('/')
+			ex.WriteString(x.text)
+		case y.kind == segLit:
+			ex.WriteByte('/')
+			ex.WriteString(y.text)
 		default:
 			ex.WriteString("/x")
 		}
 	}
+	return ex.String()
 }
 
 func renderRest(ex *strings.Builder, rest []seg) {
 	for _, s := range rest {
 		switch s.kind {
 		case segLit:
-			ex.WriteString("/" + s.text)
+			ex.WriteByte('/')
+			ex.WriteString(s.text)
 		case segSingle:
 			ex.WriteString("/x")
 		default:
-			ex.WriteString("/")
+			ex.WriteByte('/')
 			return
 		}
 	}

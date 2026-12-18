@@ -104,8 +104,13 @@ type lit[H any] struct {
 	node *node[H]
 }
 
+// litMapThreshold switches a node's literal child lookup from a linear slice scan to a map
+// once it holds more than 8 literal children.
+const litMapThreshold = 8
+
 type node[H any] struct {
 	lits         []lit[H]
+	litMap       map[string]*node[H] // populated when len(lits) > litMapThreshold
 	single       *node[H]
 	entries      []*entry[H] // patterns ending exactly here
 	rest         []*entry[H] // patterns whose last segment is a rest wildcard here
@@ -115,6 +120,48 @@ type node[H any] struct {
 	restByMethod []*entry[H] // O(1) method index -> entry for rest
 	restMount    *entry[H]   // method-less mount entry (mi == -1) for rest
 	restMask     uint64      // bitmask of methods in rest
+}
+
+func (n *node[H]) findLit(text string) *node[H] {
+	if n.litMap != nil {
+		return n.litMap[text]
+	}
+	for i := range n.lits {
+		if n.lits[i].text == text {
+			return n.lits[i].node
+		}
+	}
+	return nil
+}
+
+func (n *node[H]) findLitBytes(seg []byte) *node[H] {
+	if n.litMap != nil {
+		return n.litMap[string(seg)]
+	}
+	for i := range n.lits {
+		if n.lits[i].text == string(seg) {
+			return n.lits[i].node
+		}
+	}
+	return nil
+}
+
+func (n *node[H]) addLit(text string) *node[H] {
+	if next := n.findLit(text); next != nil {
+		return next
+	}
+	next := &node[H]{}
+	n.lits = append(n.lits, lit[H]{text, next})
+	if n.litMap != nil {
+		n.litMap[text] = next
+	} else if len(n.lits) > litMapThreshold {
+		m := make(map[string]*node[H], len(n.lits)*2)
+		for _, l := range n.lits {
+			m[l.text] = l.node
+		}
+		n.litMap = m
+	}
+	return next
 }
 
 // Router is the route table, generic over the handler type.
@@ -231,17 +278,7 @@ func (r *Router[H]) Add(method, pattern string, h H, where string) error {
 			}
 			n = n.single
 		default:
-			var next *node[H]
-			for _, l := range n.lits {
-				if l.text == s.text {
-					next = l.node
-				}
-			}
-			if next == nil {
-				next = &node[H]{}
-				n.lits = append(n.lits, lit[H]{s.text, next})
-			}
-			n = next
+			n = n.addLit(s.text)
 		}
 	}
 	n.entries = append(n.entries, e)
@@ -264,12 +301,13 @@ func (r *Router[H]) checkEntry(o *entry[H], method, pattern, where string, segs 
 	if mr == relDisjoint {
 		return nil
 	}
-	pr, ex := comparePaths(segs, o.segs)
+	pr := comparePaths(segs, o.segs)
 	switch combine(mr, pr) {
 	case relEqual:
 		return fmt.Errorf("pattern %q (registered at %s) conflicts with pattern %q (registered at %s): they match the same requests",
 			display(method, pattern), where, display(o.method, o.pattern), o.where)
 	case relOverlap:
+		ex := overlapExample(segs, o.segs)
 		return fmt.Errorf("pattern %q (registered at %s) conflicts with pattern %q (registered at %s): both match %q, and neither is more specific",
 			display(method, pattern), where, display(o.method, o.pattern), o.where, display(moreSpecificMethod(method, o.method), ex))
 	}
@@ -334,12 +372,9 @@ func (r *Router[H]) checkNode(n *node[H], method, pattern, where string, segs []
 		}
 		return nil
 	default:
-		for _, l := range n.lits {
-			if l.text == s.text {
-				if err := r.checkNode(l.node, method, pattern, where, segs, i+1); err != nil {
-					return err
-				}
-				break
+		if child := n.findLit(s.text); child != nil {
+			if err := r.checkNode(child, method, pattern, where, segs, i+1); err != nil {
+				return err
 			}
 		}
 		if s.text != "" && n.single != nil {
@@ -409,11 +444,8 @@ func (r *Router[H]) collectAllow(n *node[H], overlays []*node[H], inherited uint
 			nextOverlays = append(nextOverlays, n.single)
 		}
 		for _, o := range overlays {
-			for _, ol := range o.lits {
-				if ol.text == l.text {
-					nextOverlays = append(nextOverlays, ol.node)
-					break
-				}
+			if child := o.findLit(l.text); child != nil {
+				nextOverlays = append(nextOverlays, child)
 			}
 			if o.single != nil {
 				nextOverlays = append(nextOverlays, o.single)
@@ -595,14 +627,12 @@ func (m *matcher[H]) walk(n *node[H], path []byte, i, depth int) *entry[H] {
 		return nil
 	}
 	seg := path[i:j]
-	for k := range n.lits {
-		if n.lits[k].text == string(seg) {
-			if e := m.visit(n.lits[k].node, path, j+1, depth, last); e != nil {
-				return e
-			}
-			if m.badPath {
-				return nil
-			}
+	if child := n.findLitBytes(seg); child != nil {
+		if e := m.visit(child, path, j+1, depth, last); e != nil {
+			return e
+		}
+		if m.badPath {
+			return nil
 		}
 	}
 	if n.single != nil && segLen > 0 {
@@ -644,11 +674,9 @@ func (m *matcher[H]) walkClean(n *node[H], path []byte, i, depth int) *entry[H] 
 	}
 	seg := path[i:j]
 	last := j == len(path)
-	for k := range n.lits {
-		if n.lits[k].text == string(seg) {
-			if e := m.visitClean(n.lits[k].node, path, j+1, depth, last); e != nil {
-				return e
-			}
+	if child := n.findLitBytes(seg); child != nil {
+		if e := m.visitClean(child, path, j+1, depth, last); e != nil {
+			return e
 		}
 	}
 	if n.single != nil && len(seg) > 0 {

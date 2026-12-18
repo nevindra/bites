@@ -366,3 +366,59 @@ func TestLookupDoesNotAllocate(t *testing.T) {
 		}
 	}
 }
+
+func TestLookupWideTableDoesNotAllocate(t *testing.T) {
+	r := New[int]()
+	for i := range 200 {
+		if err := r.Add("GET", fmt.Sprintf("/api/v1/resource-%03d/{id}", i), i, "w.go:1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.Freeze()
+	var p Params
+	m := []byte("GET")
+	path := []byte("/api/v1/resource-199/42")
+	if h, res, _ := r.Lookup(m, path, &p); res != Found || h != 199 {
+		t.Fatalf("got (%d, %v), want (199, Found)", h, res)
+	}
+	if n := testing.AllocsPerRun(100, func() { r.Lookup(m, path, &p) }); n != 0 {
+		t.Fatalf("wide Lookup allocates %v times, want 0", n)
+	}
+}
+
+func BenchmarkLookupWide200(b *testing.B) {
+	r := New[int]()
+	for i := range 200 {
+		if err := r.Add("GET", fmt.Sprintf("/api/v1/resource-%03d/{id}", i), i, "w.go:1"); err != nil {
+			b.Fatal(err)
+		}
+	}
+	r.Freeze()
+	var p Params
+	m := []byte("GET")
+	path := []byte("/api/v1/resource-199/42")
+	b.ReportAllocs()
+	for b.Loop() {
+		r.Lookup(m, path, &p)
+	}
+}
+
+func BenchmarkAddWide200(b *testing.B) {
+	patterns := make([]string, 200)
+	for i := range patterns {
+		patterns[i] = fmt.Sprintf("/api/v1/resource-%03d/{id}", i)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		r := New[int]()
+		for i, pat := range patterns {
+			if err := r.Add("GET", pat, i, "w.go:1"); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := r.Add("GET", "/api/v1/{any...}", 999, "w.go:2"); err != nil {
+			b.Fatal(err)
+		}
+		r.Freeze()
+	}
+}
