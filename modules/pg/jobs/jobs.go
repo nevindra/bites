@@ -276,7 +276,7 @@ type Queue struct {
 }
 
 type queries struct {
-	insert, existing, claim, complete, retry, fail, snooze, release, heartbeat                    string
+	insert, insertNotify, existing, claim, complete, retry, fail, snooze, release, heartbeat      string
 	fence, completeIn, failIn, clearClaim, ensureQueues, pauseOf, makeQueue, pause, resume, pauses string
 	claimLock, claimLimited                                                                       string
 	rescue, prune, period, periodGet, dbNow, get, state, stateOwn, counts, retryJob, cancel, version string
@@ -387,6 +387,12 @@ func buildQueries(table string) queries {
 		insert: `INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, limit_key)
 VALUES ($1, $2, $3, 'available', $4, $5, 0, $6, $7, ` + runAt + `, ` + runAt + `, ` + at(9) + `, $10, $11)
 ON CONFLICT ` + unique + ` DO NOTHING RETURNING id, run_at <= created_at`,
+		insertNotify: `WITH ins AS (
+INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, limit_key)
+VALUES ($1, $2, $3, 'available', $4, $5, 0, $6, $7, ` + runAt + `, ` + runAt + `, ` + at(9) + `, $10, $11)
+ON CONFLICT ` + unique + ` DO NOTHING RETURNING id, run_at <= created_at AS due
+)
+SELECT id, due FROM ins WHERE CASE WHEN due THEN pg_notify($13, $14) IS NOT NULL ELSE true END`,
 		existing: `SELECT id FROM ` + t + ` WHERE kind = $1 AND unique_key = $2 AND state IN ('available', 'running')`,
 		claim: `UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + at(1) + `, lease_until = ` + at(1) + ` + ` + us(2) + `, claim = $3
 WHERE state = 'available' AND id IN (
@@ -551,6 +557,10 @@ CREATE TABLE IF NOT EXISTS %[3]s (
 		`ALTER TABLE ` + t + ` ADD COLUMN IF NOT EXISTS limit_key text;
 CREATE INDEX IF NOT EXISTS "` + table + `_limit_idx" ON ` + t + ` (kind, limit_key) WHERE state = 'running' AND limit_key IS NOT NULL;
 `,
+		// Version 4: partial index on lease_until for running jobs so rescue seeks expired leases
+		// instead of scanning every running job.
+		`CREATE INDEX IF NOT EXISTS "` + table + `_lease_idx" ON ` + t + ` (lease_until) WHERE state = 'running';
+`,
 	}
 }
 
@@ -581,7 +591,8 @@ func Migrations(table ...string) migrate.Set {
 
 // Migrations is the schema of the Queue's tables as a migrate.Set named "pgjobs/<table>": the
 // first version creates the jobs table, its indexes and the table of the periodic jobs, the
-// second the table of queues (Pause), the third the limit key. The app runs it at start when the
+// second the table of queues (Pause), the third the limit key, the fourth the partial lease index
+// for rescue. The app runs it at start when the
 // Queue is given to Manage beside the pool; Check refuses to go on with tables behind it. When
 // Options.ExternalSchema is true, it returns the zero migrate.Set{} so app.Manage does not run
 // bites migrations or create bites_migrations; use the package-level Migrations function to obtain
@@ -789,5 +800,15 @@ func (c *Queue) poke() {
 	c.mu.Unlock()
 	if r != nil {
 		r.poke()
+	}
+}
+
+// pokeQueue wakes the running Worker of the Queue, if there is one, to claim from queue q.
+func (c *Queue) pokeQueue(q string) {
+	c.mu.Lock()
+	r := c.run
+	c.mu.Unlock()
+	if r != nil {
+		r.pokeQueue(q)
 	}
 }

@@ -409,7 +409,7 @@ type statements struct {
 	qState         *sqlite.Query[string]
 	qStateOwn      *sqlite.Query[stateOwn]
 	qCounts        *sqlite.Query[countRow]
-	qList          *sqlite.Query[jobRow]
+	qList          [16]*sqlite.Query[jobRow]
 	qRetryJob      *sqlite.Query[string]
 	qCancel        *sqlite.Query[int64]
 	qHasMigrations *sqlite.Query[int64]
@@ -535,11 +535,40 @@ RETURNING 1`, on...)
 		qState    = sqlite.NewQuery[string](`SELECT state FROM bites_jobs WHERE id = $1`, on...)
 		qStateOwn = sqlite.NewQuery[stateOwn](`SELECT state, claim IS $2 AS ours, coalesce(last_error, '') AS last_error, finished_at FROM bites_jobs WHERE id = $1`, on...)
 		qCounts   = sqlite.NewQuery[countRow](`SELECT queue, state, count(*) AS jobs, sum(state = 'available' AND run_at <= $1) AS due, min(CASE WHEN state = 'available' AND run_at <= $1 THEN run_at END) AS oldest_due FROM bites_jobs GROUP BY queue, state ORDER BY queue, state`, on...)
-		// qList keeps the jobs whose state, queue and kind are $1, $2 and $3 and whose id sorts before
-		// $4, each only when not empty.
-		qList = sqlite.NewQuery[jobRow](`SELECT `+cols+` FROM bites_jobs
-WHERE ($1 = '' OR state = $1) AND ($2 = '' OR queue = $2) AND ($3 = '' OR kind = $3) AND ($4 = '' OR id < $4)
-ORDER BY id DESC LIMIT $5`, on...)
+		// qList declares the 16 predicate combinations of (state, queue, kind, before) with only active
+		// WHERE clauses so SQLite uses the PRIMARY KEY index seek for keyset pagination (id < $k) and
+		// partial state indexes instead of scanning under ($x = '' OR col = $x).
+		qList = func() [16]*sqlite.Query[jobRow] {
+			var qs [16]*sqlite.Query[jobRow]
+			for mask := range 16 {
+				var where []string
+				arg := 0
+				add := func(cond string) {
+					arg++
+					where = append(where, fmt.Sprintf(cond, arg))
+				}
+				if mask&8 != 0 {
+					add("state = $%d")
+				}
+				if mask&4 != 0 {
+					add("queue = $%d")
+				}
+				if mask&2 != 0 {
+					add("kind = $%d")
+				}
+				if mask&1 != 0 {
+					add("id < $%d")
+				}
+				sql := `SELECT ` + cols + ` FROM bites_jobs`
+				if len(where) > 0 {
+					sql += ` WHERE ` + strings.Join(where, ` AND `)
+				}
+				arg++
+				sql += fmt.Sprintf(` ORDER BY id DESC LIMIT $%d`, arg)
+				qs[mask] = sqlite.NewQuery[jobRow](sql, on...)
+			}
+			return qs
+		}()
 		qRetryJob = sqlite.NewQuery[string](`UPDATE bites_jobs SET state = 'available', attempt = 0, run_at = $2, finished_at = NULL, lease_until = NULL, claim = NULL WHERE id = $1 AND state <> 'running' RETURNING queue`, on...)
 		qCancel   = sqlite.NewQuery[int64](`UPDATE bites_jobs SET state = 'cancelled', finished_at = $2, lease_until = NULL, claim = NULL WHERE id = $1 AND state IN ('available', 'running') RETURNING 1`, on...)
 

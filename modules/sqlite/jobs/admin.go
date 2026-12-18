@@ -183,11 +183,32 @@ func (c *Queue) List(ctx context.Context, o ListOptions) ([]Record, error) {
 	if o.Limit == 0 {
 		o.Limit = 100
 	}
-	before := ""
-	if o.Before != (uuid.UUID{}) {
-		before = o.Before.String()
+	mask := 0
+	var args [5]any
+	nargs := 0
+	if o.State != "" {
+		mask |= 8
+		args[nargs] = string(o.State)
+		nargs++
 	}
-	rows, err := c.st.qList.All(ctx, c.db, string(o.State), o.Queue, o.Kind, before, o.Limit)
+	if o.Queue != "" {
+		mask |= 4
+		args[nargs] = o.Queue
+		nargs++
+	}
+	if o.Kind != "" {
+		mask |= 2
+		args[nargs] = o.Kind
+		nargs++
+	}
+	if o.Before != (uuid.UUID{}) {
+		mask |= 1
+		args[nargs] = o.Before.String()
+		nargs++
+	}
+	args[nargs] = o.Limit
+	nargs++
+	rows, err := c.st.qList[mask].All(ctx, c.db, args[:nargs]...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite/jobs: list: %w", err)
 	}

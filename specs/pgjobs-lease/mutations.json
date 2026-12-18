@@ -18,8 +18,8 @@
       },
       {
         "file": "modules/pg/jobs/jobs.go",
-        "find": "fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = coalesce(finished_at, ` + at(3) + `), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'failed')`,",
-        "replace": "fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = coalesce(finished_at, ` + at(3) + `), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND $2::uuid IS NOT NULL AND state IN ('running', 'failed')`,"
+        "find": "fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = coalesce(finished_at, ` + at(3) + `), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND claim = $2 AND state IN ('running', 'failed') RETURNING finished_at`,",
+        "replace": "fail:     `UPDATE ` + t + ` SET state = 'failed', finished_at = coalesce(finished_at, ` + at(3) + `), last_error = CASE WHEN state = 'failed' THEN last_error ELSE $4 END, lease_until = NULL, claim = NULL WHERE id = $1 AND $2::uuid IS NOT NULL AND state IN ('running', 'failed') RETURNING finished_at`,"
       },
       {
         "file": "modules/pg/jobs/jobs.go",

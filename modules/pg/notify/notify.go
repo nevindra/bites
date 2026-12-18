@@ -37,8 +37,31 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 	"github.com/nevindra/bites/realtime"
 )
+
+func init() {
+	checkhook.NotifyTarget = func(notifier any, name string, payload []byte) (string, string, bool, error) {
+		b, ok := notifier.(*Broker)
+		if !ok {
+			return "", "", false, nil
+		}
+		if err := b.Accepts(name); err != nil {
+			return "", "", true, fmt.Errorf("pg/notify: %w", err)
+		}
+		if b.isClosed() {
+			return "", "", true, ErrClosed
+		}
+		if n := len(name) + 1 + len(payload); n > MaxNotification {
+			return "", "", true, &realtime.PayloadError{Name: name, Size: len(payload), Limit: MaxNotification - len(name) - 1}
+		}
+		if err := checkText(name, payload); err != nil {
+			return "", "", true, err
+		}
+		return b.opt.Channel, name + "\n" + string(payload), true, nil
+	}
+}
 
 // MaxNotification is the largest notification Postgres accepts, in bytes: the payload must be
 // shorter than 8000. The notification here is the Topic's name, a newline and the encoded message.

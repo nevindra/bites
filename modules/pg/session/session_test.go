@@ -39,7 +39,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 // newStore returns a Store on a pool of its own to the test (pgtest.Open: a schema that is dropped
 // at the end, so tests run in parallel without hearing each other), with its table made.
-func newStore(t *testing.T, o session.Options) (*session.Store, *pg.Pool) {
+func newStore(t testing.TB, o session.Options) (*session.Store, *pg.Pool) {
 	t.Helper()
 	pool := pgtest.Open(t)
 	if o.Log == nil {

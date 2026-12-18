@@ -105,7 +105,9 @@ type Store struct {
 	running atomic.Bool
 }
 
-type queries struct{ load, save, renew, lockRenew, lockOwner, touch, del, delOwner, sweep, schema string }
+type queries struct {
+	load, save, renew, renewTx, lockRenew, lockRenewTx, lockOwner, lockOwnerTx, touch, del, delOwner, delOwnerTx, sweep, schema string
+}
 
 // lockSpace keeps the advisory locks of one table apart from those of another and from the
 // application's own; the owner follows it.
@@ -155,6 +157,10 @@ func newStore(fn string, db DB, o Options) *Store {
 		renew: `INSERT INTO ` + t + ` (id_hash, owner, data, expires) SELECT $1::bytea, NULLIF($2::text, ''), $3::bytea, $4::timestamptz
 	WHERE EXISTS (SELECT 1 FROM ` + t + ` WHERE id_hash = $5 AND expires > $6 FOR SHARE)
 	ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
+		renewTx: `INSERT INTO ` + t + ` (id_hash, owner, data, expires) SELECT $1::bytea, NULLIF($2::text, ''), $3::bytea, $4::timestamptz
+	WHERE current_setting('transaction_isolation') IN ('read committed', 'read uncommitted')
+	  AND EXISTS (SELECT 1 FROM ` + t + ` WHERE id_hash = $5 AND expires > $6 FOR SHARE)
+	ON CONFLICT (id_hash) DO UPDATE SET owner = EXCLUDED.owner, data = EXCLUDED.data, expires = EXCLUDED.expires`,
 		// $1 the lock space, $2 the new owner, $3 the old id's hash. It locks the new owner and the
 		// owner the old row has, in the order of the lock keys, so two renewals never wait for each
 		// other in a circle. It is a statement of its own: the ones after it see what a transaction
@@ -164,11 +170,18 @@ func newStore(fn string, db DB, o Options) *Store {
 	FROM (VALUES ($2::text), ((SELECT owner FROM ` + t + ` WHERE id_hash = $3))) v(o)
 	WHERE o IS NOT NULL
 	ORDER BY k) l`,
+		lockRenewTx: `SELECT current_setting('transaction_isolation'), CASE WHEN current_setting('transaction_isolation') IN ('read committed', 'read uncommitted') THEN pg_advisory_xact_lock(k) IS NOT NULL ELSE false END FROM (
+	SELECT DISTINCT hashtextextended($1::text || o, 0) AS k
+	FROM (VALUES ($2::text), ((SELECT owner FROM ` + t + ` WHERE id_hash = $3))) v(o)
+	WHERE o IS NOT NULL
+	ORDER BY k) l`,
 		// $1 the lock space, $2 the owner.
-		lockOwner: `SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))`,
-		touch:     `UPDATE ` + t + ` SET expires = $3 WHERE id_hash = $1 AND expires > $2`,
-		del:       `DELETE FROM ` + t + ` WHERE id_hash = $1`,
-		delOwner:  `DELETE FROM ` + t + ` WHERE owner = $1 AND ($2::bytea IS NULL OR id_hash <> $2)`,
+		lockOwner:   `SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0))`,
+		lockOwnerTx: `SELECT current_setting('transaction_isolation'), CASE WHEN current_setting('transaction_isolation') IN ('read committed', 'read uncommitted') THEN pg_advisory_xact_lock(hashtextextended($1::text || $2::text, 0)) IS NOT NULL ELSE false END`,
+		touch:       `UPDATE ` + t + ` SET expires = $3 WHERE id_hash = $1 AND expires > $2`,
+		del:         `DELETE FROM ` + t + ` WHERE id_hash = $1`,
+		delOwner:    `DELETE FROM ` + t + ` WHERE owner = $1 AND ($2::bytea IS NULL OR id_hash <> $2)`,
+		delOwnerTx:  `DELETE FROM ` + t + ` WHERE current_setting('transaction_isolation') IN ('read committed', 'read uncommitted') AND owner = $1 AND ($2::bytea IS NULL OR id_hash <> $2)`,
 		sweep:     fmt.Sprintf(`DELETE FROM %[1]s WHERE id_hash IN (SELECT id_hash FROM %[1]s WHERE expires <= $1 LIMIT %d FOR UPDATE SKIP LOCKED)`, t, sweepBatch),
 		schema:    schemaSQL(o.Table),
 	}
@@ -368,49 +381,145 @@ func (s *Store) renew(ctx context.Context, db DB, old, id, owner string, data []
 		data = []byte{}
 	}
 	args := []any{hash(id), owner, data, expires, hash(old), bites.Now(ctx)}
-	var kept bool
-	insert := func(run execer) error {
-		tag, err := run.Exec(ctx, s.q.renew, args...)
-		kept = err == nil && tag.RowsAffected() == 1
-		return err
-	}
+	var tag pgconn.CommandTag
 	var err error
 	if owner == "" {
-		err = insert(db)
+		tag, err = db.Exec(ctx, s.q.renew, args...)
 	} else {
-		err = s.locked(ctx, db, s.q.lockRenew, []any{s.lockSpace(), owner, hash(old)}, insert)
+		tag, err = s.lockedExec(ctx, db, s.q.lockRenew, s.q.lockRenewTx, []any{s.lockSpace(), owner, hash(old)}, s.q.renew, s.q.renewTx, args)
 	}
 	if err != nil {
 		return false, fmt.Errorf("pg/session: renew: %w", s.unmanaged(err))
 	}
-	return kept, nil
+	return tag.RowsAffected() == 1, nil
 }
 
-// execer is the one method the statements after a lock run on.
-type execer interface {
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+func isolationErr(isolation string) error {
+	return fmt.Errorf("the transaction is %s, which cannot see a session saved after it began, so a revocation could miss a renewed one: give Store.On a READ COMMITTED transaction, as pg.WithTx with pg.TxOptions{} makes on a database whose default_transaction_isolation is read committed", isolation)
 }
 
-// locked runs fn in a transaction of db that first runs lock, a statement that takes advisory locks
-// held to the end of the transaction and answers its isolation level. On a db that is a transaction
-// this is a savepoint, and the locks last until the outer transaction ends.
-func (s *Store) locked(ctx context.Context, db DB, lock string, lockArgs []any, fn func(execer) error) error {
+// lockedExec runs lock followed by mut inside a READ COMMITTED transaction so mut takes its
+// snapshot after the advisory locks have been acquired. When db supports pipelining (*pg.Pool,
+// *pgxpool.Pool, *pgx.Conn, or pgx.Tx via Store.On), all statements go in one pgx.Batch (1 RTT).
+func (s *Store) lockedExec(ctx context.Context, db DB, lockSQL, lockTxSQL string, lockArgs []any, mutSQL, mutTxSQL string, mutArgs []any) (pgconn.CommandTag, error) {
+	// Case 1: *pg.Pool via internal checkhook (4 statements in 1 RTT).
+	var poolBatch pgx.Batch
+	poolBatch.Queue("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	poolBatch.Queue(lockSQL, lockArgs...)
+	poolBatch.Queue(mutSQL, mutArgs...)
+	poolBatch.Queue("COMMIT")
+	if br, ok, err := checkhook.SendBatch(ctx, db, &poolBatch); ok {
+		if err != nil {
+			return pgconn.CommandTag{}, err
+		}
+		return readPoolBatch(br)
+	}
+
+	// Case 2: pgx.Tx (Store.On(tx)) — 2 statements in 1 RTT without aborting tx on non-READ COMMITTED.
+	if tx, ok := db.(pgx.Tx); ok {
+		var txBatch pgx.Batch
+		txBatch.Queue(lockTxSQL, lockArgs...)
+		txBatch.Queue(mutTxSQL, mutArgs...)
+		return readTxBatch(tx.SendBatch(ctx, &txBatch))
+	}
+
+	// Case 3: *pgxpool.Pool or *pgx.Conn directly — 4 statements in 1 RTT.
+	if bdb, ok := db.(interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+		SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
+	}); ok {
+		tag, err := readPoolBatch(bdb.SendBatch(ctx, &poolBatch))
+		if err != nil {
+			if conn, isConn := db.(*pgx.Conn); isConn {
+				if pgc := conn.PgConn(); !pgc.IsClosed() && !pgc.IsBusy() && pgc.TxStatus() != 'I' {
+					_, _ = conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+				}
+			}
+		}
+		return tag, err
+	}
+
+	// Fallback for any custom DB (e.g. observed pool or minimal 3-method DB).
 	tx, err := begin(ctx, db)
 	if err != nil {
-		return err
+		return pgconn.CommandTag{}, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 	var isolation string
-	if err := tx.QueryRow(ctx, lock, lockArgs...).Scan(&isolation, nil); err != nil {
-		return err
+	if err := tx.QueryRow(ctx, lockSQL, lockArgs...).Scan(&isolation, nil); err != nil {
+		return pgconn.CommandTag{}, err
 	}
 	if isolation != "read committed" && isolation != "read uncommitted" {
-		return fmt.Errorf("the transaction is %s, which cannot see a session saved after it began, so a revocation could miss a renewed one: give Store.On a READ COMMITTED transaction, as pg.WithTx with pg.TxOptions{} makes on a database whose default_transaction_isolation is read committed", isolation)
+		return pgconn.CommandTag{}, isolationErr(isolation)
 	}
-	if err := fn(tx); err != nil {
-		return err
+	tag, err := tx.Exec(ctx, mutSQL, mutArgs...)
+	if err != nil {
+		return pgconn.CommandTag{}, err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	return tag, nil
+}
+
+func readPoolBatch(br pgx.BatchResults) (pgconn.CommandTag, error) {
+	defer br.Close()
+	if _, err := br.Exec(); err != nil { // BEGIN
+		return pgconn.CommandTag{}, err
+	}
+	rows, err := br.Query() // lock (may return 1 or 2 rows in lock-key order)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return pgconn.CommandTag{}, err
+	}
+	rows.Close()
+	tag, err := br.Exec() // renew / delOwner
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	if _, err := br.Exec(); err != nil { // COMMIT
+		return pgconn.CommandTag{}, err
+	}
+	if err := br.Close(); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	return tag, nil
+}
+
+func readTxBatch(br pgx.BatchResults) (pgconn.CommandTag, error) {
+	defer br.Close()
+	rows, err := br.Query() // lockTx
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	var isolation string
+	for rows.Next() {
+		if err := rows.Scan(&isolation, nil); err != nil {
+			rows.Close()
+			return pgconn.CommandTag{}, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return pgconn.CommandTag{}, err
+	}
+	rows.Close()
+	tag, err := br.Exec() // renewTx / delOwnerTx
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	if err := br.Close(); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	if isolation != "read committed" && isolation != "read uncommitted" {
+		return pgconn.CommandTag{}, isolationErr(isolation)
+	}
+	return tag, nil
 }
 
 // begin makes the transaction of locked: READ COMMITTED on a pool or a connection, whatever the
@@ -469,16 +578,11 @@ func (s *Store) deleteOwner(ctx context.Context, db DB, owner, keep string) (int
 	if keep != "" {
 		kept = hash(keep)
 	}
-	n := 0
-	err := s.locked(ctx, db, s.q.lockOwner, []any{s.lockSpace(), owner}, func(run execer) error {
-		tag, err := run.Exec(ctx, s.q.delOwner, owner, kept)
-		n = int(tag.RowsAffected())
-		return err
-	})
+	tag, err := s.lockedExec(ctx, db, s.q.lockOwner, s.q.lockOwnerTx, []any{s.lockSpace(), owner}, s.q.delOwner, s.q.delOwnerTx, []any{owner, kept})
 	if err != nil {
 		return 0, fmt.Errorf("pg/session: delete owner: %w", s.unmanaged(err))
 	}
-	return n, nil
+	return int(tag.RowsAffected()), nil
 }
 
 // Load is Store.Load on the bound DB.

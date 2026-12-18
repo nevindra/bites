@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nevindra/bites/modules/pg"
+	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 	"github.com/nevindra/bites/observe"
 )
 
@@ -468,12 +469,24 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 		trace = &s
 	}
 	id := newID(c.now())
+	var notifyCh, notifyPayload string
+	inlineNotify := false
+	if c.opt.Notify != nil {
+		if ch, payload, ok, nerr := checkhook.NotifyTarget(c.opt.Notify, c.topic, []byte(queue)); ok && nerr == nil {
+			notifyCh, notifyPayload, inlineNotify = ch, payload, true
+		}
+	}
 	for attempt := range 3 {
 		var got [16]byte
 		var due bool
-		err := q.QueryRow(ctx, c.q.insert, [16]byte(id), k.name, queue, args, o.Priority, maxAttempts, key, runAt, c.at(), trace, ckey, micros(o.Delay)).Scan(&got, &due)
+		var err error
+		if inlineNotify {
+			err = q.QueryRow(ctx, c.q.insertNotify, [16]byte(id), k.name, queue, args, o.Priority, maxAttempts, key, runAt, c.at(), trace, ckey, micros(o.Delay), notifyCh, notifyPayload).Scan(&got, &due)
+		} else {
+			err = q.QueryRow(ctx, c.q.insert, [16]byte(id), k.name, queue, args, o.Priority, maxAttempts, key, runAt, c.at(), trace, ckey, micros(o.Delay)).Scan(&got, &due)
+		}
 		if err == nil {
-			if due {
+			if due && !inlineNotify {
 				if err := c.wake(ctx, q, queue); err != nil {
 					return Enqueued{ID: id}, err
 				}

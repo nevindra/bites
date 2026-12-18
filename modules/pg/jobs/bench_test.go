@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites/modules/pg/jobs"
+	"github.com/nevindra/bites/modules/pg/notify"
 )
 
 // BenchmarkEnqueue is one Enqueue through the pool, one at a time, without and with the wake-up
@@ -156,5 +157,66 @@ RETURNING id`
 			t.Fatal(err)
 		}
 		t.Logf("Work ran %d jobs in %v", n, time.Since(began))
+	}
+}
+
+func BenchmarkEnqueueWithNotifyBroker(b *testing.B) {
+	w := newWorld(b)
+	broker := notify.New(notify.Options{Config: w.pool.ConnConfig(), Channel: "jobs_" + w.table, Pool: w.pool, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	b.Cleanup(func() { broker.Close() })
+	c := w.client(jobs.Options{Notify: broker, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	k := c.Kind("send", func(context.Context, jobs.Job[mail]) error { return nil })
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := k.Enqueue(ctx, w.pool, mail{To: "someone@example.com"}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "jobs/s")
+}
+
+func BenchmarkWork200(b *testing.B) {
+	w := newWorld(b)
+	c := w.client(jobs.Options{Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	c.Kind("noop", func(context.Context, jobs.Job[int]) error { return nil })
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		b.StopTimer()
+		if _, err := w.pool.Exec(ctx, `DELETE FROM "`+w.table+`"`); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := w.pool.Exec(ctx, `INSERT INTO "`+w.table+`" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at)
+			SELECT gen_random_uuid(), 'noop', 'default', 'available', '1', 0, 0, 5, now(), now(), now() FROM generate_series(1, 200)`); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		n, err := c.Work(ctx)
+		if err != nil || n != 200 {
+			b.Fatalf("Work = (%d, %v)", n, err)
+		}
+	}
+}
+
+func BenchmarkRescue10kRunning(b *testing.B) {
+	w := newWorld(b)
+	c := w.client(jobs.Options{Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	c.Kind("noop", func(context.Context, jobs.Job[int]) error { return nil })
+	if _, err := w.pool.Exec(ctx, `INSERT INTO "`+w.table+`" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at, attempted_at, lease_until, claim)
+		SELECT gen_random_uuid(), 'noop', 'default', 'running', '1', 0, 1, 5, now(), now(), now(), now(), now() + interval '1 hour', gen_random_uuid()
+		FROM generate_series(1, 10000)`); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := w.pool.Exec(ctx, `ANALYZE "`+w.table+`"`); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		n, err := c.Rescue(ctx)
+		if err != nil || n != 0 {
+			b.Fatalf("Rescue = (%d, %v)", n, err)
+		}
 	}
 }

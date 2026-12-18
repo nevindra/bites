@@ -8,6 +8,7 @@ package checkhook
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nevindra/bites"
 )
 
@@ -24,3 +25,17 @@ var Isolate func(pool any)
 // observed or not) as the Migrator a store made on db returns from MigrationTarget, and nil for any
 // other DB. package pg sets it when it is imported; until then no db can be a pg.Pool.
 var Target = func(db any) bites.Migrator { return nil }
+
+// SendBatch runs a pgx.Batch on a *pg.Pool connection, releasing the connection (after rolling back
+// any aborted transaction left by an error) when BatchResults.Close is called. ok is false when db
+// is not a *pg.Pool. package pg sets it when imported.
+var SendBatch = func(ctx context.Context, db any, b *pgx.Batch) (pgx.BatchResults, bool, error) {
+	return nil, false, nil
+}
+
+// NotifyTarget validates a notification for notifier (when it is a *pg/notify.Broker) and returns
+// the Postgres channel and formatted wire payload so a caller can invoke pg_notify inline in a
+// single statement instead of a second round trip. ok is false for any other Notifier.
+var NotifyTarget = func(notifier any, name string, payload []byte) (channel, wirePayload string, ok bool, err error) {
+	return "", "", false, nil
+}

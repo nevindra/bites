@@ -109,12 +109,14 @@ type runner struct {
 	failWorkers int
 	failWG      sync.WaitGroup
 
-	mu      sync.Mutex
-	held    map[uuid.UUID]*held
-	active  int
-	allDone chan struct{} // closed when active drops to 0 during stop
-	free    map[string]int  // the workers of each queue not running a job
-	more    map[string]bool // the last claim of the queue took all it asked for
+	mu       sync.Mutex
+	held     map[uuid.UUID]*held
+	active   int
+	allDone  chan struct{}   // closed when active drops to 0 during stop
+	free     map[string]int  // the workers of each queue not running a job
+	more     map[string]bool // the last claim of the queue took all it asked for
+	dirty    map[string]bool // queues specifically woken since the last claim pass
+	dirtyAll bool            // wake every queue on the next claim pass
 }
 
 // held is a job this instance runs.
@@ -160,7 +162,7 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	r := &runner{
 		c: c, life: life, vals: context.WithoutCancel(life), kinds: c.kindNamesLocked(), crons: slices.Clone(c.crons),
 		wake: make(chan struct{}, 1), leaving: make(chan struct{}), hbStop: make(chan struct{}), hbDone: make(chan struct{}),
-		held: map[uuid.UUID]*held{}, free: map[string]int{}, more: map[string]bool{},
+		held: map[uuid.UUID]*held{}, free: map[string]int{}, more: map[string]bool{}, dirty: map[string]bool{}, dirtyAll: true,
 	}
 	r.base, r.cancel = context.WithCancelCause(r.vals)
 	for q, n := range c.opt.Queues {
@@ -186,7 +188,7 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	}
 	if c.opt.Notify != nil {
 		r.unsub = c.opt.Notify.Subscribe(c.topic, realtime.Subscriber{
-			Deliver: func([]byte) { r.poke() },
+			Deliver: func(payload []byte) { r.pokeQueue(string(payload)) },
 			Gap:     r.poke,
 			Fail:    r.notifyFailed,
 		})
@@ -204,8 +206,31 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	return r, nil
 }
 
-// poke wakes the claim loop; a wake already pending is enough.
+// poke wakes the claim loop for all queues; a wake already pending is enough.
 func (r *runner) poke() {
+	r.mu.Lock()
+	r.dirtyAll = true
+	r.mu.Unlock()
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// pokeQueue wakes the claim loop for queue q alone when q is one of this Worker's queues.
+// An empty q wakes all queues.
+func (r *runner) pokeQueue(q string) {
+	if q == "" {
+		r.poke()
+		return
+	}
+	r.mu.Lock()
+	if _, ok := r.free[q]; !ok {
+		r.mu.Unlock()
+		return
+	}
+	r.dirty[q] = true
+	r.mu.Unlock()
 	select {
 	case r.wake <- struct{}{}:
 	default:
@@ -414,15 +439,54 @@ func (r *runner) claimLoop() {
 	defer r.loops.Done()
 	tick, stop := r.c.ticker(r.c.opt.PollEvery)
 	defer stop()
+	full := true
 	for {
-		r.claimAll()
+		if full {
+			r.mu.Lock()
+			r.dirtyAll = false
+			clear(r.dirty)
+			r.mu.Unlock()
+			r.claimAll()
+		} else {
+			r.claimDirty()
+		}
 		select {
 		case <-r.leaving:
 			return
 		case <-r.life.Done():
 			return
 		case <-tick:
+			full = true
 		case <-r.wake:
+			full = false
+		}
+	}
+}
+
+// claimDirty claims only the queues woken since the last pass, or all queues when dirtyAll is set.
+func (r *runner) claimDirty() {
+	r.mu.Lock()
+	if r.dirtyAll {
+		r.dirtyAll = false
+		clear(r.dirty)
+		r.mu.Unlock()
+		r.claimAll()
+		return
+	}
+	if len(r.dirty) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	var qs []string
+	for _, q := range r.c.queues {
+		if r.dirty[q] {
+			qs = append(qs, q)
+			delete(r.dirty, q)
+		}
+	}
+	r.mu.Unlock()
+	for _, q := range qs {
+		for r.claimOnce(q) {
 		}
 	}
 }
@@ -506,7 +570,7 @@ func (r *runner) begin(rec Record, claim [16]byte, until time.Time) {
 		more := r.more[rec.Queue] || rec.LimitKey != ""
 		r.mu.Unlock()
 		if more {
-			r.poke()
+			r.pokeQueue(rec.Queue)
 		}
 	}()
 }
@@ -1045,8 +1109,10 @@ func (c *Queue) Work(ctx context.Context) (int, error) {
 				return n, fmt.Errorf("pg/jobs: work: %w", schemaBehind(c, err))
 			}
 			for _, rec := range recs {
-				c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec, claim)
-				seen = append(seen, [16]byte(rec.ID))
+				out := c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec, claim)
+				if out.State != StateCompleted && out.State != StateFailed {
+					seen = append(seen, [16]byte(rec.ID))
+				}
 				n++
 				ran = true
 			}

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 )
@@ -628,6 +629,35 @@ func init() {
 		}
 		return checkDecls(ctx, d)
 	}
+	checkhook.SendBatch = func(ctx context.Context, db any, b *pgx.Batch) (pgx.BatchResults, bool, error) {
+		p, ok := db.(*Pool)
+		if !ok {
+			return nil, false, nil
+		}
+		c, err := p.conn(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		return &poolBatchResults{BatchResults: c.SendBatch(ctx, b), p: p, c: c}, true, nil
+	}
+}
+
+type poolBatchResults struct {
+	pgx.BatchResults
+	p *Pool
+	c *pgxpool.Conn
+}
+
+func (r *poolBatchResults) Close() error {
+	err := r.BatchResults.Close()
+	if r.c != nil {
+		if conn := r.c.Conn().PgConn(); !conn.IsClosed() && !conn.IsBusy() && conn.TxStatus() != 'I' {
+			_, _ = r.c.Exec(context.Background(), "ROLLBACK")
+		}
+		r.p.release(r.c)
+		r.c = nil
+	}
+	return err
 }
 
 // poolOf is the Pool db is, observed or not, and nil for any other DB.

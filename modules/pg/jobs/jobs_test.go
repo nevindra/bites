@@ -19,7 +19,9 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/jobs"
+	"github.com/nevindra/bites/modules/pg/notify"
 	"github.com/nevindra/bites/modules/pg/pgtest"
+	"github.com/nevindra/bites/realtime"
 )
 
 // pgURL is the Postgres the integration tests use. They are skipped without it, with a message
@@ -307,7 +309,7 @@ func TestMigrationsIsTheSetOfTheTableAndItsLaterVersionsRunAgain(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(jobs.Options{})
 	s := c.Migrations()
-	if err := s.Check(); err != nil || s.Name != "pgjobs/"+w.table || s.Version() != 3 {
+	if err := s.Check(); err != nil || s.Name != "pgjobs/"+w.table || s.Version() != 4 {
 		t.Fatalf("Migrations() is %q at version %d (%v)", s.Name, s.Version(), err)
 	}
 	for _, want := range []string{`CREATE TABLE IF NOT EXISTS "` + w.table + `"`, `"` + w.table + `_claim_idx"`, `WHERE state = 'available'`, `CREATE UNIQUE INDEX IF NOT EXISTS "` + w.table + `_unique_idx"`, `"` + w.table + `_periodic"`} {
@@ -317,13 +319,13 @@ func TestMigrationsIsTheSetOfTheTableAndItsLaterVersionsRunAgain(t *testing.T) {
 	}
 	for _, m := range s.Migrations {
 		if _, err := w.pool.Exec(ctx, m.SQL); err != nil {
-			t.Fatalf("version %d run again on tables at version 3: %v", m.Version, err)
+			t.Fatalf("version %d run again on tables at version 4: %v", m.Version, err)
 		}
 	}
 	var n int
 	w.pool.QueryRow(ctx, `SELECT count(*) FROM pg_indexes WHERE tablename = $1`, w.table).Scan(&n)
-	if n != 6 {
-		t.Fatalf("the table has %d indexes, want the key and five (claim, running, unique, finished, concurrency)", n)
+	if n != 7 {
+		t.Fatalf("the table has %d indexes, want the key and six (claim, running, unique, finished, concurrency, lease)", n)
 	}
 }
 
@@ -688,5 +690,101 @@ func TestExternalSchemaVerifiesTablesAndColumnsWithoutBitesMigrations(t *testing
 	}
 	if err := ext.Check(ctx); err == nil || !strings.Contains(err.Error(), "bites_jobs_periodic") || !strings.Contains(err.Error(), "period") {
 		t.Fatalf("Check after dropping periodic.period = %v, want error naming bites_jobs_periodic and period", err)
+	}
+}
+
+func TestEnqueueWithNotifyBrokerWakesDueJobsOnlyAndFallsBackWhenClosed(t *testing.T) {
+	w := newWorld(t)
+	broker := notify.New(notify.Options{Config: w.pool.ConnConfig(), Channel: "jobs_" + w.table, Pool: w.pool, Log: slog.New(slog.DiscardHandler)})
+	bctx, bcancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = broker.Run(bctx)
+	}()
+	t.Cleanup(func() {
+		bcancel()
+		broker.Close()
+		<-done
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for !broker.Ready() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !broker.Ready() {
+		t.Fatal("broker did not become ready")
+	}
+	got := make(chan string, 4)
+	unsub := broker.Subscribe("pgjobs:"+w.table, realtime.Subscriber{
+		Deliver: func(p []byte) { got <- string(p) },
+	})
+	defer unsub()
+
+	c := w.client(jobs.Options{Notify: broker, Log: slog.New(slog.DiscardHandler)})
+	k := c.Kind("send", func(context.Context, jobs.Job[mail]) error { return nil })
+
+	// 1. Delayed job must NOT fire notification.
+	if _, err := k.Enqueue(ctx, w.pool, mail{To: "later@example.com"}, jobs.EnqueueOptions{Delay: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Due job fires notification in the same statement (1 RTT).
+	if _, err := k.Enqueue(ctx, w.pool, mail{To: "now@example.com"}, jobs.EnqueueOptions{UniqueKey: "k1"}); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Duplicate UniqueKey must NOT fire a second notification.
+	if e, err := k.Enqueue(ctx, w.pool, mail{To: "dup@example.com"}, jobs.EnqueueOptions{UniqueKey: "k1"}); err != nil || !e.Duplicate {
+		t.Fatalf("dup = (%+v, %v)", e, err)
+	}
+	select {
+	case q := <-got:
+		if q != jobs.DefaultQueue {
+			t.Fatalf("got queue %q, want %q", q, jobs.DefaultQueue)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("due job did not deliver notification")
+	}
+	select {
+	case extra := <-got:
+		t.Fatalf("unexpected extra notification %q (delayed or duplicate should not notify)", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 4. Closed broker on pool still stores the job via fallback path without failing Enqueue.
+	bcancel()
+	broker.Close()
+	<-done
+	if _, err := k.Enqueue(ctx, w.pool, mail{To: "after-close@example.com"}); err != nil {
+		t.Fatalf("Enqueue after broker closed failed on pool: %v", err)
+	}
+}
+
+func TestRescueUsesTheLeaseIndex(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{Log: slog.New(slog.DiscardHandler)})
+	c.Kind("noop", func(context.Context, jobs.Job[int]) error { return nil })
+	if _, err := w.pool.Exec(ctx, `INSERT INTO "`+w.table+`" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at, attempted_at, lease_until, claim)
+		SELECT gen_random_uuid(), 'noop', 'default', 'running', '1', 0, 1, 5, now(), now(), now(), now(), now() + interval '1 hour', gen_random_uuid()
+		FROM generate_series(1, 2000)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.pool.Exec(ctx, `ANALYZE "`+w.table+`"`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := w.pool.Query(ctx, `EXPLAIN (COSTS OFF) SELECT id FROM "`+w.table+`" WHERE state = 'running' AND lease_until < now() LIMIT 1000 FOR UPDATE SKIP LOCKED`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var l string
+		if err := rows.Scan(&l); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, l)
+	}
+	plan := strings.Join(lines, "\n")
+	if !strings.Contains(plan, w.table+"_lease_idx") {
+		t.Fatalf("rescue query did not use %s_lease_idx:\n%s", w.table, plan)
 	}
 }

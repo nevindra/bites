@@ -120,3 +120,30 @@ func TestLocalLeaseTimerCancelsContextPromptlyAtExpiryWithoutWaitingForBeat(t *t
 		t.Fatalf("ctx cause at lease expiry = %v; want ErrLost promptly at h.until", context.Cause(ctx))
 	}
 }
+
+func TestAPerQueueWakeUpMarksOnlyThatQueueDirty(t *testing.T) {
+	r := &runner{
+		wake:  make(chan struct{}, 1),
+		free:  map[string]int{"billing": 2, "emails": 4},
+		dirty: map[string]bool{},
+	}
+	r.pokeQueue("emails")
+	if r.dirtyAll || !r.dirty["emails"] || r.dirty["billing"] {
+		t.Fatalf("after pokeQueue(emails): dirtyAll=%v dirty=%v", r.dirtyAll, r.dirty)
+	}
+	select {
+	case <-r.wake:
+	default:
+		t.Fatal("pokeQueue(emails) did not signal wake")
+	}
+	r.pokeQueue("unknown")
+	select {
+	case <-r.wake:
+		t.Fatal("pokeQueue(unknown) should not wake worker")
+	default:
+	}
+	r.pokeQueue("")
+	if !r.dirtyAll {
+		t.Fatal("pokeQueue(\"\") did not set dirtyAll")
+	}
+}

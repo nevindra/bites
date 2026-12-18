@@ -249,6 +249,57 @@ func TestListPagesThroughTheJobsNewestFirstAndFiltersByStateAndKind(t *testing.T
 	}
 }
 
+func TestListCoversAllFilterCombinationsAndUsesPrimaryKeyIndexForKeysetPagination(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{Queues: map[string]int{"default": 1, "mail": 1}})
+	a := c.Kind("a", func(context.Context, jobs.Job[mail]) error { return nil })
+	b := c.Kind("b", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{Queue: c.Named("mail")})
+	e1 := enqueue(t, a, w.pool, mail{To: "1"})
+	e2 := enqueue(t, a, w.pool, mail{To: "2"})
+	e3 := enqueue(t, b, w.pool, mail{To: "3"})
+	for mask := range 16 {
+		var o jobs.ListOptions
+		if mask&8 != 0 {
+			o.State = jobs.StateAvailable
+		}
+		if mask&4 != 0 {
+			o.Queue = "default"
+		}
+		if mask&2 != 0 {
+			o.Kind = "a"
+		}
+		if mask&1 != 0 {
+			o.Before = e3.ID
+		}
+		rows, err := c.List(ctx, o)
+		if err != nil {
+			t.Fatalf("mask=%d List(%+v): %v", mask, o, err)
+		}
+		if mask == 15 && (len(rows) != 2 || rows[0].ID != e2.ID || rows[1].ID != e1.ID) {
+			t.Fatalf("mask=15 got %v, want [%s %s]", rows, e2.ID, e1.ID)
+		}
+	}
+	type planRow struct {
+		ID      int64  `db:"id"`
+		Parent  int64  `db:"parent"`
+		Notused int64  `db:"notused"`
+		Detail  string `db:"detail"`
+	}
+	planQ := sqlite.NewQuery[planRow](`EXPLAIN QUERY PLAN SELECT id FROM bites_jobs WHERE id < $1 ORDER BY id DESC LIMIT $2`)
+	plan, err := planQ.All(ctx, w.pool, e3.ID.String(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var details []string
+	for _, r := range plan {
+		details = append(details, r.Detail)
+	}
+	joined := strings.Join(details, " | ")
+	if !strings.Contains(joined, "SEARCH bites_jobs USING") || !strings.Contains(joined, "id<?") {
+		t.Fatalf("expected PK index range seek for keyset pagination, got: %s", joined)
+	}
+}
+
 // ADR 0095, "A queue is paused and resumed": the last Pause says why the queue waits, so an
 // operator's Pause replaces the reason of an automatic one, reports that the queue was paused, and
 // keeps the time the queue was first paused.
