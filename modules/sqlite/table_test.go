@@ -532,7 +532,7 @@ func TestCheckRefusesATableFieldWhoseColumnWouldRefuseItsWrites(t *testing.T) {
 		`the column "meta" of mistyped is BLOB and mistyped.Meta (jsontext.Value) is written as TEXT`)
 	// A query only reads, so the same columns are accepted.
 	withOnly(t, nil, func() {
-		NewQuery[mistyped](`SELECT id, body, price, meta FROM mistyped`)
+		NewQuery[mistyped](`SELECT id, body, price, meta FROM mistyped WHERE price IS NOT NULL`)
 		err = checkDecls(ctx, db)
 	})
 	if err != nil {

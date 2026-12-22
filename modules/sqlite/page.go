@@ -333,6 +333,7 @@ type Page[T any] struct {
 	plans   planCache
 	countRT *rowType
 	cplans  planCache
+	sorted  []string // the order's columns
 }
 
 // NewPage declares a query read in pages by offset with its total, ordered by order, at package
@@ -351,7 +352,7 @@ func NewPage[T any](sql string, order Order, opts ...DeclOption) *Page[T] {
 
 // newPage is NewPage under the kind a declaration is named by (see newFeed).
 func newPage[T any](kind, sql string, order Order, db *Database) *Page[T] {
-	p := &Page[T]{decl: newDecl(kind, sql, db)}
+	p := &Page[T]{decl: newDecl(kind, sql, db), sorted: order.cols}
 	p.rt = rowTypeFor[T](p.where)
 	order.check(p.where, p.rt)
 	refuseTail(p.where, p.facts, "Page")
@@ -365,7 +366,7 @@ func newPage[T any](kind, sql string, order Order, db *Database) *Page[T] {
 
 func (p *Page[T]) declaredAt() string { return p.where }
 func (p *Page[T]) statements() []stmt {
-	return []stmt{{sql: p.paged, rt: p.rt, extra: 1}, {sql: p.count, rt: p.countRT}}
+	return []stmt{{sql: p.paged, rt: p.rt, extra: 1, sorted: p.sorted}, {sql: p.count, rt: p.countRT}}
 }
 
 // Fetch reads the page q asks for: at most q.Limit rows after q.Offset rows, and the total. The

@@ -1359,7 +1359,7 @@ CREATE VIEW nullable_events_view AS SELECT id, at FROM nullable_events`); err !=
 		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE at IS NOT NULL`, Desc("at", "id"))
 		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE "at"  is not null`, Asc("at", "id"))
 		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events_view`, Asc("at", "id"))
-		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events`, Asc("id"))
+		NewFeed[nullableEvent](`SELECT id, coalesce(at, now()) AS at FROM nullable_events`, Asc("id"))
 		err = checkDecls(ctx, db)
 	})
 	if err != nil {

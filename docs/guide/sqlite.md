@@ -99,7 +99,7 @@ func (n *Notes) List(ctx context.Context, in sqlite.FeedQuery) (sqlite.FeedPage[
 
 Placeholders are `$1`, `$2`, as in `pg`. SQLite's other spellings (`?`, `:name`, `@name`) are refused when declared. A call with more or fewer arguments than the SQL's placeholders is an error.
 
-Nullable columns scan into `bites.Opt[T]` or pointer fields (`*T`, including `*time.Time` and `*bites.Date`). For a non-`id` generated primary key, tag the field `` `db:",key,default"` ``.
+Nullable columns scan into `bites.Opt[T]` or pointer fields (`*T`, including `*time.Time` and `*bites.Date`). The start refuses one read into a plain field, unless a condition names the column. For a non-`id` generated primary key, tag the field `` `db:",key,default"` ``.
 
 ## What differs from pg
 

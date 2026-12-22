@@ -2,6 +2,8 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -169,7 +171,7 @@ CREATE TABLE keyed_events (id TEXT, at TEXT NOT NULL, PRIMARY KEY (at, id)) STRI
 	withOnly(t, nil, func() {
 		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE at IS NOT NULL`, Desc("at", "id"))
 		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE "at"  is not null`, Asc("at", "id"))
-		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events`, Asc("id"))
+		NewFeed[nullableEvent](`SELECT id, at FROM nullable_events WHERE at IS NOT NULL`, Asc("id"))
 		NewFeed[Note](`SELECT id, body, day, ref FROM notes`, Asc("id"))
 		NewFeed[nullableEvent](`SELECT 1 AS id, at FROM keyed_events`, Asc("at", "id"))
 		err = checkDecls(ctx, db)
@@ -370,5 +372,223 @@ CREATE TRIGGER cased_updated AFTER UPDATE ON "Cased2" FOR EACH ROW WHEN NEW.upda
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// checked is what Check says of the declarations declare makes, and of no other.
+func checked(t *testing.T, db DB, declare func()) error {
+	t.Helper()
+	var err error
+	withOnly(t, nil, func() {
+		declare()
+		err = checkDecls(ctx, db)
+	})
+	return err
+}
+
+// nullDB is a database with tables whose columns allow NULL.
+func nullDB(t *testing.T) *Pool {
+	t.Helper()
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE people (
+	id     INTEGER PRIMARY KEY,
+	bio    TEXT,
+	email  TEXT,
+	author INTEGER,
+	used   TEXT,
+	meta   TEXT,
+	photo  BLOB,
+	name   TEXT NOT NULL DEFAULT '',
+	shout  TEXT GENERATED ALWAYS AS (upper(name)) STORED
+) STRICT;
+CREATE TABLE badges (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, label TEXT) STRICT;
+CREATE VIEW people_view AS SELECT id, bio FROM people WHERE bio IS NOT NULL;
+CREATE VIRTUAL TABLE docs USING fts5(body)`); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+type plainBio struct {
+	ID  int64
+	Bio string
+}
+
+type plainEmail struct {
+	ID    int64
+	Email string
+}
+
+type plainAuthor struct {
+	ID     int64
+	Author int64
+}
+
+type plainPerson struct {
+	ID   int64 `db:",key,default"`
+	Bio  string
+	Name string
+}
+
+// A nullable column read into a plain field works until the first row that holds NULL, which is a
+// 500 in production. Check knows the column allows it.
+func TestCheckRefusesANullableColumnReadIntoAFieldThatTakesNoNULL(t *testing.T) {
+	db := nullDB(t)
+	for name, c := range map[string]struct {
+		declare func()
+		want    []string
+	}{
+		"a query": {
+			func() { NewQuery[plainBio](`SELECT id, bio FROM people WHERE id = $1`) },
+			[]string{`the column "bio" is people.bio, which may be NULL`, "plainBio.Bio (string)", "bites.Opt[string]", "pointer", "coalesce(", "bio IS NOT NULL", "rebuild the table"},
+		},
+		"one column": {
+			func() { NewQuery[string](`SELECT bio FROM people WHERE id = $1`) },
+			[]string{`the column "bio" is people.bio, which may be NULL`, "a struct with one bites.Opt field", "coalesce("},
+		},
+		"a time": {
+			func() {
+				NewQuery[struct {
+					ID   int64
+					Used time.Time
+				}](`SELECT id, used FROM people`)
+			},
+			[]string{`the column "used" is people.used, which may be NULL`, "bites.Opt[time.Time]"},
+		},
+		"names in another case and in brackets": {
+			func() { NewQuery[plainBio](`SELECT [ID] AS id, "BIO" AS bio FROM PEOPLE`) },
+			[]string{`the column "bio" is people.bio, which may be NULL`},
+		},
+		"an optional filter lets the NULLs through": {
+			func() { NewQuery[plainEmail](`SELECT id, email FROM people WHERE ($1 IS NULL OR email = $1)`) },
+			[]string{`the column "email" is people.email, which may be NULL`},
+		},
+		"a WHERE that keeps only the NULLs": {
+			func() { NewQuery[plainBio](`SELECT id, bio FROM people WHERE bio IS NULL`) },
+			[]string{`which may be NULL`},
+		},
+		"another table's column of that name": {
+			func() {
+				NewQuery[plainBio](`SELECT p.id, p.bio FROM people AS p JOIN badges b ON b.owner = p.id WHERE b.label IS NOT NULL`)
+			},
+			[]string{`which may be NULL`},
+		},
+		"the ON of a LEFT JOIN filters nothing of its left side": {
+			func() {
+				NewQuery[plainAuthor](`SELECT p.id, p.author FROM people p LEFT OUTER JOIN badges b ON b.owner = p.author`)
+			},
+			[]string{`the column "author" is people.author, which may be NULL`},
+		},
+		"an aggregate's FILTER filters no row": {
+			func() {
+				NewQuery[struct {
+					ID  int64
+					Bio string
+					N   int64
+				}](`SELECT id, bio, (SELECT count(*) FILTER (WHERE bio IS NOT NULL) FROM people) AS n FROM people`)
+			},
+			[]string{`which may be NULL`},
+		},
+		"an update that writes another column": {
+			func() { NewQuery[plainBio](`UPDATE OR IGNORE people SET email = $2 WHERE id = $1 RETURNING id, bio`) },
+			[]string{`which may be NULL`},
+		},
+		"a table, said once": {
+			func() { NewTable[plainPerson]("people") },
+			[]string{"1 of 1 declarations", `the column "bio" is people.bio, which may be NULL`, "plainPerson.Bio (string)"},
+		},
+	} {
+		err := checked(t, db, c.declare)
+		t.Run(name, func(t *testing.T) {
+			mustContain(t, err, c.want...)
+			if n := strings.Count(err.Error(), "which may be NULL"); n != 1 {
+				t.Errorf("the mistake is said %d times: %v", n, err)
+			}
+		})
+	}
+}
+
+func TestCheckAcceptsANullableColumnThatCannotOrMayNotReachAPlainFieldAsNULL(t *testing.T) {
+	db := nullDB(t)
+	err := checked(t, db, func() {
+		NewQuery[struct {
+			ID    int64
+			Bio   bites.Opt[string]
+			Email *string
+			Meta  json.RawMessage
+			Photo []byte
+			Used  sql.NullString
+		}](`SELECT id, bio, email, meta, photo, used FROM people`)
+		NewQuery[plainBio](`SELECT id, bio FROM people WHERE bio IS NOT NULL`)
+		NewQuery[plainBio](`SELECT id, bio FROM people WHERE bio NOT NULL`)
+		NewQuery[plainBio](`SELECT id, bio FROM people WHERE bio NOTNULL`)
+		NewQuery[plainBio](`SELECT id, bio FROM people WHERE bio = $1`)
+		NewQuery[plainBio](`SELECT id, bio FROM people NOT INDEXED WHERE length(bio) > 0`)
+		NewQuery[plainBio](`SELECT id, coalesce(bio, '') AS bio FROM people`)
+		NewQuery[plainEmail](`SELECT p.id, p.email FROM people p JOIN badges b ON b.label = p.email`)
+		NewQuery[plainAuthor](`SELECT p.id, p.author FROM people p JOIN badges b ON b.owner = p.author`)
+		NewQuery[struct {
+			ID    int64
+			About string
+		}](`SELECT id, bio AS about FROM people WHERE about IS NOT NULL`)
+		NewQuery[plainBio](`SELECT id, bio FROM (SELECT id, bio FROM people WHERE bio IS NOT NULL)`)
+		NewQuery[plainBio](`WITH w AS (SELECT id, bio FROM people WHERE bio > '') SELECT id, bio FROM w`)
+		NewQuery[plainBio](`SELECT id, bio FROM people_view`)
+		NewQuery[plainBio](`SELECT rowid AS id, body AS bio FROM docs`)
+		NewQuery[plainBio](`SELECT id, shout AS bio FROM people`)
+		NewQuery[string](`SELECT name FROM sqlite_schema WHERE type = 'table'`)
+		NewQuery[plainBio](`SELECT id, upper(bio) AS bio FROM people`)
+		NewQuery[plainBio](`UPDATE people SET bio = $2 WHERE id = $1 RETURNING id, bio`)
+		NewQuery[plainBio](`INSERT INTO people (bio) VALUES ($1) RETURNING id, bio`)
+		NewQuery[plainBio](`INSERT OR REPLACE INTO people (id, bio) VALUES ($1, $2) RETURNING id, bio`)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A Page's order field takes no Opt and no pointer, so the message does not advise one.
+func TestCheckRefusesAPageOrderedByANullableColumnWithoutAdvisingAnOpt(t *testing.T) {
+	db := nullDB(t)
+	err := checked(t, db, func() { NewPage[plainBio](`SELECT id, bio FROM people`, Asc("bio", "id")) })
+	mustContain(t, err, `the column "bio" is people.bio, which may be NULL`, "select coalesce(bio, ...) AS bio", "bio IS NOT NULL")
+	if strings.Contains(err.Error(), "Opt") {
+		t.Errorf("an Opt cannot be an order field: %v", err)
+	}
+}
+
+func TestCheckReadsTheTableOfAnISNOTNULLAndNotOnlyItsColumnsName(t *testing.T) {
+	db := nullDB(t)
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE calls (id INTEGER PRIMARY KEY, at TEXT) STRICT;
+CREATE TABLE visits (id INTEGER PRIMARY KEY, call INTEGER NOT NULL, at TEXT) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	err := checked(t, db, func() {
+		NewFeed[nullableEvent](`SELECT c.id, v.at FROM calls c JOIN visits v ON v.call = c.id WHERE c.at IS NOT NULL`, Asc("at", "id"))
+	})
+	mustContain(t, err, `the order's column "at" is visits.at, which may be NULL`)
+	err = checked(t, db, func() {
+		NewFeed[nullableEvent](`SELECT c.id, v.at FROM calls c JOIN visits v ON v.call = c.id WHERE v.at IS NOT NULL`, Asc("at", "id"))
+		NewFeed[nullableEvent](`SELECT c.id, v.at FROM calls c JOIN Visits AS V ON V.call = c.id WHERE "V".[at] IS NOT NULL`, Desc("at", "id"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A CHECK can tie one column's NULL to another's, which the statement's condition is then about.
+func TestCheckSaysNothingOfAColumnACHECKTiesToOneTheSQLFilters(t *testing.T) {
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE stops (id INTEGER PRIMARY KEY, at TEXT, "Bio" TEXT, CHECK ((at IS NULL) = ([bio] IS NULL)), CHECK (length(bio) > 0)) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	if err := checked(t, db, func() { NewQuery[plainBio](`SELECT id, "Bio" AS bio FROM stops WHERE at IS NOT NULL`) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{`SELECT id, Bio AS bio FROM stops`, `SELECT id, Bio AS bio FROM stops WHERE at IS NULL`, `SELECT id, Bio AS bio FROM stops WHERE id > 0`} {
+		err := checked(t, db, func() { NewQuery[plainBio](sql) })
+		mustContain(t, err, `the column "bio" is stops.Bio, which may be NULL`)
 	}
 }

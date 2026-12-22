@@ -31,6 +31,7 @@ type stmt struct {
 	keys     reflect.Type // a Keyed's K, whose slice $1 must take; nil for any other
 	order    []string     // a Feed's order columns, which the table must hold NOT NULL
 	orderSQL string       // the unwrapped Feed SQL, for outer-join / WHERE IS NOT NULL checks
+	sorted   []string     // a Page's order columns, which cannot be an Opt or a pointer
 }
 
 // declared is a declaration Pool.Check knows.

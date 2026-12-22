@@ -243,7 +243,9 @@ func setParam(cfg *pgxpool.Config, name string, opt, def time.Duration) {
 // Preparing is Postgres's own parse and describe (no row is read or written), so an unknown
 // table or column, a syntax error and a parameter whose type cannot be worked out are reported in
 // its words. Each result is then compared with its T: a column T has no field for, a field no
-// column fills, and a column whose type cannot be read into its field. A table's insert and
+// column fills, a column whose type cannot be read into its field, and a column the table allows to
+// be NULL that is read into a field that takes no NULL while no condition of the SQL names it (an
+// expression, a view and a generated column are not judged). A table's insert and
 // update are prepared too, its fields' types held to its columns', and its columns read from
 // pg_attribute: a NOT NULL column with no default that T has no field for (an Insert would fail),
 // and a field tagged default whose column has none. A declaration that answers rows must be a

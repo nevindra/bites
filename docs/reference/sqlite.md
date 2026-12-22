@@ -70,7 +70,7 @@ Errors that a result does not fit begin with the declaration:
 | a column `T` has no field for | `answers the column "age", which app.User has no field for` |
 | a field no column fills | `answers no column "nickname" for User.Nickname` |
 | a column named twice | `answers the column "id" twice` |
-| a NULL into a field that is not an `Opt` | `the column "age" cannot be read into User.Age (int) ... make the field a bites.Opt` |
+| a nullable column into a field that takes no NULL ([`Pool.Check`](#sqlitepoolcheck)) | `the column "age" is users.age, which may be NULL, and it is read into User.Age (int)` |
 | a value that cannot be read into the field | `the column "age" cannot be read into User.Age (int) ... cast the column in the SQL` |
 | a number into a `time.Time` | `the column holds int64, and a time is stored as text` |
 | a scalar `T` with several columns | `answers 2 columns (id, email) and reads them into int64, which holds one` |
@@ -417,7 +417,7 @@ NewFeed declares a query read a page at a time after a cursor, at package level 
 Two mistakes of the SQL are refused as well:
 
 - **An `ORDER BY` or a `LIMIT` of its own panics**, outside parentheses: the wrapping would drop the order in silence and the limit would cut the list short. Put such a part in a subquery. `pg.NewFeed` refuses it too.
-- **A NULL in the order is never paged past.** [`Pool.Check`](#sqlitepoolcheck) refuses an order column of a table that allows NULL, unless the SQL holds `column IS NOT NULL`.
+- **A NULL in the order is never paged past.** [`Pool.Check`](#sqlitepoolcheck) refuses an order column of a table that allows NULL, unless the SQL holds `column IS NOT NULL` for that table's column.
 
 ### `sqlite.Feed`
 
@@ -758,6 +758,7 @@ It prepares every declaration (query, statement, table, feed, page, keyed) linke
 - a `NewStatement` that answers rows and a `NewQuery` that answers none;
 - for a table, a field written in a form its `STRICT` column refuses (see [`NewTable`](#sqlitenewtable));
 - a Feed's order column that its table allows to be NULL (a primary key column never is);
+- a nullable column read into a field that takes no NULL (not a `bites.Opt`, a pointer, a `[]byte`, a `json.RawMessage` or a `sql.Scanner` that takes nil), when nothing in the SQL may keep the NULLs out. A `WHERE`, a `HAVING` or an inner join's `ON` or `USING` that names the column may, unless it is true of a NULL (`IS NULL`); so does a statement that writes the column, and a condition on another column that a `CHECK` names together with it. An expression, a generated column, a view, a virtual table and SQLite's own tables are left alone;
 - a column read into a `time.Time` whose default gives another form than `2026-12-06T03:11:12.123Z`: `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `datetime(...)`, `date(...)`, a `strftime` of another format or a literal. `Check` runs the default with a `SELECT` and reads what it gives. Such a time sorts elsewhere than its value, so a Feed repeats rows and `created_at >= $1` answers wrongly. The default to write is `DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`;
 - for a table, from `PRAGMA table_xinfo`: a `NOT NULL` column with no default that `T` has no field for, a `default` tag on a column with no default (an `INTEGER PRIMARY KEY` has one, the next rowid), and an `updated` tag on a column with no default or a table with no trigger that sets it (see [`NewTable`](#sqlitenewtable));
 - every ordinary table of the database that is not `STRICT`, SQLite's own, virtual and shadow tables left out. Without `STRICT`, SQLite stores the text `'abc'` in an `INTEGER` column (the probe), a value a field then reads wrong or fails on at run time.

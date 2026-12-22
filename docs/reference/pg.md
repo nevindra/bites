@@ -35,7 +35,7 @@ func (h *Users) Get(ctx context.Context, in struct {
 | a column `T` has no field for | `answers the column "age", which app.User has no field for` |
 | a field no column fills | `answers no column "nickname" for User.Nickname` |
 | a column named twice | `answers the column "id" twice` |
-| a NULL into a field that is not an `Opt` | `the column "age" cannot be read into User.Age (int) ... make the field a bites.Opt` |
+| a nullable column into a field that takes no NULL ([`Pool.Check`](#pgpoolcheck)) | `the column "age" is users.age, which may be NULL, and it is read into User.Age (int)` |
 | a type that cannot be read into the field | `the column "age" cannot be read into User.Age (int) ... cast the column in the SQL` |
 | a scalar `T` with several columns | `answers 2 columns (id, email) and reads them into int64, which holds one` |
 
@@ -484,7 +484,17 @@ func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T]
 
 NewFeed declares a query read a page at a time after a cursor, at package level so the pool's `Check` prepares it. The SQL is the query without `ORDER BY` or `LIMIT`, and one with its own `ORDER BY`, `LIMIT`, `OFFSET` or `FETCH` outside parentheses panics (put that part in a subquery); `pg` wraps it as `SELECT * FROM (sql) AS q WHERE (q."created_at", q."id") < ($2, $3) ORDER BY q."created_at" DESC, q."id" DESC LIMIT $4` (`>` for `Asc`), which Postgres flattens, so an index whose columns end with the order's serves each page in what the first costs. It panics as `NewQuery` does, and for an order with no column, an order column `T` has no field for, and one whose field may be NULL.
 
-**A NULL in the order is never paged past**, so it is refused. [`Pool.Check`](#pgpoolcheck) refuses an order column of a table that allows NULL, unless the SQL holds `column IS NOT NULL`. A view says nothing of its columns: there a NULL in the last row of a page is an error from `Fetch`, not a cursor.
+[`Pool.Check`](#pgpoolcheck) also refuses:
+
+| The order's column | Error contains | To fix |
+|---|---|---|
+| an expression that may be NULL (`max(at)`, `lower(name)`) | `is an expression, which may be NULL` | `coalesce(...)`, or `name IS NOT NULL` in the outer `WHERE` |
+| `float8` read into a `float32` | `which cannot hold every value of it` | a `float64` field |
+| `numeric` read into a float, without a precision that fits (**15** digits for `float64`, **6** for `float32`) | `which cannot hold every value of it` | `::float8` in the `SELECT`, a `pgtype.Numeric` field, or `numeric(p, s)` |
+
+An expression with `coalesce(`, `count(` or `exists(`, and a literal, pass.
+
+**A NULL in the order is never paged past**, so it is refused. [`Pool.Check`](#pgpoolcheck) refuses an order column of a table that allows NULL, unless the SQL holds `column IS NOT NULL` for that table's column. A view says nothing of its columns: there a NULL in the last row of a page is an error from `Fetch`, not a cursor.
 
 ### `pg.Feed`
 
@@ -796,7 +806,16 @@ pg: 2 of 31 declarations do not fit the database:
 	users.go:20 pg.NewQuery[app.Stats]: the column "total" is text and cannot be read into Stats.Total (int64): change the field's type, or cast the column in the SQL
 ```
 
-It prepares every declaration (query, statement, table, feed, page, keyed) linked into the program: Postgres's parse and describe of an unnamed statement in a transaction rolled back after it, so no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field; a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, a `default` tag on a column with no default, and a Feed's order column that its table allows to be NULL (make it `NOT NULL`, or add `column IS NOT NULL` to the SQL). A declaration made after `Check` ran is usable and is checked by the next `Check`. A test runs the same check with [`pgtest.Check`](#pgtestcheck). `Check` does not hold a Feed to an index; [`CheckIndexes`](#pgcheckindexes) does, in `pgtest.Check` and the `check` command, so a missing index never stops the start.
+It prepares every declaration (query, statement, table, feed, page, keyed) linked into the program: Postgres's parse and describe of an unnamed statement in a transaction rolled back after it, so no row is read or written. Reported: what Postgres refuses (an unknown table or column, a syntax error, a parameter whose type it cannot work out), in its words and with its hint; a column `T` has no field for, a field no column fills, a column whose type pgx cannot read into its field (an enum into a field that is not read from text among them); a nullable column read into a field that takes no NULL, when nothing in the SQL may keep the NULLs out (below); a `NewStatement` that answers rows and a `NewQuery` that answers none; for a table, a field whose type cannot be written to its column, a `NOT NULL` column with no default that `T` has no field for, a `default` tag on a column with no default, and a Feed's order column that its table allows to be NULL (make it `NOT NULL`, or add `column IS NOT NULL` to the SQL). A declaration made after `Check` ran is usable and is checked by the next `Check`. A test runs the same check with [`pgtest.Check`](#pgtestcheck). `Check` does not hold a Feed to an index; [`CheckIndexes`](#pgcheckindexes) does, in `pgtest.Check` and the `check` command, so a missing index never stops the start.
+
+**A nullable column** is one its table allows to be NULL. A field takes NULL when it is a `bites.Opt`, a pointer, a slice, a map, a `json.RawMessage` or a `sql.Scanner` that takes nil. The SQL may keep NULLs out, and then `Check` says nothing, when:
+
+- a `WHERE`, a `HAVING`, or an inner join's `ON` or `USING` names the column, or a `NATURAL` join is there;
+- the statement writes the column, with `SET` or `INSERT` (a `Table`'s insert excepted);
+- the column is an expression or generated, or comes from a view or a foreign table;
+- a `CHECK` constraint names the column with another, and a condition names that other one.
+
+A condition true of a NULL does not count: `IS NULL` and `IS [NOT] DISTINCT FROM`. Every branch of an `OR` must count.
 
 ### `pg.CheckIndexes`
 

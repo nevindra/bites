@@ -168,6 +168,11 @@ func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems 
 		if err != nil {
 			return nil, err
 		}
+		if p == "" && !takesNULL(s.rt.t, s.rt.kind, false) {
+			if p, err = checkNULL(ctx, db, tables, parseStatement(s.sql), s, cols[0], nil); err != nil {
+				return nil, err
+			}
+		}
 		if p != "" {
 			problems = append(problems, p)
 		}
@@ -180,6 +185,7 @@ func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems 
 	if msg := matchColumns(s.rt, names); msg != "" {
 		problems = append(problems, strings.Split(msg, "; ")...)
 	}
+	var text *statementText // read only when a field takes no NULL
 	for _, c := range cols {
 		i, ok := s.rt.byCol[c.name]
 		if !ok {
@@ -193,6 +199,15 @@ func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems 
 		p, err := fitType(ctx, db, tables, c, t, f.kind, f.goName+" ("+f.typ.String()+")")
 		if err != nil {
 			return nil, err
+		}
+		// The order's own check speaks of a Feed's order column.
+		if p == "" && c.table != "" && !slices.Contains(s.order, c.name) && !takesNULL(f.typ, f.kind, f.opt) {
+			if text == nil {
+				text = parseStatement(s.sql)
+			}
+			if p, err = checkNULL(ctx, db, tables, text, s, c, &f); err != nil {
+				return nil, err
+			}
 		}
 		if p != "" {
 			problems = append(problems, p)
@@ -210,13 +225,13 @@ func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems 
 		if osql == "" {
 			osql = s.sql
 		}
-		facts := readSQL(osql)
+		facts, ordered := readSQL(osql), parseStatement(osql)
 		for _, name := range s.order {
 			for _, c := range cols {
 				if c.name != name || c.table == "" {
 					continue
 				}
-				p, err := checkOrderColumn(ctx, db, tables, osql, facts, c)
+				p, err := checkOrderColumn(ctx, db, tables, ordered, facts, c)
 				if err != nil {
 					return nil, err
 				}
@@ -305,7 +320,7 @@ func fieldClass(t reflect.Type, kind destKind) class {
 // a row is skipped with no word. When the query has an outer join or grouping sets, a table's NOT
 // NULL or PRIMARY KEY does not guarantee the result column is non-null unless the outer WHERE holds
 // "column IS NOT NULL".
-func checkOrderColumn(ctx context.Context, db DB, tables tableCache, sql string, facts sqlFacts, c column) (string, error) {
+func checkOrderColumn(ctx context.Context, db DB, tables tableCache, text *statementText, facts sqlFacts, c column) (string, error) {
 	cols, err := tables.columns(ctx, db, c.table)
 	if err != nil {
 		return "", fmt.Errorf("reading the order's column %q: %w", c.name, err)
@@ -314,7 +329,11 @@ func checkOrderColumn(ctx context.Context, db DB, tables tableCache, sql string,
 		if tc.name != c.origin {
 			continue
 		}
-		if saysNotNull(sql, c.origin) || saysNotNull(sql, c.name) {
+		ref, err := text.refOf(ctx, db, tables, c)
+		if err != nil {
+			return "", fmt.Errorf("reading the order's column %q: %w", c.name, err)
+		}
+		if text.saysNotNull(ref) {
 			continue
 		}
 		notNull := tc.notNull || tc.pk > 0
@@ -333,135 +352,153 @@ func checkOrderColumn(ctx context.Context, db DB, tables tableCache, sql string,
 	return "", nil
 }
 
-// outerWhereTop returns the top-level (depth 0) text of the outer WHERE clause of sql with SQL
-// comments, string literals, and parenthesized sub-expressions replaced by spaces.
-func outerWhereTop(sql string) string {
-	var b strings.Builder
-	n := len(sql)
-	depth := 0
-	inWhere := false
-	for i := 0; i < n; {
-		c := sql[i]
-		switch {
-		case c == '-' && i+1 < n && sql[i+1] == '-':
-			for i < n && sql[i] != '\n' {
-				i++
-			}
-			if inWhere && depth == 0 {
-				b.WriteByte(' ')
-			}
-		case c == '/' && i+1 < n && sql[i+1] == '*':
-			if end := strings.Index(sql[i+2:], "*/"); end >= 0 {
-				i += 2 + end + 2
-			} else {
-				i = n
-			}
-			if inWhere && depth == 0 {
-				b.WriteByte(' ')
-			}
-		case c == '\'':
-			i++
-			for i < n {
-				if sql[i] == '\'' {
-					if i+1 < n && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			if inWhere && depth == 0 {
-				b.WriteByte(' ')
-			}
-		case c == '"' || c == '`':
-			start := i
-			q := c
-			i++
-			for i < n {
-				if sql[i] == q {
-					if i+1 < n && sql[i+1] == q {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			if inWhere && depth == 0 {
-				b.WriteString(sql[start:i])
-			}
-		case c == '[':
-			start := i
-			if end := strings.IndexByte(sql[i+1:], ']'); end >= 0 {
-				i += 1 + end + 1
-			} else {
-				i = n
-			}
-			if inWhere && depth == 0 {
-				b.WriteString(sql[start:i])
-			}
-		case c == '(':
-			depth++
-			if inWhere && depth == 1 {
-				b.WriteByte(' ')
-			}
-			i++
-		case c == ')':
-			if depth > 0 {
-				depth--
-			}
-			i++
-		case isWordStart(c):
-			j := i
-			for j < n && isWordByte(sql[j]) {
-				j++
-			}
-			w := strings.ToUpper(sql[i:j])
-			if depth == 0 {
-				if !inWhere {
-					if w == "WHERE" {
-						inWhere = true
-						i = j
-						continue
-					}
-				} else {
-					switch w {
-					case "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW":
-						return b.String()
-					}
-					b.WriteString(sql[i:j])
-				}
-			}
-			i = j
-		case c == ';':
-			if inWhere && depth == 0 {
-				return b.String()
-			}
-			i++
-		default:
-			if inWhere && depth == 0 {
-				b.WriteByte(c)
-			}
-			i++
+// refOf is the result column c as the statement's conditions may name it: by its table's column,
+// and by its result name when no table of the statement has a column of that name, which SQLite
+// would read instead of the alias.
+func (s *statementText) refOf(ctx context.Context, db DB, tables tableCache, c column) (columnRef, error) {
+	ref := columnRef{column: strings.ToLower(c.origin), result: strings.ToLower(c.name), table: strings.ToLower(c.table), source: s.sourceOf(strings.ToLower(c.name))}
+	if ref.result == ref.column {
+		return ref, nil
+	}
+	for _, table := range s.tables {
+		cols, err := tables.columns(ctx, db, table)
+		if err != nil {
+			return columnRef{}, err
+		}
+		if slices.ContainsFunc(cols, func(tc tableColumn) bool { return strings.EqualFold(tc.name, ref.result) }) {
+			ref.result = ref.column
 		}
 	}
-	return b.String()
+	return ref, nil
 }
 
-var topOrRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_$])or(?:[^a-z0-9_$]|$)`)
-
-// saysNotNull reports whether the outer WHERE clause of sql holds a top-level conjunct
-// "column IS NOT NULL" (quoted or not), with no top-level OR that could admit NULL rows,
-// ignoring comments and string literals.
-func saysNotNull(sql, column string) bool {
-	where := outerWhereTop(sql)
-	if where == "" || topOrRe.MatchString(where) {
+// takesNULL says whether a value of t, read as kind, can be given a NULL column: an Opt, a
+// pointer, a json.RawMessage, a []byte or a sql.Scanner that takes nil, as database/sql reads it.
+func takesNULL(t reflect.Type, kind destKind, opt bool) (ok bool) {
+	switch {
+	case opt || t.Kind() == reflect.Pointer || kind == destJSON:
+		return true
+	case kind != destPlain:
 		return false
 	}
-	return regexp.MustCompile(`(?i)(^|[^a-z0-9_$])["` + "`" + `\[]?` + regexp.QuoteMeta(column) + `["` + "`" + `\]]?\s+is\s+not\s+null\b`).MatchString(where)
+	defer func() {
+		if recover() != nil {
+			ok = false // a Scanner that panics on nil fails on the first NULL too
+		}
+	}()
+	switch v := reflect.New(t).Interface().(type) {
+	case *[]byte:
+		return true
+	case sql.Scanner:
+		return v.Scan(nil) == nil
+	}
+	return false
+}
+
+// checkNULL refuses a column that its table allows to be NULL and that is read into a field that
+// takes no NULL, when nothing in the statement can have kept the NULLs out: the first such row
+// would be an error at run time. fi is nil for a row of one value. It says nothing where it cannot
+// tell: an expression, a view, a virtual table, a generated column, a condition that names the
+// column, or a statement that itself writes it.
+func checkNULL(ctx context.Context, db DB, tables tableCache, text *statementText, s stmt, c column, fi *field) (string, error) {
+	// SQLite's own tables (sqlite_schema) declare no NOT NULL, whatever their columns hold.
+	if c.table == "" || strings.HasPrefix(c.table, "sqlite_") {
+		return "", nil
+	}
+	cols, err := tables.columns(ctx, db, c.table)
+	if err != nil {
+		return "", fmt.Errorf("reading the column %q: %w", c.name, err)
+	}
+	i := slices.IndexFunc(cols, func(tc tableColumn) bool { return tc.name == c.origin })
+	if i < 0 || cols[i].notNull || cols[i].pk > 0 || cols[i].hidden >= 2 {
+		return "", nil
+	}
+	ref, err := text.refOf(ctx, db, tables, c)
+	if err != nil {
+		return "", fmt.Errorf("reading the column %q: %w", c.name, err)
+	}
+	if text.excludesNull(ref) || s.table == nil && text.writesColumn(ref.column) {
+		return "", nil
+	}
+	// A CHECK may tie this column's NULL to that of one the statement filters.
+	tied, err := checkedWith(ctx, db, c.table, ref.column, cols)
+	if err != nil {
+		return "", fmt.Errorf("reading the column %q: %w", c.name, err)
+	}
+	if slices.ContainsFunc(tied, func(other string) bool {
+		return text.excludesNull(columnRef{column: other, result: other, table: ref.table})
+	}) {
+		return "", nil
+	}
+	other, err := readsOtherThanTables(ctx, db, text, ref.table)
+	if err != nil || other {
+		return "", err
+	}
+	var into, way string
+	switch {
+	case fi == nil:
+		into = s.rt.t.String()
+		way = fmt.Sprintf("read it into a struct with one bites.Opt field, select coalesce(%s, ...) AS %s", c.origin, c.name)
+	case slices.Contains(s.sorted, c.name):
+		into = fmt.Sprintf("%s (%s)", fi.goName, fi.typ)
+		way = fmt.Sprintf("select coalesce(%s, ...) AS %s", c.origin, c.name)
+	default:
+		into = fmt.Sprintf("%s (%s)", fi.goName, fi.typ)
+		way = fmt.Sprintf("make the field a bites.Opt[%s] or a pointer, select coalesce(%s, ...) AS %s", fi.typ, c.origin, c.name)
+	}
+	return fmt.Sprintf("the column %q is %s.%s, which may be NULL, and it is read into %s, which takes no NULL, so the first such row is an error: %s, add %s IS NOT NULL to the WHERE, or make the column NOT NULL in a migration (SQLite has no ALTER COLUMN, so rebuild the table)", c.name, c.table, c.origin, into, way, c.origin), nil
+}
+
+// checkedWith are the other columns of the CHECK constraints of table that name column, in lower
+// case, read from the table's own CREATE TABLE.
+func checkedWith(ctx context.Context, db DB, table, column string, cols []tableColumn) ([]string, error) {
+	var ddl string
+	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = $1 COLLATE NOCASE`, table).Scan(&ddl); err != nil {
+		return nil, err
+	}
+	s := parseStatement(ddl)
+	var out []string
+	for i, t := range s.toks {
+		if !t.word("check") || !s.at(i+1).mark("(") {
+			continue
+		}
+		var named []string
+		for _, n := range s.toks[i+1 : s.match[i+1]] {
+			if n.name() && slices.ContainsFunc(cols, func(tc tableColumn) bool { return strings.EqualFold(tc.name, n.text) }) {
+				named = append(named, n.text)
+			}
+		}
+		if slices.Contains(named, column) {
+			out = append(out, slices.DeleteFunc(named, func(n string) bool { return n == column })...)
+		}
+	}
+	return out, nil
+}
+
+// readsOtherThanTables says whether table is not an ordinary table, or the statement names a view:
+// SQLite describes a view's column as the column of the table under it, and the view's own WHERE
+// may keep its NULLs out.
+func readsOtherThanTables(ctx context.Context, db DB, text *statementText, table string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT lower(name), type FROM pragma_table_list WHERE type <> 'table'`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	other := map[string]string{}
+	for rows.Next() {
+		var name, kind string
+		if err := rows.Scan(&name, &kind); err != nil {
+			return false, err
+		}
+		other[name] = kind
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if other[table] != "" {
+		return true, nil
+	}
+	return slices.ContainsFunc(text.toks, func(t sqlToken) bool { return t.name() && other[t.text] == "view" }), nil
 }
 
 // fitType says what is wrong with reading the column c into a value of t, or "": a type no column

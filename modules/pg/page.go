@@ -171,8 +171,11 @@ type Feed[T any] struct {
 // q.id DESC LIMIT $4, which Postgres flattens, so an index on (user_id, created_at, id) serves it.
 // NewFeed panics, naming the line, for what NewQuery panics for, an order with no column, an
 // order column T has no field for, and one whose field may be NULL. Pool.Check refuses an order
-// column that the table allows to be NULL, unless the SQL holds "column IS NOT NULL". The option pg.On binds it to a
-// database other than the default (see Database).
+// column that the table allows to be NULL, unless the SQL holds "column IS NOT NULL"; an order by
+// an expression that may be NULL, unless it holds coalesce(, count( or exists(, or the SQL holds
+// "name IS NOT NULL"; and a float8 or numeric column read into a float field that cannot hold
+// every value of it. The option pg.On binds it to a database other than the default (see
+// Database).
 func NewFeed[T any](sql string, order Order, opts ...DeclOption) *Feed[T] {
 	kind := "pg.NewFeed[" + typeName[T]() + "]"
 	return newFeed[T](kind, sql, order, databaseOpt(kind, opts))
@@ -355,6 +358,7 @@ type OffsetPage[T any] struct {
 // level. A list read to its end or deeper than Offset allows is a Feed.
 type Page[T any] struct {
 	decl
+	sorted  []string // the order's columns
 	rt      *rowType
 	count   string // the SQL of the total alone, for an offset past the last row
 	paged   string
@@ -378,7 +382,7 @@ func NewPage[T any](sql string, order Order, opts ...DeclOption) *Page[T] {
 
 // newPage is NewPage under the kind a declaration is named by (see newFeed).
 func newPage[T any](kind, sql string, order Order, db *Database) *Page[T] {
-	p := &Page[T]{decl: newDecl(kind, sql, db)}
+	p := &Page[T]{decl: newDecl(kind, sql, db), sorted: order.cols}
 	p.rt = rowTypeFor[T](p.where)
 	order.check(p.where, p.rt)
 	refuseTail(p.where, p.facts, "Page")
@@ -392,7 +396,7 @@ func newPage[T any](kind, sql string, order Order, db *Database) *Page[T] {
 
 func (p *Page[T]) declaredAt() string { return p.where }
 func (p *Page[T]) statements() []stmt {
-	return []stmt{{sql: p.paged, rt: p.rt, extra: 1}, {sql: p.count, rt: p.countRT}}
+	return []stmt{{sql: p.paged, rt: p.rt, extra: 1, sorted: p.sorted}, {sql: p.count, rt: p.countRT}}
 }
 
 // Fetch reads the page q asks for: at most q.Limit rows after q.Offset rows, and the total. The

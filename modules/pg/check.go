@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -39,15 +40,20 @@ func checkDecls(ctx context.Context, db DB) error {
 	registry.mu.Unlock()
 	var problems []string
 	broken := 0
+	tables := tableCache{}
 	for _, d := range list {
 		var mine []string
 		for _, s := range d.statements() {
-			ps, err := checkStmt(ctx, db, s)
+			ps, err := checkStmt(ctx, db, tables, s)
 			if err != nil {
 				return fmt.Errorf("pg: checking %s: %w", d.declaredAt(), err)
 			}
 			for _, p := range ps {
-				mine = append(mine, d.declaredAt()+": "+p)
+				// A declaration's statements share its row and its tables, so one mistake is found
+				// by each.
+				if line := d.declaredAt() + ": " + p; !slices.Contains(mine, line) {
+					mine = append(mine, line)
+				}
 			}
 		}
 		if len(mine) > 0 {
@@ -63,7 +69,7 @@ func checkDecls(ctx context.Context, db DB) error {
 
 // checkStmt prepares one statement and compares what Postgres describes with its row type. The
 // error is a database pg cannot work with; problems are what does not fit.
-func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error) {
+func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems []string, err error) {
 	sub, err := db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -107,6 +113,14 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 		}
 		if !canScanType(tm, fields[0].DataTypeOID, s.rt.t, s.rt.text) {
 			problems = append(problems, fmt.Sprintf("the column %q is %s and cannot be read into %s: change the type, or cast the column in the SQL", fields[0].Name, typeName0(tm, fields[0].DataTypeOID), s.rt.t))
+		} else if !takesNULL(tm, fields[0].DataTypeOID, field{typ: s.rt.t, text: s.rt.text}) {
+			p, err := checkNULL(ctx, sub, tables, parseStatement(s.sql), s, fields[0], nil)
+			if err != nil {
+				return nil, err
+			}
+			if p != "" {
+				problems = append(problems, p)
+			}
 		}
 		return problems, nil
 	}
@@ -117,6 +131,7 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 	if msg := matchColumns(s.rt, cols); msg != "" {
 		problems = append(problems, strings.Split(msg, "; ")...)
 	}
+	var text *statementText // read only when a field takes no NULL
 	for _, f := range fields {
 		i, ok := s.rt.byCol[f.Name]
 		if !ok {
@@ -125,6 +140,21 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 		fi := s.rt.fields[i]
 		if !canScanField(tm, f.DataTypeOID, fi) {
 			problems = append(problems, fmt.Sprintf("the column %q is %s and cannot be read into %s (%s): change the field's type, or cast the column in the SQL", f.Name, typeName0(tm, f.DataTypeOID), fi.goName, fi.typ))
+			continue
+		}
+		// The order's own check speaks of a Feed's order column.
+		if f.TableOID == 0 || slices.Contains(s.order, f.Name) || takesNULL(tm, f.DataTypeOID, fi) {
+			continue
+		}
+		if text == nil {
+			text = parseStatement(s.sql)
+		}
+		p, err := checkNULL(ctx, sub, tables, text, s, f, &fi)
+		if err != nil {
+			return nil, err
+		}
+		if p != "" {
+			problems = append(problems, p)
 		}
 	}
 	if s.table != nil {
@@ -135,13 +165,22 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 		if osql == "" {
 			osql = s.sql
 		}
-		facts := readSQL(osql)
+		facts, ordered := readSQL(osql), parseStatement(osql)
 		for _, c := range s.order {
 			for _, f := range fields {
-				if f.Name != c || f.TableOID == 0 {
-					continue // an expression or a compound query: its NULLs cannot be told
+				if f.Name != c {
+					continue
 				}
-				p, err := checkOrderColumn(ctx, sub, osql, facts, c, f.TableOID, f.TableAttributeNumber)
+				if p := checkCursorValue(tm, f, s.rt.fields[s.rt.byCol[c]]); p != "" {
+					problems = append(problems, p)
+				}
+				if f.TableOID == 0 {
+					if p := checkOrderExpression(ordered, c); p != "" {
+						problems = append(problems, p)
+					}
+					continue
+				}
+				p, err := checkOrderColumn(ctx, sub, tables, ordered, facts, c, f.TableOID, f.TableAttributeNumber)
 				if err != nil {
 					return nil, err
 				}
@@ -154,30 +193,191 @@ func checkStmt(ctx context.Context, db DB, s stmt) (problems []string, err error
 	return problems, nil
 }
 
+// tableColumns is what Check reads of a table's columns from the catalog, and of the table.
+type tableColumns struct {
+	relkind string
+	name    string // as a statement would name it, qualified when the search_path does not reach it
+	relname string
+	columns map[uint16]tableColumn
+	checks  [][]uint16 // the columns of each CHECK constraint that names more than one
+}
+
+type tableColumn struct {
+	name      string
+	notNull   bool // the column or its domain is NOT NULL
+	generated bool
+}
+
+// tableCache holds the tables one Check has read.
+type tableCache map[uint32]*tableColumns
+
+func (tc tableCache) get(ctx context.Context, tx pgx.Tx, table uint32) (*tableColumns, error) {
+	if t, ok := tc[table]; ok {
+		return t, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT c.relkind::text, c.oid::regclass::text, c.relname::text, a.attnum, a.attname::text,
+			a.attnotnull OR t.typnotnull, a.attgenerated <> ''
+		FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid JOIN pg_type t ON t.oid = a.atttypid
+		WHERE c.oid = $1 AND a.attnum > 0 AND NOT a.attisdropped`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	t := &tableColumns{columns: map[uint16]tableColumn{}}
+	for rows.Next() {
+		var att int16
+		var c tableColumn
+		if err := rows.Scan(&t.relkind, &t.name, &t.relname, &att, &c.name, &c.notNull, &c.generated); err != nil {
+			return nil, err
+		}
+		t.columns[uint16(att)] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	checks, err := tx.Query(ctx, `SELECT conkey FROM pg_constraint WHERE conrelid = $1 AND contype = 'c' AND cardinality(conkey) > 1`, table)
+	if err != nil {
+		return nil, err
+	}
+	if t.checks, err = pgx.CollectRows(checks, func(row pgx.CollectableRow) (atts []uint16, err error) {
+		var raw []int16
+		err = row.Scan(&raw)
+		for _, a := range raw {
+			atts = append(atts, uint16(a))
+		}
+		return atts, err
+	}); err != nil {
+		return nil, err
+	}
+	tc[table] = t
+	return t, nil
+}
+
+// takesNULL says whether a row's field can be given a NULL column: an Opt, a pointer, or a type
+// pgx reads NULL into (a slice, a map, a json.RawMessage, a sql.Scanner that takes nil). It asks
+// pgx's own scan plan, as the row is read.
+func takesNULL(tm *pgtype.Map, oid uint32, f field) (ok bool) {
+	if f.opt || f.ptr || f.typ.Kind() == reflect.Pointer {
+		return true
+	}
+	if f.text {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			ok = false // a Scanner that panics on nil fails on the first NULL too
+		}
+	}()
+	target := reflect.New(f.typ).Interface()
+	plan := tm.PlanScan(oid, tm.FormatCodeForOID(oid), target)
+	return plan != nil && plan.Scan(nil, target) == nil
+}
+
+// checkNULL refuses a column that its table allows to be NULL and that is read into a field that
+// takes no NULL, when nothing in the statement can have kept the NULLs out: the first such row
+// would be an error at run time. fi is nil for a row of one value. It says nothing where it cannot
+// tell: an expression, a view, a generated column, a condition that names the column, or a
+// statement that itself writes it.
+func checkNULL(ctx context.Context, tx pgx.Tx, tables tableCache, text *statementText, s stmt, f pgconn.FieldDescription, fi *field) (string, error) {
+	if f.TableOID == 0 {
+		return "", nil
+	}
+	t, err := tables.get(ctx, tx, f.TableOID)
+	if err != nil {
+		return "", fmt.Errorf("reading the column %q: %w", f.Name, err)
+	}
+	col, ok := t.columns[f.TableAttributeNumber]
+	if !ok || t.relkind != "r" && t.relkind != "p" || col.notNull || col.generated {
+		return "", nil
+	}
+	ref := columnRef{column: col.name, result: f.Name, table: t.relname, source: text.sourceOf(f.Name)}
+	if text.excludesNull(ref) || s.table == nil && text.writesColumn(col.name) {
+		return "", nil
+	}
+	// A CHECK may tie this column's NULL to that of one the statement filters.
+	for _, atts := range t.checks {
+		if !slices.Contains(atts, f.TableAttributeNumber) {
+			continue
+		}
+		for _, att := range atts {
+			other := t.columns[att].name
+			if att != f.TableAttributeNumber && text.excludesNull(columnRef{column: other, result: other, table: t.relname}) {
+				return "", nil
+			}
+		}
+	}
+	into, way := "", ""
+	switch {
+	case fi == nil:
+		into = s.rt.t.String()
+		way = fmt.Sprintf("read it into a struct with one bites.Opt field, select coalesce(%s, ...) AS %s", col.name, f.Name)
+	case slices.Contains(s.sorted, f.Name):
+		into = fmt.Sprintf("%s (%s)", fi.goName, fi.typ)
+		way = fmt.Sprintf("select coalesce(%s, ...) AS %s", col.name, f.Name)
+	default:
+		into = fmt.Sprintf("%s (%s)", fi.goName, fi.typ)
+		way = fmt.Sprintf("make the field a bites.Opt[%s] or a pointer, select coalesce(%s, ...) AS %s", fi.typ, col.name, f.Name)
+	}
+	return fmt.Sprintf("the column %q is %s.%s, which may be NULL, and it is read into %s, which takes no NULL, so the first such row is an error: %s, add %s IS NOT NULL to the WHERE, or make the column NOT NULL in a migration (ALTER TABLE %s ALTER COLUMN %s SET NOT NULL)", f.Name, t.name, col.name, into, way, col.name, t.name, col.name), nil
+}
+
+// checkCursorValue refuses a Feed's order column that its float field does not hold exactly. The
+// cursor is made of the field's value and compared with the column's, so another value starts the
+// next page before the last row, which repeats it for ever, or after rows that tie, which are lost.
+func checkCursorValue(tm *pgtype.Map, f pgconn.FieldDescription, fi field) string {
+	var digits int // the decimal digits the field holds exactly
+	switch fi.typ.Kind() {
+	case reflect.Float32:
+		digits = 6
+	case reflect.Float64:
+		digits = 15
+	default:
+		return ""
+	}
+	switch {
+	case f.DataTypeOID == pgtype.Float8OID && fi.typ.Kind() == reflect.Float32:
+		return fmt.Sprintf("the order's column %q is float8 and is read into %s (%s), which cannot hold every value of it, so the cursor would hold another number than the last row's and a page would repeat rows or skip them: make the field a float64", f.Name, fi.goName, fi.typ)
+	case f.DataTypeOID != pgtype.NumericOID:
+		return ""
+	}
+	// A declared numeric(p, s) has the type modifier (p << 16 | s) + 4; -1 is any number of digits.
+	if precision := (f.TypeModifier - 4) >> 16 & 0xffff; f.TypeModifier >= 4 && int(precision) <= digits {
+		return ""
+	}
+	return fmt.Sprintf("the order's column %q is %s and is read into %s (%s), which cannot hold every value of it, so the cursor would hold another number than the last row's and a page would repeat rows or skip them: select it as %s::float8 (an aggregate as coalesce(..., 0)::float8 AS %s), make the field a pgtype.Numeric, or declare the column numeric(p, s) with p at most %d", f.Name, typeName0(tm, f.DataTypeOID), fi.goName, fi.typ, f.Name, f.Name, digits)
+}
+
+// checkOrderExpression refuses a Feed's order by an expression that may be NULL, since a row with
+// NULL there is never paged past. A column of a compound query or of a function is left alone.
+func checkOrderExpression(text *statementText, column string) string {
+	if text.compound() || !text.nullableExpression(column) || text.saysNotNull(columnRef{column: column, result: column, visible: true}) {
+		return ""
+	}
+	return fmt.Sprintf("the order's column %q is an expression, which may be NULL, and a row with NULL there is never paged past: select it as coalesce(..., <a value>) AS %s, or wrap the query and keep the NULLs out: SELECT * FROM (...) AS t WHERE %s IS NOT NULL", column, column, column)
+}
+
 // checkOrderColumn refuses a Feed's order column that may be NULL in the query result: the next
 // page starts where (columns) > (the last row's), which is not true of a row with a NULL, so such
 // a row is skipped with no word. A view and a foreign table say nothing of their columns. When the
 // query has an outer join or grouping sets (ROLLUP, CUBE, GROUPING SETS), a table's NOT NULL does
 // not guarantee the result column is non-null unless the outer WHERE holds "column IS NOT NULL".
-func checkOrderColumn(ctx context.Context, tx pgx.Tx, sql string, facts sqlFacts, column string, table uint32, att uint16) (string, error) {
-	var notNull bool
-	var kind, name, attname string
-	err := tx.QueryRow(ctx, `SELECT a.attnotnull OR t.typnotnull, c.relkind::text, c.oid::regclass::text, a.attname::text
-		FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_type t ON t.oid = a.atttypid
-		WHERE a.attrelid = $1 AND a.attnum = $2`, table, int16(att)).Scan(&notNull, &kind, &name, &attname)
+func checkOrderColumn(ctx context.Context, tx pgx.Tx, tables tableCache, text *statementText, facts sqlFacts, column string, table uint32, att uint16) (string, error) {
+	t, err := tables.get(ctx, tx, table)
 	if err != nil {
 		return "", fmt.Errorf("reading the order's column %q: %w", column, err)
 	}
-	if kind != "r" && kind != "p" {
+	if t.relkind != "r" && t.relkind != "p" {
 		return "", nil
 	}
-	if saysNotNull(sql, attname) || saysNotNull(sql, column) {
+	col := t.columns[att]
+	name, attname := t.name, col.name
+	if text.saysNotNull(columnRef{column: attname, result: column, table: t.relname, source: text.sourceOf(column)}) {
 		return "", nil
 	}
-	if notNull && !facts.outer && !facts.sets {
+	if col.notNull && !facts.outer && !facts.sets {
 		return "", nil
 	}
-	if notNull && (facts.outer || facts.sets) {
+	if col.notNull {
 		why := "the SQL has an outer join"
 		if !facts.outer {
 			why = "the SQL groups by ROLLUP, CUBE or GROUPING SETS"
@@ -185,170 +385,6 @@ func checkOrderColumn(ctx context.Context, tx pgx.Tx, sql string, facts sqlFacts
 		return fmt.Sprintf("the order's column %q is %s.%s, which may be NULL because %s, and a row with NULL there is never paged past: add %s IS NOT NULL to the WHERE, or order by a non-nullable column", column, name, attname, why, attname), nil
 	}
 	return fmt.Sprintf("the order's column %q is %s.%s, which may be NULL, and a row with NULL there is never paged past: make it NOT NULL in a migration (ALTER TABLE %s ALTER COLUMN %s SET NOT NULL), add %s IS NOT NULL to the WHERE, or order by a NOT NULL column", column, name, attname, name, attname, attname), nil
-}
-
-// outerWhereTop returns the top-level (depth 0) text of the outer WHERE clause of sql with SQL
-// comments, string literals, and parenthesized sub-expressions replaced by spaces.
-func outerWhereTop(sql string) string {
-	var b strings.Builder
-	n := len(sql)
-	depth := 0
-	inWhere := false
-	for i := 0; i < n; {
-		c := sql[i]
-		switch {
-		case c == '-' && i+1 < n && sql[i+1] == '-':
-			for i < n && sql[i] != '\n' {
-				i++
-			}
-			if inWhere && depth == 0 {
-				b.WriteByte(' ')
-			}
-		case c == '/' && i+1 < n && sql[i+1] == '*':
-			cd := 0
-			for i+1 < n {
-				if sql[i] == '/' && sql[i+1] == '*' {
-					cd++
-					i += 2
-				} else if sql[i] == '*' && sql[i+1] == '/' {
-					cd--
-					i += 2
-					if cd == 0 {
-						break
-					}
-				} else {
-					i++
-				}
-			}
-			if inWhere && depth == 0 {
-				b.WriteByte(' ')
-			}
-		case c == '\'':
-			escapes := i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e') && (i < 2 || !isWordByte(sql[i-2]))
-			i++
-			for i < n {
-				if escapes && sql[i] == '\\' {
-					i += 2
-					continue
-				}
-				if sql[i] == '\'' {
-					if i+1 < n && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			if inWhere && depth == 0 {
-				b.WriteByte(' ')
-			}
-		case c == '$' && (i == 0 || !isWordByte(sql[i-1])):
-			j := i + 1
-			if j < n && sql[j] >= '0' && sql[j] <= '9' {
-				for j < n && sql[j] >= '0' && sql[j] <= '9' {
-					j++
-				}
-				if inWhere && depth == 0 {
-					b.WriteString(sql[i:j])
-				}
-				i = j
-				continue
-			}
-			for j < n && sql[j] != '$' && isWordByte(sql[j]) {
-				j++
-			}
-			if j < n && sql[j] == '$' {
-				tag := sql[i : j+1]
-				if end := strings.Index(sql[j+1:], tag); end >= 0 {
-					i = j + 1 + end + len(tag)
-					if inWhere && depth == 0 {
-						b.WriteByte(' ')
-					}
-					continue
-				}
-			}
-			if inWhere && depth == 0 {
-				b.WriteByte(c)
-			}
-			i++
-		case c == '"':
-			start := i
-			i++
-			for i < n {
-				if sql[i] == '"' {
-					if i+1 < n && sql[i+1] == '"' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			if inWhere && depth == 0 {
-				b.WriteString(sql[start:i])
-			}
-		case c == '(':
-			depth++
-			if inWhere && depth == 1 {
-				b.WriteByte(' ')
-			}
-			i++
-		case c == ')':
-			if depth > 0 {
-				depth--
-			}
-			i++
-		case isWordStart(c):
-			j := i
-			for j < n && isWordByte(sql[j]) {
-				j++
-			}
-			w := strings.ToUpper(sql[i:j])
-			if depth == 0 {
-				if !inWhere {
-					if w == "WHERE" {
-						inWhere = true
-						i = j
-						continue
-					}
-				} else {
-					switch w {
-					case "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FOR":
-						return b.String()
-					}
-					b.WriteString(sql[i:j])
-				}
-			}
-			i = j
-		case c == ';':
-			if inWhere && depth == 0 {
-				return b.String()
-			}
-			i++
-		default:
-			if inWhere && depth == 0 {
-				b.WriteByte(c)
-			}
-			i++
-		}
-	}
-	return b.String()
-}
-
-var topOrRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_$])or(?:[^a-z0-9_$]|$)`)
-
-// saysNotNull reports whether the outer WHERE clause of sql holds a top-level conjunct
-// "column IS NOT NULL" (quoted or not), with no top-level OR that could admit NULL rows,
-// ignoring comments and string literals.
-func saysNotNull(sql, column string) bool {
-	where := outerWhereTop(sql)
-	if where == "" || topOrRe.MatchString(where) {
-		return false
-	}
-	return regexp.MustCompile(`(?i)(^|[^a-z0-9_$])"?` + regexp.QuoteMeta(column) + `"?\s+is\s+not\s+null\b`).MatchString(where)
 }
 
 // checkKeys holds the $1 of a Keyed to an array whose element is the keys' type, so Load's keys
@@ -567,7 +603,7 @@ func canScanType(tm *pgtype.Map, oid uint32, t reflect.Type, text bool) bool {
 	if text {
 		return isTextOID(tm, oid, t == dateType)
 	}
-	return canScan(tm, oid, reflect.New(t).Interface())
+	return canScan(tm, oid, reflect.New(t).Interface()) && readsType(tm, oid, t, false)
 }
 
 func canScanField(tm *pgtype.Map, oid uint32, f field) bool {
@@ -580,7 +616,38 @@ func canScanField(tm *pgtype.Map, oid uint32, f field) bool {
 		}
 		return canScanType(tm, oid, elem, true)
 	}
-	return canScan(tm, oid, scanTarget(f))
+	return canScan(tm, oid, scanTarget(f)) && readsType(tm, oid, f.typ, f.opt)
+}
+
+// readsType says whether a value of the type oid can be read into t. pgx plans a type it does not
+// know (an enum, an extension's) by the Go type and reads its text, so an int or a bool passes the
+// planner and fails on the first row: only what is read from text does.
+func readsType(tm *pgtype.Map, oid uint32, t reflect.Type, opt bool) bool {
+	if _, known := tm.TypeForOID(oid); known {
+		return true
+	}
+	if opt {
+		t = t.Field(0).Type
+	}
+	return readsText(t)
+}
+
+var textScannerType = reflect.TypeFor[pgtype.TextScanner]()
+
+func readsText(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if p := reflect.PointerTo(t); p.Implements(scannerType) || p.Implements(unmarshalType) || p.Implements(textScannerType) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.String, reflect.Interface:
+		return true
+	case reflect.Slice:
+		return t.Elem().Kind() == reflect.Uint8 || readsText(t.Elem())
+	}
+	return false
 }
 
 func canEncode(tm *pgtype.Map, oid uint32, v any) bool {

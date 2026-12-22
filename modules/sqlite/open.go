@@ -244,7 +244,9 @@ func dsn(path string, o Options, reader bool) string {
 // Preparing is SQLite's own (no row is read or written), so an unknown table or column and a
 // syntax error are reported in its words. Each result is then compared with its T by name, and a
 // column of a table by its declared type: an INTEGER column into a string field, a TEXT one into
-// an int. A table's insert, update and delete are prepared too, and its columns read from PRAGMA
+// an int; and a nullable column into a field that takes no NULL while no condition of the SQL
+// names it (an expression, a view, a virtual table and a generated column are not judged). A
+// table's insert, update and delete are prepared too, and its columns read from PRAGMA
 // table_xinfo: a NOT NULL column with no default that T has no field for (an Insert would fail),
 // a field tagged default whose column has none, and a field tagged updated whose column has no
 // default or whose table has no UPDATE trigger that sets it. A declaration that answers rows must

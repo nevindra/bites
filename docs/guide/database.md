@@ -98,6 +98,14 @@ These are errors that name the line, the column and the field, never a silent ze
 - a field with no column;
 - a NULL in a field that is not an `Opt`.
 
+**A nullable column** needs a field that takes NULL. The start refuses one read into a plain field. To fix it, do one of these:
+
+- make the field a `bites.Opt` or a pointer;
+- select `coalesce(age, 0) AS age`;
+- add `age IS NOT NULL` to the `WHERE`, or make the column `NOT NULL`.
+
+A condition that names the column passes, such as `WHERE email = $1`. An optional filter does not: `($1::text IS NULL OR email = $1)` lets every NULL through.
+
 ### Asking what a statement answers
 
 Ask the database before you declare a statement. The application `bites new` writes has a `describe` command, `go run . describe 'SELECT ...'`, which prints the answer as JSON. `bites mcp` gives it to an agent as the `sql_describe` tool.
@@ -337,6 +345,8 @@ The answer is `{"items": [...], "next": "..."}`. The client sends `next` back as
 
 - Write the SQL without `ORDER BY` or `LIMIT`. `NewFeed` and `NewPage` panic on either, outside parentheses.
 - Order by `NOT NULL` columns. The start refuses a column the table allows to be `NULL`, unless the SQL holds `column IS NOT NULL`.
+- The start refuses an expression that may be `NULL`, such as `max(at)`. Wrap it in `coalesce(...)`.
+- Select an average as `coalesce(avg(x), 0)::float8 AS x`. A cursor cannot hold a `numeric` read into a `float64`.
 - Give it an index that ends with the order's columns, `(user_id, created_at, id)`, and every page costs what the first does.
 - `pg.FeedQuery` holds the paging parameters and their rules as tags: `limit` is 1 to 100 and **50** when absent, and `after` is a cursor. Anything else is a 400 naming `query.limit` or `query.after`, with the bounds in the API document.
 - Pass the struct the request decoded. A `pg.FeedQuery{}` built by hand has no limit, and `Fetch` refuses it.

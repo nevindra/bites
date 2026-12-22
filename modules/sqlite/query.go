@@ -27,6 +27,7 @@ type stmt struct {
 	table    *tableFacts // a Table's insert, whose table Check also reads
 	order    []string    // a Feed's order columns, which the table must hold NOT NULL
 	orderSQL string      // the unwrapped Feed SQL, for outer-join / WHERE IS NOT NULL checks
+	sorted   []string    // a Page's order columns, whose fields take no Opt
 }
 
 // declared is a declaration Pool.Check knows.
