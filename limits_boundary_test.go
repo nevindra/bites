@@ -6,6 +6,8 @@ package bites_test
 //
 // A row is written from the comment, not from the code. A row sends one request over its limit,
 // and a value of math.MaxInt64 is met with a request just past the default, never one near it.
+// What a request full of unknown keys costs is held in budget_test.go, which counts allocations
+// and so cannot run among these rows.
 // The rows of the timeouts are in limits_boundary_time_test.go, those of the WebSocket numbers in
 // limits_boundary_ws_test.go; the fields with no row here are listed in boundary_census_test.go.
 
@@ -47,6 +49,8 @@ func TestEveryNumberALimitsFieldStatesHoldsAtItAndOnePastIt(t *testing.T) {
 	rows = append(rows, timeRows()...)
 	rows = append(rows, socketRows()...)
 	rows = append(rows, optionRows()...)
+	rows = append(rows, derivedRows()...)
+	rows = append(rows, twoAppRows()...)
 	for _, r := range rows {
 		t.Run(r.field+"/"+r.name, func(t *testing.T) {
 			t.Parallel()
@@ -402,20 +406,9 @@ func headAndFieldRows() []boundaryRow {
 	query := headers
 	query.reach, query.refused, query.located = "the members of a Query map", 400, "query.f"
 	query.min = 8
-	// A type of its own for each value: the plan of an Input is shared by every App that
-	// registers its type, and is issue #191's to key on MaxFields.
-	query.route = func(app *bites.App, n int64) {
-		switch n {
-		case 0:
-			queryMapRoute[memberA](app)
-		case 8:
-			queryMapRoute[memberB](app)
-		case 200:
-			queryMapRoute[memberC](app)
-		default:
-			queryMapRoute[memberD](app)
-		}
-	}
+	// One type for every value: the rows register it in Apps of their own, and each keeps the
+	// MaxFields of its own (issue #191).
+	query.route = func(app *bites.App, _ int64) { queryMapRoute[string](app) }
 	query.send = func(_ *testing.T, c *bitetest.Client, n int) *bitetest.Response {
 		var b strings.Builder
 		b.WriteString("/t?")
@@ -485,13 +478,6 @@ func headAndFieldRows() []boundaryRow {
 	rows = append(rows, skipped.rows()...)
 	return rows
 }
-
-type (
-	memberA string
-	memberB string
-	memberC string
-	memberD string
-)
 
 func queryMapRoute[K ~string](app *bites.App) {
 	app.Public().Get("/t", func(_ context.Context, in struct {
@@ -891,4 +877,167 @@ func optionRows() []boundaryRow {
 		}})
 	}
 	return rows
+}
+
+// ---- the MaxBody derived for a Form of files (ADR 0044) ----
+
+const derivedSays = "The route's MaxBody is derived at Registration from the form: the maxsize of every file (times the max of a list of files), Limits.MaxFormBytes for its text, and 1 KiB of framing for each of its MaxParts parts"
+
+// picsForm holds a list of at most three files of 1 KiB and one text field.
+type picsForm struct {
+	Form struct {
+		A    string
+		Pics []bites.FormFile `validate:"min=1,max=3,maxsize=1KiB"`
+	}
+}
+
+func picsRoute(app *bites.App) {
+	app.Public().Post("/t", func(_ context.Context, in picsForm) (accepted, error) {
+		return accepted{len(in.Form.Pics)}, nil
+	}, bites.MaxParts(4))
+}
+
+// picsBody is a form of three files of 1 KiB and a text field, padded after its last boundary to
+// exactly n bytes.
+func picsBody(n int) []byte {
+	var b strings.Builder
+	b.WriteString("--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n")
+	for range 3 {
+		b.WriteString("--B\r\nContent-Disposition: form-data; name=\"pics\"; filename=\"f\"\r\n\r\n" + strings.Repeat("p", 1<<10) + "\r\n")
+	}
+	b.WriteString("--B--\r\n")
+	b.WriteString(strings.Repeat(" ", n-b.Len()))
+	return []byte(b.String())
+}
+
+// picsDerived holds the app of c to the MaxBody its picsForm derives from a MaxFormBytes of text.
+func picsDerived(t *testing.T, c *bitetest.Client, text int) {
+	t.Helper()
+	derived := 3<<10 + text + 4<<10
+	send := func(n int) *bitetest.Response {
+		return postBytes(c, "multipart/form-data; boundary=B", picsBody(n))
+	}
+	wantAll(t, fmt.Sprintf("the derived MaxBody %d, a body of %d bytes", derived, derived), send(derived), 3)
+	wantStatus(t, fmt.Sprintf("the derived MaxBody %d, a body of %d bytes", derived, derived+1), send(derived+1), 413, "")
+}
+
+// checkRefuses holds an app of register to a Check that fails with words.
+func checkRefuses(t *testing.T, register func(app *bites.App), words string) {
+	t.Helper()
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	register(app)
+	if err := app.Check(); err == nil || !strings.Contains(err.Error(), words) {
+		t.Fatalf("Check = %v, want a refusal holding %q", err, words)
+	}
+}
+
+func derivedRows() []boundaryRow {
+	var rows []boundaryRow
+	for _, text := range []int{2 << 10, 8 << 10} {
+		rows = append(rows, boundaryRow{field: "MaxBody", says: derivedSays,
+			name: fmt.Sprintf("derived from a list with a max, MaxFormBytes %d", text),
+			run: func(t *testing.T) {
+				c := boundaryApp(t, func(o *bites.Options) { o.Limits.MaxFormBytes = text }, picsRoute)
+				picsDerived(t, c, text)
+			}})
+	}
+	rows = append(rows, boundaryRow{field: "MaxBody", says: "A list of files with no max leaves nothing to derive from, so such a route must be given MaxBody",
+		name: "a list with a min and no max is refused",
+		run: func(t *testing.T) {
+			checkRefuses(t, func(app *bites.App) {
+				app.Public().Post("/t", func(context.Context, struct {
+					Form struct {
+						Pics []bites.FormFile `validate:"min=1,maxsize=1KiB"`
+					}
+				}) (accepted, error) {
+					return accepted{}, nil
+				})
+			}, "is a list of files with no max")
+		}})
+	return rows
+}
+
+// ---- two Apps of one Input type ----
+
+// A binary may build two Apps over the same types, and each holds its own numbers (issue #191).
+
+type (
+	firstKey  string
+	secondKey string
+)
+
+// membersOf is an App whose query map takes at most n members, and the check that it does.
+func membersOf[K ~string](t *testing.T, n int) (held func()) {
+	t.Helper()
+	c := boundaryApp(t, func(o *bites.Options) { o.Limits.MaxFields = n }, queryMapRoute[K])
+	send := func(m int) *bitetest.Response {
+		var b strings.Builder
+		b.WriteString("/t?")
+		for i := range m {
+			fmt.Fprintf(&b, "f[k%d]=v&", i)
+		}
+		return c.Get(strings.TrimSuffix(b.String(), "&"))
+	}
+	return func() {
+		t.Helper()
+		wantAll(t, fmt.Sprintf("MaxFields %d, %d members", n, n), send(n), n)
+		wantStatus(t, fmt.Sprintf("MaxFields %d, %d members", n, n+1), send(n+1), 400, "query.f")
+	}
+}
+
+type (
+	firstCover struct {
+		Form struct {
+			Cover bites.FormFile `validate:"maxsize=2KiB"`
+		}
+	}
+	secondCover struct {
+		Form struct {
+			Cover bites.FormFile `validate:"maxsize=2KiB"`
+		}
+	}
+)
+
+// coverRoute takes In under a MaxBody of n bytes.
+func coverRoute[In any](n int64) func(app *bites.App) {
+	return func(app *bites.App) {
+		app.Public().Post("/t", func(context.Context, In) (accepted, error) { return accepted{}, nil }, bites.MaxBody(n))
+	}
+}
+
+func twoAppRows() []boundaryRow {
+	const tooSmall = "above the route's MaxBody(1024)"
+	return []boundaryRow{
+		{field: "Limits.MaxFields", says: "header or Form fields, or members of a Query map, 100", name: "two Apps of one query map, the larger built first",
+			run: func(t *testing.T) {
+				large := membersOf[firstKey](t, 12)
+				small := membersOf[firstKey](t, 9)
+				small()
+				large()
+			}},
+		{field: "Limits.MaxFields", says: "header or Form fields, or members of a Query map, 100", name: "two Apps of one query map, the smaller built first",
+			run: func(t *testing.T) {
+				small := membersOf[secondKey](t, 9)
+				large := membersOf[secondKey](t, 12)
+				large()
+				small()
+			}},
+		{field: "MaxBody", says: "A MaxBody given to the route or a group above it that is smaller is refused", name: "two Apps of one Form of files, the larger built first",
+			run: func(t *testing.T) {
+				boundaryApp(t, nil, coverRoute[firstCover](1<<20))
+				checkRefuses(t, coverRoute[firstCover](1<<10), tooSmall)
+			}},
+		{field: "MaxBody", says: "A MaxBody given to the route or a group above it that is smaller is refused", name: "two Apps of one Form of files, the smaller built first",
+			run: func(t *testing.T) {
+				checkRefuses(t, coverRoute[secondCover](1<<10), tooSmall)
+				boundaryApp(t, nil, coverRoute[secondCover](1<<20))
+			}},
+		{field: "MaxBody", says: derivedSays, name: "two Apps of one Form of files derive each its own",
+			run: func(t *testing.T) {
+				first := boundaryApp(t, func(o *bites.Options) { o.Limits.MaxFormBytes = 3 << 10 }, picsRoute)
+				second := boundaryApp(t, func(o *bites.Options) { o.Limits.MaxFormBytes = 5 << 10 }, picsRoute)
+				picsDerived(t, second, 5<<10)
+				picsDerived(t, first, 3<<10)
+			}},
+	}
 }

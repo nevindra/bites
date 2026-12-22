@@ -2098,10 +2098,11 @@ func TestAnUnknownKeyPastTheErrorCapCostsNoAllocation(t *testing.T) {
 				})
 				return keepAlive(t, c, tc.request(n), "HTTP/1.1 400 Bad Request")
 			}
-			few, many := count(30), count(1030)
-			t.Logf("allocations per request: %v with 30 unknown, %v with 1030", few, many)
-			if many > few+1000*tc.perKey+10 {
-				t.Errorf("30 unknown cost %v allocations and 1030 cost %v", few, many)
+			// 20 is what a 400 lists, so 21 is the first key past it.
+			listed, one, many := count(20), count(21), count(1030)
+			t.Logf("allocations per request: %v with 20 unknown, %v with 21, %v with 1030", listed, one, many)
+			if one > listed+tc.perKey+10 || many > listed+1010*tc.perKey+10 {
+				t.Errorf("20 unknown cost %v allocations, 21 cost %v and 1030 cost %v", listed, one, many)
 			}
 		})
 	}
