@@ -237,7 +237,7 @@ type PutOptions struct {
 }
 
 // Presigner is implemented by a disk whose objects a client can reach itself with a temporary URL
-// (S3 and Memory; Local has no address to give). Assert it where it is needed:
+// (S3, Memory, and a Local given GetLink and PutLink). Assert it where it is needed:
 //
 //	p, ok := store.(storage.Presigner)
 //

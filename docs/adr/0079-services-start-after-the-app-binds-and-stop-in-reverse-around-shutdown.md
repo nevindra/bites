@@ -49,7 +49,7 @@ An application owns things that must live exactly as long as the app does: a dat
 
 **`bitetest.New` waits for `Ready`** (decided 2026-12-05). The app's start does not wait for a `Ready`: it serves while a cache warms and `/readyz` says 503, and a deployment sends no traffic until it says 200. A test that sends a request the moment the app is up is therefore a client that no deployment has, one that reaches a broker before it listens. `bitetest.New` waits, on real time, until every `Ready` answers true, for at most two seconds (or `BITETEST_WAIT` when that is shorter), so the test client is the one a deployment has. A Component still not ready then is named in the test's log and the test goes on, as the app does, because the app serves while `/readyz` answers 503 and a test of that answer (a broker that never connects) must be able to ask it; the first position failed the test, which left that test no way to be written. The cost of such a test is the wait.
 
-**Refusals** (rows of `refusal_task_test.go` and `refusal_app_test.go`; every message ends with `registered at <file:line>`):
+**Refusals** (rows of `refusal_test.go`; every message ends with `registered at <file:line>`):
 
 - `app: Manage: argument 1 is nil: give the value whose life the app manages`, `app: Manage: argument 1 is a nil *pg.Pool: give the value whose life the app manages`, and `app: Manage: argument 1 is the zero Task: make one with job.Every, job.Cron or job.Worker`.
 - `app: Manage: argument 1 is a main.flag, which has a ComponentName and none of the methods a lifetime has: add Run(ctx) error, Check(ctx) error, Ready() bool, Migrate(ctx, ...migrate.Set) error, Migrations() migrate.Set or Close() error`.
@@ -136,7 +136,7 @@ What was rejected, with the reason:
 - **Wrapping a single error in `errors.Join`.** The serving call returns the one error as it is when only one function or the engine failed, so `errors.Is(err, context.DeadlineExceeded)` keeps working; the join is only made for two or more.
 - **A `ServiceError` type** for the failed start: the wrapped `fmt.Errorf` carries the name and the phase in its text and the cause for `errors.Is` and `errors.As`; a type would be a new exported name with nothing an agent needs from it.
 
-**Tests the implementation carries** (in `service_test.go`, `run_test.go` and `health_test.go`, with and without `-race`, through `bitetest` where a server is needed; the refusals are rows of `refusal_task_test.go` and `refusal_app_test.go`):
+**Tests the implementation carries** (in `service_test.go` and `run_test.go`, with and without `-race`, through `bitetest` where a server is needed; the refusals are rows of `refusal_test.go`):
 
 - `TestServicesStartInRegistrationOrderAndStopInReverse`
 - `TestAServiceStartRunsAfterTheListenerIsBoundAndBeforeTheFirstConnectionIsAccepted`

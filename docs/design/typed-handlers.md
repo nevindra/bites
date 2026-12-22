@@ -47,5 +47,5 @@ Get, Post and the other route methods are generic methods of `Router` (Go 1.27),
 
 - **Compile-time refusal.** The check runs when the program starts, so an application with no test that builds its router learns on deploy; code generation would refuse at compile time and waits for proof that start-up is not enough ([ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md), [roadmap](../roadmap.md#the-definition-of-finished)).
 - **A handler that wants to write as it goes** must use the streaming return type, which costs more than a plain answer ([ADR 0009](../adr/0009-the-response-comes-only-from-the-return-value.md), [responses](responses.md)).
-- **Bounds on the tagged fields** (64 fields, 8 lists) are a judgement about what a real API reaches ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)).
+- **Bounds on the tagged fields** (64 fields and 8 lists a section) are a judgement about what a real API reaches ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md)).
 - **How an Input gets a field that is not a request part** is the Providers design ([middleware and Providers](middleware-and-providers.md)).

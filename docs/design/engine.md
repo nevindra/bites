@@ -13,10 +13,11 @@ accept --> goroutine per connection
               |
               |-- busy: read head -> route -> handler -> write         (buffer from a pool, returned before the wait)
               |
-              |-- idle 100 ms: wait on a fresh goroutine (small stack)
-              |
-              `-- idle longer: parked on the poller, no goroutine
-                                 bytes | hangup | idle timeout | Shutdown | Close  --> wake: one goroutine again
+              `-- quiet for 100 ms, one of:
+                    parked on the poller, no goroutine             (TCP and Unix sockets on Linux, TLS included)
+                    the wait moves to a fresh goroutine            (where it cannot park: NoParking, no poller)
+                      bytes | hangup | idle timeout | Shutdown | Close  --> wake: one goroutine again
+                      woken, then quiet 100 ms more                     --> parks again
 
 disconnect watcher (epoll, armed lazily) --> cancels the handler's context with ErrClientGone
 ```

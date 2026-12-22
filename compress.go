@@ -197,9 +197,9 @@ func (gzipDec) Decode(dst, src []byte, max int64) ([]byte, error) {
 // Content-Encoding other than identity is a 415 that says the route does not decode it: the
 // bytes are never handed to a JSON decoder compressed. It covers a JSON, Raw and []byte Body
 // and a urlencoded Form; a multipart Form, an Upload or a BodyReader body is a stream the framework does not decode, and
-// Decompress on its route is a Registration panic. The innermost option wins, so a route can
-// list other codings than its group. It makes the route panic at Registration for a nil Decoder,
-// a Coding that is not a lowercase token (or is "identity" or "*") and one listed twice.
+// Decompress on its route is refused at Registration (app.Check returns it). The innermost option
+// wins, so a route can list other codings than its group. A nil Decoder, a Coding that is not a
+// lowercase token (or is "identity" or "*") and one listed twice are refused the same way.
 func Decompress(decoders ...Decoder) RouteOption {
 	return func(c *routeConfig) {
 		list, err := checkDecoders(decoders)

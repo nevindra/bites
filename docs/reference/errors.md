@@ -244,7 +244,29 @@ BadRequest is a 400 for a mistake the Input's types could not catch. Its answer 
 func Unauthorized(format string, args ...any) *StatusError
 ```
 
-Unauthorized is a 401. It is what a Provider that authenticates returns ([providers](./providers.md#appprovide)). It carries no `code`: the 401 the framework makes itself (a credential that is absent or not good, a session that ended) carries `unauthorized`, and a Provider answers the same with `.WithCode("unauthorized")`.
+Unauthorized is a 401. It is what a Provider that authenticates returns ([providers](./providers.md#appprovide)). The value carries no `code`. What the client gets depends on who returns it:
+
+| The 401 | `code` in the answer |
+|---|---|
+| made by the framework (a credential that is absent or not good, a session that ended) | `unauthorized` |
+| returned, with no code, by a Provider that asks for a credential (`BearerCredential`, `APIKeyCredential`, `BasicCredential`) | `unauthorized`, added by the framework |
+| returned, with no code, by any other Provider or by a handler | none: give `.WithCode("unauthorized")` |
+| with a code of its own (`.WithCode`) | that code |
+
+```go
+// Asks for a credential: the answer carries "code":"unauthorized".
+func userOfToken(ctx context.Context, token bites.BearerCredential) (User, error) {
+	return User{}, bites.Unauthorized("the Bearer token is not valid")
+}
+
+// Asks for none: say the code.
+func signedIn(ctx context.Context, _ struct{}) (Operator, error) {
+	return Operator{}, bites.Unauthorized("not signed in").WithCode("unauthorized")
+}
+
+// In a test of a route that needs either:
+c.Get("/me").Expect(401).Contains(`"code":"unauthorized"`)
+```
 
 ### `Forbidden`
 

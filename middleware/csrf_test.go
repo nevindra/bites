@@ -130,6 +130,15 @@ func TestACrossSiteRequestCarryingCachedBasicCredentialsIsRefusedEvenWithNoCooki
 	}
 }
 
+func TestACSRFRequestWithADigestCredentialIsNotPassed(t *testing.T) {
+	srv := csrfApp(t, appOnly)
+	for _, auth := range []string{`Digest username="ada"`, "Negotiate YIIB", "NTLM TlRM"} {
+		if r := send(srv, transfer("Cookie", "", "Authorization", auth, "Origin", "https://evil.example")); r.Status != 403 {
+			t.Errorf("%s: %d %s, want 403: a browser sends it again by itself, as it does a cookie", auth, r.Status, r.Text())
+		}
+	}
+}
+
 func TestARequestWithABearerTokenPassesEvenWithCookiesAndNoOriginAndOneWithoutItIsStillRefused(t *testing.T) {
 	srv := csrfApp(t, appOnly)
 	// A script whose cookie jar kept the token cookie (and a session's) from an earlier GET, with

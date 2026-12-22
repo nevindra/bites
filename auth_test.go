@@ -133,6 +133,23 @@ func TestTheFrameworksOwn401ForAMissingOrABadCredentialCarriesTheCodeUnauthorize
 	}
 }
 
+func TestAProviderThatAsksForACredentialAnswers401WithTheUnauthorizedCode(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Provide(func(context.Context, bites.BearerCredential) (Principal, error) {
+			return Principal{}, bites.Unauthorized("the Bearer token is not valid")
+		})
+		app.Provide(func(context.Context, struct{}) (apiClient, error) {
+			return apiClient{}, bites.Unauthorized("not signed in")
+		})
+		app.Public().Get("/me", whoami)
+		app.Public().Get("/client", func(context.Context, struct{ C apiClient }) (string, error) { return "", nil })
+	})
+	got := srv.Do(authReq("Authorization", "Bearer "+goodToken))
+	wantProblem(t, got, 401, `{"title":"Unauthorized","status":401,"detail":"the Bearer token is not valid","code":"unauthorized"}`)
+	got = srv.Do(bitetest.Request{Method: "GET", Target: "/client"})
+	wantProblem(t, got, 401, `{"title":"Unauthorized","status":401,"detail":"not signed in"}`)
+}
+
 type apiClient struct{}
 
 func TestAMalformedBearerTokenIsA400WithInvalidRequest(t *testing.T) {

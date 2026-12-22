@@ -86,8 +86,8 @@ type Limits struct {
 	// SendQueue is the bytes one WebSocket's send queue holds, 1 MiB; the socket whose queue would
 	// pass it is closed with 1008.
 	SendQueue int64
-	// SendBudget is the bytes queued to be sent on all WebSockets and event readers of a topic
-	// together, 64 MiB; a frame that would pass it closes the socket holding the most with 1013,
+	// SendBudget is the bytes queued to be sent on all WebSockets and event readers together,
+	// 64 MiB; a frame that would pass it closes the socket holding the most with 1013,
 	// or ends the reader holding it, and is tried again once, and the sender is closed only when
 	// it holds the most itself.
 	SendBudget int64

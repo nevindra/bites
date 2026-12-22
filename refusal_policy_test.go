@@ -1023,6 +1023,15 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			a.Public().Post("/cart", addToCart)
 		},
 			"POST /cart: the route reads a session whose cookie is SameSite=None, which a browser sends on a request another site makes, and no CSRF middleware is on the app or the route: give app.Use(middleware.CSRF(middleware.CSRFOptions{Origins: ...})) with the origins of your front end, or use the zero SameSite (Lax), which that request does not carry", false},
+		{"NewSessions with a Path that holds a semicolon is refused at construction", func(a *bites.App) {
+			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Path: "/a;b"}))
+		},
+			"NewSessions[Cart]: Path or Domain has a character a cookie attribute cannot carry", false},
+		{"NewSessions on an app with a Provider of Session[T] is refused at construction", func(a *bites.App) {
+			a.Provide(atFirst(func(context.Context, struct{}) (session.Session[Cart], error) { return session.Session[Cart]{}, nil }))
+			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			"NewSessions[Cart]: the app already has a Provider of Session[Cart] (at refusal_policy_test.go:%[2]d); NewSessions provides Session[Cart] itself, so remove that Provide\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"NewSessions with Sockets for a type that states no owner is refused at construction", func(a *bites.App) {
 			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Sockets: noSockets{}}))
 		},

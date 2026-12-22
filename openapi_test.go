@@ -523,6 +523,21 @@ func TestAWebSocketRouteIsAGETThatAnswers101AndStatesItsMessagesItsTagAndItsSumm
 	}
 }
 
+func TestAWebSocketRouteTakesOperationIDAndErrorStatuses(t *testing.T) {
+	doc := docOf(t, func(app *bites.App) {
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		app.Public().WebSocket("/ws", docEcho3, bites.OperationID("wsOp"), bites.Description("Echo"), bites.Deprecated(),
+			bites.ErrorStatuses(409), bites.ErrorStatus[docUser](422))
+	})
+	op := dig(doc, "paths", "/ws", "get")
+	if dig(op, "operationId") != "wsOp" || dig(op, "description") != "Echo" || dig(op, "deprecated") != true {
+		t.Errorf("operationId, description and deprecated: %s", jsonOf(op))
+	}
+	if dig(op, "responses", "409") == nil || dig(op, "responses", "422") == nil {
+		t.Errorf("the stated error statuses: %s", jsonOf(dig(op, "responses")))
+	}
+}
+
 func TestADocumentOfAnAppWithNoOpenAPICallIsNeverBuiltAndHasNoRoute(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	if r := srv.Do(req("GET", "/openapi.json")); r.Status != 404 {

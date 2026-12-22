@@ -261,7 +261,7 @@ A token whose `exp` has passed, beyond the leeway.
 var ErrNotYetValid error
 ```
 
-A token whose `nbf` is in the future, or whose `iat` is in the future beyond the leeway.
+A token whose `nbf` or `iat` is in the future beyond the leeway.
 
 ### `jwt.ErrIssuer`
 

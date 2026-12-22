@@ -123,7 +123,7 @@ var (
 	ErrSignature error = &tokenError{"the signature is not valid"}
 	// ErrExpired is a token whose exp has passed, beyond the leeway.
 	ErrExpired error = &tokenError{"the token has expired"}
-	// ErrNotYetValid is a token whose nbf, or whose iat beyond the leeway, is in the future.
+	// ErrNotYetValid is a token whose nbf or iat is in the future beyond the leeway.
 	ErrNotYetValid error = &tokenError{"the token is not valid yet"}
 	// ErrIssuer is an iss that is none of Config.Issuers.
 	ErrIssuer error = &tokenError{"the issuer is not the expected one"}

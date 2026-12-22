@@ -852,8 +852,9 @@ type Static struct {
 	// app uses. So /api/nothing is still the API's 404 when /api/... routes exist, and a missing
 	// /app.js is a 404 and not the page. Empty is no fallback.
 	Fallback string
-	// MaxAge is the max-age of a name with no content hash; zero sends "no-cache". It is whole
-	// seconds.
+	// MaxAge is the max-age of a name with no content hash; zero sends "no-cache". It is written
+	// in whole seconds, so a fraction is dropped (1500 ms is max-age=1), and a value under a
+	// second is refused.
 	MaxAge time.Duration
 	// Immutable reports whether a name (slash separated, inside the directory) holds a content
 	// hash, so it can be cached for a year. Nil is the default rule: one part of the base name,

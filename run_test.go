@@ -989,6 +989,37 @@ func TestRequestContextDeadlineReportsBothHandlerTimeoutAndRouteTimeout(t *testi
 	}
 }
 
+func TestARouteWithAJSONBodyGetsTheBodyTimeoutOnTopOfTheHandlerTimeout(t *testing.T) {
+	deadline := func(ctx context.Context) int64 {
+		dl, ok := ctx.Deadline()
+		if !ok {
+			return -1
+		}
+		return time.Until(dl).Milliseconds()
+	}
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/none", func(ctx context.Context, _ Empty) (int64, error) { return deadline(ctx), nil })
+		app.Public().Post("/json", func(ctx context.Context, _ struct{ Body map[string]int }) (int64, error) { return deadline(ctx), nil })
+	}, func(o *bites.Options) {
+		o.Clock = bitetest.NewClock()
+		o.Limits.HandlerTimeout = 5 * time.Second
+		o.Limits.BodyTimeout = 20 * time.Second
+	})
+	for path, want := range map[string]int64{"/none": 5000, "/json": 25000} {
+		method, body := "GET", ""
+		if path == "/json" {
+			method, body = "POST", `{}`
+		}
+		r := bitetest.Request{Method: method, Target: path, Body: []byte(body)}
+		if body != "" {
+			r.Header = map[string][]string{"Content-Type": {"application/json"}}
+		}
+		if ms := srv.Do(r).Expect(200).JSON[int64](); ms < want-50 || ms > want+50 {
+			t.Errorf("%s: ctx.Deadline is %d ms away, want about %d", path, ms, want)
+		}
+	}
+}
+
 // mTLS (ADR 0066) and certificate reload (ADR 0067), over loopback TCP with certificates made
 // here.
 

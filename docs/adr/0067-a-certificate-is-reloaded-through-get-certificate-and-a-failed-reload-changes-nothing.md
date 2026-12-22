@@ -1,6 +1,6 @@
 # A certificate is reloaded through GetCertificate, swapped atomically, and a failed reload changes nothing
 
-`bites.Certs` holds the server certificate in force behind one atomic pointer. Its `GetCertificate` method is what the `*tls.Config` is given, with `Certificates` left empty, and `Reload` (or `Set`) replaces the certificate while the app serves, without a restart and without closing a connection. Built 2026-11-01, milestone 3, track C, in `tls.go`.
+`bites.Certs` holds the server certificate in force behind one atomic pointer. Its `GetCertificate` method is what the `*tls.Config` is given, with `Certificates` left empty, and `Reload` (or `Set`) replaces the certificate while the app serves, without a restart and without closing a connection. Built 2026-11-01, milestone 3, track C, in `run.go`.
 
 ```go
 certs, err := bites.LoadCerts("/etc/tls/tls.crt", "/etc/tls/tls.key")

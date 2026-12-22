@@ -8,7 +8,7 @@ An Observer is told when a request starts, before app middleware, and when it ha
 
 Allocations: an Observer that allocates nothing costs none, so the typed JSON POST stays at 2 with any number of them; `Metrics` costs none once a label set has its series; `Options.TraceContext` costs none; `AccessLog` costs what its slog record costs (2 up to five attributes, 3 beyond); a health probe is 1, the request's context ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
-What Registration refuses: `Options.Observers`, `Options.Health`, `Options.ShutdownDelay` or `Options.TraceContext` given twice; a nil Observer; a health path that does not start with a slash or has a wildcard, query or fragment, the same path twice, or neither; a route at a health path; a negative delay; `NewMetrics` with two options values, empty or unordered or non-positive buckets, or a negative `MaxSeries`; `observe.ServeMetrics` with a nil `Metrics` or a bad path. Each panics with a `RegistrationError` naming where it was given.
+What Registration refuses: a nil Observer; a health path that does not start with a slash or has a wildcard, query or fragment, the same path twice, or neither; a route at a health path; a negative delay; `NewMetrics` with two options values, empty or unordered or non-positive buckets, or a negative `MaxSeries`; `observe.ServeMetrics` with a nil `Metrics` or a bad path. Each panics with a `RegistrationError` naming where it was given.
 
 <!-- compiles: decls -->
 
@@ -87,7 +87,7 @@ Outcome is what End is told. It is a value and holds no pointer to pooled memory
 Observers []Observer
 ```
 
-Observers is the field of [`Options`](./app.md#options) that gives the app its Observers, in order. With Observers every request takes the chain's path, as a route with middleware does, which copies the head into the request's slab without an allocation. A nil Observer makes `New` panic (`Options.Observers: Observer 2 is nil`).
+Observers is the field of [`Options`](./app.md#options) that gives the app its Observers, in order. With Observers every request takes the chain's path, as a route with middleware does, which copies the head into the request's slab without an allocation. A nil Observer makes `New` panic (`Options.Observers: Observers[1] is nil`, counted from 0).
 
 ### `observe.AccessLog`
 
@@ -241,10 +241,10 @@ WriteTo writes the text format to `w`, the series sorted by method, route and co
 ### `observe.ServeMetrics`
 
 ```go
-func (r *Router) ServeMetrics(path string, m *Metrics, opts ...RouteOption)
+func ServeMetrics(r *bites.Router, path string, m *Metrics, opts ...bites.RouteOption)
 ```
 
-ServeMetrics answers `GET path`, below the Router's prefix, with what `m` counted. Like the API document of `OpenAPI` it is a route: app middleware runs before it, it is observed, it is not in the API document, and it runs the policies of its Router, so it is on `app.Public()` or on a Router from `app.Require(...)` ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)); `opts` takes `Use` and `UseEach`. To serve it on an internal listener, give `m` to the public app in `Options.Observers` and call `observe.ServeMetrics` on a second `App`. It is refused when `m` is nil (`ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to Options.Observers`), the path does not start with a slash or has a wildcard, query or fragment, a route is already at the path, or `Options.Health` answers it.
+ServeMetrics answers `GET path`, below the prefix of `r`, with what `m` counted. Like the API document of `OpenAPI` it is a route: app middleware runs before it, it is observed, it is not in the API document, and it runs the policies of its Router, so it is on `app.Public()` or on a Router from `app.Require(...)` ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)); `opts` takes `Use` and `UseEach`. To serve it on an internal listener, give `m` to the public app in `Options.Observers` and call `observe.ServeMetrics` on a second `App`. It is refused when `m` is nil (`ServeMetrics /metrics: the Metrics is nil: make one with NewMetrics and give the same one to Options.Observers`), the path does not start with a slash or has a wildcard, query or fragment, a route is already at the path, or `Options.Health` answers it.
 
 The route is passed to the function of an app-level [`UseEach`](./middleware.md#useeach) with `RouteInfo.Builtin` set to `"metrics"`, so a default-deny guard sees it and must exempt it by that name or guard it. The paths of `Options.Health` are not passed, because they are answered before routing.
 

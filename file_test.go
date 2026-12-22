@@ -1067,6 +1067,16 @@ func staticRootDir(t *testing.T) (*os.Root, string) {
 	return root, dir
 }
 
+func TestAMaxAgeOfOneAndAHalfSecondsIsWrittenAsOne(t *testing.T) {
+	root, _ := staticRootDir(t)
+	srv := start(t, func(a *bites.App) {
+		a.Public().Static("/static", bites.Static{Root: root, MaxAge: 1500 * time.Millisecond})
+	})
+	if r := doStatic(t, srv, "/static/plain.txt", nil); r.Get("cache-control") != "max-age=1" {
+		t.Errorf("Cache-Control %q, want max-age=1", r.Get("cache-control"))
+	}
+}
+
 func TestAStaticOsRootServesFilesAsTheyAreNowAndEveryForbiddenNameIsTheSame404(t *testing.T) {
 	root, dir := staticRootDir(t)
 	srv := start(t, func(a *bites.App) { a.Public().Static("/static", bites.Static{Root: root, MaxAge: time.Minute}) })

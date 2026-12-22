@@ -90,6 +90,7 @@ type Error struct {
 // Unwrap returns Err, so errors.Is and errors.As reach the transport's error and the context's.
 func (e *Error) Unwrap() error { return e.Err }
 
+// Error names the method and the URL, says whether the request was sent, the cause and the attempts.
 func (e *Error) Error() string {
 	var b strings.Builder
 	b.WriteString("httpclient: ")

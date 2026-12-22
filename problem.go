@@ -41,6 +41,7 @@ type StatusError struct {
 	headers []headerPair
 }
 
+// Error is Message, or the status and its text when Message is empty.
 func (e *StatusError) Error() string {
 	if e.Message == "" {
 		return strconv.Itoa(e.Status) + " " + engine.StatusText(e.Status)

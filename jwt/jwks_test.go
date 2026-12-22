@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,6 +104,32 @@ func TestJWKSFetchesLazilyAndFindsRSAAndECKeys(t *testing.T) {
 	}
 	if n := srv.hits.Load(); n != 1 {
 		t.Fatalf("%d fetches, want 1", n)
+	}
+}
+
+func TestTheDefaultJWKSClientFollowsFiveRedirects(t *testing.T) {
+	rk := rsKey(t)
+	keys := newKeyServer(t, rsJWK("r", &rk.PublicKey, nil))
+	// /n answers a redirect to /n-1, and /0 one to the set: n+1 redirects in all.
+	hop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.URL.Path[1:])
+		if n == 0 {
+			http.Redirect(w, r, keys.URL, http.StatusFound)
+			return
+		}
+		http.Redirect(w, r, "/"+strconv.Itoa(n-1), http.StatusFound)
+	}))
+	t.Cleanup(hop.Close)
+	verify := func(path string) error {
+		v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.JWKS(hop.URL+path, jwt.JWKSOptions{}), Clock: clockAt(base)})
+		_, err := v.Verify(context.Background(), rsSign(t, rk, map[string]any{"alg": "RS256", "kid": "r"}, good(nil)))
+		return err
+	}
+	if err := verify("/4"); err != nil {
+		t.Errorf("five redirects: %v", err)
+	}
+	if err := verify("/5"); err == nil || !strings.Contains(err.Error(), "redirected more than 5 times") {
+		t.Errorf("six redirects: %v, want the refusal of more than 5", err)
 	}
 }
 

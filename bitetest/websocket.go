@@ -35,6 +35,7 @@ const (
 	Close
 )
 
+// String is "text", "binary", "ping", "pong", "close" or "kind(n)".
 func (k FrameKind) String() string {
 	switch k {
 	case Text:

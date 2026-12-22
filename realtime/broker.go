@@ -206,6 +206,7 @@ type PayloadError struct {
 	sendQueue bool // the limit is Limits.SendQueue, of an app whose Sockets and readers hold the key
 }
 
+// Error names what was published to, the size, the limit it passed and what to do.
 func (e *PayloadError) Error() string {
 	if e.sendQueue {
 		return fmt.Sprintf("realtime: %q: the message is %d bytes as a socket or an event reader is sent it, over Limits.SendQueue, the %d bytes one of them may have waiting, so none could be sent it: send less, publish a reference the client fetches, or raise Options.Limits.SendQueue", e.Name, e.Size, e.Limit)

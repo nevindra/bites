@@ -144,8 +144,8 @@ func BodyTimeout(d time.Duration) RouteOption {
 // and a request over it is answered 503 with Retry-After and the connection closed, so the client
 // never sends the body. n must be positive. There is no default, because one would turn away
 // legitimate traffic; the start-up log says "unlimited" for an Upload route without it. The same
-// option given to several routes is a limit for each. It has no effect on a route whose Body is
-// not an Upload.
+// option given to several routes is a limit for each. It has no effect on a route with no Upload,
+// no BodyReader and no multipart Form.
 func MaxInFlight(n int) RouteOption {
 	return func(c *routeConfig) {
 		if n <= 0 {
@@ -156,7 +156,9 @@ func MaxInFlight(n int) RouteOption {
 	}
 }
 
-// MaxParts sets the most parts one upload on this route may have; more is a 413 (ADR 0044). The default is 128. n must be positive.
+// MaxParts sets the most parts one upload on this route may have; more is a 413 (ADR 0044). The
+// default is 128. n must be positive. It has no effect on a route with no Upload and no multipart
+// Form.
 func MaxParts(n int) RouteOption {
 	return func(c *routeConfig) {
 		if n <= 0 {
@@ -696,6 +698,8 @@ func (rt *typedRoute[In, Out]) warnUndeclared(a *App, ex *engine.Exchange, err e
 // recovered by the framework, because a program with a refused route is meant to stop (ADR 0028).
 type RegistrationError struct{ msg string }
 
+// Error is the message: the route or the call, the mistake and what to change, with the file and
+// line where there is one.
 func (e *RegistrationError) Error() string { return e.msg }
 
 // NewRegistrationError returns a *RegistrationError with message msg, for a module that reports a

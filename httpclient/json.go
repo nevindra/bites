@@ -80,6 +80,7 @@ type StatusError struct {
 	Header http.Header
 }
 
+// Error names the method, the URL and the status, with the problem's detail or title and request_id.
 func (e *StatusError) Error() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "httpclient: %s %s: %d %s", e.Method, e.URL, e.Status, http.StatusText(e.Status))

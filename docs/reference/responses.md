@@ -373,7 +373,7 @@ Static is the directory and its rules. Every regular file under the directory is
 - `Root` and `FS`: exactly one says where the files are; an `embed.FS`, and any `fs.FS` whose files have no modification time (`fs.Sub` of an `embed.FS`), is read once at Registration, each file hashed into a strong `ETag` and its twins known, so a request makes no stat. Any other source is looked at on each request.
 - `Index` is the file answered for a path that ends in a slash, the bare prefix included; `index.html` when empty. A directory named without its slash is a 404, never a redirect, and no directory is listed.
 - `Fallback` is the file a single-page application answers for a path that names no file. It is answered only for a GET or HEAD whose `Accept` lists `text/html`, whose last segment has no extension, and whose first segment under the prefix is not one another route of the app uses, so an API's unknown path keeps its 404. Empty is no fallback.
-- `MaxAge` is the `max-age` of a name with no content hash, in whole seconds; zero sends `no-cache`. A name with a content hash is always `max-age=31536000, immutable`, and the index and fallback always `no-cache`.
+- `MaxAge` is the `max-age` of a name with no content hash; zero sends `no-cache`. It is written in whole seconds, so a fraction is dropped (1500 ms is `max-age=1`), and a value under a second is refused. A name with a content hash is always `max-age=31536000, immutable`, and the index and fallback always `no-cache`.
 - `Immutable` reports whether a name holds a content hash; nil is the default rule: one part of the base name, between dots or dashes, of 8 to 64 characters that is lower-case hex with a digit and a letter, or letters and digits with an upper-case letter and a digit (`app-3f2a1b9c.js`, `index-BxR3k9aQ.js`, `chunk-ABCD1234.js`).
 
 Precompressed twins: `app.js.br`, `app.js.zst` and `app.js.gz` beside `app.js` are answered by the weights of `Accept-Encoding` (br, then zstd, then gzip on a tie), with `Content-Encoding` and the type of `app.js`; every answer of a type that may have one (not an image, a video, a font or an archive) says `Vary: Accept-Encoding`. Where files can change, every request looks at the file, so one replaced or removed is never answered with an earlier twin. A twin whose modification time is before the file's (to the second) is not served and is logged once. Which twins a file has is looked for once per version of the file (its size and time), so a twin added later beside an unchanged file is found after a restart. Every missing, invalid or forbidden name is the same 404 problem+json as `File`'s; any other failure to read a file, its twins included, is a 500, logged.
@@ -395,7 +395,7 @@ Static adds `GET prefix/{path...}` (and HEAD) serving `s`, below the Router's ow
 | a `Fallback` that is not a regular file in the directory | `Fallback "index.html" is not a regular file in the directory: a fallback that does not exist would answer every navigation with a 404` |
 | a `Fallback` that the file system fails to read | `Fallback "index.html" could not be read: <the error>` |
 | a negative `MaxAge`, or one under a second | `MaxAge(500ms) is not a cache lifetime: give whole seconds, or zero for no-cache` |
-| `Summary`, `Description` or `Returns` | `Summary, Description and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored` |
+| `Summary`, `Description`, `OperationID` or `Returns` | `Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored` |
 
 A static route that conflicts with another route is refused by the router, as any route is.
 
@@ -825,7 +825,7 @@ Buffers `s` and flushes full chunks as needed, implementing `io.StringWriter`. R
 func (w *StreamWriter) ReadFrom(r io.Reader) (int64, error)
 ```
 
-Reads `r` until EOF and writes what it read (at most the declared `Length` on a sized stream), implementing `io.ReaderFrom` so `io.Copy` needs no extra buffer. The writer is not locked while `r` is read, so a `Write` or `Flush` from another goroutine goes ahead. Returns [`ErrStreamClosed`](#errstreamclosed) once the Stream's function has returned.
+Reads `r` until EOF and writes what it read, implementing `io.ReaderFrom` so `io.Copy` needs no extra buffer. The writer is not locked while `r` is read, so a `Write` or `Flush` from another goroutine goes ahead. Returns [`ErrStreamClosed`](#errstreamclosed) once the Stream's function has returned.
 
 ### `StreamWriter.Flush`
 

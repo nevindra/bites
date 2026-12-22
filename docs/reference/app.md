@@ -863,7 +863,7 @@ Service is the [Component](#component) made of functions, for what has no type o
 - `BeforeShutdown` runs when the drain starts, in reverse order, after readiness has failed and before the shutdown delay and the listener closing, while the app still serves.
 - `Stop` runs once the drain is over, in reverse order, with the drain's context. It is called for a service whose `Start` returned nil or that has none, never for one whose `Start` failed, and every `Stop` runs even when an earlier one failed. It must work when `BeforeShutdown` never ran.
 
-Each function logs one line when it ends: `bites: service started`, `bites: service left` or `bites: service stopped`, with `service` and `took`. A failure is at Error with `err`, as `bites: service start failed`, `bites: service leave failed` or `bites: service stop failed`.
+Each function logs one line when it ends: `bites: service started`, `bites: service left` or `bites: service stopped`, with `service` and `took`. A failure is at Error with `err`, as `bites: service start failed`, `bites: service leave failed` or `bites: service stop failed`. A function that did not return in time is a Warn instead, `bites: service "queue": Stop did not return before the shutdown context ended; it is abandoned` (or `... did not return within Options.ComponentTimeout (30s); it is abandoned`), and its error wraps `context.DeadlineExceeded`.
 
 ### `Service.ComponentName`
 
@@ -1164,7 +1164,7 @@ ErrNoCertFiles is what `Reload` returns on a `Certs` that was not made by `LoadC
 type RouteOption func(*routeConfig)
 ```
 
-A RouteOption changes one route: it is given after the handler in a route method. So are middleware (`Use`) and Providers (`Provide`, `Override`). A setting several routes share is one of the Router they are on ([`Router.Use`](#routeruse), [`Router.Provide`](./providers.md#routerprovide), [`Router.Require`](./policies.md#routerrequire)), or a `[]RouteOption` kept in a variable and given to each route with `opts...`; the limits of the app are [`Options.Limits`](#options). Options apply in order, the route's own last, so the last one wins. A nil option panics (`an option is nil`).
+A RouteOption changes one route: it is given after the handler in a route method. So is middleware (`Use`). A Provider is not an option: it is given to the app or to a Router, with [`App.Provide`](./providers.md#appprovide) or [`Router.Provide`](./providers.md#routerprovide). A setting several routes share is one of the Router they are on ([`Router.Use`](#routeruse), [`Router.Provide`](./providers.md#routerprovide), [`Router.Require`](./policies.md#routerrequire)), or a `[]RouteOption` kept in a variable and given to each route with `opts...`; the limits of the app are [`Options.Limits`](#options). Options apply in order, the route's own last, so the last one wins. A nil option panics (`an option is nil`).
 
 The options by page:
 
@@ -1172,7 +1172,6 @@ The options by page:
 |---|---|---|
 | `MaxBody`, `BodyTimeout`, `MaxInFlight`, `MaxParts`, `AcceptUnknownMembers`, `RejectUnknownQueryKeys`, `AcceptUnknownQueryKeys` | the limits and mode of the body, and whether an unknown query key is refused or ignored | [input](./input.md#body-and-upload-options) |
 | `Use`, `UseEach` | middleware, and middleware built from the route's identity | [middleware](./middleware.md#use) |
-| `Provide`, `Override` | Providers | [providers](./providers.md) |
 | `Returns` | the types an interface return may hold | [responses](./responses.md#returns) |
 | `Summary`, `Description`, `Tag` | prose for the API document | [openapi](./openapi.md) |
 | `MaxMessage`, `AllowOrigins`, `AllowAnyOrigin` | WebSocket limits and origins | [websocket](./websocket.md) |
@@ -1231,7 +1230,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `MaxDepth` | 64 levels of JSON nesting | 400 |
 | `MaxRefusedDrain` | 256 KiB of unread request body drained after an early response or refusal (time-bounded) | draining stops and the connection closes |
 | `HandshakeTimeout` | 10 s, from accept to the end of a TLS handshake | connection closed |
-| `HandlerTimeout` | 30 s, how long a typed route's handler may run when the route states no `Timeout`; a route that reads its own body (`BodyReader`, `Upload`) gets its `BodyTimeout` on top | context cancelled with `context.DeadlineExceeded`, never early and on time, or at most an eighth of it late when several pass close together; an error or nothing returned after it is a 503, a success is kept and logged |
+| `HandlerTimeout` | 30 s, how long a typed route's handler may run when the route states no `Timeout`; a route with a `Body` or a `Form` gets its `BodyTimeout` on top | context cancelled with `context.DeadlineExceeded`, never early and on time, or at most an eighth of it late when several pass close together; an error or nothing returned after it is a 503, a success is kept and logged |
 | `MaxMessage` | 64 KiB, one WebSocket message reassembled | socket closed with `CloseMessageTooBig` (1009) |
 | `MessageTimeout` | 30 s, to finish a message that did not arrive whole | socket closed with `ClosePolicyViolation` (1008) |
 | `ReassemblyBudget` | 64 MiB, all WebSockets together | the socket that would pass it is closed with `CloseTryAgainLater` (1013) |

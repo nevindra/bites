@@ -134,7 +134,7 @@ type Signed struct {
 }
 ```
 
-A request the client makes against the store itself. `Method` is `GET` or `PUT`. `URL` is the whole address with its query string and works only with `Method` and `Header`; treat it as a secret until `Expires`. `Header` holds the headers the client must send exactly as given (an upload's `Content-Type` and `Content-Length`), and is empty for a download. S3's `PUT` URL signs both headers; Local and Memory return the same `Content-Type` and `Content-Length` in `Header`, with Local signing the `size` in its query.
+A request the client makes against the store itself. `Method` is `GET` or `PUT`. `URL` is the whole address with its query string and works only with `Method` and `Header`; treat it as a secret until `Expires`. `Header` holds the headers the client must send exactly as given (an upload's `Content-Type` and `Content-Length`), and is empty for a download. S3's `PUT` URL signs both headers; Local and Memory return the same `Content-Type` and `Content-Length` in `Header`. Local signs nothing itself: its `PutLink` is given the size and signs it into the URL.
 
 ### `storage.Object`
 

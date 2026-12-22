@@ -22,8 +22,8 @@ import (
 // text is the reason, and register adds the route and the file and line.
 
 const (
-	maxSectionFields = 64 // the seen-mask of a section is one machine word
-	maxLists         = 8  // lists in one text section, counted on the stack while decoding
+	maxSectionFields = 64 // fields of one section (path, query, header, cookie or Form): its seen-mask is one machine word
+	maxLists         = 8  // lists in one section, counted on the stack while decoding
 	maxMaps          = 4  // maps (deepObject) in one Query section
 )
 

@@ -76,7 +76,7 @@ type Describer interface {
 }
 ```
 
-Describer is a Middleware that states what Registration must know about it ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)): the statuses it may answer instead of the route, for the API document, and where it may be given. `Declare` is called at Registration, each time the middleware is given to a scope and when the API document is built, and never for a request; it must return the same MiddlewareInfo each time.
+Describer is a Middleware that states what Registration must know about it ([ADR 0022](../adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md)): the statuses it may answer instead of the route, for the API document, and where it may be given. `Describe` is called at Registration, each time the middleware is given to a scope and when the API document is built, and never for a request; it must return the same MiddlewareInfo each time.
 
 <!-- compiles: decls -->
 

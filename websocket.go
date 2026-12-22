@@ -51,6 +51,7 @@ type CloseError struct {
 	Reason string
 }
 
+// Error is the status and the reason the socket is closed with.
 func (e *CloseError) Error() string {
 	return "bites: close the socket with " + strconv.Itoa(int(e.Status)) + ": " + e.Reason
 }
@@ -85,6 +86,7 @@ type MalformedError struct {
 	Errors []FieldError
 }
 
+// Error is ErrMalformedMessage's text and the first of Errors.
 func (e *MalformedError) Error() string {
 	if len(e.Errors) == 0 {
 		return ErrMalformedMessage.Error()

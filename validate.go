@@ -52,6 +52,8 @@ type FieldError struct {
 	made bool
 }
 
+// Error is "<location>: <message>", or, for an Invalid given no field of the Input, what to call
+// instead.
 func (e *FieldError) Error() string {
 	if e.made && e.Location == "" {
 		return "bites.Invalid was given a pointer that is not a field of the route's Input (" + e.Message + "): Invalid locates a field through the Input that Validate's pointer receiver points to, so a handler, a Provider or a middleware, which hold a copy, name the field with InvalidAt(\"body.end\", ...) instead"

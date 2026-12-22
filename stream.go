@@ -48,9 +48,8 @@ func (w *StreamWriter) WriteString(s string) (int, error) {
 	return w.w.WriteString(s)
 }
 
-// ReadFrom reads r until EOF and writes what it read (at most the declared Length on a sized
-// stream), implementing io.ReaderFrom so io.Copy needs no extra buffer. It returns
-// ErrStreamClosed once the Stream's function has returned.
+// ReadFrom reads r until EOF and writes what it read, implementing io.ReaderFrom so io.Copy needs
+// no extra buffer. It returns ErrStreamClosed once the Stream's function has returned.
 func (w *StreamWriter) ReadFrom(r io.Reader) (int64, error) {
 	if w == nil || w.w == nil {
 		return 0, ErrStreamClosed

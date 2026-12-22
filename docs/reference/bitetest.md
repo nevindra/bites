@@ -6,9 +6,7 @@
 
 `github.com/nevindra/bites/bitetest` serves a `bites.App` over memory. Nothing is skipped between the bytes and the handler: the request goes through the engine's reader and parser, the router, the decoding and the writer exactly as a socket's would, minus the kernel ([ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)). What it cannot simulate is the kernel: a reset connection, a partial write and a full socket buffer are covered by the engine's own loopback tests. The names here carry the `bitetest.` prefix in their headings because they live in another package.
 
-Registration mistakes are not a matter for this package: they panic when the route is registered, so a test recovers a `*bites.RegistrationError` around the registration call ([`RegistrationError`](./app.md#registrationerror)).
-
-Registration mistakes are a matter for this package only as far as `New` is concerned: it runs [`App.Check`](./app.md#appcheck) and fails the test with every mistake it returns, each with the file and line of its route, so a test that only calls `New` proves the app registers.
+Registration mistakes are a matter for this package only as far as `New` is concerned: it runs [`App.Check`](./app.md#appcheck) and fails the test with every mistake it returns, each with the file and line of its route, so a test that only calls `New` proves the app registers. A mistake that depends only on its own call (a nil handler, a zero `Policy`) panics at that call instead, with a [`*bites.RegistrationError`](./app.md#registrationerror).
 
 <!-- compiles: decls -->
 

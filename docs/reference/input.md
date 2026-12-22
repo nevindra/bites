@@ -4,7 +4,7 @@
 
 **Guide:** [requests](../guide/requests.md) · **Design:** [request input](../design/request-input.md)
 
-A handler takes exactly one Input value: a flat struct whose fields each say where their value comes from. A field tagged `path`, `query`, `header` or `cookie` is read from that place by the name in the tag; a field named `Body` is the request body, and a field named `Form` is a urlencoded or multipart form; a field of type [`bites.Request`](./middleware.md#request) is the request view, with no Provider; any other field is a value a Provider gives ([providers](./providers.md)). A route with no input takes `struct{}`. Every field is a type that says what the request may hold, and a mistake in those types and tags is a panic at Registration, not a failure of the first request ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md), [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
+A handler takes exactly one Input value: a flat struct whose fields each say where their value comes from. A field tagged `path`, `query`, `header` or `cookie` is read from that place by the name in the tag; a field named `Body` is the request body, and a field named `Form` is a urlencoded or multipart form; a field of type [`bites.Request`](./middleware.md#request) is the request view, with no Provider; any other field is a value a Provider gives ([providers](./providers.md)). A route with no input takes `struct{}`. Every field is a type that says what the request may hold, and a mistake in those types and tags is refused at Registration, not a failure of the first request ([ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md), [ADR 0007](../adr/0007-mistakes-are-refused-at-registration.md)).
 
 <!-- compiles: decls -->
 
@@ -50,7 +50,7 @@ The text sources (`path`, `query`, `header`, `cookie` and a `Form`) decode each 
 - A query parameter with no name (`?=x`) is a 400 `a query parameter with no name is not accepted` at `query`, unless the route accepts unknown keys.
 - An empty value for a number (`?page=`) is a 400, not zero. A date with no time or offset is a 400 for a `time.Time`; a calendar date is a [`Date`](#date).
 - A field may also be a map, `map[K]V` or `Opt[map[K]V]`, with a `query` tag, read as `?filter[name]=x&filter[age]=3` (the OpenAPI `deepObject` style, `explode: true`). `K` is a string type, decoded by its own `UnmarshalText`, so a key type that allows only some keys decides them (`query.filter[nmae]`, `expected a valid value of type main.FilterKey`); `V` is any text type but an `Opt`, a `Null`, a list or a struct, and a bad value is located at `query.filter[age]`. `%5B` and `%5D` are the brackets. A member sent twice is a 400 `sent more than once`; `?filter=x`, `filter[`, `filter]`, `filter[]` and `filter[a]b` are a 400 `expected the form filter[key]` and `filter[a][b]` is `nested keys are not supported`, each at the key as sent. A map nobody sent is a 400 `required` unless it is an `Opt`, and it has no `default`. It is bounded by `validate:"max=n"` or, without one, by `Limits.MaxFields` (100), counted before the map is made, and an Input has at most 4 of them. It costs 4 allocations, 6 from the ninth member. The API document says `style: deepObject`, `explode: true`, an object whose `additionalProperties` is `V`'s schema, `maxProperties`, and `propertyNames` when `K` lists its values. A map is refused in a `path`, `header` or `cookie` field and a `Form` ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
-- An Input has at most 64 text fields and 8 lists. A list whose request fills it costs one allocation ([ADR 0003](../adr/0003-the-trade-budget.md)).
+- A section (path, query, header, cookie, or a `Form`) has at most **64** fields and **8** lists, and the query at most **4** maps. A list whose request fills it costs one allocation ([ADR 0003](../adr/0003-the-trade-budget.md)).
 - A `TextUnmarshaler` error never reaches the client as written: the client gets `expected a valid value of type uuid.UUID` (the type, as Go spells it, worked out when the route is registered), or the sentence of the format when the type is registered with [`TextFormat`](./app.md#textformat).
 - The built-in types cost no allocation; a `TextUnmarshaler` costs two ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)).
 
@@ -753,8 +753,8 @@ The fields of one named type of the application carry the same value rules where
 
 ```text
 the fields of type bites_test.SameName carry different rules, so one accepts a value another refuses: put the same validate and pattern tags on each, or check the value in an UnmarshalText of bites_test.SameName and drop the tags; a field whose rules differ on purpose takes another type (plain string, or a type of its own)
-	POST /names: SameRulesBody.Body.Name (body.name): validate:"min=1,max=64", registered at refusal_rules_test.go:951
-	GET /names: SameRulesQuery.Name (query.name): no rule, registered at refusal_rules_test.go:952
+	POST /names: SameRulesBody.Body.Name (body.name): validate:"min=1,max=64", registered at main.go:21
+	GET /names: SameRulesQuery.Name (query.name): no rule, registered at main.go:22
 ```
 
 ### A key a map allows
@@ -1413,7 +1413,7 @@ Decompress makes this route decode a request body that arrives with `Content-Enc
 
 A body sent in a coding the route does not list is a 415 that names the codings it accepts, with them in `Accept-Encoding` (`this route does not decode Content-Encoding: br; it accepts gzip, or an uncompressed body`), and a body that is not valid in its coding is a 400 (`the body is not valid gzip`). Without `Decompress`, [`Options.Decompression`](./app.md#options), a request with a `Content-Encoding` other than `identity` is a 415 that says so (`this route does not decode a body sent with Content-Encoding: gzip; send it uncompressed`): compressed bytes are never handed to a JSON decoder. The innermost option wins.
 
-It covers a JSON, `Raw` and `[]byte` Body and a urlencoded `Form`. A multipart `Form`, `Upload` or `BodyReader` is a stream the framework does not decode, and `Decompress` on its route is a Registration panic (`a compressed multipart Form, Upload or BodyReader body is not supported`) (an app-wide `Options.Decompression` leaves such a route alone). A nil Decoder, a `Coding` that is not a lowercase token (or is `identity` or `*`) and a coding listed twice are refused naming the option. It costs nothing for a request without `Content-Encoding`: one scan of the head's headers for the name; a compressed request allocates its decoded body, which is the heap's and not pooled.
+It covers a JSON, `Raw` and `[]byte` Body and a urlencoded `Form`. A multipart `Form`, `Upload` or `BodyReader` is a stream the framework does not decode, and `Decompress` on its route is refused at Registration (`a compressed multipart Form, Upload or BodyReader body is not supported`) (an app-wide `Options.Decompression` leaves such a route alone). A nil Decoder, a `Coding` that is not a lowercase token (or is `identity` or `*`) and a coding listed twice are refused naming the option. It costs nothing for a request without `Content-Encoding`: one scan of the head's headers for the name; a compressed request allocates its decoded body, which is the heap's and not pooled.
 
 Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 
@@ -1423,7 +1423,7 @@ Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 func MaxParts(n int) RouteOption
 ```
 
-MaxParts sets the most parts one upload on this route may have; more is a 413. The default is 128. `n` must be positive. It has no effect on a route whose Body is not an Upload.
+MaxParts sets the most parts one upload on this route may have; more is a 413. The default is 128. `n` must be positive. It has no effect on a route with no `Upload` and no multipart `Form`.
 
 ### `MaxInFlight`
 

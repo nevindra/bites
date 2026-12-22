@@ -103,7 +103,7 @@ func JWKS(rawURL string, o JWKSOptions) KeySource {
 	j := &jwks{fetching: make(chan struct{}, 1), url: rawURL, client: o.Client, minRefresh: o.MinRefresh, maxAge: o.MaxAge, maxSize: o.MaxSize, now: time.Now}
 	if j.client == nil {
 		j.client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
+			if len(via) > 5 { // via holds the first request too
 				return fmt.Errorf("jwt: the key set endpoint redirected more than 5 times")
 			}
 			wasHTTPS := slices.ContainsFunc(via, func(p *http.Request) bool { return p.URL.Scheme == "https" })

@@ -707,6 +707,7 @@ type GuardError struct {
 	Err error
 }
 
+// Error is "bites: guard: <status>: <message>", with the message of Err when Message is empty.
 func (e *GuardError) Error() string {
 	msg := e.Message
 	if msg == "" && e.Err != nil {

@@ -1086,6 +1086,36 @@ func members(t reflect.Type) []string {
 	return out
 }
 
+var testFileRe = regexp.MustCompile(`[A-Za-z0-9_./-]*[A-Za-z0-9]_test\.go`)
+
+// A page that says a number or a rule is held by a test names the file it is in, and a reader has
+// to find it there. The guide is left out, since its test files are the reader's own; so are the
+// files `bites new` writes into an application, and a probe named under docs/research.
+func TestEveryTestFileTheDocsNameExists(t *testing.T) {
+	have := map[string]bool{}
+	err := filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			have[strings.TrimSuffix(d.Name(), ".tmpl")] = true
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range proseFiles(t) {
+		if strings.HasPrefix(path, "docs/guide/") {
+			continue
+		}
+		for i, l := range readPage(t, path).lines {
+			for _, name := range testFileRe.FindAllString(l, -1) {
+				if !have[filepath.Base(name)] && !strings.Contains(name, "docs/research/") {
+					t.Errorf("%s:%d: %s is no file of this repository: name the file that holds the test now", path, i+1, name)
+				}
+			}
+		}
+	}
+}
+
 // ADR 0006 and ADR 0019: the core never imports net/http, and nothing outside the standard library.
 func TestTheCoreNeverImportsNetHTTPOrAnythingOutsideTheStandardLibrary(t *testing.T) {
 	out, err := exec.Command("go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", ".").Output()
