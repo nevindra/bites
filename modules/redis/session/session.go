@@ -314,7 +314,7 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 	return &Store{client: client, opt: o, tag: "{" + o.Prefix + "}:"}
 }
 
-// Name is what the log and the errors of a failed start call the Store by: "redissession/<prefix>"
+// ComponentName is what the log and the errors of a failed start call the Store by: "redissession/<prefix>"
 // ("redissession/bites:session" by default).
 func (s *Store) ComponentName() string { return "redissession/" + s.opt.Prefix }
 

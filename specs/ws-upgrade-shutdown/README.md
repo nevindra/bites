@@ -8,6 +8,8 @@ Read again for commit `ec63b12`, which packed `w.active` into `w.muFlags |= wsFl
 
 Verified against the working-tree change of issues #33 and #34 (the commit holding it does not exist yet; move the line above to it). The change is the rule the spec holds: the connection is a WebSocket before the 101 is written ([#33](https://github.com/nevindra/bites/issues/33) item 1).
 
+Read again for the change of issue #196 (2026-12-23): `conn.upgraded` now gives back the whole state of the request's disconnect watch where it gave back its registration, after the 101 is written and before the socket is active. No step the model has moved.
+
 Sources: `internal/engine/ws.go` (conn.upgraded), `internal/engine/server.go` (Server.stopAccepting, Server.Shutdown)
 
 ## What it models

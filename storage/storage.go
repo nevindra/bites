@@ -632,29 +632,6 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
-// Serve returns the answer of a handler that serves the object at key: a bites.File with its size,
-// modification time and ETag, so ranges, If-None-Match, If-Modified-Since and HEAD are answered by
-// the core (ADR 0064) and a 304 or a HEAD reads nothing from the store. The body is opened only
-// when one is sent, with the request's context.
-//
-// The content type and Cache-Control are the ones stored with the object (PutOptions). An object
-// that has no type stored (one put in a Local directory by hand) gets the type of the key's
-// extension, or application/octet-stream. Set ContentType on the result to say another. An object
-// stored compressed (Object.ContentEncoding) is sent as it is stored, with its Content-Encoding.
-//
-// An object whose type is not an image other than SVG, a PDF, a video or an audio is served as a
-// download, never shown on the application's origin: the answer carries Attachment set to the last
-// element of the key and "Content-Security-Policy: sandbox", so an uploaded HTML or SVG file
-// cannot run a script with the application's cookies. Every answer carries
-// "X-Content-Type-Options: nosniff". Set Attachment to another name to save under it. To show such
-// an object in the browser, set Attachment to "" (it is still sandboxed, so its scripts do not
-// run), and delete "Content-Security-Policy" from Header only for objects that people you trust
-// put. A key that holds
-// no object is ErrNotFound, a 404, and a key that breaks the rules is ErrInvalidKey, a 400, so a
-// handler that serves a name from the client returns what File returned.
-//
-// The Store is asked twice, by Stat now and by Open when the body is sent; an object replaced
-// between them fails that one answer with ErrChanged (a 500, logged) and the next answer is right.
 type conditionalOpener interface {
 	openIfMatch(ctx context.Context, key, etag string, size int64) (io.ReadSeekCloser, error)
 }
@@ -685,6 +662,29 @@ func openIfMatch(ctx context.Context, s Store, key, etag string, size int64) (io
 	return rc, nil
 }
 
+// Serve returns the answer of a handler that serves the object at key: a bites.File with its size,
+// modification time and ETag, so ranges, If-None-Match, If-Modified-Since and HEAD are answered by
+// the core (ADR 0064) and a 304 or a HEAD reads nothing from the store. The body is opened only
+// when one is sent, with the request's context.
+//
+// The content type and Cache-Control are the ones stored with the object (PutOptions). An object
+// that has no type stored (one put in a Local directory by hand) gets the type of the key's
+// extension, or application/octet-stream. Set ContentType on the result to say another. An object
+// stored compressed (Object.ContentEncoding) is sent as it is stored, with its Content-Encoding.
+//
+// An object whose type is not an image other than SVG, a PDF, a video or an audio is served as a
+// download, never shown on the application's origin: the answer carries Attachment set to the last
+// element of the key and "Content-Security-Policy: sandbox", so an uploaded HTML or SVG file
+// cannot run a script with the application's cookies. Every answer carries
+// "X-Content-Type-Options: nosniff". Set Attachment to another name to save under it. To show such
+// an object in the browser, set Attachment to "" (it is still sandboxed, so its scripts do not
+// run), and delete "Content-Security-Policy" from Header only for objects that people you trust
+// put. A key that holds
+// no object is ErrNotFound, a 404, and a key that breaks the rules is ErrInvalidKey, a 400, so a
+// handler that serves a name from the client returns what File returned.
+//
+// The Store is asked twice, by Stat now and by Open when the body is sent; an object replaced
+// between them fails that one answer with ErrChanged (a 500, logged) and the next answer is right.
 func Serve(ctx context.Context, s Store, key string) (bites.File, error) {
 	o, err := s.Stat(ctx, key)
 	if err != nil {

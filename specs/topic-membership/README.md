@@ -6,6 +6,8 @@ Last verified against the code: 0d0ebbb (2026-12-17)
 
 Verified against the change of issue #52 in the commit that follows dbfc352: a subscription the broker ends, and not because it was closed, is retried for a key that a `Listen` function holds ([#52](https://github.com/nevindra/bites/issues/52) item 3).
 
+Read again for the change of issue #196 (2026-12-23): the topic gained the `order` lock, held over the queueing of one message and never together with the topic's own; its rule is [`topic-order`](../topic-order/README.md)'s.
+
 Sources: `realtime/topic.go` (topic.subscribe, topic.unsubscribe, topic.leave, topic.changed, topic.sync, topic.listen, topic.listenToBroker, topic.fail, topic.retryListeners, topic.resubscribe, topic.closeAll), `internal/engine/ws.go` (WS.Join, WS.Forget, WS.end)
 
 ## What it models

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/wire"
 	"github.com/nevindra/bites/internal/ws"
 )
 
@@ -106,4 +107,71 @@ func TestTheRestOfAFrameSendFrameWroteInPartIsACopyTheCallerCannotWriteOver(t *t
 	if _, err := io.ReadFull(c2, rest); err != nil || string(rest) != "sage" {
 		t.Fatalf("the rest of the frame is %q %v, want \"sage\"", rest, err)
 	}
+}
+
+// lookingWS waits on its context in every Message until it ends or release is closed.
+type lookingWS struct {
+	entered chan *WS
+	release chan struct{}
+}
+
+func (h lookingWS) Message(w *WS, _ ws.Opcode, _ []byte, _ *wire.Slab) error {
+	done := w.Done()
+	h.entered <- w
+	select {
+	case <-done:
+		<-h.release
+		return w.Err()
+	case <-h.release:
+		return nil
+	}
+}
+func (lookingWS) Closed(*WS, WSCloseInfo) {}
+
+func (c *conn) watchRegistered() bool {
+	st := c.w.Load()
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.registered
+}
+
+// The watch of an OnMessage names the socket's descriptor on the watcher. A goroutine that closes
+// the connection takes it off first, or the number the kernel gives the next connection would carry
+// this one's registration; and a socket that parks holds none of it.
+func TestTheWatchOfAnOnMessageIsGivenBackBeforeTheConnectionIsClosedAndWhenTheSocketParks(t *testing.T) {
+	h := lookingWS{entered: make(chan *WS, 1), release: make(chan struct{})}
+	_, addr := parkServer(t, upgrading(h, nil), nil)
+	message := ws.AppendClientFrame(nil, true, ws.OpText, []byte("x"), [4]byte{1, 2, 3, 4})
+
+	c := dialTCP(t, addr)
+	c.send(upgradeReq)
+	if rp := c.read(); rp.status != 101 {
+		t.Fatalf("handshake answered %d", rp.status)
+	}
+	c.send(string(message))
+	w := <-h.entered
+	if !w.c.watchRegistered() {
+		t.Fatal("a handler that waits on its context is not watched for")
+	}
+	h.release <- struct{}{}
+	waitFor(t, func() bool { return w.c.w.Load() == nil }, "the socket to park without its watch")
+
+	c.send(string(message))
+	<-h.entered
+	if !w.c.watchRegistered() {
+		t.Fatal("the next message is not watched")
+	}
+	w.c.closeFromOutside(w.c.raw())
+	<-w.ctx.Done()
+	if w.c.watchRegistered() {
+		t.Fatal("the connection was closed with its descriptor still on the watcher")
+	}
+	w.Done()
+	if w.c.watchRegistered() {
+		t.Fatal("a handler that asked again put a closed connection on the watcher")
+	}
+	close(h.release)
 }

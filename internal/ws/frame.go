@@ -378,14 +378,19 @@ func (r *Reader) controlDone(payload []byte, now time.Time) (Event, bool) {
 func (r *Reader) pingAllowed(now time.Time) bool {
 	t := now.UnixNano()
 	if r.pingAt != 0 && t > r.pingAt {
-		r.pingDebt -= t - r.pingAt
-		if r.pingDebt < 0 {
-			r.pingDebt = 0
+		if r.pingDebt > 0 { // a debt below zero is what AllowPongs gave, and does not leak
+			r.pingDebt = max(0, r.pingDebt-(t-r.pingAt))
 		}
 	}
 	r.pingAt = t
 	r.pingDebt += int64(time.Second) / int64(r.lim.PingsPerSecond)
 	return r.pingDebt <= int64(time.Second)
+}
+
+// AllowPongs lets n more control frames through, whenever they come: the answers to n pings that
+// were sent while nothing read them, which then arrive together and are no flood.
+func (r *Reader) AllowPongs(n int) {
+	r.pingDebt -= int64(n) * (int64(time.Second) / int64(r.lim.PingsPerSecond))
 }
 
 // unmask XORs b with key, where b starts pos bytes into the frame's payload.

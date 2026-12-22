@@ -4,6 +4,8 @@
 
 Last verified against the code: b743752 (2026-12-17)
 
+Read again for the change of issue #196 (2026-12-23): `conn.park` gives back the watch a WebSocket's `OnMessage` left (`conn.dropWatch`) before it sets `pkParking`, while its goroutine still owns the connection. No step the model has moved.
+
 Sources: `internal/engine/park.go` (conn.park, conn.wake, conn.resume), `internal/engine/park_linux.go` (parkState.control, poller.loop, poller.close)
 
 ## What it models

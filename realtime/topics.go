@@ -32,14 +32,6 @@ import (
 //
 // A key is taken from what the handler knows (a path parameter its Input checked, the User a
 // Provider gave), never from a message a client sent.
-const topicShards = 64
-
-type topicShard[Out any] struct {
-	mu sync.RWMutex
-	m  map[string]*topicEntry[Out]
-	_  [64 - 32]byte // avoid false sharing across shards
-}
-
 type Topics[Out any] struct {
 	shards [topicShards]topicShard[Out]
 	seed   maphash.Seed
@@ -52,6 +44,18 @@ type Topics[Out any] struct {
 	gapLog atomic.Int64 // when a gap was last logged, in Unix nanoseconds, for a family with no GapNotice
 	// failLog is when a subscription ended again after a retry was last logged, as gapLog.
 	failLog atomic.Int64
+	// skipBufs holds *skipBuf, the scratch a publish filters its Sockets into when one of them has a
+	// SubscribeUnless function: the family's and not each key's, so a key does not carry the pool.
+	skipBufs sync.Pool
+}
+
+// topicShards is how many parts the keys of a Topics are split into, each with its own lock.
+const topicShards = 64
+
+type topicShard[Out any] struct {
+	mu sync.RWMutex
+	m  map[string]*topicEntry[Out]
+	_  [64 - 32]byte // avoid false sharing across shards
 }
 
 func (ts *Topics[Out]) shard(key string) *topicShard[Out] {
@@ -111,7 +115,8 @@ type TopicsOptions[Out any] struct {
 	// MaxKeys is the most keys the family holds at once on this instance, each a topic in memory:
 	// 1,000,000 when zero, a judgement and not a measurement. A Subscribe, SubscribeUnless or
 	// Listen that would make a key past it returns an error wrapping ErrTooManyKeys and adds
-	// nothing; a key already held is always joined. Negative panics.
+	// nothing; an Events that would fails when its stream starts, and the client is answered 503.
+	// A key already held is always joined. Negative panics.
 	MaxKeys int
 	// MaxKeysPerSocket is the most topics one Socket is in at once, counted over every family it
 	// subscribed to: 256 when zero, a judgement and not a measurement. A Subscribe that would
@@ -128,9 +133,22 @@ const (
 )
 
 // ErrTooManyKeys is wrapped by the error of a Subscribe, SubscribeUnless or Listen that would pass
-// TopicsOptions.MaxKeys or MaxKeysPerSocket. Keys made from what a client sends let one Socket
-// subscribe without end, so the bounds are on by default; test for it with errors.Is.
-var ErrTooManyKeys = errors.New("realtime: too many topic keys")
+// TopicsOptions.MaxKeys or MaxKeysPerSocket. The stream of an Events ends with it when it would
+// pass MaxKeys: Events itself returns no error for it, since a reader holds its key from the moment
+// the stream starts. Keys made from what a client sends let one Socket subscribe without end, so
+// the bounds are on by default; test for it with errors.Is. A handler that returns it answers 503,
+// and so does the stream, which has sent nothing yet.
+var ErrTooManyKeys error = keysError{}
+
+// keysError is the type of ErrTooManyKeys: an error that states its HTTP answer (bites.HasStatus),
+// whose message tells a client nothing of the keys or the limit.
+type keysError struct{}
+
+func (keysError) Error() string                 { return "realtime: too many topic keys" }
+func (keysError) HTTPError() *bites.StatusError { return errKeysAnswer }
+
+// errKeysAnswer is made once, so stating it allocates nothing.
+var errKeysAnswer = bites.ServiceUnavailable("too many realtime topics are open: try again later")
 
 // NewTopics returns a Topics whose key k is the broker name prefix+k on every instance, so every
 // instance must use the same prefix and Out type, and the prefix must not begin another name the
@@ -363,8 +381,9 @@ func (ts *Topics[Out]) Listen(key string, fn func(Out)) (stop func(), err error)
 // may block for the broker's round trip, bounded by the broker's own timeout), and a message
 // published here and by another instance arrives in one order everywhere (ADR 0081). On a
 // LocalBroker it reaches this instance's Sockets of key at once, Resolve run on it, and never
-// blocks: a Socket whose queue is full is closed (ADR 0037) and does not hold the others. A key with
-// none anywhere is no error. Neither is a message that still holds a server-only variant after
+// blocks: a Socket whose queue is full is closed (ADR 0037) and does not hold the others. Calls at
+// once from many goroutines reach every Socket and reader of the key in one order there too, and
+// the functions of Listen at once. A key with none anywhere is no error. Neither is a message that still holds a server-only variant after
 // Resolve, whichever the Broker: no Socket or reader is sent it, a Warn names the topic and the
 // variant, and the functions of Listen get it. It returns an error for an empty key, for one the broker does not
 // carry, on a Topics NewTopics did not make, and the encoding's: a *PayloadError over MaxPayload,
@@ -428,7 +447,9 @@ func (ts *Topics[Out]) PublishLocal(key string, v Out) error {
 	return ts.check(key) // a key nothing can be in is an error, as it is for Publish
 }
 
-// Len is the number of Sockets of key on this instance; readers and functions are not counted.
+// Len is the number of Sockets of key on this instance; readers and functions are not counted, and
+// neither are the Sockets other instances hold. Who is in a room is the application's own table,
+// written when a Socket joins and in its OnClose.
 func (ts *Topics[Out]) Len(key string) int {
 	if t := ts.lookup(key); t != nil {
 		return t.len()

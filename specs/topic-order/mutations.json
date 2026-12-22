@@ -1,0 +1,21 @@
+[
+  {
+    "plant": "OrderLock",
+    "test": {
+      "dir": "realtime",
+      "run": "TestTwoSocketsAndAnEventReaderOfAKeySeeOneOrderUnderFourConcurrentPublishers"
+    },
+    "edits": [
+      {
+        "file": "realtime/topic.go",
+        "find": "\tt.order.Lock()\n",
+        "replace": ""
+      },
+      {
+        "file": "realtime/topic.go",
+        "find": "\tt.order.Unlock()\n",
+        "replace": ""
+      }
+    ]
+  }
+]

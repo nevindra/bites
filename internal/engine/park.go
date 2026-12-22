@@ -132,6 +132,8 @@ func (c *conn) park() bool {
 	}
 	if c.ws.Load() == nil {
 		s.setParked(c, true)
+	} else if c.w.Load() != nil {
+		c.dropWatch() // of its last OnMessage: a parked socket holds none (wswatch.go)
 	}
 	c.pk.Store(pkParking)
 	if err := p.arm(ps); err != nil {
@@ -211,6 +213,9 @@ func (c *conn) resume() {
 // only the owner runs finish, which gives back MaxConns, the server's list and a WebSocket's
 // OnClose. The close comes first, so the woken read fails at once.
 func (c *conn) closeFromOutside(nc net.Conn) {
+	if w := c.ws.Load(); w != nil {
+		w.endWatch() // its registration names the descriptor, which the next connection may be given
+	}
 	nc.Close()
 	c.wake()
 }

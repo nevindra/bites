@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/reqctx"
 	"github.com/nevindra/bites/internal/wheel"
 	"github.com/nevindra/bites/internal/wire"
 	"github.com/nevindra/bites/internal/ws"
@@ -257,7 +258,9 @@ type WS struct {
 	mu        sync.Mutex
 	echo      atomic.Uint32 // the status our Close carried, for AllowEcho
 	pong      atomic.Bool   // a pong came since the last tick (ADR 0039)
-	inHandler atomic.Bool   // true while OnMessage is running on the read goroutine
+	// inHandler is 0, or, while OnMessage runs on the read goroutine, one more than the pings sent
+	// since it began, whose pongs wait to be read until it returns.
+	inHandler atomic.Uint32
 	missed    int16
 	bin       bool
 	// deflate says permessage-deflate was negotiated for this socket; cmsg that the message being
@@ -323,6 +326,12 @@ func (w *WS) syncBudgetLocked() {
 func (ex *Exchange) NewWS(spec WSSpec) *WS {
 	w := &WS{c: ex.c, lim: spec.Limits, bin: spec.AcceptsBinary}
 	w.rd.Reset(spec.Limits)
+	// Settled here and never written again: a topic the handler joins may have another goroutine
+	// send to the socket, and read this, before Upgrade.
+	if ex.c.srv.o.WS.Deflate.On && negotiateDeflate(ex.Head()) != "" {
+		w.deflate = true
+		w.rd.AllowDeflate()
+	}
 	w.node.Init(w.tick)
 	ex.ws = w
 	return w
@@ -374,12 +383,8 @@ func (ex *Exchange) Upgrade(w *WS, key []byte, h WSHandler) {
 	r.line("Connection", "Upgrade") // the engine's own, which Header refuses
 	var acc [32]byte
 	r.Header("Sec-WebSocket-Accept", string(ws.AppendAccept(acc[:0], key)))
-	if ex.c.srv.o.WS.Deflate.On {
-		if ext := negotiateDeflate(ex.Head()); ext != "" {
-			w.deflate = true
-			w.rd.AllowDeflate()
-			r.Header("Sec-WebSocket-Extensions", ext)
-		}
+	if w.deflate { // as NewWS settled it from the same head
+		r.Header("Sec-WebSocket-Extensions", negotiateDeflate(ex.Head()))
 	}
 	r.upgrade = w
 }
@@ -539,7 +544,7 @@ func (c *conn) upgraded(w *WS) bool {
 	// A WebSocket never carries HTTP SetDue deadlines or HTTP disconnect watches, so move it off
 	// the active shard list and release any persistent epoll watcher handle.
 	s.setParked(c, true)
-	c.closeWatch()
+	c.dropWatch()
 	w.mu.Lock()
 	w.muFlags |= wsFlagActive
 	if w.closeSent {
@@ -851,10 +856,11 @@ func (w *WS) deliver(op ws.Opcode, msg []byte) {
 		return
 	}
 	var we *WSError
+	logged := err == errHandlerPanic // with its stack, in callMessage
 	if errors.As(err, &we) && we.Checked && (!ws.ServerCloseCode(we.Code) || len(we.Reason) > 123 || !utf8.ValidString(we.Reason)) {
 		w.c.srv.o.Logger.Error("bites: a WebSocket handler returned a CloseError a server may not send; closing with 1011",
 			"status", we.Code, "reason_bytes", len(we.Reason), "remote", w.c.nc.RemoteAddr().String())
-		we = nil
+		we, logged = nil, true
 	}
 	if we != nil {
 		cause := WSCauseClientFault // the framework's own refusal: a message to a socket that takes none, a malformed one
@@ -864,15 +870,56 @@ func (w *WS) deliver(op ws.Opcode, msg []byte) {
 		w.beginClose(we.Code, we.Reason, WSCloseInfo{Status: we.Code, Cause: cause, Reason: we.Reason, Err: err}, false, false)
 		return
 	}
-	w.beginClose(ws.CloseInternal, "internal error", WSCloseInfo{Status: ws.CloseInternal, Cause: WSCauseHandlerError, Reason: "internal error", Err: err}, false, false)
+	if !logged && errors.Is(err, context.Canceled) && w.ctx.Cause() == reqctx.ErrClientGone {
+		// The handler stopped because the client had gone: no failure of its own, and nobody to
+		// send a Close to.
+		w.lost(fmt.Errorf("%w; the handler returned: %w", reqctx.ErrClientGone, err))
+		return
+	}
+	if w.beginClose(ws.CloseInternal, "internal error", WSCloseInfo{Status: ws.CloseInternal, Cause: WSCauseHandlerError, Reason: "internal error", Err: err}, false, false) && !logged {
+		args := []any{"err", err}
+		if h, ok := w.h.(interface{ Route() string }); ok {
+			args = append(args, "route", h.Route())
+		}
+		w.c.srv.o.Logger.Error("bites: a WebSocket handler returned an error; the socket is closed with 1011", args...)
+	}
+}
+
+// lost ends a socket whose connection is gone, as a write that failed does: no Close frame is sent.
+func (w *WS) lost(err error) {
+	w.mu.Lock()
+	if w.closeSent || w.done {
+		w.mu.Unlock()
+		return
+	}
+	w.lostLocked(err)
+}
+
+// lostLocked is lost for a caller that holds mu and has found the socket open; it lets go of mu.
+func (w *WS) lostLocked(err error) {
+	if w.muFlags&wsFlagInfoSet == 0 {
+		w.info = WSCloseInfo{Status: ws.CloseAbnormal, Cause: WSCauseLost, Err: err}
+		w.muFlags |= wsFlagInfoSet
+	}
+	w.closeSent = true
+	w.syncBudgetLocked()
+	w.mu.Unlock()
+	w.ctx.Cancel(ErrWSClosed)
+	w.c.closeFromOutside(w.c.raw())
 }
 
 var errHandlerPanic = errors.New("bites: a WebSocket handler panicked")
 
 func (w *WS) callMessage(op ws.Opcode, msg []byte, slab *wire.Slab) (err error) {
-	w.inHandler.Store(true)
+	w.inHandler.Store(1)
+	if w.ctx.waited() {
+		w.watchPeer()
+	}
 	defer func() {
-		w.inHandler.Store(false)
+		if pings := w.inHandler.Swap(0) - 1; pings > 0 {
+			w.rd.AllowPongs(int(pings))
+		}
+		w.c.disarm()
 		if v := recover(); v != nil {
 			w.c.srv.o.Logger.Error("panic in a WebSocket OnMessage", "panic", v, "stack", string(debug.Stack()), "remote", w.c.nc.RemoteAddr().String())
 			err = errHandlerPanic
@@ -938,8 +985,9 @@ func (w *WS) end() {
 // beginClose sends the Close frame, once: the first caller's status and info stand. drop
 // discards the queue first (a reader that never reads would otherwise keep the Close behind a
 // megabyte), after makes the flusher drop the connection once the frame is out (the client's own
-// Close is being answered). The connection is dropped after CloseTimeout whatever happens.
-func (w *WS) beginClose(code uint16, reason string, info WSCloseInfo, drop, after bool) {
+// Close is being answered). The connection is dropped after CloseTimeout whatever happens. It
+// reports whether this call began the close.
+func (w *WS) beginClose(code uint16, reason string, info WSCloseInfo, drop, after bool) bool {
 	if len(reason) > 123 || !utf8.ValidString(reason) {
 		reason = ""
 	}
@@ -951,7 +999,7 @@ func (w *WS) beginClose(code uint16, reason string, info WSCloseInfo, drop, afte
 	w.mu.Lock()
 	if w.closeSent || w.done {
 		w.mu.Unlock()
-		return
+		return false
 	}
 	w.closeSent = true
 	if after {
@@ -992,6 +1040,7 @@ func (w *WS) beginClose(code uint16, reason string, info WSCloseInfo, drop, afte
 	if start {
 		go w.flush()
 	}
+	return true
 }
 
 // closeCause is the cancel cause of a socket that started to close.
@@ -1043,11 +1092,13 @@ func (w *WS) tick() {
 		w.beginClose(ws.CloseGoingAway, "server is shutting down", WSCloseInfo{Status: ws.CloseGoingAway, Reason: "server is shutting down", Cause: WSCauseShutdown}, false, false)
 		return
 	}
-	if w.inHandler.Load() {
+	if n := w.inHandler.Load(); n != 0 && w.inHandler.CompareAndSwap(n, n+1) {
 		// OnMessage runs on the connection's read goroutine, so Pongs cannot be read while it
-		// blocks (inbound backpressure). Defer heartbeat counting and clear pingOut so the next
-		// tick sends a fresh ping once OnMessage returns instead of killing a healthy client.
+		// blocks (inbound backpressure). The ping still goes out, which keeps a proxy's idle timer
+		// from ending the connection, but it is not counted: pingOut is cleared so that the next
+		// tick after OnMessage returns starts a new count instead of killing a healthy client.
 		w.pingOut = false
+		w.control(emptyPingFrame)
 		w.mu.Lock()
 		if !w.done && w.muFlags&wsFlagLeaving == 0 {
 			if w.closeSent {
@@ -1072,6 +1123,9 @@ func (w *WS) tick() {
 	if int(w.missed) >= s.o.WS.MissedPongs {
 		w.beginClose(ws.ClosePolicy, "no answer to ping", WSCloseInfo{Status: ws.ClosePolicy, Cause: WSCausePongTimeout, Reason: "ping timeout"}, true, false)
 		return
+	}
+	if !w.pingOut {
+		w.pong.Store(false) // answers a ping from before OnMessage ran, not the one sent now
 	}
 	w.control(emptyPingFrame)
 	w.pingOut = true
@@ -1141,15 +1195,7 @@ func (w *WS) send(frame []byte, shared, retried bool) error {
 	if w.muFlags&wsFlagActive != 0 && !w.flushing && len(w.q) == 0 && w.canInline() {
 		n, err := w.in.write(frame)
 		if err != nil {
-			if w.muFlags&wsFlagInfoSet == 0 {
-				w.info = WSCloseInfo{Status: ws.CloseAbnormal, Cause: WSCauseLost, Err: err}
-				w.muFlags |= wsFlagInfoSet
-			}
-			w.closeSent = true
-			w.syncBudgetLocked()
-			w.mu.Unlock()
-			w.ctx.Cancel(ErrWSClosed)
-			w.c.closeFromOutside(w.c.raw())
+			w.lostLocked(err)
 			return ErrWSClosed
 		}
 		if n == len(frame) {
@@ -1574,16 +1620,14 @@ const broadcastInline = 64
 
 // Broadcast sends one framed message, of at most SendQueue bytes, to every socket in targets
 // (ADR 0038), never blocking: each takes it as Send does, so a slow one is queued or closed and
-// cannot hold the others.
+// cannot hold the others. cf is Deflated's result for the same targets and frame.
+//
 // Many sockets are walked by a few workers at once, each writing inline where it can, which is
-// what keeps 20,000 sockets from needing 20,000 goroutines (ADR 0037). The error is the first
-// that a socket other than a closed one returned.
-func Broadcast(targets []*WS, frame []byte) {
-	bc := deflateBroadcast(targets, frame) // set once, so the workers below capture it by value
+// what keeps 20,000 sockets from needing 20,000 goroutines (ADR 0037). It returns when every socket
+// has taken the message or been closed, and says nothing of which.
+func Broadcast(targets []*WS, frame, cf []byte) {
 	if len(targets) <= broadcastInline {
-		for _, t := range targets {
-			sendBroadcast(t, frame, bc)
-		}
+		sendAll(targets, frame, cf)
 		return
 	}
 	k := min(runtime.GOMAXPROCS(0), 4)
@@ -1594,43 +1638,33 @@ func Broadcast(targets []*WS, frame []byte) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for _, t := range part {
-				sendBroadcast(t, frame, bc)
-			}
+			sendAll(part, frame, cf)
 		}()
 	}
 	wg.Wait()
 }
 
-// broadcastFrame is one message for many sockets: the plain frame, and its compressed form made
-// once, by the first socket that negotiated permessage-deflate, for all of them (every socket's
-// messages are compressed alone, so one result serves each).
-type broadcastFrame struct {
-	plain []byte
-	once  sync.Once
-	cf    []byte
-	ok    bool
-}
-
-// sendBroadcast gives t the message: its compressed form when t negotiated permessage-deflate and
-// the message compresses, the plain frame otherwise. bc is nil when no target negotiated it.
-func sendBroadcast(t *WS, frame []byte, bc *broadcastFrame) {
-	if bc != nil && t.deflate {
-		bc.once.Do(func() { bc.cf, bc.ok = deflateFrame(bc.plain, t.c.srv.o.WS.Deflate.MinSize) })
-		if bc.ok {
-			t.send(bc.cf, true, false)
-			return
+// sendAll gives each target the message: its compressed form when there is one and the target
+// negotiated permessage-deflate, the plain frame otherwise.
+func sendAll(targets []*WS, frame, cf []byte) {
+	for _, t := range targets {
+		if cf != nil && t.deflate {
+			t.send(cf, true, false)
+		} else {
+			t.send(frame, true, false)
 		}
 	}
-	t.send(frame, true, false)
 }
 
-// deflateBroadcast is the shared compressed form of a message, made only when a target negotiated
-// permessage-deflate: a Publish to plain sockets allocates nothing for it. It is nil otherwise.
-func deflateBroadcast(targets []*WS, frame []byte) *broadcastFrame {
+// Deflated is the compressed form of a message for the targets that negotiated permessage-deflate,
+// made once for all of them (every socket's messages are compressed alone, so one result serves
+// each). It is nil, and costs nothing, when none did or the message does not compress. It is made
+// apart from Broadcast so that a caller holding a lock over the sends compresses before it.
+func Deflated(targets []*WS, frame []byte) []byte {
 	for _, t := range targets {
 		if t.deflate {
-			return &broadcastFrame{plain: frame}
+			cf, _ := deflateFrame(frame, t.c.srv.o.WS.Deflate.MinSize)
+			return cf
 		}
 	}
 	return nil

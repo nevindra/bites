@@ -239,7 +239,7 @@ func (s *Store) Migrations() migrate.Set {
 // app.Manage applies Migrations on that database. It needs the pool's Secondary() given to Manage.
 func (s *Store) MigrationTarget() bites.Migrator { return s.target }
 
-// Name is what the log and the errors of a failed start call the Store by:
+// ComponentName is what the log and the errors of a failed start call the Store by:
 // "sqlitesession/bites_sessions", in pg/session's form "<module>/<table>".
 func (s *Store) ComponentName() string { return "sqlitesession/" + table }
 

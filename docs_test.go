@@ -772,6 +772,122 @@ func TestTheDocCommentOfEveryAliasNamesEachMethodAndFieldOfItsType(t *testing.T)
 	}
 }
 
+// go doc shows a declaration with the comment attached to it. A declaration put between a comment and
+// the one it was written for takes the comment away, and the name is then documented by nothing.
+func TestEveryExportedDeclarationHasItsOwnDocCommentThatStartsWithItsName(t *testing.T) {
+	checked := 0
+	for _, dir := range surfacePackages(t) {
+		files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
+		for _, f := range files {
+			if strings.HasSuffix(f, "_test.go") {
+				continue
+			}
+			for _, bad := range undocumented(t, f, nil, &checked) {
+				t.Error(bad)
+			}
+		}
+	}
+	if checked < 1000 {
+		t.Errorf("checked %d declarations, which is not the exported surface", checked)
+	}
+}
+
+func TestADeclarationThatTookAnotherOnesCommentIsReported(t *testing.T) {
+	n := 0
+	got := undocumented(t, "x.go", "package x\n\n// Serve answers.\ntype hook interface{}\n\nfunc Serve() {}\n\n// Name is wrong.\nfunc Route() {}\n\n// A Store keeps.\ntype Store int\n", &n)
+	want := []string{
+		"x.go:4: the comment above hook is about Serve: a declaration was put between them, move it",
+		"x.go:6: Serve has no doc comment",
+		`x.go:9: the doc comment of Route starts with "Name": start it with Route`,
+	}
+	if n != 3 || !slices.Equal(got, want) {
+		t.Fatalf("checked %d:\n%s\nwant 3:\n%s", n, strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// undocumented lists the exported declarations of one file with no comment of their own or one that
+// starts with another word, and the unexported ones that hold the comment of an exported name. A
+// constant or variable of a group may have its comment on the group.
+func undocumented(t *testing.T, name string, src any, checked *int) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, name, src, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportedHere := map[string]bool{}
+	for _, d := range file.Decls {
+		if f, ok := d.(*ast.FuncDecl); ok && f.Recv == nil && f.Name.IsExported() {
+			exportedHere[f.Name.Name] = true
+		} else if g, ok := d.(*ast.GenDecl); ok {
+			for _, sp := range g.Specs {
+				if ts, ok := sp.(*ast.TypeSpec); ok && ts.Name.IsExported() {
+					exportedHere[ts.Name.Name] = true
+				}
+			}
+		}
+	}
+	var out []string
+	check := func(id *ast.Ident, doc string) {
+		at := fmt.Sprintf("%s:%d", name, fset.Position(id.Pos()).Line)
+		words := strings.Fields(doc)
+		if len(words) > 1 && words[0] != id.Name && slices.Contains([]string{"A", "An", "The"}, words[0]) {
+			words = words[1:]
+		}
+		first := ""
+		if len(words) > 0 {
+			first = strings.TrimRight(words[0], ",.:;'s")
+			if words[0] == id.Name || strings.TrimRight(words[0], ",.:;") == id.Name {
+				first = id.Name
+			}
+		}
+		if !id.IsExported() {
+			if exportedHere[first] && first != id.Name {
+				out = append(out, fmt.Sprintf("%s: the comment above %s is about %s: a declaration was put between them, move it", at, id.Name, first))
+			}
+			return
+		}
+		*checked++
+		switch {
+		case first == "" && slices.Contains([]string{"Error", "String", "Is", "Unwrap"}, id.Name):
+			// The method of a standard interface, which says what it does.
+		case first == "":
+			out = append(out, fmt.Sprintf("%s: %s has no doc comment", at, id.Name))
+		case first != id.Name:
+			out = append(out, fmt.Sprintf("%s: the doc comment of %s starts with %q: start it with %s", at, id.Name, words[0], id.Name))
+		}
+	}
+	for _, d := range file.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			if d.Recv != nil && !ast.IsExported(receiverName(d.Recv.List[0].Type)) {
+				continue
+			}
+			check(d.Name, d.Doc.Text())
+		case *ast.GenDecl:
+			for _, sp := range d.Specs {
+				switch sp := sp.(type) {
+				case *ast.TypeSpec:
+					doc := sp.Doc.Text()
+					if doc == "" {
+						doc = d.Doc.Text()
+					}
+					check(sp.Name, doc)
+				case *ast.ValueSpec:
+					if len(sp.Names) == 1 && sp.Doc != nil {
+						check(sp.Names[0], sp.Doc.Text())
+					} else if !d.Lparen.IsValid() && len(sp.Names) == 1 {
+						check(sp.Names[0], d.Doc.Text())
+					} else if d.Doc == nil && sp.Doc == nil && sp.Comment == nil && sp.Names[0].IsExported() {
+						out = append(out, fmt.Sprintf("%s:%d: %s has no doc comment, and neither has its group", name, fset.Position(sp.Pos()).Line, sp.Names[0].Name))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 // members is the exported methods of t and *t and the exported fields of a struct t.
 func members(t reflect.Type) []string {
 	var out []string

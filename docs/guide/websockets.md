@@ -57,7 +57,10 @@ func (c *Chat) Join(ctx context.Context, in JoinChat, s *bites.Socket[Line]) (bi
 	}
 	return bites.Inbox[Said]{
 		OnMessage: func(ctx context.Context, m Said) error {
-			return c.rooms.Publish("lobby", Line{From: in.User.Name, Text: m.Text})
+			if err := c.rooms.Publish("lobby", Line{From: in.User.Name, Text: m.Text}); err != nil {
+				bites.Logger(ctx).Warn("a line was not sent to the room", "err", err) // an error returned would close the speaker's socket
+			}
+			return nil
 		},
 		OnMalformed: func(ctx context.Context, raw []byte, err error) error {
 			return s.Send(Line{From: "server", Text: "that was not a message"})
@@ -118,12 +121,14 @@ server -> {"from":"ada","text":"hello"}
 
 ### `OnMessage`
 
-`OnMessage` runs one message at a time, in order, on the connection's own goroutine, and may block. A database call in it pauses reading from this socket alone, which is the inbound backpressure. While `OnMessage` blocks, Pong frames cannot be read, so Pong-timeout counting pauses until it returns.
+`OnMessage` runs one message at a time, in order, on the connection's own goroutine, and may block. A database call in it pauses reading from this socket alone, which is the inbound backpressure. The server goes on pinging meanwhile, and does not count the pongs it cannot read until `OnMessage` returns.
 
-- An error it returns closes the socket with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) (1011). So does a panic, which is recovered. The error text is not sent to the client.
-- To close with a status of your own, return a [`*bites.CloseError`](../reference/websocket.md#closeerror), wrapped or not: `&bites.CloseError{Status: 4001, Reason: "token expired"}` sends 4001 and that reason.
+- An error it returns closes the socket with [`CloseInternalError`](../reference/websocket.md#closeinternalerror) (1011). So does a panic, which is recovered. The error text is not sent to the client. It is logged at Error with the route.
+- To close with a status of your own, return a [`*bites.CloseError`](../reference/websocket.md#closeerror), wrapped or not: `&bites.CloseError{Status: 4001, Reason: "token expired"}` sends 4001 and that reason. It is not logged.
 - A status a server may not send closes with `CloseInternalError` and is logged.
-- The context is cancelled when the socket starts to close.
+- The context is cancelled when the socket starts to close. On Linux it is also cancelled when the client closes its connection while `OnMessage` runs, and `bites.Cause(ctx)` is then [`ErrClientGone`](../reference/errors.md#errclientgone).
+- Work that must finish after the client has left takes `context.WithoutCancel(ctx)`.
+- A Close frame is read only when `OnMessage` returns. A client that vanished without a word is noticed only when a ping cannot be delivered. Give slow work a timeout of its own.
 
 ### `OnMalformed`
 
@@ -141,6 +146,8 @@ server -> {"from":"ada","text":"hello"}
 - `Status` and `Reason`
 - `Remote`, true when the client started the close
 - `Err`, why a connection ended with no handshake (status 1006)
+
+Every context of the socket has ended when it runs, the handler's `ctx` and `s.Context()` both. A query given either fails with `context.Canceled`. See [Who is in a room](#who-is-in-a-room) for cleanup that works.
 
 A nil function in the `Inbox` is skipped, except `OnMessage` (see [A socket that only sends](#a-socket-that-only-sends)).
 
@@ -232,7 +239,7 @@ A [`Socket`](../reference/websocket.md#socket) is a handle that is safe to keep 
 
 - [`Send(v)`](../reference/websocket.md#socketsend) encodes `v` on the calling goroutine and queues the frame. It never blocks.
 - [`Close(status, reason)`](../reference/websocket.md#socketclose) starts the close handshake. The connection ends when the client answers or after **five seconds**.
-- [`Context()`](../reference/websocket.md#socketcontext) is cancelled when the socket starts to close. It carries the app's clock and logger (`bites.Now`, `bites.Logger`), and `bites.Cause(ctx)` returns the close cause.
+- [`Context()`](../reference/websocket.md#socketcontext) is cancelled when the socket starts to close, so it has ended in `OnClose`. It carries the app's clock and logger (`bites.Now`, `bites.Logger`), and `bites.Cause(ctx)` returns the close cause.
 
 The status of `Close` is one of the named ones ([`CloseNormal`](../reference/websocket.md#closenormal) and the others) or one of your own from 3000 to 4999. It must be one a server may send: 1000 to 1003, 1007 to 1014, 3000 to 4999. The reason is at most **123 bytes**.
 
@@ -274,7 +281,7 @@ func (r *Rooms) say(room, text string) error {
 |---|---|
 | [`Subscribe(key, s)`](../reference/realtime.md#realtimetopicssubscribe) | adds a socket |
 | [`Unsubscribe`](../reference/realtime.md#realtimetopicsunsubscribe) | removes it |
-| [`Len(key)`](../reference/realtime.md#realtimetopicslen) | counts the sockets of a key |
+| [`Len(key)`](../reference/realtime.md#realtimetopicslen) | counts the sockets of a key on this instance |
 | [`Keys()`](../reference/realtime.md#realtimetopicskeys) | counts the keys held |
 | [`Publish(key, v)`](../reference/realtime.md#realtimetopicspublish) | sends `v` to every socket of the key on every instance |
 
@@ -282,9 +289,9 @@ Each key is a topic made when its first socket subscribes and dropped when its l
 
 `Subscribe` returns an error for an empty key, and for one the broker does not carry, so return it from the handler. Take the key from what the handler knows (the User from a Provider, a room id it checked against the database), never straight from a client's message. The family holds a key for as long as a socket is in it.
 
-A family holds at most **1,000,000** keys (`TopicsOptions.MaxKeys`) and a socket is in at most **256** topics (`MaxKeysPerSocket`). A `Subscribe` past either returns an error wrapping `realtime.ErrTooManyKeys`; return it from the handler.
+A family holds at most **1,000,000** keys (`TopicsOptions.MaxKeys`) and a socket is in at most **256** topics (`MaxKeysPerSocket`). A `Subscribe` past either returns an error wrapping [`realtime.ErrTooManyKeys`](../reference/realtime.md#realtimeerrtoomanykeys); return it from the handler, and the client is answered 503.
 
-A publish encodes and frames the message once and queues the same frame on every subscriber. It never blocks: a subscriber whose queue is full is closed and does not hold the others. A socket leaves every topic when it closes, so your own registry never leaks a closed socket.
+A publish encodes and frames the message once and queues the same frame on every subscriber. Messages published at once reach every subscriber in one order. It never blocks: a subscriber whose queue is full is closed and does not hold the others. A socket leaves every topic when it closes, so your own registry never leaks a closed socket.
 
 A message for one user, or for the members of a private room only, goes on a key of their own. A publish is one frame for every subscriber, so it cannot carry something meant for one of them. Examples are the sender's own acknowledgement, or a private room's activity that another member of the Space must not see.
 
@@ -308,6 +315,49 @@ A message for one user, or for the members of a private room only, goes on a key
 | an idle socket, for comparison | **1695 B** |
 
 **Listening in the server's own code:** [`Listen`](../reference/realtime.md#realtimetopicslisten) hears one key of the family. `stop, err := rooms.Listen("7", func(f RoomFrame) { ... })` calls the function with every message of key `7`, after `Resolve`, with no Socket. Use it for a cache that drops an entry per key, and for a test of what the family delivers that needs no WebSocket route. The key is held while a function listens, as it is while a Socket is subscribed.
+
+### Who is in a room
+
+`Len` counts the sockets of this instance only. A member list is a table of your own, written when a socket joins and in its `OnClose`.
+
+<!-- compiles: decls -->
+```go
+// Members is your table of who is in which room: one row a socket, shared by every instance.
+type Members interface {
+	Enter(ctx context.Context, room, user string) (id int64, err error)
+	Leave(ctx context.Context, id int64) error
+}
+
+type Presence struct {
+	rooms   *realtime.Topics[RoomFrame]
+	members Members
+}
+
+func (p *Presence) Join(ctx context.Context, in struct {
+	Room string `path:"room"`
+	User User
+}, s *bites.Socket[RoomFrame]) (bites.SendOnly, error) {
+	if err := p.rooms.Subscribe(in.Room, s); err != nil {
+		return bites.SendOnly{}, err
+	}
+	id, err := p.members.Enter(ctx, in.Room, in.User.Name)
+	if err != nil {
+		return bites.SendOnly{}, err
+	}
+	return bites.SendOnly{OnClose: func(bites.CloseInfo) {
+		// ctx and s.Context() have ended: this one has not
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(s.Context()), 5*time.Second)
+		defer cancel()
+		if err := p.members.Leave(ctx, id); err != nil {
+			bites.Logger(ctx).Error("a member was not removed", "member", id, "err", err)
+		}
+	}}, nil
+}
+```
+
+- `context.WithoutCancel` keeps the app's clock and logger and drops the cancellation.
+- The timeout bounds the query, because `OnClose` holds the connection's goroutine until it returns.
+- An instance that dies runs no `OnClose`, and neither does a socket whose 101 could not be written. Give each row a time, refresh it while the socket is open, and ignore the old ones.
 
 ## Streaming a topic as Server-Sent Events
 
@@ -614,7 +664,7 @@ Everything a client sends and everything queued for it is bounded. A socket that
 - **One message larger than that bound is refused and closes nobody.** `Send` returns an error that names both sizes. `Publish` on a `LocalBroker` returns a [`*realtime.PayloadError`](../reference/realtime.md#realtimepayloaderror). Through another broker, each instance logs a Warn and sends it to no socket. Send less, publish a reference the client fetches, or raise `Options.Limits.SendQueue`.
 - The bytes queued on all sockets together are bounded too (**64 MiB**). A frame that would pass that closes the socket holding the largest queue with `CloseTryAgainLater`, and the frame is tried again once. A reader that falls behind loses its connection and does not grow the server's memory, and the sockets that keep up are not the ones closed.
 - **One client address may hold 64 open sockets** (`Limits.MaxSocketsPerAddr`). The upgrade past it is a 429 problem+json naming the limit. The address is [`Request.ClientAddr`](../reference/middleware.md#requestclientaddr), so set `Options.TrustedProxies` behind a proxy, or every client counts as the proxy. An IPv6 address counts as its /64. The count is of one instance. To raise it, set `Options.Limits.MaxSocketsPerAddr`.
-- **The server pings every socket every 30 seconds** and closes it at the second ping in a row that goes unanswered, with `ClosePolicyViolation`. Any pong, solicited or not, counts. All sockets share one timer wheel, so an idle socket holds no timer of its own.
+- **The server pings every socket every 30 seconds** and closes it at the second ping in a row that goes unanswered, with `ClosePolicyViolation`. Pings sent while `OnMessage` runs are not counted. Any pong, solicited or not, counts. All sockets share one timer wheel, so an idle socket holds no timer of its own.
 - A burst of more than 32 pings or pongs closes with `ClosePolicyViolation`.
 
 All of these are fields of [`Limits`](../reference/app.md#limits) given to [`Options.Limits`](../reference/app.md#options).

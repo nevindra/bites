@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1919,5 +1920,225 @@ func TestAOneFieldMessageAndInputReachTheSocketWithTheirValues(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("%q never arrived", want)
 		}
+	}
+}
+
+// joinOnTCP serves the route on a loopback listener and opens one socket.
+func joinOnTCP(t *testing.T, o bites.Options, h func(context.Context, wsIn, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error)) *wsc {
+	t.Helper()
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.DiscardHandler)
+	}
+	app := bites.New(o)
+	app.Public().WebSocket("/rooms/{id}", h)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- app.Serve(ctx, ln) }()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close(); cancel(); <-done })
+	w := handshake(t, c, "/rooms/1")
+	if w.status != 101 {
+		t.Fatalf("handshake answered %d %s", w.status, w.body)
+	}
+	return w
+}
+
+func TestAnErrorReturnedByOnMessageOrOnMalformedIsLoggedOnceAtErrorWithTheRouteAndTheSocketClosesWith1011(t *testing.T) {
+	const line = "bites: a WebSocket handler returned an error; the socket is closed with 1011"
+	fail := errors.New("the database is down")
+	for name, c := range map[string]struct {
+		send   string
+		err    error
+		status uint16
+		logged int
+	}{
+		"a plain error of OnMessage":      {`{"text":"x"}`, fail, 1011, 1},
+		"a plain error of OnMalformed":    {`not json`, fail, 1011, 1},
+		"a CloseError no server may send": {`{"text":"x"}`, fmt.Errorf("%w: %w", fail, &bites.CloseError{Status: 1005}), 1011, 0}, // logged on a line of its own
+		"a CloseError the handler chose":  {`{"text":"x"}`, fmt.Errorf("%w: %w", fail, &bites.CloseError{Status: 4001, Reason: "no"}), 4001, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, _, lb := startWS(t, func(app *bites.App) {
+				app.Public().WebSocket("/rooms/{id}", func(context.Context, wsIn, *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+					return bites.Inbox[wsMsg]{
+						OnMessage:   func(context.Context, wsMsg) error { return c.err },
+						OnMalformed: func(context.Context, []byte, error) error { return c.err },
+					}, nil
+				})
+			})
+			w := memWS(t, srv, "/rooms/1")
+			w.text(c.send)
+			if reason := w.expectClose(c.status); strings.Contains(reason, "database") {
+				t.Fatalf("the error's text was sent to the client: %q", reason)
+			}
+			w.closeWith(c.status, "")
+			w.expectEOF()
+			got := lb.String()
+			if n := strings.Count(got, line); n != c.logged {
+				t.Fatalf("logged %d times, want %d: %s", n, c.logged, got)
+			}
+			if c.logged > 0 && !(strings.Contains(got, "level=ERROR") && strings.Contains(got, "the database is down") && strings.Contains(got, "route=/rooms/{id}")) {
+				t.Fatalf("the line does not give the error and the route at Error: %s", got)
+			}
+		})
+	}
+}
+
+// An error returned once the socket is closing changed nothing, so nothing is logged for it.
+func TestAnErrorReturnedByOnMessageAfterTheSocketStartedToCloseIsNotLogged(t *testing.T) {
+	srv, _, lb := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{OnMessage: func(ctx context.Context, _ wsMsg) error {
+				s.Close(4002, "enough")
+				return s.Send(wsOut{Text: "late"})
+			}}, nil
+		})
+	})
+	w := memWS(t, srv, "/rooms/1")
+	w.text(`{"text":"x"}`)
+	w.expectClose(4002)
+	w.closeWith(4002, "")
+	w.expectEOF()
+	if strings.Contains(lb.String(), "returned an error") {
+		t.Fatalf("logged: %s", lb.String())
+	}
+}
+
+func TestOnMessagesContextIsCancelledWhenTheClientClosesItsConnectionWhileTheHandlerRuns(t *testing.T) {
+	// How the handler comes to wait on the context: asking the one it is given, or one derived from
+	// the Socket's before the message came.
+	for name, early := range map[string]bool{"the context it is given": false, "a context derived in the handshake's handler": true} {
+		for _, transport := range []string{"tcp", "memory"} {
+			t.Run(name+" over "+transport, func(t *testing.T) {
+				if transport == "tcp" && runtime.GOOS != "linux" {
+					t.Skip("a socket is watched while its handler runs with epoll, which is Linux's")
+				}
+				entered, cause, ended := make(chan struct{}, 1), make(chan error, 1), make(chan bites.CloseInfo, 1)
+				lb := &logBuf{}
+				join := func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+					var derived context.Context
+					if early {
+						var cancel context.CancelFunc
+						derived, cancel = context.WithCancel(s.Context())
+						context.AfterFunc(derived, cancel)
+					}
+					return bites.Inbox[wsMsg]{
+						OnMessage: func(ctx context.Context, m wsMsg) error {
+							if m.Text != "wait" {
+								return ctx.Err()
+							}
+							if early {
+								ctx = derived
+							}
+							entered <- struct{}{}
+							select {
+							case <-ctx.Done():
+								cause <- bites.Cause(ctx)
+								return fmt.Errorf("reading the answer: %w", ctx.Err())
+							case <-time.After(5 * time.Second):
+								cause <- errors.New("not cancelled in 5 s")
+								return nil
+							}
+						},
+						OnClose: func(info bites.CloseInfo) { ended <- info },
+					}, nil
+				}
+				log := slog.New(slog.NewTextHandler(lb, nil))
+				var w *wsc
+				if transport == "tcp" {
+					w = joinOnTCP(t, bites.Options{Logger: log}, join)
+				} else {
+					app := bites.New(bites.Options{Logger: log})
+					app.Public().WebSocket("/rooms/{id}", join)
+					w = memWS(t, bitetest.New(t, app), "/rooms/1")
+				}
+				w.text(`{"text":"before"}`) // a message handled before leaves nothing cancelled
+				if transport == "tcp" {
+					time.Sleep(300 * time.Millisecond) // the socket parks, and is watched again for the next message
+				}
+				w.text(`{"text":"wait"}`)
+				<-entered
+				w.c.Close()
+				if err := <-cause; !errors.Is(err, bites.ErrClientGone) {
+					t.Fatalf("the context's cause is %v, want ErrClientGone", err)
+				}
+				info := <-ended
+				if info.Cause != bites.CauseLost || info.Status != 1006 || !errors.Is(info.Err, bites.ErrClientGone) || !errors.Is(info.Err, context.Canceled) {
+					t.Fatalf("OnClose was told %+v, want a lost connection and both errors", info)
+				}
+				if strings.Contains(lb.String(), "returned an error") {
+					t.Fatalf("a client that left is no failure of the handler's: %s", lb.String())
+				}
+			})
+		}
+	}
+}
+
+// The heartbeat goes on while OnMessage blocks, so a proxy keeps the connection and a peer that is
+// gone without a word fails the write. The answers wait until the handler returns, however many they
+// are, and are not taken for a flood.
+func TestTheServerPingsAClientWhileOnMessageBlocksAndTheWaitingPongsDoNotCloseTheSocket(t *testing.T) {
+	const intervals = 80 // more than the 32 control frames a client may send at once
+	entered, release := make(chan struct{}), make(chan struct{})
+	e := newRoom()
+	srv, clk, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/rooms/{id}", func(ctx context.Context, in wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			inbox, err := e.join(ctx, in, s)
+			echo := inbox.OnMessage
+			inbox.OnMessage = func(ctx context.Context, m wsMsg) error {
+				if m.Text == "block" {
+					close(entered)
+					<-release
+				}
+				return echo(ctx, m)
+			}
+			return inbox, err
+		})
+	}, func(o *bites.Options) { o.Limits = bites.Limits{HeartbeatInterval: 2 * time.Second, MissedPongs: 1} })
+	w := memWS(t, srv, "/rooms/1")
+	w.text(`{"text":"block"}`)
+	<-entered
+	for i := range intervals {
+		clk.Advance(2 * time.Second)
+		if op, _ := w.next(); op != ws.OpPing {
+			t.Fatalf("interval %d: got opcode %d, want a ping", i, op)
+		}
+		w.write(true, ws.OpPong, nil)
+	}
+	close(release)
+	w.expectText(`{"text":"block"}`)
+	w.text(`{"text":"after"}`)
+	w.expectText(`{"text":"after"}`)
+	select {
+	case info := <-e.closed:
+		t.Fatalf("closed: %+v", info)
+	default:
+	}
+}
+
+// The guide's presence recipe: a socket that ends tells the room, though its context has ended.
+func TestTheCleanupOfOnCloseFinishesOnAContextMadeWithWithoutCancel(t *testing.T) {
+	type left struct{ socket, detached error }
+	got := make(chan left, 1)
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/rooms/{id}", func(_ context.Context, _ wsIn, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{OnClose: func(bites.CloseInfo) {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(s.Context()), 5*time.Second)
+				defer cancel()
+				got <- left{s.Context().Err(), ctx.Err()}
+			}}, nil
+		})
+	})
+	w := memWS(t, srv, "/rooms/1")
+	w.closeWith(1000, "")
+	if l := <-got; l.socket == nil || l.detached != nil {
+		t.Fatalf("in OnClose the socket's context says %v and the detached one %v, want an error and nil", l.socket, l.detached)
 	}
 }

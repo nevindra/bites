@@ -508,6 +508,7 @@ type budgetWSRig struct {
 	sock    *bites.Socket[budgetWSOut]
 	got     atomic.Int64
 	closeCh chan bites.CloseInfo
+	look    atomic.Pointer[func(context.Context)] // what OnMessage does with its context, when set
 }
 
 // budgetWS serves one WebSocket route on a connection of the kind rig makes and returns the
@@ -522,8 +523,14 @@ func budgetWS(t *testing.T, rig func(*testing.T, func(*bites.App)) net.Conn) *bu
 			r.sock = s
 			close(ready)
 			return bites.Inbox[budgetWSMsg]{
-				OnMessage: func(context.Context, budgetWSMsg) error { r.got.Add(1); return nil },
-				OnClose:   func(info bites.CloseInfo) { r.closeCh <- info },
+				OnMessage: func(ctx context.Context, _ budgetWSMsg) error {
+					if f := r.look.Load(); f != nil {
+						(*f)(ctx)
+					}
+					r.got.Add(1)
+					return nil
+				},
+				OnClose: func(info bites.CloseInfo) { r.closeCh <- info },
 			}, nil
 		})
 	})
@@ -560,20 +567,23 @@ func budgetWS(t *testing.T, rig func(*testing.T, func(*bites.App)) net.Conn) *bu
 	return r
 }
 
+var budgetWSFrame = ws.AppendClientFrame(nil, true, ws.OpText, []byte(`{"text":"hello"}`), [4]byte{1, 2, 3, 4})
+
+// perOne sends one message and returns once the handler has it.
+func (r *budgetWSRig) perOne() {
+	want := r.got.Load() + 1
+	r.c.Write(budgetWSFrame)
+	for r.got.Load() < want {
+		runtime.Gosched()
+	}
+}
+
 // perMessage returns the mallocs per message the client sends on r.
 func (r *budgetWSRig) perMessage() float64 {
-	frame := ws.AppendClientFrame(nil, true, ws.OpText, []byte(`{"text":"hello"}`), [4]byte{1, 2, 3, 4})
-	do := func() {
-		want := r.got.Load() + 1
-		r.c.Write(frame)
-		for r.got.Load() < want {
-			runtime.Gosched()
-		}
-	}
 	for range 30 {
-		do()
+		r.perOne()
 	}
-	return testing.AllocsPerRun(300, do)
+	return testing.AllocsPerRun(300, r.perOne)
 }
 
 // drain reads, without allocating, every byte the server writes to the client, so a Send never
@@ -602,6 +612,35 @@ func TestAMessageReadOnAWebSocketCostsOneAllocationOverTCPAndThroughMemory(t *te
 				t.Fatalf("allocs/message = %v, want exactly 1 (ADR 0003: the message's own buffer)", got)
 			}
 		})
+	}
+}
+
+func TestAnOnMessageThatWaitsOnItsContextCostsNoMoreThanOneThatDoesNotOnABusySocket(t *testing.T) {
+	if bites.RaceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("the watch for a client that left is epoll's, which is Linux's (internal/engine/wswatch.go)")
+	}
+	r := budgetWS(t, wsTCP)
+	look := func(ctx context.Context) {
+		if ctx.Done() == nil || ctx.Err() != nil {
+			t.Error("the context has ended, or has no Done channel")
+		}
+	}
+	afterParking := func() float64 {
+		return testing.AllocsPerRun(5, func() {
+			time.Sleep(300 * time.Millisecond) // the socket parks and gives the watch back
+			r.perOne()
+		})
+	}
+	plain := afterParking()
+	r.look.Store(&look)
+	busy := r.perMessage()
+	parked := afterParking()
+	t.Logf("allocations per message whose handler waits on its context: %v on a busy socket, %v on one that had parked (%v when the handler ignores its context)", busy, parked, plain)
+	if busy != 1 {
+		t.Fatalf("allocs/message = %v, want 1: the watch and the Done channel are made once (ADR 0003)", busy)
 	}
 }
 

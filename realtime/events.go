@@ -45,7 +45,9 @@ import (
 // the application cancels at sign-out and when the credential expires.
 //
 // It returns an error, and no stream, for an empty key, for one the broker does not carry, and on
-// a Topics NewTopics did not make: the handler returns it as its answer.
+// a Topics NewTopics did not make: the handler returns it as its answer. TopicsOptions.MaxKeys
+// bounds the keys readers hold too, and is checked when the stream starts and not here: a reader of
+// a key past it is answered 503, an error wrapping ErrTooManyKeys in the log.
 func (ts *Topics[Out]) Events(key string) (bites.Events[Out], error) {
 	if err := ts.check(key); err != nil {
 		return bites.Events[Out]{}, err

@@ -34,8 +34,12 @@ type topic[Out any] struct {
 	readers map[*engine.EventQueue]*realtimehook.Events
 	leaveFn func(*engine.WS)
 	snap    atomic.Pointer[topicSnap[Out]] // immutable copy-on-write snapshot for lock-free publishLocal
-	pool    sync.Pool                      // *skipBuf, scratch slice used only when SubscribeUnless filters targets
 	onEmpty func()                         // the family's: called when the last Socket, reader or function leaves
+
+	// order is held while one message is queued on every Socket and reader, and over nothing else,
+	// so two Publish calls at once reach all of them in one order (ADR 0047). It is taken with no
+	// other lock of the topic held, and nothing under it blocks or calls the application.
+	order sync.Mutex
 
 	lmu    sync.Mutex // guards stop and failed: the topic listens to the broker while it has a subscriber
 	stop   func()
@@ -255,7 +259,8 @@ func (t *topic[Out]) loadSnap() *topicSnap[Out] {
 
 // publishLocal sends v to the Sockets and the readers of this instance and never blocks: a Socket
 // or a reader whose queue is full is closed (ADR 0037) and does not hold the others. The functions
-// Listen added are called with v too, after the Sockets and readers have it queued. The error is
+// Listen added are called with v too, after the Sockets and readers have it queued. Calls at once
+// queue their messages in one order on every Socket and reader. The error is
 // the encoding's, or a *PayloadError when v is larger than one of them may ever have waiting: then
 // nobody was given it, the functions included.
 func (t *topic[Out]) publishLocal(v Out) error {
@@ -270,7 +275,7 @@ func (t *topic[Out]) publishLocal(v Out) error {
 	}
 	targets := snap.ws
 	if len(snap.skip) > 0 {
-		sb, _ := t.pool.Get().(*skipBuf)
+		sb, _ := t.ts.skipBufs.Get().(*skipBuf)
 		if sb == nil {
 			sb = &skipBuf{}
 		}
@@ -278,7 +283,7 @@ func (t *topic[Out]) publishLocal(v Out) error {
 		defer func() {
 			clear(targets)
 			sb.ws = targets[:0]
-			t.pool.Put(sb)
+			t.ts.skipBufs.Put(sb)
 		}()
 	}
 	// Both forms are built, and their sizes checked, before the first Socket is sent one.
@@ -298,16 +303,23 @@ func (t *topic[Out]) publishLocal(v Out) error {
 			return over
 		}
 	}
-	if err == nil && len(targets) > 0 {
-		engine.Broadcast(targets, frame)
+	if err != nil {
+		targets = nil
 	}
-	if rerr == nil {
-		for _, r := range snap.readers {
-			r.Push(event)
+	readers := snap.readers
+	if rerr != nil {
+		readers = nil
+		if err == nil {
+			err = rerr
 		}
-	} else if err == nil {
-		err = rerr
 	}
+	cf := engine.Deflated(targets, frame) // before the lock, which is held over the queueing alone
+	t.order.Lock()
+	engine.Broadcast(targets, frame, cf)
+	for _, r := range readers {
+		r.Push(event)
+	}
+	t.order.Unlock()
 	return err
 }
 

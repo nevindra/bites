@@ -677,3 +677,23 @@ func TestAControlFrameSplitAcrossReadsAllocatesOnlyTheFirstTime(t *testing.T) {
 		t.Errorf("%v allocations", a)
 	}
 }
+
+// The answers to pings sent while nothing read them arrive together, however late, and are allowed
+// on top of the burst: exactly as many as were given.
+func TestAllowPongsLetsThatManyMoreThroughAndNotOneMore(t *testing.T) {
+	const given = 50
+	lim := DefaultLimits()
+	var r Reader
+	r.Reset(&lim)
+	at := time.Unix(1000, 0)
+	r.pingAllowed(at)
+	r.AllowPongs(given)
+	at = at.Add(time.Hour) // time pays the debt and takes nothing of what was given
+	n := 0
+	for r.pingAllowed(at) {
+		n++
+	}
+	if want := lim.PingsPerSecond + given - 1; n != want { // the first ping, not paid back while the credit stands
+		t.Fatalf("%d control frames at one instant, want %d", n, want)
+	}
+}

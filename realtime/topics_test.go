@@ -753,3 +753,119 @@ func BenchmarkTopicsPublishParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestTwoSocketsAndAnEventReaderOfAKeySeeOneOrderUnderFourConcurrentPublishers(t *testing.T) {
+	const publishers, each = 4, 300
+	rooms := local[wsOut]()
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, rooms.Subscribe("1", s)
+		})
+		app.Public().Get("/events", func(context.Context, Empty) (bites.Events[wsOut], error) { return rooms.Events("1") })
+	})
+	socks := []*wsc{memWS(t, srv, "/feed"), memWS(t, srv, "/feed")}
+	events := srv.Events("/events")
+	waitFor(t, "both sockets", func() bool { return rooms.Len("1") == 2 })
+
+	var seen [3][]string
+	var readers sync.WaitGroup
+	for i, c := range socks {
+		readers.Go(func() {
+			for range publishers * each {
+				r := readFrame(c.br)
+				if r.err != nil {
+					return
+				}
+				seen[i] = append(seen[i], string(r.p))
+			}
+		})
+	}
+	readers.Go(func() {
+		for range publishers * each {
+			seen[2] = append(seen[2], events.Next().Data)
+		}
+	})
+	var pubs sync.WaitGroup
+	for p := range publishers {
+		pubs.Go(func() {
+			for i := range each {
+				if err := rooms.Publish("1", wsOut{Text: fmt.Sprintf("%d-%d", p, i)}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	pubs.Wait()
+	readers.Wait()
+	for i, what := range []string{"the first socket", "the second socket", "the event reader"} {
+		if len(seen[i]) != publishers*each {
+			t.Fatalf("%s got %d messages, want %d", what, len(seen[i]), publishers*each)
+		}
+	}
+	for i := range seen[0] {
+		if seen[1][i] != seen[0][i] || seen[2][i] != seen[0][i] {
+			t.Fatalf("message %d is %s on the first socket, %s on the second and %s on the event reader", i, seen[0][i], seen[1][i], seen[2][i])
+		}
+	}
+}
+
+// Run with -race: the handshake settles compression before the handler, so a socket another
+// goroutine can already send to is never written to again.
+func TestJoiningATopicWhileAnotherGoroutinePublishesIsRaceFreeWithCompressionOn(t *testing.T) {
+	rooms := local[wsOut]()
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			if err := rooms.Subscribe("1", s); err != nil {
+				return bites.Inbox[wsMsg]{}, err
+			}
+			time.Sleep(100 * time.Microsecond) // the rest of a join: what was published meanwhile is queued
+			return bites.Inbox[wsMsg]{}, nil
+		})
+	}, func(o *bites.Options) { o.WebSocketCompression = &bites.WebSocketCompression{} })
+	stop := make(chan struct{})
+	var pub sync.WaitGroup
+	pub.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				rooms.Publish("1", wsOut{Text: strings.Repeat("compress me ", 100)})
+				time.Sleep(20 * time.Microsecond)
+			}
+		}
+	})
+	for range 50 {
+		c := memWS(t, srv, "/feed", "Sec-WebSocket-Extensions: permessage-deflate")
+		if c.hdr["sec-websocket-extensions"] == "" {
+			t.Fatal("compression was not negotiated")
+		}
+		c.next()
+		c.c.Close()
+	}
+	close(stop)
+	pub.Wait()
+}
+
+func TestAKeyPastMaxKeysAnswersA503WhereTheErrorIsReturned(t *testing.T) {
+	rooms := realtime.NewTopics[wsOut]("t.", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{MaxKeys: 1})
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().WebSocket("/room/{id}", func(_ context.Context, in struct {
+			ID string `path:"id"`
+		}, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+			return bites.Inbox[wsMsg]{}, rooms.Subscribe(in.ID, s)
+		})
+		app.Public().Get("/events/{id}", func(_ context.Context, in struct {
+			ID string `path:"id"`
+		}) (bites.Events[wsOut], error) {
+			return rooms.Events(in.ID)
+		})
+	})
+	memWS(t, srv, "/room/1")
+	if w := handshake(t, srv.Conn("203.0.113.9:4000"), "/room/2"); w.status != 503 || w.hdr["content-type"] != "application/problem+json" {
+		t.Fatalf("a Subscribe past MaxKeys: %d %v %s, want a 503 problem", w.status, w.hdr, w.body)
+	}
+	if r := srv.Get("/events/2"); r.Status != 503 || r.Get("Content-Type") != "application/problem+json" {
+		t.Fatalf("an Events past MaxKeys: %d %v %s, want a 503 problem", r.Status, r.Header, r.Body)
+	}
+}

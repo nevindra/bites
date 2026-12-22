@@ -117,7 +117,7 @@ func nilPointer(v any) bool {
 	return r.Kind() == reflect.Pointer && r.IsNil()
 }
 
-// Name is what the log and the errors of a failed start call the Store by: "redisratelimit/<prefix>"
+// ComponentName is what the log and the errors of a failed start call the Store by: "redisratelimit/<prefix>"
 // ("redisratelimit/bites:ratelimit" by default).
 func (s *Store) ComponentName() string { return "redisratelimit/" + s.opt.Prefix }
 

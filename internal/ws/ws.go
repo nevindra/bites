@@ -111,7 +111,7 @@ func refuse(code uint16, l Limit, reason string) *Error {
 // The refusals. Shared, so a hostile client costs no allocation.
 var (
 	ErrUnmasked     = refuse(CloseProtocolError, LimitNone, "client frame is not masked")
-	ErrRSV          = refuse(CloseProtocolError, LimitNone, "RSV bit set with no extension negotiated")
+	ErrRSV          = refuse(CloseProtocolError, LimitNone, "RSV bit set that no negotiated extension uses")
 	ErrOpcode       = refuse(CloseProtocolError, LimitNone, "reserved opcode")
 	ErrControlFrag  = refuse(CloseProtocolError, LimitControl, "fragmented control frame")
 	ErrControlSize  = refuse(CloseProtocolError, LimitControl, "control frame payload too long")

@@ -1,14 +1,14 @@
 // Package ws is the WebSocket codec of ADR 0035 to ADR 0040 and ADR 0046: the frame reader and
 // writer, the handshake check and accept key, close codes, and UTF-8 checked across fragments.
-// It is engine-internal and is not called by the engine yet (milestone 2, step 2).
+// It is engine-internal: internal/engine/ws.go is its only caller outside the tests.
 //
 // # What it decides and what it leaves
 //
 // The codec enforces the protocol (RFC 6455) and the inbound limits of ADR 0046, row by row,
 // and when it refuses it names the close status ADR 0046 gives and the limit that was hit.
-// It reports opcodes and facts; it decides no policy. Binary frames, subprotocols, the Origin
-// comparison, a reassembly deadline, an app-wide reassembly budget and who writes to a socket
-// are open in docs/roadmap.md and belong to the engine step that settles them.
+// It reports opcodes and facts; it decides no policy. Binary frames, the reassembly deadline and
+// budget and who writes to a socket are the engine's; subprotocols and the Origin comparison are
+// the framework's (websocket.go in the root package).
 //
 // # Ownership (ADR 0008)
 //

@@ -1354,6 +1354,10 @@ func (c *conn) releaseBody(gone bool) {
 
 // onHangup runs on the watcher goroutine, under its lock: it must not take the state mutex.
 func (c *conn) onHangup() {
+	if w := c.ws.Load(); w != nil {
+		w.ctx.Cancel(reqctx.ErrClientGone) // while OnMessage runs (wswatch.go)
+		return
+	}
 	if x := c.cur.Load(); x != nil {
 		x.Cancel(reqctx.ErrClientGone)
 	}

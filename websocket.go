@@ -194,10 +194,19 @@ type Inbox[Msg any] struct {
 	// bytes of a text or binary frame, a Raw[T] keeps the exact bytes). It runs for one socket's
 	// messages one at a time and in order, on the connection's own goroutine, and may block: that
 	// pauses reading from this socket alone, which is the inbound backpressure. An error closes
-	// the socket with CloseInternalError (1011), or with the status of a CloseError it wraps; so
-	// does a panic, which is recovered (ADR 0028). The context is cancelled when the socket starts
-	// to close, and carries the app's clock and logger, so Now(ctx) and Logger(ctx) answer as in
-	// the handler. Nil means the socket only sends: a message from the client then closes it with
+	// the socket with CloseInternalError (1011) and is logged at Error with the route, its text
+	// never sent to the client; a CloseError it wraps closes with that status instead and is not
+	// logged. A panic closes with 1011 too, recovered and logged (ADR 0028).
+	//
+	// The context is cancelled when the socket starts to close, and while OnMessage runs also when
+	// the client closes its connection or the connection is reset, on Linux; Cause(ctx) is then
+	// ErrClientGone. Work that must finish all the same takes context.WithoutCancel(ctx). Nothing
+	// is read while OnMessage runs, so a Close frame of a client that keeps its connection open is
+	// seen when it returns, and a client that vanished without a word only when a ping cannot be
+	// delivered: give slow work a timeout of its own. The context carries the app's clock and
+	// logger, so Now(ctx) and Logger(ctx) answer as in the handler.
+	//
+	// Nil means the socket only sends: a message from the client then closes it with
 	// CloseUnsupportedData (1003).
 	OnMessage func(ctx context.Context, msg Msg) error
 	// OnMalformed receives a message that did not decode, or that broke a rule of Msg's validate or
@@ -207,7 +216,12 @@ type Inbox[Msg any] struct {
 	OnMalformed func(ctx context.Context, raw []byte, err error) error
 	// OnClose is called once, after the last OnMessage, when the connection has ended, with how it
 	// ended. The Socket the handler was given then only returns ErrSocketClosed, and is the same
-	// pointer, so a callback that closes over it finds it in the application's own sets.
+	// pointer, so a callback that closes over it finds it in the application's own sets. The
+	// handler's context and the Socket's Context have both ended by then, so a query given either
+	// fails with context.Canceled; cleanup runs on one that has not:
+	//
+	//	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.Context()), 5*time.Second)
+	//	defer cancel()
 	OnClose func(info CloseInfo)
 }
 
@@ -221,7 +235,7 @@ type Inbox[Msg any] struct {
 //
 //	OnMessage   func(ctx context.Context, msg struct{}) error  leave nil: a message then closes the socket with 1003
 //	OnMalformed func(ctx context.Context, raw []byte, err error) error  leave nil: a frame that is no message closes with 1003 as well
-//	OnClose     func(info CloseInfo)  called once when the connection has ended; set it when the socket's end matters
+//	OnClose     func(info CloseInfo)  called once when the connection has ended; set it when the socket's end matters, and give its cleanup context.WithoutCancel(s.Context()), since every context of the socket has ended
 type SendOnly = Inbox[struct{}]
 
 // Socket is the handle a WebSocket route's handler is given for sending to one client (ADR 0047).
@@ -313,8 +327,10 @@ func (s *Socket[Out]) CloseAt(t time.Time, status uint16, reason string) error {
 	return s.c.W.CloseAt(t, status, reason)
 }
 
-// Context is cancelled when the socket starts to close. It carries the app's clock and logger,
-// just like OnMessage's context, so Now(s.Context()) and Logger(s.Context()) answer with them.
+// Context is cancelled when the socket starts to close, so it has ended when OnClose runs: cleanup
+// there uses context.WithoutCancel(s.Context()), with a timeout. It is the context OnMessage is
+// given, which also ends when the client's connection closes while OnMessage runs, and it carries
+// the app's clock and logger, so Now(s.Context()) and Logger(s.Context()) answer with them.
 func (s *Socket[Out]) Context() context.Context {
 	if s == nil || s.c.W == nil {
 		return closedContext
@@ -423,8 +439,8 @@ type wsHandler[Out, Msg any] struct {
 // the app's clock and logger found as a Component's context carries them, so Now(ctx) and
 // Logger(ctx) answer in OnMessage and OnMalformed as they do in the handler.
 func (h *wsHandler[Out, Msg]) Deadline() (time.Time, bool) { return h.sock.c.W.Context().Deadline() }
-func (h *wsHandler[Out, Msg]) Done() <-chan struct{}       { return h.sock.c.W.Context().Done() }
-func (h *wsHandler[Out, Msg]) Err() error                  { return h.sock.c.W.Context().Err() }
+func (h *wsHandler[Out, Msg]) Done() <-chan struct{}       { return h.sock.c.W.Done() }
+func (h *wsHandler[Out, Msg]) Err() error                  { return h.sock.c.W.Err() }
 func (h *wsHandler[Out, Msg]) Cause() error                { return h.sock.c.W.Cause() }
 func (h *wsHandler[Out, Msg]) Value(key any) any {
 	if _, ok := key.(serviceAppKey); ok {
@@ -432,6 +448,9 @@ func (h *wsHandler[Out, Msg]) Value(key any) any {
 	}
 	return h.sock.c.W.Context().Value(key)
 }
+
+// Route is the route's pattern, for the line the engine logs when a callback returns an error.
+func (h *wsHandler[Out, Msg]) Route() string { return h.plan.pattern }
 
 // noMessages is the close reason of a socket with no OnMessage that was sent a message.
 const noMessages = "this socket takes no messages"
