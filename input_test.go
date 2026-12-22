@@ -1551,8 +1551,8 @@ func TestAHostileKeyIsEchoedCutTo64BytesOnAValidRuneBoundary(t *testing.T) {
 		t.Fatalf("a key that is not UTF-8 is still answered as JSON: %d %q %v", r.Status, r.Text(), err)
 	}
 	r = getMap(srv, "/o?filter[%ff%fe]=1&filter[%ff]=2")
-	if r.Status != 200 || r.Text() != `{"n":2,"set":true,"sum":3}` {
-		t.Fatalf("a key that is not UTF-8 is a key like another: %d %s", r.Status, r.Text())
+	if r.Status != 400 || !strings.Contains(r.Text(), `{"location":"query.filter","message":"expected valid UTF-8 text","rule":"type"}`) {
+		t.Fatalf("a key that is not UTF-8 is named by its map: %d %s", r.Status, r.Text())
 	}
 }
 
@@ -1756,5 +1756,124 @@ func TestAGzipBodyThatFailsAllocatesNoMoreForTheLengthOfItsList(t *testing.T) {
 	// The decoded body itself, once or twice over, and no list of 64-byte items beside it.
 	if got := after.TotalAlloc - before.TotalAlloc; got > 8*limit {
 		t.Errorf("%d bytes on the wire allocate %d", len(small), got)
+	}
+}
+
+// A text value of a path, a query or a form is UTF-8, as the text of a JSON body is; a header
+// value keeps the bytes it was sent with, since Latin-1 is legal there.
+
+type utf8Query struct {
+	S    string                       `query:"s"`
+	Tags bites.Opt[[]string]          `query:"tags"`
+	CSV  bites.Opt[[]string]          `query:"csv,comma"`
+	M    bites.Opt[map[string]string] `query:"m"`
+	N    bites.Opt[map[string]int]    `query:"n"`
+}
+
+type utf8Path struct {
+	ID string `path:"id"`
+}
+
+type utf8Form struct {
+	Form struct {
+		Name string              `form:"name"`
+		Tags bites.Opt[[]string] `form:"tags"`
+	}
+}
+
+func multipartText(name, value string) bitetest.Request {
+	body := "--b\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n--b--\r\n"
+	return bitetest.Request{Method: "POST", Target: "/mp", Body: []byte(body), Header: map[string][]string{"Content-Type": {"multipart/form-data; boundary=b"}}}
+}
+
+type utf8Multipart struct {
+	Form struct {
+		Name  bites.Opt[string]         `form:"name"`
+		Tags  bites.Opt[[]string]       `form:"tags"`
+		Photo bites.Opt[bites.FormFile] `form:"photo" validate:"maxsize=1KiB"`
+	}
+}
+
+func utf8App(app *bites.App) {
+	app.Public().Get("/q", echo[utf8Query])
+	app.Public().Get("/p/{id}", echo[utf8Path])
+	app.Public().Post("/f", func(_ context.Context, in utf8Form) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	app.Public().Post("/mp", func(_ context.Context, in utf8Multipart) (bites.NoContent, error) { return bites.NoContent{}, nil })
+}
+
+func wantUTF8Problem(t *testing.T, r *bitetest.Response, loc string) {
+	t.Helper()
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"`+loc+`","message":"expected valid UTF-8 text","rule":"type"}]}`)
+}
+
+func TestAQueryValueThatIsNotValidUTF8IsA400NamingIt(t *testing.T) {
+	c := start(t, utf8App)
+	for target, loc := range map[string]string{
+		"/q?s=%FF%FEabc":         "query.s",
+		"/q?s=\xff":              "query.s",
+		"/q?s=a&tags=a&tags=%FF": "query.tags",
+		"/q?s=a&csv=a,%FF":       "query.csv",
+	} {
+		wantUTF8Problem(t, c.Do(req("GET", target)), loc)
+	}
+}
+
+func TestAMapKeyOrValueThatIsNotValidUTF8IsA400NamingIt(t *testing.T) {
+	c := start(t, utf8App)
+	for target, loc := range map[string]string{
+		"/q?s=a&m[%FF]=1":  "query.m",
+		"/q?s=a&m[k]=%FF":  "query.m[k]",
+		"/q?s=a&n[%FF]=1":  "query.n",
+		"/q?s=a&n[k]=%FF1": "query.n[k]",
+	} {
+		wantUTF8Problem(t, c.Do(req("GET", target)), loc)
+	}
+}
+
+func TestAPathValueThatIsNotValidUTF8IsA400NamingIt(t *testing.T) {
+	wantUTF8Problem(t, start(t, utf8App).Do(req("GET", "/p/%FF")), "path.id")
+}
+
+func TestAUrlencodedFormValueThatIsNotValidUTF8IsA400NamingIt(t *testing.T) {
+	c := start(t, utf8App)
+	for body, loc := range map[string]string{"name=%ff": "form.name", "name=\xff": "form.name", "name=a&tags=%ff": "form.tags"} {
+		r := c.Do(bitetest.Request{Method: "POST", Target: "/f", Body: []byte(body), Header: map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}})
+		wantUTF8Problem(t, r, loc)
+	}
+}
+
+func TestAMultipartTextPartThatIsNotValidUTF8IsA400NamingIt(t *testing.T) {
+	c := start(t, utf8App)
+	wantUTF8Problem(t, c.Do(multipartText("name", "\xff")), "form.name")
+	wantUTF8Problem(t, c.Do(multipartText("tags", "\xff")), "form.tags")
+}
+
+func TestAHeaderValueWithALatin1ByteStillReachesTheHandler(t *testing.T) {
+	var got string
+	c := start(t, func(app *bites.App) {
+		app.Public().Get("/h", func(_ context.Context, in struct {
+			Name string `header:"X-Name"`
+		}) (bites.NoContent, error) {
+			got = in.Name
+			return bites.NoContent{}, nil
+		})
+	})
+	c.Do(bitetest.Request{Method: "GET", Target: "/h", Header: map[string][]string{"X-Name": {"Jos\xe9"}}}).Expect(204)
+	if got != "Jos\xe9" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestABadEscapeReportsOneErrorForTheField(t *testing.T) {
+	c := start(t, utf8App)
+	wantProblem(t, c.Do(req("GET", "/q?s=%zz")), 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query.s","message":"expected a valid percent-encoded value"}]}`)
+	r := c.Do(bitetest.Request{Method: "POST", Target: "/f", Body: []byte("name=%zz"), Header: map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}})
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form.name","message":"expected a valid percent-encoded value"}]}`)
+}
+
+func TestAnEmptyQueryKeyIsA400(t *testing.T) {
+	c := start(t, utf8App)
+	for _, target := range []string{"/q?=x&s=a", "/q?s=a&="} {
+		wantProblem(t, c.Do(req("GET", target)), 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query","message":"a query parameter with no name is not accepted"}]}`)
 	}
 }

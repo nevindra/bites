@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/engine"
@@ -73,6 +74,8 @@ const (
 	msgRequired  = "required"
 	msgRepeated  = "sent more than once"
 	msgEscape    = "expected a valid percent-encoded value"
+	msgUTF8      = "expected valid UTF-8 text"
+	msgEmptyKey  = "a query parameter with no name is not accepted"
 	msgNested    = "nested too deeply"
 	msgUnsupport = "expected a JSON content type"
 )
@@ -227,6 +230,19 @@ func (r *textRun) errList() *jsoncodec.Errors {
 	return &r.st.errs
 }
 
+// refuseText is the 400 for the value of a path, query or form field that has a bad escape, or
+// that decodes to bytes that are not UTF-8, as a JSON body's text must not be (ADR 0042). The
+// field counts as sent, so it is not also reported missing. A header and a cookie are not
+// checked, since Latin-1 bytes from real clients are legal there.
+func (r *textRun) refuseText(f *textField, idx int, err error) {
+	msg, rule := msgEscape, ""
+	if err == nil {
+		msg, rule = msgUTF8, wire.RuleType
+	}
+	r.seen |= uint64(1) << idx
+	addRule(r.errList(), f.loc, msg, rule, 0, 0)
+}
+
 // offer hands the value raw to field idx. Percent-decoding goes into the slab, once.
 func (r *textRun) offer(idx int, raw []byte) {
 	f := &r.sec.fields[idx]
@@ -253,8 +269,8 @@ func (r *textRun) offer(idx int, raw []byte) {
 			break
 		}
 		v, err := r.slab.Unescape(raw, false)
-		if err != nil {
-			addError(r.errList(), f.loc, msgEscape)
+		if err != nil || !utf8.ValidString(v) {
+			r.refuseText(f, idx, err)
 			return
 		}
 		s = v
@@ -264,16 +280,16 @@ func (r *textRun) offer(idx int, raw []byte) {
 			break
 		}
 		v, err := r.slab.Unescape(raw, true)
-		if err != nil {
-			addError(r.errList(), f.loc, msgEscape)
+		if err != nil || !utf8.ValidString(v) {
+			r.refuseText(f, idx, err)
 			return
 		}
 		s = v
 	case secForm:
 		// The body is this request's own and nothing reads it again: decode where it lies.
 		v, err := wire.UnescapeInPlace(raw, true)
-		if err != nil {
-			addError(r.errList(), f.loc, msgEscape)
+		if err != nil || !utf8.ValidString(v) {
+			r.refuseText(f, idx, err)
 			return
 		}
 		s = v
@@ -488,7 +504,9 @@ func (r *textRun) queryPair(key, value []byte) bool {
 		r.offer(idx, value)
 	case r.sec.maps != 0 && r.mapPair(kb, inSlab, value):
 		// A member of a map, or a key meant for one and written wrongly (ADR 0042).
-	case r.sec.strict && r.phase == 1 && name != "" && !slices.Contains(r.sec.elsewhere, name):
+	case r.sec.strict && r.phase == 1 && len(kb) == 0:
+		addError(r.errList(), "query", msgEmptyKey)
+	case r.sec.strict && r.phase == 1 && !slices.Contains(r.sec.elsewhere, name):
 		// Reported in the second pass only, so a list's count pass does not report it twice.
 		// The key's name is the one thing echoed, cut to 64 bytes as a form's is (ADR 0012).
 		key := clipKey(name)
@@ -968,7 +986,7 @@ func (a *App) internalError(ex *engine.Exchange, err error) {
 func holdsLostInvalid(err error) bool {
 	switch e := err.(type) {
 	case *FieldError:
-		return e.made && e.Location == ""
+		return e != nil && e.made && e.Location == ""
 	case interface{ Unwrap() []error }:
 		for _, c := range e.Unwrap() {
 			if holdsLostInvalid(c) {
@@ -1108,6 +1126,11 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 	if mr.bad&bit != 0 {
 		return
 	}
+	if !utf8.ValidString(ks) {
+		// Named by the map, never by the key: the key is the value the client sent.
+		addRule(r.errList(), f.loc, msgUTF8, wire.RuleType, 0, 0)
+		return
+	}
 	switch f.mapKind {
 	case mapKindStringString:
 		r.mapMemberStringString(f, bit, ks, value)
@@ -1147,9 +1170,8 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 		addText(r.errList(), f.mapLoc(ks), err)
 		return
 	}
-	v, err := r.slab.Unescape(value, true)
-	if err != nil {
-		addError(r.errList(), f.mapLoc(ks), msgEscape)
+	v, ok := r.mapValue(f, ks, value)
+	if !ok {
 		return
 	}
 	if err := f.dec(vp, v); err != nil {
@@ -1161,6 +1183,20 @@ func (r *textRun) mapMember(f *textField, ks string, value []byte) {
 	if m.Len() == n {
 		r.mapDuplicate(f, ks)
 	}
+}
+
+// mapValue percent-decodes the value of the member ks, as text checks a field's.
+func (r *textRun) mapValue(f *textField, ks string, value []byte) (string, bool) {
+	v, err := r.slab.Unescape(value, true)
+	switch {
+	case err != nil:
+		addError(r.errList(), f.mapLoc(ks), msgEscape)
+	case !utf8.ValidString(v):
+		addRule(r.errList(), f.mapLoc(ks), msgUTF8, wire.RuleType, 0, 0)
+	default:
+		return v, true
+	}
+	return "", false
 }
 
 func (r *textRun) mapDuplicate(f *textField, ks string) {
@@ -1193,9 +1229,8 @@ func (r *textRun) mapMemberStringString(f *textField, bit uint8, ks string, valu
 		r.st.errs.Truncated = true
 		return
 	}
-	v, err := r.slab.Unescape(value, true)
-	if err != nil {
-		addError(r.errList(), f.mapLoc(ks), msgEscape)
+	v, ok := r.mapValue(f, ks, value)
+	if !ok {
 		return
 	}
 	var val string
@@ -1230,9 +1265,8 @@ func (r *textRun) mapMemberStringInt(f *textField, bit uint8, ks string, value [
 		r.st.errs.Truncated = true
 		return
 	}
-	v, err := r.slab.Unescape(value, true)
-	if err != nil {
-		addError(r.errList(), f.mapLoc(ks), msgEscape)
+	v, ok := r.mapValue(f, ks, value)
+	if !ok {
 		return
 	}
 	var val int
@@ -1267,9 +1301,8 @@ func (r *textRun) mapMemberStringInt64(f *textField, bit uint8, ks string, value
 		r.st.errs.Truncated = true
 		return
 	}
-	v, err := r.slab.Unescape(value, true)
-	if err != nil {
-		addError(r.errList(), f.mapLoc(ks), msgEscape)
+	v, ok := r.mapValue(f, ks, value)
+	if !ok {
 		return
 	}
 	var val int64

@@ -1397,8 +1397,7 @@ func TestAFormValueWithABadPercentEscapeIsA400NamingTheField(t *testing.T) {
 	r := srv.Do(formReq("name=%zz&age=1&tags=%4"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
 		`{"location":"form.name","message":"expected a valid percent-encoded value"},`+
-		`{"location":"form.tags","message":"expected a valid percent-encoded value"},`+
-		`{"location":"form.name","message":"required","rule":"required"}]}`)
+		`{"location":"form.tags","message":"expected a valid percent-encoded value"}]}`)
 	r = srv.Do(formReq("name=a&age=1&%zz=1"))
 	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"form","message":"expected a valid percent-encoded value"}]}`)
 }

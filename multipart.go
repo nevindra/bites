@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/engine"
@@ -752,6 +753,8 @@ func (r *mpRun) parts() bool {
 func (r *mpRun) storeText(idx int, s string) {
 	f := &r.sec.fields[idx]
 	bit := uint64(1) << idx
+	// A part's text is UTF-8, as any form value is; a refused element still counts to its list.
+	valid := utf8.ValidString(s)
 	if f.list < 0 {
 		if r.seen&bit != 0 {
 			if r.dup&bit == 0 {
@@ -761,7 +764,9 @@ func (r *mpRun) storeText(idx int, s string) {
 			return
 		}
 		r.seen |= bit
-		if err := f.dec(unsafe.Add(r.base, f.off), s); err != nil {
+		if !valid {
+			addRule(r.errList(), f.loc, msgUTF8, wire.RuleType, 0, 0)
+		} else if err := f.dec(unsafe.Add(r.base, f.off), s); err != nil {
 			addText(r.errList(), f.loc, err)
 		}
 		return
@@ -778,7 +783,10 @@ func (r *mpRun) storeText(idx int, s string) {
 	if n == 0 && f.hasFlag {
 		*(*bool)(unsafe.Add(r.base, f.flagOff)) = true
 	}
-	if err := f.dec(unsafe.Add(v.UnsafePointer(), uintptr(n)*f.elemSize), s); err != nil {
+	if !valid {
+		r.badList |= bit
+		addRule(r.errList(), f.loc, msgUTF8, wire.RuleType, 0, 0)
+	} else if err := f.dec(unsafe.Add(v.UnsafePointer(), uintptr(n)*f.elemSize), s); err != nil {
 		r.badList |= bit
 		addText(r.errList(), f.loc+"["+strconv.Itoa(n)+"]", err)
 	}

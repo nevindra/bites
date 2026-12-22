@@ -1347,3 +1347,94 @@ func BenchmarkCheckRecursiveValidatedInput(b *testing.B) {
 		}
 	}
 }
+
+// Invalid locates a field through any address inside the Input, not only the scalar ones.
+
+type spotPaging struct {
+	Limit int `query:"limit" default:"10"`
+	Page  int `query:"page" default:"1"`
+}
+
+type SpotPick struct {
+	spotWhich
+	spotPaging
+	Tags []string            `query:"tags,comma"`
+	More bites.Opt[[]string] `query:"more,comma"`
+	Form struct{ Name string }
+}
+
+type spotWhich struct {
+	Which string `query:"which"`
+}
+
+func (in *SpotPick) Validate() error {
+	switch in.Which {
+	case "tags":
+		return bites.Invalid(&in.Tags[1], "bad")
+	case "more":
+		v, _ := in.More.Get()
+		return bites.Invalid(&v[1], "bad")
+	case "paging":
+		return bites.Invalid(&in.spotPaging, "bad")
+	case "form":
+		return bites.Invalid(&in.Form, "bad")
+	}
+	return nil
+}
+
+type SpotBytes struct{ Body []byte }
+
+func (in *SpotBytes) Validate() error { return bites.Invalid(&in.Body, "bad") }
+
+type spotPayload struct{ Name string }
+
+type SpotRaw struct{ Body bites.Raw[spotPayload] }
+
+func (in *SpotRaw) Validate() error { return bites.Invalid(&in.Body, "bad") }
+
+func TestInvalidOnTheFormAByteBodyARawBodyAnElementOfACommaListAndAnEmbeddedSectionIsA400AtItsLocation(t *testing.T) {
+	c := start(t, func(app *bites.App) {
+		app.Public().Post("/pick", func(_ context.Context, _ SpotPick) (bites.NoContent, error) { return bites.NoContent{}, nil })
+		app.Public().Post("/bytes", func(_ context.Context, _ SpotBytes) (bites.NoContent, error) { return bites.NoContent{}, nil })
+		app.Public().Post("/raw", func(_ context.Context, _ SpotRaw) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	})
+	form := func(target string) bitetest.Request {
+		return bitetest.Request{Method: "POST", Target: target, Body: []byte("name=a"), Header: map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}}
+	}
+	for which, loc := range map[string]string{"tags": "query.tags[1]", "more": "query.more[1]", "paging": "query", "form": "form"} {
+		c.Do(form("/pick?which=" + which + "&tags=a,b&more=a,b")).Expect(400).ExpectInvalid(loc)
+	}
+	c.Do(bitetest.Request{Method: "POST", Target: "/bytes", Body: []byte("x")}).Expect(400).ExpectInvalid("body")
+	c.Do(jsonReq("POST", "/raw", `{"name":"a"}`)).Expect(400).ExpectInvalid("body")
+}
+
+type typedNil struct {
+	N int `query:"n"`
+}
+
+func (*typedNil) Validate() error {
+	var e *bites.FieldError
+	return e
+}
+
+type typedNilJoined struct {
+	N int `query:"n"`
+}
+
+func (in *typedNilJoined) Validate() error {
+	var e *bites.FieldError
+	if in.N == 1 {
+		return errors.Join(e, bites.Invalid(&in.N, "bad"))
+	}
+	return errors.Join(e, e)
+}
+
+func TestAValidateThatReturnsATypedNilFieldErrorIsNoError(t *testing.T) {
+	c := start(t, func(app *bites.App) {
+		app.Public().Get("/nil", func(_ context.Context, _ typedNil) (bites.NoContent, error) { return bites.NoContent{}, nil })
+		app.Public().Get("/joined", func(_ context.Context, _ typedNilJoined) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	})
+	c.Get("/nil?n=1").Expect(204)
+	c.Get("/joined?n=2").Expect(204)
+	c.Get("/joined?n=1").Expect(400).ExpectInvalid("query.n")
+}

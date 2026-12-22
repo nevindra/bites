@@ -149,6 +149,9 @@ func collectFieldErrors(errs *jsoncodec.Errors, err error) (n int, lost bool) {
 	case nil:
 		return 0, false
 	case *FieldError:
+		if e == nil {
+			return 0, false
+		}
 		if e.made && e.Location == "" {
 			return 0, true
 		}
@@ -222,6 +225,9 @@ func validatorOf[In any](p *inputPlan) func(*In) error {
 	return func(in *In) error {
 		before := uintptr(unsafe.Pointer(in))
 		err := fn(in)
+		if noError(err) {
+			return nil
+		}
 		if err != nil {
 			after := uintptr(unsafe.Pointer(in))
 			p.locate(err, before, after, unsafe.Pointer(in))
@@ -242,13 +248,28 @@ func validatorOf[In any](p *inputPlan) func(*In) error {
 	}
 }
 
+// noError reports whether err is a typed nil *FieldError, or an errors.Join of nothing else,
+// which a Validate returns by accident (var e *FieldError; return e): no error.
+func noError(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return true
+	case *FieldError:
+		return e == nil
+	case interface{ Unwrap() []error }:
+		cs := e.Unwrap()
+		return len(cs) > 0 && !slices.ContainsFunc(cs, func(c error) bool { return !noError(c) })
+	}
+	return false
+}
+
 // hasUnlocated reports whether err's tree still holds an Invalid whose Location was not found.
 func hasUnlocated(err error) bool {
 	switch e := err.(type) {
 	case nil:
 		return false
 	case *FieldError:
-		return e.made && e.Location == ""
+		return e != nil && e.made && e.Location == ""
 	case interface{ Unwrap() []error }:
 		for _, c := range e.Unwrap() {
 			if hasUnlocated(c) {
@@ -285,7 +306,7 @@ type spotGroup struct {
 func (p *inputPlan) locate(err error, before, after uintptr, in unsafe.Pointer) {
 	switch e := err.(type) {
 	case *FieldError:
-		if !e.made || e.Location != "" {
+		if e == nil || !e.made || e.Location != "" {
 			return
 		}
 		for _, base := range [2]uintptr{after, before} {
@@ -376,11 +397,12 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 	addTextSpots := func(s *textSection) {
 		for _, f := range s.fields {
 			sp := fieldSpot{off: s.off + f.off, typ: f.ft, loc: f.loc}
-			if f.list >= 0 && !f.hasFlag {
+			list := f.list >= 0 || f.csv
+			if list && !f.hasFlag {
 				sp.elemT = f.sliceT.Elem()
 			}
 			out = append(out, sp)
-			if f.list >= 0 && f.hasFlag {
+			if list && f.hasFlag {
 				out = append(out, fieldSpot{off: s.off + f.listOff, typ: f.sliceT, loc: f.loc, elemT: f.sliceT.Elem()})
 			}
 		}
@@ -391,13 +413,17 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 		}
 		addTextSpots(s)
 	}
+	out = sectionSpots(out, p.inT, 0)
 	b := p.body
 	if b == nil {
 		return out
 	}
 	switch b.kind {
 	case bodyForm, bodyMultipart:
+		out = append(out, fieldSpot{off: b.off, typ: fieldTypeAt(p.inT, b.off), loc: "form"})
 		addTextSpots(b.form)
+	case bodyBytes, bodyUpload, bodyReader:
+		out = append(out, fieldSpot{off: b.off, typ: fieldTypeAt(p.inT, b.off), loc: "body"})
 	case bodyXML:
 		bt := fieldTypeAt(p.inT, b.off)
 		if b.opt && bt != nil {
@@ -422,6 +448,7 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 		}
 	case bodyRaw:
 		bt := fieldTypeAt(p.inT, b.off)
+		out = append(out, fieldSpot{off: b.off, typ: bt, loc: "body"})
 		switch {
 		case bt == nil:
 		case b.xdec != nil:
@@ -431,6 +458,53 @@ func (c *compiler) spotsOf(p *inputPlan) []fieldSpot {
 			}
 		default:
 			out = c.jsonSpots(out, bt.Field(0).Type, b.off+b.valOff, "body", map[reflect.Type]*spotGroup{}, 0)
+		}
+	}
+	return out
+}
+
+// sectionSpots adds the embedded structs of the Input whose fields all come from one source, at
+// that source (query, header, body): Invalid(&in.Paging, ...) is located there. One that holds
+// fields of several sources has no one location, and an Invalid on it is not found.
+func sectionSpots(out []fieldSpot, t reflect.Type, base uintptr) []fieldSpot {
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.Anonymous || f.Type.Kind() != reflect.Struct || !holdsSources(f.Type) {
+			continue
+		}
+		if at := sourcesOf(f.Type); len(at) == 1 {
+			out = append(out, fieldSpot{off: base + f.Offset, typ: f.Type, loc: at[0]})
+		}
+		out = sectionSpots(out, f.Type, base+f.Offset)
+	}
+	return out
+}
+
+// sourcesOf names the sources the fields of an embedded struct read, each once.
+func sourcesOf(t reflect.Type) []string {
+	var out []string
+	add := func(s string) {
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		switch {
+		case f.Name == "Body":
+			add("body")
+		case f.Name == "Form":
+			add("form")
+		}
+		for _, k := range sourceKeys {
+			if _, ok := f.Tag.Lookup(k); ok {
+				add(k)
+			}
+		}
+		if f.Anonymous && f.Type.Kind() == reflect.Struct && holdsSources(f.Type) {
+			for _, s := range sourcesOf(f.Type) {
+				add(s)
+			}
 		}
 	}
 	return out
@@ -659,7 +733,7 @@ func (r *wireRoute) checkLocations(a *App, err error) {
 		switch e := err.(type) {
 		case nil:
 		case *FieldError:
-			if !e.made && r.lacks(a, e.Location) {
+			if e != nil && !e.made && r.lacks(a, e.Location) {
 				a.log.Error("bites: InvalidAt was given a location the route's Input does not have; the 400 lists it, but no client can find that field: use a location of the Input (body.sku, query.limit, path.id), as WriteWireTable prints them",
 					"location", e.Location, "route", r.method+" "+r.pattern, "mistake", true)
 			}

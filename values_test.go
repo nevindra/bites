@@ -851,3 +851,20 @@ func TestAnOptReadFromTheWrongJSONIsAnErrorAndKeepsWhatItHeld(t *testing.T) {
 		}
 	}
 }
+
+func TestASecretReadBackFromItsOwnTextIsRefused(t *testing.T) {
+	s := bites.NewSecret("hunter2")
+	text, err := s.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back bites.Secret
+	if err := back.UnmarshalText(text); err == nil || !strings.Contains(err.Error(), "never written") {
+		t.Fatalf("the mask was read as a value: %q, %v", back.Reveal(), err)
+	}
+	b, _ := json.Marshal(struct{ Token bites.Secret }{s})
+	var v struct{ Token bites.Secret }
+	if err := json.Unmarshal(b, &v); err == nil {
+		t.Fatalf("a Secret came back from its JSON as %q", v.Token.Reveal())
+	}
+}

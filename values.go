@@ -517,8 +517,13 @@ func (s Secret) MarshalText() ([]byte, error) { return []byte(secretMask), nil }
 
 // UnmarshalText sets the Secret to text, which is how modules/config fills a settings field from
 // the environment, and how a JSON or text decoder fills one from a value that is the secret
-// itself. It never fails.
+// itself. It refuses "[secret]", the text every Secret writes: a Secret is never written, so a
+// value read back from a cache, a job or a file holds no secret, and the read fails instead of
+// handing out the mask. A setting that is truly "[secret]" is refused too.
 func (s *Secret) UnmarshalText(text []byte) error {
+	if string(text) == secretMask {
+		return errors.New(`"` + secretMask + `" is what a Secret writes, not its value: a Secret is never written, so read it from the settings, or keep its text in a field of type string (Reveal) if it must be stored`)
+	}
 	s.s = string(text)
 	return nil
 }
