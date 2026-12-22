@@ -209,7 +209,9 @@ func (f *Feed[T]) statements() []stmt {
 // Fetch reads the page q asks for: the rows after q.After (absent: the first page), at most
 // q.Limit of them. The arguments fill the declaration's own $1, $2 ... as for Query.All. A cursor
 // that is not one this Feed gave is a 400; a Limit outside 1 to 100 is an error that says to give
-// the FeedQuery the request decoded.
+// the FeedQuery the request decoded. A time column of the order whose text in the last row of a
+// page is not in the stored form (2026-12-06T03:11:12.123Z) is an error naming it, since the next
+// page could not start after that row; a last page, which has no next, is answered.
 func (f *Feed[T]) Fetch(ctx context.Context, db DB, q FeedQuery, args ...any) (FeedPage[T], error) {
 	var out FeedPage[T]
 	if err := f.before(db, len(args)); err != nil {
@@ -230,11 +232,18 @@ func (f *Feed[T]) Fetch(ctx context.Context, db DB, q FeedQuery, args ...any) (F
 		sql = f.after
 	}
 	send = append(send[:len(send):len(send)], int64(limit)+1)
-	items, err := readAll[T](ctx, db, &f.decl, f.rt, &f.plans, sql, send, 0, nil)
+	watch := watchRow{row: limit - 1, fields: f.cols}
+	items, err := readAll[T](ctx, db, &f.decl, f.rt, &f.plans, sql, send, 0, nil, &watch)
 	if err != nil {
 		return out, err
 	}
 	if len(items) > limit {
+		// The next page starts after the last row's values as they are written here. A time the
+		// database holds in another form sorts elsewhere, so that page would repeat or skip rows.
+		if watch.text != "" {
+			column := f.rt.fields[watch.field].column
+			return out, fmt.Errorf("sqlite: %s: the order's column %q holds %q in the last row of the page, which is not the form a time is stored in (%s), so no cursor can start the next page after it: let the column's default, its triggers and its SQL write %s, and rewrite the rows there are with UPDATE ... SET %s = strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', %s)", f.named(), column, watch.text, timeLayout, nowSQL, column, column)
+		}
 		items = items[:limit]
 		c, err := f.encode(items[len(items)-1])
 		if err != nil {
@@ -373,13 +382,13 @@ func (p *Page[T]) Fetch(ctx context.Context, db DB, q PageQuery, args ...any) (O
 		return out, fmt.Errorf("sqlite: %s: the limit %d or the offset %d is outside its range (1 to %d, 0 to %d): pass the sqlite.PageQuery the request decoded, whose default is limit 50 and offset 0, not a PageQuery{} built by hand", p.named(), limit, offset, maxLimit, maxOffset)
 	}
 	send := append(args[:len(args):len(args)], int64(limit), int64(offset))
-	items, err := readAll[T](ctx, db, &p.decl, p.rt, &p.plans, p.paged, send, 1, &out.Total)
+	items, err := readAll[T](ctx, db, &p.decl, p.rt, &p.plans, p.paged, send, 1, &out.Total, nil)
 	if err != nil {
 		return out, err
 	}
 	out.Items = items
 	if len(items) == 0 && offset > 0 {
-		totals, err := readAll[int64](ctx, db, &p.decl, p.countRT, &p.cplans, p.count, args, 0, nil)
+		totals, err := readAll[int64](ctx, db, &p.decl, p.countRT, &p.cplans, p.count, args, 0, nil, nil)
 		if err != nil {
 			return out, err
 		}

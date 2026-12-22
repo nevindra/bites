@@ -160,7 +160,7 @@ func (q *Query[T]) All(ctx context.Context, db DB, args ...any) ([]T, error) {
 	if err := q.before(db, len(args)); err != nil {
 		return nil, err
 	}
-	return readAll[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, args, 0, nil)
+	return readAll[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, args, 0, nil, nil)
 }
 
 // One runs the statement and returns its one row. No row is an error that errors.Is ErrNotFound
@@ -211,7 +211,7 @@ func (q *Query[T]) One(ctx context.Context, db DB, args ...any) (T, error) {
 
 // readAll runs sql, checked by the caller, and appends every row to a slice of T. extra is 1 for
 // a Page, whose last column is its total, read into *total.
-func readAll[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *planCache, sql string, sendArgs []any, extra int, total *int64) ([]T, error) {
+func readAll[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *planCache, sql string, sendArgs []any, extra int, total *int64, watch *watchRow) ([]T, error) {
 	rows, err := db.QueryContext(ctx, sql, sendArgs...)
 	if err != nil {
 		return nil, translate(err, d.named(), d.facts.verb)
@@ -239,8 +239,15 @@ func readAll[T any](ctx context.Context, db DB, d *decl, rt *rowType, plans *pla
 		if rt.scalar {
 			scalarDst = elem
 		}
+		watched := watch != nil && len(out)-1 == watch.row
+		if watched {
+			s.forget()
+		}
 		if err := s.scan(rows, unsafe.Pointer(elem), scalarDst); err != nil {
 			return nil, err
+		}
+		if watched {
+			s.note(watch)
 		}
 	}
 	if err := rows.Err(); err != nil {

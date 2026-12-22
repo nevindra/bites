@@ -151,7 +151,7 @@ func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (m
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: %s: the keys cannot be written as a JSON array: %w", q.named(), err)
 	}
-	rows, err := readAll[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, append([]any{string(array)}, args...), 0, nil)
+	rows, err := readAll[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, append([]any{string(array)}, args...), 0, nil, nil)
 	if err != nil {
 		return nil, err
 	}

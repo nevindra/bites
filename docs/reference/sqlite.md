@@ -57,7 +57,7 @@ CREATE TABLE users (
 
 | Field | Read from |
 |---|---|
-| `time.Time` | text in the stored form, any RFC 3339 time, SQLite's own `YYYY-MM-DD HH:MM:SS[.SSS]` and `YYYY-MM-DD` (what `datetime('now')` and `date('now')` give, read as UTC); always UTC |
+| `time.Time` | text in the stored form, any RFC 3339 time, SQLite's own `YYYY-MM-DD HH:MM:SS[.SSS]` and `YYYY-MM-DD` (what `datetime('now')` and `date('now')` give, read as UTC); always UTC. A column's default, and what orders a Feed, are held to the stored form (below) |
 | a type whose pointer is an `encoding.TextUnmarshaler` and not a `sql.Scanner` (`uuid.UUID`, `bites.Date`) | its text form |
 | `bites.Opt[E]` | NULL as absent, else as `E` is read |
 | `*E` (a single pointer, such as `*string`, `*int64`, `*time.Time`, `*uuid.UUID`, `*bites.Date`) | NULL as nil, else as `E` is read |
@@ -421,6 +421,8 @@ func (f *Feed[T]) Fetch(ctx context.Context, db DB, q FeedQuery, args ...any) (F
 
 Fetch reads the page `q` asks for: the rows after `q.After` (absent: the first page), at most `q.Limit` of them; `args` fill the declaration's own placeholders. It reads one row more than the limit to know whether a next page exists. A cursor that is not one this Feed gave is a 400 naming `query.after`. A `Limit` outside 1 to 100 is an error that says to give the [`FeedQuery`](#sqlitefeedquery) the request decoded.
 
+A time column of the order must hold the stored form, `2026-12-06T03:11:12.123Z`. The cursor writes the time that way, so a row stored as `2026-12-06 03:11:12` (by a trigger or by hand) cannot be started after. When such a row ends a page that has a next, Fetch returns an error naming the column and the text, where it would otherwise answer the same page again. A last page is answered.
+
 ### `sqlite.FeedPage`
 
 ```go
@@ -741,6 +743,7 @@ It prepares every declaration (query, statement, table, feed, page, keyed) linke
 - a column of a table whose declared type stores another class than its field reads: an `INTEGER` column into a `string`, a `TEXT` one into an `int`, a `time.Time` or a `uuid.UUID` from anything but `TEXT`. An expression's type is known only when a row is read;
 - a `NewStatement` that answers rows and a `NewQuery` that answers none;
 - a Feed's order column that its table allows to be NULL (a primary key column never is);
+- a column read into a `time.Time` whose default gives another form than `2026-12-06T03:11:12.123Z`: `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `datetime(...)`, `date(...)`, a `strftime` of another format or a literal. `Check` runs the default with a `SELECT` and reads what it gives. Such a time sorts elsewhere than its value, so a Feed repeats rows and `created_at >= $1` answers wrongly. The default to write is `DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`;
 - for a table, from `PRAGMA table_xinfo`: a `NOT NULL` column with no default that `T` has no field for, a `default` tag on a column with no default (an `INTEGER PRIMARY KEY` has one, the next rowid), and an `updated` tag on a column with no default or a table with no trigger that sets it (see [`NewTable`](#sqlitenewtable));
 - every ordinary table of the database that is not `STRICT`, SQLite's own, virtual and shadow tables left out. Without `STRICT`, SQLite stores the text `'abc'` in an `INTEGER` column (the probe), a value a field then reads wrong or fails on at run time.
 

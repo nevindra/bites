@@ -51,7 +51,7 @@ CREATE INDEX notes_created ON notes (created_at, id);
 ```
 
 - Every table is `STRICT`. `Check` refuses one that is not, since SQLite would store `'abc'` in an INTEGER column.
-- A time is `TEXT` in UTC to the millisecond: `2026-12-06T03:11:12.123Z`. Default it with the `strftime` above, so the database's times and the app's sort together.
+- A time is `TEXT` in UTC to the millisecond: `2026-12-06T03:11:12.123Z`. Default it with the `strftime` above, so the database's times and the app's sort together. `Check` refuses `CURRENT_TIMESTAMP` and any other default of another form, since it writes `2026-12-06 03:11:12`, which sorts before every `T` time of the day.
 - A `uuid.UUID` from `bites.NewID`, a `bites.Date` and any type with a text form are stored as text.
 
 ## Changing a table

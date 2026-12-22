@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/migrate"
 )
 
@@ -271,5 +272,81 @@ func TestSQLiteMigrateValidatesAllSetChecksumsBeforeApplyingSet1(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("s1 has %d applied versions; version 2 must not be applied when s2 checksum is invalid", n)
+	}
+}
+
+type stampedEvent struct {
+	ID        int64     `db:",default"`
+	CreatedAt time.Time `db:",default"`
+}
+
+type maybeStamped struct {
+	ID        int64 `db:",default"`
+	CreatedAt bites.Opt[time.Time]
+}
+
+// stampedDB is a database with one table, stamped, whose created_at has the default given.
+func stampedDB(t *testing.T, def string) *Pool {
+	t.Helper()
+	db := open(t)
+	if def != "" {
+		def = " DEFAULT " + def
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE stamped (id INTEGER PRIMARY KEY, created_at TEXT`+def+`) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// The refusal of a time column whose default is not in the stored form (the refusal table of ADR
+// 0007 for Pool.Check). Not parallel: it narrows the registry of declarations.
+func TestCheckRefusesATimeColumnDefaultedInAFormThatDoesNotSortAsTime(t *testing.T) {
+	for _, def := range []string{
+		"CURRENT_TIMESTAMP",
+		"CURRENT_DATE",
+		"CURRENT_TIME",
+		"(datetime('now'))",
+		"(date('now'))",
+		"(strftime('%Y-%m-%d %H:%M:%f', 'now'))",
+		"(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+		"(unixepoch())",
+		"'2026-01-01 00:00:00'",
+	} {
+		db := stampedDB(t, def)
+		var err error
+		withOnly(t, nil, func() {
+			NewTable[stampedEvent]("stamped")
+			err = checkDecls(ctx, db)
+		})
+		mustContain(t, err, "check_test.go:", `the column "created_at" of stamped`, "stampedEvent.CreatedAt (time.Time)", "DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
+		if err != nil && strings.Count(err.Error(), `the column "created_at" of stamped`) != 1 {
+			t.Errorf("%s: the table's statements report the default more than once: %v", def, err)
+		}
+		withOnly(t, nil, func() {
+			NewFeed[maybeStamped](`SELECT id, created_at FROM stamped`, Desc("id"))
+			err = checkDecls(ctx, db)
+		})
+		mustContain(t, err, `the column "created_at" of stamped`, "maybeStamped.CreatedAt (bites.Opt[time.Time])")
+	}
+}
+
+// Not parallel: it narrows the registry of declarations.
+func TestCheckAcceptsATimeColumnWhoseDefaultIsInTheStoredForm(t *testing.T) {
+	for _, def := range []string{
+		"",
+		"NULL",
+		"(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+		"(strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+30 days'))",
+		"'9999-12-31T23:59:59.999Z'",
+	} {
+		db := stampedDB(t, def)
+		var err error
+		withOnly(t, nil, func() {
+			NewFeed[maybeStamped](`SELECT id, created_at FROM stamped`, Desc("id"))
+			err = checkDecls(ctx, db)
+		})
+		if err != nil {
+			t.Errorf("DEFAULT %s: %v", def, err)
+		}
 	}
 }

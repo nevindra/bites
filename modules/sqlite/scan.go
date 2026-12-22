@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -543,6 +544,7 @@ type reader struct {
 	elem   reflect.Type
 	dstPtr unsafe.Pointer
 	null   bool
+	loose  string // the last text read into a time that is not in the form a time is stored in
 	t      *time.Time
 	u      encoding.TextUnmarshaler
 }
@@ -576,11 +578,17 @@ func (r *reader) Scan(src any) error {
 			if err != nil {
 				return err
 			}
+			if !storedForm(v) {
+				r.loose = v
+			}
 			parsed = t
 		case []byte:
 			t, err := readTime(string(v))
 			if err != nil {
 				return err
+			}
+			if !storedForm(string(v)) {
+				r.loose = string(v)
 			}
 			parsed = t
 		case time.Time:
@@ -632,6 +640,39 @@ const timeLayout = "2006-01-02T15:04:05.000Z"
 func writeTime(t time.Time) string {
 	var b [32]byte
 	return string(t.UTC().Truncate(time.Millisecond).AppendFormat(b[:0], timeLayout))
+}
+
+// storedForm reports whether s, a time readTime took, is in timeLayout.
+func storedForm(s string) bool {
+	return len(s) == len(timeLayout) && s[10] == 'T' && s[19] == '.' && s[23] == 'Z'
+}
+
+// watchRow is asked of readAll by a Feed: the row whose stored times its cursor is made from, and
+// the first of the order's columns there that is not in the stored form.
+type watchRow struct {
+	row    int
+	fields []int // the fields of the order's columns
+	field  int   // the field of the column found
+	text   string
+}
+
+// forget drops what the readers noted of the rows before.
+func (s *scanner) forget() {
+	for _, r := range s.readers {
+		if r != nil {
+			r.loose = ""
+		}
+	}
+}
+
+// note keeps the first order column of the row just scanned whose text is not in the stored form.
+func (s *scanner) note(w *watchRow) {
+	for i, fi := range s.p.field {
+		if s.readers != nil && s.readers[i] != nil && s.readers[i].loose != "" && slices.Contains(w.fields, fi) {
+			w.field, w.text = fi, s.readers[i].loose
+			return
+		}
+	}
 }
 
 // readTime reads a time as it is stored (2026-12-06T03:11:12.123Z), any RFC 3339 time, and SQLite's

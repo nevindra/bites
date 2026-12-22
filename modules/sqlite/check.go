@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	msqlite "modernc.org/sqlite"
@@ -85,7 +86,10 @@ func checkDecls(ctx context.Context, db DB) error {
 				return fmt.Errorf("sqlite: checking %s: %w", d.declaredAt(), err)
 			}
 			for _, p := range ps {
-				mine = append(mine, d.declaredAt()+": "+p)
+				// A table's statements share its row type, so one mistake is found by each.
+				if line := d.declaredAt() + ": " + p; !slices.Contains(mine, line) {
+					mine = append(mine, line)
+				}
 			}
 		}
 		if len(mine) > 0 {
@@ -160,7 +164,11 @@ func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems 
 		if len(cols) != 1 {
 			return []string{fmt.Sprintf("answers %d columns (%s) and reads them into %s, which holds one: select one column, or declare it with a struct whose fields are the columns", len(cols), columnNames(cols), s.rt.t)}, nil
 		}
-		if p := fitType(ctx, db, tables, cols[0], s.rt.t, s.rt.kind, s.rt.t.String()); p != "" {
+		p, err := fitType(ctx, db, tables, cols[0], s.rt.t, s.rt.kind, s.rt.t.String())
+		if err != nil {
+			return nil, err
+		}
+		if p != "" {
 			problems = append(problems, p)
 		}
 		return problems, nil
@@ -182,7 +190,11 @@ func checkStmt(ctx context.Context, db DB, tables tableCache, s stmt) (problems 
 		if f.opt {
 			t = f.optElem
 		}
-		if p := fitType(ctx, db, tables, c, t, f.kind, f.goName+" ("+f.typ.String()+")"); p != "" {
+		p, err := fitType(ctx, db, tables, c, t, f.kind, f.goName+" ("+f.typ.String()+")")
+		if err != nil {
+			return nil, err
+		}
+		if p != "" {
 			problems = append(problems, p)
 		}
 	}
@@ -453,26 +465,81 @@ func saysNotNull(sql, column string) bool {
 }
 
 // fitType says what is wrong with reading the column c into a value of t, or "": a type no column
-// reads into, or a column of a table whose declared type stores another class. An expression's
-// class is known only when a row is read.
-func fitType(ctx context.Context, db DB, tables tableCache, c column, t reflect.Type, kind destKind, into string) string {
+// reads into, a column of a table whose declared type stores another class, or one read into a
+// time whose default is not in the form a time is stored in. An expression's class is known only
+// when a row is read.
+func fitType(ctx context.Context, db DB, tables tableCache, c column, t reflect.Type, kind destKind, into string) (string, error) {
 	fc := fieldClass(t, kind)
 	if fc == classNone {
-		return fmt.Sprintf("the column %q cannot be read into %s, which no column's value reads into: make the field an integer, a float, a string, []byte, time.Time, a type with a text form or a sql.Scanner", c.name, into)
+		return fmt.Sprintf("the column %q cannot be read into %s, which no column's value reads into: make the field an integer, a float, a string, []byte, time.Time, a type with a text form or a sql.Scanner", c.name, into), nil
 	}
 	if c.table == "" || fc == classAny {
-		return ""
+		return "", nil
 	}
 	cc := columnClass(c.declType)
 	switch {
 	case cc == classAny, cc == fc:
-		return ""
 	case fc == classReal && cc == classInteger:
-		return ""
 	case fc == classBlob && cc == classText:
-		return ""
+	default:
+		return fmt.Sprintf("the column %q is %s and cannot be read into %s: change the field's type, or cast the column in the SQL", c.name, strings.ToUpper(c.declType), into), nil
 	}
-	return fmt.Sprintf("the column %q is %s and cannot be read into %s: change the field's type, or cast the column in the SQL", c.name, strings.ToUpper(c.declType), into)
+	if kind == destTime {
+		return timeDefault(ctx, db, tables, c, into)
+	}
+	return "", nil
+}
+
+// runDefault runs the text of a column's DEFAULT with a SELECT: "" when what it gives is NULL or a
+// time in the stored form, else what it gives.
+func runDefault(ctx context.Context, db DB, def string) (string, error) {
+	var v any
+	err := db.QueryRowContext(ctx, "SELECT ("+def+")").Scan(&v)
+	var se *msqlite.Error
+	switch {
+	case errors.As(err, &se): // a bare word, which SQLite stores as that text
+		return "the text " + def, nil
+	case err != nil:
+		return "", err
+	case v == nil:
+		return "", nil
+	}
+	if s, ok := v.(string); ok {
+		if parsed, err := readTime(s); err == nil && writeTime(parsed) == s {
+			return "", nil
+		}
+	}
+	return fmt.Sprintf("%#v", v), nil
+}
+
+// timeDefault refuses the default of a column read into a time when the value it gives is not in
+// the form a time is stored in (timeLayout): text order would not be time order, so a Feed would
+// repeat or skip rows and a comparison with a bound time would be wrong. The default is run, with
+// a SELECT, which tells CURRENT_TIMESTAMP, datetime('now'), a strftime of another format and a
+// literal apart from the right one without reading their text.
+func timeDefault(ctx context.Context, db DB, tables tableCache, c column, into string) (string, error) {
+	cols, err := tables.columns(ctx, db, c.table)
+	if err != nil {
+		return "", fmt.Errorf("reading the columns of %s: %w", c.table, err)
+	}
+	i := slices.IndexFunc(cols, func(tc tableColumn) bool { return tc.name == c.origin })
+	if i < 0 || !cols[i].dflt.Valid {
+		return "", nil
+	}
+	def := cols[i].dflt.String
+	// Run once in a Check: the statements of a table share the column, and a default that reads
+	// the clock would give each its own value.
+	if !cols[i].ran {
+		if cols[i].gives, err = runDefault(ctx, db, def); err != nil {
+			return "", fmt.Errorf("running the default of %s.%s: %w", c.table, c.origin, err)
+		}
+		cols[i].ran = true
+	}
+	gives := cols[i].gives
+	if gives == "" {
+		return "", nil
+	}
+	return fmt.Sprintf("the column %q of %s defaults to %s, which gives %s, and it is read into %s: a time is stored as %s so that text order is time order, and in another form a Feed repeats rows and a comparison with a bound time is wrong: give the column DEFAULT (%s) in a new migration that rebuilds the table (see Pool.Migrate), copying the rows there are with strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', %s) for the column", c.origin, c.table, def, gives, into, timeLayout, nowSQL, c.origin), nil
 }
 
 // tableColumn is one column of a table, from PRAGMA table_xinfo.
@@ -480,7 +547,9 @@ type tableColumn struct {
 	name     string
 	declType string
 	notNull  bool
-	hasDef   bool
+	dflt     sql.NullString // the text of the column's DEFAULT
+	ran      bool           // gives holds what runDefault answered for dflt
+	gives    string
 	pk       int
 	hidden   int // 2 or 3: a generated column
 }
@@ -492,7 +561,7 @@ func (tc tableCache) columns(ctx context.Context, db DB, table string) ([]tableC
 	if cols, ok := tc[table]; ok {
 		return cols, nil
 	}
-	rows, err := db.QueryContext(ctx, `SELECT name, type, "notnull", dflt_value IS NOT NULL, pk, hidden FROM pragma_table_xinfo($1)`, table)
+	rows, err := db.QueryContext(ctx, `SELECT name, type, "notnull", dflt_value, pk, hidden FROM pragma_table_xinfo($1)`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -500,7 +569,7 @@ func (tc tableCache) columns(ctx context.Context, db DB, table string) ([]tableC
 	var cols []tableColumn
 	for rows.Next() {
 		var c tableColumn
-		if err := rows.Scan(&c.name, &c.declType, &c.notNull, &c.hasDef, &c.pk, &c.hidden); err != nil {
+		if err := rows.Scan(&c.name, &c.declType, &c.notNull, &c.dflt, &c.pk, &c.hidden); err != nil {
 			return nil, err
 		}
 		cols = append(cols, c)
@@ -548,7 +617,7 @@ func checkTable(ctx context.Context, db DB, tables tableCache, t *tableFacts) ([
 	}
 	var problems []string
 	for _, c := range cols {
-		hasDefault := c.hasDef || c.name == alias || c.hidden >= 2
+		hasDefault := c.dflt.Valid || c.name == alias || c.hidden >= 2
 		i, ok := t.rt.byCol[c.name]
 		switch {
 		case !ok && c.notNull && !hasDefault:

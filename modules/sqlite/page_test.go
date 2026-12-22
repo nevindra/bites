@@ -248,3 +248,68 @@ func TestAFeedAndAPageRefuseSQLWithAnOrderByOrALimitOfItsOwn(t *testing.T) {
 		NewFeed[OrderRow](cols+` WHERE total IN (SELECT total FROM orders ORDER BY total LIMIT 1)`, Asc("id"))
 	})
 }
+
+// pageAll follows next until it is absent, failing the test if it goes past most rows.
+func pageAll[T any](t *testing.T, f *Feed[T], db DB, limit, most int) (rows []T, pages int, err error) {
+	t.Helper()
+	q := FeedQuery{Limit: limit}
+	for {
+		got, err := f.Fetch(ctx, db, q)
+		if err != nil {
+			return rows, pages, err
+		}
+		pages++
+		rows = append(rows, got.Items...)
+		c, ok := got.Next.Get()
+		if !ok {
+			return rows, pages, nil
+		}
+		if len(rows) >= most {
+			t.Fatalf("the feed goes on after %d rows, of %d", len(rows), most)
+		}
+		q.After = bites.Some(c)
+	}
+}
+
+var stampedFeed = NewFeed[stampedEvent](`SELECT id, created_at FROM stamped`, Desc("created_at", "id"))
+
+func TestAFeedOverATimeDefaultedInTheStoredFormPagesToItsEnd(t *testing.T) {
+	t.Parallel()
+	db := stampedDB(t, "(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
+	for range 6 {
+		if _, err := db.ExecContext(ctx, `INSERT INTO stamped DEFAULT VALUES`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, pages, err := pageAll(t, stampedFeed, db, 2, 6)
+	if err != nil || pages != 3 || len(rows) != 6 {
+		t.Fatalf("%d rows in %d pages, %v; want 6 in 3", len(rows), pages, err)
+	}
+}
+
+func TestAFeedRefusesToPageAfterATimeThatIsNotStoredInTheStoredForm(t *testing.T) {
+	t.Parallel()
+	for name, value := range map[string]string{
+		"SQLite's own":      "2026-12-22 10:00:00",
+		"no milliseconds":   "2026-12-22T10:00:00Z",
+		"an offset":         "2026-12-22T17:00:00.000+07:00",
+		"finer than stored": "2026-12-22T10:00:00.000001Z",
+	} {
+		db := stampedDB(t, "")
+		for range 6 {
+			if _, err := db.ExecContext(ctx, `INSERT INTO stamped (created_at) VALUES ($1)`, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rows, _, err := pageAll(t, stampedFeed, db, 2, 6)
+		mustContain(t, err, "page_test.go:", `the order's column "created_at"`, fmt.Sprintf("%q", value))
+		if len(rows) != 0 {
+			t.Errorf("%s: %d rows were answered with the refusal", name, len(rows))
+		}
+		// The last page has no cursor, so nothing can repeat and the rows are answered.
+		got, err := stampedFeed.Fetch(ctx, db, FeedQuery{Limit: 6})
+		if err != nil || len(got.Items) != 6 {
+			t.Errorf("%s: the last page: %d rows, %v; want 6", name, len(got.Items), err)
+		}
+	}
+}
