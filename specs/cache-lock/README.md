@@ -14,6 +14,8 @@ Read again for the readable API: `Cache.Lock(ctx, key, ttl)` waits until it hold
 
 Read again for the redesign that made the lock extendable (I97) and added `cache.Exclusive` (I98): `Store.ExtendIf` is a new single step in each store (a mutex-held check in `Memory`, one `UPDATE` in `pg/cache`, one script in `redis/cache`), modelled as `Extend` with the plants `ExtendChecksOwner` and `ExtendChecksLive`; `Cache.Lock` now calls an unexported `lock` that a Remember with `Exclusive` calls too, with the same `Add` and `DeleteIf`, so `Exclusive` adds no step to the model. `pg/cache.Options.DB` should be a pool or a connection, never a transaction: a lock taken in a transaction is visible to other instances only at its commit, which the spec does not model.
 
+Read again for [issue 199](https://github.com/nevindra/bites/issues/199): `Memory` keeps the entries `Add` made apart from the values, never drops one and refuses a new one past `MaxEntries`, so `Add`, `DeleteIf` and `ExtendIf` are the same single steps under its mutex with the same guards. `pg/cache` and `redis/cache` changed only what `Get` answers as `Entry.Expires`. The model is unchanged.
+
 Sources: `cache/lock.go` (Cache.Lock, Cache.TryLock, Cache.acquire, Lock.Extend, Lock.Release), `cache/cache.go` (Cache.runExclusive, Cache.holding), `modules/pg/cache/cache.go` (Store.Add, Store.DeleteIf, Store.ExtendIf), `modules/redis/cache/cache.go` (Store.Add, Store.DeleteIf, Store.ExtendIf), `cache/memory.go` (Memory.Add, Memory.DeleteIf, Memory.ExtendIf)
 
 ## What it models
@@ -26,7 +28,9 @@ The properties are `Safe` (two instances are never inside their leases at once),
 
 ## What it leaves out
 
-**The order of a `Forget` and a `Remember`'s store.** `Forget` leaves a short note under the key (twice `ComputeTimeout`, plus a second) before it deletes the value, and a `Remember` that stored a value it began computing before that note removes it again with `DeleteIf` (`undoIfForgotten`), so a Forget after a write is not undone by a fill that was in flight. It is a rule of a Forget and a fill on a value key, not of a lock: no lease, owner token or `ExtendIf` is in it, and it needs a clock comparison (the note's time against the run's start) and a store without a compare-and-set across two keys, a protocol the lock model would carry only as a second, unrelated state machine. It is held by `TestAForgetDuringARunningRememberIsNotUndoneByTheValueItStores` (`cache/cache_test.go`), and its accepted race is the window between the fill's store and its check of the note, in which a reader can see the value. Write a spec of its own if the rule grows past one key and two actors.
+**A `Set` or a `Forget` against a `Remember` in flight** is a rule of a write and a fill on a value key, not of a lock: no lease, owner token or `ExtendIf` is in it. It has a spec of its own, [`cache-fill`](../cache-fill/README.md).
+
+**A `Memory` full of locks.** It never drops a lock to make room, holds at most `MaxEntries` of them, and an `Add` past that, or past what they leave of `MaxBytes`, is an error that takes no lock, held by `TestAMemoryStoreHoldsAtMostMaxEntriesLocksAndRefusesTheNextOne` and `TestLocksAndValuesTogetherStayInsideMaxBytes` (`cache/memory_test.go`).
 
 The random token (a collision of 128 bits), the poll interval of a waiting `Lock` (real time: the wait is the context's, and what the lock lasts is judged on the app's clock by the Store), a ttl given to `Extend` other than the one the lock was taken with (the model extends by `Ttl`; any positive ttl is the same step with another end), a `Release` or an `Add` that fails because the Store is down (an error, not a held lock, so no lock is taken or removed: `TestAStoreFailureIsReturnedWrappedAndNeverTakenForAMiss`), a crash of Postgres that empties its UNLOGGED table (ADR 0105 says what it costs), and clocks that differ between instances (a skew moves a lease's end by the skew).
 

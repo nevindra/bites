@@ -842,7 +842,7 @@ _Avoid_: benchmark, use case
 _Avoid_: cache store (that is the Store), memoizer, KV
 
 **Cache Store**:
-`cache.Store`, the seven methods (`Get`, `Set`, `Add`, `Delete`, `DeleteIf`, `ExtendIf`, `Increment`) a Cache keeps its bytes with, implemented by `cache.NewMemory`, `pg/cache` and `redis/cache` and held to its contract by `cachetest.TestStore`; it knows keys, bytes and time on the app's clock, and no types.
+`cache.Store`, the seven methods (`Get`, `Set`, `Add`, `Delete`, `DeleteIf`, `ExtendIf`, `Increment`) a Cache keeps its bytes with, implemented by `cache.NewMemory`, `pg/cache` and `redis/cache` and held to its contract by `cachetest.TestStore`; it knows keys, bytes and time (an entry's end answered on the app's clock), and no types.
 _Avoid_: cache driver, backend, adapter
 
 **Remember**:

@@ -33,7 +33,9 @@ type Lock struct {
 // when ctx ends first, the error wraps both ErrLocked and ctx's error, so errors.Is finds either
 // (give the ctx a deadline to bound the wait: Lock without one waits for as long as the holder
 // does). Use TryLock to try once. The poll interval runs in real time; what the lock lasts, and
-// whether it has ended, is judged by the Store on the app's clock (bites.Now(ctx)).
+// whether it has ended, is judged by the Store: on its server's clock for pg/cache and redis/cache,
+// on the app's (bites.Now(ctx)) for Memory and in a test with a bitetest.Clock. A Memory holds at
+// most MemoryOptions.MaxEntries locks and Lock and TryLock are an error past that.
 //
 // ttl is how long the lock holds if its holder never releases (a crashed process): a lock whose
 // work takes longer than ttl is taken by the next caller while the work still runs, and Extend and

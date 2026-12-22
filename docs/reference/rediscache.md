@@ -17,7 +17,7 @@ There is no table to create and no sweep to run: Redis deletes a key when its TT
 
 What to know before using it:
 
-- **An entry is a hash of `e`, its end in microseconds, and `d`, its bytes.** By default `e` is judged against Redis's server clock (`redis.call('TIME')`), so instances whose local clocks differ agree on every lock and TTL; when `ctx` carries a test clock (`bitetest.Clock`), `bites.Now(ctx)` is passed instead so advancing the test clock moves the store. Redis's own TTL frees the space.
+- **An entry is a hash of `e`, its end in microseconds, and `d`, its bytes.** By default `e` is judged against Redis's server clock (`redis.call('TIME')`), so instances whose local clocks differ agree on every lock and TTL; when `ctx` carries a test clock (`bitetest.Clock`), `bites.Now(ctx)` is passed instead so advancing the test clock moves the store. `Get` answers [`Entry.Expires`](./cache.md#cacheentry) on the app's clock: `bites.Now(ctx)` plus the life the entry has left. Redis's own TTL frees the space.
 - **Keys are written as the `Cache` gives them**, its `Prefix` first, so they can be read and deleted with `redis-cli`. They are not hashed: never put an email or a secret in a key.
 - **One key a script**, so a cluster spreads the cache over its shards.
 - **A lock is one script at each step**: `DeleteIf` deletes and `ExtendIf` moves `e` and the TTL of a hash only when `e` is after now and `d` is the token, so a holder whose ttl ended neither removes nor extends the next holder's lock, nor brings its own back (`specs/cache-lock`).

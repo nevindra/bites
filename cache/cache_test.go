@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -720,17 +722,18 @@ func (s *counting) DeleteIf(ctx context.Context, k string, v []byte) (bool, erro
 
 func (s *counting) trips() int { return int(s.gets.Load() + s.sets.Load() + s.others.Load()) }
 
-func TestAMissThatStartsItsOwnRunCostsThreeRoundTripsAndAHitOne(t *testing.T) {
+func TestAMissThatStartsItsOwnRunCostsFourRoundTripsOnASharedStoreAndAHitOne(t *testing.T) {
 	st := &counting{Store: cache.NewMemory(cache.MemoryOptions{})}
 	c, ctx, _ := newCache(t, cache.Options{Store: st})
 	fn := func(context.Context) (int, error) { return 7, nil }
 	if v, err := c.Remember(ctx, "k", time.Minute, fn); err != nil || v != 7 {
 		t.Fatalf("Remember = (%d, %v); want (7, nil)", v, err)
 	}
-	// The caller's read, the Set of the value and the read of the Forget note; the run does not
-	// read the value again, since no run ended between the caller's miss and its start.
-	if st.gets.Load() != 2 || st.sets.Load() != 1 || st.trips() != 3 {
-		t.Fatalf("a miss made %d Gets, %d Sets and %d round trips in all; want 2, 1 and 3", st.gets.Load(), st.sets.Load(), st.trips())
+	// The caller's read, the read of the note before the function, the Set of the value and the read
+	// of the note after it; the run does not read the value again, since no run ended between the
+	// caller's miss and its start.
+	if st.gets.Load() != 3 || st.sets.Load() != 1 || st.trips() != 4 {
+		t.Fatalf("a miss made %d Gets, %d Sets and %d round trips in all; want 3, 1 and 4", st.gets.Load(), st.sets.Load(), st.trips())
 	}
 	before := st.trips()
 	if v, err := c.Remember(ctx, "k", time.Minute, fn); err != nil || v != 7 {
@@ -743,7 +746,7 @@ func TestAMissThatStartsItsOwnRunCostsThreeRoundTripsAndAHitOne(t *testing.T) {
 
 // staleMiss holds the first Get until release is closed and then answers it as a miss, as a read
 // made before another run filled the key; every Get after it goes to the Store, and from the
-// fourth on fails with err when err is set.
+// fifth on fails with err when err is set.
 type staleMiss struct {
 	cache.Store
 	n       atomic.Int32
@@ -759,15 +762,15 @@ func (s *staleMiss) Get(ctx context.Context, k string) (cache.Entry, bool, error
 		<-s.release
 		return cache.Entry{}, false, nil
 	}
-	if s.err != nil && n >= 4 {
+	if s.err != nil && n >= 5 {
 		return cache.Entry{}, false, s.err
 	}
 	return s.Store.Get(ctx, k)
 }
 
-// missBehindARun has caller A miss (Get 1), then caller B miss (Get 2), run, store, read the Forget
-// note (Get 3) and end, and only then lets A's miss return: A starts its run after a run of the
-// Cache ended since its read, so its run reads again (Get 4).
+// missBehindARun has caller A miss (Get 1), then caller B miss (Get 2), run between two reads of the
+// note (Get 3 and Get 4), store and end, and only then lets A's miss return: A starts its run after
+// a run of the Cache ended since its read, so its run reads again (Get 5).
 func missBehindARun(t *testing.T, st *staleMiss) (aVal int, aErr error, runs int32) {
 	t.Helper()
 	c, ctx, _ := newCache(t, cache.Options{Store: st})
@@ -958,7 +961,7 @@ func TestForgetSameInstantAndNearComputeTimeoutStillUndoesStaleWrite(t *testing.
 		t.Fatalf("Get after same-instant Forget = (%d, true); want evicted", v)
 	}
 
-	// fn finishes right as ComputeTimeout expires; undoIfForgotten still cleans up on an independent context.
+	// fn finishes right as ComputeTimeout expires; the value is not kept.
 	c2, ctx2, clk2 := newCache(t, cache.Options{ComputeTimeout: 40 * time.Millisecond})
 	started2 := make(chan struct{})
 	done2 := make(chan int, 1)
@@ -1063,5 +1066,198 @@ func TestUntaggedJSONObjectAndDifferentMapKeyTypesAreShapeMismatches(t *testing.
 	}
 	if got, ok, err := c.Get[map[mapKeyA]profile](ctx, "m"); err != nil || !ok || got["a"].Name != "ana" {
 		t.Fatalf("Get[map[mapKeyA]profile] = (%+v, %v, %v); want hit", got, ok, err)
+	}
+}
+
+// shared hides that the store is a Memory, so a Cache on it takes the path of a store that other
+// instances share.
+type shared struct{ cache.Store }
+
+// inFlight starts a Remember of "k" whose function returns old once release is closed, and returns
+// when the function is running.
+func inFlight(t *testing.T, c *cache.Cache, ctx context.Context, old int) (release func() int) {
+	t.Helper()
+	started, gate, done := make(chan struct{}), make(chan struct{}), make(chan int, 1)
+	go func() {
+		v, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) {
+			close(started)
+			<-gate
+			return old, nil
+		})
+		if err != nil {
+			t.Errorf("the Remember in flight = %v", err)
+		}
+		done <- v
+	}()
+	<-started
+	return func() int { close(gate); return <-done }
+}
+
+func stores() map[string]cache.Store {
+	return map[string]cache.Store{
+		"memory": cache.NewMemory(cache.MemoryOptions{}),
+		"shared": shared{cache.NewMemory(cache.MemoryOptions{})},
+	}
+}
+
+func TestARememberAfterAForgetOnAStillClockCachesOnItsSecondCall(t *testing.T) {
+	for name, st := range stores() {
+		t.Run(name, func(t *testing.T) {
+			c, ctx, _ := newCache(t, cache.Options{Store: st})
+			if _, err := c.Forget(ctx, "k"); err != nil {
+				t.Fatal(err)
+			}
+			var runs atomic.Int32
+			fn := func(context.Context) (int, error) { return int(runs.Add(1)), nil }
+			for range 3 {
+				if v, err := c.Remember(ctx, "k", time.Minute, fn); err != nil || v != 1 {
+					t.Fatalf("Remember = (%d, %v) after %d runs; want the cached 1", v, err, runs.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestASetMadeWhileARememberIsRunningIsNotOverwrittenByIt(t *testing.T) {
+	for name, st := range stores() {
+		t.Run(name, func(t *testing.T) {
+			c, ctx, _ := newCache(t, cache.Options{Store: st})
+			release := inFlight(t, c, ctx, 1)
+			if err := c.Set(ctx, "k", 2, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			if v := release(); v != 1 {
+				t.Fatalf("the caller got %d; it is owed the value its function returned", v)
+			}
+			if v, ok, err := c.Get[int](ctx, "k"); err != nil || !ok || v != 2 {
+				t.Fatalf("Get = (%d, %v, %v); want the value Set after the run began", v, ok, err)
+			}
+		})
+	}
+}
+
+func TestASetOfAnotherInstanceIsNotOverwrittenByARememberInFlight(t *testing.T) {
+	for name, st := range stores() {
+		t.Run(name, func(t *testing.T) {
+			a, ctx, _ := newCache(t, cache.Options{Store: st})
+			b := cache.New(cache.Options{Store: st})
+			release := inFlight(t, a, ctx, 1)
+			if err := b.Set(ctx, "k", 2, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			release()
+			if v, ok, _ := a.Get[int](ctx, "k"); ok && v != 2 {
+				t.Fatalf("Get = %d; the value read before the other instance's Set must not be cached over it", v)
+			}
+		})
+	}
+}
+
+func TestAForgetOnAnInstanceWhoseClockIsBehindStillKeepsAFillInFlightOut(t *testing.T) {
+	for name, st := range stores() {
+		t.Run(name, func(t *testing.T) {
+			a, actx, aclk := newCache(t, cache.Options{Store: st})
+			bctx, _ := cachetest.Context(t)
+			b := cache.New(cache.Options{Store: st})
+			aclk.Advance(20 * time.Millisecond) // the instance that fills is 20 ms ahead
+			release := inFlight(t, a, actx, 1)
+			if _, err := b.Forget(bctx, "k"); err != nil {
+				t.Fatal(err)
+			}
+			release()
+			if v, ok, _ := a.Get[int](actx, "k"); ok {
+				t.Fatalf("Get = %d; a value computed before the Forget must not be cached after it", v)
+			}
+		})
+	}
+}
+
+func TestAFailingRefreshRunsOncePerBackoffIntervalAndLogsOncePerInterval(t *testing.T) {
+	var buf syncBuffer
+	c, ctx, clk := newCache(t, cache.Options{Log: slog.New(slog.NewTextHandler(&buf, nil))})
+	var fail atomic.Bool
+	var runs atomic.Int32
+	fn := func(context.Context) (int, error) {
+		runs.Add(1)
+		if fail.Load() {
+			return 0, errors.New("upstream down")
+		}
+		return 1, nil
+	}
+	hit := func() {
+		t.Helper()
+		if v, err := c.Remember(ctx, "k", time.Minute, fn, cache.StaleFor(time.Hour)); err != nil || v != 1 {
+			t.Fatalf("stale hit = (%d, %v); want (1, nil)", v, err)
+		}
+	}
+	hits := func() {
+		for range 50 {
+			hit()
+			time.Sleep(time.Millisecond) // lets a refresh that was started end
+		}
+	}
+	logs := func() int { return strings.Count(buf.String(), "refreshing a stale entry failed") }
+	hit()
+	fail.Store(true)
+	clk.Advance(2 * time.Minute)
+	hits()
+	if got := runs.Load(); got != 2 || logs() != 1 {
+		t.Fatalf("50 stale hits with the upstream down ran the function %d times and logged %d times; want 1 refresh and 1 line", got-1, logs())
+	}
+	clk.Advance(time.Second) // the first wait is at most 1 s
+	hits()
+	if got := runs.Load(); got != 3 || logs() != 2 {
+		t.Fatalf("after the first wait: %d refreshes and %d lines; want 2 and 2", got-1, logs())
+	}
+	clk.Advance(time.Second) // the second wait is over 1 s
+	hits()
+	if got := runs.Load(); got != 3 {
+		t.Fatalf("a second after the second failure: %d refreshes; want still 2, since the wait grows", got-1)
+	}
+	clk.Advance(time.Second)
+	fail.Store(false)
+	hits()
+	if got := runs.Load(); got != 4 {
+		t.Fatalf("after the second wait: %d runs; want the refresh that succeeds", got)
+	}
+	// A success forgets the failures: the next one starts at a second again.
+	fail.Store(true)
+	clk.Advance(2 * time.Minute)
+	hits()
+	clk.Advance(time.Second)
+	hits()
+	if got := runs.Load(); got != 6 {
+		t.Fatalf("after a success the wait starts over: %d runs; want 6", got)
+	}
+}
+
+func TestALoaderThatEndsItsGoroutineDoesNotBlockTheNextCallForItsKey(t *testing.T) {
+	c, ctx, _ := newCache(t, cache.Options{Log: slog.New(slog.DiscardHandler)})
+	_, err := c.Remember(ctx, "k", time.Minute, func(context.Context) (int, error) {
+		runtime.Goexit()
+		return 0, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "runtime.Goexit") {
+		t.Fatalf("Remember of a loader that called Goexit = %v; want an error that says so", err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if v, err := c.Remember(wait, "k", time.Minute, func(context.Context) (int, error) { return 7, nil }); err != nil || v != 7 {
+		t.Fatalf("the next Remember = (%d, %v); want a fresh run", v, err)
+	}
+}
+
+func TestATTLAndStaleForWhoseSumOverflowsAreRefused(t *testing.T) {
+	c, ctx, _ := newCache(t, cache.Options{})
+	fn := func(context.Context) (int, error) { return 1, nil }
+	_, err := c.Remember(ctx, "k", math.MaxInt64, fn, cache.StaleFor(time.Second))
+	if err == nil || !strings.Contains(err.Error(), "ttl") || !strings.Contains(err.Error(), "StaleFor") {
+		t.Fatalf("Remember = %v; want an error naming ttl and StaleFor", err)
+	}
+	if _, err := c.Remember(ctx, "k", math.MaxInt64-time.Second, fn, cache.StaleFor(time.Second)); err != nil {
+		t.Fatalf("a sum of exactly MaxInt64 = %v; want it cached", err)
+	}
+	if _, ok, _ := c.Get[int](ctx, "k"); !ok {
+		t.Fatal("the value was not cached")
 	}
 }

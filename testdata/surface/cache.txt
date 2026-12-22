@@ -11,6 +11,7 @@ field MemoryOptions.MaxEntries int
 field MemoryStats.Bytes int64
 field MemoryStats.Entries int
 field MemoryStats.Evictions uint64
+field MemoryStats.Locks int
 field Options.ComputeTimeout time.Duration
 field Options.Log *slog.Logger
 field Options.MaxKeyBytes int

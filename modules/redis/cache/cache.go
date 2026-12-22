@@ -8,7 +8,8 @@
 // exactly, and a lock is extended and released only by the token that took it. By default the end
 // is judged on the Redis server's clock (redis.call('TIME')) so instances whose clocks differ agree
 // on every lock and TTL; when ctx carries a test clock (bitetest.Clock), bites.Now(ctx) is passed
-// so advancing the test clock moves the store. The key's TTL in Redis frees the space. An entry is
+// so advancing the test clock moves the store. What Get returns as Entry.Expires is on the app's
+// clock: bites.Now(ctx) plus the life the entry has left. The key's TTL in Redis frees the space. An entry is
 // a key of its own, so a cluster spreads the cache over its shards. The package depends on
 // github.com/redis/go-redis/v9 and works with Valkey as it does with Redis.
 //
@@ -96,7 +97,9 @@ end
 
 // ARGV of the scripts: 1 now in microseconds (or "" to use Redis TIME), then each script's own.
 var (
-	// get: returns {end, value} when live (or corrupt end so Go reports it), nil when missing or expired.
+	// get: returns {life left in microseconds, value} when live, nil when missing or expired. The end
+	// is on this server's clock and not the app's, so the life left is what is answered. A corrupt end
+	// is answered as it is, so Go reports it.
 	getScript = redis.NewScript(`
 local r = redis.call('HMGET', KEYS[1], 'e', 'd')
 if not r[1] then return nil end
@@ -110,7 +113,7 @@ else
 	now = tonumber(ARGV[1])
 end
 if e <= now then return nil end
-return {r[1], r[2] or ''}`)
+return {string.format('%.0f', e - now), r[2] or ''}`)
 	// set: 2 ttl in microseconds, 3 value, 4 ttl in milliseconds.
 	setScript = redis.NewScript(nowLuaWrite + `
 local endt = string.format('%.0f', now + tonumber(ARGV[2]))
@@ -217,6 +220,8 @@ func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error) 
 	if err := ctx.Err(); err != nil {
 		return cache.Entry{}, false, err
 	}
+	// Read before the script, so Expires is never later than the end the server holds.
+	now := bites.Now(ctx)
 	r, err := getScript.Run(ctx, s.c, []string{key}, nowArg(ctx)).StringSlice()
 	if errors.Is(err, redis.Nil) {
 		return cache.Entry{}, false, nil
@@ -227,11 +232,11 @@ func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error) 
 	if len(r) < 2 || r[0] == "" {
 		return cache.Entry{}, false, nil
 	}
-	e, err := strconv.ParseInt(r[0], 10, 64)
+	left, err := strconv.ParseInt(r[0], 10, 64)
 	if err != nil {
 		return cache.Entry{}, false, fmt.Errorf("redis/cache: get: the key %q holds %q for its end, which is not a number: it was not written by this store", key, r[0])
 	}
-	return cache.Entry{Value: []byte(r[1]), Expires: time.UnixMicro(e)}, true, nil
+	return cache.Entry{Value: []byte(r[1]), Expires: now.Add(time.Duration(left) * time.Microsecond)}, true, nil
 }
 
 // Set replaces key with value, ending ttl from now.

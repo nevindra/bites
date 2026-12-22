@@ -10,8 +10,10 @@ type Entry struct {
 	// Value is the bytes that were stored. It is read-only: a Store may hand out the slice it
 	// keeps, so a caller that changes it changes the cache. The Cache never exposes it; it decodes it.
 	Value []byte
-	// Expires is the instant the entry ends, on the app's clock (bites.Now(ctx)): Set's now plus its
-	// ttl. A Store never returns an entry whose Expires is not after the now of the call.
+	// Expires is the instant the entry ends, on the app's clock: bites.Now(ctx) of the call plus the
+	// life the entry has left. A Store never returns an entry whose Expires is not after that now.
+	// A Store that judges expiry on another clock answers the life left on its own clock added to the
+	// app's now, never an instant of its own, which the Cache would compare with the app's.
 	Expires time.Time
 }
 
@@ -21,9 +23,11 @@ type Entry struct {
 // and every method that changes a key is atomic for that key across every instance that shares the
 // Store. Test an implementation with cachetest.TestStore.
 //
-// Time is the app's: every method judges an entry with bites.Now(ctx), the clock Set computed its
-// Expires from, never the clock of the database or the server, so a test that moves a
-// bitetest.Clock moves every store. A ttl is always positive when the Cache calls (it refuses the
+// Whether an entry has ended is judged on one clock for every instance that shares the Store: a
+// shared server's own (Postgres, Redis), so instances whose clocks differ agree on every lock and
+// ttl, or bites.Now(ctx) for a Store private to the process. A Store whose ctx carries a test clock
+// (bitetest.Clock) judges on bites.Now(ctx), so a test that moves the clock moves every store. What
+// a Store returns is on the app's clock (Entry.Expires). A ttl is always positive when the Cache calls (it refuses the
 // rest before it gets here); a Store called directly with a ttl that is not positive returns an
 // error saying so. A key is any non-empty text without a NUL byte; the Cache bounds its length. A
 // call with a done ctx changes nothing and returns the ctx's error. An error from a Store is an

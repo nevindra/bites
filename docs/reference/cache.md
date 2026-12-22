@@ -19,7 +19,7 @@ What to know before using it:
 - **A `ttl` that is not positive is an error**: nothing is cached forever by leaving a number out.
 - **Values are encoded with `encoding/json`**, so `Remember` returns on a miss what it returns on a hit: the value as the cache holds it, decoded, never memory shared with another caller.
 - **An error is not cached; a value that means nothing is.** `Remember[*User]` returning `nil, nil` stores `null`.
-- **Limits are on by default**: 250 bytes a key, 1 MiB a value, 30 seconds for the function of a `Remember`, 10,000 entries and 64 MiB for the memory store. Each is an error that says what to change.
+- **Limits are on by default**: 250 bytes a key, 1 MiB a value, 30 seconds for the function of a `Remember`, 10,000 values, 10,000 locks and 64 MiB for the memory store. Each is an error that says what to change.
 - **A store that fails returns its error**; no function runs on top of a store that is down. A lock that cannot be taken because the store is down is that error, never `ErrLocked`.
 - **Time follows the server in production and the test clock in tests**: `Memory` reads `bites.Now(ctx)`, while distributed stores (`pg/cache`, `redis/cache`) use the server clock (`statement_timestamp()` or Redis `TIME`) by default so instances agree, and switch to `bites.Now(ctx)` whenever `ctx` carries a `bitetest.Clock` so tests move every store.
 
@@ -112,6 +112,8 @@ func (c *Cache) Set[T any](ctx context.Context, key string, v T, ttl time.Durati
 
 Set caches `v` under `key` for `ttl`, replacing what was there; `T` is inferred from `v`, so the call is `c.Set(ctx, "user:42", u, time.Hour)`. The value is encoded as JSON; one that cannot be, or whose encoding is over `MaxValueBytes`, is an error and nothing is stored. A `ttl` that is not positive is an error: `an entry lives a positive time, so give how long it may be served, such as 5*time.Minute`.
 
+A `Remember` that is computing the key when `Set` is called does not put its value over `v`, on this instance or another: its callers get what its function returned, and the cache holds `v` or, when another instance's run stored in between, nothing. Call `Set` after the write has committed. Two writers that `Set` one key in another order than they committed leave the older value, so `Forget` a key that several writers change. A `Set` on a Store other than `Memory` is two round trips: a note that a running `Remember` reads, then the value.
+
 ### `cache.Cache.Remember`
 
 ```go
@@ -120,9 +122,11 @@ func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Durati
 
 Remember returns the value cached under `key`, or computes it with `fn`, caches it for `ttl` and returns it; `T` is inferred from `fn`. `fn` is run once per key at a time in this process, however many callers miss at once: the others wait for that run and get its value, each decoded into a value of its own. Across instances every one that misses runs it once, unless the call gives [`Exclusive`](#cacheexclusive), which runs it on one instance at a time.
 
-A hit is one round trip to the Store. A miss is three: the caller's `Get`, the `Set` of the value and the `Get` of the note a `Forget` leaves. The run reads the Store once more before it computes only when another run of the same `Cache` ended after the caller's miss, so it does not compute what that run just stored.
+A hit is one round trip to the Store. A miss on a Store other than `Memory` is four: the caller's `Get`, the read of the note before `fn` runs, the `Set` of the value and the read of the note after it. The run reads the Store once more before it computes only when another run of the same `Cache` ended after the caller's miss, so it does not compute what that run just stored.
 
-`fn` runs on a context that keeps the caller's values (the app's clock, a trace) and that no caller can cancel, bounded by `Options.ComputeTimeout`, so a client that disconnects does not fail the callers waiting on its run; each caller waits only until its own `ctx` ends and then gets its error (`cache: waiting for the value of "k": context canceled`), and the run goes on and fills the cache. A panic in `fn` is an error returned to the callers (`the function given to Remember panicked: <value>`) and a log with the stack. An error from `fn` is returned to the callers waiting for it and is not cached. An entry that does not decode as `T`, or that was written by another shape of `T`, is logged at Warn and replaced. When only the write of the computed value fails, the value is returned and the failure is logged at Warn: the caller is owed what `fn` returned, and the next caller pays. When the run's read of the Store, made again in that case, fails, `fn` is not run and the Store's error is returned. With `StaleFor`, a value past its `ttl` and inside the stale window is returned at once and refreshed once in the background; a failed refresh is logged and the stale value is served until its window ends.
+`fn` runs on a context that keeps the caller's values (the app's clock, a trace) and that no caller can cancel, bounded by `Options.ComputeTimeout`, so a client that disconnects does not fail the callers waiting on its run; each caller waits only until its own `ctx` ends and then gets its error (`cache: waiting for the value of "k": context canceled`), and the run goes on and fills the cache. A panic in `fn` is an error returned to the callers (`the function given to Remember panicked: <value>`) and a log with the stack. A `fn` that ends its goroutine (`runtime.Goexit`, as `t.FailNow` and `require` do) is an error too (`the function given to Remember ended its goroutine without returning`), logged, and the next call runs it again. A `Set` or a `Forget` of the key made while `fn` runs wins: the value goes to the callers and is not kept, logged at Info. A `ttl` and a `StaleFor` whose sum is over the longest `time.Duration` are an error naming both. An error from `fn` is returned to the callers waiting for it and is not cached. An entry that does not decode as `T`, or that was written by another shape of `T`, is logged at Warn and replaced. When only the write of the computed value fails, the value is returned and the failure is logged at Warn: the caller is owed what `fn` returned, and the next caller pays. When the run's read of the Store, made again in that case, fails, `fn` is not run and the Store's error is returned. With `StaleFor`, a value past its `ttl` and inside the stale window is returned at once and refreshed once in the background; a failed refresh is logged and the stale value is served until its window ends.
+
+A refresh that failed (the function returned an error or panicked, or the value could not be stored) is not tried again at once. The next one waits 1 s, doubling to 30 s, each wait up to a quarter shorter, on the app's clock, so it is logged once an interval. A success, a `Set` or a `Forget` of the key starts over. A `Cache` remembers this for at most 10,000 keys, and past that a key may be tried again sooner.
 
 ### `cache.RememberOption`
 
@@ -156,7 +160,7 @@ It costs a round trip to the Store for the lock on every miss. The function's co
 func (c *Cache) Forget(ctx context.Context, key string) (bool, error)
 ```
 
-Forget removes the value or counter under `key` and says whether there was one. Forgetting what is not there is `(false, nil)`. It first leaves a note under the key, for twice `ComputeTimeout` plus a second, that a `Remember` already running for the key checks after it stores: a run that began before the Forget and stored the value it read before the write has that value removed again (and only that value), so a Forget after a commit is not undone by a fill that was in flight. It also detaches any in-flight `Remember` singleflight for the key in this process, so callers arriving after the Forget start a fresh run instead of joining the stale flight and receiving its pre-Forget value. Between the fill's store and its check the old value can be read; a `Remember` that began after the Forget is not touched. It costs one more round trip to the Store.
+Forget removes the value or counter under `key` and says whether there was one. Forgetting what is not there is `(false, nil)`. A `Remember` that is computing the key when `Forget` is called does not keep its value, on this instance or another, since it may have read what the write replaced. So call it after the write has committed. On `Memory` the store counts the writes of the keys being computed and stores the value only when there was none, in one step. On a Store that other instances share, `Forget` first leaves a note under the key, a random token kept for twice `ComputeTimeout` plus a second, and a run reads it before `fn` and after it stores: when the note changed, the run removes the value it stored (and only that value). No clock is compared, so instances whose clocks differ agree. It also detaches any in-flight `Remember` of the key in this process, so callers that come after start a fresh run. Between a run's store and its check the old value can be read, on a shared Store. `Forget` costs one more round trip on such a Store, and none on `Memory`.
 
 ### `cache.Cache.Increment`
 
@@ -172,7 +176,7 @@ Increment adds `delta` (negative to decrement) to the counter under `key` and re
 func (c *Cache) Lock(ctx context.Context, key string, ttl time.Duration) (*Lock, error)
 ```
 
-Lock acquires the lock named `key` for `ttl` and returns it, waiting until it holds it or `ctx` ends: shape of `sync.Mutex.Lock`. One holder at a time has a lock across every instance that shares the Store: the acquisition is one atomic `Add` of a random token, and `Extend` and `Release` change the lock only while it still holds that token ([spec](../../specs/cache-lock/README.md)). While another holder has it, `Lock` tries again every 10 ms growing to 250 ms, in real time; whether the holder's lock has ended is judged by the Store on the app's clock (`bites.Now(ctx)`), so a test that moves a `bitetest.Clock` past the holder's `ttl` lets the waiting `Lock` take the lock. When `ctx` ends first the error wraps both `ErrLocked` and the `ctx`'s error, so `errors.Is` finds either. A `ctx` with no deadline waits for as long as the holder does: give one to bound the wait, or use `TryLock`.
+Lock acquires the lock named `key` for `ttl` and returns it, waiting until it holds it or `ctx` ends: shape of `sync.Mutex.Lock`. One holder at a time has a lock across every instance that shares the Store: the acquisition is one atomic `Add` of a random token, and `Extend` and `Release` change the lock only while it still holds that token ([spec](../../specs/cache-lock/README.md)). While another holder has it, `Lock` tries again every 10 ms growing to 250 ms, in real time; whether the holder's lock has ended is judged by the Store (a shared one on its server's clock, `Memory` on `bites.Now(ctx)`, every Store on a test clock), so a test that moves a `bitetest.Clock` past the holder's `ttl` lets the waiting `Lock` take the lock. When `ctx` ends first the error wraps both `ErrLocked` and the `ctx`'s error, so `errors.Is` finds either. A `ctx` with no deadline waits for as long as the holder does: give one to bound the wait, or use `TryLock`.
 
 `ttl` is how long the lock holds if its holder never releases: a lock whose work takes longer is taken by the next caller while the work still runs, and `Extend` and `Release` then return `ErrLockLost`, so make `ttl` longer than the longest the work can take, or call `Extend` before it ends. A `ttl` that is not positive is an error. A lock is a name apart from the values: `Lock("user:42")` never reads as `Get("user:42")`, and apart from the lock of a `Remember` with `Exclusive` of the same key.
 
@@ -246,7 +250,7 @@ type Store interface {
 }
 ```
 
-Store is where a Cache keeps its bytes. It knows keys, bytes and time, and nothing of types. Every method is safe for concurrent use, and every method that changes a key is atomic for that key across every instance that shares the Store. When `ctx` carries a test clock (`bitetest.Clock`), every Store judges entries with `bites.Now(ctx)` so tests move time without sleeping; without a test clock, distributed stores (`pg/cache`, `redis/cache`) use the server's clock (`statement_timestamp()` or Redis `TIME`) so instances agree on TTLs and locks. A `ttl` that is not positive is an error. A call with a done `ctx` changes nothing and returns its error. An error is an infrastructure failure, never "not found" or "not acquired".
+Store is where a Cache keeps its bytes. It knows keys, bytes and time, and nothing of types. Every method is safe for concurrent use, and every method that changes a key is atomic for that key across every instance that shares the Store. Whether an entry has ended is judged on one clock for every instance: a shared server's own (`statement_timestamp()` or Redis `TIME`), or `bites.Now(ctx)` for a Store private to the process. When `ctx` carries a test clock (`bitetest.Clock`), every Store judges with `bites.Now(ctx)`, so tests move time without sleeping. What a Store returns is on the app's clock ([`Entry.Expires`](#cacheentry)). A `ttl` that is not positive is an error. A call with a done `ctx` changes nothing and returns its error. An error is an infrastructure failure, never "not found" or "not acquired".
 
 `Get` returns the live entry, and `(Entry{}, false, nil)` for none. `Set` replaces what the key held. `Add` sets the key only when no live entry holds it, and of any number of callers racing exactly one gets true. `Delete` says whether a live entry was removed. `DeleteIf` removes the key only when its live entry holds exactly `value`, and is how a lock is released by its owner and by no one else. `ExtendIf` makes the live entry end `ttl` from now only when it holds exactly `value`, keeping the value; a different value, a missing key and an entry that ended are `(false, nil)` and change nothing, so an entry that ended is never brought back: it is how a lock's holder extends its own lease. `Increment` adds to the integer under the key, stored as decimal text, starting an absent or expired key at the delta with the new `ttl` and keeping the end of a live one. Test an implementation with [`cachetest.TestStore`](#cachetestteststore) and [`cachetest.TestLock`](#cachetesttestlock).
 
@@ -261,7 +265,7 @@ type Entry struct {
 }
 ```
 
-`Value` is the bytes that were stored, read-only: a Store may hand out the slice it keeps. `Expires` is the instant the entry ends, on the app's clock: `Set`'s now plus its `ttl`.
+`Value` is the bytes that were stored, read-only: a Store may hand out the slice it keeps. `Expires` is the instant the entry ends, on the app's clock: `bites.Now(ctx)` of the call plus the life the entry has left. A Store that judges expiry on another clock answers the life left on its own clock added to the app's now, never an instant of its own, since `Remember` compares `Expires` with the app's now to tell fresh from stale.
 
 ### `cache.NewMemory`
 
@@ -277,7 +281,7 @@ NewMemory returns a Memory. It panics, `cache.NewMemory: <reason>` and `register
 type Memory struct { /* unexported */ }
 ```
 
-Memory is a Store in the process's memory, bounded by entries and bytes, dropping the least recently used. It is private to one process: two instances do not share it, so use it for a cache that may differ between instances and for tests, and a [`pg/cache`](./pgcache.md) or [`redis/cache`](./rediscache.md) store for one that must not. It starts no goroutine: an expired entry is dropped when it is read, written over, or reached by an eviction (and purged expired entries are not counted in `MemoryStats.Evictions`). Active control entries, namely locks (`l:`), `Remember` `Exclusive` locks (`r:`), and `Forget` notes (`t:`), are protected from LRU eviction so value-cache churn never drops an active lock or note. A `Set`, `Add`, or `Increment` of an entry larger than `MaxBytes` is an error: `an entry of N bytes (...) is larger than the memory store's MaxBytes of M: cache a smaller value or raise MaxBytes`.
+Memory is a Store in the process's memory, bounded by entries and bytes, dropping the least recently used value and never a lock. It is private to one process: two instances do not share it, so use it for a cache that may differ between instances and for tests, and a [`pg/cache`](./pgcache.md) or [`redis/cache`](./rediscache.md) store for one that must not. It starts no goroutine: an expired entry is dropped when it is read, written over, or reached by an eviction (and purged expired entries are not counted in `MemoryStats.Evictions`). An entry `Add` made is a lock (that is how a `Cache` takes one, for `Lock` and for `Exclusive`), whatever its key or the `Cache`'s `Prefix`. It is never dropped to make room, so it ends at its `ttl` or when it is deleted. At most `MaxEntries` locks are held apart from the values: an `Add` past that is an error (`cache: the memory store holds N locks that have not ended, its MaxEntries, so it takes no more`). Locks count against `MaxBytes` too, and an entry they leave no room for is an error (`cache: the locks the memory store holds take N of its MaxBytes of M`). A `Cache` on a `Memory` writes no note for `Set` or `Forget`. A `Set`, `Add`, or `Increment` of an entry larger than `MaxBytes` is an error: `an entry of N bytes (...) is larger than the memory store's MaxBytes of M: cache a smaller value or raise MaxBytes`.
 
 ### `cache.Memory.Stats`
 
@@ -296,19 +300,20 @@ type MemoryOptions struct {
 }
 ```
 
-`MaxEntries` is the most entries held, 10,000 when zero; past it the least recently used goes. `MaxBytes` is the most bytes held, counting each entry's key, value and a fixed 128 bytes of bookkeeping, 64 MiB when zero. The zero value is bounded.
+`MaxEntries` is the most values held, 10,000 when zero; past it the least recently used goes. It is also, apart from them, the most locks held; past it `Add` is an error. `MaxBytes` is the most bytes held by values and locks together, counting each entry's key, value and a fixed 128 bytes of bookkeeping, 64 MiB when zero; past it the least recently used value goes, and an entry the locks leave no room for is an error. The zero value is bounded.
 
 ### `cache.MemoryStats`
 
 ```go
 type MemoryStats struct {
 	Entries   int
+	Locks     int
 	Bytes     int64
 	Evictions uint64
 }
 ```
 
-`Entries` is how many entries are held, expired ones that have not been touched included. `Bytes` is what they count against `MaxBytes`. `Evictions` is how many live entries were dropped to stay inside the limits since the store was made (expired entries purged during eviction are not counted); a rising number is a cache too small for its working set.
+`Entries` is how many values are held, expired ones that have not been touched included; it is at most `MaxEntries`. `Locks` is how many entries made by `Add` are held, ended ones not yet touched included; it is at most `MaxEntries` too. `Bytes` is what both count against `MaxBytes`. `Evictions` is how many live values were dropped to stay inside the limits since the store was made (expired entries purged during eviction are not counted); a rising number is a cache too small for its working set.
 
 ### `cache.DefaultMemoryEntries`
 
@@ -316,7 +321,7 @@ type MemoryStats struct {
 const DefaultMemoryEntries = 10_000
 ```
 
-DefaultMemoryEntries is the most entries a Memory holds when `MemoryOptions.MaxEntries` is zero.
+DefaultMemoryEntries is the most values, and apart from them the most locks, a Memory holds when `MemoryOptions.MaxEntries` is zero.
 
 ### `cache.DefaultMemoryBytes`
 
@@ -332,7 +337,7 @@ DefaultMemoryBytes is the most bytes a Memory holds when `MemoryOptions.MaxBytes
 func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store)
 ```
 
-TestStore checks a `cache.Store` against the contract of its doc comment, one subtest a promise, named as a sentence about behaviour. `newStore` is called once for each subtest and must return a store with no state of any earlier one. Each subtest hands the store a context that carries a `bitetest.Clock` and moves it, so the suite never sleeps and a store that reads its own clock fails at once. The suite lives in `bites/cache/cachetest` and not in [`bitetest`](./bitetest.md) because the interface is the module's ([ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)).
+TestStore checks a `cache.Store` against the contract of its doc comment, one subtest a promise, named as a sentence about behaviour. `newStore` is called once for each subtest and must return a store with no state of any earlier one. The subtests hand the store a context that carries a `bitetest.Clock` and move it, so the suite never sleeps and a store that reads its own clock fails at once. Two more hand it an app clock that runs 2 s ahead of and behind the machine's, and hold `Entry.Expires` to the app's clock. The suite lives in `bites/cache/cachetest` and not in [`bitetest`](./bitetest.md) because the interface is the module's ([ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md)).
 
 ### `cachetest.TestLock`
 

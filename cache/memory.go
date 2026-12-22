@@ -2,20 +2,21 @@ package cache
 
 import (
 	"bytes"
+	"container/heap"
 	"container/list"
 	"context"
 	"fmt"
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/nevindra/bites"
 )
 
-// DefaultMemoryEntries is the most entries a Memory holds when MemoryOptions.MaxEntries is zero.
+// DefaultMemoryEntries is the most values, and apart from them the most locks, a Memory holds when
+// MemoryOptions.MaxEntries is zero.
 const DefaultMemoryEntries = 10_000
 
 // DefaultMemoryBytes is the most bytes a Memory holds when MemoryOptions.MaxBytes is zero (64 MiB).
@@ -25,31 +26,38 @@ const DefaultMemoryBytes = 64 << 20
 // map slot, the list element and the struct.
 const entryOverhead = 128
 
-// MemoryOptions are the settings of NewMemory. The zero value is a store of 10,000 entries and
-// 64 MiB: a memory store is bounded whatever the options say.
+// MemoryOptions are the settings of NewMemory. The zero value is a store of 10,000 values, 10,000
+// locks and 64 MiB: a memory store is bounded whatever the options say. A lock is an entry Add made,
+// which is how a Cache takes one: it is never dropped to make room, so it ends at its ttl or when it
+// is deleted, and when there is no room for another the Add is an error.
 type MemoryOptions struct {
-	// MaxEntries is the most entries held; past it the least recently used goes. Zero means
-	// 10,000. Negative is refused.
+	// MaxEntries is the most values held, past which the least recently used goes, and apart from
+	// them the most locks held, past which Add is an error. Zero means 10,000. Negative is refused.
 	MaxEntries int
 	// MaxBytes is the most bytes held, counting each entry's key, value and a fixed 128 bytes of
-	// bookkeeping; past it the least recently used goes. Zero means 64 MiB. Negative is refused.
+	// bookkeeping, of values and locks together; past it the least recently used value goes, and an
+	// entry that the locks leave no room for is an error. Zero means 64 MiB. Negative is refused.
 	// A single entry larger than MaxBytes is an error from Set, since it could never stay.
 	MaxBytes int64
 }
 
 // MemoryStats is a point-in-time count of a Memory.
 type MemoryStats struct {
-	// Entries is how many entries are held, expired ones that have not been touched included.
+	// Entries is how many values are held, expired ones that have not been touched included. It is
+	// at most MaxEntries.
 	Entries int
-	// Bytes is what they count against MaxBytes.
+	// Locks is how many entries made by Add are held, those that ended and have not been touched
+	// included. It is at most MaxEntries.
+	Locks int
+	// Bytes is what values and locks count against MaxBytes.
 	Bytes int64
-	// Evictions is how many live entries were dropped to stay inside MaxEntries or MaxBytes since
+	// Evictions is how many live values were dropped to stay inside MaxEntries or MaxBytes since
 	// the store was made. A rising number is a cache too small for its working set.
 	Evictions uint64
 }
 
 // Memory is a Store in the process's memory, bounded by entries and bytes, dropping the least
-// recently used. It is private to one process: two instances do not share it, so use it for a
+// recently used value and never a lock (see MemoryOptions). It is private to one process: two instances do not share it, so use it for a
 // cache that may differ between instances (a parsed template, a looked-up setting) and for tests,
 // and use modules/pg/cache or modules/redis/cache for one that must not. Make one with NewMemory;
 // the zero value is not usable. It starts no goroutine: an expired entry is dropped when it is read,
@@ -59,16 +67,38 @@ type Memory struct {
 	maxBytes   int64
 
 	mu        sync.Mutex
-	items     map[string]*list.Element
-	order     *list.List // front is the most recently used
-	bytes     int64
+	items     map[string]*memEntry
+	order     *list.List // the values, front is the most recently used
+	locks     lockHeap   // the locks, the next one to end first
+	bytes     int64      // of values and locks
+	lockBytes int64
 	evictions uint64
+	writes    watches // the keys a Remember is computing
 }
 
 type memEntry struct {
 	key     string
 	value   []byte
 	expires time.Time
+	el      *list.Element // its place in order; nil for a lock
+	at      int           // its place in locks, for a lock
+}
+
+func (e *memEntry) isLock() bool { return e.el == nil }
+
+// lockHeap orders the locks by their end, so the ones that ended are found without reading the rest.
+type lockHeap []*memEntry
+
+func (h lockHeap) Len() int           { return len(h) }
+func (h lockHeap) Less(i, j int) bool { return h[i].expires.Before(h[j].expires) }
+func (h lockHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i]; h[i].at, h[j].at = i, j }
+func (h *lockHeap) Push(x any)        { e := x.(*memEntry); e.at = len(*h); *h = append(*h, e) }
+func (h *lockHeap) Pop() any {
+	old := *h
+	e := old[len(old)-1]
+	old[len(old)-1] = nil
+	*h = old[:len(old)-1]
+	return e
 }
 
 func (e *memEntry) size() int64 { return int64(len(e.key)+len(e.value)) + entryOverhead }
@@ -92,107 +122,155 @@ func NewMemory(o MemoryOptions) *Memory {
 	if o.MaxBytes == 0 {
 		o.MaxBytes = DefaultMemoryBytes
 	}
-	return &Memory{maxEntries: o.MaxEntries, maxBytes: o.MaxBytes, items: map[string]*list.Element{}, order: list.New()}
+	return &Memory{maxEntries: o.MaxEntries, maxBytes: o.MaxBytes, items: map[string]*memEntry{}, order: list.New(), writes: watches{}}
 }
 
 // Stats returns the counts of the store now.
 func (m *Memory) Stats() MemoryStats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return MemoryStats{Entries: len(m.items), Bytes: m.bytes, Evictions: m.evictions}
+	return MemoryStats{Entries: m.order.Len(), Locks: len(m.locks), Bytes: m.bytes, Evictions: m.evictions}
 }
 
 // live returns key's entry when it is there and not expired at now; an expired one is dropped. The
 // caller holds mu.
-func (m *Memory) live(key string, now time.Time) (*list.Element, *memEntry) {
-	el, ok := m.items[key]
-	if !ok {
-		return nil, nil
+func (m *Memory) live(key string, now time.Time) *memEntry {
+	e := m.items[key]
+	if e == nil {
+		return nil
 	}
-	e := el.Value.(*memEntry)
 	if !e.expires.After(now) {
-		m.remove(el)
-		return nil, nil
+		m.remove(e)
+		return nil
 	}
-	return el, e
+	return e
 }
 
-func (m *Memory) remove(el *list.Element) {
-	e := m.order.Remove(el).(*memEntry)
+func (m *Memory) remove(e *memEntry) {
 	delete(m.items, e.key)
 	m.bytes -= e.size()
+	if e.isLock() {
+		heap.Remove(&m.locks, e.at)
+		m.lockBytes -= e.size()
+		return
+	}
+	m.order.Remove(e.el)
 }
 
-// isControlKey reports whether key belongs to a non-value control namespace (locks "l:",
-// Remember Exclusive locks "r:", or Forget notes "t:") rather than cached values ("v:").
-func isControlKey(key string) bool {
-	if len(key) >= 2 && key[1] == ':' {
-		switch key[0] {
-		case 'l', 'r', 't':
-			return true
-		case 'v':
-			return false
-		}
-	}
-	best := len(key)
-	control := false
-	if i := strings.Index(key, ":v:"); i >= 0 && i < best {
-		best = i
-		control = false
-	}
-	if i := strings.Index(key, ":l:"); i >= 0 && i < best {
-		best = i
-		control = true
-	}
-	if i := strings.Index(key, ":r:"); i >= 0 && i < best {
-		best = i
-		control = true
-	}
-	if i := strings.Index(key, ":t:"); i >= 0 && i < best {
-		best = i
-		control = true
-	}
-	return control
-}
-
-// evict drops entries from the tail until the store is within MaxEntries and MaxBytes. Expired
-// entries are purged without counting as live evictions; unexpired control entries (locks and
-// Forget notes) and keep are skipped so value-cache churn never drops an active lock or note. The
-// caller holds mu.
-func (m *Memory) evict(now time.Time, keep *list.Element) {
-	for el := m.order.Back(); el != nil && (len(m.items) > m.maxEntries || m.bytes > m.maxBytes); {
-		prev := el.Prev()
-		if el == keep {
-			el = prev
-			continue
-		}
-		e := el.Value.(*memEntry)
-		if !e.expires.After(now) {
-			m.remove(el)
-			el = prev
-			continue
-		}
-		if isControlKey(e.key) {
-			el = prev
-			continue
-		}
-		m.remove(el)
-		m.evictions++
-		el = prev
+// used marks a value as the most recently used; a lock has no place in that order.
+func (m *Memory) used(e *memEntry) {
+	if !e.isLock() {
+		m.order.MoveToFront(e.el)
 	}
 }
 
-// put stores value under key, which has no live entry or is being replaced, and evicts what no
-// longer fits. The caller holds mu and has checked that the entry fits alone.
-func (m *Memory) put(key string, value []byte, now, expires time.Time) {
-	if el, ok := m.items[key]; ok {
-		m.remove(el)
+// purgeLocks drops the locks that ended. The caller holds mu.
+func (m *Memory) purgeLocks(now time.Time) {
+	for len(m.locks) > 0 && !m.locks[0].expires.After(now) {
+		m.remove(m.locks[0])
+	}
+}
+
+// room says whether an entry of size bytes can be stored under key. A lock is never dropped to make
+// room, so a new lock needs one of MaxEntries places, and every entry needs the bytes of MaxBytes
+// that the other locks do not hold; values are dropped for the rest. The caller holds mu.
+func (m *Memory) room(key string, size int64, lock bool, now time.Time) error {
+	others := func() (n int, held int64) {
+		n, held = len(m.locks), m.lockBytes
+		if old := m.items[key]; old != nil && old.isLock() {
+			n, held = n-1, held-old.size()
+		}
+		return n, held
+	}
+	if n, held := others(); (!lock || n < m.maxEntries) && held+size <= m.maxBytes {
+		return nil
+	}
+	m.purgeLocks(now)
+	n, held := others()
+	if lock && n >= m.maxEntries {
+		return fmt.Errorf("cache: the memory store holds %d locks that have not ended, its MaxEntries, so it takes no more: release locks, give them a shorter ttl, or raise MemoryOptions.MaxEntries", n)
+	}
+	if held+size > m.maxBytes {
+		return fmt.Errorf("cache: the locks the memory store holds take %d of its MaxBytes of %d, so an entry of %d bytes does not fit beside them: release locks, give them a shorter ttl, or raise MemoryOptions.MaxBytes", held, m.maxBytes, size)
+	}
+	return nil
+}
+
+// evict drops the least recently used values until the store is within MaxEntries values and
+// MaxBytes. An expired one is dropped without counting as an eviction. The caller holds mu and
+// asked room first, so the entry just stored stays.
+func (m *Memory) evict(now time.Time) {
+	if m.bytes > m.maxBytes {
+		m.purgeLocks(now)
+	}
+	for m.order.Len() > 0 && (m.order.Len() > m.maxEntries || m.bytes > m.maxBytes) {
+		e := m.order.Back().Value.(*memEntry)
+		if e.expires.After(now) {
+			m.evictions++
+		}
+		m.remove(e)
+	}
+}
+
+// put stores a copy of value under key, replacing what was there, and drops the values that no longer
+// fit. The caller holds mu and has asked room.
+func (m *Memory) put(key string, value []byte, lock bool, now, expires time.Time) {
+	if e := m.items[key]; e != nil {
+		m.remove(e)
 	}
 	e := &memEntry{key: key, value: bytes.Clone(value), expires: expires}
-	el := m.order.PushFront(e)
-	m.items[key] = el
+	m.items[key] = e
 	m.bytes += e.size()
-	m.evict(now, el)
+	if lock {
+		heap.Push(&m.locks, e)
+		m.lockBytes += e.size()
+	} else {
+		e.el = m.order.PushFront(e)
+	}
+	m.evict(now)
+}
+
+// write is put once there is room for it. The caller holds mu.
+func (m *Memory) write(key string, value []byte, lock bool, now, expires time.Time) error {
+	if err := m.room(key, int64(len(key)+len(value))+entryOverhead, lock, now); err != nil {
+		return err
+	}
+	m.writes.wrote(key)
+	m.put(key, value, lock, now, expires)
+	return nil
+}
+
+// watch starts counting the writes of key, for a run of Remember that computes its value; unwatch
+// ends it.
+func (m *Memory) watch(key string) (*watched, uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.writes.open(key)
+}
+
+func (m *Memory) unwatch(key string, w *watched) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.writes.close(key, w)
+}
+
+// setUnwritten is Set, done only when key was not written since seen was read from w: one step, so
+// a value computed before a Set or a Delete never comes after it.
+func (m *Memory) setUnwritten(ctx context.Context, key string, value []byte, ttl time.Duration, w *watched, seen uint64) (bool, error) {
+	if err := m.check(ctx, key, value, ttl); err != nil {
+		return false, err
+	}
+	now := bites.Now(ctx)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if w.writes != seen {
+		return false, nil
+	}
+	if err := m.room(key, int64(len(key)+len(value))+entryOverhead, false, now); err != nil {
+		return false, err
+	}
+	m.put(key, value, false, now, now.Add(ttl))
+	return true, nil
 }
 
 func (m *Memory) checkSize(key string, value []byte) error {
@@ -221,15 +299,16 @@ func (m *Memory) Get(ctx context.Context, key string) (Entry, bool, error) {
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	el, e := m.live(key, now)
+	e := m.live(key, now)
 	if e == nil {
 		return Entry{}, false, nil
 	}
-	m.order.MoveToFront(el)
+	m.used(e)
 	return Entry{Value: e.value, Expires: e.expires}, true, nil
 }
 
-// Set stores a copy of value under key for ttl. An entry too large for MaxBytes alone is an error.
+// Set stores a copy of value under key for ttl, as a value. An entry too large for MaxBytes alone,
+// or for what the locks leave of it, is an error.
 func (m *Memory) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	if err := m.check(ctx, key, value, ttl); err != nil {
 		return err
@@ -237,11 +316,12 @@ func (m *Memory) Set(ctx context.Context, key string, value []byte, ttl time.Dur
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.put(key, value, now, now.Add(ttl))
-	return nil
+	return m.write(key, value, false, now, now.Add(ttl))
 }
 
-// Add stores value under key only when no live entry holds it.
+// Add stores value under key only when no live entry holds it. What it stores is a lock: it is
+// never dropped to make room, and Add is an error when MaxEntries locks are held or they leave no
+// room in MaxBytes.
 func (m *Memory) Add(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
 	if err := m.check(ctx, key, value, ttl); err != nil {
 		return false, err
@@ -249,10 +329,12 @@ func (m *Memory) Add(ctx context.Context, key string, value []byte, ttl time.Dur
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, e := m.live(key, now); e != nil {
+	if m.live(key, now) != nil {
 		return false, nil
 	}
-	m.put(key, value, now, now.Add(ttl))
+	if err := m.write(key, value, true, now, now.Add(ttl)); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -264,11 +346,12 @@ func (m *Memory) Delete(ctx context.Context, key string) (bool, error) {
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	el, e := m.live(key, now)
+	m.writes.wrote(key) // of an absent key too: a value being computed for it must not appear after
+	e := m.live(key, now)
 	if e == nil {
 		return false, nil
 	}
-	m.remove(el)
+	m.remove(e)
 	return true, nil
 }
 
@@ -280,11 +363,12 @@ func (m *Memory) DeleteIf(ctx context.Context, key string, value []byte) (bool, 
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	el, e := m.live(key, now)
+	e := m.live(key, now)
 	if e == nil || !bytes.Equal(e.value, value) {
 		return false, nil
 	}
-	m.remove(el)
+	m.writes.wrote(key)
+	m.remove(e)
 	return true, nil
 }
 
@@ -300,7 +384,7 @@ func (m *Memory) ExtendIf(ctx context.Context, key string, value []byte, ttl tim
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	el, e := m.live(key, now) // an entry that ended is never revived
+	e := m.live(key, now) // an entry that ended is never revived
 	if e == nil {
 		return false, nil
 	}
@@ -308,7 +392,10 @@ func (m *Memory) ExtendIf(ctx context.Context, key string, value []byte, ttl tim
 		return false, nil // another holder's token
 	}
 	e.expires = now.Add(ttl)
-	m.order.MoveToFront(el)
+	if e.isLock() {
+		heap.Fix(&m.locks, e.at)
+	}
+	m.used(e)
 	return true, nil
 }
 
@@ -323,13 +410,15 @@ func (m *Memory) Increment(ctx context.Context, key string, delta int64, ttl tim
 	now := bites.Now(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	el, e := m.live(key, now)
+	e := m.live(key, now)
 	if e == nil {
 		encoded := strconv.AppendInt(nil, delta, 10)
 		if err := m.checkSize(key, encoded); err != nil {
 			return 0, err
 		}
-		m.put(key, encoded, now, now.Add(ttl))
+		if err := m.write(key, encoded, false, now, now.Add(ttl)); err != nil {
+			return 0, err
+		}
 		return delta, nil
 	}
 	cur, err := strconv.ParseInt(string(e.value), 10, 64)
@@ -344,10 +433,48 @@ func (m *Memory) Increment(ctx context.Context, key string, delta int64, ttl tim
 	if err := m.checkSize(key, encoded); err != nil {
 		return 0, err
 	}
-	m.bytes -= e.size()
+	if err := m.room(key, int64(len(key)+len(encoded))+entryOverhead, e.isLock(), now); err != nil {
+		return 0, err
+	}
+	m.writes.wrote(key)
+	grown := int64(len(encoded) - len(e.value))
 	e.value = encoded
-	m.bytes += e.size()
-	m.order.MoveToFront(el)
-	m.evict(now, el)
+	m.bytes += grown
+	if e.isLock() {
+		m.lockBytes += grown
+	}
+	m.used(e)
+	m.evict(now)
 	return sum, nil
+}
+
+// watches are the keys a run of Remember is computing, each with a count of the writes of it since.
+// A key nobody watches costs a write one map lookup, and there are never more keys than runs.
+type watches map[string]*watched
+
+type watched struct {
+	runs   int
+	writes uint64
+}
+
+func (w watches) open(key string) (*watched, uint64) {
+	e := w[key]
+	if e == nil {
+		e = &watched{}
+		w[key] = e
+	}
+	e.runs++
+	return e, e.writes
+}
+
+func (w watches) close(key string, e *watched) {
+	if e.runs--; e.runs == 0 {
+		delete(w, key)
+	}
+}
+
+func (w watches) wrote(key string) {
+	if e := w[key]; e != nil {
+		e.writes++
+	}
 }

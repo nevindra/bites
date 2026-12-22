@@ -355,7 +355,7 @@ func (d shiftedClockDB) QueryRow(ctx context.Context, sql string, args ...any) p
 }
 
 func TestServerClockIsUsedByDefaultWhenNoCustomClockIsInjected(t *testing.T) {
-	_, pool := newStore(t, pgcache.Options{})
+	plain, pool := newStore(t, pgcache.Options{})
 	shifted := pgcache.NewWith(shiftedClockDB{DB: pool, shift: "1 hour"}, pgcache.Options{Log: quiet})
 	// Using plain context.Background() (no bitetest.Clock): expiry must be computed on Postgres's
 	// statement_timestamp() (+1h), not local time.Now().
@@ -367,8 +367,16 @@ func TestServerClockIsUsedByDefaultWhenNoCustomClockIsInjected(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Get on shifted server clock = (%+v, %v, %v); want hit", e, ok, err)
 	}
-	if d := e.Expires.Sub(before); d < 50*time.Minute || d > 70*time.Minute {
-		t.Fatalf("Expires - localNow = %v; want ~61m (Postgres statement_timestamp() + 1h + 1m TTL)", d)
+	// Expires is on the app's clock: the minute the entry has left, not the server's instant.
+	if d := e.Expires.Sub(before); d < 50*time.Second || d > 70*time.Second {
+		t.Fatalf("Expires - localNow = %v; want ~1m, the life left added to the app's now", d)
+	}
+	// An entry the unshifted server wrote for a minute has ended for one that is an hour ahead.
+	if err := plain.Set(context.Background(), "plain", []byte("v"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := shifted.Get(context.Background(), "plain"); err != nil || ok {
+		t.Fatalf("Get an hour ahead of the server that wrote a minute's entry = (%v, %v); want a miss", ok, err)
 	}
 	// Locking and extending also agree on Postgres's clock.
 	if ok, err := shifted.Add(context.Background(), "lock", []byte("tok"), time.Minute); err != nil || !ok {

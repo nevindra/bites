@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -418,6 +420,33 @@ func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store) {
 			t.Fatal("an ExtendIf with a ttl that is not positive changed the entry")
 		}
 	})
+	for _, skew := range []time.Duration{2 * time.Second, -2 * time.Second} {
+		t.Run(fmt.Sprintf("Expires is on the app's clock when the app's is %v off the store's", skew), func(t *testing.T) {
+			ctx := contextOn(t, skewed(skew))
+			s := newStore(t)
+			now := bites.Now(ctx)
+			set(t, ctx, s, "k", "v", 10*time.Second)
+			e, ok, err := s.Get(ctx, "k")
+			if err != nil || !ok {
+				t.Fatalf("Get = (%v, %v)", ok, err)
+			}
+			if d := e.Expires.Sub(now.Add(10 * time.Second)); d < -time.Second || d > time.Second {
+				t.Fatalf("Expires is %v off the app's now plus ttl: give bites.Now(ctx) plus the life the entry has left, never an instant read from another clock", d)
+			}
+			c := cache.New(cache.Options{Store: s, Log: slog.New(slog.DiscardHandler)})
+			var runs atomic.Int32
+			for range 20 {
+				v, err := c.Remember(ctx, "stale", 1500*time.Millisecond, func(context.Context) (int, error) { return int(runs.Add(1)), nil }, cache.StaleFor(10*time.Second))
+				if err != nil || v != 1 {
+					t.Fatalf("Remember = (%d, %v); want the value of the first run", v, err)
+				}
+			}
+			time.Sleep(50 * time.Millisecond) // a refresh that was started has run by now
+			if n := runs.Load(); n != 1 {
+				t.Fatalf("20 calls inside the ttl ran the function %d times; want 1", n)
+			}
+		})
+	}
 	run("a done context changes nothing and returns its error", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, s cache.Store) {
 		set(t, ctx, s, "k", "v", ttl)
 		done, cancel := context.WithCancel(ctx)
@@ -462,14 +491,27 @@ func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store) {
 	})
 }
 
+// skewed is the clock of an instance whose time differs from its store's by a fixed step: it runs,
+// so a store judges expiry on its own clock, and Now is off by the step.
+type skewed time.Duration
+
+func (s skewed) Now() time.Time                                  { return time.Now().Add(time.Duration(s)) }
+func (s skewed) AfterFunc(d time.Duration, f func()) bites.Timer { return time.AfterFunc(d, f) }
+
 // Context returns a context that carries an app on a new bitetest.Clock, which bites.Now reads, and
 // the clock: a test of a Cache or a Store that moves time uses it as the suite does. The app is
 // stopped when t ends.
 func Context(t *testing.T) (context.Context, *bitetest.Clock) {
 	t.Helper()
 	clk := bitetest.NewClock()
+	return contextOn(t, clk), clk
+}
+
+// contextOn is a context that carries an app on clock, stopped when t ends.
+func contextOn(t *testing.T, clock bites.Clock) context.Context {
+	t.Helper()
 	got := make(chan context.Context, 1)
-	app := bites.New(bites.Options{Clock: clk})
+	app := bites.New(bites.Options{Clock: clock})
 	app.Manage(job.Worker("cachetest-clock", func(ctx context.Context) error {
 		got <- ctx
 		<-ctx.Done()
@@ -478,9 +520,9 @@ func Context(t *testing.T) (context.Context, *bitetest.Clock) {
 	bitetest.New(t, app)
 	select {
 	case ctx := <-got:
-		return ctx, clk
+		return ctx
 	case <-time.After(5 * time.Second):
 		t.Fatal("cachetest: the app that carries the suite's clock did not start in 5s")
-		return nil, nil
+		return nil
 	}
 }

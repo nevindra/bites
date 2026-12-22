@@ -12,7 +12,15 @@ The package `github.com/nevindra/bites/cache` keeps typed values with a lifetime
 c := cache.New(cache.Options{Store: cache.NewMemory(cache.MemoryOptions{})}) // one process
 ```
 
-A memory store is private to one process, so two instances each have their own. It is bounded to **10,000 entries and 64 MiB** unless you say otherwise. Under LRU eviction pressure, active locks and `Forget` notes are protected so value churn never drops them.
+A memory store is private to one process, so two instances each have their own. It is bounded unless you say otherwise:
+
+| Limit | Default | Past it |
+|---|---|---|
+| Values | **10,000** (`MaxEntries`) | the least recently used value goes |
+| Locks, counted apart | **10,000** (`MaxEntries`) | `Lock` and `TryLock` return an error |
+| Bytes, values and locks | **64 MiB** (`MaxBytes`) | values go; an entry the locks leave no room for is an error |
+
+A lock is never dropped to make room.
 
 When the cache must be one for the application, use one of two stores:
 
@@ -76,7 +84,8 @@ err = c.Set(ctx, "profile:7", p, time.Hour)
 removed, err := c.Forget(ctx, "profile:7") // after the write commits
 ```
 
-- A `Remember` already running for the key does not put back what it read before the write: `Forget` leaves a note that the run checks after it stores.
+- `Set` and `Forget` win over a `Remember` already running for the key, on this instance or another. Its callers get what it computed, and the cache does not keep it.
+- Call both after the write commits. Use `Forget` for a key several writers change: two `Set`s can arrive in another order than the commits.
 - A struct value is stored with a tag of its shape. After a deploy that adds a field, old entries are misses (logged), not zero values.
 
 ## Serve a stale value while it refreshes
@@ -85,7 +94,7 @@ removed, err := c.Forget(ctx, "profile:7") // after the write commits
 c.Remember(ctx, "rates", time.Minute, fetchRates, cache.StaleFor(time.Hour))
 ```
 
-For a minute the value is fresh. For the next hour a caller gets the old value at once and one background refresh runs. If the refresh fails, it is logged and the old value is served until the hour ends.
+For a minute the value is fresh. For the next hour a caller gets the old value at once and one background refresh runs. If the refresh fails, it is logged and the old value is served until the hour ends. The next try waits **1 s**, doubling to **30 s**.
 
 Give every call for that key the same `StaleFor`.
 

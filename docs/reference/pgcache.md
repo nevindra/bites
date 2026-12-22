@@ -27,7 +27,7 @@ CREATE INDEX IF NOT EXISTS "bites_cache_expires_idx" ON "bites_cache" (expires);
 What to know before using it:
 
 - **One round trip for each call.** Measured against Postgres 18 over loopback, a `Get` is about 17 µs and 11 allocations; a network adds its round trip.
-- **The end uses Postgres's clock by default**, in microseconds (`statement_timestamp()`), so instances whose local clocks differ agree on every lock and TTL; when `ctx` carries a test clock (`bitetest.Clock`), `bites.Now(ctx)` is passed instead so advancing the test clock moves the store.
+- **The end uses Postgres's clock by default**, in microseconds (`statement_timestamp()`), so instances whose local clocks differ agree on every lock and TTL; when `ctx` carries a test clock (`bitetest.Clock`), `bites.Now(ctx)` is passed instead so advancing the test clock moves the store. `Get` answers [`Entry.Expires`](./cache.md#cacheentry) on the app's clock: `bites.Now(ctx)` plus the life the row has left.
 - **A lock is one statement at each step**: `Add` an `INSERT ... ON CONFLICT DO UPDATE ... WHERE expires <= now`, `DeleteIf` a `DELETE` and `ExtendIf` an `UPDATE` that each name the token and `expires > now`, so a holder whose ttl ended neither removes nor extends the next holder's lock, nor brings its own back (`specs/cache-lock`).
 - **The table is `UNLOGGED`**: a crash of Postgres or a failover to a replica empties it, and with it the locks held in it, so a holder keeps working while another takes the lock.
 - **The table has no size limit.** It holds what was written within one ttl and one sweep; a client that makes many keys fills it up to those, so bound the keys the application builds from input.

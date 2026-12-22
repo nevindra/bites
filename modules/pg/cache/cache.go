@@ -5,7 +5,8 @@
 // An entry is one row: the key, the bytes and the end of the entry in microseconds. By default
 // every expiration is judged on Postgres's clock (statement_timestamp()) so instances whose clocks
 // differ agree on every lock and TTL; when ctx carries a test clock (bitetest.Clock), bites.Now(ctx)
-// is used so advancing the test clock moves the store.
+// is used so advancing the test clock moves the store. What Get returns as Entry.Expires is on the
+// app's clock: bites.Now(ctx) plus the life the row has left.
 // Every change is one statement and so one round trip, atomic for the key across every instance: an
 // INSERT ... ON CONFLICT DO UPDATE that takes the row lock decides who adds a free key and how a
 // counter adds up, and a DELETE or an UPDATE that names the value is how a lock is released or
@@ -156,8 +157,9 @@ func newStore(db pg.DB, o Options, where string) *Store {
 	}
 	s.q = queries{
 		// $1 key, $2 now (microseconds, or NULL for statement_timestamp()). A row is live while
-		// expires > now.
-		get: `SELECT value, expires FROM ` + t + ` WHERE key = $1 AND expires > ` + nowSQL(2),
+		// expires > now. It answers the life the row has left, not its end, which is on this
+		// statement's clock and not the app's.
+		get: `SELECT value, expires - ` + nowSQL(2) + ` FROM ` + t + ` WHERE key = $1 AND expires > ` + nowSQL(2),
 		// $1 key, $2 value, $3 now (or NULL), $4 ttl in microseconds
 		set: `INSERT INTO ` + t + ` (key, value, expires) VALUES ($1, $2, ` + nowSQL(3) + ` + $4)
 ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires`,
@@ -298,17 +300,19 @@ func (s *Store) Get(ctx context.Context, key string) (cache.Entry, bool, error) 
 		return cache.Entry{}, false, err
 	}
 	var (
-		v []byte
-		e int64
+		v    []byte
+		left int64
 	)
-	err := s.db.QueryRow(ctx, s.q.get, key, nowArg(ctx)).Scan(&v, &e)
+	// Read before the query, so Expires is never later than the end the server holds.
+	now := bites.Now(ctx)
+	err := s.db.QueryRow(ctx, s.q.get, key, nowArg(ctx)).Scan(&v, &left)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return cache.Entry{}, false, nil
 	}
 	if err != nil {
 		return cache.Entry{}, false, fmt.Errorf("pg/cache: get: %w", s.unmanaged(err))
 	}
-	return cache.Entry{Value: v, Expires: time.UnixMicro(e)}, true, nil
+	return cache.Entry{Value: v, Expires: now.Add(time.Duration(left) * time.Microsecond)}, true, nil
 }
 
 // Set replaces key with value, ending ttl from now.

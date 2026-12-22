@@ -148,8 +148,8 @@
     "edits": [
       {
         "file": "cache/memory.go",
-        "find": "\tel, e := m.live(key, now) // an entry that ended is never revived\n",
-        "replace": "\tel, _ := m.items[key]\n\tvar e *memEntry\n\tif el != nil {\n\t\te = el.Value.(*memEntry)\n\t}\n"
+        "find": "\te := m.live(key, now) // an entry that ended is never revived\n",
+        "replace": "\te := m.items[key]\n"
       }
     ]
   },
