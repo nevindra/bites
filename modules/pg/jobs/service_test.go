@@ -1133,3 +1133,49 @@ func TestSlowOnFailedDoesNotStarveHouseLoop(t *testing.T) {
 	}
 	waitFor(t, "periodic job to run while OnFailed is blocked", func() bool { return periodicRan.Load() >= 1 })
 }
+
+// Issue #202: the claim took every due job on a table whose statistics were taken while the queue
+// was idle, so a queue of two workers ran a whole burst at once.
+func TestAWorkerRunsNoMoreJobsAtOnceThanItsQueueHasWorkers(t *testing.T) {
+	t.Parallel()
+	for _, analyzed := range []bool{false, true} {
+		for _, burst := range []int{2, 3, 300} {
+			t.Run(fmt.Sprintf("analyzed=%v/burst=%d", analyzed, burst), func(t *testing.T) {
+				t.Parallel()
+				w := newWorld(t)
+				c := w.client(jobs.Options{Queues: map[string]int{"default": 2}, PollEvery: 20 * time.Millisecond, Log: slog.New(slog.DiscardHandler)})
+				var now, peak, ran atomic.Int64
+				k := c.Kind("send", func(context.Context, jobs.Job[mail]) error {
+					n := now.Add(1)
+					for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+					}
+					time.Sleep(5 * time.Millisecond)
+					now.Add(-1)
+					ran.Add(1)
+					return nil
+				})
+				if analyzed {
+					if _, err := w.pool.Exec(ctx, `ANALYZE "`+w.table+`"`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				serve(t, c)
+				tx, err := w.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback(ctx)
+				for range burst {
+					enqueue(t, k, tx, mail{To: "a@b"})
+				}
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "the burst to run", func() bool { return ran.Load() == int64(burst) })
+				if p := peak.Load(); p > 2 || burst == 300 && p < 2 {
+					t.Errorf("%d jobs ran at once at most, want 2: the queue has two workers", p)
+				}
+			})
+		}
+	}
+}

@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,87 +74,6 @@ func BenchmarkComplete(b *testing.B) {
 			b.StopTimer()
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "jobs/s")
 		})
-	}
-}
-
-// TestTheClaimQueryIsAnIndexScanOnATableOfAMillionCompletedJobs fills a table with 1,000,000
-// completed and 1,000 available jobs and prints the plans of the claim, the rescue and the prune,
-// failing when the claim is not an index scan of the claim index. It takes a while, so it runs only
-// with PGJOBS_EXPLAIN=1.
-func TestTheClaimQueryIsAnIndexScanOnATableOfAMillionCompletedJobs(t *testing.T) {
-	if os.Getenv("PGJOBS_EXPLAIN") == "" {
-		t.Skip("PGJOBS_EXPLAIN is not set; this test fills a table of a million rows")
-	}
-	w := newWorld(t)
-	c := w.client(jobs.Options{})
-	c.Kind("send", func(context.Context, jobs.Job[mail]) error { return nil })
-	began := time.Now()
-	for _, q := range []string{
-		`INSERT INTO "` + w.table + `" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at, attempted_at, finished_at)
-		 SELECT gen_random_uuid(), 'send', 'default', 'completed', '{"to": "a@b"}', 0, 1, 20, now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour', now() - (g % 3600) * interval '1 second'
-		 FROM generate_series(1, 1000000) g`,
-		`INSERT INTO "` + w.table + `" (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at)
-		 SELECT gen_random_uuid(), 'send', 'default', 'available', '{"to": "a@b"}', 0, 0, 20, now() - g * interval '1 ms', now() - g * interval '1 ms', now()
-		 FROM generate_series(1, 1000) g`,
-		`ANALYZE "` + w.table + `"`,
-	} {
-		if _, err := w.pool.Exec(ctx, q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Logf("filled in %v", time.Since(began))
-	explain := func(name, q string, args ...any) string {
-		tx, err := w.pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback(ctx)
-		rows, err := tx.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) "+q, args...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var lines []string
-		for rows.Next() {
-			var l string
-			rows.Scan(&l)
-			lines = append(lines, l)
-		}
-		plan := strings.Join(lines, "\n")
-		t.Logf("%s:\n%s", name, plan)
-		return plan
-	}
-	now := time.Now()
-	claim := `UPDATE "` + w.table + `" SET state = 'running', attempt = attempt + 1, attempted_at = $1, lease_until = $2, claim = $3
-WHERE id IN (
-	SELECT id FROM "` + w.table + `"
-	WHERE state = 'available' AND queue = $4 AND run_at <= $1 AND kind = ANY($5) AND NOT (id = ANY($7))
-	ORDER BY priority DESC, run_at, id
-	LIMIT $6
-	FOR UPDATE SKIP LOCKED)
-RETURNING id`
-	plan := explain("claim of 10", claim, now, now.Add(time.Minute), [16]byte{1}, "default", []string{"send"}, 10, [][16]byte{})
-	if !strings.Contains(plan, `Index Scan using "`+w.table+`_claim_idx"`) && !strings.Contains(plan, `Index Scan using `+w.table+`_claim_idx`) {
-		t.Errorf("the claim is not an index scan of the claim index")
-	}
-	if strings.Contains(plan, "Seq Scan") {
-		t.Errorf("the claim scans the table")
-	}
-	explain("rescue", `SELECT id FROM "`+w.table+`" WHERE state = 'running' AND lease_until < $1 LIMIT 1000 FOR UPDATE SKIP LOCKED`, now)
-	explain("prune batch", `SELECT id FROM "`+w.table+`" WHERE state = 'completed' AND finished_at IS NOT NULL AND finished_at < $1 LIMIT 1000 FOR UPDATE SKIP LOCKED`, now.Add(-30*time.Minute))
-	for range 3 {
-		began = time.Now()
-		if _, err := c.Counts(ctx); err != nil {
-			t.Fatal(err)
-		}
-		t.Logf("Counts over 1,001,000 rows took %v", time.Since(began))
-	}
-	for range 3 {
-		began = time.Now()
-		n, err := c.Work(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Logf("Work ran %d jobs in %v", n, time.Since(began))
 	}
 }
 

@@ -394,14 +394,21 @@ ON CONFLICT ` + unique + ` DO NOTHING RETURNING id, run_at <= created_at AS due
 )
 SELECT id, due FROM ins WHERE CASE WHEN due THEN pg_notify($13, $14) IS NOT NULL ELSE true END`,
 		existing: `SELECT id FROM ` + t + ` WHERE kind = $1 AND unique_key = $2 AND state IN ('available', 'running')`,
+		// The claim's limited select is an ARRAY(...), which Postgres runs once and before the UPDATE
+		// looks for its rows. As id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED) it is a join the
+		// planner may turn round: with statistics that say few jobs are available, it runs the select
+		// again for each row of an outer scan, each run passes over the jobs taken so far, and a claim
+		// of one takes every due job (issue #202). The outer statement does not repeat the state: the
+		// select has locked the rows and read their state under the lock. rescue and prune have the
+		// same form.
 		claim: `UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + at(1) + `, lease_until = ` + at(1) + ` + ` + us(2) + `, claim = $3
-WHERE state = 'available' AND id IN (
+WHERE id = ANY(ARRAY(
 	SELECT id FROM ` + t + `
 	WHERE state = 'available' AND queue = $4 AND run_at <= ` + at(1) + ` AND kind = ANY($5) AND NOT (id = ANY($7))
 	AND (SELECT paused_at FROM ` + qs + ` WHERE queue = $4 FOR SHARE) IS NULL
 	ORDER BY priority DESC, run_at, id
 	LIMIT $6
-	FOR UPDATE SKIP LOCKED)
+	FOR UPDATE SKIP LOCKED))
 RETURNING ` + cols,
 		// The writes that end an attempt are guarded by its claim. complete also ends an attempt whose
 		// handler completed it in its own transaction (completeIn), and fail also ends one whose
@@ -483,13 +490,13 @@ ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(q.paused_at, EXCLUDED.pau
 	finished_at = CASE WHEN attempt >= max_attempts THEN ` + at(1) + ` END,
 	run_at = ` + at(1) + ` + make_interval(secs => least(2 ^ least(attempt - 1, 12) - 1, 3600) * (1.0 + random() * 0.2)), lease_until = NULL, claim = NULL,
 	last_error = 'the lease ran out during attempt ' || attempt || ': the instance that ran it stopped without finishing it (a crash, a lost connection to the database, or a stop that could not wait)'
-WHERE id IN (
+WHERE id = ANY(ARRAY(
 	SELECT id FROM ` + t + ` WHERE state = 'running' AND lease_until < ` + at(1) + `
-	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED)
+	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED))
 RETURNING ` + cols,
-		prune: `DELETE FROM ` + t + ` WHERE id IN (
+		prune: `DELETE FROM ` + t + ` WHERE id = ANY(ARRAY(
 	SELECT id FROM ` + t + ` WHERE state = $1 AND finished_at IS NOT NULL AND finished_at < ` + at(2) + ` - ` + us(3) + `
-	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED)`,
+	LIMIT ` + fmt.Sprint(pruneBatch) + ` FOR UPDATE SKIP LOCKED))`,
 		period:    `INSERT INTO ` + p + ` (name, period) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET period = EXCLUDED.period WHERE ` + p + `.period < EXCLUDED.period RETURNING true`,
 		periodGet: `SELECT period FROM ` + p + ` WHERE name = $1`,
 		dbNow:     `SELECT statement_timestamp()`,

@@ -114,3 +114,29 @@ taskset -c 4-7,12-15 ./after -reps 15
 | one free key behind them (two claims) | 978 to 1,110 ms | 151 to 154 ms |
 
 The worst run of a round was 652 to 801 ms before and 79 to 81 ms after for the first scenario. What is left after is a read of every due job of the queue, filtered against the few running keys: a claim of a queue whose every due job belongs to a full key still reads them all, in about 0.4 µs a job here. A prefix of the claim's order holds each job's rank among all due jobs of its key, since the rank follows the same order, so the limit holds; a prefix filled by one key's jobs gives a batch smaller than the free workers (that key's free places), never an empty one, and the key is left out of the next claim once it is full.
+
+## The claim whose limit holds (2026-12-23)
+
+Issue #202: the claim was `UPDATE ... WHERE state = 'available' AND id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)`, and with statistics that say few jobs are available Postgres ran the limited select again for each row of an outer scan, so a claim of one took every due job. It is now `WHERE id = ANY(ARRAY(SELECT ... LIMIT n FOR UPDATE SKIP LOCKED))`. Machine: AMD Ryzen 7 9700X, Linux, Go 1.27.5, Postgres 18.7 in Docker over loopback with `fsync=off` and `synchronous_commit=off`, its container not pinned. Before is commit fe014b4, after is the working tree on top of it.
+
+**Stored jobs completed** (`BenchmarkComplete`, 3,000 jobs a run, client pinned to cores 4-7,12-15, six rounds, before and after interleaved, each run started when the machine was under 8% busy, since other work shared it):
+
+| Benchmark | Before (6 rounds) | After (6 rounds) | Change |
+|---|---|---|---|
+| Complete, 1 worker | 10,754 to 12,802 jobs/s | 11,619 to 13,117 jobs/s | inside the spread |
+| Complete, 8 workers | 23,311 to 32,169 jobs/s | 27,679 to 34,729 jobs/s | inside the spread |
+
+The figures of the sections above were not taken with the plan that broke the limit: on a table that holds only due jobs, a claim of one or of eight in the old form took all of 300, and took its one or eight of 1,000, 3,000 and 10,000.
+
+**One claim of ten** beside 50,000 completed jobs, with `ANALYZE` run before the due jobs arrived and autovacuum off for the table, so the statistics say that none is available. Five runs of each form in a transaction rolled back, the median:
+
+| Due jobs | `id = ANY(ARRAY(...))` | `MATERIALIZED` CTE | CTE, outer `state` kept | `id IN (...)`, before |
+|---|---|---|---|---|
+| 2,000 | 0.18 ms | 0.21 ms | 2.0 ms | 570 ms, took 2,000 |
+| 5,000 | 0.21 ms | 0.24 ms | 4.6 ms | 3,550 ms, took 5,000 |
+| 20,000 | 0.29 ms | 0.27 ms | 20 ms | past 30 s, took none |
+| 200,000 | 0.29 ms | 0.23 ms | 210 ms | not run |
+
+The first run of the array form was the slowest of its five, 0.8 to 2.7 ms: it was the first claim on the table. `TestTheClaimReadsNoMoreWhenTheTableKeepsMoreFinishedJobs` holds the plan (the claim index, then the primary key) and that a claim reads no more buffers beside 100,000 completed jobs than beside 10,000. On a million, `TestTheClaimQueryIsAnIndexScanOnATableOfAMillionCompletedJobs`, now in `claim_internal_test.go` and explaining the statement the Queue runs instead of a copy of it, printed 0.22 ms and 15 buffers of the claim index.
+
+**The sweeps of the other stores** (`pg/cache`, `pg/idempotency`, `pg/ratelimit`, `pg/session`) are `DELETE ... WHERE key IN (SELECT key ... LIMIT 1000 FOR UPDATE SKIP LOCKED)` with no filter on the outer table. Tried on tables of their shape, fresh, or analyzed with 0, 1, 2, 10, 200 and 50,000 live rows, then given 1,001, 3,000 and 20,000 expired rows, under a custom and a generic plan: 168 statements, each deleted exactly 1,000. They were left as they are.
