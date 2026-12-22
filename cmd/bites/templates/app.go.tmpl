@@ -140,6 +140,7 @@ func newApp(d Deps) *bites.App {
 	// through the app's own origins and refuses the rest.
 	app.Use(middleware.CSRF(middleware.CSRFOptions{Origins: d.Origins}))
 	auth := newAuth(app, d)
+	app.Provide(auth.SessionLogin)
 	app.Provide(auth.User)
 	app.Provide(auth.TokenLogin)
 [[- end]]

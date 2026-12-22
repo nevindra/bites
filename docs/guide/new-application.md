@@ -183,8 +183,10 @@ A client that is not a browser signs in with a personal API token. A user signed
 - "Signed in" is the policy `signedIn()` in `tokens.go`, an `AnyOf` of the session and the token. The API document offers each on the routes that take them, and never a call with neither.
 - The `User` Provider reads the token when one is sent and the session otherwise, so a handler asks for `User` either way. A token that is unknown, revoked or expired is the one 401, even beside a cookie.
 - A token carries the abilities it was made with (`notes:read`, `notes:write`). A route states the one it needs with `can(NotesWrite)` after `signedIn()`. A token without it is a 403 that names it. A session has every ability.
-- Making, listing and revoking tokens, and signing out, take the session alone (`app.Require(bites.Authenticated[Login](), bites.Allow(bySession))`, whose Router provides `SessionUser` as the User). A token there is the session's 401, or a 403 beside a cookie, so a leaked token cannot make another.
+- Making, listing and revoking tokens, and signing out, take the session alone (`app.Require(bites.Authenticated[SessionLogin](), bites.Allow(bySession))`, whose Router provides `SessionUser` as the User). A token there is the session's 401, or a 403 beside a cookie, so a leaked token cannot make another.
 - The time a token was last used is written at most once a minute.
+- A password reset ends every session and token, those of a request in flight too. It adds one to `users.auth_epoch`, which `SessionLogin` compares with the session's on each request.
+- In a policy or a Provider of your own, ask for `SessionLogin`, not `Login`. A new statement that changes a password adds one to `auth_epoch`.
 - A request with a token passes `CSRF`, with cookies or without, since no browser adds a Bearer header on its own. A session cookie sent with no `Origin` and no token is still a 403.
 - A new ability is a constant in `tokens.go`, a word in the `oneof` of `CreateToken.Body.Abilities` and an entry of `abilities`. `TestEveryAbilityCanBeGivenToAToken` holds them together.
 

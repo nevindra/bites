@@ -36,6 +36,8 @@ type User struct {
 	EmailVerified bool
 	// CreatedAt is when the account was made.
 	CreatedAt time.Time
+	// AuthEpoch counts the password changes of the account; no client is sent it.
+	AuthEpoch int `json:"-"`
 }
 
 // Account is a row of the users table, with the hash that only this file reads.
@@ -46,18 +48,24 @@ type Account struct {
 	// EmailVerifiedAt is absent until the link sent to the address was opened.
 	EmailVerifiedAt bites.Opt[time.Time]
 	CreatedAt       time.Time `db:",default"`
+	// AuthEpoch counts the password changes, and is read with PasswordHash: a session signed in
+	// with that password keeps it.
+	AuthEpoch int
 }
 
 // User is the account as a handler may see it.
 func (a Account) User() User {
 	_, verified := a.EmailVerifiedAt.Get()
-	return User{ID: a.ID, Email: a.Email, EmailVerified: verified, CreatedAt: a.CreatedAt}
+	return User{ID: a.ID, Email: a.Email, EmailVerified: verified, CreatedAt: a.CreatedAt, AuthEpoch: a.AuthEpoch}
 }
 
-// Login is what a session keeps: the user it signed in. SessionOwner lets RevokeOwner find every
-// session of one user, for "sign out everywhere" and a password change.
+// Login is what a session keeps: the user it signed in, and the account's AuthEpoch then.
+// SessionOwner lets RevokeOwner find every session of one user, for "sign out everywhere" and a
+// password change. A Login is only what the cookie's session says: to let a caller in, ask for
+// SessionLogin, which checks it against the account.
 type Login struct {
 	UserID int64
+	Epoch  int
 }
 
 func (l Login) SessionOwner() string { return owner(l.UserID) }
@@ -66,12 +74,15 @@ func owner(id int64) string { return strconv.FormatInt(id, 10) }
 
 var (
 	accounts       = pg.NewTable[Account]("users")
-	accountByEmail = pg.NewQuery[Account](`SELECT id, email, password_hash, email_verified_at, created_at FROM users WHERE email = $1`)
-	userByID       = pg.NewQuery[User](`SELECT id, email, email_verified_at IS NOT NULL AS email_verified, created_at FROM users WHERE id = $1`)
-	lockAccount    = pg.NewQuery[Account](`SELECT id, email, password_hash, email_verified_at, created_at FROM users WHERE id = $1 FOR UPDATE`)
-	setPassword    = pg.NewStatement(`UPDATE users SET password_hash = $2 WHERE id = $1`)
+	accountByEmail = pg.NewQuery[Account](`SELECT id, email, password_hash, email_verified_at, created_at, auth_epoch FROM users WHERE email = $1`)
+	userByID       = pg.NewQuery[User](`SELECT id, email, email_verified_at IS NOT NULL AS email_verified, created_at, auth_epoch FROM users WHERE id = $1`)
+	lockAccount    = pg.NewQuery[Account](`SELECT id, email, password_hash, email_verified_at, created_at, auth_epoch FROM users WHERE id = $1 FOR UPDATE`)
+	// setPassword changes the password and ends what was signed in with the old one: every
+	// statement that changes a password adds one to auth_epoch.
+	setPassword = pg.NewStatement(`UPDATE users SET password_hash = $2, auth_epoch = auth_epoch + 1 WHERE id = $1`)
 	// upgradeHash writes a stronger hash of the same password only over the hash the sign-in read,
-	// so it cannot put an old password back over one reset meanwhile.
+	// so it cannot put an old password back over one reset meanwhile. The password is the same, so
+	// auth_epoch stays and no one is signed out.
 	upgradeHash = pg.NewStatement(`UPDATE users SET password_hash = $3 WHERE id = $1 AND password_hash = $2`)
 	// setVerified writes the time once: a second use of the link changes no row.
 	setVerified = pg.NewStatement(`UPDATE users SET email_verified_at = $2 WHERE id = $1 AND email_verified_at IS NULL`)
@@ -151,7 +162,7 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	account.Post("/verify-email", a.ResendVerification, bites.ErrorStatuses(429))
 	// Managing the sessions and the tokens takes the session: an API token is a 403 here.
 	// A token alone is the session's 401 (it carries no session); beside a cookie, bySession's 403.
-	owner := app.Require(bites.Authenticated[Login](), bites.Allow(bySession)).Group("/auth")
+	owner := app.Require(bites.Authenticated[SessionLogin](), bites.Allow(bySession)).Group("/auth")
 	owner.Provide(a.SessionUser)
 	owner.Post("/sign-out", a.SignOut)
 	owner.Post("/sign-out-everywhere", a.SignOutEverywhere)
@@ -178,38 +189,51 @@ func newSessions(app *bites.App, d Deps) *session.Sessions[Login] {
 	})
 }
 
+// SessionLogin is a request whose session is good: its user is there, and the password has not
+// changed since the session signed in. It is what signedIn and the Providers ask for, and what a
+// policy of your own asks for in place of Login.
+type SessionLogin struct {
+	User User
+}
+
+// SessionLogin is the Provider of the request's good session. A request with no session, and one
+// whose user is gone or whose password changed since, is the same 401, which wraps
+// bites.ErrNoCredential: a bites.Opt[SessionLogin] is absent. It reads the user on every request,
+// so a deleted account and a reset password end a session at once, even one that a sign-in in
+// flight saved after the reset deleted the others.
+func (a *Auth) SessionLogin(ctx context.Context, login Login) (SessionLogin, error) {
+	u, err := userByID.One(ctx, a.db, login.UserID)
+	if errors.Is(err, pg.ErrNotFound) || (err == nil && u.AuthEpoch != login.Epoch) {
+		return SessionLogin{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
+	}
+	return SessionLogin{User: u}, err
+}
+
 // User is the Provider of the signed-in User, by the session or by an API token. A request with a
 // token is the token's, whatever cookie it also carries, so a token that is not good is its 401
-// even beside a session; a request with neither, or whose user is gone, is a 401. It reads the user
-// on every request, so a deleted account is signed out everywhere at once.
+// even beside a session; a request with neither, or whose user is gone, is a 401.
 func (a *Auth) User(ctx context.Context, in struct {
-	Login bites.Opt[Login]
-	Token bites.Opt[TokenLogin]
+	Session bites.Opt[SessionLogin]
+	Token   bites.Opt[TokenLogin]
 }) (User, error) {
-	var id int64
 	if tok, ok := in.Token.Get(); ok {
-		id = tok.UserID
-	} else if login, ok := in.Login.Get(); ok {
-		id = login.UserID
-	} else {
-		return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in, or send an API token as Authorization: Bearer <token>"))
+		u, err := userByID.One(ctx, a.db, tok.UserID)
+		if errors.Is(err, pg.ErrNotFound) {
+			return User{}, bites.Unauthorized("sign in first")
+		}
+		return u, err
 	}
-	u, err := userByID.One(ctx, a.db, id)
-	if errors.Is(err, pg.ErrNotFound) {
-		return User{}, bites.Unauthorized("sign in first")
+	if s, ok := in.Session.Get(); ok {
+		return s.User, nil
 	}
-	return u, err
+	return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in, or send an API token as Authorization: Bearer <token>"))
 }
 
 // SessionUser is the Provider of the User on the routes that manage sessions and tokens, which the
 // session's Router gives in place of User: it reads the session alone, so a token beside a cookie
 // can never act as its owner there, and the API document offers those routes the cookie only.
-func (a *Auth) SessionUser(ctx context.Context, login Login) (User, error) {
-	u, err := userByID.One(ctx, a.db, login.UserID)
-	if errors.Is(err, pg.ErrNotFound) {
-		return User{}, bites.Unauthorized("sign in first")
-	}
-	return u, err
+func (a *Auth) SessionUser(_ context.Context, s SessionLogin) (User, error) {
+	return s.User, nil
 }
 
 // verified is the policy of the routes for a user whose email address is verified: any other
@@ -303,7 +327,9 @@ func (a *Auth) SignIn(ctx context.Context, in SignIn) (User, error) {
 	if err != nil {
 		return User{}, err
 	}
-	in.Session.Set(Login{UserID: acct.ID})
+	// The epoch is the one read with the hash that was checked: a reset since then leaves this
+	// session signed out.
+	in.Session.Set(Login{UserID: acct.ID, Epoch: acct.AuthEpoch})
 	return acct.User(), nil
 }
 

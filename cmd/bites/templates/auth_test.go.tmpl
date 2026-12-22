@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"[[.Core]]"
 	"[[.Core]]/bitetest"
 	"[[.Core]]/modules/auth"
+	"[[.Core]]/modules/pg"
 )
 
 // adaEmail is the address of the user of most tests: each test has a database of its own, so none
@@ -243,6 +246,133 @@ func TestAResetLinkSetsTheNewPasswordAndEndsEverySession(t *testing.T) {
 	if r := b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "the new password"}); r.Status != 200 {
 		t.Fatalf("the new password: %d %s", r.Status, r.Text())
 	}
+}
+
+// A sign-in reads the password hash, spends its time comparing it, and only then saves the session.
+// A reset that commits in between must still leave the holder of the old password signed out.
+func TestASignInInFlightWhileThePasswordIsResetLeavesNoSession(t *testing.T) {
+	t.Parallel()
+	d := testDepsAt(t, bitetest.NewClock())
+	app := newApp(d)
+	// A route that asks who may call it and never asks for the User is closed to the session too.
+	app.Require(signedIn()).Get("/any-signed-in", func(context.Context, struct{}) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	})
+	srv, box := bitetest.New(t, app), &outbox{db: d.DB}
+	signUp(t, srv, adaEmail, "the old password")
+	srv.Fresh().Post("/auth/password-reset", map[string]string{"email": adaEmail})
+	query := box.last(t, adaEmail)
+
+	waits, release := holdAt(t, d.DB, "BEFORE INSERT ON bites_sessions FOR EACH ROW")
+	stranger := srv.Fresh()
+	var wg sync.WaitGroup
+	var signIn *bitetest.Response
+	wg.Go(func() {
+		signIn = stranger.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "the old password"})
+	})
+	waits() // the old password was found right, and the session is not saved yet
+	if r := srv.Fresh().Post("/auth/password-reset/confirm?"+query, map[string]string{"password": "the new password"}); r.Status != 204 {
+		t.Fatalf("confirm: %d %s", r.Status, r.Text())
+	}
+	release()
+	wg.Wait()
+	if signIn == nil || signIn.Status != 200 {
+		t.Fatalf("the sign-in that the reset overtook: %+v", signIn)
+	}
+	for _, path := range []string{"/auth/me", "/any-signed-in", "/auth/tokens", "/notes"} {
+		if r := stranger.Get(path); r.Status != 401 {
+			t.Errorf("%s with the session of the old password: %d %s", path, r.Status, r.Text())
+		}
+	}
+}
+
+// A token is made by a session that was good when the request came in. A reset that runs while it
+// is made must leave no token of it behind.
+func TestAnAPITokenMadeWhileThePasswordIsResetDoesNotOutliveIt(t *testing.T) {
+	t.Parallel()
+	d := testDepsAt(t, bitetest.NewClock())
+	srv, box := bitetest.New(t, newApp(d)), &outbox{db: d.DB}
+	b := signUp(t, srv, adaEmail, "the old password")
+	srv.Fresh().Post("/auth/password-reset", map[string]string{"email": adaEmail})
+	query := box.last(t, adaEmail)
+
+	waits, release := holdAt(t, d.DB, "BEFORE DELETE ON api_tokens FOR EACH STATEMENT")
+	var wg sync.WaitGroup
+	var confirm, made *bitetest.Response
+	wg.Go(func() {
+		confirm = srv.Fresh().Post("/auth/password-reset/confirm?"+query, map[string]string{"password": "the new password"})
+	})
+	reset := waits() // the reset has the user's row locked and has not deleted the tokens yet
+	wg.Go(func() {
+		made = b.Post("/auth/tokens", map[string]any{"name": "late", "abilities": []string{"notes:read"}})
+	})
+	blockedBy(t, d.DB, reset) // making the token waits for the reset
+	release()
+	wg.Wait()
+	if confirm == nil || confirm.Status != 204 {
+		t.Fatalf("confirm: %+v", confirm)
+	}
+	if made == nil || made.Status != 401 {
+		t.Errorf("a token made with the old password while it was reset: %+v", made)
+	}
+	var tokens int
+	if err := d.DB.QueryRow(context.Background(), `SELECT count(*) FROM api_tokens`).Scan(&tokens); err != nil || tokens != 0 {
+		t.Errorf("%d tokens are left after the reset, error %v", tokens, err)
+	}
+}
+
+// holdAt stops the app between two of its statements: a trigger on the test's database makes the
+// statement it fires on wait for a lock the test holds, until release. when is what fires it, as
+// "BEFORE INSERT ON bites_sessions FOR EACH ROW". waits blocks until a statement waits there and
+// answers the database process that runs it.
+func holdAt(t *testing.T, db *pg.Pool, when string) (waits func() int, release func()) {
+	t.Helper()
+	ctx := context.Background()
+	key := int64(rand.Int32()) // below 2^31, so pg_locks shows it as objid with classid 0
+	name := fmt.Sprintf("hold_%d", key)
+	lock, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() { _ = lock.Rollback(ctx) })
+	t.Cleanup(release)
+	for _, sql := range []string{
+		fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(%d); RETURN NEW; END $$`, name, key),
+		fmt.Sprintf(`CREATE TRIGGER %s %s EXECUTE FUNCTION %s()`, name, when, name),
+	} {
+		if _, err := db.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := lock.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, key); err != nil {
+		t.Fatal(err)
+	}
+	return func() int {
+		t.Helper()
+		return backend(t, db, `SELECT COALESCE(min(pid), 0) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND classid = 0 AND objid::bigint = $1`, key)
+	}, release
+}
+
+// blockedBy blocks until a statement waits for a lock that the database process pid holds.
+func blockedBy(t *testing.T, db *pg.Pool, pid int) {
+	t.Helper()
+	backend(t, db, `SELECT COALESCE(min(pid), 0) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, pid)
+}
+
+// backend is the database process sql finds, asked until there is one.
+func backend(t *testing.T, db *pg.Pool, sql string, arg any) int {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		var pid int
+		if err := db.QueryRow(context.Background(), sql, arg).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		if pid != 0 {
+			return pid
+		}
+	}
+	t.Fatalf("no statement came to wait: %s", sql)
+	return 0
 }
 
 func TestAResetLinkUsedAfterThePasswordChangedIsA410(t *testing.T) {

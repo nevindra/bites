@@ -1,0 +1,58 @@
+[
+  {
+    "plant": "SessionChecksEpoch",
+    "test": {
+      "dir": "specs/password-reset",
+      "run": "TestASignInThatAResetOvertookLetsNoRequestIn"
+    },
+    "edits": [
+      {
+        "file": "cmd/bites/templates/auth.go.tmpl",
+        "find": "(err == nil && u.AuthEpoch != login.Epoch)",
+        "replace": "(err == nil && u.AuthEpoch != login.Epoch && false)"
+      }
+    ]
+  },
+  {
+    "plant": "ResetBumpsEpoch",
+    "test": {
+      "dir": "specs/password-reset",
+      "run": "TestAResetAddsOneToTheEpoch"
+    },
+    "edits": [
+      {
+        "file": "cmd/bites/templates/auth.go.tmpl",
+        "find": "auth_epoch = auth_epoch + 1 WHERE",
+        "replace": "auth_epoch = auth_epoch WHERE"
+      }
+    ]
+  },
+  {
+    "plant": "TokenLocksUser",
+    "test": {
+      "dir": "specs/password-reset",
+      "run": "TestATokenMadeWhileTheResetHoldsTheRowWaitsForIt"
+    },
+    "edits": [
+      {
+        "file": "cmd/bites/templates/tokens.go.tmpl",
+        "find": "WHERE id = $1 FOR SHARE`",
+        "replace": "WHERE id = $1`"
+      }
+    ]
+  },
+  {
+    "plant": "TokenChecksEpoch",
+    "test": {
+      "dir": "specs/password-reset",
+      "run": "TestATokenAskedForBeforeTheResetIsNotMadeAfterIt"
+    },
+    "edits": [
+      {
+        "file": "cmd/bites/templates/tokens.go.tmpl",
+        "find": "(err == nil && epoch != in.User.AuthEpoch)",
+        "replace": "(err == nil && epoch != in.User.AuthEpoch && false)"
+      }
+    ]
+  }
+]

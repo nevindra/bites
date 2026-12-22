@@ -669,7 +669,9 @@ func ownerMethod[T any](fn string) (func(T) string, bool) {
 // loaded the session before this call and slides it (RefreshAfter) after it does not put it back,
 // because Store.Touch creates nothing, and one whose handler calls Set on it is a 401, because
 // Store.Renew finds it gone. A sign-in that runs beside this call still makes a session, so the
-// Provider of the User must refuse a disabled User on every request (ADR 0056).
+// Provider of the User must refuse a disabled User on every request. One that checked the old
+// password of a password change is such a sign-in: put a counter of the account in the session,
+// add one to it with the new password, and have the Provider refuse another count (ADR 0056).
 func (s *Sessions[T]) RevokeOwner(ctx context.Context, owner string) (int, error) {
 	if s.owner == nil {
 		return 0, fmt.Errorf("bites: RevokeOwner on the Sessions of %s, which has no SessionOwner method: add func (%[1]s) SessionOwner() string and give a Store", coreapi.TypeLabel(reflect.TypeFor[T]()))

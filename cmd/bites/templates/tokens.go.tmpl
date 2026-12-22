@@ -85,6 +85,9 @@ var (
 		RETURNING id, name, abilities, created_at, last_used_at, expires_at`)
 	tokensOf    = pg.NewQuery[APIToken](`SELECT id, name, abilities, created_at, last_used_at, expires_at FROM api_tokens WHERE user_id = $1 ORDER BY id DESC`)
 	revokeToken = pg.NewStatement(`DELETE FROM api_tokens WHERE id = $1 AND user_id = $2`)
+	// lockEpoch holds the user's row against a password reset until the transaction ends, and
+	// answers the AuthEpoch it has: a reset that committed first shows here.
+	lockEpoch = pg.NewQuery[int](`SELECT auth_epoch FROM users WHERE id = $1 FOR SHARE`)
 	// revokeTokensOf ends every token of a user: a password reset runs it.
 	revokeTokensOf = pg.NewStatement(`DELETE FROM api_tokens WHERE user_id = $1`)
 	// tokenByHash finds a token that has not expired at $2, the app's clock.
@@ -100,7 +103,7 @@ var (
 // each and not a call with neither; Authenticated[User]() alone lets the same requests in, but the
 // document would also offer the route to a caller with no credential.
 func signedIn() bites.Policy {
-	return bites.AnyOf(bites.Authenticated[Login](), bites.Authenticated[TokenLogin]())
+	return bites.AnyOf(bites.Authenticated[SessionLogin](), bites.Authenticated[TokenLogin]())
 }
 
 // can is the policy of a route that a token needs ability for, given after signedIn, as
@@ -116,7 +119,7 @@ func can(ability Ability) bites.Policy {
 }
 
 // bySession is the policy of the routes that manage tokens and sessions, after
-// Authenticated[Login](), which answers a token with no cookie with the session's 401: a request
+// Authenticated[SessionLogin](), which answers a token with no cookie with the session's 401: a request
 // that sends an API token beside a session cookie is a 403, so a token that leaks can not make another token (one with more abilities, or one that outlives
 // its own revocation), nor sign its owner out. It reads the header and not the token, so the API
 // document offers these routes the session cookie only.
@@ -186,14 +189,26 @@ type IssuedToken struct {
 }
 
 // CreateToken makes a token for the signed-in user and answers it once. A user with maxTokens
-// tokens is a 409 saying to revoke one.
+// tokens is a 409 saying to revoke one. A password reset that runs at the same time either waits
+// and deletes the token, or has committed, and then the request is the 401 of an ended session.
 func (a *Auth) CreateToken(ctx context.Context, in CreateToken) (bites.Created[IssuedToken], error) {
 	var expires bites.Opt[time.Time]
 	if days, ok := in.Body.ExpiresInDays.Get(); ok {
 		expires = bites.Some(bites.Now(ctx).Add(time.Duration(days) * 24 * time.Hour))
 	}
 	token := newToken()
-	t, err := insertToken.One(ctx, a.db, in.User.ID, in.Body.Name, tokenHash(token), in.Body.Abilities, expires, maxTokens)
+	var t APIToken
+	err := pg.WithTx(ctx, a.db, pg.TxOptions{}, func(tx pg.Tx) error {
+		epoch, err := lockEpoch.One(ctx, tx, in.User.ID)
+		if errors.Is(err, pg.ErrNotFound) || (err == nil && epoch != in.User.AuthEpoch) {
+			return bites.Unauthorized("sign in first")
+		}
+		if err != nil {
+			return err
+		}
+		t, err = insertToken.One(ctx, tx, in.User.ID, in.Body.Name, tokenHash(token), in.Body.Abilities, expires, maxTokens)
+		return err
+	})
 	if errors.Is(err, pg.ErrNotFound) {
 		return bites.Created[IssuedToken]{}, bites.Conflict("you have %d API tokens, the most a user may have: revoke one with DELETE /auth/tokens/{id}", maxTokens)
 	}

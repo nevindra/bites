@@ -756,6 +756,14 @@ func revoke(ctx context.Context, logins *session.Sessions[Login], userID int64) 
 
 Disable the user in your own database first, and make the `User` Provider refuse a disabled user on every request. A sign-in that runs beside the revocation can still make a session, and the Provider is what refuses it.
 
+A password change needs the same care, since the sign-in may have checked the old password:
+
+- Keep a counter on the account, and put it in the session at sign-in, read with the password hash.
+- Add one in the statement that writes the new password.
+- Refuse a session of another count where the Provider loads the user.
+
+`bites new -auth` writes this ([New application](./new-application.md)).
+
 A user's open WebSockets are closed by the same call when the sessions are given the `SocketOwners` as `SessionOptions.Sockets` ([WebSockets](./websockets.md#closing-every-socket-of-one-user)).
 
 **Warning, event streams stay open:** `RevokeOwner` ends no Server-Sent Events stream, so a [`Topics.Events`](../reference/realtime.md#realtimetopicsevents) route of a private key keeps sending to a user you signed out. End it with a context of your own ([Streaming](./streaming.md#ending-a-stream-at-sign-out)).

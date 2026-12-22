@@ -1,11 +1,14 @@
 -- The accounts that sign in. The email is stored in lower case, so the unique constraint
 -- (users_email_key) holds whatever case a client types; the password is its argon2id hash, kept
 -- whole, since the hash carries its own parameters. email_verified_at is NULL until the owner opens
--- the link sent to the address.
+-- the link sent to the address. auth_epoch counts the password changes: a session keeps the count it
+-- signed in at and is good only while that is still the row's, so a password reset ends every
+-- session, one of a sign-in that was in flight included.
 CREATE TABLE users (
 	id            bigserial   PRIMARY KEY,
 	email         text        NOT NULL UNIQUE,
 	password_hash text        NOT NULL,
+	auth_epoch    integer     NOT NULL DEFAULT 0,
 	email_verified_at timestamptz,
 	created_at    timestamptz NOT NULL DEFAULT now()
 );
