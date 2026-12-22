@@ -454,6 +454,7 @@ func paste(ctx context.Context, in struct{ Body struct{ Cells []string } }) (int
 ```
 
 - [`MaxBody`](../reference/input.md#maxbody) counts the decoded size, never the compressed one. A small body that expands a thousandfold is a 413 at the limit.
+- Give each list a `validate:"max=…"`. Under the limit, a few kilobytes on the wire can still hold hundreds of thousands of items. See [lists and maps](./validation.md#lists-and-maps).
 - A coding the route does not list is a 415 that says which it accepts.
 - A body that is not valid in its coding is a 400.
 - `zstd.Decoder()` and `brotli.Decoder()` from the modules add `zstd` and `br`: `bites.Decompress(zstd.Decoder(), bites.GzipDecoder())`.

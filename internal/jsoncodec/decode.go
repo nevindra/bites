@@ -499,6 +499,7 @@ type state struct {
 
 	scratch []byte
 	locBuf  []byte
+	spare   []reflect.Value // values borrow has made that no list holds now
 
 	// per call
 	plan  *Decoder
@@ -543,7 +544,9 @@ var emptyBase struct{}
 // next value; the returned error is non-nil only for a syntax error (*SyntaxError) or a
 // body nested over MaxDepth (ErrDepth), which end decoding.
 //
-// After a fatal error dst holds a partial value and must not be used.
+// After a fatal error, or with a mistake in errs, dst holds a partial value and must not be
+// used: once a mistake is recorded, lists and objects are read for their mistakes and no
+// longer grow.
 func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs *Errors) error {
 	if d.fast && d.decodeFast(body, dst, slab) {
 		return nil
@@ -610,6 +613,8 @@ func (s *state) trim() {
 	}
 	clear(s.path[:cap(s.path)])
 	s.path = s.path[:0]
+	// A spare value holds what the request last decoded into it, so none outlives the request.
+	s.spare = nil
 	if cap(s.seen)*8 > maxPooled {
 		s.seen = nil
 	}
@@ -643,10 +648,40 @@ func (s *state) syntax() error {
 // fail records a semantic error at the current path plus extra, unless MaxErrors is reached.
 func (s *state) fail(extra, msg string) { s.failRule(extra, msg, "", 0, 0) }
 
+// full reports that the list holds MaxErrors mistakes, and marks it cut short: the mistake at hand
+// is dropped. A caller asks before it builds a location or a message for one, so that a mistake
+// that is not told costs nothing.
+func (s *state) full() bool {
+	if len(s.errs.List) < s.plan.opt.MaxErrors {
+		return false
+	}
+	s.errs.Truncated = true
+	return true
+}
+
+// discards reports that what is decoded from here on is never read: a mistake is recorded, so the
+// request is answered 400 whatever follows. The rest of a list or an object is then read only for
+// its mistakes. A list with the unique rule is still kept while a repeat in it could be reported:
+// until one of its items fails, or the list of mistakes is full and already marked cut short.
+func (s *state) discards(items *wire.Items, badItem bool) bool {
+	return len(s.errs.List) > 0 && (items == nil || items.Dup == nil || badItem || s.errs.Truncated)
+}
+
+// borrow returns a zero value of t, by pointer, that no list is decoding into. The list gives it
+// back to s.spare when it ends, so lists inside a list share one rather than allocate one each.
+func (s *state) borrow(t reflect.Type) reflect.Value {
+	for i := len(s.spare) - 1; i >= 0; i-- {
+		if v := s.spare[i]; v.Type().Elem() == t {
+			s.spare = slices.Delete(s.spare, i, i+1)
+			return v
+		}
+	}
+	return reflect.New(t)
+}
+
 // failRule is fail with the rule code of ADR 0012 and, for "length" and "range", its bounds.
 func (s *state) failRule(extra, msg, rule string, lo, hi int64) {
-	if len(s.errs.List) >= s.plan.opt.MaxErrors {
-		s.errs.Truncated = true
+	if s.full() {
 		return
 	}
 	s.errs.List = append(s.errs.List, FieldError{Location: s.loc(extra), Message: msg, Rule: rule, Min: lo, Max: hi})
@@ -674,9 +709,12 @@ func (s *state) failUint(c *wire.Constraint, v uint64) {
 
 // failString records the failure of a string constraint: its length, or its pattern.
 func (s *state) failString(c *wire.Constraint, str string) {
+	if s.full() {
+		return
+	}
 	msg, rule, lo, hi, format := c.FailString(str)
 	if format != "" {
-		s.appendError(FieldError{Location: s.loc(""), Message: msg, Rule: rule, Format: format})
+		s.errs.List = append(s.errs.List, FieldError{Location: s.loc(""), Message: msg, Rule: rule, Format: format})
 		return
 	}
 	s.failRule("", msg, rule, lo, hi)
@@ -684,21 +722,15 @@ func (s *state) failString(c *wire.Constraint, str string) {
 
 // failFloat records the failure of a float type's bounds or MultipleOf for v.
 func (s *state) failFloat(c *wire.Constraint, v float64) {
+	if s.full() {
+		return
+	}
 	if !c.InRangeFloat(v) {
 		lo, hi := c.FloatBounds()
-		s.appendError(FieldError{Location: s.loc(""), Message: c.Message, Rule: c.Rule, Float: true, MinF: lo, MaxF: hi, ExMin: c.ExMin, ExMax: c.ExMax})
+		s.errs.List = append(s.errs.List, FieldError{Location: s.loc(""), Message: c.Message, Rule: c.Rule, Float: true, MinF: lo, MaxF: hi, ExMin: c.ExMin, ExMax: c.ExMax})
 		return
 	}
-	s.appendError(FieldError{Location: s.loc(""), Message: c.MulMessage, Rule: wire.RuleMultiple, Float: true, MinF: c.MulF})
-}
-
-// appendError records e within the cap of MaxErrors.
-func (s *state) appendError(e FieldError) {
-	if len(s.errs.List) >= s.plan.opt.MaxErrors {
-		s.errs.Truncated = true
-		return
-	}
-	s.errs.List = append(s.errs.List, e)
+	s.errs.List = append(s.errs.List, FieldError{Location: s.loc(""), Message: c.MulMessage, Rule: wire.RuleMultiple, Float: true, MinF: c.MulF})
 }
 
 const maxEchoedName = 64
@@ -1178,7 +1210,7 @@ func (s *state) object(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, err
 			continue
 		}
 		if fi < 0 {
-			if !s.plan.opt.AllowUnknown {
+			if !s.plan.opt.AllowUnknown && !s.full() {
 				s.fail(clipName(string(nb)), msgUnknown)
 			}
 			if err := s.skip(); err != nil {
@@ -1244,8 +1276,10 @@ func (s *state) slice(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 	s.dec.ReadToken()
 	hdr := (*sliceHeader)(dst)
 	dirty := hdr.cap // elements in a reused backing array may be non-zero; freshly grown ones are already zero
-	var sv reflect.Value
-	cnt, over, badItem := 0, false, false
+	var sv, spare reflect.Value
+	// cnt counts the items of the body and stored those the list holds: fewer once the rest are
+	// decoded only for their mistakes.
+	cnt, stored, over, badItem := 0, 0, false, false
 	for {
 		ek := s.dec.PeekKind()
 		if ek == ']' {
@@ -1264,21 +1298,33 @@ func (s *state) slice(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 			}
 			continue
 		}
-		if cnt == hdr.cap {
-			// Double, and start at 4, so three small elements cost one allocation.
-			if !sv.IsValid() {
-				sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+		var elem unsafe.Pointer
+		if s.discards(n.items, badItem) {
+			// The list does not grow for a request that is already refused: every further item
+			// goes into the same value, so a hostile list costs no memory past its first mistake.
+			if !spare.IsValid() {
+				spare = s.borrow(n.typ.Elem())
 			}
-			sv.SetLen(cnt)
-			sv.Grow(max(cnt, 4))
-		}
-		hdr.len = cnt + 1
-		elem := unsafe.Add(hdr.data, uintptr(cnt)*n.size)
-		if cnt < dirty {
-			if !sv.IsValid() {
-				sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+			spare.Elem().SetZero()
+			elem = spare.UnsafePointer()
+		} else {
+			if cnt == hdr.cap {
+				// Double, and start at 4, so three small elements cost one allocation.
+				if !sv.IsValid() {
+					sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+				}
+				sv.SetLen(cnt)
+				sv.Grow(max(cnt, 4))
 			}
-			sv.Index(cnt).SetZero() // a reused backing array holds the last request's element
+			hdr.len = cnt + 1
+			elem = unsafe.Add(hdr.data, uintptr(cnt)*n.size)
+			if cnt < dirty {
+				if !sv.IsValid() {
+					sv = reflect.NewAt(n.typ, noescape(dst)).Elem()
+				}
+				sv.Index(cnt).SetZero() // a reused backing array holds the last request's element
+			}
+			stored++
 		}
 		s.path = append(s.path, seg{idx: cnt, isIx: true})
 		ok, err := s.value(n.elem, elem)
@@ -1295,15 +1341,19 @@ func (s *state) slice(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, erro
 		// costs nothing).
 		hdr.data = unsafe.Pointer(&emptyBase)
 	}
-	hdr.len = cnt
+	hdr.len = stored
+	if spare.IsValid() {
+		s.spare = append(s.spare, spare)
+	}
 	s.depth--
 	if n.items != nil && (over || cnt < n.items.Min) {
 		s.failRule("", n.items.Message, wire.RuleItems, int64(n.items.Min), int64(n.items.Max))
 		return false, nil
 	}
-	if n.items != nil && n.items.Dup != nil && !badItem {
+	if n.items != nil && n.items.Dup != nil && !badItem && stored == cnt {
 		// Compared only when every item decoded, since a failed one is left as zero and would
-		// look like a repeat of another zero. The failure is at the first item that repeats.
+		// look like a repeat of another zero. Items are left out only when a repeat could no
+		// longer be reported. The failure is at the first item that repeats.
 		if i := n.items.Dup(hdr.data, cnt); i >= 0 {
 			s.path = append(s.path, seg{idx: i, isIx: true})
 			s.failRule("", wire.UniqueMessage, wire.RuleUnique, 0, 0)
@@ -1443,37 +1493,37 @@ func (s *state) mapValue(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, e
 		cnt++
 		nb, inBody := s.text(rawName)
 		key := s.str(nb, inBody)
-		s.path = append(s.path, seg{name: key})
+		s.path = append(s.path, seg{name: clipName(key)}) // a location repeats at most 64 bytes of it
 		var ok bool
 		switch fast {
 		case 1:
 			s.mapStr = ""
 			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapStr))
-			if ok && err == nil {
+			if ok && err == nil && !s.discards(nil, false) {
 				(*(*map[string]string)(dst))[key] = s.mapStr
 			}
 		case 2:
 			s.mapInt = 0
 			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapInt))
-			if ok && err == nil {
+			if ok && err == nil && !s.discards(nil, false) {
 				(*(*map[string]int)(dst))[key] = s.mapInt
 			}
 		case 3:
 			s.mapI64 = 0
 			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapI64))
-			if ok && err == nil {
+			if ok && err == nil && !s.discards(nil, false) {
 				(*(*map[string]int64)(dst))[key] = s.mapI64
 			}
 		case 4:
 			s.mapF64 = 0
 			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapF64))
-			if ok && err == nil {
+			if ok && err == nil && !s.discards(nil, false) {
 				(*(*map[string]float64)(dst))[key] = s.mapF64
 			}
 		case 5:
 			s.mapBool = false
 			ok, err = s.value(n.elem, unsafe.Pointer(&s.mapBool))
-			if ok && err == nil {
+			if ok && err == nil && !s.discards(nil, false) {
 				(*(*map[string]bool)(dst))[key] = s.mapBool
 			}
 		default:
@@ -1484,7 +1534,7 @@ func (s *state) mapValue(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, e
 				tmp.Elem().SetZero()
 			}
 			ok, err = s.value(n.elem, tmp.UnsafePointer())
-			if ok && err == nil {
+			if ok && err == nil && !s.discards(nil, false) {
 				kv.SetString(key)
 				mv.SetMapIndex(kv, tmp.Elem())
 			}

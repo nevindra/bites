@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1725,5 +1726,35 @@ func TestARecursiveBodyWhoseOwnListOrMapHasARulePassesCheckAndDecodesANestedBody
 		if r.Status != 200 || r.Text() != "1" {
 			t.Errorf("%s: %d %s", path, r.Status, r.Text())
 		}
+	}
+}
+
+// A compressed body is small on the wire and large decoded, so what a list of it costs once the
+// request is already refused is what a client can be made to pay with a few bytes.
+func TestAGzipBodyThatFailsAllocatesNoMoreForTheLengthOfItsList(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are not meaningful under the race detector")
+	}
+	type item struct{ A, B, C, D string }
+	const limit = 1 << 20
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Post("/items", func(context.Context, struct{ Body struct{ Items []item } }) (int, error) { return 0, nil },
+			bites.Decompress(), bites.MaxBody(limit))
+	})
+	n := (limit - 64) / len("{},")
+	small := gz(t, `{"items":[`+strings.Repeat("{},", n)+`{}]}`)
+	if len(small) > 4<<10 {
+		t.Fatalf("the body is %d bytes on the wire", len(small))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r := srv.Do(gzReq("/items", small, "gzip"))
+	runtime.ReadMemStats(&after)
+	if r.Status != 400 || !strings.Contains(r.Text(), `"truncated":true`) {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	// The decoded body itself, once or twice over, and no list of 64-byte items beside it.
+	if got := after.TotalAlloc - before.TotalAlloc; got > 8*limit {
+		t.Errorf("%d bytes on the wire allocate %d", len(small), got)
 	}
 }

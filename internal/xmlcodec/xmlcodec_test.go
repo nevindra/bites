@@ -409,7 +409,7 @@ func TestAValueWithAChildElementIsNotDecodedFromWhatTextIsLeft(t *testing.T) {
 	if got := locs(errs); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
-	if v.Qty != 0 || v.Note.IsSet() || len(v.Tags) != 2 || v.Tags[1] != 2 {
+	if v.Qty != 0 || v.Note.IsSet() || len(v.Tags) != 0 {
 		t.Errorf("decoded %+v, want nothing stored from the broken values", v)
 	}
 }
@@ -767,7 +767,7 @@ func TestAPooledStateKeepsNoBufferABodyGrewLarge(t *testing.T) {
 		cap(s.tok.attrs) != 0 || cap(s.tok.attrBuf) != 0 || cap(s.tok.charBuf) != 0 {
 		t.Errorf("kept %d %d %d %d %d %d %d %d %d %d", cap(s.text), cap(s.locBuf), cap(s.nsBuf), cap(s.ns), cap(s.open), cap(s.marks), cap(s.path), cap(s.tok.attrs), cap(s.tok.attrBuf), cap(s.tok.charBuf))
 	}
-	small := &state{text: make([]byte, 3, 128), ns: []binding{{"p", "u"}}}
+	small := &state{text: make([]byte, 3, 128), ns: []binding{{prefix: "p", uri: "u"}}}
 	popped := small.ns
 	small.ns = small.ns[:0]
 	small.reset()

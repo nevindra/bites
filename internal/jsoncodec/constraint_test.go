@@ -248,7 +248,7 @@ func TestAConstrainedFieldHasItsOwnNodeAndTheTypesNodeStaysUnchecked(t *testing.
 		{Location: "bounded", Message: "expected a number of at most 1", Rule: "range", Float: true, MinF: math.Inf(-1), MaxF: 1},
 		{Location: "tags[0]", Message: "must be at most 2 characters", Rule: "length", Max: 2},
 	}
-	if !reflect.DeepEqual(errs.List, want) || v.Free != 2 || len(v.More) != 2 {
+	if !reflect.DeepEqual(errs.List, want) || v.Free != 2 {
 		t.Fatalf("got %+v %+v\nwant %+v", errs.List, v, want)
 	}
 }

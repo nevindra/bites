@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,11 @@ const (
 	maxPooled      = 64 << 10 // bytes of text and of a location
 	maxPooledItems = 1024     // entries of the element, namespace and path stacks
 )
+
+// indexAt is the most namespace declarations in scope a prefix is looked up in by scanning them.
+// Past it they are indexed, so a document that declares many costs a lookup what one that declares
+// few does.
+const indexAt = 16
 
 // xmlNS is the namespace the prefix xml is bound to by definition, and xmlnsNS the one of
 // namespace declarations themselves (XML Namespaces 1.0 §3).
@@ -72,23 +78,36 @@ type seg struct {
 	isIdx bool
 }
 
-type binding struct{ prefix, uri string }
+type binding struct {
+	prefix, uri string
+	prev        int // the declaration of the same prefix this one hides, or -1; kept once indexed
+}
+
+// omitted counts the items of one list, by its member's index, that were decoded and not stored.
+type omitted struct {
+	idx int
+	n   int
+}
 
 // state is the scratch of one Decode call. It is pooled; what it hands out is copied into the
 // slab, so nothing in it reaches user code (ADR 0008).
 type state struct {
-	tok    tokenizer
-	plan   *Decoder
-	slab   *wire.Slab
-	errs   *jsoncodec.Errors
-	depth  int
-	open   []rawName // the raw names of the open elements, to match their end tags
-	marks  []int     // len(ns) when each open element started
-	ns     []binding
-	nsBuf  []byte // backing buffer for unescaped xmlns attribute values during one Decode
-	path   []seg
-	text   []byte
-	locBuf []byte
+	tok   tokenizer
+	plan  *Decoder
+	slab  *wire.Slab
+	errs  *jsoncodec.Errors
+	depth int
+	open  []rawName // the raw names of the open elements, to match their end tags
+	marks []int     // len(ns) when each open element started
+	ns    []binding
+	// byPrefix is the innermost declaration of each prefix in ns, nil until ns passes indexAt.
+	byPrefix map[string]int
+	omitted  []omitted       // of the structs being decoded, innermost last
+	spare    []reflect.Value // values borrow has made that no list is decoding into
+	nsBuf    []byte          // backing buffer for unescaped xmlns attribute values during one Decode
+	path     []seg
+	text     []byte
+	locBuf   []byte
 }
 
 var statePool = sync.Pool{New: func() any {
@@ -101,6 +120,9 @@ func (s *state) reset() {
 	s.depth = 0
 	s.open, s.marks = emptied(s.open), emptied(s.marks)
 	s.ns, s.path = emptied(s.ns), emptied(s.path)
+	s.omitted = emptied(s.omitted)
+	// Both hold what was read from this body, and neither is needed by most.
+	s.byPrefix, s.spare = nil, nil
 	if cap(s.nsBuf) > maxPooled {
 		s.nsBuf = nil
 	}
@@ -128,7 +150,9 @@ var bom = []byte("\xef\xbb\xbf")
 // Decode reads body into the value at dst, a *T of the type the plan was compiled for. Mistakes
 // in a value are appended to errs, located from the root ("Qty", "Line[1].SKU", "@id"), and
 // decoding goes on; the returned error is a *BodyError for a mistake that ends it. Strings in the
-// value are copies in slab.
+// value are copies in slab. With a mistake in errs or an error returned, dst holds a partial value
+// and must not be used: once a mistake is recorded, lists are read for their mistakes and no
+// longer grow.
 func (d *Decoder) Decode(body []byte, dst unsafe.Pointer, slab *wire.Slab, errs *jsoncodec.Errors) error {
 	s := statePool.Get().(*state)
 	defer func() {
@@ -245,7 +269,7 @@ func (s *state) next() (tokKind, error) {
 				if val == xmlNS || val == xmlnsNS {
 					return tokEOF, s.syntax(errors.New("a reserved namespace cannot be bound as the default namespace"))
 				}
-				s.ns = append(s.ns, binding{"", val})
+				s.declare("", val)
 			case a.Name.Space == "xmlns":
 				val := s.copyNS(a.Value)
 				if val == "" {
@@ -261,7 +285,7 @@ func (s *state) next() (tokKind, error) {
 				if a.Name.Local != "xml" && val == xmlNS {
 					return tokEOF, s.syntax(errors.New("the xml namespace cannot be bound to another prefix"))
 				}
-				s.ns = append(s.ns, binding{a.Name.Local, val})
+				s.declare(a.Name.Local, val)
 			}
 		}
 		// Checked once every declaration of the element is in scope, since they cover it too.
@@ -279,6 +303,10 @@ func (s *state) next() (tokKind, error) {
 			return tokEOF, s.syntax(errors.New("an end tag that does not match its start tag"))
 		}
 		s.open = s.open[:top]
+		// The declarations of the element end with it.
+		if s.byPrefix != nil {
+			s.unindex(s.marks[top])
+		}
 		s.ns = s.ns[:s.marks[top]]
 		s.marks = s.marks[:top]
 		s.depth--
@@ -296,7 +324,48 @@ func (s *state) syntax(cause error) error {
 	return &BodyError{Status: 400, Message: msg + s.tok.offset(), cause: cause}
 }
 
+// declare brings the declaration of prefix into scope.
+func (s *state) declare(prefix, uri string) {
+	s.ns = append(s.ns, binding{prefix: prefix, uri: uri})
+	switch {
+	case s.byPrefix != nil:
+		s.index(len(s.ns) - 1)
+	case len(s.ns) > indexAt:
+		s.byPrefix = make(map[string]int, 2*indexAt)
+		for i := range s.ns {
+			s.index(i)
+		}
+	}
+}
+
+// index makes ns[i] the declaration its prefix means.
+func (s *state) index(i int) {
+	b := &s.ns[i]
+	b.prev = -1
+	if old, ok := s.byPrefix[b.prefix]; ok {
+		b.prev = old
+	}
+	s.byPrefix[b.prefix] = i
+}
+
+// unindex gives each prefix declared from mark on back the meaning its declaration hid.
+func (s *state) unindex(mark int) {
+	for i := len(s.ns) - 1; i >= mark; i-- {
+		if b := s.ns[i]; b.prev >= 0 {
+			s.byPrefix[b.prefix] = b.prev
+		} else {
+			delete(s.byPrefix, b.prefix)
+		}
+	}
+}
+
 func (s *state) lookup(prefix string) *binding {
+	if s.byPrefix != nil {
+		if i, ok := s.byPrefix[prefix]; ok {
+			return &s.ns[i]
+		}
+		return nil
+	}
 	for i := len(s.ns) - 1; i >= 0; i-- {
 		if s.ns[i].prefix == prefix {
 			return &s.ns[i]
@@ -394,26 +463,83 @@ func (s *state) loc(extra string) string {
 	return string(b)
 }
 
-func (s *state) add(e jsoncodec.FieldError) {
-	if len(s.errs.List) >= s.plan.o.MaxErrors {
-		s.errs.Truncated = true
-		return
+// full reports that the list holds MaxErrors mistakes, and marks it cut short: the mistake at hand
+// is dropped. A caller asks before it builds a location or a message for one, so that a mistake
+// that is not told costs nothing.
+func (s *state) full() bool {
+	if len(s.errs.List) < s.plan.o.MaxErrors {
+		return false
 	}
-	s.errs.List = append(s.errs.List, e)
+	s.errs.Truncated = true
+	return true
 }
 
 func (s *state) fail(extra, msg, rule string) {
-	s.add(jsoncodec.FieldError{Location: s.loc(extra), Message: msg, Rule: rule})
+	if s.full() {
+		return
+	}
+	s.errs.List = append(s.errs.List, jsoncodec.FieldError{Location: s.loc(extra), Message: msg, Rule: rule})
+}
+
+// failAttr records a mistake at the attribute of the current element.
+func (s *state) failAttr(name, msg string) {
+	if !s.full() {
+		s.fail("@"+clip(name), msg, "")
+	}
+}
+
+// discards reports that what is decoded from here on is never read: a mistake is recorded, so the
+// request is answered 400 whatever follows. The rest of a list is then read only for its
+// mistakes. A list with the unique rule is still kept while a repeat in it could be reported:
+// until one of its items fails, or the list of mistakes is full and already marked cut short.
+func (s *state) discards(items *wire.Items, badItem bool) bool {
+	return len(s.errs.List) > 0 && (items == nil || items.Dup == nil || badItem || s.errs.Truncated)
+}
+
+// borrow returns a zero value of t, by pointer, that no list is decoding into. The caller gives it
+// back to s.spare, so lists inside a list share one rather than allocate one each.
+func (s *state) borrow(t reflect.Type) reflect.Value {
+	for i := len(s.spare) - 1; i >= 0; i-- {
+		if v := s.spare[i]; v.Type().Elem() == t {
+			s.spare = slices.Delete(s.spare, i, i+1)
+			v.Elem().SetZero()
+			return v
+		}
+	}
+	return reflect.New(t)
+}
+
+// omittedAt is the count of the list idx of the struct whose counts start at mark, or nil when
+// every item of it is stored.
+func (s *state) omittedAt(mark, idx int) *omitted {
+	for i := mark; i < len(s.omitted); i++ {
+		if s.omitted[i].idx == idx {
+			return &s.omitted[i]
+		}
+	}
+	return nil
+}
+
+// items is how many items the body has sent for the list m, whose slice is at p.
+func (s *state) items(m *member, p unsafe.Pointer, mark int) int {
+	n := (*sliceHeader)(p).len
+	if o := s.omittedAt(mark, m.idx); o != nil {
+		n += o.n
+	}
+	return n
 }
 
 // failText records the error a text decoder returned, with its rule and bounds.
 func (s *state) failText(extra string, err error) {
+	if s.full() {
+		return
+	}
 	var te *wire.TextError
 	if !errors.As(err, &te) {
 		s.fail(extra, "expected a valid value", wire.RuleType)
 		return
 	}
-	s.add(jsoncodec.FieldError{Location: s.loc(extra), Message: te.Error(), Rule: te.Rule, Min: te.Min, Max: te.Max, Float: te.Float, MinF: te.MinF, MaxF: te.MaxF, ExMin: te.ExMin, ExMax: te.ExMax, Format: te.Format})
+	s.errs.List = append(s.errs.List, jsoncodec.FieldError{Location: s.loc(extra), Message: te.Error(), Rule: te.Rule, Min: te.Min, Max: te.Max, Float: te.Float, MinF: te.MinF, MaxF: te.MaxF, ExMin: te.ExMin, ExMax: te.ExMax, Format: te.Format})
 }
 
 // setName fills a struct's XMLName with the name the plan expects, which is the name it read.
@@ -426,6 +552,9 @@ func (s *state) setName(n *node, base unsafe.Pointer) {
 
 // decodeText decodes raw into the leaf m at dst, located at extra.
 func (s *state) decodeText(m *member, dst unsafe.Pointer, raw []byte, extra string) {
+	if s.errs.Truncated {
+		return // the request is refused and no further mistake is told, so nothing reads the value
+	}
 	if m.trim {
 		raw = trimSpace(raw)
 	}
@@ -460,7 +589,7 @@ func (s *state) leafText() (raw []byte, from int, mixed bool, err error) {
 	if !s.plan.o.AllowUnknown {
 		for _, a := range s.tok.attrs {
 			if !s.ignored(a) {
-				s.fail("@"+clip(a.Name.Local), msgUnknown, "")
+				s.failAttr(a.Name.Local, msgUnknown)
 			}
 		}
 	}
@@ -543,6 +672,7 @@ func grow(m *member, p unsafe.Pointer) unsafe.Pointer {
 // struct (or group) n whose fields count from base, up to the element's end tag.
 func (s *state) structContent(n *node, base unsafe.Pointer) error {
 	var seen, over, badList uint64
+	mark := len(s.omitted)
 	allow := s.plan.o.AllowUnknown
 	for _, a := range s.tok.attrs {
 		if s.ignored(a) {
@@ -552,7 +682,7 @@ func (s *state) structContent(n *node, base unsafe.Pointer) error {
 		switch {
 		case m == nil:
 			if !allow {
-				s.fail("@"+clip(a.Name.Local), msgUnknown, "")
+				s.failAttr(a.Name.Local, msgUnknown)
 			}
 			continue
 		case seen&(1<<m.idx) != 0:
@@ -609,7 +739,7 @@ func (s *state) structContent(n *node, base unsafe.Pointer) error {
 				}
 				continue
 			}
-			if list && m.items != nil && (*sliceHeader)(unsafe.Add(base, m.off)).len >= m.items.Max {
+			if list && m.items != nil && s.items(m, unsafe.Add(base, m.off), mark) >= m.items.Max {
 				// Past the most the type allows: the rest is skipped unstored, so a hostile list
 				// costs no memory beyond the bound, and finish reports the count.
 				over |= 1 << m.idx
@@ -619,7 +749,12 @@ func (s *state) structContent(n *node, base unsafe.Pointer) error {
 				continue
 			}
 			beforeErrs, beforeTrunc := len(s.errs.List), s.errs.Truncated
-			if err := s.member(m, base); err != nil {
+			if list {
+				err = s.item(m, base, mark, badList&(1<<m.idx) != 0)
+			} else {
+				err = s.member(m, base)
+			}
+			if err != nil {
 				return err
 			}
 			if list && (len(s.errs.List) > beforeErrs || (s.errs.Truncated && !beforeTrunc)) {
@@ -639,13 +774,14 @@ func (s *state) structContent(n *node, base unsafe.Pointer) error {
 				}
 				s.text = s.text[:from]
 			}
-			s.finish(n, base, seen, over, badList)
+			s.finish(n, base, seen, over, badList, mark)
+			s.omitted = s.omitted[:mark]
 			return nil
 		}
 	}
 }
 
-// member reads the current start element, which m reads, into the struct at base.
+// member reads the current start element, which m reads and is no list, into the struct at base.
 func (s *state) member(m *member, base unsafe.Pointer) error {
 	p := unsafe.Add(base, m.off)
 	switch m.kind {
@@ -677,51 +813,80 @@ func (s *state) member(m *member, base unsafe.Pointer) error {
 			return err
 		}
 		s.path = s.path[:len(s.path)-1]
-	case mList, mStructList:
-		idx := (*sliceHeader)(p).len
-		elem := grow(m, p)
-		s.path = append(s.path, seg{name: m.loc}, seg{idx: idx, isIdx: true})
-		if m.kind == mList {
-			raw, from, mixed, err := s.leafText()
-			if err != nil {
-				return err
-			}
-			if !mixed {
-				s.decodeText(m, elem, raw, "")
-			}
-			s.text = s.text[:from]
+	}
+	return nil
+}
+
+// item reads the current start element, one item of the list m, into the struct at base, whose
+// omitted counts start at mark. badItem says an earlier item of the list failed.
+func (s *state) item(m *member, base unsafe.Pointer, mark int, badItem bool) error {
+	p := unsafe.Add(base, m.off)
+	idx := s.items(m, p, mark)
+	var (
+		elem  unsafe.Pointer
+		spare reflect.Value
+	)
+	if s.discards(m.items, badItem) {
+		// The list does not grow for a request that is already refused: every further item goes
+		// into the same value, so a hostile list costs no memory past its first mistake.
+		if o := s.omittedAt(mark, m.idx); o != nil {
+			o.n++
 		} else {
-			s.setName(m.sub, elem)
-			if err := s.structContent(m.sub, elem); err != nil {
-				return err
-			}
+			s.omitted = append(s.omitted, omitted{idx: m.idx, n: 1})
 		}
-		s.path = s.path[:len(s.path)-2]
+		spare = s.borrow(m.ft.Elem())
+		elem = spare.UnsafePointer()
+	} else {
+		elem = grow(m, p)
+	}
+	s.path = append(s.path, seg{name: m.loc}, seg{idx: idx, isIdx: true})
+	if m.kind == mList {
+		raw, from, mixed, err := s.leafText()
+		if err != nil {
+			return err
+		}
+		if !mixed {
+			s.decodeText(m, elem, raw, "")
+		}
+		s.text = s.text[:from]
+	} else {
+		s.setName(m.sub, elem)
+		if err := s.structContent(m.sub, elem); err != nil {
+			return err
+		}
+	}
+	s.path = s.path[:len(s.path)-2]
+	if spare.IsValid() {
+		s.spare = append(s.spare, spare)
 	}
 	return nil
 }
 
 // finish reports what the struct n at base lacks once its element has ended: a required member
 // not sent, and a list outside its count or with a repeated item.
-func (s *state) finish(n *node, base unsafe.Pointer, seen, over, badList uint64) {
+func (s *state) finish(n *node, base unsafe.Pointer, seen, over, badList uint64, mark int) {
 	for _, m := range n.all {
 		switch {
 		case m.kind == mGroup && seen&(1<<m.idx) == 0:
 			s.path = append(s.path, seg{name: m.loc})
-			s.finish(m.sub, base, 0, 0, 0)
+			s.finish(m.sub, base, 0, 0, 0, len(s.omitted))
 			s.path = s.path[:len(s.path)-1]
 		case m.kind == mList || m.kind == mStructList:
 			hdr := (*sliceHeader)(unsafe.Add(base, m.off))
 			if m.items == nil {
 				continue
 			}
-			if over&(1<<m.idx) != 0 || hdr.len < m.items.Min {
-				s.add(jsoncodec.FieldError{Location: s.loc(m.loc), Message: m.items.Message, Rule: wire.RuleItems, Min: int64(m.items.Min), Max: int64(m.items.Max)})
+			count := s.items(m, unsafe.Pointer(hdr), mark)
+			if over&(1<<m.idx) != 0 || count < m.items.Min {
+				if !s.full() {
+					s.errs.List = append(s.errs.List, jsoncodec.FieldError{Location: s.loc(m.loc), Message: m.items.Message, Rule: wire.RuleItems, Min: int64(m.items.Min), Max: int64(m.items.Max)})
+				}
 				continue
 			}
-			if m.items.Dup != nil && hdr.len > 1 && badList&(1<<m.idx) == 0 {
-				if i := m.items.Dup(hdr.data, hdr.len); i >= 0 {
-					s.add(jsoncodec.FieldError{Location: s.loc(m.loc + "[" + strconv.Itoa(i) + "]"), Message: wire.UniqueMessage, Rule: wire.RuleUnique})
+			// Items are left out only when a repeat could no longer be reported.
+			if m.items.Dup != nil && hdr.len > 1 && hdr.len == count && badList&(1<<m.idx) == 0 {
+				if i := m.items.Dup(hdr.data, hdr.len); i >= 0 && !s.full() {
+					s.fail(m.loc+"["+strconv.Itoa(i)+"]", wire.UniqueMessage, wire.RuleUnique)
 				}
 			}
 		case m.required && seen&(1<<m.idx) == 0:

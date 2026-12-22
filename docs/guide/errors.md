@@ -59,7 +59,7 @@ Limits on the answer:
 
 - At most **20** errors are listed, with `"truncated":true` when there were more. A body of a million bad items cannot become a million-line answer.
 - A message never echoes the client's value.
-- A field name the client sent is echoed cut to **64 bytes**, so an error answer cannot reflect content.
+- A field name or map key the client sent is echoed cut to **64 bytes**, so an error answer cannot reflect content.
 
 An error from a `Validate` method is listed in the same answer ([Validation](./validation.md)). So is one a handler returns when it finds a field wrong only after a lookup:
 
