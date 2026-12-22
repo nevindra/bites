@@ -808,9 +808,9 @@ func Timeout(d time.Duration) RouteOption {
 			c.refuse("Timeout is given twice: a route has one deadline, so keep the one you want")
 		case c.timeoutSet:
 			c.mw[c.timeoutMWIdx] = newTimeout(d)
-			c.timeoutDepth = c.depth
+			c.timeout, c.timeoutDepth = d, c.depth
 		default:
-			c.timeoutSet = true
+			c.timeoutSet, c.timeout = true, d
 			c.timeoutDepth = c.depth
 			c.timeoutMWIdx = len(c.mw)
 			c.mw = append(c.mw, newTimeout(d))
@@ -897,16 +897,29 @@ func (a *App) defaultHandlerTimeout(rt *route, cfg *routeConfig, in *inputPlan) 
 	if cfg.timeoutSet || cfg.noDefaultTimeout {
 		return
 	}
-	d := a.limits.HandlerTimeout
-	if in.body != nil {
-		d += cfg.bodyTimeout
-	}
+	d := a.deadlineOf(cfg, in)
 	if ms := (d + time.Millisecond - 1) / time.Millisecond; ms <= engine.DueMaxMillis {
 		rt.due, rt.dueD = uint32(ms), d
 		return
 	}
 	m := newTimeout(d).(timeoutMiddleware).f
 	cfg.mw = append([]Middleware{m}, cfg.mw...)
+	cfg.ownFrom, cfg.ownTo = cfg.ownFrom+1, cfg.ownTo+1
+}
+
+// deadlineOf is the longest the handler of a typed route with this cfg may run: its Timeout, or
+// else Limits.HandlerTimeout and the body's BodyTimeout on top; 0 for a route with no deadline
+// (stdhttp.Handle with no Timeout).
+func (a *App) deadlineOf(cfg *routeConfig, in *inputPlan) time.Duration {
+	switch {
+	case cfg.timeoutSet:
+		return cfg.timeout
+	case cfg.noDefaultTimeout:
+		return 0
+	case in.body != nil:
+		return a.limits.HandlerTimeout + cfg.bodyTimeout
+	}
+	return a.limits.HandlerTimeout
 }
 
 // dueTick is the least time between two wakes of the engine's watchdog: an eighth of

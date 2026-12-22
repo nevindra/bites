@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,8 +98,9 @@ type rig struct {
 	t       *testing.T
 	srv     [2]*bitetest.Client // the instances: one with the in-memory store, two sharing a store
 	clk     *bitetest.Clock
-	lapse   bool // the configuration's ClaimsLapse
-	evicts  bool // the configuration's Evicts
+	store   *failing // nil for the in-memory store made inside idempotency.New
+	lapse   bool     // the configuration's ClaimsLapse
+	evicts  bool     // the configuration's Evicts
 	other   map[int]bool
 	entered chan int
 	ops     [requests + 1]chan string
@@ -116,6 +118,78 @@ type rig struct {
 var otherRe = regexp.MustCompile(`(?m)^\s*Other\s*=\s*\{([0-9, ]*)\}`)
 
 var evictsRe = regexp.MustCompile(`(?m)^\s*Evicts\s*=\s*TRUE`)
+
+var failsRe = regexp.MustCompile(`(?m)^\s*(ClaimFails|CompleteFails)\s*=\s*TRUE`)
+
+// failing is a store that fails as the model's ClaimError and FinishUnkept steps say, when told:
+// its Claim takes the claim and returns an error, its Complete keeps nothing. The steps of a run
+// are taken one at a time, so a flag set for a step is met by that step's request alone.
+type failing struct {
+	idem.Store
+	claim, complete atomic.Bool
+}
+
+func (f *failing) Claim(ctx context.Context, c idem.Claim) (idem.Entry, error) {
+	e, err := f.Store.Claim(ctx, c)
+	if f.claim.Load() {
+		return idem.Entry{}, errors.New("the store's answer was lost, as the model's ClaimError says")
+	}
+	return e, err
+}
+
+func (f *failing) Complete(ctx context.Context, c idem.Completion) error {
+	if f.complete.Load() {
+		return errors.New("the store is gone, as the model's FinishUnkept says")
+	}
+	return f.Store.Complete(ctx, c)
+}
+
+// mapStore is what a failing store wraps in a run that is not of a shared store: the middleware's
+// in-memory store is made inside idempotency.New, so it cannot be wrapped. The test below holds it
+// to the contract of every Store.
+type mapStore struct {
+	mu sync.Mutex
+	m  map[string]mapEntry
+}
+
+type mapEntry struct {
+	idem.Entry
+	token   idem.Token
+	expires time.Time
+}
+
+func (s *mapStore) Claim(ctx context.Context, c idem.Claim) (idem.Entry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := bites.Now(ctx)
+	if e, ok := s.m[c.Key]; ok && now.Before(e.expires) {
+		return e.Entry, nil
+	}
+	s.m[c.Key] = mapEntry{idem.Entry{State: idem.Running, Fingerprint: c.Fingerprint}, c.Token, now.Add(c.InFlight)}
+	return idem.Entry{State: idem.Claimed}, nil
+}
+
+func (s *mapStore) Complete(ctx context.Context, c idem.Completion) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[c.Key] = mapEntry{Entry: idem.Entry{State: idem.Done, Fingerprint: c.Fingerprint, Answer: c.Answer}, expires: bites.Now(ctx).Add(c.TTL)}
+	return nil
+}
+
+func (s *mapStore) Release(_ context.Context, key string, token idem.Token) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.m[key]; ok && e.State == idem.Running && e.token == token {
+		delete(s.m, key)
+	}
+	return nil
+}
+
+func newMapStore(*testing.T) idem.Store { return &mapStore{m: map[string]mapEntry{}} }
+
+func TestTheStoreTheFailingRunsWrapKeepsTheContractOfEveryStore(t *testing.T) {
+	bitetest.TestIdempotencyStore(t, newMapStore)
+}
 
 // newRig is the app of one run of cfg. With newStore nil it is one instance with the in-memory
 // store of idempotency.New; with newStore it is two instances behind a balancer that share the store
@@ -137,7 +211,17 @@ func newRig(t *testing.T, cfg spectest.Config, newStore func(*testing.T) idem.St
 	}
 	opts := idem.Options{TTL: ttl, InFlight: inFlight, MaxAnswer: maxAnswer}
 	instances := 1
-	switch {
+	switch fails := failsRe.Match(text); {
+	case fails && r.evicts:
+		t.Fatalf("%s drops answers and fails: the model drives each with a store of its own", cfg.Base())
+	case fails:
+		if newStore == nil {
+			newStore = newMapStore
+		} else {
+			instances = 2
+		}
+		r.store = &failing{Store: newStore(t)}
+		opts.Store = r.store
 	case newStore != nil && r.evicts:
 		t.Fatalf("%s drops answers to make room, which a shared store never does: run it with the in-memory store only", cfg.Base())
 	case newStore != nil:
@@ -147,7 +231,9 @@ func newRig(t *testing.T, cfg spectest.Config, newStore func(*testing.T) idem.St
 		opts.MaxKeys = 1 // a second key makes room by dropping the first one's answer
 	}
 	for i := range instances {
-		app := bites.New(bites.Options{Clock: r.clk, Logger: slog.New(slog.DiscardHandler), Limits: bites.Limits{HandlerTimeout: 24 * time.Hour}})
+		// The default deadline is the InFlight of the run, so Registration takes the route. A handler
+		// here is held on a channel and ignores its context, so it runs past both when time is moved.
+		app := bites.New(bites.Options{Clock: r.clk, Logger: slog.New(slog.DiscardHandler)})
 		app.Public().Post("/pay", r.handle, bites.Use(idem.New(opts)))
 		r.srv[i] = bitetest.New(t, app)
 	}
@@ -219,7 +305,7 @@ func (r *rig) observe(action string) { r.rec.Observe(action, r.state()) }
 
 // classify reads an answer the way a client would.
 func (r *rig) classify(n int, resp *bitetest.Response) {
-	r.phase[n] = "ended"
+	defer func() { r.phase[n] = "ended" }()
 	var body payOut
 	json.Unmarshal(resp.Body, &body)
 	replayed := resp.Get("idempotent-replayed") == "true"
@@ -237,7 +323,9 @@ func (r *rig) classify(n int, resp *bitetest.Response) {
 		r.res[n] = "large"
 	case resp.Status == 422:
 		r.res[n] = "mismatch"
-	case resp.Status == 500:
+	case resp.Status == 500 && r.phase[n] == "new": // answered without its handler: the Claim failed
+		r.res[n] = "error"
+	case resp.Status == 500, resp.Status == 503 && r.phase[n] == "running": // past its deadline, an error is the 503
 		r.res[n], r.out[n] = "ran", "fail"
 	default:
 		r.t.Fatalf("request %d was answered %d %s, which the model has no answer for; the run so far:\n%s", n, resp.Status, resp.Text(), r.rec.String())
@@ -271,6 +359,37 @@ func (r *rig) claim(n int) {
 		r.t.Fatalf("request %d was neither answered nor handled; the run so far:\n%s", n, r.rec.String())
 	}
 	r.observe("Claim")
+}
+
+// claimError is request n against a store whose Claim takes the claim and fails.
+func (r *rig) claimError(n int) {
+	if r.phase[n] != "new" || r.store == nil {
+		return
+	}
+	r.store.claim.Store(true)
+	defer r.store.claim.Store(false)
+	r.classify(n, r.srv[n%2].Do(r.request(n, "k")))
+	if r.sh.expired {
+		r.sh = shadow{entry: "none"}
+	}
+	r.observe("ClaimError")
+}
+
+// finishUnkept is request n ending, its work done, against a store that keeps nothing of it.
+func (r *rig) finishUnkept(n int, o string) {
+	if r.phase[n] != "running" || r.store == nil {
+		return
+	}
+	r.store.complete.Store(true)
+	defer r.store.complete.Store(false)
+	r.ops[n] <- o
+	select {
+	case resp := <-r.resp[n]:
+		r.classify(n, resp)
+	case <-time.After(10 * time.Second):
+		r.t.Fatalf("request %d did not end; the run so far:\n%s", n, r.rec.String())
+	}
+	r.observe("FinishUnkept") // the claim is left, so the shadow is unchanged
 }
 
 // finish tells the handler of request n how to end and waits for its answer.
@@ -339,6 +458,10 @@ func (r *rig) step(action string, n int, o string) {
 	case "Write":
 	case "Finish":
 		r.finish(n, o)
+	case "ClaimError":
+		r.claimError(n)
+	case "FinishUnkept":
+		r.finishUnkept(n, o)
 	case "Expire":
 		r.expire()
 	case "Evict":
@@ -419,7 +542,7 @@ func TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug(t *testing.T) {
 func TestTheCodeDoesWhatTheAcceptedRacesSayItDoes(t *testing.T) {
 	f := folder(t)
 	spectest.Checker(t)
-	for race, ok := range map[string]string{"LapseRunsTwice.cfg": "Lapse.cfg", "Evicted.cfg": "Pressure.cfg"} {
+	for race, ok := range map[string]string{"LapseRunsTwice.cfg": "Lapse.cfg", "Evicted.cfg": "Pressure.cfg", "FailingRunsAgain.cfg": "FailingLapse.cfg"} {
 		t.Run(race, func(t *testing.T) {
 			c := f.ConfigNamed(t, race)
 			text, err := os.ReadFile(c.Path)
@@ -438,7 +561,7 @@ func TestTheCodeDoesWhatTheAcceptedRacesSayItDoes(t *testing.T) {
 func TestTheCodeFollowsTheModelInSeededRandomOrders(t *testing.T) {
 	f := folder(t)
 	spectest.Checker(t)
-	for _, name := range []string{"Idempotency.cfg", "Pressure.cfg", "Lapse.cfg"} {
+	for _, name := range []string{"Idempotency.cfg", "Pressure.cfg", "Lapse.cfg", "Failing.cfg", "FailingLapse.cfg"} {
 		c := f.ConfigNamed(t, name)
 		for seed := uint64(1); seed <= 40; seed++ {
 			t.Run(fmt.Sprintf("%s/seed=%d", name, seed), func(t *testing.T) {
@@ -467,7 +590,13 @@ func (r *rig) randomStep(rnd *rand.Rand) bool {
 		switch r.phase[n] {
 		case "new":
 			cs = append(cs, choice{"Claim", n, ""})
+			if r.store != nil {
+				cs = append(cs, choice{"ClaimError", n, ""})
+			}
 		case "running":
+			if r.store != nil {
+				cs = append(cs, choice{"FinishUnkept", n, "ok"}, choice{"FinishUnkept", n, "large"})
+			}
 			cs = append(cs, choice{"Finish", n, "ok"}, choice{"Finish", n, "ok"}, choice{"Finish", n, "large"}, choice{"Finish", n, "fail"})
 		}
 	}

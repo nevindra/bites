@@ -42,6 +42,7 @@ app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
 - `Required` answers a request with no key 400 problem+json located `header.Idempotency-Key`. Without it, a request with no key runs unprotected, which is what an optional key means.
 - Give it to the route or its group, never `app.Use`. Registration refuses `app.Use`.
 - Registration also refuses it on a route that returns a `File` or a stream, or reads an `Upload`, a multipart form or a `BodyReader`. Their answer or body cannot be kept or compared whole.
+- Registration refuses `Required` given to a `GET`, `PUT` or `DELETE` route itself. Those need no key.
 - Only `POST` and `PATCH` are claimed. A `PUT` or a `DELETE` is idempotent by definition and passes through.
 - Put it inside `RequestID`, `CORS` and the rate limiter, so a replay still carries the request's id and counts against the limit.
 - One middleware value is one store. Give the same value to every route that should share it.
@@ -58,7 +59,7 @@ The same request sent again gets the first answer, whole, with `Idempotent-Repla
 | the first one is still running | 409 problem+json with `Retry-After: 1`; send it again after |
 | another method, path, query or body | 422 problem+json: a key stands for one request, so send a new key for a different one |
 | the first one answered a 4xx, a 5xx or panicked | it runs again, the key was released |
-| the first one's answer was over `MaxAnswer` | 409 saying the request was handled and its answer was too large to keep: read the resource it changed |
+| the first one's answer was over `MaxAnswer`, or the store failed to keep it | 409 saying the request was handled and its answer cannot be sent again: read the resource it changed |
 | the key is empty, too long, has a space, quote or comma, or is sent twice | 400 problem+json located `header.Idempotency-Key` |
 
 A kept 4xx would turn away the corrected request that has the same key, so only a request that did its work is kept. A handler that does part of its work and then answers a 4xx or a 5xx runs again on the retry. Making that safe is the handler's own job.
@@ -89,9 +90,11 @@ A webhook has no credentials of its own, signed or not. Give its route `Scope` r
 | `InFlight` | how long a claim holds while the handler runs | a minute |
 | `MaxAnswer` | the largest answer kept: Content-Type, headers and body | 64 KiB |
 
-Set `InFlight` above the longest the route can take, and put a `Timeout` on the route. A handler that runs past it loses its claim, and a duplicate may run it again while the first still runs. The first one's failure never frees the duplicate's claim, since each claim is released by its own token. So a third request is a 409 while the duplicate runs.
+`InFlight` must cover the longest the route can take. Registration refuses a `POST` or `PATCH` route whose [`Timeout`](../reference/middleware.md#timeout) is longer. Without one, the limit is `Limits.HandlerTimeout`, plus `BodyTimeout` when the route has a body: **60 seconds** by default.
 
-The in-memory store holds `MaxKeys` keys (**10,000**) and `MaxBytes` bytes (**16 MiB**) and never more, at about 575 B for a 200 B answer. When it is full it drops the oldest answers, never a request that is running, and says so in the log at Warn. A retry of a dropped key runs again. The bounds are shared by all clients, so one can push out another's answers.
+A handler that ignores its context can still run past `InFlight`. It loses its claim, and a duplicate may run it again while the first still runs. The first one's failure never frees the duplicate's claim, since each claim is released by its own token. So a third request is a 409 while the duplicate runs.
+
+The in-memory store holds `MaxKeys` keys (**10,000**) and `MaxBytes` bytes (**16 MiB**) and never more, at about 550 B for a 200 B answer. When it is full it drops the oldest answers, never a request that is running. It says so in the log at Warn, naming the bound. A retry of a dropped key runs again. The bounds are shared by all clients, so one can push out another's answers.
 
 A client that sends a new key on every request is also a handler that runs on every request. Put a [rate limiter](./security.md#limiting-requests) in front. A store that holds only running requests answers a new key 503 with `Retry-After`.
 

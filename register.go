@@ -38,6 +38,7 @@ type routeConfig struct {
 	maxInFlight       int           // MaxInFlight; zero is unlimited
 	inflight          *atomic.Int64 // the route's counter, made at Registration when maxInFlight is set
 	mw                []Middleware  // Use, in the order the options apply: outermost first
+	ownFrom, ownTo    int           // mw[ownFrom:ownTo] is what the route's own options gave
 	each              []eachHook    // UseEach, in the order the options apply: outermost first (ADR 0048)
 	provs             []provEntry   // the Provider in force for each type, nearest scope last applied (ADR 0023)
 	maxMessage        int           // MaxMessage; the WebSocket message limit (ADR 0046)
@@ -47,6 +48,7 @@ type routeConfig struct {
 	depth             int           // the scope the options now applying belong to: the app's is 0
 	routerDefaults    bool          // true only on the scratch routeConfig inside Router.Defaults
 	timeoutSet        bool          // Timeout was given: its middleware is in mw
+	timeout           time.Duration // the duration of that Timeout
 	timeoutDepth      int           // the scope that set Timeout
 	timeoutMWIdx      int           // index of Timeout's middleware in mw
 	noDefaultTimeout  bool          // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
@@ -456,6 +458,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err := applyOptions(&cfg, opts); err != nil {
 		return fail(err)
 	}
+	cfg.ownTo = len(cfg.mw) // before UseEach adds its own
 	if err := cfg.checkUndocumented(); err != nil {
 		return fail(err)
 	}
@@ -526,7 +529,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	tr.validate = validatorOf[In](in)
 	rt.serve = tr.serve
 	rt.maxBody, rt.bodyTimeout = cfg.maxBody, cfg.bodyTimeout
-	if err := checkOnRoute(cfg.mw, method, in, out, c.provDefs); err != nil {
+	if err := checkOnRoute(&cfg, a.deadlineOf(&cfg, in), method, in, out, c.provDefs); err != nil {
 		return fail(err)
 	}
 	if err := a.bindMiddleware(cfg.mw, where); err != nil {

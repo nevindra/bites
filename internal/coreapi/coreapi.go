@@ -345,6 +345,12 @@ type Route struct {
 	BodyInParts    bool
 	Method         string
 	KeyIn, KeyName string
+	// Own reports that the middleware was given in the route's own options, not to a Router or by
+	// UseEach.
+	Own bool
+	// Deadline is the longest the route's handler may run: its Timeout, or else
+	// Limits.HandlerTimeout and the BodyTimeout of a route with a body; 0 for a route with none.
+	Deadline time.Duration
 }
 
 // Declarer is a Middleware that declares a Declaration. Only a package of this module can

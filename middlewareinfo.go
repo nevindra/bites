@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nevindra/bites/internal/coreapi"
 )
@@ -271,9 +272,10 @@ func declaredAnswers(mw []Middleware) []docAnswer {
 	return out
 }
 
-// checkOnRoute runs the checks the middleware among mw declared against a typed route's plans.
-func checkOnRoute(mw []Middleware, method string, in *inputPlan, out *outPlan, provs []*providerDef) error {
-	r := coreapi.Route{WritesLater: out.wk >= wrapFile, Method: method}
+// checkOnRoute runs the checks the middleware of a typed route declared against its plans and the
+// longest its handler may run (deadlineOf).
+func checkOnRoute(cfg *routeConfig, deadline time.Duration, method string, in *inputPlan, out *outPlan, provs []*providerDef) error {
+	r := coreapi.Route{WritesLater: out.wk >= wrapFile, Method: method, Deadline: deadline}
 	r.KeyIn, r.KeyName = keyOutsideAuthorization(provs)
 	if in.body != nil {
 		switch in.body.kind {
@@ -281,8 +283,9 @@ func checkOnRoute(mw []Middleware, method string, in *inputPlan, out *outPlan, p
 			r.BodyInParts = true
 		}
 	}
-	for _, m := range mw {
+	for i, m := range cfg.mw {
 		if d := infoOf(m); d.onRoute != nil {
+			r.Own = i >= cfg.ownFrom && i < cfg.ownTo
 			if err := d.onRoute(r); err != nil {
 				return err
 			}

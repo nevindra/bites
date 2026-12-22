@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -48,8 +50,8 @@ func TestAClientFloodingUniqueKeysNeverGrowsTheMemoryStorePastItsBounds(t *testi
 	if e, _ := s.Claim(ctx, claimOf("key-0", 1)); e.State != Claimed {
 		t.Fatal("the oldest answer was kept past the bound")
 	}
-	if n := s.takeEvicted(); n < 99_000 {
-		t.Fatalf("%d answers counted as dropped before their expiry", n)
+	if k, b := s.takeEvicted(); k+b < 99_000 {
+		t.Fatalf("%d answers counted as dropped before their expiry", k+b)
 	}
 }
 
@@ -106,7 +108,7 @@ func TestACompleteThatReplacesAnAnswerCountsItOnce(t *testing.T) {
 			}
 		}
 	}
-	if want := 2 * (overhead + 1 + 2 + 1); s.totalBytes() != want || s.len() != 2 || s.doneLen() != 2 || s.takeEvicted() != 0 {
+	if want := 2 * (overhead + 1 + 2 + 1); s.totalBytes() != want || s.len() != 2 || s.doneLen() != 2 || s.evicted() {
 		t.Fatalf("%d keys, %d in the list, %d bytes, want 2, 2 and %d", s.len(), s.doneLen(), s.totalBytes(), want)
 	}
 }
@@ -153,6 +155,103 @@ func TestATokenIsSixteenBytesThatAreNeverZeroAndNeverRepeat(t *testing.T) {
 	}
 }
 
+// fill claims and completes the keys first to first+n-1, each the same size.
+func fill(t *testing.T, s *memory, first, n int) {
+	t.Helper()
+	ctx := context.Background()
+	for i := first; i < first+n; i++ {
+		k := fixedKey(i)
+		if e, err := s.Claim(ctx, claimOf(k, 1)); err != nil || e.State != Claimed {
+			t.Fatalf("claim %d: %v %v", i, e.State, err)
+		}
+		if err := s.Complete(ctx, Completion{Key: k, Fingerprint: "fp", Answer: Answer{Status: 201}, TTL: time.Hour}); err != nil {
+			t.Fatalf("complete %d: %v", i, err)
+		}
+	}
+}
+
+func fixedKey(i int) string { return strconv.Itoa(1_000_000 + i) }
+
+// kept reports whether the store still has the answer of key i, without claiming it when not.
+func kept(s *memory, i int) bool {
+	sh := s.shard(fixedKey(i))
+	e := sh.m[fixedKey(i)]
+	return e != nil && !e.claim
+}
+
+func TestTheMemoryStoreHoldsMaxKeysAnswersAndOneMoreDropsTheOldest(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	for _, keys := range []int{1, 2, 127, 128, 511, 512, 4095, 4096, 10_000} {
+		s := frozen(keys, 1<<30, &now)
+		fill(t, s, 0, keys)
+		if s.len() != keys || s.evicted() {
+			t.Fatalf("MaxKeys %d: holds %d", keys, s.len())
+		}
+		fill(t, s, keys, 1)
+		if n, _ := s.takeEvicted(); s.len() != keys || n != 1 || kept(s, 0) || !kept(s, keys) || (keys > 1 && !kept(s, 1)) {
+			t.Fatalf("MaxKeys %d: one more key left %d keys and dropped %d", keys, s.len(), n)
+		}
+	}
+}
+
+func TestTheMemoryStoreHoldsMaxBytesAndOneEntryMoreDropsTheOldest(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	const entry = overhead + 7 + 2 // a fixedKey and the fingerprint "fp"
+	for _, n := range []int{1, 3, 100, 1000, 30_000, 80_000} {
+		s := frozen(1<<30, n*entry, &now)
+		fill(t, s, 0, n)
+		if s.len() != n || s.totalBytes() != n*entry || s.evicted() {
+			t.Fatalf("MaxBytes for %d: holds %d keys, %d bytes", n, s.len(), s.totalBytes())
+		}
+		fill(t, s, n, 1)
+		if s.len() != n || s.totalBytes() != n*entry || kept(s, 0) || !kept(s, n) || (n > 1 && !kept(s, 1)) {
+			t.Fatalf("MaxBytes for %d: one more left %d keys, %d bytes", n, s.len(), s.totalBytes())
+		}
+	}
+}
+
+func TestTheMemoryStoreNeverPassesItsBoundsUnderManyCallers(t *testing.T) {
+	ctx := context.Background()
+	const maxKeys, maxBytes = 200, 60_000
+	s := newMemory(maxKeys, maxBytes)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 3000 {
+				k := "k" + strconv.Itoa((i*7+g*13)%500)
+				tk := newToken()
+				e, err := s.Claim(ctx, Claim{Key: k, Fingerprint: "fp", Token: tk, InFlight: time.Minute})
+				if err == nil && e.State == Claimed {
+					if i%5 == 0 {
+						s.Release(ctx, k, tk)
+					} else {
+						s.Complete(ctx, Completion{Key: k, Fingerprint: "fp", Answer: Answer{Body: make([]byte, i%700)}, TTL: time.Hour})
+					}
+				}
+				if n, b := s.keys.Load(), s.bytes.Load(); n > maxKeys || b > maxBytes {
+					t.Errorf("the store counts %d keys and %d bytes", n, b)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	keys, bytes := 0, 0
+	for i := range s.shards {
+		sh := &s.shards[i]
+		for _, e := range sh.m {
+			keys++
+			bytes += int(e.size)
+		}
+		if sh.done.Len()+sh.claims.Len() != len(sh.m) {
+			t.Fatalf("shard %d: %d entries in the lists, %d in the map", i, sh.done.Len()+sh.claims.Len(), len(sh.m))
+		}
+	}
+	if keys != s.len() || bytes != s.totalBytes() {
+		t.Fatalf("the store holds %d keys and %d bytes and counts %d and %d", keys, bytes, s.len(), s.totalBytes())
+	}
+}
+
 func BenchmarkNewToken(b *testing.B) {
 	for b.Loop() {
 		_ = newToken()
@@ -179,15 +278,11 @@ func BenchmarkMemoryClaimSaturated(b *testing.B) {
 	ctx := context.Background()
 	now := time.Unix(1_700_000_000, 0)
 	const n = 5000
-	// Force a single shard of 5000 active claims to exercise sweepClaims on a 5000-entry shard.
+	// A store full of running requests: each new key walks the answers and claims of every shard.
 	s := frozen(n, 64<<20, &now)
 	probe := claimOf("overflow-key", 1)
-	target := s.shard(probe.Key)
-	for i := 0; len(target.m) < target.maxKeys; i++ {
+	for i := range n {
 		k := "active-" + strconv.Itoa(i)
-		if s.shard(k) != target {
-			continue
-		}
 		if _, err := s.Claim(ctx, claimOf(k, 1)); err != nil {
 			b.Fatal(err)
 		}
@@ -217,7 +312,25 @@ func BenchmarkMemoryParallelClaimComplete(b *testing.B) {
 			i++
 			_, _ = s.Claim(ctx, Claim{Key: k, Fingerprint: "fp", Token: newToken(), InFlight: time.Minute})
 			_ = s.Complete(ctx, Completion{Key: k, Fingerprint: "fp", Answer: ans, TTL: time.Hour})
-			_ = s.takeEvicted()
+			s.takeEvicted()
+		}
+	})
+}
+
+// Every request with a new key, the usual case: the store is full after MaxKeys, so each Claim
+// also drops an answer.
+func BenchmarkMemoryParallelNewKeys(b *testing.B) {
+	ctx := context.Background()
+	s := newMemory(defaultKeys, defaultBytes)
+	ans := Answer{Status: 201, ContentType: "application/json", Body: []byte(`{"ok":true}`)}
+	var next atomic.Int64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			k := "req-key-" + strconv.FormatInt(next.Add(1), 10)
+			_, _ = s.Claim(ctx, Claim{Key: k, Fingerprint: "fp", Token: newToken(), InFlight: time.Minute})
+			_ = s.Complete(ctx, Completion{Key: k, Fingerprint: "fp", Answer: ans, TTL: time.Hour})
+			s.takeEvicted()
 		}
 	})
 }

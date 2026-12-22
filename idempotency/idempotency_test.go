@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -323,17 +324,19 @@ func TestOnlyPostAndPatchAreClaimed(t *testing.T) {
 	var puts atomic.Int64
 	idem := idempotency.New(idempotency.Options{Required: true})
 	srv := start(t, func(app *bites.App) {
-		app.Public().Put("/x", func(context.Context, struct{}) (string, error) { return fmt.Sprint(puts.Add(1)), nil }, bites.Use(idem))
+		g := app.Public().Group("/a") // Required on the route itself is refused for a PUT
+		g.Use(idem)
+		g.Put("/x", func(context.Context, struct{}) (string, error) { return fmt.Sprint(puts.Add(1)), nil })
 		app.Public().Patch("/x", func(context.Context, struct{}) (string, error) { return "patched", nil }, bites.Use(idem))
 	})
-	put := req("PUT", "/x")
+	put := req("PUT", "/a/x")
 	put.Header = map[string][]string{"Idempotency-Key": {"k"}}
 	srv.Do(put)
 	srv.Do(put)
 	if puts.Load() != 2 {
 		t.Fatalf("a PUT, idempotent by definition, ran %d times for two requests", puts.Load())
 	}
-	if r := srv.Do(req("PUT", "/x")); r.Status != 200 {
+	if r := srv.Do(req("PUT", "/a/x")); r.Status != 200 {
 		t.Fatalf("a PUT needs no key: %d", r.Status)
 	}
 	if r := srv.Do(req("PATCH", "/x")); r.Status != 400 {
@@ -529,7 +532,7 @@ func TestARequestThatLostItsClaimAndFailsDoesNotReleaseTheClaimOfTheRequestAfter
 		clk := bitetest.NewClock()
 		srv, logs := startLogged(t, func(app *bites.App) {
 			app.Public().Post("/pay", h.handler, bites.Use(idempotency.New(idempotency.Options{InFlight: time.Minute})))
-		}, func(o *bites.Options) { o.Clock = clk; o.Limits.HandlerTimeout = time.Hour }) // the test advances the clock past InFlight while handlers block
+		}, func(o *bites.Options) { o.Clock = clk }) // the handler ignores its context, so it runs past its deadline and InFlight
 		return srv, clk, logs
 	}()
 	send := func(n int) <-chan *bitetest.Response {
@@ -546,8 +549,8 @@ func TestARequestThatLostItsClaimAndFailsDoesNotReleaseTheClaimOfTheRequestAfter
 	if n := <-h.entered; n != 2 {
 		t.Fatalf("request %d entered second", n)
 	}
-	h.ops[1] <- "fail" // request 1 fails: its Release names its own token, not request 2's
-	if r := wait(t, first); r.Status != 500 {
+	h.ops[1] <- "fail"                        // request 1 fails: its Release names its own token, not request 2's
+	if r := wait(t, first); r.Status != 503 { // past its deadline, an error is the 503
 		t.Fatalf("request 1: %d %s", r.Status, r.Text())
 	}
 	h.ops[3] <- "ok" // were request 3 to run, it answers at once and the test says so
@@ -789,5 +792,244 @@ func TestTheHeadersOfAnAnswerCountAgainstMaxAnswer(t *testing.T) {
 	}
 	if got := srv.Do(r); got.Status != 409 || !strings.Contains(got.Text(), "too large to keep") || calls.Load() != 1 {
 		t.Fatalf("duplicate: %d %s, ran %d times", got.Status, got.Text(), calls.Load())
+	}
+}
+
+// bigAnswers serves POST /big, which answers a string of size bytes: a kept answer is size+18
+// bytes of Content-Type and body.
+func bigAnswers(t *testing.T, o idempotency.Options, size int, calls *atomic.Int64) (*bitetest.Client, *logBuf) {
+	t.Helper()
+	body := strings.Repeat("x", size)
+	return startLogged(t, func(app *bites.App) {
+		app.Public().Post("/big", func(context.Context, struct{}) (string, error) {
+			calls.Add(1)
+			return body, nil
+		}, bites.Use(idempotency.New(o)))
+	})
+}
+
+func keyed(target, key string) bitetest.Request {
+	r := req("POST", target)
+	r.Header = map[string][]string{"Idempotency-Key": {key}}
+	return r
+}
+
+func TestAnAnswerOfMaxAnswerIsReplayedAndOneByteMoreIsNot(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		o         idempotency.Options
+		maxAnswer int
+	}{
+		{"the defaults", idempotency.Options{}, 64 << 10},
+		{"a MaxAnswer of 1 MiB and the default MaxBytes", idempotency.Options{MaxAnswer: 1 << 20}, 1 << 20},
+		{"a MaxAnswer of 8 MiB", idempotency.Options{MaxAnswer: 8 << 20, MaxBytes: 64 << 20}, 8 << 20},
+		{"a small MaxAnswer and MaxBytes of twice it", idempotency.Options{MaxAnswer: 1000, MaxBytes: 2000}, 1000},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var calls atomic.Int64
+			srv, _ := bigAnswers(t, c.o, c.maxAnswer-18, &calls)
+			srv.Do(keyed("/big", "k"))
+			if got := srv.Do(keyed("/big", "k")); got.Status != 200 || got.Get("idempotent-replayed") != "true" || calls.Load() != 1 {
+				t.Fatalf("an answer of MaxAnswer: %d %.200s, ran %d times", got.Status, got.Text(), calls.Load())
+			}
+			calls.Store(0)
+			over, _ := bigAnswers(t, c.o, c.maxAnswer-17, &calls)
+			over.Do(keyed("/big", "k"))
+			if got := over.Do(keyed("/big", "k")); got.Status != 409 || calls.Load() != 1 {
+				t.Fatalf("an answer one byte over MaxAnswer: %d, ran %d times", got.Status, calls.Load())
+			}
+		})
+	}
+}
+
+func TestAStoreOfTheDefaultBoundsKeepsMaxKeysAnswersAndDropsTheOldestForOneMore(t *testing.T) {
+	var calls atomic.Int64
+	srv, logs := bigAnswers(t, idempotency.Options{}, 200, &calls)
+	send := func(i int) *bitetest.Response { return srv.Do(keyed("/big", "k"+strconv.Itoa(i))) }
+	for i := range 10_000 {
+		send(i)
+	}
+	for i := range 10_000 {
+		if got := send(i); got.Get("idempotent-replayed") != "true" {
+			t.Fatalf("key %d of 10,000 was not replayed: %d, ran %d times", i, got.Status, calls.Load())
+		}
+	}
+	if l := logs.String(); strings.Contains(l, "dropped") {
+		t.Fatalf("a store at its bound dropped: %s", l)
+	}
+	send(10_000)
+	if got := send(1); got.Get("idempotent-replayed") != "true" {
+		t.Fatal("the second oldest answer was dropped for one more key")
+	}
+	if send(0); calls.Load() != 10_002 {
+		t.Fatalf("the oldest answer was kept past MaxKeys: ran %d times", calls.Load())
+	}
+	l := logs.String()
+	for _, want := range []string{"level=WARN", "dropped=1", "bound=MaxKeys", "keys=10000", "max_keys=10000", "max_bytes=16777216"} {
+		if !strings.Contains(l, want) {
+			t.Fatalf("the eviction line lacks %q: %s", want, l)
+		}
+	}
+}
+
+// flakyStore is the memory store with a Claim that commits and then fails, and a Complete that
+// fails, as a shared store does when its connection ends at the wrong moment.
+type flakyStore struct {
+	idempotency.Store
+	claimFails    atomic.Int64 // Claim takes the claim and then returns an error this many more times
+	completeFails atomic.Int64 // Complete keeps nothing and returns an error this many more times
+}
+
+func newFlakyStore() *flakyStore { return &flakyStore{Store: idempotency.NewMemoryForTest()} }
+
+func (s *flakyStore) Claim(ctx context.Context, c idempotency.Claim) (idempotency.Entry, error) {
+	e, err := s.Store.Claim(ctx, c)
+	if s.claimFails.Add(-1) >= 0 {
+		return idempotency.Entry{}, context.DeadlineExceeded
+	}
+	return e, err
+}
+
+func (s *flakyStore) Complete(ctx context.Context, c idempotency.Completion) error {
+	if s.completeFails.Add(-1) >= 0 {
+		return errors.New("the store is gone")
+	}
+	return s.Store.Complete(ctx, c)
+}
+
+func TestAClaimThatFailsAfterTheStoreTookItLeavesNoClaim(t *testing.T) {
+	p, s := &payments{}, newFlakyStore()
+	s.claimFails.Store(1)
+	srv, _, _ := startPayments(t, idempotency.Options{Store: s}, p)
+	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 500 || p.calls.Load() != 0 {
+		t.Fatalf("first: %d, ran %d times", r.Status, p.calls.Load())
+	}
+	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 201 || p.calls.Load() != 1 {
+		t.Fatalf("retry: %d %s, ran %d times", r.Status, r.Text(), p.calls.Load())
+	}
+}
+
+func TestACompleteThatFailsOnceIsTriedAgainAndTheRetryIsReplayed(t *testing.T) {
+	p, s := &payments{}, newFlakyStore()
+	s.completeFails.Store(1)
+	srv, _, _ := startPayments(t, idempotency.Options{Store: s}, p)
+	srv.Do(pay("k", `{"amount":1}`))
+	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 201 || r.Get("idempotent-replayed") != "true" || p.calls.Load() != 1 {
+		t.Fatalf("retry: %d %s, ran %d times", r.Status, r.Text(), p.calls.Load())
+	}
+}
+
+func TestAStoreThatCannotKeepTheAnswerButCanKeepThatItRanAnswersTheRetry409(t *testing.T) {
+	p, s := &payments{}, newFlakyStore()
+	s.completeFails.Store(2)
+	srv, clk, logs := startPayments(t, idempotency.Options{Store: s}, p)
+	srv.Do(pay("k", `{"amount":1}`))
+	clk.Advance(time.Hour) // past InFlight: the key holds an answer, not a claim
+	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 409 || !strings.Contains(r.Text(), "was handled") || p.calls.Load() != 1 {
+		t.Fatalf("retry: %d %s, ran %d times", r.Status, r.Text(), p.calls.Load())
+	}
+	if l := logs.String(); !strings.Contains(l, "level=ERROR") || !strings.Contains(l, "could not keep an answer") {
+		t.Fatalf("log: %s", l)
+	}
+}
+
+func TestACompleteThatAlwaysFailsKeepsTheClaimSoTheRetryIs409AndRunsNothing(t *testing.T) {
+	p, s := &payments{}, newFlakyStore()
+	s.completeFails.Store(1 << 30)
+	srv, clk, logs := startPayments(t, idempotency.Options{Store: s}, p)
+	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 201 {
+		t.Fatalf("first: %d", r.Status)
+	}
+	clk.Advance(59 * time.Second)
+	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 409 || !strings.Contains(r.Text(), "still running") || p.calls.Load() != 1 {
+		t.Fatalf("retry within InFlight: %d %s, ran %d times", r.Status, r.Text(), p.calls.Load())
+	}
+	if l := logs.String(); !strings.Contains(l, "answered 409 until InFlight") {
+		t.Fatalf("log: %s", l)
+	}
+	clk.Advance(2 * time.Second)
+	if r := srv.Do(pay("k", `{"amount":1}`)); r.Status != 201 || p.calls.Load() != 2 {
+		t.Fatalf("retry after InFlight: %d, ran %d times", r.Status, p.calls.Load())
+	}
+}
+
+func TestARouteThatCanRunLongerThanInFlightIsRefusedOnPostAndPatch(t *testing.T) {
+	run := func(context.Context, struct{}) (string, error) { return "", nil }
+	body := func(context.Context, struct{ Body struct{ N int } }) (string, error) { return "", nil }
+	idem := func() bites.RouteOption { return bites.Use(idempotency.New(idempotency.Options{})) }
+	check := func(t *testing.T, o bites.Options, register func(*bites.App)) error {
+		t.Helper()
+		app := bites.New(o)
+		register(app)
+		return app.Check()
+	}
+	for name, c := range map[string]struct {
+		o        bites.Options
+		register func(*bites.App)
+		refused  string
+	}{
+		"a Timeout of a minute":     {register: func(a *bites.App) { a.Public().Post("/x", run, idem(), bites.Timeout(time.Minute)) }},
+		"a Timeout over it":         {register: func(a *bites.App) { a.Public().Post("/x", run, idem(), bites.Timeout(time.Minute+time.Millisecond)) }, refused: "1m0.001s"},
+		"the default with a body":   {register: func(a *bites.App) { a.Public().Post("/x", body, idem()) }},
+		"a HandlerTimeout and body": {o: bites.Options{Limits: bites.Limits{HandlerTimeout: 45 * time.Second}}, register: func(a *bites.App) { a.Public().Post("/x", body, idem()) }, refused: "1m15s"},
+		"a HandlerTimeout, no body": {o: bites.Options{Limits: bites.Limits{HandlerTimeout: 2 * time.Minute}}, register: func(a *bites.App) { a.Public().Patch("/x", run, idem()) }, refused: "2m0s"},
+		"InFlight raised to cover": {register: func(a *bites.App) {
+			a.Public().Post("/x", run, bites.Use(idempotency.New(idempotency.Options{InFlight: time.Hour})), bites.Timeout(10*time.Minute))
+		}},
+		"a short TTL bounds it": {register: func(a *bites.App) {
+			a.Public().Post("/x", run, bites.Use(idempotency.New(idempotency.Options{TTL: 10 * time.Second})))
+		}, refused: "InFlight of 10s"},
+		"a GET passes through": {register: func(a *bites.App) {
+			g := a.Public().Group("/g")
+			g.Use(idempotency.New(idempotency.Options{}))
+			g.Get("/x", run, bites.Timeout(10*time.Minute))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := check(t, c.o, c.register)
+			switch {
+			case c.refused == "" && err != nil:
+				t.Fatal(err)
+			case c.refused != "" && (err == nil || !strings.Contains(err.Error(), c.refused) || !strings.Contains(err.Error(), "InFlight")):
+				t.Fatalf("got %v, want a refusal naming %q", err, c.refused)
+			}
+		})
+	}
+}
+
+func TestRequiredGivenToARouteThatNeedsNoKeyIsRefused(t *testing.T) {
+	run := func(context.Context, struct{}) (string, error) { return "", nil }
+	required := bites.Use(idempotency.New(idempotency.Options{Required: true}))
+	for name, c := range map[string]struct {
+		register func(*bites.App)
+		refused  bool
+	}{
+		"a GET route":    {func(a *bites.App) { a.Public().Get("/x", run, required) }, true},
+		"a DELETE route": {func(a *bites.App) { a.Public().Delete("/x", run, required) }, true},
+		"a POST route":   {func(a *bites.App) { a.Public().Post("/x", run, required) }, false},
+		"a PATCH route":  {func(a *bites.App) { a.Public().Patch("/x", run, required) }, false},
+		"a group with a GET": {func(a *bites.App) {
+			g := a.Public().Group("/g")
+			g.Use(idempotency.New(idempotency.Options{Required: true}))
+			g.Get("/x", run)
+			g.Post("/x", run)
+		}, false},
+		"UseEach on every route": {func(a *bites.App) {
+			g := a.Public().Group("/g")
+			g.Defaults(bites.UseEach(func(bites.RouteInfo) (bites.Middleware, error) {
+				return idempotency.New(idempotency.Options{Required: true}), nil
+			}))
+			g.Get("/x", run)
+		}, false},
+		"a route with no Required": {func(a *bites.App) { a.Public().Get("/x", run, bites.Use(idempotency.New(idempotency.Options{}))) }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := bites.New()
+			c.register(app)
+			err := app.Check()
+			if c.refused != (err != nil) || (err != nil && !strings.Contains(err.Error(), "Required")) {
+				t.Fatalf("refused %v: %v", c.refused, err)
+			}
+		})
 	}
 }

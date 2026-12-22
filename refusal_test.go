@@ -1236,6 +1236,20 @@ func TestEveryMistakeInALimitOrIdempotencyIsRefusedAtRegistrationWithTheMessageW
 			idempotency.New(at(idempotency.Options{MaxAnswer: 100, MaxBytes: 150}))
 		},
 			"idempotency.New: MaxBytes is 150, under twice MaxAnswer of 100: the store must hold at least two of the largest answers, so give a larger MaxBytes or a smaller MaxAnswer", false},
+		{"idempotency.New with a MaxBytes too small to keep one answer is refused at construction", func(*bites.App) {
+			idempotency.New(at(idempotency.Options{MaxAnswer: 100, MaxBytes: 403}))
+		},
+			"idempotency.New: MaxBytes is 403, too small to keep one answer of MaxAnswer (100) beside its key: give at least 404", false},
+		{"idempotency with Required on a GET route is refused", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", ok[struct{}], bites.Use(idempotency.New(idempotency.Options{Required: true})))
+		},
+			"GET /x: idempotency.Options.Required is set on a GET route, which needs no key: only POST and PATCH are claimed and every other method passes through, so Required does nothing here: take idempotency off this route, or put it on the POST or PATCH route that needs the key", false},
+		{"idempotency on a route that may run longer than its InFlight is refused", func(a *bites.App) {
+			here()
+			a.Public().Post("/x", ok[struct{}], bites.Timeout(10*time.Minute), bites.Use(idempotency.New(idempotency.Options{})))
+		},
+			"POST /x: idempotency is on a route that may run for 10m0s, longer than its InFlight of 1m0s: the claim lapses while the handler still runs, so a request sent again runs the work a second time beside it: raise idempotency.Options.InFlight (and TTL, which bounds it) to at least 10m0s, or lower the route's bites.Timeout (without one, Limits.HandlerTimeout and, for a route with a body, its BodyTimeout)", false},
 		{"idempotency given to the app is refused", func(a *bites.App) { here(); a.Use(idempotency.New(idempotency.Options{})) },
 			"app: Use: middleware 1 is idempotency, declared NotOnApp (it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either): give it to a group or a route with Use", false},
 		{"idempotency on a route that returns a stream is refused", func(a *bites.App) {

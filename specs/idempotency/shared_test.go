@@ -111,7 +111,7 @@ func TestTheSharedStoresFollowTheModelInSeededRandomOrders(t *testing.T) {
 	f := folder(t)
 	spectest.Checker(t)
 	for name, newStore := range map[string]func(*testing.T) idem.Store{"postgres": postgres, "redis": redisStore} {
-		for _, cfg := range []string{"Idempotency.cfg", "Lapse.cfg"} {
+		for _, cfg := range []string{"Idempotency.cfg", "Lapse.cfg", "Failing.cfg", "FailingLapse.cfg"} {
 			c := f.ConfigNamed(t, cfg)
 			for seed := uint64(1); seed <= 20; seed++ {
 				t.Run(fmt.Sprintf("%s/%s/seed=%d", name, cfg, seed), func(t *testing.T) {

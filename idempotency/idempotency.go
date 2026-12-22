@@ -71,8 +71,9 @@ type Options struct {
 	// InFlight is how long a claim holds while the handler runs; one minute when zero, at least a
 	// second and at most TTL. A request with the same key that arrives meanwhile is answered 409.
 	// A handler that runs longer than InFlight loses its claim, and a duplicate may then run it
-	// again beside it: set it above the longest the route can take (a bites.Timeout belongs on the
-	// route).
+	// again beside it, so Registration refuses a POST or PATCH route whose deadline is longer:
+	// its bites.Timeout, or without one Limits.HandlerTimeout and the BodyTimeout of a route with a
+	// body. A handler that ignores its context can still run past it.
 	InFlight time.Duration
 
 	// MaxAnswer is the largest answer kept, in bytes, its Content-Type, the names and values of its
@@ -90,11 +91,13 @@ type Options struct {
 	// affect each other, limit each with a limit.Rate in front or give a shared Store with room.
 	Store Store
 
-	// MaxKeys bounds the in-memory store: 10,000 keys when zero. It is refused together with Store.
+	// MaxKeys is the most keys the in-memory store holds, running and answered together: 10,000
+	// when zero. One more drops the oldest answer. It is refused together with Store.
 	MaxKeys int
 
-	// MaxBytes bounds the answers the in-memory store holds, headers and bodies counted: 16 MiB
-	// when zero, at least twice MaxAnswer. It is refused together with Store.
+	// MaxBytes is the most the in-memory store holds, each key's answer (headers and body) and
+	// about 300 bytes beside it counted: 16 MiB when zero (twice MaxAnswer when that is more), at
+	// least twice MaxAnswer. It is refused together with Store.
 	MaxBytes int
 }
 
@@ -104,7 +107,10 @@ type Options struct {
 // many goroutines, and read the time from bites.Now(ctx), not from a clock of its own, so a test
 // that moves the app's clock moves the store's. A store error is the answer to the request (a
 // 500): the middleware fails closed, because running the handler without the claim is the double
-// charge it exists to prevent.
+// charge it exists to prevent. After an error of Claim other than ErrStoreFull it calls Release
+// with the claim's token, since the claim may have been taken before the error. An error of
+// Complete does not change the answer, the work being done: the middleware calls Complete once
+// more, then once with only Answer.TooLarge, and then leaves the claim.
 type Store interface {
 	// Claim records that a request is about to run for c.Key, if no request has. It returns State
 	// Claimed when the key had no live entry, and then holds the claim, with c.Fingerprint and
@@ -214,8 +220,8 @@ type Answer struct {
 	Headers []Header
 	// Body is the answer body as the handler produced it, before any compression.
 	Body []byte
-	// TooLarge is true when the request did its work but its answer was over MaxAnswer and was not
-	// kept: Status, ContentType, Headers and Body are then empty.
+	// TooLarge is true when the request did its work but its answer was not kept, being over
+	// MaxAnswer or refused by the store: Status, ContentType, Headers and Body are then empty.
 	TooLarge bool
 }
 
@@ -262,17 +268,20 @@ type middleware struct {
 // the first (ADR 0090). Give it to a route, a group or UseEach with bites.Use; the app's own Use
 // is refused at Registration, because the answer is kept by route and the body is read with the
 // route's limits, and so is a route that returns a File or a stream or reads its body part by
-// part. A POST or PATCH with the key header is claimed in the store, run, and its answer kept
-// when it is a 2xx or 3xx; every other request passes through untouched. Put it inside RequestID,
-// CORS and the rate limiter, so a replay still carries the request's id and counts against the
-// limit. It states in the API document of every POST and PATCH route it is on the statuses it may
-// answer instead of the route: 400 (a missing or malformed key), 409 (a request with the key still
-// running, or an answer too large to keep), 422 (the key sent with another request) and 503 (the
-// store is full).
+// part. It is also refused on a POST or PATCH route that may run longer than InFlight or that
+// reads a credential the default Scope does not cover, and, with Required, when a route of another
+// method is given it in its own options. A POST or PATCH with the key header is claimed in the
+// store, run, and its answer kept when it is a 2xx or 3xx; every other request passes through
+// untouched. Put it inside RequestID, CORS and the rate limiter, so a replay still carries the
+// request's id and counts against the limit. It states in the API document of every POST and
+// PATCH route it is on the statuses it may answer instead of the route: 400 (a missing or
+// malformed key), 409 (a request with the key still running, or an answer too large to keep), 422
+// (the key sent with another request) and 503 (the store is full).
 //
 // It panics when Header is not an HTTP token, MaxKeyLength is negative or over 1024, TTL or
 // InFlight is under a second, InFlight is over TTL, MaxAnswer, MaxKeys or MaxBytes is negative,
-// MaxBytes is under twice MaxAnswer, or MaxKeys or MaxBytes is given with a Store.
+// MaxBytes is under twice MaxAnswer or too small to hold one answer of MaxAnswer beside its key,
+// or MaxKeys or MaxBytes is given with a Store.
 func New(o Options) bites.Middleware {
 	const fn = "idempotency.New"
 	refuse := func(format string, args ...any) { coreapi.RefuseMiddleware(fn, fmt.Sprintf(format, args...)) }
@@ -329,6 +338,9 @@ func New(o Options) bites.Middleware {
 		}
 		if size < 2*o.MaxAnswer {
 			refuse("MaxBytes is %d, under twice MaxAnswer of %d: the store must hold at least two of the largest answers, so give a larger MaxBytes or a smaller MaxAnswer", size, o.MaxAnswer)
+		}
+		if size < o.MaxAnswer+entryRoom {
+			refuse("MaxBytes is %d, too small to keep one answer of MaxAnswer (%d) beside its key: give at least %d", size, o.MaxAnswer, o.MaxAnswer+entryRoom)
 		}
 		m.mem = newMemory(keys, size)
 		m.store = m.mem
@@ -401,6 +413,13 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 			log.Error("bites: the idempotency store is full of requests still running", "route", route, "error", err)
 			return bites.Response{}, bites.ServiceUnavailable("too many requests with an %s are running; retry shortly", m.header).WithHeader("Retry-After", "1")
 		}
+		// The store may have taken the claim before the error reached here (a commit whose
+		// acknowledgement was lost), and a claim nobody runs answers every retry 409.
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseWait)
+		defer cancel()
+		if rerr := m.store.Release(release, sk, token); rerr != nil {
+			log.Error("bites: idempotency could not release the claim of a Claim that failed; a retry may get 409 until InFlight passes", "route", route, "error", rerr)
+		}
 		return bites.Response{}, err
 	}
 	switch e.State {
@@ -413,8 +432,9 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 	}
 
 	// The claim is ours. Whatever happens next, including a panic that unwinds through here, the
-	// claim is either completed or released, so a retry never waits for InFlight to pass. Release
-	// names the claim by its token, so a claim another request took after ours lapsed is kept.
+	// claim is completed or released, so a retry never waits for InFlight to pass, except when the
+	// work was done and the store kept nothing of it (keep). Release names the claim by its token,
+	// so a claim another request took after ours lapsed is kept.
 	settled := false
 	store := context.WithoutCancel(ctx) // the client may be gone; the work is done and its answer is kept all the same
 	defer func() {
@@ -433,13 +453,36 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 	case why != "":
 		log.Warn("bites: idempotency did not keep an answer: "+why+"; a request sent again with this key is answered 409, and the work is not run twice", "route", route, "status", res.Status(), "limit", m.maxAnswer)
 	}
-	if err := m.store.Complete(store, Completion{Key: sk, Fingerprint: fp, Answer: ans, TTL: m.ttl}); err != nil {
-		log.Error("bites: idempotency could not keep an answer; a retry may run the request again", "route", route, "error", err)
-		return res, nil
-	}
-	settled = true
+	settled = true // the work is done: from here the claim is never released
+	m.keep(store, log, route, Completion{Key: sk, Fingerprint: fp, Answer: ans, TTL: m.ttl})
 	m.noteEvictions(ctx, log)
 	return res, nil
+}
+
+// releaseWait is how long the release of a claim whose Claim failed may take, so a store that is
+// gone does not hold the request.
+const releaseWait = 5 * time.Second
+
+// keep gives the store the answer of a request that did its work. A Complete that fails is tried
+// once more, and then once with only that the request was handled (Answer.TooLarge), so a retry is
+// a 409 and not a second run. When the store takes neither, the claim is left as it is: a retry is
+// answered 409 until InFlight passes, and only then runs again.
+func (m *middleware) keep(ctx context.Context, log *slog.Logger, route string, c Completion) {
+	err := m.store.Complete(ctx, c)
+	if err == nil {
+		return
+	}
+	if err = m.store.Complete(ctx, c); err == nil {
+		return
+	}
+	if !c.Answer.TooLarge {
+		c.Answer = Answer{TooLarge: true}
+		if m.store.Complete(ctx, c) == nil {
+			log.Error("bites: idempotency could not keep an answer, only that the request was handled; a request sent again with this key is answered 409", "route", route, "error", err)
+			return
+		}
+	}
+	log.Error("bites: idempotency could not keep an answer or that the request was handled; a request sent again with this key is answered 409 until InFlight passes and then runs again", "route", route, "error", err, "in_flight", m.inFlight)
 }
 
 // newToken is 16 random bytes from the runtime's per-goroutine ChaCha8 generator, which is seeded
@@ -494,7 +537,7 @@ func (m *middleware) duplicate(req bites.Request, e Entry, fp string) (bites.Res
 	a := e.Answer
 	if a.TooLarge {
 		req.AddLogAttrs(slog.String("idempotency", "too_large"))
-		return bites.Response{}, bites.Conflict("a request with this %s was handled, but its answer was too large to keep and cannot be sent again: read the resource it changed instead of repeating the request", m.header)
+		return bites.Response{}, bites.Conflict("a request with this %s was handled, but its answer was too large to keep, or the store could not keep it, and cannot be sent again: read the resource it changed instead of repeating the request", m.header)
 	}
 	req.AddLogAttrs(slog.String("idempotency", "replayed"))
 	res := bites.NewResponse(a.Status)
@@ -675,11 +718,7 @@ func appendLines(dst []Header, block []byte) []Header {
 // noteEvictions says, at most every ten seconds, that the in-memory store dropped answers before
 // their time to live to make room, since a retry of one of them runs again.
 func (m *middleware) noteEvictions(ctx context.Context, log *slog.Logger) {
-	if m.mem == nil {
-		return
-	}
-	n := m.mem.takeEvicted()
-	if n == 0 {
+	if m.mem == nil || !m.mem.evicted() {
 		return
 	}
 	now := bites.Now(ctx).UnixNano()
@@ -687,8 +726,19 @@ func (m *middleware) noteEvictions(ctx context.Context, log *slog.Logger) {
 	if now-last < int64(10*time.Second) || !m.lastWarn.CompareAndSwap(last, now) {
 		return
 	}
-	log.Warn("bites: the in-memory idempotency store dropped answers before their TTL to stay within MaxKeys and MaxBytes; a request sent again with one of those keys runs again: raise the bounds, put a rate limit in front, or use a shared Store",
-		slog.Int64("dropped", n))
+	// Only here, so a line held back keeps the count for the next one.
+	forKeys, forBytes := m.mem.takeEvicted()
+	bound := "MaxBytes"
+	switch {
+	case forBytes == 0:
+		bound = "MaxKeys"
+	case forKeys != 0:
+		bound = "MaxKeys and MaxBytes"
+	}
+	log.Warn("bites: the in-memory idempotency store dropped answers before their TTL to stay within "+bound+"; a request sent again with one of those keys runs again: raise the bound, put a rate limit in front, or use a shared Store",
+		slog.Int64("dropped", forKeys+forBytes), slog.String("bound", bound),
+		slog.Int("keys", m.mem.len()), slog.Int64("max_keys", m.mem.maxKeys),
+		slog.Int("bytes", m.mem.totalBytes()), slog.Int64("max_bytes", m.mem.maxBytes))
 }
 
 // checkRoute refuses a route that cannot keep an answer or compare a body: one that returns a
@@ -697,13 +747,20 @@ func (m *middleware) noteEvictions(ctx context.Context, log *slog.Logger) {
 // Scope it also refuses a POST or PATCH route that reads a credential the default scope does not
 // cover, since its callers would share their keys (ADR 0090).
 func (m *middleware) checkRoute(r coreapi.Route) error {
+	writes := r.Method == "POST" || r.Method == "PATCH"
+	if m.required && r.Own && !writes {
+		return errors.New("idempotency.Options.Required is set on a " + r.Method + " route, which needs no key: only POST and PATCH are claimed and every other method passes through, so Required does nothing here: take idempotency off this route, or put it on the POST or PATCH route that needs the key")
+	}
 	if r.WritesLater {
 		return errors.New("idempotency is on a route that returns a File or a stream, whose body is written after the middleware has returned, so there is no answer to keep: take idempotency off this route, or return the answer whole")
 	}
 	if r.BodyInParts {
 		return errors.New("idempotency is on a route whose body is an Upload, a multipart form or a BodyReader, which is read part by part and cannot be compared whole: take idempotency off this route, or have the client create the resource with a JSON request and send the file to it")
 	}
-	if m.scope == nil && r.KeyIn != "" && (r.Method == "POST" || r.Method == "PATCH") {
+	if writes && r.Deadline > m.inFlight {
+		return fmt.Errorf("idempotency is on a route that may run for %v, longer than its InFlight of %v: the claim lapses while the handler still runs, so a request sent again runs the work a second time beside it: raise idempotency.Options.InFlight (and TTL, which bounds it) to at least %v, or lower the route's bites.Timeout (without one, Limits.HandlerTimeout and, for a route with a body, its BodyTimeout)", r.Deadline, m.inFlight, r.Deadline)
+	}
+	if m.scope == nil && r.KeyIn != "" && writes {
 		from, such := "a credential of type "+r.KeyIn, ""
 		switch r.KeyIn {
 		case "header":

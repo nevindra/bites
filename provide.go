@@ -419,7 +419,7 @@ func (c *routeConfig) provIndex(t reflect.Type) int {
 // enterScope marks where one scope's options end and the next one's begin: the app's Providers,
 // then each Router's from the outermost, then the route's own. A second Provider of a type is
 // refused differently in the same scope and in an enclosing one.
-func enterScope(c *routeConfig) { c.depth++ }
+func enterScope(c *routeConfig) { c.depth, c.ownFrom = c.depth+1, len(c.mw) }
 
 // provStep is one step a route runs, a Provider or a policy: which one, where its dependencies'
 // values are (the earlier steps' slots) and where in its D they go, and the Input fields its

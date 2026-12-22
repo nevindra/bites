@@ -22,8 +22,8 @@
     "edits": [
       {
         "file": "idempotency/memory.go",
-        "find": "\tneed := overhead + len(c.Key) + len(c.Fingerprint)\n\tif !s.makeRoom(nil, need, now) {\n\t\treturn Entry{}, ErrStoreFull\n",
-        "replace": "\ts.mu.Unlock() // the lookup and the write are two steps\n\ttime.Sleep(5 * time.Millisecond)\n\ts.mu.Lock()\n\tneed := overhead + len(c.Key) + len(c.Fingerprint)\n\tif !s.makeRoom(nil, need, now) {\n\t\treturn Entry{}, ErrStoreFull\n"
+        "find": "\t\tfull := m.reserve(1, need)\n",
+        "replace": "\t\ts.mu.Unlock() // the lookup and the write are two steps\n\t\ttime.Sleep(5 * time.Millisecond)\n\t\ts.mu.Lock()\n\t\tfull := m.reserve(1, need)\n"
       }
     ]
   },
@@ -78,8 +78,8 @@
     "edits": [
       {
         "file": "idempotency/idempotency.go",
-        "find": "m.store.Complete(store, Completion{Key: sk, Fingerprint: fp, Answer: ans, TTL: m.ttl})",
-        "replace": "errors.New(\"the answer is not kept\" + strconv.Itoa(len(ans.Body)))"
+        "find": "m.keep(store, log, route, Completion{Key: sk, Fingerprint: fp, Answer: ans, TTL: m.ttl})",
+        "replace": "settled = ans.TooLarge && false // the answer is not kept and the claim is released"
       }
     ]
   },
@@ -92,8 +92,8 @@
     "edits": [
       {
         "file": "idempotency/memory.go",
-        "find": "\told := s.m[c.Key]\n",
-        "replace": "\told := s.m[c.Key]\n\tif old == nil || !old.claim {\n\t\treturn nil\n\t}\n"
+        "find": "\t\told := s.m[c.Key]\n",
+        "replace": "\t\told := s.m[c.Key]\n\t\tif old == nil || !old.claim {\n\t\t\ts.mu.Unlock()\n\t\t\treturn nil\n\t\t}\n"
       }
     ]
   },
@@ -106,8 +106,13 @@
     "edits": [
       {
         "file": "idempotency/memory.go",
-        "find": "if e != keep && e.claim && !now.Before(e.expires) {",
-        "replace": "if e != keep && e.claim {"
+        "find": "if e != keep && !now.Before(e.expires) {",
+        "replace": "if e != keep {"
+      },
+      {
+        "file": "idempotency/memory.go",
+        "find": "due == 0 || due > at {",
+        "replace": "due == 0 || due > at+1<<62 {"
       }
     ]
   },
@@ -220,6 +225,34 @@
         "file": "modules/redis/idempotency/idempotency.go",
         "find": "if r[1] == 'c' and r[2] == ARGV[1] then",
         "replace": "if r[1] == 'c' then"
+      }
+    ]
+  },
+  {
+    "plant": "ReleaseOnClaimError",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "idempotency/idempotency.go",
+        "find": "if rerr := m.store.Release(release, sk, token); rerr != nil {",
+        "replace": "if rerr := release.Err(); rerr != nil {"
+      }
+    ]
+  },
+  {
+    "plant": "HoldUnkept",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "idempotency/idempotency.go",
+        "find": "settled = true // the work is done: from here the claim is never released",
+        "replace": "settled = false // planted: released like the claim of a request that did no work"
       }
     ]
   }
