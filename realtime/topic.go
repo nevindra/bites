@@ -269,7 +269,7 @@ func (t *topic[Out]) publishLocal(v Out) error {
 	if len(snap.ws) > 0 {
 		if len(snap.skip) == 0 {
 			var f []byte
-			f, _, err = snap.first.Frame(nil, noescapeP(unsafe.Pointer(&v))) // its own buffer: every subscriber's queue may keep it
+			f, err = snap.first.SharedFrame(noescapeP(unsafe.Pointer(&v))) // every subscriber's queue may keep it
 			if err == nil {
 				engine.Broadcast(snap.ws, f)
 			}
@@ -281,7 +281,7 @@ func (t *topic[Out]) publishLocal(v Out) error {
 			kept := t.unskipped(sb.ws[:0], snap.ws, snap.skip, v)
 			if len(kept) > 0 {
 				var f []byte
-				f, _, err = snap.first.Frame(nil, noescapeP(unsafe.Pointer(&v)))
+				f, err = snap.first.SharedFrame(noescapeP(unsafe.Pointer(&v)))
 				if err == nil {
 					engine.Broadcast(kept, f)
 				}

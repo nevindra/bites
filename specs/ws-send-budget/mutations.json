@@ -36,7 +36,7 @@
     "edits": [
       {
         "file": "internal/engine/ws.go",
-        "find": "\t\t\treturn w.send(frame, true)\n",
+        "find": "\t\t\treturn w.send(frame, shared, true)\n",
         "replace": ""
       }
     ]

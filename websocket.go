@@ -255,23 +255,18 @@ func (s *Socket[Out]) Send(v Out) error {
 		framePool.Put(fb)
 		return err
 	}
-	kept, err := s.c.W.SendFrame(f)
-	switch {
-	case kept:
-		fb.b = nil // the queue owns it until it is written
-	case cap(buf) <= maxPooledFrame:
-		fb.b = buf[:0]
-	default:
+	err = s.c.W.SendFrame(f)
+	if fb.b = buf[:0]; cap(buf) > maxPooledFrame {
 		fb.b = nil
 	}
 	framePool.Put(fb)
 	return err
 }
 
-// framePool holds the buffers Send builds a frame in. A frame written inline, the usual case,
-// is on the wire before SendFrame returns, so its buffer is used again for the next Send instead
-// of being left to the collector; a frame the engine queues keeps its buffer. A buffer never
-// reaches the application (ADR 0008).
+// framePool holds the buffers Send builds a frame in. A frame written inline, the usual case, is
+// on the wire before SendFrame returns, and one the engine queues is copied into the queue at its
+// own size (ADR 0037), so the buffer is used again for the next Send instead of being left to the
+// collector. A buffer never reaches the application (ADR 0008).
 var framePool = sync.Pool{New: func() any { return new(frameBuf) }}
 
 type frameBuf struct{ b []byte }

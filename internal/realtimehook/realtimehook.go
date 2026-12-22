@@ -13,6 +13,7 @@
 package realtimehook
 
 import (
+	"bytes"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -82,6 +83,32 @@ func (s *Socket) Frame(into []byte, v unsafe.Pointer) (frame, buf []byte, err er
 	return f, buf, nil
 }
 
+// SharedFrame is Frame for the many sockets of a topic: the frame alone, in an array of its own
+// size, which every socket's queue may keep. The queues are charged the frame's length, so it must
+// not hold the larger buffer it was built in (ADR 0037); that one is a pool's.
+func (s *Socket) SharedFrame(v unsafe.Pointer) ([]byte, error) {
+	b := scratch.Get().(*[]byte)
+	defer scratch.Put(b)
+	f, buf, err := s.Frame(*b, v)
+	if err != nil {
+		return nil, err
+	}
+	return keep(b, buf, f), nil
+}
+
+// scratch holds the buffers a message shared by many is encoded in. None reaches the application
+// or a queue (ADR 0008).
+var scratch = sync.Pool{New: func() any { return new([]byte) }}
+
+// keep returns a copy of f, a part of buf, in an array of its own size, and leaves buf in b for the
+// next message unless it is larger than a pool should hold.
+func keep(b *[]byte, buf, f []byte) []byte {
+	if *b = buf[:0]; cap(buf) > scratchKept {
+		*b = nil
+	}
+	return bytes.Clone(f)
+}
+
 // sized returns into, or a new buffer when into has less capacity than n, holding the ten bytes
 // reserved for the header.
 func sized(into []byte, n int) []byte {
@@ -102,7 +129,7 @@ const (
 	// scratchSize is the buffer an Events encodes its events in, inside the stream's runner, so
 	// an event of this size or smaller allocates nothing.
 	scratchSize = 512
-	// scratchKept is the largest buffer a stream keeps after a large event.
+	// scratchKept is the largest buffer a stream, or scratch, keeps after a large message.
 	scratchKept = 64 << 10
 )
 
@@ -129,10 +156,9 @@ type Events struct {
 	// Clock is the app's clock, which the keep-alive is timed on, so a test moves it.
 	Clock clock.Clock
 	// Log is the app's logger.
-	Log  *slog.Logger
-	buf  []byte
-	arr  [scratchSize]byte
-	hint atomic.Int32 // the size of the largest event Frame built, to size the next one
+	Log *slog.Logger
+	buf []byte
+	arr [scratchSize]byte
 }
 
 // Reset readies e for a new stream, its buffer the one inside it.
@@ -226,14 +252,17 @@ func (e *Events) Send(id, name string, retry time.Duration, v unsafe.Pointer) er
 	return e.W.Flush()
 }
 
-// Frame returns the event of the T at v, data only, in a buffer of its own that the readers of a
-// Topic share: the message is encoded once for all of them (ADR 0038).
+// Frame returns the event of the T at v, data only, in an array of its own size that the readers of
+// a Topic share: the message is encoded once for all of them (ADR 0038), and each reader's queue is
+// charged the bytes it holds (ADR 0037).
 func (e *Events) Frame(v unsafe.Pointer) ([]byte, error) {
-	b, err := e.appendData(make([]byte, 0, 64+int(e.hint.Load())), v)
-	if n := int32(len(b)); err == nil && n > e.hint.Load() && n <= 4096 {
-		e.hint.Store(n)
+	b := scratch.Get().(*[]byte)
+	defer scratch.Put(b)
+	f, err := e.appendData((*b)[:0], v)
+	if err != nil {
+		return nil, err
 	}
-	return b, err
+	return keep(b, f, f), nil
 }
 
 // Comment writes a comment line, which the browser ignores, and flushes it. Line breaks in text

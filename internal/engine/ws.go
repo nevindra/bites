@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -1088,47 +1089,46 @@ func (w *WS) tick() {
 // ---- writing ----
 
 // Send queues a data frame, complete with its header, and never blocks. The frame is shared
-// and immutable once given (ADR 0038): a broadcast hands the same slice to every socket. On
+// and immutable once given (ADR 0038): a broadcast hands the same slice to every socket. Its array
+// must be the frame's own size, since the queue holds the array and charges the frame. On
 // plain TCP with nothing queued one non-blocking write is tried first; the rest, and everything
 // on TLS, goes to the queue for the flusher. A socket whose queue would pass SendQueue is closed
 // with 1008, and one that would pass the app's SendBudget with 1013.
 func (w *WS) Send(frame []byte) error {
-	_, err := w.SendFrame(frame)
-	return err
+	return w.sendPlain(frame, true)
 }
 
-// SendFrame is Send that also reports whether the engine kept frame: true when it was queued,
-// whole or in part, and so belongs to the queue until it is written; false when it was written
-// inline before SendFrame returned, or refused, so the caller may reuse it at once.
-func (w *WS) SendFrame(frame []byte) (kept bool, err error) {
+// SendFrame is Send for a frame that stays the caller's, who may reuse its buffer once SendFrame
+// has returned: what the kernel did not take at once is copied into the queue at its own size, so
+// the queue holds the bytes it is charged and not the buffer they were built in (ADR 0037).
+func (w *WS) SendFrame(frame []byte) error {
+	return w.sendPlain(frame, false)
+}
+
+func (w *WS) sendPlain(frame []byte, shared bool) error {
 	if w.deflate {
 		if cf, ok := deflateFrame(frame, w.c.srv.o.WS.Deflate.MinSize); ok {
-			// The compressed frame is the engine's own, so the caller's frame is never kept.
-			_, err = w.sendFrame(cf)
-			return false, err
+			return w.send(cf, true, false) // cf is the engine's own, at its own size
 		}
 	}
-	return w.sendFrame(frame)
+	return w.send(frame, shared, false)
 }
 
-func (w *WS) sendFrame(frame []byte) (kept bool, err error) {
-	return w.send(frame, false)
-}
-
-// send is sendFrame; retried is true on the one second try a refused frame gets after the
-// socket holding the most was closed (ADR 0037).
-func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
+// send writes or queues one frame as it is. shared says the queue may keep frame itself; what is
+// queued of any other is copied. retried is true on the one second try a refused frame gets after
+// the socket holding the most was closed (ADR 0037).
+func (w *WS) send(frame []byte, shared, retried bool) error {
 	s := w.c.srv
 	w.mu.Lock()
 	if w.closeSent || w.done {
 		w.mu.Unlock()
-		return false, ErrWSClosed
+		return ErrWSClosed
 	}
 	size := int64(len(frame))
 	if w.qbytes+size > s.o.WS.SendQueue {
 		w.mu.Unlock()
 		w.beginClose(ws.ClosePolicy, "send queue full", WSCloseInfo{Status: ws.ClosePolicy, Cause: WSCauseQueueFull, Reason: "send queue full"}, true, false)
-		return false, ErrWSQueueFull
+		return ErrWSQueueFull
 	}
 	if w.muFlags&wsFlagActive != 0 && !w.flushing && len(w.q) == 0 && w.canInline() {
 		n, err := w.in.write(frame)
@@ -1142,17 +1142,20 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 			w.mu.Unlock()
 			w.ctx.Cancel(ErrWSClosed)
 			w.c.closeFromOutside(w.c.raw())
-			return false, ErrWSClosed
+			return ErrWSClosed
 		}
 		if n == len(frame) {
 			w.mu.Unlock()
-			return false, nil
+			return nil
 		}
 		if n > 0 {
 			// Part of the frame is on the wire: the rest must follow it whole, before anything else,
 			// so it is queued whatever the budget says, and marked so that a close dropping the queue
 			// keeps it. A budget it overdraws refuses the next Send instead.
 			rest := frame[n:]
+			if !shared {
+				rest = bytes.Clone(rest)
+			}
 			w.q = append(w.q, rest)
 			w.qbytes += int64(len(rest))
 			w.partial = true
@@ -1163,20 +1166,23 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 			if start {
 				go w.flush()
 			}
-			return true, nil
+			return nil
 		}
 		// n == 0 (EAGAIN): nothing went on the wire, so fall through to the budgeted queue path.
 	}
 	if !s.charge(&s.sendUsed, size, s.o.WS.SendBudget) {
 		w.mu.Unlock()
-		return w.overBudget(frame, retried)
+		return w.overBudget(frame, shared, retried)
+	}
+	if !shared {
+		frame = bytes.Clone(frame)
 	}
 	start := w.queueCharged(frame, size)
 	w.mu.Unlock()
 	if start {
 		go w.flush()
 	}
-	return true, nil
+	return nil
 }
 
 // overBudget is the answer to a frame the app's SendBudget refuses (ADR 0037): the socket or
@@ -1186,7 +1192,7 @@ func (w *WS) send(frame []byte, retried bool) (kept bool, err error) {
 // bytes of a closed queue's batch in flight come back only when its write ends), the sender is
 // closed. The scan runs here and in EventQueue.Push and nowhere else, so a send that fits never
 // looks at another queue.
-func (w *WS) overBudget(frame []byte, retried bool) (bool, error) {
+func (w *WS) overBudget(frame []byte, shared, retried bool) error {
 	need := int64(len(frame))
 	if !retried {
 		w.mu.Lock()
@@ -1194,11 +1200,11 @@ func (w *WS) overBudget(frame []byte, retried bool) (bool, error) {
 		w.mu.Unlock()
 		if v := w.c.srv.largest(w, own); v != nil {
 			v.evict(need)
-			return w.send(frame, true)
+			return w.send(frame, shared, true)
 		}
 	}
 	w.evict(0)
-	return false, ErrWSQueueFull
+	return ErrWSQueueFull
 }
 
 // budgeted is a queue charged to SendBudget: a WebSocket's, or an event reader's.
@@ -1603,11 +1609,11 @@ func sendBroadcast(t *WS, frame []byte, bc *broadcastFrame) {
 	if bc != nil && t.deflate {
 		bc.once.Do(func() { bc.cf, bc.ok = deflateFrame(bc.plain, t.c.srv.o.WS.Deflate.MinSize) })
 		if bc.ok {
-			t.sendFrame(bc.cf)
+			t.send(bc.cf, true, false)
 			return
 		}
 	}
-	t.sendFrame(frame)
+	t.send(frame, true, false)
 }
 
 // deflateBroadcast is the shared compressed form of a message, made only when a target negotiated
