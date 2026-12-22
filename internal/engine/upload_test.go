@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/h1"
 	"github.com/nevindra/bites/internal/reqctx"
 )
@@ -334,5 +337,170 @@ func TestWithTheReaderFallbackAStreamAfterAnUploadOutlivesTheBodysDeadlineWithIt
 	}
 	if !strings.Contains(all.String(), "cause <nil>") {
 		t.Fatalf("got %q", all.String())
+	}
+}
+
+// leftReader is a handler that leaves a goroutine about to make its first read of the body: the
+// goroutine holds the upload's lock, past the check that the upload is open, when the handler
+// returns. read is what it then does, once the connection has marked the upload closed.
+func leftReader(t *testing.T, raw bool, read func(m *Multipart)) handlerFunc {
+	return func(ex *Exchange) {
+		if string(ex.Head().Path) != "/up" {
+			okHandler(string(ex.Head().Path))(ex)
+			return
+		}
+		open := ex.OpenMultipart
+		if raw {
+			open = ex.OpenBody
+		}
+		m, err := open(UploadOptions{Max: 1 << 20, Timeout: 30 * time.Second, Boundary: []byte(boundary)})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		held := make(chan struct{})
+		go func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			close(held)
+			for !m.closed.Load() {
+				time.Sleep(50 * time.Microsecond)
+			}
+			read(m)
+		}()
+		<-held
+		ex.Respond(500)
+	}
+}
+
+func TestAGoroutineInItsFirstReadAsTheHandlerReturnsNeverMovesWhereTheNextRequestStarts(t *testing.T) {
+	const cl = 200
+	// What follows the body is one GET /public whose header value, harmless text to a proxy, is a
+	// request line at the place a body counted twice would end.
+	head := "GET /public HTTP/1.1\r\nX: "
+	next := head + strings.Repeat("p", cl-len(head)) + "GET /private HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+	for _, tc := range []struct {
+		name string
+		raw  bool
+		read func(m *Multipart, b []byte)
+	}{
+		{"a BodyReader", true, func(m *Multipart, b []byte) { m.src.Fill(b) }},
+		{"an Upload", false, func(m *Multipart, _ []byte) { m.p.Next() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := tcpPair(t, false, leftReader(t, tc.raw, func(m *Multipart) {
+				// The goroutine's own look at closed, in start, came just before the store: the one
+				// order in which the read goes on and takes the body's bytes.
+				m.closed.Store(false)
+				tc.read(m, make([]byte, cl))
+				m.closed.Store(true)
+			}))
+			fmt.Fprintf(c, "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n%s%s", cl, strings.Repeat("b", cl), next)
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			out, _ := io.ReadAll(c)
+			if s := string(out); strings.Contains(s, "/private") || !strings.HasPrefix(s, "HTTP/1.1 500") {
+				t.Fatalf("a request line inside a header value was served, or the first answer was not sent:\n%s", s)
+			}
+		})
+	}
+}
+
+// startClock holds the first read of a body where start reads the clock, after the handler's
+// return was noticed and before the body's deadline is set.
+type startClock struct {
+	clock.Clock
+	hold atomic.Pointer[func()]
+}
+
+func (c *startClock) Now() time.Time {
+	if f := c.hold.Swap(nil); f != nil {
+		(*f)()
+	}
+	return c.Clock.Now()
+}
+
+// kickedListener says when a connection's read deadline is moved into the past, which is how a
+// read in progress is cut short.
+type kickedListener struct {
+	net.Listener
+	kicked chan struct{}
+}
+
+type kickedConn struct {
+	net.Conn
+	kicked chan struct{}
+}
+
+func (l kickedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return kickedConn{c, l.kicked}, nil
+}
+
+func (c kickedConn) SetReadDeadline(t time.Time) error {
+	err := c.Conn.SetReadDeadline(t)
+	if t.Equal(time.Unix(1, 0)) {
+		select {
+		case c.kicked <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+func TestAFirstReadThatArmsItsDeadlineAfterTheHandlerReturnedDoesNotHoldTheAnswer(t *testing.T) {
+	for _, raw := range []bool{true, false} {
+		t.Run(fmt.Sprintf("raw %v", raw), func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Skip("no loopback:", err)
+			}
+			kicked := make(chan struct{}, 1)
+			clk := &startClock{Clock: clock.Real()}
+			readErr := make(chan error, 1)
+			srv := New(handlerFunc(func(ex *Exchange) {
+				open := ex.OpenMultipart
+				if raw {
+					open = ex.OpenBody
+				}
+				m, err := open(UploadOptions{Max: 1 << 20, Timeout: 30 * time.Second, Boundary: []byte(boundary)})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				inStart := make(chan struct{})
+				hold := func() { close(inStart); <-kicked }
+				clk.hold.Store(&hold)
+				go func() {
+					var err error
+					if raw {
+						_, err = m.ReadRaw(make([]byte, 100))
+					} else {
+						_, err = m.Next()
+					}
+					readErr <- err
+				}()
+				<-inStart
+				ex.Respond(500)
+			}), Options{Logger: quietLogger(), Clock: clk})
+			go srv.Serve(kickedListener{ln, kicked})
+			t.Cleanup(func() { srv.Close() })
+			c, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			io.WriteString(c, "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\n") // and no body
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			line, err := bufio.NewReader(c).ReadString('\n')
+			if err != nil || !strings.HasPrefix(line, "HTTP/1.1 500") {
+				t.Fatalf("the answer was held for a goroutine the handler left behind: %q %v", line, err)
+			}
+			if err := <-readErr; !errors.Is(err, ErrUploadClosed) {
+				t.Fatalf("the read ended with %v, want ErrUploadClosed", err)
+			}
+		})
 	}
 }

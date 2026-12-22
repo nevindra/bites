@@ -718,6 +718,46 @@ func TestAnUploadReadFromAnotherGoroutineWhileTheHandlerReturnsDoesNotRaceOrHang
 	wg.Wait()
 }
 
+// The ordinary shape of a handler that hands the body to something that wants a reader: a pipe,
+// and a goroutine that copies into it. The consumer fails at once, so the handler returns while
+// the goroutine makes its first read.
+func TestAHandlerThatLeavesAGoroutineCopyingTheBodyNeverMovesWhereTheNextRequestStarts(t *testing.T) {
+	app := bites.New(bites.Options{Logger: quietLog()})
+	app.Public().Post("/up", func(_ context.Context, in struct{ Body bites.BodyReader }) (bites.NoContent, error) {
+		pr, pw := io.Pipe()
+		go func() { _, err := io.Copy(pw, in.Body); pw.CloseWithError(err) }()
+		pr.CloseWithError(io.ErrClosedPipe)
+		return bites.NoContent{}, bites.Conflict("the store is down")
+	}, bites.MaxBody(1<<20))
+	for _, p := range []string{"/public", "/private"} {
+		app.Public().Get(p, func(context.Context, struct{}) (bites.Text, error) { return bites.Text{Body: p}, nil })
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	go app.Serve(context.Background(), ln)
+	t.Cleanup(func() { bites.CloseForTest(app) })
+
+	const cl = 60
+	line := "GET /public HTTP/1.1\r\nX: "
+	msg := fmt.Sprintf("POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n%s", cl, strings.Repeat("b", cl)) +
+		line + strings.Repeat("p", cl-len(line)) + "GET /private HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+	for range 300 {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(c, msg)
+		c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		b, _ := io.ReadAll(c)
+		c.Close()
+		if s := string(b); !strings.HasPrefix(s, "HTTP/1.1 409") || strings.HasSuffix(s, "/private") {
+			t.Fatalf("the answers were %q", s)
+		}
+	}
+}
+
 func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
 func TestMaxBodyOnAnUploadRouteInAGroupSatisfiesIt(t *testing.T) {

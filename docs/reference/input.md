@@ -1053,7 +1053,7 @@ Guide: [receiving a body as it arrives](../guide/forms-and-uploads.md#receiving-
 func (r BodyReader) Read(b []byte) (int, error)
 ```
 
-Read reads the next bytes of the body into `b` and returns `io.EOF` at its end. It waits for the client on the connection's goroutine, up to the route's `BodyTimeout` for the whole body. A refused body (too large, too slow, cut short, a malformed chunked body) returns a `*StatusError` with the status the client should see, so returning it answers correctly. After the handler returned, it fails with `ErrUploadClosed`.
+Read reads the next bytes of the body into `b` and returns `io.EOF` at its end. It waits for the client on the connection's goroutine, up to the route's `BodyTimeout` for the whole body. A refused body (too large, too slow, cut short, a malformed chunked body) returns a `*StatusError` with the status the client should see, so returning it answers correctly. After the handler returned, it fails with `ErrUploadClosed`; a read in progress on another goroutine then is cut short with the same error, and the connection is closed after the answer.
 
 ### `ErrUploadClosed`
 

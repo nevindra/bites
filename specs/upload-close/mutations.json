@@ -1,0 +1,49 @@
+[
+  {
+    "plant": "DecidesUnderLock",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestAGoroutineInItsFirstReadAsTheHandlerReturnsNeverMovesWhereTheNextRequestStarts"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/upload.go",
+        "find": "\tm.lockKick()\n\tex.c.sc.rdl = 0 // lockKick",
+        "replace": "\tbegun := m.started\n\tm.lockKick()\n\tex.c.sc.rdl = 0 // lockKick"
+      },
+      {
+        "file": "internal/engine/upload.go",
+        "find": "\tcomplete := false\n\tif m.started {\n",
+        "replace": "\tcomplete := false\n\tif begun {\n"
+      }
+    ]
+  },
+  {
+    "plant": "StartRechecks",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestAFirstReadThatArmsItsDeadlineAfterTheHandlerReturnedDoesNotHoldTheAnswer"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/upload.go",
+        "find": "\tif m.closed.Load() {\n\t\t// lockKick moved",
+        "replace": "\tif false {\n\t\t// lockKick moved"
+      }
+    ]
+  },
+  {
+    "plant": "KicksReader",
+    "test": {
+      "dir": "internal/engine",
+      "run": "TestAFirstReadThatArmsItsDeadlineAfterTheHandlerReturnedDoesNotHoldTheAnswer"
+    },
+    "edits": [
+      {
+        "file": "internal/engine/upload.go",
+        "find": "\t\tm.c.nc.SetReadDeadline(time.Unix(1, 0)) // perhaps",
+        "replace": "\t\t// perhaps"
+      }
+    ]
+  }
+]

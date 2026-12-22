@@ -186,7 +186,7 @@ func (u *uploadSource) whole() bool {
 }
 
 // start sends 100 Continue when the client asked for it and arms the body's deadline. It runs
-// once, on the first read.
+// once, on the first read. It fails with ErrUploadClosed when the handler returned meanwhile.
 func (m *Multipart) start() error {
 	m.started = true
 	c := m.c
@@ -200,6 +200,11 @@ func (m *Multipart) start() error {
 	}
 	m.until = s.now().Add(m.timeout)
 	c.setReadDeadline(m.until)
+	if m.closed.Load() {
+		// lockKick moved the deadline to now while this ran, and the line above undid it. It stores
+		// closed before it sets its deadline, so a close that is not seen here sets it after.
+		return ErrUploadClosed
+	}
 	if req.Chunked {
 		m.src.dec.Reset(s.o.Limits.MaxHead)
 		m.src.in = c.sc.buf[c.sc.r0:c.sc.r1]
@@ -295,6 +300,8 @@ func (u *uploadSource) fail(err error) error {
 	switch {
 	case errors.As(err, &he):
 		u.err = he
+	case err == ErrUploadClosed:
+		u.err = err
 	case errors.Is(err, os.ErrDeadlineExceeded):
 		if m.closed.Load() {
 			u.err = ErrUploadClosed
@@ -355,7 +362,8 @@ func (m *Multipart) ReadPart(gen uint32, b []byte) (int, error) {
 
 // lockKick marks the upload closed and takes its lock. A read in progress on another goroutine
 // is cut short by moving the deadline to now, so the connection never waits for a goroutine the
-// handler left behind.
+// handler left behind. closed is stored first: a first read that arms its own deadline after the
+// one set here sees it and gives up (start).
 func (m *Multipart) lockKick() {
 	m.closed.Store(true)
 	if !m.mu.TryLock() {
@@ -385,18 +393,21 @@ func (m *Multipart) shut() {
 }
 
 // finishUpload runs when the handler has returned, panicked or not. It closes the upload, and
-// decides what the rest of the body means for the connection: fully read, or drained after the
-// closing delimiter, the connection can carry on; anything else closes it after the answer.
+// decides what the rest of the body means for the connection: never read, it is skipped like any
+// unread body; fully read, or drained after the closing delimiter, the connection can carry on;
+// anything else closes it after the answer.
 func (ex *Exchange) finishUpload() {
 	m := ex.c.sc.mp
 	ex.c.sc.mp = nil
 	if m == nil {
 		return
 	}
-	ex.c.sc.rdl = 0 // lockKick may have moved the read deadline from another goroutine
+	// The lock comes before anything of m is read: a goroutine the handler left behind may be
+	// inside its first read, and what it took from the connection counts only once it is out.
+	m.lockKick()
+	ex.c.sc.rdl = 0 // lockKick or that goroutine may have moved the read deadline
 	complete := false
 	if m.started {
-		m.lockKick()
 		if m.raw {
 			complete = m.src.whole() && !ex.closeAfter
 		} else if m.win != nil && m.p.Ended() && !ex.closeAfter {
@@ -410,12 +421,12 @@ func (ex *Exchange) finishUpload() {
 		} else {
 			ex.readN = m.src.remainStart - m.src.remain
 		}
-		m.mu.Unlock()
 		ex.bodyState = bodyRead
 		if !complete {
 			ex.closeAfter = true
 		}
 	}
+	m.mu.Unlock()
 	ex.c.releaseBody(false) // a body the handler left unread: what is left is not read again
 	m.shut()
 }
