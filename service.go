@@ -120,6 +120,9 @@ type SecondaryDatabase interface {
 // service whose Start returned nil (or that has none), never for one whose Start failed, and it
 // must work when BeforeShutdown never ran. Every Stop runs even when an earlier one failed.
 //
+// When a start ends early (a failed Migrate, Check or Start, or a context that ends), a Service
+// of a Stop alone that was never reached is stopped too, as an io.Closer is closed.
+//
 // A function that does not return before its context ends is abandoned and logged, and the rest
 // go on (see Options.ComponentTimeout). A panic in a function is recovered, logged and treated as
 // an error.
@@ -158,10 +161,11 @@ func withComponentTimeout(d time.Duration, where string) option {
 
 // Manage gives the app what has a lifetime (decisions D9): each Component is migrated, checked and
 // run before the app accepts connections, in the order given across every call, and stopped after
-// the drain in the reverse order. What the app does with a Component is decided by its methods (see
-// Component). A nil value or nil pointer, a Component with no method of a lifetime, an empty
-// ComponentName, the zero Task, a Service with no name or no function, two Services or Tasks with
-// one name, and a call after Check panic, naming the argument.
+// the drain in the reverse order. A start that ends early still closes every io.Closer, and stops
+// every Service of a Stop alone, that it never reached. What the app does with a Component is
+// decided by its methods (see Component). A nil value or nil pointer, a Component with no method
+// of a lifetime, an empty ComponentName, the zero Task, a Service with no name or no function, two
+// Services or Tasks with one name, and a call after Check panic, naming the argument.
 func (a *App) Manage(components ...Component) {
 	where := callerWhere()
 	a.refuseLate("Manage", where)
@@ -550,19 +554,6 @@ func (a *App) beginComponents() (err error) {
 		lc.beforeOnce.Do(func() {})
 		ctx, cancel := context.WithTimeout(context.Background(), lc.wait())
 		a.stopServices(ctx)
-		// Close any managed io.Closer (or Stop-only Service when Migrate/Check failed) that never
-		// reached Start so resources such as DB pools or pre-bound listeners are not leaked.
-		lc.mu.Lock()
-		nLive := len(lc.live)
-		lc.mu.Unlock()
-		for i := len(lc.services) - 1; i >= nLive; i-- {
-			e := lc.services[i]
-			if e.closer != nil {
-				_ = a.invoke(e.Name, "Stop", func(context.Context) error { return e.closer.Close() }, ctx, false)
-			} else if nLive == 0 && e.Start == nil && e.Stop != nil {
-				_ = a.invoke(e.Name, "Stop", e.Stop, ctx, false)
-			}
-		}
 		cancel()
 	}
 	lc.startErr = err
@@ -764,7 +755,9 @@ func (a *App) beforeShutdown(ctx context.Context) error {
 	return lc.beforeErr
 }
 
-// stopServices runs the Stop functions once, in reverse order, and ends the stop phase. Every
+// stopServices runs the Stop functions once, in reverse order, and ends the stop phase. It is the
+// one cleanup of every way a start ends (a failed Migrate, Check or Start, a context that ends
+// during any of them): what was never reached is released first, then what was started. Every
 // caller gets the joined errors.
 func (a *App) stopServices(ctx context.Context) error {
 	lc := &a.life
@@ -776,6 +769,7 @@ func (a *App) stopServices(ctx context.Context) error {
 		lc.stopTaken = true
 		live := append([]*liveService(nil), lc.live...)
 		lc.mu.Unlock()
+		unreached := a.stopUnreached(ctx, len(live))
 		var errs []error
 		for i := len(live) - 1; i >= 0; i-- {
 			ls := live[i]
@@ -789,10 +783,35 @@ func (a *App) stopServices(ctx context.Context) error {
 				}
 			}
 		}
-		lc.stopErr = joinErrors(errs...)
+		lc.stopErr = joinErrors(append([]error{unreached}, errs...)...)
 		close(lc.stopDone)
 	})
 	return lc.stopErr
+}
+
+// stopUnreached releases, last given first, what the start never got to, which is every
+// Component past the first reached ones: an io.Closer is closed (a pool made before the app
+// started) and a Service of a Stop alone is stopped. One with a Start that was never called is
+// left alone.
+func (a *App) stopUnreached(ctx context.Context, reached int) error {
+	var errs []error
+	for i := len(a.life.services) - 1; i >= reached; i-- {
+		e := a.life.services[i]
+		var stop func(context.Context) error
+		switch {
+		case e.closer != nil:
+			stop = func(context.Context) error { return e.closer.Close() }
+		case e.Start == nil:
+			stop = e.Stop
+		}
+		if stop == nil {
+			continue
+		}
+		if err := a.invoke(e.Name, "Stop", stop, ctx, false); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return joinErrors(errs...)
 }
 
 // waitStopped is what Listen and Serve do after the server has closed: wait for the services to
@@ -803,16 +822,30 @@ func (a *App) waitStopped() {
 	}
 }
 
+// abandonSlack is how long a Migrate or a Check whose ComponentTimeout ended is still waited for,
+// for its own error: a function that honours its context returns just after the context ends, and
+// what it says (the statement that was running, the address that did not answer) is the error.
+const abandonSlack = time.Second
+
 // invoke calls one service function, recovering a panic, and waits for it. With timed (Start, or a
-// context already done) it waits at most Options.ComponentTimeout; otherwise until ctx ends. A function
-// that has not returned by then is abandoned. Every outcome is logged on one line.
+// context already done) it waits at most Options.ComponentTimeout; otherwise until ctx ends, and
+// abandonSlack more for a Migrate or a Check. A function that has not returned by then is
+// abandoned. Every outcome is logged on one line.
 func (a *App) invoke(name, phase string, fn func(context.Context) error, ctx context.Context, timed bool) error {
+	// A BeforeShutdown runs before the listener closes, so its lines do not wait on the log.
+	say := func(write func()) { write() }
+	if phase == "BeforeShutdown" {
+		say = logAside
+	}
 	res := make(chan error, 1)
 	began := time.Now()
 	go func() {
 		defer func() {
 			if v := recover(); v != nil {
-				a.log.Error("bites: panic in a service function", "service", name, "function", phase, "panic", v, "stack", string(debug.Stack()))
+				stack := string(debug.Stack())
+				say(func() {
+					a.log.Error("bites: panic in a service function", "service", name, "function", phase, "panic", v, "stack", stack)
+				})
 				res <- fmt.Errorf("panic: %v", v)
 			}
 		}()
@@ -827,39 +860,63 @@ func (a *App) invoke(name, phase string, fn func(context.Context) error, ctx con
 	} else {
 		done = ctx.Done()
 	}
+	// late says that the Options.ComponentTimeout of a Migrate or a Check ended, not a shutdown.
+	late := false
+	overTimeout := func() string {
+		return fmt.Sprintf("%s did not return within Options.ComponentTimeout (%v)", phase, a.life.wait())
+	}
 	var err error
-	abandoned := ""
+	// abandoned is what the log says of a function given up on, and what is the same in the error.
+	abandoned, what := "", phase
 	select {
 	case err = <-res:
 	case <-timeout:
-		abandoned = fmt.Sprintf("%s did not return within the service timeout (%v); it is abandoned", phase, a.life.wait())
+		abandoned = overTimeout()
+		what = abandoned
 	case <-done:
+		if late = (phase == "Migrate" || phase == "Check") && errors.Is(ctx.Err(), context.DeadlineExceeded); late {
+			t := time.NewTimer(abandonSlack)
+			defer t.Stop()
+			select {
+			case err = <-res:
+			case <-t.C:
+				abandoned = overTimeout()
+				what = abandoned
+			}
+			break
+		}
 		select {
 		case err = <-res:
 		default:
-			abandoned = phase + " did not return before the shutdown context ended; it is abandoned"
+			abandoned = phase + " did not return before the shutdown context ended"
 		}
 	}
 	if abandoned != "" {
-		a.log.Warn(fmt.Sprintf("bites: service %q: %s", name, abandoned), "service", name, "function", phase, "took", time.Since(began))
-		return fmt.Errorf("bites: service %q: %s: %w", name, phase, context.DeadlineExceeded)
+		say(func() {
+			a.log.Warn(fmt.Sprintf("bites: service %q: %s; it is abandoned", name, abandoned), "service", name, "function", phase, "took", time.Since(began))
+		})
+		return fmt.Errorf("bites: service %q: %s: %w", name, what, context.DeadlineExceeded)
 	}
-	msg := "bites: service stopped"
+	msg, failed := "bites: service stopped", "bites: service stop failed"
 	switch phase {
 	case "Start":
-		msg = "bites: service started"
+		msg, failed = "bites: service started", "bites: service start failed"
 	case "BeforeShutdown":
-		msg = "bites: service left"
+		msg, failed = "bites: service left", "bites: service leave failed"
 	case "Migrate":
-		msg = "bites: migrations ran"
+		msg, failed = "bites: migrations ran", "bites: migrations failed"
 	case "Check":
-		msg = "bites: component checked"
+		msg, failed = "bites: component checked", "bites: component check failed"
 	}
+	took := time.Since(began)
 	if err != nil {
-		a.log.Error(msg, "service", name, "took", time.Since(began), "err", err)
+		say(func() { a.log.Error(failed, "service", name, "took", took, "err", err) })
+		if late {
+			return fmt.Errorf("bites: service %q: %s: %w", name, overTimeout(), err)
+		}
 		return fmt.Errorf("bites: service %q: %s: %w", name, phase, err)
 	}
-	a.log.Log(context.Background(), slog.LevelInfo, msg, "service", name, "took", time.Since(began))
+	say(func() { a.log.Log(context.Background(), slog.LevelInfo, msg, "service", name, "took", took) })
 	return nil
 }
 

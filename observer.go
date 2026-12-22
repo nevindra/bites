@@ -143,7 +143,6 @@ func withObserver(obs []Observer, where string) option {
 		}
 		a.obs = append([]Observer(nil), obs...)
 		a.info.Observed = len(a.obs) > 0 // New builds info after its settings; a test applies an option to a built app
-		a.custom["observers"] = true
 	}
 }
 
@@ -245,7 +244,6 @@ type TraceContext struct {
 func withTraceContext(tc TraceContext, where string) option {
 	return func(a *App) {
 		a.traceOn, a.traceBegin = true, tc.Begin
-		a.custom["trace context"] = true
 	}
 }
 

@@ -741,4 +741,19 @@ The settings lines cover:
 - the WebSocket limits, when the app has a WebSocket route;
 - each upload route's limits.
 
+A setting that exists only when given has a line only then, marked `custom`:
+
+| `Options` field | Line (`setting=`) |
+|---|---|
+| `ShutdownDelay` | `shutdown delay` |
+| `AnyOrigin`, `Origins` | `origins`: `any`, or the list |
+| `Decompression` | `decompression`: the codings |
+| `WebSocketCompression` | `websocket compression min size bytes` |
+| `TraceContext` | `trace context` |
+| `Observers` | `observers`: their types |
+| `ErrorMapper` | `error mapper` |
+| `AuthRealm` | `auth realm` |
+| `Clock` | `clock`: its type |
+| `Types` | `types`: each registration |
+
 The [limits page](./limits.md) says what each one does.

@@ -3,6 +3,7 @@ package bites_test
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,12 +16,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/internal/testuuid"
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/migrate"
+	"github.com/nevindra/bites/observe"
 )
 
 // svcEvents records what services did, in order, from any goroutine.
@@ -659,7 +663,7 @@ func TestEachServiceFunctionLogsWhenItEndsAndAFailureLogsTheError(t *testing.T) 
 		"level=INFO msg=\"bites: service started\" service=ok took=",
 		"level=INFO msg=\"bites: service left\" service=bad took=",
 		"level=INFO msg=\"bites: service stopped\" service=ok took=",
-		"level=ERROR msg=\"bites: service stopped\" service=bad took=",
+		"level=ERROR msg=\"bites: service stop failed\" service=bad took=",
 		"err=\"not flushed\"",
 	} {
 		if !strings.Contains(s, want) {
@@ -1324,5 +1328,256 @@ func TestShutdownCancelsAnInFlightCheckHookImmediately(t *testing.T) {
 	}
 	if err := runReturns(t, ran); err != nil {
 		t.Fatalf("Serve = %v, want nil on clean shutdown during Check", err)
+	}
+}
+
+// slowDB is a Migrator and a Checker whose calls run until their context ends and then take a
+// moment to say what happened, as a driver that cancels a statement does.
+type slowDB struct {
+	migrate, check error
+}
+
+func (d slowDB) ComponentName() string { return "db" }
+
+func (d slowDB) Migrate(ctx context.Context, _ ...migrate.Set) error {
+	if d.migrate == nil {
+		return nil
+	}
+	<-ctx.Done()
+	time.Sleep(20 * time.Millisecond)
+	return d.migrate
+}
+
+func (d slowDB) Check(ctx context.Context) error {
+	if d.check == nil {
+		return nil
+	}
+	<-ctx.Done()
+	time.Sleep(20 * time.Millisecond)
+	return d.check
+}
+
+func TestAMigrateOrACheckThatOutlivesComponentTimeoutKeepsItsOwnErrorAndNamesTheOptionToRaise(t *testing.T) {
+	for _, tc := range []struct {
+		phase string
+		db    slowDB
+	}{
+		{"Migrate", slowDB{migrate: errors.New("the index did not finish building")}},
+		{"Check", slowDB{check: errors.New("dial tcp 10.0.0.9:5432: context deadline exceeded")}},
+	} {
+		lb, log := newSvcLogBuf()
+		app := bites.New(bites.Options{Logger: log, ComponentTimeout: 30 * time.Millisecond})
+		app.Manage(tc.db, migrate.FS("app", fstest.MapFS{"0001_a.sql": {Data: []byte("SELECT 1")}}, "."))
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Skip(err)
+		}
+		got := app.Serve(context.Background(), ln)
+		own := cmp.Or(tc.db.migrate, tc.db.check)
+		if got == nil || !errors.Is(got, own) || !strings.Contains(got.Error(), tc.phase+" did not return within Options.ComponentTimeout (30ms)") {
+			t.Errorf("%s: Serve = %v, want its own error and the option to raise", tc.phase, got)
+		}
+		if s := lb.String(); strings.Contains(s, "shutdown context") || !strings.Contains(s, own.Error()) {
+			t.Errorf("%s: the log:\n%s", tc.phase, s)
+		}
+	}
+}
+
+// deafDB is a Checker that ignores its context.
+type deafDB struct{ release chan struct{} }
+
+func (deafDB) ComponentName() string { return "deaf" }
+
+func (d deafDB) Check(context.Context) error { <-d.release; return nil }
+
+func TestACheckThatIgnoresItsContextIsAbandonedNamingComponentTimeout(t *testing.T) {
+	db := deafDB{make(chan struct{})}
+	defer close(db.release)
+	lb, log := newSvcLogBuf()
+	app := bites.New(bites.Options{Logger: log, ComponentTimeout: 30 * time.Millisecond})
+	app.Manage(db)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	got := app.Serve(context.Background(), ln)
+	const want = "Check did not return within Options.ComponentTimeout (30ms)"
+	if !errors.Is(got, context.DeadlineExceeded) || !strings.Contains(got.Error(), want) || !strings.Contains(lb.String(), "it is abandoned") {
+		t.Fatalf("Serve = %v, log:\n%s", got, lb.String())
+	}
+}
+
+// closeOnce is a Component that only holds something to close.
+type closeOnce struct {
+	name   string
+	closed *svcEvents
+}
+
+func (c closeOnce) ComponentName() string { return c.name }
+
+func (c closeOnce) Close() error { c.closed.add(c.name + " close"); return nil }
+
+func TestWhatIsNeverReachedIsClosedOnEveryEarlyEndOfAStart(t *testing.T) {
+	for name, tc := range map[string]struct {
+		first func(cancel context.CancelFunc) bites.Component
+		want  []string
+	}{
+		"the context ends during a Check": {
+			func(cancel context.CancelFunc) bites.Component { return checkFunc(cancel) },
+			[]string{"late stop", "pool close"},
+		},
+		"the context ends during a Start": {
+			func(cancel context.CancelFunc) bites.Component {
+				return bites.Service{Name: "first", Start: func(ctx context.Context) error { cancel(); <-ctx.Done(); return nil }}
+			},
+			[]string{"late stop", "pool close"},
+		},
+		"a Start fails": {
+			func(context.CancelFunc) bites.Component {
+				return bites.Service{Name: "first", Start: func(context.Context) error { return errors.New("no") }}
+			},
+			[]string{"late stop", "pool close"},
+		},
+	} {
+		var got svcEvents
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+		app.Manage(closeOnce{"pool", &got}, tc.first(cancel),
+			bites.Service{Name: "never", Start: func(context.Context) error { got.add("never start"); return nil },
+				Stop: func(context.Context) error { got.add("never stop"); return nil }},
+			bites.Service{Name: "late", Stop: func(context.Context) error { got.add("late stop"); return nil }})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Skip(err)
+		}
+		_ = app.Serve(ctx, ln)
+		if l := got.list(); !slices.Equal(l, tc.want) {
+			t.Errorf("%s: %v, want %v", name, l, tc.want)
+		}
+	}
+}
+
+// checkFunc is a Checker that ends the app's context and returns once the start is told to stop.
+type checkFunc context.CancelFunc
+
+func (checkFunc) ComponentName() string { return "first" }
+
+func (f checkFunc) Check(ctx context.Context) error { f(); <-ctx.Done(); return ctx.Err() }
+
+func TestAFailedPhaseLogsThatItFailedAndNotThatItRan(t *testing.T) {
+	boom := errors.New("boom")
+	for phase, tc := range map[string]struct {
+		c         []bites.Component
+		want, not string
+	}{
+		"Start":          {[]bites.Component{bites.Service{Name: "s", Start: func(context.Context) error { return boom }}}, "bites: service start failed", "bites: service started"},
+		"Migrate":        {[]bites.Component{failingDB{migrate: boom}, migrate.FS("app", fstest.MapFS{"0001_a.sql": {Data: []byte("SELECT 1")}}, ".")}, "bites: migrations failed", "bites: migrations ran"},
+		"Check":          {[]bites.Component{failingDB{check: boom}}, "bites: component check failed", "bites: component checked"},
+		"Stop":           {[]bites.Component{bites.Service{Name: "s", Stop: func(context.Context) error { return boom }}}, "bites: service stop failed", "bites: service stopped"},
+		"BeforeShutdown": {[]bites.Component{bites.Service{Name: "s", BeforeShutdown: func(context.Context) error { return boom }}}, "bites: service leave failed", "bites: service left"},
+	} {
+		lb, log := newSvcLogBuf()
+		app := bites.New(bites.Options{Logger: log})
+		app.Manage(tc.c...)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Skip(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+		_ = app.Serve(ctx, ln)
+		if s := lb.String(); !strings.Contains(s, `level=ERROR msg="`+tc.want+`"`) || strings.Contains(s, `msg="`+tc.not+`"`) {
+			t.Errorf("%s: want %q at Error and no %q:\n%s", phase, tc.want, tc.not, s)
+		}
+	}
+}
+
+type failingDB struct{ migrate, check error }
+
+func (failingDB) ComponentName() string                           { return "db" }
+func (d failingDB) Migrate(context.Context, ...migrate.Set) error { return d.migrate }
+func (d failingDB) Check(context.Context) error                   { return d.check }
+
+// stuckLog is a log whose reader stops when stuck is set: every write then waits for release.
+type stuckLog struct {
+	stuck   atomic.Bool
+	release chan struct{}
+}
+
+func (s *stuckLog) Write(p []byte) (int, error) {
+	if s.stuck.Load() {
+		<-s.release
+	}
+	return len(p), nil
+}
+
+func TestServeStopsAcceptingWhileTheLogWriterIsBlocked(t *testing.T) {
+	w := &stuckLog{release: make(chan struct{})}
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(w, nil))})
+	app.Manage(bites.Service{Name: "a", BeforeShutdown: svcNoop}, bites.Service{Name: "b", BeforeShutdown: svcNoop})
+	app.Public().Get("/x", ok[Empty])
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- app.Serve(ctx, ln) }()
+	svcEventually(t, "the app to serve", func() bool {
+		res, err := http.Get("http://" + ln.Addr().String() + "/x")
+		if err != nil {
+			return false
+		}
+		res.Body.Close()
+		return res.StatusCode == 200
+	})
+	w.stuck.Store(true)
+	cancel()
+	svcEventually(t, "the listener to close while the log is stuck", func() bool {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err == nil {
+			c.Close()
+		}
+		return err != nil
+	})
+	close(w.release)
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("Serve = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+}
+
+func TestTheStartUpSettingsStateEverySettingThatWasGiven(t *testing.T) {
+	lb, log := newSvcLogBuf()
+	app := bites.New(bites.Options{
+		Logger: log, Clock: bitetest.NewClock(), ShutdownDelay: 5 * time.Second, AnyOrigin: true,
+		Decompression: []bites.Decoder{bites.GzipDecoder()}, WebSocketCompression: &bites.WebSocketCompression{},
+		TraceContext: bites.TraceContext{On: true}, Observers: []bites.Observer{observe.AccessLog()},
+		ErrorMapper: func(error) *bites.StatusError { return nil }, AuthRealm: "shop",
+		Types: []bites.TypeInfo{bites.TextFormat[testuuid.UUID]("uuid")},
+	})
+	bites.StartForTest(app)
+	s := lb.String()
+	for _, want := range []string{
+		`setting="shutdown delay" value=5s source=custom`, `setting=origins value=any source=custom`,
+		`setting=decompression value=gzip source=custom`, `setting="websocket compression min size bytes" value=256 source=custom`,
+		`setting="trace context" value=on source=custom`, `setting=observers value=*observe.`,
+		`setting="error mapper" value=given source=custom`, `setting="auth realm" value=shop source=custom`,
+		`setting=clock value=*bitetest.Clock source=custom`, `setting=types`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("the settings lack %s:\n%s", want, s)
+		}
+	}
+	lb, log = newSvcLogBuf()
+	app = bites.New(bites.Options{Logger: log, Origins: []string{"https://shop.example"}})
+	bites.StartForTest(app)
+	if s := lb.String(); !strings.Contains(s, `setting=origins value=https://shop.example source=custom`) || strings.Contains(s, `setting="shutdown delay"`) || strings.Contains(s, "setting=observers") {
+		t.Errorf("the settings:\n%s", s)
 	}
 }

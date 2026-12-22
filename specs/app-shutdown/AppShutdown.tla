@@ -21,6 +21,9 @@
 \*   - ReverseStopOrder: stopServices stops started components in reverse
 \*     registration order (N down to 1).
 \*   - OnlyStopStarted: stopServices checks ls.started before calling Stop.
+\*   - CloseUnreached: stopServices releases every component past lc.live (an
+\*     io.Closer is closed, a Service of a Stop alone is stopped), however the
+\*     start ended: a failure before the first Start included.
 
 EXTENDS Naturals, Sequences
 
@@ -30,7 +33,8 @@ CONSTANTS
     StopLateStart,
     NoDoubleStop,
     ReverseStopOrder,
-    OnlyStopStarted
+    OnlyStopStarted,
+    CloseUnreached
 
 VARIABLES
     startPC,        \* "init" | "starting" | "late_stop" | "fail_before" | "fail_stop" | "done"
@@ -47,11 +51,12 @@ VARIABLES
     startDone,      \* close(lc.startDone)
     beforeOwner,    \* "none" | "stopper" | "done"
     stopTaken,      \* lc.stopTaken
-    stopDone        \* close(lc.stopDone)
+    stopDone,       \* close(lc.stopDone)
+    released        \* [1..N -> 0..2] releases of a component as one never reached
 
 vars == <<startPC, stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
           stopOrder, stopSnap, stopIdx, closed, startDone, beforeOwner,
-          stopTaken, stopDone>>
+          stopTaken, stopDone, released>>
 
 Comps == 1..N
 
@@ -71,6 +76,12 @@ Init ==
     /\ beforeOwner = "none"
     /\ stopTaken = FALSE
     /\ stopDone = FALSE
+    /\ released = [i \in Comps |-> 0]
+
+\* stopServices' release of what lc.live does not hold when it takes it.
+ReleaseUnreached ==
+    released' = [i \in Comps |->
+        IF CloseUnreached /\ i > liveCount /\ released[i] < 2 THEN released[i] + 1 ELSE released[i]]
 
 IncStop(i) ==
     [stopCount EXCEPT ![i] = IF @ < 2 THEN @ + 1 ELSE 2]
@@ -87,7 +98,7 @@ StartBegin ==
            /\ UNCHANGED startDone
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, beforeOwner,
-                   stopTaken, stopDone>>
+                   stopTaken, stopDone, released>>
 
 \* Starter appends nextIdx to lc.live and begins Start(nextIdx), or aborts if closed.
 StartEnter ==
@@ -102,7 +113,7 @@ StartEnter ==
            /\ liveCount' = nextIdx
            /\ UNCHANGED <<startPC, startDone>>
     /\ UNCHANGED <<stopPC, nextIdx, started, lsStarted, stopCount, stopOrder,
-                   stopSnap, stopIdx, closed, beforeOwner, stopTaken, stopDone>>
+                   stopSnap, stopIdx, closed, beforeOwner, stopTaken, stopDone, released>>
 
 \* Start(nextIdx) succeeds; if stopTaken is already true, runStarts enters late_stop
 \* (and with NoDoubleStop leaves ls.started FALSE so stopServices does not also stop it).
@@ -121,7 +132,7 @@ StartSucceed ==
            /\ nextIdx' = nextIdx + 1
            /\ UNCHANGED <<startDone, startPC>>
     /\ UNCHANGED <<stopPC, liveCount, stopCount, stopOrder, stopSnap, stopIdx,
-                   closed, beforeOwner, stopTaken, stopDone>>
+                   closed, beforeOwner, stopTaken, stopDone, released>>
 
 \* runStarts stops a late-finishing component itself after observing stopTaken = TRUE.
 StartLateStop ==
@@ -131,7 +142,7 @@ StartLateStop ==
     /\ startDone' = TRUE
     /\ startPC' = "done"
     /\ UNCHANGED <<stopPC, liveCount, started, lsStarted, stopOrder, stopSnap,
-                   stopIdx, closed, beforeOwner, stopTaken, stopDone>>
+                   stopIdx, closed, beforeOwner, stopTaken, stopDone, released>>
 
 \* All N components started.
 StartAllDone ==
@@ -141,7 +152,16 @@ StartAllDone ==
     /\ startPC' = "done"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, beforeOwner,
-                   stopTaken, stopDone>>
+                   stopTaken, stopDone, released>>
+
+\* A Migrate or a Check fails, before the first Start: lc.live is empty.
+FailBeforeStarts ==
+    /\ startPC = "starting"
+    /\ liveCount = 0
+    /\ startPC' = "fail_before"
+    /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
+                   stopOrder, stopSnap, stopIdx, closed, startDone,
+                   beforeOwner, stopTaken, stopDone, released>>
 
 \* Start(nextIdx) fails: must skip beforeOnce, stop already-started components, then close startDone.
 StartFail ==
@@ -151,7 +171,7 @@ StartFail ==
     /\ startPC' = "fail_before"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   beforeOwner, stopTaken, stopDone>>
+                   beforeOwner, stopTaken, stopDone, released>>
 
 \* Starter executes lc.beforeOnce.Do(func(){}) on failure.
 StarterTakeBeforeOnce ==
@@ -161,7 +181,7 @@ StarterTakeBeforeOnce ==
     /\ startPC' = "fail_stop"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   stopTaken, stopDone>>
+                   stopTaken, stopDone, released>>
 
 \* Starter acquires stopOnce on failure (if stopper has not taken it yet).
 StarterStopBegin ==
@@ -170,6 +190,7 @@ StarterStopBegin ==
     /\ stopTaken' = TRUE
     /\ stopSnap' = liveCount
     /\ stopIdx' = IF ReverseStopOrder THEN liveCount ELSE 1
+    /\ ReleaseUnreached
     /\ UNCHANGED <<startPC, stopPC, nextIdx, liveCount, started, lsStarted,
                    stopCount, stopOrder, closed, startDone, beforeOwner, stopDone>>
 
@@ -189,7 +210,7 @@ StarterStopStep ==
               /\ UNCHANGED <<stopCount, stopOrder>>
        /\ stopIdx' = IF ReverseStopOrder THEN stopIdx - 1 ELSE stopIdx + 1
     /\ UNCHANGED <<startPC, stopPC, nextIdx, liveCount, started, lsStarted,
-                   stopSnap, closed, startDone, beforeOwner, stopTaken, stopDone>>
+                   stopSnap, closed, startDone, beforeOwner, stopTaken, stopDone, released>>
 
 StarterStopFinish ==
     /\ startPC = "fail_stop"
@@ -199,7 +220,7 @@ StarterStopFinish ==
     /\ startDone' = TRUE
     /\ startPC' = "done"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
-                   stopOrder, stopSnap, stopIdx, closed, beforeOwner, stopTaken>>
+                   stopOrder, stopSnap, stopIdx, closed, beforeOwner, stopTaken, released>>
 
 \* --- Stopper actions (Shutdown: beforeShutdown + stopServices) ---
 
@@ -215,7 +236,7 @@ StopCall ==
            /\ beforeOwner' = IF beforeOwner = "none" THEN "stopper" ELSE "done"
            /\ stopPC' = "wait_start"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
-                   stopOrder, stopSnap, stopIdx, startDone, stopTaken, stopDone>>
+                   stopOrder, stopSnap, stopIdx, startDone, stopTaken, stopDone, released>>
 
 \* Stopper waits for startDone (or proceeds if start has not begun yet).
 StopWaitDone ==
@@ -229,7 +250,7 @@ StopWaitDone ==
     /\ stopPC' = "before"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   stopTaken, stopDone>>
+                   stopTaken, stopDone, released>>
 
 \* Stopper's waitStart(ctx) returns early while Start(nextIdx) is still in flight.
 StopWaitEarly ==
@@ -242,18 +263,19 @@ StopWaitEarly ==
     /\ stopPC' = "before"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   stopTaken, stopDone>>
+                   stopTaken, stopDone, released>>
 
 StopEnterStopServices ==
     /\ stopPC = "before"
     /\ IF stopTaken THEN
            /\ stopDone
            /\ stopPC' = "done"
-           /\ UNCHANGED <<stopTaken, stopSnap, stopIdx>>
+           /\ UNCHANGED <<stopTaken, stopSnap, stopIdx, released>>
        ELSE
            /\ stopTaken' = TRUE
            /\ stopSnap' = liveCount
            /\ stopIdx' = IF ReverseStopOrder THEN liveCount ELSE 1
+           /\ ReleaseUnreached
            /\ stopPC' = "stopping"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, closed, startDone, beforeOwner, stopDone>>
@@ -272,7 +294,7 @@ StopperStopStep ==
               /\ UNCHANGED <<stopCount, stopOrder>>
        /\ stopIdx' = IF ReverseStopOrder THEN stopIdx - 1 ELSE stopIdx + 1
     /\ UNCHANGED <<startPC, stopPC, nextIdx, liveCount, started, lsStarted,
-                   stopSnap, closed, startDone, beforeOwner, stopTaken, stopDone>>
+                   stopSnap, closed, startDone, beforeOwner, stopTaken, stopDone, released>>
 
 StopperStopFinish ==
     /\ stopPC = "stopping"
@@ -281,7 +303,7 @@ StopperStopFinish ==
     /\ stopPC' = "done"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   beforeOwner, stopTaken>>
+                   beforeOwner, stopTaken, released>>
 
 Done ==
     /\ startPC = "done"
@@ -294,6 +316,7 @@ Next ==
     \/ StartSucceed
     \/ StartLateStop
     \/ StartAllDone
+    \/ FailBeforeStarts
     \/ StartFail
     \/ StarterTakeBeforeOnce
     \/ StarterStopBegin
@@ -329,5 +352,14 @@ StoppedInReverseOrder ==
 \* WaitOutsideBeforeOnce: Starter never blocks on beforeOnce while Stopper holds it waiting on startDone.
 NoBeforeOnceDeadlock ==
     ~(startPC = "fail_before" /\ stopPC = "wait_start" /\ beforeOwner = "stopper")
+
+\* Once both finish, what the start never reached was released once.
+UnreachedIsReleased ==
+    (startPC = "done" /\ stopPC = "done") =>
+        \A i \in Comps : i > liveCount => released[i] = 1
+
+\* What was reached is never also released as unreached.
+ReachedIsNotReleasedAsUnreached ==
+    \A i \in Comps : released[i] > 0 => i > liveCount
 
 =============================================================================

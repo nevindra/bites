@@ -1339,3 +1339,16 @@ func TestAnAppWithAcmeTLSAndGetCertificateAnswersTheChallengeAndServesHTTP11(t *
 		t.Fatalf("%q %v", st, err)
 	}
 }
+
+func TestLoadCertsWithAnEmptyPathSaysWhichAndWhereItComesFrom(t *testing.T) {
+	for _, tc := range []struct{ cert, key, want string }{
+		{"", "", "the certificate path and the key path are both empty"},
+		{"", "k.pem", "the certificate path is empty"},
+		{"c.pem", "", "the key path is empty"},
+	} {
+		c, err := bites.LoadCerts(tc.cert, tc.key)
+		if c != nil || err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "environment variable") {
+			t.Errorf("LoadCerts(%q, %q) = %v, %v, want an error saying %s and where the path is read from", tc.cert, tc.key, c, err, tc.want)
+		}
+	}
+}

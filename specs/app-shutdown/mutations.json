@@ -73,5 +73,19 @@
         "replace": "\t\t\tif (ok || true) && ls.Stop != nil {\n"
       }
     ]
+  },
+  {
+    "plant": "CloseUnreached",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestWhatIsNeverReachedIsReleasedOnce"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\t\tunreached := a.stopUnreached(ctx, len(live))\n",
+        "replace": "\t\tunreached := a.stopUnreached(ctx, len(lc.services))\n"
+      }
+    ]
   }
 ]

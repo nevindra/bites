@@ -51,6 +51,7 @@ type tracker struct {
 	started   [2]bool
 	stopCount [2]int
 	stopOrder []int
+	released  [2]int
 	closed    bool
 }
 
@@ -59,6 +60,7 @@ func (tr *tracker) snapLocked(extra map[string]any) {
 		"started":   []bool{tr.started[0], tr.started[1]},
 		"stopCount": []int{tr.stopCount[0], tr.stopCount[1]},
 		"closed":    tr.closed,
+		"released":  []int{tr.released[0], tr.released[1]},
 	}
 	for k, v := range extra {
 		m[k] = v
@@ -80,6 +82,13 @@ func (tr *tracker) markStopped(idx int, inLoop bool) {
 	if inLoop {
 		tr.stopOrder = append(tr.stopOrder, idx)
 	}
+	tr.snapLocked(nil)
+}
+
+func (tr *tracker) markReleased(idx int) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.released[idx-1]++
 	tr.snapLocked(nil)
 }
 
@@ -199,6 +208,61 @@ func TestFailedStartStopsOnlyEarlierStartedComponents(t *testing.T) {
 		t.Fatalf("stopCount = %v, want [1 0]", sc)
 	}
 	conform(t, folder(t), &tr.rec)
+}
+
+// pool is a Component that only holds something to close.
+type pool func()
+
+func (pool) ComponentName() string { return "pool" }
+func (p pool) Close() error        { p(); return nil }
+
+// TestWhatIsNeverReachedIsReleasedOnce checks the CloseUnreached plant: component 2 is never
+// reached, because Start(1) fails, or because Shutdown ends the start phase during Start(1), and
+// it is closed once.
+func TestWhatIsNeverReachedIsReleasedOnce(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		var tr tracker
+		tr.snapLocked(map[string]any{"startPC": "init", "stopPC": "idle"})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		entered := make(chan struct{})
+		app := bites.New(discardOpts(2*time.Second, 2*time.Second))
+		app.Manage(bites.Service{
+			Name: "c1",
+			Start: func(life context.Context) error {
+				if !shutdown {
+					return errors.New("boom")
+				}
+				close(entered)
+				<-life.Done()
+				tr.markStarted(1)
+				return nil
+			},
+			Stop: func(context.Context) error { tr.markStopped(1, true); return nil },
+		})
+		app.Manage(pool(func() { tr.markReleased(2) }))
+
+		served := make(chan error, 1)
+		go func() { served <- app.Serve(ctx, listenLoopback(t)) }()
+		if shutdown {
+			<-entered
+			tr.markClosed()
+			cancel()
+		}
+		<-served
+		if shutdown {
+			tr.finish(true)
+		} else {
+			tr.mu.Lock()
+			tr.snapLocked(map[string]any{"startPC": "done"})
+			tr.mu.Unlock()
+		}
+		if tr.released != [2]int{0, 1} {
+			t.Fatalf("shutdown %t: released = %v, want [0 1]", shutdown, tr.released)
+		}
+		conform(t, folder(t), &tr.rec)
+	}
 }
 
 // TestShutdownDuringFailingStartDoesNotDeadlock checks the WaitOutsideBeforeOnce plant:

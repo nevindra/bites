@@ -352,7 +352,8 @@ type Options struct {
 	ShutdownDelay time.Duration
 
 	// ComponentTimeout is the longest a Component's Migrate, Check or start may take, and a stop
-	// called with a context already done (ADR 0079). Zero is 30 s.
+	// called with a context already done (ADR 0079). Zero is 30 s. A Migrate or a Check is
+	// waited for 1 s more, so that its own error is the one reported.
 	ComponentTimeout time.Duration
 
 	// AuthRealm is the realm of the WWW-Authenticate challenge a 401 carries for a BearerCredential,
@@ -377,6 +378,7 @@ type Options struct {
 // described. Make one with TextFormat or JSONSchemaOf; the zero TypeInfo panics in New.
 type TypeInfo struct {
 	apply func(a *App)
+	name  string // for the start-up log
 }
 
 // TextFormat registers T, a type from outside this module such as another uuid package's, as
@@ -389,7 +391,7 @@ type TypeInfo struct {
 func TextFormat[T any](format string) TypeInfo {
 	where := callerWhere()
 	t := reflect.TypeFor[T]()
-	return TypeInfo{apply: func(a *App) {
+	return TypeInfo{name: "TextFormat[" + typeLabel(t) + "](" + format + ")", apply: func(a *App) {
 		if _, ok := a.jsonSchemas[t]; ok {
 			panic(&RegistrationError{msg: "TextFormat[" + typeLabel(t) + "]: it is already registered with JSONSchemaOf, and a type is described one way\n\tregistered at " + where})
 		}
@@ -400,7 +402,6 @@ func TextFormat[T any](format string) TypeInfo {
 			a.formats = wire.Formats{}
 		}
 		a.formats[t] = format
-		a.custom["textFormat"] = true
 	}}
 }
 
@@ -416,7 +417,7 @@ func TextFormat[T any](format string) TypeInfo {
 func JSONSchemaOf[T any](s JSONSchema) TypeInfo {
 	where := callerWhere()
 	t := reflect.TypeFor[T]()
-	return TypeInfo{apply: func(a *App) {
+	return TypeInfo{name: "JSONSchemaOf[" + typeLabel(t) + "]", apply: func(a *App) {
 		if err := checkJSONSchema(t, s, a); err != nil {
 			panic(&RegistrationError{msg: "JSONSchemaOf[" + typeLabel(t) + "]: " + err.Error() + "\n\tregistered at " + where})
 		}
@@ -424,7 +425,6 @@ func JSONSchemaOf[T any](s JSONSchema) TypeInfo {
 			a.jsonSchemas = wire.JSONSchemas{}
 		}
 		a.jsonSchemas[t] = s.wire()
-		a.custom["jsonSchema"] = true
 	}}
 }
 
@@ -608,6 +608,7 @@ type App struct {
 	webSocketCloseSpread time.Duration // Options.WebSocketCloseSpread (ADR 0029); 0 for the engine's default
 
 	errMapper func(error) *StatusError // Options.ErrorMapper (ADR 0049)
+	types     []string                 // Options.Types by name, for the start-up log
 
 	traceOn    bool // Options.TraceContext (ADR 0059)
 	traceBegin bool // TraceContext.Begin
@@ -666,17 +667,16 @@ func (o Options) apply(a *App, where string) {
 	}
 	if o.Limits != (Limits{}) {
 		a.limits = o.Limits
-		a.custom["limits"] = true
 	}
 	for i, t := range o.Types {
 		if t.apply == nil {
 			fail("Types", "Types[%d] is the zero TypeInfo: make each with bites.TextFormat or bites.JSONSchemaOf", i)
 		}
 		t.apply(a)
+		a.types = append(a.types, t.name)
 	}
 	if o.AcceptUnknownQueryKeys {
 		a.acceptUnknownQuery = true
-		a.custom["acceptUnknownQuery"] = true
 	}
 	if o.Compression != nil {
 		withCompression(*o.Compression, where)(a)
@@ -686,11 +686,9 @@ func (o Options) apply(a *App, where string) {
 			fail("AuthRealm", "%s", msg)
 		}
 		a.authRealm = o.AuthRealm
-		a.custom["authRealm"] = true
 	}
 	if o.NoParking {
 		a.noPark = true
-		a.custom["parking"] = true
 	}
 	if o.TrustedProxies.given() {
 		withTrustedProxies(o.TrustedProxies, where)(a)
@@ -700,7 +698,6 @@ func (o Options) apply(a *App, where string) {
 		fail("TrustProxyHost", "it is true and Hosts lists hosts: TrustProxyHost means the reverse proxy validates Host instead of Options.Hosts; keep one")
 	case o.TrustProxyHost:
 		a.trustProxyHost = true
-		a.custom["hosts"] = true
 	case len(o.Hosts) > 0:
 		withHosts(o.Hosts, where)(a)
 	}
@@ -719,7 +716,6 @@ func (o Options) apply(a *App, where string) {
 	}
 	if o.ErrorMapper != nil {
 		a.errMapper = o.ErrorMapper
-		a.custom["errorMapper"] = true
 	}
 	if o.TraceContext.On || o.TraceContext.Begin {
 		withTraceContext(o.TraceContext, where)(a)
@@ -1295,6 +1291,7 @@ func (a *App) logSettings() {
 		log("hosts", "any", false)
 		a.log.Warn("bites: Options.Hosts is nil, so any Host is served and Request.PublicHost answers the Host the client sent: a link built from it (a password-reset mail, a Location) can name a host the client chose; set Options.Hosts to the hosts this app answers on, and do so behind a proxy that checks Host too, since the app is then still the last place a wrong Host can be refused")
 	}
+	a.logGiven(log)
 	parking := "on"
 	if a.noPark {
 		parking = "off"
@@ -1370,6 +1367,57 @@ func (a *App) logSettings() {
 		if mem {
 			a.log.Warn("bites: the upload directory is on tmpfs, so a file written there is held in memory and the limit on memory does not bound it; set Limits.UploadDir to a directory on disk", "dir", dir)
 		}
+	}
+}
+
+// logGiven states the settings that have a value only when Options gave one (ADR 0026), so what
+// changes how the app answers, AnyOrigin above all, is in the log of the process that runs it.
+func (a *App) logGiven(log func(setting string, value any, custom bool)) {
+	if a.health.delay > 0 {
+		log("shutdown delay", a.health.delay, true)
+	}
+	if p := a.origin; p != nil {
+		if p.any {
+			log("origins", "any", true)
+		} else {
+			log("origins", strings.Join(p.list, ", "), true)
+		}
+	}
+	if len(a.decoders) > 0 {
+		codings := make([]string, len(a.decoders))
+		for i, d := range a.decoders {
+			codings[i] = d.Coding()
+		}
+		log("decompression", strings.Join(codings, ", "), true)
+	}
+	if a.wsDeflate.On {
+		log("websocket compression min size bytes", a.wsDeflate.MinSize, true)
+	}
+	if a.traceOn {
+		value := "on"
+		if a.traceBegin {
+			value = "on, and begins a trace for a request with none"
+		}
+		log("trace context", value, true)
+	}
+	if len(a.obs) > 0 {
+		names := make([]string, len(a.obs))
+		for i, o := range a.obs {
+			names[i] = fmt.Sprintf("%T", o)
+		}
+		log("observers", strings.Join(names, ", "), true)
+	}
+	if a.errMapper != nil {
+		log("error mapper", "given", true)
+	}
+	if a.authRealm != "" {
+		log("auth realm", a.authRealm, true)
+	}
+	if a.custom["clock"] {
+		log("clock", fmt.Sprintf("%T", a.clk), true)
+	}
+	if len(a.types) > 0 {
+		log("types", strings.Join(a.types, ", "), true)
 	}
 }
 

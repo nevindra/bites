@@ -96,7 +96,9 @@ func (a *App) serveCtx(ctx context.Context, ln net.Listener, cfg *tls.Config, px
 	srv := a.start()
 	a.logListener(ln, cfg != nil, px != nil)
 	stop := context.AfterFunc(ctx, func() {
-		a.log.Info("bites: the context of Serve ended: shutting down", "grace", a.grace, "cause", context.Cause(ctx))
+		logAside(func() {
+			a.log.Info("bites: the context of Serve ended: shutting down", "grace", a.grace, "cause", context.Cause(ctx))
+		})
 		a.drain(ctx)
 	})
 	defer stop()
@@ -136,6 +138,24 @@ func (a *App) serveCtx(ctx context.Context, ln net.Listener, cfg *tls.Config, px
 	<-started
 	<-a.stopped
 	return err
+}
+
+// logPatience is how long a line written on the way to the listener closing is waited for.
+const logPatience = 100 * time.Millisecond
+
+// logAside writes a line between the end of the context and the listener closing without letting a
+// log whose reader has stopped (a full pipe, a blocked log driver) hold the drain: the write is
+// waited for logPatience, so a log that works keeps its order, and then goes on by itself.
+func logAside(write func()) {
+	written := make(chan struct{})
+	go func() {
+		write()
+		close(written)
+	}()
+	select {
+	case <-written:
+	case <-time.After(logPatience):
+	}
 }
 
 // logStartingServe says at start that the health paths are answered while the Components start.
@@ -428,7 +448,7 @@ func (r Request) VerifiedChains() [][]*x509.Certificate {
 // Certificates left empty:
 //
 //	certs, err := bites.LoadCerts("tls.crt", "tls.key")
-//	app.ListenTLS(":443", &tls.Config{GetCertificate: certs.GetCertificate})
+//	app.ListenAndServe(ctx, ":443", bites.TLS(&tls.Config{GetCertificate: certs.GetCertificate}))
 //
 // and call Reload when the files change (on SIGHUP, or from a timer: bites installs no signal
 // handler and watches no file). Every handshake reads the certificate in force with one atomic
@@ -447,8 +467,21 @@ type Certs struct {
 }
 
 // LoadCerts reads a PEM certificate chain and its key, as tls.LoadX509KeyPair does, and returns a
-// Certs holding it, or the error that stopped it.
+// Certs holding it, or the error that stopped it. An empty path, as an unset environment variable
+// gives, is an error that says which.
 func LoadCerts(certFile, keyFile string) (*Certs, error) {
+	missing := ""
+	switch {
+	case certFile == "" && keyFile == "":
+		missing = "the certificate path and the key path are both empty"
+	case certFile == "":
+		missing = "the certificate path is empty"
+	case keyFile == "":
+		missing = "the key path is empty"
+	}
+	if missing != "" {
+		return nil, fmt.Errorf("bites: LoadCerts(%q, %q): %s: give the two PEM files, and check the setting or environment variable each path is read from", certFile, keyFile, missing)
+	}
 	c := &Certs{cert: certFile, key: keyFile}
 	if err := c.Reload(); err != nil {
 		return nil, err
@@ -613,7 +646,6 @@ func withShutdownDelay(d time.Duration, where string) option {
 			panic(&RegistrationError{msg: fmt.Sprintf("Options.ShutdownDelay: the delay is %v, which is not a delay: give zero for none, or a positive duration such as 5*time.Second\n\tregistered at %s", d, where)})
 		}
 		a.health.delay, a.health.delayWhere = d, where
-		a.custom["shutdown delay"] = true
 	}
 }
 

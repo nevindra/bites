@@ -80,7 +80,6 @@ func withCompression(c Compression, where string) option {
 		}
 		a.compressBy = "Options.Compression"
 		a.compress = Compression{MinSize: c.MinSize, Encoders: encs}
-		a.custom["compression"] = true
 	}
 }
 
@@ -223,7 +222,6 @@ func withDecompression(decoders []Decoder, where string) option {
 			panic(&RegistrationError{msg: "Options.Decompression: " + err.Error() + "\n\tregistered at " + where})
 		}
 		a.decoders = list
-		a.custom["decompression"] = true
 	}
 }
 
@@ -378,6 +376,5 @@ func withWebSocketCompression(c WebSocketCompression, where string) option {
 			c.MinSize = DefaultWebSocketCompressionMinSize
 		}
 		a.wsDeflate = engine.WSDeflate{On: true, MinSize: c.MinSize}
-		a.custom["wsCompression"] = true
 	}
 }
