@@ -6,7 +6,8 @@
 // of an id from that state, and, for a store whose Renew and DeleteOwner are more than one step, the
 // gates that stop one of them in the middle. A store whose calls are each one atomic step (a Redis
 // script) leaves the gates nil: the runs that need a gate are skipped for it, and the runs of whole
-// calls hold it to the same model.
+// calls hold it to the same model. A store whose DeleteOwner reads an index it may lose also gives
+// the way to lose it.
 package sessionstorerevoke
 
 import (
@@ -39,11 +40,13 @@ var ctx = context.Background()
 
 // instances is one store under test: a and b are two instances sharing its state, owner reads the
 // owner of an id from that state ("none" for no session, "anon" for one with no owner), and gates is
-// nil for a store whose calls are each one atomic step.
+// nil for a store whose calls are each one atomic step. lose drops the index of an owner's sessions,
+// as an eviction does, and is nil for a store that has none to lose.
 type instances struct {
 	a, b  coresession.SessionStore
 	owner func(t *testing.T, id string) string
 	gates *gates
+	lose  func(t *testing.T, owner string)
 }
 
 // gates stops a call of a store that takes more than one step.
@@ -209,6 +212,11 @@ func redisBackend(t *testing.T) instances {
 			}
 			return name
 		},
+		lose: func(t *testing.T, owner string) {
+			if err := c.Del(ctx, tag+"owner:"+redisHash(owner)).Err(); err != nil {
+				t.Fatal(err)
+			}
+		},
 	}
 }
 
@@ -255,9 +263,25 @@ func (r *rig) step(actions ...string) {
 
 func (r *rig) seen(action string) { r.rec.Observe(action, r.state()) }
 
+// conform checks the run against the model with no index lost, or with one lost when the store has
+// one to lose.
 func (r *rig) conform() {
 	f := folder(r.t)
-	spectest.Conform(r.t, f, f.ConfigNamed(r.t, "SessionStoreRevoke.cfg"), &r.rec)
+	cfg := "SessionStoreRevoke.cfg"
+	if r.s.lose != nil {
+		cfg = "EvictedSet.cfg"
+	}
+	spectest.Conform(r.t, f, f.ConfigNamed(r.t, cfg), &r.rec)
+}
+
+// load asks st for id and records what it answered.
+func (r *rig) load(st coresession.SessionStore, id string) bool {
+	_, served, err := st.Load(ctx, id)
+	if err != nil {
+		r.t.Error(err)
+	}
+	r.rec.Observe("Load", map[string]any{"got": map[string]any{"id": id, "served": served}})
+	return served
 }
 
 func (r *rig) renew(st coresession.SessionStore, owner string) bool {
@@ -381,8 +405,39 @@ func TestATouchAfterARevocationBringsNothingBack(t *testing.T) {
 	}
 }
 
-// Whole calls in every order: a Renew, a DeleteOwner, a Save that moves old to another owner and a
-// Touch, each on either instance.
+// The run of RevokeRaisesAlways and of LoadChecksGeneration: the owner's index is gone, so the
+// revocation can delete nothing, and the session it ended is read, slid and renewed afterwards.
+func TestARevocationAfterTheOwnersIndexIsLostLeavesNothingToLoad(t *testing.T) {
+	for name, b := range backends {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, b)
+			if r.s.lose == nil {
+				t.Skip("this store finds an owner's sessions in the sessions themselves, so there is no index to lose")
+			}
+			r.s.lose(t, "a")
+			r.step("Evict")
+			r.revoke(r.s.a, "a", "")
+			r.step("RevokeLock", "RevokeStart", "RevokeDelete")
+			r.seen("RevokeCommit")
+			if r.load(r.s.b, "old") {
+				t.Error("Load answered a session its owner's revocation ended")
+			}
+			if found, err := r.s.b.Touch(ctx, "old", time.Now().Add(time.Hour)); err != nil || found {
+				t.Errorf("Touch of a revoked session = %v, %v; want false", found, err)
+			}
+			r.seen("Touch")
+			if r.renew(r.s.b, "a") {
+				t.Error("a renewal of a revoked session was kept")
+			}
+			r.step("RenewRead", "RenewLock")
+			r.seen("RenewCheck")
+			r.conform()
+		})
+	}
+}
+
+// Whole calls in every order: a Renew, a DeleteOwner, a Save that moves old to another owner, a
+// Touch, two Loads and, for a store with an index, the loss of one, each on either instance.
 func TestTheStoreFollowsTheModelInSeededOrders(t *testing.T) {
 	for name, b := range backends {
 		for seed := uint64(1); seed <= 30; seed++ {
@@ -429,6 +484,18 @@ func TestTheStoreFollowsTheModelInSeededOrders(t *testing.T) {
 						}
 						r.seen("Touch")
 					},
+					func() { r.load(on(), []string{"old", "new"}[rnd.IntN(2)]) },
+					func() { r.load(on(), []string{"old", "new"}[rnd.IntN(2)]) },
+				}
+				if r.s.lose != nil {
+					calls = append(calls, func() {
+						owner := owners[rnd.IntN(2)]
+						named := r.s.owner(t, "old") == owner || r.s.owner(t, "new") == owner
+						r.s.lose(t, owner)
+						if named {
+							r.step("Evict")
+						}
+					})
 				}
 				rnd.Shuffle(len(calls), func(i, j int) { calls[i], calls[j] = calls[j], calls[i] })
 				for _, call := range calls {

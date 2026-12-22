@@ -807,7 +807,7 @@ app.Manage(store)
 session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
-Sessions are revoked at once, as with Postgres, so do not read them from replicas. A request in flight on any instance cannot renew a session that is being revoked. Give the server `maxmemory-policy noeviction` (or room): a Redis that evicts signs users out.
+Sessions are revoked at once, as with Postgres, so do not read them from replicas. A request in flight on any instance cannot renew a session that is being revoked. Give the server `maxmemory-policy noeviction` (or room): a Redis that evicts signs users out, and one that evicts a revocation's own record can sign them back in.
 
 The application's own transaction cannot include a Redis write, so the atomic password change below is the Postgres store's.
 

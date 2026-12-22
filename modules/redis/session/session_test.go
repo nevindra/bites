@@ -100,7 +100,14 @@ func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 	c := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{addr}})
 	t.Cleanup(func() { c.Close() })
 	newStoreOf := func(t *testing.T) coresession.SessionStore {
-		return session.NewWith(c, session.Options{Prefix: fmt.Sprintf("t_sess_c_%d_%d", os.Getpid(), seq.Add(1))})
+		prefix := fmt.Sprintf("t_sess_c_%d_%d", os.Getpid(), seq.Add(1))
+		t.Cleanup(func() { // one hash tag, so one master holds every key
+			m, err := c.MasterForKey(ctx, "{"+prefix+"}:x")
+			if err == nil {
+				deleteAll(m, prefix)
+			}
+		})
+		return session.NewWith(c, session.Options{Prefix: prefix})
 	}
 	bitetest.TestSessionStore(t, newStoreOf)
 }
@@ -607,6 +614,7 @@ func TestEachCallIsOneRoundTripExceptTouchAndDeleteWhichAreTwoAndDeleteOwner(t *
 	exp := time.Now().Add(time.Hour)
 	st.Save(ctx, "warm", "ana", []byte("x"), exp) // the first use may send a script whole
 	st.Touch(ctx, "warm", exp)
+	st.Load(ctx, "warm")
 	st.DeleteOwner(ctx, "nobody", "")
 	st.Renew(ctx, "warm", "warm2", "ana", []byte("x"), exp)
 	cmds := &commands{}
@@ -904,6 +912,128 @@ func TestASessionWrittenWithNoGenerationIsEndedByARevoke(t *testing.T) {
 	}
 	if n, err := st.DeleteOwner(ctx, "ana", ""); err != nil || n != 1 {
 		t.Fatalf("DeleteOwner = %d, %v", n, err)
+	}
+}
+
+// evict deletes the keys of a Store whose name holds kind, as a Redis short of memory may.
+func evict(t *testing.T, c redis.UniversalClient, prefix, kind string) {
+	t.Helper()
+	n := 0
+	for _, k := range keysOf(t, c, prefix) {
+		if strings.Contains(k, kind) {
+			c.Del(ctx, k)
+			n++
+		}
+	}
+	if n == 0 {
+		t.Fatalf("no key holds %q to evict", kind)
+	}
+}
+
+// loaded is which of ids Load finds.
+func loaded(t *testing.T, st *session.Store, ids ...string) string {
+	t.Helper()
+	var found []string
+	for _, id := range ids {
+		_, ok, err := st.Load(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			found = append(found, id)
+		}
+	}
+	return strings.Join(found, " ")
+}
+
+func TestARevokeSignsTheOwnerOutThoughRedisEvictedTheOwnersSet(t *testing.T) {
+	t.Parallel()
+	for _, keep := range []string{"", "mine"} {
+		st, c, prefix := newStore(t)
+		exp := time.Now().Add(time.Hour)
+		for _, id := range []string{"mine", "stolen"} {
+			if err := st.Save(ctx, id, "ana", []byte("x"), exp); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st.Save(ctx, "bystander", "budi", []byte("x"), exp)
+		for _, k := range keysOf(t, c, prefix) {
+			if strings.Contains(k, ":owner:") && c.ZCard(ctx, k).Val() == 2 {
+				c.Del(ctx, k) // ana's set, as a Redis short of memory may
+			}
+		}
+		n, err := st.DeleteOwner(ctx, "ana", keep)
+		if err != nil || n != 0 {
+			t.Fatalf("DeleteOwner = %d, %v; want 0, since no set names a session to delete", n, err)
+		}
+		want := "bystander"
+		if keep != "" {
+			want = "mine bystander"
+		}
+		if got := loaded(t, st, "mine", "stolen", "bystander"); got != want {
+			t.Fatalf("keep %q: after the revoke Load finds %q, want %q", keep, got, want)
+		}
+		for name, carry := range map[string]func() (bool, error){
+			"Touch": func() (bool, error) { return st.Touch(ctx, "stolen", exp) },
+			"Renew": func() (bool, error) { return st.Renew(ctx, "stolen", "carried-on", "ana", []byte("y"), exp) },
+		} {
+			if ok, err := carry(); err != nil || ok {
+				t.Fatalf("%s of a revoked session = %v, %v", name, ok, err)
+			}
+		}
+		st.Save(ctx, "after", "ana", []byte("x"), exp)
+		if got := loaded(t, st, "after"); got != "after" {
+			t.Fatal("a session saved after the revoke is not loaded")
+		}
+		for _, k := range keysOf(t, c, prefix) {
+			if strings.Contains(k, ":rev:") {
+				if d := c.PTTL(ctx, k).Val(); d < 399*24*time.Hour {
+					t.Fatalf("the generation lives %v, though the Store cannot know how long the sessions no set names live", d)
+				}
+			}
+		}
+	}
+}
+
+func TestASessionSavedBeforeLoadReadTheGenerationStaysUntilItsOwnerIsRevoked(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "a", "ana", []byte("x"), exp)
+	for _, k := range keysOf(t, c, prefix) {
+		if strings.Contains(k, ":id:") {
+			c.HDel(ctx, k, "g") // as this Store wrote it before it kept generations
+		}
+	}
+	st.Save(ctx, "b", "ana", []byte("x"), exp) // a sign-in elsewhere
+	if got := loaded(t, st, "a", "b"); got != "a b" {
+		t.Fatalf("Load finds %q, want both: nothing was revoked", got)
+	}
+	evict(t, c, prefix, ":owner:")
+	if _, err := st.DeleteOwner(ctx, "ana", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded(t, st, "a", "b"); got != "" {
+		t.Fatalf("after the revoke Load finds %q", got)
+	}
+}
+
+func TestARevokeAfterTheGenerationWasLostStillEndsTheSessionsSavedUnderIt(t *testing.T) {
+	t.Parallel()
+	st, c, prefix := newStore(t)
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "a", "ana", []byte("x"), exp)
+	if _, err := st.DeleteOwner(ctx, "ana", ""); err != nil {
+		t.Fatal(err)
+	}
+	st.Save(ctx, "b", "ana", []byte("x"), exp) // under the first generation
+	evict(t, c, prefix, ":rev:")
+	evict(t, c, prefix, ":owner:")
+	if _, err := st.DeleteOwner(ctx, "ana", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded(t, st, "b"); got != "" {
+		t.Fatal("a generation that started over left a revoked session signed in")
 	}
 }
 

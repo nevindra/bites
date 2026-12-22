@@ -10,10 +10,11 @@
 // disagree for the length of a request. Several instances share one Redis without coordinating. The
 // package depends on github.com/redis/go-redis/v9 and works with Valkey as it does with Redis.
 //
-// An owner also has a revocation generation, a counter that DeleteOwner raises before it deletes
-// anything. A session written under an older generation is revoked from that step on: Renew and Touch
-// refuse it, so a request that loaded it cannot carry it on into a new session while DeleteOwner is
-// still deleting, on any instance.
+// An owner also has a revocation generation, a number that DeleteOwner raises before it deletes
+// anything, whether or not the owner's set is there. A session written under an older generation is
+// revoked from that step on: Load, Renew and Touch refuse it, so a request cannot read it or carry it
+// on into a new session while DeleteOwner is still deleting, on any instance, and it stays refused
+// when Redis has evicted the set that would have named it. The generation is kept at least 400 days.
 //
 // A session's key carries a TTL that Redis enforces, so an expired session is deleted by Redis and
 // nothing sweeps and nothing migrates. Whether a session has expired is judged on the
@@ -24,6 +25,11 @@
 // and writes and a server that stops answering holds a request for the client's ReadTimeout; Check
 // says so at Warn. go-redis also sends a script again when its reply is lost: every script of this
 // Store then comes to the same state, and only the count DeleteOwner answers can be short.
+//
+// A Redis short of memory with an eviction policy drops keys. A session it drops is signed out. An
+// owner's set it drops loses no revocation, only DeleteOwner's count of the sessions in it. A
+// generation it drops signs back in the sessions revoked under it that no set named, so give
+// sessions a Redis that does not evict (noeviction), not the one a cache fills.
 //
 // Every key of a Store starts with "{prefix}", a Redis Cluster hash tag, so one Store lives on one
 // shard and its scripts work on a cluster. Give each Store its own Prefix to spread several over a
@@ -70,6 +76,10 @@ const batch = 500
 // before they give up: the script refuses to run when another call changed the owner in between,
 // since the owner's keys are keys a script must be given.
 const ownerTries = 3
+
+// revokedFor is how long an owner's generation is kept after a DeleteOwner, at the least: the longest
+// a browser keeps a cookie. The sessions it revokes may be in no set, so their own time is not known.
+const revokedFor = 400 * 24 * time.Hour
 
 // maxExact is the largest integer a Lua number (a double) holds exactly, 2^53. Expiries are Unix
 // times in microseconds, which reach it in the year 2255.
@@ -238,28 +248,44 @@ return 1
 `)
 
 // revoke is DeleteOwner's first step, the one that revokes: it raises the owner's generation, so from
-// here on every session written before it is refused by renew and touch. KEYS: the owner's set, the
-// owner's generation, the session to keep (the set again when none is kept). ARGV: the owner's hash,
-// "1" when a session is kept. The kept session is stamped with the new generation, unless an earlier
-// revoke that did not keep it has not yet deleted it. The generation lives at least as long as the
-// set, and so as every session in it. It answers the new generation, and 0, writing nothing, when the
-// owner has no session.
+// here on every session written before it is refused by load, renew and touch. KEYS: the owner's set,
+// the owner's generation, the session to keep (the set again when none is kept). ARGV: the owner's
+// hash, "1" when a session is kept, the time in microseconds, the milliseconds to keep the generation
+// at the least. The generation is raised whether or not the set is there, since Redis may have evicted
+// it, and to no less than the time, so one that was itself lost does not start over below a session
+// stamped with it. The kept session is stamped with the new generation, unless an earlier revoke that
+// did not keep it has not yet deleted it. The generation lives at least as long as the set, and so as
+// every session in it. It answers the new generation, and 0 when there is no set to read.
 var revoke = redis.NewScript(`
-if redis.call('EXISTS', KEYS[1]) == 0 then
-	return 0
-end
-local gen = redis.call('INCR', KEYS[2])
-local ttl = redis.call('PTTL', KEYS[1])
-if ttl > redis.call('PTTL', KEYS[2]) then
-	redis.call('PEXPIRE', KEYS[2], ttl)
-end
+local old = tonumber(redis.call('GET', KEYS[2])) or 0
+local gen = math.max(old + 1, tonumber(ARGV[3]))
+local ttl = math.max(redis.call('PTTL', KEYS[1]), redis.call('PTTL', KEYS[2]), tonumber(ARGV[4]))
+redis.call('SET', KEYS[2], gen, 'PX', ttl)
 if ARGV[2] == '1' then
 	local kept = redis.call('HMGET', KEYS[3], 'o', 'g')
-	if kept[1] == ARGV[1] and (tonumber(kept[2]) or 0) >= gen - 1 then
+	if kept[1] == ARGV[1] and (tonumber(kept[2]) or 0) >= old then
 		redis.call('HSET', KEYS[3], 'g', gen)
 	end
 end
+if redis.call('EXISTS', KEYS[1]) == 0 then
+	return 0
+end
 return gen
+`)
+
+// load answers a session's expiry and data, and nothing when there is none or it is of an older
+// generation than its owner's. KEYS: the session. ARGV: what an owner's generation key starts with.
+// The generation's key is made from the owner the session names, so it cannot be declared in KEYS; it
+// carries the Store's hash tag, as the session does, so it is in the same slot of a cluster.
+var load = redis.NewScript(`
+local s = redis.call('HMGET', KEYS[1], 'e', 'd', 'o', 'g')
+if not s[1] then
+	return false
+end
+if s[3] and s[3] ~= '' and (tonumber(s[4]) or 0) < (tonumber(redis.call('GET', ARGV[1] .. s[3])) or 0) then
+	return false
+end
+return {s[1], s[2]}
 `)
 
 // deleteOwner ends the revoked sessions of an owner among a batch of its set's members. KEYS: the
@@ -401,20 +427,23 @@ func ttl(expires, now time.Time) int64 {
 	return int64((d + time.Millisecond - 1) / time.Millisecond)
 }
 
-// Load returns the data saved for id, and false when there is none or it has expired. Whether a
+// Load returns the data saved for id, and false when there is none, it has expired or a DeleteOwner
+// of its owner has revoked it. It is one script, so one round trip. Whether a
 // session has expired is judged on the application's clock, bites.Now(ctx), which is the same clock
 // that computed the expiry and that checks the one sealed in the cookie, and never on Redis's: a
 // server whose clock drifts from the application's, or an application on a test clock, does not
 // disagree with the cookie. A ctx that carries no app (a test's context.Background) reads time.Now().
 func (s *Store) Load(ctx context.Context, id string) ([]byte, bool, error) {
-	v, err := s.client.HMGet(ctx, s.idKey(hash(id)), "e", "d").Result()
+	v, err := load.Run(ctx, s.client, []string{s.idKey(hash(id))}, s.revKey("")).StringSlice()
+	if errors.Is(err, redis.Nil) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("redis/session: load: %w", err)
 	}
-	e, _ := v[0].(string)
-	d, _ := v[1].(string)
-	if e == "" {
-		return nil, false, nil
+	e, d := v[0], ""
+	if len(v) > 1 { // a Lua table ends at the first value that is not there
+		d = v[1]
 	}
 	exp, err := strconv.ParseInt(e, 10, 64)
 	if err != nil {
@@ -557,11 +586,14 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 // Redis has not yet deleted included, and returns how many it deleted. An empty keep keeps none. An
 // owner with no session, and the empty owner, which names no one, are (0, nil), the empty owner
 // without a call to Redis. Its first script raises the owner's generation, which revokes every
-// session saved for the owner before it, on every instance: from then on Renew and Touch refuse
+// session saved for the owner before it, on every instance: from then on Load, Renew and Touch refuse
 // them. Then it reads the owner's set and deletes them in scripts of 500, so an owner with many
 // sessions does not hold Redis for one long script; a session saved for the owner after the first
-// script is kept, as ADR 0056 says. An error after that first script leaves some revoked sessions
-// for Load to find until a second call deletes them; none of them can be renewed or touched.
+// script is kept, as ADR 0056 says. An error after that first script leaves revoked sessions in
+// Redis until a second call or their expiry deletes them; none of them is loaded.
+//
+// The count is of the sessions the owner's set names. When Redis has evicted the set it is 0, and
+// the sessions are revoked all the same.
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
 	if owner == "" {
 		return 0, nil
@@ -573,7 +605,7 @@ func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error
 		keepKey = s.idKey(hash(keep))
 		keepArg, hasKeep = keepKey, "1"
 	}
-	g, err := revoke.Run(ctx, s.client, []string{set, gen, keepKey}, oh, hasKeep).Int64()
+	g, err := revoke.Run(ctx, s.client, []string{set, gen, keepKey}, oh, hasKeep, time.Now().UnixMicro(), revokedFor.Milliseconds()).Int64()
 	if err != nil {
 		return 0, fmt.Errorf("redis/session: delete owner: %w", err)
 	}
