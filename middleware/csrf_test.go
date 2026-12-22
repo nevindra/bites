@@ -2,8 +2,12 @@ package middleware_test
 
 import (
 	"context"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -329,11 +333,11 @@ func TestTheTokenCookieDoesNotAddASecondCacheControlToOneTheHandlerSet(t *testin
 	srv := start(t, func(app *bites.App) {
 		app.Use(middleware.CSRF(appOnly))
 		app.Public().Get("/page", func(context.Context, Empty) (bites.OK[User], error) {
-			return bites.OK[User]{Header: bites.Header{"Cache-Control": {"max-age=60"}}}, nil
+			return bites.OK[User]{Header: bites.Header{"Cache-Control": {"private, max-age=60"}}}, nil
 		})
 	})
 	r := send(srv, req("GET", "/page"))
-	if got := r.Header["cache-control"]; len(got) != 1 || got[0] != "max-age=60" || r.Get("set-cookie") == "" {
+	if got := r.Header["cache-control"]; len(got) != 1 || got[0] != "private, max-age=60" || r.Get("set-cookie") == "" {
 		t.Fatalf("cache-control %q, set-cookie %q", got, r.Get("set-cookie"))
 	}
 }
@@ -359,5 +363,57 @@ func TestCSRFSkipsSetCookieOnPublicCacheControlAndRejectsDuplicateOrigin(t *test
 	})
 	if r2.Status != 403 {
 		t.Fatalf("duplicate Origin passed CSRF: %d", r2.Status)
+	}
+}
+
+func TestAnAnswerACacheMayKeepNeverCarriesTheTokenCookie(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Use(middleware.CSRF(appOnly))
+		app.Public().Get("/page", func(_ context.Context, in struct {
+			CC string `query:"cc"`
+		}) (bites.OK[User], error) {
+			return bites.OK[User]{Header: bites.Header{"Cache-Control": {in.CC}}}, nil
+		})
+	})
+	for cc, cookie := range map[string]bool{
+		"max-age=60":                        false,
+		"Max-Age=60":                        false,
+		"max-age=0, s-maxage=60":            false,
+		"max-age=31536000, immutable":       false,
+		"immutable":                         false,
+		"public":                            false,
+		"max-age=60, private=\"X-Account\"": false,
+		"private, max-age=60":               true,
+		"no-store, max-age=60":              true,
+		"max-age=0, must-revalidate":        true,
+		"no-store":                          true,
+	} {
+		r := send(srv, req("GET", "/page?cc="+url.QueryEscape(cc)))
+		if got := r.Get("set-cookie") != ""; got != cookie || r.Get("cache-control") != cc {
+			t.Errorf("%s: token cookie given: %v, want %v; cache-control %q", cc, got, cookie, r.Get("cache-control"))
+		}
+	}
+}
+
+func TestAStaticFileWithACacheLifetimeUnderCSRFCarriesNoTokenCookieAndKeepsItsCacheControl(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"app.0123456789abcdef.js", "logo.png"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := start(t, func(app *bites.App) {
+		app.Use(middleware.CSRF(appOnly))
+		app.Public().Static("/assets", bites.Static{FS: os.DirFS(dir), MaxAge: time.Hour})
+		app.Public().Get("/users/{id}", getUser)
+	})
+	for target, cc := range map[string]string{"/assets/app.0123456789abcdef.js": "max-age=31536000, immutable", "/assets/logo.png": "max-age=3600"} {
+		r := send(srv, req("GET", target))
+		if got := r.Header["cache-control"]; r.Status != 200 || len(got) != 1 || got[0] != cc || r.Get("set-cookie") != "" {
+			t.Errorf("%s: %d, cache-control %q, set-cookie %q", target, r.Status, got, r.Get("set-cookie"))
+		}
+	}
+	if r := send(srv, req("GET", "/users/1")); r.Get("set-cookie") == "" || r.Get("cache-control") != "private, no-store" {
+		t.Errorf("a page with no Cache-Control: %v", r.Header)
 	}
 }

@@ -75,6 +75,12 @@ type CSRFOptions struct {
 // first of these is refused when the middleware is given to the app, since only then is the
 // app's list known. A request that passes allocates nothing; giving the
 // token cookie allocates.
+//
+// A GET, HEAD, OPTIONS or TRACE without the token cookie gets it on its answer, unless the
+// answer's Cache-Control lets a cache keep it (public, immutable, or a max-age or s-maxage above
+// 0, with neither private nor no-store), as a Static file's does: a cache would hand one token to
+// every visitor. So a page that gives the token leaves Cache-Control out, and is sent private,
+// no-store, or says private itself.
 func CSRF(o CSRFOptions) bites.Middleware {
 	const fn = "CSRF"
 	c := &csrf{origins: make(map[string]struct{}, len(o.Origins)), app: len(o.Origins) == 0}
@@ -160,7 +166,7 @@ func (c *csrf) Serve(ctx context.Context, req bites.Request, next bites.Next) (b
 	case "GET", "HEAD", "OPTIONS", "TRACE":
 		res := next.Call(ctx)
 		st := res.Status()
-		if token == "" && st != 101 && st != 304 && !hasCacheDirective(&res, "public") {
+		if token == "" && st != 101 && st != 304 && !cacheMayKeep(&res) {
 			res.AddHeader("Set-Cookie", c.cookie+"="+newCSRFToken()+c.attrs)
 			if !carries(&res, "Cache-Control") {
 				res.AddHeader("Cache-Control", "private, no-store") // a cache must not hand one browser's token to another

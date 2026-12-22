@@ -897,7 +897,7 @@ What `CSRF` lets through and refuses:
 - A request with no cookie and no Basic credentials passes. A Bearer-token client behind the same app is untouched.
 - **The exception is a sign-in form posted from another site.** A form's body (urlencoded, multipart or `text/plain`), or no `Content-Type`, with no `Authorization`, from an origin the browser says is not listed, is a 403 even with no cookie. A page elsewhere could sign the browser in to the attacker's account (login CSRF). Put `CSRF` on the sign-in route too. Nothing more is needed.
 - A browser says where a request came from in `Sec-Fetch-Site` and `Origin`, which no page can forge. Same-origin passes, a listed origin passes, any other site is a 403.
-- A client that sends neither header (an old browser, a script with a cookie jar) must send the `__Host-csrf` cookie's value back in `X-CSRF-Token`. The middleware gives the cookie on the first safe request. The cookie is readable by your page's script for that purpose:
+- A client that sends neither header (an old browser, a script with a cookie jar) must send the `__Host-csrf` cookie's value back in `X-CSRF-Token`. The middleware gives the cookie on the first safe request whose answer no cache may keep. The cookie is readable by your page's script for that purpose:
 
 ```js
 fetch("/transfer", {
@@ -906,6 +906,8 @@ fetch("/transfer", {
   body: JSON.stringify({ amount: 10 }),
 })
 ```
+
+**Cached answers:** an answer with `public`, `immutable`, or a `max-age` above 0 carries no token cookie, a `Static` file included. A page that gives the token has no `Cache-Control`, or says `private`.
 
 A plain HTML form, with no script, passes by the browser's own headers. The token is read only from the `X-CSRF-Token` header, never from a form field, and a form cannot set a header. It needs none, because every current browser sends `Origin` on a form's POST, and `Sec-Fetch-Site` as well.
 

@@ -74,43 +74,43 @@ func singleHeader(req bites.Request, name string) (val string, dup bool) {
 	return val, false
 }
 
-// hasCacheDirective reports whether the answer carries a Cache-Control directive token (such as
-// "public"), either added by middleware or written into the handler's head. Allocates nothing.
-func hasCacheDirective(res *bites.Response, token string) bool {
-	if v, ok := res.Header("Cache-Control"); ok && listHasToken(v, token) {
-		return true
+// cacheMayKeep reports whether the answer's Cache-Control lets a cache that serves several people
+// keep it: public, immutable, or a max-age or s-maxage above 0, with neither private nor no-store.
+// It reads what middleware added and what the handler wrote into the head, as one list.
+func cacheMayKeep(res *bites.Response) bool {
+	keep, never := false, false
+	read := func(list string) {
+		for list != "" {
+			var item string
+			item, list, _ = strings.Cut(list, ",")
+			name, value, _ := strings.Cut(item, "=")
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "public", "immutable":
+				keep = true
+			case "max-age", "s-maxage":
+				if strings.Trim(value, "0\" \t") != "" {
+					keep = true
+				}
+			case "no-store":
+				never = true
+			case "private":
+				never = never || value == "" // private="Name" keeps back only the header it names
+			}
+		}
+	}
+	for _, v := range res.HeaderValues("Cache-Control") {
+		read(v)
 	}
 	head := headBlock(*res)
 	const key = "cache-control"
 	for len(head) > 0 {
-		i := bytes.IndexByte(head, '\n')
-		line := head
-		if i >= 0 {
-			line, head = head[:i], head[i+1:]
-		} else {
-			head = nil
-		}
+		var line []byte
+		line, head, _ = bytes.Cut(head, []byte{'\n'})
 		if len(line) > len(key) && line[len(key)] == ':' && strings.EqualFold(string(line[:len(key)]), key) {
-			if listHasToken(string(line[len(key)+1:]), token) {
-				return true
-			}
+			read(strings.TrimSpace(string(line[len(key)+1:])))
 		}
 	}
-	return false
-}
-
-func listHasToken(list, token string) bool {
-	for list != "" {
-		var item string
-		item, list, _ = strings.Cut(list, ",")
-		if eq := strings.IndexByte(item, '='); eq >= 0 {
-			item = item[:eq]
-		}
-		if strings.EqualFold(strings.TrimSpace(item), token) {
-			return true
-		}
-	}
-	return false
+	return keep && !never
 }
 
 // cutScheme returns what follows the auth scheme in an Authorization value, matched without
