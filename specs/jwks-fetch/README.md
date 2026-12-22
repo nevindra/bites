@@ -1,8 +1,8 @@
 # One fetch of a JSON Web Key Set at a time
 
-**JwksFetch.tla models the lookups of one `jwt.JWKS` key source: the lock that lets one fetch run, the `MinRefresh` wait after an attempt, a lookup that stops waiting when its context ends, the background refresh of a stale set and what a fetch leaves in the cache, so that no two fetches run at once, none begins inside `MinRefresh`, a cached set is never lost and no lookup is told a cached kid is unknown ([ADR 0062](../../docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
+**JwksFetch.tla models the lookups of one `jwt.JWKS` key source: the lock that lets one fetch run, the `MinRefresh` wait after an attempt, a lookup that stops waiting when its context ends, the background refresh of a stale set and what a fetch leaves in the cache, so that no two fetches run at once, none begins inside `MinRefresh`, a cached set is never lost (not to an endpoint that is down, and not to a document with no usable key) and no lookup is told a cached kid is unknown ([ADR 0062](../../docs/adr/0062-jwt-verification-is-a-module-whose-key-fixes-the-algorithm.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 0d0ebbb (2026-12-17)
+Last verified against the code: 20e879f (2026-12-23)
 
 The spec found one real violation when it was written (2026-12-15), fixed with it: `refreshInBackground` decided on a `canFetch` read before it had `fetching`, so a lookup of a stale set that read before another fetch ended could fetch again at once, inside `MinRefresh` (the plant `RefreshRechecks`). It now reads again once it holds `fetching`.
 
@@ -22,7 +22,7 @@ One key source, three lookups that each call `Key` once for the kid `k1` or `k2`
 | `Decide(l)` | the second read under `mu`: answer from the cache, or begin a fetch |
 | `Finish(l)`, `FinishRefresh(l)` | `fetchAndStore` and the answer after it |
 | `Expire`, `Elapse` | `MaxAge` and `MinRefresh` pass |
-| `Rotate`, `Toggle` | the issuer publishes a new kid, the endpoint goes down or comes back |
+| `Rotate`, `Toggle`, `Hollow` | the issuer publishes a new kid, the endpoint goes down or comes back, or answers a document with no usable key |
 | `Cancel(l)` | the request's context ends |
 
 The properties:
@@ -31,7 +31,7 @@ The properties:
 |---|---|
 | `OneFetch` | no two fetches run at once |
 | `CooldownHeld` | no fetch begins within `MinRefresh` of the end of the last one |
-| `SetKept` | a set once cached is never lost to a failed fetch |
+| `SetKept` | a set once cached is never lost to a failed fetch, a fetch that parses to no key being one |
 | `NoRefusalOfACachedKid` | no lookup is answered "unknown" for a kid the cache holds then |
 | `OutcomeIsTheEndpoints` | a fetch fails only when the endpoint fails, never because a caller left |
 | `CancelledLeaves` (temporal) | a waiting lookup whose context ended returns, though the fetch it waits for never does |
@@ -40,7 +40,7 @@ The properties:
 
 - **Time as a number.** `fresh` and `cool` move on their own, which takes in more orders than one clock does (a set can age past `MaxAge` while an attempt is still recent).
 - **That `MinRefresh` is counted from the end of a fetch and the set's age from its beginning.** `TestMinRefreshIsCountedFromTheEndOfTheLastFetch` holds the first.
-- **The 10 second deadline of a fetch** (`refreshTimeout`), the parsing of the set, a kid-less token, and a fetch that panics. `TestEveryFetchOfTheKeySetHasADeadlineTheRequestsCancellationDoesNotReach` holds the deadline.
+- **The 10 second deadline of a fetch** (`refreshTimeout`), the parsing of one key (which keys are usable), a kid-less token, and a fetch that panics. `TestEveryFetchOfTheKeySetHasADeadlineTheRequestsCancellationDoesNotReach` holds the deadline.
 - **Which of two waiters takes `fetching` next.** Any may.
 - **A select with both cases ready.** Both actions are enabled.
 
@@ -65,6 +65,7 @@ Each plant is a guard of the code, TRUE in the configuration. FALSE takes it out
 | `DetachedFetch` | `context.WithoutCancel` | `OutcomeIsTheEndpoints` | `TestAFetchGoesOnWhenTheLookupThatStartedItLeaves` |
 | `WaiterWatchesContext` | the second `select` has a `ctx.Done()` case | `CancelledLeaves` | `TestAWaitingLookupWhoseContextEndsLeavesAndTheLockStaysWithTheFetch` |
 | `ReleaseOnlyIfHeld` | the release is deferred only once `fetching` is taken | `OneFetch` | `TestAWaitingLookupWhoseContextEndsLeavesAndTheLockStaysWithTheFetch` |
+| `NoKeyIsAFailure` | a document with no usable key is a failed fetch | `SetKept` | `TestAFetchThatParsesToNoKeyKeepsTheCachedSet` |
 
 ## Conformance
 

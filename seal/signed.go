@@ -66,8 +66,10 @@ type signKey struct {
 }
 
 // NewSigner makes a Signer from keys, each a Key (32 random bytes), kept outside the source as any
-// secret. The first key signs; every one verifies, so a key is rotated by putting the new one
-// first and dropping the old one once the last URL it signed has expired, as session keys are.
+// secret. The first key signs and every one verifies. A key is rotated in two deploys, as session
+// keys are, because an instance that has not been updated yet answers 403 to a link signed with a
+// key it does not have: add the new key after the old one and deploy, then move it first and
+// deploy. Drop the old one once the last URL it signed has expired.
 // Use keys of its own: it derives a key from each, so a key shared with a Sessions signs nothing
 // the sessions accept, but one key for one job is what an agent keeps right.
 //

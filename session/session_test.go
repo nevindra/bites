@@ -18,6 +18,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/seal"
 	"github.com/nevindra/bites/session"
 )
 
@@ -1427,8 +1428,11 @@ func TestASetFromASessionThatWasRevokedWhileTheRequestRanIsA401AndSavesNothing(t
 	c := loginAs(t, srv, "ana")
 	n := mem.callCount()
 	r := srv.Fresh().Do(bitetest.Request{Method: "POST", Target: "/renew", Header: map[string][]string{"Cookie": {c}}})
-	if r.Status != 401 || r.Get("set-cookie") != "" || !strings.Contains(r.Text(), "the session ended while this request ran") {
+	if r.Status != 401 || r.Get("set-cookie") != "" || !strings.Contains(r.Text(), "the session ended while this request ran; sign in again") {
 		t.Fatalf("%d %q %s", r.Status, r.Get("set-cookie"), r.Text())
+	}
+	if strings.Contains(r.Text(), "NewSessions[") {
+		t.Fatalf("the client is told a Go name: %s", r.Text())
 	}
 	if ids := mem.ids(); len(ids) != 0 {
 		t.Fatalf("the Set brought a revoked session back: %q", ids)
@@ -2169,5 +2173,121 @@ func TestRevokeOthersAfterClearAndSetEndsExistingSessionsOfTheNewOwner(t *testin
 	}
 	if whoAmI(srv, fresh) != "ana" || len(mem.ids()) != 1 {
 		t.Fatalf("fresh=%s rows=%d", whoAmI(srv, fresh), len(mem.ids()))
+	}
+}
+
+// visitV1 and visitV2 stand for one session type before and after a deploy that changed it.
+type visitV1 struct {
+	Count string `json:"count"`
+}
+
+type visitV2 struct {
+	Count int `json:"count"`
+}
+
+// visitApp sets and reads a session of T on a clock the test holds, with the log in logs.
+func visitApp[T any](t *testing.T, o session.SessionOptions, clk *bitetest.Clock, logs *logBuf, set T) *bitetest.Client {
+	t.Helper()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	session.NewSessions[T](app, o)
+	app.Public().Post("/set", func(_ context.Context, in struct{ S session.Session[T] }) (bites.NoContent, error) {
+		in.S.Set(set)
+		return bites.NoContent{}, nil
+	})
+	app.Public().Get("/has", func(_ context.Context, in struct{ S session.Session[T] }) (bool, error) {
+		_, ok := in.S.Get()
+		return ok, nil
+	})
+	return bitetest.New(t, app)
+}
+
+func has(c *bitetest.Client, cookie string) string {
+	return c.Fresh().Do(bitetest.Request{Method: "GET", Target: "/has", Header: map[string][]string{"Cookie": {cookie}}}).Text()
+}
+
+func TestASessionThatDoesNotDecodeIntoItsTypeIsNoSessionAndWarnsOnceAMinute(t *testing.T) {
+	for name, store := range map[string]session.SessionStore{"in the cookie": nil, "in a store": newMemStore()} {
+		t.Run(name, func(t *testing.T) {
+			clk := bitetest.NewClock()
+			o := session.SessionOptions{Keys: []bites.Key{key(1)}, Store: store}
+			var before, logs logBuf
+			old := visitApp(t, o, clk, &before, visitV1{Count: "three"})
+			cookie := sessionCookie(t, old.Fresh().Do(post2("/set", "")))
+			now := visitApp(t, o, clk, &logs, visitV2{Count: 3})
+			warns := func() int { return strings.Count(logs.String(), "does not decode into") }
+			for range 3 {
+				if got := has(now, cookie); got != "false" {
+					t.Fatalf("has = %s, want false", got)
+				}
+			}
+			if warns() != 1 {
+				t.Fatalf("%d warnings for three requests in one minute:\n%s", warns(), &logs)
+			}
+			for _, want := range []string{"NewSessions[visitV2]", "__Host-session", "/count"} {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("the warning does not say %q:\n%s", want, &logs)
+				}
+			}
+			if strings.Contains(logs.String(), "three") {
+				t.Errorf("the warning holds the session's value:\n%s", &logs)
+			}
+			clk.Advance(59 * time.Second)
+			has(now, cookie)
+			if warns() != 1 {
+				t.Fatalf("a second warning within the minute:\n%s", &logs)
+			}
+			clk.Advance(time.Second)
+			has(now, cookie)
+			if warns() != 2 {
+				t.Fatalf("no warning after the minute:\n%s", &logs)
+			}
+		})
+	}
+}
+
+func TestACookieSealedWithAKeyAnInstanceDoesNotHaveIsNoSessionAndACountedDebugLine(t *testing.T) {
+	clk := bitetest.NewClock()
+	var newLogs, oldLogs logBuf
+	// The two-deploy rotation: an instance that only has the old key refuses what the new key seals.
+	updated := visitApp(t, session.SessionOptions{Keys: []bites.Key{key(2), key(1)}}, clk, &newLogs, visitV2{Count: 1})
+	behind := visitApp(t, session.SessionOptions{Keys: []bites.Key{key(1)}}, clk, &oldLogs, visitV2{Count: 1})
+	cookie := sessionCookie(t, updated.Fresh().Do(post2("/set", "")))
+	lines := func() int { return strings.Count(oldLogs.String(), "opens with none of the keys") }
+	for range 3 {
+		if got := has(behind, cookie); got != "false" {
+			t.Fatalf("has = %s, want false", got)
+		}
+	}
+	if lines() != 1 || !strings.Contains(oldLogs.String(), "level=DEBUG") || !strings.Contains(oldLogs.String(), "count=1") {
+		t.Fatalf("want one Debug line with count=1 in the first minute:\n%s", &oldLogs)
+	}
+	clk.Advance(time.Minute)
+	has(behind, cookie)
+	if lines() != 2 || !strings.Contains(oldLogs.String(), "count=4") {
+		t.Fatalf("want a second line with count=4:\n%s", &oldLogs)
+	}
+	// Deployed after the first step, with the new key second, the same instance reads it.
+	var thenLogs logBuf
+	ready := visitApp(t, session.SessionOptions{Keys: []bites.Key{key(1), key(2)}}, clk, &thenLogs, visitV2{Count: 1})
+	if got := has(ready, cookie); got != "true" {
+		t.Fatalf("has = %s with both keys", got)
+	}
+}
+
+// noZero cannot be written as JSON at all, for a reason only its own error says.
+type noZero struct{ ID string }
+
+func (noZero) MarshalJSON() ([]byte, error) { return nil, errors.New("no zero value") }
+func (*noZero) UnmarshalJSON([]byte) error  { return nil }
+
+func TestARefusalOfATypeThatCannotBeEncodedSaysWhy(t *testing.T) {
+	app := bites.New(bites.Options{})
+	for name, construct := range map[string]func(){
+		"NewSessions": func() { session.NewSessions[noZero](app, session.SessionOptions{Keys: []bites.Key{key(1)}}) },
+		"NewSealer":   func() { seal.NewSealer[noZero]("token", key(1)) },
+	} {
+		if msg := recoverMessage(construct); !strings.Contains(msg, "cannot be encoded as JSON") || !strings.Contains(msg, "no zero value") {
+			t.Errorf("%s refused with %q, which does not say why", name, msg)
+		}
 	}
 }

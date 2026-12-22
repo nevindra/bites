@@ -3,6 +3,7 @@ package bites_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -303,7 +304,11 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 		{"NewSealer with the same key twice is refused at construction", func(*bites.App) { here(); seal.NewSealer[string]("token", keyOf(1), keyOf(1)) },
 			"NewSealer: key 2 is the same key as key 1", false},
 		{"NewSealer of a type that cannot be encoded as JSON is refused at construction", func(*bites.App) { here(); seal.NewSealer[chan int]("token", keyOf(1)) },
-			"NewSealer: chan int cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's", false},
+			"NewSealer: chan int does not read back what it writes: chan int is a chan, which has no JSON form: drop it, or tag it json:\"-\"", false},
+		{"NewSealer of a type with an unexported field is refused at construction", func(*bites.App) { here(); seal.NewSealer[sessionUnexported]("token", keyOf(1)) },
+			"NewSealer: sessionUnexported does not read back what it writes: sessionUnexported.role is unexported, so it is not written and reads back empty: export it, or tag it json:\"-\" to leave it out on purpose", false},
+		{"NewSealer of a type with an interface field is refused at construction", func(*bites.App) { here(); seal.NewSealer[sessionStringer]("token", keyOf(1)) },
+			"NewSealer: sessionStringer does not read back what it writes: sessionStringer.Who is an interface (fmt.Stringer), which JSON cannot read back as the type it was: use a concrete type, or json.RawMessage for a value you decode yourself", false},
 		{"a Router's Provide that replaces what its own policy reads is refused", func(a *bites.App) {
 			a.Provide(provA)
 			r := a.Require(atFirst(bites.Authenticated[PA]()))
@@ -907,6 +912,25 @@ type (
 // sessionChan is a named type JSON cannot encode.
 type sessionChan chan int
 
+type sessionUnexported struct {
+	UserID string
+	role   string
+}
+
+type sessionStringer struct {
+	UserID string
+	Who    fmt.Stringer
+}
+
+type sessionTimes struct {
+	UserID string
+	Lapse  []time.Duration
+}
+
+type sessionSecret struct{ Token bites.Secret }
+
+type sessionOpt struct{ Nick bites.Opt[any] }
+
 // sessionIface is a named interface, which no cookie can be decoded into.
 type sessionIface interface{ Name() string }
 
@@ -1026,7 +1050,27 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 		{"NewSessions of a type JSON cannot encode is refused at construction", func(a *bites.App) {
 			session.NewSessions[sessionChan](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
 		},
-			"NewSessions[sessionChan]: the session's type sessionChan cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields", false},
+			"NewSessions[sessionChan]: the session's type does not read back what it writes: sessionChan is a chan, which has no JSON form: drop it, or tag it json:\"-\"", false},
+		{"NewSessions of a type with an unexported field is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionUnexported](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			"NewSessions[sessionUnexported]: the session's type does not read back what it writes: sessionUnexported.role is unexported, so it is not written and reads back empty: export it, or tag it json:\"-\" to leave it out on purpose", false},
+		{"NewSessions of a type with an interface field is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionStringer](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			"NewSessions[sessionStringer]: the session's type does not read back what it writes: sessionStringer.Who is an interface (fmt.Stringer), which JSON cannot read back as the type it was: use a concrete type, or json.RawMessage for a value you decode yourself", false},
+		{"NewSessions of a type with a field that has no JSON form is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionTimes](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			"NewSessions[sessionTimes]: the session's type does not read back what it writes: sessionTimes.Lapse[] is a time.Duration, which has no JSON form: keep an int64 of seconds and convert it", false},
+		{"NewSessions of a type that holds a bites.Secret is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionSecret](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			"NewSessions[sessionSecret]: the session's type does not read back what it writes: sessionSecret.Token is a bites.Secret, which writes itself as a mask and not as its value, so the value is lost: keep the text in a string", false},
+		{"NewSessions of a type that holds a bites.Opt of an interface is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionOpt](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			"NewSessions[sessionOpt]: the session's type does not read back what it writes: sessionOpt.Nick is an interface (interface {}), which JSON cannot read back as the type it was: use a concrete type, or json.RawMessage for a value you decode yourself", false},
 		{"NewSessions of a type that states an owner with no Store is refused at construction", func(a *bites.App) {
 			session.NewSessions[Login](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
 		},

@@ -330,8 +330,9 @@ type Config struct {
 	// Leeway is the clock skew allowed for exp, nbf and iat. 30 seconds when zero; New refuses a
 	// negative one and one over 5 minutes.
 	Leeway time.Duration
-	// Clock is the clock the app was given (bites.Options.Clock), so a test that moves it moves token
-	// time too. The real clock when nil.
+	// Clock is the clock exp, nbf and iat are judged on. When nil it is bites.Now of Verify's
+	// context: the clock of the app the request is in (bites.Options.Clock, so a test that moves
+	// it moves token time too), and the real clock for a context that is not a request's.
 	Clock bites.Clock
 	// MaxSize is the longest token accepted, in bytes. 8192 when zero; New refuses a negative one.
 	MaxSize int
@@ -350,7 +351,7 @@ type Verifier[C any] struct {
 	audiences []string
 	anyAud    bool
 	leeway    time.Duration
-	now       func() time.Time
+	clock     bites.Clock // Config.Clock; nil for bites.Now of the context
 	maxSize   int
 }
 
@@ -382,15 +383,12 @@ func New[C any](cfg Config) *Verifier[C] {
 	if m := claimsMistake(reflect.TypeFor[C](), map[reflect.Type]bool{}); m != "" {
 		fail("New", where, "the claims type %s: %s", reflect.TypeFor[C](), m)
 	}
-	v := &Verifier[C]{keys: cfg.Keys, issuers: slices.Clone(cfg.Issuers), audiences: slices.Clone(cfg.Audiences), anyAud: cfg.AnyAudience, leeway: cfg.Leeway, now: time.Now, maxSize: cfg.MaxSize}
+	v := &Verifier[C]{keys: cfg.Keys, issuers: slices.Clone(cfg.Issuers), audiences: slices.Clone(cfg.Audiences), anyAud: cfg.AnyAudience, leeway: cfg.Leeway, clock: cfg.Clock, maxSize: cfg.MaxSize}
 	if v.leeway == 0 {
 		v.leeway = 30 * time.Second
 	}
 	if v.maxSize == 0 {
 		v.maxSize = 8192
-	}
-	if cfg.Clock != nil {
-		v.now = cfg.Clock.Now
 	}
 	return v
 }
@@ -547,7 +545,7 @@ func (v *Verifier[C]) Verify(ctx context.Context, token string) (C, error) {
 	if !key.verify(signed, sig) {
 		return zero, ErrSignature
 	}
-	if err := v.checkClaims(sc, rawPayload); err != nil {
+	if err := v.checkClaims(ctx, sc, rawPayload); err != nil {
 		return zero, err
 	}
 	var c C
@@ -785,7 +783,7 @@ func sliceContainsBytes(list []string, val []byte) bool {
 	return false
 }
 
-func (v *Verifier[C]) checkClaims(sc *jwtScratch, payload []byte) error {
+func (v *Verifier[C]) checkClaims(ctx context.Context, sc *jwtScratch, payload []byte) error {
 	sc.br.Reset(payload)
 	sc.dec.Reset(&sc.br, allowInvalidUTF8)
 	if sc.dec.PeekKind() != '{' {
@@ -1016,7 +1014,12 @@ func (v *Verifier[C]) checkClaims(sc *jwtScratch, payload []byte) error {
 	if audErr != nil {
 		return audErr
 	}
-	now := v.now()
+	var now time.Time
+	if v.clock != nil {
+		now = v.clock.Now()
+	} else {
+		now = bites.Now(ctx)
+	}
 	switch {
 	case !hasExp:
 		return ErrNoExpiry

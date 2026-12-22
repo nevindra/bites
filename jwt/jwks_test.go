@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -133,7 +134,8 @@ func TestAKeyAddedToTheSetLaterVerifiesAfterARefetch(t *testing.T) {
 }
 
 func TestRandomKidsWithinMinRefreshCauseNoExtraFetch(t *testing.T) {
-	srv := newKeyServer(t)
+	a := rsKey(t)
+	srv := newKeyServer(t, rsJWK("a", &a.PublicKey, nil))
 	c := clockAt(base)
 	src := jwt.JWKS(srv.URL, jwt.JWKSOptions{Clock: c})
 	for i := 0; i < 50; i++ {
@@ -168,7 +170,8 @@ func TestAFailingServerWithNoCachedSetIsNotAnAnswerOf401(t *testing.T) {
 		t.Fatalf("%d fetches inside MinRefresh, want 1", n)
 	}
 	c.t = c.t.Add(time.Minute)
-	srv.set(200, "")
+	a := rsKey(t)
+	srv.set(200, "", rsJWK("a", &a.PublicKey, nil))
 	_, err := v.Verify(context.Background(), tok)
 	mustErr(t, err, jwt.ErrUnknownKey)
 }
@@ -353,10 +356,11 @@ func setOf(keys ...map[string]any) *http.Response {
 
 func TestALookupWaitingForAnotherLookupsFetchGivesUpWhenItsContextEnds(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
+	other := rsKey(t)
 	d := &doer{do: func(int32, *http.Request) (*http.Response, error) {
 		close(started)
 		<-release
-		return setOf(), nil
+		return setOf(rsJWK("other", &other.PublicKey, nil)), nil
 	}}
 	src := jwt.JWKS("https://id.example.com/jwks", jwt.JWKSOptions{Client: d})
 	first := make(chan error, 1)
@@ -410,9 +414,10 @@ func TestEveryFetchOfTheKeySetHasADeadlineTheRequestsCancellationDoesNotReach(t 
 
 func TestMinRefreshIsCountedFromTheEndOfTheLastFetch(t *testing.T) {
 	c := clockAt(base)
+	other := rsKey(t)
 	d := &doer{do: func(int32, *http.Request) (*http.Response, error) {
 		c.t = c.t.Add(2 * time.Minute) // the fetch takes longer than MinRefresh
-		return setOf(), nil
+		return setOf(rsJWK("other", &other.PublicKey, nil)), nil
 	}}
 	src := jwt.JWKS("https://id.example.com/jwks", jwt.JWKSOptions{Client: d, Clock: c, MinRefresh: time.Minute})
 	for _, kid := range []string{"a", "b", "c"} {
@@ -423,4 +428,120 @@ func TestMinRefreshIsCountedFromTheEndOfTheLastFetch(t *testing.T) {
 	if n := d.hits.Load(); n != 1 {
 		t.Fatalf("%d fetches for three lookups right after a slow one, want 1", n)
 	}
+}
+
+// loggedApp is meApp with the app's log in logs.
+func loggedApp(t *testing.T, ks jwt.KeySource, c *clk, logs *bytes.Buffer) *bitetest.Client {
+	t.Helper()
+	app := bites.New(bites.Options{Clock: c, Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: ks, Clock: c})
+	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (claims, error) {
+		return v.Verify(ctx, string(tok))
+	})
+	app.Public().Get("/me", func(_ context.Context, in meInput) (claims, error) { return in.Claims, nil })
+	return bitetest.New(t, app)
+}
+
+func meAs(srv *bitetest.Client, tok string) *bitetest.Response {
+	return srv.WithHeader("Authorization", "Bearer "+tok).Do(bitetest.Request{Method: "GET", Target: "/me"})
+}
+
+var okpKey = map[string]any{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "k1", "x": "AAAA"}
+
+func TestAKeySetWithNoUsableKeyIsALogged500ThatNamesWhatWasSkipped(t *testing.T) {
+	a := rsKey(t)
+	for name, c := range map[string]struct {
+		keys []map[string]any
+		want []string
+	}{
+		"empty": {nil, []string{"0 keys, none usable"}},
+		"unsupported": {[]map[string]any{
+			okpKey,
+			rsJWK("k2", &a.PublicKey, map[string]any{"alg": "PS256"}),
+			{"kty": "EC", "crv": "P-384", "kid": "k3"},
+			rsJWK("k4", &a.PublicKey, map[string]any{"use": "enc"}),
+		}, []string{"4 keys, none usable", `k1`, "OKP/EdDSA", `k2`, "RSA/PS256", `k3`, "EC/P-384", `k4`, "enc", "RS256 and ES256"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ks := newKeyServer(t, c.keys...)
+			var logs bytes.Buffer
+			clock := clockAt(base)
+			srv := loggedApp(t, jwt.JWKS(ks.URL, jwt.JWKSOptions{Clock: clock}), clock, &logs)
+			r := meAs(srv, hsToken(secret, hs("k1"), good(nil)))
+			if r.Status != 500 || strings.Contains(r.Text(), "OKP") {
+				t.Fatalf("%d %s", r.Status, r.Text())
+			}
+			for _, want := range c.want {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("the log does not say %q:\n%s", want, &logs)
+				}
+			}
+		})
+	}
+}
+
+func TestAKeySetThatLosesEveryKeyKeepsTheCachedOne(t *testing.T) {
+	a := rsKey(t)
+	ks := newKeyServer(t, rsJWK("a", &a.PublicKey, nil))
+	clock := clockAt(base)
+	var logs bytes.Buffer
+	srv := loggedApp(t, jwt.JWKS(ks.URL, jwt.JWKSOptions{Clock: clock}), clock, &logs)
+	tok := rsSign(t, a, map[string]any{"alg": "RS256", "kid": "a"}, good(nil))
+	meAs(srv, tok).Expect(200)
+	for _, body := range []string{`{"keys":[]}`, `{"keys":[{"kty":"oct","kid":"a"}]}`} {
+		ks.set(200, body)
+		clock.t = clock.t.Add(2 * time.Minute)
+		// A kid the set does not hold makes the source fetch, and what it fetches has no key.
+		if r := meAs(srv, rsSign(t, a, map[string]any{"alg": "RS256", "kid": "new"}, good(nil))); r.Status != 500 {
+			t.Fatalf("%s: a fetch with no usable key answered %d %s", body, r.Status, r.Text())
+		}
+		meAs(srv, tok).Expect(200)
+	}
+}
+
+func TestSkippedKeysOfAUsableSetAreWarnedOncePerSet(t *testing.T) {
+	a := rsKey(t)
+	ks := newKeyServer(t, rsJWK("a", &a.PublicKey, nil), okpKey)
+	clock := clockAt(base)
+	var logs bytes.Buffer
+	srv := loggedApp(t, jwt.JWKS(ks.URL, jwt.JWKSOptions{Clock: clock}), clock, &logs)
+	warns := func() int { return strings.Count(logs.String(), "some keys of the key set are skipped") }
+	unknown := rsSign(t, a, map[string]any{"alg": "RS256", "kid": "nope"}, good(nil))
+	refetch := func() {
+		clock.t = clock.t.Add(2 * time.Minute)
+		meAs(srv, unknown).Expect(401)
+	}
+	meAs(srv, rsSign(t, a, map[string]any{"alg": "RS256", "kid": "a"}, good(nil))).Expect(200)
+	refetch()
+	refetch()
+	if warns() != 1 || !strings.Contains(logs.String(), "OKP/EdDSA") {
+		t.Fatalf("%d warnings for one set fetched three times:\n%s", warns(), &logs)
+	}
+	ks.set(200, "", rsJWK("a", &a.PublicKey, nil), okpKey, map[string]any{"kty": "oct", "kid": "sym"})
+	refetch()
+	if warns() != 2 {
+		t.Fatalf("%d warnings after the skipped keys changed:\n%s", warns(), &logs)
+	}
+	ks.set(200, "", rsJWK("a", &a.PublicKey, nil))
+	refetch()
+	ks.set(200, "", rsJWK("a", &a.PublicKey, nil), okpKey)
+	refetch()
+	if warns() != 3 {
+		t.Fatalf("%d warnings when skipped keys came back:\n%s", warns(), &logs)
+	}
+}
+
+func TestAVerifierWithNoClockJudgesExpiryOnTheRequestsClock(t *testing.T) {
+	clock := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clock, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	v := jwt.New[claims](jwt.Config{AnyAudience: true, Keys: jwt.Keys(jwt.HS256("", secret))})
+	app.Provide(func(ctx context.Context, tok bites.BearerCredential) (claims, error) {
+		return v.Verify(ctx, string(tok))
+	})
+	app.Public().Get("/me", func(_ context.Context, in meInput) (claims, error) { return in.Claims, nil })
+	srv := bitetest.New(t, app)
+	tok := hsToken(secret, hs(""), map[string]any{"sub": "ann", "iat": clock.Now().Unix(), "exp": clock.Now().Add(time.Hour).Unix()})
+	meAs(srv, tok).Expect(200)
+	clock.Advance(2 * time.Hour)
+	meAs(srv, tok).Expect(401)
 }

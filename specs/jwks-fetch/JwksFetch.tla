@@ -6,7 +6,8 @@
 \* The promises:
 \*   OneFetch               no two fetches run at once
 \*   CooldownHeld           no fetch begins within MinRefresh of the end of the last one
-\*   SetKept                a set once cached is never lost to a failed fetch
+\*   SetKept                a set once cached is never lost to a failed fetch, a fetch that parses to
+\*                          no usable key being one
 \*   NoRefusalOfACachedKid  no lookup is answered "unknown" for a kid the cache holds then
 \*   OutcomeIsTheEndpoints  a fetch fails only when the endpoint fails, never because the caller left
 \*   CancelledLeaves        a waiting lookup whose context ended returns, though the fetch never does
@@ -23,7 +24,8 @@ CONSTANTS
   KeepOnFailure,         \* a failed fetch leaves the set
   DetachedFetch,         \* a fetch does not take the caller's cancellation
   WaiterWatchesContext,  \* a waiting lookup selects on its context too
-  ReleaseOnlyIfHeld      \* a lookup that gave up does not release fetching
+  ReleaseOnlyIfHeld,     \* a lookup that gave up does not release fetching
+  NoKeyIsAFailure        \* a document with no usable key is a failed fetch, not an empty set
 
 VARIABLES
   pc,         \* pc[l]: idle, stale, acquire (at the select), locked, fetching or done
@@ -37,6 +39,7 @@ VARIABLES
   cool,       \* the last attempt ended within MinRefresh
   rotated,    \* the endpoint publishes k2 beside k1
   up,         \* the endpoint answers
+  hollow,     \* the document it answers with has no usable key
   cancelled,  \* cancelled[l]: l's context ended
   fetches,    \* how many fetches began
   early,      \* history: a fetch began while cool
@@ -44,11 +47,15 @@ VARIABLES
   refused,    \* history: "unknown" for a cached kid
   spurious    \* history: a fetch failed with the endpoint up
 
-vars == <<pc, kid, could, answer, bg, lock, keys, fresh, cool, rotated, up, cancelled, fetches,
-          early, lost, refused, spurious>>
+vars == <<pc, kid, could, answer, bg, lock, keys, fresh, cool, rotated, up, hollow, cancelled,
+          fetches, early, lost, refused, spurious>>
 
 Kids == {"k1", "k2"}
 Published == IF rotated THEN Kids ELSE {"k1"}
+\* What the endpoint's document holds that this package can use.
+Served == IF hollow THEN {} ELSE Published
+\* Whether a fetch of it is a success.
+Usable == ~hollow \/ ~NoKeyIsAFailure
 Fresh == fresh /\ keys # {}
 Free == IF SingleFlight THEN lock = {} ELSE TRUE
 MayFetch(read) == ~Cooldown \/ read
@@ -65,6 +72,7 @@ Init ==
   /\ cool = FALSE
   /\ rotated = FALSE
   /\ up = TRUE
+  /\ hollow = FALSE
   /\ cancelled = [l \in Lookups |-> FALSE]
   /\ fetches = 0
   /\ early = FALSE
@@ -86,7 +94,7 @@ Ask(l) ==
        /\ IF k \in keys /\ Fresh THEN Answer(l, "key")
           ELSE /\ pc' = [pc EXCEPT ![l] = IF k \in keys THEN "stale" ELSE "acquire"]
                /\ UNCHANGED answer
-  /\ UNCHANGED <<bg, lock, keys, fresh, cool, rotated, up, cancelled, fetches, early, lost,
+  /\ UNCHANGED <<bg, lock, keys, fresh, cool, rotated, up, hollow, cancelled, fetches, early, lost,
                  refused, spurious>>
 
 \* A stale set with the kid: refreshInBackground's try of fetching, then the answer.
@@ -97,7 +105,7 @@ Stale(l) ==
      THEN /\ lock' = lock \cup {<<"bg", l>>}
           /\ bg' = [bg EXCEPT ![l] = "locked"]
      ELSE UNCHANGED <<lock, bg>>
-  /\ UNCHANGED <<kid, could, keys, fresh, cool, rotated, up, cancelled, fetches, early, lost,
+  /\ UNCHANGED <<kid, could, keys, fresh, cool, rotated, up, hollow, cancelled, fetches, early, lost,
                  refused, spurious>>
 
 \* refreshInBackground with fetching: read again, then fetch or release.
@@ -111,7 +119,7 @@ Recheck(l) ==
           /\ fetches' = fetches + 1
           /\ early' = (early \/ cool)
           /\ UNCHANGED lock
-  /\ UNCHANGED <<pc, kid, could, answer, keys, fresh, cool, rotated, up, cancelled, lost, refused,
+  /\ UNCHANGED <<pc, kid, could, answer, keys, fresh, cool, rotated, up, hollow, cancelled, lost, refused,
                  spurious>>
 
 \* Either select: fetching taken.
@@ -119,7 +127,7 @@ Acquire(l) ==
   /\ pc[l] = "acquire" /\ Free
   /\ lock' = lock \cup {<<"l", l>>}
   /\ pc' = [pc EXCEPT ![l] = "locked"]
-  /\ UNCHANGED <<kid, could, answer, bg, keys, fresh, cool, rotated, up, cancelled, fetches,
+  /\ UNCHANGED <<kid, could, answer, bg, keys, fresh, cool, rotated, up, hollow, cancelled, fetches,
                  early, lost, refused, spurious>>
 
 \* The second select: the context ended while another lookup or refresh holds fetching.
@@ -128,7 +136,7 @@ GiveUp(l) ==
   /\ pc[l] = "acquire" /\ ~Free /\ cancelled[l]
   /\ Answer(l, "gaveup")
   /\ lock' = IF ReleaseOnlyIfHeld THEN lock ELSE {}
-  /\ UNCHANGED <<kid, could, bg, keys, fresh, cool, rotated, up, cancelled, fetches, early, lost,
+  /\ UNCHANGED <<kid, could, bg, keys, fresh, cool, rotated, up, hollow, cancelled, fetches, early, lost,
                  refused, spurious>>
 
 \* With fetching, under mu: read again, then answer from the cache or begin a fetch.
@@ -145,11 +153,11 @@ Decide(l) ==
              /\ fetches' = fetches + 1
              /\ early' = (early \/ cool)
              /\ UNCHANGED <<answer, lock>>
-  /\ UNCHANGED <<kid, could, bg, keys, fresh, cool, rotated, up, cancelled, lost, spurious>>
+  /\ UNCHANGED <<kid, could, bg, keys, fresh, cool, rotated, up, hollow, cancelled, lost, spurious>>
 
 \* What fetchAndStore leaves behind, for a fetch that went well or not.
 Store(good) ==
-  /\ keys' = IF good THEN Published ELSE IF KeepOnFailure THEN keys ELSE {}
+  /\ keys' = IF good THEN Served ELSE IF KeepOnFailure THEN keys ELSE {}
   /\ fresh' = IF good THEN TRUE ELSE fresh
   /\ cool' = TRUE
   /\ lost' = (lost \/ (keys # {} /\ keys' = {}))
@@ -157,23 +165,24 @@ Store(good) ==
 \* A lookup's own fetch ends.
 Finish(l) ==
   /\ pc[l] = "fetching"
-  /\ LET good == up /\ (DetachedFetch \/ ~cancelled[l])
+  /\ LET answered == up /\ (DetachedFetch \/ ~cancelled[l])
+         good == answered /\ Usable
      IN /\ Store(good)
         /\ LET a == IF good THEN (IF kid[l] \in keys' THEN "key" ELSE "unknown")
                     ELSE (IF kid[l] \in keys THEN "key" ELSE "error")
            IN /\ Answer(l, a)
               /\ refused' = (refused \/ (a = "unknown" /\ kid[l] \in keys'))
-        /\ spurious' = (spurious \/ (up /\ ~good))
+        /\ spurious' = (spurious \/ (up /\ ~answered))
   /\ lock' = lock \ {<<"l", l>>}
-  /\ UNCHANGED <<kid, could, bg, rotated, up, cancelled, fetches, early>>
+  /\ UNCHANGED <<kid, could, bg, rotated, up, hollow, cancelled, fetches, early>>
 
 \* A background refresh's fetch ends: its context was never the request's.
 FinishRefresh(l) ==
   /\ bg[l] = "fetching"
-  /\ Store(up)
+  /\ Store(up /\ Usable)
   /\ bg' = [bg EXCEPT ![l] = "none"]
   /\ lock' = lock \ {<<"bg", l>>}
-  /\ UNCHANGED <<pc, kid, could, answer, rotated, up, cancelled, fetches, early, refused,
+  /\ UNCHANGED <<pc, kid, could, answer, rotated, up, hollow, cancelled, fetches, early, refused,
                  spurious>>
 
 \* An answer from the cache, "unknown" included, is checked where it is given.
@@ -185,17 +194,19 @@ DecideChecked(l) == Decide(l) /\ refused' = (refused \/ Refused)
 \* MaxAge passes, MinRefresh passes, the issuer rotates, the endpoint goes down or comes back, and
 \* a request's context ends.
 Expire == fresh /\ fresh' = FALSE /\ UNCHANGED <<pc, kid, could, answer, bg, lock, keys, cool,
-            rotated, up, cancelled, fetches, early, lost, refused, spurious>>
+            rotated, up, hollow, cancelled, fetches, early, lost, refused, spurious>>
 Elapse == cool /\ cool' = FALSE /\ UNCHANGED <<pc, kid, could, answer, bg, lock, keys, fresh,
-            rotated, up, cancelled, fetches, early, lost, refused, spurious>>
+            rotated, up, hollow, cancelled, fetches, early, lost, refused, spurious>>
 Rotate == ~rotated /\ rotated' = TRUE /\ UNCHANGED <<pc, kid, could, answer, bg, lock, keys, fresh,
-            cool, up, cancelled, fetches, early, lost, refused, spurious>>
+            cool, up, hollow, cancelled, fetches, early, lost, refused, spurious>>
 Toggle == up' = ~up /\ UNCHANGED <<pc, kid, could, answer, bg, lock, keys, fresh, cool, rotated,
-            cancelled, fetches, early, lost, refused, spurious>>
+            hollow, cancelled, fetches, early, lost, refused, spurious>>
+Hollow == hollow' = ~hollow /\ UNCHANGED <<pc, kid, could, answer, bg, lock, keys, fresh, cool,
+            rotated, up, cancelled, fetches, early, lost, refused, spurious>>
 Cancel(l) ==
   /\ pc[l] # "done" /\ ~cancelled[l]
   /\ cancelled' = [cancelled EXCEPT ![l] = TRUE]
-  /\ UNCHANGED <<pc, kid, could, answer, bg, lock, keys, fresh, cool, rotated, up, fetches, early,
+  /\ UNCHANGED <<pc, kid, could, answer, bg, lock, keys, fresh, cool, rotated, up, hollow, fetches, early,
                  lost, refused, spurious>>
 
 Step(l) ==
@@ -204,7 +215,7 @@ Step(l) ==
 
 Next ==
   \/ \E l \in Lookups : Step(l)
-  \/ Expire \/ Elapse \/ Rotate \/ Toggle
+  \/ Expire \/ Elapse \/ Rotate \/ Toggle \/ Hollow
   \/ UNCHANGED vars
 
 \* The lookups' own steps are fair. A fetch is not: CancelledLeaves holds though it never ends.

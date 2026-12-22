@@ -129,5 +129,19 @@
         "replace": "\tnow = j.now()\n"
       }
     ]
+  },
+  {
+    "plant": "NoKeyIsAFailure",
+    "test": {
+      "dir": "specs/jwks-fetch",
+      "run": "TestAFetchThatParsesToNoKeyKeepsTheCachedSet"
+    },
+    "edits": [
+      {
+        "file": "jwt/jwks.go",
+        "find": "\tif len(keys) == 0 {\n",
+        "replace": "\tif false {\n"
+      }
+    ]
   }
 ]

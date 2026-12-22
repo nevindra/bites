@@ -25,6 +25,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/coreapi"
+	"github.com/nevindra/bites/internal/roundtrip"
 )
 
 // What this package needs of the core, fetched typed once (internal/coreapi).
@@ -131,10 +132,11 @@ type sealKey struct {
 }
 
 // NewSealer returns the Sealer for purpose, with keys, each a Key (32 random bytes, for AES-256-GCM),
-// kept outside the source as any secret. The first key seals; every one opens, so a key is rotated
-// by putting the new one first and dropping the old one once the last value sealed with it has
-// expired or been sealed again. A value names its key by an id sealed in its header, so opening
-// tries one key and not all.
+// kept outside the source as any secret. The first key seals and every one opens. A key is rotated
+// in two deploys, because an instance that has not been updated yet refuses what an updated one
+// seals with a key it does not have: add the new key after the old one and deploy, then move it
+// first and deploy. Drop the old one once the last value sealed with it has expired or been sealed
+// again. A value names its key by an id sealed in its header, so opening tries one key and not all.
 //
 // purpose says what the value is for, as "oauth-refresh-token" or "email-change". It is required,
 // 1 to 64 visible ASCII characters, and it is part of what is authenticated, and also of the key
@@ -145,7 +147,8 @@ type sealKey struct {
 //
 // It panics, with a *RegistrationError naming the line, when no key is given, a key is all zeros
 // (a placeholder), two keys are the same, purpose is empty, too long or not visible ASCII, or T
-// cannot be encoded as JSON.
+// does not read back what it writes as JSON: an unexported field without json:"-", an interface, a
+// bites.Secret or Key, a time.Duration, a channel, a function or a complex number.
 func NewSealer[T any](purpose string, keys ...bites.Key) *Sealer[T] {
 	const fn = "NewSealer"
 	switch {
@@ -162,9 +165,13 @@ func NewSealer[T any](purpose string, keys ...bites.Key) *Sealer[T] {
 	if msg := checkKeys(keys); msg != "" {
 		refuse(fn, "%s", msg)
 	}
+	label := coreapi.TypeLabel(reflect.TypeFor[T]())
+	if m := roundtrip.Mistake(reflect.TypeFor[T](), label); m != "" {
+		refuse(fn, "%s does not read back what it writes: %s", label, m)
+	}
 	var zero T
 	if _, err := jsonv2.Marshal(zero); err != nil {
-		refuse(fn, "%s cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's", coreapi.TypeLabel(reflect.TypeFor[T]()))
+		refuse(fn, "%s cannot be encoded as JSON: a sealed value is the JSON of its type, so give a type of exported fields, as a Session's: %v", label, err)
 	}
 	s := &Sealer[T]{purpose: purpose}
 	for _, k := range keys {

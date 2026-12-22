@@ -14,6 +14,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/contract"
 	"github.com/nevindra/bites/internal/coreapi"
+	"github.com/nevindra/bites/internal/roundtrip"
 )
 
 // Sessions (ADR 0056): a value of the application's type T kept for a browser across requests,
@@ -67,10 +69,12 @@ const maxCookieLen = 4096
 // SessionOptions configures NewSessions.
 type SessionOptions struct {
 	// Keys are the keys that seal and open session cookies (bites.Key, 32 random bytes; a Key is
-	// read from settings with ParseKey). The first seals; every one opens, so a key is rotated by
-	// putting the new one first and dropping the old one once the longest session sealed with it
-	// has expired. Required: none, a zero Key, or the same Key twice is refused. Keep them out of
-	// the source, as any secret.
+	// read from settings with ParseKey). The first seals and every one opens, so a key is rotated
+	// in two deploys, because an instance that has not been updated yet refuses what an updated one
+	// seals with a key it does not have: add the new key after the old one and deploy, then move it
+	// first and deploy. Drop the old one once the longest session sealed with it has expired. A
+	// cookie no key opens is no session, logged at Debug with a count. Required: none, a zero Key,
+	// or the same Key twice is refused. Keep them out of the source, as any secret.
 	Keys []bites.Key
 
 	// Cookie is the cookie's name: "__Host-session" when empty, a prefix that makes the browser
@@ -202,6 +206,19 @@ type Sessions[T any] struct {
 	life   time.Duration  // SessionOptions.MaxLifetime in force; zero when the session does not slide
 	label  string         // "NewSessions[Login]", the verb of every refusal, log line and 500 of these sessions
 	noSess error          // the 401 of a request whose session holds no T, made once
+
+	unread      perMinute    // the Warn of a session that does not decode into T
+	noKey       perMinute    // the Debug of a cookie that no key opens
+	noKeyCookie atomic.Int64 // how many such cookies came since the app started
+}
+
+// perMinute lets one log line through a minute, on the app's clock. The zero value lets the first
+// through.
+type perMinute struct{ next atomic.Int64 }
+
+func (p *perMinute) due(now time.Time) bool {
+	n, next := now.UnixNano(), p.next.Load()
+	return n >= next && p.next.CompareAndSwap(next, n+int64(time.Minute))
 }
 
 // Session is the session of the request (ADR 0056): the value T the application keeps for a
@@ -570,9 +587,12 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 			s.life = max(30*24*time.Hour, s.maxAge)
 		}
 	}
+	if m := roundtrip.Mistake(t, coreapi.TypeLabel(t)); m != "" {
+		refuse(fn, "the session's type does not read back what it writes: %s", m)
+	}
 	var zero T
 	if _, err := jsonv2.Marshal(zero); err != nil {
-		refuse(fn, "the session's type %s cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields", coreapi.TypeLabel(t))
+		refuse(fn, "the session's type %s cannot be encoded as JSON, so it cannot be kept in a cookie or a store: give a type of plain fields: %v", coreapi.TypeLabel(t), err)
 	}
 	if owner, ok := ownerMethod[T](fn); ok {
 		if o.Store == nil {
@@ -694,7 +714,7 @@ func (s *Sessions[T]) load(ctx context.Context, req bites.Request) (Session[T], 
 			if !ok {
 				continue
 			}
-			found, err := s.fill(ctx, st, plain)
+			found, err := s.fill(ctx, st, plain, now)
 			if err != nil {
 				appLog(s.a).Error("bites: "+s.label+": the session store failed to load a session", "err", err, "cookie", s.name)
 				return Session[T]{}, &bites.StatusError{Status: 500, Message: s.label + ": the session store failed to load the session; the cause is in the server log"}
@@ -764,14 +784,15 @@ func (s *Sessions[T]) refresh(ctx context.Context, st *sessionState[T]) string {
 }
 
 // fill sets st from an opened cookie, and says whether it holds a session.
-func (s *Sessions[T]) fill(ctx context.Context, st *sessionState[T], plain []byte) (bool, error) {
+func (s *Sessions[T]) fill(ctx context.Context, st *sessionState[T], plain []byte, now time.Time) (bool, error) {
 	mode, body := plain[0], plain[sealHead:]
 	st.since = time.Unix(int64(binary.BigEndian.Uint64(plain[9:sealHead])), 0)
 	switch {
 	case mode == modeCookie && s.store == nil:
-		if jsonv2.Unmarshal(body, &st.val) != nil {
+		if err := jsonv2.Unmarshal(body, &st.val); err != nil {
 			var zero T
 			st.val = zero
+			s.warnUnread(now, err)
 			return false, nil // T changed since it was sealed: a new session
 		}
 		st.found, st.has = true, true
@@ -782,15 +803,29 @@ func (s *Sessions[T]) fill(ctx context.Context, st *sessionState[T], plain []byt
 		if err != nil || !found {
 			return false, err
 		}
-		if jsonv2.Unmarshal(data, &st.val) != nil {
+		if err := jsonv2.Unmarshal(data, &st.val); err != nil {
 			var zero T
 			st.val = zero
+			s.warnUnread(now, err)
 			return false, nil
 		}
 		st.id, st.found, st.has = id, true, true
 		return true, nil
 	}
 	return false, nil
+}
+
+// warnUnread says, once a minute at most, that an authentic session does not decode into T. It
+// names where and not what: the error of json/v2 can quote the session's own values.
+func (s *Sessions[T]) warnUnread(now time.Time, err error) {
+	if !s.unread.due(now) {
+		return
+	}
+	var at jsontext.Pointer
+	if se, ok := errors.AsType[*jsonv2.SemanticError](err); ok {
+		at = se.JSONPointer
+	}
+	appLog(s.a).Warn("bites: "+s.label+": a session does not decode into its type, so the request has no session: the type changed since it was saved, or it does not read back what it writes", "cookie", s.name, "at", string(at))
 }
 
 // after is the step that runs once the handler has returned with a status under 400, before its
@@ -846,9 +881,11 @@ func (s *Sessions[T]) after(ctx context.Context, slot unsafe.Pointer) (string, f
 	return "", nil, nil
 }
 
-// ended is the 401 of a Set from a session that ended while the request ran.
+// ended is the 401 of a Set from a session that ended while the request ran. The client is told
+// no Go name; the log line has the label.
 func (s *Sessions[T]) ended() error {
-	return &bites.StatusError{Status: 401, Message: s.label + ": the session ended while this request ran (it was signed out or revoked), so the Set was not kept: sign in again"}
+	appLog(s.a).Info("bites: "+s.label+": the session ended while the request ran (it was signed out or revoked), so the Set was not kept", "cookie", s.name)
+	return &bites.StatusError{Status: 401, Message: "the session ended while this request ran; sign in again"}
 }
 
 // settle is told, as the answer's head is completed, whether the new cookie of a Set went into it.
@@ -1058,6 +1095,9 @@ func (s *Sessions[T]) open(value string, now time.Time, buf []byte) ([]byte, boo
 			return nil, false
 		}
 		return plain, true
+	}
+	if n := s.noKeyCookie.Add(1); s.noKey.due(now) {
+		appLog(s.a).Debug("bites: "+s.label+": a session cookie opens with none of the keys, so the request has no session: a key was dropped, this instance does not have the new key yet, or the cookie is not this app's", "cookie", s.name, "count", n)
 	}
 	return nil, false
 }

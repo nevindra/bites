@@ -50,6 +50,25 @@ func (invalidCredentials) HTTPError() *bites.StatusError {
 	return bites.Unauthorized(invalidMessage).WithCode("unauthorized")
 }
 
+// busy is password.ErrBusy as a handler returns it: the 503 with Retry-After: 1 that tells the
+// client to try again, for Attempt and Hash alike. errors.Is(err, password.ErrBusy) finds it.
+type busy struct{}
+
+func (busy) Error() string { return "auth: " + password.ErrBusy.Error() }
+func (busy) Unwrap() error { return password.ErrBusy }
+
+func (busy) HTTPError() *bites.StatusError {
+	return bites.ServiceUnavailable("too many passwords are being hashed; retry in a second").WithHeader("Retry-After", "1")
+}
+
+// mapBusy is err, with a busy Hasher stated as its answer.
+func mapBusy(err error) error {
+	if errors.Is(err, password.ErrBusy) {
+		return busy{}
+	}
+	return err
+}
+
 // ErrInvalidCredentials is what Attempt answers when the email and the password do not sign
 // anyone in: a 401 with the detail "the email or the password is wrong", whether the password
 // is wrong, no account has the email, or the account has no password. Compare it with
@@ -166,6 +185,8 @@ func New[A any](o Options[A]) *Accounts[A] {
 //  3. It checks the password against the stored hash, in constant time, through the Hasher. A
 //     wrong password, an email with no account, an account with no password and a password
 //     over password.MaxLen bytes are one answer: ErrInvalidCredentials, a 401 with one detail.
+//     A Hasher with as many calls waiting as it allows is password.ErrBusy, a 503 with
+//     Retry-After: 1.
 //  4. After a right password it calls PerClient.Reset for the email and address, so the tries a user
 //     spent mistyping it are forgiven; PerEmail is not reset. A Reset that fails is logged at Warn
 //     and the sign-in goes on.
@@ -213,7 +234,7 @@ func (a *Accounts[A]) Attempt(ctx context.Context, client netip.Addr, email Emai
 	case errors.Is(err, password.ErrTooLong):
 		return zero, ErrInvalidCredentials
 	case errors.Is(err, password.ErrBusy):
-		return zero, bites.ServiceUnavailable("too many sign-ins are being checked; retry in a second").WithHeader("Retry-After", "1")
+		return zero, mapBusy(err)
 	case err != nil:
 		return zero, fmt.Errorf("auth: the password could not be checked: %w", err)
 	case !res.OK || hash == "":
@@ -254,9 +275,12 @@ func clientKey(a netip.Addr) string {
 // and not normalised, as Attempt checks it. An empty password is password.ErrEmpty and one over
 // password.MaxLen bytes password.ErrTooLong: refuse both in the Input with validate:"min=..,max=.."
 // so the client gets a 400 that names the field. It waits for one of the Hasher's slots and gives
-// up when ctx is done.
+// up when ctx is done. When the Hasher already has as many calls waiting as it allows, the error
+// is password.ErrBusy to errors.Is and states a 503 with Retry-After: 1, so a handler returns it as
+// it is.
 func (a *Accounts[A]) Hash(ctx context.Context, plain string) (string, error) {
-	return a.hasher.Hash(ctx, plain)
+	hash, err := a.hasher.Hash(ctx, plain)
+	return hash, mapBusy(err)
 }
 
 // isNotFound reports whether err is an answer of 404: a *bites.StatusError, or a bites.HasStatus

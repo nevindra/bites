@@ -5,13 +5,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,6 +63,7 @@ type jwks struct {
 	attempt   time.Time
 	attempted bool
 	lastErr   error
+	warned    [sha256.Size]byte // of the skipped keys last logged; zero when none were skipped
 }
 
 // JWKS returns a KeySource that fetches a JSON Web Key Set (RFC 7517) from url. The first lookup
@@ -74,9 +78,12 @@ type jwks struct {
 // fetch within MinRefresh, returns that fetch's error, which is not an invalid credential.
 //
 // RSA keys of 2048 bits or more and EC P-256 keys are read; a key with use other than "sig", an
-// alg that does not fit its type, a symmetric key or another type is skipped. A key without kid is
-// kept under "" and is used for a token without kid only when it is the set's only key. Of two
-// keys with one kid the first is kept.
+// alg that does not fit its type, a symmetric key or another type is skipped. The keys skipped of a
+// set that has others are logged at Warn, once for each set of skipped keys. A document with no
+// usable key, an empty one included, is a failed fetch: its error names what was skipped, the old
+// set stays and, with none cached, the lookup is a 500. A key without kid is kept under "" and is
+// used for a token without kid only when it is the set's only key. Of two keys with one kid the
+// first is kept.
 //
 // JWKS panics, naming the file and line of the call, for a url that is not https (http is allowed
 // for localhost, 127.0.0.1 and ::1, for tests) and for a negative option.
@@ -189,7 +196,7 @@ func (j *jwks) Key(ctx context.Context, kid string) (Key, error) {
 		}
 	}
 
-	if err := j.fetchAndStore(ctx, now); err != nil {
+	if err := j.fetchAndStore(ctx, now, bites.Logger(ctx)); err != nil {
 		if ok {
 			return k, nil
 		}
@@ -231,7 +238,7 @@ func (j *jwks) refreshInBackground(ctx context.Context) {
 	bg := context.WithoutCancel(ctx)
 	go func() {
 		defer func() { <-j.fetching }()
-		if err := j.fetchAndStore(bg, now); err != nil {
+		if err := j.fetchAndStore(bg, now, log); err != nil {
 			log.Warn("jwt: refreshing the key set failed, the cached set is still used", "url", j.url, "error", err)
 		}
 	}()
@@ -239,11 +246,25 @@ func (j *jwks) refreshInBackground(ctx context.Context) {
 
 // fetchAndStore fetches the set and replaces the cached one; the caller holds fetching. A failed
 // fetch keeps the old set and is remembered in lastErr. The set's age is counted from now, when the
-// fetch began, and MinRefresh from its end, so a slow endpoint does not use up the wait.
-func (j *jwks) fetchAndStore(ctx context.Context, now time.Time) error {
-	keys, err := j.fetch(ctx)
+// fetch began, and MinRefresh from its end, so a slow endpoint does not use up the wait. The keys a
+// set skips are logged with log when they differ from the last set's.
+func (j *jwks) fetchAndStore(ctx context.Context, now time.Time, log *slog.Logger) error {
+	keys, skipped, err := j.fetch(ctx)
+	var sum [sha256.Size]byte
+	if err == nil && len(skipped) > 0 {
+		sum = sha256.Sum256([]byte(strings.Join(skipped, "\n")))
+	}
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	tell := err == nil && sum != j.warned && len(skipped) > 0
+	if err == nil {
+		j.warned = sum
+	}
+	defer func() {
+		j.mu.Unlock()
+		if tell {
+			log.Warn("jwt: some keys of the key set are skipped, so a token naming one is a 401; this package reads RS256 and ES256", "url", j.url, "skipped", listKeys(skipped))
+		}
+	}()
 	j.attempted, j.attempt = true, j.now()
 	if err != nil {
 		j.lastErr = err
@@ -261,7 +282,9 @@ func (j *jwks) fetchAndStore(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-func (j *jwks) fetch(ctx context.Context) ([]Key, error) {
+// fetch returns the keys of the document it could use and, for each it could not, what it is. A
+// document with no usable key is an error.
+func (j *jwks) fetch(ctx context.Context) (keys []Key, skipped []string, err error) {
 	// The fetch serves every request waiting for the set, so the one that started it leaving must
 	// not cancel it: a client that disconnects at once would otherwise fail the fetch and leave
 	// every lookup without keys until MinRefresh has passed. refreshTimeout bounds it.
@@ -269,37 +292,53 @@ func (j *jwks) fetch(ctx context.Context) ([]Key, error) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, j.url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("jwt: fetching the key set failed: %w", err)
+		return nil, nil, fmt.Errorf("jwt: fetching the key set failed: %w", err)
 	}
 	req.Header.Set("Accept", "application/jwk-set+json, application/json")
 	resp, err := j.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("jwt: fetching the key set failed: %w", err)
+		return nil, nil, fmt.Errorf("jwt: fetching the key set failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("jwt: the key set endpoint answered %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("jwt: the key set endpoint answered %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, j.maxSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("jwt: reading the key set failed: %w", err)
+		return nil, nil, fmt.Errorf("jwt: reading the key set failed: %w", err)
 	}
 	if int64(len(body)) > j.maxSize {
-		return nil, fmt.Errorf("jwt: the key set is larger than %d bytes", j.maxSize)
+		return nil, nil, fmt.Errorf("jwt: the key set is larger than %d bytes", j.maxSize)
 	}
 	var doc struct {
 		Keys *[]jwk `json:"keys"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil || doc.Keys == nil {
-		return nil, fmt.Errorf("jwt: the key set is not a JSON object with a keys array")
+		return nil, nil, fmt.Errorf("jwt: the key set is not a JSON object with a keys array")
 	}
-	var keys []Key
 	for _, jk := range *doc.Keys {
 		if k, ok := jk.key(); ok {
 			keys = append(keys, k)
+		} else {
+			skipped = append(skipped, jk.describe())
 		}
 	}
-	return keys, nil
+	if len(keys) == 0 {
+		if len(skipped) == 0 {
+			return nil, nil, fmt.Errorf("jwt: the key set has no usable key, 0 keys, none usable: this package reads RS256 and ES256")
+		}
+		return nil, nil, fmt.Errorf("jwt: the key set has no usable key, %d keys, none usable: %s; this package reads RS256 and ES256", len(skipped), listKeys(skipped))
+	}
+	return keys, skipped, nil
+}
+
+// listKeys is the first keys of skipped as one string, and how many more there are.
+func listKeys(skipped []string) string {
+	const most = 5
+	if len(skipped) <= most {
+		return strings.Join(skipped, ", ")
+	}
+	return strings.Join(skipped[:most], ", ") + fmt.Sprintf(" and %d more", len(skipped)-most)
 }
 
 type jwk struct {
@@ -351,4 +390,48 @@ func (k jwk) key() (Key, bool) {
 		return Key{id: k.Kid, alg: "ES256", ec: pub}, true
 	}
 	return Key{}, false
+}
+
+// describe says which key k is and why key did not read it, for an error and a log line.
+func (k jwk) describe() string {
+	kid := k.Kid
+	if len(kid) > 64 {
+		kid = kid[:64]
+	}
+	what := func() string {
+		if k.Use != "" && k.Use != "sig" {
+			return fmt.Sprintf("has use %q", clip(k.Use))
+		}
+		switch {
+		case k.Kty == "RSA" && k.Alg != "" && k.Alg != "RS256":
+			return "is RSA/" + clip(k.Alg)
+		case k.Kty == "EC" && k.Crv != "P-256":
+			return "is EC/" + clip(k.Crv)
+		case k.Kty == "EC" && k.Alg != "" && k.Alg != "ES256":
+			return "is EC/" + clip(k.Alg)
+		case k.Kty == "RSA":
+			return "is an RSA key under 2048 bits or one that cannot be read"
+		case k.Kty == "EC":
+			return "is an EC key that cannot be read"
+		}
+		alg := k.Alg
+		if alg == "" {
+			alg = k.Crv
+		}
+		return "is " + clip(k.Kty) + "/" + clip(alg)
+	}
+	return fmt.Sprintf("kid %q %s", kid, what())
+}
+
+// clip is s cut to what a message has room for, with nothing but printable ASCII.
+func clip(s string) string {
+	if len(s) > 16 {
+		s = s[:16]
+	}
+	return strings.Map(func(r rune) rune {
+		if r <= ' ' || r > '~' {
+			return '?'
+		}
+		return r
+	}, s)
 }

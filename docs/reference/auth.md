@@ -131,7 +131,7 @@ Attempt signs an email and a password in against the accounts and returns the ac
 4. **It forgives the tries of a right password.** After step 3 it calls [`PerClient.Reset`](./limit.md#limitratereset) for the email and `client`, so the tries a user spent mistyping the password do not lock them out of the next sign-in. `PerEmail` is not reset, because it bounds guesses from many addresses. A `Reset` that fails is logged at Warn (`auth: the tries of a successful sign-in were not forgiven, so they count against the next sign-in from this address`) and the sign-in goes on.
 5. **It hands over the account**, and if the stored hash was weaker than the `Hasher`'s parameters it calls `SetHash` with the stronger one first. A `SetHash` that fails is logged as a warning, `auth: a stronger password hash was not stored, so the sign-in goes on with the old one and it is tried again at the next sign-in`, with the request's method and route and the error, and neither the password nor a hash. The sign-in succeeds, since the password was right. It is the one failure of `Attempt` that is not returned.
 
-A stored hash that cannot be read (`password.ErrMalformed`, `password.ErrUnsupported`) is not a wrong password but a damaged row: it is returned wrapped, a 500 that names the cause.
+A stored hash that cannot be read (`password.ErrMalformed`, `password.ErrUnsupported`) is not a wrong password but a damaged row: it is returned wrapped, a 500 that names the cause. A busy `Hasher` is a 503 with `Retry-After: 1` and `errors.Is(err, password.ErrBusy)`.
 
 The email is taken in its canonical form. An `Email` made by a conversion and not by decoding (`auth.Email(" A@B.co ")`) is trimmed and lower-cased as the decoder does, so the limit and `Find` see one spelling of an address and the limit cannot be got round by case. One over 254 bytes is no account's: it is `ErrInvalidCredentials` at once, with no limit taken and no lookup.
 
@@ -145,7 +145,7 @@ The session is not opened: the handler opens it with `in.Session.Set`, so the co
 func (a *Accounts[A]) Hash(ctx context.Context, plain string) (string, error)
 ```
 
-Hash returns the hash to store for a new account's password: a PHC string of the `Hasher`'s current parameters, the same `Hasher` `Attempt` checks with. It is sign-up's one call. The password is used as the bytes it is, not trimmed and not normalised. An empty password is `password.ErrEmpty` and one over `password.MaxLen` bytes `password.ErrTooLong`: refuse both in the Input with `validate:"min=..,max=.."` so the client gets a 400 that names the field. It waits for one of the `Hasher`'s slots and gives up when `ctx` is done.
+Hash returns the hash to store for a new account's password: a PHC string of the `Hasher`'s current parameters, the same `Hasher` `Attempt` checks with. It is sign-up's one call. The password is used as the bytes it is, not trimmed and not normalised. An empty password is `password.ErrEmpty` and one over `password.MaxLen` bytes `password.ErrTooLong`: refuse both in the Input with `validate:"min=..,max=.."` so the client gets a 400 that names the field. It waits for one of the `Hasher`'s slots and gives up when `ctx` is done. A `Hasher` with as many calls waiting as it allows is a 503 with `Retry-After: 1` and `errors.Is(err, password.ErrBusy)`, as from `Attempt`, so return the error as it is.
 
 ### `auth.ErrInvalidCredentials`
 

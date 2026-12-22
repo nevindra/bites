@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -552,6 +553,54 @@ func TestAHasherInTheOptionsIsTheOneHashAndAttemptUse(t *testing.T) {
 	}
 	if res, err := h.Check(context.Background(), correct, hash); err != nil || !res.OK {
 		t.Errorf("the Hasher given does not accept what Accounts.Hash made: %+v %v", res, err)
+	}
+}
+
+// busyHasher is a Hasher whose slots and queue are all taken until the test ends.
+func busyHasher(t *testing.T) *password.Hasher {
+	t.Helper()
+	release := make(chan struct{})
+	h := &password.Hasher{Legacy: func(string) (password.Verifier, bool) {
+		return func(context.Context, string, string) (bool, error) { <-release; return false, nil }, true
+	}}
+	var wg sync.WaitGroup
+	t.Cleanup(func() { close(release); wg.Wait() })
+	full := make(chan struct{})
+	var once sync.Once
+	// More than 4 slots and 16 waiting for each: one of these is refused once all are taken.
+	for range 100 {
+		wg.Go(func() {
+			if _, err := h.Check(context.Background(), correct, "$legacy$"); errors.Is(err, password.ErrBusy) {
+				once.Do(func() { close(full) })
+			}
+		})
+	}
+	<-full
+	return h
+}
+
+func TestABusyHasherIsA503WithRetryAfterFromHashAsFromAttempt(t *testing.T) {
+	s := &store{}
+	a := newAccounts(t, s, auth.Options[account]{Hasher: busyHasher(t)})
+	_, hashErr := a.Hash(context.Background(), correct)
+	_, attemptErr := a.Attempt(context.Background(), home, "new@example.com", correct)
+	for call, err := range map[string]error{"Hash": hashErr, "Attempt": attemptErr} {
+		if !errors.Is(err, password.ErrBusy) {
+			t.Errorf("%s = %v; want it to be password.ErrBusy", call, err)
+		}
+		var st bites.HasStatus
+		if !errors.As(err, &st) || st.HTTPError().Status != 503 {
+			t.Errorf("%s = %v; want a 503", call, err)
+		}
+	}
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	app.Public().Post("/signup", func(ctx context.Context, _ struct{}) (bites.NoContent, error) {
+		_, err := a.Hash(ctx, correct)
+		return bites.NoContent{}, err
+	})
+	r := bitetest.New(t, app).Do(bitetest.Request{Method: "POST", Target: "/signup"})
+	if r.Status != 503 || r.Get("retry-after") != "1" {
+		t.Errorf("sign-up on a busy Hasher answered %d, Retry-After %q: %s", r.Status, r.Get("retry-after"), r.Text())
 	}
 }
 

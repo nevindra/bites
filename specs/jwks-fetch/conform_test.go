@@ -53,7 +53,7 @@ type call struct {
 // endpoint is the key set's client: it counts the fetches and holds each one.
 type endpoint struct {
 	begun, inflight atomic.Int32
-	rotated         atomic.Bool
+	rotated, hollow atomic.Bool
 	calls           chan call
 }
 
@@ -76,7 +76,10 @@ func (e *endpoint) Do(r *http.Request) (*http.Response, error) {
 	if e.rotated.Load() {
 		kids = append(kids, "k2")
 	}
-	var keys []map[string]any
+	if e.hollow.Load() {
+		kids = nil // a document with a key of a type this package does not read
+	}
+	keys := []map[string]any{{"kty": "OKP", "crv": "Ed25519", "kid": "k9", "x": "AAAA"}}
 	for _, kid := range kids {
 		k := maps.Clone(jwkOf)
 		k["kid"] = kid
@@ -302,6 +305,18 @@ func TestAFetchThatFailsKeepsTheCachedSet(t *testing.T) {
 	r := start(t, true)
 	r.fetches("l1", "k2")
 	r.endpointAnswers(false)
+	r.answers("l1", "error")
+	r.ask("l2", "k1")
+	r.answers("l2", "key")
+	r.noMoreFetches(1)
+	r.conform()
+}
+
+func TestAFetchThatParsesToNoKeyKeepsTheCachedSet(t *testing.T) {
+	r := start(t, true)
+	r.e.hollow.Store(true)
+	r.fetches("l1", "k2")
+	r.endpointAnswers(true)
 	r.answers("l1", "error")
 	r.ask("l2", "k1")
 	r.answers("l2", "key")
