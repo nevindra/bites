@@ -907,7 +907,7 @@ func Worker(name string, run func(ctx context.Context) error) Task
 
 Worker returns a [`Task`](#jobtask) that runs `run` on its own goroutine for the life of the app. It runs `run` on its own goroutine with the Task's life as `ctx` and starts at once, so a slow `run` never delays the app's start. At stop it waits for `run` to return: the app cancels `ctx` (cause `ErrServerClosed`) first, so `run` must watch `ctx.Done()` and return, and one that does not within the drain's grace is abandoned and logged. [`Logger(ctx)`](observability.md#logger) is the app's logger and [`Now(ctx)`](#now) its clock.
 
-A `run` that returns before `Stop`, with an error or nil, or that panics, is logged at Error as `bites: worker returned before Stop and is not restarted` with `worker` and `err`, and is not restarted: a worker that must survive its own failure loops inside `run`. An error returned after `ctx` was cancelled is logged at Warn, except `context.Canceled`, which is the expected way to stop.
+A `run` that returns before `Stop`, with an error or nil, or that panics, is logged at Error as `bites: worker returned before Stop and is not restarted` with `worker` and `err`, and is not restarted: a worker that must survive its own failure loops inside `run`. A `run` that ends its goroutine with `runtime.Goexit` (a `t.FailNow` in a test) is logged at Error too. An error returned after `ctx` was cancelled is logged at Warn, except `context.Canceled`, which is the expected way to stop.
 
 It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character (`job.Worker: the name is empty or has a space, a quote or a control character: give the word the log and the errors call this worker by, such as "mail-sender"`) and for a nil `run` (`job.Worker("mail"): run is nil: give the function the worker runs until its ctx is cancelled`).
 
@@ -950,7 +950,7 @@ Every returns a [`Task`](#jobtask) that calls `fn` once every `interval` for the
 
 Calls are serial: `fn` never runs twice at once. A call that takes longer than `interval` delays the next until it returns, and the ticks it missed are dropped, not run in a burst: the next call is at the next multiple of `interval` after the first due time that is still ahead, and the log says at Warn (`bites: job took longer than its interval, the missed ticks are dropped`, with `job`, `interval` and `skipped`) how many were skipped. `fn`'s `ctx` is the Task's life, cancelled at stop, which waits for a call in progress to return.
 
-An error from `fn` is logged at Warn (`bites: job failed, trying again at the next tick`, with `job` and `err`) and the loop goes on. A panic in `fn` is recovered, logged at Error with its stack, and the loop goes on. There is no jitter option; a schedule at a clock time is [`Cron`](#jobcron).
+An error from `fn` is logged at Warn (`bites: job failed, trying again at the next tick`, with `job` and `err`) and the loop goes on. A panic in `fn` is recovered, logged at Error with its stack, and the loop goes on; so it does after an `fn` that ends its goroutine with `runtime.Goexit` (a `t.FailNow` in a test), logged at Error. There is no jitter option; a schedule at a clock time is [`Cron`](#jobcron).
 
 It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn` (`job.Every("purge"): fn is nil: give the function called once every interval`), for an interval of zero or less (`job.Every("purge"): the interval 0 is not a time between calls: give a positive duration, such as time.Minute`), and when more than one options value is given (`job.Every("purge"): 2 options values were given; give one EveryOptions`).
 
@@ -980,7 +980,7 @@ type EveryOptions struct {
 
 EveryOptions configures [`Every`](#jobevery). The zero value is valid: the first call is one interval after the app started serving.
 
-`AtStart`, when true, makes the first call of `fn` right after the Task started, on the Task's own goroutine and before the first interval has passed: warm a cache, or reconcile what a crash left behind. The call does not delay the start, because the Task starts first and the app accepts connections while `fn` runs. It is the same call as every other one: the app's clock, logger and `ctx`, serial with the interval calls, an error logged at Warn and a panic recovered, and stopping cancels its `ctx` and waits for it. The intervals count from the start, so when the call at start takes longer than `interval` the ticks it missed are dropped and logged as for any call. False is no call at start.
+`AtStart`, when true, makes the first call of `fn` right after the Task started, on a goroutine of the Task's and before the first interval has passed: warm a cache, or reconcile what a crash left behind. The call does not delay the start, because the Task starts first and the app accepts connections while `fn` runs. It is the same call as every other one: the app's clock, logger and `ctx`, serial with the interval calls, an error logged at Warn and a panic recovered, and stopping cancels its `ctx` and waits for it. The intervals count from the start, so when the call at start takes longer than `interval` the ticks it missed are dropped and logged as for any call. False is no call at start.
 
 <!-- compiles: decls -->
 
@@ -1012,7 +1012,7 @@ There is no run at start: the first occurrence is the first time after the app s
 
 The job runs on every instance of the application that registers it: there is no lock. A schedule that must run once across instances is a [`pg/jobs.Kind.Cron`](./pgjobs.md#pgjobskindcron), and any other job is made safe to run twice, keyed on [`ScheduledAt`](#jobscheduledat).
 
-An error from `fn` is logged at Warn (`bites: job failed, trying again at its next time`, with `job`, `due` and `err`) and a panic is recovered and logged at Error with its stack, and the schedule goes on. `fn`'s `ctx` is the Task's life with [`ScheduledAt`](#jobscheduledat); stopping cancels it and waits for a run in progress, bounded as every Component function is.
+An error from `fn` is logged at Warn (`bites: job failed, trying again at its next time`, with `job`, `due` and `err`) and a panic is recovered and logged at Error with its stack, as is an `fn` that ends its goroutine with `runtime.Goexit`, and the schedule goes on. `fn`'s `ctx` is the Task's life with [`ScheduledAt`](#jobscheduledat); stopping cancels it and waits for a run in progress, bounded as every Component function is.
 
 It panics at the call, naming the line, for a name that is empty or has a space, a quote or a control character, for a nil `fn`, for a spec with no time zone, an empty zone, `Local` or a zone that does not load, for a `spec` that is not a schedule (the message quotes the spec, names the field and says what to write: `job.Cron("report"): spec "CRON_TZ=UTC 0 25 * * *" is not a schedule: hour "25": 25 is outside 0-23`) or never matches a date (the 31st of February).
 

@@ -202,8 +202,10 @@ type KindOptions struct {
 	// Timeout is how long one attempt may run: its ctx is cancelled then, with
 	// context.DeadlineExceeded, and an attempt that returns an error after it is a failed attempt.
 	// Zero means DefaultTimeout (one minute). A job that may take longer says so here; there is no
-	// attempt without a timeout. The next attempt comes after Backoff, as after any failed one; a
-	// panic in Backoff is recovered and logged.
+	// attempt whose ctx has no timeout. The next attempt comes after Backoff, as after any failed one;
+	// a panic in Backoff is recovered and logged. Go cannot stop a handler that ignores its ctx: it
+	// keeps its worker, and its job from every other instance, until it returns. One still running 5
+	// seconds past its Timeout is logged at Error with its id, and again once a minute.
 	Timeout time.Duration
 	// Backoff is how long to wait before the next attempt after attempt n failed (n is 1 after the
 	// first). Nil means DefaultBackoff. A function that returns a negative time is read as zero.

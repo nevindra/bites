@@ -87,6 +87,7 @@ func sendWelcome(ctx context.Context, job jobs.Job[Welcome]) error {
 - **A panic is a failed attempt**, logged with its stack.
 - Return `nil` itself, not a nil `*MyError`, which Go does not read as a nil error: that attempt fails, with the type's name as its error.
 - An attempt that runs past its kind's `Timeout` has its `ctx` cancelled and is a failed attempt too.
+- Go cannot stop a handler that ignores its `ctx`. It keeps its worker and its job until it returns, and is logged at Error with its id **5 seconds** past its `Timeout`, then once a minute.
 - A kind may give its own back-off: `KindOptions{Backoff: func(attempt int) time.Duration { return time.Minute }}`. One that panics for one of the kind's attempts is refused at start.
 
 ## Later, once, and on a schedule

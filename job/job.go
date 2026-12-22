@@ -129,7 +129,8 @@ type EveryOptions struct {
 // Stop, which waits for a call in progress to return (bounded as every Service function is).
 //
 // An error from fn is logged at Warn with the name, and the loop goes on. A panic in fn is
-// recovered, logged at Error with its stack, and the loop goes on. Every panics at the call (a
+// recovered, logged at Error with its stack, and the loop goes on, as it does when fn ends its
+// goroutine (runtime.Goexit, a t.FailNow in a test). Every panics at the call (a
 // RegistrationError naming the line) for a name that is empty or has a space, a quote or a
 // control character, for a nil fn, for an interval that is zero or negative, and when more than
 // one EveryOptions is given. A schedule at a clock time is Cron (ADR 0092), not an option
@@ -241,7 +242,7 @@ func runEvery(ctx context.Context, clk clock.Clock, name string, interval time.D
 		} else if ctx.Err() != nil {
 			return
 		}
-		if err := guard(ctx, name, "job", fn); err != nil && ctx.Err() == nil {
+		if err := onItsOwn(ctx, name, fn); err != nil && ctx.Err() == nil {
 			bites.Logger(ctx).Warn("bites: job failed, trying again at the next tick", "job", name, "err", err)
 		}
 		if ctx.Err() != nil {
@@ -281,15 +282,33 @@ func clockOf(ctx context.Context) clock.Clock {
 	return clock.Real()
 }
 
-// guard calls fn(ctx), recovering a panic into an error and logging it at Error with its stack.
+// guard calls fn(ctx), recovering a panic into an error and logging it at Error with its stack. An fn
+// that ends the goroutine (runtime.Goexit) ends guard's caller with it, so it is logged here.
 func guard(ctx context.Context, name, kind string, fn func(context.Context) error) (err error) {
+	returned := false
 	defer func() {
 		if v := recover(); v != nil {
 			bites.Logger(ctx).Error("bites: panic in a "+kind, kind, name, "panic", v, "stack", string(debug.Stack()))
 			err = fmt.Errorf("panic: %v", v)
+		} else if !returned {
+			bites.Logger(ctx).Error("bites: a "+kind+" ended its goroutine with runtime.Goexit (a t.FailNow or t.Skip in a test does): return instead", kind, name)
 		}
 	}()
-	return fn(ctx)
+	err = fn(ctx)
+	returned = true
+	return err
+}
+
+// onItsOwn is guard on a goroutine of its own, so that an fn that ends its goroutine does not end the
+// loop that calls it.
+func onItsOwn(ctx context.Context, name string, fn func(context.Context) error) error {
+	ended := make(chan error, 1)
+	go func() {
+		err := errors.New("the job ended its goroutine with runtime.Goexit")
+		defer func() { ended <- err }()
+		err = guard(ctx, name, "job", fn)
+	}()
+	return <-ended
 }
 
 // badName is true for a name the log could not show whole: empty, or with a space, a quote or a

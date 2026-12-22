@@ -311,6 +311,21 @@ func (r *runner) dispatchFailed(rec Record, err error) {
 
 func (r *runner) failWorker() {
 	defer r.failWG.Done()
+	var ev failedEvent
+	telling := false
+	told := func() {
+		r.failMu.Lock()
+		delete(r.telling, ev.rec.ID)
+		r.failMu.Unlock()
+		telling = false
+	}
+	defer func() {
+		if telling { // OnFailed ended this goroutine with runtime.Goexit: another goes on with the rest
+			told()
+			r.failWG.Add(1)
+			go r.failWorker()
+		}
+	}()
 	for {
 		r.failMu.Lock()
 		if len(r.failQueue) == 0 {
@@ -318,7 +333,7 @@ func (r *runner) failWorker() {
 			r.failMu.Unlock()
 			return
 		}
-		ev := r.failQueue[0]
+		ev = r.failQueue[0]
 		r.failQueue[0] = failedEvent{}
 		r.failQueue = r.failQueue[1:]
 		if len(r.failQueue) == 0 {
@@ -326,10 +341,9 @@ func (r *runner) failWorker() {
 		}
 		r.telling[ev.rec.ID] = true
 		r.failMu.Unlock()
+		telling = true
 		r.c.notifyFailed(r.vals, ev.rec, ev.err)
-		r.failMu.Lock()
-		delete(r.telling, ev.rec.ID)
-		r.failMu.Unlock()
+		told()
 	}
 }
 
@@ -543,26 +557,32 @@ func (r *runner) begin(rec claimed, claim uuid.UUID) {
 	r.free[rec.Queue]--
 	r.mu.Unlock()
 	go func() {
+		// Deferred, so that a handler that ends the goroutine (runtime.Goexit) frees its worker too.
+		defer r.ended(rec.Record, cancel)
 		r.c.attempt(ctx, r.base, k, rec.Record, claim)
-		cancel(nil)
-		r.mu.Lock()
-		if cur := r.held[rec.ID]; cur != nil {
-			cur.stopTimerLocked()
-			delete(r.held, rec.ID)
-		}
-		r.free[rec.Queue]++
-		r.active--
-		if r.active == 0 && r.allDone != nil {
-			close(r.allDone)
-			r.allDone = nil
-		}
-		// A job with a limit key frees its key's place, so a job that waited for it can be claimed.
-		more := r.more[rec.Queue] || rec.LimitKey != ""
-		r.mu.Unlock()
-		if more {
-			r.poke(rec.Queue)
-		}
 	}()
+}
+
+// ended frees the worker that ran rec, whose attempt has been recorded.
+func (r *runner) ended(rec Record, cancel context.CancelCauseFunc) {
+	cancel(nil)
+	r.mu.Lock()
+	if cur := r.held[rec.ID]; cur != nil {
+		cur.stopTimerLocked()
+		delete(r.held, rec.ID)
+	}
+	r.free[rec.Queue]++
+	r.active--
+	if r.active == 0 && r.allDone != nil {
+		close(r.allDone)
+		r.allDone = nil
+	}
+	// A job with a limit key frees its key's place, so a job that waited for it can be claimed.
+	more := r.more[rec.Queue] || rec.LimitKey != ""
+	r.mu.Unlock()
+	if more {
+		r.poke(rec.Queue)
+	}
 }
 
 // lose cancels the job id names with ErrLost when this process runs it.
@@ -744,7 +764,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 // attempt runs one claimed job with the handler of k and records what came of it. ctx is the job's
 // own (Cancel and a lost lease cancel it); stopping is done when the caller stops waiting for it,
 // which makes a failed attempt a release.
-func (c *Queue) attempt(ctx, stopping context.Context, k *kind, rec Record, claim uuid.UUID) Outcome {
+func (c *Queue) attempt(ctx, stopping context.Context, k *kind, rec Record, claim uuid.UUID) (out Outcome) {
 	jctx, cancel := c.withTimeout(ctx, k.timeout)
 	defer cancel()
 	cur := jctx
@@ -760,20 +780,74 @@ func (c *Queue) attempt(ctx, stopping context.Context, k *kind, rec Record, clai
 	}
 	began := time.Now()
 	own := &owned{c: c, claim: claim}
+	returned := c.watch(k, rec)
+	end := func(err error, panicked bool) {
+		took := time.Since(began)
+		returned()
+		if err != nil {
+			err = c.readable(rec, err)
+		}
+		if err != nil && errors.Is(context.Cause(jctx), context.DeadlineExceeded) && ctx.Err() == nil {
+			err = fmt.Errorf("the attempt ran past its timeout of %v: %w", k.timeout, err)
+		}
+		out = c.record(stopping, k, rec, own, err)
+		out.Panicked, out.Took = panicked, took
+		for i := len(c.opt.Observers) - 1; i >= 0; i-- {
+			c.observeEnd(c.opt.Observers[i], ends[i], rec, out)
+		}
+	}
+	exited := true
+	defer func() {
+		if exited {
+			c.log().Error("sqlite/jobs: a job's handler ended its goroutine with runtime.Goexit (a t.FailNow or t.Skip in a test does): the attempt failed; return an error instead", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt)
+			end(errGoexit, false)
+		}
+	}()
 	err, panicked := c.call(cur, k, rec, own)
-	took := time.Since(began)
-	if err != nil {
-		err = c.readable(rec, err)
-	}
-	if err != nil && errors.Is(context.Cause(jctx), context.DeadlineExceeded) && ctx.Err() == nil {
-		err = fmt.Errorf("the attempt ran past its timeout of %v: %w", k.timeout, err)
-	}
-	out := c.record(stopping, k, rec, own, err)
-	out.Panicked, out.Took = panicked, took
-	for i := len(c.opt.Observers) - 1; i >= 0; i-- {
-		c.observeEnd(c.opt.Observers[i], ends[i], rec, out)
-	}
+	exited = false
+	end(err, panicked)
 	return out
+}
+
+// errGoexit is the error of an attempt whose handler did not return.
+var errGoexit = errors.New("the handler ended its goroutine with runtime.Goexit and returned nothing")
+
+// overrunAfter is how long past its Timeout an attempt may run, for the handler to see its ctx end
+// and return, before it is logged, and overrunEvery how often it is logged again.
+const (
+	overrunAfter = 5 * time.Second
+	overrunEvery = time.Minute
+)
+
+// watch logs an attempt of rec that goes on past its timeout, until stop is called: Go cannot stop a
+// handler that ignores its ctx, and one holds its worker and its job with nothing else to show it.
+func (c *Queue) watch(k *kind, rec Record) (stop func()) {
+	began, after := c.now(), k.timeout+overrunAfter
+	if after < k.timeout {
+		after = k.timeout // a Timeout so long that it has no later time
+	}
+	var mu sync.Mutex
+	var t timer
+	stopped := false
+	var say func()
+	say = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped {
+			return
+		}
+		c.log().Error("sqlite/jobs: a job's handler is still running past its Timeout, so it ignores its ctx; it holds its worker and its job until it returns, since Go cannot stop it: return once ctx.Done() is closed", "id", rec.ID.String(), "kind", rec.Kind, "queue", rec.Queue, "attempt", rec.Attempt, "timeout", k.timeout, "running", c.now().Sub(began).Round(time.Second))
+		t = c.afterFunc(overrunEvery, say)
+	}
+	mu.Lock()
+	t = c.afterFunc(after, say)
+	mu.Unlock()
+	return func() {
+		mu.Lock()
+		stopped = true
+		t.Stop()
+		mu.Unlock()
+	}
 }
 
 // withTimeout is ctx cancelled after d on the Queue's clock, with context.DeadlineExceeded as its
@@ -884,12 +958,16 @@ func (c *Queue) notifyFailed(parent context.Context, rec Record, err error) {
 	if rec.Trace.ID != (observe.TraceID{}) {
 		fctx = observe.ContextWithTrace(fctx, observe.Trace{ID: rec.Trace.ID, Span: rec.Trace.Parent, Flags: rec.Trace.Flags}.Child())
 	}
+	returned := false
 	defer func() {
 		if v := recover(); v != nil {
 			c.log().Error("sqlite/jobs: panic in Options.OnFailed", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt, "panic", v, "stack", string(debug.Stack()))
+		} else if !returned {
+			c.log().Error("sqlite/jobs: Options.OnFailed ended its goroutine with runtime.Goexit (a t.FailNow or t.Skip in a test does): return instead", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt)
 		}
 	}()
 	c.opt.OnFailed(fctx, rec, err)
+	returned = true
 }
 
 // record writes what an attempt came to, guarded by its claim, so a worker that lost the job
