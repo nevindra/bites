@@ -273,7 +273,7 @@ Returns `Err`, so `errors.Is(err, storage.ErrNotFound)` and `errors.Is(err, cont
 func NewLocal(dir string) *Local
 ```
 
-Returns the disk that keeps its objects in `dir`, a directory that exists. It touches nothing on disk: the directory is opened by the first call or by `Check`, so a Local that was never given to `App.Manage` (a test) works. Give it to `app.Manage`: it is a Component (a `Checker` and an `io.Closer`) whose `Check` fails the start, `storage: the directory "var/uploads" does not exist: create it (mkdir -p var/uploads), or give NewLocal the directory that holds the files` or `storage: the directory "..." cannot be written: ...`, so a mistyped path is a refused start and never a new empty disk; `Check` creates a file in the directory and removes it. A call before the directory exists is an `*Error` with `Sent` false that says the same. `Close` lets go of the directory; calls after it fail. It panics, `storage.NewLocal: dir is empty: give the directory that holds the files, for example var/uploads` and `registered at file.go:N` on the next line, when `dir` is empty.
+Returns the disk that keeps its objects in `dir`, a directory that exists. It touches nothing on disk: the directory is opened by the first call or by `Check`, so a Local that was never given to `App.Manage` (a test) works. Give it to `app.Manage`: it is a Component (a `Checker` and an `io.Closer`) whose `Check` fails the start, `storage: the directory "var/uploads" does not exist: create it (mkdir -p var/uploads), or give NewLocal the directory that holds the files` or `storage: the directory "..." cannot be written: ...`, so a mistyped path is a refused start and never a new empty disk; `Check` creates a file in the directory and removes it. A call before the directory exists is an `*Error` with `Sent` false that says the same. `Close` lets go of the directory; calls after it fail. It panics, `storage.NewLocal: dir is empty: give the directory that holds the files, for example var/uploads` and `registered at dir/file.go:N` on the next line, when `dir` is empty.
 
 ### `storage.NewLocalWith`
 
@@ -281,7 +281,7 @@ Returns the disk that keeps its objects in `dir`, a directory that exists. It to
 func NewLocalWith(dir string, o LocalOptions) *Local
 ```
 
-`NewLocal` with the options of `LocalOptions`. It panics, `storage.NewLocalWith: <reason>` and `registered at file.go:N` on the next line, when `dir` is empty (`dir is empty: ...`), `MaxSize` is negative (`MaxSize -1 is negative: give a number of bytes, or 0 for 1073741824`), or only one of `GetLink` and `PutLink` is given (`GetLink and PutLink go together: give both to make temporary URLs, or neither`).
+`NewLocal` with the options of `LocalOptions`. It panics, `storage.NewLocalWith: <reason>` and `registered at dir/file.go:N` on the next line, when `dir` is empty (`dir is empty: ...`), `MaxSize` is negative (`MaxSize -1 is negative: give a number of bytes, or 0 for 1073741824`), or only one of `GetLink` and `PutLink` is given (`GetLink and PutLink go together: give both to make temporary URLs, or neither`).
 
 ### `storage.LocalOptions`
 
@@ -349,7 +349,7 @@ The disk of a test: the one an application's tests give in place of Local or S3.
 func NewS3(o S3Options) *S3
 ```
 
-Returns the S3 disk. It panics, `storage.NewS3: <reason>` and `registered at file.go:N` on the next line, when `Region` or `Bucket` is empty, `Credentials` is nil, `Endpoint` is not an `http` or `https` address without a path, `Bucket` has a character a path-style address cannot carry, or `MaxSize` is negative or over 5 GiB. It calls nothing: call `Check` at start to learn that the credentials and the bucket work.
+Returns the S3 disk. It panics, `storage.NewS3: <reason>` and `registered at dir/file.go:N` on the next line, when `Region` or `Bucket` is empty, `Credentials` is nil, `Endpoint` is not an `http` or `https` address without a path, `Bucket` has a character a path-style address cannot carry, or `MaxSize` is negative or over 5 GiB. It calls nothing: call `Check` at start to learn that the credentials and the bucket work.
 
 ### `storage.Credentials`
 
@@ -376,7 +376,7 @@ Returns the credentials to sign one request with. `S3` calls it for every reques
 func StaticCredentials(accessKey, secretKey, sessionToken string) CredentialsFunc
 ```
 
-Returns a `CredentialsFunc` that always answers with these keys, read by the application from its configuration. It panics, `storage.StaticCredentials: <reason>` and `registered at file.go:N` on the next line, when the access key or the secret key is empty.
+Returns a `CredentialsFunc` that always answers with these keys, read by the application from its configuration. It panics, `storage.StaticCredentials: <reason>` and `registered at dir/file.go:N` on the next line, when the access key or the secret key is empty.
 
 ### `storage.S3Options`
 

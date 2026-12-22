@@ -35,7 +35,7 @@ Jobs returns the [`pg/jobs.Observer`](./pgjobs.md#pgjobsobserver) that records a
 
 The span is named `job <kind>`, with `messaging.system` `pgjobs`, `messaging.operation.type` and `messaging.operation.name` `process`, `messaging.destination.name` the queue, `messaging.message.id` the job's id, `bites.job.kind`, `bites.job.attempt`, `bites.job.max_attempts`, and at the end `bites.job.state` and, for an attempt that left the job available, `bites.job.next`. A panic is status Error with `error.type` `panic`; a returned error is status Error with `error.type` the SQLSTATE of a Postgres error in its chain, `timeout`, `canceled` or `_OTHER`, and a description that names `Queue.Get` and the job's id, where its text is kept: the text is not on the span. When the row does not hold the error (the handler completed the job with `Job.Complete`, or the attempt's write failed), the description names `pg/jobs`'s log line for the job instead. A snooze (`bites.job.snoozed`), a release at shutdown (`bites.job.released`) and a job no longer this worker's when the attempt ended (`bites.job.lost` and an event `lost`) are not errors.
 
-Allocations an attempt, Start and End: 11 with the no-op provider, 17 with the SDK sampling nothing, 26 with the SDK sampling and recording. It refuses nothing.
+Allocations an attempt, Start and End: 6 with the no-op provider, 11 with the SDK sampling nothing, 22 with the SDK sampling and recording. It refuses nothing.
 
 ### `otelpg.Config`
 

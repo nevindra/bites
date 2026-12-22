@@ -139,8 +139,8 @@ func TestAnS3DiskRefusesItsOptionsNamingTheLine(t *testing.T) {
 		func() {
 			defer func() {
 				p, _ := recover().(string)
-				if !strings.HasPrefix(p, "storage.NewS3: ") || !strings.Contains(p, "registered at storage_test.go:") {
-					t.Errorf("%s: panic %q, want storage.NewS3: reason and registered at storage_test.go:N", name, p)
+				if !strings.HasPrefix(p, "storage.NewS3: ") || !strings.Contains(p, "registered at storage/storage_test.go:") {
+					t.Errorf("%s: panic %q, want storage.NewS3: reason and registered at storage/storage_test.go:N", name, p)
 				}
 			}()
 			storage.NewS3(o)

@@ -99,7 +99,7 @@ ComponentName is what the log and the errors of a failed start call the Store by
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redis/session: Redis does not answer PING: <error>: check the address and the credentials of the client given to redis/session.New`, naming the Store. It logs at Warn, without stopping the start, when the client has `ContextTimeoutEnabled` off: go-redis then leaves a context's deadline out of its reads and writes.
+Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app serves its first request: an unreachable server, or credentials it refuses, stops the start with `redis/session: Redis does not answer PING: <error>: check the address and the credentials of the client given to redis/session.New`, naming the Store. It logs at Warn, without stopping the start, when the client has `ContextTimeoutEnabled` off: go-redis then leaves a context's deadline out of its reads and writes.
 
 ### `redis/session.Store.Load`
 

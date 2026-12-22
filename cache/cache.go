@@ -30,7 +30,6 @@ import (
 	"log/slog"
 	"math"
 	mrand "math/rand/v2"
-	"path/filepath"
 	"reflect"
 	"runtime"
 	"runtime/debug"
@@ -41,6 +40,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/place"
 	"github.com/nevindra/bites/internal/wire"
 )
 
@@ -132,7 +132,7 @@ type failedRefresh struct {
 func New(o Options) *Cache {
 	_, file, line, _ := runtime.Caller(1)
 	fail := func(format string, args ...any) {
-		panic(fmt.Sprintf("cache.New: %s\n\tregistered at %s:%d", fmt.Sprintf(format, args...), filepath.Base(file), line))
+		panic(fmt.Sprintf("cache.New: %s\n\tregistered at %s", fmt.Sprintf(format, args...), place.Of(file, line)))
 	}
 	if o.Store == nil {
 		fail("Store is nil: give a store, such as cache.NewMemory(cache.MemoryOptions{}), or the one of modules/pg/cache or modules/redis/cache")

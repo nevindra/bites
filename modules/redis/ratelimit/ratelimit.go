@@ -127,8 +127,8 @@ func nilPointer(v any) bool {
 // "redisratelimit/<prefix>" ("redisratelimit/bites:ratelimit" by default).
 func (s *Store) ComponentName() string { return "redisratelimit/" + s.opt.Prefix }
 
-// Check pings Redis. It is the Store's check at start, run by app.Manage before the app accepts
-// connections: an unreachable server, or a wrong password, stops the start naming the Store, and
+// Check pings Redis. It is the Store's check at start, run by app.Manage before the app serves its
+// first request: an unreachable server, or a wrong password, stops the start naming the Store, and
 // the error says what Redis answered. It logs at Warn when the client has ContextTimeoutEnabled
 // off, since a context's deadline then does not end a Take.
 func (s *Store) Check(ctx context.Context) error {

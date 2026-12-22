@@ -311,8 +311,8 @@ A message for one user, or for the members of a private room only, goes on a key
 
 | Holds | Costs |
 |---|---|
-| a key with its one socket, brokered family | **735 B** |
-| a key with its one socket, `LocalBroker` | **511 B** |
+| a key with its one socket, brokered family | **835 B** |
+| a key with its one socket, `LocalBroker` | **555 B** |
 | a key once its last socket has left | nothing |
 | each further socket in a key | **37 B** |
 | an idle socket, for comparison | **1695 B** |

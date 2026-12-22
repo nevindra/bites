@@ -6,13 +6,13 @@ import (
 	"container/list"
 	"context"
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/place"
 )
 
 // DefaultMemoryEntries is the most values, and apart from them the most locks, a Memory holds when
@@ -109,7 +109,7 @@ var _ Store = (*Memory)(nil)
 // MaxBytes is negative.
 func NewMemory(o MemoryOptions) *Memory {
 	_, file, line, _ := runtime.Caller(1)
-	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
+	where := place.Of(file, line)
 	if o.MaxEntries < 0 {
 		panic(fmt.Sprintf("cache.NewMemory: MaxEntries is %d: give a positive number, or zero for %d\n\tregistered at %s", o.MaxEntries, DefaultMemoryEntries, where))
 	}

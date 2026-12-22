@@ -120,7 +120,7 @@ func TestALocalDiskThatCannotWorkIsRefusedAtRegistrationNamingTheLine(t *testing
 		switch {
 		case tc.want == "" && msg != "":
 			t.Errorf("%s: panic %q", name, msg)
-		case tc.want != "" && (!strings.Contains(msg, tc.want) || !strings.Contains(msg, "\n\tregistered at handlers_test.go:")):
+		case tc.want != "" && (!strings.Contains(msg, tc.want) || !strings.Contains(msg, "\n\tregistered at storage/handlers_test.go:")):
 			t.Errorf("%s: panic %q, want it to hold %q and the line of the call", name, msg, tc.want)
 		}
 	}

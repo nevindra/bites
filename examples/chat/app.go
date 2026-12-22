@@ -52,7 +52,7 @@ func newApp(s Settings, db pg.DB, broker realtime.Broker) *bites.App {
 	chat := newChat(db, broker, s.Prefix())
 	public := app.Public()
 	members := app.Require(bites.Authenticated[User]())
-	members.Post("/rooms", chat.CreateRoom, bites.Summary("Create a room"), bites.Tag("rooms"))
+	members.Post("/rooms", chat.CreateRoom, bites.Summary("Create a room"), bites.Tag("rooms"), bites.ErrorStatuses(409))
 	public.Get("/rooms", chat.ListRooms, bites.Summary("List rooms, a page at a time"), bites.Tag("rooms"))
 	members.Post("/rooms/{id}/messages", chat.PostMessage, bites.Summary("Post a message"), bites.Tag("messages"))
 	chat.history = public.Get("/rooms/{id}/messages", chat.History, bites.Summary("Read a room's history, newest first"), bites.Tag("messages"))

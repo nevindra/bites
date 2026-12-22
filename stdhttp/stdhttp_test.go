@@ -556,19 +556,19 @@ func TestHandleRefusesWhatCannotWorkNamingThePatternAndTheLine(t *testing.T) {
 		want string
 	}{
 		{"a nil Router", func() { stdhttp.Handle(nil, "/x", ok) },
-			"stdhttp.Handle \"/x\": the Router is nil: get one from app.Public() or app.Require(policy)\n\tregistered at stdhttp_test.go:LINE"},
+			"stdhttp.Handle \"/x\": the Router is nil: get one from app.Public() or app.Require(policy)\n\tregistered at stdhttp/stdhttp_test.go:LINE"},
 		{"a nil handler", func() { stdhttp.Handle(bites.New().Public(), "GET /x", nil) },
-			"stdhttp.Handle \"GET /x\": the handler is nil: give an http.Handler, or http.NotFoundHandler() for a path that answers nothing\n\tregistered at stdhttp_test.go:LINE"},
+			"stdhttp.Handle \"GET /x\": the handler is nil: give an http.Handler, or http.NotFoundHandler() for a path that answers nothing\n\tregistered at stdhttp/stdhttp_test.go:LINE"},
 		{"a method in lower case", func() { stdhttp.Handle(bites.New().Public(), "get /x", ok) },
-			"stdhttp.Handle \"get /x\": the method \"get\" is not upper case: write \"GET /x\", since a request's method matches exactly\n\tregistered at stdhttp_test.go:LINE"},
+			"stdhttp.Handle \"get /x\": the method \"get\" is not upper case: write \"GET /x\", since a request's method matches exactly\n\tregistered at stdhttp/stdhttp_test.go:LINE"},
 		{"an empty method", func() { stdhttp.Handle(bites.New().Public(), " /x", ok) },
-			"stdhttp.Handle \" /x\": the pattern starts with a space, which leaves the method empty: write \"GET /path\" or just \"/path\" for every method\n\tregistered at stdhttp_test.go:LINE"},
+			"stdhttp.Handle \" /x\": the pattern starts with a space, which leaves the method empty: write \"GET /path\" or just \"/path\" for every method\n\tregistered at stdhttp/stdhttp_test.go:LINE"},
 		{"a host in the pattern", func() { stdhttp.Handle(bites.New().Public(), "example.com/x", ok) },
-			"stdhttp.Handle \"example.com/x\": the path \"example.com/x\" must start with a slash: a host in the pattern is not supported, the engine routes by method and path; write \"/path\" or \"GET /path\"\n\tregistered at stdhttp_test.go:LINE"},
+			"stdhttp.Handle \"example.com/x\": the path \"example.com/x\" must start with a slash: a host in the pattern is not supported, the engine routes by method and path; write \"/path\" or \"GET /path\"\n\tregistered at stdhttp/stdhttp_test.go:LINE"},
 		{"a wildcard", func() { stdhttp.Handle(bites.New().Public(), "GET /items/{id}", ok) },
-			"stdhttp.Handle \"GET /items/{id}\": stdhttp.Handle mounts a handler for a literal path or a subtree: mount \"/items/\" and use an http.ServeMux inside, or write a typed route\n\tregistered at stdhttp_test.go:LINE"},
+			"stdhttp.Handle \"GET /items/{id}\": stdhttp.Handle mounts a handler for a literal path or a subtree: mount \"/items/\" and use an http.ServeMux inside, or write a typed route\n\tregistered at stdhttp/stdhttp_test.go:LINE"},
 		{"two wildcards, the first with a path behind it", func() { stdhttp.Handle(bites.New().Public(), "/a/b/{id}/c/{rest...}", ok) },
-			"stdhttp.Handle \"/a/b/{id}/c/{rest...}\": stdhttp.Handle mounts a handler for a literal path or a subtree: mount \"/a/b/\" and use an http.ServeMux inside, or write a typed route\n\tregistered at stdhttp_test.go:LINE"},
+			"stdhttp.Handle \"/a/b/{id}/c/{rest...}\": stdhttp.Handle mounts a handler for a literal path or a subtree: mount \"/a/b/\" and use an http.ServeMux inside, or write a typed route\n\tregistered at stdhttp/stdhttp_test.go:LINE"},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {

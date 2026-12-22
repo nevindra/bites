@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/engine"
+	"github.com/nevindra/bites/internal/place"
 )
 
 // LocalOptions configure a Local disk with NewLocalWith. The zero value is a disk that accepts
@@ -124,7 +124,7 @@ func NewLocalWith(dir string, o LocalOptions) *Local {
 func newLocal(fn, dir string, o LocalOptions) *Local {
 	refuse := func(format string, args ...any) {
 		_, file, line, _ := runtime.Caller(3)
-		panic(fmt.Sprintf("storage.%s: %s\n\tregistered at %s:%d", fn, fmt.Sprintf(format, args...), filepath.Base(file), line))
+		panic(fmt.Sprintf("storage.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), place.Of(file, line)))
 	}
 	switch {
 	case dir == "":

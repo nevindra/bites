@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/httpclient"
+	"github.com/nevindra/bites/internal/place"
 	"github.com/nevindra/bites/internal/servehook"
 )
 
@@ -55,7 +55,7 @@ type CredentialsFunc func(ctx context.Context) (Credentials, error)
 func StaticCredentials(accessKey, secretKey, sessionToken string) CredentialsFunc {
 	if accessKey == "" || secretKey == "" {
 		_, file, line, _ := runtime.Caller(1)
-		panic(fmt.Sprintf("storage.StaticCredentials: the access key or the secret key is empty: give the credentials from the application's configuration\n\tregistered at %s:%d", filepath.Base(file), line))
+		panic(fmt.Sprintf("storage.StaticCredentials: the access key or the secret key is empty: give the credentials from the application's configuration\n\tregistered at %s", place.Of(file, line)))
 	}
 	c := Credentials{AccessKey: accessKey, SecretKey: secretKey, SessionToken: sessionToken}
 	return func(context.Context) (Credentials, error) { return c, nil }
@@ -132,7 +132,7 @@ func (s *S3) ComponentName() string { return "s3storage" }
 func NewS3(o S3Options) *S3 {
 	refuse := func(format string, args ...any) {
 		_, file, line, _ := runtime.Caller(2)
-		panic(fmt.Sprintf("storage.NewS3: %s\n\tregistered at %s:%d", fmt.Sprintf(format, args...), filepath.Base(file), line))
+		panic(fmt.Sprintf("storage.NewS3: %s\n\tregistered at %s", fmt.Sprintf(format, args...), place.Of(file, line)))
 	}
 	switch {
 	case o.Region == "":

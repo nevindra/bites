@@ -84,7 +84,9 @@ type Limits struct {
 	// assembled, 64 MiB; the socket that would pass it is closed with 1013.
 	ReassemblyBudget int64
 	// SendQueue is the bytes one WebSocket's send queue holds, 1 MiB; the socket whose queue would
-	// pass it is closed with 1008.
+	// pass it is closed with 1008. A single message over it that a Publish on a LocalBroker, or a
+	// PublishLocal, would send is a *realtime.PayloadError instead: it reaches no socket or event
+	// reader and closes none.
 	SendQueue int64
 	// SendBudget is the bytes queued to be sent on all WebSockets and event readers together,
 	// 64 MiB; a frame that would pass it closes the socket holding the most with 1013,

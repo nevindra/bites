@@ -17,12 +17,13 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/nevindra/bites/internal/place"
 )
 
 // Table is the table a runner records each applied migration in, one row per Set and version:
@@ -372,7 +373,7 @@ func FS(name string, fsys fs.FS, dir string) Set {
 // callerWhere is the file and line of the call of FS.
 func callerWhere() string {
 	if _, file, line, ok := runtime.Caller(2); ok {
-		return fmt.Sprintf("%s:%d", path.Base(filepath.ToSlash(file)), line)
+		return place.Of(file, line)
 	}
 	return "unknown"
 }

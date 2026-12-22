@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -36,16 +35,15 @@ func heap() uint64 {
 // sockets opens n sockets and returns their server ends.
 func sockets(t *testing.T, n int) []*bites.Socket[frame] {
 	got := make(chan *bites.Socket[frame], n)
-	app := bites.New(bites.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
-	app.Public()
-	app.WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[frame, struct{}], error) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Limits: bites.Limits{MaxSocketsPerAddr: n}})
+	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[frame]) (bites.Inbox[struct{}], error) {
 		got <- s
-		return bites.Inbox[frame, struct{}]{}, nil
+		return bites.Inbox[struct{}]{}, nil
 	})
 	srv := bitetest.New(t, app)
 	out := make([]*bites.Socket[frame], 0, n)
 	for range n {
-		srv.DialWS(bitetest.WSRequest{Target: "/ws", Timeout: 30 * time.Second})
+		srv.Dial("/ws")
 		out = append(out, <-got)
 	}
 	return out

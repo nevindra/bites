@@ -46,7 +46,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -55,6 +54,7 @@ import (
 	"weak"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/place"
 	"github.com/nevindra/bites/internal/servehook"
 )
 
@@ -153,7 +153,7 @@ func refuse(pattern, where, why string) {
 // callerWhere is "file.go:line" of the application's call to Handle.
 func callerWhere() string {
 	_, file, line, _ := runtime.Caller(2)
-	return fmt.Sprintf("%s:%d", filepath.Base(file), line)
+	return place.Of(file, line)
 }
 
 // provided is the Routers whose routes already have the Provider of a mounted request: a Router
@@ -457,7 +457,7 @@ func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *
 		<-w.fin
 		stop()
 		w.logPanic(ctx)
-		return nil, context.Cause(ctx)
+		return nil, bites.Cause(ctx)
 	}
 	w.mu.Lock()
 	status, hdr, committed, ended, panicked := w.status, w.snapshot, w.committed, w.ended, w.panicked
@@ -548,7 +548,9 @@ func pump(ctx context.Context, w *writer, sw *bites.StreamWriter, prefix []byte)
 			}
 			return nil
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			// Err, not bites.Cause: a stream the drain cut is not a failure, and
+			// ErrServerClosed returned here would be logged as one.
+			return ctx.Err()
 		}
 	}
 }

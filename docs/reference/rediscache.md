@@ -12,7 +12,7 @@ import rediscache "github.com/nevindra/bites/modules/redis/cache"
 
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true}) // Valkey too
 store := rediscache.New(client)
-app.Manage(store) // optional: Check pings the server before the app accepts connections
+app.Manage(store) // optional: Check pings the server before the app serves its first request
 c := cache.New(cache.Options{Store: store})
 ```
 

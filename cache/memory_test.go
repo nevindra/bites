@@ -26,8 +26,8 @@ func mustPanic(t *testing.T, want string, f func()) {
 			t.Fatalf("no panic; want one containing %q", want)
 		}
 		msg := fmt.Sprint(r)
-		if !strings.Contains(msg, want) || !strings.Contains(msg, "registered at ") {
-			t.Fatalf("panic = %q; want it to contain %q and \"registered at \"", msg, want)
+		if !strings.Contains(msg, want) || !strings.Contains(msg, "registered at cache/") {
+			t.Fatalf("panic = %q; want it to contain %q and \"registered at cache/\"", msg, want)
 		}
 	}()
 	f()

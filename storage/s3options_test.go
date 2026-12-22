@@ -189,7 +189,7 @@ func TestNewS3RefusesAnHTTPClientWhoseTimeoutOrResponseCapCannotCarryMaxSize(t *
 		func() {
 			defer func() {
 				p, _ := recover().(string)
-				if !strings.HasPrefix(p, "storage.NewS3: ") || !strings.Contains(p, c.want) || !strings.Contains(p, "registered at s3options_test.go:") {
+				if !strings.HasPrefix(p, "storage.NewS3: ") || !strings.Contains(p, c.want) || !strings.Contains(p, "registered at storage/s3options_test.go:") {
 					t.Errorf("%s: panic %q", name, p)
 				}
 			}()
@@ -229,7 +229,7 @@ func TestAnS3ClientWithRetriesRepeatsAReadThatAnsweredAnUnavailableStatus(t *tes
 func TestStaticCredentialsWithAnEmptyKeyPanicsNamingTheLine(t *testing.T) {
 	defer func() {
 		p, _ := recover().(string)
-		if !strings.HasPrefix(p, "storage.StaticCredentials: ") || !strings.Contains(p, "registered at s3options_test.go:") {
+		if !strings.HasPrefix(p, "storage.StaticCredentials: ") || !strings.Contains(p, "registered at storage/s3options_test.go:") {
 			t.Errorf("panic %q", p)
 		}
 	}()

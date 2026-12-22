@@ -350,8 +350,8 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 // "redissession/<prefix>" ("redissession/bites:session" by default).
 func (s *Store) ComponentName() string { return "redissession/" + s.opt.Prefix }
 
-// Check pings Redis. It is the Store's check at start, run by app.Manage before the app accepts
-// connections: an unreachable server, or a wrong password, stops the start naming the Store, and
+// Check pings Redis. It is the Store's check at start, run by app.Manage before the app serves its
+// first request: an unreachable server, or a wrong password, stops the start naming the Store, and
 // the error says what Redis answered. It logs at Warn when the client has ContextTimeoutEnabled
 // off, since a context's deadline then does not end a call.
 func (s *Store) Check(ctx context.Context) error {

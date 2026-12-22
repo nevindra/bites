@@ -410,7 +410,7 @@ func (s *Server) mustServer(method, where string) {
 }
 
 // grpcRunner is the bites.Runner, bites.Checker and io.Closer registered with app.Manage: Check
-// binds the listener before the app accepts traffic, Run serves until shutdown or a fatal Serve
+// binds its own listener before the app serves its first request, Run serves until shutdown or a fatal Serve
 // error (which stops the app instead of leaving it a zombie), and Close releases the listener if
 // startup failed before Run started.
 type grpcRunner struct{ s *Server }

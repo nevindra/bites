@@ -55,7 +55,7 @@ func TestFSRefusesAFolderOfMigrationsThatCannotWorkNamingTheFile(t *testing.T) {
 }
 
 func TestFSRefusesAMissingOrEmptyFolderNamingTheLineOfTheCall(t *testing.T) {
-	mustPanic(t, `migrate.FS("app") at migrate_test.go:`, func() { migrate.FS("app", fstest.MapFS{"m/0001_a.sql": file("x")}, "migrations") })
+	mustPanic(t, `migrate.FS("app") at migrate/migrate_test.go:`, func() { migrate.FS("app", fstest.MapFS{"m/0001_a.sql": file("x")}, "migrations") })
 	mustPanic(t, `reading the folder "migrations"`, func() { migrate.FS("app", fstest.MapFS{"m/0001_a.sql": file("x")}, "migrations") })
 	mustPanic(t, `the folder "m" holds no .sql file`, func() { migrate.FS("app", fstest.MapFS{"m/README.md": file("x")}, "m") })
 }

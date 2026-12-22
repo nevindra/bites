@@ -29,7 +29,7 @@ What to know before using it:
 func New(o Options) *Cache
 ```
 
-New returns a Cache and connects nothing. It panics, `cache.New: <reason>` and `registered at file.go:N` on the next line, for each row of this table:
+New returns a Cache and connects nothing. It panics, `cache.New: <reason>` and `registered at dir/file.go:N` on the next line, for each row of this table:
 
 | Mistake | Message begins |
 |---|---|
@@ -273,7 +273,7 @@ type Entry struct {
 func NewMemory(o MemoryOptions) *Memory
 ```
 
-NewMemory returns a Memory. It panics, `cache.NewMemory: <reason>` and `registered at file.go:N`, when `MaxEntries` is negative (`MaxEntries is -1: give a positive number, or zero for 10000`) or `MaxBytes` is negative (`MaxBytes is -5: give a positive number of bytes, or zero for 67108864`).
+NewMemory returns a Memory. It panics, `cache.NewMemory: <reason>` and `registered at dir/file.go:N`, when `MaxEntries` is negative (`MaxEntries is -1: give a positive number, or zero for 10000`) or `MaxBytes` is negative (`MaxBytes is -5: give a positive number of bytes, or zero for 67108864`).
 
 ### `cache.Memory`
 
