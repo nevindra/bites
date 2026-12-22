@@ -433,7 +433,7 @@ func (c *Client) afterError(ctx context.Context, attempt int, sent, idem, replay
 func (c *Client) backoff(attempt int) time.Duration {
 	d := c.base
 	for i := 1; i < attempt && d < c.maxDelay; i++ {
-		d *= 2
+		d += min(d, c.maxDelay-d) // doubles, and stops at the maximum without wrapping past it
 	}
 	d = min(d, c.maxDelay)
 	return d/2 + rand.N(d/2+1)
