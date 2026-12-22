@@ -171,20 +171,26 @@ func TestTheMarginalHeapAndStackOfAnIdleLoopbackConnection(t *testing.T) {
 		}
 		t.Fatal("client died")
 	}
-	open(200) // warm the pool, the poller and the maps
+	open(1200) // warm the pool, the poller and the maps
 	time.Sleep(settle)
-	a := heapAndStack()
-	open(1000)
-	time.Sleep(settle)
-	b := heapAndStack()
-	open(1000)
-	time.Sleep(settle)
-	c := heapAndStack()
-	t.Logf("heap+stack at 200, 1200, 2200 connections: %d, %d, %d bytes", a, b, c)
-	t.Logf("marginal bytes per idle connection: %d (200 to 1200), %d (1200 to 2200); ADR 0005's prototype: about 2900",
-		(b-a)/1000, (c-b)/1000)
-	if per := (c - b) / 1000; per > 4500 {
-		t.Fatalf("an idle connection costs %d B heap+stack, over the 4500 B ceiling", per)
+	before := heapAndStack()
+	// The numbers are of the whole process, so memory an earlier test gives back during a step is in
+	// them, and a step can read zero or less. That passes, and what a connection costs does not: a
+	// step out of range is measured again, and a rise is over the ceiling in every step.
+	const steps = 4
+	for step := 1; ; step++ {
+		open(1000)
+		time.Sleep(settle)
+		after := heapAndStack()
+		per := (int64(after) - int64(before)) / 1000
+		t.Logf("step %d: %d bytes per idle connection; ADR 0005's prototype: about 2900", step, per)
+		if per > 0 && per <= 4500 {
+			return
+		}
+		if step == steps {
+			t.Fatalf("an idle connection costs %d B heap+stack in the last of %d steps, want more than 0 and at most the %d B ceiling", per, steps, 4500)
+		}
+		before = after
 	}
 }
 

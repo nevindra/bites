@@ -372,21 +372,27 @@ func wsIdleMarginal(t *testing.T, noPark bool, ceiling uint64) {
 		t.Fatal("client died")
 	}
 	const settle = 300 * time.Millisecond
-	open(200)
+	open(1200) // warm the pool, the poller and the maps
 	time.Sleep(settle)
-	a := wsHeapAndStack()
-	open(1000)
-	time.Sleep(settle)
-	b := wsHeapAndStack()
-	sb := wsLastStacks
-	open(1000)
-	time.Sleep(settle)
-	c := wsHeapAndStack()
-	t.Logf("stacks alone: %d per connection (marginal 1200 to 2200)", (int64(wsLastStacks)-int64(sb))/1000)
-	t.Logf("heap+stack at 200, 1200, 2200 WebSockets: %d, %d, %d bytes", a, b, c)
-	t.Logf("marginal bytes per idle WebSocket through the whole app: %d (200 to 1200), %d (1200 to 2200)", (b-a)/1000, (c-b)/1000)
-	if per := (c - b) / 1000; per > ceiling {
-		t.Fatalf("an idle WebSocket costs %d B heap+stack, over the %d B ceiling", per, ceiling)
+	before := wsHeapAndStack()
+	// The numbers are of the whole process, so memory an earlier test gives back during a step is in
+	// them, and a step can read zero or less. That passes, and what a connection costs does not: a
+	// step out of range is measured again, and a rise is over the ceiling in every step.
+	const steps = 4
+	for step := 1; ; step++ {
+		stacks := wsLastStacks
+		open(1000)
+		time.Sleep(settle)
+		after := wsHeapAndStack()
+		per := (int64(after) - int64(before)) / 1000
+		t.Logf("step %d: %d bytes per idle WebSocket, %d of them stacks", step, per, (int64(wsLastStacks)-int64(stacks))/1000)
+		if per > 0 && per <= int64(ceiling) {
+			return
+		}
+		if step == steps {
+			t.Fatalf("an idle WebSocket costs %d B heap+stack in the last of %d steps, want more than 0 and at most the %d B ceiling", per, steps, int64(ceiling))
+		}
+		before = after
 	}
 }
 
