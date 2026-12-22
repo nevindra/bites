@@ -22,9 +22,17 @@ docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "/openapi.json", Titl
 ```
 
 - `GET /docs` answers an HTML page.
-- Swagger UI's start script is at `/docs/init.js`.
+- Swagger UI's start script is at `/docs/init.js`. The page links it relative to itself.
 - Both are fixed bytes built when `Mount` runs, so a request costs what a [`Bytes`](./responses.md) answer costs.
 - Choose Scalar with `UI: docsui.Scalar`.
+
+## Behind a prefix
+
+A proxy may serve the app under `/v1` and strip it. Give `SpecURL` relative to the page, so the browser keeps the prefix:
+
+```go
+docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "openapi.json"})
+```
 
 ## The version and the CDN
 

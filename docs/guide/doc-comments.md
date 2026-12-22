@@ -97,6 +97,9 @@ Every named struct type in the package with a documented, exported field gets a 
 - An embedded struct from another package describes itself, if that package runs `bites-doc`.
 - A comment on an embedded field describes nothing.
 - A field with `json:"-"` is not on the wire, so a comment on it is reported and left out.
+- A type defined from a struct (`type B A`) has no descriptions, and is reported. Write `type B struct{ A }`.
+- A file the build leaves out (`//go:build ignore`, another system's `_GOOS` name) is not read.
+- Indent a list as Go does (`//   - one`). At the margin, `// - one` is part of the paragraph.
 - A settings struct for [`config.Load`](./configuration.md) gets its methods like any other. `Load` shows each description under its setting in the `-h` usage, and marks a deprecated one.
 
 A struct that declares `Descriptions` or `DeprecatedFields` by hand makes `bites-doc` fail, naming the type and the file. Delete the method and write the comments.

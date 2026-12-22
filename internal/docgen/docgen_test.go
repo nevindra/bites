@@ -550,3 +550,92 @@ type Note struct {
 		t.Errorf("notes: %v", res.Notes)
 	}
 }
+
+func TestAFileTheBuildLeavesOutIsNotReadAndADocumentedTypeOnlyItDeclaresIsSaid(t *testing.T) {
+	dir := pkg(t, map[string]string{
+		"a.go": `package p
+
+type T struct {
+	// The name.
+	Name string
+}
+`,
+		"gen.go": `//go:build ignore
+
+package main
+
+func main() {}
+`,
+		"broken.go": `//go:build ignore
+
+this is not Go
+`,
+		"gated.go": `//go:build integration
+
+package p
+
+type Gated struct {
+	// The gate.
+	Gate string
+}
+`,
+		"t_plan9.go": `package p
+
+type T struct {
+	// Another name.
+	Name string
+}
+`,
+	})
+	res, err := docgen.Generate(dir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src := string(res.Source); !strings.Contains(src, "The name.") || strings.Contains(src, "Another name.") || strings.Contains(src, "Gated") {
+		t.Errorf("source:\n%s", src)
+	}
+	if len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "Gated") || !strings.Contains(res.Notes[0], "gated.go") {
+		t.Errorf("notes: %q", res.Notes)
+	}
+}
+
+func TestATypeDefinedFromADocumentedStructIsSaidToGetNoDescriptions(t *testing.T) {
+	dir := pkg(t, map[string]string{"a.go": `package a
+
+type A struct {
+	// The name.
+	Name string
+}
+
+type G[T any] struct {
+	// The value.
+	V T
+}
+
+type (
+	B A
+	C B
+	H G[int]
+	// An alias is the type itself, and keeps its methods.
+	Same = A
+	// Nothing to lose.
+	Plain struct{ N int }
+	P Plain
+)
+`})
+	res, err := docgen.Generate(dir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := strings.Join(res.Notes, "\n")
+	for _, want := range []string{"B: is defined from A", "C: is defined from B", "H: is defined from G", "type B struct{ A }"} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("no note %q in:\n%s", want, notes)
+		}
+	}
+	for _, bad := range []string{"Same:", "P:"} {
+		if strings.Contains(notes, bad) {
+			t.Errorf("a note %q in:\n%s", bad, notes)
+		}
+	}
+}

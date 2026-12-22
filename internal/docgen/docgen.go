@@ -11,10 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/doc/comment"
 	"go/format"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -45,7 +48,8 @@ type Result struct {
 	Types []string
 	// Notes say, one a line, what was skipped and why: a documented field the generator could not
 	// attach, because it is not on the wire, sits in an anonymous struct or in a generic type, or
-	// is an embedded field whose type the generator cannot read.
+	// is an embedded field whose type the generator cannot read; a documented type that only a file
+	// left out of the build declares; and a type defined from a documented struct.
 	Notes []string
 }
 
@@ -71,14 +75,17 @@ type described struct {
 // type, rather than left to disagree with the comments.
 func Generate(dir string, opt Options) (*Result, error) {
 	fset := token.NewFileSet()
-	pkg, structs, hand, err := parsePackageDir(fset, dir)
+	parsed, err := parsePackageDir(fset, dir)
 	if err != nil {
 		return nil, err
 	}
+	pkg, structs, hand := parsed.name, parsed.structs, parsed.hand
 	loader := newPkgLoader(dir, fset)
 	loader.cache[filepath.Clean(dir)] = structs
 	res := &Result{}
 	want := func(name string) bool { return len(opt.Types) == 0 || slices.Contains(opt.Types, name) }
+	res.Notes = append(res.Notes, parsed.leftOutNotes(want)...)
+	res.Notes = append(res.Notes, definedNotes(loader, parsed, want)...)
 	names := make([]string, 0, len(structs))
 	for n := range structs {
 		names = append(names, n)
@@ -167,33 +174,61 @@ func Generate(dir string, opt Options) (*Result, error) {
 	return res, nil
 }
 
-func parsePackageDir(fset *token.FileSet, dir string) (string, map[string]*structInfo, map[string]map[string]string, error) {
+// parsedPackage is what the files of one directory that the build compiles declare.
+type parsedPackage struct {
+	name    string
+	structs map[string]*structInfo
+	hand    map[string]map[string]string // type -> Descriptions or DeprecatedFields -> its file
+	defined map[string]definedType       // types defined from another type, not aliases
+	leftOut []*ast.File                  // files a build constraint leaves out
+	fset    *token.FileSet
+}
+
+// definedType is a type declared as `type name from`.
+type definedType struct {
+	from    ast.Expr
+	imports map[string]string
+}
+
+// parsePackageDir reads the files of dir that the current build compiles, as go/build decides it
+// from their //go:build lines and their _GOOS and _GOARCH names, so a generator script with
+// "//go:build ignore" is no second package and the file of another system declares nothing.
+func parsePackageDir(fset *token.FileSet, dir string) (*parsedPackage, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", nil, nil, err
+		return nil, err
 	}
+	p := &parsedPackage{structs: map[string]*structInfo{}, hand: map[string]map[string]string{}, defined: map[string]definedType{}, fset: fset}
 	var files []*ast.File
 	for _, e := range entries {
 		n := e.Name()
 		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || n == FileName {
 			continue
 		}
-		f, err := parser.ParseFile(fset, filepath.Join(dir, n), nil, parser.ParseComments)
+		built, err := build.Default.MatchFile(dir, n)
 		if err != nil {
-			return "", nil, nil, err
+			return nil, err
 		}
-		files = append(files, f)
+		f, err := parser.ParseFile(fset, filepath.Join(dir, n), nil, parser.ParseComments)
+		switch {
+		case !built:
+			if err == nil {
+				p.leftOut = append(p.leftOut, f)
+			}
+		case err != nil:
+			return nil, err
+		default:
+			files = append(files, f)
+		}
 	}
 	if len(files) == 0 {
-		return "", nil, nil, fmt.Errorf("docgen: no Go files in %s", dir)
+		return nil, fmt.Errorf("docgen: no Go files in %s that this system builds", dir)
 	}
-	pkg := files[0].Name.Name
-	structs := map[string]*structInfo{}
-	hand := map[string]map[string]string{}
+	p.name = files[0].Name.Name
 	cleanDir := filepath.Clean(dir)
 	for _, f := range files {
-		if f.Name.Name != pkg {
-			return "", nil, nil, fmt.Errorf("docgen: %s holds packages %s and %s", dir, pkg, f.Name.Name)
+		if f.Name.Name != p.name {
+			return nil, fmt.Errorf("docgen: %s holds packages %s and %s", dir, p.name, f.Name.Name)
 		}
 		imps := fileImports(f)
 		for _, d := range f.Decls {
@@ -210,22 +245,88 @@ func parsePackageDir(fset *token.FileSet, dir string) (string, map[string]*struc
 									}
 								}
 							}
-							structs[ts.Name.Name] = &structInfo{st: st, typeParams: tp, imports: imps, dir: cleanDir}
+							p.structs[ts.Name.Name] = &structInfo{st: st, typeParams: tp, imports: imps, dir: cleanDir}
+						} else if !ts.Assign.IsValid() {
+							p.defined[ts.Name.Name] = definedType{from: ts.Type, imports: imps}
 						}
 					}
 				}
 			case *ast.FuncDecl:
 				if d.Recv != nil && len(d.Recv.List) == 1 && (d.Name.Name == "Descriptions" || d.Name.Name == "DeprecatedFields") {
 					r := recvName(d.Recv.List[0].Type)
-					if hand[r] == nil {
-						hand[r] = map[string]string{}
+					if p.hand[r] == nil {
+						p.hand[r] = map[string]string{}
 					}
-					hand[r][d.Name.Name] = filepath.Base(fset.Position(d.Pos()).Filename)
+					p.hand[r][d.Name.Name] = filepath.Base(fset.Position(d.Pos()).Filename)
 				}
 			}
 		}
 	}
-	return pkg, structs, hand, nil
+	return p, nil
+}
+
+// leftOutNotes names each struct with a commented field that only a file left out of the build
+// declares, so its descriptions are not lost in silence.
+func (p *parsedPackage) leftOutNotes(want func(string) bool) []string {
+	var out []string
+	for _, f := range p.leftOut {
+		if f.Name.Name != p.name {
+			continue
+		}
+		file := filepath.Base(p.fset.Position(f.Package).Filename)
+		ast.Inspect(f, func(n ast.Node) bool {
+			if ts, ok := n.(*ast.TypeSpec); ok {
+				if st, ok := ts.Type.(*ast.StructType); ok && p.structs[ts.Name.Name] == nil && want(ts.Name.Name) && len(commentedFields(st, "")) > 0 {
+					out = append(out, fmt.Sprintf("%s: is declared in %s, which this build leaves out (its //go:build line or file name), so its comments describe nothing", ts.Name.Name, file))
+				}
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// definedNotes names each type defined from a struct with commented fields: Go gives a defined
+// type the fields of the other and none of its methods, so it would have no descriptions.
+func definedNotes(loader *pkgLoader, p *parsedPackage, want func(string) bool) []string {
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(p.defined)) {
+		if !want(name) || p.hand[name] != nil {
+			continue
+		}
+		d := p.defined[name]
+		from := types.ExprString(d.from) // as it is written, for the note
+		// Follow `type C B; type B A` to the struct, a bounded number of times for `type X X`.
+		structs, imports, expr := p.structs, d.imports, d.from
+		for range len(p.defined) + 1 {
+			switch x := expr.(type) {
+			case *ast.IndexExpr:
+				expr = x.X
+				continue
+			case *ast.IndexListExpr:
+				expr = x.X
+				continue
+			case *ast.SelectorExpr:
+				if id, ok := x.X.(*ast.Ident); ok && imports[id.Name] != "" {
+					structs, expr = loader.load(imports[id.Name]), x.Sel
+					continue
+				}
+			case *ast.Ident:
+				if structs[x.Name] != nil {
+					found := &described{text: map[string]string{}, deprecated: map[string]bool{}}
+					collect(loader, structs, name, x.Name, found, &Result{}, map[string]bool{})
+					if len(found.text) > 0 {
+						out = append(out, fmt.Sprintf("%s: is defined from %s, and Go gives it the fields and not the methods, so the comments of those fields describe nothing in %s: declare `type %s struct{ %s }`, which bites-doc describes", name, from, name, name, from))
+					}
+				} else if next, ok := p.defined[x.Name]; ok {
+					imports, expr = next.imports, next.from
+					continue
+				}
+			}
+			break
+		}
+	}
+	return out
 }
 
 func fileImports(f *ast.File) map[string]string {
@@ -403,13 +504,13 @@ func (l *pkgLoader) load(importPath string) map[string]*structInfo {
 		if cached, ok := l.cache[clean]; ok {
 			return cached
 		}
-		_, structs, _, err := parsePackageDir(l.fset, clean)
+		p, err := parsePackageDir(l.fset, clean)
 		if err != nil {
 			l.cache[clean] = nil
 			return nil
 		}
-		l.cache[clean] = structs
-		return structs
+		l.cache[clean] = p.structs
+		return p.structs
 	}
 	return nil
 }

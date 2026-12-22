@@ -751,7 +751,11 @@ func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where s
 	a.methods["GET"] = true
 	a.docInfo, a.docPath, a.docWhere = &info, path, where
 	rt.serve = func(a *App, ex *engine.Exchange, _ *router.Params, _ context.Context, _ *Request) {
-		doc, _ := a.renderedDocument()
+		doc, err := a.renderedDocument()
+		if err != nil {
+			a.internalError(ex, fmt.Errorf("the API document cannot be built: %w", err))
+			return
+		}
 		r := ex.Respond(200)
 		r.Header("Content-Type", "application/json")
 		b := r.Body()

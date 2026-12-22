@@ -45,7 +45,9 @@ const (
 
 // Config says what the page shows and where it loads the interface from.
 type Config struct {
-	// SpecURL is where the OpenAPI document is served, the path given to App.OpenAPI. Required.
+	// SpecURL is where the OpenAPI document is served, the path given to Router.OpenAPI. Required.
+	// The browser asks for it as written, so behind a proxy that strips a prefix it must be
+	// relative too: "openapi.json" from a page at /docs.
 	SpecURL string
 	// Title is the page title; "API reference" if empty.
 	Title string
@@ -77,9 +79,16 @@ func Mount(r *bites.Router, path string, cfg Config, opts ...bites.RouteOption) 
 		"Referrer-Policy":         {"no-referrer"},
 		"Cache-Control":           {"no-cache"},
 	}
-	// The page and its script are not operations of the API they document (ADR 0069).
-	opts = append(opts[:len(opts):len(opts)], bites.Undocumented())
-	r.Get(path, func(context.Context, struct{}) (bites.Bytes, error) {
+	// The page and its script are not operations of the API they document (ADR 0069). They take any
+	// query key, since Swagger UI reads ?url= and a link may carry one to pass a cache; an option
+	// of the caller's comes after and wins.
+	opts = append(append([]bites.RouteOption{bites.AcceptUnknownQueryKeys()}, opts...), bites.Undocumented())
+	// A pattern that ends in a slash matches all below it, so the page at "/" is "/{$}".
+	pattern := path
+	if path == "/" {
+		pattern = "/{$}"
+	}
+	r.Get(pattern, func(context.Context, struct{}) (bites.Bytes, error) {
 		return bites.Bytes{ContentType: "text/html; charset=utf-8", Body: page, Header: headers}, nil
 	}, opts...)
 	if script != nil {
@@ -111,8 +120,13 @@ func build(path string, cfg Config, where string) (page, script []byte) {
 	case cfg.UI != Swagger && cfg.UI != Scalar:
 		fail("Config.UI is %d, which is neither Swagger nor Scalar", cfg.UI)
 	}
-	if u, err := url.Parse(cfg.SpecURL); err != nil || u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+	switch u, err := url.Parse(cfg.SpecURL); {
+	case err != nil || u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https":
 		fail("Config.SpecURL %q is not a path or an http(s) URL", cfg.SpecURL)
+	case u.Host != "" && u.Scheme == "":
+		fail("Config.SpecURL %q has a host and no scheme, which the page's Content-Security-Policy cannot name: write https://%s%s, or a path for a document this app serves", cfg.SpecURL, u.Host, u.Path)
+	case strings.ContainsAny(u.Host, "; ,"):
+		fail("Config.SpecURL %q has a host with a semicolon, a comma or a space, which would change the page's Content-Security-Policy: write the host alone", cfg.SpecURL)
 	}
 	version := cfg.Version
 	if version == "" {
@@ -161,7 +175,13 @@ func build(path string, cfg Config, where string) (page, script []byte) {
 	case Swagger:
 		pkg := cdn + "/swagger-ui-dist@" + version
 		fmt.Fprintf(&b, "<link rel=\"stylesheet\" href=\"%s/swagger-ui.css\"%s>\n</head>\n<body>\n<div id=\"swagger-ui\"></div>\n", html.EscapeString(pkg), integrity(cfg.StyleIntegrity))
-		fmt.Fprintf(&b, "<script src=\"%s/swagger-ui-bundle.js\"%s></script>\n<script src=\"%s\"></script>\n", html.EscapeString(pkg), integrity(cfg.ScriptIntegrity), html.EscapeString(strings.TrimSuffix(path, "/")+"/init.js"))
+		// Relative to the page, so it holds behind a proxy that strips a prefix (ADR 0025) and
+		// under a Router's own prefix: a browser resolves it against the page's last slash.
+		src := "./init.js"
+		if path != "/" {
+			src = "./" + path[strings.LastIndexByte(path, '/')+1:] + "/init.js"
+		}
+		fmt.Fprintf(&b, "<script src=\"%s/swagger-ui-bundle.js\"%s></script>\n<script src=\"%s\"></script>\n", html.EscapeString(pkg), integrity(cfg.ScriptIntegrity), html.EscapeString(src))
 		spec, _ := json.Marshal(cfg.SpecURL)
 		script = fmt.Appendf(nil, "window.addEventListener('load', function () {\n  window.ui = SwaggerUIBundle({ url: %s, dom_id: '#swagger-ui', deepLinking: true });\n});\n", spec)
 	case Scalar:

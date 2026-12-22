@@ -9,7 +9,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"net"
@@ -24,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/wire"
 )
 
@@ -487,5 +490,29 @@ func TestContractOpResolvesSingleRouteWithoutMarshalingWholeOpenAPIDocument(t *t
 	}
 	if app.doc != nil {
 		t.Fatal("contractOp marshaled the full OpenAPI JSON instead of resolving the route in memory")
+	}
+}
+
+func TestADocumentThatCannotBeBuiltIsALogged500AndNotAnEmpty200(t *testing.T) {
+	var log strings.Builder
+	app := New(Options{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	app.Public().OpenAPI("/openapi.json", Info{Title: "x", Version: "1"})
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+	// No set of types is known to make the marshal fail, so its result is set here.
+	app.docOnce.Do(func() { app.docErr = errors.New("json: unsupported value: NaN") })
+	ln := memconn.Listen(app.clk)
+	go app.Serve(context.Background(), ln)
+	defer app.close()
+	c, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	io.WriteString(c, "GET /openapi.json HTTP/1.1\r\nHost: x\r\n\r\n")
+	status, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil || status != "HTTP/1.1 500 Internal Server Error\r\n" || !strings.Contains(log.String(), "unsupported value") {
+		t.Fatalf("%q %v\n%s", status, err, log.String())
 	}
 }

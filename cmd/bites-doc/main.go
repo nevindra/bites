@@ -5,7 +5,11 @@
 //	//go:generate go run github.com/nevindra/bites/cmd/bites-doc
 //
 // run in the package that holds the Input and output types. It writes bites_descriptions_gen.go
-// beside the sources. Flags:
+// beside the sources. It reads the files the build compiles (a "//go:build ignore" script or
+// another system's file is not read). A comment is read as go/doc/comment reads it, so a list is
+// indented as Go writes one ("//   - one"): "// - one" at the margin is part of the paragraph.
+// A type defined from a struct (`type B A`) gets its fields and no method: write
+// `type B struct{ A }`. Flags:
 //
 //	-dir d      the package directory (the current one)
 //	-types a,b  only these types

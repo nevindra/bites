@@ -337,7 +337,9 @@ func (r *Router) Options[In, Out any](pattern string, h func(context.Context, In
 }
 
 // Handle adds a typed handler for any method token. A typed route always has a method
-// (ADR 0018), so an empty method panics. It is the one route method whose pattern may end in a
+// (ADR 0018), so an empty method panics. A method OpenAPI 3.1 has no name for (PURGE, say; its
+// names are GET, PUT, POST, DELETE, OPTIONS, HEAD, PATCH and TRACE) is served and left out of the
+// API document. It is the one route method whose pattern may end in a
 // slash, which matches every path below it, as stdhttp.Handle mounts a subtree such as
 // "/debug/pprof/"; Get and the others refuse it and say which spelling to write.
 func (r *Router) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {

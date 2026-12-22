@@ -4,7 +4,9 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/url"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -62,7 +64,7 @@ func TestSwaggerUIIsServedWithAPinnedCDNVersionAndNoInlineScript(t *testing.T) {
 	}
 	for _, want := range []string{
 		"https://cdn.jsdelivr.net/npm/swagger-ui-dist@" + docsui.SwaggerVersion + "/swagger-ui-bundle.js",
-		"<title>Users &lt;API&gt;</title>", `src="/docs/init.js"`,
+		"<title>Users &lt;API&gt;</title>", `src="./docs/init.js"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the page lacks %q:\n%s", want, body)
@@ -140,20 +142,23 @@ func TestAMistakeInTheConfigurationIsAPanicNamingTheLine(t *testing.T) {
 		path string
 		cfg  docsui.Config
 	}{
-		"no spec":            {"/docs", docsui.Config{}},
-		"relative path":      {"docs", docsui.Config{SpecURL: "/o"}},
-		"a wildcard":         {"/d/{x}", docsui.Config{SpecURL: "/o"}},
-		"a trailing /":       {"/docs/", docsui.Config{SpecURL: "/o"}},
-		"a version break":    {"/docs", docsui.Config{SpecURL: "/o", Version: `1"></script><script>x`}},
-		"an http CDN":        {"/docs", docsui.Config{SpecURL: "/o", CDN: "http://cdn.example.com"}},
-		"a scheme-rel CDN":   {"/docs", docsui.Config{SpecURL: "/o", CDN: "//evil.example/npm"}},
-		"a backslash CDN":    {"/docs", docsui.Config{SpecURL: "/o", CDN: `/\evil.example`}},
-		"a query CDN":        {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs/assets?x=1"}},
-		"a whitespace CDN":   {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs assets"}},
-		"a double-slash CDN": {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs//assets"}},
-		"a bad UI":           {"/docs", docsui.Config{SpecURL: "/o", UI: 9}},
-		"a bad integrity":    {"/docs", docsui.Config{SpecURL: "/o", ScriptIntegrity: `x" onload="y`}},
-		"a javascript: spec": {"/docs", docsui.Config{SpecURL: "javascript:alert(1)"}},
+		"no spec":                          {"/docs", docsui.Config{}},
+		"relative path":                    {"docs", docsui.Config{SpecURL: "/o"}},
+		"a wildcard":                       {"/d/{x}", docsui.Config{SpecURL: "/o"}},
+		"a trailing /":                     {"/docs/", docsui.Config{SpecURL: "/o"}},
+		"a version break":                  {"/docs", docsui.Config{SpecURL: "/o", Version: `1"></script><script>x`}},
+		"an http CDN":                      {"/docs", docsui.Config{SpecURL: "/o", CDN: "http://cdn.example.com"}},
+		"a scheme-rel CDN":                 {"/docs", docsui.Config{SpecURL: "/o", CDN: "//evil.example/npm"}},
+		"a backslash CDN":                  {"/docs", docsui.Config{SpecURL: "/o", CDN: `/\evil.example`}},
+		"a query CDN":                      {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs/assets?x=1"}},
+		"a whitespace CDN":                 {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs assets"}},
+		"a double-slash CDN":               {"/docs", docsui.Config{SpecURL: "/o", CDN: "/docs//assets"}},
+		"a bad UI":                         {"/docs", docsui.Config{SpecURL: "/o", UI: 9}},
+		"a bad integrity":                  {"/docs", docsui.Config{SpecURL: "/o", ScriptIntegrity: `x" onload="y`}},
+		"a javascript: spec":               {"/docs", docsui.Config{SpecURL: "javascript:alert(1)"}},
+		"a spec with a host and no scheme": {"/docs", docsui.Config{SpecURL: "//api.example.com/openapi.json"}},
+		"a spec whose host holds a ;":      {"/docs", docsui.Config{SpecURL: "https://a.example;script-src/x"}},
+		"a spec whose host holds a ,":      {"/docs", docsui.Config{SpecURL: "https://a.example,x/openapi.json"}},
 	} {
 		func() {
 			defer func() {
@@ -199,5 +204,47 @@ func TestThePageAndItsScriptAreLeftOutOfTheAPIDocument(t *testing.T) {
 	doc := srv.Do(bitetest.Request{Method: "GET", Target: "/openapi.json"}).Text()
 	if !strings.Contains(doc, `"/users"`) || strings.Contains(doc, "/docs") {
 		t.Fatalf("%s", doc)
+	}
+}
+
+func TestThePageLinksItsScriptByAPathThatHoldsUnderAPrefixAProxyStrips(t *testing.T) {
+	for _, tc := range []struct{ group, path, page string }{
+		{"", "/docs", "/docs"},
+		{"", "/api/docs", "/api/docs"},
+		{"/api", "/docs", "/api/docs"},
+		{"/docs", "/", "/docs/"},
+		{"", "/", "/"},
+	} {
+		app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		r := app.Public()
+		if tc.group != "" {
+			r = r.Group(tc.group)
+		}
+		docsui.Mount(r, tc.path, docsui.Config{SpecURL: "openapi.json"})
+		c := bitetest.New(t, app)
+		page := c.Do(bitetest.Request{Method: "GET", Target: tc.page})
+		src := regexp.MustCompile(`<script src="([^"]*init\.js)">`).FindStringSubmatch(page.Text())
+		if page.Status != 200 || src == nil {
+			t.Fatalf("%s: %d %s", tc.page, page.Status, page.Text())
+		}
+		// What a browser asks for when the app is served under /v1 and the proxy strips it.
+		base, _ := url.Parse("https://host/v1" + tc.page)
+		ref, err := url.Parse(src[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		asked, under := strings.CutPrefix(base.ResolveReference(ref).Path, "/v1")
+		if js := c.Do(bitetest.Request{Method: "GET", Target: asked}); !under || js.Status != 200 || !strings.Contains(js.Text(), "SwaggerUIBundle") {
+			t.Errorf("%s: src %q asks for %q, which answers %d", tc.page, src[1], base.ResolveReference(ref).Path, js.Status)
+		}
+	}
+}
+
+func TestADocsPageAcceptsQueryKeysItDidNotAskFor(t *testing.T) {
+	c := start(t, docsui.Config{SpecURL: "/openapi.json"})
+	for _, target := range []string{"/docs?url=/other.json", "/docs/init.js?v=2"} {
+		if r := c.Do(bitetest.Request{Method: "GET", Target: target}); r.Status != 200 {
+			t.Errorf("%s: %d %s", target, r.Status, r.Text())
+		}
 	}
 }

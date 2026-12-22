@@ -842,3 +842,18 @@ func TestATransitiveModeSplitPropagatesAcrossThreeHops(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckRefusesADocumentWhoseRefNamesNothing(t *testing.T) {
+	type Leaf struct{ V int }
+	type Node struct{ Y Leaf }
+	r := New(Options{})
+	if _, err := r.Schema(reflect.TypeFor[Node](), Request); err != nil {
+		t.Fatal(err)
+	}
+	leaf := key{t: reflect.TypeFor[Leaf](), m: Request}
+	delete(r.named, leaf)
+	err := r.Check()
+	if err == nil || !strings.Contains(err.Error(), "Node") || !strings.Contains(err.Error(), "Leaf") {
+		t.Fatalf("Check: %v, want it to name Node and the Leaf it refers to", err)
+	}
+}

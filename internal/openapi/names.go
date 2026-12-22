@@ -392,6 +392,18 @@ func (r *Registry) finalize() (*finalized, error) {
 			hasPlain[k.id()] = true
 		}
 	}
+	// A reference to a type with no component would be written as "#/components/schemas/".
+	refs := map[key]bool{}
+	for _, k := range keys {
+		clear(refs)
+		collectRefKeys(r.named[k].schema, refs)
+		for to := range refs {
+			if r.named[to] == nil {
+				from, gone := k.tid(), to.tid()
+				return nil, fmt.Errorf("openapi: the schema of %s refers to %s, which was never made a component, so the document would hold a $ref that names nothing: this is a bug in bites, report it with the two types", from.goType(), gone.goType())
+			}
+		}
+	}
 	f := &finalized{names: make(map[key]string, len(keys))}
 	used := map[string]key{}
 	for _, k := range keys {

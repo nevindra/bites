@@ -532,22 +532,42 @@ func (g *gen) component(k key, t reflect.Type, sh jsoncodec.Shape) (Schema, erro
 	return g.ref(k), nil
 }
 
-// attachCached installs k and its transitive cached dependencies into g.r when present in globalCompCache.
+// attachCached installs k and every component it refers to from the global cache into g.r, or
+// installs nothing and returns false when one of them is neither in g.r nor cached: a component
+// built where nothing is cached (under SectionDocs) may be referred to by one that is, and it is
+// in the Registry that built it only, so k is built again here.
 func (g *gen) attachCached(k key) bool {
+	var added []key
+	if g.attach(k, &added) {
+		return true
+	}
+	for _, a := range added {
+		delete(g.r.entries, a)
+		delete(g.r.named, a)
+	}
+	return false
+}
+
+// attach is attachCached without the undo: it notes in added every key it installs.
+func (g *gen) attach(k key, added *[]key) bool {
 	v, ok := globalCompCache.Load(compCacheKey{base: g.r.cacheBase, k: k})
 	if !ok {
 		return false
 	}
 	cc := v.(*cachedComp)
-	g.r.entries[k], g.r.named[k] = cc.entry, cc.entry
-	for _, ve := range cc.variants {
-		if _, has := g.r.named[ve.k]; !has {
-			g.r.entries[ve.k], g.r.named[ve.k] = ve, ve
+	install := func(e *entry) {
+		if _, has := g.r.named[e.k]; !has {
+			g.r.entries[e.k], g.r.named[e.k] = e, e
+			*added = append(*added, e.k)
 		}
 	}
+	install(cc.entry)
+	for _, ve := range cc.variants {
+		install(ve)
+	}
 	for _, dk := range cc.deps {
-		if _, has := g.r.named[dk]; !has {
-			g.attachCached(dk)
+		if _, has := g.r.named[dk]; !has && !g.attach(dk, added) {
+			return false
 		}
 	}
 	return true

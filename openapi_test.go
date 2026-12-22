@@ -2746,3 +2746,81 @@ func TestJSONSchemaOfEnumCacheDistinguishesDifferentEnumLists(t *testing.T) {
 		t.Fatalf("second app = %s", got)
 	}
 }
+
+// Two sets of one shape, because the component cache is the process's and each order of building
+// needs types no other test has put in it.
+type (
+	cacheLeaf1  struct{ V int }
+	cacheNode1  struct{ Y cacheLeaf1 }
+	cacheNoted1 struct {
+		Body struct {
+			Foo   string
+			Inner cacheLeaf1
+		}
+	}
+	cacheLeaf2  struct{ V int }
+	cacheNode2  struct{ Y cacheLeaf2 }
+	cacheNoted2 struct {
+		Body struct {
+			Foo   string
+			Inner cacheLeaf2
+		}
+	}
+)
+
+// Descriptions of an anonymous Body, as bites-doc writes them: nothing built under them is cached.
+func (cacheNoted1) Descriptions() map[string]string { return map[string]string{"Body.Foo": "doc"} }
+func (cacheNoted2) Descriptions() map[string]string { return map[string]string{"Body.Foo": "doc"} }
+
+func TestTwoAppsInOneProcessBuiltInEitherOrderEachGiveADocumentWhoseEveryRefNamesAComponent(t *testing.T) {
+	document := func(t *testing.T, routes ...func(*bites.Router)) {
+		t.Helper()
+		app := bites.New(bites.Options{Logger: quiet()})
+		app.Public().OpenAPI("/openapi.json", bites.Info{Title: "x", Version: "1"})
+		for _, add := range routes {
+			add(app.Public())
+		}
+		b, err := app.OpenAPIDocument()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatal(err)
+		}
+		comps, _ := doc["components"].(map[string]any)["schemas"].(map[string]any)
+		var walk func(any)
+		walk = func(v any) {
+			switch v := v.(type) {
+			case map[string]any:
+				if ref, ok := v["$ref"].(string); ok {
+					if name, schema := strings.CutPrefix(ref, "#/components/schemas/"); schema && comps[name] == nil {
+						t.Errorf("$ref %q names no component of %v", ref, reflect.ValueOf(comps).MapKeys())
+					}
+				}
+				for _, e := range v {
+					walk(e)
+				}
+			case []any:
+				for _, e := range v {
+					walk(e)
+				}
+			}
+		}
+		walk(doc)
+	}
+	noted1 := func(r *bites.Router) { r.Post("/one", noContent[cacheNoted1]) }
+	node1 := func(r *bites.Router) { r.Post("/two", noContent[struct{ Body cacheNode1 }]) }
+	noted2 := func(r *bites.Router) { r.Post("/one", noContent[cacheNoted2]) }
+	node2 := func(r *bites.Router) { r.Post("/two", noContent[struct{ Body cacheNode2 }]) }
+	t.Run("the app with both routes first", func(t *testing.T) {
+		document(t, noted1, node1)
+		document(t, node1)
+	})
+	t.Run("the app with one route first", func(t *testing.T) {
+		document(t, node2)
+		document(t, noted2, node2)
+	})
+}
+
+func noContent[In any](context.Context, In) (bites.NoContent, error) { return bites.NoContent{}, nil }
