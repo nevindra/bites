@@ -285,7 +285,7 @@ const formPartFraming = 1 << 10
 // request can be, the MaxSize of each file (times the Items maximum of a list of them),
 // Limits.MaxFormBytes when the form has a text field, and formPartFraming for each part MaxParts
 // allows. A MaxBody given by the route or a group above it may be larger, never smaller. A file
-// type with no MaxSize, or a list of files with no Items, has no bound to add, and the route must
+// type with no MaxSize, or a list of files with no max (a min alone is none), has no bound to add, and the route must
 // then be given MaxBody, as an Upload route must.
 func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 	var total int64
@@ -317,12 +317,12 @@ func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 				continue
 			}
 			return refusalf("%s is a FormFile with no maxsize, so the most the route may receive cannot be derived from %s: give it validate:\"maxsize=5MiB\" (with accept for the types it takes), or give the route MaxBody", f.goPath, goPath)
-		case spec.kind == fileMany && (spec.items == nil || !spec.items.Bounded):
+		case spec.kind == fileMany && (spec.items == nil || !spec.items.Bounded || spec.items.Max == math.MaxInt):
 			if c.cfg.maxBodySet {
 				unbounded = true
 				continue
 			}
-			return refusalf("%s is a list of files with no count, so how many files it holds, and the most the route may receive, cannot be derived from %s: state the most it holds with validate:\"max=4\" on the field, or give the route MaxBody", f.goPath, goPath)
+			return refusalf("%s is a list of files with no max, so how many files it holds, and the most the route may receive, cannot be derived from %s: state the most it holds with validate:\"max=4\" on the field, or give the route MaxBody", f.goPath, goPath)
 		case spec.kind == fileMany:
 			if m := int64(spec.items.Max); spec.maxSize > math.MaxInt64/m {
 				add(math.MaxInt64)

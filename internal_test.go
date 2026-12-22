@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/big"
 	"net"
 	"net/netip"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/wire"
 )
@@ -528,5 +530,19 @@ func TestATagWithASingleBackslashSaysToWriteItTwice(t *testing.T) {
 	_, err := tagKeys(reflect.StructTag(`query:"id" pattern:"^\d+$"`))
 	if err == nil || !strings.Contains(err.Error(), `a backslash is written twice, as pattern:"^\\d+$"`) {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestAMaxBodyPastWhatADurationCanTimeGetsTheLongestBodyTimeoutNotTheDefault(t *testing.T) {
+	a := New(Options{Logger: quiet()})
+	for name, plan := range map[string]func(*routeConfig){
+		"a body read whole": func(c *routeConfig) { a.planBody("POST /x", c) },
+		"an upload":         func(c *routeConfig) { a.planUpload("POST /x", c, true) },
+	} {
+		cfg := routeConfig{maxBody: math.MaxInt64, bodyTimeout: engine.DefaultBodyTimeout}
+		plan(&cfg)
+		if cfg.bodyTimeout < 100*365*24*time.Hour {
+			t.Errorf("%s: a MaxBody of %d bytes gets a body timeout of %v", name, cfg.maxBody, cfg.bodyTimeout)
+		}
 	}
 }

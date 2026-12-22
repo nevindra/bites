@@ -3,6 +3,7 @@ package bites
 import (
 	"errors"
 	"io"
+	"math"
 	"os"
 	"reflect"
 	"strconv"
@@ -225,13 +226,21 @@ func (a *App) multiparts() bool {
 // measurement.
 const uploadRate = 128 << 10
 
+// bodyTimeoutFor is the default body timeout of a route with this MaxBody: the time it takes to
+// arrive at uploadRate, 30 s at least, and at most the whole seconds a time.Duration holds (a
+// MaxBody of about 1 PiB and up is past that, and the product would wrap).
+func bodyTimeoutFor(maxBody int64) time.Duration {
+	seconds := min(maxBody/uploadRate, int64(math.MaxInt64/time.Second))
+	return max(engine.DefaultBodyTimeout, time.Duration(seconds)*time.Second)
+}
+
 // planUpload settles the limits of an Upload route at Registration: the body timeout is derived
 // from MaxBody unless the route, a group or the app gave one, the parts get their default, and the
 // route gets its counter.
 func (a *App) planUpload(label string, cfg *routeConfig, multipart bool) {
 	explicit := cfg.bodyTimeoutSet || a.given.BodyTimeout > 0
 	if !explicit {
-		cfg.bodyTimeout = max(engine.DefaultBodyTimeout, time.Duration(cfg.maxBody/uploadRate)*time.Second)
+		cfg.bodyTimeout = bodyTimeoutFor(cfg.maxBody)
 	}
 	if cfg.maxParts == 0 {
 		cfg.maxParts = engine.DefaultMaxParts
@@ -252,7 +261,7 @@ func (a *App) planBody(label string, cfg *routeConfig) {
 	if cfg.bodyTimeoutSet || a.given.BodyTimeout > 0 {
 		return
 	}
-	d := max(engine.DefaultBodyTimeout, time.Duration(cfg.maxBody/uploadRate)*time.Second)
+	d := bodyTimeoutFor(cfg.maxBody)
 	if d <= cfg.bodyTimeout {
 		return
 	}
