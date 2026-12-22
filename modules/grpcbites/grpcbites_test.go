@@ -116,6 +116,11 @@ var errForeignNotFound = errors.New("sql: no rows in result set")
 
 func (e *echo) Count(in *wrapperspb.StringValue, st grpc.ServerStreamingServer[wrapperspb.StringValue]) error {
 	e.counted.Add(1)
+	if strings.HasPrefix(in.GetValue(), "deaf") {
+		// A handler that ignores what Send returns: the client has its status already.
+		_ = st.Send(in)
+		return nil
+	}
 	for i := range 3 {
 		if err := st.Send(wrapperspb.String(fmt.Sprint(in.GetValue(), i))); err != nil {
 			return err
@@ -877,4 +882,166 @@ func TestHandlerErrorCodeErrorMapperFieldCapTraceContextClockAndGuardSingleLog(t
 			t.Fatalf("want one ERROR grpc record with fake-clock duration 0: %v", recs)
 		}
 	})
+}
+
+// rawCodec sends the bytes it is given as the message, so a client can send what is not protobuf.
+type rawCodec struct{}
+
+func (rawCodec) Marshal(v any) ([]byte, error)   { return v.([]byte), nil }
+func (rawCodec) Unmarshal(b []byte, v any) error { *(v.(*[]byte)) = b; return nil }
+func (rawCodec) Name() string                    { return "proto" }
+
+// oneRecord is the one "grpc" record of the call just made, which must have code. The record is
+// written after the client may have its status, so it is waited for.
+func oneRecord(t *testing.T, log *syncBuffer, code codes.Code) map[string]any {
+	t.Helper()
+	var recs []map[string]any
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if recs = log.records(t, "grpc"); len(recs) > 0 {
+			break
+		}
+	}
+	time.Sleep(20 * time.Millisecond) // a second record would follow at once
+	recs = log.records(t, "grpc")
+	if len(recs) != 1 {
+		t.Fatalf("%d records, want 1: %v", len(recs), recs)
+	}
+	if recs[0]["code"] != code.String() {
+		t.Fatalf("the record has code %v, want %v: %v", recs[0]["code"], code, recs[0])
+	}
+	return recs[0]
+}
+
+// bothRegistrars runs f against test.Echo public and behind a policy, whose unary paths differ.
+func bothRegistrars(t *testing.T, o grpcbites.Options, f func(t *testing.T, s *served, ctx context.Context)) {
+	t.Run("public", func(t *testing.T) {
+		f(t, serve(t, o, func(srv *grpcbites.Server, e *echo) { srv.Public().RegisterService(&echoDesc, e) }), context.Background())
+	})
+	t.Run("required", func(t *testing.T) {
+		f(t, serve(t, o, func(srv *grpcbites.Server, e *echo) { srv.Require(adminOnly).RegisterService(&echoDesc, e) }), withToken("ada"))
+	})
+}
+
+func TestAResponseOverMaxSendMsgSizeIsOneRecordWithCodeResourceExhausted(t *testing.T) {
+	bothRegistrars(t, grpcbites.Options{MaxSendMsgSize: 128}, func(t *testing.T, s *served, ctx context.Context) {
+		if _, err := (echoClient{s.conn}).Echo(ctx, strings.Repeat("z", 256)); status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("got %v, want ResourceExhausted", err)
+		}
+		oneRecord(t, s.log, codes.ResourceExhausted)
+	})
+}
+
+func TestARequestOverMaxRecvMsgSizeIsOneRecordWithCodeResourceExhausted(t *testing.T) {
+	bothRegistrars(t, grpcbites.Options{MaxRecvMsgSize: 128}, func(t *testing.T, s *served, ctx context.Context) {
+		if _, err := (echoClient{s.conn}).Echo(ctx, strings.Repeat("z", 256)); status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("got %v, want ResourceExhausted", err)
+		}
+		if rec := oneRecord(t, s.log, codes.ResourceExhausted); rec["level"] != "INFO" {
+			t.Errorf("a message over the limit is the client's: level %v, want INFO", rec["level"])
+		}
+	})
+}
+
+func TestARequestThatDoesNotUnmarshalIsOneRecordWithTheCodeTheClientGot(t *testing.T) {
+	bothRegistrars(t, grpcbites.Options{}, func(t *testing.T, s *served, ctx context.Context) {
+		var out []byte
+		err := s.conn.Invoke(ctx, "/test.Echo/Echo", []byte{0xff, 0xff, 0xff}, &out, grpc.ForceCodec(rawCodec{}))
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("got %v, want Internal", err)
+		}
+		if rec := oneRecord(t, s.log, codes.Internal); rec["level"] != "ERROR" || !strings.Contains(fmt.Sprint(rec["error"]), "unmarshal") {
+			t.Errorf("an Internal is at ERROR with what failed: %v", rec)
+		}
+	})
+}
+
+func TestAStreamsTransportFailureIsOneRecordWithTheCodeTheClientGot(t *testing.T) {
+	for name, o := range map[string]grpcbites.Options{
+		"a request over MaxRecvMsgSize":                          {MaxRecvMsgSize: 128},
+		"a send over MaxSendMsgSize the handler does not return": {MaxSendMsgSize: 128},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bothRegistrars(t, o, func(t *testing.T, s *served, ctx context.Context) {
+				if _, err := (echoClient{s.conn}).Count(ctx, "deaf"+strings.Repeat("z", 256)); status.Code(err) != codes.ResourceExhausted {
+					t.Fatalf("got %v, want ResourceExhausted", err)
+				}
+				oneRecord(t, s.log, codes.ResourceExhausted)
+			})
+		})
+	}
+}
+
+func TestACallTheHandlerAnswersIsStillOneRecordNotTwo(t *testing.T) {
+	bothRegistrars(t, grpcbites.Options{}, func(t *testing.T, s *served, ctx context.Context) {
+		if _, err := (echoClient{s.conn}).Echo(ctx, "hi"); err != nil {
+			t.Fatal(err)
+		}
+		oneRecord(t, s.log, codes.OK)
+	})
+}
+
+func TestACallAPolicyRefusesIsStillOneRecordNamingThePolicy(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, nil)
+	if _, err := (echoClient{s.conn}).Echo(withToken("bob"), "hi"); status.Code(err) != codes.PermissionDenied {
+		t.Fatal(err)
+	}
+	if rec := oneRecord(t, s.log, codes.PermissionDenied); rec["policy"] == nil {
+		t.Errorf("the record names no policy: %v", rec)
+	}
+}
+
+func TestAHandlersContextHasNoDeadlineWhenTheClientSentNone(t *testing.T) {
+	log := &syncBuffer{}
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(log, nil)), Limits: bites.Limits{HandlerTimeout: 200 * time.Millisecond}})
+	lis := bufconn.Listen(1 << 20)
+	srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+	e := &deadlineEcho{has: make(chan bool, 1)}
+	srv.Public().RegisterService(&echoDesc, e)
+	bitetest.New(t, app)
+	conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if _, err := (echoClient{conn}).Echo(context.Background(), "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if <-e.has {
+		t.Error("the handler's context has a deadline: the docs say a client's is the only one")
+	}
+}
+
+type deadlineEcho struct {
+	echo
+	has chan bool
+}
+
+func (e *deadlineEcho) Echo(ctx context.Context, in *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	_, ok := ctx.Deadline()
+	e.has <- ok
+	return in, nil
+}
+
+// A hand-written desc may describe a method as a stream with neither direction, which grpc-go calls
+// with no stream interceptor: it runs the service's policies and is logged as any call is.
+func TestAStreamWithNeitherDirectionRunsThePoliciesAndIsLogged(t *testing.T) {
+	var ran atomic.Bool
+	desc := echoDesc
+	desc.Streams = []grpc.StreamDesc{{StreamName: "Plain", Handler: func(_ any, st grpc.ServerStream) error {
+		ran.Store(true)
+		in := new(wrapperspb.StringValue)
+		if err := st.RecvMsg(in); err != nil {
+			return err
+		}
+		return st.SendMsg(in)
+	}}}
+	s := serve(t, grpcbites.Options{}, func(srv *grpcbites.Server, e *echo) { srv.Require(adminOnly).RegisterService(&desc, e) })
+	out := new(wrapperspb.StringValue)
+	if err := s.conn.Invoke(withToken("bob"), "/test.Echo/Plain", wrapperspb.String("hi"), out); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("got %v, want PermissionDenied", err)
+	}
+	if ran.Load() {
+		t.Fatal("the handler ran for a caller the policy refuses")
+	}
+	oneRecord(t, s.log, codes.PermissionDenied)
 }

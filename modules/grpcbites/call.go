@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -25,52 +26,73 @@ import (
 
 // call is what one call knows for its log record.
 type call struct {
-	method  string
-	begin   time.Time
-	peer    netip.AddrPort
-	reqID   string
-	trace   observe.Trace
-	traced  bool
-	checked bool        // set when MethodDesc.Handler already ran s.check before unmarshaling
-	policy  string      // the policy that refused the call, when one did
-	cause   error       // the error behind an Internal or a context error, for the record
-	md      metadata.MD // the call's metadata, grpc-go's copy, read once
-	finish  func([]slog.Attr) []slog.Attr
+	method string
+	begin  time.Time
+	peer   netip.AddrPort
+	reqID  string
+	trace  observe.Trace
+	traced bool
+	policy string      // the policy that refused the call, when one did
+	cause  error       // the error behind an Internal or a context error, for the record
+	lost   error       // the transport's failure to receive or send a message: the client's answer
+	md     metadata.MD // the call's metadata, grpc-go's copy, read once
+	finish func([]slog.Attr) []slog.Attr
 }
 
-type checkedCallKey struct{}
+type callKey struct{}
 
-// unary is the interceptor of every unary call: recover, check the service's policies, call the
-// handler, translate its error, and log one record.
-func (s *Server) unary(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-	c, _ := ctx.Value(checkedCallKey{}).(*call)
-	prechecked := c != nil && c.checked
-	if !prechecked {
+// method is the handler of one unary method, registered as a stream with neither direction, which
+// is what grpc-go itself makes of a MethodDesc. It is so that one function sees everything the call
+// can end with: a request that cannot be received or unmarshaled, the handler's error, and a reply
+// that cannot be sent, of which an interceptor sees only the handler's (ADR 0121). The policies
+// run before the request is unmarshaled, and the call is one record.
+func (s *Server) method(h grpc.MethodHandler, public bool) grpc.StreamHandler {
+	return func(srv any, ss grpc.ServerStream) (err error) {
 		// The method is the one the client called (the :path), not the one the generated handler
 		// names, so a service desc registered under another name is checked under its own.
-		method, _ := grpc.Method(ctx)
-		c = s.begin(ctx, method)
-		ctx = s.callContext(ctx, c)
-	}
-	defer func() {
-		if v := recover(); v != nil {
-			err = s.panicked(c, v)
+		name, _ := grpc.Method(ss.Context())
+		c := s.begin(ss.Context(), name)
+		ctx := s.callContext(ss.Context(), c)
+		defer func() {
+			if v := recover(); v != nil {
+				err = s.panicked(c, v)
+			}
+			s.end(ctx, c, err)
+		}()
+		if !public {
+			if err := s.check(ctx, c); err != nil {
+				return err
+			}
 		}
-		s.end(ctx, c, err)
-	}()
-	if !prechecked {
-		if err := s.check(ctx, c); err != nil {
-			return nil, err
+		reply, err := h(srv, ctx, func(m any) error {
+			err := ss.RecvMsg(m)
+			c.lose(err)
+			return err
+		}, s.unaryInt)
+		if err != nil {
+			return err
 		}
+		err = ss.SendMsg(reply)
+		c.lose(err)
+		return err
 	}
-	resp, err = handler(ctx, req)
+}
+
+// unary is the interceptor a unary method's handler calls with the decoded request: it translates
+// the error of the application's handler.
+func (s *Server) unary(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	resp, err := handler(ctx, req)
 	if err != nil {
+		c, _ := ctx.Value(callKey{}).(*call)
+		if c == nil { // a MethodDesc.Handler that passes a context of its own making
+			c = &call{}
+		}
 		return nil, s.toStatus(c, err)
 	}
 	return resp, nil
 }
 
-// stream is the interceptor of every streaming call, as unary is.
+// stream is the interceptor of every streaming call, as method is of a unary one.
 func (s *Server) stream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 	c := s.begin(ss.Context(), info.FullMethod)
 	ctx := s.callContext(ss.Context(), c)
@@ -83,10 +105,23 @@ func (s *Server) stream(srv any, ss grpc.ServerStream, info *grpc.StreamServerIn
 	if err := s.check(ctx, c); err != nil {
 		return err
 	}
-	if err := handler(srv, &callStream{ServerStream: ss, ctx: ctx}); err != nil {
+	if err := handler(srv, &callStream{ServerStream: ss, ctx: ctx, call: c}); err != nil {
 		return s.toStatus(c, err)
 	}
 	return nil
+}
+
+// lose records a failure to receive or send a message. grpc-go has written it to the client as the
+// call's status, whatever the handler returns afterwards, so it is the record's code; an Internal
+// or Unknown one is the record's cause too.
+func (c *call) lose(err error) {
+	if err == nil || err == io.EOF || c.lost != nil {
+		return
+	}
+	c.lost = err
+	if code := status.Code(err); code == codes.Internal || code == codes.Unknown {
+		c.cause = err
+	}
 }
 
 // unknown answers a call of a service no Registrar registered: Unimplemented, logged as a call.
@@ -95,13 +130,27 @@ func (s *Server) unknown(_ any, ss grpc.ServerStream) error {
 	return status.Errorf(codes.Unimplemented, "unknown service or method %s", method)
 }
 
-// callStream is a ServerStream whose Context is the call's, with the app's logger and the trace.
+// callStream is a ServerStream whose Context is the call's, with the app's logger and the trace,
+// and which keeps a failure to receive or send a message for the record.
 type callStream struct {
 	grpc.ServerStream
-	ctx context.Context
+	ctx  context.Context
+	call *call
 }
 
 func (c *callStream) Context() context.Context { return c.ctx }
+
+func (c *callStream) RecvMsg(m any) error {
+	err := c.ServerStream.RecvMsg(m)
+	c.call.lose(err)
+	return err
+}
+
+func (c *callStream) SendMsg(m any) error {
+	err := c.ServerStream.SendMsg(m)
+	c.call.lose(err)
+	return err
+}
 
 // begin reads what the record needs from the call's context.
 func (s *Server) begin(ctx context.Context, method string) *call {
@@ -165,14 +214,14 @@ func (s *Server) callContext(ctx context.Context, c *call) context.Context {
 	return callCtx{Context: ctx, call: c}
 }
 
-// callCtx carries the prechecked *call through MethodDesc.Handler to the unary interceptor.
+// callCtx carries the *call through MethodDesc.Handler to the unary interceptor.
 type callCtx struct {
 	context.Context
 	call *call
 }
 
 func (c callCtx) Value(key any) any {
-	if key == (checkedCallKey{}) {
+	if key == (callKey{}) {
 		return c.call
 	}
 	return c.Context.Value(key)
@@ -443,6 +492,9 @@ func (s *Server) panicked(c *call, v any) error {
 // end writes the call's one record: method, code, duration, peer, and the request id, the trace,
 // the policy that refused it and the cause of an Internal or a context error when there are.
 func (s *Server) end(ctx context.Context, c *call, err error) {
+	if c.lost != nil {
+		err = c.lost
+	}
 	// The level is known before any attribute is built: an Internal is logged at Error, whatever
 	// the Info level says, and a record the logger would drop costs nothing.
 	// A context error of a call that is itself over is the client leaving or its own deadline, as a

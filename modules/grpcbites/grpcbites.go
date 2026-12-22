@@ -74,6 +74,10 @@ const (
 
 // Options configures a Server. A zero limit is its default, a negative one panics in New: no limit
 // can be turned off.
+//
+// There is no limit on a call's duration, and the app's Limits.HandlerTimeout does not reach a
+// gRPC method: a client's deadline is the only one, so set context.WithTimeout in a handler that
+// must be bounded.
 type Options struct {
 	// Addr is the TCP address the server listens on, ":9090". Exactly one of Addr and Listener is
 	// set.
@@ -123,6 +127,8 @@ type Server struct {
 	name string
 	o    Options
 	g    *grpc.Server
+	// unaryInt is s.unary, made once so that a call does not allocate the method value.
+	unaryInt grpc.UnaryServerInterceptor
 
 	mu       sync.Mutex
 	services map[string]*service // by the full service name, "orders.v1.Orders"
@@ -160,6 +166,7 @@ func New(app *bites.App, o Options) *Server {
 		panic(refusal("New", where, "%s", err))
 	}
 	s := &Server{app: app, o: o, ln: o.Listener, services: map[string]*service{}, gracefulDone: make(chan struct{})}
+	s.unaryInt = s.unary
 	if o.Addr != "" {
 		s.name = "grpc" + o.Addr
 	} else {
@@ -173,7 +180,6 @@ func New(app *bites.App, o Options) *Server {
 		grpc.ConnectionTimeout(o.ConnectionTimeout),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: o.KeepaliveMinTime}),
 		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: o.MaxConnectionIdle}),
-		grpc.ChainUnaryInterceptor(s.unary),
 		grpc.ChainStreamInterceptor(s.stream),
 		grpc.UnknownServiceHandler(s.unknown),
 	}
@@ -377,43 +383,21 @@ func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
 		panic(refusal(label, where, "the service is already registered (at %s): a service is registered once, under one Registrar", prev.where))
 	}
 	s.services[desc.ServiceName] = &service{guard: r.guard, public: r.public, where: where}
+	// Every unary method is registered as a stream with neither direction, so that the call is seen
+	// whole (see method). grpc-go runs no stream interceptor for such a stream, so one the desc
+	// states itself is given it here.
 	regDesc := *desc
-	if !r.public && len(desc.Methods) > 0 {
-		methods := make([]grpc.MethodDesc, len(desc.Methods))
-		copy(methods, desc.Methods)
-		for i := range methods {
-			orig := methods[i].Handler
-			if orig == nil {
-				continue
-			}
-			methods[i].Handler = func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-				method, _ := grpc.Method(ctx)
-				c := s.begin(ctx, method)
-				ctx = s.callContext(ctx, c)
-				var checkErr error
-				func() {
-					defer func() {
-						if v := recover(); v != nil {
-							checkErr = s.panicked(c, v)
-						}
-					}()
-					checkErr = s.check(ctx, c)
-				}()
-				if checkErr != nil {
-					s.end(ctx, c, checkErr)
-					return nil, checkErr
-				}
-				c.checked = true
-				resp, err := orig(srv, ctx, dec, interceptor)
-				if c.finish != nil {
-					f := c.finish
-					c.finish = nil
-					f(nil)
-				}
-				return resp, err
-			}
+	regDesc.Methods = nil
+	regDesc.Streams = make([]grpc.StreamDesc, 0, len(desc.Streams)+len(desc.Methods))
+	for _, sd := range desc.Streams {
+		if h := sd.Handler; h != nil && !sd.ClientStreams && !sd.ServerStreams {
+			info := &grpc.StreamServerInfo{FullMethod: "/" + desc.ServiceName + "/" + sd.StreamName}
+			sd.Handler = func(srv any, ss grpc.ServerStream) error { return s.stream(srv, ss, info, h) }
 		}
-		regDesc.Methods = methods
+		regDesc.Streams = append(regDesc.Streams, sd)
+	}
+	for _, m := range desc.Methods {
+		regDesc.Streams = append(regDesc.Streams, grpc.StreamDesc{StreamName: m.MethodName, Handler: s.method(m.Handler, r.public)})
 	}
 	s.g.RegisterService(&regDesc, impl)
 }

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -68,6 +69,24 @@ func BenchmarkUnaryPublic(b *testing.B) {
 func BenchmarkUnaryPublicLogOff(b *testing.B) {
 	c := benchServer(b, slog.DiscardHandler, func(srv *grpcbites.Server) { srv.Public().RegisterService(&echoDesc, &echo{}) })
 	runEcho(b, c, context.Background())
+}
+
+// nopStats is a stats handler that does nothing, so this benchmark is what grpc-go itself costs a
+// call for having one: why the call's record is not written from one (ADR 0121).
+type nopStats struct{}
+
+func (nopStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context   { return ctx }
+func (nopStats) HandleRPC(context.Context, stats.RPCStats)                         {}
+func (nopStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+func (nopStats) HandleConn(context.Context, stats.ConnStats)                       {}
+
+func BenchmarkUnaryPublicWithAStatsHandler(b *testing.B) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+	lis := bufconn.Listen(1 << 20)
+	srv := grpcbites.New(app, grpcbites.Options{Listener: lis, StatsHandlers: []stats.Handler{nopStats{}}})
+	srv.Public().RegisterService(&echoDesc, &echo{})
+	bitetest.New(b, app)
+	runEcho(b, benchConn(b, lis), context.Background())
 }
 
 func BenchmarkUnaryRequire(b *testing.B) {

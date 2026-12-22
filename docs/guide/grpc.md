@@ -128,8 +128,11 @@ The limits are on by default. `New` refuses a negative one.
 | A connection's handshake (`ConnectionTimeout`) | **10 seconds** |
 | Keepalive pings (`KeepaliveMinTime`) | no more often than every **5 minutes** |
 | Idle connection (`MaxConnectionIdle`) | **5 minutes** |
+| A call's duration | **none**: a client's deadline is the only one |
 
-Each call is one record, `grpc`, through the app's logger. It has `method`, `code`, `duration` and `peer`. It has `request_id` when the caller sent `x-request-id`, and `trace_id` and `span_id` when `Options.TraceContext` is enabled.
+A handler that must be bounded sets its own with `context.WithTimeout`. An HTTP route's `Limits.HandlerTimeout` does not reach a gRPC method.
+
+Each call is one record, `grpc`, through the app's logger. It has `method`, `code`, `duration` and `peer`. `code` is what the client got, also for a message that could not be received or sent. It has `request_id` when the caller sent `x-request-id`, and `trace_id` and `span_id` when `Options.TraceContext` is enabled.
 
 In the method, `bites.Logger(ctx)`, `bites.Now(ctx)`, `bites.AddLogAttrs(ctx, ...)`, `middleware.RequestIDFrom(ctx)` and `observe.TraceFrom(ctx)` work as in an HTTP handler. An outgoing call with `bites/httpclient` carries the trace on.
 
