@@ -1243,8 +1243,8 @@ func (c *Queue) Prune(ctx context.Context) (int, error) {
 // time, or Options.Clock's) in the queues of Options.Queues, until none is due, and returns how
 // many attempts it ran. Before it looks it takes back the jobs whose lease ran out and enqueues the
 // periodic jobs whose period has come, as the Service does. The jobs a run enqueues are run too
-// when they are due; a job is attempted at most once by one call, so a failure with no back-off or
-// a zero snooze does not loop.
+// when they are due; a job is attempted at most once by one call, so a failure with no back-off, a
+// zero snooze or an OnFailed that calls Retry does not loop: the job is due for the next call.
 //
 // It is for a test, which then needs no sleep and no Service (enqueue, call Work, look at what the
 // job did), and for a tool that drains a queue. It runs beside a started Service, which may take
@@ -1261,30 +1261,51 @@ func (c *Queue) Work(ctx context.Context) (int, error) {
 	c.mu.Lock()
 	kinds := c.kindNamesLocked()
 	c.mu.Unlock()
-	var seen [][16]byte
+	// A job this call attempted may be due again at once (a Snooze(0), an OnFailed that calls Retry), or
+	// once its back-off has passed. ran is every job attempted, and skip only those a claim has to be
+	// told of, so that a claim's cost does not grow with the jobs done: the ones due again already,
+	// and the ones a claim handed back, which are put back as they were.
+	ran := map[uuid.UUID]bool{}
+	var skip [][16]byte
 	n := 0
 	for {
-		ran := false
+		found := false
 		for _, q := range c.queues {
-			recs, claim, err := c.claim(ctx, q, 1, kinds, seen)
+			recs, claim, err := c.claim(ctx, q, 1, kinds, skip)
 			if err != nil {
 				return n, fmt.Errorf("pg/jobs: work: %w", schemaBehind(c, err))
 			}
 			for _, rec := range recs {
+				found = true
+				if ran[rec.ID] {
+					if err := c.putBack(ctx, rec.ID, claim); err != nil {
+						return n, fmt.Errorf("pg/jobs: work: put back job %s, which this call attempted before: %w", rec.ID, err)
+					}
+					skip = append(skip, [16]byte(rec.ID))
+					continue
+				}
+				ran[rec.ID] = true
 				out := c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec.Record, claim)
-				if out.State != StateCompleted && out.State != StateFailed {
-					seen = append(seen, [16]byte(rec.ID))
+				if out.State != StateCompleted && out.State != StateFailed && !out.Next.After(c.now()) {
+					skip = append(skip, [16]byte(rec.ID))
 				}
 				n++
-				ran = true
 			}
 		}
-		if !ran || ctx.Err() != nil {
+		if !found || ctx.Err() != nil {
 			return n, ctx.Err()
 		}
 	}
 }
 
+// putBack makes the job id names, claimed and not attempted, available again with its attempt not
+// counted. It does not end with ctx, since a job left claimed waits for its lease.
+func (c *Queue) putBack(ctx context.Context, id uuid.UUID, claim [16]byte) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeWait)
+	defer cancel()
+	_, err := c.db.Exec(ctx, c.q.release, [16]byte(id), claim, c.at())
+	return err
+}
 func (c *Queue) kindOf(name string) *kind {
 	c.mu.Lock()
 	defer c.mu.Unlock()

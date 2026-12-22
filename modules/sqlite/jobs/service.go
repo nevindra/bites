@@ -120,6 +120,7 @@ type runner struct {
 	allDone chan struct{}   // closed when active drops to 0 during stop
 	free    map[string]int  // the workers of each queue not running a job
 	more    map[string]bool // the last claim of the queue took all it asked for
+	dirty   map[string]bool // the queues woken since the last claim pass
 }
 
 // held is a job this process runs.
@@ -165,7 +166,7 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	r := &runner{
 		c: c, life: life, vals: context.WithoutCancel(life), kinds: c.kindNamesLocked(), crons: slices.Clone(c.crons),
 		wake: make(chan struct{}, 1), leaving: make(chan struct{}), hbStop: make(chan struct{}), hbDone: make(chan struct{}),
-		held: map[uuid.UUID]*held{}, telling: map[uuid.UUID]bool{}, free: map[string]int{}, more: map[string]bool{},
+		held: map[uuid.UUID]*held{}, telling: map[uuid.UUID]bool{}, free: map[string]int{}, more: map[string]bool{}, dirty: map[string]bool{},
 	}
 	r.base, r.cancel = context.WithCancelCause(r.vals)
 	for q, n := range c.opt.Queues {
@@ -202,8 +203,17 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	return r, nil
 }
 
-// poke wakes the claim loop; a wake already pending is enough.
-func (r *runner) poke() {
+// poke wakes the claim loop for queue q, when it is one of this Worker's.
+func (r *runner) poke(q string) {
+	r.mu.Lock()
+	_, ok := r.free[q]
+	if ok {
+		r.dirty[q] = true
+	}
+	r.mu.Unlock()
+	if !ok {
+		return
+	}
 	select {
 	case r.wake <- struct{}{}:
 	default:
@@ -437,23 +447,37 @@ func (r *runner) claimLoop() {
 	defer r.loops.Done()
 	tick, stop := r.c.ticker(r.c.opt.PollEvery)
 	defer stop()
+	r.claimAll(r.c.queues)
 	for {
-		r.claimAll()
 		select {
 		case <-r.leaving:
 			return
 		case <-r.life.Done():
 			return
 		case <-tick:
+			r.claimAll(r.c.queues)
 		case <-r.wake:
+			// Only the queues woken: a poll reads each queue, and an Enqueue is of one.
+			var woken []string
+			r.mu.Lock()
+			for _, q := range r.c.queues {
+				if r.dirty[q] {
+					woken = append(woken, q)
+				}
+			}
+			r.mu.Unlock()
+			r.claimAll(woken)
 		}
 	}
 }
 
-// claimAll claims, in each queue with a free worker, as many due jobs as it has free workers, and
-// starts them.
-func (r *runner) claimAll() {
-	for _, q := range r.c.queues {
+// claimAll claims, in each of queues with a free worker, as many due jobs as it has free workers,
+// and starts them.
+func (r *runner) claimAll(queues []string) {
+	for _, q := range queues {
+		r.mu.Lock()
+		delete(r.dirty, q) // before the claim, so a wake-up during it is not lost
+		r.mu.Unlock()
 		for r.claimOnce(q) {
 		}
 	}
@@ -536,7 +560,7 @@ func (r *runner) begin(rec claimed, claim uuid.UUID) {
 		more := r.more[rec.Queue] || rec.LimitKey != ""
 		r.mu.Unlock()
 		if more {
-			r.poke()
+			r.poke(rec.Queue)
 		}
 	}()
 }
@@ -1148,8 +1172,8 @@ func (c *Queue) Prune(ctx context.Context) (int, error) {
 // clock in the queues of Options.Queues, until none is due, and returns how many attempts it ran.
 // Before it looks it takes back the jobs whose lease ran out and enqueues the periodic jobs whose
 // period has come, as the Worker does. The jobs a run enqueues are run too when they are due; a
-// job is attempted at most once by one call, so a failure with no back-off or a zero snooze does
-// not loop.
+// job is attempted at most once by one call, so a failure with no back-off, a zero snooze or an
+// OnFailed that calls Retry does not loop: the job is due for the next call.
 //
 // It is for a test, which then needs no sleep and no Worker (enqueue, call Work, look at what the
 // job did), and for a tool that drains a queue. It runs beside a started Worker, which may take
@@ -1166,28 +1190,55 @@ func (c *Queue) Work(ctx context.Context) (int, error) {
 	c.mu.Lock()
 	kinds := c.kindNamesLocked()
 	c.mu.Unlock()
-	var seen []uuid.UUID
+	// A job this call attempted may be due again at once (a Snooze(0), an OnFailed that calls Retry), or
+	// once its back-off has passed. ran is every job attempted, and skip only those a claim has to be
+	// told of, so that a claim's cost does not grow with the jobs done: the ones due again already,
+	// and the ones a claim handed back, which are put back as they were.
+	ran := map[uuid.UUID]bool{}
+	var skip []uuid.UUID
 	n := 0
 	for {
-		ran := false
+		found := false
 		for _, q := range c.queues {
-			recs, claim, err := c.claim(ctx, q, 1, kinds, seen)
+			recs, claim, err := c.claim(ctx, q, 1, kinds, skip)
 			if err != nil {
 				return n, fmt.Errorf("sqlite/jobs: work: %w", schemaBehind(err))
 			}
 			for _, rec := range recs {
-				c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec.Record, claim)
-				seen = append(seen, rec.ID)
+				found = true
+				if ran[rec.ID] {
+					if err := c.putBack(ctx, rec.ID, claim); err != nil {
+						return n, fmt.Errorf("sqlite/jobs: work: put back job %s, which this call attempted before: %w", rec.ID, err)
+					}
+					skip = append(skip, rec.ID)
+					continue
+				}
+				ran[rec.ID] = true
+				out := c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec.Record, claim)
+				if out.State != StateCompleted && out.State != StateFailed && !out.Next.After(c.now()) {
+					skip = append(skip, rec.ID)
+				}
 				n++
-				ran = true
 			}
 		}
-		if !ran || ctx.Err() != nil {
+		if !found || ctx.Err() != nil {
 			return n, ctx.Err()
 		}
 	}
 }
 
+// putBack makes the job id names, claimed and not attempted, available again with its attempt not
+// counted. It does not end with ctx, since a job left claimed waits for its lease.
+func (c *Queue) putBack(ctx context.Context, id, claim uuid.UUID) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeWait)
+	defer cancel()
+	return busy(ctx, func() error {
+		return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			_, err := c.st.qRelease.Exec(ctx, tx, id, claim, c.now())
+			return err
+		})
+	})
+}
 func (c *Queue) kindOf(name string) *kind {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -276,7 +276,7 @@ func (c *Queue) claimPeriod(ctx context.Context, s *schedule, period time.Time) 
 	}
 	if won {
 		c.log().Debug("sqlite/jobs: periodic job enqueued", "schedule", s.name, "kind", s.k.name, "period", period)
-		c.poke()
+		c.poke(s.k.queue)
 	}
 	return won, nil
 }

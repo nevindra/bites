@@ -776,13 +776,13 @@ func (c *Queue) log() *slog.Logger {
 	return slog.Default()
 }
 
-// poke wakes the running Worker of the Queue, if there is one, to claim at once.
-func (c *Queue) poke() {
+// poke wakes the running Worker of the Queue, if there is one, to claim from queue q at once.
+func (c *Queue) poke(q string) {
 	c.mu.Lock()
 	r := c.run
 	c.mu.Unlock()
 	if r != nil {
-		r.poke()
+		r.poke(q)
 	}
 }
 

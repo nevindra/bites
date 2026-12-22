@@ -245,10 +245,11 @@ func (c *Queue) Retry(ctx context.Context, db sqlite.DB, id uuid.UUID) error {
 	}
 	committed := c.committed(db)
 	var notFound bool
+	var queue string
 	err := busyWhen(ctx, committed, func() error {
 		notFound = false
-		return sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
-			_, err := c.st.qRetryJob.One(ctx, tx, id, c.now())
+		return sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) (err error) {
+			queue, err = c.st.qRetryJob.One(ctx, tx, id, c.now())
 			if errors.Is(err, sqlite.ErrNotFound) {
 				notFound = true
 				return nil
@@ -260,7 +261,7 @@ func (c *Queue) Retry(ctx context.Context, db sqlite.DB, id uuid.UUID) error {
 	switch {
 	case err == nil && !notFound:
 		if committed {
-			c.poke()
+			c.poke(queue)
 		}
 		return nil
 	case errors.As(err, &ce) && ce.Kind == sqlite.KindUnique:
@@ -475,7 +476,7 @@ func (c *Queue) Resume(ctx context.Context, db sqlite.DB, queue string) error {
 		return nil
 	}
 	c.log().Info("sqlite/jobs: the queue is resumed", "queue", queue)
-	c.poke()
+	c.poke(queue)
 	return nil
 }
 

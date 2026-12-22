@@ -198,7 +198,7 @@ Worker is the Component that runs the jobs of a Queue and the schedules of its k
 func (c *Queue) Work(ctx context.Context) (int, error)
 ```
 
-Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due `Kind.Every` and `Kind.Cron` periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`pg/jobs/jobstest.RunDue`](#pgjobsjobstestrundue), which a test that expects success calls instead (with `bitetest.Clock`, `Advance` reaches a delay or a back-off); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
+Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due `Kind.Every` and `Kind.Cron` periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call: one that is due again at once (a `Snooze(0)`, an `OnFailed` that calls `Retry`) waits for the next. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`pg/jobs/jobstest.RunDue`](#pgjobsjobstestrundue), which a test that expects success calls instead (with `bitetest.Clock`, `Advance` reaches a delay or a back-off); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
 
 ### `pg/jobs.Queue.Rescue`
 

@@ -208,7 +208,7 @@ Worker is the Component that runs the jobs of a Queue and the schedules of its k
 - `ComponentName` is `sqlite/jobs worker`.
 - `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`.
 - `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and closes registration. Its start-up line is `sqlite/jobs: working`, with the queues, the kinds, `poll` and `lease`.
-- It claims due jobs at once after an `Enqueue` through the pool and every `PollEvery`, extends the leases of its running jobs, takes back expired ones (never a job it is running itself, so a machine clock set forward does not start a second run beside the first), enqueues due periods, and prunes once a minute.
+- It claims due jobs at once after an `Enqueue` through the pool, in the queue the job went on, and in every queue each `PollEvery`, extends the leases of its running jobs, takes back expired ones (never a job it is running itself, so a machine clock set forward does not start a second run beside the first), enqueues due periods, and prunes once a minute.
 - A poll reads whether anything is due first and takes the write lock only when there is work.
 - A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`.
 - When the app ends `Run`'s context, after its drain, `Run` stops claiming and waits for the running jobs up to `StopWait`. It cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so the next start runs it at once.
@@ -222,7 +222,7 @@ Worker is the Component that runs the jobs of a Queue and the schedules of its k
 func (c *Queue) Work(ctx context.Context) (int, error)
 ```
 
-Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due `Kind.Every` and `Kind.Cron` periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`sqlite/jobs/jobstest.RunDue`](#sqlitejobsjobstestrundue); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
+Work runs every due job on the caller's goroutine, one at a time, until none is due, and returns how many attempts it ran. It first takes back expired leases and enqueues due `Kind.Every` and `Kind.Cron` periods. The jobs a run enqueues run too when due, and a job is attempted at most once by one call: one that is due again at once (a `Snooze(0)`, an `OnFailed` that calls `Retry`) waits for the next. It is for a test that expects a job to fail, for a tool that drains a queue, and under [`sqlite/jobs/jobstest.RunDue`](#sqlitejobsjobstestrundue); its attempts have their timeout and no heartbeat. Cancelling `ctx` puts the running job back without counting the attempt.
 
 ### `sqlite/jobs.Queue.Rescue`
 

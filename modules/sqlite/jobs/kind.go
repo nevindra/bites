@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -419,7 +420,7 @@ func (k *Kind[T]) Enqueue(ctx context.Context, db sqlite.DB, args T, opts ...Enq
 	}
 	e, due, err := k.c.enqueue(ctx, db, k.k, b, o)
 	if err == nil && due && !e.Duplicate && k.c.committed(db) {
-		k.c.poke()
+		k.c.poke(cmp.Or(o.Queue.name, k.k.queue))
 	}
 	return e, err
 }
