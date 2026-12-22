@@ -87,7 +87,7 @@
     "plant": "AwaitUnderLock",
     "test": {
       "dir": "modules/natsbroker",
-      "run": "TestEveryOneOfManyRefusedPublishesAtOnceIsAnErrorAndNoneWaitsForARefusalAlreadyGiven"
+      "run": "TestARoundNeverWaitsForARefusalTheClientHasAlreadyGiven"
     },
     "edits": [
       {

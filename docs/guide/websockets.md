@@ -474,6 +474,8 @@ app.Manage(broker)
 - It delivers at most once. The gap of the third point [below](#what-holds-across-instances) is how an application learns it missed a message.
 - A `Publish` made while the connection is down returns `natsbroker.ErrNotConnected`, which is a [`realtime.ErrBrokerDown`](../reference/realtime.md#realtimeerrbrokerdown), and sends nothing. So the same "treat a failed publish as a log line" applies.
 - A key with a space, a `*` or `>`, or an empty part between dots is refused, because NATS would read it as something else. Encode a key that comes from data (hex, or `base64.RawURLEncoding`) before it is given to a `Topics`.
+- Every `Publish` returns by its context or `PublishTimeout` (**5 seconds** by default), also against a server that stopped reading.
+- An instance that reads too slowly gets one gap for a backlog, after it is delivered, and at most **one a second**.
 - A server that refuses the Broker's subscription (a permission, a limit) makes `/readyz` answer 503 and closes the Sockets of every key with 1011. The Broker [tries again](../reference/natsbroker.md#natsbrokerbrokerrun).
 - A `Publish` to a subject the account may not publish to returns an error. Give the account publish permission under the prefix.
 

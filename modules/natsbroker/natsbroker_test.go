@@ -88,6 +88,7 @@ type proxy struct {
 	mu     sync.Mutex
 	conns  []net.Conn
 	paused bool
+	held   chan struct{} // not nil while nothing more is read from the clients
 }
 
 func newProxy(t *testing.T, natsURL string) *proxy {
@@ -122,7 +123,8 @@ func newProxy(t *testing.T, natsURL string) *proxy {
 			}
 			p.conns = append(p.conns, c, s)
 			p.mu.Unlock()
-			go func() { io.Copy(s, c); s.Close(); c.Close() }()
+			_ = c.(*net.TCPConn).SetReadBuffer(64 << 10)
+			go func() { io.Copy(s, stallReader{c, p}); s.Close(); c.Close() }()
 			go func() { io.Copy(c, s); s.Close(); c.Close() }()
 		}
 	}()
@@ -143,6 +145,39 @@ func (p *proxy) cut(hold bool) {
 }
 
 func (p *proxy) resume() { p.mu.Lock(); p.paused = false; p.mu.Unlock() }
+
+// stall stops reading what the clients send, so their writes fill the socket buffers and block, as
+// with a server that stopped reading; flow reads again.
+func (p *proxy) stall() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.held = make(chan struct{})
+}
+
+func (p *proxy) flow() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.held != nil {
+		close(p.held)
+		p.held = nil
+	}
+}
+
+// stallReader reads from a client, except while the proxy is stalled.
+type stallReader struct {
+	net.Conn
+	p *proxy
+}
+
+func (r stallReader) Read(b []byte) (int, error) {
+	r.p.mu.Lock()
+	held := r.p.held
+	r.p.mu.Unlock()
+	if held != nil {
+		<-held
+	}
+	return r.Conn.Read(b)
+}
 
 // ---- no server needed
 
@@ -593,38 +628,193 @@ func TestASubscriptionMadeBeforeRunConnectsIsDeliveredAfterAndToldTheGapOfTheFir
 	}
 }
 
-func TestASubscriptionThatFellBehindIsToldItsGapWhenNatsDropsItsMessages(t *testing.T) {
+// backlog is what NATS keeps for the subject while a delivery runs, that one included.
+const backlog = 65536
+
+// flood publishes n messages to subject and returns once the server has them all.
+func flood(t *testing.T, nc *nats.Conn, subject string, n int) {
+	t.Helper()
+	for range n {
+		if err := nc.Publish(subject, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rawClient(t *testing.T, url string) *nats.Conn {
+	t.Helper()
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	return nc
+}
+
+const behindLine = "ran behind and NATS dropped messages"
+
+func TestAnOverloadedSubscriptionLogsOneWarnAndIsToldOneGapOnceItsBacklogIsDelivered(t *testing.T) {
 	url := natsURL(t)
 	p := prefixFor(t)
 	var logs logBuf
 	b := newBroker(t, url, p, natsbroker.Options{Log: logs.logger()})
-	var gaps atomic.Int32
-	release := make(chan struct{})
-	first := make(chan struct{}, 1)
-	b.Subscribe("slow", realtime.Subscriber{Deliver: func([]byte) {
-		select {
-		case first <- struct{}{}:
-		default:
+	var entered, delivered, gaps, deliveredAtGap atomic.Int64
+	step := make(chan struct{})
+	release := sync.OnceFunc(func() { close(step) })
+	t.Cleanup(release) // before the Broker's Close, which waits for the Deliver
+	b.Subscribe("slow", realtime.Subscriber{
+		Deliver: func([]byte) { entered.Add(1); <-step; delivered.Add(1) },
+		Gap:     func() { deliveredAtGap.Store(delivered.Load()); gaps.Add(1) },
+	})
+	raw := rawClient(t, url)
+	flood(t, raw, p+".slow", 1)
+	waitFor(t, "the first delivery", func() bool { return entered.Load() == 1 })
+	flood(t, raw, p+".slow", backlog-1+10)
+	waitFor(t, "10 drops", func() bool { return natsbroker.Dropped(b) == 10 })
+
+	// NATS reports a slow consumer again after each message it takes: one is delivered, which
+	// frees one place, and of the two that then arrive one is taken and one dropped.
+	for i := range 5 {
+		step <- struct{}{}
+		waitFor(t, "the next delivery", func() bool { return entered.Load() == int64(i+2) })
+		flood(t, raw, p+".slow", 2)
+		waitFor(t, "one more drop", func() bool { return natsbroker.Dropped(b) == 11+i })
+	}
+	time.Sleep(200 * time.Millisecond) // the reports of the drops have run
+	if n := gaps.Load(); n != 0 {
+		t.Fatalf("%d gaps while the backlog is still being delivered, want none until it is", n)
+	}
+	release()
+	waitFor(t, "the backlog", func() bool { return delivered.Load() == backlog+5 })
+	waitFor(t, "the gap", func() bool { return gaps.Load() > 0 })
+	time.Sleep(1200 * time.Millisecond)
+	if n := gaps.Load(); n != 1 {
+		t.Fatalf("%d gaps for one backlog, want 1", n)
+	}
+	if n := deliveredAtGap.Load(); n < backlog {
+		t.Fatalf("the gap was told after %d deliveries, want after the %d that were queued when messages were first dropped", n, backlog)
+	}
+	if n := strings.Count(logs.String(), behindLine); n != 1 {
+		t.Fatalf("%d lines say deliveries ran behind, want 1:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "dropped=15") {
+		t.Fatalf("no line counts the 15 dropped messages:\n%s", logs.String())
+	}
+}
+
+func TestDropsAfterAGapAreToldByAnotherGapASecondLaterAtTheEarliest(t *testing.T) {
+	url := natsURL(t)
+	p := prefixFor(t)
+	var logs logBuf
+	b := newBroker(t, url, p, natsbroker.Options{Log: logs.logger()})
+	var gate sync.RWMutex
+	var entered atomic.Int64
+	var mu sync.Mutex
+	var told []time.Time
+	gaps := func() []time.Time { mu.Lock(); defer mu.Unlock(); return append([]time.Time(nil), told...) }
+	b.Subscribe("slow", realtime.Subscriber{
+		Deliver: func([]byte) { entered.Add(1); gate.RLock(); gate.RUnlock() },
+		Gap:     func() { mu.Lock(); told = append(told, time.Now()); mu.Unlock() },
+	})
+	raw := rawClient(t, url)
+	held := false
+	t.Cleanup(func() { // before the Broker's Close, which waits for the Deliver
+		if held {
+			gate.Unlock()
 		}
-		<-release
-	}, Gap: func() { gaps.Add(1) }})
-	raw, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
+	})
+	for round := range 2 {
+		gate.Lock()
+		held = true
+		before, dropped := entered.Load(), natsbroker.Dropped(b)
+		flood(t, raw, p+".slow", 1)
+		waitFor(t, "a delivery to hold", func() bool { return entered.Load() > before })
+		flood(t, raw, p+".slow", backlog+10)
+		waitFor(t, "drops", func() bool { return natsbroker.Dropped(b) > dropped })
+		gate.Unlock()
+		held = false
+		waitFor(t, "the gap of this overload", func() bool { return len(gaps()) == round+1 })
 	}
-	defer raw.Close()
-	defer close(release)
-	// The first message holds the delivery; the next 65536 fill what NATS keeps for the subject and
-	// the ones after are dropped.
-	raw.Publish(p+".slow", []byte("1"))
-	<-first
-	for range 70000 {
-		raw.Publish(p+".slow", []byte("x"))
+	time.Sleep(1200 * time.Millisecond)
+	got := gaps()
+	if len(got) != 2 {
+		t.Fatalf("%d gaps for two overloads, want 2", len(got))
 	}
-	raw.Flush()
-	waitFor(t, "the gap of the dropped messages", func() bool { return gaps.Load() >= 1 })
-	if !strings.Contains(logs.String(), "ran behind and NATS dropped messages") {
-		t.Fatalf("the drop was not logged:\n%s", logs.String())
+	if d := got[1].Sub(got[0]); d < 900*time.Millisecond {
+		t.Fatalf("two gaps %v apart, want at least a second", d)
+	}
+	if n := strings.Count(logs.String(), behindLine); n != 2 {
+		t.Fatalf("%d lines say deliveries ran behind, want one for each overload", n)
+	}
+}
+
+func TestAPublishToAServerThatStopsReadingReturnsAtPublishTimeoutForEveryCaller(t *testing.T) {
+	url := natsURL(t)
+	px := newProxy(t, url)
+	p := prefixFor(t)
+	b := newBroker(t, px.URL(), p, natsbroker.Options{PublishTimeout: time.Second})
+	peer := newBroker(t, url, p, natsbroker.Options{})
+	const size = 900 << 10
+	var odd, gaps atomic.Int64
+	b.Subscribe("other", realtime.Subscriber{Gap: func() { gaps.Add(1) }})
+	peer.Subscribe("big", realtime.Subscriber{Deliver: func(x []byte) {
+		if string(x) != "small" && (len(x) != size || bytes.Count(x, []byte("y")) != size) {
+			odd.Add(1)
+		}
+	}})
+	t.Cleanup(px.flow) // before the Broker's Close
+	px.stall()
+
+	payload := bytes.Repeat([]byte("y"), size)
+	const callers = 16
+	type result struct {
+		err  error
+		took time.Duration
+	}
+	results := make(chan result, callers)
+	for range callers {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			start := time.Now()
+			err := b.Publish(ctx, "big", payload)
+			results <- result{err, time.Since(start)}
+		}()
+	}
+	deadline := time.After(10 * time.Second)
+	failed := 0
+	for i := range callers {
+		select {
+		case r := <-results:
+			if r.took > 1800*time.Millisecond {
+				t.Errorf("a Publish returned after %v, want about PublishTimeout (1s): %v", r.took.Round(time.Millisecond), r.err)
+			}
+			if r.err != nil {
+				failed++
+				if !errors.Is(r.err, realtime.ErrBrokerDown) {
+					t.Errorf("a Publish returned %v, want ErrBrokerDown", r.err)
+				}
+			}
+		case <-deadline:
+			t.Fatalf("%d of %d publishes had not returned after 10s", callers-i, callers)
+		}
+	}
+	if failed == 0 {
+		t.Fatal("every Publish was confirmed by a server that was not reading: the test did not stall it")
+	}
+	// The write that is stuck gets PublishTimeout of its own, and then the connection is given up.
+	waitFor(t, "the connection to be dropped", func() bool { return !b.Ready() })
+	px.flow()
+	waitFor(t, "a publish to be confirmed again", func() bool {
+		return b.Publish(context.Background(), "big", []byte("small")) == nil
+	})
+	// The connection that took half a message was given up, so what it missed is told.
+	waitFor(t, "the gap of the connection that was made again", func() bool { return gaps.Load() == 1 })
+	if n := odd.Load(); n > 0 {
+		t.Fatalf("a peer heard %d payloads that no one published", n)
 	}
 }
 
@@ -1236,6 +1426,34 @@ func TestAFamilyWhosePrefixOverlapsAnotherOnTheSameBrokerIsRefused(t *testing.T)
 		}
 	}()
 	realtime.NewTopics[string]("room.", b, realtime.TopicsOptions[string]{})
+}
+
+func TestARoundNeverWaitsForARefusalTheClientHasAlreadyGiven(t *testing.T) {
+	srv := newFakeServer(t)
+	b := srv.broker(t, natsbroker.Options{})
+	// Refusals that follow one another, so the client's last error is replaced while it is awaited.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Microsecond):
+				srv.send(`-ERR 'Permissions Violation for Publish to "app.x"'`)
+			}
+		}
+	})
+	defer wg.Wait()
+	defer close(stop)
+	for i := range 300 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := natsbroker.AwaitReport(ctx, b)
+		cancel()
+		if err != nil {
+			t.Fatalf("await %d: %v", i, err)
+		}
+	}
 }
 
 // send writes line to every connection.

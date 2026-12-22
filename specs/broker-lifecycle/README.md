@@ -6,7 +6,7 @@ Last verified against the code: dbfc352 (2026-12-15)
 
 Verified against the change of issue #51 in the commit that follows dbfc352: a gap follows the payloads queued before the loss (natsbroker), a refused subscription ends every subscription of redis/broker as it does of natsbroker, and a publish the NATS server refuses is an error ([#51](https://github.com/nevindra/bites/issues/51) items 1 to 4).
 
-Sources: `modules/pg/notify/notify.go` (Broker.Run, Broker.Close, Broker.shutdown, Broker.Subscribe), `modules/natsbroker/natsbroker.go` (Broker.Run, Broker.Close, Broker.Publish, Broker.runRounds, Broker.noteRefused, Broker.awaitReport, Broker.dispatch, Broker.catchUp, Broker.lose, Broker.confirm, Broker.arrived, Broker.connected, Broker.refuse, Broker.endSubscriptions), `modules/redis/broker/broker.go` (Broker.Run, Broker.Close, Broker.Subscribe, Broker.refuse, Broker.shutdown, Broker.endSubscriptions)
+Sources: `modules/pg/notify/notify.go` (Broker.Run, Broker.Close, Broker.shutdown, Broker.Subscribe), `modules/natsbroker/natsbroker.go` (Broker.Run, Broker.Close, Broker.Publish, Broker.runRounds, Broker.write, Broker.send, Broker.tellDropped, Broker.noteRefused, Broker.awaitReport, Broker.dispatch, Broker.catchUp, Broker.lose, Broker.confirm, Broker.arrived, Broker.connected, Broker.refuse, Broker.endSubscriptions), `modules/redis/broker/broker.go` (Broker.Run, Broker.Close, Broker.Subscribe, Broker.refuse, Broker.shutdown, Broker.endSubscriptions)
 
 ## What it models
 
@@ -24,7 +24,7 @@ One Broker, its subscriptions and one publish. Each action names the function it
 | `Refuse` | `Broker.refuse` of redis/broker and natsbroker |
 | `Return` | `Run` returns because its context ended or `Close` was called, and shuts the Broker down |
 | `Close`, `CloseReturns` | the two halves of `Broker.Close`: it marks the Broker closed, then waits for `Run` and ends what is left |
-| `Send`, `Answer`, `Later`, `Handle` | natsbroker's `Publish`, the client's reader (the refusal of this round's message, then one that follows its PING) and its error handler (`noteRefused`) |
+| `Send`, `Answer`, `Later`, `Handle` | natsbroker's `Publish` (its message is written by the goroutine of the rounds), the client's reader (the refusal of this round's message, then one that follows its PING, such as the subscription's) and its error handler (`noteRefused`) |
 | `ReadLast`, `Register`, `Confirm` | natsbroker's `awaitReport` and `runRounds`; `Register` is a step of its own only with `AwaitUnderLock = FALSE` |
 
 Each property is an invariant:
@@ -43,7 +43,7 @@ Each property is an invariant:
 - **pg/notify has no subscription a server refuses alone**: a `LISTEN` needs no permission.
 - **A connection lost while a gap is being told** is told after the next one, and a gap already under way runs to its end though the connection just dropped.
 - **A client's last error that is not the refusal**: a slow consumer between a refused publish and its PONG hides the refusal from that round, and the next publish of the subject reports it.
-- **NATS dropping payloads because deliveries ran behind**, whose gap is told at once.
+- **NATS dropping payloads because deliveries ran behind**, whose gap natsbroker tells once the backlog is delivered and at most once a second. It adds no actor to the life of a Broker: the gap goes out under the same locks as any other, so no `Gap` runs after a `Fail`. The count and the timer are held by the module's tests.
 - **The pause between two connections**, held by the backoff test of each module.
 - **`stop`**, and what a payload holds. The shared conformance suite (`bitetest.TestBroker`) holds them.
 - **Delivery across instances**, which is not modelled by this or any other spec.
