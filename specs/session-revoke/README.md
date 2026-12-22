@@ -2,7 +2,7 @@
 
 **SessionRevoke.tla models the requests on one owner's stored sessions beside `Sessions.RevokeOwner`, so that a revoke brings back no session and a refresh never sends the cookie of an ended one ([ADR 0056](../../docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 20e879f (2026-12-23)
+Last verified against the code: 14d363f (2026-12-23)
 
 Read again for the change that logs a session that does not decode into its type and a cookie no key opens: `Sessions.load` hands `fill` the time it already read, and what it loads is as before.
 

@@ -9,6 +9,6 @@ The rule of the application that `bites new -auth` writes: once a password reset
 
 The conformance test writes an application with `bites new -auth`, puts `testdata/drive_test.go` in it and runs it there: the driver holds each request after the statement that ends a step of the model, with an observer of its own pool, and records the rows after each step. It needs `BITES_PG_URL`.
 
-Last verified against the code: 20e879f (2026-12-23)
+Last verified against the code: aed84e0 (2026-12-23)
 
 Sources: `cmd/bites/templates/auth.go.tmpl` (Auth.SessionLogin, Auth.SignIn, Auth.ConfirmReset), `cmd/bites/templates/tokens.go.tmpl` (Auth.CreateToken, signedIn)
