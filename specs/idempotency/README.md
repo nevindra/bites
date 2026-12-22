@@ -2,7 +2,9 @@
 
 **Idempotency.tla models the requests that carry one `Idempotency-Key`, the entry the in-memory store keeps for it, the token each claim is taken with, the time that ends an entry and the pressure that drops one, so that a write sent again is answered with the first answer and the handler's work is done once ([ADR 0090](../../docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: b6d4ed2 (2026-12-23)
+Last verified against the code: c07af29 (2026-12-23)
+
+Changed for [issue 201](https://github.com/nevindra/bites/issues/201) (the commit holding it does not exist yet; move the line above to it): go-redis sends a script again when its reply is lost, so the model has `ClaimLost` and `ClaimAgain` behind `ClaimsResend`, the plant `ClaimKnowsToken` and `Resend.cfg`, and `redis/idempotency`'s claim answers `claimed` to the token that holds it.
 
 Read again for the sharded in-memory store: `idempotency/memory.go` shards entries across `memShard` buckets with intrusive lists (`memShard.claim`, `memShard.complete`, `memShard.release`, `memShard.makeRoom`, `memShard.sweepClaims`). Each key maps to one shard and holds its mutex for the whole step, so the single-key protocol is unchanged.
 Read again for the change of 2026-12-15 (issue #38): `pg/idempotency` keeps the Content-Type and the headers as bytes (migration version 2), and `Claim` reads the clock again on each of its three tries and rounds a time under a microsecond up to one. The statements and their order are the same, so the model is unchanged.
@@ -28,6 +30,7 @@ One key in one scope on one route and host (other keys, routes, hosts or scopes 
 | `Look(r)`, `Write(r)` | only with `ClaimAtomic` FALSE: `Claim` as two steps, so a request that found the key free overwrites whatever was written since |
 | `Finish(r, o)` | `Serve` settles the claim when the handler returns or panics. `ok` and `large` did the work: `store.Complete` replaces whatever the key holds with the answer (or the `TooLarge` marker) and a new `TTL`. `fail` (a status outside 200 to 399, a stream, an answer the chain did not produce, a panic): the deferred `store.Release(key, token)` removes the key's claim when it holds `r`'s token, and nothing else |
 | `ClaimError(r)` | only with `ClaimFails`: `store.Claim` takes the claim of a free key and returns an error; `Serve` calls `store.Release` with its token and answers 500 |
+| `ClaimLost(r)`, `ClaimAgain(r)` | only with `ClaimsResend`: `claimScript` takes the claim of a free key and the reply is lost, then the client sends the same script, any steps of the others later; a claim that holds the caller's own token is `claimed` again |
 | `FinishUnkept(r, o)` | only with `CompleteFails`: `middleware.keep` finds every `Complete` failing (the second try and the `TooLarge` marker included) and leaves the claim |
 | `Expire` | an answer outlives its `TTL`; with `ClaimsLapse` a claim outlives `InFlight` while its request still runs |
 | `Evict` | `memory.evict` drops the answer before its time, oldest first, when another key needs room; a claim within its time is kept |
@@ -70,13 +73,14 @@ A store written outside this repository is held by the interface: it must keep t
 | `Evicted.cfg` | violation `HandlerRunsOnce` | quick | accepted race (ADR 0090): answers dropped under pressure, a request sent again runs again |
 | `Failing.cfg` | ok | quick | every property with a store that fails (`ClaimFails`, `CompleteFails`), claims within `InFlight`; plants `ReleaseOnClaimError`, `HoldUnkept` |
 | `FailingLapse.cfg` | ok | quick | the failing store with claims that lapse: no run beside a live claim but the lapsed one, no foreign answer, no claim left behind but the unkept one |
+| `Resend.cfg` | ok | quick | every property with a client that sends a claim again; plant `ClaimKnowsToken`; 871 distinct states |
 | `FailingRunsAgain.cfg` | violation `NoRunAfterKeptWork` | quick | accepted race (ADR 0090): a store that kept nothing of a request's work leaves only the claim, and a request sent again after `InFlight` runs it again |
 
 The race the lapse leaves is now exactly one: a handler that runs longer than `InFlight` loses its claim, a duplicate takes the key and runs beside it. `Lapse.cfg` holds `NoRunAfterKeptWork`, so the second run never starts after the first finished, and `NoRunBesideALiveClaim`, so a third never runs beside the second: the lapsed request's `Release` names its own token and leaves the second request's claim. `NoRunBesideARun`, unchanged, does not hold in `Lapse.cfg` (Claim(1), Expire, Claim(2): two run), which is the race itself. `InFlight` is set above the longest the route takes.
 
 ## Calibration
 
-`go run ./cmd/mutate idempotency` runs the eighteen mutations of `mutations.json`, ten in the middleware and the in-memory store and four in each shared store; each makes its test fail.
+`go run ./cmd/mutate idempotency` runs the nineteen mutations of `mutations.json`, ten in the middleware and the in-memory store, four in each shared store and one more in `redis/idempotency`; each makes its test fail.
 
 | Plant FALSE | Breaks | Run | Mutation test |
 |---|---|---|---|
@@ -90,6 +94,7 @@ The race the lapse leaves is now exactly one: a handler that runs longer than `I
 | `ReleaseChecksToken` (`Release(key)` with no token, the code before it) | `NoRunBesideALiveClaim` | request 1's claim lapses, request 2 claims, request 1 fails and removes request 2's claim, request 3 claims and runs beside request 2 | `TestARequestThatLostItsClaimAndFailsDoesNotReleaseTheClaimOfTheRequestAfterIt` |
 | `ReleaseOnClaimError` (no `Release` after a failed `Claim`, the code before it) | `NoClaimLeftBehind` | request 1's `Claim` takes the claim and fails, request 2 is a 409 | `TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug` |
 | `HoldUnkept` (the claim released after a failed `Complete`, the code before it) | `AnswerKept`, `NoRunAfterKeptWork` | request 1 does its work, the store keeps nothing, request 2 runs it again | same test |
+| `ClaimKnowsToken` (a claim run again finds the key held, the script before it) | `NoClaimLeftBehind` | request 1's claim is taken and the reply lost, the claim runs again and request 1 is answered 409 `running` with its own claim holding the key | `TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug` |
 
 ## Conformance
 
@@ -105,11 +110,13 @@ The configurations with `ClaimFails` or `CompleteFails` give the middleware a `S
 
 With each mutation back in, conformance fails on all but `ClaimAtomic`, which cannot be held from outside: lookup and write sit in one locked section of `memory.Claim`, so the planted `Look` is played as the `Claim` and `Write` is no step. `TestRequestsSentTogetherWithTheSameKeyRunTheHandlerOnce` (eight requests with one key, ten times: one handler entered, the rest 409) and `bitetest.TestIdempotencyStore` (eight callers, sixty rounds) cover it; its mutation opens a five-millisecond gap between lookup and write and both fail. With `ReleaseChecksToken`'s mutation in, the planted run of `Lapse.cfg` fails conformance: request 3 runs where the model says it is a 409.
 
+A claim sent again is played against a `Store` that runs the claim, waits for the step and runs it again with the same claim, over `redis/idempotency` only: `pgx` sends no statement twice, and the in-memory store is called in the process.
+
 The shared stores are played by `shared_test.go` on two instances of the app, each with its own `idempotency.New` over one store, request `n` sent to instance `n % 2` on one `bitetest.Clock`; the configurations with `Evicts` are left out, since a shared store drops nothing to make room. `pg/idempotency` runs on a schema of its own (`pgtest.Open`, skipped without `BITES_PG_URL`), `redis/idempotency` under a prefix of its own (skipped without `BITES_REDIS_URL`).
 
-- `TestThePostgresStoreFollowsEveryRunTheModelGivesForAPlantedBug` and `TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug`: the planted run of each plant of `Idempotency.cfg`, `Lapse.cfg` and `Failing.cfg`.
+- `TestThePostgresStoreFollowsEveryRunTheModelGivesForAPlantedBug` and `TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug`: the planted run of each plant of `Idempotency.cfg`, `Lapse.cfg` and `Failing.cfg`, and on Redis of `Resend.cfg`.
 - `TestTheSharedStoresDoWhatTheAcceptedRaceSaysTheyDo`: `LapseRunsTwice.cfg` against `Lapse.cfg`, on each store.
-- `TestTheSharedStoresFollowTheModelInSeededRandomOrders`: 20 seeded orders of up to 14 steps of `Idempotency.cfg`, `Lapse.cfg`, `Failing.cfg` and `FailingLapse.cfg`, on each store.
+- `TestTheSharedStoresFollowTheModelInSeededRandomOrders`: 20 seeded orders of up to 14 steps of `Idempotency.cfg`, `Lapse.cfg`, `Failing.cfg` and `FailingLapse.cfg`, on each store, and of `Resend.cfg` on Redis.
 
 Each store's mutations: `ClaimAtomic` takes out the guard that a claim replaces only an ended entry (the `WHERE t.expires <= $5` of the `INSERT`, the liveness test of the claim script), so every caller is `Claimed`, which `TestTheStoreKeepsTheContractOfEveryIdempotencyStore` in the module fails (the suite's eight callers, and every subtest that expects `Running`); a claim through HTTP cannot be split, as for the memory store. `CompleteAlways` keeps an answer only over a claim (an `UPDATE ... WHERE token IS NOT NULL`, a script that returns when the key is not a claim), `ReleaseKeepsAnswers` lets `Release` remove an answer, `ReleaseChecksToken` lets it remove any claim; each fails the planted run of `Lapse.cfg` in the store's conformance test, at its last observation.
 

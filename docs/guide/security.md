@@ -648,13 +648,15 @@ With Redis or Valkey, use the module [`redis/ratelimit`](../reference/redisratel
 Give it to `app.Manage`, and an unreachable Redis stops the start instead of failing the first limited request.
 
 ```go
-client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := ratelimit.New(client)
 app.Manage(store) // optional: a Redis that does not answer PING stops the start
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 ```
 
 Give the server `maxmemory-policy noeviction` (or room). A Redis that evicts buckets resets limits, and one that restarts without persistence resets them once.
+
+Set `ContextTimeoutEnabled: true` on the client, for every Redis store. Without it, a deadline does not end a call, and the store's `Check` logs that at Warn.
 
 ## Keeping a session
 
@@ -799,7 +801,7 @@ With Redis or Valkey, the store is the module [`redis/session`](../reference/red
 `app.Manage(store)` is optional. It makes a Redis that does not answer stop the start.
 
 ```go
-client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := session.New(client)
 app.Manage(store)
 session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})

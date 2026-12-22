@@ -39,7 +39,7 @@ func redisURL(t testing.TB) string {
 }
 
 // newClient returns a client of the test server, or of addr when it is given (a proxy in front of
-// it), closed at the end of the test.
+// it), closed at the end of the test. ContextTimeoutEnabled is on, as the package's examples have it.
 func newClient(t testing.TB, addr string) *redis.Client {
 	t.Helper()
 	o, err := redis.ParseURL(redisURL(t))
@@ -49,6 +49,7 @@ func newClient(t testing.TB, addr string) *redis.Client {
 	if addr != "" {
 		o.Addr = addr
 	}
+	o.ContextTimeoutEnabled = true
 	c := redis.NewClient(o)
 	t.Cleanup(func() { c.Close() })
 	return c
@@ -222,7 +223,7 @@ func TestNewRefusesAClientOrAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 		o    broker.Options
 		want string
 	}{
-		"no client":        {nil, broker.Options{}, `redis/broker.NewWith: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`},
+		"no client":        {nil, broker.Options{}, `redis/broker.NewWith: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})`},
 		"a nil pointer":    {nilClient, broker.Options{}, "client is nil"},
 		"a ring":           {ring, broker.Options{}, "client is a *redis.Ring, which sends a PUBLISH to the shard of its channel and the pattern subscription to the shard of the pattern"},
 		"long prefix":      {ok, broker.Options{Prefix: strings.Repeat("p", 65)}, "is 65 bytes, over 64"},
@@ -1319,4 +1320,68 @@ func TestBlackholedPingIsBoundedAndMarksBrokerNotReady(t *testing.T) {
 
 	waitFor(t, "broker ready before blackhole", b.Ready)
 	waitFor(t, "watchdog detects silent connection and marks not ready", func() bool { return !b.Ready() })
+}
+
+func TestAPublishOnAServerThatStopsAnsweringReturnsAtPublishTimeoutWithoutContextTimeoutEnabledToo(t *testing.T) {
+	for name, enabled := range map[string]bool{"ContextTimeoutEnabled off": false, "ContextTimeoutEnabled on": true} {
+		t.Run(name, func(t *testing.T) {
+			px := newProxy(t)
+			o, err := redis.ParseURL(redisURL(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			o.Addr, o.ContextTimeoutEnabled = px.addr(), enabled
+			o.ReadTimeout, o.MaxRetries = 4*time.Second, -1
+			c := redis.NewClient(o)
+			t.Cleanup(func() { c.Close() })
+			b := broker.NewWith(c, broker.Options{Prefix: prefixFor(t), PublishTimeout: 200 * time.Millisecond, Log: quiet})
+			t.Cleanup(func() { b.Close() })
+			payload := []byte("x")
+			if err := b.Publish(context.Background(), "room", payload); err != nil {
+				t.Fatal(err)
+			}
+			px.stalled.Store(true)
+			start := time.Now()
+			err = b.Publish(context.Background(), "room", payload)
+			payload[0] = 'y' // the caller's again, which the race detector holds Publish to
+			if took := time.Since(start); !errors.Is(err, realtime.ErrBrokerDown) || took > 2*time.Second {
+				t.Fatalf("Publish on a server that stopped answering = %v after %v; want ErrBrokerDown at the PublishTimeout of 200ms", err, took)
+			}
+			gaveUp, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(20*time.Millisecond, cancel)
+			start = time.Now()
+			err = b.Publish(gaveUp, "room", payload)
+			if took := time.Since(start); err == nil || took > 2*time.Second {
+				t.Fatalf("Publish whose caller gave up = %v after %v", err, took)
+			}
+			if !enabled && !errors.Is(err, context.Canceled) {
+				t.Fatalf("Publish whose caller gave up = %v; want context.Canceled", err)
+			}
+		})
+	}
+}
+
+func TestNewSaysAtWarnThatAClientWithoutContextTimeoutEnabledIgnoresDeadlines(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		var log logBuf
+		c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", ContextTimeoutEnabled: enabled})
+		broker.NewWith(c, broker.Options{Log: log.logger()}).Close()
+		c.Close()
+		warned := strings.Contains(log.String(), "level=WARN") && strings.Contains(log.String(), "redis/broker: the client has ContextTimeoutEnabled off")
+		if warned == enabled {
+			t.Errorf("ContextTimeoutEnabled %v: log = %q", enabled, log.String())
+		}
+	}
+}
+
+func TestTheComponentNameOfABrokerCarriesItsPrefix(t *testing.T) {
+	c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", ContextTimeoutEnabled: true})
+	t.Cleanup(func() { c.Close() })
+	for prefix, want := range map[string]string{"": "redisbroker/bites", "chat": "redisbroker/chat"} {
+		b := broker.NewWith(c, broker.Options{Prefix: prefix, Log: quiet})
+		if got := b.ComponentName(); got != want {
+			t.Errorf("ComponentName with Prefix %q = %q; want %q", prefix, got, want)
+		}
+		b.Close()
+	}
 }

@@ -244,8 +244,8 @@ func (s *Store) Migrations() migrate.Set {
 // Secondary() given to Manage.
 func (s *Store) MigrationTarget() bites.Migrator { return s.target }
 
-// ComponentName is what the log and the errors of a failed start call the Store by: "pgratelimit/<table>"
-// (Options.Table, so "pgratelimit/bites_ratelimit" by default).
+// ComponentName is what the log and the errors of a failed start call the Store by:
+// "pgratelimit/<table>" (Options.Table, so "pgratelimit/bites_ratelimit" by default).
 func (s *Store) ComponentName() string { return "pgratelimit/" + s.opt.Table }
 
 var requiredColumns = []string{"key_hash", "tat"}

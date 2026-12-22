@@ -7,7 +7,7 @@
 `github.com/nevindra/bites/modules/redis/session` is a package of the `modules/redis` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/redis/go-redis/v9` at v9.23.0 and works with Redis 4.0 or later and with Valkey. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/redis/session && go test ./...`, and the tests that need a server run when `BITES_REDIS_URL` names one (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suites against a cluster. The decision is [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md); the interface it implements is [`SessionStore`](./security.md#sessionsessionstore) ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)), and it passes [`bitetest.TestSessionStore`](./bitetest.md#bitetesttestsessionstore).
 
 ```go
-client := redis.NewClient(&redis.Options{Addr: "localhost:6379"}) // Valkey too
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true}) // Valkey too
 store := session.New(client)
 app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
 logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
@@ -43,7 +43,7 @@ New returns a Store on `client`, the application's: any `redis.UniversalClient`,
 
 | Mistake | Message begins |
 |---|---|
-| `client` is nil | `client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})` |
+| `client` is nil | `client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})` |
 | `Prefix` contains `{` or `}` | `Prefix "<p>" contains a brace: the Store puts the prefix inside braces, a Redis Cluster hash tag, so give a prefix such as "<p without braces>" without '{' or '}', or leave it empty for "bites:session"` |
 
 ### `redis/session.NewWith`
@@ -94,7 +94,7 @@ ComponentName is what the log and the errors of a failed start call the Store by
 func (s *Store) Check(ctx context.Context) error
 ```
 
-Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redis/session: Redis does not answer PING: <error>: check the address and the credentials of the client given to redis/session.New`, naming the Store.
+Check pings Redis. It is the Store's check at start, run by `app.Manage` before the app accepts connections: an unreachable server, or credentials it refuses, stops the start with `redis/session: Redis does not answer PING: <error>: check the address and the credentials of the client given to redis/session.New`, naming the Store. It logs at Warn, without stopping the start, when the client has `ContextTimeoutEnabled` off: go-redis then leaves a context's deadline out of its reads and writes.
 
 ### `redis/session.Store.Load`
 

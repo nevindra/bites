@@ -1,8 +1,13 @@
 package cache_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
+	"log/slog"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -12,6 +17,7 @@ import (
 	"github.com/nevindra/bites/cache"
 	"github.com/nevindra/bites/cache/cachetest"
 	rediscache "github.com/nevindra/bites/modules/redis/cache"
+	"github.com/nevindra/bites/modules/redis/internal/redisfault"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -111,7 +117,7 @@ func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 func TestNewRefusesANilClient(t *testing.T) {
 	defer func() {
 		msg := fmt.Sprint(recover())
-		if !strings.Contains(msg, `redis/cache.New: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`) || !strings.Contains(msg, "registered at cache_test.go:") {
+		if !strings.Contains(msg, `redis/cache.New: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})`) || !strings.Contains(msg, "registered at cache_test.go:") {
 			t.Fatalf("panic = %q", msg)
 		}
 	}()
@@ -236,5 +242,141 @@ func TestATTLUnderAMicrosecondIsClampedToOneMicrosecond(t *testing.T) {
 	}
 	if _, ok, err := st.Get(ctx, "lock"); err != nil || !ok {
 		t.Fatalf("Get of 1ns entry = (%v, %v); want live", ok, err)
+	}
+}
+
+// faultyStore is a Store whose client has the faults of f, with the store of newStore beside it on
+// the same keys. Both its Add and Increment scripts are in the server before it returns, so a reply
+// f loses is a script's and not a NOSCRIPT.
+func faultyStore(t *testing.T, f *redisfault.Faults) (faulty, sound cache.Store) {
+	t.Helper()
+	sound, _, p := newStore(t)
+	o, err := redis.ParseURL(redisURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Dialer = f.Dialer
+	c := redis.NewClient(o)
+	t.Cleanup(func() { c.Close() })
+	faulty = prefixed{rediscache.New(c), p}
+	ctx := context.Background()
+	if _, err := faulty.Add(ctx, "warm", []byte("w"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := faulty.DeleteIf(ctx, "warm", []byte("w")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := faulty.Increment(ctx, "warm-n", 1, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	return faulty, sound
+}
+
+func TestAnAddWhoseReplyWasLostAndWasSentAgainStillSaysItTookTheKey(t *testing.T) {
+	var f redisfault.Faults
+	s, _ := faultyStore(t, &f)
+	ctx := context.Background()
+	f.LoseReply("evalsha")
+	if ok, err := s.Add(ctx, "k", []byte("v"), time.Minute); err != nil || !ok || f.Lost() != 1 {
+		t.Fatalf("Add whose reply was lost = %v, %v (%d replies lost); want true: the script that was sent again is the one that took the key", ok, err, f.Lost())
+	}
+	if ok, err := s.Add(ctx, "k", []byte("v"), time.Minute); err != nil || ok {
+		t.Fatalf("a second Add of the same value = %v, %v; want false: it is another call", ok, err)
+	}
+}
+
+func TestADeleteIfWhoseReplyWasLostAndWasSentAgainStillSaysItRemovedTheEntry(t *testing.T) {
+	var f redisfault.Faults
+	s, _ := faultyStore(t, &f)
+	ctx := context.Background()
+	if _, err := s.Add(ctx, "k", []byte("v"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	f.LoseReply("evalsha")
+	if ok, err := s.DeleteIf(ctx, "k", []byte("v")); err != nil || !ok || f.Lost() != 1 {
+		t.Fatalf("DeleteIf whose reply was lost = %v, %v (%d replies lost); want true", ok, err, f.Lost())
+	}
+	if ok, err := s.DeleteIf(ctx, "k", []byte("v")); err != nil || ok {
+		t.Fatalf("a second DeleteIf = %v, %v; want false: it is another call", ok, err)
+	}
+	if _, found, err := s.Get(ctx, "k"); err != nil || found {
+		t.Fatalf("Get after DeleteIf = %v, %v; want no entry", found, err)
+	}
+	if ok, err := s.Add(ctx, "k", []byte("w"), time.Minute); err != nil || !ok {
+		t.Fatalf("Add after DeleteIf = %v, %v; want the key free", ok, err)
+	}
+}
+
+func TestALockTakenAndReleasedThroughLostRepliesIsHeldOnceAndFreedOnce(t *testing.T) {
+	var f redisfault.Faults
+	s, sound := faultyStore(t, &f)
+	ctx := context.Background()
+	c := cache.New(cache.Options{Store: s})
+	f.LoseReply("evalsha")
+	l, err := c.TryLock(ctx, "job", time.Minute)
+	if err != nil {
+		t.Fatalf("TryLock of a free lock whose reply was lost = %v; want it held", err)
+	}
+	if _, err := cache.New(cache.Options{Store: sound}).TryLock(ctx, "job", time.Minute); !errors.Is(err, cache.ErrLocked) {
+		t.Fatalf("another instance's TryLock = %v; want ErrLocked", err)
+	}
+	f.LoseReply("evalsha")
+	if err := l.Release(ctx); err != nil {
+		t.Fatalf("Release whose reply was lost = %v; want nil: it freed the lock", err)
+	}
+	if _, err := c.TryLock(ctx, "job", time.Minute); err != nil {
+		t.Fatalf("TryLock after Release = %v", err)
+	}
+	if f.Lost() != 2 {
+		t.Fatalf("%d replies were lost; want 2", f.Lost())
+	}
+}
+
+func TestAnIncrementWhoseReplyWasLostIsNotSentAgain(t *testing.T) {
+	var f redisfault.Faults
+	s, sound := faultyStore(t, &f)
+	ctx := context.Background()
+	f.LoseReply("evalsha")
+	if n, err := s.Increment(ctx, "n", 1, time.Minute); err == nil || f.Lost() != 1 {
+		t.Fatalf("Increment whose reply was lost = %d, %v (%d replies lost); want the error of the lost reply", n, err, f.Lost())
+	}
+	if n, err := sound.Increment(ctx, "n", 0, time.Minute); err != nil || n != 1 {
+		t.Fatalf("the counter is %d, %v; want 1: the one Increment counted once", n, err)
+	}
+}
+
+func TestCheckSaysAtWarnThatAClientWithoutContextTimeoutEnabledIgnoresDeadlines(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		o, err := redis.ParseURL(redisURL(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.ContextTimeoutEnabled = enabled
+		c := redis.NewClient(o)
+		t.Cleanup(func() { c.Close() })
+		var log bytes.Buffer
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+		app.Manage(rediscache.New(c))
+		bitetest.New(t, app)
+		if warned := strings.Contains(log.String(), "level=WARN msg=\"redis/cache: the client has ContextTimeoutEnabled off"); warned == enabled {
+			t.Errorf("ContextTimeoutEnabled %v: log = %q", enabled, log.String())
+		}
+	}
+}
+
+func TestTwoStoresOfClientsThatPointApartHaveTwoComponentNames(t *testing.T) {
+	name := func(c redis.UniversalClient) string {
+		t.Cleanup(func() { c.Close() })
+		return rediscache.New(c).ComponentName()
+	}
+	for _, x := range []struct{ got, want string }{
+		{name(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})), "rediscache/127.0.0.1:1"},
+		{name(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DB: 3})), "rediscache/127.0.0.1:1/3"},
+		{name(redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{"127.0.0.1:2", "127.0.0.1:3"}})), "rediscache/127.0.0.1:2"},
+		{name(redis.NewRing(&redis.RingOptions{Addrs: map[string]string{"b": "127.0.0.1:5", "a": "127.0.0.1:4"}})), "rediscache/127.0.0.1:4"},
+	} {
+		if x.got != x.want {
+			t.Errorf("ComponentName = %q; want %q", x.got, x.want)
+		}
 	}
 }

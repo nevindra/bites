@@ -36,7 +36,7 @@
     "edits": [
       {
         "file": "modules/redis/cache/cache.go",
-        "find": "if e and e > now then return 0 end\n",
+        "find": "if e and e > now then\n\tif r[2] == ARGV[5] then return 1 end\n\treturn 0\nend\n",
         "replace": ""
       }
     ]
@@ -178,6 +178,34 @@
         "file": "modules/redis/cache/cache.go",
         "find": "if e and e > now and r[2] == ARGV[3] then",
         "replace": "if e and r[2] == ARGV[3] then"
+      }
+    ]
+  },
+  {
+    "plant": "AddKnowsItsCall",
+    "test": {
+      "dir": "modules/redis/cache",
+      "run": "TestAnAddWhoseReplyWasLostAndWasSentAgainStillSaysItTookTheKey"
+    },
+    "edits": [
+      {
+        "file": "modules/redis/cache/cache.go",
+        "find": "\tif r[2] == ARGV[5] then return 1 end\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "DeleteKnowsItsCall",
+    "test": {
+      "dir": "modules/redis/cache",
+      "run": "TestADeleteIfWhoseReplyWasLostAndWasSentAgainStillSaysItRemovedTheEntry"
+    },
+    "edits": [
+      {
+        "file": "modules/redis/cache/cache.go",
+        "find": "if r[3] == ARGV[3] then return 1 end\n",
+        "replace": ""
       }
     ]
   }

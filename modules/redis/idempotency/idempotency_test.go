@@ -18,6 +18,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/idempotency"
 	redisidempotency "github.com/nevindra/bites/modules/redis/idempotency"
+	"github.com/nevindra/bites/modules/redis/internal/redisfault"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -119,7 +120,7 @@ func TestNewRefusesANilClientNamingTheLine(t *testing.T) {
 		}()
 		f()
 	}
-	check(`redis/idempotency.New: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379"})`, func() { redisidempotency.New(nil) })
+	check(`redis/idempotency.New: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})`, func() { redisidempotency.New(nil) })
 	var typedNil *redis.Client
 	check("redis/idempotency.NewWith: client is nil", func() { redisidempotency.NewWith(typedNil, redisidempotency.Options{}) })
 }
@@ -374,5 +375,55 @@ func TestCheckAsksEveryMasterOfAClusterAndNamesTheOneThatMayEvict(t *testing.T) 
 	}
 	if l := log.String(); !strings.Contains(l, "server="+second) || !strings.Contains(l, "maxmemory_policy=allkeys-lru") {
 		t.Fatalf("no Warn naming the master that may evict:\n%s", l)
+	}
+}
+
+func TestARequestWhoseClaimLostItsReplyAndWasSentAgainRunsOnce(t *testing.T) {
+	_, _, p := newStore(t)
+	var f redisfault.Faults
+	o, err := redis.ParseURL(redisURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Dialer = f.Dialer
+	c := redis.NewClient(o)
+	t.Cleanup(func() { c.Close() })
+	store := redisidempotency.NewWith(c, redisidempotency.Options{Prefix: p, Log: quiet})
+	if err := store.Check(context.Background()); err != nil { // the scripts are in the server
+		t.Fatal(err)
+	}
+	type in struct{ Body struct{ Amount int } }
+	type out struct{ Charged int }
+	var runs atomic.Int32
+	app := bites.New(bites.Options{Logger: quiet})
+	app.Public().Post("/payments", func(_ context.Context, i in) (bites.Created[out], error) {
+		runs.Add(1)
+		return bites.Created[out]{Body: out{Charged: i.Body.Amount}, Location: "/payments/1"}, nil
+	}, bites.Use(idempotency.New(idempotency.Options{Required: true, Store: store})))
+	client := bitetest.New(t, app)
+
+	f.LoseReply("evalsha") // the next script is the request's claim
+	client.Do(bitetest.Request{Method: "POST", Target: "/payments", Body: []byte(`{"amount":5}`), Header: map[string][]string{"Content-Type": {"application/json"}, "Idempotency-Key": {"pay-1"}}}).Expect(201)
+	if runs.Load() != 1 || f.Lost() != 1 {
+		t.Fatalf("the handler ran %d times and %d replies were lost; want 1 and 1", runs.Load(), f.Lost())
+	}
+}
+
+func TestCheckSaysAtWarnThatAClientWithoutContextTimeoutEnabledIgnoresDeadlines(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		o, err := redis.ParseURL(redisURL(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.ContextTimeoutEnabled = enabled
+		c := redis.NewClient(o)
+		t.Cleanup(func() { c.Close() })
+		var log bytes.Buffer
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+		app.Manage(redisidempotency.NewWith(c, redisidempotency.Options{Log: slog.New(slog.NewTextHandler(&log, nil))}))
+		bitetest.New(t, app)
+		if warned := strings.Contains(log.String(), "level=WARN msg=\"redis/idempotency: the client has ContextTimeoutEnabled off"); warned == enabled {
+			t.Errorf("ContextTimeoutEnabled %v: log = %q", enabled, log.String())
+		}
 	}
 }

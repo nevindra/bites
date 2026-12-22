@@ -21,9 +21,15 @@
 // noeviction may drop one under memory pressure; Check says so at Warn. With noeviction, a server
 // out of memory refuses a new claim, which is idempotency.ErrStoreFull and a 503.
 //
+// Set ContextTimeoutEnabled on the client, or go-redis leaves a context's deadline out of its reads
+// and writes and a server that stops answering holds a request for the client's ReadTimeout; Check
+// says so at Warn. go-redis also sends a script again when its reply is lost (its MaxRetries), and
+// each of the three answers the second run as the first: a claim that holds the same token is
+// Claimed again, so the request is not told that it is running.
+//
 //	import redisidempotency "github.com/nevindra/bites/modules/redis/idempotency"
 //
-//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 //	store := redisidempotency.New(client)
 //	app.Manage(store) // Check pings the server and reads its eviction policy before the app serves
 //	pay := idempotency.New(idempotency.Options{Required: true, Store: store})
@@ -48,6 +54,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/idempotency"
+	"github.com/nevindra/bites/modules/redis/internal/goredis"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -98,7 +105,7 @@ func NewWith(client redis.UniversalClient, o Options) *Store { return newStore("
 func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 	_, file, line, _ := runtime.Caller(2)
 	if client == nil || nilPointer(client) {
-		panic(fmt.Sprintf("redis/idempotency.%s: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})\n\tregistered at %s:%d", fn, filepath.Base(file), line))
+		panic(fmt.Sprintf("redis/idempotency.%s: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\", ContextTimeoutEnabled: true})\n\tregistered at %s:%d", fn, filepath.Base(file), line))
 	}
 	if o.Prefix == "" {
 		o.Prefix = DefaultPrefix
@@ -109,8 +116,8 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 	return &Store{client: client, opt: o}
 }
 
-// ComponentName is what the log and the errors of a failed start call the Store by: "redisidempotency/<prefix>"
-// ("redisidempotency/bites:idempotency" by default).
+// ComponentName is what the log and the errors of a failed start call the Store by:
+// "redisidempotency/<prefix>" ("redisidempotency/bites:idempotency" by default).
 func (s *Store) ComponentName() string { return "redisidempotency/" + s.opt.Prefix }
 
 // Check pings the server and returns its error, naming the Store; the app calls it at start when the
@@ -119,12 +126,16 @@ func (s *Store) ComponentName() string { return "redisidempotency/" + s.opt.Pref
 // then reads the server's maxmemory and maxmemory_policy from INFO
 // memory and logs at Warn when the server may evict a key (a maxmemory and a policy other than
 // noeviction), since an evicted claim lets a duplicate run beside the request it repeats, or when
-// INFO cannot be read and the policy is unknown. Neither stops the start. On a *redis.ClusterClient
-// it loads the scripts and reads the policy on every master, each with a memory and a policy of its
-// own, and a Warn names the master.
+// INFO cannot be read and the policy is unknown. It also logs at Warn when the client has
+// ContextTimeoutEnabled off, since a context's deadline then does not end a call. No Warn stops the
+// start. On a *redis.ClusterClient it loads the scripts and reads the policy on every master, each
+// with a memory and a policy of its own, and a Warn names the master.
 func (s *Store) Check(ctx context.Context) error {
 	if err := s.client.Ping(ctx).Err(); err != nil {
 		return fmt.Errorf("redis/idempotency: Redis does not answer PING: %w: check the address and the credentials of the client given to redis/idempotency.New", err)
+	}
+	if honoured, known := goredis.Deadlines(s.client); known && !honoured {
+		s.opt.Log.Warn("redis/idempotency: "+goredis.DeadlineWarning, "store", s.ComponentName())
 	}
 	cluster, ok := s.client.(*redis.ClusterClient)
 	if !ok {
@@ -202,12 +213,17 @@ func nilPointer(v any) bool {
 var (
 	// claim: ARGV 1 now, 2 the claim's end, 3 fingerprint, 4 token, 5 the key's TTL in
 	// milliseconds. It answers {"claimed"}, {"running", fingerprint} or {"done", fingerprint,
-	// answer}, every element a string, so a missing field never cuts the reply short.
+	// answer}, every element a string, so a missing field never cuts the reply short. A live claim
+	// that holds the caller's token is "claimed" again: go-redis sends a script a second time when
+	// the reply of the first is lost.
 	claimScript = redis.NewScript(`#!lua
-local r = redis.call('HMGET', KEYS[1], 'e', 's', 'f', 'a')
+local r = redis.call('HMGET', KEYS[1], 'e', 's', 'f', 'a', 't')
 local e = tonumber(r[1])
 if e and e > tonumber(ARGV[1]) then
-	if r[2] == 'c' then return {'running', r[3] or ''} end
+	if r[2] == 'c' then
+		if r[5] == ARGV[4] then return {'claimed'} end
+		return {'running', r[3] or ''}
+	end
 	return {'done', r[3] or '', r[4] or ''}
 end
 redis.call('DEL', KEYS[1])

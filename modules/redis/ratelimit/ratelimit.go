@@ -11,7 +11,12 @@
 // migrates. The time is bites.Now(ctx), the application's clock, never Redis's, so instances whose clocks differ by a skew differ in their limit by at most that skew.
 // The package depends on github.com/redis/go-redis/v9 and works with Valkey as it does with Redis.
 //
-//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+// Set ContextTimeoutEnabled on the client, or go-redis leaves a context's deadline out of its reads
+// and writes and a server that stops answering holds a request for the client's ReadTimeout; Check
+// says so at Warn. Take's script is sent one time whatever the client's MaxRetries says, so a
+// request is spent once or not at all, and a lost reply is an error that OnStoreError answers.
+//
+//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 //	store := ratelimit.New(client)
 //	app.Manage(store) // an unreachable Redis stops the start
 //	perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
@@ -34,6 +39,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/modules/redis/internal/goredis"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -103,7 +109,7 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 	_, file, line, _ := runtime.Caller(2)
 	where := fmt.Sprintf("%s:%d", filepath.Base(file), line)
 	if client == nil || nilPointer(client) {
-		panic(fmt.Sprintf("redis/ratelimit.%s: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})\n\tregistered at %s", fn, where))
+		panic(fmt.Sprintf("redis/ratelimit.%s: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\", ContextTimeoutEnabled: true})\n\tregistered at %s", fn, where))
 	}
 	if o.Prefix == "" {
 		o.Prefix = DefaultPrefix
@@ -117,16 +123,20 @@ func nilPointer(v any) bool {
 	return r.Kind() == reflect.Pointer && r.IsNil()
 }
 
-// ComponentName is what the log and the errors of a failed start call the Store by: "redisratelimit/<prefix>"
-// ("redisratelimit/bites:ratelimit" by default).
+// ComponentName is what the log and the errors of a failed start call the Store by:
+// "redisratelimit/<prefix>" ("redisratelimit/bites:ratelimit" by default).
 func (s *Store) ComponentName() string { return "redisratelimit/" + s.opt.Prefix }
 
 // Check pings Redis. It is the Store's check at start, run by app.Manage before the app accepts
 // connections: an unreachable server, or a wrong password, stops the start naming the Store, and
-// the error says what Redis answered.
+// the error says what Redis answered. It logs at Warn when the client has ContextTimeoutEnabled
+// off, since a context's deadline then does not end a Take.
 func (s *Store) Check(ctx context.Context) error {
 	if err := s.client.Ping(ctx).Err(); err != nil {
 		return fmt.Errorf("redis/ratelimit: Redis does not answer PING: %w: check the address and the credentials of the client given to redis/ratelimit.New", err)
+	}
+	if honoured, known := goredis.Deadlines(s.client); known && !honoured {
+		bites.Logger(ctx).Warn("redis/ratelimit: "+goredis.DeadlineWarning, "store", s.ComponentName())
 	}
 	return nil
 }
@@ -146,7 +156,9 @@ func (s *Store) key(limiter, key string) string {
 // Take spends t.Cost requests (one when 0) of the bucket of t.Key for the limiter t.Limiter at
 // bites.Now(ctx), for a bucket of t.Burst requests that earns one back every t.Interval, with one
 // script and so one round trip (two the first time after Redis started or flushed its scripts,
-// when the script is sent whole), and says what is left (see limit.Store). It is atomic for a
+// when the script is sent whole), and says what is left (see limit.Store). The script is sent one
+// time whatever the client's MaxRetries says, so a request is spent once or not at all: when the
+// reply is lost, the Take is an error and the request may or may not have been spent. It is atomic for a
 // limiter and a key across every instance that shares the Redis. A request that is refused changes
 // nothing. The time is the application's clock, never Redis's: see ADR 0093 for what a skew between
 // instances does. Time is kept in whole microseconds: an interval with a fraction of one is rounded
@@ -177,7 +189,7 @@ func (s *Store) Take(ctx context.Context, tk limit.Take) (limit.Decision, error)
 	if t < 0 || t > maxExact/2 {
 		return limit.Decision{}, fmt.Errorf("redis/ratelimit: now is %v, which is outside the years 1970 to 2112 that a Lua number holds exactly in microseconds", now)
 	}
-	res, err := take.Run(ctx, s.client, []string{s.key(tk.Limiter, tk.Key)}, t, spend, length, grace.Microseconds()).Slice()
+	res, err := take.Run(ctx, goredis.Once{UniversalClient: s.client}, []string{s.key(tk.Limiter, tk.Key)}, t, spend, length, grace.Microseconds()).Slice()
 	if err != nil {
 		return limit.Decision{}, fmt.Errorf("redis/ratelimit: take: %w", err)
 	}

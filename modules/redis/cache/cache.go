@@ -13,9 +13,16 @@
 // a key of its own, so a cluster spreads the cache over its shards. The package depends on
 // github.com/redis/go-redis/v9 and works with Valkey as it does with Redis.
 //
+// Set ContextTimeoutEnabled on the client, or go-redis leaves a context's deadline out of its reads
+// and writes and a server that stops answering holds a request for the client's ReadTimeout; Check
+// says so at Warn. go-redis also sends a script again when its reply is lost (its MaxRetries). Add,
+// DeleteIf and ExtendIf answer the second run as they answered the first, so a lock is never lost
+// that way. Increment's script is sent one time, so a delta is added once or not at all. Only
+// Delete may answer false for the entry it removed itself.
+//
 //	import rediscache "github.com/nevindra/bites/modules/redis/cache"
 //
-//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 //	store := rediscache.New(client)
 //	app.Manage(store) // optional: Check pings the server before the app accepts connections
 //	c := cache.New(cache.Options{Store: store})
@@ -25,15 +32,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/cache"
+	"github.com/nevindra/bites/modules/redis/internal/goredis"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -51,7 +62,8 @@ const maxExact = 1 << 53
 // wrong address stops the app before it serves instead of failing the first request that caches.
 // It has no tables to make and nothing to sweep, since Redis ends a key by itself.
 type Store struct {
-	c redis.UniversalClient
+	c    redis.UniversalClient
+	name string // ComponentName
 }
 
 // New returns a Store over client, the application's: any redis.UniversalClient, a *redis.Client
@@ -61,19 +73,49 @@ type Store struct {
 func New(client redis.UniversalClient) *Store {
 	if client == nil || nilPointer(client) {
 		_, file, line, _ := runtime.Caller(1)
-		panic(fmt.Sprintf("redis/cache.New: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})\n\tregistered at %s:%d", filepath.Base(file), line))
+		panic(fmt.Sprintf("redis/cache.New: client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\", ContextTimeoutEnabled: true})\n\tregistered at %s:%d", filepath.Base(file), line))
 	}
-	return &Store{c: client}
+	return &Store{c: client, name: componentName(client)}
 }
 
-// ComponentName is how the log and the errors of the app call the Store: "rediscache".
-func (s *Store) ComponentName() string { return "rediscache" }
+// ComponentName is how the log and the errors of the app call the Store: "rediscache/<address>", the
+// address of its client (the first of a cluster's Addrs, the first by name of a ring's), with "/<db>"
+// after it when the client selects a database other than 0, so that two Stores on two servers are told
+// apart. It is "rediscache" for a client of the application's own type, whose address cannot be read.
+func (s *Store) ComponentName() string { return s.name }
+
+func componentName(client redis.UniversalClient) string {
+	switch c := client.(type) {
+	case *redis.Client:
+		return database("rediscache/"+c.Options().Addr, c.Options().DB)
+	case *redis.ClusterClient:
+		if a := c.Options().Addrs; len(a) > 0 {
+			return "rediscache/" + a[0]
+		}
+	case *redis.Ring:
+		if a := c.Options().Addrs; len(a) > 0 {
+			return database("rediscache/"+a[slices.Min(slices.Collect(maps.Keys(a)))], c.Options().DB)
+		}
+	}
+	return "rediscache"
+}
+
+func database(name string, db int) string {
+	if db == 0 {
+		return name
+	}
+	return name + "/" + strconv.Itoa(db)
+}
 
 // Check pings the server and returns its error, naming the Store. The app calls it at start when
-// the Store is given to Manage.
+// the Store is given to Manage. It logs at Warn when the client has ContextTimeoutEnabled off, since
+// a context's deadline then does not end a call.
 func (s *Store) Check(ctx context.Context) error {
 	if err := s.c.Ping(ctx).Err(); err != nil {
 		return fmt.Errorf("redis/cache: the server does not answer a PING, so the cache cannot work: check the client's address and credentials: %w", err)
+	}
+	if honoured, known := goredis.Deadlines(s.c); known && !honoured {
+		bites.Logger(ctx).Warn("redis/cache: "+goredis.DeadlineWarning, "store", s.ComponentName())
 	}
 	return nil
 }
@@ -96,6 +138,11 @@ end
 `
 
 // ARGV of the scripts: 1 now in microseconds (or "" to use Redis TIME), then each script's own.
+//
+// go-redis sends a script again when its reply is lost. Get, set and delete come to the same state
+// the second time. Add and delif keep the number of the call that changed the key (ARGV 5 and 3), in
+// the fields n and x, and answer that call as they did before. Incr cannot be told apart from
+// another Increment, so it is sent one time.
 var (
 	// get: returns {life left in microseconds, value} when live, nil when missing or expired. The end
 	// is on this server's clock and not the app's, so the life left is what is answered. A corrupt end
@@ -120,13 +167,17 @@ local endt = string.format('%.0f', now + tonumber(ARGV[2]))
 redis.call('HSET', KEYS[1], 'e', endt, 'd', ARGV[3])
 redis.call('PEXPIRE', KEYS[1], ARGV[4])
 return 1`)
-	// add: as set; 1 when the key was free.
+	// add: as set, 5 the call; 1 when the key was free. It deletes no field, so the x of the delif
+	// that freed the key outlasts the next holder's add.
 	addScript = redis.NewScript(nowLuaWrite + `
-local e = tonumber(redis.call('HGET', KEYS[1], 'e'))
-if e and e > now then return 0 end
+local r = redis.call('HMGET', KEYS[1], 'e', 'n')
+local e = tonumber(r[1])
+if e and e > now then
+	if r[2] == ARGV[5] then return 1 end
+	return 0
+end
 local endt = string.format('%.0f', now + tonumber(ARGV[2]))
-redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[1], 'e', endt, 'd', ARGV[3])
+redis.call('HSET', KEYS[1], 'e', endt, 'd', ARGV[3], 'n', ARGV[5])
 redis.call('PEXPIRE', KEYS[1], ARGV[4])
 return 1`)
 	// del: 1 when a live entry was removed. An expired one is removed too, and is 0.
@@ -135,12 +186,18 @@ local e = tonumber(redis.call('HGET', KEYS[1], 'e'))
 redis.call('DEL', KEYS[1])
 if e and e > now then return 1 end
 return 0`)
-	// delif: 2 value; removes only a live entry holding exactly it.
+	// delif: 2 value, 3 the call; removes only a live entry holding exactly the value. What is left
+	// is an entry that ended (e is 0) with the call's number, for a minute at most and never past the
+	// end the entry had.
 	delIfScript = redis.NewScript(nowLuaWrite + `
-local r = redis.call('HMGET', KEYS[1], 'e', 'd')
+local r = redis.call('HMGET', KEYS[1], 'e', 'd', 'x')
+if r[3] == ARGV[3] then return 1 end
 local e = tonumber(r[1])
 if e and e > now and r[2] == ARGV[2] then
-	redis.call('DEL', KEYS[1])
+	redis.call('HDEL', KEYS[1], 'd', 'n')
+	redis.call('HSET', KEYS[1], 'e', '0', 'x', ARGV[3])
+	local left = redis.call('PTTL', KEYS[1])
+	if left < 0 or left > 60000 then redis.call('PEXPIRE', KEYS[1], 60000) end
 	return 1
 end
 return 0`)
@@ -257,7 +314,7 @@ func (s *Store) Add(ctx context.Context, key string, value []byte, ttl time.Dura
 	if err != nil {
 		return false, err
 	}
-	n, err := addScript.Run(ctx, s.c, []string{key}, now, ttlUs, value, ms).Int()
+	n, err := addScript.Run(ctx, s.c, []string{key}, now, ttlUs, value, ms, rand.Uint64()).Int()
 	if err != nil {
 		return false, fmt.Errorf("redis/cache: add: %w", err)
 	}
@@ -281,7 +338,7 @@ func (s *Store) DeleteIf(ctx context.Context, key string, value []byte) (bool, e
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	n, err := delIfScript.Run(ctx, s.c, []string{key}, nowArg(ctx), value).Int()
+	n, err := delIfScript.Run(ctx, s.c, []string{key}, nowArg(ctx), value, rand.Uint64()).Int()
 	if err != nil {
 		return false, fmt.Errorf("redis/cache: delete if: %w", err)
 	}
@@ -302,13 +359,15 @@ func (s *Store) ExtendIf(ctx context.Context, key string, value []byte, ttl time
 	return n == 1, nil
 }
 
-// Increment adds delta to the integer under key; see cache.Store.Increment.
+// Increment adds delta to the integer under key; see cache.Store.Increment. Its script is sent one
+// time whatever the client's MaxRetries says, so a delta is added once or not at all: when the reply
+// is lost, the Increment is an error and may or may not have counted.
 func (s *Store) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error) {
 	now, ttlUs, ms, err := when(ctx, ttl)
 	if err != nil {
 		return 0, err
 	}
-	n, err := incrScript.Run(ctx, s.c, []string{key}, now, ttlUs, ms, delta).Int64()
+	n, err := incrScript.Run(ctx, goredis.Once{UniversalClient: s.c}, []string{key}, now, ttlUs, ms, delta).Int64()
 	if err != nil {
 		if strings.Contains(err.Error(), "not an integer") || strings.Contains(err.Error(), "overflow") {
 			return 0, fmt.Errorf("redis/cache: increment: the entry is not an integer, or the sum overflows an int64, so nothing changed: increment only keys that Increment made (%w)", err)

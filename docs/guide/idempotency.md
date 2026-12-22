@@ -118,7 +118,7 @@ app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
 
 ```go
-client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := redisidempotency.New(client)
 app.Manage(store) // Check pings the server, and warns when it may evict a key
 pay := idempotency.New(idempotency.Options{Required: true, Store: store})
@@ -128,6 +128,7 @@ pay := idempotency.New(idempotency.Options{Required: true, Store: store})
 
 - **Postgres:** the table is logged, so a crash or a failover keeps every claim.
 - **Redis:** it must not evict a claim. Give it `maxmemory-policy noeviction`. With a `maxmemory`, a full server then answers every request with a key 503 and `Retry-After`. A Redis without persistence loses its claims when it restarts.
+- **Deadlines:** set `ContextTimeoutEnabled: true` on the Redis client. Without it, a deadline does not end a call, and `Check` logs that at Warn.
 
 A store of your own is three methods. `Claim` a key atomically with a token, `Complete` it with the answer, and `Release` the claim that holds the token. Each reads the time from `bites.Now(ctx)`. [`bitetest.TestIdempotencyStore`](../reference/bitetest.md#bitetesttestidempotencystore) holds it to its promises. See [testing a store you wrote](./testing.md#testing-a-store-you-wrote).
 

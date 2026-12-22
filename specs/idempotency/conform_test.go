@@ -98,9 +98,11 @@ type rig struct {
 	t       *testing.T
 	srv     [2]*bitetest.Client // the instances: one with the in-memory store, two sharing a store
 	clk     *bitetest.Clock
-	store   *failing // nil for the in-memory store made inside idempotency.New
-	lapse   bool     // the configuration's ClaimsLapse
-	evicts  bool     // the configuration's Evicts
+	store   *failing   // nil for the in-memory store made inside idempotency.New
+	resend  *resending // nil but with ClaimsResend
+	resume  [requests + 1]chan struct{}
+	lapse   bool // the configuration's ClaimsLapse
+	evicts  bool // the configuration's Evicts
 	other   map[int]bool
 	entered chan int
 	ops     [requests + 1]chan string
@@ -118,6 +120,8 @@ type rig struct {
 var otherRe = regexp.MustCompile(`(?m)^\s*Other\s*=\s*\{([0-9, ]*)\}`)
 
 var evictsRe = regexp.MustCompile(`(?m)^\s*Evicts\s*=\s*TRUE`)
+
+var resendsRe = regexp.MustCompile(`(?m)^\s*ClaimsResend\s*=\s*TRUE`)
 
 var failsRe = regexp.MustCompile(`(?m)^\s*(ClaimFails|CompleteFails)\s*=\s*TRUE`)
 
@@ -191,6 +195,33 @@ func TestTheStoreTheFailingRunsWrapKeepsTheContractOfEveryStore(t *testing.T) {
 	bitetest.TestIdempotencyStore(t, newMapStore)
 }
 
+// resending is a store whose client lost the reply of a claim and sends it again, as go-redis does:
+// with lose set, Claim runs on the store, hands the run a channel on lost, waits until that is
+// closed, and runs once more with the same claim, whose answer the request hears.
+type resending struct {
+	idem.Store
+	lose atomic.Bool
+	lost chan chan struct{}
+	stop chan struct{}
+}
+
+func (s *resending) Claim(ctx context.Context, c idem.Claim) (idem.Entry, error) {
+	if !s.lose.CompareAndSwap(true, false) {
+		return s.Store.Claim(ctx, c)
+	}
+	if _, err := s.Store.Claim(ctx, c); err != nil {
+		return idem.Entry{}, err
+	}
+	resume := make(chan struct{})
+	s.lost <- resume
+	select {
+	case <-resume:
+	case <-s.stop:
+	}
+	// The second send is the client's, which the request's deadline on the test's clock does not end.
+	return s.Store.Claim(context.WithoutCancel(ctx), c)
+}
+
 // newRig is the app of one run of cfg. With newStore nil it is one instance with the in-memory
 // store of idempotency.New; with newStore it is two instances behind a balancer that share the store
 // it returns, request n going to instance n%2, on one clock.
@@ -212,6 +243,13 @@ func newRig(t *testing.T, cfg spectest.Config, newStore func(*testing.T) idem.St
 	opts := idem.Options{TTL: ttl, InFlight: inFlight, MaxAnswer: maxAnswer}
 	instances := 1
 	switch fails := failsRe.Match(text); {
+	case resendsRe.Match(text):
+		if newStore == nil {
+			t.Fatalf("%s sends claims again, which the in-memory store's caller never does: run it with a shared store", cfg.Base())
+		}
+		r.resend = &resending{Store: newStore(t), lost: make(chan chan struct{}, 1), stop: r.stop}
+		opts.Store = r.resend
+		instances = 2
 	case fails && r.evicts:
 		t.Fatalf("%s drops answers and fails: the model drives each with a store of its own", cfg.Base())
 	case fails:
@@ -361,6 +399,56 @@ func (r *rig) claim(n int) {
 	r.observe("Claim")
 }
 
+// claimLost is request n whose claim is taken and whose reply is lost: the request is left waiting
+// for its client to send the claim again.
+func (r *rig) claimLost(n int) {
+	if r.phase[n] != "new" || r.resend == nil {
+		return
+	}
+	r.resend.lose.Store(true)
+	defer r.resend.lose.Store(false)
+	ch := make(chan *bitetest.Response, 1)
+	r.resp[n] = ch
+	req := r.request(n, "k")
+	r.sent.Add(1)
+	go func() {
+		defer r.sent.Done()
+		ch <- r.srv[n%2].Do(req)
+	}()
+	select {
+	case r.resume[n] = <-r.resend.lost:
+		r.phase[n] = "resent"
+		r.sh.claimed(n)
+	case resp := <-ch:
+		r.classify(n, resp)
+	case <-time.After(10 * time.Second):
+		r.t.Fatalf("the claim of request %d was not made; the run so far:\n%s", n, r.rec.String())
+	}
+	r.observe("ClaimLost")
+}
+
+// claimAgain sends request n's claim the second time and waits for what the code does with its
+// answer, as claim does.
+func (r *rig) claimAgain(n int) {
+	if r.phase[n] != "resent" {
+		return
+	}
+	close(r.resume[n])
+	select {
+	case got := <-r.entered:
+		if got != n {
+			r.t.Fatalf("the handler of request %d was entered for request %d", got, n)
+		}
+		r.phase[n] = "running"
+		r.sh.claimed(n)
+	case resp := <-r.resp[n]:
+		r.classify(n, resp)
+	case <-time.After(10 * time.Second):
+		r.t.Fatalf("request %d was neither answered nor handled; the run so far:\n%s", n, r.rec.String())
+	}
+	r.observe("ClaimAgain")
+}
+
 // claimError is request n against a store whose Claim takes the claim and fails.
 func (r *rig) claimError(n int) {
 	if r.phase[n] != "new" || r.store == nil {
@@ -456,6 +544,10 @@ func (r *rig) step(action string, n int, o string) {
 		// answered at Look, and Write is no step.
 		r.claim(n)
 	case "Write":
+	case "ClaimLost":
+		r.claimLost(n)
+	case "ClaimAgain":
+		r.claimAgain(n)
 	case "Finish":
 		r.finish(n, o)
 	case "ClaimError":
@@ -528,6 +620,9 @@ func TestTheCodeFollowsEveryRunTheModelGivesForAPlantedBug(t *testing.T) {
 	f := folder(t)
 	spectest.Checker(t)
 	for _, c := range f.Configs {
+		if resends(t, c) {
+			continue // the in-memory store's caller never sends a claim again
+		}
 		for _, plant := range c.Plants {
 			t.Run(c.Base()+"/"+plant, func(t *testing.T) {
 				play(t, f, c, spectest.PlantedRun(t, f, c, plant), nil)
@@ -590,9 +685,14 @@ func (r *rig) randomStep(rnd *rand.Rand) bool {
 		switch r.phase[n] {
 		case "new":
 			cs = append(cs, choice{"Claim", n, ""})
+			if r.resend != nil && (r.sh.entry == "none" || r.sh.expired) {
+				cs = append(cs, choice{"ClaimLost", n, ""})
+			}
 			if r.store != nil {
 				cs = append(cs, choice{"ClaimError", n, ""})
 			}
+		case "resent":
+			cs = append(cs, choice{"ClaimAgain", n, ""})
 		case "running":
 			if r.store != nil {
 				cs = append(cs, choice{"FinishUnkept", n, "ok"}, choice{"FinishUnkept", n, "large"})

@@ -20,6 +20,11 @@
 // application's clock, bites.Now(ctx), never on Redis's: the expiry is kept in the session and
 // compared with the application's now, and the TTL only frees the space.
 //
+// Set ContextTimeoutEnabled on the client, or go-redis leaves a context's deadline out of its reads
+// and writes and a server that stops answering holds a request for the client's ReadTimeout; Check
+// says so at Warn. go-redis also sends a script again when its reply is lost: every script of this
+// Store then comes to the same state, and only the count DeleteOwner answers can be short.
+//
 // Every key of a Store starts with "{prefix}", a Redis Cluster hash tag, so one Store lives on one
 // shard and its scripts work on a cluster. Give each Store its own Prefix to spread several over a
 // cluster.
@@ -28,7 +33,7 @@
 // unreachable Redis stops the start, naming the Store, instead of failing the first request that
 // asks for a session. The application owns the client and closes it after the app has stopped.
 //
-//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 //	store := session.New(client)
 //	app.Manage(store)
 //	carts := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
@@ -48,6 +53,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/modules/redis/internal/goredis"
 	"github.com/nevindra/bites/session"
 	"github.com/redis/go-redis/v9"
 )
@@ -303,7 +309,7 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 		panic(fmt.Sprintf("redis/session.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
 	if client == nil || nilPointer(client) {
-		fail("client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})")
+		fail("client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\", ContextTimeoutEnabled: true})")
 	}
 	if o.Prefix == "" {
 		o.Prefix = DefaultPrefix
@@ -314,16 +320,20 @@ func newStore(fn string, client redis.UniversalClient, o Options) *Store {
 	return &Store{client: client, opt: o, tag: "{" + o.Prefix + "}:"}
 }
 
-// ComponentName is what the log and the errors of a failed start call the Store by: "redissession/<prefix>"
-// ("redissession/bites:session" by default).
+// ComponentName is what the log and the errors of a failed start call the Store by:
+// "redissession/<prefix>" ("redissession/bites:session" by default).
 func (s *Store) ComponentName() string { return "redissession/" + s.opt.Prefix }
 
 // Check pings Redis. It is the Store's check at start, run by app.Manage before the app accepts
 // connections: an unreachable server, or a wrong password, stops the start naming the Store, and
-// the error says what Redis answered.
+// the error says what Redis answered. It logs at Warn when the client has ContextTimeoutEnabled
+// off, since a context's deadline then does not end a call.
 func (s *Store) Check(ctx context.Context) error {
 	if err := s.client.Ping(ctx).Err(); err != nil {
 		return fmt.Errorf("redis/session: Redis does not answer PING: %w: check the address and the credentials of the client given to redis/session.New", err)
+	}
+	if honoured, known := goredis.Deadlines(s.client); known && !honoured {
+		bites.Logger(ctx).Warn("redis/session: "+goredis.DeadlineWarning, "store", s.ComponentName())
 	}
 	return nil
 }

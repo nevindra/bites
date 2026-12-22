@@ -14,6 +14,10 @@
 \* that claim by its token; and it may keep neither the answer of a request that did its work nor
 \* that it was handled, and Serve then leaves the claim, so a retry is a 409 and not a second run.
 \*
+\* A shared store's client may send a Claim again when the reply of the first is lost (ClaimsResend:
+\* go-redis does), so the first run takes the claim and the request hears the answer of the second,
+\* any number of steps of the others later. The store answers it Claimed, since the token is its own.
+\*
 \* The promises, in the words of ADR 0090:
 \*   HandlerRunsOnce      while an answer lives the handler's work is done once: no second run
 \*                        starts beside a run or after one that did its work
@@ -40,6 +44,7 @@ CONSTANTS
   Evicts,       \* the store may drop the key's answer to make room for another key
   ClaimFails,   \* the store's Claim may take the claim and then return an error
   CompleteFails, \* the store may keep neither an answer nor that its request was handled
+  ClaimsResend,  \* the store's client sends a Claim again when the reply of the first is lost
   \* Plants: each is TRUE in the code; FALSE brings back the bug it guards.
   CompareFingerprint,   \* duplicate answers 422 when the fingerprint is not the entry's
   ClaimAtomic,          \* Claim reads and writes the key under one lock (memory.Claim)
@@ -50,7 +55,8 @@ CONSTANTS
   CompleteAlways,       \* Complete keeps the answer whether or not the key still holds a claim
   EvictSparesClaims,    \* making room drops answers, never a claim that has not passed its time
   ReleaseOnClaimError,  \* a Claim that returned an error is followed by a Release of its token
-  HoldUnkept            \* the claim of a request whose answer the store did not keep is left
+  HoldUnkept,           \* the claim of a request whose answer the store did not keep is left
+  ClaimKnowsToken       \* a Claim that finds its own token held answers Claimed (claimScript)
 
 None == 0
 Fp(r) == IF r \in Other THEN "b" ELSE "a"
@@ -62,7 +68,8 @@ VARIABLES
   big,      \* the entry's answer is the marker that it was too large to keep (IdempotencyAnswer.TooLarge)
   expired,  \* the entry's time has passed: a claim past its inFlight, an answer past its ttl
   life,     \* how many answers have run out their ttl (a history variable): a new key after each
-  pc,       \* pc[r]: "new", "looked", "running", "ended"
+  pc,       \* pc[r]: "new", "looked", "resent" (its claim is taken, the reply lost), "running",
+            \* "ended"
   res,      \* res[r]: what request r was answered: "none", "ran", "replay", "running", "large",
             \* "mismatch", or "error" when the store's Claim failed
   out,      \* out[r]: how the handler of r ended: "none", "ok", "large", "fail"
@@ -84,12 +91,16 @@ Init ==
 \* A key with no entry, or whose entry has passed its time, is free: Claim forgets the old entry.
 Free == entry = "none" \/ expired
 
-\* memory.Claim on a free key: the claim is recorded with r's token, held until now+InFlight.
-Take(r) ==
-  /\ entry' = "claim" /\ owner' = r /\ big' = FALSE /\ expired' = FALSE
+\* r is told Claimed: its handler runs.
+Run(r) ==
   /\ pc' = [pc EXCEPT ![r] = "running"] /\ gen' = [gen EXCEPT ![r] = life]
   /\ rerun' = (rerun \/ \E w \in Requests : gen[w] = life /\ out[w] \in {"ok", "large"})
   /\ UNCHANGED <<life, res, out, from, lapsed, unkept>>
+
+\* memory.Claim on a free key: the claim is recorded with r's token, held until now+InFlight.
+Take(r) ==
+  /\ entry' = "claim" /\ owner' = r /\ big' = FALSE /\ expired' = FALSE
+  /\ Run(r)
 
 \* middleware.duplicate: the key is held. A fingerprint that is not the entry's is a 422, then a
 \* claim still running is a 409, then an answer too large to keep is a 409, then the replay.
@@ -108,6 +119,22 @@ Duplicate(r) ==
 Claim(r) ==
   /\ ClaimAtomic /\ pc[r] = "new"
   /\ IF Free THEN Take(r) ELSE Duplicate(r)
+
+\* The first run of a Claim of a free key whose reply is lost: the claim is taken and the request
+\* has heard nothing. (A first run that finds the key held answers as the second does.)
+ClaimLost(r) ==
+  /\ ClaimsResend /\ pc[r] = "new" /\ Free
+  /\ entry' = "claim" /\ owner' = r /\ big' = FALSE /\ expired' = FALSE
+  /\ pc' = [pc EXCEPT ![r] = "resent"]
+  /\ UNCHANGED <<life, res, out, from, gen, lapsed, rerun, unkept>>
+
+\* The same Claim run again, with the same token.
+ClaimAgain(r) ==
+  /\ pc[r] = "resent"
+  /\ IF Free THEN Take(r)
+     ELSE IF ClaimKnowsToken /\ entry = "claim" /\ owner = r
+            THEN Run(r) /\ UNCHANGED <<entry, owner, big, expired>>
+            ELSE Duplicate(r)
 
 \* Without the lock (ClaimAtomic FALSE) the lookup and the write are two steps, and a request that
 \* found the key free writes its claim over whatever has been written since.
@@ -196,6 +223,7 @@ Evict ==
 
 Next ==
   \/ \E r \in Requests : Claim(r) \/ Look(r) \/ Write(r) \/ ClaimError(r)
+       \/ ClaimLost(r) \/ ClaimAgain(r)
        \/ \E o \in Outcomes : Finish(r, o) \/ FinishUnkept(r, o)
   \/ Expire
   \/ Evict
@@ -206,7 +234,7 @@ TypeOK ==
   /\ entry \in {"none", "claim", "done"}
   /\ owner \in {None} \cup Requests
   /\ big \in BOOLEAN /\ expired \in BOOLEAN /\ life \in Nat
-  /\ pc \in [Requests -> {"new", "looked", "running", "ended"}]
+  /\ pc \in [Requests -> {"new", "looked", "resent", "running", "ended"}]
   /\ res \in [Requests -> {"none", "ran", "replay", "running", "large", "mismatch", "error"}]
   /\ out \in [Requests -> {"none", "ok", "large", "fail"}]
   /\ from \in [Requests -> {None} \cup Requests]
@@ -234,7 +262,8 @@ ReplayIsKeptWork ==
     /\ res[r] = "replay" => out[from[r]] = "ok"
     /\ res[r] = "large" => out[from[r]] = "large"
 
-NoClaimLeftBehind == (entry = "claim" /\ ~expired) => (pc[owner] = "running" \/ owner \in unkept)
+NoClaimLeftBehind ==
+  (entry = "claim" /\ ~expired) => (pc[owner] \in {"running", "resent"} \/ owner \in unkept)
 
 AnswerKept ==
   (\E r \in Requests : gen[r] = life /\ out[r] \in {"ok", "large"})

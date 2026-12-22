@@ -255,5 +255,19 @@
         "replace": "settled = false // planted: released like the claim of a request that did no work"
       }
     ]
+  },
+  {
+    "plant": "ClaimKnowsToken",
+    "test": {
+      "dir": "specs/idempotency",
+      "run": "TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug"
+    },
+    "edits": [
+      {
+        "file": "modules/redis/idempotency/idempotency.go",
+        "find": "\t\tif r[5] == ARGV[4] then return {'claimed'} end\n",
+        "replace": ""
+      }
+    ]
   }
 ]

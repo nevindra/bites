@@ -35,11 +35,13 @@ c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
 
 ```go
-client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := rediscache.New(client)
 app.Manage(store) // optional: its Check pings the server before the app serves requests
 c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
+
+`ContextTimeoutEnabled` lets a deadline end a call to Redis. Without it, a stalled server holds a request for the client's `ReadTimeout`, and `Check` logs that at Warn.
 
 `pg/cache.New` takes the pool or any `pg.DB`, so a test can give it the transaction of `pgtest.Begin`.
 

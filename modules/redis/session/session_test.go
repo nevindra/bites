@@ -947,3 +947,22 @@ func TestAnExpiryLuaCannotHoldAndOneThatIsNotANumberAreErrorsThatSaySo(t *testin
 	_, err = st.Touch(ctx, "a", exp)
 	wantErr("touch", "not a number", err)
 }
+
+func TestCheckSaysAtWarnThatAClientWithoutContextTimeoutEnabledIgnoresDeadlines(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		o, err := redis.ParseURL(redisURL(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.ContextTimeoutEnabled = enabled
+		c := redis.NewClient(o)
+		t.Cleanup(func() { c.Close() })
+		var log bytes.Buffer
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+		app.Manage(session.New(c))
+		bitetest.New(t, app)
+		if warned := strings.Contains(log.String(), "level=WARN msg=\"redis/session: the client has ContextTimeoutEnabled off"); warned == enabled {
+			t.Errorf("ContextTimeoutEnabled %v: log = %q", enabled, log.String())
+		}
+	}
+}

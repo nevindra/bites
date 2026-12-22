@@ -1,6 +1,7 @@
 package ratelimit_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/limit"
+	"github.com/nevindra/bites/modules/redis/internal/redisfault"
 	"github.com/nevindra/bites/modules/redis/ratelimit"
 	"github.com/redis/go-redis/v9"
 )
@@ -519,4 +521,49 @@ func BenchmarkTake(b *testing.B) {
 			}
 		})
 	})
+}
+
+func TestATakeWhoseReplyWasLostIsNotSentAgain(t *testing.T) {
+	t.Parallel()
+	sound, _, prefix := newStore(t, ratelimit.Options{})
+	var f redisfault.Faults
+	o, err := redis.ParseURL(redisURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Dialer = f.Dialer
+	c := redis.NewClient(o)
+	t.Cleanup(func() { c.Close() })
+	faulty := ratelimit.NewWith(c, ratelimit.Options{Prefix: prefix})
+	now := time.Unix(1_700_000_000, 0)
+	tk := limit.Take{Limiter: "login", Key: "k", Burst: 3, Interval: time.Hour}
+	if _, err := take(faulty, now, limit.Take{Limiter: "login", Key: "warm", Burst: 1, Interval: time.Hour}); err != nil { // the script is in the server
+		t.Fatal(err)
+	}
+	f.LoseReply("evalsha")
+	if d, err := take(faulty, now, tk); err == nil || f.Lost() != 1 {
+		t.Fatalf("Take whose reply was lost = %+v, %v (%d replies lost); want the error of the lost reply", d, err, f.Lost())
+	}
+	if d, err := take(sound, now, tk); err != nil || d.Remaining != 1 {
+		t.Fatalf("the next Take = %+v, %v; want 1 remaining of 3: the lost one took one request and not two", d, err)
+	}
+}
+
+func TestCheckSaysAtWarnThatAClientWithoutContextTimeoutEnabledIgnoresDeadlines(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		o, err := redis.ParseURL(redisURL(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.ContextTimeoutEnabled = enabled
+		c := redis.NewClient(o)
+		t.Cleanup(func() { c.Close() })
+		var log bytes.Buffer
+		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&log, nil))})
+		app.Manage(ratelimit.New(c))
+		bitetest.New(t, app)
+		if warned := strings.Contains(log.String(), "level=WARN msg=\"redis/ratelimit: the client has ContextTimeoutEnabled off"); warned == enabled {
+			t.Errorf("ContextTimeoutEnabled %v: log = %q", enabled, log.String())
+		}
+	}
 }

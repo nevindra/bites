@@ -480,7 +480,7 @@ app.Manage(broker)
 **Redis or Valkey:** where the instances share one, the broker is the module [`redis/broker`](../reference/redisbroker.md). It takes the application's go-redis client, as the Redis cache and session stores do, and has the same lifecycle and suite.
 
 ```go
-client := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}) // the app's client; the events never closes it
+client := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, ContextTimeoutEnabled: true}) // the app's client; the events never closes it
 events := broker.NewWith(client, broker.Options{
 	Prefix: "myapp", // the channel of "room.7" is "myapp:room.7"; applications on one server use different prefixes
 })
@@ -489,6 +489,7 @@ app.Manage(events)
 
 - It delivers at most once, as NATS does, with the gap of the third point [below](#what-holds-across-instances) when its subscription connection was lost.
 - A `Publish` that cannot reach Redis wraps `realtime.ErrBrokerDown`.
+- Set `ContextTimeoutEnabled: true` on the client. Without it, go-redis ignores deadlines and `New` logs a Warn.
 - A user refused the subscription makes `/readyz` answer 503 and closes the Sockets of every key with 1011. The Broker [asks again](../reference/redisbroker.md#redisbrokerbrokerrun).
 - It carries any key that is text.
 - A payload over `MaxPayload` (**1 MiB**) is a `*realtime.PayloadError`.

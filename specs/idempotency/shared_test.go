@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"regexp"
 	"sync/atomic"
 	"testing"
 
@@ -19,7 +20,9 @@ import (
 // the in-memory one: each run is played against two instances of the app behind a balancer that
 // share the store (request n goes to instance n%2), so a claim taken on one instance is what the
 // other meets. The configurations that drop answers to make room (Evicts) are the in-memory store's
-// only: a shared store never drops an entry to make room.
+// only: a shared store never drops an entry to make room. The configurations that send a claim again
+// (ClaimsResend) are redis/idempotency's only: go-redis sends a script a second time when its reply
+// is lost, and pgx does not send a statement again.
 
 // postgres is a pg/idempotency.Store on a schema of the test's own (pgtest.Open: dropped at the end,
 // and the test skipped, saying so, without BITES_PG_URL).
@@ -57,11 +60,11 @@ func redisStore(t *testing.T) idem.Store {
 	return redisidempotency.NewWith(c, redisidempotency.Options{Prefix: p})
 }
 
-func sharedPlantedRuns(t *testing.T, newStore func(*testing.T) idem.Store) {
+func sharedPlantedRuns(t *testing.T, newStore func(*testing.T) idem.Store, resending bool) {
 	f := folder(t)
 	spectest.Checker(t)
 	for _, c := range f.Configs {
-		if c.Expect != "ok" || evicts(t, c) {
+		if c.Expect != "ok" || evicts(t, c) || resends(t, c) && !resending {
 			continue
 		}
 		for _, plant := range c.Plants {
@@ -72,20 +75,24 @@ func sharedPlantedRuns(t *testing.T, newStore func(*testing.T) idem.Store) {
 	}
 }
 
-func evicts(t *testing.T, c spectest.Config) bool {
+func evicts(t *testing.T, c spectest.Config) bool { return matches(t, c, evictsRe) }
+
+func resends(t *testing.T, c spectest.Config) bool { return matches(t, c, resendsRe) }
+
+func matches(t *testing.T, c spectest.Config, re *regexp.Regexp) bool {
 	text, err := os.ReadFile(c.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return evictsRe.Match(text)
+	return re.Match(text)
 }
 
 func TestThePostgresStoreFollowsEveryRunTheModelGivesForAPlantedBug(t *testing.T) {
-	sharedPlantedRuns(t, postgres)
+	sharedPlantedRuns(t, postgres, false)
 }
 
 func TestTheRedisStoreFollowsEveryRunTheModelGivesForAPlantedBug(t *testing.T) {
-	sharedPlantedRuns(t, redisStore)
+	sharedPlantedRuns(t, redisStore, true)
 }
 
 // The race the design accepts for every store: a handler that outlives InFlight loses its claim,
@@ -111,8 +118,11 @@ func TestTheSharedStoresFollowTheModelInSeededRandomOrders(t *testing.T) {
 	f := folder(t)
 	spectest.Checker(t)
 	for name, newStore := range map[string]func(*testing.T) idem.Store{"postgres": postgres, "redis": redisStore} {
-		for _, cfg := range []string{"Idempotency.cfg", "Lapse.cfg", "Failing.cfg", "FailingLapse.cfg"} {
+		for _, cfg := range []string{"Idempotency.cfg", "Lapse.cfg", "Failing.cfg", "FailingLapse.cfg", "Resend.cfg"} {
 			c := f.ConfigNamed(t, cfg)
+			if resends(t, c) && name != "redis" {
+				continue
+			}
 			for seed := uint64(1); seed <= 20; seed++ {
 				t.Run(fmt.Sprintf("%s/%s/seed=%d", name, cfg, seed), func(t *testing.T) {
 					rnd := rand.New(rand.NewPCG(seed, 97))

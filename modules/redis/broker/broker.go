@@ -11,7 +11,13 @@
 // Streams are not used: the Broker contract has no acknowledgement or replay, and durability is
 // what an application's history route is for. One exception to "once" is the client's own: a
 // PUBLISH whose reply was lost to a dropped connection is sent again by go-redis (its MaxRetries,
-// 3 by default), so an instance may hear it twice; give the client MaxRetries: -1 to rule it out.
+// 3 by default), so an instance may hear it twice; give the client MaxRetries: -1 to rule it out on
+// one server (a *redis.ClusterClient sends it again whatever that says, through MaxRedirects).
+//
+// Set ContextTimeoutEnabled on the client, or go-redis leaves a context's deadline out of its reads
+// and writes, and New says so at Warn. Publish returns at PublishTimeout either way: without the
+// option it leaves the PUBLISH behind on a goroutine of its own, at 4 more allocations a Publish,
+// and that PUBLISH may still be delivered until the client's own timeouts end it.
 //
 // A Topic's name becomes the Redis channel Prefix + ":" + name, unchanged, so "room.7" under the
 // default prefix is the channel "bites:room.7", redis-cli PSUBSCRIBE 'bites:*' shows an
@@ -29,13 +35,14 @@
 // subscription connection is down), and calls Close after the drain. The client is the
 // application's, never closed by the Broker:
 //
-//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+//	client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 //	events := broker.New(client)
 //	rooms := realtime.NewTopics("room.", events, realtime.TopicsOptions[Line]{})
 //	app.Manage(events)
 package broker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -54,6 +61,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/modules/redis/internal/goredis"
 	"github.com/nevindra/bites/realtime"
 	"github.com/redis/go-redis/v9"
 )
@@ -102,8 +110,9 @@ type Options struct {
 	// at MinBackoff only once a subscription has stayed up for MaxBackoff, so one that drops as
 	// soon as it is confirmed is not retried ten times a second. Zero means 100ms and 10s.
 	MinBackoff, MaxBackoff time.Duration
-	// PublishTimeout bounds one Publish: the round trip in which Redis runs the PUBLISH. Zero
-	// means 5s.
+	// PublishTimeout bounds one Publish: the round trip in which Redis runs the PUBLISH. A Publish
+	// that reaches it is a realtime.ErrBrokerDown, and the message may or may not have been
+	// delivered. Zero means 5s.
 	PublishTimeout time.Duration
 	// KeepAlive is the period of the watchdog of the subscription connection: after a period in
 	// which nothing was read it sends a PING, and after another with still nothing it takes the
@@ -120,6 +129,7 @@ type Broker struct {
 	opt     Options
 	prefix  string // opt.Prefix and the colon
 	pattern string // prefix and the glob
+	bounded bool   // c ends a command at its context's deadline, so Publish calls it directly
 
 	mu     sync.RWMutex
 	names  map[string]*entry
@@ -140,8 +150,9 @@ type Broker struct {
 	closeOnce sync.Once
 }
 
-// ComponentName is "redisbroker", which makes it a Component of the app.
-func (b *Broker) ComponentName() string { return "redisbroker" }
+// ComponentName is "redisbroker/<prefix>" ("redisbroker/bites" by default), what the log and the
+// errors of the app call the Broker, which makes it a Component of the app.
+func (b *Broker) ComponentName() string { return "redisbroker/" + b.opt.Prefix }
 
 // entry is one name with a subscriber.
 type entry struct {
@@ -175,7 +186,7 @@ func newBroker(fn string, client redis.UniversalClient, o Options) *Broker {
 		panic(fmt.Sprintf("redis/broker.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
 	if client == nil || nilPointer(client) {
-		fail("client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\"})")
+		fail("client is nil: give the application's client, such as redis.NewClient(&redis.Options{Addr: \"localhost:6379\", ContextTimeoutEnabled: true})")
 	}
 	if _, ok := client.(*redis.Ring); ok {
 		fail("client is a *redis.Ring, which sends a PUBLISH to the shard of its channel and the pattern subscription to the shard of the pattern, so messages would be lost: give a *redis.Client of one of its servers, or a *redis.ClusterClient")
@@ -216,6 +227,11 @@ func newBroker(fn string, client redis.UniversalClient, o Options) *Broker {
 		o.Log = slog.Default()
 	}
 	b := &Broker{c: client, opt: o, prefix: o.Prefix + ":", names: map[string]*entry{}, done: make(chan struct{})}
+	honoured, known := goredis.Deadlines(client)
+	b.bounded = honoured
+	if known && !honoured {
+		o.Log.Warn("redis/broker: "+goredis.DeadlineWarning+"; Publish still returns at PublishTimeout, by leaving the PUBLISH behind on a goroutine of its own", "broker", b.ComponentName())
+	}
 	b.pattern = b.prefix + "*"
 	b.ctx, b.cancel = context.WithCancel(context.Background())
 	return b
@@ -312,7 +328,7 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, b.opt.PublishTimeout)
 	defer cancel()
-	if err := b.c.Publish(ctx, b.prefix+name, payload).Err(); err != nil {
+	if err := b.publish(ctx, b.prefix+name, payload); err != nil {
 		switch {
 		case parent.Err() != nil:
 			return fmt.Errorf("redis/broker: PUBLISH %q: %w", name, parent.Err())
@@ -322,6 +338,24 @@ func (b *Broker) Publish(ctx context.Context, name string, payload []byte) error
 		return fmt.Errorf("redis/broker: PUBLISH %q: %w: %w", name, realtime.ErrBrokerDown, err)
 	}
 	return nil
+}
+
+// publish sends one PUBLISH and returns by the end of ctx. A client that does not honour a
+// context's deadline would hold the caller for its own timeouts, so there the command runs on a
+// goroutine, with a copy of the payload since it may outlive the call.
+func (b *Broker) publish(ctx context.Context, channel string, payload []byte) error {
+	if b.bounded {
+		return b.c.Publish(ctx, channel, payload).Err()
+	}
+	own := bytes.Clone(payload)
+	done := make(chan error, 1)
+	go func() { done <- b.c.Publish(ctx, channel, own).Err() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // serverAnswer reports whether err is an answer of the server rather than a failure to reach it.
