@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync"
 
@@ -173,8 +174,13 @@ func (gzipDec) Decode(dst, src []byte, max int64) ([]byte, error) {
 	if grow > 0 {
 		buf.Grow(int(grow))
 	}
-	// One byte more than max tells a body that is exactly max from one that is over it.
-	if _, err := buf.ReadFrom(io.LimitReader(g.zr, max+1)); err != nil {
+	// One byte more than max tells a body that is exactly max from one that is over it. A max of
+	// MaxInt64, "no limit", has no byte more: the sum would be negative and read nothing.
+	allow := int64(math.MaxInt64)
+	if max < math.MaxInt64 {
+		allow = max + 1
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(g.zr, allow)); err != nil {
 		return dst, err
 	}
 	if int64(buf.Len()-len(dst)) > max {

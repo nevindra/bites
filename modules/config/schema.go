@@ -63,6 +63,7 @@ type schema struct {
 type compiler struct {
 	root string // the root type's name, for messages
 	site string
+	open map[reflect.Type]bool // the structs, slices and maps being read, to find one that contains itself
 }
 
 func (c *compiler) fail(format string, args ...any) {
@@ -309,6 +310,14 @@ func (c *compiler) complexOK(f *field, el reflect.Type) {
 	} else if refusal != "" {
 		c.fail("field %s %s", f.goPath, refusal)
 	}
+	if c.open[el] {
+		c.fail("field %s has type %s, which contains itself, and a setting is a tree of a known depth: give each level a type of its own", f.goPath, el)
+	}
+	if c.open == nil {
+		c.open = map[reflect.Type]bool{}
+	}
+	c.open[el] = true
+	defer delete(c.open, el)
 	switch el.Kind() {
 	case reflect.Struct:
 		if o, n, _ := presence(el); o || n {

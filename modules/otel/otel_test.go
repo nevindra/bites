@@ -580,3 +580,82 @@ func BenchmarkHTTPClientUnsampled(b *testing.B) {
 		done(resp, nil)
 	}
 }
+
+// typedNil is an error whose Error needs its receiver: a nil *typedNil returned as an error is not
+// a nil error, and its Error panics.
+type typedNil struct{ text string }
+
+func (e *typedNil) Error() string { return e.text }
+
+func TestAHandlersTypedNilErrorStillWritesTheAccessLineAndEndsTheSpan(t *testing.T) {
+	rec, tp := recorder()
+	var log bytes.Buffer
+	var mu sync.Mutex
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Observers: []bites.Observer{
+		otelbites.Tracing(otelbites.Config{TracerProvider: tp}),
+		observe.AccessLog(observe.AccessLogOptions{Logger: slog.New(slog.NewJSONHandler(lockedWriter{&mu, &log}, nil))}),
+	}})
+	app.Public().Get("/nil", func(context.Context, struct{}) (user, error) {
+		var e *typedNil
+		return user{}, e
+	})
+	srv := bitetest.New(t, app)
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/nil"}); r.Status != 500 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	srv.WaitEnded()
+	s := serverSpan(t, rec)
+	const want = "error text unavailable: *otelbites_test.typedNil panicked in Error"
+	if s.Status().Code != codes.Error || s.Status().Description != want {
+		t.Errorf("status %v", s.Status())
+	}
+	if ev := s.Events(); len(ev) != 1 || ev[0].Name != "exception" {
+		t.Errorf("events %v", ev)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(log.String(), `"msg":"request"`) {
+		t.Errorf("no access line:\n%s", log.String())
+	}
+}
+
+func TestServerAddressIsTheHostAndServerPortThePort(t *testing.T) {
+	for _, tc := range []struct {
+		host, address string
+		port          int64
+	}{
+		{"example.com:8443", "example.com", 8443},
+		{"example.com", "example.com", 0},
+		{"[2001:db8::1]:8080", "2001:db8::1", 8080},
+		{"[2001:db8::1]", "2001:db8::1", 0},
+		{"127.0.0.1:80", "127.0.0.1", 80},
+	} {
+		rec, tp := recorder()
+		srv, _, _ := serve(t, tp)
+		srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"Host": {tc.host}}})
+		a := attrs(serverSpan(t, rec))
+		port, has := a["server.port"]
+		if a["server.address"].AsString() != tc.address || has != (tc.port != 0) || port.AsInt64() != tc.port {
+			t.Errorf("Host %q: server.address %q, server.port %v", tc.host, a["server.address"].AsString(), port.AsInt64())
+		}
+	}
+}
+
+func TestTwoTraceparentHeadersStartANewTraceAsTheCoreDoes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []func(*bites.Options)
+	}{
+		{"without TraceContext", nil},
+		{"with TraceContext", []func(*bites.Options){func(o *bites.Options) { o.TraceContext = bites.TraceContext{On: true} }}},
+	} {
+		rec, tp := recorder()
+		srv, _, _ := serve(t, tp, tc.opts...)
+		second := "00-11111111111111111111111111111111-2222222222222222-01"
+		srv.Do(bitetest.Request{Method: "GET", Target: "/users/7", Header: map[string][]string{"traceparent": {traceparent, second}}})
+		s := serverSpan(t, rec)
+		if s.Parent().IsValid() || s.SpanContext().TraceID().String() == callerTrace {
+			t.Errorf("%s: the span has the parent %s of trace %s, want a trace of its own", tc.name, s.Parent().SpanID(), s.SpanContext().TraceID())
+		}
+	}
+}

@@ -342,6 +342,7 @@ app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Obser
 
 - **The span is the caller's child.** The `traceparent` the caller sent is its remote parent. Without one the span begins a trace and your sampler decides. `Options.TraceContext` is optional: without it the module reads the header itself.
 - **A noisy route can be left out.** `Config.Skip` takes the request and returns true for the ones that get no span, by path: `Skip: func(r bites.Request) bool { return r.Path() == "/metrics" }`.
+- **A sampler sees no attribute.** A head sampler decides on the span's name (the method) and kind. To drop a route by its path, use `Config.Skip`.
 - **Your spans are its children.** The context the handler gets holds the span, so the statements and jobs below, and any span you start with `ctx`, are its children.
 - **One id everywhere.** The module gives the request the span's ids. [`TraceFrom`](../reference/observability.md#observetracefrom), an outgoing call's `TraceFrom(ctx).Child().Traceparent()` and the access log's `trace_id` and `span_id` name the span it records.
 - **What is recorded.** The span is named `GET /users/{id}` from the route pattern, with the method, route, status and body sizes of the HTTP semantic conventions. A 5xx and a panic are errors, a 4xx is not, and a client that left is an `abandoned` event.

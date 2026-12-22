@@ -1484,3 +1484,135 @@ func BenchmarkLoadLargeJSON(b *testing.B) {
 		}
 	}
 }
+
+func TestASyntaxErrorInAFileIsListedAndNoSettingIsReportedMissingBecauseOfIt(t *testing.T) {
+	for name, text := range map[string]string{
+		"a.yaml": "db_url: x\n\tdb_pool_max: 1\n",
+		"a.json": `{"db_url": "x",`,
+		".env":   "DB_URL=x\nDB_POOL_MAX\n",
+	} {
+		s := config.Sources{Env: []string{"TIMEOUT=abc"}, Files: []config.File{{FS: files(map[string]string{name: text}), Name: name}}}
+		s.Args = []string{"-lisen", ":1"}
+		msg := loadErr[Config](t, s).Error()
+		if strings.Contains(msg, "missing") {
+			t.Errorf("%s: a setting is reported missing though the file that may set it was not read:\n%s", name, msg)
+		}
+		// Every other problem is still listed.
+		has(t, msg, name+": ")
+		has(t, msg, "TIMEOUT: expected a duration")
+		has(t, msg, "-lisen: unknown setting")
+	}
+}
+
+func TestAFileThatParsesStillReportsItsMissingSettings(t *testing.T) {
+	// A file that parses and has another mistake, and an optional file that does not exist.
+	fsys := files(map[string]string{"a.yaml": "db_url: x\ndb_url: y\n"})
+	s := config.Sources{Files: []config.File{{FS: fsys, Name: "a.yaml"}, {FS: fsys, Name: "b.yaml", Optional: true}}}
+	msg := loadErr[Config](t, s).Error()
+	has(t, msg, "duplicate key")
+	has(t, msg, "DB_POOL_MAX: missing")
+	has(t, msg, "PEERS: missing")
+}
+
+func TestABoolFlagFollowedByABoolWordIsAProblemThatSaysToWriteItWithAnEqualsSign(t *testing.T) {
+	type S struct {
+		RO   bool            `flag:"read-only"`
+		Dry  bites.Opt[bool] `flag:"dry-run"`
+		Name string          `flag:"name" default:"x"`
+	}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-read-only", "false"}, "write -read-only=false"},
+		{[]string{"--read-only", "true", "-name", "a"}, "write -read-only=true"},
+		{[]string{"-read-only", "0"}, "write -read-only=0"},
+		{[]string{"-read-only", "-dry-run", "1"}, "write -dry-run=1"},
+	} {
+		e := loadErr[S](t, config.Sources{Args: c.args})
+		if len(e.Problems) != 1 {
+			t.Fatalf("%q: %v", c.args, e)
+		}
+		has(t, e.Error(), c.want)
+	}
+	// A word that is not a bool is the program's own, and so is one after "=".
+	for _, args := range [][]string{{"-read-only", "serve"}, {"-read-only=true", "false"}, {"-read-only", "--", "false"}} {
+		if !mustLoad[S](t, config.Sources{Args: args}).RO {
+			t.Errorf("%q: read-only is false", args)
+		}
+	}
+}
+
+func TestASecondYAMLDocumentIsAProblemWithItsLine(t *testing.T) {
+	type S struct {
+		Name string `env:"NAME"`
+		Port int    `env:"PORT" default:"1"`
+	}
+	load := func(text string) (S, error) {
+		return config.Load[S](config.Sources{Files: []config.File{{FS: files(map[string]string{"a.yaml": text}), Name: "a.yaml"}}})
+	}
+	for text, line := range map[string]int{
+		"name: one\n---\nname: two\nport: bogus\n": 3,
+		"name: one\n---\n\n- a\n":                  4,
+		"---\n---\nname: two\n":                    3,
+		"name: one\n---\n---\nname: two\n":         4,
+	} {
+		_, err := load(text)
+		var e *config.Error
+		if !errors.As(err, &e) {
+			t.Errorf("%q: %v, want a *config.Error", text, err)
+			continue
+		}
+		has(t, e.Error(), fmt.Sprintf("a.yaml: a file holds one document of settings, and this one starts another: put every setting in the first and remove the --- (file a.yaml, line %d)", line))
+	}
+	// A syntax error in a later document is the file's syntax error.
+	if _, err := load("name: one\n---\n\t: [\n"); err == nil || !strings.Contains(err.Error(), "not valid YAML") {
+		t.Errorf("a broken second document: %v", err)
+	}
+	// An empty document after the settings is not a second one.
+	for _, text := range []string{"---\nname: one\n", "name: one\n---\n", "name: one\n---\n# nothing\n", "name: one\n...\n", "name: one\n---\nnull\n---\n"} {
+		if s, err := load(text); err != nil || s.Name != "one" {
+			t.Errorf("%q: %q, %v", text, s.Name, err)
+		}
+	}
+}
+
+type selfSlice []selfSlice
+
+type selfMap map[string]selfMap
+
+type selfNode struct{ Children []selfNode }
+
+type viaMap struct{ By map[string][]viaBack }
+
+type viaBack struct{ Back viaMap }
+
+func TestASettingsTypeThatContainsItselfIsRefusedAtLoad(t *testing.T) {
+	type S struct {
+		Nodes []selfNode `env:"NODES"`
+	}
+	mustPanic(t, "field Nodes.Children has type config_test.selfNode, which contains itself", func() { config.Load[S](config.Sources{}) })
+	type M struct {
+		Nodes map[string]selfNode `env:"NODES"`
+	}
+	mustPanic(t, "which contains itself", func() { config.Load[M](config.Sources{}) })
+	type L struct {
+		L selfSlice `env:"L"`
+	}
+	mustPanic(t, "field L has type config_test.selfSlice, which contains itself", func() { config.Load[L](config.Sources{}) })
+	type P struct {
+		P selfMap `env:"P"`
+	}
+	mustPanic(t, "which contains itself", func() { config.Load[P](config.Sources{}) })
+	type V struct {
+		V []viaMap `env:"V"`
+	}
+	mustPanic(t, "which contains itself", func() { config.Load[V](config.Sources{}) })
+	// The same type twice, side by side, does not contain itself.
+	type Twice struct {
+		A []Host          `env:"A"`
+		B map[string]Host `env:"B"`
+		C [][]Host        `env:"C"`
+	}
+	config.Load[Twice](config.Sources{})
+}

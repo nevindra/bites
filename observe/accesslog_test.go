@@ -484,3 +484,25 @@ func TestTheAccessLogAddsEachHeaderItWasGivenAsHeaderDotItsLowerCaseNameAndNothi
 		t.Fatalf("an absent header was logged as %v", v)
 	}
 }
+
+// typedNil is an error whose Error needs its receiver: a nil *typedNil returned as an error is not
+// a nil error, and its Error panics.
+type typedNil struct{ text string }
+
+func (e *typedNil) Error() string { return e.text }
+
+func TestAHandlersTypedNilErrorStillWritesTheAccessLine(t *testing.T) {
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/nil", func(context.Context, Empty) (Empty, error) {
+			var e *typedNil
+			return Empty{}, e
+		})
+	}, func(o *bites.Options) { o.Observers = []bites.Observer{observe.AccessLog()} })
+	if r := srv.Do(req("GET", "/nil")); r.Status != 500 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	srv.WaitEnded()
+	if got := lb.String(); !strings.Contains(got, `msg=request`) || !strings.Contains(got, `error="error text unavailable: *observe_test.typedNil panicked in Error"`) {
+		t.Fatalf("no access line naming the error's type:\n%s", got)
+	}
+}

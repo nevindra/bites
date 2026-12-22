@@ -95,7 +95,7 @@ Observers is the field of [`Options`](./app.md#options) that gives the app its O
 func AccessLog(opts ...AccessLogOptions) Observer
 ```
 
-AccessLog is the access log, an Observer: one `slog` record, `request`, for each observed request, written at End with the attributes `method`, `path` (without the query), `status` (what was sent), `size` (body bytes written, after gzip), `duration` (from the parsed head to the last byte), `request_id` (when a middleware set one), `trace_id` and `span_id` (when the request has a `Trace`), `streaming=true`, `abandoned=true`, `panicked=true`, `error` (the text of `Outcome.Err`, when the application returned an error the framework answered), `header.<name>` for each of `AccessLogOptions.Headers` the request carries, then every attribute a Provider or middleware added with `Request.AddLogAttrs`.
+AccessLog is the access log, an Observer: one `slog` record, `request`, for each observed request, written at End with the attributes `method`, `path` (without the query), `status` (what was sent), `size` (body bytes written, after gzip), `duration` (from the parsed head to the last byte), `request_id` (when a middleware set one), `trace_id` and `span_id` (when the request has a `Trace`), `streaming=true`, `abandoned=true`, `panicked=true`, `error` (the text of `Outcome.Err`, when the application returned an error the framework answered; `error text unavailable: *T panicked in Error` when its `Error` panics, as that of a nil `*T` returned as an error does), `header.<name>` for each of `AccessLogOptions.Headers` the request carries, then every attribute a Provider or middleware added with `Request.AddLogAttrs`.
 
 - A stream's record has its real status, the bytes it sent and its whole life as the duration.
 - A panic leaves a record with the 500 and `panicked=true`.
@@ -161,7 +161,7 @@ Metrics is an Observer that counts requests by method, route pattern and status 
 | `bites_websocket_pongs_missed_total` | counter | route |
 | `bites_metrics_dropped_total` | counter, requests and socket routes past `MaxSeries` | none |
 
-`method` is one of the nine standard methods or `OTHER`; `route` is a registered pattern or `""` (a 404, a 405, an answer before the match); `code` is the status sent. A request abandoned before anything was sent is counted only as abandoned. The WebSocket families come from Metrics being a [`SocketObserver`](#socketobserver): `reason` is a [`CloseCause`](./websocket.md#closecause) label, always one of eight, and `route` a registered WebSocket pattern; they cost nothing on the HTTP request path. One Metrics may observe several apps; their counts add up.
+`method` is one of the nine standard methods or `OTHER`; `route` is a registered pattern or `""` (a 404, a 405, an answer before the match); `code` is the status sent. An abandoned request whose answer was not streamed is counted only as abandoned, whatever status the app had chosen. The WebSocket families come from Metrics being a [`SocketObserver`](#socketobserver): `reason` is a [`CloseCause`](./websocket.md#closecause) label, always one of eight, and `route` a registered WebSocket pattern; they cost nothing on the HTTP request path. One Metrics may observe several apps; their counts add up.
 
 ### `observe.NewMetrics`
 
@@ -176,11 +176,11 @@ NewMetrics returns a Metrics with no series. It panics when more than one option
 ```go
 type MetricsOptions struct {
 	Buckets   []time.Duration // the histogram's upper bounds, increasing; nil is 5 ms to 10 s
-	MaxSeries int             // the most label sets kept; 0 is 10,000
+	MaxSeries int             // the most series kept, requests and socket routes together; 0 is 10,000
 }
 ```
 
-MetricsOptions configures `NewMetrics`. Past `MaxSeries` a request that would add a label set is counted in `bites_metrics_dropped_total` instead.
+MetricsOptions configures `NewMetrics`. A series is a label set (method, route, code) of a request or the route of a WebSocket, and `MaxSeries` counts them together. Past it, a request or a socket's event that would add one is counted in `bites_metrics_dropped_total` instead.
 
 ### `observe.MetricsContentType`
 

@@ -23,7 +23,8 @@ type MetricsOptions struct {
 	// Buckets are the upper bounds of the duration histogram, in increasing order. Nil is the
 	// Prometheus default: 5, 10, 25, 50, 100, 250 and 500 ms, 1, 2.5, 5 and 10 s.
 	Buckets []time.Duration
-	// MaxSeries is the most label sets (method, route, code) the Metrics keeps; a request that
+	// MaxSeries is the most series the Metrics keeps, the label sets (method, route, code) of
+	// requests and the routes of WebSockets counted together; a request or a socket's event that
 	// would add one more is counted in bites_metrics_dropped_total instead. Zero is 10,000. The
 	// label set is bounded by the app's routes already (ADR 0060); this is the hard ceiling behind
 	// that bound.
@@ -73,8 +74,9 @@ type seriesShard struct {
 //
 // The labels are bounded by the app, never by the client: route is a registered pattern, or ""
 // for a 404, a 405 and an answer given before the match; method is one of the nine standard
-// methods or "OTHER"; code is a status the app answered. A request abandoned before anything was
-// sent has no status and is counted only in http_server_abandoned_requests_total.
+// methods or "OTHER"; code is a status the app answered. A request abandoned before its answer
+// reached the client, unless that answer was streamed, is counted only in
+// http_server_abandoned_requests_total, whatever status the app had chosen.
 //
 // End costs a map lookup and a few atomic additions and allocates nothing once its label set
 // exists; the first request of a label set copies the map of series. One Metrics may observe
@@ -222,7 +224,7 @@ func (m *Metrics) sock(route string) *sockSeries {
 	if s := old[route]; s != nil {
 		return s
 	}
-	if len(old) >= m.max {
+	if m.seriesCount+len(old) >= m.max {
 		m.dropped.Add(1)
 		return nil
 	}
@@ -275,7 +277,11 @@ func (m *Metrics) Start(ctx context.Context, _ bites.Request) context.Context {
 // End counts the request in its series.
 func (m *Metrics) End(_ context.Context, req bites.Request, out bites.Outcome) {
 	m.active.Add(-1)
-	s := m.lookup(seriesKey{method: metricMethod(req.Method()), route: out.Route, code: int32(out.Status)})
+	code := out.Status
+	if out.Abandoned && !out.Streamed {
+		code = 0 // the answer did not reach the client: no code to count it under
+	}
+	s := m.lookup(seriesKey{method: metricMethod(req.Method()), route: out.Route, code: int32(code)})
 	if s == nil {
 		m.dropped.Add(1)
 		return
@@ -286,8 +292,8 @@ func (m *Metrics) End(_ context.Context, req bites.Request, out bites.Outcome) {
 	if out.Err != nil && errors.Is(out.Err, coreapi.ErrShed) {
 		s.shed.Add(1)
 	}
-	if out.Status == 0 {
-		return // nothing was answered: no code to count it under
+	if code == 0 {
+		return // nothing was answered
 	}
 	d := int64(out.Duration)
 	i := 0
@@ -312,7 +318,7 @@ func (m *Metrics) lookup(k seriesKey) *series {
 	if s := old[k]; s != nil {
 		return s
 	}
-	if m.seriesCount >= m.max {
+	if m.seriesCount+len(*m.socks.Load()) >= m.max {
 		return nil
 	}
 	base, withCode := formatSeriesLabels(k)

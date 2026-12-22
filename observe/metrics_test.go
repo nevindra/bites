@@ -164,3 +164,55 @@ func TestWriteToWritesTheSameTextTheRouteServes(t *testing.T) {
 		t.Fatalf("%d %v %q", n, err, b.String())
 	}
 }
+
+func TestAnAbandonedRequestIsNotInTheDurationHistogram(t *testing.T) {
+	m := observe.NewMetrics()
+	started := make(chan struct{})
+	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) {
+		app.Public().Get("/slow", func(ctx context.Context, _ Empty) (Empty, error) {
+			close(started)
+			<-ctx.Done()
+			return Empty{}, nil // an answer, after the client has left
+		})
+	})
+	c := srv.Conn("203.0.113.9:1")
+	fmt.Fprint(c, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+	<-started
+	c.Close()
+	text := scrape(t, srv, `http_server_abandoned_requests_total{method="GET",route="/slow"} 1`)
+	if strings.Contains(text, `_count{method="GET",route="/slow"`) {
+		t.Fatalf("an abandoned request is in the histogram:\n%s", text)
+	}
+}
+
+func TestMaxSeriesCountsRequestSeriesAndSocketsTogether(t *testing.T) {
+	m := observe.NewMetrics(observe.MetricsOptions{MaxSeries: 2})
+	srv, _ := metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) {
+		app.Public().Get("/a", ok[Empty])
+		app.Public().Get("/b", ok[Empty])
+	})
+	srv.Do(req("GET", "/a"))
+	srv.WaitEnded()
+	m.SocketOpened("/one") // the second of two
+	m.SocketOpened("/two") // past it
+	srv.Do(req("GET", "/b"))
+	srv.WaitEnded()
+	var b strings.Builder
+	m.WriteTo(&b)
+	text := b.String()
+	if !strings.Contains(text, `route="/a"`) || !strings.Contains(text, `route="/one"`) || strings.Contains(text, `route="/two"`) || strings.Contains(text, `route="/b"`) || !strings.Contains(text, "bites_metrics_dropped_total 2\n") {
+		t.Fatalf("want /a and the socket /one kept, /two and /b dropped:\n%s", text)
+	}
+
+	// The other way round: the sockets take the room first.
+	m = observe.NewMetrics(observe.MetricsOptions{MaxSeries: 1})
+	m.SocketOpened("/one")
+	srv, _ = metricsApp(t, m, func(app *bites.App, _ *bitetest.Clock) { app.Public().Get("/a", ok[Empty]) })
+	srv.Do(req("GET", "/a"))
+	srv.WaitEnded()
+	b.Reset()
+	m.WriteTo(&b)
+	if text := b.String(); strings.Contains(text, `route="/a"`) || !strings.Contains(text, "bites_metrics_dropped_total 1\n") {
+		t.Fatalf("want /a dropped:\n%s", text)
+	}
+}

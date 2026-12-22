@@ -187,9 +187,41 @@ func readJSON(d *jsontext.Decoder, lt *lineTracker, at string, probs *[]fileProb
 	return &node{kind: nScalar, text: tok.String(), line: line}, nil
 }
 
+// yamlSecondDocument is the problem of a YAML file that holds more than one document.
+const yamlSecondDocument = "a file holds one document of settings, and this one starts another: put every setting in the first and remove the ---"
+
+// emptyDocument says whether doc holds nothing, as the one after a trailing --- does.
+func emptyDocument(doc *yaml.Node) bool {
+	return len(doc.Content) == 0 || doc.Content[0].Kind == yaml.ScalarNode && doc.Content[0].Tag == "!!null"
+}
+
+// decodeYAML reads every document of data. doc is the first, and extra the content of the first
+// one after it that holds something, which is nil when there is none.
+func decodeYAML(data []byte) (doc yaml.Node, extra *yaml.Node, err error) {
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	if err := d.Decode(&doc); err != nil {
+		if err == io.EOF {
+			err = nil
+		}
+		return doc, nil, err
+	}
+	for {
+		var next yaml.Node
+		if err := d.Decode(&next); err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return doc, extra, err
+		}
+		if extra == nil && !emptyDocument(&next) {
+			extra = next.Content[0]
+		}
+	}
+}
+
 func parseYAML(data []byte) (*node, []fileProblem, *fileProblem) {
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	doc, extra, err := decodeYAML(data)
+	if err != nil {
 		msg := strings.TrimPrefix(err.Error(), "yaml: ")
 		line := 1
 		var te *yaml.TypeError
@@ -206,8 +238,11 @@ func parseYAML(data []byte) (*node, []fileProblem, *fileProblem) {
 		return nil, nil, &fileProblem{"", line, "not valid YAML: " + msg}
 	}
 	var probs []fileProblem
-	if doc.Kind == 0 || len(doc.Content) == 0 {
-		return &node{kind: nMap, line: 1}, nil, nil
+	if extra != nil {
+		probs = append(probs, fileProblem{"", extra.Line, yamlSecondDocument})
+	}
+	if doc.Kind == 0 || len(doc.Content) == 0 || extra != nil && emptyDocument(&doc) {
+		return &node{kind: nMap, line: 1}, probs, nil
 	}
 	root := readYAML(doc.Content[0], "", &probs)
 	if root.kind != nMap {

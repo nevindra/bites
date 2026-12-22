@@ -49,9 +49,11 @@ type Sources struct {
 	Env []string
 
 	// Args is the command line without the program's name, os.Args[1:]: -listen=:9090,
-	// --listen :9090 or, for a bool, -read-only. They are read only when some field has a flag
-	// tag; then a flag no field names and a flag given twice are errors, and a word that is not a
-	// flag (a subcommand: app serve -listen=:9090) is the program's own and is skipped.
+	// --listen :9090 or, for a bool, -read-only or -read-only=false. A bool flag takes no separate
+	// value: -read-only false (or true, 1, 0) is an error that says to write -read-only=false. They
+	// are read only when some field has a flag tag; then a flag no field names and a flag given
+	// twice are errors, and a word that is not a flag (a subcommand: app serve -listen=:9090) is
+	// the program's own and is skipped.
 	Args []string
 
 	// Files are read before the environment: a file is overridden by the environment and by the
@@ -73,7 +75,7 @@ type Sources struct {
 }
 
 // File is one file of settings: a dotenv file (".env", ".env.local", "prod.env"), a JSON file or a
-// YAML file, told apart by its name. A dotenv file holds the variables the env tags name; a JSON
+// YAML file (one document), told apart by its name. A dotenv file holds the variables the env tags name; a JSON
 // or YAML file is an object whose keys are the env names in lower case (database_url), or the flag
 // name with _ for - when a field has no env tag, and may also nest objects matching the Go struct
 // hierarchy using snake_case field names (database: {url: "..."}). A map or a list of structs is

@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -37,6 +38,7 @@ type loader struct {
 	root   reflect.Value
 
 	probs       []Problem
+	unread      bool // a File holds settings that were not read, so none is reported missing
 	layers      []layer
 	fileProbs   [][]Problem // per File: what is wrong with reading it
 	fileUnknown [][]Problem // per File: the keys and variables no setting has
@@ -107,6 +109,7 @@ func (l *loader) readFile(i int, f File) {
 			msg = "the file does not exist"
 		}
 		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: f.Name, Origin: "file " + f.Name, Message: msg})
+		l.unread = l.unread || !errors.Is(err, fs.ErrNotExist)
 		return
 	}
 	if kindOf(f.Name) == kindDotenv {
@@ -115,11 +118,16 @@ func (l *loader) readFile(i int, f File) {
 	}
 	root, probs, fatal := parseFile(f.Name, data)
 	if fatal != nil {
+		l.unread = true
 		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: f.Name, Origin: fileOrigin(f.Name, fatal.line), Message: fatal.msg})
 		return
 	}
+	l.unread = l.unread || slices.ContainsFunc(probs, func(p fileProblem) bool { return p.msg == yamlSecondDocument })
 	root.nulls("", &probs)
 	for _, p := range probs {
+		if p.key == "" {
+			p.key = f.Name // the problem is the file's, not one setting's
+		}
 		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: p.key, Origin: fileOrigin(f.Name, p.line), Message: p.msg})
 	}
 	ly := layer{name: f.Name, tree: root}
@@ -150,6 +158,7 @@ func (ly *envLayer) origin(name string) string { return fileOrigin(ly.file, ly.l
 // not, but a name that is a near miss of one that a setting has is.
 func (l *loader) readDotenv(i int, f File, data []byte) {
 	if len(data) > maxDotenv {
+		l.unread = true
 		l.fileProbs[i] = append(l.fileProbs[i], Problem{Key: f.Name, Origin: "file " + f.Name, Message: fmt.Sprintf("the file is over %d bytes, which a file of settings is not", maxDotenv)})
 		return
 	}
@@ -164,6 +173,7 @@ func (l *loader) readDotenv(i int, f File, data []byte) {
 		ly.order = append(ly.order, e.name)
 	}
 	if len(probs) > 0 {
+		l.unread = true
 		return
 	}
 	l.layers[i] = layer{name: f.Name, dot: ly}
@@ -272,7 +282,9 @@ func (l *loader) resolve(f *field) {
 		src = &source{origin: "default", text: f.def}
 	}
 	if src == nil {
-		if f.opt {
+		// A file that was not read may be where the setting is, and a list of settings "missing"
+		// for that reason would push the file's own problem past the lines Error shows.
+		if f.opt || l.unread {
 			return
 		}
 		l.add(f.key, "", "missing"+l.ways(f))
@@ -700,6 +712,11 @@ func (l *loader) readFlags(args []string) (help bool) {
 		if !hasVal {
 			if f.elem.Kind() == reflect.Bool && !f.list {
 				val = "true"
+				// The word after a bool flag is the program's own and is not its value, so
+				// -read-only false would set true: refused, not guessed.
+				if i+1 < len(args) && isBoolWord(args[i+1]) {
+					problem(f.key, "flag -"+name, "a bool flag takes no separate value: write -"+name+"="+args[i+1], false)
+				}
 			} else if i+1 < len(args) {
 				i++
 				val = args[i]
@@ -716,6 +733,9 @@ func (l *loader) readFlags(args []string) (help bool) {
 	}
 	return false
 }
+
+// isBoolWord says whether s is a word a bool setting is read from.
+func isBoolWord(s string) bool { return s == "true" || s == "false" || s == "1" || s == "0" }
 
 // validate runs the root's Validate and lists what it returns.
 func (l *loader) validate(cfg any) {

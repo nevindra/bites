@@ -10,6 +10,7 @@ package zstd
 import (
 	"bytes"
 	"io"
+	"math"
 	"sync"
 
 	kzstd "github.com/klauspost/compress/zstd"
@@ -90,8 +91,13 @@ func (d *decoder) Decode(dst, src []byte, max int64) ([]byte, error) {
 	}
 	defer d.pool.Put(z)
 	buf := bytes.NewBuffer(dst)
-	// One byte more than max tells a body that is exactly max from one that is over it.
-	if _, err := buf.ReadFrom(io.LimitReader(z, max+1)); err != nil {
+	// One byte more than max tells a body that is exactly max from one that is over it. A max of
+	// MaxInt64, "no limit", has no byte more: the sum would be negative and read nothing.
+	allow := int64(math.MaxInt64)
+	if max < math.MaxInt64 {
+		allow = max + 1
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(z, allow)); err != nil {
 		return dst, err
 	}
 	if int64(buf.Len()-len(dst)) > max {

@@ -28,8 +28,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -154,8 +156,9 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 		return context.WithValue(ctx, skipped{}, true)
 	}
 	parent, ok := observe.TraceFrom(ctx)
-	if !ok {
-		parent, ok = observe.ParseTraceparent(req.Header("traceparent"))
+	if tp, one := oneTraceparent(req); !ok && one {
+		// Two traceparent headers are no trace, to the core and so here.
+		parent, ok = observe.ParseTraceparent(tp)
 		if ok {
 			parent.State = req.Header("tracestate")
 		}
@@ -191,9 +194,7 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 		if a := req.ClientAddr(); a.IsValid() {
 			attrs = append(attrs, attribute.String(keyClient, a.String()))
 		}
-		if h := req.Host(); h != "" {
-			attrs = append(attrs, attribute.String(keyServer, h))
-		}
+		attrs = serverAddress(attrs, req.Host())
 		if ua := req.Header("user-agent"); ua != "" {
 			attrs = append(attrs, attribute.String(keyUserAgent, ua))
 		}
@@ -215,6 +216,42 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 	}
 	observe.SetTrace(req, t)
 	return ctx
+}
+
+// oneTraceparent is the request's traceparent header, and false unless it has exactly one.
+func oneTraceparent(req bites.Request) (value string, ok bool) {
+	n := 0
+	for k, v := range req.Headers() {
+		if strings.EqualFold(k, "traceparent") {
+			value = v
+			n++
+		}
+	}
+	return value, n == 1
+}
+
+// serverAddress appends server.address and server.port of the request's Host, which may hold both.
+// An IPv6 host is written without its brackets.
+func serverAddress(attrs []attribute.KeyValue, hostport string) []attribute.KeyValue {
+	host, port := hostport, ""
+	// Split only where there is a port, since SplitHostPort allocates the error of one without.
+	if strings.LastIndexByte(hostport, ':') > strings.LastIndexByte(hostport, ']') {
+		if h, p, err := net.SplitHostPort(hostport); err == nil {
+			host, port = h, p
+		}
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if host == "" {
+		return attrs
+	}
+	attrs = append(attrs, attribute.String(keyServer, host))
+	if port == "" {
+		return attrs // Atoi allocates the error of an empty one
+	}
+	if n, err := strconv.Atoi(port); err == nil {
+		attrs = append(attrs, attribute.Int(keyServerPort, n))
+	}
+	return attrs
 }
 
 func (o *tracing) End(ctx context.Context, req bites.Request, out bites.Outcome) {
@@ -296,6 +333,16 @@ type sqlStater interface{ SQLState() string }
 // argument ("invalid input syntax for type integer: \"...\""): then only its SQLSTATE is on the
 // span, as db.response.status_code, and the text stays in the log of the 500.
 func recordError(span trace.Span, err error, attrs []attribute.KeyValue) []attribute.KeyValue {
+	text, ok := errorText(err)
+	if !ok {
+		// RecordError calls Error too, so the event is written here.
+		span.AddEvent("exception", trace.WithAttributes(
+			attribute.String("exception.type", fmt.Sprintf("%T", err)),
+			attribute.String("exception.message", text),
+		))
+		span.SetStatus(codes.Error, text)
+		return attrs
+	}
 	var db sqlStater
 	if errors.As(err, &db) {
 		code := db.SQLState()
@@ -303,8 +350,19 @@ func recordError(span trace.Span, err error, attrs []attribute.KeyValue) []attri
 		return append(attrs, attribute.String(keyDBStatus, code))
 	}
 	span.RecordError(err)
-	span.SetStatus(codes.Error, err.Error())
+	span.SetStatus(codes.Error, text)
 	return attrs
+}
+
+// errorText is err.Error(), or, when that panics, a text naming the type and false: a nil pointer
+// returned as an error is not a nil error, and its Error may need the receiver.
+func errorText(err error) (text string, ok bool) {
+	defer func() {
+		if recover() != nil {
+			text, ok = fmt.Sprintf("error text unavailable: %T panicked in Error", err), false
+		}
+	}()
+	return err.Error(), true
 }
 
 // HTTPClient returns the function to give httpclient.Options.Observe: it records a client span for

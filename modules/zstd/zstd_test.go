@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -189,5 +191,19 @@ func TestAZstdBodyIsDecodedByARouteThatOptsInAndTheDecodedSizeIsHeldToMaxBody(t 
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/paste", Body: []byte("not zstd"),
 		Header: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"zstd"}}}); r.Status != 400 {
 		t.Fatalf("not zstd: %d %s", r.Status, r.Text())
+	}
+}
+
+func TestAMaxBodyOfMaxInt64DecodesAZstdBodyAndOneByteOverASmallOneIsStillRefused(t *testing.T) {
+	enc, _ := kzstd.NewWriter(nil)
+	body := []byte("fourteen bytes")
+	src := enc.EncodeAll(body, nil)
+	for _, max := range []int64{math.MaxInt64, int64(len(body))} {
+		if got, err := zstd.Decoder().Decode(nil, src, max); err != nil || string(got) != string(body) {
+			t.Errorf("max %d: %q, %v; want the body", max, got, err)
+		}
+	}
+	if _, err := zstd.Decoder().Decode(nil, src, int64(len(body))-1); !errors.Is(err, bites.ErrDecodedTooLarge) {
+		t.Errorf("one byte over max: %v, want ErrDecodedTooLarge", err)
 	}
 }

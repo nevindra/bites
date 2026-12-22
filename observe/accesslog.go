@@ -265,7 +265,8 @@ func (l *accessLog) End(ctx context.Context, req bites.Request, out bites.Outcom
 	if out.Err != nil {
 		// The application's error, so the access line of a failure says why on its own; only a
 		// failed request pays for the text (ADR 0051).
-		at = append(at, slog.String("error", out.Err.Error()))
+		text, _ := errorText(out.Err)
+		at = append(at, slog.String("error", text))
 	}
 	for _, h := range l.heads {
 		if v := req.Header(h.name); v != "" {
@@ -279,6 +280,18 @@ func (l *accessLog) End(ctx context.Context, req bites.Request, out bites.Outcom
 	r := slog.NewRecord(endTime(req), l.o.Level, "request", 0)
 	r.AddAttrs(at...)
 	lg.Handler().Handle(ctx, r)
+}
+
+// errorText is err.Error(), or, when that panics, a text naming the type and false: a nil pointer
+// returned as an error is not a nil error, and its Error may need the receiver. An Observer's End
+// that panics loses its record or its span and closes the connection.
+func errorText(err error) (text string, ok bool) {
+	defer func() {
+		if recover() != nil {
+			text, ok = fmt.Sprintf("error text unavailable: %T panicked in Error", err), false
+		}
+	}()
+	return err.Error(), true
 }
 
 // pathOf is the path to log: the raw one, or what AccessLogOptions.Path makes of it.
