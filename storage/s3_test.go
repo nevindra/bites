@@ -696,6 +696,41 @@ func TestS3Maps409ConditionalRequestConflictToErrExists(t *testing.T) {
 	}
 }
 
+// A store that keeps objects as files refuses a part of a key longer than a file name holds, which
+// S3 itself accepts, with KeyTooLongError.
+func TestS3AnswersAKeyTheStoreHoldsNoNameForAsTheStoreInterfaceSays(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `<Error><Code>KeyTooLongError</Code><Message>Your key is too long.</Message></Error>`)
+	}))
+	defer srv.Close()
+	s := storage.NewS3(storage.S3Options{
+		Endpoint:    srv.URL,
+		Region:      "us-east-1",
+		Bucket:      "b",
+		Credentials: storage.StaticCredentials("a", "s", ""),
+	})
+	ctx := context.Background()
+	key := strings.Repeat("n", 300)
+	_, put := s.Put(ctx, key, strings.NewReader("hi"), storage.PutOptions{Size: 2})
+	_, multipart := s.Put(ctx, key, strings.NewReader("hi"), storage.PutOptions{})
+	for call, err := range map[string]error{"Put": put, "multipart Put": multipart, "Copy": s.Copy(ctx, "a.txt", key)} {
+		var hs bites.HasStatus
+		if !errors.Is(err, storage.ErrInvalidKey) || !errors.As(err, &hs) || hs.HTTPError().Status != 400 {
+			t.Errorf("%s = %v, want ErrInvalidKey, a 400", call, err)
+		} else if strings.Contains(hs.HTTPError().Message, "nnn") {
+			t.Errorf("%s answers the client with the key: %q", call, hs.HTTPError().Message)
+		}
+	}
+	if _, err := s.Open(ctx, key); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("Open = %v, want ErrNotFound: the store holds nothing under such a key", err)
+	}
+	if err := s.Delete(ctx, key); err != nil {
+		t.Errorf("Delete = %v, want nil", err)
+	}
+}
+
 type concurrentGetBodyDoer struct{}
 
 func (concurrentGetBodyDoer) Do(r *http.Request) (*http.Response, error) {

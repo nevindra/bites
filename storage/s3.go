@@ -360,6 +360,12 @@ func (s *S3) failure(c call, status int, f s3Failure) error {
 		e.Err = ErrExists
 	case status == 412:
 		e.Err = ErrChanged
+	// S3 itself takes any key that passed checkKey. A store that keeps objects as files takes no
+	// part longer than a file name: it can be written under no such key, and holds nothing there.
+	case f.Code == "KeyTooLongError" && (c.op == "put" || c.op == "copy"):
+		e.Err = invalidKey("a part of it is longer than the store holds")
+	case f.Code == "KeyTooLongError":
+		e.Err = ErrNotFound
 	default:
 		msg := f.Message
 		if msg == "" {
