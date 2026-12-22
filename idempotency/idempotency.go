@@ -138,7 +138,7 @@ type Store interface {
 
 // Claim is what Store.Claim is asked to record.
 type Claim struct {
-	// Key is the key in the store: a hash of the route, the scope and the client's key, 32
+	// Key is the key in the store: a hash of the route, the host, the scope and the client's key, 32
 	// hexadecimal characters, never the key or a credential itself.
 	Key string
 	// Fingerprint is a hash of the request (method, path, query and body), 64 hexadecimal
@@ -577,12 +577,13 @@ func fingerprint(req bites.Request, body []byte) string {
 	return hexOf(sum[:])
 }
 
-// storeKey is the key the store sees: a hash of the route, the scope and the client's key, so a key
-// is never shared by two routes or two clients, the store never holds a credential or the key
+// storeKey is the key the store sees: a hash of the route, the host, the scope and the client's key,
+// so a key is never shared by two routes, two hosts or two clients, the store never holds a credential or the key
 // itself, and a key has a fixed length whatever the client sent.
 func (m *middleware) storeKey(req bites.Request, route, key string) string {
 	var room [hashRoom]byte
 	b := appendField(room[:0], route)
+	b = appendField(b, strings.ToLower(req.Host())) // an app may tell its tenants apart by it
 	if m.scope != nil {
 		b = appendField(b, m.scope(req))
 	} else {

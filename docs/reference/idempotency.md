@@ -18,7 +18,7 @@ Allocations: a route without the middleware is unchanged, and a request with no 
 func New(o Options) bites.Middleware
 ```
 
-New returns the middleware. Give it to a route, a group or `UseEach` with `bites.Use`; `App.Use` refuses it, because the answer is kept for a route and the body is read with the route's `MaxBody` and `BodyTimeout`. One middleware value is one store, shared by every route it is given to; a key belongs to the route it was sent to, so the same key on two routes is two keys. Any method but `POST` and `PATCH` passes through untouched. A `POST` or `PATCH` with no key passes through unprotected unless `Required` is set, which answers a 400 problem+json whose error is located `header.Idempotency-Key`. Put it inside `RequestID`, `CORS` and the rate limiter, so a replay still carries the request's id and counts against the limit. It reads the whole request body to fingerprint it, before the Providers run, so the route's `MaxBody` bounds what a client without credentials can make it read.
+New returns the middleware. Give it to a route, a group or `UseEach` with `bites.Use`; `App.Use` refuses it, because the answer is kept for a route and the body is read with the route's `MaxBody` and `BodyTimeout`. One middleware value is one store, shared by every route it is given to; a key belongs to the route and the [`Host`](./middleware.md#request) it was sent to, so the same key on two routes or two hosts is two keys. Any method but `POST` and `PATCH` passes through untouched. A `POST` or `PATCH` with no key passes through unprotected unless `Required` is set, which answers a 400 problem+json whose error is located `header.Idempotency-Key`. Put it inside `RequestID`, `CORS` and the rate limiter, so a replay still carries the request's id and counts against the limit. It reads the whole request body to fingerprint it, before the Providers run, so the route's `MaxBody` bounds what a client without credentials can make it read.
 
 It panics when `Header` is not an HTTP token, `MaxKeyLength` is negative or over 1024, `TTL` or `InFlight` is under a second, `InFlight` is over `TTL`, `MaxAnswer`, `MaxKeys` or `MaxBytes` is negative, `MaxBytes` is under twice `MaxAnswer` or under `MaxAnswer` and the 304 bytes a key costs beside it, or `MaxKeys` or `MaxBytes` is given with a `Store`.
 
@@ -75,7 +75,7 @@ type Claim struct {
 }
 ```
 
-Claim is what `Store.Claim` is asked to record: the key in the store (a hash of the route, the scope and the client's key, 32 hexadecimal characters, never the key or a credential), the request's fingerprint (a hash of its method, path, query and body, 64 hexadecimal characters), the claim's token, and how long the claim holds (`Options.InFlight`).
+Claim is what `Store.Claim` is asked to record: the key in the store (a hash of the route, the host, the scope and the client's key, 32 hexadecimal characters, never the key or a credential), the request's fingerprint (a hash of its method, path, query and body, 64 hexadecimal characters), the claim's token, and how long the claim holds (`Options.InFlight`).
 
 ### `idempotency.Completion`
 

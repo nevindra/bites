@@ -66,7 +66,7 @@ A kept 4xx would turn away the corrected request that has the same key, so only 
 
 ## Whose key it is
 
-A key belongs to the credentials that sent it and to one route, so one client cannot read another's answer by guessing a key. By default that is the request's `Authorization` and `Cookie` headers.
+A key belongs to the credentials that sent it, to one route and to one host, so one client cannot read another's answer by guessing a key. By default that is the request's `Authorization` and `Cookie` headers.
 
 A route that reads a credential anywhere else, such as [`bites.APIKey`](../reference/policies.md#apikey) in `X-API-Key`, needs a `Scope`. `app.Check` refuses its `POST` and `PATCH` without one. A header a Provider reads by hand is not seen, so give that route a `Scope` too.
 

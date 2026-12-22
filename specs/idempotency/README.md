@@ -19,7 +19,7 @@ Sources: `idempotency/idempotency.go` (middleware.Serve, middleware.keep, middle
 
 ## What it models
 
-One key in one scope on one route (other keys, routes or scopes never meet), up to three requests carrying it (the third with another fingerprint: a method, path, query or body that differs), and the one entry the store keeps: a claim while a request runs, with the token of that request, an answer once one has finished, nothing otherwise. Time is two values: an entry within its time and one past it. A token is the request that took the claim (`owner`): `newToken` makes 16 random bytes for each claim, so two claims never share one.
+One key in one scope on one route and host (other keys, routes, hosts or scopes never meet), up to three requests carrying it (the third with another fingerprint: a method, path, query or body that differs), and the one entry the store keeps: a claim while a request runs, with the token of that request, an answer once one has finished, nothing otherwise. Time is two values: an entry within its time and one past it. A token is the request that took the claim (`owner`): `newToken` makes 16 random bytes for each claim, so two claims never share one.
 
 | Action | Code |
 |---|---|
@@ -47,7 +47,7 @@ Properties (ADR 0090):
 
 ## What it leaves out
 
-- Several keys, routes or scopes; the store's key, which `middleware.storeKey` cuts to 128 bits (a collision); two tokens that are equal (a 2^-128 chance).
+- Several keys, routes, hosts or scopes; the store's key, which `middleware.storeKey` cuts to 128 bits (a collision); two tokens that are equal (a 2^-128 chance).
 - A `Release` that errors (a log line; the claim is left to `InFlight`); a store that takes the `TooLarge` marker after refusing the answer twice (a retry is the `large` 409), and one that takes the second `Complete` (the step `ok`), both held by the tests of `bites/idempotency`; `ErrStoreFull` (a 503 that runs nothing).
 - Answer bytes and the byte bound (an answer whose headers and body are over `MaxAnswer` is kept as `TooLarge` by `middleware.answerOf`, and one larger than the whole store by `memory.Complete`: both are the step `large`); the order `evict` drops answers in (any may go).
 - The replay's headers, `Idempotent-Replayed`, the access-log attribute, the `noteEvictions` log line; `Required` and the key's syntax (refused before the store); unclaimed methods.

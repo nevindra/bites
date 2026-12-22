@@ -1033,3 +1033,17 @@ func TestRequiredGivenToARouteThatNeedsNoKeyIsRefused(t *testing.T) {
 		})
 	}
 }
+
+func TestTheSameKeyOnAnotherHostIsAnotherKey(t *testing.T) {
+	p := &payments{}
+	srv, _, _ := startPayments(t, idempotency.Options{}, p)
+	send := func(host string) *bitetest.Response { return srv.Do(pay("k", `{"amount":1}`, "Host", host)) }
+	a := send("acme.example.com")
+	b := send("globex.example.com")
+	if a.Status != 201 || b.Status != 201 || b.Get("idempotent-replayed") != "" || p.calls.Load() != 2 {
+		t.Fatalf("a second host got the first one's answer: %d %s %v", b.Status, b.Text(), b.Header)
+	}
+	if again := send("ACME.example.com"); again.Get("idempotent-replayed") != "true" || again.Text() != a.Text() {
+		t.Fatalf("the first host's retry: %d %s", again.Status, again.Text())
+	}
+}
