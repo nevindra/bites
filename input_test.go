@@ -483,7 +483,7 @@ func TestAStringInAnInputOutlivesItsRequest(t *testing.T) {
 	}
 }
 
-type nestedList struct {
+type selfList struct {
 	Body struct {
 		A struct{ A struct{ Pals []string } }
 	}
@@ -494,7 +494,7 @@ type nestedList struct {
 // this list came back nil with a 500 for about six requests in nine (unsafe.go, noescape).
 func TestAListNestedInTheBodyIsDecodedWhileTheConnectionsStackGrows(t *testing.T) {
 	for range 5 {
-		srv := start(t, func(app *bites.App) { app.Public().Post("/p", echo[nestedList]) })
+		srv := start(t, func(app *bites.App) { app.Public().Post("/p", echo[selfList]) })
 		for range 3 {
 			r := srv.Do(jsonReq("POST", "/p", `{"a":{"a":{"pals":["x","y"]}}}`))
 			if r.Status != 200 || r.Text() != `{"body":{"a":{"a":{"pals":["x","y"]}}}}` {
@@ -1670,5 +1670,60 @@ func TestAnElementWithACommaInARepeatedKeyListSaysToTagTheFieldComma(t *testing.
 	plain := c.Get("/x?status=gone&ids=1&tags=a,c").Expect(400).Text()
 	if strings.Contains(plain, "repeated key") {
 		t.Errorf("a hint where none helps: %s", plain)
+	}
+}
+
+type treeNode struct {
+	Name     string     `json:"name"`
+	Children []treeNode `json:"children" validate:"max=50"`
+}
+
+type optTreeNode struct {
+	Name     string                   `json:"name"`
+	Children bites.Opt[[]optTreeNode] `json:"children" validate:"max=50"`
+}
+
+type mapTreeNode struct {
+	Meta map[string]string `json:"meta"`
+	Kids []mapTreeNode     `json:"kids" validate:"max=50"`
+}
+
+type keyedTreeNode struct {
+	Kids map[string]keyedTreeNode `json:"kids" validate:"max=3"`
+}
+
+func TestARecursiveBodyWhoseOwnListOrMapHasARulePassesCheckAndDecodesANestedBody(t *testing.T) {
+	srv := start(t, func(a *bites.App) {
+		a.Public().Post("/list", func(_ context.Context, in struct{ Body []treeNode }) (int, error) {
+			return len(in.Body[0].Children[0].Children), nil
+		})
+		a.Public().Post("/member", func(_ context.Context, in struct {
+			Body struct {
+				All []treeNode `json:"all"`
+			}
+		}) (int, error) {
+			return len(in.Body.All[0].Children), nil
+		})
+		a.Public().Post("/opt", func(_ context.Context, in struct{ Body []optTreeNode }) (int, error) {
+			return len(in.Body[0].Children.Or(nil)), nil
+		})
+		a.Public().Post("/map-member", func(_ context.Context, in struct{ Body []mapTreeNode }) (int, error) {
+			return len(in.Body[0].Kids), nil
+		})
+		a.Public().Post("/keyed", func(_ context.Context, in struct{ Body map[string]keyedTreeNode }) (int, error) {
+			return len(in.Body["a"].Kids), nil
+		})
+	})
+	for path, body := range map[string]string{
+		"/list":       `[{"name":"a","children":[{"name":"b","children":[{"name":"c","children":[]}]}]}]`,
+		"/member":     `{"all":[{"name":"a","children":[{"name":"b","children":[]}]}]}`,
+		"/opt":        `[{"name":"a","children":[{"name":"b"}]}]`,
+		"/map-member": `[{"meta":{},"kids":[{"meta":{},"kids":[]}]}]`,
+		"/keyed":      `{"a":{"kids":{"b":{"kids":{}}}}}`,
+	} {
+		r := srv.Do(bitetest.Request{Method: "POST", Target: path, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(body)})
+		if r.Status != 200 || r.Text() != "1" {
+			t.Errorf("%s: %d %s", path, r.Status, r.Text())
+		}
 	}
 }

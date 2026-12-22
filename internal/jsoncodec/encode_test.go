@@ -1,6 +1,7 @@
 package jsoncodec
 
 import (
+	jsonv2 "encoding/json/v2"
 	"math"
 	"reflect"
 	"strings"
@@ -234,5 +235,53 @@ func TestAPointerReceiverIsZeroIsCalledOnACopyNeverOnTheValueBeingEncoded(t *tes
 	}
 	if keptReceiver == nil || keptReceiver == &v.K {
 		t.Fatalf("IsZero must run on a copy, got %p for the field at %p", keptReceiver, &v.K)
+	}
+}
+
+func TestOmitzeroOmitsANegativeZeroFloatAsJSONv2Does(t *testing.T) {
+	type floats struct {
+		F float64 `json:"f,omitzero"`
+		G float32 `json:"g,omitzero"`
+	}
+	v := floats{F: math.Copysign(0, -1), G: float32(math.Copysign(0, -1))}
+	got, err := encodeOf(t, Options{}, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := jsonv2.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(want) || got != `{}` {
+		t.Errorf("wrote %s, v2 writes %s", got, want)
+	}
+}
+
+func TestAMapUnderAnyIsWrittenInKeyOrderAsJSONv2WritesIt(t *testing.T) {
+	type holder struct {
+		Settings any   `json:"settings"`
+		List     []any `json:"list"`
+	}
+	m := map[string]any{}
+	for _, k := range strings.Fields("zeta alpha mu beta omega kappa") {
+		m[k] = map[string]any{"y": 1.0, "x": []any{map[string]any{"b": true, "a": nil}}}
+	}
+	v := holder{Settings: m, List: []any{m}}
+	want, err := jsonv2.Marshal(v, jsonv2.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := CompileEncoder(reflect.TypeFor[holder](), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 200 {
+		got, err := enc.Append(nil, unsafe.Pointer(&v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
 	}
 }

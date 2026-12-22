@@ -36,6 +36,7 @@ func diffCases(tb testing.TB) []diffCase {
 	}{
 		{"Order", reflect.TypeFor[Order](), []string{fullOrder, `{}`, `null`, `[]`}},
 		{"Small", reflect.TypeFor[Small](), []string{smallBody, `{}`}},
+		{"Tree", reflect.TypeFor[Tree](), []string{treeBody, `{}`, `{"name":"a","score":1,"kids":[{}],"by_key":{}}`}},
 	} {
 		d, err := CompileDecoder(c.t, Options{})
 		if err != nil {
@@ -45,13 +46,21 @@ func diffCases(tb testing.TB) []diffCase {
 		if err != nil {
 			tb.Fatal(err)
 		}
-		out = append(out, diffCase{c.name, c.t, d, e, buildWire(c.t, wire.SnakeCase), c.seeds})
+		// buildWire cannot mirror a recursive type, and Tree is its own wire type.
+		wm := &wmap{orig: c.t, w: c.t}
+		if c.name != "Tree" {
+			wm = buildWire(c.t, wire.SnakeCase)
+		}
+		out = append(out, diffCase{c.name, c.t, d, e, wm, c.seeds})
 	}
 	return out
 }
 
 // randFill fills the addressable v with random data covering the codec's types.
-func randFill(r *rand.Rand, v reflect.Value) {
+func randFill(r *rand.Rand, v reflect.Value) { randFillAt(r, v, 0) }
+
+// randFillAt is randFill inside depth lists and maps: a recursive type would otherwise not end.
+func randFillAt(r *rand.Rand, v reflect.Value, depth int) {
 	t := v.Type()
 	if kind, elem, vOff, fOff := wire.PresenceOf(t); kind != wire.None {
 		base := v.Addr().UnsafePointer()
@@ -62,7 +71,7 @@ func randFill(r *rand.Rand, v reflect.Value) {
 			return
 		}
 		inner := reflect.NewAt(elem, unsafe.Add(base, vOff)).Elem()
-		randFill(r, inner)
+		randFillAt(r, inner, depth)
 		*(*bool)(unsafe.Add(base, fOff)) = true
 		return
 	}
@@ -98,20 +107,20 @@ func randFill(r *rand.Rand, v reflect.Value) {
 	case reflect.String:
 		v.SetString(randString(r))
 	case reflect.Slice:
-		if r.IntN(4) == 0 {
+		if r.IntN(4) == 0 || depth > 2 {
 			return
 		}
 		n := r.IntN(5)
 		v.Set(reflect.MakeSlice(t, n, n))
 		for i := range n {
-			randFill(r, v.Index(i))
+			randFillAt(r, v.Index(i), depth+1)
 		}
 	case reflect.Array:
 		for i := range v.Len() {
-			randFill(r, v.Index(i))
+			randFillAt(r, v.Index(i), depth)
 		}
 	case reflect.Map:
-		if r.IntN(4) == 0 {
+		if r.IntN(4) == 0 || depth > 2 {
 			return
 		}
 		v.Set(reflect.MakeMap(t))
@@ -119,13 +128,13 @@ func randFill(r *rand.Rand, v reflect.Value) {
 			k := reflect.New(t.Key()).Elem()
 			k.SetString(randString(r))
 			e := reflect.New(t.Elem()).Elem()
-			randFill(r, e)
+			randFillAt(r, e, depth+1)
 			v.SetMapIndex(k, e)
 		}
 	case reflect.Struct:
 		for i := range t.NumField() {
 			if t.Field(i).IsExported() {
-				randFill(r, v.Field(i))
+				randFillAt(r, v.Field(i), depth)
 			}
 		}
 	}
@@ -230,6 +239,7 @@ func TestADecodedValueEqualsWhatJSONv2DecodesFromGeneratedBodies(t *testing.T) {
 //   - "must not be null": v2 reads null into a non-pointer as a no-op (and into an Opt, mapped
 //     to a pointer, as nil).
 //   - "expected one of: ...": v2 does not know enums.
+//   - "items" and "members" rules: v2 does not know the rule tags.
 //
 // Everything else must agree, including the length of a fixed array (v2 refuses a mismatch
 // too), integers written as 1.0 or 1e2 (v2 refuses), a time with a one-digit hour, and a
@@ -264,7 +274,7 @@ func compareDecode(t testing.TB, c diffCase, body []byte) {
 	default:
 		if verr == nil {
 			for _, e := range errs.List {
-				if !allowedExtra(e.Message) {
+				if !allowedExtra(e.Message) && e.Rule != wire.RuleItems && e.Rule != wire.RuleMembers {
 					t.Fatalf("%s: we refuse (%s: %s), v2 accepts\n%q", c.name, e.Location, e.Message, body)
 				}
 			}

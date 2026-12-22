@@ -1,6 +1,8 @@
 package jsoncodec
 
 import (
+	"bytes"
+	"encoding/json/jsontext"
 	"errors"
 	"reflect"
 	"strings"
@@ -288,5 +290,48 @@ func TestEncodingAUnionWithAReadonlyVariantAllocatesNothingMoreThanOneWithout(t 
 	b := testing.AllocsPerRun(200, func() { re.Append(buf[:0], unsafe.Pointer(&relay)) })
 	if a != 0 || b != 0 {
 		t.Fatalf("encoding allocates %v times without a readonly variant and %v with one", a, b)
+	}
+}
+
+type unionHolder struct {
+	One  clientFrame
+	Many []clientFrame
+}
+
+// The single pass is taken when peekUnionFirstTag, given the offset the tokenizer stands at before
+// the union, finds its variant: there the ':' of a member or the ',' of a list is not yet read.
+func TestAUnionInAFieldAndInTheTenthElementOfAListIsDecodedInOnePass(t *testing.T) {
+	d, err := CompileDecoder(reflect.TypeFor[unionHolder](), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := `{"type":"say","text":"hi"}`
+	body := []byte(`{"one": ` + frame + `,"many":[` + strings.Repeat(frame+" , ", 9) + frame + `]}`)
+	union := d.root.fields[0].node
+	dec := jsontext.NewDecoder(bytes.NewReader(body))
+	peek := func(where string) {
+		t.Helper()
+		if peekUnionFirstTag(body, int(dec.InputOffset()), union) == nil {
+			t.Errorf("%s: the union is read twice, the peek found no tag at %q", where, body[dec.InputOffset():])
+		}
+	}
+	dec.ReadToken() // {
+	dec.ReadToken() // one
+	peek("in a field")
+	dec.ReadValue()
+	dec.ReadToken() // many
+	dec.ReadToken() // [
+	for range 9 {
+		dec.ReadValue()
+	}
+	peek("in the tenth element")
+
+	v, errs, err := decodeInto[unionHolder](t, Options{}, strings.Replace(string(body), `"text":"hi"}]`, `"text":5}]`, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantErrors(t, errs, FieldError{Location: "many[9].text", Message: "expected a string"})
+	if say, ok := v.One.Say.Get(); !ok || say.Text != "hi" || len(v.Many) != 10 || !v.Many[8].Say.IsSet() {
+		t.Errorf("decoded %+v", v)
 	}
 }

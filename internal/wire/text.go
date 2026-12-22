@@ -264,7 +264,18 @@ func uintDecoder[T uint | uint8 | uint16 | uint32 | uint64](bits int) TextDecode
 	}
 }
 
+// FloatRangeMessage is the sentence for a number that is too large for a float of bits, 32 or 64:
+// the text decoders and the JSON codec say it in the same words.
+func FloatRangeMessage(bits int) string {
+	hi := math.MaxFloat64
+	if bits == 32 {
+		hi = math.MaxFloat32
+	}
+	return fmt.Sprintf("expected a number between %s and %s", strconv.FormatFloat(-hi, 'g', -1, bits), strconv.FormatFloat(hi, 'g', -1, bits))
+}
+
 func floatDecoder[T float32 | float64](bits int) TextDecoder {
+	rangeErr := &TextError{msg: FloatRangeMessage(bits)}
 	return func(dst unsafe.Pointer, s string) error {
 		// Hex floats and digit separators parse in Go but are not numbers a client means to
 		// send, and nothing here may differ from what the JSON number grammar accepts.
@@ -272,6 +283,9 @@ func floatDecoder[T float32 | float64](bits int) TextDecoder {
 			return errNumber
 		}
 		v, err := strconv.ParseFloat(s, bits)
+		if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
+			return rangeErr
+		}
 		if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {
 			return errNumber
 		}

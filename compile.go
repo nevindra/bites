@@ -1320,7 +1320,8 @@ type Raw[T any] struct {
 }
 
 // Bytes is the request body exactly as it arrived. It is not modified afterwards and not
-// reused for another request (ADR 0008).
+// reused for another request (ADR 0008). Do not write to it: the strings of Value are views of
+// these bytes, so a write changes Value too.
 func (r Raw[T]) Bytes() []byte { return r.raw }
 
 func isOwn(t reflect.Type, prefix string) bool {

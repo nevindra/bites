@@ -60,6 +60,18 @@ const fullOrder = `{
  "nick":"ada","deleted":null,"page":3,
  "created_by":"me","revision":7,"aliasName":"al"}`
 
+// Tree is a recursive type whose own list and map carry rules. Its tags spell the wire names, so
+// encoding/json/v2 reads and writes it as it is.
+type Tree struct {
+	Name  string          `json:"name"`
+	Score float64         `json:"score"`
+	Kids  []Tree          `json:"kids" validate:"max=50"`
+	ByKey map[string]Tree `json:"by_key" validate:"max=8"`
+}
+
+const treeBody = `{"name":"a","score":1.5,"kids":[{"name":"b","score":0,"kids":[],"by_key":{}}],` +
+	`"by_key":{"k":{"name":"c","score":-1e3,"kids":[],"by_key":{}}}}`
+
 // Small is the struct of the zero-allocation and benchmark requirements: 3 strings, 2 ints,
 // a nested struct and a slice of 3 small structs.
 type Small struct {

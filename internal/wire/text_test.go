@@ -129,9 +129,9 @@ func TestFloatsAreDecimalNumbersOnly(t *testing.T) {
 	runText(t, []textCase[float64]{
 		{"1.5", 1.5, ""}, {"-2e3", -2000, ""}, {"0", 0, ""}, {".5", 0.5, ""},
 		{"", 0, m}, {"abc", 0, m}, {"NaN", 0, m}, {"Inf", 0, m}, {"-inf", 0, m},
-		{"1e999", 0, m}, {"0x1p-2", 0, m}, {"1_0", 0, m},
+		{"1e999", 0, "expected a number between -1.7976931348623157e+308 and 1.7976931348623157e+308"}, {"0x1p-2", 0, m}, {"1_0", 0, m},
 	})
-	runText(t, []textCase[float32]{{"1.5", 1.5, ""}, {"1e39", 0, m}})
+	runText(t, []textCase[float32]{{"1.5", 1.5, ""}, {"1e39", 0, "expected a number between -3.4028235e+38 and 3.4028235e+38"}})
 }
 
 func TestATimeIsRFC3339WithAnOffsetAndABareDateIsRefused(t *testing.T) {

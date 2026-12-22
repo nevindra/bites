@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unsafe"
 	"uuid"
@@ -322,6 +323,53 @@ const maxEncodeDepth = 1000
 
 var errEncodeDepth = errors.New("jsoncodec: value nests too deeply to encode, is it cyclic?")
 
+// The values JSON cannot hold, each saying what to do about it.
+var (
+	errNotFinite = errors.New("jsoncodec: NaN and Inf cannot be written as JSON: answer a finite number, or an unset Opt or a Null in its place")
+	errBadString = errors.New("jsoncodec: a string is not valid UTF-8: clean it with strings.ToValidUTF8 before answering it")
+	errBadKey    = errors.New("jsoncodec: a map key is not valid UTF-8: clean it with strings.ToValidUTF8 before answering it")
+)
+
+// locatedError says which member of a value an encoding failed at, in wire names from the value's
+// root, as "items[1].ratio". It is built while the error returns, so only an encoding that fails
+// pays for it. The names and map keys are the application's own, for its log.
+type locatedError struct {
+	path []seg // innermost first
+	err  error
+}
+
+func (e *locatedError) Error() string {
+	var b []byte
+	for i := len(e.path) - 1; i >= 0; i-- {
+		switch g := e.path[i]; {
+		case g.isIx:
+			b = append(strconv.AppendInt(append(b, '['), int64(g.idx), 10), ']')
+		case len(b) > 0:
+			b = append(append(b, '.'), g.name...)
+		default:
+			b = append(b, g.name...)
+		}
+	}
+	return "jsoncodec: at " + string(b) + ": " + strings.TrimPrefix(e.err.Error(), "jsoncodec: ")
+}
+
+// Unwrap keeps errors.As finding a *ServerOnlyError.
+func (e *locatedError) Unwrap() error { return e.err }
+
+// located adds the step g, outward of those it has, to the path of an encoding error. A value
+// that nests too deeply keeps its own error: its path would be a thousand steps.
+func located(err error, g seg) error {
+	if err == errEncodeDepth {
+		return err
+	}
+	le, ok := err.(*locatedError)
+	if !ok {
+		le = &locatedError{err: err}
+	}
+	le.path = append(le.path, g)
+	return le
+}
+
 // Append encodes the value at src, a *T of the type the plan was compiled for, to dst and
 // returns the extended slice. On an error dst is returned as it was passed.
 //
@@ -380,7 +428,7 @@ func appendValue(dst []byte, n *enode, p unsafe.Pointer, depth int) ([]byte, err
 	case eString:
 		out, err := appendString(dst, *(*string)(p))
 		if err != nil {
-			return dst, errors.New("jsoncodec: a string is not valid UTF-8")
+			return dst, errBadString
 		}
 		return out, nil
 	case eUUID:
@@ -485,7 +533,8 @@ func appendStruct(dst []byte, n *enode, p unsafe.Pointer, depth int) ([]byte, er
 		var err error
 		dst, err = appendValue(dst, node, fp, depth+1)
 		if err != nil {
-			return dst[:start], err
+			member, _ := jsontext.AppendUnquote(nil, f.name[:len(f.name)-1]) // f.name is `"name":`
+			return dst[:start], located(err, seg{name: string(member)})
 		}
 		if f.omitEmpty && emptyJSON(dst[valStart:]) {
 			dst = dst[:mark]
@@ -550,9 +599,9 @@ func isZero(f *efield, p unsafe.Pointer) bool {
 			}
 		case eFloat:
 			if f.node.bits == 32 {
-				return math.Float32bits(*(*float32)(p)) == 0
+				return *(*float32)(p) == 0 // -0 is omitted too, as v2 omits it
 			}
-			return math.Float64bits(*(*float64)(p)) == 0
+			return *(*float64)(p) == 0
 		case eString:
 			return *(*string)(p) == ""
 		case eSlice:
@@ -603,7 +652,7 @@ func appendList(dst []byte, n *enode, data unsafe.Pointer, count int, depth int)
 		var err error
 		dst, err = appendValue(dst, n.elem, unsafe.Add(data, uintptr(i)*n.size), depth+1)
 		if err != nil {
-			return dst[:start], err
+			return dst[:start], located(err, seg{idx: i, isIx: true})
 		}
 	}
 	return append(dst, ']'), nil
@@ -661,13 +710,13 @@ func appendMap(dst []byte, n *enode, p unsafe.Pointer, depth int) ([]byte, error
 		var err error
 		dst, err = appendString(dst, e.k)
 		if err != nil {
-			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+			return dst[:start], errBadKey
 		}
 		dst = append(dst, ':')
 		tmp.Elem().Set(e.v)
 		dst, err = appendValue(dst, n.elem, tmp.UnsafePointer(), depth+1)
 		if err != nil {
-			return dst[:start], err
+			return dst[:start], located(err, seg{name: clipName(e.k)})
 		}
 	}
 	return append(dst, '}'), nil
@@ -695,12 +744,12 @@ func appendMapStringString(dst []byte, m map[string]string) ([]byte, error) {
 		var err error
 		dst, err = appendString(dst, k)
 		if err != nil {
-			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+			return dst[:start], errBadKey
 		}
 		dst = append(dst, ':')
 		dst, err = appendString(dst, m[k])
 		if err != nil {
-			return dst[:start], err
+			return dst[:start], located(errBadString, seg{name: clipName(k)})
 		}
 	}
 	return append(dst, '}'), nil
@@ -728,7 +777,7 @@ func appendMapStringInt(dst []byte, m map[string]int) ([]byte, error) {
 		var err error
 		dst, err = appendString(dst, k)
 		if err != nil {
-			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+			return dst[:start], errBadKey
 		}
 		dst = append(dst, ':')
 		dst = strconv.AppendInt(dst, int64(m[k]), 10)
@@ -758,7 +807,7 @@ func appendMapStringInt64(dst []byte, m map[string]int64) ([]byte, error) {
 		var err error
 		dst, err = appendString(dst, k)
 		if err != nil {
-			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+			return dst[:start], errBadKey
 		}
 		dst = append(dst, ':')
 		dst = strconv.AppendInt(dst, m[k], 10)
@@ -788,12 +837,12 @@ func appendMapStringFloat64(dst []byte, m map[string]float64) ([]byte, error) {
 		var err error
 		dst, err = appendString(dst, k)
 		if err != nil {
-			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+			return dst[:start], errBadKey
 		}
 		dst = append(dst, ':')
 		dst, err = appendFloat(dst, m[k], 64)
 		if err != nil {
-			return dst[:start], err
+			return dst[:start], located(err, seg{name: clipName(k)})
 		}
 	}
 	return append(dst, '}'), nil
@@ -821,7 +870,7 @@ func appendMapStringBool(dst []byte, m map[string]bool) ([]byte, error) {
 		var err error
 		dst, err = appendString(dst, k)
 		if err != nil {
-			return dst[:start], errors.New("jsoncodec: a map key is not valid UTF-8")
+			return dst[:start], errBadKey
 		}
 		dst = append(dst, ':')
 		dst = strconv.AppendBool(dst, m[k])
@@ -839,7 +888,8 @@ func appendDelegate(dst []byte, n *enode, p unsafe.Pointer) ([]byte, error) {
 	if n.typ.Kind() == reflect.Interface {
 		arg = cp.Elem().Interface() // the dynamic value; nil is null
 	}
-	out, err := jsonv2.Marshal(arg)
+	// Deterministic writes the members of a map under any in key order, as ADR 0015 says.
+	out, err := jsonv2.Marshal(arg, jsonv2.Deterministic(true))
 	if err != nil {
 		return dst, fmt.Errorf("jsoncodec: %s: %w", n.typ, err)
 	}
@@ -851,7 +901,7 @@ func appendDelegate(dst []byte, n *enode, p unsafe.Pointer) ([]byte, error) {
 // removed). It is the rule of ECMAScript's Number-to-String, which RFC 8785 adopted.
 func appendFloat(dst []byte, f float64, bits int) ([]byte, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return dst, errors.New("jsoncodec: NaN and Inf cannot be written as JSON")
+		return dst, errNotFinite
 	}
 	abs := math.Abs(f)
 	format := byte('f')

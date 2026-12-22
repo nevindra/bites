@@ -288,7 +288,7 @@ func TestFloatsRefuseWhatIsNotAFiniteNumber(t *testing.T) {
 		G float32
 	}
 	_, errs, _ := decodeInto[in](t, Options{}, `{"f":1e999,"g":"x"}`)
-	wantErrors(t, errs, FieldError{Location: "f", Message: "expected a number"}, FieldError{Location: "g", Message: "expected a number"})
+	wantErrors(t, errs, FieldError{Location: "f", Message: "expected a number between -1.7976931348623157e+308 and 1.7976931348623157e+308"}, FieldError{Location: "g", Message: "expected a number"})
 	v, _, _ := decodeInto[in](t, Options{}, `{"f":-1.5e3,"g":0.1}`)
 	if v.F != -1500 || v.G != 0.1 {
 		t.Errorf("%+v", v)
@@ -617,4 +617,110 @@ func TestEveryKindOfBodyErrorCarriesItsRuleCode(t *testing.T) {
 	if !reflect.DeepEqual(errs.List, want) {
 		t.Errorf("got %+v\nwant %+v", errs.List, want)
 	}
+}
+
+type ruledCategory struct {
+	Name     string
+	Children []ruledCategory `validate:"max=50"`
+}
+
+type ruledOptCategory struct {
+	Name     string
+	Children wire.Opt[[]ruledOptCategory] `validate:"max=50"`
+}
+
+type ruledByName struct {
+	Name string
+	Kids map[string]ruledByName `validate:"max=3"`
+}
+
+type ruledWithMap struct {
+	Meta map[string]string
+	Kids []ruledWithMap `validate:"max=50"`
+}
+
+type ruledArray struct {
+	Kids []ruledArray   `validate:"max=2"`
+	Pair *[2]ruledArray `json:"-"`
+}
+
+type ruledNull struct {
+	Kids wire.Null[[]ruledNull] `validate:"max=50"`
+}
+
+func TestARecursiveTypeWhoseOwnListOrMapHasARuleDecodesANestedBody(t *testing.T) {
+	nested := func(t *testing.T, got any, errs *Errors, err error, want any) {
+		t.Helper()
+		if err != nil || len(errs.List) > 0 {
+			t.Fatalf("%v %+v", err, errs.List)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	}
+	leaf := []ruledCategory{}
+	body := `[{"name":"a","children":[{"name":"b","children":[]}]}]`
+	got, errs, err := decodeInto[[]ruledCategory](t, Options{}, body)
+	nested(t, got, errs, err, []ruledCategory{{Name: "a", Children: []ruledCategory{{Name: "b", Children: leaf}}}})
+
+	opt, errs, err := decodeInto[struct{ All []ruledOptCategory }](t, Options{}, `{"all":[{"name":"a","children":[{"name":"b"}]}]}`)
+	nested(t, opt.All, errs, err, []ruledOptCategory{{Name: "a", Children: wire.Some([]ruledOptCategory{{Name: "b"}})}})
+
+	byName, errs, err := decodeInto[map[string]ruledByName](t, Options{}, `{"x":{"name":"a","kids":{"y":{"name":"b","kids":{}}}}}`)
+	nested(t, byName, errs, err, map[string]ruledByName{"x": {Name: "a", Kids: map[string]ruledByName{"y": {Name: "b", Kids: map[string]ruledByName{}}}}})
+
+	withMap, errs, err := decodeInto[[]ruledWithMap](t, Options{}, `[{"meta":{},"kids":[{"meta":{"k":"v"},"kids":[]}]}]`)
+	nested(t, withMap, errs, err, []ruledWithMap{{Meta: map[string]string{}, Kids: []ruledWithMap{{Meta: map[string]string{"k": "v"}, Kids: []ruledWithMap{}}}}})
+
+	null, errs, err := decodeInto[[]ruledNull](t, Options{}, `[{"kids":[{"kids":null}]}]`)
+	nested(t, null, errs, err, []ruledNull{{Kids: wire.NonNull([]ruledNull{{}})}})
+
+	_, errs, err = decodeInto[[]ruledCategory](t, Options{}, `[{"name":"a","children":[{"name":"b","children":[`+strings.Repeat(`{"name":"c","children":[]},`, 50)+`{"name":"d","children":[]}]}]}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantErrors(t, errs, FieldError{Location: "[0].children[0].children", Message: "must have at most 50 items"})
+}
+
+type orderedCategory struct {
+	Name     string
+	Children []orderedCategory `validate:"max=50"`
+}
+
+func TestARecursiveRuledTypeDoesNotDependOnWhichTypeIsCompiledFirst(t *testing.T) {
+	types := []reflect.Type{reflect.TypeFor[orderedCategory](), reflect.TypeFor[[]orderedCategory](), reflect.TypeFor[struct{ All []orderedCategory }]()}
+	bodies := []string{
+		`{"name":"a","children":[{"name":"b","children":[{"name":"c","children":[]}]}]}`,
+		`[{"name":"a","children":[{"name":"b","children":[]}]}]`,
+		`{"all":[{"name":"a","children":[{"name":"b","children":[]}]}]}`,
+	}
+	for _, order := range [][]int{{0, 1, 2}, {1, 2, 0}, {2, 0, 1}} {
+		decNodeCache.Clear()
+		for _, i := range order {
+			d, err := CompileDecoder(types[i], Options{})
+			if err != nil {
+				t.Fatalf("%v first: %v", order[0], err)
+			}
+			v := reflect.New(types[i])
+			var errs Errors
+			if err := d.Decode([]byte(bodies[i]), v.UnsafePointer(), wire.NewSlab(1<<10), &errs); err != nil || len(errs.List) > 0 {
+				t.Errorf("order %v, %v: %v %+v", order, types[i], err, errs.List)
+			}
+		}
+	}
+}
+
+func TestANumberTooLargeForItsFloatIsSaidToBeOutOfRange(t *testing.T) {
+	type floats struct {
+		F float64
+		G float32
+	}
+	_, errs, err := decodeInto[floats](t, Options{}, `{"f":1e400,"g":-1e39}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantErrors(t, errs,
+		FieldError{Location: "f", Message: "expected a number between -1.7976931348623157e+308 and 1.7976931348623157e+308"},
+		FieldError{Location: "g", Message: "expected a number between -3.4028235e+38 and 3.4028235e+38"},
+	)
 }

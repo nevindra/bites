@@ -506,3 +506,26 @@ func TestErrorStatusesNamingTheFramework412And428AreAcceptedAndErrorStatusWithMe
 	app.Public().Put("/docs/{id}", st.put, bites.ErrorStatus[stale](412))
 	checked(app)
 }
+
+func TestAnAnswerHoldingAMapUnderAnyHasTheSameBytesAndTheSameETagOfBodyEveryTime(t *testing.T) {
+	type doc struct {
+		Settings any            `json:"settings"`
+		Extra    map[string]any `json:"extra"`
+	}
+	nested := map[string]any{}
+	for _, k := range strings.Fields("zeta alpha mu beta omega kappa") {
+		nested[k] = map[string]any{"y": 1.0, "x": true, "z": "a", "w": nil}
+	}
+	srv := start(t, func(a *bites.App) {
+		a.Public().Get("/d", func(context.Context, Empty) (bites.OK[doc], error) {
+			return bites.OK[doc]{Body: doc{Settings: nested, Extra: map[string]any{"in": nested}}, ETag: bites.ETagOfBody()}, nil
+		})
+	})
+	first := srv.Do(req("GET", "/d"))
+	for range 199 {
+		r := srv.Do(req("GET", "/d"))
+		if r.Text() != first.Text() || r.Get("etag") != first.Get("etag") {
+			t.Fatalf("an unchanged value was answered twice with other bytes:\n%s %s\n%s %s", first.Get("etag"), first.Text(), r.Get("etag"), r.Text())
+		}
+	}
+}

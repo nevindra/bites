@@ -199,7 +199,7 @@ A `string` or a `[]byte` given to `Post` fails the test, because it would be wri
 
 Other cases:
 
-- A map is written with its keys as they are, for a member no Go type of yours has.
+- A map is written with its keys sorted and unrenamed, for a member no Go type of yours has.
 - Giving more than one of `Body`, `JSON` and `Form` in a `Request` fails the test and says to give one.
 - A value the app's codec cannot write (a type with a channel or a func field) fails the test with the reason.
 - A route whose Body is a `Raw[T]` is sent its `in.Body.Value`. A `Raw` itself or an upload given as `JSON` fails the test and says what to send.

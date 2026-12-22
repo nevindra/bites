@@ -384,7 +384,7 @@ type Request struct {
 	// as a client of the app writes it: with the app's own codec and naming policy (ADR 0074), so a
 	// struct with no json tags arrives under the wire names the route reads ({"customer_name":...}
 	// under SnakeCase), and a bites.Opt that is absent is left out. A map is written with its keys
-	// as they are, and a tagged union by its variant. A struct held in an any (a value of a
+	// sorted, nested maps included, and a tagged union by its variant. A struct held in an any (a value of a
 	// map[string]any, an element of a []any) is written under Go's own field names (Description,
 	// not description), so a route refuses it as an unknown field: send the route's Body struct.
 	// Content-Type is application/json unless Header gives one. nil sends no body; send a

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"mime"
 	"reflect"
 	"strconv"
@@ -809,4 +810,45 @@ func TestATestThatProvokesAFrameworkMistakeSaysSoWithExpectMistake(t *testing.T)
 	srv := bitetest.New(t, app)
 	srv.ExpectMistake("with no variant chosen")
 	srv.Get("/v").Expect(500)
+}
+
+type unwritable struct {
+	Ratio float64                `json:"ratio"`
+	Name  string                 `json:"name"`
+	Items []unwritable           `json:"items"`
+	Price map[string]float64     `json:"price"`
+	Tags  map[string]string      `json:"tags"`
+	Parts map[string]*unwritable `json:"parts"`
+}
+
+func TestAValueJSONCannotHoldIsLoggedWithTheFieldItCameFrom(t *testing.T) {
+	nan, latin1 := math.NaN(), "caf\xe9"
+	for _, c := range []struct {
+		name string
+		body unwritable
+		want []string
+	}{
+		{"a struct member", unwritable{Ratio: nan}, []string{"at ratio: NaN and Inf cannot be written as JSON: answer a finite number"}},
+		{"a list element", unwritable{Items: []unwritable{{}, {Ratio: math.Inf(1)}}}, []string{"at items[1].ratio: NaN and Inf"}},
+		{"a string in a list element", unwritable{Items: []unwritable{{Name: latin1}}}, []string{"at items[0].name: a string is not valid UTF-8: clean it with strings.ToValidUTF8"}},
+		{"a float map value", unwritable{Price: map[string]float64{"apple": nan}}, []string{"at price.apple: NaN and Inf"}},
+		{"a string map value", unwritable{Tags: map[string]string{"origin": latin1}}, []string{"at tags.origin: a string is not valid UTF-8"}},
+		{"a struct map value", unwritable{Parts: map[string]*unwritable{"lid": {Name: latin1}}}, []string{"at parts.lid.name: a string is not valid UTF-8"}},
+		{"a map key", unwritable{Tags: map[string]string{latin1: "x"}}, []string{"at tags: a map key is not valid UTF-8"}},
+		{"a long map key is clipped", unwritable{Price: map[string]float64{strings.Repeat("k", 200): nan}}, []string{"at price." + strings.Repeat("k", 64) + ": NaN"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv, log := startLogged(t, func(a *bites.App) {
+				a.Public().Get("/x", func(context.Context, Empty) (unwritable, error) { return c.body, nil })
+			})
+			if r := srv.Do(req("GET", "/x")); r.Status != 500 || strings.Contains(r.Text(), "apple") {
+				t.Fatalf("%d %s", r.Status, r.Text())
+			}
+			for _, want := range c.want {
+				if !strings.Contains(log.String(), want) {
+					t.Errorf("the log does not say %q:\n%s", want, log.String())
+				}
+			}
+		})
+	}
 }

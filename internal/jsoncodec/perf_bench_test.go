@@ -2,6 +2,7 @@ package jsoncodec
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -86,18 +87,34 @@ func BenchmarkDecodeFastNonASCIIEscapeNull(b *testing.B) {
 	}
 }
 
+// A union is read once when its tag comes first, wherever it sits: at the root, in a field, and in
+// every element of a list. taglast is the two reads of a tag that does not come first.
 func BenchmarkDecodeUnionFirstTag(b *testing.B) {
-	d, err := CompileDecoder(reflect.TypeFor[clientFrame](), Options{})
+	const frame = `{"type":"say","text":"hello everyone in the room"}`
+	b.Run("root", func(b *testing.B) { benchmarkDecode[clientFrame](b, frame) })
+	b.Run("field", func(b *testing.B) { benchmarkDecode[unionHolder](b, `{"one":`+frame+`,"many":[]}`) })
+	b.Run("list of 10", func(b *testing.B) {
+		benchmarkDecode[[]clientFrame](b, "["+strings.Repeat(frame+",", 9)+frame+"]")
+	})
+	b.Run("field, taglast", func(b *testing.B) {
+		benchmarkDecode[unionHolder](b, `{"one":{"text":"hello everyone in the room","type":"say"},"many":[]}`)
+	})
+}
+
+func benchmarkDecode[T any](b *testing.B, text string) {
+	d, err := CompileDecoder(reflect.TypeFor[T](), Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
-	body := []byte(`{"type":"say","text":"hello everyone in the room"}`)
+	body := []byte(text)
 	buf := make([]byte, 1024)
 	var slab wire.Slab
 	var errs Errors
+	var v T
 	b.ReportAllocs()
 	for b.Loop() {
-		var v clientFrame
+		var zero T
+		v = zero
 		slab.Adopt(buf, 0)
 		errs.Reset()
 		if err := d.Decode(body, unsafe.Pointer(&v), &slab, &errs); err != nil || len(errs.List) > 0 {

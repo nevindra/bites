@@ -51,7 +51,7 @@ type dnode struct {
 	size uintptr // element size, for slices and arrays
 
 	bits     int    // int, uint, float: 8, 16, 32 or 64
-	rangeMsg string // int, uint: the out-of-range sentence
+	rangeMsg string // int, uint, float: the out-of-range sentence
 
 	con wire.Constraint // string, int, float: the field's rule tags (ADR 0021); Kind is ConNone otherwise
 
@@ -225,6 +225,14 @@ func (c *dcompiler) ruled(t reflect.Type, r *wire.FieldRules, path string, inFie
 			n.con = r.Con
 		}
 	case dSlice, dArray:
+		// A recursive type reaches its own list from inside the list's element, while base is
+		// still being compiled: its elem and size are not set yet, and a copy would never get them.
+		if n.elem == nil {
+			if n.elem, err = c.compile(t.Elem(), path+"[]", false); err != nil {
+				return nil, err
+			}
+			n.size = t.Elem().Size()
+		}
 		if r.Items != nil {
 			n.items = r.Items
 		}
@@ -236,6 +244,11 @@ func (c *dcompiler) ruled(t reflect.Type, r *wire.FieldRules, path string, inFie
 			n.elem = el
 		}
 	case dMap:
+		if n.elem == nil { // as for a list
+			if n.elem, err = c.compile(t.Elem(), path+"[key]", false); err != nil {
+				return nil, err
+			}
+		}
 		if r.Members != nil {
 			n.members = r.Members
 		}
@@ -246,6 +259,9 @@ func (c *dcompiler) ruled(t reflect.Type, r *wire.FieldRules, path string, inFie
 			}
 			n.elem = el
 		}
+	default:
+		// No rule changes such a node, and a copy of one still being compiled would stay unfinished.
+		return base, nil
 	}
 	return &n, nil
 }
@@ -368,6 +384,7 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 		n.rangeMsg = fmt.Sprintf("expected an integer between 0 and %d", uint64(math.MaxUint64)>>(64-n.bits))
 	case reflect.Float32, reflect.Float64:
 		n.kind, n.bits = dFloat, int(t.Size())*8
+		n.rangeMsg = wire.FloatRangeMessage(n.bits)
 	case reflect.String:
 		vals, has := wire.EnumOf(t)
 		n.kind = dString
@@ -1088,8 +1105,8 @@ func (s *state) number(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, err
 		}
 	default:
 		v, err := strconv.ParseFloat(text, n.bits)
-		if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {
-			s.failRule("", msgNumber, wire.RuleType, 0, 0)
+		if err != nil { // a JSON number is never NaN, and one too large is ErrRange
+			s.failNum(err, n.rangeMsg, msgNumber)
 			return false, nil
 		}
 		if n.bits == 32 {
@@ -1108,9 +1125,8 @@ func (s *state) number(n *dnode, k jsontext.Kind, dst unsafe.Pointer) (bool, err
 	return true, nil
 }
 
-// numErr picks the sentence for a failed integer parse: out of range, or not an integer.
 // failNum records a number that did not parse: the type's range sentence, which has no rule, when
-// it parsed but was too large, and a "type" error when it was not an integer at all.
+// it parsed but was too large, and a "type" error when it was not of the type at all.
 func (s *state) failNum(err error, rangeMsg, other string) {
 	if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
 		s.fail("", rangeMsg)
@@ -1531,6 +1547,10 @@ func noescape(p unsafe.Pointer) unsafe.Pointer {
 // variant in a single pass directly on the parent state without buffering or re-scanning.
 func peekUnionFirstTag(b []byte, i int, n *dnode) *dvariant {
 	i = skipSpace(b, i)
+	// The tokenizer stands before the ':' of a member or the ',' of a list element.
+	if i < len(b) && (b[i] == ':' || b[i] == ',') {
+		i = skipSpace(b, i+1)
+	}
 	if i >= len(b) || b[i] != '{' {
 		return nil
 	}
