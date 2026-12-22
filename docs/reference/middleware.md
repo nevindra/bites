@@ -114,7 +114,7 @@ type MiddlewareInfo struct {
 	// anything else is declared.
 	Name string
 
-	// Answers are the statuses the middleware may answer instead of the route, each from 100 to
+	// Answers are the statuses the middleware may answer instead of the route, each from 200 to
 	// 599. The API document lists each on every route the middleware is on, as a problem+json,
 	// unless the route lists that status already; a 429 is documented with the rate limit's
 	// headers, as ErrorStatuses(429) is. Nil declares none.
@@ -140,7 +140,7 @@ What Registration refuses, after the route or scope label (`app`, `group "/g"`, 
 | a middleware declared `NotOnApp` given to `App.Use` | `app: Use: middleware 2 is audit, declared NotOnApp: give it to a group or a route with Use` |
 | a middleware declared `AppOnly` returned by a `UseEach` function | `GET /x: the function given to UseEach (at file.go:N) returned edge, declared AppOnly: give it to App.Use` |
 | a MiddlewareInfo that states something and has no `Name` | `Use: middleware 1 (main.paywall) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as "audit"` |
-| an `Answers` status outside 100 to 599 | `Use: middleware 1 is pay, whose MiddlewareInfo.Answers[1] is 42, which is not a status: give statuses from 100 to 599` |
+| an `Answers` status outside 200 to 599 | `Use: middleware 1 is pay, whose MiddlewareInfo.Answers[1] is 103, which is not a status: give statuses from 200 to 599` |
 | a middleware declared `First` given after another to `App.Use`, in the same call or an earlier one | `app: Use: middleware 2 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): it was given after a middleware of type bites.MiddlewareFunc: give RequestID as the first argument of the app's first Use call, before every other middleware` |
 | a middleware declared `First` given to a group, a route or a `UseEach` function | `group "/g": Use: middleware 1 is RequestID, declared First (so that every answer, a 404 and a preflight included, carries the id): give it to App.Use, as the first middleware the app is given` |
 | a `Place` that is not one of the four | `app: Use: middleware 1 is edge, whose MiddlewareInfo.Place is Placement(9): give AnyScope, AppOnly, NotOnApp or First` |
@@ -422,7 +422,7 @@ Status is the status code. It is 0 for the zero Response and when nothing was an
 func (r *Response) SetStatus(status int)
 ```
 
-SetStatus changes the status; the body and headers stay.
+SetStatus changes the status; the body and headers stay. The status must be 200 to 599; any other is answered as a 500 and logged.
 
 ### `Response.ContentType`
 
@@ -494,7 +494,7 @@ Streaming reports whether the answer is a `Stream`, an `Events` or a `File`. A m
 func NewResponse(status int) Response
 ```
 
-NewResponse returns a fresh Response with `status` and no body, to return instead of calling `next`. The status must be 100 to 599; any other is answered as a 500 and logged. A fresh Response holds its headers on the heap, which is the short-circuit path and not budgeted.
+NewResponse returns a fresh Response with `status` and no body, to return instead of calling `next`. The status must be 200 to 599; any other is answered as a 500 and logged (a 1xx is not an answer: the client would wait for the one after it). A fresh Response holds its headers on the heap, which is the short-circuit path and not budgeted.
 
 ### `Next`
 
@@ -609,10 +609,11 @@ It panics with a `RegistrationError` when the options cannot work. The rows of t
 | a wildcard with no scheme or with a path | `Origins[0] "*.example.com" is not a full origin: it must start with http:// or https://` |
 | `null` | `Origins[0] "null" is not a full origin: "null" is what any sandboxed page sends, so it cannot be listed` |
 | a port that is not a number | `Origins[0] "http://localhost:http" is not a full origin: the port is not a number from 1 to 65535` |
+| the default port of its scheme | `Origins[0] "https://app.example.com:443" is not a full origin: drop :443, which a browser leaves out of the Origin` |
 | a character no host carries | `Origins[0] "https://a.example;" is not a full origin: the host has a character a host name never carries: write letters, digits, '-', '_' and dots (an internationalised name in its xn-- form)` |
 | a method or header that is not a token | `Methods[1] "PU T" is not an HTTP method`, `Headers[0] "Content Type" is not an HTTP header name`, `ExposeHeaders[0] "X:A" is not an HTTP header name` |
 | `"*"` as a method or header with `Credentials` | `Methods[0] is "*" with Credentials: a browser reads "*" literally when credentials are sent, so name the methods` |
-| `"*"` beside other headers | `Headers has "*" together with 1 other headers: "*" already allows every header, so list it alone` |
+| `"*"` beside other headers | `Headers has "*" together with 1 other headers: "*" allows every header, Authorization included, so list it alone` |
 | a negative or sub-second `MaxAge` | `MaxAge is 500ms, which is not a whole number of seconds: give zero for the browser's default, or at least a second` |
 | `Paths` of `/` | `Paths[0] is "/", which is every path: leave Paths empty for that` |
 | a path in `Paths` that is not a prefix | `Paths[1] "api/" is not a path prefix: it starts with a slash, does not end with one and has no wildcard, query or fragment ("/api")` |
@@ -639,10 +640,10 @@ type CORSOptions struct {
 
 CORSOptions configures `CORS`.
 
-- `Origins` are the origins allowed to call the API, each in full: scheme, host and, when it is not the default, port (`https://app.example.com`, `http://localhost:5173`), with no trailing slash and no path. The host is letters, digits, `-`, `_` and dots (an internationalised name in its `xn--` form) or an IPv6 address in brackets. An entry may be a wildcard subdomain, `https://*.example.com` (`https://*.example.com:8443` with a port): the `*.` is the whole leftmost label and stands for one or more labels (`a.example.com`, `a.b.example.com`), never for none, so the apex `https://example.com` is listed separately; the scheme and the port are matched as written, and what follows `*.` has at least two labels (`*.com` and `*.localhost` are refused). The check does not know public suffixes: `https://*.co.uk` is accepted and allows every site under `.co.uk`, so name a domain you control. There is no other pattern. The single entry `"*"` allows any origin and is refused together with a wildcard entry, with `AllowOrigin` and with `Credentials`. `Origins` empty with `AllowOrigin` nil is refused.
+- `Origins` are the origins allowed to call the API, each in full: scheme, host and, when it is not the default, port (`https://app.example.com`, `http://localhost:5173`), with no trailing slash and no path. The host is letters, digits, `-`, `_` and dots (an internationalised name in its `xn--` form) or an IPv6 address in brackets. `:443` on `https` and `:80` on `http` are refused, since a browser leaves them out of the `Origin`. A host written with a trailing dot is another origin to a browser, and is listed apart. An entry may be a wildcard subdomain, `https://*.example.com` (`https://*.example.com:8443` with a port): the `*.` is the whole leftmost label and stands for one or more labels (`a.example.com`, `a.b.example.com`), never for none, so the apex `https://example.com` is listed separately; the scheme and the port are matched as written, and what follows `*.` has at least two labels (`*.com` and `*.localhost` are refused). The check does not know public suffixes: `https://*.co.uk` is accepted and allows every site under `.co.uk`, so name a domain you control. There is no other pattern. The single entry `"*"` allows any origin and is refused together with a wildcard entry, with `AllowOrigin` and with `Credentials`. `Origins` empty with `AllowOrigin` nil is refused.
 - `AllowOrigin` decides an origin that `Origins` does not list, for origins known only at run time, such as a tenant's own domain looked up in a database. It is called only for an origin no entry of `Origins` matched, and never for `null` or for an origin that is not `scheme://host[:port]` in lower case; true allows it exactly as a listed origin is allowed: the origin is echoed, never `*`, and `Credentials` applies. It must be safe to call concurrently and should be fast. Compare the whole origin against what you hold: a suffix check written by hand lets `https://evilexample.com` in. A panic in it is a request panic like any middleware's. Nil adds nothing to `Origins`.
 - `Methods` are the methods a preflight may ask for; GET, HEAD and POST when empty. Naming a method here allows the browser to send it; whether the route exists is the router's. Write them in upper case. The single entry `"*"` allows any method and is refused together with `Credentials`.
-- `Headers` are the request headers beyond the safelisted ones that a preflight may ask for (a JSON body needs `Content-Type`, a token `Authorization`). None when empty. The single entry `"*"` allows any header and is refused together with `Credentials`.
+- `Headers` are the request headers beyond the safelisted ones that a preflight may ask for (a JSON body needs `Content-Type`, a token `Authorization`). None when empty. The single entry `"*"` allows any header, `Authorization` included, and is refused together with `Credentials`. A browser's `*` does not cover `Authorization`, so a preflight is answered `Access-Control-Allow-Headers: *, Authorization`.
 - `ExposeHeaders` are the response headers a script may read beyond the safelisted ones.
 - `Credentials` allows cookies and authorization headers on cross-origin requests (`Access-Control-Allow-Credentials: true`).
 - `MaxAge` is how long a browser may cache a preflight answer, in whole seconds; the browser's default when zero. Browsers cap it (2 h in Chrome).

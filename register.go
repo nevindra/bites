@@ -721,7 +721,7 @@ var pkgDir = func() string {
 }()
 
 // firstPartyDirs are the directories of the first-party packages whose frames are the
-// framework's too: the middleware that refuse through internal/mwhook, and stdhttp, whose Handle
+// framework's too: the middleware that refuse through internal/coreapi, and stdhttp, whose Handle
 // adds a route, so a conflict names the application's call to Handle.
 var firstPartyDirs = []string{
 	filepath.Join(pkgDir, "idempotency"), filepath.Join(pkgDir, "stdhttp"), filepath.Join(pkgDir, "session"), filepath.Join(pkgDir, "seal"),

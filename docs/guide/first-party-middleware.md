@@ -54,7 +54,7 @@ The fields of [`CORSOptions`](../reference/middleware.md#middlewarecorsoptions):
 | `Origins` | Allowed origins in full (`scheme://host[:port]`), matched exactly or as a wildcard subdomain (`https://*.example.com`). The single entry `"*"` allows any origin. | none |
 | `AllowOrigin` | Decides, at run time, an origin that `Origins` does not list. | none |
 | `Methods` | Methods a preflight may ask for, in upper case. The single entry `"*"` allows any, without `Credentials`. | GET, HEAD and POST |
-| `Headers` | Request headers beyond the safelisted ones that a preflight may ask for. A JSON API names `Content-Type`, and a token needs `Authorization`. | none |
+| `Headers` | Request headers beyond the safelisted ones that a preflight may ask for. A JSON API names `Content-Type`, and a token needs `Authorization`. The single entry `"*"` allows any, `Authorization` included, without `Credentials`. | none |
 | `ExposeHeaders` | Response headers a script may read. | none |
 | `Credentials` | Allows cookies and authorization headers on cross-origin requests. | off |
 | `MaxAge` | How long a browser may cache a preflight answer, in whole seconds. | the browser's default |
@@ -99,7 +99,7 @@ A preflight that is not allowed gets the same 204 with none of the allow headers
 The constructor refuses what a browser would ignore. It panics with a [`RegistrationError`](../reference/app.md#registrationerror) for:
 
 - no origin.
-- an origin that is not a full origin: a path, a trailing slash, no scheme, `"null"`, a character no host name carries, or a port outside 1 to 65535.
+- an origin that is not a full origin: a path, a trailing slash, no scheme, `"null"`, a character no host name carries, a port outside 1 to 65535, or the default port of its scheme (`https://app.example.com:443`), which a browser leaves out.
 - a `*` that is not the whole leftmost label, or a wildcard over fewer than two labels (`https://*.com`).
 - `"*"` beside other origins, a wildcard subdomain or `AllowOrigin`, or together with `Credentials`.
 - a method or header that is not an HTTP token.

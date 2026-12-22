@@ -271,6 +271,15 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 			here()
 			bites.AnyOf(bites.BearerToken(bites.NewSecret("a")), bites.BearerToken(bites.NewSecret("b")))
 		}, "AnyOf: policy 2 reads the bearer scheme of Authorization, as an earlier one does, so it would never run: keep one of the two", false},
+		{"AnyOf of an alternative that reads a required header and another after it is refused", func(a *bites.App) {
+			a.Provide(func(context.Context, struct {
+				K string `header:"X-Key"`
+			}) (PA, error) {
+				return PA{}, nil
+			})
+			here()
+			a.Require(bites.AnyOf(bites.Authenticated[PA](), bites.BearerToken(bites.NewSecret("t")))).Get("/x", ok[Empty])
+		}, "GET /x: AnyOf (at refusal_policy_test.go:%[1]d): alternative 1 reads header X-Key (in Provide[PA]), which is required, so a request without it is a 400 and alternative 2 is never tried: use bites.APIKeyCredential or make the field Opt\n\tregistered at refusal_policy_test.go:%[1]d", true},
 		{"AnyOf of two SignedURL policies with different Signers is refused at construction", func(*bites.App) {
 			here()
 			bites.AnyOf(seal.SignedURL(seal.NewSigner(keyOf(1))), seal.SignedURL(seal.NewSigner(keyOf(2))))
@@ -525,8 +534,8 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 		}, `GET /x: Use: middleware 1 (bites_test.declared) declares something but has no MiddlewareInfo.Name: give the name a refusal calls it by, such as "audit"`, false},
 		{"a MiddlewareInfo that answers a status that is not one", func(a *bites.App) {
 			here()
-			a.Public().Group("/x").Use(declared{bites.MiddlewareInfo{Name: "pay", Answers: []int{402, 42}}})
-		}, `group "/x": Use: middleware 1 is pay, whose MiddlewareInfo.Answers[1] is 42, which is not a status: give statuses from 100 to 599`, false},
+			a.Public().Group("/x").Use(declared{bites.MiddlewareInfo{Name: "pay", Answers: []int{402, 103}}})
+		}, `group "/x": Use: middleware 1 is pay, whose MiddlewareInfo.Answers[1] is 103, which is not a status: give statuses from 200 to 599`, false},
 		{"a MiddlewareInfo with a Place that is not one", func(a *bites.App) {
 			here()
 			a.Use(declared{bites.MiddlewareInfo{Name: "edge", Place: bites.Placement(9)}})
@@ -620,6 +629,14 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"http://localhost:http"}}))
 		},
 			`CORS: Origins[0] "http://localhost:http" is not a full origin: the port is not a number from 1 to 65535`, false},
+		{"CORS with an origin that has its scheme's default port is refused with the port to drop", func(*bites.App) {
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://app.example.com:443"}}))
+		},
+			`CORS: Origins[0] "https://app.example.com:443" is not a full origin: drop :443, which a browser leaves out of the Origin`, false},
+		{"CORS with a wildcard subdomain that has its scheme's default port is refused with the port to drop", func(*bites.App) {
+			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"http://*.example.com:80"}}))
+		},
+			`CORS: Origins[0] "http://*.example.com:80" is not a full origin: drop :80, which a browser leaves out of the Origin`, false},
 		{"CORS with a method that is not a token is refused at construction", func(*bites.App) {
 			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Methods: []string{"GET", "PU T"}}))
 		},
@@ -643,7 +660,7 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 		{"CORS with * and another header is refused at construction", func(*bites.App) {
 			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Headers: []string{"*", "X-A"}}))
 		},
-			`CORS: Headers has "*" together with 1 other headers: "*" already allows every header, so list it alone`, false},
+			`CORS: Headers has "*" together with 1 other headers: "*" allows every header, Authorization included, so list it alone`, false},
 		{"CORS with a header that is not a token is refused at construction", func(*bites.App) {
 			middleware.CORS(at(middleware.CORSOptions{Origins: []string{"https://a.io"}, Headers: []string{"Content Type"}}))
 		},
@@ -853,6 +870,10 @@ func TestEveryMistakeInMiddlewareIsRefusedAtRegistrationWithTheMessageWrittenFor
 			middleware.CSRF(at(middleware.CSRFOptions{Origins: []string{"https://a.io", "app.example.com"}}))
 		},
 			`CSRF: Origins[1] "app.example.com" is not a full origin: it must start with http:// or https://`, false},
+		{"CSRF with an origin that has its scheme's default port is refused with the port to drop", func(*bites.App) {
+			middleware.CSRF(at(middleware.CSRFOptions{Origins: []string{"http://app.example.com:80"}}))
+		},
+			`CSRF: Origins[0] "http://app.example.com:80" is not a full origin: drop :80, which a browser leaves out of the Origin`, false},
 		{"CSRF with a cookie name that is not a token is refused at construction", func(*bites.App) {
 			middleware.CSRF(at(middleware.CSRFOptions{Origins: []string{"https://a.io"}, Cookie: "my csrf"}))
 		},

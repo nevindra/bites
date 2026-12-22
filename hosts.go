@@ -353,8 +353,8 @@ func splitHostPort(h []byte) (host []byte, port int, ok bool) {
 }
 
 // badOrigin says why s is not a full origin, or "" when it is: http or https, then a host name
-// of letters, digits, '-', '_' and dots (or an IPv6 address in brackets), then an optional port.
-// It allocates nothing for a lower-case origin that is one, so a middleware asks it on a request.
+// of letters, digits, '-', '_' and dots (or an IPv6 address in brackets), then an optional port
+// that is not the scheme's own, which no browser writes. It allocates nothing for a lower-case origin that is one, so a middleware asks it on a request.
 func badOrigin(s string) string {
 	rest, ok := strings.CutPrefix(strings.ToLower(s), "https://")
 	if !ok {
@@ -422,8 +422,14 @@ func badOrigin(s string) string {
 			return "the host has an empty label: write a host such as https://app.example.com without leading, trailing or consecutive dots"
 		}
 	}
-	if hasPort && !validPort(port) {
+	switch {
+	case !hasPort:
+	case !validPort(port):
 		return "the port is not a number from 1 to 65535"
+	case port == "443" && len(s)-len(rest) == len("https://"):
+		return "drop :443, which a browser leaves out of the Origin"
+	case port == "80" && len(s)-len(rest) == len("http://"):
+		return "drop :80, which a browser leaves out of the Origin"
 	}
 	return ""
 }

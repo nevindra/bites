@@ -4,7 +4,7 @@
 // types and no behaviour, and it imports the standard library only, so every package of this
 // module, the root included, can import it. Its types that carry the root's values (an *App, a
 // RouteOption) take them as type parameters, because this package cannot import bites, as
-// internal/mwhook does.
+// internal/coreapi does.
 //
 // Who fills which part:
 //

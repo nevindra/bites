@@ -35,7 +35,7 @@ func (f MiddlewareFunc) Serve(ctx context.Context, req Request, next Next) (Resp
 
 // Describer is a Middleware that states what Registration must know about it (ADR 0022): the
 // statuses it may answer instead of the route, for the API document, and where it may be given.
-// Declare is called at Registration, each time the middleware is given to a scope and when the
+// Describe is called at Registration, each time the middleware is given to a scope and when the
 // API document is built, and never for a request; it must return the same MiddlewareInfo each time.
 type Describer interface {
 	Describe() MiddlewareInfo
@@ -49,7 +49,7 @@ type MiddlewareInfo struct {
 	// anything else is declared.
 	Name string
 
-	// Answers are the statuses the middleware may answer instead of the route, each from 100 to
+	// Answers are the statuses the middleware may answer instead of the route, each from 200 to
 	// 599. The API document lists each on every route the middleware is on, as a problem+json,
 	// unless the route lists that status already; a 429 is documented with the rate limit's
 	// headers, as ErrorStatuses(429) is. Nil declares none.
@@ -63,9 +63,8 @@ type MiddlewareInfo struct {
 
 	// What only a first-party middleware declares: each reaches the chain's state or the route's
 	// plan, which a middleware outside this module cannot (ADR 0022, ADR 0032). The ones in a
-	// package of their own reach these fields through an internal package: idempotency declares
-	// why, methods and onRoute through internal/mwhook.Declarer, which infoOf reads, and the
-	// limiters of package limit set theirs through internal/limithook (limitdoor.go).
+	// package of their own reach these fields through internal/coreapi, whose Declarer infoOf
+	// reads.
 	room       int                         // bytes it writes in the request's slab, reserved at Registration so they cost no allocation
 	writesOnly bool                        // Answers are only for methods other than GET, HEAD, OPTIONS and TRACE (CSRF)
 	methods    []string                    // Answers are only for these methods; nil is every method (idempotency: POST and PATCH)
@@ -164,7 +163,7 @@ func isNilMiddleware(m Middleware) bool {
 }
 
 // infoOf is m's MiddlewareInfo, the zero one when m is not a Describer, with what a first-party
-// middleware of another package of this module declared through internal/mwhook. Registration
+// middleware of another package of this module declared through internal/coreapi. Registration
 // only.
 func infoOf(m Middleware) MiddlewareInfo {
 	var d MiddlewareInfo
@@ -202,8 +201,8 @@ func checkMiddleware(m Middleware, n int) (MiddlewareInfo, error) {
 		return d, refusalf("middleware %d is %s, whose MiddlewareInfo.Place is %s: give AnyScope, AppOnly, NotOnApp or First", n, d.Name, d.Place)
 	}
 	for i, st := range d.Answers {
-		if st < 100 || st > 599 {
-			return d, refusalf("middleware %d is %s, whose MiddlewareInfo.Answers[%d] is %d, which is not a status: give statuses from 100 to 599", n, d.Name, i, st)
+		if st < 200 || st > 599 {
+			return d, refusalf("middleware %d is %s, whose MiddlewareInfo.Answers[%d] is %d, which is not a status: give statuses from 200 to 599", n, d.Name, i, st)
 		}
 	}
 	return d, nil
@@ -364,7 +363,7 @@ func keyOutsideAuthorization(provs []*providerDef) (in, name string) {
 // The first-party middleware of ADR 0032 are in packages of their own (CORS and RequestID in
 // bites/middleware, AccessLog in bites/observe, ADR 0124); Timeout is a route option of this one.
 // A package of this module reaches the app's logger, clock and the request's slab through
-// internal/mwhook and internal/corehook, without widening the public API (ADR 0022).
+// internal/coreapi, without widening the public API (ADR 0022).
 
 // refuseMiddleware panics with a RegistrationError for a first-party middleware that was given a
 // configuration that cannot work (ADR 0007). fn is the constructor ("CORS"), and the message

@@ -455,6 +455,11 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 	registered at refusal_codec_test.go:%[1]d`, true},
 		{"Options.Origins with an origin that is not http or https", func(*bites.App) { here(); bites.New(bites.Options{Origins: []string{"ftp://files.example"}}) },
 			`Options.Origins("ftp://files.example") is not a full origin: it must start with http:// or https://`, false},
+		{"Options.Origins with an origin that has its scheme's default port", func(*bites.App) {
+			here()
+			bites.New(bites.Options{Origins: []string{"https://app.example.com:443"}})
+		},
+			`Options.Origins("https://app.example.com:443") is not a full origin: drop :443, which a browser leaves out of the Origin`, false},
 		{"a Socket that sends a OneOf", func(a *bites.App) {
 			here()
 			a.Public().WebSocket("/x", wsHandler[Empty, bites.OneOf2[wsOut, Empty], wsMsg])

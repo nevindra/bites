@@ -738,6 +738,9 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 				}
 				st.alts = append(st.alts, alt)
 			}
+			if err := p.def.checkRequired(steps, st.alts); err != nil {
+				return nil, err
+			}
 		}
 		steps[polAt+j] = st
 	}
@@ -756,6 +759,65 @@ func (c *compiler) planProviders(fields []providedField) ([]provStep, error) {
 	}
 	c.addAuthDoc(fields, order, slot)
 	return steps, nil
+}
+
+// checkRequired refuses an AnyOf whose alternative reads a required header, cookie or query field,
+// in its own bundle or in that of a Provider only an AnyOf needs, when a later alternative does
+// not: a request without the field is the 400 that names it, so that later one is never tried for
+// it, and "absent" was to pass to the next (ADR 0102). A field every later alternative requires
+// too is what the route asks of every request.
+func (d *policyDef) checkRequired(steps, alts []provStep) error {
+	required := func(alt *provStep, visit func(s *textSection, tf *textField) error) error {
+		of := func(st *provStep) error {
+			for _, s := range []*textSection{st.header, st.cookie, st.query} {
+				if s == nil {
+					continue
+				}
+				for i := range s.fields {
+					if s.fields[i].required {
+						if err := visit(s, &s.fields[i]); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			return nil
+		}
+		for _, k := range alt.need {
+			if err := of(&steps[k]); err != nil {
+				return err
+			}
+		}
+		return of(alt)
+	}
+	requires := func(alt *provStep, loc string) bool {
+		found := false
+		_ = required(alt, func(_ *textSection, tf *textField) error {
+			found = found || strings.EqualFold(tf.loc, loc)
+			return nil
+		})
+		return found
+	}
+	for i := range alts {
+		err := required(&alts[i], func(s *textSection, tf *textField) error {
+			for j := i + 1; j < len(alts); j++ {
+				if requires(&alts[j], tf.loc) {
+					continue
+				}
+				kind, _, _ := strings.Cut(tf.loc, ".")
+				fix := "use bites.APIKeyCredential or make the field Opt"
+				if s.kind == secQuery {
+					fix = "make the field Opt"
+				}
+				return refusalf("AnyOf (at %s): alternative %d reads %s %s (in %s), which is required, so a request without it is a 400 and alternative %d is never tried: %s", d.where, i+1, kind, tf.wire, s.goPath, j+1, fix)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // visitDeps visits the Provider of each dependency, refusing one no Provider covers with the
@@ -927,42 +989,46 @@ func (f *provFrame) answer(err error, policy string) {
 	f.a.answerError(f.ex, err)
 }
 
-// lazyCont drives on-demand evaluation of lazy Providers for one AnyOf alternative (or for a
-// post-policy Opt Input field) without allocating closures: it lives on the caller's stack.
+// lazyCont drives on-demand evaluation of lazy Providers for the alternatives of an AnyOf (or for
+// a post-policy Opt Input field) without allocating closures: it lives on the caller's stack.
 type lazyCont struct {
 	need []int
 	idx  int
-	leaf *policyDef // nil when materializing a post-policy Opt Input field
-	alt  *provStep
-	next int // step index to resume if the alternative succeeds
-	err  error
-	won  bool
+	next int       // step index to resume once the request is let through
+	won  bool      // the route's next step ran
+	any  *anyOfRun // nil when materializing a post-policy Opt Input field
 }
 
-// evalLazy evaluates the remaining lazy Providers in lc.need, holding each succeeded value on
-// its Provider's stack frame while checking lc.leaf and continuing to lc.next on success.
+// evalLazy evaluates the remaining lazy Providers in lc.need, holding each succeeded value on its
+// Provider's stack frame while it checks the AnyOf alternative being tried and goes on to lc.next
+// when that allows. An alternative whose credential is absent passes to the next from here, inside
+// the frames of the Providers it made, so one that a later alternative also needs, or the handler,
+// is there already: a request runs each Provider at most once (ADR 0023).
 func (f *provFrame) evalLazy(lc *lazyCont) {
-	for lc.idx < len(lc.need) {
-		s := lc.need[lc.idx]
-		lc.idx++
-		if f.done&(1<<s) != 0 {
-			continue
+	for {
+		for lc.idx < len(lc.need) {
+			s := lc.need[lc.idx]
+			lc.idx++
+			if f.done&(1<<s) != 0 {
+				continue
+			}
+			f.steps[s].node.(lazyProvider).evalLazy(f, s, lc)
+			return
 		}
-		f.steps[s].node.(lazyProvider).evalLazy(f, s, lc)
-		return
+		if lc.any == nil {
+			break
+		}
+		err := lc.any.check(f)
+		if err == nil {
+			break
+		}
+		if !lc.any.pass(f, err) {
+			return
+		}
+		lc.need, lc.idx = lc.any.st.alts[lc.any.i].need, 0
 	}
-	if lc.leaf == nil {
-		lc.won = true
-		f.runFrom(lc.next)
-		return
-	}
-	err := lc.leaf.run.check(f, lc.alt)
-	if err == nil {
-		lc.won = true
-		f.runFrom(lc.next)
-		return
-	}
-	lc.err = err
+	lc.won = true
+	f.runFrom(lc.next)
 }
 
 // runFrom runs the route's steps from k iteratively for value-less policies, recursing only when
@@ -1074,7 +1140,6 @@ func (p *provider[T, D]) evalLazy(f *provFrame, k int, lc *lazyCont) {
 	var d D
 	dp := noescapeP(unsafe.Pointer(&d))
 	if (st.path != nil || st.header != nil || st.cookie != nil || st.query != nil) && !decodeProviderSections(f, st, dp) {
-		lc.err = errAnswered
 		return
 	}
 	var v T
@@ -1087,9 +1152,8 @@ func (p *provider[T, D]) evalLazy(f *provFrame, k int, lc *lazyCont) {
 	}
 	f.done |= 1 << k
 	if err != nil {
-		if lc.leaf == nil && !errors.Is(err, ErrNoCredential) {
+		if lc.any == nil && !errors.Is(err, ErrNoCredential) {
 			f.answer(err, "")
-			lc.err = errAnswered
 			return
 		}
 		f.fail[k] = err
@@ -1103,9 +1167,6 @@ func (p *provider[T, D]) evalLazy(f *provFrame, k int, lc *lazyCont) {
 		f.runAfter(st, slot)
 	}
 	f.slots[k] = nil
-	if !lc.won {
-		f.done &^= 1 << k
-	}
 }
 
 // runAfter runs the After of a Provider whose value the handler may have changed (a session that

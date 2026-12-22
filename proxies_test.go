@@ -459,3 +459,18 @@ func TestAForwardingHeaderFromAnUntrustedPeerIsLoggedOnceNamingThePeerAndTrusted
 		t.Fatalf("want one Warn naming the peer and the header, got %d: %s", n, l)
 	}
 }
+
+// The peer of a link-local connection carries the zone it was reached through, which no prefix has.
+func TestATrustedProxyPrefixOnAnIPv6LinkLocalAddressTrustsAZonedPeer(t *testing.T) {
+	srv := proxied(t, func(o *bites.Options) {
+		o.TrustedProxies = bites.TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("fe80::/10")}}
+	})
+	for _, peer := range []string{"[fe80::1]:5000", "[fe80::1%eth0]:5000"} {
+		if got := srv.Do(fromPeer(peer, "X-Forwarded-For", "203.0.113.9")).Get("x-client"); got != "203.0.113.9" {
+			t.Errorf("peer %s: ClientAddr %q, want the forwarded address", peer, got)
+		}
+	}
+	if got := srv.Do(fromPeer("[2001:db8::1]:5000", "X-Forwarded-For", "203.0.113.9")).Get("x-client"); got != "2001:db8::1" {
+		t.Errorf("a peer outside the prefix: ClientAddr %q", got)
+	}
+}

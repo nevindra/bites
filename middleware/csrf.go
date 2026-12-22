@@ -19,7 +19,8 @@ type CSRFOptions struct {
 	// Origins are the full origins whose pages may send a state-changing request
 	// ("https://app.example.com"), the app's own included: the origin of the pages that hold its
 	// forms and scripts. They are matched whole, without regard to the case of ASCII letters; there
-	// is no pattern and no "*". They are compared with Origin, never with Host, which a proxy may
+	// is no pattern and no "*". The scheme's default port is refused, since a browser leaves it
+	// out, and a host with a trailing dot is another origin, listed apart. They are compared with Origin, never with Host, which a proxy may
 	// have rewritten (ADR 0025).
 	//
 	// Empty means the app's list: the origins given to Options.Origins, the same list its
@@ -113,7 +114,7 @@ func CSRF(o CSRFOptions) bites.Middleware {
 	return c
 }
 
-// Declare states the 403 CSRF answers to a state-changing method (ADR 0069) and, for a CSRF with
+// Describe states the 403 CSRF answers to a state-changing method (ADR 0069) and, for a CSRF with
 // no origins of its own, the check that the app has a list it can read when a request arrives
 // (ADR 0057).
 func (c *csrf) Describe() bites.MiddlewareInfo {

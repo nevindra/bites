@@ -144,8 +144,10 @@ func (run *chainRun) peerOf(p *proxyPolicy) (netip.Addr, bool) {
 }
 
 // trusts reports whether addr is inside one of the prefixes: a linear scan, a comparison or two
-// a prefix (ADR 0025 says why a table waits).
+// a prefix (ADR 0025 says why a table waits). A prefix has no zone and contains no address that
+// has one, so the zone of a link-local peer (fe80::1%eth0) is dropped to compare.
 func (p *proxyPolicy) trusts(addr netip.Addr) bool {
+	addr = addr.WithZone("")
 	for _, pf := range p.prefixes {
 		if pf.Contains(addr) {
 			return true

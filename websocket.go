@@ -709,8 +709,9 @@ const (
 // AllowOrigins lets the listed origins open a WebSocket on this route, or on every WebSocket
 // route of this group, besides the request's own host: its Host, and the X-Forwarded-Host a
 // trusted proxy wrote when TrustedProxies.ForwardedHost is set (ADR 0046). Each is a full origin,
-// scheme://host[:port], compared exactly after lower-casing. "*", "null", an entry with no scheme,
-// a path or a wildcard are refused at Registration, and so is AllowAnyOrigin in the same scope.
+// scheme://host[:port], compared exactly after lower-casing, so a host with a trailing dot is
+// another origin. "*", "null", an entry with no scheme, a path, a wildcard or the scheme's default
+// port, which a browser leaves out, are refused at Registration, and so is AllowAnyOrigin in the same scope.
 // A nearer scope's list replaces an enclosing one's.
 func AllowOrigins(origins ...string) RouteOption {
 	return func(c *routeConfig) {

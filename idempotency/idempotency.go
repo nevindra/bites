@@ -342,7 +342,7 @@ func (m *middleware) Describe() bites.MiddlewareInfo {
 	return bites.MiddlewareInfo{Name: "idempotency", Answers: []int{400, 409, 422, 503}, Place: bites.NotOnApp}
 }
 
-// FirstParty declares, through internal/mwhook, what MiddlewareInfo has no exported field for: why
+// FirstParty declares, through internal/coreapi, what MiddlewareInfo has no exported field for: why
 // it is not for the app, that its answers are for POST and PATCH only, and the check of each typed
 // route it is on.
 func (m *middleware) FirstParty() coreapi.Declaration {

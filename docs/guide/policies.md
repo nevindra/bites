@@ -87,6 +87,8 @@ func jobRoutes(app *bites.App, key bites.Secret) {
 - A policy whose credential is absent passes to the next.
 - A policy whose credential is present and not good is the answer. A wrong signature is a 403 and never falls back to the token.
 - With every credential absent, the answer is the first one's 401, carrying the challenges of the others.
+- A Provider two of the policies need runs once.
+- A required `header`, `cookie` or `query` field is not a credential: without it the answer is a 400. `Check` refuses one that a later policy does not require too. Read a key as `bites.APIKeyCredential`, or make the field `bites.Opt`.
 
 <!-- compiles: decls -->
 ```go

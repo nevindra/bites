@@ -205,3 +205,22 @@ func TestSecurityHeadersAreSentOnRecoveredPanic500Too(t *testing.T) {
 		t.Fatalf("panic 500 missing security headers: %d %v", r.Status, r.Header)
 	}
 }
+
+func TestTwoSecurityHeadersGiveOneCSPOnTheAnswerAfterAPanicAndTheNearerOneWins(t *testing.T) {
+	const page = "default-src 'self'; frame-ancestors 'self'"
+	srv := startWith(t, func(app *bites.App) {
+		app.Use(middleware.SecurityHeaders())
+		r := app.Public()
+		r.Use(middleware.SecurityHeaders(middleware.SecurityHeadersOptions{CSP: page, CrossOriginResourcePolicy: "cross-origin"}))
+		r.Get("/boom", boom)
+	})
+	r := srv.Do(req("GET", "/boom"))
+	if r.Status != 500 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	for name, want := range map[string]string{"content-security-policy": page, "cross-origin-resource-policy": "cross-origin", "x-frame-options": "SAMEORIGIN", "x-content-type-options": "nosniff"} {
+		if got := r.Header[name]; len(got) != 1 || got[0] != want {
+			t.Errorf("%s = %q, want one line of %q", name, got, want)
+		}
+	}
+}

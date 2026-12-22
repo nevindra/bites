@@ -181,6 +181,7 @@ func TestAnOriginIsAHostAndAPortAndNothingAHostNeverCarries(t *testing.T) {
 	for _, s := range []string{
 		"https://app.example.com", "http://localhost:5173", "HTTPS://App.Example.com", "https://xn--bcher-kva.example",
 		"https://my_host.internal", "https://example.com.", "https://10.0.0.1:8443", "https://[::1]", "https://[2001:db8::1]:65535",
+		"https://app.example.com:80", "http://app.example.com:443", "https://app.example.com:4430",
 	} {
 		if why := badOrigin(s); why != "" {
 			t.Errorf("%q is refused: %s", s, why)
@@ -192,6 +193,7 @@ func TestAnOriginIsAHostAndAPortAndNothingAHostNeverCarries(t *testing.T) {
 		"https://example.com:0", "https://example.com:65536", "https://example.com:", "https://:80",
 		"https://[::1:8080", "https://[::1]x", "https://[::1]:", "https://[10.0.0.1]", "https://[fe80::1%25eth0]", "https://[]",
 		"https://.example.com", "https://a..b.com", "https://..", "https://example.com..",
+		"https://app.example.com:443", "http://app.example.com:80", "HTTPS://App.Example.com:443", "https://[::1]:443", "http://example.com.:80",
 	} {
 		if badOrigin(s) == "" {
 			t.Errorf("%q is taken for a full origin", s)
@@ -200,9 +202,19 @@ func TestAnOriginIsAHostAndAPortAndNothingAHostNeverCarries(t *testing.T) {
 }
 
 func TestAskingWhetherALowerCaseOriginIsOneAllocatesNothing(t *testing.T) {
-	for _, s := range []string{"https://app.example.com:8443", "https://[2001:db8::1]:443"} {
+	for _, s := range []string{"https://app.example.com:8443", "https://[2001:db8::1]:8443"} {
 		if n := testing.AllocsPerRun(100, func() { badOrigin(s) }); n != 0 {
 			t.Errorf("badOrigin(%q) allocates %v times", s, n)
+		}
+	}
+}
+
+func TestAZonedPeerInATrustedPrefixMaySendThePROXYHeader(t *testing.T) {
+	app := New(Options{TrustedProxies: TrustedProxies{Prefixes: []netip.Prefix{netip.MustParsePrefix("fe80::/10")}}})
+	trusts := app.proxyFor("Serve", false, true, "here").Trusts
+	for peer, want := range map[string]bool{"fe80::1": true, "fe80::1%eth0": true, "2001:db8::1": false} {
+		if got := trusts(netip.MustParseAddr(peer)); got != want {
+			t.Errorf("Trusts(%s) = %v, want %v", peer, got, want)
 		}
 	}
 }

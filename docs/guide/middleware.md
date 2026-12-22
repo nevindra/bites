@@ -322,7 +322,7 @@ A middleware that could not work is refused before the first request, naming whe
 
 - A `nil` middleware or a nil `MiddlewareFunc`, in `app.Use`, `Router.Use` or the `Use` option, panics naming the position of the nil in the call.
 - A middleware given where its `MiddlewareInfo` says it does not belong panics naming it and where it belongs: `GET /x: Use: middleware 1 is CORS, declared AppOnly (...): give it to App.Use, ...`.
-- A `MiddlewareInfo` it cannot keep panics too: one that states something with no `Name`, a status outside 100 to 599, or a `Place` that is not one of the four.
+- A `MiddlewareInfo` it cannot keep panics too: one that states something with no `Name`, a status outside 200 to 599, or a `Place` that is not one of the four.
 - `RequestID` is declared `First`. Given after another middleware, or to a Router or a route, it is refused with the line to change: `app: Use: middleware 2 is RequestID, declared First (...): it was given after ...: give RequestID as the first argument of the app's first Use call, before every other middleware`.
 - A `nil` `UseEach` function panics at the call. An error returned by one is returned by `App.Check` naming the route.
 - A `Use`, `UseEach` or `Provide` after `Check` panics, since the routes are already compiled. Before it, the order of these calls and of the routes never matters.

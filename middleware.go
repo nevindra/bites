@@ -369,7 +369,8 @@ type Response struct {
 }
 
 // NewResponse returns a fresh Response with status and no body, to return instead of calling
-// next. The status must be 100 to 599; any other is answered as a 500 and logged.
+// next. The status must be 200 to 599; any other is answered as a 500 and logged (a 1xx is not an
+// answer: the client would wait for the one after it).
 func NewResponse(status int) Response { return Response{kind: kindFresh, status: int32(status)} }
 
 // problemResponse is a fresh problem+json Response with detail (ADR 0012), carrying the request id
@@ -382,7 +383,8 @@ func problemResponse(status int, detail string) Response {
 // Status is the status code. It is 0 for the zero Response and when nothing was answered.
 func (r *Response) Status() int { return int(r.status) }
 
-// SetStatus changes the status; the body and headers stay.
+// SetStatus changes the status; the body and headers stay. The status must be 200 to 599; any
+// other is answered as a 500 and logged.
 func (r *Response) SetStatus(status int) { r.status = int32(status) }
 
 // ContentType is the Content-Type the answer was given, or "" when it has none.
@@ -848,7 +850,7 @@ func (r *chainRun) finish(res Response) {
 	st := int(res.status)
 	switch res.kind {
 	case kindInner: // call has checked that it is what the buffer holds
-		if st != 0 {
+		if st != 0 && st != ex.Pending().Status() { // unchanged, it may be the 101 of a WebSocket
 			if badStatus(st) {
 				r.a.log.Error("bites: a middleware set a status that is not a status", "status", st)
 				problem(ex, 500, "")
@@ -885,7 +887,9 @@ func (r *chainRun) finish(res Response) {
 	}
 }
 
-func badStatus(s int) bool { return s < 100 || s > 599 }
+// badStatus reports whether s is not the status of an answer. A 1xx is not: it announces one, and
+// the client reads the next answer on the connection as this request's.
+func badStatus(s int) bool { return s < 200 || s > 599 }
 
 // buildRequest copies the request line and the header block once into the slab (ADR 0022), the
 // slab having been sized for it by AddSlab, as one copy of the bytes as received. The path and

@@ -24,6 +24,19 @@ import (
 	"github.com/nevindra/bites/realtime"
 )
 
+type (
+	budgetShared  struct{ Region string }
+	budgetPartner struct{ Key string }
+)
+
+// needsBudgetShared is a policy that needs a budgetShared and a value made of a credential.
+func needsBudgetShared[K any](_ context.Context, _ struct {
+	Shared budgetShared
+	K      K
+}) error {
+	return nil
+}
+
 func TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")
@@ -71,6 +84,16 @@ func TestTheSecurityMiddlewareAndProvidersCostWhatTheirADRsSay(t *testing.T) {
 		}, 2},
 		{"AnyOf a Bearer token and an API key, the key, its second", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *bites.App) {
 			a.Require(bites.AnyOf(bites.BearerToken(bites.NewSecret(token)), bites.APIKey("X-API-Key", bites.NewSecret("k_live_0123456789abcdef")))).Post("/users/{id}", budgetHandler)
+		}, 2},
+		{"AnyOf of two policies that need one Provider beside their own credential, the second", "X-API-Key: k_live_0123456789abcdef\r\n", func(a *bites.App) {
+			a.Provide(bearer)
+			a.Provide(func(context.Context, struct{}) (budgetShared, error) { return budgetShared{"eu"}, nil })
+			a.Provide(func(_ context.Context, d struct {
+				Key bites.APIKeyCredential `header:"X-API-Key"`
+			}) (budgetPartner, error) {
+				return budgetPartner{string(d.Key)}, nil
+			})
+			a.Require(bites.AnyOf(bites.Allow(needsBudgetShared[budgetUser]), bites.Allow(needsBudgetShared[budgetPartner]))).Post("/users/{id}", budgetHandler)
 		}, 2},
 		{"an Opt field of the Bearer Provider's value, a token that verifies", "Authorization: Bearer " + token + "\r\n", func(a *bites.App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetOptHandler) }, 2},
 		{"an Opt field of the Bearer Provider's value, no credential", "", func(a *bites.App) { a.Provide(bearer); a.Public().Post("/users/{id}", budgetOptHandler) }, 2},

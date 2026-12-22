@@ -1618,3 +1618,108 @@ func TestAGuardHeaderValidationIsDeterministicAcrossMixedCaseKeys(t *testing.T) 
 		}
 	}
 }
+
+type polShared struct{ N int64 }
+
+// needsShared is a policy that needs a Tenant and the credential K stands for.
+func needsShared[K any](_ context.Context, _ struct {
+	T polShared
+	K K
+}) error {
+	return nil
+}
+
+func TestAProviderNeededByTwoAnyOfAlternativesRunsOnce(t *testing.T) {
+	type sess struct{}
+	type tok struct{}
+	var made, after atomic.Int64
+	app := newQuietApp()
+	app.Provide(func(context.Context, struct{}) (polShared, error) { return polShared{made.Add(1)}, nil })
+	app.Provide(func(_ context.Context, _ struct {
+		K bites.APIKeyCredential `cookie:"sid"`
+	}) (sess, error) {
+		return sess{}, nil
+	})
+	app.Provide(func(_ context.Context, _ bites.BearerCredential) (tok, error) { return tok{}, nil })
+	app.Require(
+		bites.AnyOf(bites.Allow(needsShared[sess]), bites.Allow(needsShared[tok]), bites.APIKey("X-Key", bites.NewSecret("k"))),
+		bites.Allow(func(context.Context, struct{}) error { after.Add(1); return nil }),
+	).Get("/x", func(_ context.Context, in struct{ T bites.Opt[polShared] }) (string, error) {
+		v, _ := in.T.Get()
+		return fmt.Sprint("tenant ", v.N), nil
+	})
+	srv := bitetest.New(t, app)
+	for _, c := range []struct {
+		name, header, value string
+		status              int
+	}{
+		{"the first alternative", "Cookie", "sid=1", 200},
+		{"the second, after the first made the tenant", "Authorization", "Bearer abc", 200},
+		{"the third, which needs no tenant", "X-Key", "k", 200},
+		{"none", "X-None", "1", 401},
+	} {
+		made.Store(0)
+		after.Store(0)
+		r := srv.Do(bitetest.Request{Method: "GET", Target: "/x", Header: map[string][]string{c.header: {c.value}}})
+		if r.Status != c.status || made.Load() != 1 {
+			t.Errorf("%s: %d %s, the Provider of the tenant ran %d times, want once", c.name, r.Status, r.Text(), made.Load())
+		}
+		if c.status == 200 && (r.Text() != `"tenant 1"` || after.Load() != 1) {
+			t.Errorf("%s: the handler saw %s, the next policy ran %d times", c.name, r.Text(), after.Load())
+		}
+	}
+}
+
+func TestAnAnyOfAlternativeThatReadsARequiredHeaderIsRefusedWhenAnotherFollowsItUnlessThatOneRequiresItToo(t *testing.T) {
+	type sess struct{}
+	type tok struct{}
+	app := func(provide func(*bites.App), p func() bites.Policy) error {
+		a := newQuietApp()
+		a.Provide(func(_ context.Context, _ bites.BearerCredential) (tok, error) { return tok{}, nil })
+		provide(a)
+		a.Require(p()).Get("/x", polPlain)
+		return a.Check()
+	}
+	required := func(a *bites.App) {
+		a.Provide(func(_ context.Context, _ struct {
+			K string `header:"X-Key"`
+		}) (sess, error) {
+			return sess{}, nil
+		})
+	}
+	optional := func(a *bites.App) {
+		a.Provide(func(_ context.Context, _ struct {
+			K bites.Opt[string] `header:"X-Key"`
+		}) (sess, error) {
+			return sess{}, nil
+		})
+	}
+	both := func() bites.Policy { return bites.AnyOf(bites.Authenticated[sess](), bites.Authenticated[tok]()) }
+	if err := app(required, both); err == nil || !strings.Contains(err.Error(), "alternative 1 reads header X-Key") || !strings.Contains(err.Error(), "alternative 2 is never tried") {
+		t.Errorf("a required header before another alternative: %v", err)
+	}
+	if err := app(optional, both); err != nil {
+		t.Errorf("an Opt header: %v", err)
+	}
+	last := func() bites.Policy { return bites.AnyOf(bites.Authenticated[tok](), bites.Authenticated[sess]()) }
+	if err := app(required, last); err != nil {
+		t.Errorf("a required header in the last alternative: %v", err)
+	}
+	// The tenant every alternative needs is what the route asks of every request.
+	shared := func(a *bites.App) {
+		a.Provide(func(_ context.Context, _ struct {
+			T int64 `header:"X-Tenant"`
+		}) (polShared, error) {
+			return polShared{}, nil
+		})
+		a.Provide(func(_ context.Context, _ bites.BasicCredential) (sess, error) { return sess{}, nil })
+	}
+	if err := app(shared, func() bites.Policy { return bites.AnyOf(bites.Allow(needsShared[sess]), bites.Allow(needsShared[tok])) }); err != nil {
+		t.Errorf("a header every alternative requires: %v", err)
+	}
+	if err := app(shared, func() bites.Policy {
+		return bites.AnyOf(bites.Allow(needsShared[sess]), bites.Allow(needsShared[tok]), bites.APIKey("X-Key", bites.NewSecret("k")))
+	}); err == nil || !strings.Contains(err.Error(), "alternative 1 reads header X-Tenant") || !strings.Contains(err.Error(), "alternative 3 is never tried") {
+		t.Errorf("a header the last alternative does not require: %v", err)
+	}
+}

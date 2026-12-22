@@ -160,3 +160,17 @@ func TestAcceptEncodingRespectsIdentityWeightAndIgnoresUnknownQPrefixParam(t *te
 		t.Fatalf("unknown q-prefixed param blocked gzip: %v", rp.headers)
 	}
 }
+
+func TestAFaultHeaderRecordedAgainReplacesTheEarlierLineExceptForVaryAndSetCookie(t *testing.T) {
+	ex := &Exchange{c: &conn{sc: &scratch{}}}
+	for _, h := range [][2]string{
+		{"X-Frame-Options", "DENY"}, {"Vary", "Origin"}, {"Set-Cookie", "a=1"}, {"X-Frame", "1"},
+		{"x-frame-options", "SAMEORIGIN"}, {"vary", "Accept"}, {"Set-Cookie", "b=2"},
+	} {
+		ex.AddFaultHeader(h[0], h[1])
+	}
+	got := string(ex.c.sc.resp.appendFault(nil))
+	if want := "Vary: Origin\r\nSet-Cookie: a=1\r\nX-Frame: 1\r\nx-frame-options: SAMEORIGIN\r\nvary: Accept\r\nSet-Cookie: b=2\r\n"; got != want {
+		t.Fatalf("%q, want %q", got, want)
+	}
+}

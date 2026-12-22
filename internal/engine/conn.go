@@ -891,7 +891,7 @@ func (c *conn) handle() bool {
 		}
 		r.start(500)
 		r.Header("Content-Type", "application/problem+json")
-		r.head = append(r.head, r.fault...) // what the middleware left would have added on the way out
+		r.head = r.appendFault(r.head) // what the middleware left would have added on the way out
 		r.hdrFlags |= r.faultFlags
 		r.body = appendProblem(r.body, 500, ex.reqID)
 	}

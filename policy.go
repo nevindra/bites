@@ -442,8 +442,12 @@ func (e *StatusError) withChallenge(challenge string) *StatusError {
 // other refusal is the answer at once: a signature that is present and wrong is a 403 and never
 // falls back to the token, and a token that is present and wrong is a 401. When every policy finds
 // its credential absent, the answer is the first one's 401, which carries the challenges of the
-// others. The Providers the policies need run before the AnyOf, and one that only an AnyOf needs
-// is answered by the AnyOf: a failure of it that wraps ErrNoCredential passes to the next policy.
+// others. A Provider that only an AnyOf needs runs when the first policy that needs it is tried,
+// once however many of them do, and a failure of it that wraps ErrNoCredential passes to the next
+// policy. A required header, cookie or query field of such a Provider, or of a policy's own
+// bundle, is not a credential: a request without it is the 400 that names it, whatever the next
+// policy, so it is refused when the app is checked unless every later policy requires it too. Ask
+// for an APIKeyCredential, which passes on when it is absent, or make the field Opt.
 //
 // The API document lists each policy's credential as an alternative of the route's security. The
 // first two parameters are not variadic, so giving fewer than two policies does not compile. It
@@ -492,55 +496,70 @@ func refusePolicy(fn, where, format string, args ...any) *RegistrationError {
 	return registrationFailure(fn, refusalf(format, args...), where)
 }
 
-// anyOfNode runs the alternatives of an AnyOf in order as one step: each alternative's own
-// dependencies are in the step's alts.
+// anyOfNode runs the alternatives of an AnyOf in order as one step (provFrame.evalLazy): each
+// alternative's own dependencies are in the step's alts.
 type anyOfNode struct {
 	def *policyDef
 }
 
 func (n *anyOfNode) run(f *provFrame, k int) {
 	st := &f.steps[k]
-	var first error
-	var challenges []string
-	for i, leaf := range n.def.alts {
-		alt := &st.alts[i]
-		var err error
-		if len(alt.need) == 0 {
-			err = leaf.run.check(f, alt)
-			if err == nil {
-				f.runFrom(k + 1)
-				return
-			}
-		} else {
-			lc := lazyCont{need: alt.need, leaf: leaf, alt: alt, next: k + 1}
-			lcp := noescape(&lc)
-			f.evalLazy(lcp)
-			if lcp.won {
-				return
-			}
-			err = lcp.err
-		}
-		if err == errAnswered {
-			return
-		}
-		if !errors.Is(err, ErrNoCredential) {
-			f.req.AddLogAttrs(slog.String("policy", leaf.label))
-			f.answer(err, leaf.label)
-			return
-		}
-		if first == nil {
-			first = err
-		}
-		if se := findStatus(err); se != nil {
-			for _, h := range se.headers {
-				if foldEq(h.name, "WWW-Authenticate") {
-					challenges = append(challenges, h.value)
-				}
+	r := anyOfRun{alts: n.def.alts, st: st}
+	lc := lazyCont{any: noescape(&r), need: st.alts[0].need, next: k + 1}
+	f.evalLazy(noescape(&lc))
+}
+
+// anyOfRun is an AnyOf being tried for one request, on the stack of its step.
+type anyOfRun struct {
+	alts  []*policyDef
+	st    *provStep
+	i     int   // the alternative being tried
+	first error // what the first answered, when its credential was absent
+	// The challenges of those whose credential was absent: own holds the usual few without an
+	// allocation, more the rest.
+	n    int
+	own  [4]string
+	more []string
+}
+
+func (r *anyOfRun) check(f *provFrame) error { return r.alts[r.i].run.check(f, &r.st.alts[r.i]) }
+
+// pass is what follows an alternative that answered err: it moves on to the next one when the
+// credential is absent, and otherwise, or after the last, answers the request and returns false.
+func (r *anyOfRun) pass(f *provFrame, err error) bool {
+	if err == errAnswered {
+		return false
+	}
+	if !errors.Is(err, ErrNoCredential) {
+		r.refuse(f, r.i, err)
+		return false
+	}
+	if r.first == nil {
+		r.first = err
+	}
+	if se := findStatus(err); se != nil {
+		for _, h := range se.headers {
+			switch {
+			case !foldEq(h.name, "WWW-Authenticate"):
+			case r.n < len(r.own):
+				r.own[r.n] = h.value
+				r.n++
+			default:
+				r.more = append(r.more, h.value)
 			}
 		}
 	}
-	f.req.AddLogAttrs(slog.String("policy", n.def.alts[0].label))
-	f.answer(withChallenges(first, challenges), n.def.alts[0].label)
+	if r.i++; r.i < len(r.alts) {
+		return true
+	}
+	r.refuse(f, 0, withChallenges(withChallenges(r.first, r.own[:r.n]), r.more))
+	return false
+}
+
+// refuse answers err, naming alternative i to the access log.
+func (r *anyOfRun) refuse(f *provFrame, i int, err error) {
+	f.req.AddLogAttrs(slog.String("policy", r.alts[i].label))
+	f.answer(err, r.alts[i].label)
 }
 
 // withChallenges gives the 401 err every challenge in challenges it does not carry already,

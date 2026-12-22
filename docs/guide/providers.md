@@ -366,7 +366,7 @@ Everything refused:
 
 ## When a Provider runs, and what an error from it does
 
-A Provider runs once a request, and only when the route needs it. A route whose Input has no field of the type does not run that type's Provider. Two Providers that need `Credential` share one run.
+A Provider runs once a request, and only when the route needs it. A route whose Input has no field of the type does not run that type's Provider. Two Providers that need `Credential` share one run, and so do two alternatives of an [`AnyOf`](../reference/policies.md#anyof).
 
 The order is decided at Registration: after the app's and the Router's middleware, before the Input is decoded.
 

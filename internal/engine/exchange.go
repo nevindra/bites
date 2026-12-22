@@ -154,7 +154,9 @@ func (ex *Exchange) begin(c *conn, headLen int) {
 // middleware decorates because the chain never returned (ADR 0028): a middleware that adds a
 // header on the way out records it here before it calls the next layer (the request id, the CORS
 // headers of ADR 0032). The line is copied into the scratch, cleaned as Header cleans, and kept
-// until the next request begins; it is never on an answer the chain returned.
+// until the next request begins; it is never on an answer the chain returned. Of two lines with
+// one name the last recorded, the inner middleware's, is written, as on an answer the chain
+// returned; Vary and Set-Cookie keep every line.
 func (ex *Exchange) AddFaultHeader(name, value string) {
 	if !headerName(name) {
 		return
@@ -165,6 +167,33 @@ func (ex *Exchange) AddFaultHeader(name, value string) {
 	r.fault = append(r.fault, ':', ' ')
 	r.fault = appendClean(r.fault, value)
 	r.fault = append(r.fault, '\r', '\n')
+}
+
+// appendFault appends the recorded fault lines to head, leaving out one whose header a later line
+// replaces. It looks for them here, when a request has panicked, and not as they are recorded,
+// which every request does.
+func (r *Response) appendFault(head []byte) []byte {
+	for rest := r.fault; len(rest) > 0; {
+		end := bytes.IndexByte(rest, '\n') + 1
+		line := rest[:end]
+		rest = rest[end:]
+		name := line[:bytes.IndexByte(line, ':')+1]
+		if !recordsAgain(rest, name) || foldEq(name, "vary:") || foldEq(name, "set-cookie:") {
+			head = append(head, line...)
+		}
+	}
+	return head
+}
+
+// recordsAgain reports whether one of lines starts with name, which ends in its colon.
+func recordsAgain(lines, name []byte) bool {
+	for len(lines) > 0 {
+		if len(lines) >= len(name) && bytes.EqualFold(lines[:len(name)], name) {
+			return true
+		}
+		lines = lines[bytes.IndexByte(lines, '\n')+1:]
+	}
+	return false
 }
 
 // SetLateCookie asks for the Set-Cookie value to be added to this request's answer when its head

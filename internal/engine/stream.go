@@ -604,7 +604,7 @@ func (c *conn) runStream(f *fault) (outcome int, panicked bool) {
 		// run.Fail called ex.Respond, wiping headers added by middleware before the stream ran;
 		// restore the fault headers (RequestID, CORS, SecurityHeaders) so pre-first-byte stream
 		// errors keep them.
-		r.head = append(r.head, r.fault...)
+		r.head = r.appendFault(r.head)
 		r.hdrFlags |= r.faultFlags
 		return streamFallback, false
 	case err != nil:

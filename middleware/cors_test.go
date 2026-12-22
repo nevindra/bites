@@ -160,7 +160,7 @@ func TestACORSForAnyOriginAnswersAStarWithoutVary(t *testing.T) {
 		t.Fatalf("%v", r.Header)
 	}
 	p := srv.Do(from("https://anywhere.example", "OPTIONS", "/users/7", "Access-Control-Request-Method", "GET", "Access-Control-Request-Headers", "x-anything, x-else"))
-	if p.Status != 204 || p.Get("access-control-allow-origin") != "*" || p.Get("access-control-allow-headers") != "*" {
+	if p.Status != 204 || p.Get("access-control-allow-origin") != "*" || p.Get("access-control-allow-headers") != "*, Authorization" {
 		t.Fatalf("%d %v", p.Status, p.Header)
 	}
 }
@@ -533,5 +533,16 @@ func TestCORSPreflightChecksEveryAccessControlRequestHeadersLineAndRefusesDuplic
 		middleware.CORS(middleware.CORSOptions{Origins: []string{"https://app.example.com"}, ExposeHeaders: []string{"*"}, Credentials: true})
 	}); !strings.Contains(got, "ExposeHeaders") {
 		t.Fatalf("ExposeHeaders * with Credentials not refused: %q", got)
+	}
+}
+
+// The Fetch standard leaves Authorization out of the "*" of Access-Control-Allow-Headers: a
+// browser sends it only when it is named.
+func TestACORSPreflightThatAsksForAuthorizationUnderHeadersStarIsAnsweredWithStarAndAuthorization(t *testing.T) {
+	srv := start(t, corsApp(middleware.CORSOptions{Origins: []string{"*"}, Headers: []string{"*"}}))
+	r := srv.Do(from("https://app.example.com", "OPTIONS", "/users/7",
+		"Access-Control-Request-Method", "GET", "Access-Control-Request-Headers", "authorization,x-any"))
+	if got := r.Header["access-control-allow-headers"]; r.Status != 204 || len(got) != 1 || got[0] != "*, Authorization" {
+		t.Fatalf("%d, Access-Control-Allow-Headers %q, want one line of *, Authorization", r.Status, got)
 	}
 }

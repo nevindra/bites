@@ -1259,3 +1259,32 @@ func TestANextKeptFromAnEarlierRequestRunsNothingInsideTheLayerOfALaterOne(t *te
 		t.Fatalf("the handler ran %d times for 5 requests", runs)
 	}
 }
+
+// A 1xx announces an answer and is none: the client reads the next one on the connection as this
+// request's.
+func TestAMiddlewareThatAnswers103IsALogged500(t *testing.T) {
+	for _, status := range []int{100, 101, 103, 199} {
+		srv, logs := startLogged(t, func(app *bites.App) {
+			app.Use(bites.MiddlewareFunc(func(ctx context.Context, r bites.Request, next bites.Next) (bites.Response, error) {
+				if r.Path() == "/fresh" {
+					return bites.NewResponse(status), nil
+				}
+				res := next.Call(ctx)
+				res.SetStatus(status)
+				return res, nil
+			}))
+			app.Public().Get("/x", ok[Empty])
+		})
+		for _, path := range []string{"/fresh", "/x"} {
+			c := srv.Conn("203.0.113.9:4000")
+			fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: a\r\n\r\n", path)
+			if r := srv.ReadResponse(c, false); r.Status != 500 {
+				t.Errorf("%d from %s: the answer is a %d, want 500", status, path, r.Status)
+			}
+			c.Close()
+		}
+		if n := strings.Count(logs.String(), "that is not a status"); n != 2 {
+			t.Errorf("%d: logged %d times, want 2: %s", status, n, logs.String())
+		}
+	}
+}

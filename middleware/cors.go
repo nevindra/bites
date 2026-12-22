@@ -15,7 +15,9 @@ import (
 type CORSOptions struct {
 	// Origins are the origins allowed to call the API, each in full: scheme, host and, when it is
 	// not the default, port ("https://app.example.com", "http://localhost:5173"), with no
-	// trailing slash and no path. An entry may be a wildcard subdomain, "https://*.example.com"
+	// trailing slash and no path. ":443" on https and ":80" on http are refused, since a browser
+	// leaves them out. A host written with a trailing dot is another origin to a browser, and is
+	// listed apart. An entry may be a wildcard subdomain, "https://*.example.com"
 	// (with a port when needed, "https://*.example.com:8443"): the "*." is the whole leftmost
 	// label and stands for one or more labels (a.example.com, a.b.example.com), never for none,
 	// so the apex "https://example.com" is listed separately; the scheme and the port are
@@ -48,8 +50,9 @@ type CORSOptions struct {
 
 	// Headers are the request headers beyond the safelisted ones that a preflight may ask for
 	// (a JSON body needs "Content-Type", a token "Authorization"). None when empty. The single
-	// entry "*" allows any header and is refused together with Credentials, because a browser
-	// reads "*" literally when credentials are sent.
+	// entry "*" allows any header, Authorization included, and is refused together with
+	// Credentials, because a browser reads "*" literally when credentials are sent. A browser's
+	// "*" does not cover Authorization, so a preflight is answered "*, Authorization".
 	Headers []string
 
 	// ExposeHeaders are the response headers a script may read beyond the safelisted ones.
@@ -102,8 +105,8 @@ type CORSOptions struct {
 // "https://a..example.com", an origin with a path or user, and a different scheme or port do not
 // match. AllowOrigin is asked last, for an origin nothing else matched. The origin "null"
 // (sandboxed frames and local files) cannot be listed and is never passed to AllowOrigin, since
-// any page can make itself "null". A panic recovered by the engine is a 500 written after this
-// middleware was left and carries no CORS headers.
+// any page can make itself "null". The 500 the engine writes after a panic in the handler or a
+// middleware inside this one carries the same headers (ADR 0032).
 //
 // It panics (a RegistrationError) when the options cannot work: no origin and no AllowOrigin, an
 // origin that is not a full origin, a "*" that is not the whole leftmost label or has fewer than
@@ -183,7 +186,7 @@ func CORS(o CORSOptions) bites.Middleware {
 				refuse("CORS", `Headers[%d] is "*" with Credentials: a browser reads "*" literally when credentials are sent, so name the headers`, i)
 			}
 			if len(o.Headers) > 1 {
-				refuse("CORS", `Headers has "*" together with %d other headers: "*" already allows every header, so list it alone`, len(o.Headers)-1)
+				refuse("CORS", `Headers has "*" together with %d other headers: "*" allows every header, Authorization included, so list it alone`, len(o.Headers)-1)
 			}
 			c.anyHeader = true
 			continue
@@ -234,7 +237,7 @@ func CORS(o CORSOptions) bites.Middleware {
 	return c
 }
 
-// Declare states that CORS belongs on the app (ADR 0022): it answers a preflight, an OPTIONS
+// Describe states that CORS belongs on the app (ADR 0022): it answers a preflight, an OPTIONS
 // request no route has, which only app middleware sees.
 func (c *cors) Describe() bites.MiddlewareInfo {
 	return bites.MiddlewareInfo{
@@ -490,7 +493,8 @@ func (c *cors) preflight(req bites.Request, origin, method string) bites.Respons
 	c.allowOrigin(&res, origin)
 	res.AddHeader("Access-Control-Allow-Methods", c.allowMethods)
 	if c.anyHeader {
-		res.AddHeader("Access-Control-Allow-Headers", "*")
+		// The Fetch standard leaves Authorization out of "*": it must be named.
+		res.AddHeader("Access-Control-Allow-Headers", "*, Authorization")
 	} else if c.allowHeaders != "" {
 		res.AddHeader("Access-Control-Allow-Headers", c.allowHeaders)
 	}
