@@ -478,6 +478,12 @@ func TestStore(t *testing.T, newStore func(t *testing.T) storage.Store, opts ...
 		}
 	})
 	run("a listing refuses a limit it cannot give and a prefix that is not a key", func(t *testing.T, s storage.Store) {
+		put(t, s, "a", "x")
+		// ListOptions.Limit: "a negative value or one over" MaxListLimit is refused, so
+		// MaxListLimit itself is the largest page every disk gives.
+		if pg, err := s.List(ctx, storage.ListOptions{Limit: storage.MaxListLimit}); err != nil || len(pg.Objects) != 1 {
+			t.Errorf("a Limit of MaxListLimit listed %q, %v; want the one object", keysOf(pg), err)
+		}
 		if _, err := s.List(ctx, storage.ListOptions{Limit: storage.MaxListLimit + 1}); err == nil {
 			t.Error("a Limit over MaxListLimit was accepted")
 		}

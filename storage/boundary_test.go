@@ -14,7 +14,7 @@ import (
 
 // The rows of the boundary table (issue #215) for the MaxSize of each disk at its default and at
 // its longest, and for the numbers a disk refuses. storagetest.TestStore holds a small MaxSize at
-// it and one past it on every disk, and ListOptions.Limit past MaxListLimit.
+// it and one past it on every disk, and ListOptions.Limit at MaxListLimit and past it.
 
 // LocalOptions.MaxSize: "the largest object accepted, 1 GiB when zero"; MemoryOptions.MaxSize,
 // the same with 64 MiB. A size is checked "before a byte is read".
