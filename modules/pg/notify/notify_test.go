@@ -438,13 +438,17 @@ func TestABrokerGivenAConfigListensOnTheDatabaseItNamesNotTheOneItsConnStringNam
 	if err != nil {
 		t.Skip(err)
 	}
-	defer admin.Close(ctx)
+	t.Cleanup(func() { admin.Close(context.Background()) }) // a defer would run before the DROP below
 	db := fmt.Sprintf("pgnotify_cfg_%d", os.Getpid())
 	admin.Exec(ctx, "DROP DATABASE IF EXISTS "+db)
 	if _, err := admin.Exec(ctx, "CREATE DATABASE "+db); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)") })
+	t.Cleanup(func() {
+		if _, err := admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)"); err != nil {
+			t.Errorf("the database of the test is left behind: %v", err)
+		}
+	})
 
 	cfg := mustConfig(t, url) // ConnString names the admin database
 	cfg.Database = db         // set as a test helper does after copying a template
