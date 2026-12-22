@@ -225,7 +225,7 @@ func operators(_ context.Context, d struct {
 func main() {
 	app := bites.New()
 	ops := app.Require(bites.Allow(operators))
-	stdhttp.Handle(ops, "/debug/pprof/", http.DefaultServeMux)  // the index, heap, goroutine, profile, trace...
+	stdhttp.Handle(ops, "/debug/pprof/", http.DefaultServeMux)   // the index, heap, goroutine, profile, trace...
 	stdhttp.Handle(ops, "GET /debug/vars", http.DefaultServeMux) // expvar's JSON, memstats included
 	_ = app
 }
@@ -279,9 +279,9 @@ To record sockets elsewhere, implement the three methods next to `Start` and `En
 ```go
 type socketLog struct{ bites.Observer }
 
-func (socketLog) SocketOpened(route string)                      {}
+func (socketLog) SocketOpened(route string)                       {}
 func (socketLog) SocketClosed(route string, info bites.CloseInfo) { _ = info.Cause }
-func (socketLog) SocketPongMissed(route string)                  {}
+func (socketLog) SocketPongMissed(route string)                   {}
 ```
 
 - They run on the connection's or the heartbeat's goroutine and must not block.
@@ -335,6 +335,8 @@ Reading the trace costs no allocation.
 
 The [`otelbites` package of `modules/otel`](../reference/otel.md) records one OpenTelemetry server span a request. Give your SDK's tracer provider to `otelbites.Tracing`, and give the Observer before `AccessLog`:
 
+<!-- compiles-with: var exporter sdktrace.SpanExporter -->
+<!-- compiles: body -->
 ```go
 import "github.com/nevindra/bites/modules/otel" // the package is named otelbites
 
@@ -356,6 +358,8 @@ It costs **7 allocations** a request with a no-op provider and **16** when sampl
 
 [`modules/otelpg`](../reference/otelpg.md) records a span for each statement of `modules/pg` and each attempt of a `modules/pg/jobs` job. The trace of a request then shows the SQL it ran, the jobs it enqueued, and the SQL each attempt ran. Give the same provider to all three:
 
+<!-- compiles-with: var tp trace.TracerProvider; var settings struct{ DatabaseURL bites.Secret } -->
+<!-- compiles: body -->
 ```go
 spans := otelpg.Config{TracerProvider: tp}
 pool := pg.Open(settings.DatabaseURL, pg.Options{Observers: []pg.Observer{otelpg.Statements(spans)}})

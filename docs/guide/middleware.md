@@ -71,8 +71,12 @@ Content-Type: application/problem+json
 
 [`req.Cookie(name)`](../reference/middleware.md#requestcookie) returns the value of the first cookie of that name and whether there was one, with no allocation:
 
+<!-- compiles-with: var req bites.Request -->
+<!-- compiles: body returns (bites.Response, error) -->
 ```go
-if v, ok := req.Cookie("session"); !ok { return bites.Response{}, bites.Unauthorized("no session") }
+if _, ok := req.Cookie("session"); !ok {
+	return bites.Response{}, bites.Unauthorized("no session")
+}
 ```
 
 It reads the `Cookie` header as the `Cookie` section does: quotes removed, malformed pairs skipped. A handler does not use it. It names the cookie in the `Cookie` section of its Input and receives it decoded and checked.

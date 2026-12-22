@@ -613,7 +613,9 @@ import (
 func TestOrderEvents(t *testing.T) {
 	updates := make(chan string)
 	app := bites.New()
-	app.Public().Get("/orders/{id}/events", func(_ context.Context, in struct{ ID int64 `path:"id"` }) (bites.Events[string], error) {
+	app.Public().Get("/orders/{id}/events", func(_ context.Context, in struct {
+		ID int64 `path:"id"`
+	}) (bites.Events[string], error) {
 		return bites.Events[string]{Run: func(ctx context.Context, e bites.EventSender[string]) error {
 			if err := e.Comment("ready"); err != nil { // the test waits for this before it publishes
 				return err
@@ -668,7 +670,7 @@ func TestReadinessFailsAndRequestsAreServedDuringTheShutdownDelay(t *testing.T) 
 
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); c.Shutdown() }() // closes on a failure too
-	for clk.Pending() == 0 { // wait for Shutdown to start the delay's timer
+	for clk.Pending() == 0 {                           // wait for Shutdown to start the delay's timer
 		time.Sleep(time.Millisecond)
 	}
 
@@ -851,6 +853,8 @@ A store or a `Broker` of your own is held to the promises of its interface by a 
 
 Each takes a function that returns a new store for each subtest (a new table, a new prefix), so no subtest hears another:
 
+<!-- compiles-with: func newMyStore(*testing.T) limit.Store { return nil }; func newMySessions(*testing.T) session.SessionStore { return nil }; func newMyBroker(*testing.T) realtime.Broker { return nil } -->
+<!-- compiles: decls -->
 ```go
 func TestMyStoreKeepsTheContract(t *testing.T) {
 	bitetest.TestRateLimitStore(t, func(t *testing.T) limit.Store { return newMyStore(t) })

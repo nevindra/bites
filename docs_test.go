@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -514,18 +516,32 @@ func TestTheReferenceListsEveryHeadingOnce(t *testing.T) {
 }
 
 // A Go block marked to compile, and how: "compiles" is a whole file; "compiles: decls" is
-// top-level declarations, joined with the page's earlier decls blocks into one file; "compiles:
-// body" is statements, run inside a function that has app (*bites.App) and ctx in scope and that
-// sees the page's decls. Imports are added for the packages a block names.
+// top-level declarations, joined with the page's other decls blocks into one file; "compiles:
+// body" is statements, run inside a function that has app (*bites.App), ctx and err in scope and
+// that sees the page's decls. "compiles: body returns (bites.NoContent, error)" gives that function
+// the results the statements return. A name in parentheses, "compiles: decls(feed)", puts the
+// block in a package of its own, which sees the page's unnamed decls and no other group, so that a
+// page can show two ways to write one method. Imports are added for the packages a block names, and
+// a block may write its own import declarations first.
+//
+// What a block names and does not declare (a pool, a mailer, a row type the page leaves out) is
+// declared on a line of its own that no reader sees: <!-- compiles-with: var pool *pg.Pool -->,
+// or <!-- compiles-with(feed): ... --> for one group.
 type snippet struct {
-	page string
-	line int // the line of the block's first line of code
-	mode string
-	code string
+	page    string
+	line    int // the line of the block's first line of code
+	mode    string
+	group   string
+	returns string
+	code    string
 }
 
-var compilesRe = regexp.MustCompile(`^<!--\s*compiles(?::\s*(decls|body))?\s*-->$`)
+var (
+	compilesRe     = regexp.MustCompile(`^<!--\s*compiles(?::\s*(decls|body)(?:\(([a-z0-9]+)\))?(?:\s+returns\s+(.+?))?)?\s*-->$`)
+	compilesWithRe = regexp.MustCompile(`^<!--\s*compiles-with(?:\(([a-z0-9]+)\))?:\s*(.+?)\s*-->$`)
+)
 
+// snippets reads the marked blocks and the stand-in lines, which are snippets of mode "with".
 func snippets(t *testing.T) []snippet {
 	var out []snippet
 	files := []string{"README.md", "docs/README.md"}
@@ -541,8 +557,16 @@ func snippets(t *testing.T) []snippet {
 		}
 		p := readPage(t, path)
 		for i := 0; i < len(p.lines); i++ {
-			m := compilesRe.FindStringSubmatch(strings.TrimSpace(p.lines[i]))
+			trim := strings.TrimSpace(p.lines[i])
+			if w := compilesWithRe.FindStringSubmatch(trim); w != nil {
+				out = append(out, snippet{page: path, line: i + 1, mode: "with", group: w[1], code: w[2]})
+				continue
+			}
+			m := compilesRe.FindStringSubmatch(trim)
 			if m == nil {
+				if strings.HasPrefix(trim, "<!-- compiles") {
+					t.Errorf("%s:%d: a mark no test reads: %s", path, i+1, trim)
+				}
 				continue
 			}
 			j := i + 1
@@ -561,17 +585,35 @@ func snippets(t *testing.T) []snippet {
 			if mode == "" {
 				mode = "file"
 			}
-			out = append(out, snippet{page: path, line: j + 2, mode: mode, code: strings.Join(p.lines[j+1:k], "\n")})
+			out = append(out, snippet{page: path, line: j + 2, mode: mode, group: m[2], returns: m[3], code: strings.Join(p.lines[j+1:k], "\n")})
 			i = k
 		}
 	}
 	return out
 }
 
-// importPaths are the packages a snippet may name without importing them.
+// importPaths are the packages a snippet may name without importing them. A value of two words is
+// an alias and a path. The modules under modules/ are here too: the snippets are built in a
+// workspace that holds them.
 var importPaths = map[string]string{
 	"bites": "github.com/nevindra/bites", "bitetest": "github.com/nevindra/bites/bitetest", "idempotency": "github.com/nevindra/bites/idempotency", "stdhttp": "github.com/nevindra/bites/stdhttp", "limit": "github.com/nevindra/bites/limit", "realtime": "github.com/nevindra/bites/realtime", "http": "net/http",
 	"session": "github.com/nevindra/bites/session", "seal": "github.com/nevindra/bites/seal", "middleware": "github.com/nevindra/bites/middleware", "job": "github.com/nevindra/bites/job", "observe": "github.com/nevindra/bites/observe",
+	"cache": "github.com/nevindra/bites/cache", "storage": "github.com/nevindra/bites/storage", "docsui": "github.com/nevindra/bites/docsui", "jwt": "github.com/nevindra/bites/jwt", "jwttest": "github.com/nevindra/bites/jwt/jwttest",
+	"httpclient": "github.com/nevindra/bites/httpclient", "httpclienttest": "github.com/nevindra/bites/httpclient/httpclienttest", "migrate": "github.com/nevindra/bites/migrate",
+
+	"pg": "github.com/nevindra/bites/modules/pg", "pgtest": "github.com/nevindra/bites/modules/pg/pgtest", "notify": "github.com/nevindra/bites/modules/pg/notify",
+	"jobs": "github.com/nevindra/bites/modules/pg/jobs", "jobstest": "github.com/nevindra/bites/modules/pg/jobs/jobstest", "pgjobs": "pgjobs github.com/nevindra/bites/modules/pg/jobs",
+	"pgsession": "pgsession github.com/nevindra/bites/modules/pg/session", "pgcache": "pgcache github.com/nevindra/bites/modules/pg/cache", "pgmigrate": "pgmigrate github.com/nevindra/bites/modules/pg/migrate",
+	"pgidempotency": "pgidempotency github.com/nevindra/bites/modules/pg/idempotency", "pgratelimit": "pgratelimit github.com/nevindra/bites/modules/pg/ratelimit",
+	"sqlite": "github.com/nevindra/bites/modules/sqlite", "sqlitetest": "github.com/nevindra/bites/modules/sqlite/sqlitetest",
+	"sqlitejobs": "sqlitejobs github.com/nevindra/bites/modules/sqlite/jobs", "sqlitesession": "sqlitesession github.com/nevindra/bites/modules/sqlite/session",
+	"redis": "github.com/redis/go-redis/v9", "rediscache": "rediscache github.com/nevindra/bites/modules/redis/cache", "redisidempotency": "redisidempotency github.com/nevindra/bites/modules/redis/idempotency",
+	"redissession": "redissession github.com/nevindra/bites/modules/redis/session", "redisratelimit": "redisratelimit github.com/nevindra/bites/modules/redis/ratelimit", "broker": "github.com/nevindra/bites/modules/redis/broker",
+	"natsbroker": "github.com/nevindra/bites/modules/natsbroker", "config": "github.com/nevindra/bites/modules/config", "auth": "github.com/nevindra/bites/modules/auth", "password": "github.com/nevindra/bites/modules/auth/password",
+	"otelbites": "otelbites github.com/nevindra/bites/modules/otel", "otelpg": "github.com/nevindra/bites/modules/otelpg", "grpcbites": "github.com/nevindra/bites/modules/grpcbites",
+	"brotli": "github.com/nevindra/bites/modules/brotli", "zstd": "github.com/nevindra/bites/modules/zstd",
+	"pgx": "github.com/jackc/pgx/v5", "pgconn": "github.com/jackc/pgx/v5/pgconn", "pgtype": "github.com/jackc/pgx/v5/pgtype", "pgxpool": "github.com/jackc/pgx/v5/pgxpool",
+
 	"bytes": "bytes", "context": "context", "crypto/tls": "crypto/tls", "tls": "crypto/tls", "errors": "errors",
 	"fmt": "fmt", "fs": "io/fs", "io": "io", "json": "encoding/json", "log": "log", "slog": "log/slog",
 	"net": "net", "os": "os", "signal": "os/signal", "slices": "slices", "strconv": "strconv",
@@ -579,33 +621,138 @@ var importPaths = map[string]string{
 	"embed": "embed", "atomic": "sync/atomic", "rand": "math/rand/v2", "sql": "database/sql", "x509": "crypto/x509",
 	"mime": "mime", "path": "path", "httptest": "net/http/httptest", "math": "math",
 	"netip": "net/netip", "url": "net/url", "template": "html/template", "uuid": "uuid", "subtle": "crypto/subtle", "sha256": "crypto/sha256", "hex": "encoding/hex", "hmac": "crypto/hmac",
-	"xml": "encoding/xml",
+	"xml": "encoding/xml", "exec": "os/exec", "fstest": "testing/fstest",
+
+	"autocert": "golang.org/x/crypto/acme/autocert", "acme": "golang.org/x/crypto/acme",
+	"trace": "go.opentelemetry.io/otel/trace", "sdktrace": "sdktrace go.opentelemetry.io/otel/sdk/trace",
 }
 
-var selectorRe = regexp.MustCompile(`\b([a-z][a-z0-9]*)\.[A-Za-z_]`)
+// selectorRe is a name before a dot that is not itself after one (h.cache.Get names no package).
+var selectorRe = regexp.MustCompile(`(?:^|[^.A-Za-z0-9_])([a-z][a-z0-9]*)\.[A-Za-z_]`)
 
-// quotedRe is an interpreted string literal; a selector inside one ("path.id") names no package.
-var quotedRe = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"`)
+// quotedRe is an interpreted or raw string literal; a selector inside one ("path.id") names no
+// package.
+var quotedRe = regexp.MustCompile("\"(?:[^\"\\\\\\n]|\\\\.)*\"|`[^`]*`")
 
 // commentRe is a line comment; a selector inside one names no package either.
 var commentRe = regexp.MustCompile(`//[^\n]*`)
 
-func importsFor(code string) string {
-	used := map[string]bool{}
-	for _, m := range selectorRe.FindAllStringSubmatch(commentRe.ReplaceAllString(quotedRe.ReplaceAllString(code, `""`), ""), -1) {
-		if p, ok := importPaths[m[1]]; ok && m[1] != "crypto/tls" {
-			used[p] = true
+var embedRe = regexp.MustCompile(`(?m)^//go:embed (.+)$`)
+
+// declaredRe is a name the code declares: a variable, a parameter of a type of this package or a
+// short declaration.
+var declaredRe = regexp.MustCompile(`\bvar ([a-z][a-zA-Z0-9]*)\b|\b([a-z][a-zA-Z0-9]*)(?:, [a-zA-Z0-9_]+)* :?= |[(,] *([a-z][a-zA-Z0-9]*) \*?(?:[a-z0-9]+\.)?[A-Z]`)
+
+// useAll is a line "_ = name" for every variable the statements declare at their top, so that a
+// block may show a value it leaves to the reader's next line without the compiler refusing it.
+func useAll(stmts string) string {
+	f, err := parser.ParseFile(token.NewFileSet(), "", "package p\nfunc _() {\n"+stmts+"\n}", 0)
+	if err != nil {
+		return "" // the build reports it, at the page's line
+	}
+	var b strings.Builder
+	use := func(e ast.Expr) {
+		if id, ok := e.(*ast.Ident); ok && id.Name != "_" {
+			fmt.Fprintf(&b, "_ = %s\n", id.Name)
 		}
 	}
-	paths := make([]string, 0, len(used))
-	for p := range used {
-		paths = append(paths, strconv.Quote(p))
+	for _, st := range f.Decls[0].(*ast.FuncDecl).Body.List {
+		switch st := st.(type) {
+		case *ast.AssignStmt:
+			if st.Tok == token.DEFINE {
+				for _, e := range st.Lhs {
+					use(e)
+				}
+			}
+		case *ast.DeclStmt:
+			for _, spec := range st.Decl.(*ast.GenDecl).Specs {
+				if v, ok := spec.(*ast.ValueSpec); ok {
+					for _, id := range v.Names {
+						use(id)
+					}
+				}
+			}
+		}
 	}
-	sort.Strings(paths)
-	if len(paths) == 0 {
+	return b.String()
+}
+
+// importDeclRe is an import declaration a block writes itself.
+var importDeclRe = regexp.MustCompile(`(?m)^import (?:\(\n(?:.*\n)*?\)|[^\n(]+)$`)
+
+// splitImports takes a block's own import declarations out, leaving as many empty lines, so that
+// the lines of what is left still name the page's.
+func splitImports(code string) (specs []string, rest string) {
+	rest = importDeclRe.ReplaceAllStringFunc(code, func(decl string) string {
+		body := strings.TrimPrefix(decl, "import ")
+		body = strings.TrimSuffix(strings.TrimPrefix(body, "("), ")")
+		for _, l := range strings.Split(body, "\n") {
+			if l, _, _ = strings.Cut(l, "//"); strings.TrimSpace(l) != "" {
+				specs = append(specs, strings.TrimSpace(l))
+			}
+		}
+		return strings.Repeat("\n", strings.Count(decl, "\n"))
+	})
+	return specs, rest
+}
+
+// importsFor is the import declaration of code: the specs it wrote itself, and one for every
+// other package it names.
+func importsFor(code string, own ...string) string {
+	specs := map[string]bool{}
+	names, paths := map[string]bool{}, map[string]bool{}
+	for _, s := range own {
+		specs[s] = true
+		f := strings.Fields(s)
+		p, _ := strconv.Unquote(f[len(f)-1])
+		paths[p] = true
+		if len(f) == 2 {
+			names[f[0]] = true
+		}
+	}
+	bare := commentRe.ReplaceAllString(quotedRe.ReplaceAllString(code, `""`), "")
+	// A name the code declares itself is its own, as a variable called cache is not the package.
+	for _, m := range declaredRe.FindAllStringSubmatch(bare, -1) {
+		names[m[1]+m[2]+m[3]] = true
+	}
+	for _, m := range selectorRe.FindAllStringSubmatch(bare, -1) {
+		v, ok := importPaths[m[1]]
+		if !ok || names[m[1]] {
+			continue
+		}
+		alias, p, two := strings.Cut(v, " ")
+		if !two {
+			alias, p = "", v
+		}
+		if paths[p] {
+			continue
+		}
+		specs[strings.TrimSpace(alias+" "+strconv.Quote(p))] = true
+	}
+	if len(specs) == 0 {
 		return ""
 	}
-	return "import (\n" + strings.Join(paths, "\n") + "\n)\n"
+	return "import (\n" + strings.Join(slices.Sorted(maps.Keys(specs)), "\n") + "\n)\n"
+}
+
+// snippetWorkspace writes a go.work of the snippets' module, the core and every module under
+// modules/, so that a block may import any of them at the versions this tree builds.
+func snippetWorkspace(t *testing.T, root, dir string) string {
+	t.Helper()
+	work, err := os.ReadFile(filepath.Join(root, "go.work"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := regexp.MustCompile(`(?m)^go .*$`).Find(work)
+	mods, err := filepath.Glob(filepath.Join(root, "modules", "*", "go.mod"))
+	if err != nil || len(mods) == 0 {
+		t.Fatalf("no modules under modules/: %v", err)
+	}
+	s := string(version) + "\n\nuse (\n\t.\n\t" + strconv.Quote(root) + "\n"
+	for _, m := range mods {
+		s += "\t" + strconv.Quote(filepath.Dir(m)) + "\n"
+	}
+	return s + ")\n"
 }
 
 func TestEveryGoBlockMarkedCompilesCompiles(t *testing.T) {
@@ -629,17 +776,30 @@ func TestEveryGoBlockMarkedCompilesCompiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("go.mod", "module snippets\n\ngo 1.27\n\nrequire github.com/nevindra/bites v0.0.0\n\nreplace github.com/nevindra/bites => "+root+"\n")
-	// A page's decls and bodies are one package; each whole-file block is a package of its own.
+	write("go.mod", "module snippets\n\ngo 1.27\n")
+	write("go.work", snippetWorkspace(t, root, dir))
+	// A page's decls and bodies are one package, and so are those of each group of it; each
+	// whole-file block is a package of its own.
 	type pkg struct {
 		decls, bodies strings.Builder
+		// The imports the two wrote themselves: a group takes the declarations' and not the bodies'.
+		declImports, bodyImports []string
 	}
-	pages := map[string]*pkg{}
-	var order []string
-	pkgName := func(page string, i int) string {
+	type key struct{ page, group string }
+	pages := map[key]*pkg{}
+	var order []key
+	at := func(page, group string) *pkg {
+		k := key{page, group}
+		if pages[k] == nil {
+			pages[k] = &pkg{}
+			order = append(order, k)
+		}
+		return pages[k]
+	}
+	pkgName := func(page, suffix string) string {
 		s := strings.NewReplacer("/", "_", ".", "_", "-", "_").Replace(strings.TrimSuffix(page, ".md"))
-		if i >= 0 {
-			s += "_" + strconv.Itoa(i)
+		if suffix != "" {
+			s += "_" + suffix
 		}
 		return strings.ToLower(s)
 	}
@@ -653,9 +813,8 @@ func TestEveryGoBlockMarkedCompilesCompiles(t *testing.T) {
 				continue
 			}
 			pkgLine, rest, _ := strings.Cut(code, "\n")
-			hasImports := strings.Contains(rest, "import ")
 			imp := ""
-			if !hasImports {
+			if !strings.Contains(rest, "import ") {
 				imp = importsFor(rest)
 			}
 			// The package clause stays first; the line directive maps what follows to the page. A test
@@ -664,33 +823,50 @@ func TestEveryGoBlockMarkedCompilesCompiles(t *testing.T) {
 			if strings.HasSuffix(strings.TrimSpace(strings.TrimPrefix(pkgLine, "package ")), "_test") {
 				file = "main_test.go"
 			}
-			write(filepath.Join(pkgName(s.page, i), file), pkgLine+"\n"+imp+"//line "+filepath.Join(root, filepath.FromSlash(s.page))+":"+strconv.Itoa(s.line+1)+"\n"+rest+"\n")
-		case "decls", "body":
-			p := pages[s.page]
-			if p == nil {
-				p = &pkg{}
-				pages[s.page] = p
-				order = append(order, s.page)
+			write(filepath.Join(pkgName(s.page, strconv.Itoa(i)), file), pkgLine+"\n"+imp+"//line "+filepath.Join(root, filepath.FromSlash(s.page))+":"+strconv.Itoa(s.line+1)+"\n"+rest+"\n")
+		case "decls", "with":
+			p := at(s.page, s.group)
+			specs, rest := splitImports(s.code)
+			p.declImports = append(p.declImports, specs...)
+			p.decls.WriteString(lineDir + rest + "\n")
+		case "body":
+			p := at(s.page, s.group)
+			specs, rest := splitImports(s.code)
+			p.bodyImports = append(p.bodyImports, specs...)
+			results, end := "(err error)", "\nreturn\n"
+			if s.returns != "" {
+				results, end = s.returns, "\npanic(0)\n"
 			}
-			if s.mode == "decls" {
-				p.decls.WriteString(lineDir + s.code + "\n")
-			} else {
-				fmt.Fprintf(&p.bodies, "func _(app *bites.App, ctx context.Context) {\n_, _ = app, ctx\n{\n%s%s\n}\n}\n", lineDir, s.code)
-			}
+			fmt.Fprintf(&p.bodies, "func _(app *bites.App, ctx context.Context) %s {\n_, _ = app, ctx\n{\n%s%s\n%s}%s}\n", results, lineDir, rest, useAll(rest), end)
 		}
 	}
-	for _, page := range order {
-		p := pages[page]
-		body := p.decls.String() + p.bodies.String()
-		src := "package " + pkgName(page, -1) + "\n\n" + importsFor(body+" bites.X context.X") +
+	for _, k := range order {
+		p := pages[k]
+		decls, bodies, imports := p.decls.String(), p.bodies.String(), slices.Concat(p.declImports, p.bodyImports)
+		if base := pages[key{k.page, ""}]; k.group != "" && base != nil {
+			decls, imports = base.decls.String()+decls, append(imports, base.declImports...)
+		}
+		name := pkgName(k.page, k.group)
+		body := decls + bodies
+		// A //go:embed line needs a file to embed, so one is written for each of its patterns.
+		for _, m := range embedRe.FindAllStringSubmatch(body, -1) {
+			for _, pattern := range strings.Fields(m[1]) {
+				file := strings.ReplaceAll(pattern, "*", "x")
+				if file == pattern {
+					file = pattern + "/x.txt"
+				}
+				write(filepath.Join(name, filepath.FromSlash(file)), "")
+			}
+		}
+		src := "package " + name + "\n\n" + importsFor(body+"\nbites.X context.X", imports...) +
 			"var _ = bites.New\nvar _ context.Context\n\n" + body
-		write(filepath.Join(pkgName(page, -1), "page.go"), src)
+		write(filepath.Join(name, "page.go"), src)
 	}
 	// go test vets each package before it runs it, and runs the blocks that are test packages, so
 	// an example test in a page that compiles but fails is caught too.
 	cmd := exec.Command("go", "test", "-count=1", "./...")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	cmd.Env = append(os.Environ(), "GOWORK="+filepath.Join(dir, "go.work"), "GOFLAGS=")
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return
@@ -923,6 +1099,47 @@ func TestTheCoreNeverImportsNetHTTPOrAnythingOutsideTheStandardLibrary(t *testin
 	for _, p := range strings.Fields(string(std)) {
 		if p == "net/http" {
 			t.Error("the core depends on net/http")
+		}
+	}
+}
+
+// gofmtLines is a block's lines and the lines gofmt writes for it. A block that writes imports
+// before statements is no file gofmt reads, so its imports are held apart and only what follows
+// them is compared.
+func gofmtLines(code string) (have, want []string, err error) {
+	out, err := format.Source([]byte(code))
+	if err != nil {
+		if specs, rest := splitImports(code); len(specs) > 0 {
+			code = strings.TrimLeft(rest, "\n")
+			out, err = format.Source([]byte(code))
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return strings.Split(code, "\n"), strings.Split(strings.TrimRight(string(out), "\n"), "\n"), nil
+}
+
+// A marked block is code a reader pastes, so it is written as gofmt writes it (ADR 0050).
+func TestEveryGoBlockMarkedCompilesIsGofmtClean(t *testing.T) {
+	for _, s := range snippets(t) {
+		if s.mode == "with" {
+			continue
+		}
+		have, want, err := gofmtLines(s.code)
+		if err != nil {
+			t.Errorf("%s:%d: gofmt cannot read the block: %v", s.page, s.line, err)
+			continue
+		}
+		for i := range have {
+			if i >= len(want) || have[i] != want[i] {
+				w := ""
+				if i < len(want) {
+					w = want[i]
+				}
+				t.Errorf("%s:%d: the block is not gofmt-clean; gofmt writes %q", s.page, s.line+i, w)
+				break
+			}
 		}
 	}
 }

@@ -257,6 +257,7 @@ Content-Length: 6291456
 
 [`Router.Static(prefix, bites.Static{...})`](../reference/responses.md#routerstatic) serves every file under a prefix, from an `os.Root`, an `fs.FS` or an `embed.FS`, as a `File` is served.
 
+<!-- compiles: decls -->
 ```go
 //go:embed dist
 var dist embed.FS

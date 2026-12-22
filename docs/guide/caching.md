@@ -8,6 +8,8 @@ The package `github.com/nevindra/bites/cache` keeps typed values with a lifetime
 
 ## Choose where it lives
 
+<!-- compiles-with: var c *cache.Cache; var url bites.Secret -->
+<!-- compiles: body -->
 ```go
 c := cache.New(cache.Options{Store: cache.NewMemory(cache.MemoryOptions{})}) // one process
 ```
@@ -27,6 +29,7 @@ When the cache must be one for the application, use one of two stores:
 - `pg/cache`: Postgres. The app makes the table at start and `Run` sweeps it.
 - `redis/cache`: Redis or Valkey. Nothing to create.
 
+<!-- compiles: body -->
 ```go
 pool := pg.Open(url, pg.Options{})
 store := pgcache.New(pool) // pgcache.NewWith(pool, pgcache.Options{...}) for the table and the sweep
@@ -34,6 +37,7 @@ app.Manage(pool, store)    // the pool makes the table at start; the Store check
 c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
 
+<!-- compiles: body -->
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := rediscache.New(client)
@@ -56,6 +60,8 @@ Give the `Prefix` an application name when a Redis or a table is shared. Never p
 
 ## Compute a value once
 
+<!-- compiles-with: type ProfileInput struct{ ID string }; type Profile struct{ Name string }; type Handler struct{ cache *cache.Cache }; func (h *Handler) load(context.Context, string) (Profile, error) { return Profile{}, nil } -->
+<!-- compiles: decls -->
 ```go
 func (h *Handler) Profile(ctx context.Context, in ProfileInput) (Profile, error) {
 	return h.cache.Remember(ctx, "profile:"+in.ID, 5*time.Minute,
@@ -80,6 +86,7 @@ Limits:
 
 Every call is a method of the Cache. To read and write by hand, use `c.Get[T]` (the one call that names its type), `c.Set` and `c.Forget`:
 
+<!-- compiles: body -->
 ```go
 p, ok, err := c.Get[Profile](ctx, "profile:7")
 err = c.Set(ctx, "profile:7", p, time.Hour)
@@ -92,6 +99,8 @@ removed, err := c.Forget(ctx, "profile:7") // after the write commits
 
 ## Serve a stale value while it refreshes
 
+<!-- compiles-with: var fetchRates func(context.Context) (float64, error) -->
+<!-- compiles: body -->
 ```go
 c.Remember(ctx, "rates", time.Minute, fetchRates, cache.StaleFor(time.Hour))
 ```
@@ -102,6 +111,8 @@ Give every call for that key the same `StaleFor`.
 
 ## Compute it on one instance at a time
 
+<!-- compiles-with: var buildReport func(context.Context) ([]byte, error) -->
+<!-- compiles: body -->
 ```go
 wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 defer cancel()
@@ -122,9 +133,13 @@ Give every call for that key the same options.
 
 ## Count in a window
 
+<!-- compiles-with: var userID string -->
+<!-- compiles: body -->
 ```go
 n, err := c.Increment(ctx, "api:"+userID, 1, time.Minute)
-if n > 100 { /* over the limit */ }
+if n > 100 {
+	// over the limit
+}
 ```
 
 The window opens at the first increment, and the next ones do not move its end. Read the number with `c.Get[int64]`.
@@ -133,6 +148,7 @@ To limit requests, use [`limit.Rate`](./security.md#limiting-requests). A counte
 
 ## Hold a lock
 
+<!-- compiles: body -->
 ```go
 l, err := c.TryLock(ctx, "nightly-report", 10*time.Minute) // c.Lock waits for the holder instead
 if errors.Is(err, cache.ErrLocked) {
@@ -155,6 +171,8 @@ One holder at a time has a lock across every instance that shares the store.
 
 Work whose length you cannot know ahead extends the lock as it goes, before the ttl ends:
 
+<!-- compiles-with: var l *cache.Lock; var batches [][]int; func process([]int) {} -->
+<!-- compiles: body -->
 ```go
 for _, batch := range batches {
 	if err := l.Extend(ctx, 10*time.Minute); err != nil {

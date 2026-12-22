@@ -12,6 +12,7 @@ Configuration is a module, so an application that never imports it never links i
 
 ## Declaring the settings
 
+<!-- compiles: decls -->
 ```go
 type Settings struct {
 	DatabaseURL bites.Secret      `env:"DATABASE_URL"`
@@ -21,10 +22,11 @@ type Settings struct {
 	PoolMax     int               `env:"POOL_MAX" flag:"pool-max" default:"10" validate:"min=1,max=100" example:"20"`
 	Origins     []string          `env:"ORIGINS" default:"http://localhost:3000"`
 	Trace       bites.Opt[string] `env:"TRACE"`
+	MaxConns    int               `env:"MAX_CONNS" default:"100"`
 }
 ```
 
-A tag names the variable, the flag, the default and the rules of a field. Nothing is derived from the Go name.
+A tag names the variable, the flag, the default and the rules of a field. No `env` or `flag` name is derived from the Go name. A key in a file may be the field's snake-case Go name too.
 
 - A plain field is required.
 - A [`bites.Opt[T]`](../reference/input.md#opt) may be absent.
@@ -46,6 +48,7 @@ A wrong `bites.Key` is refused naming the setting. A bad key stops the start, no
 
 `Load` reads only what it is given. It looks at no environment variable, no `os.Args` and no path. `config.Process()` is the one function that reads the process:
 
+<!-- compiles: body -->
 ```go
 s, err := config.Load[Settings](config.Process())
 if err != nil {
@@ -56,6 +59,7 @@ if err != nil {
 
 Add files to the `Sources` it returns, such as a `.env` for development and a file the deployment mounts:
 
+<!-- compiles: body -->
 ```go
 src := config.Process()
 src.Files = []config.File{
@@ -116,6 +120,7 @@ lisen: unknown setting (file app.yaml, line 2); did you mean listen?
 
 Add a `Validate` method on the pointer receiver of the struct. It runs once every setting decoded:
 
+<!-- compiles: decls -->
 ```go
 func (s *Settings) Validate() error {
 	if s.PoolMax > s.MaxConns {
@@ -135,6 +140,7 @@ A secret has no flag, because the command line is visible in `ps` and `/proc`. P
 
 A `NAME_FILE` variable (`DATABASE_URL_FILE=/run/secrets/db_url`) is refused by default, because `Load` reads no path the environment names unless you opt in. To read `*_FILE` variables for `Secret` and `Key` fields, set `Sources.SecretFiles`:
 
+<!-- compiles: body -->
 ```go
 src := config.Process()
 src.SecretFiles = os.DirFS("/") // or os.DirFS("/run/secrets") for relative names
@@ -145,8 +151,10 @@ Each secret file is capped at **64 KiB**, and one trailing `\r\n` or `\n` is tri
 
 Alternatively, mount a dotenv file (`DATABASE_URL=...`) and pass it as a `File`:
 
+<!-- compiles-with: var src config.Sources -->
+<!-- compiles: body -->
 ```go
-File{FS: os.DirFS("/run/secrets"), Name: "app.env"}
+src.Files = append(src.Files, config.File{FS: os.DirFS("/run/secrets"), Name: "app.env"})
 ```
 
 ## Lists, maps and files
@@ -205,6 +213,7 @@ The file is not private. A `Secret` in it is on the disk of everyone who has the
 
 A test passes the origins it wants as values. It needs neither `t.Setenv` (global, and refused by `t.Parallel`) nor the disk:
 
+<!-- compiles: body -->
 ```go
 s, err := config.Load[Settings](config.Sources{
 	Env:   []string{"TIMEOUT=2s", "DATABASE_URL=postgres://localhost/test"},

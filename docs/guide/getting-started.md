@@ -25,13 +25,15 @@ type Note struct {
 
 // GetNote reads {id} from the path and an optional ?shout=true from the query.
 type GetNote struct {
-	ID int64 `path:"id"`
+	ID    int64           `path:"id"`
 	Shout bites.Opt[bool] `query:"shout"`
 }
 
 // CreateNote reads a JSON body with a required, non-empty title.
 type CreateNote struct {
-	Body struct{ Title string `validate:"min=1"` }
+	Body struct {
+		Title string `validate:"min=1"`
+	}
 }
 
 // Notes holds what the handlers need: here, the route of one note, which Create builds the
@@ -83,8 +85,10 @@ To answer with a status other than 200, return a wrapper. `NewCreated` answers 2
 
 Routes are added to a `Router`, never to the `App` directly. A `Router` comes from one of two methods:
 
+<!-- compiles-with: var isAdmin func(context.Context, bites.Request) error -->
+<!-- compiles: body -->
 ```go
-api := app.Public()                     // anyone may call these routes
+api := app.Public()                        // anyone may call these routes
 admin := app.Require(bites.Allow(isAdmin)) // only callers isAdmin allows
 ```
 
@@ -162,6 +166,8 @@ The message never echoes the value the client sent. Bodies are checked the same 
 
 A route whose types cannot work is refused before the first request. `App.Check` returns every such mistake at once; `ListenAndServe`, `Serve` and `bitetest.New` call it first.
 
+<!-- compiles-with: var notes struct{ Get func(context.Context, struct{}) (int, error) } -->
+<!-- compiles: body -->
 ```go
 type GetNote struct {
 	Name string `path:"name"` // the pattern says {id}

@@ -14,6 +14,8 @@ go get github.com/nevindra/bites/modules/pg
 
 Open the pool in `main` and give it to `app.Manage` first, before everything that uses it, with the migrations it applies. The app then migrates, checks every statement against the database, serves, and closes the pool last.
 
+<!-- compiles-with: type Config struct{ DatabaseURL bites.Secret }; var migrations migrate.Set; type Orders struct{ db pg.DB }; type Notes struct{ db pg.DB }; type NewUser struct{ Email, Name string } -->
+<!-- compiles: decls(main) -->
 ```go
 func main() {
 	cfg, err := config.Load[Config](config.Process())
@@ -73,13 +75,14 @@ These settings come from the poolers' documentation and pgx's. `cache_describe` 
 
 Every statement is a package-level variable. The pool's `Check` prepares it before the first request, and Postgres itself says when a table or column is misspelled.
 
+<!-- compiles: decls -->
 ```go
 type User struct {
 	ID        int64 `db:",default"`
 	Email     string
 	Name      string
 	Age       bites.Opt[int] // NULL is absent
-	CreatedAt time.Time `db:",default"`
+	CreatedAt time.Time      `db:",default"`
 }
 
 var (
@@ -155,10 +158,13 @@ Without a join, a table's `NOT NULL` column is a plain field. Without the genera
 
 A handler holds a `pg.DB` and calls the declaration:
 
+<!-- compiles: decls -->
 ```go
 type Users struct{ db pg.DB }
 
-func (h *Users) Get(ctx context.Context, in struct{ ID int64 `path:"id"` }) (User, error) {
+func (h *Users) Get(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (User, error) {
 	return findUser.One(ctx, h.db, in.ID)
 }
 ```
@@ -174,8 +180,9 @@ Load it in one call, with the owner in the `WHERE`. There is no route model bind
 
 A row of another user is the same 404 as a row that does not exist, so the answer does not say that it exists.
 
+<!-- compiles: decls -->
 ```go
-var findNote = pg.NewQuery[Note](`SELECT id, title, created_at FROM notes WHERE id = $1 AND user_id = $2`)
+var findNote = pg.NewQuery[Note](`SELECT id, title, created_at, updated_at FROM notes WHERE id = $1 AND user_id = $2`)
 
 func (h *Notes) Get(ctx context.Context, in struct {
 	ID   int64 `path:"id"`
@@ -191,12 +198,21 @@ A handler that loads the row and then changes it does both in [`pg.WithTx`](#tra
 
 An optional filter is part of the declared SQL. A `bites.Opt` argument is NULL when absent.
 
+<!-- compiles: decls -->
 ```go
-var ordersByStatus = pg.NewQuery[Order](`SELECT id, status, total FROM orders
+type Order struct {
+	ID        int64
+	UserID    int64
+	Status    string
+	Total     int64
+	CreatedAt time.Time
+}
+
+var ordersByStatus = pg.NewQuery[Order](`SELECT id, user_id, status, total, created_at FROM orders
 	WHERE user_id = $1 AND ($2::text IS NULL OR status = $2) ORDER BY id`)
 
-func (h *Orders) List(ctx context.Context, in struct {
-	UserID int64 `path:"user_id"`
+func (h *Orders) ListByStatus(ctx context.Context, in struct {
+	UserID int64             `path:"user_id"`
 	Status bites.Opt[string] `query:"status"`
 }) ([]Order, error) {
 	return ordersByStatus.All(ctx, h.db, in.UserID, in.Status)
@@ -209,6 +225,7 @@ A statement whose text you build at run time cannot be declared and is checked b
 
 Insert and update from the struct, through its declared table:
 
+<!-- compiles: decls -->
 ```go
 func (h *Users) Create(ctx context.Context, in struct{ Body NewUser }) (bites.Created[User], error) {
 	u, err := users.Insert(ctx, h.db, User{Email: in.Body.Email, Name: in.Body.Name})
@@ -237,6 +254,7 @@ CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NE
 CREATE TRIGGER notes_updated_at BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 ```
 
+<!-- compiles: decls -->
 ```go
 type Note struct {
 	ID        int64 `db:",default"`
@@ -258,8 +276,11 @@ When the new value depends on the old one (a balance, a counter, a status that m
 
 `Delete` removes the row of a key and is `ErrNotFound` when none was there. A handler that returns its error answers a second `DELETE` of the same row with a 404.
 
+<!-- compiles: decls -->
 ```go
-func (h *Users) Remove(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.NoContent, error) {
+func (h *Users) Remove(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.NoContent, error) {
 	return bites.NoContent{}, users.Delete(ctx, h.db, in.ID)
 }
 ```
@@ -280,6 +301,8 @@ A NUL character in a value, or a text longer than its column, is a 400 too. Vali
 
 State both on the routes that write, so the API document describes them. Keep the options in a variable for a group of routes:
 
+<!-- compiles-with: var createUser func(context.Context, struct{ Body NewUser }) (bites.Created[User], error) -->
+<!-- compiles: body -->
 ```go
 writes := []bites.RouteOption{bites.ErrorStatus[pg.Violation](409), bites.ErrorStatus[pg.Violation](422)}
 app.Public().Post("/api/users", createUser, writes...)
@@ -287,6 +310,8 @@ app.Public().Post("/api/users", createUser, writes...)
 
 To answer a field's location instead, find the constraint you know:
 
+<!-- compiles-with: var h *Users; var user User -->
+<!-- compiles: body returns (bites.Created[User], error) -->
 ```go
 u, err := users.Insert(ctx, h.db, user)
 var ce *pg.ConstraintError
@@ -301,6 +326,8 @@ A NOT NULL or CHECK violation is a 500 logged with the constraint. The code sent
 
 Run statements that must happen together in `pg.WithTx`, through the `tx` it gives:
 
+<!-- compiles-with(lock): type Account struct{ ID, Balance int64 }; var accounts *pg.Table[Account]; var in struct { ID int64; Body struct{ Amount int64 } } -->
+<!-- compiles: body(lock) -->
 ```go
 var lockAccount = pg.NewQuery[Account](`SELECT id, balance FROM accounts WHERE id = $1 FOR UPDATE`)
 
@@ -335,13 +362,14 @@ A serialization failure, a deadlock and a `NOWAIT` lock that was taken are `pg.E
 
 A list a client scrolls is a Feed, read after a cursor in an order whose last column is unique:
 
+<!-- compiles: decls -->
 ```go
-var ordersOf = pg.NewFeed[Order](`SELECT id, total, created_at FROM orders WHERE user_id = $1`,
+var ordersOf = pg.NewFeed[Order](`SELECT id, user_id, status, total, created_at FROM orders WHERE user_id = $1`,
 	pg.Desc("created_at", "id"))
 
 func (h *Orders) List(ctx context.Context, in struct {
-	UserID int64 `path:"user_id"`
-	pg.FeedQuery // ?after=<cursor>&limit=50
+	UserID       int64 `path:"user_id"`
+	pg.FeedQuery       // ?after=<cursor>&limit=50
 }) (pg.FeedPage[Order], error) {
 	return ordersOf.Fetch(ctx, h.db, in.FeedQuery, in.UserID)
 }
@@ -370,6 +398,8 @@ An index serves the order when it holds the order's columns next to each other i
 
 A table a person pages through by number is a Page, with the total from the same statement:
 
+<!-- compiles-with(page): var in struct { pg.PageQuery; OrgID int64 } -->
+<!-- compiles: body(page) -->
 ```go
 var usersByName = pg.NewPage[User](`SELECT id, email, name, age, created_at FROM users WHERE org_id = $1`,
 	pg.Asc("name", "id"))
@@ -384,6 +414,7 @@ page, err := usersByName.Fetch(ctx, h.db, in.PageQuery, in.OrgID) // pg.PageQuer
 
 Read the rows of every item of a page in one statement with `pg.NewKeyed`, never one statement per item. A loop that calls `One` or `All` for each item is the N+1: 51 statements for a page of 50, fast on a laptop and slow under load.
 
+<!-- compiles: decls -->
 ```go
 type Line struct {
 	ID      int64
@@ -399,7 +430,7 @@ type OrderWithLines struct {
 	Lines []Line
 }
 
-func (h *Orders) List(ctx context.Context, in struct {
+func (h *Orders) ListWithLines(ctx context.Context, in struct {
 	UserID int64 `path:"user_id"`
 	pg.FeedQuery
 }) (pg.FeedPage[OrderWithLines], error) {
@@ -438,6 +469,7 @@ func (h *Orders) List(ctx context.Context, in struct {
 
 Let the client choose the order from a list you write, with `NewSortedFeed` or `NewSortedPage`. Say what may be sorted by in a type with one method, and make the `Sort` field a `pg.Sort` of it:
 
+<!-- compiles: decls -->
 ```go
 type UserSort struct{}
 
@@ -446,7 +478,7 @@ func (UserSort) SortBy() pg.SortBy {
 	return pg.SortBy{Unique: "id", Columns: []string{"name", "created_at"}}
 }
 
-var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, name, created_at FROM users WHERE org_id = $1`)
+var usersList = pg.NewSortedFeed[User, UserSort](`SELECT id, email, name, age, created_at FROM users WHERE org_id = $1`)
 
 func (h *Users) List(ctx context.Context, in struct {
 	OrgID int64             `path:"org_id"`
@@ -472,6 +504,8 @@ A Page is the same, with `NewSortedPage` and `Fetch(ctx, db, sort, pageQuery, ar
 
 A filter needs nothing more than the declared SQL. Write each optional condition so it is true when its argument is NULL, and pass the query field's `bites.Opt` as it is. An absent `Opt` is NULL.
 
+<!-- compiles-with(search): var in struct { OrgID int64; Status bites.Opt[string]; MinAge bites.Opt[int]; Roles bites.Opt[[]string] } -->
+<!-- compiles: body(search) -->
 ```go
 var usersFiltered = pg.NewQuery[User](`SELECT id, email, name, age, created_at FROM users
 	WHERE org_id = $1
@@ -506,23 +540,27 @@ Choose by how the identifier is shown.
 An application whose identifiers are ULIDs still has a `uuid` column. Only what the client sees differs. The two are never accepted for each other.
 
 ```sql
-CREATE TABLE notes (
+CREATE TABLE comments (
 	id   uuid PRIMARY KEY, -- or DEFAULT uuidv7() on Postgres 18, for a row a script inserts
 	body text NOT NULL
 );
 ```
 
+<!-- compiles-with: type Comments struct{ db pg.DB } -->
+<!-- compiles: decls -->
 ```go
-type Note struct {
+import "uuid"
+
+type Comment struct {
 	ID   uuid.UUID // bites.ULID in the same place for a ULID
 	Body string
 }
 
-var notes = pg.NewTable[Note]("notes")
+var comments = pg.NewTable[Comment]("comments")
 
-func (h *Notes) Create(ctx context.Context, in struct{ Body struct{ Body string } }) (bites.Created[Note], error) {
-	n, err := notes.Insert(ctx, h.db, Note{ID: bites.NewID(ctx), Body: in.Body.Body})
-	return bites.Created[Note]{Body: n}, err
+func (h *Comments) Create(ctx context.Context, in struct{ Body struct{ Body string } }) (bites.Created[Comment], error) {
+	c, err := comments.Insert(ctx, h.db, Comment{ID: bites.NewID(ctx), Body: in.Body.Body})
+	return bites.Created[Comment]{Body: c}, err
 }
 ```
 
@@ -541,6 +579,8 @@ What to know:
 
 Load the data a development database starts from with `pg.Seed`, from a main of its own, after the migrations:
 
+<!-- compiles-with(seed): var seedAdmin pg.SeedFunc; var ctx context.Context -->
+<!-- compiles: decls(seed) -->
 ```go
 // cmd/seed/main.go: the production image builds ./cmd/server and not this
 var insertPlan = pg.NewStatement(`INSERT INTO plans (code, price) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING`)
@@ -570,6 +610,8 @@ The seeds run in order in one transaction. A seed that fails leaves none applied
 
 Every seed must be safe to run again (`ON CONFLICT DO NOTHING`, or look first), because it will be: the next developer, the next deploy. bites has no environment, so it cannot refuse a seed in production. Keep the call in a main the production image does not build, and let a test hold the seeds to running twice:
 
+<!-- compiles-with(seed): var pool *pg.Pool -->
+<!-- compiles: decls(seed) -->
 ```go
 func TestTheSeedsAreSafeToRunAgain(t *testing.T) { pgtest.CheckSeed(t, pool, seedPlans, seedAdmin) }
 ```
@@ -580,12 +622,14 @@ Reference data every environment needs, the plans themselves or the roles, belon
 
 Build rows for a test or a seed with a factory, a function from a number to a valid row:
 
+<!-- compiles-with(factory): var t *testing.T; var db pg.DB; var orderFactory *pg.Factory[Order] -->
+<!-- compiles: body(factory) -->
 ```go
 var userFactory = pg.NewFactory(users, func(n int) User {
 	return User{Email: fmt.Sprintf("user%d@example.test", n), Name: "User " + strconv.Itoa(n)}
 })
 
-u := pgtest.Insert(t, db, userFactory)                                   // a row of defaults, as stored
+u := pgtest.Insert(t, db, userFactory) // a row of defaults, as stored
 ada := pgtest.Insert(t, db, userFactory, func(u *User) { u.Name = "Ada" })
 order := pgtest.Insert(t, db, orderFactory, func(o *Order) { o.UserID = u.ID }) // the parent first
 ```
@@ -600,6 +644,8 @@ order := pgtest.Insert(t, db, orderFactory, func(o *Order) { o.UserID = u.ID }) 
 
 An app that reads a second database (an analytics replica, another server) declares a handle and binds each declaration to it.
 
+<!-- compiles-with(analytics): type Visit struct{ ID int64; Path string }; var cfg struct{ DatabaseURL, AnalyticsURL bites.Secret } -->
+<!-- compiles: decls(analytics) -->
 ```go
 var Analytics = pg.NewDatabase("analytics")
 
@@ -617,7 +663,11 @@ The pool of the default database is the app's Migrator. The second pool is given
 
 A store made on the second pool keeps its tables there. Give it to `Manage` beside `Secondary()`, and the app migrates it at start:
 
+<!-- compiles-with(second): var db, analytics *pg.Pool -->
+<!-- compiles: body(second) -->
 ```go
+import pgsession "github.com/nevindra/bites/modules/pg/session"
+
 app.Manage(db, analytics.Secondary(), migrations, pgsession.New(analytics))
 ```
 
@@ -654,6 +704,8 @@ The line has the declaration, never an argument, since they may be a password or
 - For metrics, OpenTelemetry spans ([`modules/otelpg`](./observability.md#statements-and-jobs)) or a log of your own, give `Options.Observers`. They are told beside the log and do not replace it.
 - `pg.Observe(db, fn)` wraps any `DB` with the same event, and a test counts with it:
 
+<!-- compiles-with(counts): func newPool(*testing.T) *pg.Pool { return nil }; func newApp(*Orders) *bites.App { return nil } -->
+<!-- compiles: decls(counts) -->
 ```go
 func TestTheOrdersListAsksTheDatabaseTwice(t *testing.T) {
 	db := pgtest.Begin(t, newPool(t))
@@ -669,6 +721,8 @@ A list that asks once for each row fails with `11 statements ran, want 2` and `1
 
 Give each test a pool on a schema of its own and a transaction of its own, and check every declaration in one test:
 
+<!-- compiles-with(tests): func newApp(pg.DB) *bites.App { return nil } -->
+<!-- compiles: decls(tests) -->
 ```go
 func newPool(t *testing.T) *pg.Pool {
 	pool := pgtest.Open(t) // a fresh schema of BITES_PG_URL, dropped when the test ends; skipped, saying so, without it (a failure when `CI` is set)
@@ -696,10 +750,11 @@ func TestATakenEmailIsA409(t *testing.T) {
 
 Declare the query the assertion needs in the test file, where `pgtest.Check` holds it to the database like the rest:
 
+<!-- compiles: body(factory) -->
 ```go
 var userByEmail = pg.NewQuery[User](`SELECT id, email, name, age, created_at FROM users WHERE email = $1`)
 
-pgtest.Exists(t, db, userByEmail, "ana@example.test")  // fails unless it finds a row
+pgtest.Exists(t, db, userByEmail, "ana@example.test")   // fails unless it finds a row
 pgtest.Missing(t, db, userByEmail, "gone@example.test") // fails if it finds one
 pgtest.Rows(t, db, userByEmail, 3, "team@example.test") // fails unless it finds exactly 3
 ```

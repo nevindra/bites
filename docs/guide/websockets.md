@@ -448,6 +448,8 @@ To reach the sockets and event streams of every instance, give `NewTopics` a [`r
 
 **Postgres:** the broker is the module [`pg/notify`](../reference/pgnotify.md), which uses the database the application already has.
 
+<!-- compiles-with: type Frame struct{ Kind, ID, Ref string }; var cfg struct{ DatabaseURL, NatsURL bites.Secret; RedisAddr string }; var db *pg.Pool -->
+<!-- compiles: body -->
 ```go
 broker := notify.New(notify.Options{
 	URL: cfg.DatabaseURL, Pool: db, // a bites.Secret; db is the app's *pg.Pool, which Publish uses (nil opens one from URL)
@@ -463,10 +465,11 @@ rooms := realtime.NewTopics("room.", broker, realtime.TopicsOptions[Frame]{
 
 **NATS:** where the instances share NATS and not a database, the broker is the module [`natsbroker`](../reference/natsbroker.md). It has the same lifecycle and is held to the same suite.
 
+<!-- compiles: body -->
 ```go
 broker := natsbroker.New(natsbroker.Options{
 	URL:    cfg.NatsURL, // a bites.Secret, such as nats://nats-1:4222,nats://nats-2:4222
-	Prefix: "myapp", // the subject of "room.7" is "myapp.room.7"; applications on one server use different prefixes
+	Prefix: "myapp",     // the subject of "room.7" is "myapp.room.7"; applications on one server use different prefixes
 })
 app.Manage(broker)
 ```
@@ -481,7 +484,10 @@ app.Manage(broker)
 
 **Redis or Valkey:** where the instances share one, the broker is the module [`redis/broker`](../reference/redisbroker.md). It takes the application's go-redis client, as the Redis cache and session stores do, and has the same lifecycle and suite.
 
+<!-- compiles: body -->
 ```go
+import "github.com/nevindra/bites/modules/redis/broker"
+
 client := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, ContextTimeoutEnabled: true}) // the app's client; the events never closes it
 events := broker.NewWith(client, broker.Options{
 	Prefix: "myapp", // the channel of "room.7" is "myapp:room.7"; applications on one server use different prefixes
@@ -540,6 +546,8 @@ Keep the message small, or publish a reference and give the family a `Resolve`. 
 - `TopicsOptions.MaxPayload` (**1 MiB**) bounds every broker.
 - The broker's own lower limit is the `*PayloadError` of the `Publish` that goes over it.
 
+<!-- compiles-with: var rooms *realtime.Topics[Frame]; var key string; var frame Frame -->
+<!-- compiles: body -->
 ```go
 var pe *realtime.PayloadError
 if err := rooms.Publish(key, frame); errors.As(err, &pe) {
@@ -715,7 +723,9 @@ func (f *Feed) Join(ctx context.Context, in struct{ Me Account }, s *bites.Socke
 }
 
 // Disable signs a user out everywhere: the sessions end, then the sockets (see below).
-func (f *Feed) Disable(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.NoContent, error) {
+func (f *Feed) Disable(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.NoContent, error) {
 	_, err := f.sessions.RevokeOwner(ctx, strconv.FormatInt(in.ID, 10))
 	return bites.NoContent{}, err
 }
@@ -723,6 +733,8 @@ func (f *Feed) Disable(ctx context.Context, in struct{ ID int64 `path:"id"` }) (
 
 Give the `SocketOwners` to the sessions, and `RevokeOwner` closes the owner's sockets with [`CloseUnauthorized`](../reference/websocket.md#closeunauthorized) (4401) after it ends the sessions:
 
+<!-- compiles-with(signout): var broker realtime.Broker; var store session.SessionStore; var keys []bites.Key -->
+<!-- compiles: body(signout) -->
 ```go
 sockets := realtime.NewSocketOwners("signout", broker, realtime.SocketOwnersOptions{})
 logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store, Sockets: sockets})
@@ -740,6 +752,7 @@ Without `Sockets`, call `sockets.Close(owner, bites.CloseUnauthorized, "signed o
 
 A socket is authenticated once, at the handshake. A token that expires while the socket is open does not close it. Close the socket at the token's expiry:
 
+<!-- compiles: decls -->
 ```go
 type Claims struct {
 	jwt.Expiry

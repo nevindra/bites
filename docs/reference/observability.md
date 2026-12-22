@@ -15,7 +15,7 @@ What Registration refuses: `Options.Observers`, `Options.Health`, `Options.Shutd
 ```go
 func observedApp() *bites.App {
 	m := observe.NewMetrics()
-	app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Health: bites.Health{Live: "/livez", Ready: "/readyz"}, ShutdownDelay: 5*time.Second, Observers: []bites.Observer{observe.AccessLog(), m}})
+	app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Health: bites.Health{Live: "/livez", Ready: "/readyz"}, ShutdownDelay: 5 * time.Second, Observers: []bites.Observer{observe.AccessLog(), m}})
 	observe.ServeMetrics(app.Public(), "/metrics", m)
 	return app
 }

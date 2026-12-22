@@ -310,6 +310,7 @@ A Provider that is the only way in answers it as a 401 anyway.
 
 The core parses no token. The [`jwt` package](../reference/jwt.md) is a verifier whose `Verify` method your Provider of the user calls with the token:
 
+<!-- compiles: body -->
 ```go
 import "github.com/nevindra/bites/jwt"
 
@@ -394,6 +395,8 @@ The [`password` module](../reference/password.md) hashes with argon2id and check
 
 The Input bounds the field with a type of yours. A password too long for the module is a 400 naming the field and never reaches it:
 
+<!-- compiles-with(hash): var in struct{ Body struct{ Email, Password string } }; var user struct{ PasswordHash string } -->
+<!-- compiles: body(hash) -->
 ```go
 import "github.com/nevindra/bites/modules/auth/password"
 
@@ -449,13 +452,16 @@ Its doc comment lists each of those choices and a test holds each, so a handler 
 
 It owns no table and no session. You give it two functions that read and write your accounts.
 
+<!-- compiles-with: type Account struct { ID int64; Email, PasswordHash string }; func (Account) User() User { return User{} }; type Handlers struct { accounts *auth.Accounts[Account]; db *pg.Pool } -->
+<!-- compiles-with: var accountByEmail *pg.Query[Account]; var upgradeHash *pg.Statement; var accountRows *pg.Table[Account]; var db *pg.Pool; var limits limit.Store -->
+<!-- compiles: decls -->
 ```go
 import (
 	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/modules/auth"
 )
 
-accounts := auth.New(auth.Options[Account]{
+var accounts = auth.New(auth.Options[Account]{
 	Find: func(ctx context.Context, email auth.Email) (Account, string, error) {
 		a, err := accountByEmail.One(ctx, db, string(email)) // pg.ErrNotFound is a 404: no such account
 		return a, a.PasswordHash, err
@@ -470,28 +476,28 @@ accounts := auth.New(auth.Options[Account]{
 })
 
 type Credentials struct {
-	Email    auth.Email                           // trimmed, lower-cased and checked as it is decoded
-	Password string `validate:"min=12,max=128"` // 128 is under password.MaxLen
+	Email    auth.Email // trimmed, lower-cased and checked as it is decoded
+	Password string     `validate:"min=12,max=128"` // 128 is under password.MaxLen
 }
 
-func (a *Auth) SignUp(ctx context.Context, in struct{ Body Credentials }) (bites.Created[User], error) {
-	hash, err := a.accounts.Hash(ctx, in.Body.Password) // store this, never the password
+func (h *Handlers) SignUp(ctx context.Context, in struct{ Body Credentials }) (bites.Created[User], error) {
+	hash, err := h.accounts.Hash(ctx, in.Body.Password) // store this, never the password
 	if err != nil {
 		return bites.Created[User]{}, err
 	}
-	acct, err := accounts.Insert(ctx, a.db, Account{Email: string(in.Body.Email), PasswordHash: hash}) // a taken email is a 409
+	acct, err := accountRows.Insert(ctx, h.db, Account{Email: string(in.Body.Email), PasswordHash: hash}) // a taken email is a 409
 	if err != nil {
 		return bites.Created[User]{}, err
 	}
 	return bites.Created[User]{Body: acct.User(), Location: "/me"}, nil
 }
 
-func (a *Auth) LogIn(ctx context.Context, in struct {
+func (h *Handlers) LogIn(ctx context.Context, in struct {
 	Request bites.Request
 	Session session.Session[Login]
 	Body    Credentials
 }) (User, error) {
-	acct, err := a.accounts.Attempt(ctx, in.Request.ClientAddr(), in.Body.Email, in.Body.Password)
+	acct, err := h.accounts.Attempt(ctx, in.Request.ClientAddr(), in.Body.Email, in.Body.Password)
 	if err != nil {
 		return User{}, err // a 401 (auth.ErrInvalidCredentials) or a 429 with Retry-After
 	}
@@ -628,9 +634,13 @@ Two limiters of one `Name` that the app is given are refused at Registration, na
 
 With Postgres, use the module [`pg/ratelimit`](../reference/pgratelimit.md). It is one table, with the key kept only as a hash. A request it allows costs one round trip, and one it refuses two.
 
+<!-- compiles-with: var cfg struct{ DatabaseURL bites.Secret } -->
+<!-- compiles: body -->
 ```go
+import pgratelimit "github.com/nevindra/bites/modules/pg/ratelimit"
+
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
-store := ratelimit.New(db)
+store := pgratelimit.New(db)
 app.Manage(db, store) // the pool makes the table at start; the store deletes the rows of buckets that have been full for a while
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 invites := limit.NewRate(limit.RateOptions{Name: "invite", Limit: 20, Period: time.Hour, Store: store, OnStoreError: limit.FailClosed})
@@ -647,9 +657,12 @@ With Redis or Valkey, use the module [`redis/ratelimit`](../reference/redisratel
 
 Give it to `app.Manage`, and an unreachable Redis stops the start instead of failing the first limited request.
 
+<!-- compiles: body -->
 ```go
+import redisratelimit "github.com/nevindra/bites/modules/redis/ratelimit"
+
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
-store := ratelimit.New(client)
+store := redisratelimit.New(client)
 app.Manage(store) // optional: a Redis that does not answer PING stops the start
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 ```
@@ -789,9 +802,13 @@ Do not end all and save again: between the two the browser's id is gone and its 
 
 With Postgres, the store is the module [`pg/session`](../reference/pgsession.md). It is a `session.SessionStore` over the application's `*pg.Pool` that keeps only the SHA-256 of each id. It is a Component: `app.Manage(db, store)` has the pool make its table at start and the store delete expired rows while the app serves.
 
+<!-- compiles-with: var keys []bites.Key -->
+<!-- compiles: body -->
 ```go
+import pgsession "github.com/nevindra/bites/modules/pg/session"
+
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
-store := session.New(db)
+store := pgsession.New(db)
 app.Manage(db, store)
 session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
@@ -800,9 +817,12 @@ With Redis or Valkey, the store is the module [`redis/session`](../reference/red
 
 `app.Manage(store)` is optional. It makes a Redis that does not answer stop the start.
 
+<!-- compiles: body -->
 ```go
+import redissession "github.com/nevindra/bites/modules/redis/session"
+
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
-store := session.New(client)
+store := redissession.New(client)
 app.Manage(store)
 session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
@@ -821,6 +841,8 @@ A call on `store` itself runs on the pool, so forgetting the binding is a call y
 
 Pass the caller's own id as `keep`, from `Session.StoreID`, so every other session ends and this one stays. Then `Set` the session once more: the framework saves it with a new id after the handler returns, and the old id goes with it:
 
+<!-- compiles-with(rotate): var pool *pg.Pool; var store *pgsession.Store; var in struct{ S session.Session[Login] } -->
+<!-- compiles: body(rotate) returns (bites.NoContent, error) -->
 ```go
 login, _ := in.S.Get()
 err := pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
@@ -843,6 +865,7 @@ A session lives `MaxAge` from its last `Set`, so one that is only read ends `Max
 
 Set `RefreshAfter`, and the framework moves the expiry of a session saved longer ago than that, after the handler returns. `MaxAge/2` is the usual value:
 
+<!-- compiles: body -->
 ```go
 session.NewSessions[Cart](app, session.SessionOptions{
 	Keys:         keys,
@@ -863,6 +886,7 @@ session.NewSessions[Cart](app, session.SessionOptions{
 
 Set `MaxLifetime` to end a sliding session at a fixed time after sign-in:
 
+<!-- compiles: body -->
 ```go
 session.NewSessions[Cart](app, session.SessionOptions{
 	Keys:         keys,
@@ -979,7 +1003,7 @@ func fileLink(signer *seal.Signer, file bites.Route[fileIn], id int64, name stri
 
 `SignURL` takes the `Route` that the route method returned ([routing](./routing.md#linking-to-a-route)). The signed method, path and query are the route's own. It is refused when the route is not behind `SignedURL` or is behind another `Signer`.
 
-`SignURL` returns `/files/7?name=a.pdf&expires=1767225600&signature=...`.
+`SignURL` returns `/files/7?expires=1767225600&name=a.pdf&signature=...`, the query sorted by key.
 
 - The expiry is required. It is the moment the link stops, as a `time.Time`. There is no link that lasts for ever and no default.
 - A request whose URL is changed in any way (another id, another value, an added parameter, another method, a later expiry) is a **403**.
@@ -1136,6 +1160,8 @@ A test gets a token from [`jwttest.Token`](../reference/jwt.md#jwttesttoken). It
 
 An app that verifies RS256 tokens from an identity provider in production is given an HS256 key in its tests. What is tested is the route, not the provider's keys.
 
+<!-- compiles-with: var t *testing.T -->
+<!-- compiles: body -->
 ```go
 secret := []byte("a test secret of at least 32 bytes")
 tok := jwttest.Token(t, secret, "k1", map[string]any{"sub": "ada", "exp": time.Now().Add(time.Hour).Unix()})

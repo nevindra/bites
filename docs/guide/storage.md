@@ -14,6 +14,8 @@ go get github.com/nevindra/bites/storage
 
 A disk is a value you make once and put in the struct your handlers are methods of. There is no registry to look a disk up by name.
 
+<!-- compiles-with: var cfg struct{ S3 struct{ Endpoint, Region, Bucket, AccessKey, SecretKey string } } -->
+<!-- compiles: body -->
 ```go
 // development: a directory that exists; NewLocalWith(dir, storage.LocalOptions{...}) gives the knobs
 local := storage.NewLocal("var/uploads")
@@ -70,6 +72,7 @@ Local also refuses a `Put` whose last part is over **249 bytes**, or another par
 
 Make the key yourself, from an id and an extension you chose, and never from the client's file name. When you give no `ContentType`, an object is stored with the type of its key's extension. A client who names the file `x.html` and has it served inline has put a page on your origin. A list of the extensions you accept is the check.
 
+<!-- compiles: decls -->
 ```go
 var types = map[string]string{"image/png": ".png", "image/jpeg": ".jpg"}
 
@@ -86,6 +89,8 @@ func avatarKey(userID, contentType string) (string, error) {
 
 A file a form uploaded is one call: `store.PutFile(ctx, key, file)`. It opens the file, writes it with `Put` and closes it. It stores the size the framework received and the type it sniffed from the bytes, never the client's, so the object is served as what it is. It is on every disk, and the key rules and `MaxSize` hold as for `Put`.
 
+<!-- compiles-with: type Handlers struct{ files storage.Store }; func (h *Handlers) isThatUser(context.Context, bites.Request) error { return nil } -->
+<!-- compiles: decls -->
 ```go
 type UploadAvatar struct {
 	ID   string `path:"id"`
@@ -106,13 +111,14 @@ func (h *Handlers) UploadAvatar(ctx context.Context, in UploadAvatar) (bites.NoC
 
 Give the Input a `bites.BodyReader` and hand it to `Put`. The body is not held in memory: `Put` reads it as it arrives and the disk writes it as it reads.
 
+<!-- compiles: decls -->
 ```go
-type UploadAvatar struct {
-	ID string `path:"id"`
+type PutAvatar struct {
+	ID   string `path:"id"`
 	Body bites.BodyReader
 }
 
-func (h *Handlers) UploadAvatar(ctx context.Context, in UploadAvatar) (bites.NoContent, error) {
+func (h *Handlers) PutAvatar(ctx context.Context, in PutAvatar) (bites.NoContent, error) {
 	key := "avatars/" + in.ID + ".png"
 	if _, err := h.files.Put(ctx, key, in.Body, storage.PutOptions{ContentType: "image/png", CacheControl: "private, max-age=3600"}); err != nil {
 		return bites.NoContent{}, err // a 413 for too large, a 400 for a key, a 500 and a log line otherwise
@@ -121,6 +127,8 @@ func (h *Handlers) UploadAvatar(ctx context.Context, in UploadAvatar) (bites.NoC
 }
 ```
 
+<!-- compiles-with: var h *Handlers -->
+<!-- compiles: body -->
 ```go
 app.Require(bites.Allow(h.isThatUser)).Put("/users/{id}/avatar", h.UploadAvatar, bites.MaxBody(5<<20))
 ```
@@ -164,6 +172,8 @@ Everything else is a 500 whose cause is in the log, with the operation, the key 
 
 Return `storage.Serve` from a handler. It answers `Range`, `If-None-Match`, `If-Modified-Since` and `HEAD` itself. A 304 or a HEAD reads nothing from the store, and a viewer who closes the page stops the read. The route states who may read it: a `Policy`, like any other route.
 
+<!-- compiles-with: type GetAvatar struct{ ID string `path:"id"` }; type GetInvoice struct{ ID string `path:"id"` } -->
+<!-- compiles: decls -->
 ```go
 func (h *Handlers) Avatar(ctx context.Context, in GetAvatar) (bites.File, error) {
 	return storage.Serve(ctx, h.files, "avatars/"+in.ID+".png")
@@ -194,6 +204,8 @@ An uploaded page then cannot run a script with your cookies. To show such an obj
 
 A temporary URL lets a browser download or upload without the bytes passing through your server. Assert `storage.Presigner`, which S3, Local (with `GetLink` and `PutLink`) and Memory implement.
 
+<!-- compiles-with: type Link struct{ URL string; Expires time.Time } -->
+<!-- compiles: decls -->
 ```go
 func (h *Handlers) AvatarLink(ctx context.Context, in GetAvatar) (Link, error) {
 	p := h.files.(storage.Presigner)
@@ -206,6 +218,8 @@ A temporary URL works until `Expires`: **15 minutes** when zero, and at least **
 
 `PresignPut` requires `Size > 0` (up to `MaxSize`) and `Expires` of 0 or at least **1 second**. It signs the exact size and the key's `Content-Type`, returning both in `Signed.Header` on S3, Local and Memory. The client must send those headers, and a body of another length is refused by the store.
 
+<!-- compiles-with: var p storage.Presigner; var id string; var in struct{ Body struct{ Size int64 } } -->
+<!-- compiles: body -->
 ```go
 s, err := p.PresignPut(ctx, "uploads/"+id+".pdf", storage.PutURL{Size: in.Body.Size, Expires: 10 * time.Minute})
 // answer {url, method, headers} and the browser does: fetch(url, {method: "PUT", headers, body: file})
@@ -219,6 +233,7 @@ Local has no address of its own, so a temporary URL is a [signed URL](./security
 
 `Signer.SignURL(route, in, expires)` signs the URL of a typed route, so only your code can: it holds the routes and the `Signer`. Register the routes on a Router from `app.Require(seal.SignedURL(signer))`, since the link is the credential. Keep each `Route`, and give `NewLocalWith` a `GetLink` and a `PutLink` that call `SignURL` for them:
 
+<!-- compiles: decls -->
 ```go
 type GetFile struct {
 	Key        string `path:"key"` // {key...}
@@ -263,8 +278,15 @@ func (f *Files) Routes(app *bites.App) {
 		return bites.NoContent{}, err
 	}, bites.MaxBody(100<<20))
 }
+
+func newFilesApp(files *Files) *bites.App {
+	app := bites.New(bites.Options{Hosts: []string{"api.example.com"}}) // the hosts the app serves
+	files.Routes(app)
+	return app
+}
 ```
 
+- **Name your hosts.** `app.Check` refuses a `SignedURL` route on an app with no `Options.Hosts`, since the links are given to people whole.
 - The signature covers the path and the query. Another key or another size is a 403, and so is an expired link, whose message says when it expired.
 - A body that is not the signed size is refused by `Put`.
 - The links work once `app.Check` has run, which `ListenAndServe` and `bitetest.New` do.
@@ -277,6 +299,7 @@ func (f *Files) Routes(app *bites.App) {
 
 `List` returns a page in the order of the keys, and `Next` is the `After` of the next page. A prefix matches bytes, so `avatars/4` lists `avatars/42.png` and `avatars/4.png`. End it with `/` to mean a folder.
 
+<!-- compiles: body returns (error) -->
 ```go
 after := ""
 for {
@@ -303,6 +326,8 @@ for {
 
 Give the handlers `storage.NewMemory`. It has the same keys, limits and errors, so a test that passes on it fails for the reasons a real disk would. The `Presigner` it implements gives `memory:` URLs a test can read.
 
+<!-- compiles-with: var png []byte; func newApp(storage.Store) *bites.App { return nil } -->
+<!-- compiles: decls -->
 ```go
 func TestAvatarIsServed(t *testing.T) {
 	files := storage.NewMemory(storage.MemoryOptions{})

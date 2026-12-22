@@ -18,6 +18,8 @@ A call that fails before its request was written (the name did not resolve, the 
 
 Make one `Client` at start, keep it in the struct that calls the service, and call `httpclient.JSON` with an `*http.Request` made by `http.NewRequestWithContext`.
 
+<!-- compiles-with: type Charge struct{ ID string } -->
+<!-- compiles: decls -->
 ```go
 type Charges struct{ client *httpclient.Client }
 
@@ -73,6 +75,8 @@ For a call whose answer is empty (a `204`, or a body of nothing), use `httpclien
 
 An answer that is not problem+json (a proxy's page) leaves `Problem` zero, and the `Status` is the answer.
 
+<!-- compiles-with: var err error -->
+<!-- compiles: body returns (Charge, error) -->
 ```go
 var se *httpclient.StatusError
 if errors.As(err, &se) && se.Status == http.StatusConflict {
@@ -97,6 +101,8 @@ Every error `Do` returns is an `*httpclient.Error`. So is every `JSON` error tha
 - **False:** nothing reached the server, so repeating the call is safe.
 - **True:** the request may have been acted on. Ask the server before you repeat anything that is not idempotent.
 
+<!-- compiles-with: var client *httpclient.Client; var req *http.Request -->
+<!-- compiles: body -->
 ```go
 resp, err := client.Do(req)
 var e *httpclient.Error
@@ -125,6 +131,7 @@ httpclient: POST https://api.example.com/pay: sent, outcome unknown (the server 
 
 Retries are off until `Retry.MaxAttempts` says how many attempts a call may make, **2 to 10**. The wait before each doubles from **200 ms to 10 s** with a random part taken off, so clients that failed together do not come back together. It never passes the context's deadline.
 
+<!-- compiles: body -->
 ```go
 payments := httpclient.New(httpclient.Options{
 	Retry: httpclient.Retry{MaxAttempts: 4},
@@ -144,6 +151,8 @@ What this repeats:
 
 Declare what you know about the API you call on the request's context. It is the one place a declaration can ride, since `Do` and `JSON` take the request and nothing beside it:
 
+<!-- compiles-with: var url string; var body io.Reader -->
+<!-- compiles: body -->
 ```go
 req, _ := http.NewRequestWithContext(httpclient.Idempotent(ctx, true), http.MethodPut, url, body)
 ```
@@ -154,6 +163,8 @@ req, _ := http.NewRequestWithContext(httpclient.Idempotent(ctx, true), http.Meth
 
 The second line of defence for a `POST` is the key:
 
+<!-- compiles-with: var id string -->
+<!-- compiles: body -->
 ```go
 req.Header.Set("Idempotency-Key", id) // made once for the operation, and kept for every attempt
 ```
@@ -170,6 +181,8 @@ A call made inside a handler also sends the request's trace: a `traceparent` tha
 
 To record a client span for each attempt, give `Options.Observe` the function of the `otel` module. Its span is then the parent sent.
 
+<!-- compiles-with: var tp trace.TracerProvider -->
+<!-- compiles: body -->
 ```go
 client := httpclient.New(httpclient.Options{Observe: otelbites.HTTPClient(otelbites.Config{TracerProvider: tp})})
 ```
@@ -182,6 +195,8 @@ Give the client a `httpclienttest.Fake` as its transport, and a test never reach
 
 The fake is a `http.RoundTripper`, so the real `Client` runs over it with its retries, its `Sent` and its limits. The test declares the calls it expects. The fake fails the test for a call it did not declare and for a declared call the code did not make. The code under test takes the `*httpclient.Client`, as in production: there is no interface to write.
 
+<!-- compiles-with: var ctx context.Context; func charge(context.Context, *httpclient.Client, int, string) (string, error) { return "", nil } -->
+<!-- compiles: decls -->
 ```go
 func TestAChargeIsRetriedOnceAndSentWithItsKey(t *testing.T) {
 	fake := httpclienttest.New(t)
@@ -240,6 +255,8 @@ Nothing is passed to the network, and there is no switch to let a call through.
 
 Give the client the clock your test moves, and a retry waits no time. `Options.Clock` takes the `bitetest.Clock` the app uses. The attempt timeout and the waits run on it, and the fake answers at once.
 
+<!-- compiles-with: var fake *httpclienttest.Fake -->
+<!-- compiles: body -->
 ```go
 clk := bitetest.NewClock()
 client := httpclient.New(httpclient.Options{Transport: fake, Clock: clk, Retry: httpclient.Retry{MaxAttempts: 3}})

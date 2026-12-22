@@ -14,6 +14,7 @@ An application made by [`bites new`](./new-application.md) already has the `go:g
 
 Comment the fields, and put a `go:generate` line in the package:
 
+<!-- compiles: decls -->
 ```go
 //go:generate go run github.com/nevindra/bites/cmd/bites-doc
 
@@ -28,6 +29,7 @@ type ListPosts struct {
 
 `go generate ./...` writes `bites_descriptions_gen.go` beside the sources:
 
+<!-- compiles: decls -->
 ```go
 func (ListPosts) Descriptions() map[string]string {
 	return map[string]string{
@@ -44,23 +46,29 @@ The document then has those sentences on the `page` and `tag` parameters.
 - The lines of a paragraph are joined into one string.
 - The structure of a comment is kept as Markdown, which the tools that show the document render: a blank line between paragraphs, a list (`- item`, `1. item`) and an indented code block.
 
+<!-- compiles: decls -->
 ```go
+type Order struct {
 	// Status is the state of the order:
 	//
 	//   - open, which can still change;
 	//   - shipped, which cannot.
 	Status string
+}
 ```
 
 ## Mark a field deprecated
 
 A paragraph of the comment that starts with `Deprecated:`, the convention of `go doc`, marks the field deprecated in the document (`deprecated: true` on the parameter or the property). The paragraph stays in the description, so a client sees why and what to use instead:
 
+<!-- compiles: decls -->
 ```go
+type Person struct {
 	// Nick is the name the person had before Name.
 	//
 	// Deprecated: use Name.
 	Nick string
+}
 ```
 
 A deprecated field is still accepted and still sent. The document only says so. `Deprecated()` on a route deprecates the whole operation.
@@ -69,6 +77,7 @@ A deprecated field is still accepted and still sent. The document only says so. 
 
 A `Body` or a `Form` written as an unnamed struct is described too. The generator writes the comments of its fields, at any depth of unnamed structs, in the `Descriptions` of the Input that holds it, under the dotted name from that Input:
 
+<!-- compiles: decls -->
 ```go
 type CreateNote struct {
 	Body struct {
@@ -116,6 +125,7 @@ bites-doc: bites_descriptions_gen.go is out of date (NoteBody.Descriptions has o
 
 The application `bites new` writes runs it in a test, `TestTheGeneratedDescriptionsAreUpToDate`, so the stale file is a red `go test`. For another package, the same test is one function:
 
+<!-- compiles: decls -->
 ```go
 func TestTheGeneratedDescriptionsAreUpToDate(t *testing.T) {
 	if out, err := exec.Command("go", "run", "github.com/nevindra/bites/cmd/bites-doc", "-check").CombinedOutput(); err != nil {

@@ -11,7 +11,7 @@ Types give the paths, parameters, schemas and statuses. Prose, which types canno
 <!-- compiles: decls -->
 ```go
 type GetUser struct {
-	ID int64 `path:"id"`
+	ID     int64           `path:"id"`
 	Expand bites.Opt[bool] `query:"expand"`
 }
 
@@ -194,7 +194,7 @@ Mark a route deprecated with `Deprecated()`, and a whole area by keeping the opt
 ```go
 v1 := app.Public().Group("/v1")
 old := []bites.RouteOption{bites.Deprecated()}
-v1.Get("/users/{id}", getUser, old...) // deprecated
+v1.Get("/users/{id}", getUser, old...)            // deprecated
 v1.Group("/admin").Get("/stats", getUser, old...) // deprecated: the route is given old
 app.Public().Get("/users/{id}", getUser, bites.Tag("users"))
 ```
@@ -231,8 +231,8 @@ An API usually has one tag per area of the product. Keep `bites.Tag("commitments
 ```go
 commitments := app.Public().Group("/api/commitments")
 area := []bites.RouteOption{bites.Tag("commitments")}
-commitments.Get("/overdue", getUser, area...)                              // tags: ["commitments"]
-commitments.Get("/{id}", getUser, area...)                                // tags: ["commitments"]
+commitments.Get("/overdue", getUser, area...)                               // tags: ["commitments"]
+commitments.Get("/{id}", getUser, area...)                                  // tags: ["commitments"]
 commitments.Post("/{id}/link", getUser, append(area, bites.Tag("work"))...) // tags: ["commitments", "work"]
 ```
 
@@ -354,7 +354,7 @@ The document states the errors the framework answers by itself: a 400 for an Inp
 ```go
 rooms := app.Public().Group("/rooms")
 rooms.Put("/{id}", func(ctx context.Context, in struct {
-	ID int64 `path:"id"`
+	ID   int64 `path:"id"`
 	Body struct{ Name string }
 }) (bites.NoContent, error) {
 	return bites.NoContent{}, nil
@@ -410,7 +410,9 @@ app.Public().Get("/export", func(ctx context.Context, in struct{}) (bites.Stream
 	}}, nil
 }, bites.MediaType("application/x-ndjson"))
 
-app.Public().Put("/notes/{id}", func(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.OK[string], error) {
+app.Public().Put("/notes/{id}", func(ctx context.Context, in struct {
+	ID int64 `path:"id"`
+}) (bites.OK[string], error) {
 	return bites.OK[string]{Body: "saved", ETag: bites.ETagOf("4")}, nil
 }, bites.SendsHeader[string]("ETag", "The version of the note, for If-Match on the next write."))
 ```

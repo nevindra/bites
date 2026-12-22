@@ -70,10 +70,10 @@ A path segment that is not a number is a 400 problem+json naming `path.id`, writ
 <!-- compiles: decls -->
 ```go
 type PlaceOrder struct {
-	ShopID int64              `path:"shop_id"`
-	Coupon bites.Opt[string]  `query:"coupon"`
-	Tenant string             `header:"X-Tenant"`
-	Theme  bites.Opt[string]  `cookie:"theme"`
+	ShopID int64             `path:"shop_id"`
+	Coupon bites.Opt[string] `query:"coupon"`
+	Tenant string            `header:"X-Tenant"`
+	Theme  bites.Opt[string] `cookie:"theme"`
 	Body   struct {
 		Email string `validate:"email"`
 		Qty   int    `validate:"min=1,max=10"`

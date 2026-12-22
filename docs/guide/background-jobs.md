@@ -16,6 +16,8 @@ go get github.com/nevindra/bites/modules/pg/jobs
 
 Register each kind of job with the type of its arguments and the function that runs one. Enqueue it through the transaction of the write it belongs to. Give the pool, the Queue and the Queue's Worker to the app, in that order. The arguments are JSON, so a job carries the ids of what it works on, not the data.
 
+<!-- compiles-with: type Mailer interface { SendWelcome(context.Context, int64, string) error }; type User struct { ID int64; Email string; MailboxFull bool }; func insertUser(context.Context, pg.Tx, string) (User, error) { return User{}, nil } -->
+<!-- compiles: decls -->
 ```go
 type Welcome struct {
 	UserID int64 `json:"user_id"`
@@ -66,6 +68,8 @@ func newApp(pool *pg.Pool, broker *notify.Broker, mail Mailer) *bites.App {
 
 A handler that returns an error is tried again after a back-off. The back-off starts at **1 second**, doubles up to **1 hour** and adds a fifth of jitter. After its attempts are spent (**20** by default) the job is kept as failed with its last error, for `Queue.Retry` or a person to look at.
 
+<!-- compiles-with: var users struct{ Get func(context.Context, int64) (User, error) }; var mailer struct{ Send func(context.Context, string, string, string) error }; var ErrNoUser error; const welcomeText = "Welcome" -->
+<!-- compiles: decls -->
 ```go
 func sendWelcome(ctx context.Context, job jobs.Job[Welcome]) error {
 	user, err := users.Get(ctx, job.Args.UserID)
@@ -95,6 +99,8 @@ func sendWelcome(ctx context.Context, job jobs.Job[Welcome]) error {
 
 `EnqueueOptions` sets when a job runs and whether it may be enqueued twice.
 
+<!-- compiles-with: type Reminder struct{ InvoiceID int64 }; var reminder *jobs.Kind[Reminder]; var tx pg.Tx; var id int64 -->
+<!-- compiles: body -->
 ```go
 // in an hour, unless a reminder for this invoice is already waiting or running
 _, err = reminder.Enqueue(ctx, tx, Reminder{InvoiceID: id}, jobs.EnqueueOptions{
@@ -111,6 +117,8 @@ A job of the same kind holds a unique key while it is available (due, or waiting
 
 A periodic job is a kind with a schedule, run once per period by one of the instances, with no leader.
 
+<!-- compiles-with: type Sweep struct{}; type Digest struct{}; var queue *jobs.Queue; func sweepSessions(context.Context, jobs.Job[Sweep]) error { return nil } -->
+<!-- compiles: body -->
 ```go
 sweep := queue.Kind("sweep-sessions", sweepSessions)
 sweep.Every(15*time.Minute, Sweep{})
@@ -129,6 +137,8 @@ digest.Cron("CRON_TZ=Asia/Jakarta 0 9 * * mon-fri", Digest{})
 
 A late run can be worth nothing. Compare the time with `job.ScheduledAt`:
 
+<!-- compiles-with: func mailDigest(context.Context) error { return nil } -->
+<!-- compiles: decls -->
 ```go
 func sendDigest(ctx context.Context, job jobs.Job[Digest]) error {
 	if time.Since(job.ScheduledAt) > 3*time.Hour {
@@ -146,6 +156,8 @@ When one change must be followed by several things (a mail, an audit row, a sear
 
 There is no event to declare and no listener to register. The Laravel listener, the Rails `after_commit` callback and the Django `on_commit` hook exist to run work after a commit that a callback deep inside a transaction cannot see. Here the transaction is a value in the signature.
 
+<!-- compiles-with: type Audit struct{}; type IndexUser struct{ UserID int64 }; type UserJoined struct{ ID int64 }; func writeAuditRow(context.Context, pg.Tx, string, int64) error { return nil } -->
+<!-- compiles: decls -->
 ```go
 // Users is every way the application makes a user. Its Kinds are given when it is built, so a
 // reaction that is missing is a field the compiler finds.
@@ -184,6 +196,8 @@ Say which of four things each reaction is, and use the tool of that kind:
 | A message to clients connected now | `Publish` on the family of topics after `tx.Commit` returns nil | No client hears of a change that rolled back. With a Broker it reaches every instance. A message is not kept, and a crash between the commit and the publish loses it, as a client that was not connected misses it. What a client needs later is read from the database. |
 | A reaction in this process that may be lost, such as dropping a cache entry | The line after `tx.Commit` returns nil | May be lost. If losing it would matter, it is the second kind. |
 
+<!-- compiles-with: type SignUpInput struct{ Body struct{ Email string } } -->
+<!-- compiles: decls -->
 ```go
 func signUp(users *Users, pool *pg.Pool) func(context.Context, SignUpInput) (bites.Created[User], error) {
 	return func(ctx context.Context, in SignUpInput) (bites.Created[User], error) {
@@ -199,7 +213,7 @@ func signUp(users *Users, pool *pg.Pool) func(context.Context, SignUpInput) (bit
 		if err := tx.Commit(ctx); err != nil {
 			return bites.Created[User]{}, err
 		}
-		if err := users.live.Publish(UserJoined{ID: user.ID}); err != nil { // after the commit: nobody hears of a user who was rolled back
+		if err := users.live.Publish("users", UserJoined{ID: user.ID}); err != nil { // after the commit: nobody hears of a user who was rolled back
 			slog.WarnContext(ctx, "the sign-up is stored and the message to the watchers was not sent", "user", user.ID, "err", err)
 		}
 		return bites.Created[User]{Body: user}, nil
@@ -217,6 +231,8 @@ A test reads the jobs with `pg/jobs/jobstest.Enqueued` for each kind and runs th
 
 A queue is given to a kind, or to one enqueue, as the value `queue.Named("extract")` returns, never as a string. `Named` panics at start for a name `Options.Queues` does not hold, so a misspelt queue cannot reach an `Enqueue` in a request.
 
+<!-- compiles-with: type Extract struct{}; var pool *pg.Pool; var broker *notify.Broker; func extractText(context.Context, jobs.Job[Extract]) error { return nil } -->
+<!-- compiles: body -->
 ```go
 queue := jobs.NewWith(pool, jobs.Options{Notify: broker, Queues: map[string]int{"default": 10, "extract": 2}})
 extract := queue.Kind("extract-text", extractText, jobs.KindOptions{Queue: queue.Named("extract"), Timeout: 5 * time.Minute})
@@ -228,6 +244,8 @@ A handler that writes to the jobs' database completes its job in the same transa
 
 `Complete` returns an error wrapping `ErrLost` when the job is no longer this run's: its lease ran out and another run took it. The handler rolls back.
 
+<!-- compiles-with: type Enroll struct{ ID int64 } -->
+<!-- compiles: body -->
 ```go
 enroll := queue.Kind("enroll", func(ctx context.Context, job jobs.Job[Enroll]) error {
 	return pg.WithTx(ctx, pool, pg.TxOptions{}, func(tx pg.Tx) error {
@@ -251,6 +269,8 @@ A handler whose job must go on after its write (a snooze, a call made after) fen
 
 `KindOptions.MaxRunningPerKey` and `EnqueueOptions.LimitKey` keep jobs of one key from running side by side, across every instance: one upload per user, one call per device. A job whose key has no free place waits, available, and is claimed when one ends. It is not snoozed and spends no attempt.
 
+<!-- compiles-with: type Photo struct{ ID int64 }; var identity string; func sendPhoto(context.Context, jobs.Job[Photo]) error { return nil } -->
+<!-- compiles: body -->
 ```go
 enrollPhoto := queue.Kind("enroll-photo", sendPhoto, jobs.KindOptions{Queue: queue.Named("enroll"), MaxRunningPerKey: 1})
 _, err = enrollPhoto.Enqueue(ctx, tx, Photo{ID: id}, jobs.EnqueueOptions{LimitKey: identity})
@@ -267,6 +287,7 @@ The limit counts running rows, not handlers. A handler that goes on after its jo
 
 `Pause` stops every instance from claiming a queue's jobs until `Resume`. Use it for a licence that ran out, a quota spent or a service that is down.
 
+<!-- compiles: body returns (error) -->
 ```go
 tx, err := pool.Begin(ctx)
 if err != nil {
@@ -295,6 +316,8 @@ return tx.Commit(ctx)
 
 A probe that pauses on its own must not undo an operator's pause. Read the pause with [`PauseOf`](../reference/pgjobs.md#pgjobsqueuepauseof) in the same transaction, then decide.
 
+<!-- compiles-with: const probeReason = "probe: the provider is down"; var providerDown bool -->
+<!-- compiles: body returns (error) -->
 ```go
 tx, err := pool.Begin(ctx)
 if err != nil {
@@ -364,6 +387,8 @@ Give the Queue a `bitetest.Clock` and a schema of its own (`pgtest.Open`). Send 
 
 `RunDue` runs every due job on the test's goroutine, with no Worker and no sleep, and fails the test if a job's attempt ended in an error. `Advance` reaches a delay, a back-off and the next period. Give the test's app the pool and the Queue but not `queue.Worker()`, so that only the test runs the jobs.
 
+<!-- compiles-with: type fakeMailer struct{ sent []string }; func newAppWith(*jobs.Queue, *fakeMailer, bites.Options) *bites.App { return nil } -->
+<!-- compiles: decls -->
 ```go
 func TestSignUpSendsTheWelcomeThenTheReminderADayLater(t *testing.T) {
 	clk := bitetest.NewClock()

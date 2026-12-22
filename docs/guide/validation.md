@@ -15,13 +15,13 @@ A field's rules are its `validate` tags, in go-playground/validator's words. Dec
 type Booking struct {
 	Guests int `query:"guests" validate:"min=1,max=6"`
 	Body   struct {
-		Room    string              `validate:"min=3,max=40" example:"Sea view"`
-		Guest   string              `validate:"min=1"`
-		Contact string              `validate:"email" example:"ada@example.com"`
-		Price   float64             `validate:"min=0.01,max=1000000"`
-		Tags    []string            `validate:"min=1,max=8,unique,dive,max=32"`
-		Kind    string              `validate:"oneof=single double suite"`
-		Meta    map[string]string   `validate:"max=20"`
+		Room    string            `validate:"min=3,max=40" example:"Sea view"`
+		Guest   string            `validate:"min=1"`
+		Contact string            `validate:"email" example:"ada@example.com"`
+		Price   float64           `validate:"min=0.01,max=1000000"`
+		Tags    []string          `validate:"min=1,max=8,unique,dive,max=32"`
+		Kind    string            `validate:"oneof=single double suite"`
+		Meta    map[string]string `validate:"max=20"`
 		Ref     uuid.UUID
 		Cap     int64 `validate:"min=1"`
 		Start   time.Time
@@ -111,6 +111,7 @@ A non-number keeps the base type's sentence, `expected an integer`. Length is co
 
 Every field of one named type carries the same rules. A field that leaves the tag out is refused at Registration:
 
+<!-- compiles: decls -->
 ```go
 type Name string
 
@@ -121,6 +122,7 @@ type CreateSpace struct {
 }
 
 type PauseSpace struct {
+	ID   int64 `path:"id"`
 	Body struct {
 		Opt bites.Opt[struct {
 			Note Name // no rule: refused
@@ -183,7 +185,7 @@ app.Public().Post("/bookings", book)
 POST /bookings?guests=5 HTTP/1.1
 Content-Type: application/json
 
-{"room":"suite","guest":"Ada","contact":"ada@example.com","price":120,"tags":["sea"],"ref":"6f1c2a9e-4b7d-4c3e-9a51-0d2f8e7b6a14","cap":4,"start":"2026-05-02T10:00:00Z","end":"2026-05-01T10:00:00Z"}
+{"room":"suite","guest":"Ada","contact":"ada@example.com","price":120,"tags":["sea"],"kind":"suite","meta":{},"ref":"6f1c2a9e-4b7d-4c3e-9a51-0d2f8e7b6a14","cap":4,"start":"2026-05-02T10:00:00Z","end":"2026-05-01T10:00:00Z"}
 
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
@@ -209,6 +211,8 @@ A pointer that is not into the Input is a mistake of the code. It is answered **
 
 A handler, a Provider or a middleware holds a copy of the Input, not the Input `Validate` runs on. A field they find wrong after a lookup is named by its location, with [`InvalidAt`](../reference/errors.md#invalidat):
 
+<!-- compiles-with: type Line struct{} -->
+<!-- compiles: body returns (bites.Created[Line], error) -->
 ```go
 return bites.Created[Line]{}, bites.InvalidAt("body.sku", "names no product") // a SKU the catalogue does not have
 ```
@@ -222,6 +226,7 @@ return bites.Created[Line]{}, bites.InvalidAt("body.sku", "names no product") //
 
 A located error carries no `rule` unless you give one. `WithRule` adds a code, so a client branches on it instead of the English message:
 
+<!-- compiles: body returns (bites.Created[Line], error) -->
 ```go
 return bites.Created[Line]{}, bites.InvalidAt("body.sku", "names no product").WithRule("unknown_sku")
 ```
@@ -248,7 +253,7 @@ So `Validate` never sees a half-filled Input. A request with `"room":"x"` and ni
 POST /bookings?guests=9 HTTP/1.1
 Content-Type: application/json
 
-{"room":"x","guest":"Ada","contact":"ada@example.com","price":120,"tags":["sea"],"ref":"6f1c2a9e-4b7d-4c3e-9a51-0d2f8e7b6a14","cap":4,"start":"2026-05-02T10:00:00Z","end":"2026-05-01T10:00:00Z"}
+{"room":"x","guest":"Ada","contact":"ada@example.com","price":120,"tags":["sea"],"kind":"suite","meta":{},"ref":"6f1c2a9e-4b7d-4c3e-9a51-0d2f8e7b6a14","cap":4,"start":"2026-05-02T10:00:00Z","end":"2026-05-01T10:00:00Z"}
 
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json

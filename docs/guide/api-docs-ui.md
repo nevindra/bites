@@ -16,6 +16,7 @@ go get github.com/nevindra/bites/docsui
 
 Serve the document, then point the page at it:
 
+<!-- compiles: body -->
 ```go
 app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
 docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "/openapi.json", Title: "Users API"})
@@ -30,6 +31,7 @@ docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "/openapi.json", Titl
 
 A proxy may serve the app under `/v1` and strip it. Give `SpecURL` relative to the page, so the browser keeps the prefix:
 
+<!-- compiles: body -->
 ```go
 docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "openapi.json"})
 ```
@@ -38,6 +40,7 @@ docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "openapi.json"})
 
 The browser loads the interface from `https://cdn.jsdelivr.net/npm` at an exact version, so the page you tested is the page it gets. The defaults are `docsui.SwaggerVersion` and `docsui.ScalarVersion`. They were not fetched when the module was written, so confirm one on the CDN or set your own:
 
+<!-- compiles: body -->
 ```go
 docsui.Mount(app.Public(), "/docs", docsui.Config{
 	SpecURL:         "/openapi.json",
@@ -63,6 +66,8 @@ If your site sets its own policy in a middleware, give it the same origins or le
 
 Like every route, the page states who may read it. `app.Public()` above serves it to anyone. To keep the page and its script behind a login, mount on a Router with a policy:
 
+<!-- compiles-with: var staffOnly func(context.Context, bites.Request) error; var cfg docsui.Config -->
+<!-- compiles: body -->
 ```go
 docsui.Mount(app.Require(bites.Allow(staffOnly)), "/docs", cfg)
 ```

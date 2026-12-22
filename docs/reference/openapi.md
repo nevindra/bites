@@ -231,8 +231,8 @@ type StaleBlocks struct {
 
 func registerOps(app *bites.App) {
 	app.Public().Post("/docs/{id}/ops", func(ctx context.Context, in struct {
-	ID int64 `path:"id"`
-}) (bites.NoContent, error) {
+		ID int64 `path:"id"`
+	}) (bites.NoContent, error) {
 		return bites.NoContent{}, bites.Conflict("stale batch").WithMembers(StaleBlocks{Conflicts: []string{"b1"}})
 	}, bites.ErrorStatus[StaleBlocks](409))
 }

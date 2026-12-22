@@ -102,10 +102,12 @@ func fileRoutes(app *bites.App, signer *seal.Signer, token bites.Secret) bites.R
 
 <!-- compiles: decls -->
 ```go
-func listRooms(ctx context.Context, in struct{}) ([]string, error)                    { return nil, nil }
-func createRoom(ctx context.Context, in struct{ User User }) (bites.NoContent, error) { return bites.NoContent{}, nil }
-func listUsers(ctx context.Context, in struct{}) ([]User, error)                      { return nil, nil }
-func signIn(ctx context.Context, in struct{}) (bites.NoContent, error)                { return bites.NoContent{}, nil }
+func listRooms(ctx context.Context, in struct{}) ([]string, error) { return nil, nil }
+func createRoom(ctx context.Context, in struct{ User User }) (bites.NoContent, error) {
+	return bites.NoContent{}, nil
+}
+func listUsers(ctx context.Context, in struct{}) ([]User, error)       { return nil, nil }
+func signIn(ctx context.Context, in struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil }
 
 func newApp() *bites.App {
 	app := bites.New()

@@ -84,11 +84,12 @@ Access-Control-Request-Method: GET
 Access-Control-Request-Headers: authorization
 
 HTTP/1.1 204 No Content
+Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers
 Access-Control-Allow-Origin: https://app.example.com
+Access-Control-Allow-Credentials: true
 Access-Control-Allow-Methods: GET, POST, PUT, DELETE
 Access-Control-Allow-Headers: Content-Type, Authorization
 Access-Control-Max-Age: 3600
-Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers
 ```
 
 A preflight that is not allowed gets the same 204 with none of the allow headers, which makes the browser refuse the real request. CORS is the browser's rule, not an access control, so the server has no other answer. A request from an unlisted origin is served normally, without the headers.

@@ -22,7 +22,9 @@ type GetDoc struct {
 }
 
 type CreateDoc struct {
-	Body struct{ Title string `validate:"min=1"` }
+	Body struct {
+		Title string `validate:"min=1"`
+	}
 }
 
 // Docs holds what the handlers need; show is the Route of GET /docs/{id}, kept from
@@ -37,9 +39,33 @@ func (d *Docs) Create(ctx context.Context, in CreateDoc) (bites.Created[Doc], er
 }
 ```
 
-A nil slice is written `[]` and a nil map `{}`, never `null`. A struct embedded in the returned type is flattened into the parent object. Two fields that end with one wire name after flattening are refused at Registration.
-
 A handler may return `*Doc`. `return nil, nil` is a logged **500**, not a 200 `null`: return a value, or an error such as `bites.NotFound(...)`. A `bitetest` test fails on it unless it calls `ExpectMistake`.
+
+## How a value becomes JSON
+
+The returned struct is written field by field:
+
+| In the Go type | In the JSON |
+|---|---|
+| `PageSize int` | `"page_size"`, by the app's [naming policy](../reference/app.md#namingpolicy) |
+| a field tagged `json:"displayName"` | `"displayName"`: the tag wins over the policy |
+| a field tagged `json:"-"` | not written, so a password hash stays in the app |
+| an unexported field | not written |
+| a field tagged `json:",omitempty"` | left out when it would be `""`, `[]`, `{}` or `null`; `0` and `false` are written |
+| a field tagged `json:",omitzero"` | left out when it is the zero value |
+| an absent [`Opt[T]`](../reference/input.md#opt) | left out |
+| a null [`Null[T]`](../reference/input.md#null), a nil pointer | `null` |
+| a nil slice, a nil map | `[]`, `{}`, never `null` |
+| `[]byte` | base64, `"aGk="`; a nil one is `""` |
+| `time.Time` | RFC 3339 with its offset, to the nanosecond: `"2026-01-02T03:04:05.123456789Z"` |
+| [`Date`](../reference/input.md#date), `uuid.UUID`, [`ULID`](../reference/input.md#ulid) | their text form |
+| `int64` | every digit. A JavaScript client reads only **53 bits** exactly |
+| `json.RawMessage` | the JSON it holds, compacted |
+| `time.Duration` | refused at Registration: use an `int` named for its unit |
+
+A struct embedded in the returned type is flattened into the parent object. Two fields that end with one wire name after flattening are refused at Registration.
+
+A type that writes its own JSON states its shape first: see [a type that writes its own JSON](./requests.md#a-type-that-writes-its-own-json).
 
 ## Answering 201 with a Location
 
@@ -202,8 +228,10 @@ A handler that can answer with more than one type returns a [`OneOf2`](../refere
 <!-- compiles: decls -->
 ```go
 type PutDoc struct {
-	ID int64 `path:"id"`
-	Body struct{ Title string `validate:"min=1"` }
+	ID   int64 `path:"id"`
+	Body struct {
+		Title string `validate:"min=1"`
+	}
 }
 
 type PutAnswer = bites.OneOf2[bites.OK[Doc], bites.Created[Doc]]
@@ -279,6 +307,7 @@ An interface return costs **one** allocation more than a plain value or a OneOf:
 
 Compression is off by default. [`Options.Compression`](../reference/app.md#options) turns it on for finished bodies of at least `MinSize` bytes, with the encoders you list. `&bites.Compression{}` is gzip alone.
 
+<!-- compiles: body -->
 ```go
 bites.New(bites.Options{Compression: &bites.Compression{}})
 ```

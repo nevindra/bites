@@ -119,7 +119,9 @@ Return a [`StatusError`](../reference/errors.md#statuserror) to answer with a st
 
 [`NewError`](../reference/errors.md#newerror) takes any status from 400 to 599. Its `title` is the status's registered reason phrase (`NewError(423, ...)` is `Locked`), or `Status N` for a status with none. Any other status is answered as a 500 and logged, because it can only be a mistake.
 
-The message becomes `detail`. Every constructor takes a format and arguments, as `fmt.Errorf` does: `bites.NotFound("no note with id %d", in.ID)`. `go vet` checks the call. With no arguments the message is sent as written, so a percent sign needs no doubling.
+The message becomes `detail`. Every constructor takes a format and arguments, as `fmt.Errorf` does: `bites.NotFound("no note with id %d", in.ID)`. `go vet`, which `go test` runs, checks the call. With no arguments the message is sent as written.
+
+`go vet` still refuses a literal `%` sign, and a message held in a variable. Pass those as an argument, `bites.BadRequest("%s", msg)`. Do not write `%%` with no arguments: it is sent as two percent signs.
 
 <!-- compiles: decls -->
 ```go
@@ -199,7 +201,9 @@ type StaleBatch struct {
 }
 
 func registerOps(app *bites.App) {
-	app.Public().Post("/docs/{id}/ops", func(ctx context.Context, in struct{ ID int64 `path:"id"` }) (bites.NoContent, error) {
+	app.Public().Post("/docs/{id}/ops", func(ctx context.Context, in struct {
+		ID int64 `path:"id"`
+	}) (bites.NoContent, error) {
 		return bites.NoContent{}, bites.Conflict("the batch is stale").WithMembers(StaleBatch{
 			Conflicts: []Conflict{{ID: "b1", Reason: "version"}},
 		})
@@ -273,15 +277,16 @@ A `StatusError`'s `Error()` is the message, or `404 Not Found` when the message 
 
 A driver's error cannot have an `HTTPError` method. Say once what each one means with [`Options.ErrorMapper`](../reference/errors.md#optionserrormapper). The function gets the error as it was returned, wrapped or not, and returns the `StatusError` it stands for, or nil. Without it every handler converts, or an unconverted `pgx.ErrNoRows` is a 500.
 
+<!-- compiles: body -->
 ```go
 app := bites.New(bites.Options{ErrorMapper: func(err error) *bites.StatusError {
-	var pg *pgconn.PgError
+	var pgErr *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return bites.NotFound("no such record")
-	case errors.As(err, &pg) && pg.Code == "23505": // unique_violation
+	case errors.As(err, &pgErr) && pgErr.Code == "23505": // unique_violation
 		return bites.Conflict("already exists").WithCode("duplicate")
-	case errors.As(err, &pg) && (pg.Code == "23503" || pg.Code == "23514"): // foreign_key, check
+	case errors.As(err, &pgErr) && (pgErr.Code == "23503" || pgErr.Code == "23514"): // foreign_key, check
 		return bites.BadRequest("the record breaks a rule")
 	}
 	return nil

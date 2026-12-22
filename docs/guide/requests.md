@@ -25,11 +25,11 @@ type Line struct {
 }
 
 type PlaceOrder struct {
-	ShopID         int64              `path:"shop_id"`
-	Express        bites.Opt[bool]    `query:"express"`
+	ShopID         int64               `path:"shop_id"`
+	Express        bites.Opt[bool]     `query:"express"`
 	Coupon         bites.Opt[[]string] `query:"coupon"`
-	IdempotencyKey string             `header:"Idempotency-Key"`
-	Session        bites.Opt[string]  `cookie:"session"`
+	IdempotencyKey string              `header:"Idempotency-Key"`
+	Session        bites.Opt[string]   `cookie:"session"`
 	Body           struct {
 		Customer string
 		Lines    []Line
@@ -174,7 +174,9 @@ Use it for what has no field of its own, such as the client's address. Read a he
 
 ## Text values are decoded by type
 
-A path, query, header or cookie field, and a member of a `Form`, may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `bites.ULID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these. Anything else, such as a nested struct, a map or a `time.Duration`, is refused at Registration. For a duration, take an `int` named for its unit (`TimeoutSeconds int`) and convert it in the handler.
+A path, query, header or cookie field, and a member of a `Form`, may be a string, a bool, an integer, a float, a `time.Time`, a `uuid.UUID`, a `bites.ULID`, a `Date`, a `TextUnmarshaler`, or a slice of one of these. Anything else, such as a nested struct, a map or a `time.Duration`, is refused at Registration. A query field may also be [a map](#a-map-in-the-query).
+
+For a duration, take an `int` named for its unit (`TimeoutSeconds int`) and convert it in the handler.
 
 | Type | Accepts |
 |---|---|
@@ -199,6 +201,7 @@ A uuid type from a module, such as `github.com/google/uuid`'s, is a `TextUnmarsh
 
 Tell the app what it is once, with [`TextFormat`](../reference/app.md#textformat). It then gets the sentence `expected a UUID` and `format: uuid` everywhere, in requests and in responses:
 
+<!-- compiles: decls(uuid) -->
 ```go
 import guuid "github.com/google/uuid"
 
@@ -392,14 +395,18 @@ A field whose type has its own `MarshalJSON` or `UnmarshalJSON`, such as pgx's `
 
 So Registration refuses it, naming the route and the field, until the app declares the shape once with [`JSONSchemaOf`](../reference/app.md#jsonschemaof):
 
+<!-- compiles-with(schema): type Settings struct{}; func (Settings) MarshalJSON() ([]byte, error) { return nil, nil } -->
+<!-- compiles: decls(schema) -->
 ```go
+import "github.com/jackc/pgx/v5/pgtype"
+
 func newApp() *bites.App {
-	return bites.New(
+	return bites.New(bites.Options{Types: []bites.TypeInfo{
 		// Valid=false writes null, so a response says so; a request that may send null is a Null[T].
 		bites.JSONSchemaOf[pgtype.Timestamptz](bites.JSONSchema{Type: "string", Format: "date-time", Nullable: true}),
-		// A column of JSON that the API passes through as it is.
+		// Settings is a type of another package whose MarshalJSON writes any JSON.
 		bites.JSONSchemaOf[Settings](bites.JSONSchema{Type: "any"}),
-	)
+	}})
 }
 ```
 

@@ -173,8 +173,8 @@ type NewListing struct {
 		Title   string `validate:"min=1"`
 		Price   int64
 		Cover   bites.FormFile            `validate:"accept=image/png image/jpeg,maxsize=5MiB,width=64-4096,height=64-4096"` // exactly one file, required
-		Gallery []bites.FormFile          `validate:"max=8,accept=image/png image/jpeg,maxsize=5MiB"`                       // zero to 8 files under one name
-		Floor   bites.Opt[bites.FormFile] `validate:"accept=image/png image/jpeg,maxsize=5MiB"`                             // at most one file
+		Gallery []bites.FormFile          `validate:"max=8,accept=image/png image/jpeg,maxsize=5MiB"`                        // zero to 8 files under one name
+		Floor   bites.Opt[bites.FormFile] `validate:"accept=image/png image/jpeg,maxsize=5MiB"`                              // at most one file
 	}
 }
 
@@ -254,6 +254,7 @@ Rules for choosing what to accept:
 - **`f.ContentType` is what the file is, and `f.DeclaredType` is only what the client claimed.** Use `f.Ext()` to choose the extension of the key you store under. A file served back must still go out under the type of its key with `X-Content-Type-Options: nosniff`. The check says what a file starts as, not that it is harmless.
 - **An `Upload` has `bites.SniffMediaType`.** The framework does not check a part the handler reads. `typ, whole, err := bites.SniffMediaType(part)` reads at most 512 bytes, names the type, and returns a reader that yields the whole part again. The handler refuses a type it does not store and passes `whole` to `Put` of the [storage module](./storage.md), with no buffering of the file.
 
+<!-- compiles: decls -->
 ```go
 type ProfileForm struct {
 	Form struct {
@@ -302,6 +303,8 @@ An `Upload` and every `Part` from it work only while the handler runs. A `Part` 
 
 The window the bytes pass through is reused. A goroutine that keeps a part and reads it after the handler returned is cut short, and the connection never waits for it.
 
+<!-- compiles-with: var in struct{ Body bites.Upload }; var dst io.Writer -->
+<!-- compiles: body returns (bites.NoContent, error) -->
 ```go
 part, _ := in.Body.NextPart()
 go func() {

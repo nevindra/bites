@@ -43,7 +43,7 @@ func serveAll(ctx context.Context, app *bites.App, cfg *tls.Config) error {
 		return err
 	}
 	errs := make(chan error, 3)
-	go func() { errs <- app.ListenAndServe(ctx, ":8080") }()                // the orchestrator's probes
+	go func() { errs <- app.ListenAndServe(ctx, ":8080") }()                 // the orchestrator's probes
 	go func() { errs <- app.ListenAndServe(ctx, ":8443", bites.TLS(cfg)) }() // clients
 	go func() { errs <- app.Serve(ctx, sock) }()                             // nginx on the same host
 	var first error
@@ -132,6 +132,7 @@ func serveReloadable(ctx context.Context, app *bites.App) error {
 
 An ACME client's `GetCertificate`, autocert's for one, works with `acme-tls/1` in `NextProtos`.
 
+<!-- compiles: body -->
 ```go
 m := &autocert.Manager{Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist("api.example.com"), Cache: autocert.DirCache("certs")}
 app.ListenAndServe(ctx, ":443", bites.TLS(&tls.Config{GetCertificate: m.GetCertificate, NextProtos: []string{"http/1.1", acme.ALPNProto}}))
@@ -504,6 +505,7 @@ gzip is in the core. zstd and brotli are modules, so the core keeps no dependenc
 go get github.com/nevindra/bites/modules/brotli github.com/nevindra/bites/modules/zstd
 ```
 
+<!-- compiles: decls -->
 ```go
 import (
 	bites "github.com/nevindra/bites"

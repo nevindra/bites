@@ -25,7 +25,9 @@ type Rooms struct {
 	byID map[int64]Room
 }
 
-type GetRoom struct{ ID int64 `path:"id"` }
+type GetRoom struct {
+	ID int64 `path:"id"`
+}
 
 func (s *Rooms) Get(ctx context.Context, in GetRoom) (bites.OK[Room], error) {
 	s.mu.Lock()
@@ -100,9 +102,11 @@ A client that GETs a record, and PUTs it back with the `ETag` it received as `If
 <!-- compiles: decls -->
 ```go
 type UpdateRoom struct {
-	ID int64 `path:"id"`
+	ID      int64         `path:"id"`
 	IfMatch bites.IfMatch `header:"If-Match"`
-	Body   struct{ Name string `validate:"min=1"` }
+	Body    struct {
+		Name string `validate:"min=1"`
+	}
 }
 
 func (s *Rooms) Update(ctx context.Context, in UpdateRoom) (bites.OK[Room], error) {
@@ -149,6 +153,8 @@ The check and the write have to be one step in the store. `Check` compares two v
 - hold a lock across both, as above (in a database, a transaction that reads the row with `SELECT ... FOR UPDATE`); or
 - write with the version in the `WHERE` and answer the 412 yourself when no row changed:
 
+<!-- compiles-with: var res sql.Result -->
+<!-- compiles: body returns (bites.OK[Room], error) -->
 ```go
 n, err := res.RowsAffected() // UPDATE rooms SET name = $1, version = version + 1 WHERE id = $2 AND version = $3
 if err == nil && n == 0 {
@@ -229,7 +235,7 @@ func TestTheSecondEditorIsRefused(t *testing.T) {
 	put := func(tag string) *bitetest.Response {
 		return c.WithHeader("If-Match", tag).Put("/rooms/7", map[string]string{"name": "lounge"})
 	}
-	put(a.Get("ETag")).Expect(200)                          // the first editor
+	put(a.Get("ETag")).Expect(200) // the first editor
 	put(b.Get("ETag")).Expect(412) // the second editor read the old version and must be refused
 }
 ```

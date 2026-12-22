@@ -314,7 +314,9 @@ func accountFromContext(ctx context.Context, _ struct{}) (Account, error) {
 
 type MeInput struct{ Account Account }
 
-func me(ctx context.Context, in MeInput) (Greeting, error) { return Greeting{Name: in.Account.Name}, nil }
+func me(ctx context.Context, in MeInput) (Greeting, error) {
+	return Greeting{Name: in.Account.Name}, nil
+}
 
 func login(ctx context.Context, in struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil }
 ```

@@ -12,6 +12,7 @@ The modules that keep tables bring theirs: `pg/jobs`, `pg/session` and `pg/ratel
 
 Put one SQL file per version in a folder and embed it.
 
+<!-- compiles: decls -->
 ```go
 //go:embed migrations/*.sql
 var files embed.FS
@@ -33,9 +34,13 @@ These panic at start, naming the line of the call and the file:
 
 Give the set to `app.Manage` after the pool.
 
+<!-- compiles-with: var cfg struct{ DatabaseURL bites.Secret } -->
+<!-- compiles: body -->
 ```go
+import pgsession "github.com/nevindra/bites/modules/pg/session"
+
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
-app.Manage(db, migrations, jobs.New(db), session.New(db))
+app.Manage(db, migrations, jobs.New(db), pgsession.New(db))
 ```
 
 The pool applies every set the app is given, yours and the modules', before any `Check` and before the app serves its first request.
@@ -63,12 +68,15 @@ An app that runs `pg/migrate.Run` itself still gives `Manage` a `Migrator`. A st
 
 An app that holds a `*pgxpool.Pool` and not a `pg.Pool` gives `Manage` [`pgmigrate.Migrator(pool)`](../reference/pgmigrate.md#pgmigratemigrator).
 
+<!-- compiles: body -->
 ```go
+import pgsession "github.com/nevindra/bites/modules/pg/session"
+
 pool, err := pgxpool.New(ctx, cfg.DatabaseURL.Reveal()) // a bites.Secret
 if err != nil {
 	log.Fatal(err)
 }
-app.Manage(pgmigrate.Migrator(pool), migrations, session.New(pool))
+app.Manage(pgmigrate.Migrator(pool), migrations, pgsession.New(pool))
 ```
 
 It behaves as the `pg.Pool` does.
@@ -106,9 +114,13 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_created_at_id_idx ON orders (crea
 
 To manage module tables with goose, Atlas or sqlc instead of `bites_migrations`, set `ExternalSchema: true` on each Postgres store (`pg/jobs`, `pg/ratelimit`, `pg/session`, `pg/cache`, `pg/idempotency`).
 
+<!-- compiles-with: var pool *pg.Pool -->
+<!-- compiles: body -->
 ```go
+import pgsession "github.com/nevindra/bites/modules/pg/session"
+
 queue := jobs.NewWith(pool, jobs.Options{ExternalSchema: true})
-sessions := session.NewWith(pool, session.Options{ExternalSchema: true})
+sessions := pgsession.NewWith(pool, pgsession.Options{ExternalSchema: true})
 app.Manage(pool, queue, queue.Worker(), sessions)
 ```
 

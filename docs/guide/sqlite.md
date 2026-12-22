@@ -14,6 +14,8 @@ Use it for an application on **one instance**. SQLite is a file on one machine w
 
 ## Opening the pool
 
+<!-- compiles-with: var migrations migrate.Set -->
+<!-- compiles: body -->
 ```go
 db := sqlite.Open("data/app.db", sqlite.Options{}) // the file is made if missing; its folder must exist
 app := bites.New()
@@ -77,6 +79,8 @@ See [`Pool.Migrate`](../reference/sqlite.md#sqlitepoolmigrate).
 
 ## Declaring and running
 
+<!-- compiles-with: type Notes struct{ db sqlite.DB }; type GetNote struct{ ID int64 `path:"id"` } -->
+<!-- compiles: decls -->
 ```go
 type Note struct {
 	ID        int64     `json:"id" db:",default"`
@@ -117,6 +121,8 @@ A foreign key violation on a `DELETE` is a 409. On an insert or update it is a 4
 
 ## Transactions
 
+<!-- compiles-with: var h *Notes; var id int64 -->
+<!-- compiles: body -->
 ```go
 err := sqlite.WithTx(ctx, h.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 	n, err := findNote.One(ctx, tx, id)
@@ -136,10 +142,17 @@ See [`WithTx`](../reference/sqlite.md#sqlitewithtx).
 
 ## Sessions and jobs
 
+<!-- compiles-with: type Login struct{ UserID int64 }; var keys []bites.Key -->
+<!-- compiles: body -->
 ```go
+import (
+	sqlitejobs "github.com/nevindra/bites/modules/sqlite/jobs"
+	sqlitesession "github.com/nevindra/bites/modules/sqlite/session"
+)
+
 db := sqlite.Open("data/app.db", sqlite.Options{})
-store := session.New(db) // a session a sign-out revokes
-queue := jobs.New(db)     // queue that survive a restart
+store := sqlitesession.New(db) // a session a sign-out revokes
+queue := sqlitejobs.New(db)    // a queue that survives a restart
 app.Manage(db, migrations, store, queue, queue.Worker())
 session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
@@ -155,6 +168,7 @@ A rate limit, a cache and an idempotency key on one instance need no table: use 
 
 ## Testing
 
+<!-- compiles: decls -->
 ```go
 func TestEveryDeclarationFitsTheDatabase(t *testing.T) {
 	db := sqlitetest.Open(t) // a new file in t.TempDir(): no service, never skipped

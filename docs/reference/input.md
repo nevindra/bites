@@ -1152,8 +1152,8 @@ type NewListing struct {
 		Title   string `validate:"min=1"`
 		Price   int64
 		Cover   bites.FormFile            `validate:"accept=image/png image/jpeg,maxsize=5MiB,width=64-4096,height=64-4096"` // exactly one file, required
-		Gallery []bites.FormFile          `validate:"max=8,accept=image/png image/jpeg,maxsize=5MiB"`                       // zero to 8 files under one name
-		Floor   bites.Opt[bites.FormFile] `validate:"accept=image/png image/jpeg,maxsize=5MiB"`                             // at most one file
+		Gallery []bites.FormFile          `validate:"max=8,accept=image/png image/jpeg,maxsize=5MiB"`                        // zero to 8 files under one name
+		Floor   bites.Opt[bites.FormFile] `validate:"accept=image/png image/jpeg,maxsize=5MiB"`                              // at most one file
 	}
 }
 ```

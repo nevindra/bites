@@ -14,7 +14,7 @@ The examples use one handler.
 ```go
 type Charge struct {
 	Account int `path:"account"`
-	Body struct{ Cents int }
+	Body    struct{ Cents int }
 }
 
 type Receipt struct {
@@ -109,6 +109,8 @@ Give `Store` a store all instances share:
 
 Each claims a key in one atomic step across instances, so the handler runs once for the application. A retry on the other instance gets the 409 or the replay.
 
+<!-- compiles-with: var url bites.Secret -->
+<!-- compiles: body -->
 ```go
 pool := pg.Open(url, pg.Options{})
 store := pgidempotency.New(pool)
@@ -117,6 +119,7 @@ pay := idempotency.New(idempotency.Options{Required: true, Store: store})
 app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
 
+<!-- compiles: body -->
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := redisidempotency.New(client)

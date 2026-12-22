@@ -33,20 +33,20 @@ type FilePath struct {
 
 type Page struct{}
 
-func user(ctx context.Context, in UserPath) (string, error)   { return "user", nil }
-func me(ctx context.Context, in struct{}) (string, error)     { return "me", nil }
-func file(ctx context.Context, in FilePath) (string, error)   { return in.Rest, nil }
-func root(ctx context.Context, in struct{}) (string, error)   { return "root", nil }
+func user(ctx context.Context, in UserPath) (string, error)           { return "user", nil }
+func me(ctx context.Context, in struct{}) (string, error)             { return "me", nil }
+func file(ctx context.Context, in FilePath) (string, error)           { return in.Rest, nil }
+func root(ctx context.Context, in struct{}) (string, error)           { return "root", nil }
 func purge(ctx context.Context, in struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil }
 ```
 
 <!-- compiles: body -->
 ```go
 r := app.Public()
-r.Get("/{$}", root)            // the root only
-r.Get("/users/{id}", user)     // one segment
-r.Get("/users/me", me)         // more specific: wins over {id} for /users/me
-r.Get("/files/{rest...}", file) // the rest of the path, possibly empty
+r.Get("/{$}", root)                // the root only
+r.Get("/users/{id}", user)         // one segment
+r.Get("/users/me", me)             // more specific: wins over {id} for /users/me
+r.Get("/files/{rest...}", file)    // the rest of the path, possibly empty
 r.Handle("PURGE", "/cache", purge) // any other method token
 ```
 
@@ -188,8 +188,8 @@ A route pattern that ends in `/` is refused, since it matches every path below i
 ```go
 func collection(app *bites.App) {
 	users := app.Public().Group("/users")
-	users.Get("", listUsers)       // GET /users, and nothing below it
-	users.Get("/{$}", listUsers)       // GET /users/ and nothing below it
+	users.Get("", listUsers)     // GET /users, and nothing below it
+	users.Get("/{$}", listUsers) // GET /users/ and nothing below it
 }
 ```
 
@@ -233,7 +233,7 @@ Keep the `Route` in a variable or in a field of the type that serves it. Assign 
 <!-- compiles: decls -->
 ```go
 type GetNote struct {
-	ID int64 `path:"id"`
+	ID     int64           `path:"id"`
 	Expand bites.Opt[bool] `query:"expand"`
 }
 
