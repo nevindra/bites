@@ -324,7 +324,7 @@ Guide: [files](../guide/files.md).
 func FileRoot(root *os.Root, name string) File
 ```
 
-FileRoot is the file `name` inside `root`, slash separated, and may come from the client. An `os.Root` cannot leave its directory: a `name` with `..`, a symbolic link that points out and an absolute `name` are refused by the operating system call. A `name` that is not valid, a file that does not exist, or one that is not a regular file is the same 404 problem+json for each, so an answer does not say which files exist. A nil `root` is a 500 logged as `FileRoot was given a nil *os.Root: open the directory with os.OpenRoot when the app starts`.
+FileRoot is the file `name` inside `root`, slash separated, and may come from the client. An `os.Root` cannot leave its directory: a `name` with `..`, a symbolic link that points out and an absolute `name` are refused by the operating system call. A `name` that is not valid (a NUL byte, a name too long, a file used as a directory, a loop of symbolic links), a file that does not exist, or one that is not a regular file is the same 404 problem+json for each, so an answer does not say which files exist. Any other failure to read the file is a 500, logged. A nil `root` is a 500 logged as `FileRoot was given a nil *os.Root: open the directory with os.OpenRoot when the app starts`.
 
 ### `FileFS`
 
@@ -332,7 +332,7 @@ FileRoot is the file `name` inside `root`, slash separated, and may come from th
 func FileFS(fsys fs.FS, name string) File
 ```
 
-FileFS is the file `name` inside `fsys`, an `embed.FS` or any `fs.FS`; `name` is checked with `fs.ValidPath` before it reaches `fsys`, and is answered as `FileRoot`'s is. A nil `fsys` is a logged 500.
+FileFS is the file `name` inside `fsys`, an `embed.FS` or any `fs.FS`; `name` is checked with `fs.ValidPath` before it reaches `fsys`, and is answered as `FileRoot`'s is. What a symbolic link does is `fsys`'s own rule: `os.DirFS` follows one that points out of its directory, so use `FileRoot`, or `root.FS()`, where that matters. A nil `fsys` is a logged 500.
 
 ### `FileOpen`
 
@@ -340,7 +340,7 @@ FileFS is the file `name` inside `fsys`, an `embed.FS` or any `fs.FS`; `name` is
 func FileOpen(name string, size int64, modTime time.Time, open func(ctx context.Context) (io.ReadSeekCloser, error)) File
 ```
 
-FileOpen is a body that is not in a file system (an object in S3, GCS or a database): `size` bytes, last changed at `modTime`, opened by `open` only when a body is to be sent, with the request's context, which is cancelled when the client leaves. A HEAD, 304, 412 and 416 do not call it. `open` returns a reader at the start that is `Seek`ed for a range and closed by the answer; a reader whose length differs from `size` is a 500 logged with both numbers (`a FileOpen's open returned 3 bytes and its size says 0: the size given to FileOpen must be the length of what open returns`), and so is a negative `size` and a nil `open`. An error returned by `open` is resolved like a handler error first (located field errors, `*StatusError`, `HasStatus` and `Options.ErrorMapper`, carrying `code`, `WithMembers`, `WithHeader` and 500 detail redaction); otherwise an error that `Is(fs.ErrNotExist)`, `fs.ErrInvalid` or `fs.ErrPermission` is a 404, and any other is a 500, logged. `name` is not looked up: it gives the type by its extension and a name for `Attachment`, and may be empty. A zero `modTime` gives no `Last-Modified` and no made `ETag` (put an `ETag` in `Header`).
+FileOpen is a body that is not in a file system (an object in S3, GCS or a database): `size` bytes, last changed at `modTime`, opened by `open` only when a body is to be sent, with the request's context, which is cancelled when the client leaves. A HEAD, 304, 412 and 416 do not call it. `open` returns a reader at the start that is `Seek`ed for a range and closed by the answer; what is sent is what its `Read` returns, and only an `*os.File` itself may be sent with `sendfile(2)` instead, never a type that embeds one; a reader whose length differs from `size` is a 500 logged with both numbers (`a FileOpen's open returned 3 bytes and its size says 0: the size given to FileOpen must be the length of what open returns`), and so is a negative `size` and a nil `open`. An error returned by `open` is resolved like a handler error first (located field errors, `*StatusError`, `HasStatus` and `Options.ErrorMapper`, carrying `code`, `WithMembers`, `WithHeader` and 500 detail redaction); otherwise an error that `Is(fs.ErrNotExist)`, `fs.ErrInvalid` or `fs.ErrPermission` is a 404, and any other is a 500, logged. `name` is not looked up: it gives the type by its extension and a name for `Attachment`, and may be empty. A zero `modTime` gives no `Last-Modified` and no made `ETag` (put an `ETag` in `Header`).
 
 ### `FileBytes`
 
@@ -375,7 +375,7 @@ Static is the directory and its rules.
 - `MaxAge` is the `max-age` of a name with no content hash, in whole seconds; zero sends `no-cache`. A name with a content hash is always `max-age=31536000, immutable`, and the index and fallback always `no-cache`.
 - `Immutable` reports whether a name holds a content hash; nil is the default rule: one part of the base name, between dots or dashes, of 8 to 64 characters that is lower-case hex with a digit and a letter, or letters and digits with an upper-case letter and a digit (`app-3f2a1b9c.js`, `index-BxR3k9aQ.js`, `chunk-ABCD1234.js`).
 
-Precompressed twins: `app.js.br`, `app.js.zst` and `app.js.gz` beside `app.js` are answered by the weights of `Accept-Encoding` (br, then zstd, then gzip on a tie), with `Content-Encoding` and the type of `app.js`; every answer of a type that may have one (not an image, a video, a font or an archive) says `Vary: Accept-Encoding`. Which twins a file of a changing source has is remembered per version of the file (its size and time). Every missing, invalid or forbidden name is the same 404 problem+json as `File`'s.
+Precompressed twins: `app.js.br`, `app.js.zst` and `app.js.gz` beside `app.js` are answered by the weights of `Accept-Encoding` (br, then zstd, then gzip on a tie), with `Content-Encoding` and the type of `app.js`; every answer of a type that may have one (not an image, a video, a font or an archive) says `Vary: Accept-Encoding`. Which twins a file of a changing source has is remembered per version of the file (its size and time). Every missing, invalid or forbidden name is the same 404 problem+json as `File`'s; any other failure to read a file, its twins included, is a 500, logged.
 
 ### `Router.Static`
 
@@ -392,6 +392,7 @@ Static adds `GET prefix/{path...}` (and HEAD) serving `s`, below the Router's ow
 | an `Index` with a slash | `Index "pages/index.html" is not a plain file name: give a name with no slash, such as index.html` |
 | a `Fallback` that is not a valid name | `Fallback "../index.html" is not a file name inside the directory` |
 | a `Fallback` that is not a regular file in the directory | `Fallback "index.html" is not a regular file in the directory: a fallback that does not exist would answer every navigation with a 404` |
+| a `Fallback` that the file system fails to read | `Fallback "index.html" could not be read: <the error>` |
 | a negative `MaxAge`, or one under a second | `MaxAge(500ms) is not a cache lifetime: give whole seconds, or zero for no-cache` |
 | `Summary`, `Description` or `Returns` | `Summary, Description and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored` |
 
@@ -400,7 +401,11 @@ A static route that conflicts with another route is refused by the router, as an
 <!-- compiles: body -->
 
 ```go
-app.Public().Static("/", bites.Static{FS: os.DirFS("dist"), Fallback: "index.html"})
+root, err := os.OpenRoot("dist")
+if err != nil {
+	panic(err)
+}
+app.Public().Static("/", bites.Static{Root: root, Fallback: "index.html"})
 ```
 
 ## Headers and cookies

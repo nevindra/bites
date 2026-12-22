@@ -72,10 +72,14 @@ func fromFS(fsys fs.FS) func(context.Context, Download) (bites.File, error) {
 
 <!-- compiles: body -->
 ```go
-app.Public().Get("/static/{name...}", fromFS(os.DirFS("public")))
+root, err := os.OpenRoot("public")
+if err != nil {
+	panic(err)
+}
+app.Public().Get("/static/{name...}", fromFS(root.FS()))
 ```
 
-An `fs.FS` is only ever handed a name that passes `fs.ValidPath` (no `..`, no leading slash, no empty element), so it cannot be asked for anything outside it either.
+An `fs.FS` is only ever handed a name that passes `fs.ValidPath` (no `..`, no leading slash, no empty element). What a symbolic link does is the file system's own rule. `os.DirFS` follows one that points out of its directory; an `os.Root`, and its `FS()`, refuses it.
 
 A `File` is made by one of the four constructors, each of which says where the file is. A `File` with no source or two cannot be written. The zero `File{}` has none, and is a 500, logged, naming the constructors.
 
@@ -274,6 +278,7 @@ It is one route, `GET prefix/{path...}`. A more specific route wins over it, it 
 - No directory is listed.
 - An `embed.FS`, and any `fs.FS` whose files have no modification time such as one reached through `fs.Sub`, is read once at Registration. Every file is hashed into an `ETag`, so a request makes no stat.
 - Any other source, an `os.Root` above all, is looked at on each request and sees files as they are now.
+- A missing or unusable name is a 404. A file that cannot be read (too many open files, an I/O error) is a 500, logged.
 
 **Precompressed twins:** put `app.js.br`, `app.js.zst` or `app.js.gz` beside `app.js` (Vite, esbuild or a build step make them). A browser gets the one its `Accept-Encoding` weighs highest, with `Content-Encoding` and the type of `app.js`. Every answer of a compressible type says `Vary: Accept-Encoding`. Nothing is compressed on the fly.
 

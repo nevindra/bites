@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -795,6 +796,13 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			a.Public().Static("/", bites.Static{FS: fstest.MapFS{}, Fallback: "index.html"})
 		},
 			`Static /: Fallback "index.html" is not a regular file in the directory: a fallback that does not exist would answer every navigation with a 404`, false},
+		{"Static with a Fallback that cannot be read", func(a *bites.App) {
+			broken := failingFS{MapFS: fstest.MapFS{"index.html": {Data: []byte("x"), ModTime: time.Unix(1700000000, 0)}},
+				fail: map[string]error{"index.html": syscall.EIO}}
+			here()
+			a.Public().Static("/", bites.Static{FS: broken, Fallback: "index.html"})
+		},
+			`Static /: Fallback "index.html" could not be read: stat index.html: input/output error`, false},
 		{"Static with a Fallback that leaves the directory", func(a *bites.App) {
 			a.Public().Static("/", at(bites.Static{FS: fstest.MapFS{}, Fallback: "../index.html"}))
 		},

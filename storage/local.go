@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/engine"
 )
 
 // LocalOptions configure a Local disk with NewLocalWith. The zero value is a disk that accepts
@@ -509,6 +510,10 @@ type localFile struct {
 }
 
 func (f *localFile) objectETag() string { return f.tag }
+
+// SendfileFile lets a File of a local object be sent with sendfile(2): reading f is reading the
+// file, and the tag is beside it.
+func (f *localFile) SendfileFile(engine.SendfileKey) *os.File { return f.File }
 
 func (l *Local) readErr(op, key string, err error) error {
 	if notFound(err) {

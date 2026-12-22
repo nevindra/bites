@@ -1,0 +1,23 @@
+2026-12-23T01:56:40+07:00
+load before: 12.32 16.32 13.67 1/2244 236321
+c64 conns=1 run=1 13.77 GiB/s  48 ms server CPU/GiB
+c256 conns=1 run=1 16.88 GiB/s  40 ms server CPU/GiB
+c64 conns=1 run=2 13.50 GiB/s  49 ms server CPU/GiB
+c256 conns=1 run=2 17.01 GiB/s  39 ms server CPU/GiB
+c64 conns=1 run=3 13.67 GiB/s  48 ms server CPU/GiB
+c256 conns=1 run=3 16.95 GiB/s  40 ms server CPU/GiB
+c64 conns=1 run=4 13.66 GiB/s  48 ms server CPU/GiB
+c256 conns=1 run=4 16.96 GiB/s  40 ms server CPU/GiB
+c64 conns=1 run=5 13.57 GiB/s  48 ms server CPU/GiB
+c256 conns=1 run=5 17.09 GiB/s  39 ms server CPU/GiB
+c64 conns=8 run=1 39.78 GiB/s  65 ms server CPU/GiB
+c256 conns=8 run=1 49.83 GiB/s  53 ms server CPU/GiB
+c64 conns=8 run=2 39.84 GiB/s  65 ms server CPU/GiB
+c256 conns=8 run=2 49.77 GiB/s  53 ms server CPU/GiB
+c64 conns=8 run=3 39.73 GiB/s  65 ms server CPU/GiB
+c256 conns=8 run=3 49.92 GiB/s  53 ms server CPU/GiB
+c64 conns=8 run=4 39.48 GiB/s  66 ms server CPU/GiB
+c256 conns=8 run=4 49.79 GiB/s  53 ms server CPU/GiB
+c64 conns=8 run=5 39.53 GiB/s  65 ms server CPU/GiB
+c256 conns=8 run=5 49.93 GiB/s  53 ms server CPU/GiB
+load after: 7.09 12.93 12.70 1/2275 242309

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -47,10 +48,13 @@ import (
 // an os.Root, which cannot leave its directory: a name with "..", a symbolic link that points out,
 // and an absolute name are refused by the operating system call itself (Go 1.24). An FS is checked
 // with fs.ValidPath first, so a name with "..", a leading slash or an empty element never reaches
-// it. Either way the file's name is data from the client at worst, and it cannot name anything
-// outside the directory. A name that is not valid, a file that does not exist or that is not a
-// regular file (a directory, a device) is a 404 problem+json, the same for each, so an answer does
-// not say which files exist. Any other failure to read the file is a 500, logged.
+// it. Either way the name, which may be data from the client, cannot spell a way out of the
+// directory. A symbolic link inside it is another matter: an FS decides what it does, and os.DirFS
+// follows one that points out, so only an os.Root (or its FS) refuses it. A name that is not valid
+// (a NUL byte, a name too long, a file used as a directory, a loop of symbolic links), a file that
+// does not exist or that is not a regular file (a directory, a device) is a 404 problem+json, the
+// same for each, so an answer does not say which files exist. Any other failure to read the file is
+// a 500, logged.
 //
 // FileOpen and FileBytes are for bytes that are not in a file system (ADR 0064); their name is not
 // looked up, it only gives the type (through its extension) and a name for Attachment, and may be
@@ -144,12 +148,14 @@ func FileFS(fsys fs.FS, name string) File {
 // open only when a body is to be sent, never for a HEAD, a 304, a 412 or a 416 (ADR 0064). open is
 // called with the request's context, which is cancelled when the client leaves (ADR 0016), so a
 // store call can carry it; it returns a reader positioned at the start, which the answer Seeks for
-// a range and closes. A reader whose length differs from size is a 500 naming both, and so is a
-// negative size; an error returned by open honors located field errors, *StatusError, HasStatus
-// and Options.ErrorMapper just like a handler return, otherwise an error that Is fs.ErrNotExist,
-// fs.ErrInvalid or fs.ErrPermission is a 404, and any other is a 500, logged. name is not looked
-// up: it gives the type by its extension and a name for Attachment, and may be empty. A zero
-// modTime gives no Last-Modified and no made ETag. A nil open is a logged 500.
+// a range and closes. What is sent is what the reader's Read returns; only an *os.File itself may
+// be sent with sendfile(2) instead, never a type that embeds one. A reader whose length differs
+// from size is a 500 naming both, and so is a negative size; an error returned by open honors
+// located field errors, *StatusError, HasStatus and Options.ErrorMapper just like a handler return,
+// otherwise an error that Is fs.ErrNotExist, fs.ErrInvalid or fs.ErrPermission is a 404, and any
+// other is a 500, logged. name is not looked up: it gives the type by its extension and a name for
+// Attachment, and may be empty. A zero modTime gives no Last-Modified and no made ETag. A nil open
+// is a logged 500.
 func FileOpen(name string, size int64, modTime time.Time, open func(ctx context.Context) (io.ReadSeekCloser, error)) File {
 	return File{src: fileSource{kind: srcOpen, open: open, size: size, mod: modTime, name: name}}
 }
@@ -386,6 +392,14 @@ func (f *fileRun) Fail(ex *engine.Exchange, err error) {
 	f.a.internalError(ex, err)
 }
 
+// noSuchName reports whether err, from looking a name up in a Root or an FS, means that the name
+// names no file: notThere, or an errno that only says the name cannot be one (a file used as a
+// directory, a NUL byte, a name too long, a loop of symbolic links).
+func noSuchName(err error) bool {
+	return notThere(err) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.ELOOP)
+}
+
 // notThere reports whether err means "no such file, or none this route may name".
 func notThere(err error) bool {
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) || errors.Is(err, fs.ErrPermission) {
@@ -453,7 +467,7 @@ func (p *outPlan) writeFile(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx
 	if string(head.Method) == "GET" && !hasConditional(head.Headers) {
 		file, regular, size, mod, err := fa.openAndStat()
 		if err != nil {
-			if notThere(err) {
+			if noSuchName(err) {
 				problem(ex, 404, "")
 				return
 			}
@@ -472,7 +486,7 @@ func (p *outPlan) writeFile(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx
 	}
 	fi, err := fa.stat()
 	if err != nil {
-		if notThere(err) {
+		if noSuchName(err) {
 			problem(ex, 404, "")
 			return
 		}
@@ -782,13 +796,15 @@ func contentDisposition(name string) string {
 }
 
 // Static is a directory of files served under a path prefix (ADR 0065): the assets of a web
-// application, from an os.Root, an fs.FS or an embed.FS. App.Static and Group.Static register it.
+// application, from an os.Root, an fs.FS or an embed.FS. Router.Static registers it.
 //
 // Every file is answered as a File is (ADR 0043, ADR 0064): Content-Length, the validators, 304,
 // 412, a single Range, and the same 404 problem+json for a name that is missing, that is not a
 // regular file or that tries to leave the directory. A path is matched as raw segments and a
 // path with "..", "." or "//" is refused by the router before it gets here; the rest is
-// percent-decoded and checked with fs.ValidPath, and an os.Root refuses a symbolic link out.
+// percent-decoded and checked with fs.ValidPath. An os.Root refuses a symbolic link out; an FS
+// decides for itself, and os.DirFS follows it. Any other failure to read a file (too many open
+// files, an I/O error) is a 500, logged, as a File's is.
 //
 // A path that ends in a slash (the prefix itself, "/docs/") is answered with its Index file;
 // a directory named without the slash is a 404, never a redirect (ADR 0018).
@@ -935,7 +951,10 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 		if !fs.ValidPath(s.Fallback) || s.Fallback == "." {
 			return fail("Fallback %q is not a file name inside the directory", s.Fallback)
 		}
-		if _, ok := st.lookup(s.Fallback); !ok {
+		if _, err := st.lookup(s.Fallback); err != nil {
+			if !noSuchName(err) {
+				return fail("Fallback %q could not be read: %v", s.Fallback, err)
+			}
 			return fail("Fallback %q is not a regular file in the directory: a fallback that does not exist would answer every navigation with a 404", s.Fallback)
 		}
 	}
@@ -1082,11 +1101,15 @@ type meta struct {
 	twins uint8
 }
 
-// lookup finds a regular file: in the embedded index, or by a stat.
-func (st *staticRoute) lookup(name string) (meta, bool) {
+// lookup finds a regular file: in the embedded index, or by a stat. Its error is one noSuchName
+// accepts when there is no such file, and anything else when the file system failed.
+func (st *staticRoute) lookup(name string) (meta, error) {
 	if st.embedded != nil {
 		e, ok := st.embedded[name]
-		return meta{size: e.size, etag: e.etag, twins: e.twins}, ok
+		if !ok {
+			return meta{}, fs.ErrNotExist
+		}
+		return meta{size: e.size, etag: e.etag, twins: e.twins}, nil
 	}
 	var fi fs.FileInfo
 	var err error
@@ -1095,14 +1118,22 @@ func (st *staticRoute) lookup(name string) (meta, bool) {
 	} else {
 		fi, err = fs.Stat(st.fsys, name)
 	}
-	if err != nil || !fi.Mode().IsRegular() {
-		return meta{}, false
+	if err != nil {
+		return meta{}, err
 	}
-	return meta{size: fi.Size(), mod: fi.ModTime()}, true
+	if !fi.Mode().IsRegular() {
+		return meta{}, fs.ErrNotExist
+	}
+	return meta{size: fi.Size(), mod: fi.ModTime()}, nil
 }
 
-// openLookup opens a regular file once and reads its metadata from the open descriptor.
-func (st *staticRoute) openLookup(name string) (fs.File, meta, bool) {
+// find is lookup, and with open it opens the file once and reads its metadata from the open
+// descriptor, so a GET walks the path one time. Its error is lookup's.
+func (st *staticRoute) find(name string, open bool) (fs.File, meta, error) {
+	if !open {
+		m, err := st.lookup(name)
+		return nil, m, err
+	}
 	var file fs.File
 	var err error
 	if st.root != nil {
@@ -1111,14 +1142,17 @@ func (st *staticRoute) openLookup(name string) (fs.File, meta, bool) {
 		file, err = st.fsys.Open(name)
 	}
 	if err != nil {
-		return nil, meta{}, false
+		return nil, meta{}, err
 	}
 	regular, size, mod, err := statOpenedFile(file)
-	if err != nil || !regular {
-		file.Close()
-		return nil, meta{}, false
+	if err == nil && !regular {
+		err = fs.ErrNotExist
 	}
-	return file, meta{size: size, mod: mod}, true
+	if err != nil {
+		file.Close()
+		return nil, meta{}, err
+	}
+	return file, meta{size: size, mod: mod}, nil
 }
 
 // serve answers one request for a static file.
@@ -1145,7 +1179,12 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 	if st.embedded == nil {
 		if v, ok := st.seen.Load(name); ok {
 			if s := v.(*seenTwins); s.twins != 0 {
-				if t, tf, tm, ok := st.openKnownTwin(head.Headers, name, s.twins, canOpen); ok {
+				t, tf, tm, ok, err := st.openKnownTwin(head.Headers, name, s.twins, canOpen)
+				if err != nil {
+					a.internalError(ex, err)
+					return
+				}
+				if ok {
 					nf := st.factsOf(name)
 					fa := fileAnswer{
 						root:      st.root,
@@ -1173,29 +1212,18 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 			}
 		}
 	}
-	var opened fs.File
-	var m meta
-	var ok bool
-	if canOpen {
-		opened, m, ok = st.openLookup(name)
-	} else {
-		m, ok = st.lookup(name)
-	}
-	if !ok {
-		if st.fallback == "" || !st.navigation(head.Headers, rel) {
-			problem(ex, 404, "")
-			return
-		}
+	opened, m, err := st.find(name, canOpen)
+	if err != nil && noSuchName(err) && st.fallback != "" && st.navigation(head.Headers, rel) {
 		name, entry = st.fallback, true
-		if canOpen {
-			opened, m, ok = st.openLookup(name)
-		} else {
-			m, ok = st.lookup(name)
-		}
-		if !ok {
+		opened, m, err = st.find(name, canOpen)
+	}
+	if err != nil {
+		if noSuchName(err) {
 			problem(ex, 404, "")
 			return
 		}
+		a.internalError(ex, err)
+		return
 	}
 	nf := st.factsOf(name)
 	fa := fileAnswer{root: st.root, fsys: st.fsys, opened: opened, checkSize: len(a.mw) > 0 || st.rt.chain, name: name, etag: m.etag, ctype: nf.ctype}
@@ -1213,7 +1241,15 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 		fa.vary = nf.compressible
 	}
 	if fa.vary {
-		if t, tf, tm, ok := st.twin(head.Headers, name, m, canOpen); ok {
+		t, tf, tm, ok, err := st.twin(head.Headers, name, m, canOpen)
+		if err != nil {
+			if fa.opened != nil {
+				fa.opened.Close()
+			}
+			a.internalError(ex, err)
+			return
+		}
+		if ok {
 			if fa.opened != nil {
 				fa.opened.Close()
 			}
@@ -1251,10 +1287,10 @@ func (st *staticRoute) factsOf(name string) *nameFacts {
 // openKnownTwin tries the client's preferred twin among have directly on disk without opening the
 // uncompressed base file first. If a previously seen twin disappeared, it clears the cache entry
 // so the caller falls back to the base file and re-probes.
-func (st *staticRoute) openKnownTwin(hs []h1.Header, name string, have uint8, open bool) (t twinKind, f fs.File, m meta, ok bool) {
+func (st *staticRoute) openKnownTwin(hs []h1.Header, name string, have uint8, open bool) (t twinKind, f fs.File, m meta, ok bool, err error) {
 	var w [len(twinExt) + 1]int
 	if !acceptEncodingWeights(hs, &w) {
-		return t, nil, m, false
+		return t, nil, m, false, nil
 	}
 	for range twinExt {
 		best := -1
@@ -1264,31 +1300,31 @@ func (st *staticRoute) openKnownTwin(hs []h1.Header, name string, have uint8, op
 			}
 		}
 		if best < 0 || w[len(twinExt)] > w[best] {
-			return t, nil, m, false
+			return t, nil, m, false, nil
 		}
 		cand := twinExt[best]
 		w[best] = 0
 		if have&cand.bit == 0 {
 			continue
 		}
-		if open {
-			if tf, tm, ok := st.openLookup(name + cand.ext); ok {
-				return cand, tf, tm, true
-			}
-		} else if tm, ok := st.lookup(name + cand.ext); ok {
-			return cand, nil, tm, true
+		tf, tm, err := st.find(name+cand.ext, open)
+		if err == nil {
+			return cand, tf, tm, true, nil
+		}
+		if !noSuchName(err) {
+			return t, nil, m, false, err
 		}
 		st.seen.Delete(name)
 	}
-	return t, nil, m, false
+	return t, nil, m, false, nil
 }
 
 // twin picks the precompressed twin the client weighs highest, among those that exist.
-func (st *staticRoute) twin(hs []h1.Header, name string, orig meta, open bool) (t twinKind, f fs.File, m meta, ok bool) {
+func (st *staticRoute) twin(hs []h1.Header, name string, orig meta, open bool) (t twinKind, f fs.File, m meta, ok bool, err error) {
 	have, known := orig.twins, st.embedded != nil
 	var w [len(twinExt) + 1]int // the weights of br, zstd, gzip, then identity
 	if !acceptEncodingWeights(hs, &w) {
-		return t, nil, m, false
+		return t, nil, m, false, nil
 	}
 	for range twinExt {
 		best := -1
@@ -1298,30 +1334,33 @@ func (st *staticRoute) twin(hs []h1.Header, name string, orig meta, open bool) (
 			}
 		}
 		if best < 0 || w[len(twinExt)] > w[best] {
-			return t, nil, m, false // nothing acceptable is left, or the client prefers no coding
+			return t, nil, m, false, nil // nothing acceptable is left, or the client prefers no coding
 		}
 		cand := twinExt[best]
 		w[best] = 0
 		if st.embedded == nil && !known {
-			have, known = st.twinsOf(name, orig), true
+			if have, err = st.twinsOf(name, orig); err != nil {
+				return t, nil, m, false, err
+			}
+			known = true
 		}
 		if have&cand.bit == 0 {
 			continue
 		}
 		if st.embedded != nil {
 			e := st.embedded[name+cand.ext]
-			return cand, nil, meta{size: e.size, etag: e.etag}, true
+			return cand, nil, meta{size: e.size, etag: e.etag}, true, nil
 		}
-		if open {
-			if tf, tm, ok := st.openLookup(name + cand.ext); ok {
-				return cand, tf, tm, true
-			}
-		} else if tm, ok := st.lookup(name + cand.ext); ok {
-			return cand, nil, tm, true
+		tf, tm, err := st.find(name+cand.ext, open)
+		if err == nil {
+			return cand, tf, tm, true, nil
+		}
+		if !noSuchName(err) {
+			return t, nil, m, false, err
 		}
 		st.seen.Delete(name) // the twin went away: look again next time
 	}
-	return t, nil, m, false
+	return t, nil, m, false, nil
 }
 
 // seenTwins is which twins a file of an os.Root or an fs.FS had, the last time it was looked at
@@ -1336,20 +1375,23 @@ type seenTwins struct {
 // version of the file (its size and modification time) and remembered, so a file with no twin
 // does not cost three failed stats on every request; the memory is one entry per file that exists
 // and was asked for with an Accept-Encoding, never per name a client invents.
-func (st *staticRoute) twinsOf(name string, orig meta) uint8 {
+func (st *staticRoute) twinsOf(name string, orig meta) (uint8, error) {
 	if v, ok := st.seen.Load(name); ok {
 		if s := v.(*seenTwins); s.size == orig.size && s.mod.Equal(orig.mod) {
-			return s.twins
+			return s.twins, nil
 		}
 	}
 	var have uint8
 	for _, k := range twinExt {
-		if _, ok := st.lookup(name + k.ext); ok {
+		switch _, err := st.lookup(name + k.ext); {
+		case err == nil:
 			have |= k.bit
+		case !noSuchName(err):
+			return 0, err // a twin not looked at is not remembered as missing
 		}
 	}
 	st.seen.Store(strings.Clone(name), &seenTwins{size: orig.size, mod: orig.mod, twins: have})
-	return have
+	return have, nil
 }
 
 // acceptEncodingWeights reads the Accept-Encoding lines of a request into w, in thousandths:

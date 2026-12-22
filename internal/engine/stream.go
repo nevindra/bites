@@ -6,10 +6,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"runtime/debug"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/nevindra/bites/internal/reqctx"
@@ -35,9 +35,6 @@ const (
 	// sendfileMin is the smallest remaining body for which ReadFrom flushes the head and hands
 	// the body to kernel sendfile(2) instead of coalescing head and body into one Write.
 	sendfileMin = 4 << 10
-	// sendfileChunk bounds how many bytes one sendfile call moves under one write deadline,
-	// matching the slow-client timeout posture of StreamChunk (ADR 0030).
-	sendfileChunk = 256 << 10
 )
 
 // ErrStreamClosed is what a write to a StreamWriter returns once the function it was given to has
@@ -236,17 +233,37 @@ func plainTCP(nc net.Conn) *net.TCPConn {
 	return tc
 }
 
+// SendfileKey is the argument of the SendfileFile method by which a reader of this module that
+// is an *os.File with something beside it (storage.Local's) names that file. Code outside the
+// module cannot name the type, so no other reader has the method.
+type SendfileKey struct{}
+
+// SendfileFile is the file whose bytes reading r gives, which may then be sent with
+// sendfile(2), or nil. It is r itself when r is an *os.File, and never a type that only embeds
+// one: such a type can override Read, which sendfile(2) does not call.
+func SendfileFile(r io.Reader) *os.File {
+	switch f := r.(type) {
+	case *os.File:
+		return f
+	case interface{ SendfileFile(SendfileKey) *os.File }:
+		return f.SendfileFile(SendfileKey{})
+	}
+	return nil
+}
+
 // readFromSendFile transfers a sized, unchunked body directly from an OS file descriptor to a
-// plain TCP socket via (*net.TCPConn).ReadFrom (kernel sendfile(2) on Linux/Unix), refreshing
-// the write deadline between chunks. It returns used=false when either end is not eligible or
-// when an unstarted body is small enough to coalesce with the response head in one Write.
+// plain TCP socket via (*net.TCPConn).ReadFrom (kernel sendfile(2) on Linux/Unix), at most
+// StreamChunk a call and so under one write deadline, as a copied chunk is (ADR 0030). It
+// returns used=false when either end is not eligible or when an unstarted body is small enough
+// to coalesce with the response head in one Write.
 func (w *StreamWriter) readFromSendFile(r io.Reader) (int64, error, bool) {
 	src := r
 	var lr *io.LimitedReader
 	if l, ok := r.(*io.LimitedReader); ok {
 		lr, src = l, l.R
 	}
-	if _, ok := src.(syscall.Conn); !ok {
+	file := SendfileFile(src)
+	if file == nil {
 		return 0, nil, false
 	}
 	w.mu.Lock()
@@ -282,8 +299,7 @@ func (w *StreamWriter) readFromSendFile(r io.Reader) (int64, error, bool) {
 			w.deadline = now.Add(s.o.WriteTimeout)
 			c.setWriteDeadline(w.deadline)
 		}
-		chunk := min(left, int64(sendfileChunk))
-		lim := io.LimitedReader{R: src, N: chunk}
+		lim := io.LimitedReader{R: file, N: min(left, int64(StreamChunk))}
 		k, err := tcp.ReadFrom(&lim)
 		if k > 0 {
 			total += k

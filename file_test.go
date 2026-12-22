@@ -11,18 +11,23 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/internal/engine"
+	"github.com/nevindra/bites/storage"
 )
 
 // File (ADR 0043): a file sent with its length and Last-Modified, from an os.Root or an fs.FS
@@ -944,13 +949,17 @@ func embedTag(t *testing.T, name string) string {
 	return `"` + base64.RawURLEncoding.EncodeToString(sum[:16]) + `"`
 }
 
-func doStatic(t *testing.T, srv *bitetest.Client, target string, h map[string]string) *bitetest.Response {
-	t.Helper()
+func headerOf(h map[string]string) map[string][]string {
 	hdr := map[string][]string{}
 	for k, v := range h {
 		hdr[k] = []string{v}
 	}
-	return srv.Do(bitetest.Request{Method: "GET", Target: target, Header: hdr})
+	return hdr
+}
+
+func doStatic(t *testing.T, srv *bitetest.Client, target string, h map[string]string) *bitetest.Response {
+	t.Helper()
+	return srv.Do(bitetest.Request{Method: "GET", Target: target, Header: headerOf(h)})
 }
 
 func TestAStaticEmbedFSIsServedWithAContentHashETagAndItsIndexForTheBarePrefix(t *testing.T) {
@@ -1259,7 +1268,7 @@ func (o writtenObserver) End(_ context.Context, _ bites.Request, out bites.Outco
 
 func TestALargeFileAndRangeAreSentOverRealTCPWithSendfile(t *testing.T) {
 	dir := t.TempDir()
-	large := make([]byte, 300<<10) // 300 KiB: spans >1 sendfileChunk (256 KiB)
+	large := make([]byte, 300<<10) // 300 KiB: spans several sendfile chunks
 	for i := range large {
 		large[i] = byte((i*31 + 7) & 0xff)
 	}
@@ -1412,5 +1421,221 @@ func BenchmarkFileOverTCP(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// serveLoopback serves an app over a real loopback connection, the only one that uses sendfile(2), and
+// returns its address and what it logged.
+func serveLoopback(t *testing.T, limits bites.Limits, register func(a *bites.App)) (string, *logBuf) {
+	t.Helper()
+	lb := &logBuf{}
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), Limits: limits})
+	register(app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- app.Serve(context.Background(), ln) }()
+	t.Cleanup(func() {
+		bites.CloseForTest(app)
+		<-done
+	})
+	return ln.Addr().String(), lb
+}
+
+// getTCP sends a GET for target on a new connection and returns the answer, its body read at
+// bytesPerSecond (0 for as fast as it comes) through a small receive buffer.
+func getTCP(t *testing.T, addr, target string, bytesPerSecond int) (status int, body []byte, err error) {
+	t.Helper()
+	nc, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	nc.(*net.TCPConn).SetReadBuffer(32 << 10)
+	nc.SetDeadline(time.Now().Add(time.Minute))
+	if _, err := io.WriteString(nc, "GET "+target+" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(nc), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if bytesPerSecond == 0 {
+		body, err = io.ReadAll(res.Body)
+		return res.StatusCode, body, err
+	}
+	begun := time.Now()
+	buf := make([]byte, 4<<10)
+	for {
+		n, err := res.Body.Read(buf)
+		body = append(body, buf[:n]...)
+		if err == io.EOF {
+			return res.StatusCode, body, nil
+		}
+		if err != nil {
+			return res.StatusCode, body, err
+		}
+		time.Sleep(time.Duration(len(body))*time.Second/time.Duration(bytesPerSecond) - time.Since(begun))
+	}
+}
+
+func TestAFileOverPlainTCPIsServedWholeToAClientSlowerThanWriteTimeoutAllowsFor256KiB(t *testing.T) {
+	if testing.Short() {
+		t.Skip("reads 1.5 MB at 180 KiB/s")
+	}
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("slow"), 1_536_000/4)
+	if err := os.WriteFile(filepath.Join(dir, "big.bin"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	addr, lb := serveLoopback(t, bites.Limits{WriteTimeout: time.Second}, func(a *bites.App) {
+		a.Public().Get("/big", func(context.Context, struct{}) (bites.File, error) { return bites.FileRoot(root, "big.bin"), nil })
+	})
+	status, body, err := getTCP(t, addr, "/big", 180<<10)
+	if status != 200 || err != nil || !bytes.Equal(body, data) {
+		t.Fatalf("status %d, %d of %d bytes, error %v\n%s", status, len(body), len(data), err, lb)
+	}
+}
+
+// decrypting is a reader over a file that embeds it and changes what is read, as one that
+// decrypts, counts or throttles does.
+type decrypting struct{ *os.File }
+
+func (d decrypting) Read(p []byte) (int, error) {
+	n, err := d.File.Read(p)
+	for i := range p[:n] {
+		p[i] = 'B'
+	}
+	return n, err
+}
+
+func TestAFileOpenReaderThatEmbedsAnOsFileAndOverridesReadIsReadThroughItsReadOverPlainTCP(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "sealed.bin")
+	if err := os.WriteFile(name, bytes.Repeat([]byte("C"), 100<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	addr, _ := serveLoopback(t, bites.Limits{}, func(a *bites.App) {
+		a.Public().Get("/f", func(context.Context, struct{}) (bites.File, error) {
+			return bites.FileOpen("sealed.bin", 100<<10, time.Time{}, func(context.Context) (io.ReadSeekCloser, error) {
+				f, err := os.Open(name)
+				return decrypting{f}, err
+			}), nil
+		})
+	})
+	status, body, err := getTCP(t, addr, "/f", 0)
+	if want := bytes.Repeat([]byte("B"), 100<<10); status != 200 || err != nil || !bytes.Equal(body, want) {
+		t.Fatalf("status %d, %d bytes, %d of them the raw bytes on disk, error %v", status, len(body), bytes.Count(body, []byte("C")), err)
+	}
+}
+
+func TestAFileRootNameThatCannotBeAFileIsA404AndNothingIsLoggedAtError(t *testing.T) {
+	root, dir := fileRoot(t)
+	if err := os.Symlink("loop", filepath.Join(dir, "pub", "loop")); err != nil {
+		t.Fatal(err)
+	}
+	srv, lb := startLogged(t, func(a *bites.App) {
+		a.Public().Get("/files/{name...}", func(_ context.Context, in FileIn) (bites.File, error) {
+			return bites.FileRoot(root, in.Name), nil
+		})
+		a.Public().Get("/fs/{name...}", func(_ context.Context, in FileIn) (bites.File, error) {
+			return bites.FileFS(os.DirFS(root.Name()), in.Name), nil
+		})
+	})
+	for _, name := range []string{"a%00b", "hello.txt/x", strings.Repeat("a", 300), "loop"} {
+		for _, prefix := range []string{"/files/", "/fs/"} {
+			// A GET opens the file, a HEAD only stats it.
+			for _, method := range []string{"GET", "HEAD"} {
+				r := srv.Do(bitetest.Request{Method: method, Target: prefix + name})
+				if r.Status != 404 {
+					t.Errorf("%s %s%.20s: %d", method, prefix, name, r.Status)
+				}
+			}
+		}
+	}
+	if strings.Contains(lb.String(), "level=ERROR") {
+		t.Errorf("logged:\n%s", lb)
+	}
+}
+
+// failingFS fails the Open of the names in fail, as a file system out of descriptors does.
+type failingFS struct {
+	fstest.MapFS
+	fail map[string]error
+}
+
+func (f failingFS) Open(name string) (fs.File, error) {
+	if err := f.fail[name]; err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
+	return f.MapFS.Open(name)
+}
+
+func (f failingFS) Stat(name string) (fs.FileInfo, error) {
+	if err := f.fail[name]; err != nil {
+		return nil, &fs.PathError{Op: "stat", Path: name, Err: err}
+	}
+	return f.MapFS.Stat(name)
+}
+
+func TestStaticAnswers500AndLogsWhenTheFileSystemFailsAnd404OnlyForAMissingFile(t *testing.T) {
+	at := time.Unix(1700000000, 0)
+	files := fstest.MapFS{
+		"index.html": {Data: []byte("<div id=app></div>"), ModTime: at},
+		"a.txt":      {Data: []byte("a"), ModTime: at},
+		"b.js":       {Data: []byte("b"), ModTime: at},
+		"b.js.br":    {Data: []byte("BR"), ModTime: at},
+	}
+	br := map[string]string{"Accept-Encoding": "br"}
+	for _, tc := range []struct {
+		what, fails, method, target string
+		header                      map[string]string
+	}{
+		{"the file, opened", "a.txt", "GET", "/a.txt", nil},
+		{"the file, stat-ed", "a.txt", "HEAD", "/a.txt", nil},
+		{"a twin, probed", "b.js.br", "GET", "/b.js", br},
+		{"the fallback", "index.html", "GET", "/page", map[string]string{"Accept": "text/html"}},
+	} {
+		sys := failingFS{MapFS: files, fail: map[string]error{}}
+		srv, lb := startLogged(t, func(a *bites.App) { a.Public().Static("/", bites.Static{FS: sys, Fallback: "index.html"}) })
+		sys.fail[tc.fails] = syscall.EMFILE
+		r := srv.Do(bitetest.Request{Method: tc.method, Target: tc.target, Header: headerOf(tc.header)})
+		if r.Status != 500 || !strings.Contains(lb.String(), "level=ERROR") || !strings.Contains(lb.String(), "too many open files") {
+			t.Errorf("%s: %d\n%s", tc.what, r.Status, lb)
+		}
+		delete(sys.fail, tc.fails)
+		if r := srv.Do(bitetest.Request{Method: "GET", Target: "/nope.txt"}); r.Status != 404 {
+			t.Errorf("%s: a missing file is a %d", tc.what, r.Status)
+		}
+	}
+}
+
+func TestStorageLocalFilesAreStillSentWithSendfileAndAReaderThatEmbedsAFileIsNot(t *testing.T) {
+	store := storage.NewLocal(t.TempDir())
+	if _, err := store.Put(t.Context(), "a.bin", strings.NewReader("abc"), storage.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := store.Open(t.Context(), "a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	if engine.SendfileFile(rc) == nil {
+		t.Errorf("storage.Local's %T names no file for sendfile", rc)
+	}
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if engine.SendfileFile(f) != f || engine.SendfileFile(decrypting{f}) != nil {
+		t.Error("only an *os.File itself is a sendfile source")
 	}
 }
