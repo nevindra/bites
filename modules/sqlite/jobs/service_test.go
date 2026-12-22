@@ -3,8 +3,10 @@ package jobs_test
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,6 +16,8 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/sqlite"
 	"github.com/nevindra/bites/modules/sqlite/jobs"
 	"github.com/nevindra/bites/observe"
@@ -630,4 +634,244 @@ func TestAnErrorThatPanicsWhenItIsReadIsAFailedAttemptNamingItsType(t *testing.T
 	if logs := w.logs.String(); !strings.Contains(logs, `level=ERROR msg="sqlite/jobs: a handler's error panicked when it was read`) || !strings.Contains(logs, "type=*jobs_test.apiError") {
 		t.Errorf("the panic was not logged at Error with the type:\n%s", logs)
 	}
+}
+
+func TestAnApplicationTestRunsTheJobsARequestEnqueuedWithWorkAndNoSleep(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	q := w.client(jobs.Options{Clock: clk})
+	var sent []string
+	welcome := q.Kind("welcome", func(_ context.Context, job jobs.Job[mail]) error {
+		sent = append(sent, job.Args.To)
+		return nil
+	})
+	reminder := q.Kind("reminder", func(_ context.Context, job jobs.Job[mail]) error {
+		sent = append(sent, "reminder:"+job.Args.To)
+		return nil
+	})
+	type signup struct{ Body mail }
+	app := bites.New(bites.Options{Clock: clk})
+
+	app.Public().Post("/signup", func(ctx context.Context, in signup) (bites.Created[mail], error) {
+		err := sqlite.WithTx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			if _, err := welcome.Enqueue(ctx, tx, in.Body); err != nil {
+				return err
+			}
+			_, err := reminder.Enqueue(ctx, tx, in.Body, jobs.EnqueueOptions{Delay: 24 * time.Hour})
+			return err
+		})
+		return bites.Created[mail]{Body: in.Body, Location: "/signup/1"}, err
+	})
+	srv := bitetest.New(t, app)
+	srv.Do(bitetest.Request{Method: "POST", Target: "/signup", JSON: mail{To: "ada@example.com"}})
+	if n := work(t, q); n != 1 || strings.Join(sent, ",") != "ada@example.com" {
+		t.Fatalf("Work ran %d, sent %v", n, sent)
+	}
+	clk.Advance(24 * time.Hour)
+	if n := work(t, q); n != 1 || sent[1] != "reminder:ada@example.com" {
+		t.Fatalf("a day later Work ran %d, sent %v", n, sent)
+	}
+}
+
+func TestAnAttemptsTimeoutRunsOnTheTestClock(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	c := w.client(jobs.Options{Clock: clk})
+	k := c.Kind("slow", func(ctx context.Context, job jobs.Job[mail]) error {
+		go clk.Advance(time.Minute)
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}, jobs.KindOptions{Timeout: time.Minute})
+	e := enqueue(t, k, w.pool, mail{})
+	work(t, c)
+	if r := get(t, c, e.ID); !strings.Contains(r.LastError, "the attempt ran past its timeout of 1m0s") {
+		t.Fatalf("last error %q", r.LastError)
+	}
+}
+
+func TestArgumentsThatDoNotDecodeFailTheJobAtOnce(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	k := c.Kind("n", func(context.Context, jobs.Job[int]) error { return nil })
+	e := enqueue(t, k, w.pool, 1)
+	if _, err := w.pool.ExecContext(ctx, `UPDATE bites_jobs SET args = '"text"'`); err != nil {
+		t.Fatal(err)
+	}
+	work(t, c)
+	if r := get(t, c, e.ID); r.State != jobs.StateFailed || !strings.Contains(r.LastError, "the arguments do not decode into int") {
+		t.Fatalf("the job is %s, %q", r.State, r.LastError)
+	}
+}
+
+// A Queue begins its own transactions, so its DB is the Pool or the Pool wrapped by
+// sqlite.Observe (the doc comment of New).
+func TestAQueueRunsItsStatementsThroughAnObservedPoolAndNotOnlyAPool(t *testing.T) {
+	w := newWorld(t)
+	var statements atomic.Int64
+	db := sqlite.Observe(w.pool, func(context.Context, sqlite.Event) { statements.Add(1) })
+	c := w.clientOn(db, jobs.Options{})
+	ran := 0
+	k := c.Kind("send", func(context.Context, jobs.Job[mail]) error { ran++; return nil })
+	e := enqueue(t, k, w.pool, mail{To: "someone"})
+	if n := work(t, c); n != 1 || ran != 1 {
+		t.Fatalf("Work ran %d jobs and the handler %d times", n, ran)
+	}
+	if r := get(t, c, e.ID); r.State != jobs.StateCompleted {
+		t.Fatalf("the job is %s, want completed", r.State)
+	}
+	if statements.Load() == 0 {
+		t.Fatal("the Queue never used the DB it was given")
+	}
+}
+
+// A queue of two workers runs a burst two at a time.
+func TestAWorkerRunsNoMoreJobsAtOnceThanItsQueueHasWorkers(t *testing.T) {
+	for _, burst := range []int{2, 3, 300} {
+		t.Run(fmt.Sprintf("burst=%d", burst), func(t *testing.T) {
+			w := newWorld(t)
+			c := w.client(jobs.Options{Queues: map[string]int{"default": 2}, PollEvery: 20 * time.Millisecond, Log: slog.New(slog.DiscardHandler)})
+			var now, peak, ran atomic.Int64
+			k := c.Kind("send", func(context.Context, jobs.Job[mail]) error {
+				n := now.Add(1)
+				for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+				}
+				time.Sleep(2 * time.Millisecond)
+				now.Add(-1)
+				ran.Add(1)
+				return nil
+			})
+			serve(t, c)
+			if err := sqlite.WithTx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+				for range burst {
+					if _, err := k.Enqueue(ctx, tx, mail{To: "a@b"}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "the burst to run", func() bool { return ran.Load() == int64(burst) })
+			if p := peak.Load(); p > 2 || burst == 300 && p < 2 {
+				t.Errorf("%d jobs ran at once at most, want 2: the queue has two workers", p)
+			}
+		})
+	}
+}
+
+func TestClaimOnceDrainsMoreThanMaxBatchWorkersWithoutPollingStall(t *testing.T) {
+	w := newWorld(t)
+	// 120 workers (> maxBatch=100) with a long PollEvery so stalling for PollEvery would fail the test.
+	c := w.client(jobs.Options{
+		Queues:    map[string]int{jobs.DefaultQueue: 120},
+		PollEvery: 30 * time.Second,
+	})
+	var ran atomic.Int32
+	k := c.Kind("bulk", func(context.Context, jobs.Job[mail]) error {
+		ran.Add(1)
+		return nil
+	})
+	for range 115 {
+		enqueue(t, k, w.pool, mail{To: "x@b"})
+	}
+	serve(t, c)
+	deadline := time.Now().Add(10 * time.Second)
+	for ran.Load() < 115 {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/115 jobs ran within 10s (stalled waiting for PollEvery=30s after first 100)", ran.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestJobCompleteWithErrorReturnClearsClaimAndRescueHasJitter(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	c := w.client(jobs.Options{Clock: clk, Lease: time.Second})
+	k := c.Kind("complete-then-err", func(hctx context.Context, j jobs.Job[mail]) error {
+		if err := sqlite.WithTx(hctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			return j.Complete(hctx, tx)
+		}); err != nil {
+			return err
+		}
+		return errors.New("after commit")
+	})
+	e := enqueue(t, k, w.pool, mail{To: "a@b"})
+	work(t, c)
+	var claim sql.NullString
+	if err := w.pool.QueryRowContext(ctx, `SELECT claim FROM bites_jobs WHERE id = $1`, e.ID.String()).Scan(&claim); err != nil {
+		t.Fatal(err)
+	}
+	if claim.Valid {
+		t.Fatalf("claim = %q after Job.Complete + non-nil error; want NULL", claim.String)
+	}
+
+	// Verify rescue backoff for attempt >= 2 applies [0%, +20%] jitter.
+	k2 := c.Kind("jitter", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{MaxAttempts: 5})
+	var ids []uuid.UUID
+	for range 10 {
+		ids = append(ids, enqueue(t, k2, w.pool, mail{To: "j@b"}).ID)
+	}
+	// Mark all 10 as running on attempt 4 with expired lease (base backoff = 2^3 - 1 = 7s; jitter in [7s, 8.4s]).
+	now := clk.Now()
+	if _, err := w.pool.ExecContext(ctx, `UPDATE bites_jobs SET state = 'running', attempt = 4, claim = id, lease_until = $1 WHERE kind = 'jitter'`, now.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := c.Rescue(ctx)
+	if err != nil || n != 10 {
+		t.Fatalf("Rescue = (%d, %v); want (10, nil)", n, err)
+	}
+	seen := map[time.Duration]bool{}
+	for _, id := range ids {
+		r := get(t, c, id)
+		d := r.RunAt.Sub(now)
+		if d < 7*time.Second || d > 8500*time.Millisecond {
+			t.Fatalf("rescued RunAt offset = %v; want in [7s, 8.4s]", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("all 10 rescued jobs got identical RunAt offset %v; want jitter", seen)
+	}
+}
+
+func TestSlowOnFailedDoesNotStarveHouseLoop(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	releaseOnFailed := make(chan struct{})
+	onFailedStarted := make(chan struct{}, 1)
+	var periodicRan atomic.Int32
+	c := w.client(jobs.Options{
+		Clock:     clk,
+		PollEvery: 50 * time.Millisecond,
+		Lease:     time.Second,
+		OnFailed: func(context.Context, jobs.Record, error) {
+			select {
+			case onFailedStarted <- struct{}{}:
+			default:
+			}
+			<-releaseOnFailed
+		},
+	})
+	kFail := c.Kind("fail", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{MaxAttempts: 1})
+	c.Kind("tick", func(context.Context, jobs.Job[mail]) error {
+		periodicRan.Add(1)
+		return nil
+	}).Every(time.Minute, mail{To: "p@b"})
+
+	// Insert an already-expired running job on its last attempt so houseLoop's rescue triggers OnFailed.
+	e := enqueue(t, kFail, w.pool, mail{To: "f@b"})
+	if _, err := w.pool.ExecContext(ctx, `UPDATE bites_jobs SET state = 'running', attempt = 1, claim = id, lease_until = $1 WHERE id = $2`, clk.Now().Add(-time.Second), e.ID.String()); err != nil {
+		t.Fatal(err)
+	}
+	serve(t, c, func(o *bites.Options) { o.Clock = clk })
+	// Released before the app's cleanup stops the Worker, which waits for it.
+	defer close(releaseOnFailed)
+	// Wait for OnFailed to block, and verify houseLoop STILL enqueues and runs the periodic job!
+	select {
+	case <-onFailedStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnFailed did not start")
+	}
+	waitFor(t, "periodic job to run while OnFailed is blocked", func() bool { return periodicRan.Load() >= 1 })
 }

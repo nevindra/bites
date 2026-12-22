@@ -9,6 +9,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/sqlite"
 	"github.com/nevindra/bites/modules/sqlite/jobs"
@@ -121,8 +122,8 @@ func TestAPausedQueueIsNotClaimedAndItsJobsRunOnceItIsResumed(t *testing.T) {
 	if err := c.Check(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(w.logs.String(), "sqlite/jobs: the queue is paused, so its jobs wait") {
-		t.Fatalf("Check did not log the pause:\n%s", w.logs)
+	if !strings.Contains(w.logs.String(), "sqlite/jobs: the queue is paused, so its jobs wait") || !strings.Contains(w.logs.String(), "quota is spent") {
+		t.Fatalf("Check did not log the pause and its reason:\n%s", w.logs)
 	}
 	if err := c.Resume(ctx, w.pool, "default"); err != nil {
 		t.Fatal(err)
@@ -132,6 +133,9 @@ func TestAPausedQueueIsNotClaimedAndItsJobsRunOnceItIsResumed(t *testing.T) {
 	}
 	if _, err := c.Pause(ctx, w.pool, "smtp", "x"); err == nil || !strings.Contains(err.Error(), "not one of Options.Queues") {
 		t.Fatalf("Pause of an undeclared queue: %v", err)
+	}
+	if err := c.Resume(ctx, w.pool, "smtp"); err == nil || !strings.Contains(err.Error(), "not one of Options.Queues") {
+		t.Fatalf("Resume of an undeclared queue: %v", err)
 	}
 	if _, err := c.Pause(ctx, w.pool, "default", " "); err == nil || !strings.Contains(err.Error(), "the reason is empty") {
 		t.Fatalf("Pause with no reason: %v", err)
@@ -462,6 +466,9 @@ func TestARolledBackPauseInATransactionWritesNoLogLine(t *testing.T) {
 	if _, _, err := c.PauseOf(ctx, w.pool, "smtp"); err == nil || !strings.Contains(err.Error(), "not one of Options.Queues") {
 		t.Fatalf("PauseOf of an undeclared queue: %v", err)
 	}
+	if _, _, err := c.PauseOf(ctx, nil, "mail"); err == nil || !strings.Contains(err.Error(), "db is nil") {
+		t.Fatalf("PauseOf through a nil db: %v", err)
+	}
 	if _, err := c.Pauses(ctx, nil); err == nil || !strings.Contains(err.Error(), "db is nil") {
 		t.Fatalf("Pauses through a nil db: %v", err)
 	}
@@ -514,4 +521,17 @@ func TestRetryAndResumeWakeAWorkerThatWaitsForItsNextPoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("Resume", "paused")
+}
+
+func TestTheErrorsOfAnAdminCallThatBlameTheCallerStateTheirStatus(t *testing.T) {
+	for want, err := range map[int]error{404: jobs.ErrNotFound, 409: jobs.ErrRunning} {
+		var hs bites.HasStatus
+		if !errors.As(err, &hs) || hs.HTTPError().Status != want {
+			t.Errorf("%v: want status %d", err, want)
+		}
+	}
+	var hs bites.HasStatus
+	if !errors.As(jobs.ErrFinished, &hs) || hs.HTTPError().Status != 409 {
+		t.Errorf("ErrFinished is not a 409")
+	}
 }

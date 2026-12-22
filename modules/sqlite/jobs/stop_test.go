@@ -2,6 +2,7 @@ package jobs_test
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -160,4 +161,48 @@ func TestAJobThatIgnoresItsContextAtAStopIsLoggedAtWarnWithItsID(t *testing.T) {
 		t.Errorf("the job that ignores its ctx is %s and the other %s, want running (left to its lease) and available", a, b)
 	}
 	close(finish)
+}
+
+// A stop that comes while a rescue is running still calls OnFailed for every job the rescue
+// failed: they are failed in the table, so no one would call it again.
+func TestAStopDuringARescueStillCallsOnFailedForTheJobsItFailed(t *testing.T) {
+	w := newWorld(t)
+	life, end := context.WithCancel(context.Background())
+	defer end()
+	// The stop comes on the rescue's first log line: its transaction has committed, and OnFailed
+	// has not been called.
+	at := &stoppingLog{Handler: slog.DiscardHandler, on: "a job's lease ran out", stop: end}
+	var told atomic.Int32
+	c := w.client(jobs.Options{PollEvery: 20 * time.Millisecond, Log: slog.New(at), OnFailed: func(context.Context, jobs.Record, error) { told.Add(1) }})
+	k := c.Kind("send", func(context.Context, jobs.Job[mail]) error { return nil })
+	ids := w.crashed(k, 5)
+	at.armed.Store(true)
+	ended := make(chan error, 1)
+	go func() { ended <- c.Worker().Run(life) }()
+	select {
+	case <-ended:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	if at.armed.Load() || told.Load() != int32(len(ids)) {
+		t.Fatalf("OnFailed was called for %d of the %d jobs the rescue failed as the Worker stopped (they are failed in the table)", told.Load(), len(ids))
+	}
+}
+
+// stoppingLog stops the Worker, once, on the first line holding on.
+type stoppingLog struct {
+	slog.Handler
+	on    string
+	stop  func()
+	armed atomic.Bool
+}
+
+func (l *stoppingLog) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *stoppingLog) Handle(_ context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, l.on) && l.armed.CompareAndSwap(true, false) {
+		l.stop()
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil
 }

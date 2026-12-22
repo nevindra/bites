@@ -3,11 +3,13 @@ package jobs_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/pg/jobs"
@@ -339,4 +341,88 @@ func TestRetryAndResumeWakeAWorkerThatWaitsForItsNextPoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("Resume", "paused")
+}
+
+func TestListCoversAllFilterCombinationsAndUsesPrimaryKeyIndexForKeysetPagination(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{Queues: map[string]int{"default": 1, "mail": 1}})
+	// One job of each kind in each queue in each state, twice: a filter that is not applied, or is
+	// applied to another column, lists a job it should not.
+	kinds := []*jobs.Kind[mail]{
+		c.Kind("a", func(context.Context, jobs.Job[mail]) error { return nil }),
+		c.Kind("b", func(context.Context, jobs.Job[mail]) error { return nil }),
+	}
+	type stored struct {
+		id                 uuid.UUID
+		state, queue, kind string
+	}
+	var all []stored // oldest first
+	for range 2 {
+		for i := range 8 {
+			k, queue, state := kinds[i&1], []string{"default", "mail"}[i>>1&1], jobs.StateAvailable
+			e := enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{Queue: c.Named(queue)})
+			if i&4 != 0 {
+				state = jobs.StateCancelled
+				if err := c.Cancel(ctx, w.pool, e.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			all = append(all, stored{e.ID, string(state), queue, k.Name()})
+		}
+	}
+	slices.SortFunc(all, func(a, b stored) int { return strings.Compare(a.id.String(), b.id.String()) })
+	before := all[12].id
+	for mask := range 16 {
+		var o jobs.ListOptions
+		if mask&8 != 0 {
+			o.State = jobs.StateAvailable
+		}
+		if mask&4 != 0 {
+			o.Queue = "default"
+		}
+		if mask&2 != 0 {
+			o.Kind = "a"
+		}
+		if mask&1 != 0 {
+			o.Before = before
+		}
+		rows, err := c.List(ctx, o)
+		if err != nil {
+			t.Fatalf("mask=%d List(%+v): %v", mask, o, err)
+		}
+		var got, want []uuid.UUID
+		for _, r := range rows {
+			got = append(got, r.ID)
+		}
+		for _, j := range slices.Backward(all) {
+			if (o.State == "" || j.state == string(o.State)) && (o.Queue == "" || j.queue == o.Queue) &&
+				(o.Kind == "" || j.kind == o.Kind) && (mask&1 == 0 || j.id.String() < before.String()) {
+				want = append(want, j.id)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("mask=%d: List(%+v) returned %d jobs, want %d, newest first:\n got %v\nwant %v", mask, o, len(got), len(want), got, want)
+		}
+	}
+	// A page after Before is a range of the primary key. A table of sixteen rows is read whole
+	// whatever it has, so the sequential scan is turned off to see what else there is.
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	found, err := tx.Query(ctx, `EXPLAIN (COSTS OFF) SELECT id FROM "`+w.table+`" WHERE id < $1 ORDER BY id DESC LIMIT $2`, [16]byte(before), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := pgx.CollectRows(found, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan := strings.Join(lines, "\n"); !strings.Contains(plan, "_pkey") || !strings.Contains(plan, "Index Cond: (id < ") || strings.Contains(plan, "Sort") {
+		t.Fatalf("a page after Before is not a range of the primary key:\n%s", plan)
+	}
 }

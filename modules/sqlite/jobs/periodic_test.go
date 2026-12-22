@@ -206,3 +206,26 @@ func TestKindEveryShorterThanPollEveryRegistersRunsAndWarnsOnWorkerStart(t *test
 		t.Fatalf("unexpected warning log:\n%s", log)
 	}
 }
+
+func TestASecondScheduleOfAKindNeedsItsOwnNameAndKeysItsJobsOnIt(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	var mu sync.Mutex
+	keys := map[string]bool{}
+	c := w.client(jobs.Options{Clock: clk})
+	k := c.Kind("sweep", func(_ context.Context, job jobs.Job[report]) error {
+		mu.Lock()
+		defer mu.Unlock()
+		keys[strings.SplitN(job.UniqueKey, "@", 2)[0]] = true
+		return nil
+	})
+	k.Every(time.Hour, report{Name: "a"})
+	k.Every(time.Hour, report{Name: "b"}, jobs.ScheduleOptions{Name: "sweep-b"})
+	work(t, c)
+	work(t, c)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(keys) != 2 || !keys["sweep"] || !keys["sweep-b"] {
+		t.Fatalf("the unique keys of the jobs name the schedules %v, want the kind's name and sweep-b", keys)
+	}
+}

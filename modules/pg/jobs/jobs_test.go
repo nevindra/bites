@@ -859,3 +859,35 @@ func TestRescueUsesTheLeaseIndex(t *testing.T) {
 		t.Fatalf("rescue query did not use %s_lease_idx:\n%s", w.table, plan)
 	}
 }
+
+// analytics is a second database. A pool of pgtest is a schema of its own in the one BITES_PG_URL.
+var analytics = pg.NewDatabase("analytics")
+
+func TestAStoreOnThePoolOfASecondDatabaseKeepsItsJobsThereAndTheAppMakesItsTables(t *testing.T) {
+	other := pgtest.OpenDatabase(t, analytics)
+	q := jobs.New(other)
+	ran := make(chan uuid.UUID, 1)
+	welcome := q.Kind("welcome", func(_ context.Context, job jobs.Job[mail]) error {
+		ran <- job.ID
+		return nil
+	})
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Manage(other.Secondary(), q, q.Worker())
+	bitetest.New(t, app)
+	e := enqueue(t, welcome, other, mail{To: "a@b"})
+	select {
+	case id := <-ran:
+		if id != e.ID {
+			t.Fatalf("ran %s, want %s", id, e.ID)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the job of the second database did not run")
+	}
+	var stored int
+	if err := other.QueryRow(ctx, `SELECT count(*) FROM bites_jobs WHERE id = $1`, [16]byte(e.ID)).Scan(&stored); err != nil || stored != 1 {
+		t.Fatalf("the second database holds %d of the job (%v), want it", stored, err)
+	}
+	if _, err := welcome.Enqueue(ctx, pgtest.Open(t), mail{To: "a@b"}); err == nil {
+		t.Errorf("Enqueue on a database with none of the Queue's tables was accepted")
+	}
+}

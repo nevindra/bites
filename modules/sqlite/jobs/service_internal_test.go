@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/sqlite"
 	"github.com/nevindra/bites/modules/sqlite/sqlitetest"
@@ -211,5 +213,108 @@ func TestLocalLeaseTimerCancelsContextPromptlyAtExpiryWithoutWaitingForBeat(t *t
 	clk.Advance(time.Second)
 	if !errors.Is(context.Cause(ctx), ErrLost) {
 		t.Fatalf("ctx cause at lease expiry = %v; want ErrLost promptly at h.until", context.Cause(ctx))
+	}
+}
+
+// Issue #206 (twins-3): a claim with no Options.Clock that waited for the write lock, another
+// writer's or a PauseOf's, runs its job under a whole lease, in the row and as the instance counts
+// it.
+func TestAClaimThatWaitedLongerThanTheLeaseRunsItsJobUnderAWholeLease(t *testing.T) {
+	ctx := context.Background()
+	pauseOf := func(c *Queue, tx *sql.Tx) error {
+		_, _, err := c.PauseOf(ctx, tx, DefaultQueue)
+		return err
+	}
+	for _, row := range []struct {
+		name string
+		kind KindOptions
+		enq  EnqueueOptions
+		hold func(c *Queue, tx *sql.Tx) error
+	}{
+		{"for another writer", KindOptions{MaxAttempts: 1}, EnqueueOptions{}, func(*Queue, *sql.Tx) error { return nil }},
+		{"for a PauseOf", KindOptions{MaxAttempts: 1}, EnqueueOptions{}, pauseOf},
+		{"for a PauseOf, of a kind with a limit", KindOptions{MaxAttempts: 1, MaxRunningPerKey: 1}, EnqueueOptions{LimitKey: "u1"}, pauseOf},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			const lease = time.Second
+			path := filepath.Join(t.TempDir(), "jobs.db")
+			open := func() *sqlite.Pool {
+				p := sqlite.Open(path, sqlite.Options{BusyTimeout: 10 * time.Second, Log: slog.New(slog.DiscardHandler)})
+				t.Cleanup(func() { p.Close() })
+				return p
+			}
+			pool, other := open(), open()
+			c := NewWith(pool, Options{Lease: lease, PollEvery: 20 * time.Millisecond, Log: slog.New(slog.DiscardHandler)})
+			sqlitetest.Migrate(t, pool, c.Migrations())
+			type seen struct {
+				cause   error
+				written time.Duration // what is left of the lease in the row
+				counted time.Duration // what is left of it as the Worker counts it
+			}
+			got := make(chan seen, 1)
+			k := c.Kind("send", func(ctx context.Context, job Job[struct{}]) error {
+				var s seen
+				if r, err := c.Get(context.WithoutCancel(ctx), job.ID); err != nil {
+					t.Error(err)
+				} else {
+					s.written = time.Until(r.LeaseUntil)
+				}
+				c.run.mu.Lock()
+				s.counted = time.Until(c.run.held[job.ID].until)
+				c.run.mu.Unlock()
+				s.cause = context.Cause(ctx)
+				got <- s
+				return ctx.Err()
+			}, row.kind)
+			app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+			app.Manage(c.Worker())
+			bitetest.New(t, app)
+			// Due a moment from now: the Worker has started, and the writer takes the lock before
+			// the claim that finds the job.
+			row.enq.Delay = 300 * time.Millisecond
+			e, err := k.Enqueue(ctx, pool, struct{}{}, row.enq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			holder, err := other.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Rollback()
+			if err := row.hold(c, holder); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(row.enq.Delay + lease + 300*time.Millisecond)
+			if err := holder.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			var s seen
+			select {
+			case s = <-got:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the job did not run after the writer let go")
+			}
+			if s.cause != nil {
+				t.Errorf("the handler began with its ctx ended: %v", s.cause)
+			}
+			if s.written < lease/2 || s.counted < lease/2 {
+				t.Errorf("the handler began with %v of its lease written and %v counted, want most of %v", s.written, s.counted, lease)
+			}
+			if s.counted > s.written+20*time.Millisecond {
+				t.Errorf("the instance counts on %v of the lease and the row has %v: another instance may take the job first", s.counted, s.written)
+			}
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				rec, err := c.Get(ctx, e.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rec.State == StateCompleted {
+					break
+				}
+				if rec.State == StateFailed || time.Now().After(deadline) {
+					t.Fatalf("the job is %s (%s), want completed", rec.State, rec.LastError)
+				}
+			}
+		})
 	}
 }

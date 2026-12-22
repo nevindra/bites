@@ -197,3 +197,58 @@ func TestAJobTakenBackAfterItsSecondAttemptWaitsBeforeItRunsAgain(t *testing.T) 
 		t.Fatalf("after the back-off the job ran attempt %d, want 3", got)
 	}
 }
+
+func TestJobFailRefusesZeroJobNilTxAndNilCauseAndCancelWaitsForIt(t *testing.T) {
+	w := newWorld(t)
+	var zero jobs.Job[mail]
+	if err := zero.Fail(ctx, nil, errors.New("x")); err == nil || !strings.Contains(err.Error(), "not given to a handler") {
+		t.Fatalf("zero Job.Fail: %v", err)
+	}
+	c := w.client(jobs.Options{})
+	var nilTxErr, nilCauseErr error
+	held := make(chan *sql.Tx)
+	release := make(chan struct{})
+	k := c.Kind("fail-checks", func(ctx context.Context, job jobs.Job[mail]) error {
+		nilTxErr = job.Fail(ctx, nil, errors.New("x"))
+		tx, err := w.pool.BeginTx(context.WithoutCancel(ctx), nil)
+		if err != nil {
+			return err
+		}
+		nilCauseErr = job.Fail(ctx, tx, nil)
+		if err := job.Fail(ctx, tx, errors.New("terminal")); err != nil {
+			tx.Rollback()
+			return err
+		}
+		held <- tx
+		<-release
+		return nil
+	})
+	e := enqueue(t, k, w.pool, mail{})
+	worked := make(chan struct{})
+	go func() { defer close(worked); c.Work(context.Background()) }()
+	tx := <-held
+	cancelled := make(chan error, 1)
+	go func() { cancelled <- c.Cancel(ctx, w.pool, e.ID) }()
+	select {
+	case err := <-cancelled:
+		t.Fatalf("Cancel returned %v while Job.Fail tx was open; it must wait", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-cancelled; !errors.Is(err, jobs.ErrFinished) {
+		t.Fatalf("Cancel after Job.Fail committed = %v, want ErrFinished", err)
+	}
+	close(release)
+	<-worked
+	if nilTxErr == nil || !strings.Contains(nilTxErr.Error(), "tx is nil") {
+		t.Fatalf("nil tx error = %v", nilTxErr)
+	}
+	if nilCauseErr == nil || !strings.Contains(nilCauseErr.Error(), "err is nil") {
+		t.Fatalf("nil cause error = %v", nilCauseErr)
+	}
+	if r := get(t, c, e.ID); r.State != jobs.StateFailed || r.LastError != "terminal" {
+		t.Fatalf("job is %s (%q), want failed (terminal)", r.State, r.LastError)
+	}
+}

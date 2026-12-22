@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -185,6 +186,8 @@ func TestKindRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 	mustPanic(t, "twice", `sqlite/jobs.Queue.Kind("send"): a kind of this name is registered`, func() { c.Kind("send", ok, jobs.KindOptions{Queue: c.Named("mail")}) })
 	mustPanic(t, "default queue", `KindOptions.Queue is not given and the queue "default" is not one of Options.Queues`, func() { c.Kind("other", ok) })
 	mustPanic(t, "undeclared", `sqlite/jobs.Queue.Named("smtp"): the queue is not one of Options.Queues (mail)`, func() { c.Named("smtp") })
+	other := jobs.NewWith(sqlitetest.Open(t), jobs.Options{Queues: map[string]int{"mail": 2}})
+	mustPanic(t, "another queue's", `KindOptions.Queue "mail" was made by another Queue`, func() { c.Kind("elsewhere", ok, jobs.KindOptions{Queue: other.Named("mail")}) })
 	mustPanic(t, "json", "cannot be encoded as JSON", func() {
 		c.Kind("chan", func(context.Context, jobs.Job[chan int]) error { return nil }, jobs.KindOptions{Queue: c.Named("mail")})
 	})
@@ -559,5 +562,94 @@ func TestAStoreOnThePoolOfASecondDatabaseKeepsItsJobsThereAndTheAppMakesItsTable
 	}
 	if _, err := welcome.Enqueue(ctx, sqlitetest.Open(t), mail{To: "a@b"}); err == nil || !strings.Contains(err.Error(), `the database "analytics"`) {
 		t.Errorf("Enqueue on the default database's pool = %v; want an error naming the Queue's database", err)
+	}
+}
+
+// ADR 0095: a pause stops the claiming, not the jobs already running.
+func TestAJobAlreadyRunningGoesOnToItsEndWhenItsQueueIsPaused(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	k := c.Kind("pausing", func(ctx context.Context, job jobs.Job[mail]) error {
+		_, err := c.Pause(ctx, w.pool, jobs.DefaultQueue, "paused from inside a running job")
+		return err
+	})
+	e := enqueue(t, k, w.pool, mail{})
+	work(t, c)
+	if r := get(t, c, e.ID); r.State != jobs.StateCompleted {
+		t.Fatalf("the running job is %s after its queue was paused, want completed", r.State)
+	}
+}
+
+func TestAJobOfAKindThisInstanceDoesNotKnowIsLeftForOneThatDoes(t *testing.T) {
+	w := newWorld(t)
+	old, upgraded := w.client(jobs.Options{}), w.client(jobs.Options{})
+	old.Kind("send", func(context.Context, jobs.Job[mail]) error { return nil })
+	k := upgraded.Kind("export", func(context.Context, jobs.Job[mail]) error { return nil })
+	e := enqueue(t, k, w.pool, mail{})
+	if n := work(t, old); n != 0 {
+		t.Fatalf("an instance ran %d jobs of a kind it does not know", n)
+	}
+	if r := get(t, old, e.ID); r.State != jobs.StateAvailable || r.Attempt != 0 {
+		t.Fatalf("the job is %s, attempt %d", r.State, r.Attempt)
+	}
+	if n := work(t, upgraded); n != 1 {
+		t.Fatalf("the instance that knows the kind ran %d", n)
+	}
+}
+
+// ADR 0112: what an event bus is for (several reactions to one change, all or none) is a function
+// that enqueues one job of each kind in the change's transaction.
+func TestSeveralKindsEnqueuedInOneTransactionAreAllStoredOrNoneIsAndRunOnlyAfterTheCommit(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	var ran []string
+	record := func(name string) func(context.Context, jobs.Job[mail]) error {
+		return func(_ context.Context, job jobs.Job[mail]) error {
+			ran = append(ran, name+":"+job.Args.To)
+			return nil
+		}
+	}
+	welcome := c.Kind("welcome", record("welcome"))
+	audit := c.Kind("audit", record("audit"))
+	index := c.Kind("index", record("index"))
+	reactions := func(db sqlite.DB, to string) error {
+		for _, k := range []*jobs.Kind[mail]{welcome, audit, index} {
+			if _, err := k.Enqueue(ctx, db, mail{To: to}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// The third enqueue is refused, so the caller returns the error and the transaction is rolled
+	// back: the two jobs enqueued before it are gone with it.
+	failed := must(w.pool.BeginTx(ctx, nil))
+	enqueue(t, welcome, failed, mail{To: "failed@example.com"})
+	enqueue(t, audit, failed, mail{To: "failed@example.com"})
+	if _, err := index.Enqueue(ctx, failed, mail{To: strings.Repeat("x", jobs.MaxArgs)}); err == nil {
+		t.Fatal("an enqueue over MaxArgs was accepted")
+	}
+	failed.Rollback()
+
+	tx := must(w.pool.BeginTx(ctx, nil))
+	defer tx.Rollback()
+	if err := reactions(tx, "ada@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if n := work(t, c); n != 0 || len(ran) != 0 {
+		t.Fatalf("Work ran %d jobs (%v) before the transaction committed", n, ran)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if n := work(t, c); n != 3 {
+		t.Fatalf("Work ran %d jobs after the commit, want the three reactions and nothing of the failed transaction", n)
+	}
+	slices.Sort(ran)
+	if want := []string{"audit:ada@example.com", "index:ada@example.com", "welcome:ada@example.com"}; !slices.Equal(ran, want) {
+		t.Fatalf("the handlers ran %v, want %v", ran, want)
+	}
+	if counts := must(c.Counts(ctx)); len(counts) != 1 || counts[0].Jobs != 3 {
+		t.Fatalf("Counts = %+v: a job of the rolled-back transaction was stored", counts)
 	}
 }

@@ -126,3 +126,37 @@ func TestPriorityAndRunTimeOrderTheJobsOfAQueue(t *testing.T) {
 		t.Fatalf("order %v", order)
 	}
 }
+
+func TestDefaultBackoffDoublesFromOneSecondToAnHourWithAFifthOfJitter(t *testing.T) {
+	for attempt, base := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 5: 16 * time.Second, 12: 2048 * time.Second, 13: time.Hour, 40: time.Hour} {
+		for range 50 {
+			if d := jobs.DefaultBackoff(attempt); d < base || d > base+base/5 {
+				t.Fatalf("DefaultBackoff(%d) = %v, want %v to %v", attempt, d, base, base+base/5)
+			}
+		}
+	}
+}
+
+func TestAKindsOwnBackoffReplacesTheDefault(t *testing.T) {
+	w := newWorld(t)
+	clk := bitetest.NewClock()
+	c := w.client(jobs.Options{Clock: clk})
+	k := c.Kind("flaky", func(context.Context, jobs.Job[mail]) error { return errors.New("no") },
+		jobs.KindOptions{Backoff: func(attempt int) time.Duration { return time.Duration(attempt) * 10 * time.Minute }})
+	e := enqueue(t, k, w.pool, mail{})
+	work(t, c)
+	if r := get(t, c, e.ID); !r.RunAt.Equal(clk.Now().Add(10 * time.Minute)) {
+		t.Fatalf("run at %v, want ten minutes after %v", r.RunAt, clk.Now())
+	}
+}
+
+func TestANegativeSnoozeIsAFailedAttemptNamingTheMistake(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	k := c.Kind("s", func(context.Context, jobs.Job[mail]) error { return jobs.Snooze(-time.Second) })
+	e := enqueue(t, k, w.pool, mail{})
+	work(t, c)
+	if r := get(t, c, e.ID); r.Attempt != 1 || !strings.Contains(r.LastError, "sqlite/jobs.Snooze(-1s): a snooze is a time to wait") {
+		t.Fatalf("attempt %d, error %q", r.Attempt, r.LastError)
+	}
+}

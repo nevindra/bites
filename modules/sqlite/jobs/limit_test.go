@@ -2,6 +2,8 @@ package jobs_test
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,4 +38,32 @@ func TestJobsLeftInTheOldQueueOfALimitedKindThatMovedKeepItsLimit(t *testing.T) 
 	if most.Load() != 1 {
 		t.Fatalf("%d jobs of one key ran at once after the kind moved to a queue of its own, want 1", most.Load())
 	}
+}
+
+// ADR 0095: a key on a kind with no limit, a key on another queue, a key too long and a negative
+// limit are refused, each naming what to change.
+func TestALimitKeyIsRefusedWhereNoLimitCountsIt(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{Queues: map[string]int{jobs.DefaultQueue: 1, "other": 1}})
+	free := c.Kind("free", func(context.Context, jobs.Job[mail]) error { return nil })
+	limited := c.Kind("limited", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{MaxRunningPerKey: 1})
+	for _, tc := range []struct {
+		k    *jobs.Kind[mail]
+		o    jobs.EnqueueOptions
+		want string
+	}{
+		{free, jobs.EnqueueOptions{LimitKey: "a"}, "the kind has no MaxRunningPerKey"},
+		{limited, jobs.EnqueueOptions{LimitKey: "a", Queue: c.Named("other")}, "goes on its kind's queue"},
+		{limited, jobs.EnqueueOptions{LimitKey: strings.Repeat("x", 513)}, "the limit key is 513 bytes"},
+	} {
+		if _, err := tc.k.Enqueue(ctx, w.pool, mail{}, tc.o); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Enqueue(%+v) = %v, want %q", tc.o, err, tc.want)
+		}
+	}
+	defer func() {
+		if v := fmt.Sprint(recover()); !strings.Contains(v, "MaxRunningPerKey is -1") {
+			t.Fatalf("a negative MaxRunningPerKey panicked with %q", v)
+		}
+	}()
+	c.Kind("bad", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{MaxRunningPerKey: -1})
 }
