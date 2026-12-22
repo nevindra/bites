@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -337,9 +338,9 @@ func New(o Options) bites.Middleware {
 			keys = defaultKeys
 		}
 		if size == 0 {
-			size = max(defaultBytes, 2*o.MaxAnswer)
+			size = max(defaultBytes, 2*min(o.MaxAnswer, math.MaxInt/2))
 		}
-		if size < 2*o.MaxAnswer {
+		if size/2 < o.MaxAnswer { // not size < 2*MaxAnswer, which wraps for a MaxAnswer near MaxInt
 			refuse("MaxBytes is %d, under twice MaxAnswer of %d: the store must hold at least two of the largest answers, so give a larger MaxBytes or a smaller MaxAnswer", size, o.MaxAnswer)
 		}
 		if size < o.MaxAnswer+entryRoom {
