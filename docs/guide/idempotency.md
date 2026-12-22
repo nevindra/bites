@@ -32,11 +32,13 @@ func charge(ctx context.Context, in Charge) (bites.Created[Receipt], error) {
 
 Make the middleware with `idempotency.New` and give it to the routes that take payments with `Use`.
 
+<!-- compiles-with: var token bites.Secret -->
 <!-- compiles: body -->
 ```go
 pay := idempotency.New(idempotency.Options{Required: true})
 app.Use(middleware.RequestID())
-app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
+payments := app.Require(bites.BearerToken(token))
+payments.Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
 
 - `Required` answers a request with no key 400 problem+json located `header.Idempotency-Key`. Without it, a request with no key runs unprotected, which is what an optional key means.
@@ -70,15 +72,21 @@ A key belongs to the credentials that sent it, to one route and to one host, so 
 
 A route that reads a credential anywhere else, such as [`bites.APIKey`](../reference/policies.md#apikey) in `X-API-Key`, needs a `Scope`. `app.Check` refuses its `POST` and `PATCH` without one. A header a Provider reads by hand is not seen, so give that route a `Scope` too.
 
-A middleware runs before the Providers, so it cannot know the user's id. If your tokens are renewed between a request and its retry, the retry is a new key and runs again. Give `Scope` a value that stays the same for a client:
+A replay is answered before any Provider or policy runs, so `Scope` alone decides who reads a kept answer. Return a value only its owner can send: the credential itself. It is hashed and never stored.
 
+<!-- compiles-with: var key bites.Secret -->
 <!-- compiles: body -->
 ```go
 pay := idempotency.New(idempotency.Options{
-	Scope: func(req bites.Request) string { return req.Header("X-Tenant") },
+	Scope: func(req bites.Request) string { return req.Header("X-API-Key") },
 })
-app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
+partners := app.Require(bites.APIKey("X-API-Key", key))
+partners.Post("/accounts/{account}/charges", charge, bites.Use(pay))
 ```
+
+A header the client may write freely, such as a tenant or a user id, is not enough alone. To keep one client's tenants apart, join it to the credential: `req.Header("Authorization") + "\n" + req.Header("X-Tenant")`.
+
+A middleware runs before the Providers, so it cannot know the user's id. A token renewed between a request and its retry makes the retry a new key, and it runs again.
 
 A webhook has no credentials of its own, signed or not. Give its route `Scope` returning `""`, `Required`, and the provider's event id as the key. A second delivery gets the first answer. Such a key must be unguessable, since it is all a client needs to read the answer.
 

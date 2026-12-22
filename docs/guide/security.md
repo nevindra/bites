@@ -377,7 +377,7 @@ The [OpenAPI document](./openapi.md) reads the security of each route from what 
 
 A Provider that reads a credential with `req.Header(...)` states nothing. Ask for the credential type, and the document knows.
 
-A permission for every route, refused at start when one is missing, is [`UseEach`](../reference/middleware.md#useeach). An authorization check keyed on the operation ID, with an exempt list and an audit row of the final status, is written once and built for each route. A route without an entry stops the program instead of being served open. That includes the API document and the metrics page, which the function sees marked `Builtin`.
+A table with an entry for every route, refused at start when one is missing, is [`UseEach`](../reference/middleware.md#useeach). An audit row keyed on the operation ID, with an exempt list and the final status, is written once and built for each route. A route without an entry stops the program instead of being served without it. That includes the API document and the metrics page, which the function sees marked `Builtin`.
 
 See [Default-deny: a middleware built for each route](./middleware.md#default-deny-a-middleware-built-for-each-route).
 

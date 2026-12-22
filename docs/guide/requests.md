@@ -579,7 +579,7 @@ type PurchaseOrder struct {
 type CreatePurchase struct{ Body PurchaseOrder }
 
 func createPurchase(ctx context.Context, in CreatePurchase) (bites.Created[PurchaseOrder], error) {
-	return bites.Created[PurchaseOrder]{Location: "/orders/" + in.Body.ID, Body: in.Body}, nil
+	return bites.Created[PurchaseOrder]{Location: "/orders/" + url.PathEscape(in.Body.ID), Body: in.Body}, nil
 }
 ```
 

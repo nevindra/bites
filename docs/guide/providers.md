@@ -52,12 +52,8 @@ Register a Provider with [`app.Provide`](../reference/providers.md#appprovide), 
 
 <!-- compiles: decls -->
 ```go
-func credentialFromHeader(ctx context.Context, req bites.Request) (Credential, error) {
-	token := strings.TrimPrefix(req.Header("Authorization"), "Bearer ")
-	if token == "" {
-		return Credential{}, bites.Unauthorized("no credential")
-	}
-	return Credential{Token: token}, nil
+func credentialFromHeader(ctx context.Context, token bites.BearerCredential) (Credential, error) {
+	return Credential{Token: string(token)}, nil
 }
 
 func (u *Users) FromCredential(ctx context.Context, d struct {
@@ -113,13 +109,14 @@ Host: api.example.com
 
 HTTP/1.1 401 Unauthorized
 Content-Type: application/problem+json
+WWW-Authenticate: Bearer realm="api"
 
-{"title":"Unauthorized","status":401,"detail":"no credential"}
+{"title":"Unauthorized","status":401,"detail":"a Bearer token is required","code":"unauthorized"}
 ```
 
 **Log attributes:** `d.Req.AddLogAttrs(slog.String("user", name))` puts the user on the line the [access log](./first-party-middleware.md#logging-each-request) writes. The access log is an [Observer](./observability.md) that writes when the request has ended, after every Provider has run.
 
-**Common credentials:** a Provider that asks for a `bites.BearerCredential`, a `bites.BasicCredential`, or a field `bites.APIKeyCredential` tagged `header:"X-API-Key"` gets the token parsed. The framework answers the 401 with its challenge when there is none, and adds the scheme to the API document. The Provider decides whether the credential is good. See [Authentication](./security.md#authentication).
+**Common credentials:** `credentialFromHeader` asks for a [`bites.BearerCredential`](../reference/providers.md#bearercredential). The framework reads the header, answers the 401 with its challenge when there is none, and adds the scheme to the API document. A `bites.BasicCredential`, or a field `bites.APIKeyCredential` tagged `header:"X-API-Key"`, works the same way. The Provider decides whether the credential is good. See [Authentication](./security.md#authentication).
 
 ## Depending on another Provider
 
@@ -246,100 +243,37 @@ A type has one Provider in a scope:
 - `Router.Provide` of a type the app or an enclosing Router provides replaces it for the Router's routes and the groups made from it. `Check` logs the replacement at Info with both lines.
 - Providers that need the type, wherever registered, receive the replacement on the routes it covers.
 
+<!-- compiles-with: var internalKey bites.Secret -->
 <!-- compiles: body -->
 ```go
 users := &Users{}
 app.Provide(credentialFromHeader)
 app.Provide(users.FromCredential)
 
-internal := app.Public().Group("/internal")
-internal.Provide(func(ctx context.Context, req bites.Request) (User, error) {
-	return User{Name: "service:" + req.Header("X-Service")}, nil
+internal := app.Require(bites.APIKey("X-Internal-Key", internalKey)).Group("/internal")
+internal.Provide(func(ctx context.Context, d struct{}) (User, error) {
+	return User{Name: "internal"}, nil
 })
 internal.Get("/me", whoAmI)
 ```
 
 Under `/internal`, `User` no longer comes from a credential, and the `Credential` Provider does not run there at all. A test uses the same call to put a fake user in place of the real one.
 
-## A session on every route, and the user in the handlers that ask
+## Requiring the user on every route
 
-To authenticate every route and still hand the user to a handler, split the two jobs:
-
-- One [`UseEach`](../reference/app.md#appuseeach) guard proves who is calling and passes the proof on in the context.
-- A Provider reads that proof for the Inputs that ask.
-
-A Provider registered alone is the other way round: authentication only where an Input has a field for it, and a route whose Input has no such field is open. The guard leaves no route out. The Provider keeps the handler's signature honest.
-
-The guard runs first, so the context it gives to `next.Call` is the one the Providers and the handler receive.
-
-<!-- compiles: decls -->
-```go
-// Account is who the guard proved.
-type Account struct{ ID, Name string }
-
-type accountKey struct{}
-
-// authenticate checks the credential; the application's own lookup goes here.
-func authenticate(ctx context.Context, req bites.Request) (Account, error) {
-	id := req.Header("X-Session")
-	if id == "" {
-		return Account{}, bites.Unauthorized("not signed in")
-	}
-	return Account{ID: id, Name: "ada"}, nil
-}
-
-// requireSession is the function given to UseEach. It is called for every route, so a route
-// is guarded unless this function says otherwise, by name.
-func requireSession(r bites.RouteInfo) (bites.Middleware, error) {
-	if r.OperationID == "login" || r.Builtin == bites.BuiltinOpenAPI {
-		return nil, nil // the few public routes, and the API document by its built-in name
-	}
-	return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-		acct, err := authenticate(ctx, req)
-		if err != nil {
-			return bites.Response{}, err // a 401 here, before any Provider or the handler
-		}
-		return next.Call(context.WithValue(ctx, accountKey{}, acct)), nil
-	}), nil
-}
-
-// accountFromContext is the Provider: it does not authenticate, it reads what the guard proved.
-func accountFromContext(ctx context.Context, _ struct{}) (Account, error) {
-	acct, ok := ctx.Value(accountKey{}).(Account)
-	if !ok {
-		return Account{}, bites.Unauthorized("not signed in") // an exempt route that asked for a user
-	}
-	return acct, nil
-}
-
-type MeInput struct{ Account Account }
-
-func me(ctx context.Context, in MeInput) (Greeting, error) {
-	return Greeting{Name: in.Account.Name}, nil
-}
-
-func login(ctx context.Context, in struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil }
-```
+A Provider runs only where an Input or a policy asks for its type. To require the user on every route of a Router, ask with a policy. A handler that wants the user still asks in its Input, and the Provider runs once a request.
 
 <!-- compiles: body -->
 ```go
-app.UseEach(requireSession)
-app.Provide(accountFromContext)
-app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
-app.Public().Post("/login", login, bites.OperationID("login"))
-app.Public().Get("/me", me)
+users := &Users{}
+app.Provide(credentialFromHeader)
+app.Provide(users.FromCredential)
+
+signedIn := app.Require(bites.Authenticated[User]())
+signedIn.Get("/me", whoAmI)
 ```
 
-This gives three guarantees:
-
-- **A route nobody remembered is guarded.** `requireSession` returns a middleware for everything but the names it exempts. A route added next year is behind the session without anyone editing the guard. A route that should be public is a line in the exempt test that a reviewer reads.
-- **The routes the app registers for itself are in the list.** `OpenAPI` and `observe.ServeMetrics` are passed to the function with `Builtin` set to `"openapi"` or `"metrics"`. The example serves the document openly on purpose.
-  - A guard that did not mention it would answer 401 for it, and a function that refuses what it does not know would stop the program at start, naming it. The health paths of `Options.Health` are not passed: they are answered before routing and need no credential, which is what a load balancer's probe has.
-- **The user reaches only the handlers that ask.** `/ping`, with no `Account` in its Input, never runs the Provider and costs what a route with the guard costs. A Provider that finds no user in the context answers 401, which only an exempt route that asks for one can reach.
-
-The guard sees a request before the Input is decoded. It can read headers and cookies, not a path parameter or a body. A rule that depends on them (the owner of the order in the path) is checked in the Provider or the handler, with the proof already on the context. For an object a group prefix names, see [An object in the path](./policies.md#an-object-in-the-path).
-
-A guard's refusal (the 401 above) is a returned error, answered as problem+json like any other ([errors](./errors.md)).
+See [Policies](./policies.md).
 
 ## What is refused at Registration
 
@@ -394,7 +328,7 @@ func userFromCookie(ctx context.Context, req bites.Request) (User, error) {
 	if _, ok := req.Cookie("sid"); !ok {
 		return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in first"))
 	}
-	return User{Name: "ada"}, nil
+	return User{Name: "ada"}, nil // look the session id up here
 }
 
 type Feed struct {

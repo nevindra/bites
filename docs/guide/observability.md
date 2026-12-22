@@ -127,13 +127,13 @@ Its attributes and options are on [the first-party page](./first-party-middlewar
 
 <!-- compiles: decls -->
 ```go
-func newShapedLog() *bites.App {
+func newShapedLog(scrape bites.Secret) *bites.App {
 	m := observe.NewMetrics()
 	app := bites.New(bites.Options{Observers: []bites.Observer{m, observe.AccessLog(observe.AccessLogOptions{
 		Skip:    []string{"/metrics"},   // a scrape that succeeds writes no line; one that fails does
 		Headers: []string{"User-Agent"}, // header.user-agent on each line of a request that sent it
 	})}})
-	observe.ServeMetrics(app.Public(), "/metrics", m)
+	observe.ServeMetrics(app.Require(bites.BearerToken(scrape)), "/metrics", m) // the token Prometheus sends
 	return app
 }
 ```
@@ -154,12 +154,10 @@ An entry in `Skip` is the route's pattern with its Router's prefix, as `Outcome.
 
 <!-- compiles: decls -->
 ```go
-func operators(ctx context.Context, d struct{}) error { return nil }
-
-func newCounted() *bites.App {
+func newCounted(scrape bites.Secret) *bites.App {
 	m := observe.NewMetrics()
 	app := bites.New(bites.Options{Observers: []bites.Observer{observe.AccessLog(), m}})
-	observe.ServeMetrics(app.Require(bites.Allow(operators)), "/metrics", m) // the policy chooses who reads it
+	observe.ServeMetrics(app.Require(bites.BearerToken(scrape)), "/metrics", m) // the policy chooses who reads it
 	app.Public().Get("/ping", func(ctx context.Context, in struct{}) (bites.Text, error) { return bites.Text{Body: "pong"}, nil })
 	return app
 }

@@ -21,10 +21,11 @@ type Line struct {
 	Text string
 }
 
+// userFromHeader stands in for a real sign-in: anyone can write a header.
 func userFromHeader(ctx context.Context, d struct {
-	Name string `header:"X-User"`
+	Name bites.Opt[string] `header:"X-User"`
 }) (User, error) {
-	name := d.Name
+	name := d.Name.Or("")
 	if name == "" {
 		return User{}, bites.Unauthorized("no user")
 	}
@@ -76,8 +77,10 @@ func (c *Chat) Join(ctx context.Context, in JoinChat, s *bites.Socket[Line]) (bi
 ```go
 chat := newChat()
 app.Provide(userFromHeader)
-app.Public().WebSocket("/chat", chat.Join)
+app.Require(bites.Authenticated[User]()).WebSocket("/chat", chat.Join)
 ```
+
+**The header is a stand-in**, so this page can show who speaks. In an application, the Provider verifies a credential, such as [a session cookie](#a-browser-and-its-credential). With none, the handshake is a 401.
 
 A client sends the upgrade request, then frames. The first exchange is HTTP and the rest is WebSocket:
 
@@ -631,7 +634,7 @@ Other origins are listed:
 app = bites.New(bites.Options{Origins: []string{"https://app.example.com"}})
 
 // for one route; the route's list replaces the app's
-app.Public().WebSocket("/chat", (&Chat{}).Join, bites.AllowOrigins("https://app.example.com", "http://localhost:5173"))
+app.Require(bites.Authenticated[User]()).WebSocket("/chat", (&Chat{}).Join, bites.AllowOrigins("https://app.example.com", "http://localhost:5173"))
 ```
 
 - [`Options.Origins`](../reference/websocket.md#optionsorigins) sets the app's list, the origins of your own pages. [`CSRF`](../reference/security.md#middlewarecsrfoptions) with no `Origins` takes the same list, so a page with forms and sockets is named once. See the [security guide](./security.md#refusing-cross-site-forgeries).

@@ -25,7 +25,7 @@ func signup(ctx context.Context, in Signup) (bites.SeeOther, error) {
 	if f.Age.Or(18) < 13 {
 		return bites.SeeOther{}, bites.Forbidden("too young")
 	}
-	return bites.SeeOther{Location: "/welcome?name=" + string(f.Name)}, nil
+	return bites.SeeOther{Location: "/welcome?name=" + url.QueryEscape(string(f.Name))}, nil
 }
 ```
 

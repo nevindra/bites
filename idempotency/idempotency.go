@@ -54,14 +54,17 @@ type Options struct {
 	// different keys. When nil the scope is what the request presents as credentials: every line of
 	// its Authorization header and of its Cookie header, so two clients with different tokens or
 	// sessions never share a key and the key is never visible to a client that does not hold the
-	// same credentials. The default does not cover a credential carried anywhere else, so a POST or
-	// PATCH route whose policy or Provider reads an API key from another header or from the query
-	// (bites.APIKey, bites.APIKeyCredential) is refused at Registration until Scope is set, for
-	// example func(req bites.Request) string { return req.Header("X-API-Key") }; what Scope returns
-	// is hashed and never stored. A check that reads such a header by hand declares nothing, so
-	// give it a Scope too. A middleware runs before the Providers of ADR 0048, so it cannot know
-	// the user's id. A Scope that returns "" gives every request the same scope, which is for a
-	// route whose callers are not authenticated (a webhook) and whose keys are unguessable.
+	// same credentials. A replay is answered before any Provider or policy runs, so what Scope
+	// returns must be a value only the key's owner can send, such as the credential itself, and
+	// never a tenant or user id the client writes freely. The default does not cover a credential
+	// carried anywhere else, so a POST or PATCH route whose policy or Provider reads an API key
+	// from another header or from the query (bites.APIKey, bites.APIKeyCredential) is refused at
+	// Registration until Scope is set, for example
+	// func(req bites.Request) string { return req.Header("X-API-Key") }; what Scope returns is
+	// hashed and never stored. A check that reads such a header by hand declares nothing, so give
+	// it a Scope too. A middleware runs before the Providers of ADR 0048, so it cannot know the
+	// user's id. A Scope that returns "" gives every request the same scope, which is for a route
+	// whose callers are not authenticated (a webhook) and whose keys are unguessable.
 	Scope func(bites.Request) string
 
 	// TTL is how long an answer is kept after it was produced; 24 hours when zero, at least a

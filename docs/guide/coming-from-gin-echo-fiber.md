@@ -223,6 +223,7 @@ What the three add as middleware, often from a contrib module, and where it is i
 | Hosts allowed | gin-contrib `secure` `AllowedHosts` | none | `hostauthorization.New(...)`, a 403 | [`Options.Hosts`](./deploying.md#serving-only-your-own-hosts), a 421 before any middleware |
 | Health and readiness | none | none | `healthcheck.New()` | on by default: `/livez` and `/readyz` ([deploying](./deploying.md#health-readiness-and-the-shutdown-delay)) |
 
+<!-- compiles-with: var scrape bites.Secret -->
 <!-- compiles: body -->
 ```go
 m := observe.NewMetrics()
@@ -235,7 +236,7 @@ logged := bites.New(bites.Options{
 })
 logged.Use(middleware.RequestID(), middleware.SecurityHeaders(), stamp)
 logged.Use(limit.NewRate(limit.RateOptions{Name: "api", Limit: 600, Period: time.Minute, Burst: 100}))
-observe.ServeMetrics(logged.Public(), "/metrics", m)
+observe.ServeMetrics(logged.Require(bites.BearerToken(scrape)), "/metrics", m)
 logged.Public().Get("/orders/{id}", getOrder, bites.Timeout(2*time.Second))
 logged.Public().Post("/shops/{shop_id}/orders", placeOrder, bites.MaxBody(64<<10))
 ```

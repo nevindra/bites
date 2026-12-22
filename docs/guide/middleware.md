@@ -21,7 +21,7 @@ func ping(ctx context.Context, in Ping) (Pong, error) {
 }
 ```
 
-## Answering 401 before the handler runs
+## Answering before the handler runs
 
 A [`Middleware`](../reference/middleware.md#middleware) has a `Serve` method. It takes the context, a read-only [`Request`](../reference/middleware.md#request) and a [`Next`](../reference/middleware.md#next), and returns a [`Response`](../reference/middleware.md#response) and an error. [`bites.MiddlewareFunc`](../reference/middleware.md#middlewarefunc) makes one from a function.
 
@@ -29,17 +29,18 @@ To short-circuit, return without calling `next`. To pass the request on, call [`
 
 <!-- compiles: decls -->
 ```go
-func requireToken(token string) bites.Middleware {
+// killSwitch answers 503 while off reports that the routes are switched off.
+func killSwitch(off func() bool) bites.Middleware {
 	return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-		if req.Header("Authorization") != "Bearer "+token {
-			return bites.Response{}, bites.Unauthorized("missing or wrong token")
+		if off() {
+			return bites.Response{}, bites.ServiceUnavailable("switched off for now")
 		}
 		return next.Call(ctx), nil
 	})
 }
 ```
 
-To refuse a request, return an error. `return bites.Response{}, bites.Unauthorized("missing token")` is answered as a handler's error is: a problem+json carrying the request ID. The middleware outside this one sees that answer as a `Response`.
+To refuse a request, return an error. `return bites.Response{}, bites.ServiceUnavailable("switched off for now")` is answered as a handler's error is: a problem+json carrying the request ID. The middleware outside this one sees that answer as a `Response`.
 
 - Any [`StatusError`](../reference/errors.md#statuserror) works: `Forbidden`, `TooManyRequests`, `ServiceUnavailable`.
 - So does an error of your own that states its answer with `HTTPError`.
@@ -63,20 +64,21 @@ To bound a handler's time, use the route option [`Timeout`](./first-party-middle
 GET /ping HTTP/1.1
 Host: example.com
 
-HTTP/1.1 401 Unauthorized
+HTTP/1.1 503 Service Unavailable
 Content-Type: application/problem+json
 
-{"title":"Unauthorized","status":401,"detail":"missing or wrong token"}
+{"title":"Service Unavailable","status":503,"detail":"switched off for now"}
 ```
 
 [`req.Cookie(name)`](../reference/middleware.md#requestcookie) returns the value of the first cookie of that name and whether there was one, with no allocation:
 
-<!-- compiles-with: var req bites.Request -->
+<!-- compiles-with: var req bites.Request; var next bites.Next -->
 <!-- compiles: body returns (bites.Response, error) -->
 ```go
-if _, ok := req.Cookie("session"); !ok {
-	return bites.Response{}, bites.Unauthorized("no session")
+if theme, ok := req.Cookie("theme"); ok {
+	req.AddLogAttrs(slog.String("theme", theme))
 }
+return next.Call(ctx), nil
 ```
 
 It reads the `Cookie` header as the `Cookie` section does: quotes removed, malformed pairs skipped. A handler does not use it. It names the cookie in the `Cookie` section of its Input and receives it decoded and checked.
@@ -128,23 +130,24 @@ Where a middleware is registered decides which requests it sees.
 
 [`Router.Use`](../reference/app.md#routeruse) adds middleware to every route of a Router and of the groups made from it, in any order relative to the routes. The option [`bites.Use`](../reference/middleware.md#use) does the same on one route.
 
+<!-- compiles-with: var reportsOff, ordersOff func() bool -->
 <!-- compiles: body -->
 ```go
 app.Use(servedBy("a"))
 
-admin := app.Public().Group("/admin")
-admin.Use(requireToken("s3cret"))
-admin.Get("/ping", ping)
+reports := app.Public().Group("/reports")
+reports.Use(killSwitch(reportsOff))
+reports.Get("/ping", ping)
 
 app.Public().Get("/ping", ping, bites.Use(servedBy("route")))
 orders := app.Public().Group("/orders")
-orders.Use(requireToken("orders"))
+orders.Use(killSwitch(ordersOff))
 orders.Get("/ping", ping)
 ```
 
-Group and route middleware run after the match. A request for `/admin/nothing` never reaches `requireToken`: the 404 is answered inside `servedBy("a")` and nowhere else.
+Group and route middleware run after the match. A request for `/reports/nothing` never reaches `killSwitch`: the 404 is answered inside `servedBy("a")` and nowhere else.
 
-Use the app level for what every answer needs (an ID, a log line, CORS). Use a group or a route for what only some routes need (authentication, a timeout).
+Use the app level for what every answer needs (an ID, a log line, CORS). Use a group or a route for what only some routes need (a timeout, a kill switch). Who may call a route is not a middleware: it is a [policy](./policies.md), and [`bites.BearerToken`](../reference/policies.md#bearertoken) checks a shared token.
 
 ## The order a request goes through
 
@@ -157,15 +160,15 @@ Within one list the first middleware given is outermost, and the answer comes ba
 5. The Input is decoded and its `Validate` method runs.
 6. The handler.
 
-Providers and decoding come after middleware. A middleware that refuses a request spares the cost of both, and a request with a malformed body and no token is told about the token, not the body.
+Providers and decoding come after middleware. A middleware that refuses a request spares the cost of both, and a request with a malformed body to a switched-off route is told about the switch, not the body.
 
 ## Default-deny: a middleware built for each route
 
-Every route already states who may call it, or it does not start. That is a [policy](./policies.md), and it is where a check of the caller belongs. `UseEach` is for what a policy is not: a middleware that needs the route's identity, such as an audit row or a permission table keyed on the operation ID.
+Every route already states who may call it, or it does not start. That is a [policy](./policies.md), and it is where a check of the caller belongs. `UseEach` is for what a policy is not: a middleware that needs the route's identity, such as an audit row keyed on the operation ID.
 
 A middleware from `app.Use` runs before the route is matched, so it cannot know which route it serves. [`UseEach`](../reference/middleware.md#useeach) builds a middleware for each route at Registration, from the route's identity, and can refuse the route.
 
-A permission table needs this: every route needs an entry, a route without one must not be served, and a short exempt list skips the check. A `Use(perm("deals.list"))` on each route cannot do it, because a route registered without it is open and nothing says so.
+An audit table needs this: every route needs an entry, a route without one must not be served, and a short exempt list skips the record. A `Use(audit("deals.list"))` on each route cannot do it, because a route registered without it goes unrecorded and nothing says so.
 
 The function is called once for each route with a [`RouteInfo`](../reference/middleware.md#routeinfo):
 
@@ -178,31 +181,27 @@ It returns a middleware for that route, `nil` for none (the exempt list), or an 
 
 <!-- compiles: decls -->
 ```go
-var permissions = map[string]string{
-	"deals.list":   "deals:read",
-	"deals.create": "deals:write",
+var actions = map[string]string{
+	"deals.list":   "view the deals",
+	"deals.create": "open a deal",
 }
 
 var exempt = map[string]bool{"health.check": true}
 
-// permissionFor is the function given to UseEach.
-func permissionFor(audit func(op string, status int)) func(bites.RouteInfo) (bites.Middleware, error) {
+// auditFor is the function given to UseEach.
+func auditFor(record func(action string, status int)) func(bites.RouteInfo) (bites.Middleware, error) {
 	return func(r bites.RouteInfo) (bites.Middleware, error) {
 		if exempt[r.OperationID] {
-			return nil, nil // no check for this route
+			return nil, nil // no record for this route
 		}
-		perm, ok := permissions[r.OperationID]
+		action, ok := actions[r.OperationID]
 		if !ok {
-			return nil, errors.New("operation " + strconv.Quote(r.OperationID) + " has no permission in the table")
+			return nil, errors.New("operation " + strconv.Quote(r.OperationID) + " has no audit action in the table")
 		}
-		op := r.OperationID // the middleware closes over it: no lookup at request time
+		// The middleware closes over action: no lookup at request time.
 		return bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-			if !strings.Contains(req.Header("X-Permissions"), perm) {
-				audit(op, 403)
-				return bites.Response{}, bites.Forbidden("missing permission %s", perm)
-			}
 			res := next.Call(ctx)
-			audit(op, res.Status()) // the final status, as the client sees it
+			record(action, res.Status()) // the final status, a policy's 401 or 403 included
 			return res, nil
 		}), nil
 	}
@@ -211,8 +210,8 @@ func permissionFor(audit func(op string, status int)) func(bites.RouteInfo) (bit
 
 <!-- compiles: body -->
 ```go
-app.UseEach(permissionFor(func(op string, status int) {
-	slog.Info("audit", "operation", op, "status", status)
+app.UseEach(auditFor(func(action string, status int) {
+	slog.Info("audit", "action", action, "status", status)
 }))
 
 app.Public().Get("/deals", ping, bites.OperationID("deals.list"))
@@ -223,11 +222,11 @@ app.Public().Get("/healthz", ping, bites.OperationID("health.check"))
 A route registered with an operation ID that is not in the table, or with none, stops the program at start. The generated `getDealsById` is looked up like any other.
 
 ```text
-GET /deals/{id}: the function given to UseEach (at main.go:21) refused the route: operation "getDealsById" has no permission in the table
+GET /deals/{id}: the function given to UseEach (at main.go:21) refused the route: operation "getDealsById" has no audit action in the table
 	registered at main.go:27
 ```
 
-**Order.** The built middleware runs inside every `Use` middleware of the route, next to the handler. A sign-in middleware on the app, a group or the route has run first, so the permission check can read the user it established. It does not see what that sign-in refused, so an audit of every 401 belongs to an [Observer](./observability.md). Several `UseEach` calls apply outermost scope first: the app's, a group's, then the route's own.
+**Order.** The built middleware runs inside every `Use` middleware of the route, next to the handler. It runs before the route's Providers and policies, so `next.Call` answers their 401 or 403 too. It does not see what an outer middleware refused, so an audit of every refusal belongs to an [Observer](./observability.md). Several `UseEach` calls apply outermost scope first: the app's, a group's, then the route's own.
 
 **Scope.** `UseEach` reaches every route of its scope, added before or after the call, like `Use`. `App.Check` calls the function once for each route, so no route is skipped, which is what default-deny must not do. It exists on the app (`app.UseEach`), on a Router (`g.UseEach`) and as a route option (`bites.UseEach`).
 
@@ -237,14 +236,14 @@ Every route is passed to the function:
 - A WebSocket route and a Static route.
 - The two routes the app registers for itself: the API document from `OpenAPI` and the page from `observe.ServeMetrics`, with `Builtin` set.
 
-A built-in route is guarded like any other. A guard that checks a session answers 401 for `/openapi.json` unless it returns nil for `r.Builtin == "openapi"`. A function that refuses what it does not know stops the program at start with `OpenAPI /openapi.json: the function given to UseEach ... refused the route`, which is the loud answer you want. The docs UI of the `docsui` module is an ordinary typed route.
+A built-in route is passed like any other. The function above refuses `/openapi.json` unless it returns nil for `r.Builtin == "openapi"`. A function that refuses what it does not know stops the program at start with `OpenAPI /openapi.json: the function given to UseEach ... refused the route`, which is the loud answer you want. The docs UI of the `docsui` module is an ordinary typed route.
 
 Not passed:
 
 - The paths of `Options.Health`, which are answered before routing so that a load balancer's probe needs no credential.
 - A 404 or a preflight, which have no route.
 
-Protect those with app middleware. The function runs at Registration and must not register routes. For a guard that authenticates every route and hands the user to the handlers that ask, see [Providers](./providers.md#a-session-on-every-route-and-the-user-in-the-handlers-that-ask).
+Protect those with app middleware. The function runs at Registration and must not register routes. To require a signed-in user on every route, use [`app.Require`](./policies.md).
 
 ## What a middleware cannot see
 
