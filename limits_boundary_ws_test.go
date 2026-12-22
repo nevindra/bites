@@ -181,11 +181,12 @@ func messageRows() []boundaryRow {
 						// Few pings while the clock is moved, and none unanswered counts against the socket.
 						o.Limits.HeartbeatInterval, o.Limits.MissedPongs = 500*time.Second, math.MaxInt
 					})
+					// The server has run for a while: its offsets are past zero, so a sum with the
+					// longest duration wraps if nothing holds it. Moved before the socket opens,
+					// so no wait is in progress while the clock moves.
+					clk.Advance(time.Second)
 					w := memWS(t, c, "/ws")
 					m := message(20)
-					// The server has run for a while: its offsets are past zero, so a sum with the
-					// longest duration wraps if nothing holds it.
-					clk.Advance(time.Second)
 					w.write(false, ws.OpText, m[:5])
 					synced(t, w)
 					passMoveAfter(t, clk)
