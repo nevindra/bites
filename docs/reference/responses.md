@@ -367,7 +367,7 @@ type Static struct {
 }
 ```
 
-Static is the directory and its rules.
+Static is the directory and its rules. Every regular file under the directory is served, one whose name starts with a dot included: a `Root` or an `os.DirFS` over a project directory publishes its `.env` and `.git/config`, so give the directory the build writes and keep other files outside it. A `//go:embed` of a directory leaves out the names that start with `.` or `_`.
 
 - `Root` and `FS`: exactly one says where the files are; an `embed.FS`, and any `fs.FS` whose files have no modification time (`fs.Sub` of an `embed.FS`), is read once at Registration, each file hashed into a strong `ETag` and its twins known, so a request makes no stat. Any other source is looked at on each request.
 - `Index` is the file answered for a path that ends in a slash, the bare prefix included; `index.html` when empty. A directory named without its slash is a 404, never a redirect, and no directory is listed.
@@ -375,7 +375,7 @@ Static is the directory and its rules.
 - `MaxAge` is the `max-age` of a name with no content hash, in whole seconds; zero sends `no-cache`. A name with a content hash is always `max-age=31536000, immutable`, and the index and fallback always `no-cache`.
 - `Immutable` reports whether a name holds a content hash; nil is the default rule: one part of the base name, between dots or dashes, of 8 to 64 characters that is lower-case hex with a digit and a letter, or letters and digits with an upper-case letter and a digit (`app-3f2a1b9c.js`, `index-BxR3k9aQ.js`, `chunk-ABCD1234.js`).
 
-Precompressed twins: `app.js.br`, `app.js.zst` and `app.js.gz` beside `app.js` are answered by the weights of `Accept-Encoding` (br, then zstd, then gzip on a tie), with `Content-Encoding` and the type of `app.js`; every answer of a type that may have one (not an image, a video, a font or an archive) says `Vary: Accept-Encoding`. Which twins a file of a changing source has is remembered per version of the file (its size and time). Every missing, invalid or forbidden name is the same 404 problem+json as `File`'s; any other failure to read a file, its twins included, is a 500, logged.
+Precompressed twins: `app.js.br`, `app.js.zst` and `app.js.gz` beside `app.js` are answered by the weights of `Accept-Encoding` (br, then zstd, then gzip on a tie), with `Content-Encoding` and the type of `app.js`; every answer of a type that may have one (not an image, a video, a font or an archive) says `Vary: Accept-Encoding`. Where files can change, every request looks at the file, so one replaced or removed is never answered with an earlier twin. A twin whose modification time is before the file's (to the second) is not served and is logged once. Which twins a file has is looked for once per version of the file (its size and time), so a twin added later beside an unchanged file is found after a restart. Every missing, invalid or forbidden name is the same 404 problem+json as `File`'s; any other failure to read a file, its twins included, is a 500, logged.
 
 ### `Router.Static`
 

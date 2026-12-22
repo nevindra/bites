@@ -1639,3 +1639,66 @@ func TestStorageLocalFilesAreStillSentWithSendfileAndAReaderThatEmbedsAFileIsNot
 		t.Error("only an *os.File itself is a sendfile source")
 	}
 }
+
+// deploy writes files into a directory with a modification time each, as a deploy that keeps
+// the times of its build does.
+func deploy(t *testing.T, dir string, at time.Time, files map[string]string) {
+	t.Helper()
+	for name, data := range files {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestARememberedTwinIsNeverServedForAFileThatWasReplacedOrRemovedSince(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	srv, lb := startLogged(t, func(a *bites.App) { a.Public().Static("/", bites.Static{Root: root}) })
+	browser := headerOf(map[string]string{"Accept-Encoding": "gzip, br"})
+	at := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	expect := func(what string, status int, body string) {
+		t.Helper()
+		// Twice: the second request has what the first one remembered.
+		for range 2 {
+			r := srv.Do(bitetest.Request{Method: "GET", Target: "/app.js", Header: browser})
+			if r.Status != status || status == 200 && r.Text() != body {
+				t.Fatalf("%s: %d %q, want %d %q", what, r.Status, r.Text(), status, body)
+			}
+			h := srv.Do(bitetest.Request{Method: "HEAD", Target: "/app.js", Header: browser})
+			if h.Status != status || status == 200 && h.Get("content-length") != strconv.Itoa(len(body)) {
+				t.Fatalf("%s: HEAD %d %v, want %d and %d bytes", what, h.Status, h.Header, status, len(body))
+			}
+		}
+	}
+
+	deploy(t, dir, at, map[string]string{"app.js": "v1", "app.js.gz": "v1-gz"})
+	expect("the first build", 200, "v1-gz")
+
+	deploy(t, dir, at.Add(time.Hour), map[string]string{"app.js": "v2", "app.js.gz": "v2-gz", "app.js.br": "v2-br-new"})
+	expect("a deploy that adds a br twin", 200, "v2-br-new")
+
+	os.Remove(filepath.Join(dir, "app.js.br"))
+	deploy(t, dir, at.Add(2*time.Hour), map[string]string{"app.js": "v3 edited"})
+	expect("an edit that leaves the old gz", 200, "v3 edited")
+
+	// The brotli command line keeps the time of the file it compressed to the second only.
+	deploy(t, dir, at.Add(2*time.Hour), map[string]string{"app.js.gz": "v3-gz"})
+	os.Chtimes(filepath.Join(dir, "app.js"), at, at.Add(2*time.Hour+700*time.Millisecond))
+	expect("the gz built again, the same second", 200, "v3-gz")
+
+	os.Remove(filepath.Join(dir, "app.js"))
+	expect("the file removed and its gz left", 404, "")
+
+	if got := strings.Count(lb.String(), "is older than the file it compresses"); got != 1 {
+		t.Errorf("the stale twin was said %d times, want once:\n%s", got, lb)
+	}
+}

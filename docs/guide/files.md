@@ -280,7 +280,20 @@ It is one route, `GET prefix/{path...}`. A more specific route wins over it, it 
 - Any other source, an `os.Root` above all, is looked at on each request and sees files as they are now.
 - A missing or unusable name is a 404. A file that cannot be read (too many open files, an I/O error) is a 500, logged.
 
-**Precompressed twins:** put `app.js.br`, `app.js.zst` or `app.js.gz` beside `app.js` (Vite, esbuild or a build step make them). A browser gets the one its `Accept-Encoding` weighs highest, with `Content-Encoding` and the type of `app.js`. Every answer of a compressible type says `Vary: Accept-Encoding`. Nothing is compressed on the fly.
+**What is served:** every regular file under the directory, hidden files included. Over a project directory that publishes `.env` and `.git/config`. Serve the directory the build writes, and keep other files outside it:
+
+<!-- compiles: body -->
+```go
+root, err := os.OpenRoot("web/dist")
+if err != nil {
+	panic(err)
+}
+app.Public().Static("/", bites.Static{Root: root})
+```
+
+A `//go:embed dist` leaves out names that start with `.` or `_`.
+
+**Precompressed twins:** put `app.js.br`, `app.js.zst` or `app.js.gz` beside `app.js` (Vite, esbuild or a build step make them). A browser gets the one its `Accept-Encoding` weighs highest, with `Content-Encoding` and the type of `app.js`. Every answer of a compressible type says `Vary: Accept-Encoding`. Nothing is compressed on the fly. A twin older than its file is not served, and the log says to compress it again.
 
 **Cache headers by name:**
 

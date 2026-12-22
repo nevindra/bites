@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"mime"
 	"os"
 	"path"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -798,6 +800,11 @@ func contentDisposition(name string) string {
 // Static is a directory of files served under a path prefix (ADR 0065): the assets of a web
 // application, from an os.Root, an fs.FS or an embed.FS. Router.Static registers it.
 //
+// What is served is every regular file under the directory, one whose name starts with a dot
+// included: a Root or an os.DirFS over a project directory publishes its .env and .git/config, so
+// give the directory the build writes and keep other files outside it. A //go:embed of a directory
+// leaves out the names that start with "." or "_".
+//
 // Every file is answered as a File is (ADR 0043, ADR 0064): Content-Length, the validators, 304,
 // 412, a single Range, and the same 404 problem+json for a name that is missing, that is not a
 // regular file or that tries to leave the directory. A path is matched as raw segments and a
@@ -814,6 +821,10 @@ func contentDisposition(name string) string {
 // then gzip on a tie), with Content-Encoding and the type of app.js. Every answer of a type that
 // may have a twin says Vary: Accept-Encoding. Twins are looked for only for a compressible type
 // (not an image, a video, a font or an archive) and only for an encoding the client accepts.
+// Where files can change, a twin whose modification time is before the file's (to the second) is
+// not served, and that is logged once; which twins a file has is looked for once for each version
+// of it (its size and time), so a twin added later beside an unchanged file is found after a
+// restart.
 //
 // Cache-Control: a name that holds a content hash (Immutable, below) is "max-age=31536000,
 // immutable"; the Index and the Fallback are always "no-cache", because they name the hashed
@@ -865,6 +876,7 @@ type staticRoute struct {
 	immutable func(string) bool
 	embedded  map[string]embedEntry // every file of an embed.FS or a source without times; nil for any other source
 	rt        *route
+	log       *slog.Logger
 
 	seen sync.Map // name -> *seenTwins, for a source that can change
 	// facts is what a name says by itself: its type, whether it holds a hash, whether a twin may
@@ -919,7 +931,7 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	if (s.Root == nil) == (s.FS == nil) {
 		return fail("give exactly one of Root and FS")
 	}
-	st := &staticRoute{root: s.Root, fsys: s.FS, index: s.Index, fallback: s.Fallback, immutable: s.Immutable}
+	st := &staticRoute{root: s.Root, fsys: s.FS, index: s.Index, fallback: s.Fallback, immutable: s.Immutable, log: a.log}
 	if st.index == "" {
 		st.index = "index.html"
 	}
@@ -1174,12 +1186,12 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 	}
 	head := ex.Head()
 	canOpen := st.embedded == nil && string(head.Method) == "GET" && !hasConditional(head.Headers)
-	// Fast path for a file on os.Root or fs.FS whose precompressed twins are already known: open
-	// (or stat) the preferred twin directly without opening and discarding the uncompressed base.
+	// Fast path for a file on os.Root or fs.FS whose precompressed twins are already known: stat
+	// the file and open (or stat) the preferred twin, without opening a file that is not sent.
 	if st.embedded == nil {
 		if v, ok := st.seen.Load(name); ok {
 			if s := v.(*seenTwins); s.twins != 0 {
-				t, tf, tm, ok, err := st.openKnownTwin(head.Headers, name, s.twins, canOpen)
+				t, tf, tm, ok, err := st.openKnownTwin(head.Headers, name, s, canOpen)
 				if err != nil {
 					a.internalError(ex, err)
 					return
@@ -1284,10 +1296,11 @@ func (st *staticRoute) factsOf(name string) *nameFacts {
 	return nf
 }
 
-// openKnownTwin tries the client's preferred twin among have directly on disk without opening the
-// uncompressed base file first. If a previously seen twin disappeared, it clears the cache entry
-// so the caller falls back to the base file and re-probes.
-func (st *staticRoute) openKnownTwin(hs []h1.Header, name string, have uint8, open bool) (t twinKind, f fs.File, m meta, ok bool, err error) {
+// openKnownTwin tries the client's preferred twin among those s saw, without opening the file it
+// compresses. That file is still looked at: when it is gone, or is another version than s saw, or
+// is newer than the twin, the answer is false and the caller, which opens the file, decides. If a
+// previously seen twin disappeared, it clears the cache entry so the caller re-probes.
+func (st *staticRoute) openKnownTwin(hs []h1.Header, name string, s *seenTwins, open bool) (t twinKind, f fs.File, m meta, ok bool, err error) {
 	var w [len(twinExt) + 1]int
 	if !acceptEncodingWeights(hs, &w) {
 		return t, nil, m, false, nil
@@ -1304,11 +1317,25 @@ func (st *staticRoute) openKnownTwin(hs []h1.Header, name string, have uint8, op
 		}
 		cand := twinExt[best]
 		w[best] = 0
-		if have&cand.bit == 0 {
+		if s.twins&cand.bit == 0 {
 			continue
+		}
+		base, err := st.lookup(name)
+		if err != nil && !noSuchName(err) {
+			return t, nil, m, false, err
+		}
+		if err != nil || base.size != s.size || !base.mod.Equal(s.mod) {
+			st.seen.Delete(name)
+			return t, nil, m, false, nil
 		}
 		tf, tm, err := st.find(name+cand.ext, open)
 		if err == nil {
+			if older(tm, base) {
+				if tf != nil {
+					tf.Close()
+				}
+				return t, nil, m, false, nil
+			}
 			return cand, tf, tm, true, nil
 		}
 		if !noSuchName(err) {
@@ -1353,6 +1380,13 @@ func (st *staticRoute) twin(hs []h1.Header, name string, orig meta, open bool) (
 		}
 		tf, tm, err := st.find(name+cand.ext, open)
 		if err == nil {
+			if older(tm, orig) {
+				if tf != nil {
+					tf.Close()
+				}
+				st.sayOlder(name, cand)
+				continue
+			}
 			return cand, tf, tm, true, nil
 		}
 		if !noSuchName(err) {
@@ -1363,12 +1397,25 @@ func (st *staticRoute) twin(hs []h1.Header, name string, orig meta, open bool) (
 	return t, nil, m, false, nil
 }
 
+// older reports whether a twin was written before the file it compresses, so it holds an earlier
+// version of it. Times are compared to the second, which is all the brotli command line keeps.
+func older(twin, file meta) bool { return twin.mod.Unix() < file.mod.Unix() }
+
+// sayOlder logs, once for each version of a file, that a twin of it is not served.
+func (st *staticRoute) sayOlder(name string, t twinKind) {
+	if v, ok := st.seen.Load(name); ok && v.(*seenTwins).said.Or(uint32(t.bit))&uint32(t.bit) == 0 {
+		st.log.Warn("bites: a precompressed twin is older than the file it compresses and is not served: compress the file again",
+			"twin", name+t.ext, "file", name)
+	}
+}
+
 // seenTwins is which twins a file of an os.Root or an fs.FS had, the last time it was looked at
 // with this size and modification time.
 type seenTwins struct {
 	size  int64
 	mod   time.Time
 	twins uint8
+	said  atomic.Uint32 // the twins sayOlder has logged
 }
 
 // twinsOf says which twins name has, for a source that can change. They are looked for once per
