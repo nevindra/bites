@@ -80,6 +80,7 @@ type textSection struct {
 	fields  []textField
 	byName  map[string]int // lower-cased for a header, as written otherwise
 	keys    []string       // byName's keys in field order, scanned instead of the map when few
+	folded  []string       // keys through foldKey, to find the one a misspelt query key meant
 	lists   int
 	typ     reflect.Type // the struct the fields are read from: the Input, a Form's struct, a Provider's section
 	goPath  string       // GetUser, or GetUser.Form, for messages
@@ -701,6 +702,7 @@ func (s *textSection) add(tf textField, where string) error {
 	}
 	s.byName[key] = len(s.fields)
 	s.keys = append(s.keys, key)
+	s.folded = append(s.folded, foldKey(key))
 	s.fields = append(s.fields, tf)
 	return nil
 }

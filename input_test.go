@@ -112,6 +112,19 @@ func TestAListOfInputErrorsStopsAtTwentyAndSaysItWasTruncated(t *testing.T) {
 	}
 }
 
+func TestTwentyUnknownQueryKeysAreListedWholeAndOneMoreSaysTheListWasTruncated(t *testing.T) {
+	type in struct {
+		Page bites.Opt[int] `query:"page"`
+	}
+	srv := start(t, func(app *bites.App) { app.Public().Get("/q", echo[in]) })
+	for n, truncated := range map[int]bool{20: false, 21: true, 500: true} {
+		r := srv.Do(req("GET", "/q?"+strings.Repeat("a&", n)+"page=1"))
+		if r.Status != 400 || strings.Count(r.Text(), `"location"`) != 20 || strings.Contains(r.Text(), `"truncated":true`) != truncated {
+			t.Errorf("%d unknown keys: %d %s", n, r.Status, r.Text())
+		}
+	}
+}
+
 func TestPathQueryAndBodyErrorsShareTheCapAndComeInSectionOrder(t *testing.T) {
 	type in struct {
 		ID   int64 `path:"id"`

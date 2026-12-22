@@ -675,7 +675,7 @@ func (r *mpRun) parts() bool {
 		}
 		idx, ok := s.lookup(h.Name)
 		if !ok {
-			if !s.unknown {
+			if !s.unknown && !full(r.errList()) {
 				addError(r.errList(), "form."+clipKey(string(h.Name)), msgUnknownField)
 			}
 			continue
@@ -996,6 +996,9 @@ func (r *textRun) formPair(key, value []byte) bool {
 	case ok:
 		r.offer(idx, value)
 	case r.phase == 1 && !r.sec.unknown:
+		if full(r.errList()) {
+			return false
+		}
 		addError(r.errList(), "form."+clipKey(name), msgUnknownField)
 	}
 	return true
@@ -1052,7 +1055,7 @@ func (s *textSection) unknownQueryMessage(key string) string {
 	}
 	var b strings.Builder
 	b.WriteString(msgUnknownQuery)
-	if near, ok := nearestKey(key, s.keys); ok {
+	if near, ok := nearestKey(key, s.keys, s.folded); ok {
 		b.WriteString(`; did you mean "`)
 		b.WriteString(near)
 		if s.fields[s.byName[near]].mapT != nil {
@@ -1083,18 +1086,17 @@ func (s *textSection) unknownQueryMessage(key string) string {
 // not another parameter. Case, '_' and '-' are not differences (userId, user_id and user-id are
 // one name), and past that a key is near when an edit distance of one (two for a name of eight
 // bytes or more, three for sixteen or more) turns one into the other, a swap of two neighbours
-// counting as one edit. A tie goes to the key declared first. A declared key that is the sent
+// counting as one edit. folded is declared, each through foldKey. A tie goes to the key declared first. A declared key that is the sent
 // key with its separators removed is always near, however long.
-func nearestKey(key string, declared []string) (string, bool) {
+func nearestKey(key string, declared, folded []string) (string, bool) {
 	k := foldKey(key)
 	best, bestD := "", 1<<30
-	for _, d := range declared {
-		dk := foldKey(d)
+	for i, dk := range folded {
 		dist := wire.EditDistance(k, dk)
 		longer := max(len(k), len(dk))
 		limit := 1 + longer/8
 		if dist <= limit && dist < bestD {
-			best, bestD = d, dist
+			best, bestD = declared[i], dist
 		}
 	}
 	return best, bestD != 1<<30

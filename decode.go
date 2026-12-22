@@ -46,6 +46,17 @@ func addRule(errs *jsoncodec.Errors, loc, msg, rule string, lo, hi int64) {
 	errs.List = append(errs.List, jsoncodec.FieldError{Location: loc, Message: msg, Rule: rule, Min: lo, Max: hi})
 }
 
+// full reports that errs already lists as many errors as a 400 does, and marks it cut short. A
+// caller asks before it builds the location and the message of one more, so what a request full
+// of mistakes costs stops growing at the cap.
+func full(errs *jsoncodec.Errors) bool {
+	if len(errs.List) < maxErrors {
+		return false
+	}
+	errs.Truncated = true
+	return true
+}
+
 // addRequired records a member the request did not send.
 func addRequired(errs *jsoncodec.Errors, loc string) {
 	addRule(errs, loc, msgRequired, wire.RuleRequired, 0, 0)
@@ -504,10 +515,16 @@ func (r *textRun) queryPair(key, value []byte) bool {
 		r.offer(idx, value)
 	case r.sec.maps != 0 && r.mapPair(kb, inSlab, value):
 		// A member of a map, or a key meant for one and written wrongly (ADR 0042).
-	case r.sec.strict && r.phase == 1 && len(kb) == 0:
-		addError(r.errList(), "query", msgEmptyKey)
 	case r.sec.strict && r.phase == 1 && !slices.Contains(r.sec.elsewhere, name):
 		// Reported in the second pass only, so a list's count pass does not report it twice.
+		// Past the cap the scan stops: the answer is a 400 already.
+		if full(r.errList()) {
+			return false
+		}
+		if len(kb) == 0 {
+			addError(r.errList(), "query", msgEmptyKey)
+			return true
+		}
 		// The key's name is the one thing echoed, cut to 64 bytes as a form's is (ADR 0012).
 		key := clipKey(name)
 		addError(r.errList(), "query."+key, r.sec.unknownQueryMessage(key))

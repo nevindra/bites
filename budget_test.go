@@ -2042,3 +2042,67 @@ func TestARequestFieldOnAGETCostsTheSlabThatHoldsTheCopyOfTheHead(t *testing.T) 
 		t.Fatalf("allocs/request = %v, want exactly 2 (the slab holds the copy of the head, and the context)", got)
 	}
 }
+
+func TestAnUnknownKeyPastTheErrorCapCostsNoAllocation(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	type query struct {
+		Page   Opt[int]    `query:"page"`
+		Limit  Opt[int]    `query:"limit"`
+		Offset Opt[int]    `query:"offset"`
+		Depth  Opt[int]    `query:"depth"`
+		Sort   Opt[string] `query:"sort_by"`
+		Filter Opt[string] `query:"filter"`
+		Cursor Opt[string] `query:"cursor"`
+		Kind   Opt[string] `query:"kind"`
+	}
+	type fields struct {
+		Page, Limit, Offset, Depth Opt[int]
+		Sort, Filter, Cursor, Kind Opt[string]
+	}
+	form := func(n int) []byte {
+		body := strings.Repeat("a&", n)
+		return []byte("POST /form HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body)
+	}
+	parts := func(n int) []byte {
+		body := strings.Repeat("--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\r\n", n) + "--b--\r\n"
+		return []byte("POST /files HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body)
+	}
+	for name, tc := range map[string]struct {
+		request func(n int) []byte
+		perKey  float64 // what reading one key or part costs, refused or not
+	}{
+		"a query key": {func(n int) []byte {
+			return []byte("GET /query?" + strings.Repeat("a&", n) + " HTTP/1.1\r\nHost: x\r\n\r\n")
+		}, 0},
+		"a form field":     {form, 0},
+		"a multipart part": {parts, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			count := func(n int) float64 {
+				c := memRig(t, func(a *App) {
+					a.limits.MaxFields = 2000
+					a.Public().Get("/query", func(context.Context, query) (NoContent, error) { return NoContent{}, nil })
+					a.Public().Post("/form", func(context.Context, struct{ Form fields }) (NoContent, error) { return NoContent{}, nil })
+					a.Public().Post("/files", func(context.Context, struct {
+						Form struct {
+							File FormFile `validate:"maxsize=1KiB"`
+						}
+					}) (NoContent, error) {
+						return NoContent{}, nil
+					}, MaxParts(2000))
+					if err := a.Check(); err != nil {
+						t.Fatal(err)
+					}
+				})
+				return keepAlive(t, c, tc.request(n), "HTTP/1.1 400 Bad Request")
+			}
+			few, many := count(30), count(1030)
+			t.Logf("allocations per request: %v with 30 unknown, %v with 1030", few, many)
+			if many > few+1000*tc.perKey+10 {
+				t.Errorf("30 unknown cost %v allocations and 1030 cost %v", few, many)
+			}
+		})
+	}
+}
