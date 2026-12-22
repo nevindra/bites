@@ -85,8 +85,9 @@ func sendWelcome(ctx context.Context, job jobs.Job[Welcome]) error {
 - Key what the handler writes on `job.ID` (or `job.ScheduledAt` for a periodic job) so a second run changes nothing.
 - A row in this database keyed on the id is written once. A mail or a call to another service is made once only when that service takes the id as its idempotency key, as the mailer above does. A claim row written before the effect narrows the window without closing it.
 - **A panic is a failed attempt**, logged with its stack.
+- Return `nil` itself, not a nil `*MyError`, which Go does not read as a nil error: that attempt fails, with the type's name as its error.
 - An attempt that runs past its kind's `Timeout` has its `ctx` cancelled and is a failed attempt too.
-- A kind may give its own back-off: `KindOptions{Backoff: func(attempt int) time.Duration { return time.Minute }}`.
+- A kind may give its own back-off: `KindOptions{Backoff: func(attempt int) time.Duration { return time.Minute }}`. One that panics for one of the kind's attempts is refused at start.
 
 ## Later, once, and on a schedule
 

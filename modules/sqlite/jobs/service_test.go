@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/nevindra/bites/modules/sqlite"
 	"github.com/nevindra/bites/modules/sqlite/jobs"
@@ -506,5 +508,126 @@ func TestASnoozeThatCannotBeWrittenIsAnErrorSayingTheJobRunsAgainAfterItsLease(t
 	want := "sqlite/jobs: jobs.Snooze(1m0s) could not be recorded, so the job runs again once its lease has run out: "
 	if out := seen.last; out.Err == nil || !strings.HasPrefix(out.Err.Error(), want) || errors.Unwrap(out.Err) == nil || out.Snoozed || out.State != jobs.StateRunning {
 		t.Fatalf("outcome %+v, want a running job and an error that starts %q and wraps the write's", out, want)
+	}
+}
+
+// Issue #204: the Backoff ran outside the recover that protects the handler, so one that indexes a
+// table past its end ended the process.
+func TestABackoffThatPanicsIsLoggedAndTheJobWaitsTheDefaultBackoff(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{PollEvery: 10 * time.Millisecond})
+	waits := []time.Duration{time.Millisecond}
+	k := c.Kind("flaky", func(context.Context, jobs.Job[mail]) error { return errors.New("no") },
+		jobs.KindOptions{MaxAttempts: 2, Backoff: func(attempt int) time.Duration { return waits[attempt-1] }})
+	fine := c.Kind("fine", func(context.Context, jobs.Job[mail]) error { return nil })
+	serve(t, c)
+	// Five attempts, more than the kind's two, so Registration did not ask for the wait after the second.
+	e := enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{MaxAttempts: 5})
+	waitFor(t, "the second attempt to be recorded", func() bool {
+		r := get(t, c, e.ID)
+		return r.Attempt == 2 && r.State == jobs.StateAvailable
+	})
+	r := get(t, c, e.ID)
+	if wait := r.RunAt.Sub(r.AttemptedAt); wait < 2*time.Second || wait > 4*time.Second || r.LastError != "no" {
+		t.Errorf("after the Backoff panicked the job waits %v with %q, want DefaultBackoff's 2s to 2.4s and the handler's error", wait, r.LastError)
+	}
+	if logs := w.logs.String(); !strings.Contains(logs, `level=ERROR msg="sqlite/jobs: panic in KindOptions.Backoff`) || !strings.Contains(logs, "index out of range [1] with length 1") || !strings.Contains(logs, "kind=flaky attempt=2") {
+		t.Errorf("the panic was not logged at Error with the kind and the attempt:\n%s", logs)
+	}
+	after := enqueue(t, fine, w.pool, mail{})
+	waitFor(t, "a job after the panic to complete", func() bool { return get(t, c, after.ID).State == jobs.StateCompleted })
+}
+
+// apiError is an error type whose Error reads its fields, so a nil *apiError returned as an error,
+// which is not a nil error, panics when its text is read.
+type apiError struct{ msg string }
+
+func (e *apiError) Error() string { return e.msg }
+
+// causeError is one whose text is fine and whose Unwrap panics on a nil *causeError.
+type causeError struct{ cause error }
+
+func (e *causeError) Error() string { return "no cause" }
+func (e *causeError) Unwrap() error { return e.cause }
+
+// ends is an Observer that keeps the text of each attempt's error by its job's kind.
+type ends struct {
+	mu   sync.Mutex
+	text map[string]string
+}
+
+func (e *ends) Start(ctx context.Context, _ jobs.Record) context.Context { return ctx }
+func (e *ends) End(_ context.Context, job jobs.Record, out jobs.Outcome) {
+	text := fmt.Sprint(errors.As(out.Err, new(*apiError)), " ", out.Err.Error())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.text[job.Kind] = text
+}
+
+// Issue #204: the text of the handler's error was read outside the recover that protects the
+// handler, so a handler that returned a nil *apiError ended the process.
+func TestAnErrorThatPanicsWhenItIsReadIsAFailedAttemptNamingItsType(t *testing.T) {
+	w := newWorld(t)
+	seen := &ends{text: map[string]string{}}
+	var mu sync.Mutex
+	failed := map[string]string{}
+	c := w.client(jobs.Options{PollEvery: 10 * time.Millisecond, Observers: []jobs.Observer{seen}, OnFailed: func(_ context.Context, job jobs.Record, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		failed[job.Kind] = err.Error()
+	}})
+	const unreadable = "*jobs_test.apiError (its Error method panicked)"
+	var none *apiError
+	var noCause *causeError
+	cases := []struct {
+		kind   string
+		handle func(context.Context, jobs.Job[mail]) error
+		o      jobs.KindOptions
+		state  jobs.State
+		text   string
+	}{
+		{"retried", func(context.Context, jobs.Job[mail]) error { return none }, jobs.KindOptions{}, jobs.StateAvailable, unreadable},
+		{"last", func(context.Context, jobs.Job[mail]) error { return none }, jobs.KindOptions{MaxAttempts: 1}, jobs.StateFailed, unreadable},
+		{"fail", func(context.Context, jobs.Job[mail]) error { return jobs.Fail(none) }, jobs.KindOptions{}, jobs.StateFailed, unreadable},
+		{"wrapped", func(context.Context, jobs.Job[mail]) error { return fmt.Errorf("send: %w", none) }, jobs.KindOptions{}, jobs.StateAvailable, "send: <nil>"},
+		{"unwrap", func(context.Context, jobs.Job[mail]) error { return noCause }, jobs.KindOptions{}, jobs.StateAvailable, "no cause"},
+		{"joined", func(context.Context, jobs.Job[mail]) error {
+			return errors.Join(jobs.Fail(errors.New("gone")), noCause)
+		}, jobs.KindOptions{}, jobs.StateFailed, "gone\nno cause"},
+		{"tx", func(ctx context.Context, job jobs.Job[mail]) error {
+			return sqlite.WithTx(ctx, w.pool, sqlite.TxOptions{}, func(tx sqlite.Tx) error { return job.Fail(ctx, tx, none) })
+		}, jobs.KindOptions{}, jobs.StateFailed, unreadable},
+	}
+	ids := map[string]uuid.UUID{}
+	var kinds []*jobs.Kind[mail]
+	for _, tc := range cases {
+		kinds = append(kinds, c.Kind(tc.kind, tc.handle, tc.o))
+	}
+	serve(t, c)
+	for i, tc := range cases {
+		ids[tc.kind] = enqueue(t, kinds[i], w.pool, mail{}).ID
+	}
+	for _, tc := range cases {
+		waitFor(t, "the attempt of "+tc.kind, func() bool {
+			seen.mu.Lock()
+			defer seen.mu.Unlock()
+			return seen.text[tc.kind] != ""
+		})
+		if r := get(t, c, ids[tc.kind]); r.State != tc.state || r.LastError != tc.text {
+			t.Errorf("%s: the job is %s with %q, want %s with %q", tc.kind, r.State, r.LastError, tc.state, tc.text)
+		}
+		seen.mu.Lock()
+		if got := seen.text[tc.kind]; !strings.HasSuffix(got, " "+tc.text) {
+			t.Errorf("%s: the Observer read %q, want %q", tc.kind, got, tc.text)
+		}
+		seen.mu.Unlock()
+		mu.Lock()
+		if tc.state == jobs.StateFailed && failed[tc.kind] != tc.text {
+			t.Errorf("%s: OnFailed was given %q, want %q", tc.kind, failed[tc.kind], tc.text)
+		}
+		mu.Unlock()
+	}
+	if logs := w.logs.String(); !strings.Contains(logs, `level=ERROR msg="sqlite/jobs: a handler's error panicked when it was read`) || !strings.Contains(logs, "type=*jobs_test.apiError") {
+		t.Errorf("the panic was not logged at Error with the type:\n%s", logs)
 	}
 }

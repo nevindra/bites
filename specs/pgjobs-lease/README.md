@@ -4,6 +4,8 @@
 
 Last verified against the code: fe014b4 (2026-12-23)
 
+Read again for the change of 2026-12-23 (issue #204): `Queue.attempt` replaces an error of the handler that panics when it is read with one that can be read, which still holds its `Fail` or `Snooze`, before `Queue.record` sees it, `record` asks for the back-off through a call that recovers a panic, and `Job.Fail` reads its cause the same way. A run that ended the process before (a `Crash(r)`) is now a `RecordError(r)`; the statements, their order and their guards are the same, so the model is unchanged.
+
 Read again for the change of 2026-12-23 (issue #202): the claim, the rescue and the prune take their rows as `id = ANY(ARRAY(SELECT ... LIMIT n FOR UPDATE SKIP LOCKED))` where they took them as `id IN (SELECT ...)`, and the claim's outer `state = 'available'` is gone. The select still locks each row and reads its state under the lock, and the `UPDATE` changes only the rows it locked, so for one job `Claim` and `Rescue` are the same steps and the model is unchanged. That a claim of n takes at most n jobs is not modelled (see What it leaves out): the old form broke it, and this model of one job could not show it.
 
 Read again after `gofmt` alignment of `buildQueries` and commit `8f08497` (rescue index v4 and per-queue wake-up): the claim, fence, complete, retry, fail, snooze and cancel SQL statements are unchanged, so the model is unchanged and `mutations.json` follows the aligned `cancel:` line.

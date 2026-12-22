@@ -2,7 +2,9 @@
 
 **SqliteLease.tla models one job of `modules/sqlite/jobs` taken by successive runs under a lease, in one process or in two sharing the file, the handler's own transaction fenced with `Job.Fence` or completed with `Job.Complete`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 8f08497 (2026-12-18)
+Last verified against the code: fe014b4 (2026-12-23)
+
+Read again for the change of 2026-12-23 (issue #204): `Queue.attempt` replaces an error of the handler that panics when it is read with one that can be read, which still holds its `Fail` or `Snooze`, before `Queue.record` sees it, `record` asks for the back-off through a call that recovers a panic, and `Job.Fail` reads its cause the same way. A run that ended the process before (a `Crash(r)`) is now a `RecordError(r)`; the statements, their order and their guards are the same, so the model is unchanged.
 
 Read again after `gofmt` alignment of `modules/sqlite/jobs/jobs.go` and commit `8f08497` (indexed `List` queries): the lease, claim, fence, complete, retry, fail and cancel statements did not change, so the model is unchanged.
 

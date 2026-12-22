@@ -210,6 +210,16 @@ func TestRegisterRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 	mustPanic(t, "json", "the arguments type chan int cannot be encoded as JSON", func() {
 		c.Kind("v", func(context.Context, jobs.Job[chan int]) error { return nil }, jobs.KindOptions{Queue: c.Named("mail")})
 	})
+	table := []time.Duration{time.Second, time.Minute}
+	backoff := func(attempt int) time.Duration { return table[attempt-1] }
+	mustPanic(t, "backoff", "KindOptions.Backoff panicked for attempt 1 of 20: no waits", func() {
+		c.Kind("b1", ok, jobs.KindOptions{Queue: c.Named("mail"), Backoff: func(int) time.Duration { panic("no waits") }})
+	})
+	mustPanic(t, "backoff table", "KindOptions.Backoff panicked for attempt 3 of 4: runtime error: index out of range [2] with length 2: ", func() {
+		c.Kind("b2", ok, jobs.KindOptions{Queue: c.Named("mail"), MaxAttempts: 4, Backoff: backoff})
+	})
+	// No wait follows the last attempt, so a table of one wait fewer than the attempts is whole.
+	c.Kind("b3", ok, jobs.KindOptions{Queue: c.Named("mail"), MaxAttempts: 3, Backoff: backoff})
 }
 
 func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {

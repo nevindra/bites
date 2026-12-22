@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -776,6 +777,9 @@ func (c *Queue) attempt(ctx, stopping context.Context, k *kind, rec Record, clai
 	own := &owned{c: c, claim: claim}
 	err, panicked := c.call(cur, k, rec, own)
 	took := time.Since(began)
+	if err != nil {
+		err = c.readable(rec, err)
+	}
 	if err != nil && errors.Is(context.Cause(jctx), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("the attempt ran past its timeout of %v: %w", k.timeout, err)
 	}
@@ -807,6 +811,59 @@ func (c *Queue) call(ctx context.Context, k *kind, rec Record, own *owned) (err 
 		}
 	}()
 	return k.run(ctx, rec, own), false
+}
+
+// readable is err when its text and its chain can be read, and an error that can stand for it when
+// they cannot: the Error, Unwrap and As methods of what a handler returned are the
+// application's code, and the attempt is recorded, logged and observed outside the recover that
+// protects the handler. A nil *T returned as an error is the usual one that panics. What stands for
+// err keeps its text when that can be read, names its type when it cannot, and still fails the job
+// at once, or snoozes it, when err holds a Fail or a Snooze.
+func (c *Queue) readable(rec Record, err error) error {
+	var fl *failError
+	var snz *snoozeError
+	var text string
+	// One at a time, so that a walk that panics does not hide what the other finds.
+	inChain := cmp.Or(recovered(func() { errors.As(err, &snz) }), recovered(func() { errors.As(err, &fl) }))
+	inText := recovered(func() { text = err.Error() })
+	if inChain == nil && inText == nil {
+		return err
+	}
+	of := err
+	if inText != nil {
+		if fl != nil && fl.err != nil {
+			of = fl.err
+		}
+		text = fmt.Sprintf("%T (its Error method panicked)", of)
+	}
+	c.log().Error("pg/jobs: a handler's error panicked when it was read; a nil pointer returned as an error is not a nil error: return nil itself", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt, "type", fmt.Sprintf("%T", of), "panic", cmp.Or(inText, inChain))
+	switch {
+	case snz != nil:
+		return snz
+	case fl != nil:
+		return Fail(errors.New(text))
+	}
+	return errors.New(text)
+}
+
+// recovered runs f and is what f panicked with, nil when it did not.
+func recovered(f func()) (v any) {
+	defer func() { v = recover() }()
+	f()
+	return nil
+}
+
+// backoff is how long the kind's Backoff says to wait after rec's attempt, and DefaultBackoff's
+// wait, logged, when it panics: Registration tried the kind's own attempts, and an enqueue may give
+// a job more.
+func (c *Queue) backoff(k *kind, rec Record) (d time.Duration) {
+	defer func() {
+		if v := recover(); v != nil {
+			d = DefaultBackoff(rec.Attempt)
+			c.log().Error("pg/jobs: panic in KindOptions.Backoff; the job waits the time of DefaultBackoff", "id", rec.ID.String(), "kind", rec.Kind, "attempt", rec.Attempt, "wait", d, "panic", v, "stack", string(debug.Stack()))
+		}
+	}()
+	return max(k.backoff(rec.Attempt), 0)
 }
 
 func (c *Queue) observeStart(ob Observer, ctx context.Context, rec Record) (out context.Context) {
@@ -901,7 +958,7 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 		}
 	default:
 		out.State = StateAvailable
-		next(c.q.retry, id, claim, at, clean(err.Error()), micros(max(k.backoff(rec.Attempt), 0)))
+		next(c.q.retry, id, claim, at, clean(err.Error()), micros(c.backoff(k, rec)))
 	}
 	if !written {
 		// Nothing was recorded, so the Outcome does not say the job was snoozed, put back or due.

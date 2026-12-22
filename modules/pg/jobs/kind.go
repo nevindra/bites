@@ -143,7 +143,7 @@ func (j Job[T]) Fail(ctx context.Context, tx pg.Tx, cause error) error {
 	if cause == nil {
 		return fmt.Errorf("pg/jobs: Job.Fail: job %s: err is nil: give the error that says why the job failed, or call Job.Complete when it succeeded", j.ID)
 	}
-	tag, err := tx.Exec(ctx, j.own.c.q.failIn, [16]byte(j.ID), j.own.claim, j.own.c.at(), clean(cause.Error()))
+	tag, err := tx.Exec(ctx, j.own.c.q.failIn, [16]byte(j.ID), j.own.claim, j.own.c.at(), clean(j.own.c.readable(Record{ID: j.ID, Kind: j.Kind, Attempt: j.Attempt}, cause).Error()))
 	if err != nil {
 		return fmt.Errorf("pg/jobs: Job.Fail: job %s: %w", j.ID, err)
 	}
@@ -201,10 +201,14 @@ type KindOptions struct {
 	// Timeout is how long one attempt may run: its ctx is cancelled then, with
 	// context.DeadlineExceeded, and an attempt that returns an error after it is a failed attempt.
 	// Zero means DefaultTimeout (one minute). A job that may take longer says so here; there is no
-	// attempt without a timeout.
+	// attempt without a timeout. The next attempt comes after Backoff, as after any failed one; a
+	// panic in Backoff is recovered and logged.
 	Timeout time.Duration
 	// Backoff is how long to wait before the next attempt after attempt n failed (n is 1 after the
 	// first). Nil means DefaultBackoff. A function that returns a negative time is read as zero.
+	// Kind calls it for each attempt that a wait follows (1 to MaxAttempts-1, at most 1000) and
+	// refuses one that panics. An enqueue may give its job more attempts than the kind has: a
+	// panic then is recovered and logged at Error, and the job waits the time of DefaultBackoff.
 	Backoff func(attempt int) time.Duration
 	// MaxRunningPerKey is how many jobs of the kind with one EnqueueOptions.LimitKey run at
 	// once, across every instance: "one upload per user at a time" is 1. A job whose key has no
@@ -304,7 +308,8 @@ type kind struct {
 // Kind panics, naming the line that called it, when name is not a plain name (letters,
 // digits, ".", "_", ":", "-", at most 100 bytes), a kind of that name is registered, handle is
 // nil, the zero T cannot be encoded as JSON, the queue is not one of Options.Queues, MaxAttempts
-// or Timeout is negative, more than one KindOptions is given, or the Queue's Worker has started.
+// or Timeout is negative, Backoff panics for one of the kind's attempts, more than one KindOptions
+// is given, or the Queue's Worker has started.
 func (c *Queue) Kind[T any](name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T] {
 	where := callerWhere(2)
 	fail := func(format string, args ...any) {
@@ -353,6 +358,8 @@ func (c *Queue) Kind[T any](name string, handle func(ctx context.Context, job Jo
 	}
 	if o.Backoff == nil {
 		o.Backoff = DefaultBackoff
+	} else if attempt, v := backoffPanic(o.Backoff, o.MaxAttempts); v != nil {
+		fail("KindOptions.Backoff panicked for attempt %d of %d: %v: it is asked for the wait after each attempt but the last; return one for every attempt, such as a table's last wait past its end", attempt, o.MaxAttempts, v)
 	}
 	k := &kind{name: name, queue: queue, maxAttempts: o.MaxAttempts, timeout: o.Timeout, backoff: o.Backoff, maxPerKey: o.MaxRunningPerKey}
 	k.run = func(ctx context.Context, r Record, own *owned) error {
@@ -535,6 +542,20 @@ func (c *Queue) wake(ctx context.Context, q Querier, queue string) error {
 		return nil
 	}
 	return fmt.Errorf("pg/jobs: the wake-up in the transaction failed, which aborts it: %w", err)
+}
+
+// maxTriedBackoffs is how many attempts Registration tries a kind's Backoff for, so that a kind
+// with attempts without end does not hold the start.
+const maxTriedBackoffs = 1000
+
+// backoffPanic is the first attempt whose wait backoff panics for and what it panicked with, nil
+// when it does for none. The last attempt has no wait after it, so it is not tried.
+func backoffPanic(backoff func(attempt int) time.Duration, maxAttempts int) (attempt int, v any) {
+	defer func() { v = recover() }()
+	for attempt = 1; attempt < maxAttempts && attempt <= maxTriedBackoffs; attempt++ {
+		backoff(attempt)
+	}
+	return attempt, nil
 }
 
 // DefaultBackoff is the wait after failed attempt n when a kind has no Backoff: one second after
