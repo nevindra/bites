@@ -357,10 +357,14 @@ func TestAGapNoticeThatCannotBeEncodedForAReaderThatFellBehindIsLogged(t *testin
 	})
 	srv, _, _ := startWS(t, func(app *bites.App) {
 		app.Public().Get("/events", func(context.Context, Empty) (bites.Events[ratio], error) { return rooms.Events("1") })
-	}, func(o *bites.Options) { o.Limits = bites.Limits{SendQueue: 4} }) // every event is over 4 bytes
+	}, func(o *bites.Options) { o.Limits = bites.Limits{SendQueue: 16} }) // one event is 15 bytes
 	ev := srv.Events("/events")
 	waitFor(t, "the reader to join", func() bool { return rooms.Keys() == 1 })
-	rooms.Publish("1", ratio{1})
+	waitFor(t, "a second event to find the first still waiting", func() bool {
+		rooms.Publish("1", ratio{1})
+		rooms.Publish("1", ratio{1})
+		return rooms.Keys() == 0
+	})
 	for {
 		if _, err := ev.TryNext(0); err != nil {
 			break

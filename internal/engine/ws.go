@@ -390,6 +390,9 @@ func (w *WS) Context() context.Context { return &w.ctx }
 // Cause is why the socket's context was cancelled, or nil.
 func (w *WS) Cause() error { return w.ctx.Cause() }
 
+// SendQueue is the most bytes the socket's queue may hold, which no frame may be larger than.
+func (w *WS) SendQueue() int64 { return w.c.srv.o.WS.SendQueue }
+
 // Logger is the logger of the server the socket belongs to.
 func (w *WS) Logger() *slog.Logger { return w.c.srv.o.Logger }
 
@@ -1093,7 +1096,8 @@ func (w *WS) tick() {
 // must be the frame's own size, since the queue holds the array and charges the frame. On
 // plain TCP with nothing queued one non-blocking write is tried first; the rest, and everything
 // on TLS, goes to the queue for the flusher. A socket whose queue would pass SendQueue is closed
-// with 1008, and one that would pass the app's SendBudget with 1013.
+// with 1008, and one that would pass the app's SendBudget with 1013. A frame larger than SendQueue,
+// which no queue could take, is an error that leaves the socket as it was.
 func (w *WS) Send(frame []byte) error {
 	return w.sendPlain(frame, true)
 }
@@ -1125,6 +1129,10 @@ func (w *WS) send(frame []byte, shared, retried bool) error {
 		return ErrWSClosed
 	}
 	size := int64(len(frame))
+	if size > s.o.WS.SendQueue {
+		w.mu.Unlock()
+		return fmt.Errorf("bites: the message is %d bytes as a frame, over Limits.SendQueue, the %d bytes a socket may have waiting: it was not sent and the socket stays open; send less, or raise Options.Limits.SendQueue", size, s.o.WS.SendQueue)
+	}
 	if w.qbytes+size > s.o.WS.SendQueue {
 		w.mu.Unlock()
 		w.beginClose(ws.ClosePolicy, "send queue full", WSCloseInfo{Status: ws.ClosePolicy, Cause: WSCauseQueueFull, Reason: "send queue full"}, true, false)
@@ -1564,8 +1572,9 @@ func (c *WSContext) Cancel(cause error) {
 // broadcastInline is the most sockets a Broadcast handles on the caller's goroutine.
 const broadcastInline = 64
 
-// Broadcast sends one framed message to every socket in targets (ADR 0038), never blocking: each
-// socket takes it through Send, so a slow one is queued or closed and cannot hold the others.
+// Broadcast sends one framed message, of at most SendQueue bytes, to every socket in targets
+// (ADR 0038), never blocking: each takes it as Send does, so a slow one is queued or closed and
+// cannot hold the others.
 // Many sockets are walked by a few workers at once, each writing inline where it can, which is
 // what keeps 20,000 sockets from needing 20,000 goroutines (ADR 0037). The error is the first
 // that a socket other than a closed one returned.

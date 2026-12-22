@@ -184,7 +184,8 @@ func (e brokerError) HTTPError() *bites.StatusError { return errBrokerAnswer }
 var errBrokerAnswer = bites.ServiceUnavailable("realtime messaging is unavailable: try again shortly")
 
 // PayloadError is the error of a Publish whose message is larger than the limit that applies to
-// it: a Topics' MaxPayload, or the limit of the Broker it publishes through (ADR 0081). It is
+// it: a Topics' MaxPayload, the limit of the Broker it publishes through (ADR 0081), or, where
+// Publish reaches the Sockets itself (a LocalBroker, PublishLocal), Limits.SendQueue. It is
 // returned as a *PayloadError, found with errors.As, so a program can tell a message that is too
 // large, which it answers by publishing a reference and giving the Topics a Resolve, from a Broker
 // that is down, which it retries or reports. Nothing was sent. The zero value is an error about a
@@ -192,16 +193,23 @@ var errBrokerAnswer = bites.ServiceUnavailable("realtime messaging is unavailabl
 type PayloadError struct {
 	// Name is the name the payload was published to: a Topics' prefix and key.
 	Name string
-	// Size is the payload's size in bytes, as encoded.
+	// Size is the payload's size in bytes, as encoded; over Limits.SendQueue it is the size of the
+	// frame or event a Socket or reader would have been sent, before compression.
 	Size int
-	// Limit is the most bytes the payload of this Name may have: the smaller of MaxPayload and,
+	// Limit is the most bytes a message of that Size may have: Limits.SendQueue, or the most the
+	// payload of this Name may have, the smaller of MaxPayload and,
 	// when the Broker has a limit, what it leaves the payload for this Name (a Broker whose limit
 	// counts the name and a separator has taken them off already). A payload of Limit bytes is
 	// carried; one byte more is this error.
 	Limit int
+
+	sendQueue bool // the limit is Limits.SendQueue, of an app whose Sockets and readers hold the key
 }
 
 func (e *PayloadError) Error() string {
+	if e.sendQueue {
+		return fmt.Sprintf("realtime: %q: the message is %d bytes as a socket or an event reader is sent it, over Limits.SendQueue, the %d bytes one of them may have waiting, so none could be sent it: send less, publish a reference the client fetches, or raise Options.Limits.SendQueue", e.Name, e.Size, e.Limit)
+	}
 	return fmt.Sprintf("realtime: %q: the encoded message is %d bytes, over the limit of %d for this name: send less, or publish a reference and give the Topics a Resolve that reads the whole message on each instance", e.Name, e.Size, e.Limit)
 }
 

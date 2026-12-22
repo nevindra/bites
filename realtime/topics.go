@@ -102,7 +102,8 @@ type TopicsOptions[Out any] struct {
 	// MaxPayload is the largest encoded message in bytes, checked on Publish and on what arrives.
 	// Zero means 1 MiB, whatever the Broker accepts: a Broker with a lower limit of its own says so
 	// in the *PayloadError of the Publish that goes over it. A family on a LocalBroker encodes
-	// nothing and checks nothing.
+	// nothing and does not check it. Whatever the Broker, a message is also bounded by the app's
+	// Limits.SendQueue, the most bytes a Socket or a reader may have waiting (see Publish).
 	MaxPayload int
 	// Log receives what happens to a message in silence otherwise: one that did not decode, one
 	// over MaxPayload, a gap, a reader closed for falling behind. Nil means slog.Default().
@@ -368,6 +369,12 @@ func (ts *Topics[Out]) Listen(key string, fn func(Out)) (stop func(), err error)
 // variant, and the functions of Listen get it. It returns an error for an empty key, for one the broker does not
 // carry, on a Topics NewTopics did not make, and the encoding's: a *PayloadError over MaxPayload,
 // and an error wrapping ErrBrokerDown or ErrBrokerClosed that a handler returns as a 503.
+//
+// A message larger than Limits.SendQueue, as the frame or event a Socket or reader is sent and
+// before compression, reaches no Socket and no reader, and closes none. On a LocalBroker Publish
+// returns a *PayloadError and nobody gets it. Through another Broker, Publish has returned when an
+// instance finds it: that instance logs a Warn with the size and the limit, and its functions of
+// Listen get the message.
 func (ts *Topics[Out]) Publish(key string, v Out) error {
 	// A key held here was checked when it was made, and its topic knows its name: publishing to
 	// it costs no check and no concatenation.
@@ -409,7 +416,8 @@ func (ts *Topics[Out]) Publish(key string, v Out) error {
 // PublishLocal sends v to this instance's Sockets, readers and functions of key only, never
 // through the broker and without Resolve, with Publish's guarantees of one frame and no blocking.
 // It is for a message about this instance. A key with none here is no error; an empty key, or one
-// the broker does not carry, is Publish's error.
+// the broker does not carry, is Publish's error, and a message over Limits.SendQueue is its
+// *PayloadError, whatever the Broker.
 func (ts *Topics[Out]) PublishLocal(key string, v Out) error {
 	if ts == nil || ts.broker == nil {
 		return errZeroTopics

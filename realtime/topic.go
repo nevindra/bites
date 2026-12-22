@@ -256,52 +256,64 @@ func (t *topic[Out]) loadSnap() *topicSnap[Out] {
 // publishLocal sends v to the Sockets and the readers of this instance and never blocks: a Socket
 // or a reader whose queue is full is closed (ADR 0037) and does not hold the others. The functions
 // Listen added are called with v too, after the Sockets and readers have it queued. The error is
-// the encoding's.
+// the encoding's, or a *PayloadError when v is larger than one of them may ever have waiting: then
+// nobody was given it, the functions included.
 func (t *topic[Out]) publishLocal(v Out) error {
 	snap := t.loadSnap()
+	var over *PayloadError
 	if snap.hasFns {
-		defer t.callListeners(v)
+		defer func() {
+			if over == nil {
+				t.callListeners(v)
+			}
+		}()
 	}
-	if len(snap.ws) == 0 && len(snap.readers) == 0 {
-		return nil
-	}
-	var err error
-	if len(snap.ws) > 0 {
-		if len(snap.skip) == 0 {
-			var f []byte
-			f, err = snap.first.SharedFrame(noescapeP(unsafe.Pointer(&v))) // every subscriber's queue may keep it
-			if err == nil {
-				engine.Broadcast(snap.ws, f)
-			}
-		} else {
-			sb, _ := t.pool.Get().(*skipBuf)
-			if sb == nil {
-				sb = &skipBuf{}
-			}
-			kept := t.unskipped(sb.ws[:0], snap.ws, snap.skip, v)
-			if len(kept) > 0 {
-				var f []byte
-				f, err = snap.first.SharedFrame(noescapeP(unsafe.Pointer(&v)))
-				if err == nil {
-					engine.Broadcast(kept, f)
-				}
-			}
-			clear(kept)
-			sb.ws = kept[:0]
+	targets := snap.ws
+	if len(snap.skip) > 0 {
+		sb, _ := t.pool.Get().(*skipBuf)
+		if sb == nil {
+			sb = &skipBuf{}
+		}
+		targets = t.unskipped(sb.ws[:0], snap.ws, snap.skip, v)
+		defer func() {
+			clear(targets)
+			sb.ws = targets[:0]
 			t.pool.Put(sb)
+		}()
+	}
+	// Both forms are built, and their sizes checked, before the first Socket is sent one.
+	var frame, event []byte
+	var err, rerr error
+	if len(targets) > 0 {
+		frame, err = snap.first.SharedFrame(noescapeP(unsafe.Pointer(&v))) // every subscriber's queue may keep it
+		if max := targets[0].SendQueue(); int64(len(frame)) > max {
+			over = t.overSendQueue(len(frame), max)
+			return over
 		}
 	}
 	if len(snap.readers) > 0 {
-		f, rerr := snap.ev.Frame(noescapeP(unsafe.Pointer(&v))) // one buffer every reader's queue shares
-		if rerr == nil {
-			for _, r := range snap.readers {
-				r.Push(f)
-			}
-		} else if err == nil {
-			err = rerr
+		event, rerr = snap.ev.Frame(noescapeP(unsafe.Pointer(&v))) // one buffer every reader's queue shares
+		if int64(len(event)) > snap.ev.Queue {
+			over = t.overSendQueue(len(event), snap.ev.Queue)
+			return over
 		}
 	}
+	if err == nil && len(targets) > 0 {
+		engine.Broadcast(targets, frame)
+	}
+	if rerr == nil {
+		for _, r := range snap.readers {
+			r.Push(event)
+		}
+	} else if err == nil {
+		err = rerr
+	}
 	return err
+}
+
+// overSendQueue is the error of a message of size bytes, as a Socket or a reader is sent it.
+func (t *topic[Out]) overSendQueue(size int, max int64) *PayloadError {
+	return &PayloadError{Name: t.name, Size: size, Limit: int(max), sendQueue: true}
 }
 
 // unskipped appends to dst the Sockets of targets whose SubscribeUnless function keeps them in v.
@@ -393,9 +405,14 @@ func (t *topic[Out]) deliverValue(v Out) error {
 	err := t.publishLocal(v)
 	if err != nil {
 		var so *jsoncodec.ServerOnlyError
-		if errors.As(err, &so) {
+		var over *PayloadError
+		switch {
+		case errors.As(err, &so):
 			t.warnServerOnly(so)
-		} else {
+		case errors.As(err, &over):
+			t.log().Warn("realtime: a delivered message was sent to no socket and no reader of this instance, only to the functions of Listen: it is larger than one of them may have waiting", "topic", t.name, "err", err)
+			t.callListeners(v)
+		default:
 			t.log().Warn("realtime: a delivered message could not be encoded for the sockets and readers", "topic", t.name, "err", err)
 		}
 	}
@@ -421,7 +438,11 @@ func (t *topic[Out]) gap() {
 		return
 	}
 	if err := t.publishLocal(v); err != nil {
-		t.log().Warn("realtime: the gap notice could not be encoded for the sockets and readers", "topic", t.name, "err", err)
+		t.log().Warn("realtime: the gap notice was not sent to the sockets and readers", "topic", t.name, "err", err)
+		var over *PayloadError
+		if errors.As(err, &over) {
+			t.callListeners(v)
+		}
 	}
 }
 

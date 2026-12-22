@@ -3,13 +3,16 @@ package realtime_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/servehook"
@@ -158,6 +161,129 @@ func TestAQueueOfSmallMessagesHoldsTheirBytesAndNotTheBuffersALargeMessageSizedB
 			}
 		})
 	}
+}
+
+// ADR 0037: a message whose frame is larger than Limits.SendQueue could never be queued, so it is the
+// mistake of who sends it and no reader pays for it: it is an error that names the size and the
+// limit, nothing is written, and every socket and reader stays open.
+func TestAMessageOverSendQueueIsRefusedNamingTheLimitAndClosesNoSocketAndNoReader(t *testing.T) {
+	const limit = 32 << 10
+	limits := func(o *bites.Options) { o.Limits = bites.Limits{SendQueue: limit} }
+	// The bytes of a message whose frame is exactly the limit: 4 of a frame's header, or the 6 of
+	// "data: " and the 2 line breaks of an event, and the 11 of the JSON around the text.
+	socketFits, readerFits := limit-4-11, limit-8-11
+	type app struct {
+		srv   *bitetest.Client
+		rooms *realtime.Topics[wsOut]
+		sock  *bites.Socket[wsOut]
+		w     *wsc
+		log   *logBuf
+	}
+	start := func(t *testing.T, broker realtime.Broker, ext ...string) app {
+		t.Helper()
+		lb := &logBuf{}
+		rooms := realtime.NewTopics[wsOut]("t.", broker, realtime.TopicsOptions[wsOut]{Log: logTo(lb)})
+		socks := make(chan *bites.Socket[wsOut], 1)
+		srv, _, _ := startWS(t, func(app *bites.App) {
+			app.Public().Get("/rooms/{room}/events", func(_ context.Context, in watchIn) (bites.Events[wsOut], error) { return rooms.Events(in.Room) })
+			app.Public().WebSocket("/ws", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
+				socks <- s
+				return bites.Inbox[wsMsg]{}, rooms.Subscribe("1", s)
+			})
+		}, limits, func(o *bites.Options) { o.WebSocketCompression = &bites.WebSocketCompression{} })
+		w := memWS(t, srv, "/ws", ext...)
+		waitFor(t, "the socket to subscribe", func() bool { return rooms.Len("1") == 1 })
+		return app{srv, rooms, <-socks, w, lb}
+	}
+	text := func(n int) wsOut { return wsOut{Text: strings.Repeat("x", n)} }
+	refused := func(t *testing.T, err error, size int) {
+		t.Helper()
+		var pe *realtime.PayloadError
+		if !errors.As(err, &pe) || pe.Name != "t.1" || pe.Size != size || pe.Limit != limit {
+			t.Fatalf("got %#v, want a *PayloadError of t.1 with Size %d and Limit %d", err, size, limit)
+		}
+		if !strings.Contains(err.Error(), "Limits.SendQueue") {
+			t.Fatalf("the error does not name the limit to raise: %v", err)
+		}
+	}
+	t.Run("Socket.Send", func(t *testing.T) {
+		a := start(t, realtime.NewLocalBroker())
+		err := a.sock.Send(text(socketFits + 1))
+		if err == nil || errors.Is(err, bites.ErrSendQueueFull) || errors.Is(err, bites.ErrSocketClosed) {
+			t.Fatalf("a message one byte over: %v, want an error of its own: no queue is full and nothing is closed", err)
+		}
+		for _, want := range []string{strconv.Itoa(limit + 1), strconv.Itoa(limit), "Limits.SendQueue"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("the error does not name %s: %v", want, err)
+			}
+		}
+		if err := a.sock.Send(text(socketFits)); err != nil {
+			t.Fatalf("a message whose frame is exactly SendQueue: %v", err)
+		}
+		a.w.expectText(`{"text":"` + strings.Repeat("x", socketFits) + `"}`)
+	})
+	t.Run("Topics.Publish on a LocalBroker", func(t *testing.T) {
+		a := start(t, realtime.NewLocalBroker())
+		heard := 0
+		stop, _ := a.rooms.Listen("1", func(wsOut) { heard++ })
+		defer stop()
+		for _, publish := range []func(string, wsOut) error{a.rooms.Publish, a.rooms.PublishLocal} {
+			refused(t, publish("1", text(socketFits+1)), limit+1)
+		}
+		if heard != 0 {
+			t.Fatalf("Listen heard %d messages of a Publish that failed", heard)
+		}
+		if err := a.rooms.Publish("1", text(socketFits)); err != nil {
+			t.Fatalf("a message whose frame is exactly SendQueue: %v", err)
+		}
+		a.w.expectText(`{"text":"` + strings.Repeat("x", socketFits) + `"}`)
+	})
+	t.Run("Topics.Publish to a Socket that would be sent it compressed", func(t *testing.T) {
+		a := start(t, realtime.NewLocalBroker(), "Sec-WebSocket-Extensions: permessage-deflate")
+		refused(t, a.rooms.Publish("1", text(socketFits+1)), limit+1)
+		if err := a.rooms.Publish("1", wsOut{Text: "after"}); err != nil {
+			t.Fatal(err)
+		}
+		a.w.expectText(`{"text":"after"}`)
+	})
+	t.Run("Topics.Publish to a Socket and an event reader, which it fits for the Socket only", func(t *testing.T) {
+		a := start(t, realtime.NewLocalBroker())
+		ev := open(t, a.srv, "1")
+		refused(t, a.rooms.Publish("1", text(readerFits+1)), limit+1)
+		if err := a.rooms.Publish("1", text(readerFits)); err != nil {
+			t.Fatalf("a message whose event is exactly SendQueue: %v", err)
+		}
+		want := `{"text":"` + strings.Repeat("x", readerFits) + `"}`
+		a.w.expectText(want) // and not the refused one before it
+		if got := ev.Next(); got.Data != want {
+			t.Fatalf("the reader got %d bytes, want %d", len(got.Data), len(want))
+		}
+	})
+	t.Run("Topics.Publish through a Broker", func(t *testing.T) {
+		a := start(t, bitetest.NewBroker())
+		heard := make(chan int, 1)
+		stop, _ := a.rooms.Listen("1", func(v wsOut) {
+			select {
+			case heard <- len(v.Text):
+			default:
+			}
+		})
+		defer stop()
+		if err := a.rooms.Publish("1", text(socketFits+1)); err != nil {
+			t.Fatalf("the Broker carried it, and only an instance that delivers knows its sockets' limit: %v", err)
+		}
+		waitFor(t, "the log to say that nobody was sent the message", func() bool {
+			l := a.log.String()
+			return strings.Contains(l, "level=WARN") && strings.Contains(l, "Limits.SendQueue") && strings.Contains(l, "topic=t.1")
+		})
+		if n := <-heard; n != socketFits+1 {
+			t.Fatalf("Listen heard a message of %d bytes, want the one no client is sent", n)
+		}
+		if err := a.rooms.Publish("1", wsOut{Text: "after"}); err != nil {
+			t.Fatal(err)
+		}
+		a.w.expectText(`{"text":"after"}`)
+	})
 }
 
 // liveHeap is the bytes of the objects a collection leaves.

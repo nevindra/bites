@@ -242,7 +242,9 @@ func (s *Socket[Out]) hookSocket() *realtimehook.Socket {
 // Send encodes v on the calling goroutine and queues the frame; it never blocks. An Out of []byte
 // is sent as a binary frame and every other Out as a text frame holding its JSON (ADR 0036). It
 // fails with ErrSocketClosed once the socket is closing or closed, and with ErrSendQueueFull,
-// closing the socket with ClosePolicyViolation (1008), when its queue would pass Limits.SendQueue (ADR 0037). A value of
+// closing the socket with ClosePolicyViolation (1008), when its queue would pass Limits.SendQueue (ADR 0037).
+// A message whose frame alone is larger than Limits.SendQueue, compressed when the client agreed to
+// compression, is an error that names both sizes: nothing is sent and the socket stays open. A value of
 // a tagged union whose present variant is marked with a readonly struct tag is an error and nothing is
 // sent: that variant is only the server's (ADR 0083).
 func (s *Socket[Out]) Send(v Out) error {
