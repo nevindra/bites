@@ -13,9 +13,9 @@ import (
 // SessionOptions: each holds at the number and one second past it, without a Store (the cookie
 // carries the session) and with one.
 
-// century is the longest MaxAge and MaxLifetime of these rows. A MaxAge within an hour of the
-// longest duration does not hold: the oldest epoch open accepts is computed past it and wraps.
-const century = 100 * 365 * 24 * time.Hour
+// longest is the longest MaxAge and MaxLifetime New takes: the most whole seconds a Duration
+// holds, which an application writes to say a session does not end.
+const longest = math.MaxInt64 / time.Second * time.Second
 
 // live reports whether the session of cookie is still there, without saving it.
 func live(t *testing.T, o session.SessionOptions, waits ...time.Duration) (held []bool) {
@@ -37,7 +37,7 @@ func live(t *testing.T, o session.SessionOptions, waits ...time.Duration) (held 
 // The longest rows move the clock 1000 hours, not to the end.
 func TestSessionOptionsMaxAgeHoldsAtItAndOnePastIt(t *testing.T) {
 	for _, m := range []struct{ set, stated time.Duration }{
-		{2 * time.Second, 2 * time.Second}, {0, 24 * time.Hour}, {century, century},
+		{2 * time.Second, 2 * time.Second}, {0, 24 * time.Hour}, {longest, longest},
 	} {
 		for name, store := range map[string]session.SessionStore{"cookie": nil, "Store": newMemStore()} {
 			t.Run("MaxAge "+m.stated.String()+", "+name, func(t *testing.T) {
@@ -75,7 +75,7 @@ func TestSessionOptionsRefreshAfterAndMaxLifetimeHoldAtThemAndOnePastThem(t *tes
 		name   string
 		life   time.Duration
 		stated time.Duration
-	}{{"the default of 30 days", 0, 30 * day}, {"of MaxAge", day, day}, {"of 40 days", 40 * day, 40 * day}, {"of a century", century, century}} {
+	}{{"the default of 30 days", 0, 30 * day}, {"of MaxAge", day, day}, {"of 40 days", 40 * day, 40 * day}, {"of the longest", longest, longest}} {
 		t.Run("MaxLifetime "+m.name, func(t *testing.T) {
 			o := session.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: day, RefreshAfter: day / 2, MaxLifetime: m.life}
 			used := int(min(m.stated, 50*day) / (day / 2))
@@ -98,6 +98,14 @@ func TestSessionOptionsRefreshAfterAndMaxLifetimeHoldAtThemAndOnePastThem(t *tes
 			}
 		})
 	}
+	t.Run("RefreshAfter of the longest MaxAge less a second keeps the session", func(t *testing.T) {
+		for _, store := range []session.SessionStore{nil, newMemStore()} {
+			o := session.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: longest, RefreshAfter: longest - time.Second, Store: store}
+			if got := live(t, o, 1000*time.Hour, 1000*time.Hour); !got[0] || !got[1] {
+				t.Fatalf("a session of the longest MaxAge lived %v", got)
+			}
+		}
+	})
 	for _, m := range []struct {
 		name    string
 		o       session.SessionOptions

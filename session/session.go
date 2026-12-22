@@ -1037,7 +1037,8 @@ func epochOf(t time.Time) uint32 {
 // oldestEpoch is the first epoch a cookie that has not expired at now can have, an hour earlier
 // to allow for clocks of instances that differ.
 func (s *Sessions[T]) oldestEpoch(now time.Time) uint32 {
-	return epochOf(now.Add(-s.maxAge - keyEpoch))
+	// Two steps: the negated sum of a maxAge near the longest duration wraps into the future.
+	return epochOf(now.Add(-s.maxAge).Add(-keyEpoch))
 }
 
 // seal encrypts plain with the first key derived for now's hour, a random nonce and the cookie's
