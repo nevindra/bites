@@ -202,6 +202,13 @@ type Options struct {
 	// cannot send in a transaction (modules/natsbroker has no PublishTx) is not a Notifier: the
 	// compiler refuses it, and the workers poll. Nil means the workers find new jobs by polling
 	// only, within PollEvery.
+	//
+	// It caps the commits a second. Postgres holds one lock for the whole server from just before
+	// a commit that notifies until that commit is flushed, so transactions that enqueue with Notify
+	// get no group commit: about 1,000 a second on a disk that flushes in a millisecond, with 32
+	// clients as with one, where 32 clients without it made 15,000 (docs/research/pgjobs). A slower
+	// disk or a synchronous replica lowers it. Leave Notify nil when the application commits more
+	// enqueues than that. A wake-up whose transaction rolled back is never sent.
 	Notify Notifier
 	// Clock is the clock the Queue's times are read on and its timers run on: a job's run time, a
 	// lease, a back-off, a period, a retention. Give the test's bitetest.Clock (the same one given

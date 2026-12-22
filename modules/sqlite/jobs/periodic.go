@@ -91,20 +91,27 @@ func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 	k.c.addSchedule(where, "Every", k.k, name, opts, args, interval, "", nil, nil)
 }
 
-// Cron makes a job of the kind with args be enqueued at each time of spec: the Worker runs a
-// job.Cron (the zone and the five fields of cron, the daylight-saving rule and the skipped late
-// runs of ADR 0092) on the app's clock, and each occurrence is recorded in the periodic table (a
-// row per schedule, its last occurrence) in the transaction that enqueues the job, so an
-// occurrence is enqueued once across a restart, and when the next release starts on the file
-// while the last still runs. spec starts with its time zone, as job.Cron reads it:
+// Cron makes a job of the kind with args be enqueued at each time of spec: the Worker (or Work)
+// looks for the latest occurrence up to now, on Options.Clock or the machine's, and records it in
+// the periodic table (a row per schedule, its last occurrence) in the transaction that enqueues the
+// job, so an occurrence is enqueued once across a restart, and when the next release starts on the
+// file while the last still runs.
+//
+// An occurrence that came while no Worker ran is not lost, unlike a job.Cron's: the latest one
+// missed is enqueued once, however late, when a Worker starts, and the older ones are skipped. A
+// nightly job whose process was down over 02:00 and is back at 09:00 runs at 09:00. When a late run
+// is worth nothing, compare the time with the job's ScheduledAt in the handler and return nil:
+// if time.Since(job.ScheduledAt) > time.Hour { return nil }. A schedule that has never been recorded
+// has missed nothing: its first occurrence is the next one.
+//
+// spec starts with its time zone and has the five fields and the daylight-saving rule of job.Cron:
 // "CRON_TZ=Asia/Jakarta 0 2 * * *" (TZ= is read too), required, never Local; the zone is looked up
 // with time.LoadLocation, so a binary on an image with no zoneinfo imports time/tzdata (a blank
 // import in main) or is built with -tags timetzdata. The job's ScheduledAt is the occurrence, its
 // UniqueKey is the schedule's name (the kind's, unless ScheduleOptions.Name says another), "@" and
 // the occurrence's Unix seconds, and it has the kind's queue and attempts. The schedule starts and
 // stops with the Queue's Worker, so a process that registers the kind and does not add the Worker
-// runs no schedule; an occurrence that came while no Worker ran is not made up, as job.Cron
-// makes up none.
+// runs no schedule.
 //
 // Cron panics, naming the line that called it, for what job.Cron refuses (a spec with no time
 // zone, an unknown zone or Local, a spec that is not a schedule), when the schedule's name is not a

@@ -55,6 +55,7 @@ func newApp(pool *pg.Pool, broker *notify.Broker, mail Mailer) *bites.App {
 - **The job exists if and only if the user does.** A rollback, a failed insert or a crash before the commit leaves no job. A commit leaves both. Enqueued through the pool instead of `tx`, the job is stored at once, on its own.
 - **The job starts as soon as the transaction commits.** This needs `Options.Notify`, a [`pg/jobs.Notifier`](../reference/pgjobs.md#pgjobsnotifier). The [`pg/notify`](../reference/pgnotify.md) Broker the application runs for its Topics is one. `natsbroker` is not, since NATS cannot send in a Postgres transaction. Give the Broker to `Manage` too, before the Worker: one that is not connected **5 seconds** after the Worker's start is logged at Warn, and the workers poll.
 - With a Notifier, the enqueue sends a wake-up in the same transaction, and every instance hears it at the commit. Without one, workers find the job at their next poll, **1 second** by default. If the Notifier's subscription ends for good, the Worker logs it at Error and goes on polling.
+- A Notifier caps the commits a second. Postgres flushes the transactions that notify one at a time, so they reach about **1,000 a second** on a fast disk, however many clients enqueue. Leave `Notify` nil above that rate, and the workers poll.
 - `pg/jobs.New`'s `db` is the pool, or a [`pg.DB`](../reference/pg.md#pgdb) that wraps it.
 - **Every instance that adds the Worker runs jobs.** Each claims due jobs with `FOR UPDATE SKIP LOCKED`, so two never take the same one, and holds each under a lease its heartbeat extends.
 - An instance that only enqueues (the web role, a migration tool, a CLI) registers the kinds, which it needs to enqueue them, and does not add the Worker. A schedule on a kind runs only where the Worker does.
@@ -123,7 +124,19 @@ digest.Cron("CRON_TZ=Asia/Jakarta 0 9 * * mon-fri", Digest{})
 - A second schedule of one kind takes a name, and is refused without it: `digest.Every(time.Hour, Digest{}, jobs.ScheduleOptions{Name: "digest-hourly"})`.
 - A schedule runs only in a process that adds the Worker (or when a test or drainer calls `Queue.Work`).
 - `Kind.Every` reads Postgres's database clock (or `Options.Clock` in tests).
-- `Kind.Cron` persists its last period in `bites_jobs_periodic`, catching up missed ticks after deploys or blips, honoring `Options.Clock`, and running in `Queue.Work` as well as in the Worker.
+- `Kind.Cron` persists its last period in `bites_jobs_periodic`. It honors `Options.Clock`, and runs in `Queue.Work` as well as in the Worker.
+- A time missed while every instance was down is not lost. The latest one runs once at the next start, however late, and the older ones are skipped.
+
+A late run can be worth nothing. Compare the time with `job.ScheduledAt`:
+
+```go
+func sendDigest(ctx context.Context, job jobs.Job[Digest]) error {
+	if time.Since(job.ScheduledAt) > 3*time.Hour {
+		return nil // the instances were down at nine: skip today's
+	}
+	return mailDigest(ctx)
+}
+```
 
 The instance that first records a period in `bites_jobs_periodic` enqueues its job, in one transaction, so a period is one job however many instances look. The job then runs, retries and fails as any other.
 

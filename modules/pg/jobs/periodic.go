@@ -91,18 +91,26 @@ func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 	k.c.addSchedule(where, "Every", k.k, name, opts, args, interval, "", nil, nil)
 }
 
-// Cron makes a job of the kind with args be enqueued at each time of spec, across every instance
-// of the application, with no leader: each instance runs a job.Cron (the zone and the five
-// fields of cron, the daylight-saving rule and the skipped late runs of ADR 0092) on the app's
-// clock, and the instance that first records an occurrence in the periodic table, in the
-// transaction that enqueues the job, is the one whose job is stored. spec starts with its time
-// zone, as job.Cron reads it: "CRON_TZ=Asia/Jakarta 0 2 * * *" (TZ= is read too), required,
-// never Local; the zone is looked up with time.LoadLocation, so a binary on an image with no
-// zoneinfo imports time/tzdata. The job's ScheduledAt is the occurrence, its UniqueKey is the
-// schedule's name (the kind's, unless ScheduleOptions.Name says another), "@" and the occurrence's
-// Unix seconds, and it has the kind's queue and attempts. The schedule starts and stops with the
-// Queue's Worker, so a process that registers the kind and does not add the Worker (the web role
-// of an application) runs no schedule.
+// Cron makes a job of the kind with args be enqueued at each time of spec, across every instance of
+// the application, with no leader: every instance that runs the Worker (or calls Work) looks for
+// the latest occurrence up to now, on Options.Clock or Postgres's time, and the one that first
+// records it in the periodic table, in the transaction that enqueues the job, is the one whose job
+// is stored.
+//
+// An occurrence that came while no instance ran is not lost, unlike a job.Cron's: the latest one
+// missed is enqueued once, however late, when an instance starts, and the older ones are skipped. A
+// nightly job whose instances were down over 02:00 and are back at 09:00 runs at 09:00. When a late
+// run is worth nothing, compare the time with the job's ScheduledAt in the handler and return nil:
+// if time.Since(job.ScheduledAt) > time.Hour { return nil }. A schedule that has never been recorded
+// has missed nothing: its first occurrence is the next one.
+//
+// spec starts with its time zone and has the five fields and the daylight-saving rule of job.Cron:
+// "CRON_TZ=Asia/Jakarta 0 2 * * *" (TZ= is read too), required, never Local; the zone is looked up
+// with time.LoadLocation, so a binary on an image with no zoneinfo imports time/tzdata. The job's
+// ScheduledAt is the occurrence, its UniqueKey is the schedule's name (the kind's, unless
+// ScheduleOptions.Name says another), "@" and the occurrence's Unix seconds, and it has the kind's
+// queue and attempts. The schedule starts and stops with the Queue's Worker, so a process that
+// registers the kind and does not add the Worker (the web role of an application) runs no schedule.
 //
 // Cron panics, naming the line that called it, for what job.Cron refuses (a spec with no time
 // zone, an unknown zone or Local, a spec that is not a schedule), when the schedule's name is not a

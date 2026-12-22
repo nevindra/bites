@@ -153,3 +153,40 @@ Issue #206: a kind limited per key is now limited in every queue that holds its 
 | 3 instances, 8 workers | 22,103 to 29,275 | 5,592 to 7,078 | 9,931 to 28,924 | 7,982 to 28,992 |
 
 As built, a queue that is no limited kind's own is claimed by the statement with no lock, which passes over a limited kind's jobs with a key, and under the lock only when that claim takes nothing. sqlite/jobs has one claim statement and one write lock, and gives it every limited kind: 1,059 to 1,930 jobs a second without and 1,024 to 2,057 with one worker, 4,558 to 6,009 and 5,102 to 5,627 with eight, four rounds of 10,000 jobs.
+
+## The commits a second with a wake-up (2026-12-23)
+
+Issue #206: `Options.Notify` sends `pg_notify` in the enqueuing transaction, and Postgres holds one lock for the whole server from just before the commit of such a transaction until its flush, so these commits cannot share a flush. The figures above cannot show it: their server does not flush, and their enqueues are one at a time. These are from the audit of commit fe014b4, plain SQL with `pgbench` in the container of a Postgres 18.7 of its own, `fsync=on` and `synchronous_commit=on`, on an encrypted NVMe disk, Ryzen 7 9700X, not pinned, three interleaved rounds. Commits a second.
+
+One insert per transaction, 32 clients: 15,945 / 15,780 / 16,005 without, 1,025 / 1,001 / 966 with a `pg_notify`. At one client the two did not differ.
+
+A business insert and a job insert per transaction, the second with the wake-up in the statement as `insertNotify` has it:
+
+| Clients | Without | With `pg_notify` |
+|---|---|---|
+| 1 | 1,023 / 1,011 / 943 | 943 / 998 / 613 |
+| 4 | 1,821 / 1,797 / 1,844 | 1,027 / 999 / 998 |
+| 8 | 4,152 / 3,760 / 4,006 | 1,049 / 1,027 / 983 |
+| 32 | 15,017 / 15,010 / 14,412 | 938 / 976 / 924 |
+
+At 32 clients the mean latency of a transaction went from 2.1 ms to 34 ms. With `synchronous_commit=off` the two are the same within a wide spread (49,000 to 184,000 both ways), so the cost is the flush under the lock. The scripts, run as `pgbench -n -M prepared -c <clients> -j 4 -T 4 -f <script>`:
+
+```sql
+create table j (id uuid primary key default gen_random_uuid(), kind text, args jsonb, state text, run_at timestamptz default now());
+create index on j(run_at) where state='available';
+create table u (id bigserial primary key, email text);
+
+-- without
+begin;
+insert into u(email) values ('a@b.c');
+insert into j(kind,args,state) values ('k','{"n":1}','available');
+commit;
+
+-- with
+begin;
+insert into u(email) values ('a@b.c');
+with ins as (insert into j(kind,args,state) values ('k','{"n":1}','available') returning id, true as due) select id from ins where case when due then pg_notify('bites', 'pgjobsx') is not null else true end;
+commit;
+```
+
+A network disk and a synchronous replica were not measured: the ceiling is one flush per commit, so a slower flush lowers it.
