@@ -754,6 +754,8 @@ Disable the user in your own database first, and make the `User` Provider refuse
 
 A user's open WebSockets are closed by the same call when the sessions are given the `SocketOwners` as `SessionOptions.Sockets` ([WebSockets](./websockets.md#closing-every-socket-of-one-user)).
 
+**Warning, event streams stay open:** `RevokeOwner` ends no Server-Sent Events stream, so a [`Topics.Events`](../reference/realtime.md#realtimetopicsevents) route of a private key keeps sending to a user you signed out. End it with a context of your own ([Streaming](./streaming.md#ending-a-stream-at-sign-out)).
+
 To sign out everywhere else, for a password change, call [`RevokeOthers`](../reference/security.md#sessionsessionrevokeothers) on the session in hand. It ends every other session of the same user now and keeps this one, so the browser needs no new cookie and the handler returns none.
 
 <!-- compiles: decls -->

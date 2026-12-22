@@ -155,6 +155,63 @@ It is held to what a Socket is held to, so a hand-written loop does not have to 
 
 An empty key, or one the Broker does not carry, is an error the handler returns as its answer, before the stream opens.
 
+### Ending a stream at sign-out
+
+**Warning:** a sign-out ends no event stream. The user is checked once, when the stream opens. [`RevokeOwner`](../reference/security.md#sessionsessionsrevokeowner) and [`SocketOwners.Close`](../reference/realtime.md#realtimesocketownersclose) close WebSockets only. A stream of a private key keeps sending that key's messages to a user who was signed out or disabled, and to one whose token expired, until the client leaves.
+
+To end it, wrap the `Run` that `Topics.Events` returned with a context your code cancels:
+
+<!-- compiles: decls -->
+```go
+type Reader struct {
+	ID      int64
+	Expires time.Time // when the credential expires
+}
+
+type SignedOut struct{}
+
+type Inboxes struct {
+	mail     *realtime.Topics[Tick]
+	signouts *realtime.Topics[SignedOut]
+}
+
+func NewInboxes(b realtime.Broker) *Inboxes {
+	return &Inboxes{
+		mail: realtime.NewTopics("mail.", b, realtime.TopicsOptions[Tick]{}),
+		signouts: realtime.NewTopics("signedout.", b, realtime.TopicsOptions[SignedOut]{
+			GapNotice: func(string) SignedOut { return SignedOut{} }, // a sign-out may have been lost: end the streams, and they reconnect
+		}),
+	}
+}
+
+func (x *Inboxes) Watch(ctx context.Context, in struct{ Me Reader }) (bites.Events[Tick], error) {
+	owner := strconv.FormatInt(in.Me.ID, 10)
+	events, err := x.mail.Events(owner)
+	if err != nil {
+		return events, err
+	}
+	run := events.Run
+	events.Run = func(ctx context.Context, e bites.EventSender[Tick]) error {
+		ctx, cancel := context.WithDeadline(ctx, in.Me.Expires)
+		defer cancel()
+		stop, err := x.signouts.Listen(owner, func(SignedOut) { cancel() })
+		if err != nil {
+			return err
+		}
+		defer stop()
+		return run(ctx, e)
+	}
+	return events, nil
+}
+
+// SignOut ends the user's streams on every instance. Call it after RevokeOwner.
+func (x *Inboxes) SignOut(owner string) error { return x.signouts.Publish(owner, SignedOut{}) }
+```
+
+- The browser's `EventSource` reconnects once the stream ends, and your `User` Provider answers 401. A status other than 200 stops it.
+- Disable the user before you publish. A stream that opens while you publish can be missed, for the length of one request.
+- A message queued before the cancel may still be sent.
+
 ## Streaming a large export
 
 A [`Stream`](../reference/responses.md#stream) carries a content type, a status, headers, cookies and a function that writes bytes to a [`StreamWriter`](../reference/responses.md#streamwriter).

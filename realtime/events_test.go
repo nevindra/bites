@@ -458,3 +458,54 @@ func TestAReaderThatNeverReadsItsEndIsDroppedCloseTimeoutLaterAndGivesItsBytesBa
 	}
 	w.next()
 }
+
+// The streaming guide, "Ending a stream at sign-out": nothing of the framework's ends an event stream
+// when its User is signed out, and a Run wrapped with a context that a sign-out cancels ends there.
+func TestAnEventStreamStaysOpenWhenItsOwnersSocketsAreClosedAndEndsWhenTheContextItsRunWasWrappedWithIsCancelled(t *testing.T) {
+	bus := bitetest.NewBroker()
+	rooms := realtime.NewTopics[wsOut]("t.", bus, realtime.TopicsOptions[wsOut]{Log: quiet()})
+	signouts := realtime.NewTopics[Empty]("signedout.", bus, realtime.TopicsOptions[Empty]{GapNotice: func(string) Empty { return Empty{} }})
+	owners := realtime.NewSocketOwners("signout", bus, realtime.SocketOwnersOptions{Log: quiet()})
+	srv, _, _ := startWS(t, func(app *bites.App) {
+		app.Public().Get("/plain", func(context.Context, Empty) (bites.Events[wsOut], error) { return rooms.Events("ada") })
+		app.Public().Get("/wrapped", func(context.Context, Empty) (bites.Events[wsOut], error) {
+			events, err := rooms.Events("ada")
+			run := events.Run
+			events.Run = func(ctx context.Context, e bites.EventSender[wsOut]) error {
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				stop, err := signouts.Listen("ada", func(Empty) { cancel() })
+				if err != nil {
+					return err
+				}
+				defer stop()
+				return run(ctx, e)
+			}
+			return events, err
+		})
+	})
+	opened := func(target string) *bitetest.EventStream {
+		ev := srv.Events(target)
+		if first, err := ev.TryNext(0); err != nil || first.Comment != "open" {
+			t.Fatalf("the stream opened with %+v %v", first, err)
+		}
+		return ev
+	}
+	plain := opened("/plain")
+	for _, end := range []func(){func() { signouts.Publish("ada", Empty{}) }, bus.Gap} {
+		wrapped := opened("/wrapped")
+		if _, err := owners.Close("ada", bites.CloseUnauthorized, "signed out"); err != nil {
+			t.Fatal(err)
+		}
+		rooms.Publish("ada", wsOut{Text: "after"})
+		for _, ev := range []*bitetest.EventStream{plain, wrapped} {
+			if got := ev.Next(); got.Data != `{"text":"after"}` {
+				t.Fatalf("after SocketOwners.Close the stream got %+v: it stays open", got)
+			}
+		}
+		end()
+		if got, err := wrapped.TryNext(0); !errors.Is(err, io.EOF) {
+			t.Fatalf("after the sign-out the wrapped stream got %+v %v, want its end", got, err)
+		}
+	}
+}

@@ -335,6 +335,8 @@ A reader is held to what a socket is held to:
 - A keep-alive comment goes out every `Limits.HeartbeatInterval`.
 - An empty key, or one the broker does not carry, is the handler's error, before the stream opens.
 
+**Warning, not closed at sign-out:** a [`SocketOwners`](../reference/realtime.md#realtimesocketowners) and `RevokeOwner` close sockets only, and a stream has no `CloseAt`. A stream of a private key keeps sending after the user was signed out. End it with a context of your own ([Streaming](./streaming.md#ending-a-stream-at-sign-out)).
+
 The rest of event streams is the [streaming guide](./streaming.md).
 
 ## Compressing the frames
@@ -678,6 +680,7 @@ Without `Sockets`, call `sockets.Close(owner, bites.CloseUnauthorized, "signed o
 - **`Add` returns an error for an empty owner.** Return it from the handler, so a socket that could not be closed later is never opened. Take the owner from the Provider's `User`, never from a message.
 - **`Close` returns how many sockets it closed** and logs one line with the owner, the count and the status. Each socket's `OnClose` sees the status and reason you gave. Use a status your client does not reconnect on (4401, not `CloseGoingAway`).
 - **A socket that opens while you revoke** can be missed, for the length of one handshake. Disable the user in your database before you revoke, so a handshake that begins afterwards is refused by your `User` Provider.
+- **It closes no event stream.** A client that watches a key through `Topics.Events` keeps its stream after the sign-out. End it with a context of your own ([Streaming](./streaming.md#ending-a-stream-at-sign-out)).
 - **With a `LocalBroker` it reaches this process's sockets.** With several instances, give it the broker they share, as below.
 
 ### A socket outlives its token

@@ -39,6 +39,11 @@ import (
 // opened is not sent; the head of the answer goes out with the comment "open", so a client that
 // has read the head (bitetest's Client.Events returns then) gets every message published after.
 //
+// The caller is checked once, before the stream opens, and nothing of the framework's ends the
+// stream after that: a SocketOwners and session.Sessions.RevokeOwner close Sockets, not event
+// streams. For a key only one User may read, wrap the Run of the Events returned here with a context
+// the application cancels at sign-out and when the credential expires.
+//
 // It returns an error, and no stream, for an empty key, for one the broker does not carry, and on
 // a Topics NewTopics did not make: the handler returns it as its answer.
 func (ts *Topics[Out]) Events(key string) (bites.Events[Out], error) {

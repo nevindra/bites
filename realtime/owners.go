@@ -24,7 +24,8 @@ import (
 // methods return an error that says so. A handler records its Socket with Add when it opens, and
 // Close ends them. A Socket leaves it when it ends, and an owner is forgotten with its last Socket,
 // so it holds nothing for a closed socket. It must not be copied, and it is safe for concurrent
-// use. One per meaning of an owner: Users and tenants in one SocketOwners would mix their ids.
+// use. It holds Sockets only: an event stream of Topics.Events has no owner and stays open after a
+// Close. One per meaning of an owner: Users and tenants in one SocketOwners would mix their ids.
 //
 //	users := realtime.NewSocketOwners("signout", broker, realtime.SocketOwnersOptions{})
 //	// in the handler:   users.Add(in.Me.ID, s)
