@@ -47,6 +47,18 @@ To refuse a request, return an error. `return bites.Response{}, bites.Unauthoriz
 
 [`Next.Call`](../reference/middleware.md#nextcall) never returns an error. An error from the handler, a Provider or an inner middleware is already a problem+json `Response` when `Call` returns, so the middleware outside always sees the final status.
 
+**Same goroutine:** call `next` on the goroutine `Serve` runs on, before `Serve` returns.
+
+| What the middleware does | What happens |
+|---|---|
+| Returns while a `Call` runs on another goroutine | The answer waits for that `Call`, and an Error is logged |
+| Calls `next` after it has returned | No handler runs, `Call` returns a 500 `Response` and logs |
+| Calls `next` twice at once | The second `Call` returns a 500 `Response` and logs |
+| Calls `next` again after the first `Call` returned | The handler runs again: return the last `Response` |
+| Returns the `Response` of an earlier `Call` | The answer is a 500, and an Error is logged |
+
+To bound a handler's time, use the route option [`Timeout`](./first-party-middleware.md), not a timer in a middleware.
+
 ```http
 GET /ping HTTP/1.1
 Host: example.com
@@ -243,7 +255,7 @@ On the way out:
 - A stream is seen as `Streaming()` true with `Size()` 0. A middleware that replaces it means its function never runs.
 - Compression and ETags are engine features for the same reason.
 
-A `Request`, a `Next` or a `Response` kept past the call is harmless. The strings in a `Request` are copies, and the state behind them is checked on every use. A kept `Next.Call` answers a 500 `Response` and logs. `SetRequestID` does nothing. A kept `Response` has no headers and ignores `AddHeader`.
+A `Request`, a `Next` or a `Response` kept past the call is harmless. The strings in a `Request` are copies, and the state behind them is checked on every use. A kept `Next.Call` runs no handler, answers a 500 `Response` and logs. `SetRequestID` does nothing. A kept `Response` has no headers and ignores `AddHeader`.
 
 ## Giving a request an ID and adding log attributes
 

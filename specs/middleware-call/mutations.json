@@ -1,0 +1,82 @@
+[
+  {
+    "plant": "EntersInOneStep",
+    "test": {
+      "dir": ".",
+      "run": "TestAMiddlewareThatReturnsWhileAGoroutineEntersItsNextNeverLetsItInAfterwards"
+    },
+    "edits": [
+      {
+        "file": "middleware.go",
+        "find": "\t\"reflect\"\n",
+        "replace": "\t\"reflect\"\n\t\"runtime\"\n"
+      },
+      {
+        "file": "middleware.go",
+        "find": "\tif !l.state.CompareAndSwap(n.open, n.open+1) {\n",
+        "replace": "\topen := l.state.Load() == n.open\n\tif open {\n\t\truntime.Gosched()\n\t\tl.state.Store(n.open + 1)\n\t}\n\tif !open {\n"
+      }
+    ]
+  },
+  {
+    "plant": "ChecksTurn",
+    "test": {
+      "dir": ".",
+      "run": "TestANextKeptFromAnEarlierRequestRunsNothingInsideTheLayerOfALaterOne"
+    },
+    "edits": [
+      {
+        "file": "middleware.go",
+        "find": "\topen := l.state.Load() + layerTurn + layerOpen",
+        "replace": "\topen := l.state.Load() + layerOpen"
+      }
+    ]
+  },
+  {
+    "plant": "WaitsForCall",
+    "test": {
+      "dir": ".",
+      "run": "TestAMiddlewareThatReturnsBeforeItsNextCallWaitsForItAndTheNextRequestGetsItsOwnAnswer"
+    },
+    "edits": [
+      {
+        "file": "middleware.go",
+        "find": "\t\t\tl.gate.Lock()\n\t\t}\n\t}()\n",
+        "replace": "\t\t}\n\t}()\n"
+      },
+      {
+        "file": "middleware.go",
+        "find": "\t\tl.gate.Unlock()\n",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "plant": "OneAtATime",
+    "test": {
+      "dir": ".",
+      "run": "TestTwoCallsOfOneNextAtOnceRunTheHandlerOnce"
+    },
+    "edits": [
+      {
+        "file": "middleware.go",
+        "find": "\tif !l.state.CompareAndSwap(n.open, n.open+1) {\n",
+        "replace": "\tif !l.state.CompareAndSwap(n.open, n.open+1) && l.state.Load() != n.open+1 {\n"
+      }
+    ]
+  },
+  {
+    "plant": "LeaveWakes",
+    "test": {
+      "dir": ".",
+      "run": "TestAMiddlewareThatReturnsBeforeItsNextCallWaitsForItAndTheNextRequestGetsItsOwnAnswer"
+    },
+    "edits": [
+      {
+        "file": "middleware.go",
+        "find": "\t\tl.gate.Unlock()\n",
+        "replace": ""
+      }
+    ]
+  }
+]

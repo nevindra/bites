@@ -3,9 +3,11 @@ package bites
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"iter"
 	"log/slog"
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,26 +41,79 @@ type Middleware interface {
 
 // Next runs the rest of the chain. It is a small value, not a function, because a function value
 // made for each request and layer is an allocation a request that the budget of ADR 0003 does
-// not have. It is valid for the length of the call that received it: Call after the request has
-// been answered returns a 500 Response and logs, and never runs another request's handler.
+// not have. It belongs to the goroutine Serve runs on and is valid until Serve returns: Call after
+// that returns a 500 Response and logs, and runs no handler, this request's or another's.
 type Next struct {
 	run  *chainRun
-	gen  uint64
+	open uint64 // the word of the layer it was made for (layer.state) while no Call of it runs
 	step int32
 }
 
 // Call runs the rest of the chain with ctx and returns what it produced. It never returns an
 // error: an error from the handler, a Provider or an inner middleware is already a problem+json
 // Response here, so the middleware outside always sees the final status (ADR 0022).
+//
+// Call it on the goroutine Serve runs on. A Serve that starts it on another goroutine and returns
+// first, to answer a 503 on a timer, answers no sooner: the request waits for the Call to return,
+// since the handler still uses the request, and an Error is logged. Use the route option Timeout
+// to bound a handler's time.
+//
+// Call may be called again once it has returned, to try again: the rest of the chain runs a second
+// time and its answer replaces the first, so return the Response of the last Call. An earlier one
+// is answered as a 500 and logged. Two Calls at once are refused: the second returns a 500
+// Response and logs.
 func (n Next) Call(ctx context.Context) Response {
 	r := n.run
-	if r == nil || r.gen.Load() != n.gen {
-		if r != nil {
-			r.a.log.Error("bites: Next was called after its request was answered")
+	if r == nil {
+		return Response{kind: kindProblem, status: 500}
+	}
+	l := &r.layers[n.step-1]
+	if !l.state.CompareAndSwap(n.open, n.open+1) {
+		if l.state.Load() == n.open+1 {
+			r.a.log.Error("bites: next.Call was called while another Call of the same Next is running: the rest of the chain runs once at a time, so call it again only after it has returned")
+		} else {
+			r.a.log.Error("bites: next.Call was called after the middleware it was given to had returned: call it before returning, on the goroutine Serve runs on")
 		}
 		return Response{kind: kindProblem, status: 500}
 	}
+	defer l.leave(n.open)
 	return r.step(ctx, int(n.step))
+}
+
+// layer is the state of one middleware of a chain, which decides whether a Call of its Next may
+// run what is inside it (ADR 0022). state is one word so that entering a Call and closing the
+// layer are each one atomic step: turn<<2, a number the layer never uses twice, plus layerClosed
+// (its Serve is not running), layerOpen (it is) or layerBusy (it is, and so is a Call). A Next
+// holds the open word of its turn, so one kept past its Serve matches nothing, whatever request
+// the pooled run answers by then (specs/middleware-call).
+type layer struct {
+	state atomic.Uint64
+	// gate is locked, except from the end of a Call whose layer was closed meanwhile until the
+	// middleware's goroutine, waiting for that Call, locks it again.
+	gate sync.Mutex
+}
+
+const (
+	layerClosed = iota
+	layerOpen
+	layerBusy
+	layerTurn = 4
+)
+
+// leave ends a Call: the layer is open again, or its middleware has returned and waits.
+func (l *layer) leave(open uint64) {
+	if !l.state.CompareAndSwap(open+1, open) {
+		l.gate.Unlock()
+	}
+}
+
+// makeLayers gives the run a layer for each step a request of the app can take: the app's
+// middleware, the match, whose layer is never opened, and the most any route has of its own.
+func (r *chainRun) makeLayers() {
+	r.layers = make([]layer, len(r.a.mw)+1+r.a.routeLayers)
+	for i := range r.layers {
+		r.layers[i].gate.Lock()
+	}
 }
 
 // Request is a read-only view of the request head (ADR 0022). Every string in it is a copy made
@@ -304,7 +359,8 @@ type Response struct {
 	lo, hi int32 // the range of run.hdr that is this Response's headers
 	status int32
 	kind   respKind
-	stream bool // the answer is a Stream: its body is written after the chain returns, Size is 0
+	stream bool   // the answer is a Stream: its body is written after the chain returns, Size is 0
+	answer uint16 // which answer of the request it is (chainRun.answer)
 	gen    uint64
 	run    *chainRun
 	ctype  string
@@ -519,11 +575,19 @@ type chainRun struct {
 	reqID string      // SetRequestID, kept until End (the engine clears its own once the answer is built)
 	hdr   []headerPair
 	attrs []slog.Attr
-	ctxs  []context.Context
-	req   Request
-	ps    router.Params
+	// layers are the chain's layers, indexed as step counts them (makeLayers): made for the run's
+	// first request and kept, turns included, for its others.
+	layers []layer
+	ctxs   []context.Context
+	req    Request
+	ps     router.Params
 	// Observers (ADR 0051): when Start and End ran.
 	began, ended time.Time
+
+	// answer counts what was put in the engine's buffer for this request. A Response from next
+	// carries the count of its own: a middleware that called next twice holds two, and only the
+	// last is still in the buffer.
+	answer uint16
 
 	mu  sync.Mutex // guards live Request reads/writes against release() and pool reuse
 	gen atomic.Uint64
@@ -576,6 +640,9 @@ func (a *App) serveChain(ex *engine.Exchange, rt *route, ps *router.Params, misd
 	r.mu.Lock()
 	r.ex, r.rt = ex, rt
 	r.mu.Unlock()
+	if r.layers == nil {
+		r.makeLayers()
+	}
 	if rt != nil {
 		r.ps.N = ps.N // only the wildcards the match filled, not the whole array
 		r.ps.Names = ps.Names
@@ -647,6 +714,7 @@ func (a *App) useOn(rt *route, mw []Middleware) {
 	if len(mw) > 0 {
 		a.hasRouteMW = true
 	}
+	a.routeLayers = max(a.routeLayers, len(mw))
 	rt.room = slabRoom(mw)
 	a.routeRoom = max(a.routeRoom, rt.room)
 }
@@ -665,18 +733,65 @@ func (r *chainRun) step(ctx context.Context, i int) Response {
 	if j < len(r.rt.mw) {
 		return r.call(r.rt.mw[j], ctx, i)
 	}
+	return r.serveRoute(ctx)
+}
+
+// serveRoute runs the route, whose answer replaces any before it.
+func (r *chainRun) serveRoute(ctx context.Context) Response {
+	r.answer++ // before it runs: a panic a middleware recovers leaves the buffer in any state
 	r.rt.serve(r.a, r.ex, &r.ps, ctx, &r.req)
 	return r.capture()
 }
 
-// call runs one middleware. Its error becomes the answer here, so the caller above sees a Response.
+// call runs one middleware. Its error becomes the answer here, and so does a Response that is no
+// longer what the engine's buffer holds, so the caller above sees the final status.
 func (r *chainRun) call(m Middleware, ctx context.Context, i int) Response {
-	res, err := m.Serve(ctx, r.req, Next{run: r, gen: r.gen.Load(), step: int32(i + 1)})
+	res, err := r.serveLayer(m, ctx, i)
 	if err != nil {
+		r.answer++
 		r.a.answerError(r.ex, err)
 		return r.capture()
 	}
+	if res.kind == kindInner && (res.gen != r.gen.Load() || res.answer != r.answer) {
+		if res.gen != r.gen.Load() {
+			r.a.log.Error("bites: a middleware returned a Response kept from another request")
+		} else {
+			r.a.log.Error("bites: a middleware called next.Call again and returned the Response of an earlier Call, whose body the later one replaced: return the Response of the last Call", "middleware", middlewareName(m))
+		}
+		r.answer++
+		problem(r.ex, 500, "")
+		return r.capture()
+	}
 	return res
+}
+
+// serveLayer runs m as layer i, open for as long as m's Serve runs. A Call that Serve left running
+// on another goroutine still uses the request, so it is waited for, as Timeout waits for a handler
+// past its deadline (ADR 0049), before anything else touches the run or gives it back.
+func (r *chainRun) serveLayer(m Middleware, ctx context.Context, i int) (Response, error) {
+	l := &r.layers[i]
+	open := l.state.Load() + layerTurn + layerOpen // the layer is closed: layerClosed is 0
+	l.state.Store(open)
+	defer func() { // also when Serve panics or ends its goroutine
+		if l.state.Swap(open-layerOpen) == open+1 {
+			r.a.log.Error("bites: a middleware returned while its next.Call was still running on another goroutine; the answer waits for that Call. Call next on the goroutine Serve runs on, and bound a handler's time with the route option bites.Timeout",
+				"middleware", middlewareName(m), "method", r.req.method, "path", r.req.path)
+			l.gate.Lock()
+		}
+	}()
+	return m.Serve(ctx, r.req, Next{run: r, open: open, step: int32(i + 1)})
+}
+
+// middlewareName names m in a log line: its MiddlewareInfo.Name, the function a MiddlewareFunc
+// holds, or its type.
+func middlewareName(m Middleware) string {
+	if d := infoOf(m); d.Name != "" {
+		return d.Name
+	}
+	if reflect.ValueOf(m).Kind() == reflect.Func {
+		return funcName(m)
+	}
+	return fmt.Sprintf("%T", m)
 }
 
 // dispatch matches the route inside the app's chain, so a 404, 405 and a preflight are seen by
@@ -685,6 +800,7 @@ func (r *chainRun) dispatch(ctx context.Context) Response {
 	head := r.ex.Head()
 	rt, res, allow := r.a.router.Lookup(head.Method, head.Path, &r.ps)
 	if res != router.Found {
+		r.answer++
 		r.a.unmatched(r.ex, res, allow)
 		return r.capture()
 	}
@@ -703,8 +819,7 @@ func (r *chainRun) routeLayers(ctx context.Context) Response {
 	}
 	var res Response
 	if len(rt.mw) == 0 {
-		rt.serve(r.a, r.ex, &r.ps, ctx, &r.req)
-		res = r.capture()
+		res = r.serveRoute(ctx)
 	} else {
 		res = r.step(ctx, len(r.a.mw)+1)
 	}
@@ -720,7 +835,7 @@ func (r *chainRun) routeLayers(ctx context.Context) Response {
 func (r *chainRun) capture() Response {
 	p := r.ex.Pending()
 	return Response{
-		kind: kindInner, gen: r.gen.Load(), run: r,
+		kind: kindInner, gen: r.gen.Load(), run: r, answer: r.answer,
 		lo: int32(len(r.hdr)), hi: int32(len(r.hdr)),
 		status: int32(p.Status()), size: int64(p.BodyLen()),
 		ctype: p.ContentType(), stream: p.Streaming(),
@@ -732,12 +847,7 @@ func (r *chainRun) finish(res Response) {
 	ex := r.ex
 	st := int(res.status)
 	switch res.kind {
-	case kindInner:
-		if res.gen != r.gen.Load() {
-			r.a.log.Error("bites: a middleware returned a Response kept from another request")
-			problem(ex, 500, "")
-			return
-		}
+	case kindInner: // call has checked that it is what the buffer holds
 		if st != 0 {
 			if badStatus(st) {
 				r.a.log.Error("bites: a middleware set a status that is not a status", "status", st)

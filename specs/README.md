@@ -26,6 +26,7 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 | [`session-revoke`](session-revoke/README.md) | once `RevokeOwner` returned no request that loaded a session before it leaves a row, and a refresh never sends the cookie of an ended session | a request that `Set`s and calls `RevokeOthers`, a request that only slides the session, `RevokeOwner`, the store |
 | [`app-shutdown`](app-shutdown/README.md) | Shutdown never deadlocks with a failing `Start`, every started Component is stopped once, no unstarted Component is stopped, and `stopServices` runs in reverse registration order | the Starter (`beginComponents`/`runStarts`), the Stopper (`beforeShutdown`/`stopServices`) |
 | [`handler-timeout`](handler-timeout/README.md) | a stale `Timeout` timer callback never cancels a reused request, late successes are kept, the engine watchdog ignores external `Timeout` deadlines, `Expire` and `EndDue` agree on cancellation, and no active deadline is stranded | the handler goroutine, the pooled `deadline` timer, the engine watchdog (`SetDue`/`EndDue`/`dueWake`/`Expire`) |
+| [`middleware-call`](middleware-call/README.md) | a `next.Call` runs the rest of the chain only for its own request, one at a time, and the request's pooled state is not given back while one runs | the goroutines a middleware calls next on, the middleware's return, the next request on the same pooled state |
 | [`upload-close`](upload-close/README.md) | a connection that carries on after an upload starts the next request exactly after the body, and the answer never waits for a read a goroutine left behind | a goroutine the handler left reading the body, the connection's goroutine after the handler returned |
 | [`poller-park`](poller-park/README.md) | at most one goroutine owns a connection, no wake during epoll registration is lost, stale generation events are dropped, and `EpollCtl` never runs on a closed `epfd` | the connection owner (`park`/`resume`), `poller.loop`, external wakers (idle timer, Shutdown), `poller.close` |
 
@@ -38,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh  
 go test ./...                                            # folders, configurations, plants, drift
 BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
 BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run   # every planted bug fails its test
-go run ./cmd/mutate concurrency-limiter ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch session-revoke app-shutdown handler-timeout upload-close poller-park   # the specs of the core, no Postgres needed
+go run ./cmd/mutate concurrency-limiter ws-send-budget topic-membership ws-upgrade-shutdown jwks-fetch session-revoke app-shutdown handler-timeout middleware-call upload-close poller-park   # the specs of the core, no Postgres needed
 go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run sqlite-writer-turn   # SQLite files in t.TempDir(), no server needed
 BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency session-store-revoke   # shared stores on Postgres and Redis
 BITES_PG_URL=... BITES_NATS_URL=... go run ./cmd/mutate broker-lifecycle   # pg/notify and natsbroker

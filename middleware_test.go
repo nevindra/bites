@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -1012,4 +1014,248 @@ func TestKeptRequestReadConcurrentlyWithReleaseAndReuseHasNoRace(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// The shape of http.TimeoutHandler written by hand: next.Call on a goroutine, a 503 from a timer.
+// The handler still uses the request, so the answer waits for it, and the next request on the
+// connection gets its own answer and nothing of the one before.
+func TestAMiddlewareThatReturnsBeforeItsNextCallWaitsForItAndTheNextRequestGetsItsOwnAnswer(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	aliceDone, bobInside := make(chan struct{}), make(chan struct{})
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+			res := next.Call(ctx)
+			if req.Path() == "/who/bob" { // works after the answer is made, while alice's handler may still run
+				close(bobInside)
+				<-aliceDone
+			}
+			return res, nil
+		}))
+		app.Public().Get("/who/{name}", func(_ context.Context, in struct {
+			Name string `path:"name"`
+		}) (bites.Text, error) {
+			if in.Name == "alice" {
+				close(entered)
+				<-release
+			}
+			return bites.Text{Body: in.Name}, nil
+		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+			if req.Path() != "/who/alice" {
+				return next.Call(ctx), nil
+			}
+			go func() { next.Call(ctx); close(aliceDone) }()
+			<-entered
+			return bites.Response{}, bites.ServiceUnavailable("too slow")
+		})))
+	})
+	go func() {
+		select {
+		case <-bobInside: // alice was answered while her handler ran
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(release)
+	}()
+	c := srv.Conn("203.0.113.9:4000")
+	defer c.Close()
+	fmt.Fprint(c, "GET /who/alice HTTP/1.1\r\nHost: a\r\n\r\n")
+	if r := srv.ReadResponse(c, false); r.Status != 503 || !strings.Contains(r.Text(), "too slow") {
+		t.Fatalf("alice: %d %s", r.Status, r.Text())
+	}
+	fmt.Fprint(c, "GET /who/bob HTTP/1.1\r\nHost: a\r\n\r\n")
+	if r := srv.ReadResponse(c, false); r.Status != 200 || r.Text() != "bob" {
+		t.Fatalf("bob: %d %s", r.Status, r.Text())
+	}
+	if l := logs.String(); strings.Count(l, "a middleware returned while its next.Call was still running") != 1 || !strings.Contains(l, "bites.Timeout") || !strings.Contains(l, "path=/who/alice") || !strings.Contains(l, "middleware=bites_test.TestAMiddleware") {
+		t.Errorf("not logged, or not with what to change: %s", l)
+	}
+}
+
+func TestANextCalledAfterItsMiddlewareReturnedRunsNoHandlerEvenWhileTheRequestIsStillServed(t *testing.T) {
+	returned, called := make(chan struct{}), make(chan struct{})
+	ran := false
+	status := 0
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			res := next.Call(ctx)
+			close(returned) // the inner one has returned, and this one has not
+			<-called
+			return res, nil
+		}))
+		app.Public().Get("/x", func(context.Context, struct{}) (bites.NoContent, error) {
+			ran = true
+			return bites.NoContent{}, nil
+		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			go func() {
+				defer close(called)
+				<-returned
+				res := next.Call(ctx)
+				status = res.Status()
+			}()
+			return bites.Response{}, bites.ServiceUnavailable("too slow")
+		})))
+	})
+	if r := srv.Do(req("GET", "/x")); r.Status != 503 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if ran || status != 500 {
+		t.Fatalf("the handler ran: %v; the late Call answered %d, want 500", ran, status)
+	}
+	if !strings.Contains(logs.String(), "after the middleware it was given to had returned") {
+		t.Errorf("not logged: %s", logs.String())
+	}
+}
+
+func TestAMiddlewareThatPanicsWhileItsNextCallRunsElsewhereIsA500OnceThatCallReturned(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var left atomic.Bool
+	srv := start(t, func(app *bites.App) {
+		app.Public().Get("/x", func(context.Context, struct{}) (bites.Text, error) {
+			close(entered)
+			<-release
+			left.Store(true)
+			return bites.Text{Body: "late"}, nil
+		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			go next.Call(ctx)
+			<-entered
+			time.AfterFunc(20*time.Millisecond, func() { close(release) })
+			panic("boom")
+		})))
+	})
+	r := srv.Do(req("GET", "/x"))
+	if !left.Load() {
+		t.Fatal("the request was answered while its handler ran")
+	}
+	wantProblem(t, r, 500, `{"title":"Internal Server Error","status":500}`)
+}
+
+func TestTwoCallsOfOneNextAtOnceRunTheHandlerOnce(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var runs atomic.Int32
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/x", func(context.Context, struct{}) (bites.Text, error) {
+			runs.Add(1)
+			close(entered)
+			<-release
+			return bites.Text{Body: "one"}, nil
+		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			go func() {
+				defer close(release)
+				<-entered
+				if res := next.Call(ctx); res.Status() != 500 {
+					t.Errorf("the second Call answered %d, want 500", res.Status())
+				}
+			}()
+			return next.Call(ctx), nil
+		})))
+	})
+	if r := srv.Do(req("GET", "/x")); r.Status != 200 || r.Text() != "one" || runs.Load() != 1 {
+		t.Fatalf("%d %s, the handler ran %d times", r.Status, r.Text(), runs.Load())
+	}
+	if !strings.Contains(logs.String(), "while another Call of the same Next is running") {
+		t.Errorf("not logged: %s", logs.String())
+	}
+}
+
+func TestAMiddlewareThatCallsNextTwiceAnswersWithTheLastResponseAndNeverMixesTwo(t *testing.T) {
+	n, seen := 0, 0
+	keepFirst := false
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			res := next.Call(ctx)
+			seen = res.Status()
+			return res, nil
+		}))
+		app.Public().Get("/x", func(context.Context, struct{}) (bites.Created[string], error) {
+			n++
+			if n == 1 {
+				return bites.Created[string]{}, bites.Conflict("first")
+			}
+			return bites.Created[string]{Body: "second"}, nil
+		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			first := next.Call(ctx)
+			if last := next.Call(ctx); !keepFirst {
+				return last, nil
+			}
+			return first, nil
+		})))
+	})
+	if r := srv.Do(req("GET", "/x")); r.Status != 201 || r.Text() != `"second"` {
+		t.Fatalf("the last Response: %d %s", r.Status, r.Text())
+	}
+	n, keepFirst = 0, true
+	wantProblem(t, srv.Do(req("GET", "/x")), 500, `{"title":"Internal Server Error","status":500}`)
+	if seen != 500 {
+		t.Errorf("the middleware outside saw %d, want the status that was sent", seen)
+	}
+	if !strings.Contains(logs.String(), "return the Response of the last Call") {
+		t.Errorf("not logged: %s", logs.String())
+	}
+}
+
+// The window is between a look at the layer and entering it, so the goroutine and the middleware
+// share one thread and give it up at each step.
+func TestAMiddlewareThatReturnsWhileAGoroutineEntersItsNextNeverLetsItInAfterwards(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	var over, late atomic.Bool
+	var wg sync.WaitGroup
+	srv := start(t, func(app *bites.App) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			over.Store(false)
+			res := next.Call(ctx)
+			over.Store(true)
+			return res, nil
+		}))
+		app.Public().Get("/x", func(context.Context, struct{}) (bites.NoContent, error) {
+			for range 3 {
+				if over.Load() {
+					late.Store(true)
+				}
+				runtime.Gosched()
+			}
+			return bites.NoContent{}, nil
+		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			wg.Go(func() { next.Call(ctx) })
+			runtime.Gosched()
+			return bites.Response{}, bites.ServiceUnavailable("too slow")
+		})))
+	})
+	for range 200 {
+		if r := srv.Do(req("GET", "/x")); r.Status != 503 {
+			t.Fatalf("%d %s", r.Status, r.Text())
+		}
+		wg.Wait()
+		if late.Load() {
+			t.Fatal("the handler ran, or still ran, after its middleware had returned")
+		}
+	}
+}
+
+func TestANextKeptFromAnEarlierRequestRunsNothingInsideTheLayerOfALaterOne(t *testing.T) {
+	var kept []bites.Next
+	runs := 0
+	srv := start(t, func(app *bites.App) {
+		app.Public().Get("/x", func(context.Context, struct{}) (bites.NoContent, error) {
+			runs++
+			return bites.NoContent{}, nil
+		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			for _, n := range kept { // this request's layer is open, and is the one an earlier Next points at
+				if res := n.Call(ctx); res.Status() != 500 {
+					t.Errorf("a kept Next answered %d, want 500", res.Status())
+				}
+			}
+			kept = append(kept, next)
+			return next.Call(ctx), nil
+		})))
+	})
+	c := srv.Conn("203.0.113.9:4000")
+	defer c.Close()
+	for range 5 {
+		fmt.Fprint(c, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n")
+		if r := srv.ReadResponse(c, false); r.Status != 204 {
+			t.Fatalf("%d %s", r.Status, r.Text())
+		}
+	}
+	if runs != 5 {
+		t.Fatalf("the handler ran %d times for 5 requests", runs)
+	}
 }

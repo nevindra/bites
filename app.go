@@ -554,6 +554,7 @@ type App struct {
 	// The slab room of a request served through the chain (slabRoom): routeRoom is the largest of
 	// any route's, room is the app middleware's plus routeRoom, set when the app starts serving.
 	routeRoom, room int
+	routeLayers     int       // the most middleware any route has of its own, app middleware not counted
 	runs            sync.Pool // *chainRun, for the requests that have middleware or Providers
 
 	provOpts  []RouteOption  // App.Provide and App.UseEach, in order: the enclosing scope of every route (ADR 0023)

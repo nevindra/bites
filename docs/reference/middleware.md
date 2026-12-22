@@ -406,7 +406,7 @@ type Response struct {
 
 Response is the answer as middleware sees it: a status, a content type, the headers middleware added, and the size of the body. The body bytes are not part of it: they are written once into the engine's own buffer by the innermost step, so no pooled buffer reaches a middleware and nothing here can be used to read or rewrite them. The value is 80 bytes and copied at each layer; the headers middleware added to an answer from `next` are kept in the chain's own list.
 
-Methods that change it take a pointer, so a middleware writes `res := next.Call(ctx)`, `res.AddHeader("X-Served-By", "a")`, `return res, nil`. A header the handler itself set (a wrapper's `Header`, `Location`, `Set-Cookie`) is not visible here and cannot be replaced; a middleware can add headers and change the status. To replace more, return a fresh Response (`NewResponse`) or an error, and the inner answer is dropped. A Response used after its request has been answered has no headers and ignores `AddHeader`. A Response returned from a different request than the one finishing is a 500.
+Methods that change it take a pointer, so a middleware writes `res := next.Call(ctx)`, `res.AddHeader("X-Served-By", "a")`, `return res, nil`. A header the handler itself set (a wrapper's `Header`, `Location`, `Set-Cookie`) is not visible here and cannot be replaced; a middleware can add headers and change the status. To replace more, return a fresh Response (`NewResponse`) or an error, and the inner answer is dropped. A Response used after its request has been answered has no headers and ignores `AddHeader`. A Response returned from a different request than the one finishing is a 500, and so is one from an earlier `next.Call` than the last.
 
 ### `Response.Status`
 
@@ -504,7 +504,7 @@ type Next struct {
 }
 ```
 
-Next runs the rest of the chain. It is a small value, not a function, because a function value made for each request and layer is an allocation the budget does not have ([ADR 0003](../adr/0003-the-trade-budget.md)). It is valid for the length of the call that received it: `Call` after the request has been answered returns a 500 Response and logs, and never runs another request's handler.
+Next runs the rest of the chain. It is a small value, not a function, because a function value made for each request and layer is an allocation the budget does not have ([ADR 0003](../adr/0003-the-trade-budget.md)). It belongs to the goroutine `Serve` runs on and is valid until `Serve` returns: `Call` after that returns a 500 Response and logs, and runs no handler, this request's or another's.
 
 ### `Next.Call`
 
@@ -513,6 +513,10 @@ func (n Next) Call(ctx context.Context) Response
 ```
 
 Call runs the rest of the chain with `ctx` and returns what it produced. It never returns an error: an error from the handler, a Provider or an inner middleware is already a problem+json Response here. Pass a wrapped context to hand a value inward.
+
+Call it on the goroutine `Serve` runs on. A `Serve` that starts it on another goroutine and returns first, to answer a 503 on a timer, answers no sooner: the request waits for the Call to return, since the handler still uses the request, and an Error is logged. Use the route option [`Timeout`](#timeout) to bound a handler's time.
+
+Call may be called again once it has returned, to try again: the rest of the chain runs a second time and its answer replaces the first, so return the Response of the last Call. An earlier one is answered as a 500 and logged. Two Calls at once are refused: the second returns a 500 Response and logs.
 
 ## Adding middleware
 
