@@ -2,7 +2,7 @@
 
 **SessionStoreRevoke.tla models a `Renew` of a session beside a `DeleteOwner` that revokes its owner, a `Save` that moves the old id to another owner and a `Touch`, on one Postgres table shared by instances, under READ COMMITTED, so that a session renewed while its owner is revoked does not survive, a revoked session is never renewed or loaded, and nothing brings a revoked one back but a `Save`, also in a store whose index of an owner's sessions can be lost ([ADR 0056](../../docs/adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md), [ADR 0082](../../docs/adr/0082-a-postgres-session-store-is-a-module.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: bb3efea (2026-12-23)
+Last verified against the code: 900c42f (2026-12-23)
 
 Read again for commit `8f08497` (issue #182), which pipelines `Renew` and `DeleteOwner` through `Store.lockedExec` (`readPoolBatch` / `readTxBatch`). The statements still execute in sequence inside a READ COMMITTED transaction (advisory lock first, mutation second), so each statement takes its snapshot after the advisory lock is held; the model is unchanged and `mutations.json` covers both the pool and `Store.On(tx)` queries.
 

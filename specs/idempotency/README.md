@@ -2,9 +2,9 @@
 
 **Idempotency.tla models the requests that carry one `Idempotency-Key`, the entry the in-memory store keeps for it, the token each claim is taken with, the time that ends an entry and the pressure that drops one, so that a write sent again is answered with the first answer and the handler's work is done once ([ADR 0090](../../docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: c07af29 (2026-12-23)
+Last verified against the code: c68b828 (2026-12-23)
 
-Changed for [issue 201](https://github.com/nevindra/bites/issues/201) (the commit holding it does not exist yet; move the line above to it): go-redis sends a script again when its reply is lost, so the model has `ClaimLost` and `ClaimAgain` behind `ClaimsResend`, the plant `ClaimKnowsToken` and `Resend.cfg`, and `redis/idempotency`'s claim answers `claimed` to the token that holds it.
+Changed for [issue 201](https://github.com/nevindra/bites/issues/201): go-redis sends a script again when its reply is lost, so the model has `ClaimLost` and `ClaimAgain` behind `ClaimsResend`, the plant `ClaimKnowsToken` and `Resend.cfg`, and `redis/idempotency`'s claim answers `claimed` to the token that holds it.
 
 Read again for the sharded in-memory store: `idempotency/memory.go` shards entries across `memShard` buckets with intrusive lists (`memShard.claim`, `memShard.complete`, `memShard.release`, `memShard.makeRoom`, `memShard.sweepClaims`). Each key maps to one shard and holds its mutex for the whole step, so the single-key protocol is unchanged.
 Read again for the change of 2026-12-15 (issue #38): `pg/idempotency` keeps the Content-Type and the headers as bytes (migration version 2), and `Claim` reads the clock again on each of its three tries and rounds a time under a microsecond up to one. The statements and their order are the same, so the model is unchanged.

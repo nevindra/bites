@@ -2,7 +2,7 @@
 
 **BrokerLifecycle.tla models one Broker of a module, its `Run`, its `Close`, a connection that drops and comes back, a server that refuses the subscription, the `Deliver`, `Gap` and `Fail` of its subscriptions and one publish, so that no `Fail` runs beside a `Deliver`, a gap is told between the payloads of the two connections, a Broker that ended or was refused holds no subscription open, and a refused publish does not return success ([ADR 0081](../../docs/adr/0081-rooms-and-server-sent-events-reach-other-instances-through-a-broker.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: dbfc352 (2026-12-15)
+Last verified against the code: a6ca60c (2026-12-23)
 
 Verified against the change of issue #51 in the commit that follows dbfc352: a gap follows the payloads queued before the loss (natsbroker), a refused subscription ends every subscription of redis/broker as it does of natsbroker, and a publish the NATS server refuses is an error ([#51](https://github.com/nevindra/bites/issues/51) items 1 to 4).
 
