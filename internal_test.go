@@ -522,3 +522,11 @@ func TestADocumentThatCannotBeBuiltIsALogged500AndNotAnEmpty200(t *testing.T) {
 		t.Fatalf("%q %v\n%s", status, err, log.String())
 	}
 }
+
+// go vet refuses such a tag in a struct, so the refusal is asked of the reader of tags.
+func TestATagWithASingleBackslashSaysToWriteItTwice(t *testing.T) {
+	_, err := tagKeys(reflect.StructTag(`query:"id" pattern:"^\d+$"`))
+	if err == nil || !strings.Contains(err.Error(), `a backslash is written twice, as pattern:"^\\d+$"`) {
+		t.Fatalf("%v", err)
+	}
+}

@@ -213,7 +213,7 @@ func TestEveryMistakeInAPolicyOrAProviderIsRefusedAtRegistrationWithTheMessageWr
 		{"a route that needs more Providers than a route runs", func(a *bites.App) { provideMany(a); here(); a.Public().Get("/x", ok[Many]) },
 			"GET /x: Many needs 17 Providers; a route runs at most 16", false},
 		{"a credential type asked for by an Input", func(a *bites.App) { here(); a.Public().Get("/x", ok[struct{ Tok bites.BearerCredential }]) },
-			"GET /x: struct { Tok bites.BearerCredential }.Tok has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type BearerCredential with app.Provide", false},
+			"GET /x: Input.Tok has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type BearerCredential with app.Provide", false},
 		{"Allow with a nil function is refused at construction", func(*bites.App) { here(); bites.Allow[struct{}](nil) },
 			"Allow: the policy is nil: give the function that decides who may call the route, or use app.Public() if anyone may", false},
 		{"APIKey with an empty key is refused at construction", func(*bites.App) { here(); bites.APIKey("X-API-Key", bites.Secret{}) },

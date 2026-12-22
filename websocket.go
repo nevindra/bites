@@ -900,7 +900,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	c := &compiler{a: a, method: "GET", params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: true}
 	in, err := c.compileInput(reflect.TypeFor[In]())
 	if err != nil {
-		return fail(err)
+		return refused(label, err, where)
 	}
 	if err := a.checkNarrowed(&cfg); err != nil {
 		return fail(err)

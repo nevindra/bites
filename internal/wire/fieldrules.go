@@ -474,6 +474,8 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 		return fmt.Errorf("validate:%q: "+format, append([]any{tag}, args...)...)
 	}
 	seen := map[string]word{}
+	// list is the last word whose argument is a space-separated list, to say so when a comma cut it.
+	var list word
 	for _, w := range ws {
 		if why, ok := refusedWords[w.name]; ok {
 			arg := w.arg
@@ -489,6 +491,9 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 			if strings.HasPrefix(w.name, "required_") || strings.HasPrefix(w.name, "excluded_") || strings.HasSuffix(w.name, "field") {
 				return fail("%s is a rule across fields, which a tag does not state: check it in the Input's Validate", w.name)
 			}
+			if list.name != "" && !w.hasArg {
+				return fail("%s is not a rule: the values of %s are separated by spaces, not commas: write %s=%s %s", w.name, list.name, list.name, list.arg, w.name)
+			}
 			if near := nearestWord(w.name, RuleWords); near != "" {
 				return fail("%s is not a rule: did you mean %s? (the rules: %s)", w.name, near, strings.Join(RuleWords, ", "))
 			}
@@ -498,6 +503,10 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 			return fail("%s is written twice: state each rule once", w.name)
 		}
 		seen[w.name] = w
+		list = word{}
+		if w.name == "oneof" || w.name == "accept" {
+			list = w
+		}
 		switch w.name {
 		case "min", "max", "len", "gt", "lt", "multipleof", "oneof", "accept", "maxsize", "width", "height":
 			if !w.hasArg || w.arg == "" {
@@ -773,6 +782,11 @@ func parseCount(fail func(string, ...any) error, lv *level, seen map[string]word
 // parseEnum reads the values of oneof: space-separated, each once; for an integer type each is
 // a decimal integer the type can hold, written as a client sends it.
 func parseEnum(fail func(string, ...any) error, arg string, t reflect.Type) ([]string, error) {
+	// go-playground's quoting of a value with a space is not read, and splitting at its spaces
+	// would register values no client sends.
+	if strings.ContainsAny(arg, `'"`) {
+		return nil, fail(`oneof values are separated by spaces and take no quotes, so a value with a space or a quote cannot be listed: name the values in a pattern instead, as pattern:"^(New York|Paris)$"`)
+	}
 	vals := strings.Fields(arg)
 	if len(vals) == 0 {
 		return nil, fail("oneof lists no value: write oneof=a b c")

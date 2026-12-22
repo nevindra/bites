@@ -180,7 +180,7 @@ func TestAProviderOfAGroupCoversItsRoutesAndNotTheRoutesOutsideIt(t *testing.T) 
 		a.Public().Get("/out", echo[struct{ Session Session }])
 		checked(a)
 	})
-	if !strings.Contains(got, "GET /out: struct { Session bites_test.Session }.Session has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type Session with app.Provide") {
+	if !strings.Contains(got, "GET /out: Input.Session has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type Session with app.Provide") {
 		t.Fatalf("a route outside the group: %q", got)
 	}
 }

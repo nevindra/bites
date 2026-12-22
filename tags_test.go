@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql/driver"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -302,5 +304,111 @@ func TestTheWireTableSaysAnOptBodyMayBeAbsentAndListsItsFields(t *testing.T) {
 	got := wireTable(t, app)
 	if !strings.Contains(got, "(may be absent)") || !strings.Contains(got, ".Body.Name") {
 		t.Fatalf("%s", got)
+	}
+}
+
+// An App's limits are its own, though the plans of an Input are kept for the process. inBothOrders
+// builds two Apps over one Input, a then b and then b then a, and checks each; each order has an
+// Input type of its own (Forward, Backward), since what one order leaves in a cache would be there
+// for the other. It is here for the next cache too.
+type appOf struct {
+	opts  bites.Options
+	route []bites.RouteOption
+	check func(t *testing.T, app *bites.App)
+}
+
+func inBothOrders[Forward, Backward any](t *testing.T, a, b appOf) {
+	t.Helper()
+	t.Run("a first", func(t *testing.T) { buildAndCheck[Forward](t, a); buildAndCheck[Forward](t, b) })
+	t.Run("b first", func(t *testing.T) { buildAndCheck[Backward](t, b); buildAndCheck[Backward](t, a) })
+}
+
+func buildAndCheck[In any](t *testing.T, a appOf) {
+	t.Helper()
+	app := bites.New(a.opts)
+	app.Public().Post("/x", func(context.Context, In) (bites.NoContent, error) { return bites.NoContent{}, nil }, a.route...)
+	a.check(t, app)
+}
+
+type forward struct{}
+type backward struct{}
+
+type mapLimitIn[Order any] struct {
+	M bites.Opt[map[string]string] `query:"m"`
+}
+
+type bigFileIn[Order any] struct {
+	Form struct {
+		F bites.FormFile `form:"f" validate:"maxsize=20MiB"`
+	}
+}
+
+func TestTwoAppsWithDifferentMaxFieldsAndTheSameInputEachKeepTheirOwnLimit(t *testing.T) {
+	target := "/x?"
+	for i := range 8 {
+		target += fmt.Sprintf("m[%d]=a&", i)
+	}
+	limited := func(n, want int) appOf {
+		return appOf{opts: bites.Options{Limits: bites.Limits{MaxFields: n}}, check: func(t *testing.T, app *bites.App) {
+			r := bitetest.New(t, app).Post(target, nil)
+			r.Expect(want)
+			if want == 400 && !strings.Contains(r.Text(), "must have at most 5 members") {
+				t.Errorf("%s", r.Text())
+			}
+		}}
+	}
+	inBothOrders[mapLimitIn[forward], mapLimitIn[backward]](t, limited(5, 400), limited(100, 204))
+}
+
+func TestAMaxsizeAboveMaxBodyIsRefusedWhicheverAppRegisteredTheInputFirst(t *testing.T) {
+	bounded := func(maxBody int64, refused bool) appOf {
+		return appOf{route: []bites.RouteOption{bites.MaxBody(maxBody)}, check: func(t *testing.T, app *bites.App) {
+			err := app.Check()
+			switch {
+			case refused && (err == nil || !strings.Contains(err.Error(), "maxsize is 20971520 bytes, above the route's MaxBody(10485760)")):
+				t.Errorf("MaxBody %d: %v", maxBody, err)
+			case !refused && err != nil:
+				t.Errorf("MaxBody %d: %v", maxBody, err)
+			}
+		}}
+	}
+	inBothOrders[bigFileIn[forward], bigFileIn[backward]](t, bounded(10<<20, true), bounded(100<<20, false))
+}
+
+type selfDecoding struct{ N int }
+
+func (s *selfDecoding) UnmarshalJSON(b []byte) error {
+	s.N = len(b)
+	return nil
+}
+
+func (s selfDecoding) Validate() error { return nil }
+
+func TestABodyTypeWithUnmarshalJSONAndValidateRegisters(t *testing.T) {
+	app := bites.New(bites.Options{Types: []bites.TypeInfo{bites.JSONSchemaOf[selfDecoding](bites.JSONSchema{Type: "object"})}})
+	app.Public().Post("/body", func(context.Context, struct{ Body selfDecoding }) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	})
+	app.Public().Post("/nested", func(context.Context, struct{ Body []selfDecoding }) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	})
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type twoFormMistakes struct {
+	Form struct {
+		A string `form:"a" validate:"mx=3"`
+		B *int   `form:"b"`
+	}
+}
+
+func TestCheckListsEveryMistakeOfTheMembersOfAForm(t *testing.T) {
+	app := bites.New(bites.Options{})
+	app.Public().Post("/x", func(context.Context, twoFormMistakes) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	var errs bites.RegistrationErrors
+	if err := app.Check(); !errors.As(err, &errs) || len(errs) != 2 {
+		t.Fatalf("%v", err)
 	}
 }

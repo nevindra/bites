@@ -196,7 +196,7 @@ var errorType = reflect.TypeFor[error]()
 // validateOf looks for a Validate method on the Input type t and checks it (ADR 0021). It
 // reports whether the Input has a usable one: func() error on the pointer receiver.
 func validateOf(t reflect.Type) (bool, error) {
-	label := typeLabel(t)
+	label := inputLabel(t)
 	if m, ok := t.MethodByName("Validate"); ok {
 		if mt := m.Type; mt.NumIn() != 1 || mt.NumOut() != 1 || mt.Out(0) != errorType {
 			return false, refusalf("%s has a Validate method of type %s; it must be func() error on the pointer receiver, func (in *%s) Validate() error", label, trimRecv(mt), label)
@@ -686,11 +686,11 @@ func nestedValidateWalk(t reflect.Type, path string, seen map[reflect.Type]bool)
 	if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
 		return nestedValidateWalk(elem, path, seen)
 	}
+	if selfDecodes(t) {
+		return "", nil
+	}
 	if t.Kind() != reflect.Pointer && hasValidate(t) {
 		return path, t
-	}
-	if t.Kind() != reflect.Interface && (reflect.PointerTo(t).Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType)) {
-		return "", nil
 	}
 	switch t.Kind() {
 	case reflect.Pointer:
@@ -711,6 +711,11 @@ func nestedValidateWalk(t reflect.Type, path string, seen map[reflect.Type]bool)
 		}
 	}
 	return "", nil
+}
+
+// selfDecodes reports whether a JSON Body of type t is read by a method of t's own.
+func selfDecodes(t reflect.Type) bool {
+	return t.Kind() != reflect.Interface && (reflect.PointerTo(t).Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType))
 }
 
 // hasValidate reports whether a type has a Validate method of any kind, which nothing would call

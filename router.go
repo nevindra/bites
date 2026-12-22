@@ -507,9 +507,12 @@ func (a *App) Check() error {
 	// when the app starts, after every route is compiled, so Routes lists the routes as written.
 	for _, pr := range pending {
 		if err := pr.p.Compile(a, pr.r.full, pr.r.scoped(pr.p.Options)); err != nil {
-			if re, ok := err.(*RegistrationError); ok {
+			switch re := err.(type) {
+			case *RegistrationError:
 				errs = append(errs, re)
-			} else {
+			case RegistrationErrors:
+				errs = append(errs, re...)
+			default:
 				errs = append(errs, &RegistrationError{msg: err.Error()})
 			}
 		}

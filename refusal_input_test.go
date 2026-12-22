@@ -356,6 +356,43 @@ type (
 	}
 )
 
+// The Inputs of the rows for refusals that say what to write (issue #191).
+type (
+	OneofQuoted struct {
+		City string `query:"city" validate:"oneof='New York' Paris"`
+	}
+	OneofCommas struct {
+		State string `query:"state" validate:"oneof=draft,published"`
+	}
+	AcceptCommas struct {
+		Form struct {
+			Pic bites.FormFile `form:"pic" validate:"accept=image/png,image/jpeg,maxsize=1MiB"`
+		}
+	}
+	BytesQuery struct {
+		B []byte `query:"b"`
+	}
+	BytesHeader struct {
+		B bites.Opt[[]byte] `header:"X-B"`
+	}
+	ArrayQuery struct {
+		N [3]int `query:"n"`
+	}
+	ArrayPath struct {
+		N [2]int `path:"n"`
+	}
+	PagingSec struct {
+		Limit int `query:"limit"`
+	}
+	NamedPage    struct{ Paging PagingSec }
+	FourMistakes struct {
+		A string         `query:"a" validate:"mx=3"`
+		B *int           `query:"b"`
+		C string         `quary:"c"`
+		D bites.Opt[int] `query:"d" validate:"required"`
+	}
+)
+
 func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	runRefusals(t, "refusal_input_test.go", []refusal{
 		{"a tag key one edit from a source key", func(a *bites.App) { here(); a.Public().Get("/x", ok[TagNearMiss]) },
@@ -600,7 +637,7 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 				Request bites.Request `header:"X-A"`
 			}])
 		},
-			"GET /x: struct { Request bites.Request \"header:\\\"X-A\\\"\" }.Request is bites.Request, the request view the framework fills, so its tag `header:\"X-A\"` is read by nothing: drop it, and read a header, a cookie or a query value through a field of its own with that tag", false},
+			"GET /x: Input.Request is bites.Request, the request view the framework fills, so its tag `header:\"X-A\"` is read by nothing: drop it, and read a header, a cookie or a query value through a field of its own with that tag", false},
 		{"the request view with a json tag", func(a *bites.App) { here(); a.Public().Get("/x", ok[ViewJSONTag]) },
 			"GET /x: ViewJSONTag.Request is bites.Request, the request view the framework fills, so its tag `json:\"r\"` is read by nothing: drop it, and read a header, a cookie or a query value through a field of its own with that tag", false},
 		{"a pointer to the request view", func(a *bites.App) { here(); a.Public().Get("/x", ok[ViewPtr]) },
@@ -610,7 +647,7 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 		{"the request view named Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[ViewBody]) },
 			"POST /x: ViewBody.Body is bites.Request, but a field named Body is the request body: name the field Request", false},
 		{"the request view inside a Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[struct{ Body []bites.Request }]) },
-			"POST /x: struct { Body []bites.Request }.Body holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside Body", false},
+			"POST /x: Input.Body holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside Body", false},
 		{"the request view inside a Form", func(a *bites.App) { here(); a.Public().Post("/x", ok[ViewForm]) },
 			"POST /x: ViewForm.Form holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside Form", false},
 		{"the request view as the whole Input", func(a *bites.App) { here(); a.Public().Get("/x", ok[bites.Request]) },
@@ -714,6 +751,37 @@ func TestEveryMistakeInAnInputsRuleTagsIsRefusedAtRegistrationWithTheMessageWrit
 			"POST /x: MPSizeBig.Form.Cover: maxsize is 2097152 bytes, above the route's MaxBody(1048576), so a file of that size could never arrive: lower maxsize, or leave MaxBody off the route so it is derived", false},
 		{"pixel bounds on a file whose accept the standard library cannot measure", func(a *bites.App) { here(); a.Public().Post("/x", ok[MPDimsNoAccept], bites.MaxBody(1<<20)) },
 			`POST /x: MPDimsNoAccept.Form.Cover: validate:"maxsize=1MiB,width=1-100,height=1-100": width and height are read from a PNG, a JPEG or a GIF: accept only those (accept=image/png image/jpeg image/gif), since another file's pixels cannot be counted`, false},
+		{"a oneof value with a space written in quotes", func(a *bites.App) { here(); a.Public().Get("/x", ok[OneofQuoted]) },
+			`GET /x: OneofQuoted.City: validate:"oneof='New York' Paris": oneof values are separated by spaces and take no quotes, so a value with a space or a quote cannot be listed: name the values in a pattern instead, as pattern:"^(New York|Paris)$"`, false},
+		{"a oneof list written with commas", func(a *bites.App) { here(); a.Public().Get("/x", ok[OneofCommas]) },
+			`GET /x: OneofCommas.State: validate:"oneof=draft,published": published is not a rule: the values of oneof are separated by spaces, not commas: write oneof=draft published`, false},
+		{"an accept list written with commas", func(a *bites.App) { here(); a.Public().Post("/x", ok[AcceptCommas]) },
+			`POST /x: AcceptCommas.Form.Pic: validate:"accept=image/png,image/jpeg,maxsize=1MiB": image/jpeg is not a rule: the values of accept are separated by spaces, not commas: write accept=image/png image/jpeg`, false},
+		{"a []byte query field", func(a *bites.App) { here(); a.Public().Get("/x", ok[BytesQuery]) },
+			"GET /x: BytesQuery.B is []byte, which a query value cannot fill: text is a string, so write string (and decode it in the handler), or a type of your own with UnmarshalText", false},
+		{"a []byte header field", func(a *bites.App) { here(); a.Public().Get("/x", ok[BytesHeader]) },
+			"GET /x: BytesHeader.B is []byte, which a header value cannot fill: text is a string, so write string (and decode it in the handler), or a type of your own with UnmarshalText", false},
+		{"an array query field", func(a *bites.App) { here(); a.Public().Get("/x", ok[ArrayQuery]) },
+			`GET /x: ArrayQuery.N is [3]int, an array, which no text value fills: write []int (a repeated key, or a header's comma list) with validate:"len=3"`, false},
+		{"an array path field", func(a *bites.App) { here(); a.Public().Get("/x/{n}", ok[ArrayPath]) },
+			"GET /x/{n}: ArrayPath.N is [2]int, an array, but a path parameter holds one value: give each one its own wildcard and field", false},
+		{"a named struct of tagged fields", func(a *bites.App) { here(); a.Public().Get("/x", ok[NamedPage]) },
+			"GET /x: NamedPage.Paging is PagingSec, a struct of tagged fields, but a named field reads none of them: embed it, writing PagingSec with no field name, so that its fields join the Input", false},
+		{"an anonymous Input is called Input", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", func(context.Context, struct {
+				N *int `query:"n"`
+			}) (bites.NoContent, error) {
+				return bites.NoContent{}, nil
+			})
+		},
+			"GET /x: Input.N: *int is a pointer; a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]", false},
+		{"four mistakes of one Input are listed at once", func(a *bites.App) { here(); a.Public().Get("/x", ok[FourMistakes]) },
+			"bites: 4 mistakes in the registration:" +
+				"\n1. GET /x: FourMistakes.A: validate:\"mx=3\": mx is not a rule: did you mean max? (the rules: min, max, len, gt, lt, multipleof, oneof, unique, dive, readonly, email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime, accept, maxsize, width, height)\n\tregistered at refusal_input_test.go:%[1]d" +
+				"\n2. GET /x: FourMistakes.B: *int is a pointer; a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]\n\tregistered at refusal_input_test.go:%[1]d" +
+				"\n3. GET /x: FourMistakes.C has a quary tag, which bites does not read; did you mean query? An Input field takes path, query, header, cookie, validate, pattern, default or example\n\tregistered at refusal_input_test.go:%[1]d" +
+				"\n4. GET /x: FourMistakes.D: validate:\"required\": required is not a rule bites reads: a plain field must be present and an Opt[T] may be absent, so drop required, and write min=1 to refuse an empty string or list\n\tregistered at refusal_input_test.go:%[1]d", true},
 	})
 }
 

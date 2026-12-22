@@ -35,7 +35,7 @@ type Booking struct {
 | `len=4` | an exact length or count |
 | `gt=0`, `lt=1` | a float bound that excludes the value |
 | `multipleof=5` | a whole multiple of a step |
-| `oneof=admin member` | the only values a string or an integer may hold |
+| `oneof=admin member` | the only values a string or an integer may hold, separated by spaces and unquoted |
 | `unique` | no item of a list repeats |
 | `dive` | applies the rules after it to each item of a list or each value of a map |
 | `email`, `url`, `uri`, `uuid`, `hostname`, `ipv4`, `ipv6`, `ip`, `date`, `datetime` | a string's format |

@@ -58,7 +58,7 @@ The text sources (`path`, `query`, `header`, `cookie` and a `Form`) decode each 
 
 The optional methods of an Input are `Validate() error` on the pointer receiver ([errors](./errors.md#invalid)) and, on a Body or a Form type, the methods that describe it ([openapi](./openapi.md#descriptions-method)). `WireNames` and `Defaults` are retired: a name is written in the tag, and a default is `default:"50"`. A type that still has one on an Input, on a struct it embeds, or on its `Form` is refused, naming the tag to write.
 
-What Registration refuses in an Input, each a row of the refusal table with the route label first and `registered at file.go:N` last:
+What Registration refuses in an Input, each a row of the refusal table with the route label first and `registered at file.go:N` last. An Input with several mistaken fields lists them all at once. An Input written in the handler's signature is called `Input`.
 
 | Mistake | Reason in the message |
 |---|---|
@@ -72,6 +72,10 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 | a pointer field anywhere | `a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]` |
 | a `time.Duration` field in an Input or an output | `time.Duration is read as an integer of nanoseconds from every source, so ?timeout=30 would be 30ns and 5s would be refused: take an int field named for its unit (TimeoutSeconds int) and convert it in the handler, or a type of your own with UnmarshalText` |
 | a type that reads the body in a field not named `Body` | `X.Doc has type bites.Upload, which reads the request body, but only the field named Body is the body: rename it Body` |
+| `[]byte` in a text field | `is []byte, which a query value cannot fill: text is a string, so write string (and decode it in the handler), or a type of your own with UnmarshalText` |
+| a fixed array in a text field | `is [3]int, an array, which no text value fills: write []int (a repeated key, or a header's comma list) with validate:"len=3"` |
+| a named field of a struct of tagged fields | `is Paging, a struct of tagged fields, but a named field reads none of them: embed it, writing Paging with no field name, so that its fields join the Input` |
+| a tag whose value holds a single backslash | ``its tag ... holds a backslash that Go cannot read, so Go reads none of it: in a tag's value a backslash is written twice, as pattern:"^\\d+$"`` |
 | a `Null` in a text field | `is a Null; text has no null, so the type would promise a state no request can produce: use Opt[T] for a value that may be missing` |
 | a struct in a text field | `is a struct; text holds one scalar, give it an UnmarshalText method or use a type of its own` |
 | a map in a `path`, `header` or `cookie` field or a `Form` | `MapPath.ID is a map, which only a query field reads, as ?id[key]=value; ...` |
@@ -677,7 +681,7 @@ The words, all others refused:
 | `min=N`, `max=N` | an integer (signed or unsigned), a float | the value, both ends included | `expected an integer between 1 and 6` or `expected a number between 0.01 and 1000000`, rule `range` |
 | `gt=N`, `lt=N` | a float | an exclusive bound: the value itself is refused | `expected a number greater than 0`, rule `range`, with `exclusive_min` or `exclusive_max` |
 | `multipleof=N` | an integer, a float | a whole multiple of the step | `expected a multiple of 5`, rule `multiple`, with `multiple` |
-| `oneof=a b c` | a string, an integer | the only values accepted, space-separated, in the order the document lists them | `expected one of: a, b, c`, rule `values` |
+| `oneof=a b c` | a string, an integer | the only values accepted, space-separated and unquoted (a value with a space goes in a `pattern`), in the order the document lists them | `expected one of: a, b, c`, rule `values` |
 | `unique` | a list of strings, numbers, booleans, UUIDs or ULIDs | no item twice | `repeats an earlier item` at the first repeat, rule `unique` |
 | `dive` | a list, a map | the rules after it apply to each item or each value | the item's own failure at its index (`body.tags[3]`) |
 | `readonly` | a `Body` member | only the server sends it: a request that holds it is a 400, and the member is not required | `is set by the server: leave it out`, rule `readonly` |
@@ -690,7 +694,7 @@ Lengths count characters, so a string longer in bytes than the most characters t
 
 ### validate tag
 
-The words are separated by commas; a word with an argument is `word=argument`. Registration refuses, naming the field, the tag and what to write: a word that is not a rule, with the nearest one when it is close (`mx is not a rule: did you mean max?`); a word bites leaves out on purpose, with its bites spelling (`gte=1` is `min=1`, `lte` is `max`, `required` is dropped because a plain field is required and an `Opt[T]` may be absent, `omitempty` is an `Opt[T]`, `eq` is `oneof`, `alpha` and its kin are a `pattern`, `keys` is the map's key type deciding itself); a rule across fields (`eqfield`, `required_if`), which is the Input's [`Validate`](./errors.md#invalid); a rule that does not fit the field's type, saying what it fits; a word twice; a missing or malformed argument; bounds that leave no value (`min=5,max=2`, `gt=1,lt=1`, a `multipleof` with no multiple between the bounds); `len` beside `min` or `max`; `gt` beside `min` or `lt` beside `max` (a side is stated once); a length or format beside `oneof`, which already lists every value; two formats; a rule about one value on a list without `dive`; `dive` on what is not a list or a map, or followed by nothing; `readonly` outside a `Body` or after `dive`; `unique` on a map, whose keys are distinct already, or on a list of structs, whose equality is the Input's `Validate`; an empty tag. Rows of the refusal table:
+The words are separated by commas; a word with an argument is `word=argument`. Registration refuses, naming the field, the tag and what to write: a word that is not a rule, with the nearest one when it is close (`mx is not a rule: did you mean max?`); a word bites leaves out on purpose, with its bites spelling (`gte=1` is `min=1`, `lte` is `max`, `required` is dropped because a plain field is required and an `Opt[T]` may be absent, `omitempty` is an `Opt[T]`, `eq` is `oneof`, `alpha` and its kin are a `pattern`, `keys` is the map's key type deciding itself); a rule across fields (`eqfield`, `required_if`), which is the Input's [`Validate`](./errors.md#invalid); a rule that does not fit the field's type, saying what it fits; a word twice; a `oneof` or `accept` list written with commas, or a `oneof` value in quotes; a missing or malformed argument; bounds that leave no value (`min=5,max=2`, `gt=1,lt=1`, a `multipleof` with no multiple between the bounds); `len` beside `min` or `max`; `gt` beside `min` or `lt` beside `max` (a side is stated once); a length or format beside `oneof`, which already lists every value; two formats; a rule about one value on a list without `dive`; `dive` on what is not a list or a map, or followed by nothing; `readonly` outside a `Body` or after `dive`; `unique` on a map, whose keys are distinct already, or on a list of structs, whose equality is the Input's `Validate`; an empty tag. Rows of the refusal table:
 
 ```text
 GET /x: TagTypo.Slug: validate:"mx=40": mx is not a rule: did you mean max? (the rules: min, max, len, gt, lt, multipleof, oneof, unique, dive, readonly, email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime, accept, maxsize, width, height)

@@ -117,6 +117,9 @@ func tagKeys(tag reflect.StructTag) ([]string, error) {
 			return keys, fmt.Errorf("its tag `%s` is malformed, so Go reads none of it: write key:\"value\" pairs separated by spaces, as path:\"id\" validate:\"min=1\"", tag)
 		}
 		if _, err := strconv.Unquote(s[:i+1]); err != nil {
+			if strings.Contains(s[:i+1], `\`) {
+				return keys, fmt.Errorf("its tag `%s` holds a backslash that Go cannot read, so Go reads none of it: in a tag's value a backslash is written twice, as pattern:\"^\\\\d+$\"", tag)
+			}
 			return keys, fmt.Errorf("its tag `%s` is malformed, so Go reads none of it: write key:\"value\" pairs separated by spaces, as path:\"id\" validate:\"min=1\"", tag)
 		}
 		if slices.Contains(keys, name) {
@@ -770,7 +773,7 @@ func (s *ruleSites) input(inT reflect.Type, p *inputPlan) {
 	if b == nil {
 		return
 	}
-	label := typeLabel(inT)
+	label := inputLabel(inT)
 	switch b.kind {
 	case bodyForm, bodyMultipart:
 		s.section(b.form)

@@ -305,6 +305,11 @@ func (c *compiler) formMaxBody(goPath string, s *textSection) error {
 			hasText = true
 			continue
 		}
+		// Checked for each route and not where the field is parsed: the parse is shared between
+		// Apps, and MaxBody is the route's.
+		if c.cfg.maxBodySet && spec.maxSize > c.cfg.maxBody {
+			return refusalf("%s: maxsize is %d bytes, above the route's MaxBody(%d), so a file of that size could never arrive: lower maxsize, or leave MaxBody off the route so it is derived", f.goPath, spec.maxSize, c.cfg.maxBody)
+		}
 		switch {
 		case spec.maxSize == 0:
 			if c.cfg.maxBodySet {
@@ -455,9 +460,6 @@ func (c *compiler) fileRules(goPath string, spec *fileSpec, r *wire.FileRules) e
 		spec.accept = append(spec.accept, strings.ToLower(strings.TrimSpace(e)))
 	}
 	if r.MaxSize > 0 {
-		if c.cfg.maxBodySet && r.MaxSize > c.cfg.maxBody {
-			return refusalf("%s: maxsize is %d bytes, above the route's MaxBody(%d), so a file of that size could never arrive: lower maxsize, or leave MaxBody off the route so it is derived", goPath, r.MaxSize, c.cfg.maxBody)
-		}
 		spec.maxSize = r.MaxSize
 	}
 	if r.Width != (wire.PixelRange{}) || r.Height != (wire.PixelRange{}) {

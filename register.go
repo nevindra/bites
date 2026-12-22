@@ -478,7 +478,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	c := &compiler{a: a, method: method, params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: eventStream(reflect.TypeFor[Out]())}
 	in, err := c.compileInput(reflect.TypeFor[In]())
 	if err != nil {
-		return fail(err)
+		return refused(label, err, where)
 	}
 	// A multipart Form derives the route's MaxBody from its files and fields (ADR 0044).
 	cfg.maxBody, cfg.maxBodyDerived = c.cfg.maxBody, c.cfg.maxBodyDerived

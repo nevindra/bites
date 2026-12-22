@@ -218,6 +218,8 @@ type parsedInputKey struct {
 	typesKey string
 	unknown  bool
 	maxDepth int
+	// maxFields is the default bound of a query map, which the plan holds.
+	maxFields int
 }
 
 // parsedInput is the pure type-level reflection of an Input struct, shared across routes and Apps.
@@ -242,11 +244,12 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 	var ck parsedInputKey
 	if cacheable {
 		ck = parsedInputKey{
-			t:        t,
-			policy:   pid,
-			typesKey: c.a.typesFingerprint(),
-			unknown:  c.cfg.unknown,
-			maxDepth: c.a.limits.MaxDepth,
+			t:         t,
+			policy:    pid,
+			typesKey:  c.a.typesFingerprint(),
+			unknown:   c.cfg.unknown,
+			maxDepth:  c.a.limits.MaxDepth,
+			maxFields: c.a.limits.MaxFields,
 		}
 		if v, ok := parsedInputCache.Load(ck); ok {
 			return v.(*parsedInput), nil
@@ -270,10 +273,13 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 		}
 		return *at
 	}
-	var walk func(st reflect.Type, base uintptr, goPath string) error
-	walk = func(st reflect.Type, base uintptr, goPath string) error {
-		for i := range st.NumField() {
-			f := st.Field(i)
+	// Each field's mistake is kept and the next field is read, so that Check lists them all at once
+	// (ADR 0007). A field that failed is in no section and among no untagged fields, so nothing
+	// later is said about it.
+	var bad mistakes
+	var walk func(st reflect.Type, base uintptr, goPath string)
+	walk = func(st reflect.Type, base uintptr, goPath string) {
+		field := func(f reflect.StructField) error {
 			where := goPath + "." + f.Name
 			off := base + f.Offset
 			if f.Anonymous && f.Type.Kind() == reflect.Pointer && f.Type.Elem().Kind() == reflect.Struct && holdsSources(f.Type.Elem()) {
@@ -283,10 +289,8 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 				if f.Tag != "" {
 					return refusalf("%s is an embedded struct whose fields join the Input, so its own tag %s is read by nothing: drop it, and tag the fields inside", where, "`"+string(f.Tag)+"`")
 				}
-				if err := walk(f.Type, off, where); err != nil {
-					return err
-				}
-				continue
+				walk(f.Type, off, where)
+				return nil
 			}
 			if !f.IsExported() {
 				return refusalf("%s is unexported, so nothing can fill it", where)
@@ -296,7 +300,7 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 					return err
 				}
 				pi.reqOffs = append(pi.reqOffs, off)
-				continue
+				return nil
 			}
 			src, err := inputTag(where, f)
 			if err != nil {
@@ -316,7 +320,9 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 					pi.ifMatch = append(pi.ifMatch, ifMatchField{off: tf.off, goPath: tf.goPath})
 				}
 			case f.Name == "Body" || f.Name == "Form":
-				if hasValidate(f.Type) {
+				// A Body that decodes itself may have a Validate of its own, for its own use; an XML
+				// struct is read by the plan whatever methods it has.
+				if hasValidate(f.Type) && !(f.Name == "Body" && selfDecodes(f.Type) && !xmlcodec.IsXML(f.Type)) {
 					return refusalf("%s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", where, c.inName)
 				}
 				if at, vt := nestedValidate(f.Type, where); vt != nil {
@@ -361,23 +367,18 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 			default:
 				pi.untagged = append(pi.untagged, providedField{goPath: where, t: f.Type, off: off})
 			}
+			return nil
 		}
-		return nil
-	}
-	if err := walk(t, 0, c.inName); err != nil {
-		return nil, err
-	}
-	for _, s := range []*textSection{pi.path, pi.query, pi.header, pi.cookie} {
-		if s != nil && len(s.fields) > maxSectionFields {
-			return nil, refusalf("%s has more than %d %s fields", c.inName, maxSectionFields, secNames[s.kind])
+		for i := range st.NumField() {
+			bad.add(field(st.Field(i)))
 		}
 	}
-	if err := refuseNearRuleNames(t, c.inName); err != nil {
-		return nil, err
-	}
+	walk(t, 0, c.inName)
+	bad.add(refuseNearRuleNames(t, c.inName))
 	v, err := validateOf(t)
-	if err != nil {
-		return nil, err
+	bad.add(err)
+	if len(bad) > 0 {
+		return pi, bad.err()
 	}
 	pi.validates = v
 	if v {
@@ -401,13 +402,16 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	if t.Kind() != reflect.Struct {
 		return nil, refusalf("the handler's input must be a struct whose fields say where each value comes from (a path, query, header or cookie tag, a field named Body or Form, or a provided type), not %s", t)
 	}
-	c.inName = typeLabel(t)
+	c.inName = inputLabel(t)
 	if t == requestType {
 		return nil, refusalf("the handler takes bites.Request as its Input, which is a field of an Input, not the Input: take struct{ Request bites.Request }, or a named struct with that field")
 	}
 	pi, err := c.parseInput(t)
 	if err != nil {
-		return nil, err
+		var all mistakes
+		all.add(err)
+		all.add(c.unsourced(pi.untagged))
+		return nil, all.err()
 	}
 	if pi.body != nil {
 		if bodyless[c.method] {
@@ -428,13 +432,8 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 			}
 		}
 	}
-	for _, f := range pi.untagged {
-		if (f.t == uploadType || f.t == bodyReaderType) && c.providerOf(f.t) == nil {
-			return nil, refusalf("%s has type %s, which reads the request body, but only the field named Body is the body: rename it Body", f.goPath, typeLabel(f.t))
-		}
-		if c.providerOf(f.t) == nil && !c.optOfProvided(f.t) {
-			return nil, refusalf("%s has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type %s with app.Provide", f.goPath, typeLabel(f.t))
-		}
+	if err := c.unsourced(pi.untagged); err != nil {
+		return nil, err
 	}
 	p := &inputPlan{
 		header:    pi.header,
@@ -496,6 +495,91 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 	}
 	p.needsSlab = p.needsText()
 	return p, nil
+}
+
+// unsourced refuses each field with no source tag that no Provider fills.
+func (c *compiler) unsourced(fields []providedField) error {
+	var bad mistakes
+	for _, f := range fields {
+		if c.providerOf(f.t) != nil {
+			continue
+		}
+		ft := f.t
+		if ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		switch {
+		case f.t == uploadType || f.t == bodyReaderType:
+			bad.add(refusalf("%s has type %s, which reads the request body, but only the field named Body is the body: rename it Body", f.goPath, typeLabel(f.t)))
+		case c.optOfProvided(f.t):
+			// planProviders answers with its own sentence.
+		case ft.Kind() == reflect.Struct && slices.ContainsFunc(sourcesOf(ft), func(s string) bool { return slices.Contains(sourceKeys, s) }):
+			bad.add(refusalf("%s is %s, a struct of tagged fields, but a named field reads none of them: embed it, writing %s with no field name, so that its fields join the Input", f.goPath, typeLabel(f.t), typeLabel(ft)))
+		default:
+			bad.add(refusalf("%s has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type %s with app.Provide", f.goPath, typeLabel(f.t)))
+		}
+	}
+	return bad.err()
+}
+
+// mistakes is every reason one Input was refused, each of which Check reports as a
+// RegistrationError of its own (ADR 0007).
+type mistakes []error
+
+func (m mistakes) Error() string {
+	var b strings.Builder
+	for i, err := range m {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(err.Error())
+	}
+	return b.String()
+}
+
+// add appends err, or the mistakes it holds; a nil err adds nothing.
+func (m *mistakes) add(err error) {
+	switch e := err.(type) {
+	case nil:
+	case mistakes:
+		*m = append(*m, e...)
+	default:
+		*m = append(*m, e)
+	}
+}
+
+// err is m as an error: nil when it is empty, and the one mistake itself when there is one.
+func (m mistakes) err() error {
+	switch len(m) {
+	case 0:
+		return nil
+	case 1:
+		return m[0]
+	}
+	return m
+}
+
+// refused is what a route returns for an Input refused with err: a RegistrationError for each
+// mistake, each with the route and the line.
+func refused(label string, err error, where string) error {
+	all, ok := err.(mistakes)
+	if !ok {
+		return registrationFailure(label, err, where)
+	}
+	out := make(RegistrationErrors, len(all))
+	for i, e := range all {
+		out[i] = registrationFailure(label, e, where)
+	}
+	return out
+}
+
+// inputLabel is what a refusal calls the Input type: its name, or "Input" for a struct written
+// in the handler's signature, whose own text is all of its fields.
+func inputLabel(t reflect.Type) string {
+	if t.Name() == "" && t.Kind() == reflect.Struct {
+		return "Input"
+	}
+	return typeLabel(t)
 }
 
 // isRequestField reports whether t is Request, or a pointer to it or an Opt of it, which
@@ -823,10 +907,10 @@ func (c *compiler) section(kind secKind, goPath string, t reflect.Type, off uint
 			return nil, err
 		}
 	}
-	var walk func(t reflect.Type, base uintptr, goPath string, override map[string]string) error
-	walk = func(t reflect.Type, base uintptr, goPath string, override map[string]string) error {
-		for i := range t.NumField() {
-			f := t.Field(i)
+	var bad mistakes
+	var walk func(t reflect.Type, base uintptr, goPath string, override map[string]string)
+	walk = func(t reflect.Type, base uintptr, goPath string, override map[string]string) {
+		member := func(f reflect.StructField) error {
 			fpath := goPath + "." + f.Name
 			if f.Anonymous && f.Type.Kind() == reflect.Pointer {
 				return refusalf("%s is an embedded pointer, which cannot be inlined; embed the struct by value", fpath)
@@ -845,10 +929,8 @@ func (c *compiler) section(kind secKind, goPath string, t reflect.Type, off uint
 						}
 						maps.Copy(merged, override)
 					}
-					if err := walk(f.Type, base+f.Offset, fpath, merged); err != nil {
-						return err
-					}
-					continue
+					walk(f.Type, base+f.Offset, fpath, merged)
+					return nil
 				}
 			}
 			if !f.IsExported() {
@@ -900,14 +982,15 @@ func (c *compiler) section(kind secKind, goPath string, t reflect.Type, off uint
 			if err != nil {
 				return err
 			}
-			if err := s.add(tf, fpath); err != nil {
-				return err
-			}
+			return s.add(tf, fpath)
 		}
-		return nil
+		for i := range t.NumField() {
+			bad.add(member(t.Field(i)))
+		}
 	}
-	if err := walk(t, 0, goPath, override); err != nil {
-		return nil, err
+	walk(t, 0, goPath, override)
+	if len(bad) > 0 {
+		return nil, bad.err()
 	}
 	if !form {
 		if err := sectionDefaults(s); err != nil {
@@ -1062,6 +1145,15 @@ func (c *compiler) textValue(kind secKind, fpath string, t reflect.Type, off uin
 	}
 	if kind == secPath && pk == wire.Optional {
 		return tf, refusalf("%s is an Opt, but a path parameter is always present", fpath)
+	}
+	if inner.Kind() == reflect.Slice && inner.Elem() == byteType && !implementsText(inner) {
+		return tf, refusalf("%s is []byte, which a %s value cannot fill: text is a string, so write string (and decode it in the handler), or a type of your own with UnmarshalText", fpath, secNames[kind])
+	}
+	if inner.Kind() == reflect.Array && !implementsText(inner) {
+		if kind == secPath {
+			return tf, refusalf("%s is %s, an array, but a path parameter holds one value: give each one its own wildcard and field", fpath, typeLabel(inner))
+		}
+		return tf, refusalf("%s is %s, an array, which no text value fills: write []%s (a repeated key, or a header's comma list) with validate:\"len=%d\"", fpath, typeLabel(inner), typeLabel(inner.Elem()), inner.Len())
 	}
 	if inner.Kind() == reflect.Map && !implementsText(inner) {
 		return c.mapFieldOf(kind, tf, inner, pk, off, vOff, fOff)
@@ -1307,6 +1399,7 @@ func implementsText(t reflect.Type) bool {
 
 var (
 	bytesType = reflect.TypeFor[[]byte]()
+	byteType  = reflect.TypeFor[byte]()
 	ownPkg    = reflect.TypeFor[Raw[int]]().PkgPath()
 )
 
