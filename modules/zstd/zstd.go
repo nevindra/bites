@@ -89,7 +89,12 @@ func (d *decoder) Decode(dst, src []byte, max int64) ([]byte, error) {
 	} else if err := z.Reset(r); err != nil {
 		return dst, err
 	}
-	defer d.pool.Put(z)
+	// The pool keeps no request body: a Decoder must keep neither src nor dst.
+	defer func() {
+		if z.Reset(nil) == nil {
+			d.pool.Put(z)
+		}
+	}()
 	buf := bytes.NewBuffer(dst)
 	// One byte more than max tells a body that is exactly max from one that is over it. A max of
 	// MaxInt64, "no limit", has no byte more: the sum would be negative and read nothing.

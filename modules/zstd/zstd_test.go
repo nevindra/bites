@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"weak"
 
 	kzstd "github.com/klauspost/compress/zstd"
 	"github.com/nevindra/bites"
@@ -205,5 +207,28 @@ func TestAMaxBodyOfMaxInt64DecodesAZstdBodyAndOneByteOverASmallOneIsStillRefused
 	}
 	if _, err := zstd.Decoder().Decode(nil, src, int64(len(body))-1); !errors.Is(err, bites.ErrDecodedTooLarge) {
 		t.Errorf("one byte over max: %v, want ErrDecodedTooLarge", err)
+	}
+}
+
+func TestThePooledDecoderKeepsNoRequestBody(t *testing.T) {
+	enc, _ := kzstd.NewWriter(nil)
+	frame := enc.EncodeAll(bytes.Repeat([]byte("a"), 1<<10), nil)
+	for name, corrupt := range map[string]bool{"a body that decodes": false, "a body cut short": true} {
+		var body weak.Pointer[byte]
+		func() {
+			src := append(make([]byte, 0, 1<<20), frame...)
+			if corrupt {
+				src = src[:len(src)-3]
+			}
+			body = weak.Make(&src[0])
+			if _, err := zstd.Decoder().Decode(nil, src, 1<<20); (err != nil) != corrupt {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}()
+		// One collection moves what the pool holds to its victim cache, where it is still alive.
+		runtime.GC()
+		if body.Value() != nil {
+			t.Errorf("%s is still held after it was decoded", name)
+		}
 	}
 }
