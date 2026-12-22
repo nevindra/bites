@@ -172,6 +172,10 @@ func statusError(method, url string, resp *http.Response) *StatusError {
 // NewJSONRequest returns a request whose body is v as JSON, with Content-Type application/json and
 // a GetBody, so the client can send it again after a failure that allows it. A nil v is no body.
 // It is http.NewRequestWithContext plus the encoding, for the call that JSON makes.
+//
+// The encoding is encoding/json's, so an absent bites.Opt is written null, which a bites service
+// answers with a 400: tag such a field `json:",omitzero"` to leave it out. An Opt[Null[T]] needs
+// that tag to keep absent apart from null.
 func NewJSONRequest(ctx context.Context, method, url string, v any) (*http.Request, error) {
 	if v == nil {
 		return http.NewRequestWithContext(ctx, method, url, nil)

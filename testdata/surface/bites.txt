@@ -433,7 +433,10 @@ method Next.Call func(ctx context.Context) Response
 method Null.Get func() (T, bool)
 method Null.GoString func() string
 method Null.IsNull func() bool
+method Null.IsZero func() bool
+method Null.MarshalJSON func() ([]byte, error)
 method Null.String func() string
+method Null.UnmarshalJSON func(b []byte) error
 method Observer.End func(ctx context.Context, req Request, out Outcome)
 method Observer.Start func(ctx context.Context, req Request) context.Context
 method OneOf2.A func(v A) OneOf2[A, B]
@@ -451,10 +454,13 @@ method OneOf4.Value func() any
 method Opt.Get func() (T, bool)
 method Opt.GoString func() string
 method Opt.IsSet func() bool
+method Opt.IsZero func() bool
+method Opt.MarshalJSON func() ([]byte, error)
 method Opt.Or func(def T) T
 method Opt.Ptr func() *T
 method Opt.Set func(v T)
 method Opt.String func() string
+method Opt.UnmarshalJSON func(b []byte) error
 method Part.Read func(b []byte) (int, error)
 method Placement.String func() string
 method Raw.Bytes func() []byte

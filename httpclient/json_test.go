@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/httpclient"
 )
 
@@ -161,5 +162,30 @@ func TestNewJSONRequestWithAValueThatCannotBeMarshalledNamesTheType(t *testing.T
 	_, err := httpclient.NewJSONRequest(context.Background(), "POST", "http://x", make(chan int))
 	if err == nil || !strings.Contains(err.Error(), "chan int") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestNewJSONRequestWritesASetOptAsItsValueAndAnAbsentOneAsNullOrNotAtAllByOmitzero(t *testing.T) {
+	t.Parallel()
+	type body struct {
+		Nick  bites.Opt[string]
+		Age   bites.Null[int]
+		Bio   bites.Opt[string] `json:",omitzero"`
+		Plain bites.Opt[string]
+	}
+	for _, c := range []struct {
+		in   body
+		want string
+	}{
+		{body{Nick: bites.Some("ace"), Age: bites.NonNull(36), Bio: bites.Some("")}, `{"Nick":"ace","Age":36,"Bio":"","Plain":null}`},
+		{body{}, `{"Nick":null,"Age":null,"Plain":null}`},
+	} {
+		req, err := httpclient.NewJSONRequest(context.Background(), "POST", "http://x", c.in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := io.ReadAll(req.Body); string(b) != c.want {
+			t.Errorf("body = %s, want %s", b, c.want)
+		}
 	}
 }

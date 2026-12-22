@@ -439,6 +439,8 @@ func checkJSONSchema(t reflect.Type, s JSONSchema, a *App) error {
 		return errors.New("it is a " + t.Kind().String() + ", and the schema belongs to the type a value has: register the concrete, non-pointer type")
 	case slices.Contains(builtinTexts, t):
 		return errors.New("the core already reads and describes it with a format of its own")
+	case isPresence(t):
+		return errors.New("an Opt and a Null are described by the value they hold: register that type, or drop the registration")
 	case slices.Contains(builtinJSON, t):
 		return errors.New("the core already describes it as free-form JSON, which needs no registration")
 	case !jsoncodec.OwnJSON(t):
@@ -459,6 +461,11 @@ func checkJSONSchema(t reflect.Type, s JSONSchema, a *App) error {
 		return errors.New("it is already registered with a different schema")
 	}
 	return nil
+}
+
+func isPresence(t reflect.Type) bool {
+	k, _, _, _ := wire.PresenceOf(t)
+	return k != wire.None
 }
 
 var (

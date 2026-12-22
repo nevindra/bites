@@ -41,6 +41,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/wire"
 )
 
 // DefaultPrefix is the prefix of every key a Cache writes when Options.Prefix is empty.
@@ -124,6 +125,10 @@ type failedRefresh struct {
 
 // New returns a Cache. It connects nothing. It panics, naming the line that called it, when Store
 // is nil, Prefix is too long or has a NUL byte, or a limit is negative.
+//
+// Values are stored as encoding/json writes them. A bites.Opt and a bites.Null are read back as
+// they were, except that an Opt[Null[T]] field needs `json:",omitzero"`, or an absent one comes
+// back as a present null.
 func New(o Options) *Cache {
 	_, file, line, _ := runtime.Caller(1)
 	fail := func(format string, args ...any) {
@@ -815,6 +820,13 @@ var (
 
 // writeShape writes the shape of t to sb and says whether a struct was met.
 func writeShape(sb *strings.Builder, t reflect.Type, seen map[reflect.Type]bool) bool {
+	// An Opt and a Null have JSON methods, and their shape is the shape of the value they hold.
+	if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
+		sb.WriteString(k.String() + "[")
+		writeShape(sb, elem, seen)
+		sb.WriteString("]")
+		return true
+	}
 	pt := reflect.PointerTo(t)
 	if t.Implements(jsonMarshaler) || pt.Implements(jsonMarshaler) || t.Implements(textMarshaler) || pt.Implements(textMarshaler) {
 		sb.WriteString("custom:" + t.String() + ";")

@@ -122,7 +122,18 @@ type Opt[T any] struct {
 
 Opt is a value that may be absent. The zero Opt is absent, so a request that leaves a field out needs no work from the decoder. It is a field type only: an `Opt` as a list element or a map value is refused (`a list element cannot be Opt[string], absence means nothing there`). The one place it is not a field is the Body: an `Opt[T]` Body is a JSON body that may be absent (see [Body types](#body-types)). A `json:",omitempty"` tag does not make a field optional in a request; only `Opt` does. It is comparable when `T` is.
 
-Its methods are [`Get`](#optget), [`IsSet`](#optisset), [`Or`](#optor), [`Ptr`](#optptr), [`Set`](#optset) (for reflection only), [`String`](#optstring) and [`GoString`](#optgostring). In the API document an `Opt` field is not required.
+Its methods are [`Get`](#optget), [`IsSet`](#optisset), [`Or`](#optor), [`Ptr`](#optptr), [`Set`](#optset) (for reflection only), [`MarshalJSON`](#optmarshaljson), [`UnmarshalJSON`](#optunmarshaljson), [`IsZero`](#optiszero), [`String`](#optstring) and [`GoString`](#optgostring). In the API document an `Opt` field is not required.
+
+`encoding/json` and `encoding/json/v2` read and write an `Opt` through its methods. A [cache](./cache.md), a sealed value, a session and [`httpclient.NewJSONRequest`](./httpclient.md#httpclientnewjsonrequest) use them. The app's own codec does not: it leaves an absent `Opt` out.
+
+| Field | Absent | Present null | Set |
+|---|---|---|---|
+| `Opt[T]` | `null` | (none) | the value |
+| `Opt[T]` tagged `json:",omitzero"` | left out | (none) | the value |
+| `Opt[Null[T]]` | `null`, read back as a present null | `null` | the value |
+| `Opt[Null[T]]` tagged `json:",omitzero"` | left out | `null` | the value |
+
+Tag every `Opt[Null[T]]` with `json:",omitzero"`, or absent and null are one. Do not embed an `Opt` or a `Null` in a struct: its JSON methods would become the struct's.
 
 `Ptr` and `OptOf` exist for the boundary with a service that speaks `*T`. A pointer in an Input is still refused at Registration, because it cannot say whether `nil` meant absent or null; the Input's field stays an `Opt`, and the handler converts when it calls the service. `Ptr` copies, so writing through the pointer changes nothing in the Input.
 
@@ -200,6 +211,30 @@ func (o *Opt[T]) Set(v T)
 
 Set makes the Opt present and holding `v`, even when `v` is the zero value. It has a pointer receiver and exists for code that fills an `Opt` through reflection, such as [`modules/config`](./config.md) and [`modules/pg`](./pg.md), which cannot call the generic `Some` for a type known only at run time (`reflect.Value.Addr().MethodByName("Set")`) and, as modules, use the exported API only ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)). Application code builds an `Opt` with `Some` or `OptOf`; the second spelling is allowed for that one reason ([ADR 0041](../adr/0041-presence-is-a-type.md), [ADR 0080](../adr/0080-configuration-is-a-module-that-fills-a-typed-struct-from-flags-environment-and-files.md)).
 
+### `Opt.MarshalJSON`
+
+```go
+func (o Opt[T]) MarshalJSON() ([]byte, error)
+```
+
+MarshalJSON writes the value's JSON, or `null` when the `Opt` is absent. The value is written by `encoding/json`'s rules, also under `encoding/json/v2`. A nil slice is `[]`, a nil `[]byte` is `""` and a nil map is `{}`, as the app's codec writes them. A value whose JSON is `null` anyway (a nil pointer, a nil `any`, an empty `RawJSON`) reads back as absent.
+
+### `Opt.UnmarshalJSON`
+
+```go
+func (o *Opt[T]) UnmarshalJSON(b []byte) error
+```
+
+UnmarshalJSON reads a value into a present `Opt`, by `encoding/json`'s rules: names match without regard to case. `null` leaves the `Opt` absent, except in an `Opt[Null[T]]`, where it is a present null. On an error the `Opt` is left as it was.
+
+### `Opt.IsZero`
+
+```go
+func (o Opt[T]) IsZero() bool
+```
+
+IsZero reports whether the `Opt` is absent, which is what `json:",omitzero"` leaves out. A present zero value is not zero.
+
 ### `Null`
 
 ```go
@@ -210,7 +245,7 @@ type Null[T any] struct {
 
 Null is a value that may be sent as `null`. The zero Null is null, which is also what the decoder leaves for a JSON `null`. A required field sent as `null` is a 400 unless its type is `Null`. A `Null` in a `path`, `query`, `header` or `cookie` field is refused, because text has no null. It is comparable when `T` is.
 
-Its methods are [`Get`](#nullget), [`IsNull`](#nullisnull), [`String`](#nullstring) and [`GoString`](#nullgostring).
+Its methods are [`Get`](#nullget), [`IsNull`](#nullisnull), [`MarshalJSON`](#nullmarshaljson), [`UnmarshalJSON`](#nullunmarshaljson), [`IsZero`](#nulliszero), [`String`](#nullstring) and [`GoString`](#nullgostring).
 
 ### `Null.Get`
 
@@ -227,6 +262,30 @@ func (n Null[T]) IsNull() bool
 ```
 
 IsNull reports whether the value is null.
+
+### `Null.MarshalJSON`
+
+```go
+func (n Null[T]) MarshalJSON() ([]byte, error)
+```
+
+MarshalJSON writes the value's JSON, or `null` when the Null is null. A nil slice or map in a valid `Null` is written empty, as for [`Opt.MarshalJSON`](#optmarshaljson).
+
+### `Null.UnmarshalJSON`
+
+```go
+func (n *Null[T]) UnmarshalJSON(b []byte) error
+```
+
+UnmarshalJSON reads `null` into the zero `Null` and anything else into a valid one, by `encoding/json`'s rules. On an error the `Null` is left as it was.
+
+### `Null.IsZero`
+
+```go
+func (n Null[T]) IsZero() bool
+```
+
+IsZero reports whether the value is null, which is what `json:",omitzero"` leaves out.
 
 ### `Null.String`
 

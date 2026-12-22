@@ -517,6 +517,10 @@ func isZero(f *efield, p unsafe.Pointer) bool {
 		return (*wire.ULID)(p).IsZero()
 	case eUUID:
 		return *(*uuid.UUID)(p) == (uuid.UUID{})
+	case eOpt: // appendStruct has left an absent one out already
+		return false
+	case eNull: // by the flag, never through Null's IsZero and reflect
+		return !*(*bool)(unsafe.Add(p, f.node.flagOff))
 	}
 	if !f.zeroer && !f.zeroerPtr {
 		switch f.node.kind {
@@ -555,10 +559,6 @@ func isZero(f *efield, p unsafe.Pointer) bool {
 			return (*sliceHeader)(p).data == nil
 		case eMap, ePtr:
 			return *(*unsafe.Pointer)(p) == nil
-		case eNull:
-			if *(*bool)(unsafe.Add(p, f.node.flagOff)) {
-				return false
-			}
 		}
 	}
 	v := reflect.NewAt(f.typ, noescape(p))

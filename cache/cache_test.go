@@ -1261,3 +1261,49 @@ func TestATTLAndStaleForWhoseSumOverflowsAreRefused(t *testing.T) {
 		t.Fatal("the value was not cached")
 	}
 }
+
+type contact struct {
+	Nick bites.Opt[string]
+	Age  bites.Null[int]
+}
+
+func TestARememberOfAStructHoldingAnOptAndANullReturnsTheLoadersValuesOnTheMissAndOnTheHit(t *testing.T) {
+	c, ctx, _ := newCache(t, cache.Options{})
+	want := contact{Nick: bites.Some("ace"), Age: bites.NonNull(36)}
+	var calls atomic.Int32
+	load := func(context.Context) (contact, error) { calls.Add(1); return want, nil }
+	for _, when := range []string{"miss", "hit"} {
+		if got, err := c.Remember(ctx, "u", time.Minute, load); err != nil || got != want {
+			t.Errorf("Remember on the %s = (%#v, %v), want %#v", when, got, err, want)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Errorf("the loader ran %d times, want 1", calls.Load())
+	}
+}
+
+type inner struct{ Name string }
+
+type innerV2 struct {
+	Name  string
+	Admin bool
+}
+
+func TestAnEntryHoldingAnOptOrANullOfAnotherShapeIsAMiss(t *testing.T) {
+	c, ctx, _ := newCache(t, cache.Options{Log: slog.New(slog.DiscardHandler)})
+	if err := c.Set(ctx, "o", bites.Some(inner{Name: "ana"}), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Set(ctx, "n", struct{ V bites.Null[inner] }{bites.NonNull(inner{Name: "ana"})}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := c.Get[bites.Opt[innerV2]](ctx, "o"); ok || err != nil {
+		t.Errorf("an Opt of a shape with a new field = (%#v, %v, %v), want a miss", got, ok, err)
+	}
+	if got, ok, err := c.Get[struct{ V bites.Null[innerV2] }](ctx, "n"); ok || err != nil {
+		t.Errorf("a Null of a shape with a new field = (%#v, %v, %v), want a miss", got, ok, err)
+	}
+	if got, ok, err := c.Get[bites.Opt[inner]](ctx, "o"); err != nil || !ok || got != bites.Some(inner{Name: "ana"}) {
+		t.Errorf("an Opt of the same shape = (%#v, %v, %v)", got, ok, err)
+	}
+}

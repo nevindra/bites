@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nevindra/bites"
 )
 
 // claimsMistake walks the claims type t and every type a claim is decoded into, and says what
@@ -20,6 +22,11 @@ import (
 func claimsMistake(t reflect.Type, seen map[reflect.Type]bool) string {
 	if t == reflect.TypeFor[time.Duration]() {
 		return "it holds a time.Duration, which has no JSON form and would make every token that has the claim a 401: read the claim into an int64 and convert it"
+	}
+	// An Opt and a Null decode themselves by encoding/json's rules, which match a name without
+	// regard to case, so a claim of another spelling would fill the struct one holds.
+	if isPresence(t) {
+		return fmt.Sprintf("it holds a %s, which is not read by exact claim names: use a pointer, which is nil when the claim is absent or null", t)
 	}
 	if seen[t] || decodesItself(t) {
 		return ""
@@ -41,6 +48,13 @@ func claimsMistake(t reflect.Type, seen map[reflect.Type]bool) string {
 		return fmt.Sprintf("encoding/json/v2 cannot decode into %s, so every token would be a 401: %v", t, err)
 	}
 	return ""
+}
+
+// isPresence reports whether t is a bites.Opt or a bites.Null, known by its package and name since
+// a generic type has no other mark.
+func isPresence(t reflect.Type) bool {
+	return t.PkgPath() == reflect.TypeFor[bites.Date]().PkgPath() &&
+		(strings.HasPrefix(t.Name(), "Opt[") || strings.HasPrefix(t.Name(), "Null["))
 }
 
 // fieldMistake is claimsMistake for the fields of the struct t.

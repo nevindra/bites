@@ -157,6 +157,7 @@ New returns a `Verifier` of `C`. It panics, with a message starting `jwt.New: ` 
 | `string` on a field that is not a number | every token with the claim would be a 401 | no `string` option |
 | a `time.Duration` | `encoding/json/v2` has no JSON form for it | an `int64` |
 | a struct with two fields of one name, or no exported field | every token would be a 401 | tags that differ, or an `UnmarshalJSON` |
+| a `bites.Opt` or `bites.Null` | it is read by `encoding/json`'s rules, which fill a field from a claim of another case | a pointer, `nil` when the claim is absent or `null` |
 
 ### `jwt.Verifier.Verify`
 

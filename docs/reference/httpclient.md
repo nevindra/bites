@@ -115,6 +115,8 @@ func NewJSONRequest(ctx context.Context, method, url string, v any) (*http.Reque
 
 NewJSONRequest returns a request whose body is `v` as JSON, with `Content-Type: application/json` and a `GetBody`, so the client can send it again after a failure that allows it. A nil `v` is no body. A `v` that cannot be marshalled is an error naming its type.
 
+The body is written by `encoding/json`, so a [`bites.Opt`](./input.md#opt) that is absent is `null`. A bites service answers 400 to a `null` for an `Opt[T]`, so tag such a field `json:",omitzero"`. An `Opt[Null[T]]` needs the tag to keep absent apart from null.
+
 ### `httpclient.Doer`
 
 ```go

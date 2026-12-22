@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/jwt"
 )
 
@@ -113,6 +114,15 @@ func TestNewRefusesAClaimsTypeThatWouldNotBeReadAsItIsWritten(t *testing.T) {
 		In *twice `json:"in"`
 	}
 	type opaque struct{ n int }
+	type access struct {
+		Admin bool `json:"admin"`
+	}
+	type holdsOpt struct {
+		A bites.Opt[access] `json:"access"`
+	}
+	type holdsNull struct {
+		N []bites.Null[int] `json:"n"`
+	}
 	type holdsOpaque struct {
 		X opaque `json:"x"`
 	}
@@ -130,6 +140,8 @@ func TestNewRefusesAClaimsTypeThatWouldNotBeReadAsItIsWritten(t *testing.T) {
 		{"two fields of one name", newOf[twice](), "encoding/json/v2 cannot decode into jwt_test.twice"},
 		{"two fields of one name a type down", newOf[holdsTwice](), "encoding/json/v2 cannot decode into jwt_test.twice"},
 		{"a struct with no exported field", newOf[holdsOpaque](), "encoding/json/v2 cannot decode into jwt_test.opaque"},
+		{"an Opt", newOf[holdsOpt](), "it holds a bites.Opt[github.com/nevindra/bites/jwt_test.access"},
+		{"a Null in a list", newOf[holdsNull](), "it holds a bites.Null[int], which is not read by exact claim names: use a pointer"},
 	} {
 		if !strings.HasPrefix(c.got, "jwt.New: the claims type ") || !strings.Contains(c.got, c.want) || !strings.Contains(c.got, "claims_test.go:") {
 			t.Errorf("%s: panic = %q, want %q", c.name, c.got, c.want)

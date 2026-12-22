@@ -254,6 +254,11 @@ func (r *RawJSON[T]) UnmarshalJSON(b []byte) error {
 // refused, since absence means nothing there. Opt[Null[T]] is the PATCH field: absent leaves the
 // stored value, null clears it. It is comparable when T is. In the API document an Opt field is
 // not required.
+//
+// Outside the app's codec (encoding/json, encoding/json/v2, and so a cache, a sealed value or
+// an outgoing request) a present Opt is the JSON of its value and an absent one is null: tag the
+// field `json:",omitzero"` to leave it out instead. An Opt[Null[T]] needs that tag to keep absent
+// apart from null. Do not embed an Opt in a struct: its JSON methods would become the struct's.
 type Opt[T any] struct {
 	// The value comes first and the flag second: the decoders read both offsets by field index
 	// and write a request's value in place, with no reflect call per request.
@@ -313,6 +318,36 @@ func (o *Opt[T]) Set(v T) {
 	o.set = true
 }
 
+// MarshalJSON writes the value's JSON, or null when the Opt is absent. It is for encoding/json and
+// encoding/json/v2; the app's own codec does not call it and leaves an absent Opt out. A nil slice
+// is written [] and a nil map {}, as that codec writes them. A value whose JSON is null anyway (a
+// nil pointer or a nil any) reads back as an absent Opt.
+func (o Opt[T]) MarshalJSON() ([]byte, error) {
+	if !o.set {
+		return []byte("null"), nil
+	}
+	return presenceJSON(&o.value)
+}
+
+// UnmarshalJSON reads a value into a present Opt, by encoding/json's rules. null leaves the Opt
+// absent, except in an Opt[Null[T]], where it is a present null. On an error o is left as it was.
+func (o *Opt[T]) UnmarshalJSON(b []byte) error {
+	var v T
+	if string(b) == "null" {
+		_, o.set = any(&v).(presentNull)
+		o.value = v
+		return nil
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	o.value, o.set = v, true
+	return nil
+}
+
+// IsZero reports whether the Opt is absent, which is what `json:",omitzero"` leaves out.
+func (o Opt[T]) IsZero() bool { return !o.set }
+
 // String prints the value, or "<absent>".
 func (o Opt[T]) String() string {
 	if !o.set {
@@ -333,6 +368,8 @@ func (o Opt[T]) GoString() string {
 // the decoder leaves for a JSON null, and NonNull(v) holds a value. A required field sent as null
 // is a 400 unless its type is Null; a Null in Path, Query, Header or Cookie is refused, since text
 // has no null. In an Output a null Null is written as null. It is comparable when T is.
+// encoding/json and encoding/json/v2 read and write it the same way: null, or the value's JSON.
+// Do not embed a Null in a struct: its JSON methods would become the struct's.
 type Null[T any] struct {
 	value T
 	valid bool
@@ -352,6 +389,62 @@ func (n Null[T]) Get() (T, bool) {
 
 // IsNull reports whether the value is null.
 func (n Null[T]) IsNull() bool { return !n.valid }
+
+// MarshalJSON writes the value's JSON, or null when the Null is null. A nil slice is written [] and
+// a nil map {}, as the app's codec writes them. A value whose JSON is null anyway (a nil pointer
+// or a nil any) reads back as the null.
+func (n Null[T]) MarshalJSON() ([]byte, error) {
+	if !n.valid {
+		return []byte("null"), nil
+	}
+	return presenceJSON(&n.value)
+}
+
+// UnmarshalJSON reads null into the zero Null and anything else into a valid one, by
+// encoding/json's rules. On an error n is left as it was.
+func (n *Null[T]) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		*n = Null[T]{}
+		return nil
+	}
+	var v T
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	n.value, n.valid = v, true
+	return nil
+}
+
+// IsZero reports whether the value is null, which is what `json:",omitzero"` leaves out.
+func (n Null[T]) IsZero() bool { return !n.valid }
+
+// presentNull marks a *Null[T], so an Opt that reads null knows it holds one.
+type presentNull interface{ presenceNull() }
+
+func (*Null[T]) presenceNull() {}
+
+// presenceJSON is encoding/json's JSON of a held value, except that a nil slice or map is written
+// empty: null would read back as an absent Opt or a null Null. A type with a JSON method of its
+// own, json.RawMessage among them, writes what it writes.
+func presenceJSON[T any](p *T) ([]byte, error) {
+	b, err := json.Marshal(p)
+	if err != nil || string(b) != "null" {
+		return b, err
+	}
+	v := reflect.ValueOf(p).Elem()
+	if _, own := any(p).(json.Marshaler); own || v.Type() == reflect.TypeFor[json.RawMessage]() {
+		return b, nil
+	}
+	switch {
+	case v.Kind() == reflect.Map && v.IsNil():
+		return []byte("{}"), nil
+	case v.Kind() == reflect.Slice && v.IsNil() && v.Type().Elem().Kind() == reflect.Uint8:
+		return []byte(`""`), nil
+	case v.Kind() == reflect.Slice && v.IsNil():
+		return []byte("[]"), nil
+	}
+	return b, nil
+}
 
 // String prints the value, or "null".
 func (n Null[T]) String() string {

@@ -320,3 +320,17 @@ func TestAValueSealedByTheSecondOfTwoKeysThatShareAKeyIDStillOpens(t *testing.T)
 		t.Fatalf("Open with two keys that share an id: %q, %v", got, err)
 	}
 }
+
+func TestASealedValueHoldingAnOptAndANullOpensAsItWasSealed(t *testing.T) {
+	type pending struct {
+		Nick bites.Opt[string]
+		Age  bites.Null[int]
+		Note bites.Opt[string]
+	}
+	s := seal.NewSealer[pending]("pending-profile", sealKey(1))
+	want := pending{Nick: bites.Some("ace"), Age: bites.NonNull(0)}
+	got, err := s.Open(context.Background(), mustSeal(t, s, want, time.Time{}))
+	if err != nil || got != want {
+		t.Fatalf("Open = %#v, %v; want %#v", got, err, want)
+	}
+}

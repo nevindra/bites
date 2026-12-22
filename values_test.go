@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -726,5 +727,127 @@ func TestAnAnswerHoldingAServerOnlyVariantIsA500WithTheReasonLoggedAndNothingSen
 	srv.Close()
 	if !strings.Contains(lb.String(), "server-only variant ref") {
 		t.Fatalf("the reason was not logged: %s", lb.String())
+	}
+}
+
+// presenceRow holds an Opt and a Null in each of their states, outside the app's codec.
+type presenceRow struct {
+	Nick    bites.Opt[string]
+	Age     bites.Null[int]
+	Tags    bites.Opt[[]string]
+	Labels  bites.Opt[map[string]int]
+	Blob    bites.Null[[]byte]
+	Profile bites.Opt[presenceProfile]
+	Patch   bites.Opt[bites.Null[string]] `json:",omitzero"`
+}
+
+type presenceProfile struct {
+	Name string
+	Born bites.Date
+}
+
+var jsonPackages = []struct {
+	name      string
+	marshal   func(any) ([]byte, error)
+	unmarshal func([]byte, any) error
+}{
+	{"encoding/json", json.Marshal, json.Unmarshal},
+	{"encoding/json/v2", func(v any) ([]byte, error) { return jsonv2.Marshal(v) }, func(b []byte, v any) error { return jsonv2.Unmarshal(b, v) }},
+}
+
+func TestAnOptAndANullWrittenAndReadBackAreEqualInEachState(t *testing.T) {
+	born, _ := bites.ParseDate("2001-02-03")
+	for _, c := range []struct {
+		name string
+		row  presenceRow
+	}{
+		{"absent and null", presenceRow{}},
+		{"set to the zero value", presenceRow{Nick: bites.Some(""), Age: bites.NonNull(0), Profile: bites.Some(presenceProfile{})}},
+		{"set", presenceRow{Nick: bites.Some("ace"), Age: bites.NonNull(36), Tags: bites.Some([]string{"a"}), Labels: bites.Some(map[string]int{"a": 1}),
+			Blob: bites.NonNull([]byte("hi")), Profile: bites.Some(presenceProfile{Name: "<Ada>", Born: born})}},
+		{"a PATCH field that is null", presenceRow{Patch: bites.Some(bites.Null[string]{})}},
+		{"a PATCH field with a value", presenceRow{Patch: bites.Some(bites.NonNull(""))}},
+	} {
+		for _, p := range jsonPackages {
+			t.Run(c.name+" with "+p.name, func(t *testing.T) {
+				b, err := p.marshal(c.row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// What is read over is replaced: an absent value does not keep the old one.
+				got := presenceRow{Nick: bites.Some("old"), Age: bites.NonNull(1)}
+				if err := p.unmarshal(b, &got); err != nil {
+					t.Fatalf("reading %s: %v", b, err)
+				}
+				if !reflect.DeepEqual(got, c.row) {
+					t.Errorf("wrote %s\nread  %#v\nwant  %#v", b, got, c.row)
+				}
+			})
+		}
+	}
+}
+
+func TestASetOptOrAValidNullHoldingANilSliceOrMapIsWrittenEmptyAndReadBackSet(t *testing.T) {
+	type row struct {
+		List  bites.Opt[[]string]
+		Map   bites.Null[map[string]int]
+		Bytes bites.Opt[[]byte]
+		Raw   bites.Opt[json.RawMessage]
+	}
+	in := row{List: bites.Some([]string(nil)), Map: bites.NonNull(map[string]int(nil)), Bytes: bites.Some([]byte(nil)), Raw: bites.Some(json.RawMessage(`{"a":1}`))}
+	for _, p := range jsonPackages {
+		b, err := p.marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := `{"List":[],"Map":{},"Bytes":"","Raw":{"a":1}}`; string(b) != want {
+			t.Errorf("%s wrote %s, want %s", p.name, b, want)
+		}
+		var got row
+		if err := p.unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		if _, valid := got.Map.Get(); !got.List.IsSet() || !valid || !got.Bytes.IsSet() {
+			t.Errorf("%s read %s as %#v", p.name, b, got)
+		}
+	}
+}
+
+func TestOptAndNullWithOmitzeroLeaveAnAbsentValueOutOfTheJSONAndWithoutItWriteNull(t *testing.T) {
+	type omitted struct {
+		Opt   bites.Opt[string]             `json:",omitzero"`
+		Null  bites.Null[int]               `json:",omitzero"`
+		Patch bites.Opt[bites.Null[string]] `json:",omitzero"`
+	}
+	type kept struct {
+		Opt   bites.Opt[string]
+		Null  bites.Null[int]
+		Patch bites.Opt[bites.Null[string]]
+	}
+	for _, p := range jsonPackages {
+		for _, c := range []struct {
+			v    any
+			want string
+		}{
+			{omitted{}, `{}`},
+			{omitted{Opt: bites.Some(""), Null: bites.NonNull(0), Patch: bites.Some(bites.Null[string]{})}, `{"Opt":"","Null":0,"Patch":null}`},
+			{kept{}, `{"Opt":null,"Null":null,"Patch":null}`},
+		} {
+			if b, err := p.marshal(c.v); err != nil || string(b) != c.want {
+				t.Errorf("%s wrote %s (%v), want %s", p.name, b, err, c.want)
+			}
+		}
+	}
+}
+
+func TestAnOptReadFromTheWrongJSONIsAnErrorAndKeepsWhatItHeld(t *testing.T) {
+	for _, p := range jsonPackages {
+		o, n := bites.Some(1), bites.NonNull(1)
+		if err := p.unmarshal([]byte(`"x"`), &o); err == nil || o != bites.Some(1) {
+			t.Errorf("%s: an Opt[int] read a string: %v, %#v", p.name, err, o)
+		}
+		if err := p.unmarshal([]byte(`"x"`), &n); err == nil || n != bites.NonNull(1) {
+			t.Errorf("%s: a Null[int] read a string: %v, %#v", p.name, err, n)
+		}
 	}
 }

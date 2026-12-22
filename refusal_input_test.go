@@ -1682,3 +1682,25 @@ func TestANamedTypeWhoseFieldsCarryDifferentRulesIsRefusedNamingEveryField(t *te
 			"\n\tPOST /pause: SameRulesPause.Body.Opt.Note (body.opt.note): validate:\"max=100\", registered at refusal_input_test.go:%[1]d", true},
 	})
 }
+
+func TestJSONSchemaOfAnOptOrANullIsRefusedSinceTheSchemaIsTheValueTypes(t *testing.T) {
+	s := bites.JSONSchema{Type: "string"}
+	for _, c := range []struct {
+		reg  func() bites.TypeInfo
+		want string
+	}{
+		{func() bites.TypeInfo { return bites.JSONSchemaOf[bites.Opt[string]](s) },
+			"JSONSchemaOf[Opt[string]]: an Opt and a Null are described by the value they hold: register that type, or drop the registration"},
+		{func() bites.TypeInfo { return bites.JSONSchemaOf[bites.Null[string]](s) },
+			"JSONSchemaOf[Null[string]]: an Opt and a Null are described by the value they hold: register that type, or drop the registration"},
+	} {
+		func() {
+			defer func() {
+				if got := fmt.Sprint(recover()); !strings.HasPrefix(got, c.want) {
+					t.Errorf("recovered %q\nwant      %q", got, c.want)
+				}
+			}()
+			bites.New(bites.Options{Types: []bites.TypeInfo{c.reg()}})
+		}()
+	}
+}
