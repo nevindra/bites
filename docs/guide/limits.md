@@ -224,7 +224,7 @@ Four timeouts bound a connection, and a fifth bounds the handler.
 - `HeadTimeout` is the time to read a request head. It bounds a client that opens a connection and trickles bytes.
 - `BodyTimeout` is the time to read a body, per route.
 - `IdleTimeout` is how long a keep-alive connection waits for its next request. It is **60 seconds**, above common load balancer idle timeouts, so the balancer closes first. Idle connections are [parked](./deploying.md#idle-connections-and-memory) and cost little.
-- `HandlerTimeout` is how long a typed route's handler may run: **30 seconds** by default, for every route that states no [`bites.Timeout(d)`](./first-party-middleware.md#cutting-off-a-slow-handler). A route that needs longer gives its own `Timeout`. A route that reads its own body (`BodyReader`, `Upload`) gets its `BodyTimeout` on top. The 503 is not listed on every route of the API document.
+- `HandlerTimeout` is how long a typed route's handler may run: **30 seconds** by default, for every route that states no [`bites.Timeout(d)`](./first-party-middleware.md#cutting-off-a-slow-handler). A route that needs longer gives its own `Timeout`. A route with a `Body` or a `Form` gets its `BodyTimeout` on top. The 503 is not listed on every route of the API document.
 - `WriteTimeout` is the time one write may take. A [stream](./streaming.md#slow-clients-and-write-deadlines) applies it to every chunk of at most 64 KiB and lifts only the total duration, so a long download is not cut and a client that never reads is.
 
 The handler deadline never fires early and fires on time, so `clk.Advance(d)` reaches it in a test. When several pass close together, one fires at most an eighth of `HandlerTimeout` late: **1 second** at the default.

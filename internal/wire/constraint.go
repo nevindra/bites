@@ -329,8 +329,8 @@ var (
 
 // ConstraintOf reports the constraint of t, one of the three constraint types NonEmpty,
 // PositiveInt and PositiveInt64, or a zero Constraint for any other type: every other rule is a
-// tag of the field (ParseFieldRules), and a type that still declares a rule method is refused by
-// RuleMethodRefusal.
+// tag of the field (ParseFieldRules), and a rule method of an earlier version is not read (bites vet
+// reports one).
 func ConstraintOf(t reflect.Type) (Constraint, error) {
 	switch Canonical(t) {
 	case nonEmptyType:

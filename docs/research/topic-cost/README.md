@@ -45,7 +45,7 @@ Run again for the move of the fan-out into `bites/realtime` (one `Topics` type, 
 
 Every run gave the same number to the byte. A key on a `LocalBroker` holds no broker subscription, which is the 224 B between the two. The earlier table's 783 B was measured at f7ac6c3 with Go 1.27.3; the same probe gives 879 B at 2e9ce09 with Go 1.27.4, and which of the core's changes between them or the toolchain moved it was not measured. Before and after here are the same session, machine and toolchain.
 
-Run again on 2026-12-23 at commit 43cba60, on the Ryzen 7 9700X, Go 1.27.5, pinned to cores 2,3,10,11, three runs, rounds 2 to 4 of each (`GOWORK=off taskset -c 2,3,10,11 go test -run TestTopicsKeyCost -v -count=3`). The probe no longer built: it now passes `bites.Options`, opens its sockets with `Client.Dial`, returns the current `Inbox`, and raises `Limits.MaxSocketsPerAddr` (64 by default) to its 2000 sockets. The machine had other load, and a heap count does not move with it.
+Run again on 2026-12-23 at commit bd88799, on the Ryzen 7 9700X, Go 1.27.5, pinned to cores 2,3,10,11, three runs, rounds 2 to 4 of each (`GOWORK=off taskset -c 2,3,10,11 go test -run TestTopicsKeyCost -v -count=3`). The probe no longer built: it now passes `bites.Options`, opens its sockets with `Client.Dial`, returns the current `Inbox`, and raises `Limits.MaxSocketsPerAddr` (64 by default) to its 2000 sockets. The machine had other load, and a heap count does not move with it.
 
 | What | Bytes (three runs) |
 |---|---|
