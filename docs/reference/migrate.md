@@ -57,13 +57,14 @@ Matches reports whether `recorded` is the checksum a runner recorded for the mig
 func (m Migration) Check() error
 ```
 
-Check returns what in `SQL` a runner must not run, or nil: a statement that begins or ends a transaction. A version already runs in one transaction with its record, so a `COMMIT` in it keeps the half before it whatever happens next.
+Check returns what in `SQL` a runner must not run, or nil: a statement that begins or ends a transaction, and a directive of goose or dbmate. A version already runs in one transaction with its record, so a `COMMIT` in it keeps the half before it whatever happens next. bites reads no directive, so a file of those tools would run whole, its down part after its up part.
 
-| Refused as the first words of a statement | Not refused |
+| Refused | Not refused |
 |---|---|
-| `BEGIN`, `COMMIT`, `ROLLBACK`, `ABORT`, `START TRANSACTION`, `END TRANSACTION` | `ROLLBACK TO SAVEPOINT`, a trigger's `BEGIN ... END`, the words in a comment, a quoted string or name and a dollar-quoted body |
+| a statement whose first words are `BEGIN`, `COMMIT`, `ROLLBACK`, `ABORT`, `START TRANSACTION` or `END TRANSACTION` | `ROLLBACK TO SAVEPOINT`, a trigger's `BEGIN ... END`, the words in a comment, a quoted string or name and a dollar-quoted body |
+| a line that is a comment starting `+goose`, `migrate:up` or `migrate:down` | the same words later in a comment, after SQL on the line, in a block comment, a string or a dollar-quoted body |
 
-The error names the version and the line (`migrate: version 3, line 1: the statement starts with BEGIN ...: remove the statement`). Both runners ([`pg/migrate`](./pgmigrate.md) and [`sqlite.Pool.Migrate`](./sqlite.md#sqlitepoolmigrate)) call it on each version they are about to apply, never on one the database has recorded, which cannot be changed any more.
+The error names the version and the line (`migrate: version 3, line 1: the statement starts with BEGIN ...: remove the statement`, and `migrate: version 3, line 1: "-- +goose Up" is a directive of goose ...: remove the directives and the down part`). Both runners ([`pg/migrate`](./pgmigrate.md) and [`sqlite.Pool.Migrate`](./sqlite.md#sqlitepoolmigrate)) call it on each version they are about to apply, never on one the database has recorded, which cannot be changed any more.
 
 ### `migrate.Set`
 

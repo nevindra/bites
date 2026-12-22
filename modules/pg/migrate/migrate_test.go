@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -196,6 +199,21 @@ func TestAVersionThatBeginsOrEndsATransactionIsNotRunAndAnAppliedOneIsLeftAlone(
 	}
 	if err := pgmigrate.Run(ctx, w.pool, s); err != nil {
 		t.Fatalf("a version the database records was refused: %v", err)
+	}
+}
+
+// A file of goose or dbmate holds its down part too, so it would be recorded and its table gone.
+func TestAVersionWithAGooseOrDbmateDirectiveIsNotRun(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	s.Migrations = append(s.Migrations, migrate.Migration{Version: 3, SQL: "-- +goose Up\nINSERT INTO " + w.name + "_b VALUES (1);\n-- +goose Down\nDROP TABLE " + w.name + "_b;"})
+	err := pgmigrate.Run(ctx, w.pool, s)
+	if err == nil || !strings.Contains(err.Error(), "version 3 was not run") || !strings.Contains(err.Error(), "is a directive of goose") {
+		t.Fatalf("Run returned %v; want version 3 refused", err)
+	}
+	if n := len(w.recorded(s.Name)); n != 2 || w.count(w.name+"_b") != 0 {
+		t.Fatalf("%d versions recorded and %d rows in table b; want 2 and none", n, w.count(w.name+"_b"))
 	}
 }
 
@@ -544,5 +562,95 @@ func TestUpToDateWorksWithMultiSchemaSearchPathAndValidatesAllSetsBeforeApplying
 	}
 	if got := w.recorded(s1.Name); len(got) != 1 {
 		t.Fatalf("s1 recorded %v; s1 version 2 must not be applied when s2 checksum is invalid", got)
+	}
+}
+
+// latencyProxy forwards to the Postgres at addr, each way delay later, as a database across a
+// network answers: the gap between two statements of one instance is then long enough for another
+// instance to act in it.
+func latencyProxy(t *testing.T, addr string, delay time.Duration) (host string, port uint16) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	pipe := func(dst, src net.Conn) {
+		defer dst.Close()
+		b := make([]byte, 32<<10)
+		for {
+			n, err := src.Read(b)
+			if n > 0 {
+				time.Sleep(delay)
+				if _, werr := dst.Write(b[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", addr)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			go pipe(up, c)
+			go pipe(c, up)
+		}
+	}()
+	a := l.Addr().(*net.TCPAddr)
+	return a.IP.String(), uint16(a.Port)
+}
+
+func TestInstancesThatStartApartAcrossANetworkAllBuildAnIndexWithoutADeadlock(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	real := w.pool.Config().ConnConfig
+	cfg := real.Copy()
+	cfg.Host, cfg.Port = latencyProxy(t, net.JoinHostPort(real.Host, strconv.Itoa(int(real.Port))), 500*time.Microsecond)
+	cfg.TLSConfig, cfg.Fallbacks = nil, nil
+	if _, err := w.pool.Exec(ctx, `CREATE TABLE `+w.name+`_a AS SELECT g AS id FROM generate_series(1, 1000) g`); err != nil {
+		t.Fatal(err)
+	}
+	failed, rounds, first := 0, 60, error(nil)
+	for round := range rounds {
+		s := migrate.Set{Name: fmt.Sprintf("test/%s/%d", w.name, round), Migrations: []migrate.Migration{
+			{Version: 1, SQL: pgmigrate.NoTransaction + "\nCREATE INDEX CONCURRENTLY IF NOT EXISTS " + w.name + "_idx ON " + w.name + "_a (id)"},
+		}}
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i := range errs {
+			wg.Go(func() {
+				c, err := pgx.ConnectConfig(ctx, cfg.Copy())
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				defer c.Close(ctx)
+				time.Sleep(time.Duration(rand.IntN(30)) * time.Millisecond)
+				errs[i] = pgmigrate.Run(ctx, c, s)
+			})
+		}
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			failed++
+			if first == nil {
+				first = err
+			}
+		}
+		if _, err := w.pool.Exec(ctx, `DROP INDEX IF EXISTS `+w.name+`_idx`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if failed > 0 {
+		t.Fatalf("%d of %d starts had an instance fail; the first: %v", failed, rounds, first)
 	}
 }

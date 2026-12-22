@@ -189,3 +189,38 @@ func TestAWordInACommentAStringABodyOrATriggerIsNotATransactionStatement(t *test
 		}
 	}
 }
+
+// A file written for goose or dbmate holds its down part below its up part, and bites reads neither
+// marker, so the whole file would run: the version would be recorded and its table dropped.
+func TestAVersionWithAGooseOrDbmateDirectiveIsRefusedNamingItsLine(t *testing.T) {
+	for _, c := range []struct{ sql, want string }{
+		{"-- +goose Up\nCREATE TABLE a (id int);\n-- +goose Down\nDROP TABLE a;", `line 1: "-- +goose Up" is a directive of goose`},
+		{"CREATE TABLE a (id int);\n  --+goose Down\nDROP TABLE a;", `line 2: "--+goose Down" is a directive of goose`},
+		{"-- +goose NO TRANSACTION\r\nCREATE TABLE a (id int)", `"-- +goose NO TRANSACTION" is a directive of goose`},
+		{"-- +goose StatementBegin\nSELECT 1", `directive of goose`},
+		{"-- migrate:up\nCREATE TABLE a (id int);\n\n-- migrate:down\nDROP TABLE a;", `line 1: "-- migrate:up" is a directive of dbmate`},
+		{"SELECT 1;\n-- migrate:down transaction:false\nDROP TABLE a;", `line 2: "-- migrate:down transaction:false" is a directive of dbmate`},
+		{"/* header */\n-- migrate:up", `line 2: "-- migrate:up" is a directive of dbmate`},
+	} {
+		err := migrate.Migration{Version: 3, SQL: c.sql}.Check()
+		if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "version 3") || !strings.Contains(err.Error(), "remove the") {
+			t.Errorf("Check(%q) = %v; want %q", c.sql, err, c.want)
+		}
+	}
+}
+
+func TestACommentThatOnlySpeaksOfGooseOrDbmateRuns(t *testing.T) {
+	for _, sql := range []string{
+		"-- moved from +goose files\nSELECT 1",
+		"SELECT 1 -- +goose Down is what this was\n",
+		"-- migrate:upgrade notes are in the wiki\nSELECT 1",
+		"-- we no longer migrate:down\nSELECT 1",
+		"SELECT '\n-- +goose Down\n'",
+		"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$\n-- migrate:down\nSELECT 1 $$",
+		"/*\n-- +goose Down\n*/\nSELECT 1",
+	} {
+		if err := (migrate.Migration{Version: 1, SQL: sql}).Check(); err != nil {
+			t.Errorf("Check(%q) = %v", sql, err)
+		}
+	}
+}

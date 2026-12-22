@@ -12,5 +12,19 @@
         "replace": "\t\t_ = got\n\t\treturn tx, nil\n"
       }
     ]
+  },
+  {
+    "plant": "PollSession",
+    "test": {
+      "dir": "modules/pg/migrate",
+      "run": "TestTwoInstancesAtANoTransactionVersionWaitForItsLockWithNoStatementOpen"
+    },
+    "edits": [
+      {
+        "file": "modules/pg/migrate/migrate.go",
+        "find": "\tif err := sessionLock(ctx, c); err != nil {\n",
+        "replace": "\tif _, err := c.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, lockKey); err != nil {\n"
+      }
+    ]
   }
 ]

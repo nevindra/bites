@@ -43,6 +43,7 @@ The pool applies every set the app is given, yours and the modules', before any 
 - Each version runs in a transaction of its own and is recorded in `bites_migrations`. Starting again changes nothing.
 - Instances that start together wait for one another and apply each version once.
 - A version holds no `BEGIN`, `COMMIT` or `ROLLBACK`. One that does is refused before it runs.
+- A goose or dbmate file is refused too. Remove its `+goose` or `migrate:` lines and its down part.
 - A version that fails rolls back alone and the start fails with an error naming the set and the version. The versions before it stay applied, so fix the file and start again.
 - Each applied version is logged at Info.
 - A run on a database that is already at your versions reads `bites_migrations` and writes nothing, so a role that may not create tables starts after a deploy job applied them.

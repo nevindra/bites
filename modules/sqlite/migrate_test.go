@@ -198,6 +198,24 @@ func TestAVersionThatBeginsOrEndsATransactionIsRefusedSayingWhatToRemove(t *test
 	}
 }
 
+// A file of goose or dbmate holds its down part too, so it would be recorded and its table gone.
+func TestAVersionWithAGooseOrDbmateDirectiveIsRefusedSayingWhatToRemove(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct{ sql, want string }{
+		"goose":  {"-- +goose Up\nCREATE TABLE half (id INTEGER PRIMARY KEY) STRICT;\n-- +goose Down\nDROP TABLE half;", "is a directive of goose"},
+		"dbmate": {"-- migrate:up\nCREATE TABLE half (id INTEGER PRIMARY KEY) STRICT;\n-- migrate:down\nDROP TABLE half;", "is a directive of dbmate"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := familyPool(t)
+			err := p.Migrate(ctx, versionsOf(family, c.sql))
+			mustContain(t, err, `set "app" version 2 was not run`, c.want, "remove the directives")
+			if recorded(t, p) != 1 {
+				t.Errorf("the version was recorded")
+			}
+		})
+	}
+}
+
 func TestAVersionThatOnlyMentionsForeignKeysRuns(t *testing.T) {
 	t.Parallel()
 	p := familyPool(t)

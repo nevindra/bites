@@ -801,7 +801,7 @@ Migrate applies the migration sets in order, each version in one `IMMEDIATE` tra
 - **A version that fails** is rolled back alone, and the versions before it stay applied (`sqlite: migrate: set "app" version 2 failed and was rolled back, and the versions before it stay applied: ...`).
 - **A version recorded with another checksum** is refused (`version 1 was changed after it was applied ...: add the change as version 3`), as are a `Set` that `migrate.Set.Check` refuses and two sets of one name.
 - **A migration's SQL runs inside the transaction**, several statements allowed.
-- **A version that holds a statement beginning with `BEGIN`, `COMMIT` or `ROLLBACK` is refused** before it runs ([`migrate.Migration.Check`](./migrate.md#migratemigrationcheck)). A `COMMIT` would keep the half before it. A version the database already records is not looked at.
+- **A version that holds a statement beginning with `BEGIN`, `COMMIT` or `ROLLBACK` is refused** before it runs ([`migrate.Migration.Check`](./migrate.md#migratemigrationcheck)). A `COMMIT` would keep the half before it. So is a version with a directive of goose or dbmate, whose down part would run too. A version the database already records is not looked at.
 
 A version runs with foreign keys off, so that it can rebuild a table without the `DROP` firing the `ON DELETE` of the rows that refer to it:
 

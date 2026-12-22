@@ -46,26 +46,36 @@ func (m Migration) Checksum() string {
 }
 
 // Check returns what in m.SQL a runner must not run, or nil: a statement that begins or ends a
-// transaction (BEGIN, COMMIT, ROLLBACK, ABORT, START TRANSACTION, END TRANSACTION). A version
-// already runs in one transaction with its record, so a COMMIT in it keeps the half before it
-// whatever happens next. ROLLBACK TO SAVEPOINT, and the words in a comment, a quoted string or
-// name, a dollar-quoted body and a trigger's BEGIN ... END, are not that. A runner calls it on
-// each version it is about to apply, never on one the database has recorded, which cannot be
-// changed any more.
+// transaction (BEGIN, COMMIT, ROLLBACK, ABORT, START TRANSACTION, END TRANSACTION), and a
+// directive of goose (a line "-- +goose ...") or of dbmate ("-- migrate:up", "-- migrate:down").
+// A version already runs in one transaction with its record, so a COMMIT in it keeps the half
+// before it whatever happens next. bites reads no directive, so a file of those tools would run
+// whole, its down part after its up part. ROLLBACK TO SAVEPOINT, and the words in a block comment,
+// a quoted string or name, a dollar-quoted body and a trigger's BEGIN ... END, are neither. A
+// runner calls it on each version it is about to apply, never on one the database has recorded,
+// which cannot be changed any more.
 func (m Migration) Check() error {
-	words, line := transactionStatement(m.SQL)
-	if words == "" {
-		return nil
+	words, directive, line := refused(m.SQL)
+	switch {
+	case words != "":
+		return fmt.Errorf("migrate: version %d, line %d: the statement starts with %s: a version already runs in one transaction with its record, so a COMMIT in it keeps half of the version and a ROLLBACK undoes it: remove the statement", m.Version, line, words)
+	case directive != "":
+		tool := "dbmate"
+		if strings.Contains(directive, "+goose") {
+			tool = "goose"
+		}
+		return fmt.Errorf("migrate: version %d, line %d: %q is a directive of %s, which bites does not read, so the whole file would run, its down part included: remove the directives and the down part, since a bites migration only goes forward", m.Version, line, directive, tool)
 	}
-	return fmt.Errorf("migrate: version %d, line %d: the statement starts with %s: a version already runs in one transaction with its record, so a COMMIT in it keeps half of the version and a ROLLBACK undoes it: remove the statement", m.Version, line, words)
+	return nil
 }
 
-// transactionStatement is the first words and the line of the first statement of sql that begins
-// or ends a transaction, or "". It reads enough of the SQL of Postgres and of SQLite to tell a
-// statement from a word in a comment, a quoted string or name, or a dollar-quoted body. A
+// refused is what sql holds that a runner must not run, with its line: the first words of a
+// statement that begins or ends a transaction, or a line that is a directive of goose or dbmate.
+// Both are "" when it holds neither. It reads enough of the SQL of Postgres and of SQLite to tell
+// a statement from a word in a comment, a quoted string or name, or a dollar-quoted body. A
 // trigger's BEGIN is not the first word of its statement, and the statements between it and END
 // are never one of these.
-func transactionStatement(sql string) (words string, line int) {
+func refused(sql string) (words, directive string, line int) {
 	var head [3]string // the first tokens of the statement; "" for one that is not a word
 	n, at := 0, 0
 	token := func(word string, pos int) {
@@ -80,7 +90,7 @@ func transactionStatement(sql string) (words string, line int) {
 	for i := 0; i <= len(sql); {
 		if i == len(sql) || sql[i] == ';' {
 			if w := transactionWords(head); w != "" {
-				return w, 1 + strings.Count(sql[:at], "\n")
+				return w, "", 1 + strings.Count(sql[:at], "\n")
 			}
 			head, n = [3]string{}, 0
 			i++
@@ -90,11 +100,14 @@ func transactionStatement(sql string) (words string, line int) {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f':
 			i++
 		case strings.HasPrefix(sql[i:], "--"):
+			end := len(sql)
 			if j := strings.IndexByte(sql[i:], '\n'); j >= 0 {
-				i += j
-			} else {
-				i = len(sql)
+				end = i + j
 			}
+			if d := strings.TrimRight(sql[i:end], " \t\r"); isDirective(d) && strings.TrimLeft(sql[strings.LastIndexByte(sql[:i], '\n')+1:i], " \t\r") == "" {
+				return "", d, 1 + strings.Count(sql[:i], "\n")
+			}
+			i = end
 		case strings.HasPrefix(sql[i:], "/*"):
 			i = afterComment(sql, i)
 		case c == '\'' || c == '"' || c == '`':
@@ -131,7 +144,19 @@ func transactionStatement(sql string) (words string, line int) {
 			i++
 		}
 	}
-	return "", 0
+	return "", "", 0
+}
+
+// isDirective says whether a line comment is one goose or dbmate reads: "+goose" or "migrate:up"
+// and "migrate:down" right after the dashes, spaces between them apart.
+func isDirective(comment string) bool {
+	rest := strings.TrimLeft(comment[2:], " \t")
+	for _, d := range []string{"+goose", "migrate:up", "migrate:down"} {
+		if after, ok := strings.CutPrefix(rest, d); ok && (after == "" || after[0] == ' ' || after[0] == '\t') {
+			return true
+		}
+	}
+	return false
 }
 
 func transactionWords(head [3]string) string {

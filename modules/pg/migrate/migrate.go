@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -405,7 +406,7 @@ func outsideTransaction(ctx context.Context, db DB, s migrate.Set, m migrate.Mig
 		return fmt.Errorf("pg/migrate: set %q version %d is marked %s: %w", s.Name, m.Version, NoTransaction, err)
 	}
 	defer release()
-	if _, err := c.Exec(ctx, qSessionLock, lockKey); err != nil {
+	if err := sessionLock(ctx, c); err != nil {
 		return fmt.Errorf("pg/migrate: set %q version %d: taking the lock: %w", s.Name, m.Version, err)
 	}
 	defer func() {
@@ -435,8 +436,31 @@ func outsideTransaction(ctx context.Context, db DB, s migrate.Set, m migrate.Mig
 	return nil
 }
 
+// sessionLock takes the session advisory lock of a version that runs outside a transaction on c.
+// The lock is tried, and while another holds it tried again after a pause with no statement open,
+// never waited for in the database: a statement that waits holds a snapshot, and the CREATE INDEX
+// CONCURRENTLY of the instance that holds the lock waits for every older snapshot to end, so the
+// two would deadlock. The pause grows from 20 milliseconds to half a second, since a build of an
+// index takes long, and is jittered so instances that started together do not ask together.
+func sessionLock(ctx context.Context, c *pgx.Conn) error {
+	for pause := 20 * time.Millisecond; ; pause = min(2*pause, 500*time.Millisecond) {
+		var got bool
+		if err := c.QueryRow(ctx, qSessionLock, lockKey).Scan(&got); err != nil {
+			return err
+		}
+		if got {
+			return nil
+		}
+		select {
+		case <-time.After(pause/2 + rand.N(pause/2+1)):
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for another instance to finish its version: %w", ctx.Err())
+		}
+	}
+}
+
 const (
-	qSessionLock   = `SELECT pg_advisory_lock(hashtextextended($1, 0))`
+	qSessionLock   = `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`
 	qSessionUnlock = `SELECT pg_advisory_unlock(hashtextextended($1, 0))`
 	qInvalid       = `SELECT format('%I.%I', n.nspname, c.relname)
 		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace

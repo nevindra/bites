@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/modules/pg"
 	pgmigrate "github.com/nevindra/bites/modules/pg/migrate"
@@ -46,15 +47,15 @@ func pgURL(t *testing.T) string {
 	return u
 }
 
-func conform(t *testing.T, f spectest.Folder, rec *spectest.Recorder) {
+func conform(t *testing.T, f spectest.Folder, config string, rec *spectest.Recorder) {
 	t.Helper()
 	bin := spectest.Checker(t)
-	cfg := f.ConfigNamed(t, "MigrateRun.cfg")
+	cfg := f.ConfigNamed(t, config)
 	trace := filepath.Join(t.TempDir(), "run.jsonl")
 	if err := os.WriteFile(trace, []byte(rec.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "conform", "-hidden", "14", "-stutter", "-trace", trace, "-config", cfg.Path, f.Name+".tla")
+	cmd := exec.Command(bin, "conform", "-hidden", "30", "-stutter", "-trace", trace, "-config", cfg.Path, f.Name+".tla")
 	cmd.Dir = f.Dir
 	if outp, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("the recorded run is not a behaviour of %s under %s (%v):\n%s\nthe run:\n%s", f.Name, cfg.Base(), err, outp, rec)
@@ -89,6 +90,21 @@ func recordedVersion(t *testing.T, pool *pg.Pool) int {
 // callers against a fresh Postgres schema across seeded start orders, checking NoRunFails,
 // single application of each version, and conformance to MigrateRun.cfg via tlz conform.
 func TestThreeInstancesMigratingConcurrentlyAllSucceedAndConform(t *testing.T) {
+	migrateThreeAtOnce(t, "MigrateRun.cfg", twoVersions, `SELECT count(*) FROM fx WHERE v = 2`)
+}
+
+// TestThreeInstancesMigratingAVersionOutsideATransactionAllSucceedAndConform is the same with
+// version 2 marked NoTransaction, held to MigrateRunNoTx.cfg.
+func TestThreeInstancesMigratingAVersionOutsideATransactionAllSucceedAndConform(t *testing.T) {
+	migrateThreeAtOnce(t, "MigrateRunNoTx.cfg", migrate.Set{Name: "app", Migrations: []migrate.Migration{
+		twoVersions.Migrations[0],
+		{Version: 2, SQL: pgmigrate.NoTransaction + "\nCREATE INDEX CONCURRENTLY IF NOT EXISTS fx_v_idx ON fx (v)"},
+	}}, `SELECT count(*) FROM pg_index WHERE indexrelid = to_regclass('fx_v_idx') AND indisvalid`)
+}
+
+// migrateThreeAtOnce runs set from three instances at once and checks the run against config.
+// second counts what version 2 made, which is 1 when it was applied once.
+func migrateThreeAtOnce(t *testing.T, config string, set migrate.Set, second string) {
 	f := folder(t)
 	spectest.Checker(t)
 	pgURL(t)
@@ -117,10 +133,18 @@ func TestThreeInstancesMigratingConcurrentlyAllSucceedAndConform(t *testing.T) {
 				go func(idx int, d time.Duration) {
 					defer wg.Done()
 					<-start
+					// A connection of its own, as Pool.Migrate opens: a version outside a
+					// transaction needs one.
+					conn, err := pgx.ConnectConfig(ctx, pool.ConnConfig())
+					if err != nil {
+						errs[idx] = err
+						return
+					}
+					defer conn.Close(ctx)
 					if d > 0 {
 						time.Sleep(d)
 					}
-					errs[idx] = pgmigrate.Run(ctx, pool, twoVersions)
+					errs[idx] = pgmigrate.Run(ctx, conn, set)
 				}(i, delay)
 			}
 			close(start)
@@ -136,13 +160,13 @@ func TestThreeInstancesMigratingConcurrentlyAllSucceedAndConform(t *testing.T) {
 			if gotRec != 2 {
 				t.Fatalf("recorded version = %d, want 2", gotRec)
 			}
-			for v := 1; v <= 2; v++ {
+			for v, q := range []string{`SELECT count(*) FROM fx WHERE v = 1`, second} {
 				var count int
-				if err := pool.QueryRow(ctx, `SELECT count(*) FROM fx WHERE v = $1`, v).Scan(&count); err != nil {
+				if err := pool.QueryRow(ctx, q).Scan(&count); err != nil {
 					t.Fatal(err)
 				}
 				if count != 1 {
-					t.Fatalf("version %d applied %d times, want 1", v, count)
+					t.Fatalf("version %d applied %d times, want 1", v+1, count)
 				}
 			}
 
@@ -150,7 +174,7 @@ func TestThreeInstancesMigratingConcurrentlyAllSucceedAndConform(t *testing.T) {
 				"recorded": 2,
 				"pc":       map[string]any{"i1": "done", "i2": "done", "i3": "done"},
 			})
-			conform(t, f, &rec)
+			conform(t, f, config, &rec)
 		})
 	}
 }
