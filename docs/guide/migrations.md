@@ -38,7 +38,7 @@ db := pg.Open(cfg.DatabaseURL, pg.Options{})
 app.Manage(db, migrations, jobs.New(db), session.New(db))
 ```
 
-The pool applies every set the app is given, yours and the modules', before any `Check` and before the first connection is accepted.
+The pool applies every set the app is given, yours and the modules', before any `Check` and before the app serves its first request.
 
 - Each version runs in a transaction of its own and is recorded in `bites_migrations`. Starting again changes nothing.
 - Instances that start together wait for one another and apply each version once.

@@ -39,7 +39,7 @@ import (
 )
 
 // Limits are the limits of ADR 0024 that the app has so far. A zero field takes the default in
-// its comment. The per-route ones (MaxBody, BodyTimeout) are also options of a route or a group.
+// its comment. The per-route ones (MaxBody, BodyTimeout) are also options of a route.
 // The WebSocket limits are the last group (ADR 0037, ADR 0039, ADR 0046).
 type Limits struct {
 	MaxHead      int           // request head, 8 KiB; over it is a 431
@@ -74,7 +74,7 @@ type Limits struct {
 	HandlerTimeout time.Duration
 
 	// MaxMessage is the most bytes of one WebSocket message, reassembled, 64 KiB; over it the
-	// socket is closed with 1009. The MaxMessage option sets it for a route or a group.
+	// socket is closed with 1009. The MaxMessage option sets it for a route.
 	MaxMessage int
 	// MessageTimeout is the time a WebSocket message that did not arrive whole has to finish,
 	// 30 s; over it the socket is closed with 1008.

@@ -23,7 +23,7 @@ import (
 // ComponentName, each found by assertion as io.WriterTo is. At start the app runs, in Manage order:
 // the Migrator's Migrate with every set of every MigrationSource (the sets of a MigrationTarget on
 // its own database), every Check, then every Run in
-// its own goroutine; then it accepts connections. /readyz is the AND of every Ready. At stop it
+// its own goroutine; then it serves requests. /readyz is the AND of every Ready. At stop it
 // drains, cancels the Run contexts in reverse, waits for them, then calls every Close in reverse.
 
 // Component is a value whose lifetime the app manages, given to App.Manage. A Service, a job.Task,
@@ -106,7 +106,8 @@ type SecondaryDatabase interface {
 // Service is the Component made of functions, for what has no type of its own: a name and up to
 // three functions, given to Manage. Every function is optional but at least one must be set.
 //
-// Start runs before the app accepts its first connection, one Component at a time in Manage order.
+// Start runs before the app serves its first request, one Component at a time in Manage order: the
+// listener is already bound, and answers only the health paths and a 503 until the last has started.
 // It returns when the service is running and does not block: a worker starts its goroutine and
 // returns. Its ctx is the service's life, not the start's: it is cancelled just before Stop is
 // called (or when the app closes), with the cause ErrServerClosed, and it carries no deadline. An
@@ -160,7 +161,7 @@ func withComponentTimeout(d time.Duration, where string) option {
 }
 
 // Manage gives the app what has a lifetime (decisions D9): each Component is migrated, checked and
-// run before the app accepts connections, in the order given across every call, and stopped after
+// run before the app serves requests, in the order given across every call, and stopped after
 // the drain in the reverse order. A start that ends early still closes every io.Closer, and stops
 // every Service of a Stop alone, that it never reached. What the app does with a Component is
 // decided by its methods (see Component). A nil value or nil pointer, a Component with no method

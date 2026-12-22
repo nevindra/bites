@@ -271,10 +271,10 @@ func useEachOption(build func(RouteInfo) (Middleware, error), where string) Rout
 	}
 }
 
-// UseEach is the option spelling of App.UseEach and Group.UseEach (ADR 0048): build is called
+// UseEach is the option spelling of App.UseEach and Router.UseEach (ADR 0048): build is called
 // once for each route it reaches, at Registration, with the route's RouteInfo. The Middleware it
 // returns runs inside every Use middleware of the route, next to the handler; a nil Middleware
-// means none for this route; an error refuses the route, and the app panics at start. A nil
+// means none for this route; an error refuses the route, which Check returns. A nil
 // function is refused. build runs with the Registration lock held, so it must not register
 // anything.
 func UseEach(build func(r RouteInfo) (Middleware, error)) RouteOption {

@@ -78,9 +78,9 @@
 //     list). A plain slice is required like any plain field, so a GET without the key is a 400
 //     required, and Opt[[]string] is the optional form. A map with a query tag reads
 //     ?filter[name]=x.
-//   - the field named Body, the request body: a struct or a slice read as JSON, or Raw[T],
-//     RawJSON[T], []byte, string, Upload (a file streamed to disk) or BodyReader. A Body on a GET,
-//     HEAD or DELETE route is refused.
+//   - the field named Body, the request body: a struct, slice or map read as JSON, a struct with
+//     an XMLName field read as XML, or Raw[T], []byte, Upload (a file streamed to disk) or
+//     BodyReader. A string is refused, and so is a Body on a GET, HEAD or DELETE route.
 //   - the field named Form, a struct of urlencoded members tagged form:"name", or multipart when a
 //     member is a FormFile.
 //   - a value some Provider makes (App.Provide, Router.Provide): a signed-in User, a database

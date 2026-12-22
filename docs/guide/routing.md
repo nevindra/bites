@@ -101,7 +101,7 @@ pattern "GET /a/c/{y}" (registered at shop/main.go:18) conflicts with pattern "G
 
 Give one route a distinct literal prefix so the two patterns do not overlap.
 
-A pattern ending in `/` is an anonymous rest wildcard, as in `ServeMux`. `GET /` catches every GET path nothing else takes. Write `/{$}` when you mean the root alone.
+`r.Get("/", h)` panics, because a pattern ending in `/` matches every path below it. Write `/{$}` when you mean the root alone. See [Grouping routes](#grouping-routes).
 
 ## Slashes, redirects and normalisation
 
@@ -115,7 +115,7 @@ GET //users/7 HTTP/1.1
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"detail":"the path is not normalised"}
+{"title":"Bad Request","status":400,"detail":"the path is not normalised","errors":[]}
 ```
 
 ## 404, 405 and HEAD
@@ -219,7 +219,8 @@ It is the same value [`UseEach`](./middleware.md#default-deny-a-middleware-built
 - It includes routes mounted with `stdhttp.Handle`, WebSocket and Static routes, and the API document and the metrics page (marked `Builtin`).
 - The paths of `Options.Health` are answered before routing and are not listed.
 - The slice and each `Tags` are copies, so changing them changes nothing in the app.
-- Call it after the last route is registered. Called earlier, or from a `UseEach` function, it lists only the routes so far.
+- Call it after the last route is registered. It runs `Check` when nothing has, so a route added after it panics.
+- Called from a `UseEach` function, it lists only the routes compiled so far.
 
 ## Linking to a route
 

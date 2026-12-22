@@ -37,7 +37,7 @@ c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 store := rediscache.New(client)
-app.Manage(store) // optional: its Check pings the server before the app accepts connections
+app.Manage(store) // optional: its Check pings the server before the app serves requests
 c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
 
