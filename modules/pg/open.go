@@ -373,7 +373,7 @@ func poolerHint(err error) string {
 	if err == nil || !strings.Contains(err.Error(), "unsupported startup parameter") {
 		return ""
 	}
-	return ": the server, most likely a connection pooler such as PgBouncer, refuses the settings the pool sends when it connects (statement_timeout and idle_in_transaction_session_timeout): list them in the pooler's ignore_startup_parameters (PgBouncer: ignore_startup_parameters = statement_timeout,idle_in_transaction_session_timeout) and set them on the role instead (ALTER ROLE app SET statement_timeout = '30s'); behind a pooler in transaction mode also add default_query_exec_mode=exec to the URL, and run the migrations on the database's own address, not the pooler's"
+	return ": the server, most likely a connection pooler such as PgBouncer, refuses the settings the pool sends when it connects (statement_timeout and idle_in_transaction_session_timeout): list them in the pooler's ignore_startup_parameters (PgBouncer: ignore_startup_parameters = statement_timeout,idle_in_transaction_session_timeout) and set them on the role instead (ALTER ROLE app SET statement_timeout = '30s'); behind a pooler in transaction mode also add default_query_exec_mode=cache_describe to the URL (PgBouncer 1.21 and later with max_prepared_statements set needs no change to it), and run the migrations on the database's own address, not the pooler's"
 }
 
 // Close closes the connections once the statements running on them have finished, after which

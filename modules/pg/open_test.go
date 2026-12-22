@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -271,7 +272,7 @@ func TestAnAppWhoseDatabaseIsDownRefusesToStartNamingThePoolAndTheCause(t *testi
 func TestAPoolersRefusalOfAStartupParameterSaysWhatToChange(t *testing.T) {
 	err := errors.New(`FATAL: unsupported startup parameter: statement_timeout (SQLSTATE 08P01)`)
 	hint := poolerHint(err)
-	for _, want := range []string{"PgBouncer", "ignore_startup_parameters", "ALTER ROLE", "default_query_exec_mode=exec"} {
+	for _, want := range []string{"PgBouncer", "ignore_startup_parameters", "ALTER ROLE", "default_query_exec_mode=cache_describe"} {
 		if !strings.Contains(hint, want) {
 			t.Errorf("hint = %q; want it to say %q", hint, want)
 		}
@@ -538,4 +539,48 @@ func TestTheTestsOpenWithABitesPGURLThatAlreadyHasAQuery(t *testing.T) {
 			t.Errorf("withSchema(%q) = %q, want %q", c.conn, got, c.want)
 		}
 	}
+}
+
+type pooled struct {
+	ID   uuid.UUID `db:",key"`
+	Meta struct {
+		Tags []string
+	}
+}
+
+// The mode the pooler advice names keeps no prepared statement on the server and still sends a
+// struct as jsonb and uuid keys as an array, which default_query_exec_mode=exec cannot.
+func TestTheExecModeAdvisedForAPoolerWritesJSONBAndLoadsByUUID(t *testing.T) {
+	t.Parallel()
+	if noDB != "" {
+		t.Skip(noDB)
+	}
+	name := fmt.Sprintf("pooler_%d_%d", os.Getpid(), time.Now().UnixNano())
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA `+name+`; CREATE TABLE `+name+`.pooled (id uuid PRIMARY KEY, meta jsonb NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), `DROP SCHEMA `+name+` CASCADE`) })
+	conn, sep := withSchema(os.Getenv("BITES_PG_URL"), name), " "
+	if strings.Contains(conn, "://") {
+		sep = "&"
+	}
+	conn += sep + "default_query_exec_mode=cache_describe"
+	p := Open(bites.NewSecret(conn), Options{})
+	t.Cleanup(func() { p.Close() })
+	withOnly(t, nil, func() {
+		table := NewTable[pooled]("pooled")
+		byID := NewKeyed[uuid.UUID, pooled](`SELECT id, meta FROM pooled WHERE id = ANY($1)`, "id")
+		if err := checkDecls(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		row := pooled{ID: bites.NewID(ctx)}
+		row.Meta.Tags = []string{"a"}
+		if _, err := table.Insert(ctx, p, row); err != nil {
+			t.Fatal(err)
+		}
+		got, err := byID.Load(ctx, p, []uuid.UUID{row.ID})
+		if err != nil || len(got[row.ID]) != 1 || len(got[row.ID][0].Meta.Tags) != 1 {
+			t.Fatalf("Load: %v %v", got, err)
+		}
+	})
 }

@@ -277,3 +277,70 @@ func TestATimeKeyOfATimestampOrDateColumnIsMatchedByTheWallClockPostgresStores(t
 		t.Errorf("a date column: %v %v", got, err)
 	}
 }
+
+type Mood string
+
+type feeling struct {
+	ID int64 `db:",key"`
+	M  Mood
+}
+
+// pgx does not know an enum's OID, so a slice of a named string type has no encode plan: it is
+// sent as the []string it is.
+func TestASliceOfAStringKindIsSentAsTextToAnEnumArray(t *testing.T) {
+	db := begin(t)
+	execAll(t, db, `CREATE TYPE mood AS ENUM ('ok', 'sad');
+CREATE TABLE feelings (id bigint PRIMARY KEY, m mood NOT NULL, ms mood[] NOT NULL);
+INSERT INTO feelings VALUES (1, 'ok', ARRAY['sad']::mood[])`)
+	withOnly(t, nil, func() {
+		byMood := NewKeyed[Mood, feeling](`SELECT id, m FROM feelings WHERE m = ANY($1) ORDER BY id`, "m")
+		any := NewQuery[int64](`SELECT id FROM feelings WHERE ms && $1 ORDER BY id`)
+		if err := checkDecls(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		got, err := byMood.Load(ctx, db, []Mood{"ok", "sad"})
+		if err != nil || len(got["ok"]) != 1 || len(got["sad"]) != 0 {
+			t.Fatalf("Load by enum keys: %v %v", got, err)
+		}
+		for name, arg := range map[string]interface{}{"a slice": []Mood{"sad"}, "an Opt of one": bites.Some([]Mood{"sad"})} {
+			ids, err := any.All(ctx, db, arg)
+			if err != nil || !slices.Equal(ids, []int64{1}) {
+				t.Errorf("%s: %v %v", name, ids, err)
+			}
+		}
+	})
+}
+
+type textKeyed struct {
+	ID   string
+	Body string
+}
+
+// Postgres answers a uuid in lower case with hyphens, and a char(n) padded with spaces, whatever
+// form the key was given in.
+func TestLoadMatchesAStringKeyInTheFormItsColumnStores(t *testing.T) {
+	db := begin(t)
+	id := bites.NewID(ctx)
+	if _, err := insertKeyNote.Exec(ctx, db, id, "note"); err != nil {
+		t.Fatal(err)
+	}
+	execAll(t, db, `CREATE TABLE codes (id char(6) PRIMARY KEY, body text NOT NULL); INSERT INTO codes VALUES ('ab', 'code')`)
+	withOnly(t, nil, func() {
+		byID := NewKeyed[string, textKeyed](`SELECT id, body FROM notes WHERE id = ANY($1)`, "id")
+		keys := []string{strings.ToUpper(id.String()), id.String(), strings.ReplaceAll(id.String(), "-", "")}
+		got, err := byID.Load(ctx, db, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range keys {
+			if len(got[k]) != 1 {
+				t.Errorf("the key %s has %d rows, want 1", k, len(got[k]))
+			}
+		}
+		byCode := NewKeyed[string, textKeyed](`SELECT id, body FROM codes WHERE id = ANY($1)`, "id")
+		codes, err := byCode.Load(ctx, db, []string{"ab"})
+		if err != nil || len(codes["ab"]) != 1 {
+			t.Fatalf("a char(6) key: %v %v", codes, err)
+		}
+	})
+}

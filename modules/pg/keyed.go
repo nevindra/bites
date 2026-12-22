@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -84,7 +86,9 @@ func (q *Keyed[K, T]) statements() []stmt {
 // given twice is sent once. A time.Time key is matched as Postgres stores it in the key column, to
 // the microsecond (the instant in a timestamptz, the wall clock of the key's own zone in a
 // timestamp, the day of it in a date), and the map is keyed by the values given, so keys that are
-// one stored value (two zones, a difference below a microsecond) each get its rows. The arguments
+// one stored value (two zones, a difference below a microsecond) each get its rows. A string key of
+// a uuid or a char(n) column is matched the same way, so a uuid in upper case or without hyphens
+// finds its rows. The arguments
 // after keys fill $2, $3 ... as for Query.All. More keys
 // than MaxKeys is an error before anything is sent, and a row whose key was not asked is an error
 // naming the declaration (a WHERE that does not hold the key column to $1 reads other keys' rows).
@@ -111,8 +115,8 @@ func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (m
 	// says: column is that type's OID.
 	var column uint32
 	var see func([]pgconn.FieldDescription)
-	isTime := q.key.typ == timeType
-	if isTime {
+	isTime, isText := q.key.typ == timeType, q.key.typ.Kind() == reflect.String
+	if isTime || isText {
 		see = func(fds []pgconn.FieldDescription) {
 			for _, fd := range fds {
 				if fd.Name == q.key.column {
@@ -121,7 +125,7 @@ func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (m
 			}
 		}
 	}
-	rows, err := readAllSeeing[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, append([]any{send}, pgArgs(args)...), 0, nil, see)
+	rows, err := readAllSeeing[T](ctx, db, &q.decl, q.rt, &q.plans, q.sql, append([]any{encodeArg(send)}, pgArgs(args)...), 0, nil, see)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +137,34 @@ func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (m
 			stored[at] = append(stored[at], k)
 		}
 	}
+	// A uuid and a char(n) also come back in another form than a key may be given in.
+	var fold func(string) string
+	var folded map[string][]K // the keys given that are one stored value
+	if isText && len(rows) > 0 {
+		switch column {
+		case pgtype.UUIDOID:
+			fold = canonicalUUID
+		case pgtype.BPCharOID:
+			fold = unpadded
+		}
+	}
+	if fold != nil {
+		folded = make(map[string][]K, len(send))
+		for _, k := range send {
+			at := fold(reflect.ValueOf(k).String())
+			folded[at] = append(folded[at], k)
+		}
+	}
 	for i := range rows {
+		if folded != nil {
+			asked := folded[fold(reflect.ValueOf(&rows[i]).Elem().FieldByIndex(q.key.index).String())]
+			for _, k := range asked {
+				out[k] = append(out[k], rows[i])
+			}
+			if asked != nil {
+				continue
+			}
+		}
 		// The field's address, not its value, so reading the key boxes nothing.
 		k := *reflect.ValueOf(&rows[i]).Elem().FieldByIndex(q.key.index).Addr().Interface().(*K)
 		if stored == nil {
@@ -151,6 +182,19 @@ func (q *Keyed[K, T]) Load(ctx context.Context, db DB, keys []K, args ...any) (m
 	}
 	return out, nil
 }
+
+// canonicalUUID is s as Postgres prints a uuid: lower case, with hyphens. A string that is none
+// is left as it is.
+func canonicalUUID(s string) string {
+	u, err := uuid.Parse(s)
+	if err != nil {
+		return s
+	}
+	return u.String()
+}
+
+// unpadded is s without the spaces a char(n) pads it with, which its comparison ignores.
+func unpadded(s string) string { return strings.TrimRight(s, " ") }
 
 // storedTime is what a column of the type with the OID column keeps of t, in the form two equal
 // values compare equal: to the microsecond (pgx truncates a finer time), the instant for a

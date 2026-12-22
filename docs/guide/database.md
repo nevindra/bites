@@ -60,10 +60,12 @@ The pool sends `statement_timeout` and `idle_in_transaction_session_timeout` as 
 
 - List both in the pooler: `ignore_startup_parameters = statement_timeout,idle_in_transaction_session_timeout`.
 - Set the timeouts on the role instead: `ALTER ROLE app SET statement_timeout = '30s'`.
-- In transaction pooling mode, append `?default_query_exec_mode=exec` to the URL: pgx's default caches prepared statements per connection, which a pooler older than PgBouncer 1.21 does not keep.
+- In transaction pooling mode, append `?default_query_exec_mode=cache_describe` to the URL. It keeps no prepared statement on the server.
+- PgBouncer 1.21 and later with `max_prepared_statements` set keeps them, so the URL needs nothing.
+- Do not use `exec` or `simple_protocol`: a struct written to `jsonb` and a load by `uuid` then fail.
 - Run the migrations on the database's own address (`pg/migrate.Run` in a job), not the pooler's: a migration takes an advisory lock that belongs to one session.
 
-These settings come from the poolers' documentation and pgx's, not from a run against PgBouncer here.
+These settings come from the poolers' documentation and pgx's. `cache_describe` is tested against Postgres, not through a real PgBouncer.
 
 **Raw SQL.** `pg.DB` also has `Exec`, `Query` and `QueryRow`, which take SQL at the call. They are for modules, migration tools and test fixtures. A handler declares its statement, as below: a statement written at the call is not checked at start, is not read into a struct by name, and its 23505 is a 500 and not a 409.
 

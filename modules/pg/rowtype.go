@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -407,6 +408,7 @@ const (
 	argOpt
 	argText
 	argTextPtr
+	argStrings // a slice of a named string type, sent as []string
 )
 
 var argKinds sync.Map // reflect.Type -> argKind
@@ -417,6 +419,10 @@ func argKindOf(t reflect.Type) argKind {
 	}
 	var k argKind
 	switch t.Kind() {
+	case reflect.Slice:
+		if e := t.Elem(); e.Kind() == reflect.String && e != reflect.TypeFor[string]() && !encodesItself(e) && !encodesItself(t) {
+			k = argStrings
+		}
 	case reflect.Struct:
 		switch {
 		case isOpt(t):
@@ -432,6 +438,12 @@ func argKindOf(t reflect.Type) argKind {
 	}
 	argKinds.Store(t, k)
 	return k
+}
+
+// encodesItself says whether a value of t says how it is sent, which a []string in its place
+// would lose.
+func encodesItself(t reflect.Type) bool {
+	return t.Implements(valuerType) || t.Implements(marshalType) || t.Implements(reflect.TypeFor[json.Marshaler]()) || t.Implements(reflect.TypeFor[pgtype.TextValuer]())
 }
 
 // textValuer adapts an encoding.TextMarshaler to driver.Valuer so pgx encodes it in either text
@@ -453,10 +465,22 @@ func encodeArg(a any) any {
 		return nil
 	}
 	t := reflect.TypeOf(a)
-	if t.Kind() != reflect.Struct && t.Kind() != reflect.Pointer {
+	if k := t.Kind(); k != reflect.Struct && k != reflect.Pointer && k != reflect.Slice {
 		return a
 	}
 	switch argKindOf(t) {
+	case argStrings:
+		// pgx does not know the OID of an enum, so it has no plan for a slice of a named string
+		// type; a []string it sends as the text Postgres reads.
+		rv := reflect.ValueOf(a)
+		if rv.IsNil() {
+			return []string(nil)
+		}
+		out := make([]string, rv.Len())
+		for i := range out {
+			out[i] = rv.Index(i).String()
+		}
+		return out
 	case argOpt:
 		v := optArg(reflect.ValueOf(a))
 		if v == nil {
@@ -476,7 +500,8 @@ func encodeArg(a any) any {
 }
 
 // args turns the arguments of a call into what pgx encodes: a bites.Opt is NULL when absent and its
-// value when present, and an encoding.TextMarshaler value type (bites.Date) is encoded via text.
+// value when present, an encoding.TextMarshaler value type (bites.Date) is encoded via text, and a
+// slice of a named string type as []string.
 func args(in []any) []any {
 	var out []any
 	for i, a := range in {
@@ -484,7 +509,7 @@ func args(in []any) []any {
 			continue
 		}
 		t := reflect.TypeOf(a)
-		if t.Kind() != reflect.Struct && t.Kind() != reflect.Pointer {
+		if k := t.Kind(); k != reflect.Struct && k != reflect.Pointer && k != reflect.Slice {
 			continue
 		}
 		k := argKindOf(t)
