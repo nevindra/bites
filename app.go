@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"reflect"
@@ -737,10 +738,10 @@ func (o Options) apply(a *App, where string) {
 	switch g := o.ShutdownGrace; {
 	case g < 0:
 		fail("ShutdownGrace", "%v is not a time to shut down in: give a positive duration shorter than the orchestrator's kill timeout, such as 25*time.Second under Kubernetes' 30 s, or zero for that default", g)
-	case g > 0 && o.ShutdownDelay > 0 && g < 2*o.ShutdownDelay:
-		fail("ShutdownGrace", "%v is less than twice ShutdownDelay (%v): the delay is bounded by half of the grace, so it would be cut short; give a grace of at least %v plus the time a request needs to finish", g, o.ShutdownDelay, 2*o.ShutdownDelay)
-	case g == 0 && o.ShutdownDelay > 0 && defaultShutdownGrace < 2*o.ShutdownDelay:
-		fail("ShutdownDelay", "%v is more than half of the default ShutdownGrace (%v): the delay is bounded by half of the grace, so it would be cut short; set ShutdownGrace to at least %v plus the time a request needs to finish", o.ShutdownDelay, defaultShutdownGrace, 2*o.ShutdownDelay)
+	case g > 0 && o.ShutdownDelay > 0 && g/2 < o.ShutdownDelay: // halved, not doubled: twice a huge delay overflows
+		fail("ShutdownGrace", "%v is less than twice ShutdownDelay (%v): the delay is bounded by half of the grace, so it would be cut short; give a grace of at least %v plus the time a request needs to finish", g, o.ShutdownDelay, twice(o.ShutdownDelay))
+	case g == 0 && o.ShutdownDelay > defaultShutdownGrace/2:
+		fail("ShutdownDelay", "%v is more than half of the default ShutdownGrace (%v): the delay is bounded by half of the grace, so it would be cut short; set ShutdownGrace to at least %v plus the time a request needs to finish", o.ShutdownDelay, defaultShutdownGrace, twice(o.ShutdownDelay))
 	}
 	a.grace = o.ShutdownGrace
 	if a.grace == 0 {
@@ -752,6 +753,9 @@ func (o Options) apply(a *App, where string) {
 
 // defaultShutdownGrace is the ShutdownGrace of an app that gives none.
 const defaultShutdownGrace = 25 * time.Second
+
+// twice is 2*d for a message, held at the largest duration.
+func twice(d time.Duration) time.Duration { return d + min(d, math.MaxInt64-d) }
 
 func init() {
 	servehook.Start = func(app any, ln net.Listener) (func() error, error) {

@@ -758,7 +758,7 @@ func (w *WS) data(ev ws.Event) {
 	}
 	if ev.Start {
 		w.asm = nil
-		w.msgDue = nonZeroNs(s.elapsedNs() + int64(s.o.WS.MessageTimeout))
+		w.msgDue = nonZeroNs(after(s.elapsedNs(), s.o.WS.MessageTimeout))
 	}
 	need := len(w.asm) + len(ev.Payload)
 	if need > cap(w.asm) && !w.grow(need) {

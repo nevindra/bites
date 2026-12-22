@@ -279,6 +279,15 @@ func (s *Server) elapsedNs() int64 { return int64(clock.Since(s.o.Clock, s.epoch
 // at converts a monotonic elapsed-nanosecond offset back to a time.Time anchored at s.epoch.
 func (s *Server) at(ns int64) time.Time { return s.epoch.Add(time.Duration(ns)) }
 
+// after is the offset d past ns, held at math.MaxInt64: a timeout of math.MaxInt64, which an
+// application writes for "no limit", would otherwise wrap to an instant long past.
+func after(ns int64, d time.Duration) int64 {
+	if d > 0 && ns > math.MaxInt64-int64(d) {
+		return math.MaxInt64
+	}
+	return ns + int64(d)
+}
+
 // nonZeroNs avoids 0 (used as "unset" on deadline fields) when an offset lands on exact epoch.
 func nonZeroNs(ns int64) int64 {
 	if ns == 0 {

@@ -249,8 +249,14 @@ func (m *Multipart) ReadText(gen uint32, limit int, slab *wire.Slab) (string, er
 	if gen != m.gen {
 		return "", ErrPartGone
 	}
+	// One byte past the limit tells a field that is exactly at it from one over it. A limit of
+	// math.MaxInt, "no limit", has no byte more: the sum would be negative.
+	past := limit
+	if past < math.MaxInt {
+		past++
+	}
 	sc := m.scratchWindow()
-	n, done, err := m.readInto(sc[:min(limit+1, UploadWindow)])
+	n, done, err := m.readInto(sc[:min(past, UploadWindow)])
 	if err != nil {
 		return "", err
 	}
@@ -265,7 +271,7 @@ func (m *Multipart) ReadText(gen uint32, limit int, slab *wire.Slab) (string, er
 		if len(big) == cap(big) {
 			big = append(big, 0)[:len(big)]
 		}
-		k, done, err := m.readInto(big[len(big):min(cap(big), limit+1)])
+		k, done, err := m.readInto(big[len(big):min(cap(big), past)])
 		big = big[:len(big)+k]
 		if err != nil {
 			return "", err

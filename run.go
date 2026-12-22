@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -935,7 +936,8 @@ func (a *App) defaultHandlerTimeout(rt *route, cfg *routeConfig, in *inputPlan) 
 		return
 	}
 	d := a.deadlineOf(cfg, in)
-	if ms := (d + time.Millisecond - 1) / time.Millisecond; ms <= engine.DueMaxMillis {
+	// Divided before it is rounded up: adding first overflows for a duration near the largest.
+	if ms := (d-1)/time.Millisecond + 1; ms <= engine.DueMaxMillis {
 		rt.due, rt.dueD = uint32(ms), d
 		return
 	}
@@ -954,7 +956,9 @@ func (a *App) deadlineOf(cfg *routeConfig, in *inputPlan) time.Duration {
 	case cfg.noDefaultTimeout:
 		return 0
 	case in.body != nil:
-		return a.limits.HandlerTimeout + cfg.bodyTimeout
+		// Held at the largest duration: two limits of math.MaxInt64 ("no limit") would sum to
+		// a deadline already passed.
+		return a.limits.HandlerTimeout + min(cfg.bodyTimeout, math.MaxInt64-a.limits.HandlerTimeout)
 	}
 	return a.limits.HandlerTimeout
 }

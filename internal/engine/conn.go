@@ -636,7 +636,7 @@ func (c *conn) await() int {
 				if s.shutting.Load() && c.state.CompareAndSwap(stIdle, stClosing) {
 					return waitEnd
 				}
-				c.idleUntil = nonZeroNs(nowNs + int64(s.o.IdleTimeout))
+				c.idleUntil = nonZeroNs(after(nowNs, s.o.IdleTimeout))
 			} else {
 				c.idleUntil = w.msgDue // zero: no deadline, the heartbeat watches
 			}
@@ -1142,7 +1142,7 @@ func (c *conn) write(keep bool) bool {
 	// is cleared when the connection goes quiet (dropScratch). Arming and clearing it on every
 	// answer was two runtime-timer changes a request.
 	if d := sc.wdl; d == 0 || d-elapsed < int64(s.o.WriteTimeout/2) {
-		c.setWriteDeadlineNs(elapsed + int64(s.o.WriteTimeout))
+		c.setWriteDeadlineNs(after(elapsed, s.o.WriteTimeout))
 	}
 	var err error
 	if len(body) <= 4<<10 {

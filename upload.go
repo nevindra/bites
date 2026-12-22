@@ -188,7 +188,9 @@ func (a *App) answerUploadOpenError(ex *engine.Exchange, err error) {
 	var he *h1.Error
 	if errors.As(err, &he) {
 		if he == engine.ErrUploadBusy {
-			secs := max(int64((a.limits.UploadRetryAfter+time.Second-1)/time.Second), 1)
+			// Divided before it is rounded up: adding a second first overflows for a duration
+			// near the largest, and the header then said 1.
+			secs := int64((a.limits.UploadRetryAfter-1)/time.Second) + 1
 			a.statusAnswer(ex, ServiceUnavailable("%s", he.Reason).
 				WithCode("upload_busy").
 				WithHeader("Retry-After", strconv.FormatInt(secs, 10)))
