@@ -548,3 +548,52 @@ func optionsOf(fs ...func(*bites.Options)) bites.Options {
 	}
 	return o
 }
+
+// readers is how many goroutines are running the function named, which a reader of bitetest is
+// while its connection is open.
+func readers(function string) int {
+	buf := make([]byte, 1<<20)
+	return strings.Count(string(buf[:runtime.Stack(buf, true)]), function+"(")
+}
+
+// endsAt waits, briefly, for the readers to be n again.
+func endsAt(t *testing.T, function string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for readers(function) > n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines of %s are still running after the close, want %d", readers(function), function, n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestTheSSEReaderOfAClosedStreamEnds(t *testing.T) {
+	sent := make(chan struct{})
+	app := bites.New()
+	app.Public().Get("/events", func(context.Context, struct{}) (bites.Events[int], error) {
+		return bites.Events[int]{Run: func(ctx context.Context, e bites.EventSender[int]) error {
+			for i := range 200 {
+				if err := e.Send(i); err != nil {
+					return err
+				}
+			}
+			close(sent)
+			<-ctx.Done()
+			return nil
+		}}, nil
+	})
+	c := bitetest.New(t, app)
+	const read = "bitetest.(*EventStream).read"
+	before := readers(read)
+	events := c.Events("/events")
+	events.Next()
+	// The stream has far more unread than any buffer holds when it is closed.
+	select {
+	case <-sent:
+	case <-time.After(2 * time.Second):
+		t.Log("the server is still sending: the reader is not keeping up with it")
+	}
+	events.Close()
+	endsAt(t, read, before)
+}

@@ -1644,3 +1644,31 @@ func TestKeysKnownInAdvanceWithTheirOwnTypesAreFieldsNamedWithTheBrackets(t *tes
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 }
+
+type commaHintIn struct {
+	Status []string `query:"status" validate:"dive,oneof=active inactive"`
+	IDs    []int64  `query:"ids"`
+	Tags   []string `query:"tags,comma" validate:"dive,oneof=a b"`
+}
+
+func TestAnElementWithACommaInARepeatedKeyListSaysToTagTheFieldComma(t *testing.T) {
+	app := bites.New()
+	app.Public().Get("/x", func(context.Context, commaHintIn) (bites.NoContent, error) { return bites.NoContent{}, nil })
+	c := bitetest.New(t, app)
+
+	body := c.Get("/x?status=active,inactive&ids=1%2C2&tags=a").Expect(400).Text()
+	for _, want := range []string{
+		`expected one of: active, inactive; a list is read from a repeated key (?status=a&status=b); to read one comma-separated value, tag the field query:\"status,comma\"`,
+		`expected an integer; a list is read from a repeated key (?ids=a&ids=b); to read one comma-separated value, tag the field query:\"ids,comma\"`,
+	} {
+		if !strings.Contains(strings.ReplaceAll(body, `\u0026`, "&"), want) {
+			t.Errorf("the answer %s does not contain %s", body, want)
+		}
+	}
+
+	// No hint without a comma, or for a field that already splits at one.
+	plain := c.Get("/x?status=gone&ids=1&tags=a,c").Expect(400).Text()
+	if strings.Contains(plain, "repeated key") {
+		t.Errorf("a hint where none helps: %s", plain)
+	}
+}

@@ -17,14 +17,16 @@ import (
 )
 
 // Deps is what the app is built from. main builds it from the Settings and the pool (newDeps); a
-// test builds it from the pool of pgtest.Open and the Settings it needs, and may set Clock.
+// test builds it from the pool of pgtest.Open, the Settings it needs and, to move time, a
+// bitetest.Clock.
 type Deps struct {
 	// DB is where every statement runs, and the Component that connects, migrates and checks at start.
 	DB *pg.Pool
 	// Jobs is the job queue and the kinds of job a handler may enqueue (jobs.go): a handler
 	// enqueues with Jobs.Kind.Enqueue(ctx, db, args), in the transaction of its own change.
 	Jobs *Jobs
-	// Clock is the app's clock; the real one when nil. A test gives a bitetest.Clock.
+	// Clock is the clock of the app and of its job queue; the real one when nil. A test gives
+	// newDeps a bitetest.Clock, so one clock reaches both.
 	Clock bites.Clock
 	// TrustedProxies are the networks of the load balancers in front of the app; none when empty.
 	TrustedProxies []netip.Prefix
@@ -52,11 +54,13 @@ type Deps struct {
 [[- end]]
 }
 
-// newDeps is the one place Settings become what the app is built from.
-func newDeps(db *pg.Pool, s Settings) Deps {
+// newDeps is the one place Settings become what the app is built from. clock is nil for the real
+// one.
+func newDeps(db *pg.Pool, s Settings, clock bites.Clock) Deps {
 	return Deps{
 		DB:             db,
-		Jobs:           registerJobs(jobs.New(db)),
+		Clock:          clock,
+		Jobs:           registerJobs(jobs.NewWith(db, jobs.Options{Clock: clock})),
 		TrustedProxies: s.TrustedProxies.Or(nil),
 		ShutdownDelay:  s.ShutdownDelay,
 [[- if .Auth]]
@@ -82,7 +86,7 @@ func placeholderDeps() Deps {
 		Origins:    []string{"http://localhost:3000"},
 		Hosts:      []string{"localhost"},
 [[- end]]
-	})
+	}, nil)
 }
 
 // manage gives the app what has a lifetime, in the order it starts: the pool first, which applies

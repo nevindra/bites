@@ -153,7 +153,7 @@ func describeUncached(t reflect.Type, o Options, dir Direction) (Shape, error) {
 			return Shape{}, refusal(path, "a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]")
 		}
 		if t.Kind() == reflect.Interface {
-			return Shape{}, refusal(path, "a field of interface type cannot be decoded")
+			return Shape{}, refusal(path, "a field of interface type cannot be decoded; use json.RawMessage for a member whose shape the route does not state")
 		}
 		if hasUnmarshaler(t) {
 			return Shape{Kind: delegateKind(t, true), Format: format}, nil

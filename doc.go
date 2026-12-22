@@ -73,8 +73,11 @@
 //
 //   - a value with a source tag: path:"id", query:"page", header:"X-Token" or cookie:"session". A
 //     plain field is required, Opt[T] may be absent (Some, OptOf), Null[T] may be JSON null, and a
-//     pointer is refused because it cannot say which. A slice reads a repeated key, and a map with
-//     a query tag reads ?filter[name]=x.
+//     pointer is refused because it cannot say which. A slice reads a repeated key (?tag=a&tag=b),
+//     not one value a,b, unless it is tagged query:"tags,comma" (a header slice is always a comma
+//     list). A plain slice is required like any plain field, so a GET without the key is a 400
+//     required, and Opt[[]string] is the optional form. A map with a query tag reads
+//     ?filter[name]=x.
 //   - the field named Body, the request body: a struct or a slice read as JSON, or Raw[T],
 //     RawJSON[T], []byte, string, Upload (a file streamed to disk) or BodyReader. A Body on a GET,
 //     HEAD or DELETE route is refused.
@@ -92,7 +95,8 @@
 //
 //   - min=, max=, len=: a string's length in characters (not bytes), a slice's or map's count of
 //     items, or a number's value, inclusive: validate:"min=1,max=200".
-//   - gt=, lt=: a number's exclusive bounds; multipleof=: a number's step.
+//   - gt=, lt=: a float's exclusive bounds (an integer's bounds are written min= and max=, both
+//     included, and gt= or lt= on one is refused); multipleof=: a number's step.
 //   - oneof=a b c: the values allowed, space-separated, for a string or a number.
 //   - email, url, uri, uuid, hostname, ipv4, ipv6, ip, date, datetime: a string's format.
 //   - unique: a slice's items are distinct. dive: the rules after it apply to each item of a slice

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/nevindra/bites"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -94,7 +95,7 @@ func TestStartRoutesTheLogOfAnAppWithoutALoggerIntoTheTestsOwnLog(t *testing.T) 
 	srv.Do(Request{Method: "GET", Target: "/boom"})
 	rec.finish()
 	all := strings.Join(rec.lines, "\n")
-	for _, w := range []string{"bites: settings", "bites: handler error", "db down"} {
+	for _, w := range []string{"bites: handler error", "db down"} {
 		if !strings.Contains(all, w) {
 			t.Errorf("the test's log lacks %q:\n%s", w, all)
 		}
@@ -165,5 +166,74 @@ func TestAHandlerThatPanicsOnALinkErrorIsAFrameworkMistake(t *testing.T) {
 	l.s.report()
 	if len(rec.errs) != 1 || !strings.Contains(rec.errs[0], "GET /x") || strings.Contains(rec.errs[0], "stack=") {
 		t.Fatalf("a LinkError panic: %q", rec.errs)
+	}
+}
+
+// Fatalf records and ends the goroutine, as a test's does.
+func (r *recorder) Fatalf(format string, args ...any) {
+	r.Errorf(format, args...)
+	runtime.Goexit()
+}
+
+// failureOf runs f, which fails r, on a goroutine of its own and returns what it was told.
+func failureOf(r *recorder, f func()) string {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	<-done
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.Join(r.errs, "\n")
+}
+
+func TestAFailingTestDoesNotPrintTheStartUpRecordsUnlessV(t *testing.T) {
+	rec := &recorder{TB: t}
+	app := bites.New(bites.Options{Clock: NewClock()})
+	app.Public().Get("/boom", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, fmt.Errorf("db down") })
+	srv := New(rec, app)
+	failureOf(rec, func() { srv.Get("/boom").Expect(200) })
+	rec.finish()
+	rec.mu.Lock()
+	all := strings.Join(rec.lines, "\n")
+	rec.mu.Unlock()
+	if !strings.Contains(all, "db down") {
+		t.Errorf("the test's log lacks the handler's error:\n%s", all)
+	}
+	for _, w := range []string{"bites: settings", "bites: listening", "Options.Hosts is nil"} {
+		if got := strings.Contains(all, w); got != testing.Verbose() {
+			t.Errorf("a line containing %q is printed: %v, with -v %v:\n%s", w, got, testing.Verbose(), all)
+		}
+	}
+}
+
+func TestA500FailurePrintsThePanic(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fail func(*Response)
+	}{
+		{"Expect", func(r *Response) { r.Expect(200) }},
+		{"ExpectInvalid", func(r *Response) { r.ExpectInvalid("body.name") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := &recorder{TB: t}
+			app := bites.New(bites.Options{Clock: NewClock()})
+			app.Public().Get("/panics", func(context.Context, struct{}) (struct{}, error) { panic("the cart is nil") })
+			app.Public().Get("/errs", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, fmt.Errorf("db down") })
+			srv := New(rec, app)
+			got := failureOf(rec, func() { c.fail(srv.Get("/panics")) })
+			if !strings.Contains(got, "the cart is nil") {
+				t.Errorf("the failure does not say what panicked:\n%s", got)
+			}
+			// A later 500 that panicked nothing is not given the earlier panic.
+			rec.mu.Lock()
+			rec.errs = nil
+			rec.mu.Unlock()
+			if got := failureOf(rec, func() { c.fail(srv.Get("/errs")) }); strings.Contains(got, "the cart is nil") {
+				t.Errorf("a failure is given the panic of an earlier request:\n%s", got)
+			}
+			rec.finish()
+		})
 	}
 }

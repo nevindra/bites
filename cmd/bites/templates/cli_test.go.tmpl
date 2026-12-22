@@ -307,7 +307,9 @@ func TestEachRoleServesUntilItsContextEndsAndExitsWith0(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			var out, errOut bytes.Buffer
-			if code := run(ctx, []string{role, "-listen", "127.0.0.1:0"}, readyEnv(d.DB.ConnConfig().ConnString()), &out, &errOut); code != 0 {
+			// A role keeps serving for the shutdown delay after its context ends; at the default of
+			// 5 seconds each of the three would make go test wait it out.
+			if code := run(ctx, []string{role, "-listen", "127.0.0.1:0", "-shutdown-delay", "50ms"}, readyEnv(d.DB.ConnConfig().ConnString()), &out, &errOut); code != 0 {
 				t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out.String(), errOut.String())
 			}
 		})

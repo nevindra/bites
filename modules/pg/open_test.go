@@ -31,7 +31,7 @@ func freshPool(t *testing.T) *Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pool.Exec(context.Background(), `DROP SCHEMA `+name+` CASCADE`) })
-	p := Open(bites.NewSecret(os.Getenv("BITES_PG_URL")+"?search_path="+name), Options{})
+	p := Open(bites.NewSecret(withSchema(os.Getenv("BITES_PG_URL"), name)), Options{})
 	t.Cleanup(func() { p.Close() })
 	return p
 }
@@ -156,7 +156,7 @@ func TestAStatementWaitingForAConnectionPastAcquireTimeoutIsErrBusyAnd503(t *tes
 // Not parallel: it narrows the registry of declarations while it runs (withOnly), and a parallel test
 // that declares meanwhile would be checked with it.
 func TestAPoolChecksItsDeclarationsAtStartIsReadyAfterwardsAndNotAfterClose(t *testing.T) {
-	p := Open(bites.NewSecret(os.Getenv("BITES_PG_URL")+"?search_path="+schema), Options{})
+	p := Open(bites.NewSecret(withSchema(os.Getenv("BITES_PG_URL"), schema)), Options{})
 	if noDB != "" {
 		t.Skip(noDB)
 	}
@@ -515,4 +515,27 @@ func TestDisableReadinessOptsPoolAndSecondaryOutOfReadyzWhileKeepingCheckAndMigr
 			srv.Get("/readyz").Expect(200)
 		})
 	})
+}
+
+// withSchema is conn, a URL or key=value text, with its search_path set to schema.
+func withSchema(conn, schema string) string {
+	if u, err := url.Parse(conn); err == nil && strings.Contains(conn, "://") {
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	return conn + " search_path=" + schema
+}
+
+func TestTheTestsOpenWithABitesPGURLThatAlreadyHasAQuery(t *testing.T) {
+	for _, c := range []struct{ conn, want string }{
+		{"postgres://u:p@h/db", "postgres://u:p@h/db?search_path=s"},
+		{"postgres://u:p@h/db?sslmode=disable", "postgres://u:p@h/db?search_path=s&sslmode=disable"},
+		{"host=h dbname=db", "host=h dbname=db search_path=s"},
+	} {
+		if got := withSchema(c.conn, "s"); got != c.want {
+			t.Errorf("withSchema(%q) = %q, want %q", c.conn, got, c.want)
+		}
+	}
 }

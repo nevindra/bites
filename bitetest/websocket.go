@@ -99,7 +99,7 @@ type WS struct {
 	tb       testing.TB
 	app      *bites.App
 	c        net.Conn
-	in       chan frame
+	in       *queue[frame]
 	timeout  time.Duration
 	autoPong atomic.Bool
 
@@ -190,7 +190,7 @@ func (c *Client) TryDial(target string) (*WS, *Response) {
 		conn.Close()
 		c.tb.Fatalf("bitetest: Sec-WebSocket-Accept is %q, want %q", got, want)
 	}
-	w := &WS{tb: c.tb, app: app, c: conn, in: make(chan frame, 64), timeout: timeout, Response: res.resp}
+	w := &WS{tb: c.tb, app: app, c: conn, in: newQueue[frame](), timeout: timeout, Response: res.resp}
 	w.autoPong.Store(true)
 	c.tb.Cleanup(func() { conn.Close() })
 	go w.read(res.br)
@@ -217,7 +217,7 @@ func (w *WS) read(br *bufio.Reader) {
 	for {
 		fin, op, p, err := readFrame(br)
 		if err != nil {
-			w.in <- frame{err: err}
+			w.in.put(frame{err: err})
 			return
 		}
 		switch op {
@@ -233,10 +233,10 @@ func (w *WS) read(br *bufio.Reader) {
 			if w.autoPong.Load() {
 				w.write(true, ws.OpPong, p)
 			}
-			w.in <- frame{m: Frame{Kind: Ping, Data: p}}
+			w.in.put(frame{m: Frame{Kind: Ping, Data: p}})
 			continue
 		case ws.OpPong:
-			w.in <- frame{m: Frame{Kind: Pong, Data: p}}
+			w.in.put(frame{m: Frame{Kind: Pong, Data: p}})
 			continue
 		case ws.OpClose:
 			m := Frame{Kind: Close, Data: p, Code: 1005}
@@ -244,15 +244,15 @@ func (w *WS) read(br *bufio.Reader) {
 				m.Code = binary.BigEndian.Uint16(p)
 				m.Reason = string(p[2:])
 			}
-			w.in <- frame{m: m}
+			w.in.put(frame{m: m})
 			continue
 		}
 		if fin {
 			if kind == Text && !utf8.Valid(msg) {
-				w.in <- frame{err: errors.New("bitetest: the server sent a text message that is not UTF-8")}
+				w.in.put(frame{err: errors.New("bitetest: the server sent a text message that is not UTF-8")})
 				return
 			}
-			w.in <- frame{m: Frame{Kind: kind, Data: append([]byte(nil), msg...)}}
+			w.in.put(frame{m: Frame{Kind: kind, Data: append([]byte(nil), msg...)}})
 		}
 	}
 }
@@ -362,17 +362,16 @@ func (w *WS) TryRead(d time.Duration) (Frame, error) {
 	if d == 0 {
 		d = w.timeout
 	}
-	select {
-	case f := <-w.in:
-		if f.err != nil {
-			w.ended = f.err
-			return Frame{}, f.err
-		}
-		f.m.tb, f.m.app = w.tb, w.app
-		return f.m, nil
-	case <-time.After(d):
+	f, ok := w.in.take(d)
+	if !ok {
 		return Frame{}, errTimeout
 	}
+	if f.err != nil {
+		w.ended = f.err
+		return Frame{}, f.err
+	}
+	f.m.tb, f.m.app = w.tb, w.app
+	return f.m, nil
 }
 
 // ExpectNothing fails the test if the server has sent this socket a data frame or a Close that the

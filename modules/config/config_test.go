@@ -1654,3 +1654,33 @@ func TestAnAliasWithNoAnchorSaysToQuoteTheValueAndNamesItsLine(t *testing.T) {
 	e := loadErr[S](t, config.Sources{Files: []config.File{{FS: files(map[string]string{"a.yaml": "a: 1\ndb_password: *hunter2secret\n"}), Name: "a.yaml"}}})
 	has(t, e.Error(), "a.yaml: not valid YAML: a value that starts with * is read as an alias, and no anchor has its name: quote the value (file a.yaml, line 2)")
 }
+
+func TestMin1sOnADurationIsTheDocumentedRefusal(t *testing.T) {
+	type scalar struct {
+		T time.Duration `env:"T" validate:"min=1s"`
+	}
+	type optional struct {
+		T bites.Opt[time.Duration] `env:"T" validate:"oneof=1s 2s,max=1m"`
+	}
+	type elements struct {
+		T []time.Duration `env:"T" validate:"dive,min=1s"`
+	}
+	type patterned struct {
+		T time.Duration `env:"T" pattern:"^[0-9]+s$"`
+	}
+	const want = `field T is a time.Duration, whose bounds would be counted in nanoseconds; remove the validate tag and check it in Validate on `
+	mustPanic(t, want, func() { config.Load[scalar](config.Sources{}) })
+	mustPanic(t, want, func() { config.Load[optional](config.Sources{}) })
+	mustPanic(t, want, func() { config.Load[elements](config.Sources{}) })
+	mustPanic(t, want, func() { config.Load[patterned](config.Sources{}) })
+}
+
+func TestARuleThatCountsAListOfDurationsIsAccepted(t *testing.T) {
+	type counted struct {
+		T []time.Duration `env:"T" validate:"min=1"`
+	}
+	got, err := config.Load[counted](config.Sources{Env: []string{"T=1s,2s"}})
+	if err != nil || len(got.T) != 2 {
+		t.Fatalf("Load = %v, %v", got, err)
+	}
+}

@@ -155,7 +155,7 @@ func poolFor(t *testing.T, opts Options) DB {
 	if noDB != "" {
 		t.Skip(noDB)
 	}
-	p := Open(bites.NewSecret(os.Getenv("BITES_PG_URL")+"?search_path="+schema), opts)
+	p := Open(bites.NewSecret(withSchema(os.Getenv("BITES_PG_URL"), schema)), opts)
 	t.Cleanup(func() { p.Close() })
 	return p
 }

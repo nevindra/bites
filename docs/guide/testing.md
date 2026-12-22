@@ -239,7 +239,9 @@ A `Request` given as `Form` the value of the route's own `Form` field (a struct)
 
 `bitetest.New` gives an app that has no logger of its own the test's log. A passing test prints nothing and a failing one shows what the app said.
 
-An App logs a dozen start-up lines about its settings, and every handler error and recovered panic with its cause. To the default logger that was fourteen lines per app, every test, whether it failed or not. Through `t.Log` they appear with `go test -v` and under a failing test, in order, where the failure is.
+The start-up lines about settings and listening show only with `go test -v`. A failed `Expect` of a 500 ends with the panic the app logged.
+
+Every handler error and recovered panic is logged with its cause. Through `t.Log` they appear with `go test -v` and under a failing test, in order, where the failure is.
 
 To assert on the log, or to see it always, give the app a logger of your own with `bites.Options.Logger`. `New` leaves it alone.
 
@@ -437,6 +439,27 @@ The clock has:
 - `Pending()`: how many timers are set
 
 The same clock moves the body timeout, the idle timeout, the access log's durations and the [`Timeout`](./first-party-middleware.md#cutting-off-a-slow-handler) middleware's deadline. See [limits](./limits.md#timeouts).
+
+## Sending from several goroutines
+
+A Client may be shared by goroutines.
+
+<!-- compiles: decls -->
+```go
+func TestManyReadersAreAnswered(t *testing.T) {
+	c := bitetest.New(t, newApp())
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			c.Get("/users/7").Expect(200)
+		})
+	}
+	wg.Wait()
+}
+```
+
+A failure calls `Fatalf`, which ends only the goroutine that made the call. `wg.Go` marks that goroutine done however it ends. One started with `go` must `defer wg.Done()`, or `Wait` hangs.
 
 ## Writing the bytes yourself
 
@@ -644,7 +667,7 @@ func TestReadinessFailsAndRequestsAreServedDuringTheShutdownDelay(t *testing.T) 
 	c := bitetest.New(t, app)
 
 	stopped := make(chan struct{})
-	go func() { c.Shutdown(); close(stopped) }()
+	go func() { defer close(stopped); c.Shutdown() }() // closes on a failure too
 	for clk.Pending() == 0 { // wait for Shutdown to start the delay's timer
 		time.Sleep(time.Millisecond)
 	}

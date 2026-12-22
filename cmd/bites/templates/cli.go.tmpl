@@ -58,7 +58,7 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 	switch command {
 	case "serve", "web", "work":
 		err = withSettings(environ, rest, func(s Settings) error {
-			return roleApp(command, newDeps(pg.Open(s.DatabaseURL, pg.Options{}), s)).ListenAndServe(ctx, s.Listen)
+			return roleApp(command, newDeps(pg.Open(s.DatabaseURL, pg.Options{}), s, nil)).ListenAndServe(ctx, s.Listen)
 		})
 	case "openapi":
 		err = openapi(stdout, rest)

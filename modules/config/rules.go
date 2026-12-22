@@ -2,6 +2,7 @@ package config
 
 import (
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -25,6 +26,11 @@ func (c *compiler) fieldRules(f *field, sf reflect.StructField) {
 		// The core's parser refuses this for any other Opt, but a list's default is kept from it.
 		c.fail("field %s: default:%q: a default removes the absence an Opt exists to report; write the list as a plain field, or drop the default", f.goPath, def)
 	}
+	// Before the rules are parsed: the parser reads min=1s as a mistake in an integer's bound,
+	// which sends the author to write a number of nanoseconds.
+	if f.rulesDuration(sf.Tag) {
+		c.fail("field %s is a time.Duration, whose bounds would be counted in nanoseconds; remove the validate tag and check it in Validate on %s", f.goPath, c.root)
+	}
 	rsf := sf
 	rsf.Tag = ruleTags(sf.Tag, !(f.list && hasDef))
 	r, err := parseRules(rsf)
@@ -37,13 +43,21 @@ func (c *compiler) fieldRules(f *field, sf reflect.StructField) {
 		// read once, and its list default is the comma-separated text the environment takes.
 		f.rules.Default, f.rules.HasDefault = def, true
 	}
-	if (r.Con.Kind != conNone || r.Enum != nil) && f.elem == durationType ||
-		f.list && f.elem.Elem() == durationType && r.Elem != nil && (r.Elem.Con.Kind != conNone || r.Elem.Enum != nil) {
-		c.fail("field %s is a time.Duration, whose bounds would be counted in nanoseconds; remove the validate tag and check it in Validate on %s", f.goPath, c.root)
-	}
 	if hasDef {
 		c.setDefault(f, def)
 	}
+}
+
+// rulesDuration reports whether a tag puts a rule on a time.Duration: any validate or pattern tag
+// on one, and on a list of them a rule after dive or a pattern. A rule before dive counts the list.
+func (f *field) rulesDuration(tag reflect.StructTag) bool {
+	validate, hasValidate := tag.Lookup(tagValidate)
+	_, hasPattern := tag.Lookup(tagPattern)
+	if f.elem == durationType {
+		return hasValidate || hasPattern
+	}
+	return f.list && f.elem.Elem() == durationType &&
+		(hasPattern || slices.Contains(strings.Split(validate, ","), "dive"))
 }
 
 // ruleTags rebuilds the tags ParseFieldRules reads, leaving the default out when withDefault is false.

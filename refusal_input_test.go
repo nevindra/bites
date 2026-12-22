@@ -525,7 +525,7 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 		{"a Body list whose elements decode themselves and have no registered schema", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyStamps]) },
 			`POST /x: BodyStamps.Body.Ats[]: bites_test.stamp decodes itself through its own UnmarshalJSON, so the API document cannot see its shape and would describe it as {}: register it with JSONSchemaOf[bites_test.stamp](JSONSchema{Type: ..., Format: ...}), or, for a type of your own, give it a method func (bites_test.stamp) JSONSchema() JSONSchema, or state JSONSchema{Type: "any"} if it really is free-form JSON`, false},
 		{"an interface in Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyAny]) },
-			"POST /x: BodyAny.Body.Extra: a field of interface type cannot be decoded", false},
+			"POST /x: BodyAny.Body.Extra: a field of interface type cannot be decoded; use json.RawMessage for a member whose shape the route does not state", false},
 		{"a Body that is a string", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyString]) },
 			"POST /x: BodyString.Body is string; a Body is a struct, slice or map (read as JSON), a struct with an XMLName field (read as XML), []byte, Raw[T], Upload or BodyReader, and a form is a Form section beside it", false},
 		{"a Form of an int", func(a *bites.App) { here(); a.Public().Post("/x", ok[FormOfInt]) },

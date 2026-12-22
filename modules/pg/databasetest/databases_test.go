@@ -6,6 +6,7 @@ package databasetest
 import (
 	"context"
 	"log/slog"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -122,7 +123,7 @@ func openRaw(t *testing.T, schema string, o pg.Options) *pg.Pool {
 			c.Close(context.Background())
 		}
 	})
-	p := pg.Open(bites.NewSecret(base+"?search_path="+schema), o)
+	p := pg.Open(bites.NewSecret(withSchema(base, schema)), o)
 	t.Cleanup(func() { p.Close() })
 	return p
 }
@@ -249,4 +250,15 @@ func TestAStoreOnASecondDatabaseWhoseSecondaryIsNotManagedIsRefusedAtCheck(t *te
 	if err == nil || !strings.Contains(err.Error(), "pgsession/bites_sessions keeps its tables in the database of") || !strings.Contains(err.Error(), "pool.Secondary()") {
 		t.Fatalf("Check = %v; want the store and the Secondary() to give", err)
 	}
+}
+
+// withSchema is conn, a URL or key=value text, with its search_path set to schema.
+func withSchema(conn, schema string) string {
+	if u, err := url.Parse(conn); err == nil && strings.Contains(conn, "://") {
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	return conn + " search_path=" + schema
 }

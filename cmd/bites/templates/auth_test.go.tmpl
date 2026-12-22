@@ -20,8 +20,7 @@ const adaEmail = "ada@example.com"
 // answers a client of it and the links the app queued.
 func startAuth(t *testing.T) (*bitetest.Client, *outbox, *bitetest.Clock) {
 	t.Helper()
-	d := testDeps(t)
-	d.Clock = bitetest.NewClock()
+	d := testDepsAt(t, bitetest.NewClock())
 	return bitetest.New(t, newApp(d)), &outbox{db: d.DB}, d.Clock.(*bitetest.Clock)
 }
 
@@ -61,8 +60,8 @@ func TestSigningUpSignsNoOneInAndSigningInAfterwardsMakesMeAnswerTheUser(t *test
 
 func TestAClientActingAsAUserReachesMeWithNoSignIn(t *testing.T) {
 	t.Parallel()
-	d, clock := testDeps(t), bitetest.NewClock()
-	d.Clock = clock
+	clock := bitetest.NewClock()
+	d := testDepsAt(t, clock)
 	srv := bitetest.New(t, newApp(d))
 	b := actingAs(t, srv, d, adaEmail)
 	r := b.Get("/auth/me")
@@ -421,8 +420,8 @@ func TestAskingForAVerificationLinkNeedsASessionAndIsLimitedPerUserWithA429(t *t
 
 func TestTheVerifiedPolicyRefusesAnUnverifiedUserWithA403SayingWhatToDoAndLetsAVerifiedOneThrough(t *testing.T) {
 	t.Parallel()
-	deps, clock := testDeps(t), bitetest.NewClock()
-	deps.Clock = clock
+	clock := bitetest.NewClock()
+	deps := testDepsAt(t, clock)
 	app := newApp(deps)
 	app.Require(signedIn(), bites.Allow(verified)).Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
 		return bites.NoContent{}, nil

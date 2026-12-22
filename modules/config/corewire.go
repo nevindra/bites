@@ -21,7 +21,9 @@ const (
 	conMin   = wire.ConMin
 	conFloat = wire.ConFloat
 
-	tagDefault = wire.TagDefault
+	tagDefault  = wire.TagDefault
+	tagValidate = wire.TagValidate
+	tagPattern  = wire.TagPattern
 
 	uniqueMessage = wire.UniqueMessage
 )

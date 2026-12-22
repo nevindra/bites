@@ -225,9 +225,10 @@ func (st *stopper) cleanup() {
 // field with WithHeader("Sec-Fetch-Site", "") to send the request of another site's page.
 //
 // An App that was not given a logger with bites.Options.Logger logs into t.Log instead of to the
-// process's default logger, so its start-up lines and handler errors show only when the test
-// fails or runs with -v. One that was given a logger keeps it. Nothing is logged into t after
-// the server is closed.
+// process's default logger, so its handler errors and recovered panics show only when the test
+// fails or runs with -v, and its start-up records (bites: settings, bites: listening, the warning
+// that Options.Hosts is nil) only with -v. A failed Expect of a 500 ends with the panic logged.
+// One that was given a logger keeps it. Nothing is logged into t after the server is closed.
 //
 // Every answer to a route the app's API document describes is held to that document (ADR 0126):
 // its status, its media type, its required headers and, for JSON, its body's members, types,
@@ -383,11 +384,13 @@ type Request struct {
 	// as a client of the app writes it: with the app's own codec and naming policy (ADR 0074), so a
 	// struct with no json tags arrives under the wire names the route reads ({"customer_name":...}
 	// under SnakeCase), and a bites.Opt that is absent is left out. A map is written with its keys
-	// as they are, and a tagged union by its variant. Content-Type is application/json unless
-	// Header gives one. nil sends no body; send a literal null, or any JSON a Go value cannot
-	// express, in Body. A value the app's codec cannot write (a type with a channel or func field)
-	// fails the test with the reason, and so does a Body type of bites that is not a JSON value
-	// (a Raw, whose Value is what to give, an Upload).
+	// as they are, and a tagged union by its variant. A struct held in an any (a value of a
+	// map[string]any, an element of a []any) is written under Go's own field names (Description,
+	// not description), so a route refuses it as an unknown field: send the route's Body struct.
+	// Content-Type is application/json unless Header gives one. nil sends no body; send a
+	// literal null, or any JSON a Go value cannot express, in Body. A value the app's codec cannot
+	// write (a type with a channel or func field) fails the test with the reason, and so does a
+	// Body type of bites that is not a JSON value (a Raw, whose Value is what to give, an Upload).
 	JSON any
 	// Form is the request body as a Form (its keys are the wire names, its files FileField values
 	// made with File) or as the value of the route's Form field, written as a client of the app
@@ -420,6 +423,10 @@ type Response struct {
 	// first to last, each with its Location; nil when none was followed.
 	Redirects []*Response
 
+	// panicked is the panic the app logged while it answered this 500, which Expect and
+	// ExpectInvalid add to their failure.
+	panicked string
+
 	tb  testing.TB // the test that sent the request, which the Expect methods and JSON fail
 	app *bites.App // the app that answered, whose codec JSON reads with; nil for a Response built by hand
 	req string     // "GET /users/7", for a failure's words
@@ -432,7 +439,7 @@ type Response struct {
 func (r *Response) Expect(status int) *Response {
 	r.fail().Helper()
 	if r.Status != status {
-		r.fail().Fatalf("bitetest: %s answered %d, want %d\nheader: %v\nbody: %s", r.req, r.Status, status, r.Header, r.Body)
+		r.fail().Fatalf("bitetest: %s answered %d, want %d\nheader: %v\nbody: %s%s", r.req, r.Status, status, r.Header, r.Body, r.why())
 	}
 	return r
 }
@@ -448,7 +455,7 @@ func (r *Response) Expect(status int) *Response {
 func (r *Response) ExpectInvalid(locations ...string) *Response {
 	r.fail().Helper()
 	if r.Status != 400 {
-		r.fail().Fatalf("bitetest: %s answered %d, want a 400 naming %s\nbody: %s", r.req, r.Status, quoteList(locations), r.Body)
+		r.fail().Fatalf("bitetest: %s answered %d, want a 400 naming %s\nbody: %s%s", r.req, r.Status, quoteList(locations), r.Body, r.why())
 	}
 	if ct := r.Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
 		r.fail().Fatalf("bitetest: %s answered 400 with Content-Type %q, want application/problem+json\nbody: %s", r.req, ct, r.Body)
@@ -471,6 +478,14 @@ func (r *Response) ExpectInvalid(locations ...string) *Response {
 		}
 	}
 	return r
+}
+
+// why is the line a failure adds for a 500 whose handler panicked, or "".
+func (r *Response) why() string {
+	if r.panicked == "" {
+		return ""
+	}
+	return "\n" + r.panicked
 }
 
 // quoteList is names as `"a", "b"`, or "no location" for none.
@@ -560,6 +575,10 @@ func (r *Response) Get(name string) string {
 func (c *Client) send(r Request) *Response {
 	c.tb.Helper()
 	req := c.requestBytes(r)
+	logs, panics := c.srv.getLogs(), 0
+	if logs != nil {
+		panics = logs.s.panicCount()
+	}
 	conn := c.Conn(remoteOf(r))
 	defer conn.Close()
 	written := make(chan error, 1)
@@ -579,6 +598,9 @@ func (c *Client) send(r Request) *Response {
 		c.tb.Fatalf("bitetest: %s %s: %v", r.Method, r.Target, c.explain(err))
 	}
 	resp.req = r.Method + " " + r.Target
+	if resp.Status == 500 && logs != nil {
+		resp.panicked = logs.s.panicSince(panics)
+	}
 	c.checkContract(r, resp)
 	return resp
 }

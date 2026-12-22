@@ -371,11 +371,23 @@ func (r *textRun) listItem(f *textField, bit uint64, s string) {
 	r.seen |= bit
 	if err := f.dec(unsafe.Add(r.data[li], uintptr(i)*f.elemSize), s); err != nil {
 		r.badEl |= 1 << li
-		addText(r.errList(), f.loc+"["+strconv.Itoa(int(i))+"]", err)
+		errs := r.errList()
+		n := len(errs.List)
+		addText(errs, f.loc+"["+strconv.Itoa(int(i))+"]", err)
+		// A query element with a comma in it is most often a client that wrote a list as one value.
+		if r.sec.kind == secQuery && len(errs.List) > n && strings.IndexByte(s, ',') >= 0 {
+			errs.List[n].Message += commaHint(strings.TrimPrefix(f.loc, "query."))
+		}
 	}
 	if i+1 == r.counts[li] && r.badEl&(1<<li) == 0 {
 		r.unique(f, r.data[li], int(i)+1)
 	}
+}
+
+// commaHint is added to the refusal of an element that holds a comma, in a query list that is read
+// from a repeated key. It names the field by its wire name and never holds what the client sent.
+func commaHint(name string) string {
+	return "; a list is read from a repeated key (?" + name + "=a&" + name + "=b); to read one comma-separated value, tag the field query:\"" + name + ",comma\""
 }
 
 // unique reports the first of the n items at data that repeats an earlier one, when the field's

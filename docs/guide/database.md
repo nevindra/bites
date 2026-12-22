@@ -445,8 +445,8 @@ func (h *Users) List(ctx context.Context, in struct {
 
 The text of the request never reaches the SQL. Each allowed sort is a Feed declared at package level, which the pool's `Check` prepares like any other. `Unique` is a column unique among the rows, such as an id. It ends every order, so rows that tie are neither skipped nor repeated.
 
-- Give each sort an index that ends in the unique column, `(org_id, name, id)`, or each page of that sort sorts the matches. Nothing checks this.
-- A column that may be NULL cannot be sorted by, as in any Feed. Select `coalesce(...)` in the SQL.
+- Give each sort an index that ends in the unique column, `(org_id, name, id)`, or each page of that sort sorts the matches. `pgtest.Check` fails a sort no index serves, with its line and the `CREATE INDEX CONCURRENTLY IF NOT EXISTS` to add.
+- A column that may be NULL cannot be sorted by, as in any Feed. Select `coalesce(...)` in the SQL, and declare the field as the plain type.
 - A cursor belongs to the sort that made it. A client that changes `sort` starts again from the first page, and a cursor sent with another sort is a 400.
 - One column and the unique one only: `?sort=status,-created_at` is not built. List a computed column in the SQL when you need a combination.
 

@@ -16,8 +16,8 @@ import (
 // answers a client signed in as a new user of email, with its Deps.
 func startTokens(t *testing.T) (*bitetest.Client, Deps, *bitetest.Clock) {
 	t.Helper()
-	d, clock := testDeps(t), bitetest.NewClock()
-	d.Clock = clock
+	clock := bitetest.NewClock()
+	d := testDepsAt(t, clock)
 	return actingAs(t, bitetest.New(t, newApp(d)), d, adaEmail), d, clock
 }
 

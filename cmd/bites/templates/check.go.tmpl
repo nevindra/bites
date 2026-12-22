@@ -41,7 +41,7 @@ func check(ctx context.Context, stdout io.Writer, environ, args []string) error 
 	}
 	db := pg.Open(s.DatabaseURL, pg.Options{})
 	defer db.Close()
-	d := newDeps(db, s)
+	d := newDeps(db, s, nil)
 
 	findings := deployFindings(s)
 	if err := newApp(d).Check(); err != nil {

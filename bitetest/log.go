@@ -25,6 +25,50 @@ type sink struct {
 	// expected the ExpectMistake calls with whether a line matched each (ADR 0027).
 	mistakes []string
 	expected []*expectation
+
+	// panics counts the lines logged with a panic, and lastPanic is the latest, which a failure on
+	// a 500 names.
+	panics    int
+	lastPanic string
+}
+
+// panicked notes a line that carries a panic.
+func (s *sink) panicked(r slog.Record) {
+	if r.Level < slog.LevelError {
+		return
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key != "panic" {
+			return true
+		}
+		s.mu.Lock()
+		s.panics++
+		s.lastPanic = fmt.Sprintf("%s: panic=%v", r.Message, a.Value)
+		s.mu.Unlock()
+		return false
+	})
+}
+
+func (s *sink) panicCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.panics
+}
+
+// panicSince is the latest panic logged after the count was n, or "".
+func (s *sink) panicSince(n int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.panics == n {
+		return ""
+	}
+	return s.lastPanic
+}
+
+// startUp reports whether r is one of the lines every app logs as it starts, which say nothing of
+// why a test failed.
+func startUp(r slog.Record) bool {
+	return r.Message == "bites: settings" || r.Message == "bites: listening" || strings.HasPrefix(r.Message, "bites: Options.Hosts is nil")
 }
 
 // expectation is one ExpectMistake: the text a logged mistake must contain, and whether one did.
@@ -104,10 +148,15 @@ func newTestLog(tb testing.TB) *testLog {
 	return &testLog{h, s}
 }
 
-// Handle records a line that is a framework mistake (see mistakeLine) before writing it.
+// Handle records a line that is a framework mistake (see mistakeLine) or carries a panic, and
+// writes it, except a start-up line, which is written only under go test -v.
 func (l *testLog) Handle(ctx context.Context, r slog.Record) error {
 	if line, ok := mistakeLine(r); ok {
 		l.s.mistake(line)
+	}
+	l.s.panicked(r)
+	if startUp(r) && !testing.Verbose() {
+		return nil
 	}
 	return l.Handler.Handle(ctx, r)
 }

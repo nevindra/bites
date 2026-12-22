@@ -43,7 +43,13 @@ type Cookie struct {
 // fields given to WithHeader on every request, can follow redirects (Request.Follow), and fails
 // the test when a request cannot be sent or an Expect does not hold. Make one with New. Two users
 // in one test are two browsers: Fresh gives another with no cookies, ActingAs one already signed
-// in. A Client may be used from several goroutines.
+// in. A Client may be used from several goroutines. A failure is Fatalf, which ends only the
+// goroutine that made the call, so start a goroutine of the test's own with wg.Go, which marks it
+// done however it ends (one started with go must defer wg.Done, or a failure leaves Wait hanging):
+//
+//	wg.Go(func() {
+//		c.Get("/users/7").Expect(200)
+//	})
 type Client struct {
 	tb  testing.TB
 	srv *server

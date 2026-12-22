@@ -1,19 +1,21 @@
 package main
 
 import (
-[[- if .Auth]]
 	"context"
+[[- if .Auth]]
 	"encoding/json"
 	"strings"
 [[- end]]
 	"testing"
-
-[[- if .Auth]]
+	"time"
 
 	"[[.Core]]"
 	"[[.Core]]/bitetest"
+[[- if .Auth]]
 	"[[.Core]]/modules/pg"
 [[- end]]
+	"[[.Core]]/modules/pg/jobs"
+	"[[.Core]]/modules/pg/jobs/jobstest"
 	"[[.Core]]/modules/pg/pgtest"
 )
 
@@ -22,6 +24,13 @@ import (
 // without the variable) and the Settings a test needs. The app migrates it as a role does at
 // start, so a test that builds the app needs no more.
 func testDeps(t *testing.T) Deps {
+	t.Helper()
+	return testDepsAt(t, nil)
+}
+
+// testDepsAt are testDeps on a clock of the test's, a bitetest.Clock: the app and its job queue
+// both read it, so the test reaches an expiry or a schedule with Advance instead of waiting.
+func testDepsAt(t *testing.T, clock bites.Clock) Deps {
 	t.Helper()
 	return newDeps(pgtest.Open(t), Settings{
 [[- if .Auth]]
@@ -32,7 +41,7 @@ func testDeps(t *testing.T) Deps {
 		ResetPage:  "http://localhost:3000/reset-password",
 		VerifyPage: "http://localhost:3000/verify-email",
 [[- end]]
-	})
+	}, clock)
 }
 [[- if .Auth]]
 
@@ -136,4 +145,25 @@ func TestEveryStatementFitsTheDatabase(t *testing.T) {
 	d := testDeps(t)
 	pgtest.Migrate(t, d.DB, migrations, d.Jobs.Queue.Migrations()[[if .Auth]], d.Sessions.Migrations(), d.Limits.Migrations()[[end]])
 	pgtest.Check(t, d.DB)
+}
+
+// TestAKindWithEveryRunsWhenTheTestsClockAdvances shows how a schedule is tested: register nothing
+// by hand, give the Deps a bitetest.Clock, run what is due, advance, and run again.
+func TestAKindWithEveryRunsWhenTheTestsClockAdvances(t *testing.T) {
+	t.Parallel()
+	clock := bitetest.NewClock()
+	d := testDepsAt(t, clock)
+	ran := 0
+	d.Jobs.Queue.Kind("test-every", func(context.Context, jobs.Job[struct{}]) error {
+		ran++
+		return nil
+	}).Every(time.Hour, struct{}{})
+	bitetest.New(t, newApp(d)) // makes the tables, as a role does at start
+
+	jobstest.RunDue(t, d.Jobs.Queue) // the current period of a new schedule is due at once
+	clock.Advance(time.Hour)
+	jobstest.RunDue(t, d.Jobs.Queue)
+	if ran != 2 {
+		t.Fatalf("the hourly kind ran %d times after one hour of the test's clock, want 2", ran)
+	}
 }

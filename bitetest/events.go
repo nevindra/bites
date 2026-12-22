@@ -43,7 +43,7 @@ type EventStream struct {
 
 	tb    testing.TB
 	c     io.Closer
-	in    chan eventOrEnd
+	in    *queue[eventOrEnd]
 	ended error
 
 	req  string // "GET /orders/7/events", for a failure's words
@@ -108,7 +108,7 @@ func (c *Client) Events(target string) *EventStream {
 		conn.Close()
 		c.tb.Fatalf("bitetest: %s answered %d %s, not a stream of events: %s", target, head.Status, ct, resp.Body)
 	}
-	e := &EventStream{Status: head.Status, Header: head.Header, tb: c.tb, c: conn, in: make(chan eventOrEnd, 64), req: "GET " + target}
+	e := &EventStream{Status: head.Status, Header: head.Header, tb: c.tb, c: conn, in: newQueue[eventOrEnd](), req: "GET " + target}
 	if doc, op := c.operationOf("GET", target); op != nil {
 		e.doc = doc
 		e.data = eventDataOf(doc, op)
@@ -151,17 +151,16 @@ func (e *EventStream) TryNext(d time.Duration) (Event, error) {
 	if d == 0 {
 		d = wait(e.tb)
 	}
-	select {
-	case x := <-e.in:
-		if x.err != nil {
-			e.ended = x.err
-			return Event{}, x.err
-		}
-		e.checkEvent(x.ev)
-		return x.ev, nil
-	case <-time.After(d):
+	x, ok := e.in.take(d)
+	if !ok {
 		return Event{}, errTimeout
 	}
+	if x.err != nil {
+		e.ended = x.err
+		return Event{}, x.err
+	}
+	e.checkEvent(x.ev)
+	return x.ev, nil
 }
 
 // Close closes the connection, as a client that leaves; the app's stream function sees its
@@ -178,9 +177,9 @@ func (e *EventStream) read(br *bufio.Reader) {
 		line, err := br.ReadString('\n')
 		if err != nil {
 			if err == io.EOF && line == "" {
-				e.in <- eventOrEnd{err: io.EOF}
+				e.in.put(eventOrEnd{err: io.EOF})
 			} else {
-				e.in <- eventOrEnd{err: err}
+				e.in.put(eventOrEnd{err: err})
 			}
 			return
 		}
@@ -188,13 +187,13 @@ func (e *EventStream) read(br *bufio.Reader) {
 		if line == "" {
 			if fields {
 				ev.Data = strings.Join(data, "\n")
-				e.in <- eventOrEnd{ev: ev}
+				e.in.put(eventOrEnd{ev: ev})
 			}
 			ev, data, fields = Event{}, nil, false
 			continue
 		}
 		if c, ok := strings.CutPrefix(line, ":"); ok {
-			e.in <- eventOrEnd{ev: Event{Comment: strings.TrimPrefix(c, " "), comment: true}}
+			e.in.put(eventOrEnd{ev: Event{Comment: strings.TrimPrefix(c, " "), comment: true}})
 			continue
 		}
 		name, value, _ := strings.Cut(line, ":")

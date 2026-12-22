@@ -289,3 +289,21 @@ func TestAnOptionalFilterInTheDeclaredSQLNeedsNothingMoreThanAnOptArgument(t *te
 		}
 	}
 }
+
+func TestNewSortedFeedOnANullableColumnSaysWhatToWrite(t *testing.T) {
+	t.Parallel()
+	defer func() {
+		got := fmt.Sprint(recover())
+		for _, want := range []string{
+			"declare User.Age as its plain type, not a bites.Opt or a pointer",
+			"make the column NOT NULL in a migration",
+			"add age IS NOT NULL to the WHERE",
+			"select coalesce(age, <value>) AS age",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the panic %q does not contain %q", got, want)
+			}
+		}
+	}()
+	NewSortedFeed[User, nullableSort](userCols)
+}

@@ -34,7 +34,8 @@ import (
 // TestRateLimitStore checks a limit.Store against the contract of its doc comment, one subtest a
 // promise: a bucket of Burst requests that earns one back every Interval, a refused request that
 // spends nothing, Remaining, RetryAfter and Reset as the interface defines them, keys that never
-// share a bucket, a Reset that gives its key a full bucket and no other, limiters (Take.Limiter) that never share a bucket for one key, a Cost that
+// share a bucket however long they are, the Burst and Interval of each call once a bucket has
+// filled again, a Reset that gives its key a full bucket and no other, limiters (Take.Limiter) that never share a bucket for one key, a Cost that
 // spends that many requests (0 being 1) and one that is negative or above Burst refused with an
 // error, and Take atomic for a key under concurrent callers. newStore is called once for each
 // subtest and must return a store with no state of any earlier one (a new table, a new key
@@ -194,6 +195,29 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) limit.Store) {
 			if !d.Allowed || d.Remaining != 1 {
 				t.Fatalf("a key that was never used, %q: %+v, want a full bucket", k, d)
 			}
+		}
+	})
+	run("long keys that differ only at their end do not share a bucket", func(t *testing.T, s limit.Store) {
+		long := strings.Repeat("k", 4096)
+		exhaust(t, s, long+"a", base, 2, sec)
+		if d := take(t, s, long+"b", base, 2, sec); !d.Allowed || d.Remaining != 1 {
+			t.Fatalf("a key that differs from an exhausted one only after %d bytes: %+v, want a full bucket", len(long), d)
+		}
+	})
+	run("a bucket that filled again is held to the Burst and Interval of the call", func(t *testing.T, s limit.Store) {
+		exhaust(t, s, "k", base, 2, sec)
+		// The limit is raised: an application that changed its RateOptions, or one Store given two
+		// sizes of one limiter in a rolling deploy.
+		later := base.Add(1000 * sec)
+		exhaust(t, s, "k", later, 4, 10*sec)
+		if d := take(t, s, "k", later, 4, 10*sec); d.Allowed || !near(d.RetryAfter, 10*sec) {
+			t.Fatalf("the fifth request of a burst of 4 earned back every 10s: %+v, want refused with RetryAfter 10s", d)
+		}
+		// And lowered.
+		later = later.Add(1000 * sec)
+		exhaust(t, s, "k", later, 1, sec)
+		if d := take(t, s, "k", later, 1, sec); d.Allowed || !near(d.RetryAfter, sec) {
+			t.Fatalf("the second request of a burst of 1: %+v, want refused with RetryAfter 1s", d)
 		}
 	})
 	run("the empty key is a bucket like any other", func(t *testing.T, s limit.Store) {
@@ -1032,9 +1056,11 @@ type BrokerSuite struct {
 	// gives the payload room that is left. Zero means the Broker has no limit the suite can
 	// reach, and skips that subtest.
 	MaxPayload int
-	// Wait is how long the suite waits for a delivery before it fails, and how long it listens
-	// for one that must not come. Zero means five seconds (or the wait WaitEnv sets) to wait and
-	// 100 milliseconds to listen.
+	// Wait is how long the suite waits for a delivery before it fails. That something is not
+	// delivered is shown by the order of one publisher: the suite publishes another payload
+	// afterwards and waits for it, so a slow Broker hides nothing. Where no order can show it (a
+	// second call of Fail, a subscription that stopped) it also listens for a fiftieth of Wait.
+	// Zero means five seconds (or the wait WaitEnv sets) to wait and 100 milliseconds to listen.
 	Wait time.Duration
 	// Unstarted returns a Broker of the kind New returns whose Run has not been called, for the
 	// subtests of Run and Close: the suite calls both itself, and closes it with t.Cleanup. Set it
@@ -1134,6 +1160,19 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}
 		}
 	}
+	// awaitPayload waits until k was delivered payload, which is published after what a test says
+	// does not arrive: a Broker keeps a publisher's order, so that would have arrived first.
+	awaitPayload := func(t *testing.T, k *sink, payload string) {
+		t.Helper()
+		deadline := time.After(limit)
+		for !slices.Contains(snapshot(k), payload) {
+			select {
+			case <-k.ch:
+			case <-deadline:
+				t.Fatalf("waited %v for %s and got %q", limit, payload, snapshot(k))
+			}
+		}
+	}
 	publish := func(t *testing.T, b realtime.Broker, name string, payload string) {
 		t.Helper()
 		if err := b.Publish(ctx, name, []byte(payload)); err != nil {
@@ -1187,27 +1226,26 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			defer br.Subscribe(name, sub(sinks[i]))()
 		}
 		publish(t, b, name, json("one"))
+		publish(t, b, name, json("end"))
 		for _, k := range sinks {
-			awaitCount(t, k, 1)
+			awaitPayload(t, k, json("end"))
 		}
-		time.Sleep(quiet)
 		for i, k := range sinks {
-			if got := snapshot(k); len(got) != 1 || got[0] != json("one") {
-				t.Errorf("subscription %d was delivered %q, want the one payload once", i, got)
+			if got := snapshot(k); !slices.Equal(got, []string{json("one"), json("end")}) {
+				t.Errorf("subscription %d was delivered %q, want the one payload once and then the next", i, got)
 			}
 		}
 	})
 	run("payloads of one publisher arrive in the order of its Publish calls, on the publisher and on a peer", func(t *testing.T, a, b realtime.Broker) {
-		const n = 200
+		const n = 200 // the last shows that nothing before it was delivered twice
 		ka, kb := newSink(), newSink()
 		defer a.Subscribe(name, sub(ka))()
 		defer b.Subscribe(name, sub(kb))()
 		for i := range n {
 			publish(t, a, name, strconv.Itoa(i))
 		}
-		awaitCount(t, ka, n)
-		awaitCount(t, kb, n)
-		time.Sleep(quiet)
+		awaitPayload(t, ka, strconv.Itoa(n-1))
+		awaitPayload(t, kb, strconv.Itoa(n-1))
 		for label, k := range map[string]*sink{"publisher": ka, "peer": kb} {
 			got := snapshot(k)
 			if len(got) != n {
@@ -1239,9 +1277,13 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			}()
 		}
 		wg.Wait()
-		awaitCount(t, ka, 2*n)
-		awaitCount(t, kb, 2*n)
-		time.Sleep(quiet)
+		for label, br := range map[string]realtime.Broker{"a": a, "b": b} {
+			publish(t, br, name, json(label+strconv.Itoa(n))) // the last of each publisher
+		}
+		for _, k := range []*sink{ka, kb} {
+			awaitPayload(t, k, json("a"+strconv.Itoa(n)))
+			awaitPayload(t, k, json("b"+strconv.Itoa(n)))
+		}
 		for which, k := range map[string]*sink{"a's subscription": ka, "b's subscription": kb} {
 			got := snapshot(k)
 			next := map[string]int{"a": 0, "b": 0}
@@ -1252,8 +1294,8 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 				}
 				next[who]++
 			}
-			if len(got) != 2*n {
-				t.Fatalf("%s was delivered %d payloads, want %d", which, len(got), 2*n)
+			if len(got) != 2*(n+1) {
+				t.Fatalf("%s was delivered %d payloads, want %d", which, len(got), 2*(n+1))
 			}
 		}
 	})
@@ -1263,15 +1305,14 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		defer b.Subscribe(name+".other", sub(other))()
 		defer b.Subscribe(name, sub(k))()
 		publish(t, a, name, json("mine"))
-		awaitCount(t, k, 1)
-		time.Sleep(quiet)
-		if got := snapshot(other); len(got) != 0 {
+		publish(t, a, name+".other", json("theirs"))
+		awaitPayload(t, other, json("theirs"))
+		if got := snapshot(other); !slices.Equal(got, []string{json("theirs")}) {
 			t.Fatalf("a subscription to another name was delivered %q", got)
 		}
-		publish(t, a, name+".other", json("theirs"))
-		awaitCount(t, other, 1)
-		time.Sleep(quiet)
-		if got := snapshot(k); len(got) != 1 {
+		publish(t, a, name, json("mine again"))
+		awaitPayload(t, k, json("mine again"))
+		if got := snapshot(k); !slices.Equal(got, []string{json("mine"), json("mine again")}) {
 			t.Fatalf("a subscription was delivered a payload of another name: %q", got)
 		}
 	})
@@ -1307,11 +1348,10 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		const n = 50
 		k := newSink()
 		defer b.Subscribe(name, sub(k))()
-		for i := range n {
+		for i := range n + 1 { // one more, which would reuse the buffer of the one before
 			publish(t, a, name, json("payload number "+strconv.Itoa(i)))
 		}
-		awaitCount(t, k, n)
-		time.Sleep(quiet)
+		awaitCount(t, k, n+1)
 		for i, p := range snapshot(k) {
 			if p != json("payload number "+strconv.Itoa(i)) {
 				t.Fatalf("payload %d reads %q after the later ones arrived: the Broker reused a buffer", i, p)
@@ -1360,12 +1400,13 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		awaitCount(t, kept, 1)
 		stop()
 		publish(t, a, name, json("after"))
-		awaitCount(t, kept, 2)
-		time.Sleep(quiet)
+		publish(t, a, name, json("last"))
+		awaitPayload(t, kept, json("last"))
+		time.Sleep(quiet) // no order holds between two subscriptions
 		if got := snapshot(stopped); len(got) != 1 {
 			t.Fatalf("a stopped subscription was delivered %q", got)
 		}
-		if got := snapshot(kept); len(got) != 2 || got[1] != json("after") {
+		if got := snapshot(kept); !slices.Equal(got, []string{json("before"), json("after"), json("last")}) {
 			t.Fatalf("the other subscription was delivered %q", got)
 		}
 	})
@@ -1398,8 +1439,9 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		k := newSink()
 		defer b.Subscribe(name, sub(k))()
 		publish(t, a, name, json("again"))
-		awaitCount(t, k, 1)
-		time.Sleep(quiet)
+		publish(t, a, name, json("last"))
+		awaitPayload(t, k, json("last"))
+		time.Sleep(quiet) // no order holds between two subscriptions
 		if got := snapshot(first); len(got) != 0 {
 			t.Fatalf("a subscription stopped at once was delivered %q", got)
 		}
@@ -1472,8 +1514,11 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 		}
 		failedOnce(t, f, "a subscription open at Close")
 		refused(t, a)
+		peer := newSink()
+		defer b.Subscribe(name, sub(peer))()
 		publish(t, b, name, json("from the peer, after"))
-		time.Sleep(quiet)
+		awaitPayload(t, peer, json("from the peer, after"))
+		time.Sleep(quiet) // no order holds between two subscriptions
 		if got := snapshot(k); len(got) != 1 {
 			t.Fatalf("a closed Broker delivered %q", got)
 		}
@@ -1759,12 +1804,12 @@ func TestBroker(t *testing.T, s BrokerSuite) {
 			if pe.Name != name || pe.Size != len(over) || pe.Limit != s.MaxPayload {
 				t.Errorf("the *PayloadError is {Name: %q, Size: %d, Limit: %d}, want {Name: %q, Size: %d, Limit: %d}: Limit is what is left to the payload of this name, with what the Broker counts besides taken off", pe.Name, pe.Size, pe.Limit, name, len(over), s.MaxPayload)
 			}
-			time.Sleep(quiet)
-			if len(snapshot(k)) != 0 || len(snapshot(own)) != 0 {
-				t.Fatalf("a refused payload was delivered: peer %q, publisher %q", snapshot(k), snapshot(own))
-			}
 			publish(t, a, name, json("still works"))
-			awaitCount(t, k, 1)
+			awaitPayload(t, k, json("still works"))
+			awaitPayload(t, own, json("still works"))
+			if len(snapshot(k)) != 1 || len(snapshot(own)) != 1 {
+				t.Fatalf("a refused payload was delivered: peer %d deliveries, publisher %d, want the one payload sent after it", len(snapshot(k)), len(snapshot(own)))
+			}
 		})
 	}
 }

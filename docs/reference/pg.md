@@ -635,7 +635,7 @@ type ListQuery struct {
 
 The spec is the one place the allowed sorts are written: there is no `Values` method to write and no package variable to refer back to. A cursor belongs to the sort that made it: one sent with another sort is a 400 from `Fetch`. Each sort is a Feed declared with `NewFeed`'s own checks, so give each its index (`(org_id, name, id)`).
 
-It panics, naming the line, for what `NewFeed` panics for and for no column (`no column may be sorted by`), an empty `Unique`, a column `T` has no field for, a column listed twice (`the column "name" is listed twice`), a column that begins with a minus sign, a column whose field may be NULL and a scalar `T`.
+It panics, naming the line, for what `NewFeed` panics for and for no column (`no column may be sorted by`), an empty `Unique`, a column `T` has no field for, a column listed twice (`the column "name" is listed twice`), a column that begins with a minus sign, a column whose field may be NULL and a scalar `T`. For a field that may be NULL (a `bites.Opt` or a pointer) the message says to declare it as its plain type, and to make the column `NOT NULL` in a migration, add `column IS NOT NULL` to the `WHERE`, or select `coalesce(column, <value>) AS column`.
 
 ### `pg.SortedFeed`
 

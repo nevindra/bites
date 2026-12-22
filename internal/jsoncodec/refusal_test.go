@@ -48,7 +48,7 @@ var decoderRefusals = []struct {
 }{
 	{"a pointer field", reflect.TypeFor[withPtr](), "withPtr.Name: a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]"},
 	{"a pointer in a slice", reflect.TypeFor[struct{ L []*int }](), "a pointer cannot say whether nil meant absent or null, use Opt[T] or Null[T]"},
-	{"an interface field", reflect.TypeFor[CreateOrder](), "CreateOrder.Items[].Price: a field of interface type cannot be decoded"},
+	{"an interface field", reflect.TypeFor[CreateOrder](), "CreateOrder.Items[].Price: a field of interface type cannot be decoded; use json.RawMessage for a member whose shape the route does not state"},
 	{"a map with int keys", reflect.TypeFor[struct{ M map[int]int }](), "a map key must be a string type, int is not"},
 	{"an unsupported tag option", reflect.TypeFor[struct {
 		N int `json:"n,string"`

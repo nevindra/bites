@@ -61,7 +61,7 @@ func (o Order) check(where string, rt *rowType) []int {
 		}
 		f := rt.fields[j]
 		if f.opt || f.typ.Kind() == reflect.Pointer {
-			panic(fmt.Errorf("%s: the order's column %q is %s, which may be NULL, and a row with NULL there would never be paged past: order by NOT NULL columns", where, c, f.goName))
+			panic(fmt.Errorf("%s: the order's column %q is %s, which may be NULL, and a row with NULL there would never be paged past: declare %s as its plain type, not a bites.Opt or a pointer, and make the column NOT NULL in a migration, add %s IS NOT NULL to the WHERE, or select coalesce(%s, <value>) AS %s", where, c, f.goName, f.goName, c, c, c))
 		}
 		idx[i] = j
 	}

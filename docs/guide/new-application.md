@@ -122,7 +122,7 @@ The skill `.agents/skills/add-a-job` has the steps.
 
 `newApp(Deps)` builds the app. `main` and the tests both call it.
 
-`Deps` is what the app is built from: the pool, the job queue, the clock, and with `-auth` the keys and the stores. `newDeps(pool, settings)` is the one place Settings become Deps, for `main` and for the tests alike.
+`Deps` is what the app is built from: the pool, the job queue, the clock, and with `-auth` the keys and the stores. `newDeps(pool, settings, clock)` is the one place Settings become Deps, for `main` and for the tests alike.
 
 The middleware are `RequestID`, `SecurityHeaders` and a limit of **600** requests a minute per client address. The access log, `/livez` and `/readyz` are options of the app, and the body limit is **64 KiB**. `/openapi.json` serves the API document and states `Public()`.
 
@@ -136,6 +136,8 @@ Every route states who may call it ([Policies](./policies.md)).
 The tests need a Postgres server, named by `BITES_PG_URL`, and make a schema of their own on it. Without the variable, the tests that need Postgres skip, saying what to set.
 
 Each test calls `testDeps(t)`, which is `pgtest.Open` (a fresh schema, dropped when the test ends) and `newDeps`. `bitetest.New(t, newApp(d))` then migrates it as a role does at start. Each test starts as a deploy to an empty database does, and the tests run in parallel and keep nothing ([Using the database](./database.md#testing)).
+
+**Time:** a test that moves time calls `testDepsAt(t, clock)`. The app and the job queue both read its `bitetest.Clock`.
 
 Two tests cover the whole app:
 

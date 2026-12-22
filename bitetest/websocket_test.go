@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -384,4 +385,40 @@ func TestFrameFromTryReadDecodesTaggedUnionOptAndNullWithTheAppsCodec(t *testing
 		}()
 		(bitetest.Frame{Kind: bitetest.Text, Data: []byte(`{}`)}).JSON[detail]()
 	}()
+}
+
+func flood(t *testing.T, n int) *bitetest.WS {
+	t.Helper()
+	app := bites.New()
+	app.Public().WebSocket("/flood", func(_ context.Context, _ struct{}, s *bites.Socket[int]) (bites.Inbox[msg], error) {
+		return bites.Inbox[msg]{OnMessage: func(context.Context, msg) error {
+			for i := range n {
+				if err := s.Send(i); err != nil {
+					return err
+				}
+			}
+			return nil
+		}}, nil
+	})
+	return bitetest.New(t, app).Dial("/flood")
+}
+
+func TestTheReaderOfAWebSocketTheClientLeftEndsWithFramesNotRead(t *testing.T) {
+	const read = "bitetest.(*WS).read"
+	before := readers(read)
+	w := flood(t, 200)
+	w.SendText(`{"text":"go"}`)
+	w.ReadText()
+	w.Leave()
+	endsAt(t, read, before)
+}
+
+func TestAWebSocketClientReadsTheManyFramesItFellBehindOnInOrder(t *testing.T) {
+	w := flood(t, 200)
+	w.SendText(`{"text":"go"}`)
+	for i := range 200 {
+		if got := w.ReadText(); got != strconv.Itoa(i) {
+			t.Fatalf("frame %d reads %q", i, got)
+		}
+	}
 }
