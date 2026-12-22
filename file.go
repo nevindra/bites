@@ -25,6 +25,7 @@ import (
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/h1"
 	"github.com/nevindra/bites/internal/router"
+	"github.com/nevindra/bites/internal/servehook"
 )
 
 // File is a 200 whose body is a file (ADR 0043), sent with its Content-Length and its
@@ -346,6 +347,9 @@ func (f *fileRun) runOpen(w *engine.StreamWriter) error {
 	}
 	if _, err := rc.Seek(f.off, io.SeekStart); err != nil {
 		return err
+	}
+	if l, ok := rc.(servehook.LimitedReader); ok {
+		l.LimitRead(servehook.ReadLimit(f.n))
 	}
 	got, err := w.ReadFrom(io.LimitReader(rc, f.n))
 	if err == nil && got != f.n {

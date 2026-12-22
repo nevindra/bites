@@ -47,6 +47,15 @@ var NoDefaultTimeout func() any
 // HEAD only, where the Stream's Write does not run. n is not negative.
 var HeadLength func(stream any, n int64) any
 
+// ReadLimit is a number of bytes about to be read.
+type ReadLimit int64
+
+// LimitedReader is implemented by the reader a FileOpen's open returns when it can use knowing where
+// its reader will stop: the File path calls LimitRead after the Seek to the start of the answer and
+// before the first Read. storage's S3 reader asks its store for that range alone. Its parameter's type
+// is here so that no reader of an application implements it by accident.
+type LimitedReader interface{ LimitRead(n ReadLimit) }
+
 // Document is the API document of app as bitetest holds answers to it (ADR 0126): the one
 // OpenAPI serves, or, for an app that never calls it, the one that would be served. It returns an
 // error when the set of types has no document. It builds it once per call, so a caller keeps it.

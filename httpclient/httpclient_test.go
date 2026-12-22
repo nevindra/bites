@@ -3,6 +3,7 @@ package httpclient_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -1386,5 +1387,60 @@ func TestObserveIsToldOfAnAttemptThatFailedAndNoTraceparentStillSendsNone(t *tes
 	_, err := c.Do(newReq(t, context.Background(), "GET", "http://"+closedAddr(t)+"/", nil))
 	if err == nil || failed == nil || asked.Load() != 1 {
 		t.Errorf("err %v, observed failure %v, asked %d times", err, failed, asked.Load())
+	}
+}
+
+func TestAURLWithUserAndPasswordIsSentAsBasicAuthOnEveryAttempt(t *testing.T) {
+	for _, tc := range []struct{ name, userinfo, own, want string }{
+		{"both", "ada:p%40ss@", "", "Basic " + base64.StdEncoding.EncodeToString([]byte("ada:p@ss"))},
+		{"no password", "ada@", "", "Basic " + base64.StdEncoding.EncodeToString([]byte("ada:"))},
+		{"an Authorization of the caller's own wins", "ada:pass@", "Bearer t", "Bearer t"},
+		{"none", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if seen = append(seen, r.Header.Get("Authorization")); len(seen) == 1 {
+					w.WriteHeader(503)
+				}
+			}))
+			defer srv.Close()
+			lg, log := testLog()
+			c := httpclient.New(httpclient.Options{Retry: quick(2), Log: lg})
+			req := newReq(t, t.Context(), "GET", strings.Replace(srv.URL, "http://", "http://"+tc.userinfo, 1), nil)
+			if tc.own != "" {
+				req.Header.Set("Authorization", tc.own)
+			}
+			resp, err := c.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if len(seen) != 2 || seen[0] != tc.want || seen[1] != tc.want {
+				t.Fatalf("the server saw %q, want %q twice", seen, tc.want)
+			}
+			if req.Header.Get("Authorization") != tc.own {
+				t.Fatal("the caller's request was changed")
+			}
+			if s := log.String(); strings.Contains(s, "ada") || strings.Contains(s, "pass") {
+				t.Fatalf("the log names the credentials: %s", s)
+			}
+		})
+	}
+}
+
+func TestARoundTripperThatReturnsANilBodyIsAnEmptyBody(t *testing.T) {
+	c := httpclient.New(httpclient.Options{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{}}, nil
+	})})
+	resp, err := c.Do(newReq(t, t.Context(), "GET", "http://fake.test/", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := io.ReadAll(resp.Body); err != nil || len(b) != 0 {
+		t.Fatalf("%q %v", b, err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

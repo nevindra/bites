@@ -116,7 +116,7 @@ The text of the error says the same, with what to change:
 httpclient: POST https://api.example.com/pay: sent, outcome unknown (the server may have acted on it): EOF; attempt 1, not retried: the request was sent and is not idempotent; send an Idempotency-Key header, or declare it with httpclient.Idempotent(ctx, true) if repeating it is harmless
 ```
 
-- The URL in it is the scheme, host and path. The query and the credentials never reach an error or a log line.
+- The URL in it is the scheme, host and path. The query and the credentials never reach an error or a log line. A `user:password@` in the URL is still sent to the server, as Basic auth.
 - `e.Reason` says why there was no further attempt.
 - `e.Attempts` says how many were made.
 - `errors.Is(err, context.DeadlineExceeded)` tells an attempt that ran out of its timeout. It has `Sent` true when the request had been written.

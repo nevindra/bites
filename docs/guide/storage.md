@@ -52,8 +52,9 @@ Give S3 an `httpclient.Client` of its own. `NewS3` refuses one that cannot carry
 | `Timeout` | **0** (30 seconds for an attempt, body included) and `MaxSize` is over **30 MiB** | `Timeout`, for your largest object over your slowest link |
 | `MaxResponseBody` | under `MaxSize` (**10 MiB** by default) | `MaxResponseBody` to `MaxSize` |
 
-With `Retry` set, the client repeats a read, a delete and a part held in memory that failed. A body you stream to `Put` is sent once.
+With `Retry` set, the client repeats a read, a delete and a part held in memory that failed. A body you stream to `Put` is sent once, and so is a `Put` with `IfNoneMatch`: when its answer is lost, ask `Stat` whether the object is there.
 
+## Keys
 
 A key is the name of an object: `avatars/42.png`. Every disk checks it the same way. A key is never changed to make it valid.
 
@@ -64,6 +65,8 @@ A key is refused, with a 400 that names the rule, when it:
 - has a control character or a backslash;
 - starts or ends with `/`, or has `//`;
 - has a part that starts with a dot, which covers `..` and hidden files.
+
+Local also refuses a `Put` whose last part is over **249 bytes**, or another part over **255**: a file system holds no longer name. The message is `invalid file name: ` and the rule, never the key.
 
 Make the key yourself, from an id and an extension you chose, and never from the client's file name. When you give no `ContentType`, an object is stored with the type of its key's extension. A client who names the file `x.html` and has it served inline has put a page on your origin. A list of the extensions you accept is the check.
 
@@ -174,6 +177,8 @@ func (h *Handlers) Invoice(ctx context.Context, in GetInvoice) (bites.File, erro
 ```
 
 A key that holds nothing is a 404 with the message `no such file`, never the key. If the object is replaced between `Stat` and `Open` (even with a same-size file), `Serve` checks the ETag and fails that response with `ErrChanged` (a 500, logged) instead of mixing versions.
+
+**Compressed objects:** an object another tool stored with `Content-Encoding: gzip` on S3 is sent as it is stored, with that header, and the browser unpacks it. `Stat` gives the encoding in `ContentEncoding`.
 
 **What the browser shows.** Safe raster images (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `image/bmp`, `image/x-icon`), PDF, video and audio are shown in the page. Any other type, HTML and SVG included, is sent as a download.
 
@@ -289,8 +294,9 @@ for {
 }
 ```
 
+- On Local, a page reads and sorts the whole folder: **10,000** files in one folder take about 50 ms to list, **40,000** over a second. Split a large one by the start of the id, `avatars/ab/abc123.png`.
 - `Delete` of a key that holds nothing is not an error.
-- `storage.Copy(ctx, store, from, to)` is one request on S3 and keeps the type, Cache-Control and metadata. On a disk that cannot copy itself it reads and writes.
+- `storage.Copy(ctx, store, from, to)` is one request on S3 and keeps the type, Cache-Control and metadata. On a disk that cannot copy itself it reads and writes, and refuses an object that has a `ContentEncoding`.
 - There is no `Move`. Copy, then delete, and decide what a failure between them means.
 
 ## Testing
@@ -308,7 +314,7 @@ func TestAvatarIsServed(t *testing.T) {
 
 A disk of your own is held to the same promises by `storagetest.TestStore(t, newStore)`, one subtest for each. Its `PutFile` is held by `storagetest.TestPutFile(t, newStore)`, which serves a route of its own through `bitetest`.
 
-The S3 tests of the module need a store. Set `BITES_S3_URL` to `http://access:secret@127.0.0.1:9000` (a MinIO) and they run. Without it they are skipped, saying so.
+The S3 disk of the module is tested against a store in the test's own process, and against a real one when `BITES_S3_URL` is set (`http://access:secret@127.0.0.1:9000`, a MinIO). Without it those tests are skipped, saying so.
 
 ## What is not here
 

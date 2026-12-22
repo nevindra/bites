@@ -34,6 +34,10 @@ Where an application keeps files; the least a disk must do. Anything beyond it i
 
 `Put(ctx, key, r, o)` writes the bytes of `r` under `key` with the type and headers `o` says, replacing what the key held (the bytes and everything stored with them), and returns the Object as stored. Nothing is visible under the key until the whole body has been written: a failed Put leaves the old object, or none. See `PutOptions` for each field; the zero `PutOptions` is a body of unknown size with the type of the key's extension. A field a disk cannot keep is an error that names it. The body is streamed: Local, and S3 with a known `Size`, hold a buffer of 32 KiB, S3 with an unknown `Size` 8 MiB, Memory the object.
 
+Do not use `r` again until `Put` has returned nil: on S3 with a known `Size`, a store that answers before it has read the body (a 403) ends `Put` while the HTTP client may still be inside one `Read` of `r`, as with `http.Request.Body`. A `BodyReader` and an opened `FormFile` are safe.
+
+With `IfNoneMatch` on S3, a request whose answer was lost is an `*Error` with `Sent` true and is never retried: the object may be stored, and a retry would report `ErrExists` for the caller's own. `Stat` says which.
+
 ### `storage.Store.PutFile`
 
 `PutFile(ctx, key, f)` stores the file a form uploaded under `key`: it opens `f`, writes its bytes with `Put`, closes it, and stores the size the framework received (`FormFile.Size`) and the type it sniffed from the bytes (`FormFile.ContentType`, never the client's `DeclaredType`), and returns the Object as stored, so a handler is one line and the object is served as what it is. Everything `Put` promises holds: the key rules are checked first, `MaxSize` and the size are `Put`'s, nothing is visible until the whole file is written, and the reader is closed whatever the outcome. It takes no `PutOptions`: `CacheControl`, `Metadata` and `IfNoneMatch` are `Put`'s, given by opening the file with `FormFile.Open` and calling `Put`. A zero `FormFile` (an `Opt[FormFile]` that was not sent) is an error, `the file cannot be read: bites: FormFile.Open on a FormFile that holds no file`, and nothing is stored. A disk of an application's own writes it in four lines: check the key, `f.Open()`, `defer r.Close()`, `Put(ctx, key, r, PutOptions{Size: f.Size, ContentType: f.ContentType})`.
@@ -56,7 +60,7 @@ Where an application keeps files; the least a disk must do. Anything beyond it i
 func Copy(ctx context.Context, s Store, from, to string) error
 ```
 
-Writes the object at `from` under `to` with its bytes, content type, Cache-Control and metadata, replacing what `to` held; `from` must exist (`ErrNotFound` otherwise). It uses the disk's `Copier` when it has one (S3 copies inside the store without moving the bytes, up to 5 GiB; Memory copies under its lock) and otherwise reads with `Open` and writes with `Put`, so the application pays the transfer. Both keys are checked before the disk is touched.
+Writes the object at `from` under `to` with its bytes, content type, Cache-Control and metadata, replacing what `to` held; `from` must exist (`ErrNotFound` otherwise). It uses the disk's `Copier` when it has one (S3 copies inside the store without moving the bytes, up to 5 GiB; Memory copies under its lock) and otherwise reads with `Open` and writes with `Put`, so the application pays the transfer. Both keys are checked before the disk is touched. An object with a `ContentEncoding` is copied only by a `Copier`: `Put` has no field to store the encoding with, so any other disk is refused with an error and nothing is written.
 
 ### `storage.Copier`
 
@@ -84,7 +88,7 @@ What `Put` stores with the bytes; the zero value is a body of unknown size, stor
 
 ### `storage.Store.List`
 
-`List(ctx, ListOptions)` returns one page of the objects whose key starts with the prefix, in the order of their keys as bytes. See `ListOptions` and `Page`. It refuses a `Limit` outside 0 to 1000 and a prefix or `After` that is not a key.
+`List(ctx, ListOptions)` returns one page of the objects whose key starts with the prefix, in the order of their keys as bytes. See `ListOptions` and `Page`. It refuses a `Limit` outside 0 to 1000 and a prefix or `After` that is not a key. On Local each page reads and sorts the whole of every folder it looks into, so listing one folder page by page costs the square of the files in it, and a `Limit` of 1 costs as much as one of 1000. Keep a folder small by putting the first characters of an id in a part of the key (`avatars/ab/abc123.png`).
 
 ### `storage.Presigner`
 
@@ -136,17 +140,18 @@ A request the client makes against the store itself. `Method` is `GET` or `PUT`.
 
 ```go
 type Object struct {
-	Key          string
-	Size         int64
-	ModTime      time.Time
-	ETag         string
-	ContentType  string
-	CacheControl string
-	Metadata     map[string]string
+	Key             string
+	Size            int64
+	ModTime         time.Time
+	ETag            string
+	ContentType     string
+	CacheControl    string
+	ContentEncoding string
+	Metadata        map[string]string
 }
 ```
 
-What a disk knows of a stored object. `Put` and `Stat` fill every field; `List` fills `Key`, `Size`, `ModTime` and `ETag` only. `ContentType` is the media type stored with the object, empty only for an object written by something that stored none (a file put in a Local directory by hand), for which `File` sends the type of the key's extension. `Metadata` is a copy: changing it changes nothing. `ETag` identifies this content of the key: it changes when the object is replaced and is the same on every read of it. It is opaque and has no quotes; its form depends on the disk, so compare two ETags of one disk and do not read one. On S3 the `ModTime` of the Object that `Put` returns is the time of the store's answer; `Stat` has the store's own.
+What a disk knows of a stored object. `Put` and `Stat` fill every field; `List` fills `Key`, `Size`, `ModTime` and `ETag` only. `ContentType` is the media type stored with the object, empty only for an object written by something that stored none (a file put in a Local directory by hand), for which `File` sends the type of the key's extension. `ContentEncoding` is the `Content-Encoding` stored with the object, `gzip` for one another tool compressed before it uploaded it to S3 (`aws s3 cp --content-encoding gzip`), and empty when none: `Size`, `ETag` and the bytes of `Open` are then the compressed object's, and `Serve` sends the encoding so the browser unpacks it. `Put` stores none, so it is always empty on Local and Memory. `Metadata` is a copy: changing it changes nothing. `ETag` identifies this content of the key: it changes when the object is replaced and is the same on every read of it. It is opaque and has no quotes; its form depends on the disk, so compare two ETags of one disk and do not read one. On S3 the `ModTime` of the Object that `Put` returns is the time of the store's answer; `Stat` has the store's own.
 
 ### `storage.ListOptions`
 
@@ -177,7 +182,7 @@ One page of a listing, in the order of the keys as bytes. Every key in `Objects`
 func Serve(ctx context.Context, s Store, key string) (bites.File, error)
 ```
 
-The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type and Cache-Control are the ones stored with the object; an object with no stored type (one put in a Local directory by hand) gets the type of the key's extension, or `application/octet-stream`. Set `ContentType` on the result to say another. Only an explicit raster image allowlist (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `image/bmp`, `image/x-icon`), `application/pdf`, `video/*` or `audio/*` is shown inline; anything else (including SVG and other `image/*` types) is a download, so the result has `Attachment` set to the last element of the key and `Content-Security-Policy: sandbox`, preventing an uploaded HTML or SVG file from running a script on the application's origin, and every result has `X-Content-Type-Options: nosniff`. Set `Attachment` to another name to save under it, or to `""` to show the object (it stays sandboxed); delete `Content-Security-Policy` from `Header` only for objects that people you trust put. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent, and `Serve` checks ETag consistency between the two (via `If-Match` on S3, or comparing the opened reader's ETag on Local and Memory): an object replaced between them, even with an overwrite of the same size, fails that one answer with `ErrChanged`.
+The answer of a handler that serves the object at `key`: a `bites.File` with its size, modification time and ETag, so ranges, `If-None-Match`, `If-Modified-Since` and `HEAD` are answered by the core and a 304 or a HEAD reads nothing from the store. The body is opened only when one is sent, with the request's context. The content type and Cache-Control are the ones stored with the object; an object with no stored type (one put in a Local directory by hand) gets the type of the key's extension, or `application/octet-stream`. Set `ContentType` on the result to say another. An object stored compressed is sent as it is stored, with its `Content-Encoding`, whatever the request's `Accept-Encoding` says. Only an explicit raster image allowlist (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `image/bmp`, `image/x-icon`), `application/pdf`, `video/*` or `audio/*` is shown inline; anything else (including SVG and other `image/*` types) is a download, so the result has `Attachment` set to the last element of the key and `Content-Security-Policy: sandbox`, preventing an uploaded HTML or SVG file from running a script on the application's origin, and every result has `X-Content-Type-Options: nosniff`. Set `Attachment` to another name to save under it, or to `""` to show the object (it stays sandboxed); delete `Content-Security-Policy` from `Header` only for objects that people you trust put. A key that holds no object is `ErrNotFound` (404) and a key that breaks the rules is `ErrInvalidKey` (400). The store is asked twice, by `Stat` now and by `Open` when the body is sent (on S3 one `HEAD` and one `GET`, for the range asked for alone when there is one), and `Serve` checks ETag consistency between the two (via `If-Match` on S3, or comparing the opened reader's ETag on Local and Memory): an object replaced between them, even with an overwrite of the same size, fails that one answer with `ErrChanged`.
 
 ### `storage.MaxMetadataSize`
 
@@ -217,7 +222,7 @@ The key holds no object. It is a 404 whose message is `no such file` (never the 
 
 ### `storage.ErrInvalidKey`
 
-A key the rules refuse, a 400 whose message is `invalid file name`. A key is valid when it is 1 to 1024 bytes of UTF-8 with no control character and no backslash, and none of its `/`-separated segments is empty or starts with a dot: so no leading, trailing or doubled `/`, no `.` or `..` and no hidden file. The text of the error names the rule that failed. A key is never changed to make it valid. Build a key from an id and an extension you chose, not from a client's file name.
+A key the rules refuse, a 400 whose message is `invalid file name: ` and the rule that failed, with no part of the key. A key is valid when it is 1 to 1024 bytes of UTF-8 with no control character and no backslash, and none of its `/`-separated segments is empty or starts with a dot: so no leading, trailing or doubled `/`, no `.` or `..` and no hidden file. Local also refuses a `Put` whose last part is over 249 bytes or whose other parts are over 255, since a file system holds a name of 255 bytes and the file kept beside the object adds 6; reading such a key is `ErrNotFound`. The text of the error names the rule that failed. A key is never changed to make it valid. Build a key from an id and an extension you chose, not from a client's file name.
 
 ### `storage.ErrTooLarge`
 
@@ -252,7 +257,7 @@ type Error struct {
 }
 ```
 
-The error of a call to a disk. `Op` is `put`, `open`, `stat`, `delete`, `copy`, `list`, `presign` or `check`; `Key` the key (empty for a list); `Status` and `Code` the store's HTTP status and its name for the failure (`AccessDenied`, `NoSuchBucket`), zero and empty when there was none. `Sent` is whether the request may have reached the store: false means nothing was written and repeating the call is safe, true includes "do not know" ([ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md) reads it the same way). `Err` is the cause: a sentinel above, the context's error, or the store's message with the option to check. Find it with `errors.As`.
+The error of a call to a disk. `Op` is `put`, `open`, `stat`, `delete`, `copy`, `list`, `presign` or `check`; `Key` the key (empty for a list); `Status` and `Code` the store's HTTP status and its name for the failure (`AccessDenied`, `NoSuchBucket`), zero and empty when there was none. `Sent` is whether the request may have reached the store: false means nothing was written, true includes "do not know" ([ADR 0097](../adr/0097-an-outbound-http-client-is-a-module-whose-every-failure-says-whether-the-request-was-sent.md) reads it the same way). `Err` is the cause: a sentinel above, the context's error, or the store's message with the option to check. The text of a call that passed its checks and was not sent ends in `(not sent: nothing was written, repeating it is safe)`; a call refused by a check (a key, a size, an option) does not say it, since it fails the same way each time. Find it with `errors.As`.
 
 ### `storage.Error.Error`
 
@@ -387,11 +392,11 @@ type S3Options struct {
 }
 ```
 
-`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `Credentials` gives the keys every request is signed with: `StaticCredentials` for a key read from the application's configuration, or a `CredentialsFunc` of the application's own for temporary ones. Nothing is looked up in the environment or from an instance role by the module. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` is an [`httpclient.Doer`](./httpclient.md#httpclientdoer), the one method `Do(*http.Request) (*http.Response, error)` that an `*http.Client` and the `httpclient` module's `*Client` (timeouts, retries of what is safe, a trace) both have, and which this module and `jwt` take from that module instead of each naming its own; it must not follow redirects, which would send the signature somewhere the store did not name. `NewS3` refuses an `*httpclient.Client` whose `Timeout` is zero while `MaxSize` is over 30 MiB and one whose `MaxResponseBody` is under `MaxSize` (10 MiB when zero), which would stop a large object: give S3 a client of its own. Every call but the two that begin and end a multipart upload is declared idempotent with `httpclient.Idempotent`, and a part held in memory has `GetBody`, so a client with `Retry` repeats them; a body streamed from the caller is sent once. Nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
+`Endpoint` is the address of the store with a scheme and a host and no path; empty is AWS in `Region` (`https://s3.<Region>.amazonaws.com`). Cloudflare R2 is `https://<account>.r2.cloudflarestorage.com` with `Region` `auto`; MinIO is its address with any region (`us-east-1`). `Region` is the region the requests are signed for, `Bucket` the bucket, addressed in the path (`<endpoint>/<bucket>/<key>`). `Credentials` gives the keys every request is signed with: `StaticCredentials` for a key read from the application's configuration, or a `CredentialsFunc` of the application's own for temporary ones. Nothing is looked up in the environment or from an instance role by the module. `MaxSize` is zero for `DefaultMaxSize`, at most 5 GiB. `HTTPClient` is an [`httpclient.Doer`](./httpclient.md#httpclientdoer), the one method `Do(*http.Request) (*http.Response, error)` that an `*http.Client` and the `httpclient` module's `*Client` (timeouts, retries of what is safe, a trace) both have, and which this module and `jwt` take from that module instead of each naming its own; it must not follow redirects, which would send the signature somewhere the store did not name. `NewS3` refuses an `*httpclient.Client` whose `Timeout` is zero while `MaxSize` is over 30 MiB and one whose `MaxResponseBody` is under `MaxSize` (10 MiB when zero), which would stop a large object: give S3 a client of its own. Every call is declared idempotent with `httpclient.Idempotent` but the two that begin and end a multipart upload and a `Put` with `IfNoneMatch`, and a part held in memory has `GetBody`, so a client with `Retry` repeats them; a body streamed from the caller is sent once. Nil is a client that keeps up to 32 idle connections to the store, waits 60 seconds for its answer and has no timeout of its own, since an object is streamed and the context is the bound; a client given has the same responsibility. `Clock` nil is the system clock.
 
 ### `storage.S3`
 
-A disk that keeps objects in a bucket of an S3-compatible store (AWS S3, Cloudflare R2, MinIO), speaking the S3 REST API with its own request signer. A body of known size is one request and is streamed; a body of unknown size is a multipart upload in parts of 8 MiB that is aborted when it fails. The payload is sent as `UNSIGNED-PAYLOAD`: use `https` to a store you do not own. It does not retry: an `*Error` says whether the request was sent. It implements `Store` and `Presigner`.
+A disk that keeps objects in a bucket of an S3-compatible store (AWS S3, Cloudflare R2, MinIO), speaking the S3 REST API with its own request signer. A body of known size is one request and is streamed; a body of unknown size is a multipart upload in parts of 8 MiB that is aborted when it fails. The payload is sent as `UNSIGNED-PAYLOAD`: use `https` to a store you do not own. Objects are read as they are stored: the disk asks for no compression, so an object stored with `Content-Encoding: gzip` is not unpacked. It does not retry: an `*Error` says whether the request was sent. It implements `Store` and `Presigner`.
 
 ### `storage.S3.ComponentName`
 

@@ -505,6 +505,11 @@ func (c *Client) attempt(req *http.Request, n int, idem bool) (resp *http.Respon
 	if r.Header == nil {
 		r.Header = http.Header{} // a request built by hand, which a RoundTripper refuses without one
 	}
+	if u := req.URL.User; u != nil && r.Header.Get("Authorization") == "" {
+		// As http.Client does: a transport does not read the credentials of a URL.
+		password, _ := u.Password()
+		r.SetBasicAuth(u.Username(), password)
+	}
 	if n > 1 && req.GetBody != nil {
 		body, gerr := req.GetBody()
 		if gerr != nil {
@@ -549,6 +554,9 @@ func (c *Client) attempt(req *http.Request, n int, idem bool) (resp *http.Respon
 	}
 	done(resp, nil)
 	resp.Request = req
+	if resp.Body == nil { // a RoundTripper written by hand: http.Client reads it as an empty body too
+		resp.Body = http.NoBody
+	}
 	b := &body{rc: resp.Body, left: c.maxBody, limit: c.maxBody, finish: finish, ctx: actx, parent: parent}
 	if resp.ContentLength > c.maxBody && hasBody(req.Method, resp.StatusCode) {
 		b.err = b.tooLarge()

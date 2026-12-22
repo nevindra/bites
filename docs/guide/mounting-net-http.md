@@ -10,7 +10,7 @@ Use it for what already exists as an `http.Handler`. A route of your own belongs
 
 ## Mounting a handler
 
-The pattern is an `http.ServeMux` pattern: a path, with or without a method before it. A path with a trailing slash covers a subtree, as in `http.ServeMux`, and the handler sees the full path.
+The pattern is a path, with or without a method before it, as `http.ServeMux` writes it. A path with a trailing slash covers a subtree, and the handler sees the full path.
 
 <!-- compiles: decls -->
 ```go
@@ -52,6 +52,20 @@ stdhttp.Handle(app.Public(), "GET /version", http.HandlerFunc(func(w http.Respon
 	w.Write([]byte("v1.2.3"))
 }))
 ```
+### Paths with a value in them
+
+A mount takes a literal path or a subtree, not a wildcard. Mount the subtree and give it an `http.ServeMux`, which matches `{id}` and sets `Request.PathValue`:
+
+<!-- compiles: body -->
+```go
+items := http.NewServeMux()
+items.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte("item " + r.PathValue("id")))
+})
+stdhttp.Handle(app.Public(), "GET /items/", items)
+```
+A path of your own with a value in it is better as a [typed route](./routing.md).
+
 ### Under a prefix
 
 To mount under a prefix, make the Router with [`Group`](../reference/policies.md#routergroup). The group's prefix goes in front of the pattern, and its policies, middleware and Providers apply.
@@ -66,6 +80,7 @@ stdhttp.Handle(ops, "/debug/pprof/", http.DefaultServeMux) // served at /ops/deb
 - A mount is not in the [OpenAPI document](./openapi.md). Its routes carry [`bites.Undocumented()`](../reference/openapi.md#undocumented), since a handler's types say nothing about what it serves.
 - `Handle` panics, naming the pattern and the line, for a nil Router or handler.
 - `Handle` panics for a method that is empty or in lower case: `"get /x"` would never match a request.
+- `Handle` panics for a path with a wildcard, `"/items/{id}"`, and says which subtree to mount.
 
 ## Protecting it
 
@@ -93,8 +108,11 @@ It can write, set headers and flush. A handler that flushes streams, so a `pprof
 
 A HEAD is answered at the handler's first flush, or after **32 KiB**. The handler's context is then cancelled and its writes fail, since nothing more can be sent.
 
+**Panics:** a panic is a 500 before the first flush and a cut connection after it. The log line holds the stack of the handler. A panic with `http.ErrAbortHandler` cuts the answer and logs nothing, as in `net/http`.
+
 It cannot:
 
+- write after it returned: a goroutine it left behind gets an error from `Write`;
 - hijack the connection, since the engine owns it;
 - set per-request deadlines through `http.ResponseController`, since the route's [limits](./limits.md) apply;
 - send trailers or 1xx responses, which are dropped;

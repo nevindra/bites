@@ -27,6 +27,7 @@ field LocalOptions.PutLink func(key string, size int64, expires time.Time) (stri
 field MemoryOptions.Clock bites.Clock
 field MemoryOptions.MaxSize int64
 field Object.CacheControl string
+field Object.ContentEncoding string
 field Object.ContentType string
 field Object.ETag string
 field Object.Key string

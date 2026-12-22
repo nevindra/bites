@@ -367,6 +367,38 @@ func TestStore(t *testing.T, newStore func(t *testing.T) storage.Store, opts ...
 			t.Fatalf("read %q", got)
 		}
 	})
+	run("a part of a key longer than a file name is stored whole or refused as ErrInvalidKey, and reading one that holds nothing is ErrNotFound", func(t *testing.T, s storage.Store) {
+		for _, n := range []int{249, 250, 255, 256, 300} {
+			for _, key := range []string{strings.Repeat("n", n), "dir/" + strings.Repeat("n", n), strings.Repeat("d", n) + "/file"} {
+				if _, err := s.Stat(ctx, key); !errors.Is(err, storage.ErrNotFound) {
+					t.Errorf("Stat of a part of %d bytes: %v, want ErrNotFound", n, err)
+				}
+				if _, err := s.Open(ctx, key); !errors.Is(err, storage.ErrNotFound) {
+					t.Errorf("Open of a part of %d bytes: %v, want ErrNotFound", n, err)
+				}
+				if err := s.Delete(ctx, key); err != nil {
+					t.Errorf("Delete of a part of %d bytes: %v, want nil", n, err)
+				}
+				_, err := s.Put(ctx, key, strings.NewReader("x"), storage.PutOptions{ContentType: "image/x-long"})
+				var hs bites.HasStatus
+				if err != nil {
+					if !errors.Is(err, storage.ErrInvalidKey) || !errors.As(err, &hs) || hs.HTTPError().Status != 400 {
+						t.Errorf("Put of a part of %d bytes: %v, want it stored or ErrInvalidKey, a 400", n, err)
+					}
+					if pg, err := s.List(ctx, storage.ListOptions{}); err != nil || len(pg.Objects) != 0 {
+						t.Errorf("a refused Put of a part of %d bytes left %q, %v", n, keysOf(pg), err)
+					}
+					continue
+				}
+				if st, err := s.Stat(ctx, key); err != nil || st.ContentType != "image/x-long" || read(t, s, key) != "x" {
+					t.Errorf("Stat of a part of %d bytes = %+v, %v; want the type given", n, st, err)
+				}
+				if err := s.Delete(ctx, key); err != nil {
+					t.Errorf("Delete of a part of %d bytes: %v", n, err)
+				}
+			}
+		}
+	})
 
 	run("a listing is in the order of the keys as bytes, with sizes and ETags", func(t *testing.T, s storage.Store) {
 		keys := []string{"b/2", "a-b", "a/x", "a/y/z", "a.txt", "a0", "c", "ü"}
@@ -576,6 +608,33 @@ func TestStore(t *testing.T, newStore func(t *testing.T) storage.Store, opts ...
 		}
 		if won != 1 || lost != 1 {
 			t.Fatalf("%d won and %d lost, want one each", won, lost)
+		}
+	})
+	run("the size Stat says is the bytes Open gives, for an object that is compressed too", func(t *testing.T, s storage.Store) {
+		gz := "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00" // "hello"
+		if _, err := s.Put(ctx, "a.txt.gz", strings.NewReader(gz), storage.PutOptions{ContentType: "application/gzip"}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := s.Stat(ctx, "a.txt.gz")
+		if err != nil || st.Size != int64(len(gz)) || st.ContentEncoding != "" {
+			t.Fatalf("Stat = %+v, %v; want %d bytes and no Content-Encoding", st, err, len(gz))
+		}
+		if got := read(t, s, "a.txt.gz"); got != gz {
+			t.Fatalf("read %q, want the bytes that were put", got)
+		}
+	})
+	run("a put whose reader fails and is made again with the bytes stores them", func(t *testing.T, s storage.Store) {
+		for _, once := range []bool{false, true} {
+			key := fmt.Sprintf("again-%v.txt", once)
+			if _, err := s.Put(ctx, key, io.MultiReader(strings.NewReader("ab"), errReader{}), storage.PutOptions{IfNoneMatch: once}); err == nil || errors.Is(err, storage.ErrExists) {
+				t.Fatalf("Put with a failing reader: %v, want its error", err)
+			}
+			if _, err := s.Put(ctx, key, strings.NewReader("abc"), storage.PutOptions{IfNoneMatch: once}); err != nil {
+				t.Fatalf("the Put made again: %v", err)
+			}
+			if got := read(t, s, key); got != "abc" {
+				t.Fatalf("read %q", got)
+			}
 		}
 	})
 	run("a copy keeps the content type, Cache-Control and metadata, with or without a disk that copies itself", func(t *testing.T, s storage.Store) {

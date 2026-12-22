@@ -86,7 +86,7 @@ type LocalOptions struct {
 // is missing is an error that says so, never a created directory. Local is a Presigner only when
 // LocalOptions gives it GetLink and PutLink, and a key may not be both an object and a folder
 // (ErrConflict). List is in key order whatever the file system's own order is, and its memory is a
-// folder's listing for each level of depth.
+// folder's listing for each level of depth, read again for each page (see Store.List).
 type Local struct {
 	dir     string
 	max     int64
@@ -160,10 +160,10 @@ func (l *Local) open() error {
 	return nil
 }
 
-// ready is open, as the *Error of a call that was refused before it began.
+// ready is open, as the *Error of a call that stopped before it began.
 func (l *Local) ready(op, key string) error {
 	if err := l.open(); err != nil {
-		return refused(op, key, err)
+		return notSent(op, key, err)
 	}
 	return nil
 }
@@ -199,8 +199,28 @@ func (l *Local) Close() error {
 	return l.root.Close()
 }
 
+// notFound includes a name the file system cannot hold: nothing is there.
 func notFound(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG)
+}
+
+const (
+	maxFileName  = 255 // bytes, on every file system this runs on in practice
+	sidecarAdded = len(".") + len(".json")
+)
+
+// checkNames refuses a key one of whose parts, or whose sidecar, is a longer name than a file has.
+func checkNames(key string) error {
+	dir, base := path.Split(key)
+	if len(base) > maxFileName-sidecarAdded {
+		return refused("put", printable(key), invalidKey(fmt.Sprintf("the last part of the key is over the %d bytes this disk holds", maxFileName-sidecarAdded)))
+	}
+	for part := range strings.SplitSeq(dir, "/") {
+		if len(part) > maxFileName {
+			return refused("put", printable(key), invalidKey(fmt.Sprintf("a part of the key is over the %d bytes this disk holds", maxFileName)))
+		}
+	}
+	return nil
 }
 
 func (l *Local) etag(fi fs.FileInfo) string {
@@ -225,7 +245,7 @@ type sidecar struct {
 // metaPath is where the sidecar of a key lives. Its last part starts with a dot, as no part of a key does.
 func metaPath(key string) string {
 	dir, base := path.Split(key)
-	return ".meta/" + dir + "." + base + ".json"
+	return ".meta/" + dir + "." + base + ".json" // adds sidecarAdded bytes to the name
 }
 
 // stageSidecar writes and fsyncs the sidecar JSON to a temp file in the sidecar's directory
@@ -274,12 +294,15 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, po PutOptions)
 	if err := checkKey("put", key); err != nil {
 		return Object{}, err
 	}
+	if err := checkNames(key); err != nil {
+		return Object{}, err
+	}
 	po, err := checkPut(key, po, l.max)
 	if err != nil {
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Object{}, refused("put", key, err)
+		return Object{}, notSent("put", key, err)
 	}
 	if err := l.ready("put", key); err != nil {
 		return Object{}, err
@@ -406,6 +429,9 @@ func (l *Local) putErr(key string, err error) error {
 	if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.EISDIR) {
 		return newErr("put", key, fmt.Errorf("%w: a part of %q is an object, or %q is a folder (%v)", ErrConflict, key, key, err))
 	}
+	if errors.Is(err, syscall.ENAMETOOLONG) { // a file system whose names are shorter than maxFileName
+		return newErr("put", printable(key), invalidKey("a part of the key is longer than this disk's file system holds"))
+	}
 	return newErr("put", key, err)
 }
 
@@ -446,7 +472,7 @@ func (l *Local) Open(ctx context.Context, key string) (io.ReadSeekCloser, error)
 	return l.openObject(ctx, key, "")
 }
 
-func (l *Local) openIfMatch(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
+func (l *Local) openIfMatch(ctx context.Context, key, wantETag string, _ int64) (io.ReadSeekCloser, error) {
 	return l.openObject(ctx, key, wantETag)
 }
 
@@ -455,7 +481,7 @@ func (l *Local) openObject(ctx context.Context, key, wantETag string) (io.ReadSe
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, refused("open", key, err)
+		return nil, notSent("open", key, err)
 	}
 	if err := l.ready("open", key); err != nil {
 		return nil, err
@@ -497,7 +523,7 @@ func (l *Local) Stat(ctx context.Context, key string) (Object, error) {
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Object{}, refused("stat", key, err)
+		return Object{}, notSent("stat", key, err)
 	}
 	if err := l.ready("stat", key); err != nil {
 		return Object{}, err
@@ -521,7 +547,7 @@ func (l *Local) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return refused("delete", key, err)
+		return notSent("delete", key, err)
 	}
 	if err := l.ready("delete", key); err != nil {
 		return err
@@ -565,7 +591,7 @@ func (l *Local) List(ctx context.Context, o ListOptions) (Page, error) {
 		return Page{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Page{}, refused("list", "", err)
+		return Page{}, notSent("list", "", err)
 	}
 	if err := l.ready("list", ""); err != nil {
 		return Page{}, err
@@ -684,7 +710,7 @@ func (l *Local) PresignGet(ctx context.Context, key string, o GetURL) (Signed, e
 	}
 	u, err := l.getLink(key, attachment, exp)
 	if err != nil {
-		return Signed{}, refused("presign", key, fmt.Errorf("GetLink failed: %w", err))
+		return Signed{}, notSent("presign", key, fmt.Errorf("GetLink failed: %w", err))
 	}
 	return Signed{Method: "GET", URL: u, Expires: exp}, nil
 }
@@ -708,7 +734,7 @@ func (l *Local) PresignPut(ctx context.Context, key string, o PutURL) (Signed, e
 	exp := l.now().Add(d)
 	u, err := l.putLink(key, o.Size, exp)
 	if err != nil {
-		return Signed{}, refused("presign", key, fmt.Errorf("PutLink failed: %w", err))
+		return Signed{}, notSent("presign", key, fmt.Errorf("PutLink failed: %w", err))
 	}
 	return Signed{
 		Method:  "PUT",

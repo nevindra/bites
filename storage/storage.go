@@ -98,6 +98,11 @@ type Store interface {
 	//
 	// The body is streamed. Local, and S3 with a known Size, hold a buffer of 32 KiB; S3 with an
 	// unknown Size holds 8 MiB; Memory holds the object, being the disk of tests.
+	//
+	// r is not to be used again until Put has returned nil. On S3 with a known Size, a store that
+	// answers before it has read the body (a 403) ends Put while the HTTP client may still be inside
+	// one Read of r, as with http.Request.Body, so a caller that reuses the reader's memory or its
+	// source after an error races with that Read. A BodyReader and an opened FormFile are safe.
 	Put(ctx context.Context, key string, r io.Reader, o PutOptions) (Object, error)
 
 	// PutFile stores the file a form uploaded under key: it opens the file, writes its bytes with
@@ -128,7 +133,10 @@ type Store interface {
 	Delete(ctx context.Context, key string) error
 
 	// List returns one page of the objects whose key starts with ListOptions.Prefix, in the order
-	// of their keys as bytes. See ListOptions and Page.
+	// of their keys as bytes. See ListOptions and Page. On Local each page reads and sorts the whole
+	// of every folder it looks into, so listing one folder page by page costs the square of what it
+	// holds: 10,000 files take 50 ms, 40,000 take over a second. Keep a folder small by putting the
+	// first characters of an id in a part of the key ("avatars/ab/abc123.png").
 	List(ctx context.Context, o ListOptions) (Page, error)
 }
 
@@ -164,6 +172,9 @@ func Copy(ctx context.Context, s Store, from, to string) error {
 		return retag("copy", from, err)
 	}
 	defer src.Close()
+	if o.ContentEncoding != "" {
+		return refused("copy", from, fmt.Errorf("the object is stored with Content-Encoding %q, which Put cannot store, and this disk is not a Copier: copy it on the S3 disk itself, or read it, unpack it and Put the plain bytes", o.ContentEncoding))
+	}
 	if _, err := s.Put(ctx, to, src, PutOptions{Size: o.Size, ContentType: o.ContentType, CacheControl: o.CacheControl, Metadata: o.Metadata}); err != nil {
 		return retag("copy", to, err)
 	}
@@ -295,6 +306,13 @@ type Object struct {
 	ContentType string
 	// CacheControl is the Cache-Control stored with the object, empty when none.
 	CacheControl string
+	// ContentEncoding is the Content-Encoding stored with the object, "gzip" for one another tool
+	// compressed before it uploaded it to S3 (aws s3 cp --content-encoding gzip), and empty when none.
+	// Size, ETag and the bytes Open returns are then those of the compressed object, and Serve sends
+	// the encoding so that the browser unpacks it, whatever its Accept-Encoding says. Put stores none,
+	// so it is always empty on Local and Memory, and Copy between two keys keeps it only on a disk
+	// that is a Copier and is an error on another.
+	ContentEncoding string
 	// Metadata is the metadata stored with the object, nil when none. It is a copy: changing it
 	// changes nothing.
 	Metadata map[string]string
@@ -331,7 +349,10 @@ var (
 	// ErrInvalidKey means a key the rules refuse, a 400. A key is valid when it is 1 to MaxKeyLength
 	// bytes of UTF-8 with no control character and no backslash, and none of its "/"-separated
 	// segments is empty or starts with a dot: so no leading, trailing or doubled "/", no "." or "..",
-	// no hidden file and no way out of a directory. The text of the error names the rule that failed.
+	// no hidden file and no way out of a directory. Local also refuses a Put whose last part is over
+	// 249 bytes or whose other parts are over 255, which a file system cannot hold with the file it
+	// keeps beside the object. The text of the error names the rule that failed, and so does the
+	// detail of the 400, which holds no part of the key.
 	// A key built from a client's file name should be replaced by one the application makes, an id
 	// and an extension it chose.
 	ErrInvalidKey error = &statusError{"invalid file name", 400, nil}
@@ -365,7 +386,7 @@ func (e *statusError) Is(target error) bool          { return e.is != nil && tar
 // Error is the error of a call to a disk. It names the operation and the key and wraps the cause:
 // one of the sentinels above, the context's error, or a failure of the disk.
 type Error struct {
-	// Op is the call: "put", "open", "stat", "delete", "copy", "list" or "presign".
+	// Op is the call: "put", "open", "stat", "delete", "copy", "list", "presign" or "check" (S3.Check).
 	Op string
 	// Key is the key the call was about; empty for a list.
 	Key string
@@ -382,9 +403,12 @@ type Error struct {
 	Sent bool
 	// Err is the cause.
 	Err error
+
+	refusal bool // refused by a check of the call itself, which fails the same way when repeated
 }
 
-// Error says what failed, on which key and why, and whether repeating it is safe.
+// Error says what failed, on which key and why, and that repeating it is safe when the call passed
+// its checks and nothing was sent.
 func (e *Error) Error() string {
 	s := "storage: " + e.Op
 	if e.Key != "" {
@@ -399,7 +423,7 @@ func (e *Error) Error() string {
 	if e.Err != nil {
 		s += ": " + e.Err.Error()
 	}
-	if !e.Sent {
+	if !e.Sent && !e.refusal {
 		s += " (not sent: nothing was written, repeating it is safe)"
 	}
 	return s
@@ -412,8 +436,13 @@ func newErr(op, key string, err error) error {
 	return &Error{Op: op, Key: key, Sent: true, Err: err}
 }
 
-// refused is an Error for a call that was refused before it began.
+// refused is an Error for a call whose arguments a check refused: repeating it never helps.
 func refused(op, key string, err error) error {
+	return &Error{Op: op, Key: key, Err: err, refusal: true}
+}
+
+// notSent is an Error for a call that passed its checks and stopped before the disk was touched.
+func notSent(op, key string, err error) error {
 	return &Error{Op: op, Key: key, Err: err}
 }
 
@@ -426,7 +455,7 @@ func keyProblem(key string, prefix bool) string {
 		return "the key is empty"
 	}
 	if len(key) > MaxKeyLength {
-		return fmt.Sprintf("the key is %d bytes, over the %d it may have", len(key), MaxKeyLength)
+		return fmt.Sprintf("the key is over the %d bytes it may have", MaxKeyLength)
 	}
 	if !utf8.ValidString(key) {
 		return "the key is not valid UTF-8"
@@ -466,9 +495,15 @@ func keyProblem(key string, prefix bool) string {
 
 func checkKey(op, key string) error {
 	if p := keyProblem(key, false); p != "" {
-		return refused(op, printable(key), fmt.Errorf("%w: %s", ErrInvalidKey, p))
+		return refused(op, printable(key), invalidKey(p))
 	}
 	return nil
+}
+
+// invalidKey is an ErrInvalidKey whose text, which the client reads as the detail of the 400, says
+// the rule that failed. rule is text of this package and holds no part of the key.
+func invalidKey(rule string) error {
+	return &statusError{ErrInvalidKey.Error() + ": " + rule, 400, ErrInvalidKey}
 }
 
 // printable bounds and quotes a refused key for the text of an error.
@@ -557,14 +592,14 @@ func checkSize(op, key string, size, max int64) error {
 
 func checkList(o ListOptions) error {
 	if p := keyProblem(o.Prefix, true); p != "" {
-		return refused("list", "", fmt.Errorf("%w: prefix: %s", ErrInvalidKey, p))
+		return refused("list", "", invalidKey("prefix: "+p))
 	}
 	if o.Limit < 0 || o.Limit > MaxListLimit {
 		return refused("list", "", fmt.Errorf("limit %d is outside 0 to %d: give 0 for %d and page with After", o.Limit, MaxListLimit, MaxListLimit))
 	}
 	if o.After != "" {
 		if p := keyProblem(o.After, false); p != "" {
-			return refused("list", "", fmt.Errorf("%w: after: %s (give the Next of the previous page)", ErrInvalidKey, p))
+			return refused("list", "", invalidKey("after: "+p+" (give the Next of the previous page)"))
 		}
 	}
 	return nil
@@ -604,7 +639,8 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 //
 // The content type and Cache-Control are the ones stored with the object (PutOptions). An object
 // that has no type stored (one put in a Local directory by hand) gets the type of the key's
-// extension, or application/octet-stream. Set ContentType on the result to say another.
+// extension, or application/octet-stream. Set ContentType on the result to say another. An object
+// stored compressed (Object.ContentEncoding) is sent as it is stored, with its Content-Encoding.
 //
 // An object whose type is not an image other than SVG, a PDF, a video or an audio is served as a
 // download, never shown on the application's origin: the answer carries Attachment set to the last
@@ -620,17 +656,18 @@ func checkExpires(d time.Duration) (time.Duration, error) {
 // The Store is asked twice, by Stat now and by Open when the body is sent; an object replaced
 // between them fails that one answer with ErrChanged (a 500, logged) and the next answer is right.
 type conditionalOpener interface {
-	openIfMatch(ctx context.Context, key, etag string) (io.ReadSeekCloser, error)
+	openIfMatch(ctx context.Context, key, etag string, size int64) (io.ReadSeekCloser, error)
 }
 
 type etagReader interface {
 	objectETag() string
 }
 
-func openIfMatch(ctx context.Context, s Store, key, etag string) (io.ReadSeekCloser, error) {
+// openIfMatch opens the object Stat said has etag and size, or fails with ErrChanged.
+func openIfMatch(ctx context.Context, s Store, key, etag string, size int64) (io.ReadSeekCloser, error) {
 	if etag != "" {
 		if c, ok := s.(conditionalOpener); ok {
-			return c.openIfMatch(ctx, key, etag)
+			return c.openIfMatch(ctx, key, etag, size)
 		}
 	}
 	rc, err := s.Open(ctx, key)
@@ -654,7 +691,7 @@ func Serve(ctx context.Context, s Store, key string) (bites.File, error) {
 		return bites.File{}, err
 	}
 	f := bites.FileOpen(key, o.Size, o.ModTime, func(ctx context.Context) (io.ReadSeekCloser, error) {
-		return openIfMatch(ctx, s, key, o.ETag)
+		return openIfMatch(ctx, s, key, o.ETag, o.Size)
 	})
 	f.ContentType = o.ContentType
 	f.Header.Set("X-Content-Type-Options", "nosniff")
@@ -667,6 +704,9 @@ func Serve(ctx context.Context, s Store, key string) (bites.File, error) {
 	}
 	if o.CacheControl != "" {
 		f.Header.Set("Cache-Control", o.CacheControl)
+	}
+	if o.ContentEncoding != "" {
+		f.Header.Set("Content-Encoding", o.ContentEncoding)
 	}
 	return f, nil
 }

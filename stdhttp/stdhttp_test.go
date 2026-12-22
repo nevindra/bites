@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -263,6 +264,159 @@ func TestAPanicBeforeTheFirstFlushIsA500AndAfterItTheConnectionIsCut(t *testing.
 	}
 }
 
+// logged is start with the app's log kept.
+func logged(t *testing.T, pattern string, h http.HandlerFunc) (*bitetest.Client, func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var log strings.Builder
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return log.Write(p)
+	}), &slog.HandlerOptions{Level: slog.LevelError}))})
+	stdhttp.Handle(app.Public(), pattern, h)
+	return bitetest.New(t, app), func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return log.String()
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func panicsInHere(v any) { panic(v) }
+
+func TestAPanicInAMountedHandlerLogsItsStackOnce(t *testing.T) {
+	flush := func(w http.ResponseWriter) { w.(http.Flusher).Flush() }
+	for _, tc := range []struct {
+		name, method string
+		serve        http.HandlerFunc
+	}{
+		{"before the first flush", "GET", func(w http.ResponseWriter, r *http.Request) { panicsInHere("boom") }},
+		{"after it", "GET", func(w http.ResponseWriter, r *http.Request) { flush(w); panicsInHere("boom") }},
+		{"in a HEAD", "HEAD", func(w http.ResponseWriter, r *http.Request) { panicsInHere("boom") }},
+		{"in a HEAD that is answered", "HEAD", func(w http.ResponseWriter, r *http.Request) {
+			flush(w)
+			<-r.Context().Done()
+			panicsInHere("boom")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, log := logged(t, "GET /p", tc.serve)
+			c := srv.Conn("203.0.113.9:4000")
+			c.Write([]byte(tc.method + " /p HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+			io.ReadAll(c)
+			c.Close()
+			if got := log(); strings.Count(got, "boom") == 0 || strings.Count(got, "level=ERROR") != 1 || !strings.Contains(got, "panicsInHere") {
+				t.Fatalf("want one line with the panic and the function it came from, got:\n%s", got)
+			}
+		})
+	}
+	t.Run("after the client left", func(t *testing.T) {
+		for _, flushed := range []bool{true, false} {
+			started := make(chan struct{})
+			srv, log := logged(t, "GET /p", func(w http.ResponseWriter, r *http.Request) {
+				if flushed {
+					flush(w)
+				}
+				close(started)
+				<-r.Context().Done()
+				panicsInHere("boom")
+			})
+			c := srv.Conn("203.0.113.9:4000")
+			c.Write([]byte("GET /p HTTP/1.1\r\nHost: t\r\n\r\n"))
+			<-started
+			c.Close()
+			for end := time.Now().Add(5 * time.Second); log() == "" && time.Now().Before(end); {
+				time.Sleep(time.Millisecond)
+			}
+			if got := log(); strings.Count(got, "level=ERROR") != 1 || !strings.Contains(got, "panicsInHere") {
+				t.Fatalf("flushed %v: want one line with the stack, got:\n%s", flushed, got)
+			}
+		}
+	})
+}
+
+func TestErrAbortHandlerCutsTheAnswerAndIsNotLoggedAsAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		serve        http.HandlerFunc
+		want         string // how the answer starts
+		cut          bool
+	}{
+		{"before anything is written", "GET", func(w http.ResponseWriter, r *http.Request) {}, "HTTP/1.1 500 ", true},
+		{"before the first flush", "GET", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(203); w.Write([]byte("part")) }, "HTTP/1.1 203 ", true},
+		{"after the first flush", "GET", func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte("part"))
+			w.(http.Flusher).Flush()
+		}, "HTTP/1.1 200 ", true},
+		{"in a HEAD that wrote nothing", "HEAD", func(w http.ResponseWriter, r *http.Request) {}, "HTTP/1.1 500 ", false},
+		{"in a HEAD that wrote its head", "HEAD", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(203) }, "HTTP/1.1 203 ", false},
+		{"in a HEAD that flushed", "HEAD", func(w http.ResponseWriter, r *http.Request) { w.(http.Flusher).Flush() }, "HTTP/1.1 200 ", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, log := logged(t, "GET /p", func(w http.ResponseWriter, r *http.Request) {
+				tc.serve(w, r)
+				panic(http.ErrAbortHandler)
+			})
+			c := srv.Conn("203.0.113.9:4000")
+			defer c.Close()
+			c.Write([]byte(tc.method + " /p HTTP/1.1\r\nHost: t\r\n" + map[bool]string{false: "Connection: close\r\n"}[tc.cut] + "\r\n"))
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			all, err := io.ReadAll(c) // a cut answer ends the connection, which the request asked to keep
+			got := string(all)
+			if err != nil || !strings.HasPrefix(got, tc.want) || strings.HasSuffix(got, "0\r\n\r\n") {
+				t.Fatalf("%q (%v), want %q, no clean end and the connection closed", got, err, tc.want)
+			}
+			if tc.cut && !strings.Contains(strings.ToLower(got), "transfer-encoding: chunked") {
+				t.Fatalf("%q: nothing tells the client that the answer was cut", got)
+			}
+			if s := log(); s != "" {
+				t.Fatalf("logged: %s", s)
+			}
+		})
+	}
+}
+
+func TestAWriteAfterTheHandlerReturnedFailsInsteadOfBlocking(t *testing.T) {
+	for _, flushed := range []bool{true, false} {
+		const requests = 20
+		returned := make(chan struct{})
+		errs := make(chan error, 2*requests)
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte("x"))
+			if flushed {
+				w.(http.Flusher).Flush()
+			}
+			go func() {
+				<-returned
+				_, err := w.Write([]byte("late"))
+				errs <- err
+				errs <- http.NewResponseController(w).Flush()
+			}()
+		})
+		srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "GET /late", h) })
+		for range requests {
+			if r := srv.Get("/late").Expect(200); r.Text() != "x" {
+				t.Fatalf("%q", r.Text())
+			}
+		}
+		close(returned)
+		for i := range 2 * requests {
+			select {
+			case err := <-errs:
+				if err == nil {
+					t.Fatalf("flushed %v: a write or a flush after the handler returned said it was sent", flushed)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("flushed %v: a late write is still blocked, after %d answers", flushed, i)
+			}
+		}
+	}
+}
+
 func TestTheRequestContextIsCancelledWhenTheClientLeavesAndNoGoroutineIsLeftBehind(t *testing.T) {
 	started := make(chan struct{})
 	ended := make(chan error, 1)
@@ -411,6 +565,10 @@ func TestHandleRefusesWhatCannotWorkNamingThePatternAndTheLine(t *testing.T) {
 			"stdhttp.Handle \" /x\": the pattern starts with a space, which leaves the method empty: write \"GET /path\" or just \"/path\" for every method\n\tregistered at stdhttp_test.go:LINE"},
 		{"a host in the pattern", func() { stdhttp.Handle(bites.New().Public(), "example.com/x", ok) },
 			"stdhttp.Handle \"example.com/x\": the path \"example.com/x\" must start with a slash: a host in the pattern is not supported, the engine routes by method and path; write \"/path\" or \"GET /path\"\n\tregistered at stdhttp_test.go:LINE"},
+		{"a wildcard", func() { stdhttp.Handle(bites.New().Public(), "GET /items/{id}", ok) },
+			"stdhttp.Handle \"GET /items/{id}\": stdhttp.Handle mounts a handler for a literal path or a subtree: mount \"/items/\" and use an http.ServeMux inside, or write a typed route\n\tregistered at stdhttp_test.go:LINE"},
+		{"two wildcards, the first with a path behind it", func() { stdhttp.Handle(bites.New().Public(), "/a/b/{id}/c/{rest...}", ok) },
+			"stdhttp.Handle \"/a/b/{id}/c/{rest...}\": stdhttp.Handle mounts a handler for a literal path or a subtree: mount \"/a/b/\" and use an http.ServeMux inside, or write a typed route\n\tregistered at stdhttp_test.go:LINE"},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -449,6 +607,16 @@ func TestAMountInAGroupTakesTheGroupsPrefix(t *testing.T) {
 	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/ops/debug/vars"}); r.Text() != "/ops/debug/vars" {
 		t.Fatalf("%q", r.Body)
 	}
+}
+
+func TestAMountTakesTheEndOfPathWildcardWhichNamesNothing(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		stdhttp.Handle(app.Public(), "GET /docs/{$}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, r.URL.Path) }))
+	})
+	if r := srv.Get("/docs/").Expect(200); r.Text() != "/docs/" {
+		t.Fatalf("%q", r.Text())
+	}
+	srv.Get("/docs/x").Expect(404)
 }
 
 // allocs drives request over one connection and returns the mallocs per request, the way the

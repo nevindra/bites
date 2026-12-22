@@ -92,7 +92,7 @@ func (m *Memory) Put(ctx context.Context, key string, r io.Reader, po PutOptions
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Object{}, refused("put", key, err)
+		return Object{}, notSent("put", key, err)
 	}
 	if po.IfNoneMatch {
 		m.mu.RLock()
@@ -154,7 +154,7 @@ func (m *Memory) Open(ctx context.Context, key string) (io.ReadSeekCloser, error
 	return m.open(ctx, key, "")
 }
 
-func (m *Memory) openIfMatch(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
+func (m *Memory) openIfMatch(ctx context.Context, key, wantETag string, _ int64) (io.ReadSeekCloser, error) {
 	return m.open(ctx, key, wantETag)
 }
 
@@ -163,7 +163,7 @@ func (m *Memory) open(ctx context.Context, key, wantETag string) (io.ReadSeekClo
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, refused("open", key, err)
+		return nil, notSent("open", key, err)
 	}
 	m.mu.RLock()
 	o := m.objs[key]
@@ -191,7 +191,7 @@ func (m *Memory) Stat(ctx context.Context, key string) (Object, error) {
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Object{}, refused("stat", key, err)
+		return Object{}, notSent("stat", key, err)
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -208,7 +208,7 @@ func (m *Memory) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return refused("delete", key, err)
+		return notSent("delete", key, err)
 	}
 	m.mu.Lock()
 	delete(m.objs, key)
@@ -225,7 +225,7 @@ func (m *Memory) Copy(ctx context.Context, from, to string) error {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return refused("copy", from, err)
+		return notSent("copy", from, err)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -250,7 +250,7 @@ func (m *Memory) List(ctx context.Context, o ListOptions) (Page, error) {
 		return Page{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Page{}, refused("list", "", err)
+		return Page{}, notSent("list", "", err)
 	}
 	m.mu.RLock()
 	keys := make([]string, 0, len(m.objs))

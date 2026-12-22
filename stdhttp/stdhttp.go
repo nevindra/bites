@@ -19,8 +19,10 @@
 //     and the request's context, which is cancelled when the client leaves (ADR 0016).
 //   - The request body is read whole before the handler runs, up to the route's MaxBody, for POST,
 //     PUT, PATCH and OPTIONS; GET, HEAD and DELETE routes read none (ADR 0044). Request.TLS is nil.
-//   - Write, WriteHeader, Header, Flush (also http.NewResponseController(w).Flush), and a handler
-//     that panics, which is a 500 before the first flush and a cut connection after it.
+//   - Write, WriteHeader, Header and Flush (also http.NewResponseController(w).Flush). A write or a
+//     flush after the handler returned is an error.
+//   - A handler that panics: a 500 before the first flush and a cut connection after it, logged with
+//     its stack. A panic with http.ErrAbortHandler cuts the answer at either time and logs nothing.
 //   - A response the handler finishes before its first Flush and before 32 KiB is written is
 //     buffered and sent with a Content-Length; a longer or flushed one is streamed, chunked
 //     (ADR 0030).
@@ -30,13 +32,15 @@
 //     its writes fail, so an endless body ends.
 //   - Not supported: Hijack (the engine owns the connection, ADR 0008), trailers (dropped), 1xx
 //     informational responses (dropped), HTTP/2 push, per-request deadlines through
-//     http.ResponseController, and a Content-Length the handler sets on any answer but a HEAD's
-//     (the engine's own is sent).
+//     http.ResponseController, a Content-Length the handler sets on any answer but a HEAD's
+//     (the engine's own is sent), and path wildcards: Handle refuses a pattern with one, and
+//     Request.PathValue and Request.Pattern are empty until an http.ServeMux inside h sets them.
 package stdhttp
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,6 +48,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,12 +73,14 @@ type withBody struct {
 // served by the GET route.
 func Methods() []string { return []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"} }
 
-// Handle serves h on pattern, which is an http.ServeMux pattern: an optional method, a space and
-// a path ("GET /metrics"); a path that ends in a slash covers a subtree ("/debug/pprof/"). A
-// pattern with no method serves every method of Methods; "GET /x" serves GET and HEAD only, and
-// any other method is a 405 with an Allow header. A method outside Methods is allowed (a WebDAV handler: "PROPFIND /dav/"), written in
-// upper case. The request the handler sees has the full path, the Router's prefix included; wrap
-// h in http.StripPrefix to hand it the rest.
+// Handle serves h on pattern, which is written as an http.ServeMux pattern without wildcards: an
+// optional method, a space and a path ("GET /metrics"); a path that ends in a slash covers a
+// subtree ("/debug/pprof/"), and one that ends in "/{$}" only itself. For a path with a value in it
+// ("/items/{id}"), mount "/items/" and give an http.ServeMux with that pattern as h, or write a
+// typed route. A pattern with no method serves every method of Methods; "GET /x" serves GET and
+// HEAD only, and any other method is a 405 with an Allow header. A method outside Methods is
+// allowed (a WebDAV handler: "PROPFIND /dav/"), written in upper case. The request the handler sees
+// has the full path, the Router's prefix included; wrap h in http.StripPrefix to hand it the rest.
 //
 // A mounted handler is not bounded by Limits.HandlerTimeout, the 30 s a typed route gets by
 // default: pprof's CPU profile and a reverse proxy take longer. Give a Timeout in opts to bound
@@ -87,10 +94,10 @@ func Methods() []string { return []string{"GET", "POST", "PUT", "PATCH", "DELETE
 // left out of the app's API document (ADR 0069), since a handler's types do not say what it
 // serves; a Summary or Description given here is refused for that reason.
 //
-// Handle panics, naming the pattern and the line that called it, for a nil Router, a nil
-// handler, a pattern whose method is empty or not upper case, and a path that does not start
-// with a slash (a host is not supported). A pattern that conflicts with another route is refused
-// by Check as for any route.
+// Handle panics, naming the pattern and the line that called it, for a nil Router, a nil handler, a
+// pattern whose method is empty or not upper case, a path that does not start with a slash (a host
+// is not supported), and a path with a wildcard ({id}, {rest...}). A pattern that conflicts with
+// another route is refused by Check as for any route.
 func Handle(r *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption) {
 	where := callerWhere()
 	if r == nil {
@@ -112,6 +119,9 @@ func Handle(r *bites.Router, pattern string, h http.Handler, opts ...bites.Route
 	}
 	if !strings.HasPrefix(path, "/") {
 		refuse(pattern, where, fmt.Sprintf("the path %q must start with a slash: a host in the pattern is not supported, the engine routes by method and path; write \"/path\" or \"GET /path\"", path))
+	}
+	if i := strings.IndexByte(strings.TrimSuffix(path, "/{$}"), '{'); i >= 0 {
+		refuse(pattern, where, fmt.Sprintf("stdhttp.Handle mounts a handler for a literal path or a subtree: mount %q and use an http.ServeMux inside, or write a typed route", path[:strings.LastIndexByte(path[:i], '/')+1]))
 	}
 	provideCall(r)
 	opts = withAnswers(opts)
@@ -237,9 +247,9 @@ type writer struct {
 	status    int
 	snapshot  http.Header // the header as it was at WriteHeader
 	buf       bytes.Buffer
-	committed bool // the response is a stream: the head and buf go out now, the rest as chunks
-	ended     bool // the handler returned
-	panicked  any
+	committed bool          // the response is a stream: the head and buf go out now, the rest as chunks
+	ended     bool          // the handler returned
+	panicked  *panicError   // the handler's panic, nil when there was none
 	head      bool          // a HEAD request: once committed, what is written is dropped
 	decided   chan struct{} // closed by the first of commit and end
 	isDecided bool
@@ -247,6 +257,30 @@ type writer struct {
 	fin       chan struct{} // closed when the handler returned
 	gone      chan struct{} // closed when nothing will take chunks any more
 	goneOnce  sync.Once
+}
+
+// panicError is a handler's panic with the stack it came from, which is on the handler's own
+// goroutine: the engine logs the error, and would log its own goroutine's stack.
+type panicError struct {
+	value any
+	stack []byte
+}
+
+func (p *panicError) Error() string {
+	return fmt.Sprintf("stdhttp: the handler panicked: %v\n%s", p.value, p.stack)
+}
+
+// aborted reports a panic with http.ErrAbortHandler, which asks for the answer to be cut and for
+// nothing to be logged.
+func (p *panicError) aborted() bool { return p != nil && p.value == http.ErrAbortHandler }
+
+var errReturned = errors.New("stdhttp: the handler of this request has returned: nothing more can be written")
+
+// logPanic logs a panic that no answer carries: the client left, or its HEAD is answered.
+func (w *writer) logPanic(ctx context.Context) {
+	if p := w.panicked; p != nil && !p.aborted() { // read after fin
+		bites.Logger(ctx).Error("panic in a mounted handler", "panic", p.value, "stack", string(p.stack))
+	}
 }
 
 func (w *writer) Header() http.Header { return w.header }
@@ -277,6 +311,10 @@ func (w *writer) decideLocked() {
 
 func (w *writer) Write(p []byte) (int, error) {
 	w.mu.Lock()
+	if w.ended {
+		w.mu.Unlock()
+		return 0, errReturned
+	}
 	if w.status == 0 {
 		w.writeHeaderLocked(200)
 	}
@@ -333,6 +371,10 @@ func (w *writer) over() error {
 // FlushError is what http.NewResponseController(w).Flush calls.
 func (w *writer) FlushError() error {
 	w.mu.Lock()
+	if w.ended {
+		w.mu.Unlock()
+		return errReturned
+	}
 	if w.status == 0 {
 		w.writeHeaderLocked(200)
 	}
@@ -393,7 +435,13 @@ func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *
 	stop := context.AfterFunc(ctx, w.cut)
 	go func() {
 		defer func() {
-			p := recover()
+			var p *panicError
+			if v := recover(); v != nil {
+				p = &panicError{value: v}
+				if !p.aborted() {
+					p.stack = debug.Stack()
+				}
+			}
 			w.mu.Lock()
 			w.ended, w.panicked = true, p
 			w.decideLocked()
@@ -408,12 +456,16 @@ func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *
 		w.cut()
 		<-w.fin
 		stop()
+		w.logPanic(ctx)
 		return nil, context.Cause(ctx)
 	}
 	w.mu.Lock()
 	status, hdr, committed, ended, panicked := w.status, w.snapshot, w.committed, w.ended, w.panicked
 	if status == 0 { // the handler wrote nothing at all
 		status, hdr = 200, w.header.Clone()
+		if panicked.aborted() {
+			status = 500
+		}
 	}
 	prefix := w.buf.Bytes()
 	w.mu.Unlock()
@@ -423,8 +475,14 @@ func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *
 			// cannot happen: decided without commit means the handler ended
 			<-w.fin
 		}
-		if panicked != nil {
-			return nil, fmt.Errorf("stdhttp: the handler panicked: %v", panicked)
+		if panicked != nil && !panicked.aborted() {
+			if bites.Cause(ctx) == bites.ErrClientGone { // the error of a request nobody waits for is not logged
+				w.logPanic(ctx)
+			}
+			return nil, panicked
+		}
+		if panicked.aborted() && !w.head && status != 204 && status != 304 {
+			return abortOf(status, hdr, prefix), nil
 		}
 		if w.head && len(prefix) == 0 && status != 204 && status != 304 {
 			return headOnlyOf(status, hdr, nil), nil
@@ -438,6 +496,7 @@ func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *
 			cancel()
 			w.cut()
 			<-w.fin // the handler may not use the request after its answer is over
+			w.logPanic(ctx)
 		}
 		return out, nil
 	}
@@ -445,9 +504,10 @@ func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *
 	out.Write = func(ctx context.Context, sw *bites.StreamWriter) error {
 		defer stop()
 		err := pump(ctx, w, sw, prefix)
-		if err != nil {
-			w.cut()
-			<-w.fin // the handler may not use the request after the stream is gone
+		w.cut() // a goroutine the handler left behind may still be in a write
+		<-w.fin // the handler may not use the request after the stream is gone
+		if err != error(w.panicked) || bites.Cause(ctx) == bites.ErrClientGone {
+			w.logPanic(ctx) // the engine logs the error returned here, unless the client left
 		}
 		return err
 	}
@@ -480,14 +540,30 @@ func pump(ctx context.Context, w *writer, sw *bites.StreamWriter, prefix []byte)
 			w.mu.Lock()
 			p := w.panicked
 			w.mu.Unlock()
-			if p != nil {
-				return fmt.Errorf("stdhttp: the handler panicked: %v", p)
+			switch {
+			case p.aborted():
+				return context.Canceled // the engine cuts the answer and logs nothing
+			case p != nil:
+				return p
 			}
 			return nil
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		}
 	}
+}
+
+// abortOf is the answer of a handler that panicked with http.ErrAbortHandler before it flushed: its
+// head, and a body that is cut before its first byte, so the client does not take it for an answer.
+func abortOf(status int, h http.Header, body []byte) bites.Stream {
+	out := streamOf(status, h, body)
+	out.Write = func(_ context.Context, sw *bites.StreamWriter) error {
+		if err := sw.Flush(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	return out
 }
 
 // buffered is the answer of a handler that finished before it flushed.

@@ -22,6 +22,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/httpclient"
+	"github.com/nevindra/bites/internal/servehook"
 )
 
 const (
@@ -86,9 +87,10 @@ type S3Options struct {
 	// its own: NewS3 refuses an httpclient.Client whose Timeout is zero (30 seconds for each attempt
 	// from the request to the last byte of its body) or whose MaxResponseBody is under MaxSize, since
 	// either stops a large object. The calls that do the same work when repeated (all but the two
-	// that begin and end a multipart upload) are declared idempotent with httpclient.Idempotent, and
-	// a part held in memory has GetBody, so a Client with Retry repeats them; a body streamed from
-	// the caller is sent once. Nil is a
+	// that begin and end a multipart upload, and a Put with IfNoneMatch) are declared idempotent with
+	// httpclient.Idempotent, and a part held in memory has GetBody, so a Client with Retry repeats
+	// them; a body streamed from the caller is sent once. A Put with IfNoneMatch whose answer is lost
+	// is an error with Sent true, and the object may be stored. Nil is a
 	// *http.Client with a transport that keeps up to 32 idle connections to the store and waits 60
 	// seconds for its answer, and no timeout of its own: an object is streamed, so the request's
 	// context is the bound. A client given has the same responsibility, and must not follow
@@ -269,12 +271,11 @@ func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
 		return nil, err
 	}
 	var sent atomic.Bool
-	if c.method != "POST" {
-		// Every call but the two that begin and end a multipart upload does the same work when it is
-		// repeated (a PUT of the same bytes, a DELETE, a GET), so an httpclient.Client may repeat
-		// it after it was sent; it is a declaration only that client reads.
-		ctx = httpclient.Idempotent(ctx, true)
-	}
+	// Every call but the two that begin and end a multipart upload does the same work when it is
+	// repeated (a PUT of the same bytes, a DELETE, a GET), so an httpclient.Client may repeat it after
+	// it was sent; it is a declaration only that client reads. A create-only call is not one of them:
+	// when its first answer is lost, the second finds the object the first made and says it exists.
+	ctx = httpclient.Idempotent(ctx, c.method != "POST" && c.header["If-None-Match"] == "")
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }})
 	req, err := http.NewRequestWithContext(ctx, c.method, u, nil)
 	if err != nil {
@@ -320,6 +321,9 @@ func (s *S3) send(ctx context.Context, c call) (*http.Response, error) {
 			req.Header.Set(k, v)
 		}
 	}
+	// The object is wanted as it is stored: without this net/http asks for gzip on a GET and not on a
+	// HEAD, and unpacks an object stored with Content-Encoding: gzip, so its length is not Stat's.
+	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Authorization", sg.authorize(c.method, cp, cq, signed, payload, t))
 	resp, err := s.hc.Do(req)
 	if err != nil {
@@ -379,8 +383,22 @@ func (s *S3) failure(c call, status int, f s3Failure) error {
 
 func etagOf(h http.Header) string { return strings.Trim(strings.TrimPrefix(h.Get("Etag"), "W/"), `"`) }
 
+// storedEncoding is the Content-Encoding of the object's bytes. "aws-chunked" is how some clients
+// frame an upload, which a few stores keep and give back though the bytes are not framed.
+func storedEncoding(h http.Header) string {
+	var out []string
+	for _, v := range h.Values("Content-Encoding") {
+		for enc := range strings.SplitSeq(v, ",") {
+			if enc = strings.TrimSpace(enc); enc != "" && !strings.EqualFold(enc, "aws-chunked") && !strings.EqualFold(enc, "identity") {
+				out = append(out, enc)
+			}
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
 func (s *S3) object(key string, h http.Header, size int64) Object {
-	o := Object{Key: key, Size: size, ETag: etagOf(h), ContentType: h.Get("Content-Type"), CacheControl: h.Get("Cache-Control")}
+	o := Object{Key: key, Size: size, ETag: etagOf(h), ContentType: h.Get("Content-Type"), CacheControl: h.Get("Cache-Control"), ContentEncoding: storedEncoding(h)}
 	for k, v := range h {
 		if name, ok := strings.CutPrefix(strings.ToLower(k), "x-amz-meta-"); ok && len(v) > 0 {
 			if o.Metadata == nil {
@@ -423,7 +441,7 @@ func (s *S3) Put(ctx context.Context, key string, r io.Reader, po PutOptions) (O
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Object{}, refused("put", key, err)
+		return Object{}, notSent("put", key, err)
 	}
 	size := sizeOf(po)
 	b := newBody(ctx, r, size, s.max)
@@ -629,47 +647,40 @@ func xmlEscape(s string) string {
 
 // Open implements Store.
 func (s *S3) Open(ctx context.Context, key string) (io.ReadSeekCloser, error) {
-	return s.open(ctx, key, "")
-}
-
-func (s *S3) openIfMatch(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
-	return s.open(ctx, key, wantETag)
-}
-
-func (s *S3) open(ctx context.Context, key, wantETag string) (io.ReadSeekCloser, error) {
 	if err := checkKey("open", key); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, refused("open", key, err)
+		return nil, notSent("open", key, err)
 	}
-	var h map[string]string
-	if wantETag != "" {
-		h = map[string]string{"If-Match": `"` + wantETag + `"`}
-	}
-	resp, err := s.send(ctx, call{op: "open", key: key, method: "GET", header: h})
+	resp, err := s.send(ctx, call{op: "open", key: key, method: "GET"})
 	if err != nil {
 		return nil, err
 	}
-	gotRaw := resp.Header.Get("Etag")
-	gotETag := etagOf(resp.Header)
-	if wantETag != "" && gotETag != "" && gotETag != wantETag {
-		resp.Body.Close()
-		return nil, newErr("open", key, ErrChanged)
-	}
-	return &s3Reader{s: s, ctx: ctx, key: key, etag: gotRaw, size: resp.ContentLength, body: resp.Body}, nil
+	return &s3Reader{s: s, ctx: ctx, key: key, etag: resp.Header.Get("Etag"), size: resp.ContentLength, end: -1, body: resp.Body}, nil
 }
 
-// s3Reader is the object as one request read it: Seek only updates the logical offset, and Read
-// closes and reopens the stream at the requested range only when the logical offset diverges from
-// the open response body's offset.
+// openIfMatch is Open for Serve, which has just asked Stat: it asks the store nothing. The first
+// Read does, for the range Serve sends and on the condition that the object is still the one with
+// wantETag, so a ranged answer is one HEAD and one GET.
+func (s *S3) openIfMatch(ctx context.Context, key, wantETag string, size int64) (io.ReadSeekCloser, error) {
+	if err := checkKey("open", key); err != nil {
+		return nil, err
+	}
+	return &s3Reader{s: s, ctx: ctx, key: key, etag: `"` + wantETag + `"`, size: size, end: -1}, nil
+}
+
+// s3Reader is one object of the store: Seek only updates the logical offset, and Read closes and
+// reopens the stream at the requested range only when the logical offset diverges from the open
+// response body's offset, or when there is no stream yet.
 type s3Reader struct {
 	s       *S3
 	ctx     context.Context
 	key     string
 	etag    string // as the store wrote it, quotes included
-	size    int64  // resp.ContentLength; -1 when unknown
+	size    int64  // of the object; -1 when unknown
 	off     int64  // logical offset
+	end     int64  // where the reader of it will stop, when it said so (LimitRead); -1 when not
 	bodyOff int64  // offset of body stream
 	body    io.ReadCloser
 }
@@ -677,6 +688,9 @@ type s3Reader struct {
 func (r *s3Reader) objectETag() string {
 	return strings.Trim(strings.TrimPrefix(r.etag, "W/"), `"`)
 }
+
+// LimitRead implements servehook.LimitedReader.
+func (r *s3Reader) LimitRead(n servehook.ReadLimit) { r.end = r.off + int64(n) }
 
 func (r *s3Reader) Read(p []byte) (int, error) {
 	if r.size >= 0 && r.off >= r.size {
@@ -687,28 +701,52 @@ func (r *s3Reader) Read(p []byte) (int, error) {
 		r.body = nil
 	}
 	if r.body == nil {
-		h := map[string]string{"Range": "bytes=" + strconv.FormatInt(r.off, 10) + "-"}
-		if r.etag != "" {
-			h["If-Match"] = r.etag
-		}
-		resp, err := r.s.send(r.ctx, call{op: "open", key: r.key, method: "GET", header: h})
-		if err != nil {
+		if err := r.openAt(); err != nil {
 			return 0, err
 		}
-		if resp.StatusCode != http.StatusPartialContent && !(r.off == 0 && resp.StatusCode == http.StatusOK) {
-			resp.Body.Close()
-			return 0, newErr("open", r.key, fmt.Errorf("the store answered %d to a range request, not 206", resp.StatusCode))
-		}
-		r.body = resp.Body
-		r.bodyOff = r.off
 	}
 	n, err := r.body.Read(p)
 	r.off += int64(n)
 	r.bodyOff += int64(n)
 	if err == io.EOF && r.size >= 0 && r.off < r.size {
-		err = io.ErrUnexpectedEOF
+		if r.off != r.end {
+			return n, io.ErrUnexpectedEOF
+		}
+		// The range asked for is over and the object is not: a Read past it asks for the rest.
+		r.body.Close()
+		r.body, err = nil, nil
 	}
 	return n, err
+}
+
+// openAt asks the store for the object from the logical offset to where the reader will stop, or
+// to its end.
+func (r *s3Reader) openAt() error {
+	h := map[string]string{}
+	last := ""
+	if r.end > r.off && r.end <= r.size && (r.off > 0 || r.end < r.size) { // the whole object is a plain GET
+		last = strconv.FormatInt(r.end-1, 10)
+	}
+	if r.off > 0 || last != "" {
+		h["Range"] = "bytes=" + strconv.FormatInt(r.off, 10) + "-" + last
+	}
+	if r.etag != "" {
+		h["If-Match"] = r.etag
+	}
+	resp, err := r.s.send(r.ctx, call{op: "open", key: r.key, method: "GET", header: h})
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusPartialContent && !(r.off == 0 && resp.StatusCode == http.StatusOK) {
+		resp.Body.Close()
+		return newErr("open", r.key, fmt.Errorf("the store answered %d to a range request, not 206", resp.StatusCode))
+	}
+	if got := etagOf(resp.Header); got != "" && r.etag != "" && got != r.objectETag() {
+		resp.Body.Close()
+		return newErr("open", r.key, ErrChanged) // a store that ignores If-Match
+	}
+	r.body, r.bodyOff = resp.Body, r.off
+	return nil
 }
 
 func (r *s3Reader) Seek(offset int64, whence int) (int64, error) {
@@ -748,7 +786,7 @@ func (s *S3) Stat(ctx context.Context, key string) (Object, error) {
 		return Object{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Object{}, refused("stat", key, err)
+		return Object{}, notSent("stat", key, err)
 	}
 	resp, err := s.send(ctx, call{op: "stat", key: key, method: "HEAD"})
 	if err != nil {
@@ -764,7 +802,7 @@ func (s *S3) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return refused("delete", key, err)
+		return notSent("delete", key, err)
 	}
 	resp, err := s.send(ctx, call{op: "delete", key: key, method: "DELETE"})
 	if err != nil {
@@ -785,7 +823,7 @@ func (s *S3) Copy(ctx context.Context, from, to string) error {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return refused("copy", from, err)
+		return notSent("copy", from, err)
 	}
 	resp, err := s.send(ctx, call{op: "copy", key: to, method: "PUT",
 		header: map[string]string{"x-amz-copy-source": s.path(from)}})
@@ -814,6 +852,7 @@ func (s *S3) Copy(ctx context.Context, from, to string) error {
 }
 
 type s3List struct {
+	EncodingType          string `xml:"EncodingType"` // "url" when the store did as encoding-type asked
 	IsTruncated           bool   `xml:"IsTruncated"`
 	NextContinuationToken string `xml:"NextContinuationToken"`
 	Contents              []struct {
@@ -830,7 +869,7 @@ func (s *S3) List(ctx context.Context, o ListOptions) (Page, error) {
 		return Page{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return Page{}, refused("list", "", err)
+		return Page{}, notSent("list", "", err)
 	}
 	limit := limitOf(o)
 	var page Page
@@ -861,9 +900,11 @@ func (s *S3) List(ctx context.Context, o ListOptions) (Page, error) {
 		lastRaw := ""
 		hasMore := false
 		for _, c := range l.Contents {
-			k, err := url.QueryUnescape(c.Key)
-			if err != nil {
-				continue
+			k := c.Key
+			if strings.EqualFold(l.EncodingType, "url") {
+				if k, err = url.QueryUnescape(c.Key); err != nil {
+					return Page{}, newErr("list", "", fmt.Errorf("the store said the keys are URL encoded and %s is not: %w", printable(c.Key), err))
+				}
 			}
 			lastRaw = k
 			if keyProblem(k, false) != "" {

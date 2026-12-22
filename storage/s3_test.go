@@ -52,7 +52,7 @@ func serveS3List(t *testing.T, keys []string, useToken bool) *httptest.Server {
 			}
 		}
 		var b strings.Builder
-		b.WriteString(`<ListBucketResult>`)
+		b.WriteString(`<ListBucketResult><EncodingType>url</EncodingType>`)
 		count := 0
 		i := start
 		for ; i < len(sorted) && count < maxKeys; i++ {
