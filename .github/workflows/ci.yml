@@ -1,7 +1,10 @@
 name: ci
 
 # The core and every module are tested from their own folders with the services their tests need.
-# CI is set, so a test that needs Postgres, Redis or NATS and finds no URL fails instead of skipping.
+# CI is set, so a test that needs a service and finds no URL fails instead of skipping.
+#
+# Every action, image and program here is at a fixed version, so what runs changes only when this
+# file does: an action at a commit hash, an image at a digest, tlz at a release with its checksum.
 
 on:
   push:
@@ -16,10 +19,12 @@ env:
 jobs:
   core:
     runs-on: ubuntu-latest
+    env:
+      BITES_S3_URL: http://bites:bitesbites@127.0.0.1:9000
     services:
       # The test of bites new runs the generated application's own tests, which need Postgres.
       postgres:
-        image: postgres:18
+        image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
         env:
           POSTGRES_PASSWORD: pg
         ports:
@@ -30,21 +35,42 @@ jobs:
           --health-timeout 5s
           --health-retries 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
+      # The S3 disk of bites/storage against a real store. A step and not a service: a service
+      # cannot be given the command that starts it.
+      - name: An S3 store (SeaweedFS)
+        run: |
+          docker run -d --name s3 -p 127.0.0.1:9000:8333 \
+            -e AWS_ACCESS_KEY_ID=bites -e AWS_SECRET_ACCESS_KEY=bitesbites \
+            chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef mini -dir=/data
+          for i in $(seq 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/)" = 403 ] && exit 0
+            sleep 1
+          done
+          docker logs s3
+          exit 1
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go test ./...
       - run: go test -race ./...
+      # A module of the workspace that no other job builds.
+      - name: Vet and build bench
+        working-directory: bench
+        run: |
+          go vet ./...
+          go build ./...
 
   modules:
     runs-on: ubuntu-latest
+    env:
+      BITES_REDIS_CLUSTER_ADDR: 127.0.0.1:7000
     services:
       postgres:
-        image: postgres:18
+        image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
         env:
           POSTGRES_PASSWORD: pg
         ports:
@@ -55,7 +81,7 @@ jobs:
           --health-timeout 5s
           --health-retries 15
       redis:
-        image: redis:7
+        image: redis:7.4.12@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
         ports:
           - 6379:6379
         options: >-
@@ -64,7 +90,7 @@ jobs:
           --health-timeout 5s
           --health-retries 15
       nats:
-        image: nats:2
+        image: nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
         ports:
           - 4222:4222
     strategy:
@@ -85,10 +111,34 @@ jobs:
           - modules/sqlite
           - modules/zstd
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
+      # One node that owns every slot: it refuses a script or a command whose keys are in two
+      # slots, which is the Redis mistake only a cluster shows.
+      - name: A one-node Redis Cluster
+        if: matrix.module == 'modules/redis'
+        run: |
+          docker run -d --name redis-cluster -p 127.0.0.1:7000:7000 \
+            redis:7.4.12@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669 \
+            redis-server --port 7000 --cluster-enabled yes --cluster-announce-ip 127.0.0.1 --cluster-announce-port 7000
+          for i in $(seq 30); do
+            docker exec redis-cluster redis-cli -p 7000 ping && break
+            sleep 1
+          done
+          docker exec redis-cluster redis-cli -p 7000 cluster addslotsrange 0 16383
+          for i in $(seq 30); do
+            docker exec redis-cluster redis-cli -p 7000 cluster info | grep cluster_state:ok && exit 0
+            sleep 1
+          done
+          docker logs redis-cluster
+          exit 1
+      - name: Vet and build
+        working-directory: ${{ matrix.module }}
+        run: |
+          go vet ./...
+          go build ./...
       # -p 1: the packages of a module share one database, and some of their tests take a lock or read a
       # table that is the whole database's.
       - name: Test with the workspace (core and module together)
@@ -102,7 +152,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:18
+        image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
         env:
           POSTGRES_PASSWORD: pg
         ports:
@@ -113,7 +163,7 @@ jobs:
           --health-timeout 5s
           --health-retries 15
       redis:
-        image: redis:7
+        image: redis:7.4.12@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
         ports:
           - 6379:6379
         options: >-
@@ -121,27 +171,51 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
+      nats:
+        image: nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
+        ports:
+          - 4222:4222
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the drift test reads each spec's "Last verified" commit and origin/master
-      - uses: actions/setup-go@v5
+          fetch-depth: 0 # the drift test reads each spec's "Last verified" commit and the base of the change
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
       - name: Install tlz
+        env:
+          TLZ_VERSION: 0.6.0
+          TLZ_SHA256: ab534a8e249de4ffc5ec8dca65877b160f79ef359805502254a8b190d8659850
         run: |
-          curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/tlz" "https://github.com/nevindra/tlz/releases/download/v$TLZ_VERSION/tlz-linux-x86_64"
+          echo "$TLZ_SHA256  $HOME/.local/bin/tlz" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/tlz"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          tlz -version
+          "$HOME/.local/bin/tlz" -version
+      # On a pull request the drift test finds the merge base with origin/master itself. On a push
+      # to master that base is HEAD, so nothing would have changed: compare with the commit the
+      # branch was at before the push, or with the first parent when that one is not behind HEAD (a
+      # new branch gives all zeros, a forced push a commit that is gone).
+      - name: The base of a push, for the drift test
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null || BEFORE=$(git rev-parse HEAD^)
+          echo "BITES_SPECS_BASE=$BEFORE" >> "$GITHUB_ENV"
+      - name: Vet and build
+        working-directory: specs
+        run: |
+          go vet ./...
+          go build ./...
       - name: Specs and their conformance
         working-directory: specs
         run: go test ./...
+      - name: Specs and their conformance under the race detector
+        working-directory: specs
+        run: go test -race ./...
+      # Every folder that has mutations, so that a new one cannot be left out.
       - name: Mutations
         working-directory: specs
-        run: |
-          go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run
-          go run ./cmd/mutate concurrency-limiter
-          go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run sqlite-writer-turn
-          go run ./cmd/mutate idempotency session-store-revoke
-          go run ./cmd/mutate broker-lifecycle
-          go run ./cmd/mutate ws-send-budget topic-membership topic-order ws-upgrade-shutdown jwks-fetch session-revoke app-shutdown handler-timeout poller-park
+        run: go run ./cmd/mutate $(dirname */mutations.json)

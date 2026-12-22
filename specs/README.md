@@ -38,14 +38,14 @@ The TLA+ specs of bites and the tooling that holds them to the code ([ADR 0096](
 ## Running them
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh  # once: tlz (https://github.com/nevindra/tlz)
+curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/v0.6.0/install.sh | TLZ_VERSION=0.6.0 sh  # once: tlz (https://github.com/nevindra/tlz), the release CI installs
 go test ./...                                            # folders, configurations, plants, drift
 BITES_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres go test ./...   # and the conformance against Postgres
 BITES_PG_URL=... go run ./cmd/mutate pgjobs-lease pgjobs-pause pgjobs-pause-of pgjobs-limit pgmigrate-run   # every planted bug fails its test
 go run ./cmd/mutate concurrency-limiter ws-send-budget topic-membership topic-order ws-upgrade-shutdown jwks-fetch session-revoke app-shutdown handler-timeout middleware-call upload-close poller-park cache-fill   # the specs of the core, no Postgres needed
 go run ./cmd/mutate sqlitejobs-lease sqlitejobs-pause sqlitejobs-limit sqlite-migrate-run sqlite-writer-turn   # SQLite files in t.TempDir(), no server needed
 BITES_PG_URL=... go run ./cmd/mutate password-reset   # writes the application of bites new -auth and runs it
-BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency session-store-revoke   # shared stores on Postgres and Redis
+BITES_PG_URL=... BITES_REDIS_URL=... go run ./cmd/mutate idempotency session-store-revoke cache-lock   # shared stores on Postgres and Redis
 BITES_PG_URL=... BITES_NATS_URL=... go run ./cmd/mutate broker-lifecycle   # pg/notify and natsbroker
 go test -run Configuration . -specs.all                  # the configurations of tier full too
 ```
@@ -53,6 +53,12 @@ go test -run Configuration . -specs.all                  # the configurations of
 A mutation is caught only when its test passed on the code as it is and then fails with the bug back by an assertion of its own, in the test `mutations.json` names or a subtest of it. A test that skips, panics, times out, fails elsewhere or cannot reach a service is reported as `FAIL`, so set the URLs the folder needs.
 
 A Postgres for the conformance: `docker run -d --name bites-pg -e POSTGRES_PASSWORD=pg -p 127.0.0.1:55433:5432 postgres:18`. Results that matched their header are kept in the user cache (`bites-specs`) under the hash of the spec, the configuration and the checker; `BITES_SPECS_NO_CACHE=1` runs everything. The drift check compares with the merge base of `origin/master`, or `BITES_SPECS_BASE`.
+
+## In CI
+
+The `specs` job of `.github/workflows/ci.yml` runs with Postgres, Redis and NATS. It installs tlz at a fixed release and checks its checksum, then runs `go vet`, `go build`, `go test`, `go test -race` and `go run ./cmd/mutate` over every folder that has a `mutations.json`.
+
+For the drift check, a pull request compares with the merge base of `origin/master`. A push to `master` sets `BITES_SPECS_BASE` to the commit the branch was at before the push, since there the merge base is `HEAD` and nothing would differ. When that commit is all zeros or not an ancestor of `HEAD`, it takes the first parent.
 
 ## Writing one
 

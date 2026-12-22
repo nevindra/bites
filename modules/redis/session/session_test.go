@@ -91,7 +91,11 @@ func TestTheStoreKeepsTheContractOfEverySessionStore(t *testing.T) {
 func TestTheStoreKeepsTheContractOnACluster(t *testing.T) {
 	addr := os.Getenv("BITES_REDIS_CLUSTER_ADDR")
 	if addr == "" {
-		t.Skip("BITES_REDIS_CLUSTER_ADDR names no Redis Cluster node, so this test is skipped; for example BITES_REDIS_CLUSTER_ADDR=127.0.0.1:56381")
+		const msg = "BITES_REDIS_CLUSTER_ADDR names no Redis Cluster node, so this test is skipped; for example BITES_REDIS_CLUSTER_ADDR=127.0.0.1:56381"
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + msg)
+		}
+		t.Skip(msg)
 	}
 	c := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{addr}})
 	t.Cleanup(func() { c.Close() })

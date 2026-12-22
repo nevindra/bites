@@ -32,12 +32,17 @@ func newMemory(t *testing.T) storage.Store {
 	return storage.NewMemory(storage.MemoryOptions{MaxSize: smallMax})
 }
 
-// s3URL reads BITES_S3_URL, "http://access:secret@host:port", or skips the test saying so.
+// s3URL reads BITES_S3_URL, "http://access:secret@host:port", or skips the test saying so. In CI a
+// missing one fails it.
 func s3URL(t *testing.T) (endpoint, access, secret string) {
 	t.Helper()
 	raw := os.Getenv("BITES_S3_URL")
 	if raw == "" {
-		t.Skip("BITES_S3_URL is not set: set it to an S3-compatible store, for example http://bites:bitesbites@127.0.0.1:59000, to run the tests of the S3 disk")
+		const msg = "BITES_S3_URL is not set: set it to an S3-compatible store, for example http://bites:bitesbites@127.0.0.1:59000, to run the tests of the S3 disk"
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI is set, so a missing service is a failure and not a skip: " + msg)
+		}
+		t.Skip(msg)
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.User == nil {
