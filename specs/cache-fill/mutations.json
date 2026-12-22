@@ -8,8 +8,8 @@
     "edits": [
       {
         "file": "cache/cache.go",
-        "find": "\tif _, private := c.o.Store.(*Memory); !private {\n\t\tif err := c.o.Store.Set(ctx, c.noteKey(key), []byte(rand.Text()), 2*c.o.ComputeTimeout+time.Second); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tif err := change(); err != nil {\n\t\treturn err\n\t}\n",
-        "replace": "\tif err := change(); err != nil {\n\t\treturn err\n\t}\n\tif _, private := c.o.Store.(*Memory); !private {\n\t\tif err := c.o.Store.Set(ctx, c.noteKey(key), []byte(rand.Text()), 2*c.o.ComputeTimeout+time.Second); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n"
+        "find": "\tif _, private := c.o.Store.(*Memory); !private {\n\t\tif err := c.o.Store.Set(ctx, c.noteKey(key), []byte(rand.Text()), add(twice(c.o.ComputeTimeout), time.Second)); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tif err := change(); err != nil {\n\t\treturn err\n\t}\n",
+        "replace": "\tif err := change(); err != nil {\n\t\treturn err\n\t}\n\tif _, private := c.o.Store.(*Memory); !private {\n\t\tif err := c.o.Store.Set(ctx, c.noteKey(key), []byte(rand.Text()), add(twice(c.o.ComputeTimeout), time.Second)); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n"
       }
     ]
   },
@@ -64,8 +64,8 @@
     "edits": [
       {
         "file": "cache/cache.go",
-        "find": "[]byte(rand.Text()), 2*c.o.ComputeTimeout",
-        "replace": "[]byte(\"written\"+rand.Text()[:0]), 2*c.o.ComputeTimeout"
+        "find": "[]byte(rand.Text()), add(twice(c.o.ComputeTimeout), time.Second)",
+        "replace": "[]byte(\"written\"+rand.Text()[:0]), add(twice(c.o.ComputeTimeout), time.Second)"
       }
     ]
   }

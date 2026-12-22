@@ -288,7 +288,7 @@ func (c *Cache) write(ctx context.Context, k, key string, change func() error) e
 	delete(c.failed, k)
 	c.mu.Unlock()
 	if _, private := c.o.Store.(*Memory); !private {
-		if err := c.o.Store.Set(ctx, c.noteKey(key), []byte(rand.Text()), 2*c.o.ComputeTimeout+time.Second); err != nil {
+		if err := c.o.Store.Set(ctx, c.noteKey(key), []byte(rand.Text()), add(twice(c.o.ComputeTimeout), time.Second)); err != nil {
 			return err
 		}
 	}
@@ -300,6 +300,17 @@ func (c *Cache) write(ctx context.Context, k, key string, change func() error) e
 	c.mu.Unlock()
 	return nil
 }
+
+// add and twice stop at the longest duration: a sum that wraps would end a context at once, and
+// would give a note that must outlive a run one that lives a second.
+func add(a, b time.Duration) time.Duration {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func twice(d time.Duration) time.Duration { return add(d, d) }
 
 // noteKey is the store key of the note of a key that c.key has accepted.
 func (c *Cache) noteKey(key string) string { return c.o.Prefix + ":t:" + key }
@@ -543,7 +554,7 @@ func (c *Cache) start(ctx context.Context, j *job) (*flight, bool) {
 	go func() {
 		bound := c.o.ComputeTimeout
 		if j.ro.exclusive {
-			bound *= 2
+			bound = twice(bound)
 		}
 		runCtx, cancel := context.WithTimeout(runCtx, bound)
 		defer cancel()
