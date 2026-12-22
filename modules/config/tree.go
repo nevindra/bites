@@ -235,6 +235,11 @@ func parseYAML(data []byte) (*node, []fileProblem, *fileProblem) {
 				}
 			}
 		}
+		// The library's text for an alias with no anchor quotes its name, which is the rest of a
+		// value written with a leading *, a password among them: it is not passed on.
+		if rest, ok := strings.CutPrefix(msg, "unknown anchor '"); ok {
+			line, msg = aliasLine(data, strings.TrimSuffix(rest, "' referenced")), yamlUnknownAlias
+		}
 		return nil, nil, &fileProblem{"", line, "not valid YAML: " + msg}
 	}
 	var probs []fileProblem
@@ -249,6 +254,14 @@ func parseYAML(data []byte) (*node, []fileProblem, *fileProblem) {
 		return nil, nil, &fileProblem{"", root.line, "the top-level value must be a mapping of settings"}
 	}
 	return root, probs, nil
+}
+
+const yamlUnknownAlias = "a value that starts with * is read as an alias, and no anchor has its name: quote the value"
+
+// aliasLine is the line of the first *name in data, which the library's error does not give.
+func aliasLine(data []byte, name string) int {
+	at := max(bytes.Index(data, []byte("*"+name)), 0)
+	return 1 + bytes.Count(data[:at], []byte{'\n'})
 }
 
 const yamlSecondWay = "a tag, an anchor or a merge key is a second way to write a value; write the value"

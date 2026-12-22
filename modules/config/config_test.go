@@ -1616,3 +1616,41 @@ func TestASettingsTypeThatContainsItselfIsRefusedAtLoad(t *testing.T) {
 	}
 	config.Load[Twice](config.Sources{})
 }
+
+func TestNoParseErrorOfAFileHoldsAValue(t *testing.T) {
+	const secret = "hunter2secret"
+	type S struct {
+		Password bites.Secret `env:"DB_PASSWORD"`
+	}
+	for name, texts := range map[string][]string{
+		"a.yaml": {
+			"db_password: *%s", "db_password: [*%s]", "<<: *%s", "a: 1\n---\nb: *%s", "db_password: \"%s", "db_password: '%s",
+			"db_password: !%s", "db_password: !!int %s", "db_password: &%s", "db_password: %%%s", "db_password: @%s",
+			"db_password: `%s", "db_password: |%s", "db_password: >%s", "db_password: {%s", "db_password: !h!%s x",
+			"db_password: \"\\q%s\"", "db_password: %s: x", "db_password: - %s", "%%TAG !x! %s\n---\n", "db_password: \x01%s",
+		},
+		"a.json": {
+			`{"db_password": %s}`, `{"db_password": "%s`, `{"db_password": "\q%s"}`, `{"db_password": 1%s}`,
+			`{"db_password": "%s" "x"}`, `{"db_password": "x"} %s`, `{"db_password": n%s}`,
+		},
+		".env": {`DB_PASSWORD="%s`, `DB_PASSWORD=${%s}`, `DB_PASSWORD='%s' x`},
+	} {
+		for _, format := range texts {
+			text := fmt.Sprintf(format, secret)
+			_, err := config.Load[S](config.Sources{Files: []config.File{{FS: files(map[string]string{name: text}), Name: name}}})
+			if err == nil {
+				t.Errorf("%s %q: no error", name, text)
+			} else if strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("%s %q: the error holds the value:\n%v", name, text, err)
+			}
+		}
+	}
+}
+
+func TestAnAliasWithNoAnchorSaysToQuoteTheValueAndNamesItsLine(t *testing.T) {
+	type S struct {
+		Password bites.Secret `env:"DB_PASSWORD"`
+	}
+	e := loadErr[S](t, config.Sources{Files: []config.File{{FS: files(map[string]string{"a.yaml": "a: 1\ndb_password: *hunter2secret\n"}), Name: "a.yaml"}}})
+	has(t, e.Error(), "a.yaml: not valid YAML: a value that starts with * is read as an alias, and no anchor has its name: quote the value (file a.yaml, line 2)")
+}
