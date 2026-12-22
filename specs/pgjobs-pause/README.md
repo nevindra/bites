@@ -4,7 +4,7 @@
 
 Last verified against the code: fbadf2d (2026-12-23)
 
-Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): the claim writes its lease from `clock_timestamp()`, after any wait for the queue's row, where it counted it from before the wait. The sub-select that reads the pause `FOR SHARE` and the order of the statements did not change, so the model, which has no lease, is unchanged.
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): the claim writes its lease from `clock_timestamp()`, after any wait for the queue's row, where it counted it from before the wait. The sub-select that reads the pause `FOR SHARE` and the order of the statements did not change, so the model, which has no lease, is unchanged. In the same issue `Queue.claim` may run both claim statements for a queue, one after the other in transactions of their own; each reads the pause for itself.
 
 Read again for the change of 2026-12-23 (issue #202): the claim takes its rows as `id = ANY(ARRAY(SELECT ... LIMIT n FOR UPDATE SKIP LOCKED))` where it took them as `id IN (SELECT ...)`. The select that reads the pause `FOR SHARE` is inside it as before and is run once, before any job is locked, so a claim still waits for a Pause under way and then takes nothing, and the model is unchanged.
 

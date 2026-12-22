@@ -386,9 +386,9 @@ type KindOptions struct {
 | `MaxAttempts` | **20** | the attempts a job has unless its enqueue says; 1 is never retried |
 | `Timeout` | **1 minute** | bounds one attempt: its `ctx` is cancelled with `context.DeadlineExceeded`, and an error after it begins `the attempt ran past its timeout of <d>` |
 | `Backoff` | `DefaultBackoff` | the wait after failed attempt n; a negative result is zero. `Kind` calls it for attempts 1 to `MaxAttempts`-1 (at most 1000) and refuses one that panics; a panic at a later attempt, which an enqueue's `MaxAttempts` allows, is recovered and logged at Error, and the job waits the time of `DefaultBackoff` |
-| `MaxRunningPerKey` | no limit | how many jobs of the kind with one `EnqueueOptions.LimitKey` run at once; an Enqueue with a key is refused without it |
+| `MaxRunningPerKey` | no limit | how many jobs of the kind with one `EnqueueOptions.LimitKey` run at once; an Enqueue with a key is refused without it, and a job with no key, one a schedule enqueued included, is not limited |
 
-A job whose key has no free place stays available and is claimed when one ends in this process, and within `PollEvery` when it ends in another. A claim ranks only the first due jobs, so when one key fills them the Worker claims again at once for the other keys. The claim counts the running jobs of each key inside its `IMMEDIATE` transaction, so no lock beyond SQLite's own is taken. The limit counts running rows, not handlers: a handler still at work after its job was cancelled, completed with `Job.Complete` or taken back after its lease frees its place early.
+A job whose key has no free place stays available and is claimed when one ends in this process, and within `PollEvery` when it ends in another. A claim ranks only the first due jobs, so when one key fills them the Worker claims again at once for the other keys. The claim counts the running jobs of each key inside its `IMMEDIATE` transaction, so no lock beyond SQLite's own is taken. After a kind moves to another queue, the jobs stored in the old one keep the limit there. The limit counts running rows, not handlers: a handler still at work after its job was cancelled, completed with `Job.Complete` or taken back after its lease frees its place early.
 
 ### `sqlite/jobs.Kind`
 

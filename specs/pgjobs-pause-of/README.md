@@ -4,7 +4,7 @@
 
 Last verified against the code: fbadf2d (2026-12-23)
 
-Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): the claim and the heartbeat changed; `pauseOf`, `makeQueue`, `pause` and `resume` did not, so the model is unchanged.
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): the claim and the heartbeat changed; `pauseOf`, `makeQueue`, `pause` and `resume` did not, so the model is unchanged. Nor did they when, in the same issue, the claim learned to pass over the keyed jobs of a limited kind.
 
 Read again for the change of 2026-12-23 (issue #202): the claim, the rescue and the prune changed the form of their limited select; `pauseOf`, `makeQueue`, `pause` and `resume` did not change, so the model is unchanged.
 

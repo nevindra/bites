@@ -244,6 +244,9 @@ _, err = enrollPhoto.Enqueue(ctx, tx, Photo{ID: id}, jobs.EnqueueOptions{LimitKe
 
 The claims of a queue with such a kind take a lock, one instance at a time. Each reads past the due jobs of keys at their limit, about **76 ms** on 200,000 of them. Give the kind a queue of its own when other work is busy.
 
+- A job enqueued with no `LimitKey` is not limited, one a schedule enqueued included.
+- After you move the kind to another queue, the jobs stored in the old one keep the limit. Keep the old queue in `Options.Queues` until it is empty.
+
 The limit counts running rows, not handlers. A handler that goes on after its job was cancelled, completed with `Job.Complete`, or taken back after its lease ran out frees its place early. A handler that must never overlap another of its key keeps its own lock (an advisory lock on the key, in its transaction) beside the limit.
 
 ## Pausing a queue

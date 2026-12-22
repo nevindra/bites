@@ -408,7 +408,8 @@ SELECT id, due FROM ins WHERE CASE WHEN due THEN pg_notify($13, $14) IS NOT NULL
 		// again for each row of an outer scan, each run passes over the jobs taken so far, and a claim
 		// of one takes every due job (issue #202). The outer statement does not repeat the state: the
 		// select has locked the rows and read their state under the lock. rescue and prune have the
-		// same form.
+		// same form. $8 is the kinds limited per key: a job of theirs with a key is chosen and not
+		// taken, since only claimLimited, under the lock, may count its key (Queue.claim).
 		claim: `UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + written(1) + `, lease_until = ` + written(1) + ` + ` + us(2) + `, claim = $3
 WHERE id = ANY(ARRAY(
 	SELECT id FROM ` + t + `
@@ -417,6 +418,7 @@ WHERE id = ANY(ARRAY(
 	ORDER BY priority DESC, run_at, id
 	LIMIT $6
 	FOR UPDATE SKIP LOCKED))
+AND (limit_key IS NULL OR NOT (kind = ANY($8)))
 RETURNING ` + cols + `, ` + left,
 		// The writes that end an attempt are guarded by its claim. complete also ends an attempt whose
 		// handler completed it in its own transaction (completeIn), and fail also ends one whose

@@ -643,7 +643,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 	var limited [][2]any
 	c.mu.Lock()
 	for _, name := range kinds {
-		if k := c.kinds[name]; k != nil && k.maxPerKey > 0 && k.queue == queue {
+		if k := c.kinds[name]; k != nil && k.maxPerKey > 0 {
 			limited = append(limited, [2]any{name, k.maxPerKey})
 		}
 	}

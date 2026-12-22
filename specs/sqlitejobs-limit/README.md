@@ -6,6 +6,8 @@ Last verified against the code: fbadf2d (2026-12-23)
 
 Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): `Queue.claim` returns the end of its lease with the clock's monotonic reading, and the rescue leaves out the jobs its own process holds, so a running row is freed later or as before, never earlier. `qClaim` did not change, so the model is unchanged.
 
+Read again for the change of 2026-12-23 (issue #206, limits): `Queue.claim` gives `qClaim` every kind limited per key, where it gave only those whose queue it claims, so the jobs a kind left in the queue it moved from are counted and ranked too. The statement and its transaction did not change, so the model is unchanged; `TestJobsLeftInTheOldQueueOfALimitedKindThatMovedKeepItsLimit` in `modules/sqlite/jobs/limit_test.go` holds the rule.
+
 Read again after `gofmt` alignment of `modules/sqlite/jobs/jobs.go` and commit `8f08497`: the limited-claim statements did not change, so the model is unchanged.
 
 Read again for the working-tree change of 2026-12-15 (issue #46). `sqlite/jobs` declares its statements once per `sqlite.Database`, on the database its Queue was made on, so each is named `c.st.qName` where it was `st.qName`. No statement's SQL and no transaction changed, so the model is unchanged. In the same change (issue #49) the pool's writes take turns on one writer connection: that orders the writers of one process, which SQLite's write lock did already, and the model's statements stay atomic.
@@ -39,7 +41,7 @@ The key's jobs (`available`, `running`, `done`, as committed), the handlers stil
 
 ## What it leaves out
 
-Other keys and kinds (their jobs pass through the same claims and do not count against this key), priorities and the order of a batch (which jobs a claim takes is the rank's; the model takes any of the right number), the lease and the rescue (a job taken back is available again, as at the start), and the queue's pause. The serialization of the claim's transaction is SQLite's (`BEGIN IMMEDIATE`), taken from SQLite, not modelled.
+Other keys and kinds (their jobs pass through the same claims and do not count against this key), priorities and the order of a batch (which jobs a claim takes is the rank's; the model takes any of the right number), the lease and the rescue (a job taken back is available again, as at the start), and the queue's pause. One key with jobs in two queues, as after its kind moved, needs no more: the write lock is the database's, so claims of different queues take turns as claims of one do. The serialization of the claim's transaction is SQLite's (`BEGIN IMMEDIATE`), taken from SQLite, not modelled.
 
 ## Configurations
 

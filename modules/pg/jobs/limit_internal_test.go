@@ -68,3 +68,51 @@ func TestAClaimThatWaitsForAnotherClaimOfTheQueueCountsTheJobsItTook(t *testing.
 		t.Fatal("a second claim returned while the first was under way; it must wait for it")
 	}
 }
+
+// Issue #206 (twins-1): a queue that is no limited kind's own pays for the limit only when it holds
+// jobs a limited kind left there. Its other jobs are claimed without the queue's lock, which here
+// another claim holds, and the job left behind only under it.
+func TestAQueueALimitedKindMovedFromTakesTheLocksOnlyForTheJobsLeftThere(t *testing.T) {
+	_, pool := pauseWorld(t)
+	ctx := context.Background()
+	qs := map[string]int{DefaultQueue: 5, "uploads": 5}
+	nop := func(context.Context, Job[struct{}]) error { return nil }
+	old := NewWith(pool, Options{Queues: qs}).Kind("upload", nop, KindOptions{MaxRunningPerKey: 1})
+	c := NewWith(pool, Options{Queues: qs})
+	c.Kind("upload", nop, KindOptions{MaxRunningPerKey: 1, Queue: c.Named("uploads")})
+	other := c.Kind("other", nop)
+	for range 2 {
+		if _, err := old.Enqueue(ctx, pool, struct{}{}, EnqueueOptions{LimitKey: "alice"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := other.Enqueue(ctx, pool, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+DefaultQueue); err != nil {
+		t.Fatal(err)
+	}
+	soon, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	kinds := []string{"other", "upload"}
+	recs, _, err := c.claim(soon, DefaultQueue, 10, kinds, nil)
+	if err != nil || len(recs) != 1 || recs[0].Kind != "other" {
+		t.Fatalf("beside a claim that holds the queue's lock a claim took %d jobs (%v), want the one job of the kind with no limit", len(recs), err)
+	}
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if recs, _, err := c.claim(short, DefaultQueue, 10, kinds, nil); err == nil {
+		t.Fatalf("the claim of the jobs left behind took %d without waiting for the queue's lock", len(recs))
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if recs, _, err := c.claim(ctx, DefaultQueue, 10, kinds, nil); err != nil || len(recs) != 1 || recs[0].LimitKey != "alice" {
+		t.Fatalf("with the lock free the claim took %d of alice's jobs (%v), want 1", len(recs), err)
+	}
+}

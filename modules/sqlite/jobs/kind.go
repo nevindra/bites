@@ -213,7 +213,9 @@ type KindOptions struct {
 	// MaxRunningPerKey is how many jobs of the kind with one EnqueueOptions.LimitKey run at once:
 	// "one upload per user at a time" is 1. A job whose key has no free place waits, available, and
 	// is claimed when one ends; it is not snoozed or counted. Zero means no limit, and an Enqueue
-	// with a LimitKey is then refused. The claim counts the running jobs of each key inside its
+	// with a LimitKey is then refused. A job enqueued with no LimitKey is not limited, one a schedule
+	// enqueued included. The jobs stored in a queue before the kind moved from it keep the limit
+	// there. The claim counts the running jobs of each key inside its
 	// IMMEDIATE transaction, so no lock beyond SQLite's own is taken (pg/jobs takes an advisory lock
 	// for the instances it serves). The limit counts running rows, not handlers: a handler still at
 	// work after its job was cancelled, completed with Job.Complete or taken back after its lease

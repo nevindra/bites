@@ -214,9 +214,12 @@ type KindOptions struct {
 	// once, across every instance: "one upload per user at a time" is 1. A job whose key has no
 	// free place waits, available, and is claimed when one ends; it is not snoozed or counted.
 	// Zero means no limit, and an Enqueue with a LimitKey is then refused. Every instance
-	// that registers the kind must give the same number. The claims of a queue that has such a
-	// kind take a lock on the queue, one instance at a time: give limited kinds a queue of their
-	// own when their queue is busy. The limit counts running rows, not handlers: a handler still at
+	// that registers the kind must give the same number. A job enqueued with no LimitKey is not
+	// limited, one a schedule enqueued included. The claims of a queue that has such a kind take a
+	// lock on the queue, one instance at a time: give limited kinds a queue of their own when their
+	// queue is busy. The jobs stored in a queue before the kind moved from it keep the limit there;
+	// while one key has jobs in both queues, two instances that claim one from each at the same
+	// moment may both start theirs. The limit counts running rows, not handlers: a handler still at
 	// work after its job was cancelled, completed with Job.Complete or taken back after its lease
 	// frees its place early, so one more than the limit may run for that while.
 	MaxRunningPerKey int

@@ -441,7 +441,7 @@ RETURNING id`, on...)
 		qExisting = sqlite.NewQuery[uuid.UUID](`SELECT id FROM bites_jobs WHERE kind = $1 AND unique_key = $2 AND state IN ('available', 'running')`, on...)
 
 		// qClaim takes up to $6 due jobs of queue $4 whose kind is in $5 and whose id is not in $7, for
-		// a lease until $2 under the claim $3. $8 is the kinds of the queue limited per key, as
+		// a lease until $2 under the claim $3. $8 is the kinds limited per key, whichever queue is theirs, as
 		// [[kind, most], ...]: the running jobs of each limited key are counted, a key at its limit is
 		// left out, and the due jobs of the other keys are ranked within the first four times the batch
 		// of them, so a batch takes no more of a key than its free places. It runs inside sqlite.WithTx,

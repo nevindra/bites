@@ -4,7 +4,7 @@
 
 Last verified against the code: fbadf2d (2026-12-23)
 
-Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): `Queue.claim` returns the end of its lease with the clock's monotonic reading, and `qRescue` leaves out the jobs its own process holds. `qDue`, `qClaim`'s reading of `paused_at`, `qPause` and `qResume` did not change, so the model is unchanged.
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): `Queue.claim` returns the end of its lease with the clock's monotonic reading, and `qRescue` leaves out the jobs its own process holds. `qDue`, `qClaim`'s reading of `paused_at`, `qPause` and `qResume` did not change, so the model is unchanged. In the same issue `Queue.claim` gives `qClaim` every kind limited per key and not only the queue's own, which the pause does not read.
 
 Read again after `gofmt` alignment of `modules/sqlite/jobs/jobs.go` and commit `8f08497`: the pause, resume and claim statements did not change, so the model is unchanged.
 

@@ -151,7 +151,7 @@ func TestTheClaimReadsNoMoreWhenTheTableKeepsMoreFinishedJobs(t *testing.T) {
 // explainClaim is the plan of a claim of n, run and rolled back, and the buffers it read.
 func explainClaim(t *testing.T, c *Queue, pool *pg.Pool, n int) (plan string, buffers int) {
 	t.Helper()
-	return explain(t, pool, c.q.claim, c.at(), micros(time.Minute), [16]byte{1}, DefaultQueue, []string{"send"}, n, [][16]byte{})
+	return explain(t, pool, c.q.claim, c.at(), micros(time.Minute), [16]byte{1}, DefaultQueue, []string{"send"}, n, [][16]byte{}, []string{})
 }
 
 // explain is the plan of a statement, run and rolled back, and the buffers it read.

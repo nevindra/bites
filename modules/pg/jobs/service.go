@@ -535,7 +535,30 @@ func (r *runner) claimOnce(q string) (again bool) {
 	r.mu.Lock()
 	free := r.free[q]
 	r.mu.Unlock()
-	return (len(recs) == maxBatch && free > 0) || (keyed && len(recs) < n)
+	if len(recs) == 0 || len(recs) == n {
+		return len(recs) == maxBatch && free > 0
+	}
+	// Came short: a limited claim, by a prefix one key filled; a plain one, by the jobs of a limited
+	// kind that moved from q, which it passed over and the next claim takes under the lock.
+	limited, _, here := r.c.limitedKinds(q, r.kinds)
+	return keyed || (len(limited) > 0 && !here)
+}
+
+// limitedKinds is those of kinds that are limited per key, each with its MaxRunningPerKey, and
+// whether one of them is queue's. A kind counts whichever queue is its own: a queue it moved from
+// still holds the jobs stored before.
+func (c *Queue) limitedKinds(queue string, kinds []string) (limited []string, most []int32, here bool) {
+	limited, most = []string{}, []int32{}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, name := range kinds {
+		if k := c.kinds[name]; k != nil && k.maxPerKey > 0 {
+			limited = append(limited, name)
+			most = append(most, int32(k.maxPerKey))
+			here = here || k.queue == queue
+		}
+	}
+	return limited, most, here
 }
 
 // claimed is a job a claim took.
@@ -729,16 +752,7 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		}
 		c.queuesMade.Store(true)
 	}
-	var limited []string
-	var most []int32
-	c.mu.Lock()
-	for _, name := range kinds {
-		if k := c.kinds[name]; k != nil && k.maxPerKey > 0 && k.queue == queue {
-			limited = append(limited, name)
-			most = append(most, int32(k.maxPerKey))
-		}
-	}
-	c.mu.Unlock()
+	limited, most, here := c.limitedKinds(queue, kinds)
 	// take runs a claim statement. The lease this instance counts on is what the statement says is
 	// left of it from when it began, counted on this instance's clock from before it was sent: it
 	// ends no later than the one the database wrote, whatever the clocks' skew, and the time the
@@ -760,12 +774,17 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 			return claimed{Record: rec, until: sent.Add(time.Duration(left) * time.Microsecond)}, err
 		})
 	}
-	if len(limited) == 0 {
-		recs, err := take(c.db, c.q.claim)
-		return recs, token, err
+	if !here {
+		// Only a claim under the lock below counts a key, and a queue that is no limited kind's own
+		// holds their jobs only from before the kind moved. So the claim that takes no lock goes
+		// first and leaves those jobs, and the lock is taken once it finds no other.
+		recs, err := take(c.db, c.q.claim, limited)
+		if err != nil || len(limited) == 0 || len(recs) > 0 {
+			return recs, token, err
+		}
 	}
-	// A kind of this queue is limited per key: the lock first, in its own statement, so the claim's
-	// snapshot is taken after the claim before it has committed (specs/pgjobs-limit).
+	// The lock first, in its own statement, so the claim's snapshot is taken after the claim before
+	// it has committed (specs/pgjobs-limit).
 	var recs []claimed
 	err := pgx.BeginFunc(ctx, c.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+queue); err != nil {

@@ -140,3 +140,16 @@ The figures of the sections above were not taken with the plan that broke the li
 The first run of the array form was the slowest of its five, 0.8 to 2.7 ms: it was the first claim on the table. `TestTheClaimReadsNoMoreWhenTheTableKeepsMoreFinishedJobs` holds the plan (the claim index, then the primary key) and that a claim reads no more buffers beside 100,000 completed jobs than beside 10,000. On a million, `TestTheClaimQueryIsAnIndexScanOnATableOfAMillionCompletedJobs`, now in `claim_internal_test.go` and explaining the statement the Queue runs instead of a copy of it, printed 0.22 ms and 15 buffers of the claim index.
 
 **The sweeps of the other stores** (`pg/cache`, `pg/idempotency`, `pg/ratelimit`, `pg/session`) are `DELETE ... WHERE key IN (SELECT key ... LIMIT 1000 FOR UPDATE SKIP LOCKED)` with no filter on the outer table. Tried on tables of their shape, fresh, or analyzed with 0, 1, 2, 10, 200 and 50,000 live rows, then given 1,001, 3,000 and 20,000 expired rows, under a custom and a generic plan: 168 statements, each deleted exactly 1,000. They were left as they are.
+
+## A limited kind registered on another queue (2026-12-23)
+
+Issue #206: a kind limited per key is now limited in every queue that holds its jobs. The question is what the queues that hold none pay on an instance that registers one. A test stored 20,000 due jobs of a kind with no limit on `default`, analyzed the table, then started one or three Workers in one process with one or eight workers on `default`, and timed to the last handler; "beside" also registers a second kind with `MaxRunningPerKey: 1` on another queue. Four interleaved rounds of each, Postgres 18.7 in Docker over loopback, Ryzen 7 9700X, Go 1.27, on fbadf2d plus the change, not pinned and with other builds running on the machine, so the spread is wide and only the comparison is meant. Jobs a second, lowest to highest:
+
+| Workers | No limited kind | Beside, the lock for every claim (rejected) | No limited kind, second session | Beside, as built |
+|---|---|---|---|---|
+| 1 instance, 1 worker | 3,061 to 4,929 | 1,395 to 1,955 | 3,945 to 5,228 | 2,881 to 5,314 |
+| 1 instance, 8 workers | 7,742 to 17,724 | 4,489 to 6,362 | 7,059 to 18,585 | 10,714 to 16,816 |
+| 3 instances, 1 worker | 5,327 to 12,015 | 1,594 to 2,105 | 6,143 to 11,582 | 7,117 to 11,459 |
+| 3 instances, 8 workers | 22,103 to 29,275 | 5,592 to 7,078 | 9,931 to 28,924 | 7,982 to 28,992 |
+
+As built, a queue that is no limited kind's own is claimed by the statement with no lock, which passes over a limited kind's jobs with a key, and under the lock only when that claim takes nothing. sqlite/jobs has one claim statement and one write lock, and gives it every limited kind: 1,059 to 1,930 jobs a second without and 1,024 to 2,057 with one worker, 4,558 to 6,009 and 5,102 to 5,627 with eight, four rounds of 10,000 jobs.

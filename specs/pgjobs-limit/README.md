@@ -6,6 +6,8 @@ Last verified against the code: fbadf2d (2026-12-23)
 
 Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): `claimLimited` writes `attempted_at` and `lease_until` from `clock_timestamp()` and returns how much of the lease is left; the lock, what the claim counts and how it ranks did not change, so the model is unchanged.
 
+Read again for the change of 2026-12-23 (issue #206, limits): `Queue.claim` takes a kind as limited in every queue it claims from, where it did only in the kind's own, so the jobs a kind left in the queue it moved from are claimed by `claimLimited` under that queue's lock too. A claim of a queue that is no limited kind's own runs the plain `claim` first, which does not take a limited kind's jobs with a key, and goes on to the lock and `claimLimited` when it took nothing. The claims of one queue that take jobs of the key are the model's as before, so the model is unchanged; `TestJobsLeftInTheOldQueueOfALimitedKindThatMovedKeepItsLimit` and `TestAQueueALimitedKindMovedFromTakesTheLocksOnlyForTheJobsLeftThere` in `modules/pg/jobs` hold the rule.
+
 Read again for the change of 2026-12-23 (issue #202): the claim of a queue with no limited kind, the rescue and the prune changed from `id IN (SELECT ... LIMIT n ...)` to `id = ANY(ARRAY(SELECT ... LIMIT n ...))`. `claimLock` and `claimLimited`, which this model is of, did not change, so the model is unchanged. That a claim of n takes at most n jobs is not modelled here: the limit of this model is a key's, not the batch's.
 
 Read again after `gofmt` alignment of `buildQueries` and commit `8f08497`: `claimLock` and `claimLimited` did not change, so the model is unchanged.
@@ -24,7 +26,7 @@ The word for the key is now "limit key" (`EnqueueOptions.LimitKey`, the column `
 
 Read again after `Options.Pool` became `Options.DB`, a field renamed and typed as an interface: `claim` and `Pause` run the same statements in the same order, so the model is unchanged.
 
-Sources: `modules/pg/jobs/jobs.go` (buildQueries), `modules/pg/jobs/service.go` (Queue.claim, runner.claimAll, runner.claimOnce)
+Sources: `modules/pg/jobs/jobs.go` (buildQueries), `modules/pg/jobs/service.go` (Queue.claim, Queue.limitedKinds, runner.claimAll, runner.claimOnce)
 
 ## What it models
 
@@ -32,7 +34,7 @@ The key's jobs (`available`, `running`, `done`, as committed, and which uncommit
 
 ## What it leaves out
 
-Other keys and kinds (their jobs pass through the same claims and do not count against this key), priorities and the order of a batch, the lease and the rescue (a rescued job is available again, as at the start), and the queue's pause. The column `limit_key` and the index of running keys are taken as made: version 3 of `Queue.Migrations`, which `pg/migrate.Run` applies before the app starts ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Take` takes any free place's worth of jobs; which ones the code takes is the ranking's, argued rather than modelled: a job's rank in a prefix of the claim's order is its rank among all the key's due jobs, since the rank follows the same order. In the code the ranking alone keeps two claims of the same rows apart (each ranks the job the other took, uncommitted, first, and `SKIP LOCKED` passes over it); the model's run without the lock happens in the code when a job of the key that ranks higher arrives, or a job is reordered, between the two snapshots, which is the run the conformance test plays.
+Other keys and kinds (their jobs pass through the same claims and do not count against this key), priorities and the order of a batch, the lease and the rescue (a rescued job is available again, as at the start), and the queue's pause. One key with jobs in two queues, as after its kind moved: `claimLock` names the queue, so two claims, one of each, do not wait for each other and may each count the key as free (the run `SerializeClaims = FALSE` shows); the lock's scope is a decision not taken. The column `limit_key` and the index of running keys are taken as made: version 3 of `Queue.Migrations`, which `pg/migrate.Run` applies before the app starts ([ADR 0098](../../docs/adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)). `Take` takes any free place's worth of jobs; which ones the code takes is the ranking's, argued rather than modelled: a job's rank in a prefix of the claim's order is its rank among all the key's due jobs, since the rank follows the same order. In the code the ranking alone keeps two claims of the same rows apart (each ranks the job the other took, uncommitted, first, and `SKIP LOCKED` passes over it); the model's run without the lock happens in the code when a job of the key that ranks higher arrives, or a job is reordered, between the two snapshots, which is the run the conformance test plays.
 
 The model counts rows, as the code does, and not handlers: a handler that goes on after its row stopped running (cancelled from another instance, completed with `Job.Complete`, taken back after its lease) frees its place early, a race ADR 0095 accepts under "The limit counts rows, not handlers".
 
