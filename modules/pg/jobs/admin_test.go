@@ -290,3 +290,53 @@ func TestTheErrorsOfAnAdminCallThatBlameTheCallerStateTheirStatus(t *testing.T) 
 		t.Errorf("ErrFinished is not a 409")
 	}
 }
+
+// With a poll of an hour, only the wake-up of Retry and of Resume can start these jobs in time.
+func TestRetryAndResumeWakeAWorkerThatWaitsForItsNextPoll(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(jobs.Options{Notify: newNotifier(w), PollEvery: time.Hour})
+	ran := make(chan string, 4)
+	k := c.Kind("k", func(_ context.Context, job jobs.Job[mail]) error {
+		ran <- job.Args.To
+		return jobs.Fail(errors.New("no"))
+	})
+	first := enqueue(t, k, w.pool, mail{To: "retried"})
+	serve(t, c)
+	want := func(what, name string) {
+		t.Helper()
+		select {
+		case got := <-ran:
+			if got != name {
+				t.Fatalf("%s ran %q, want %q", what, got, name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("five seconds after %s the Worker has not claimed: nothing woke it", what)
+		}
+	}
+	// idle returns once the Worker has looked for jobs, found none and waits.
+	idle := func() { time.Sleep(300 * time.Millisecond) }
+
+	want("the start", "retried")
+	waitFor(t, "the first attempt to be recorded", func() bool { return get(t, c, first.ID).State == jobs.StateFailed })
+	idle()
+	if err := c.Retry(ctx, w.pool, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	want("Retry", "retried")
+
+	if _, err := c.Pause(ctx, w.pool, jobs.DefaultQueue, "a test"); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, k, w.pool, mail{To: "paused"})
+	idle()
+	select {
+	case got := <-ran:
+		t.Fatalf("%q ran while its queue was paused", got)
+	default:
+	}
+	if err := c.Resume(ctx, w.pool, jobs.DefaultQueue); err != nil {
+		t.Fatal(err)
+	}
+	want("Resume", "paused")
+}

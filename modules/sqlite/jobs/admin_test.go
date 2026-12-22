@@ -3,6 +3,7 @@ package jobs_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,7 +89,11 @@ func TestCancelTellsARunningJobThroughItsContextAndItsResultIsNotRecorded(t *tes
 	if err := c.Cancel(ctx, w.pool, id); err != nil {
 		t.Fatal(err)
 	}
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second): // the first heartbeat, which would tell it too, comes after ten
+		t.Fatal("five seconds after Cancel through the pool the job of this process has not been told")
+	}
 	if !errors.Is(cause, jobs.ErrLost) {
 		t.Fatalf("the running job's ctx ended with %v, want ErrLost", cause)
 	}
@@ -227,6 +232,22 @@ func TestPruneDeletesCompletedAndFailedJobsPastTheirRetention(t *testing.T) {
 	}
 }
 
+func TestPruneDeletesEveryOldJobInBatchesOfAThousand(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	for _, n := range []int{1000, 1001, 2500} {
+		if _, err := w.pool.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $1)
+			INSERT INTO bites_jobs (id, kind, queue, state, args, priority, attempt, max_attempts, scheduled_at, run_at, created_at, finished_at)
+			SELECT printf('00000000-0000-7000-8000-%012x', i), 'k', 'default', 'completed', '{}', 0, 1, 20, $2, $2, $2, $2 FROM n`, n, old); err != nil {
+			t.Fatal(err)
+		}
+		if got := must(c.Prune(ctx)); got != n || w.count() != 0 {
+			t.Fatalf("Prune deleted %d of %d old jobs, %d left", got, n, w.count())
+		}
+	}
+}
+
 func TestListPagesThroughTheJobsNewestFirstAndFiltersByStateAndKind(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(jobs.Options{})
@@ -252,11 +273,32 @@ func TestListPagesThroughTheJobsNewestFirstAndFiltersByStateAndKind(t *testing.T
 func TestListCoversAllFilterCombinationsAndUsesPrimaryKeyIndexForKeysetPagination(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(jobs.Options{Queues: map[string]int{"default": 1, "mail": 1}})
-	a := c.Kind("a", func(context.Context, jobs.Job[mail]) error { return nil })
-	b := c.Kind("b", func(context.Context, jobs.Job[mail]) error { return nil }, jobs.KindOptions{Queue: c.Named("mail")})
-	e1 := enqueue(t, a, w.pool, mail{To: "1"})
-	e2 := enqueue(t, a, w.pool, mail{To: "2"})
-	e3 := enqueue(t, b, w.pool, mail{To: "3"})
+	// One job of each kind in each queue in each state, twice: a filter that is not applied, or is
+	// applied to another column, lists a job it should not.
+	kinds := []*jobs.Kind[mail]{
+		c.Kind("a", func(context.Context, jobs.Job[mail]) error { return nil }),
+		c.Kind("b", func(context.Context, jobs.Job[mail]) error { return nil }),
+	}
+	type stored struct {
+		id                 uuid.UUID
+		state, queue, kind string
+	}
+	var all []stored // oldest first
+	for range 2 {
+		for i := range 8 {
+			k, queue, state := kinds[i&1], []string{"default", "mail"}[i>>1&1], jobs.StateAvailable
+			e := enqueue(t, k, w.pool, mail{}, jobs.EnqueueOptions{Queue: c.Named(queue)})
+			if i&4 != 0 {
+				state = jobs.StateCancelled
+				if err := c.Cancel(ctx, w.pool, e.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			all = append(all, stored{e.ID, string(state), queue, k.Name()})
+		}
+	}
+	slices.SortFunc(all, func(a, b stored) int { return strings.Compare(a.id.String(), b.id.String()) })
+	before := all[12].id
 	for mask := range 16 {
 		var o jobs.ListOptions
 		if mask&8 != 0 {
@@ -269,14 +311,24 @@ func TestListCoversAllFilterCombinationsAndUsesPrimaryKeyIndexForKeysetPaginatio
 			o.Kind = "a"
 		}
 		if mask&1 != 0 {
-			o.Before = e3.ID
+			o.Before = before
 		}
 		rows, err := c.List(ctx, o)
 		if err != nil {
 			t.Fatalf("mask=%d List(%+v): %v", mask, o, err)
 		}
-		if mask == 15 && (len(rows) != 2 || rows[0].ID != e2.ID || rows[1].ID != e1.ID) {
-			t.Fatalf("mask=15 got %v, want [%s %s]", rows, e2.ID, e1.ID)
+		var got, want []uuid.UUID
+		for _, r := range rows {
+			got = append(got, r.ID)
+		}
+		for _, j := range slices.Backward(all) {
+			if (o.State == "" || j.state == string(o.State)) && (o.Queue == "" || j.queue == o.Queue) &&
+				(o.Kind == "" || j.kind == o.Kind) && (mask&1 == 0 || j.id.String() < before.String()) {
+				want = append(want, j.id)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("mask=%d: List(%+v) returned %d jobs, want %d, newest first:\n got %v\nwant %v", mask, o, len(got), len(want), got, want)
 		}
 	}
 	type planRow struct {
@@ -286,7 +338,7 @@ func TestListCoversAllFilterCombinationsAndUsesPrimaryKeyIndexForKeysetPaginatio
 		Detail  string `db:"detail"`
 	}
 	planQ := sqlite.NewQuery[planRow](`EXPLAIN QUERY PLAN SELECT id FROM bites_jobs WHERE id < $1 ORDER BY id DESC LIMIT $2`)
-	plan, err := planQ.All(ctx, w.pool, e3.ID.String(), 10)
+	plan, err := planQ.All(ctx, w.pool, before.String(), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,4 +465,53 @@ func TestARolledBackPauseInATransactionWritesNoLogLine(t *testing.T) {
 	if _, err := c.Pauses(ctx, nil); err == nil || !strings.Contains(err.Error(), "db is nil") {
 		t.Fatalf("Pauses through a nil db: %v", err)
 	}
+}
+
+// With a poll of an hour, only the wake-up of Retry and of Resume can start these jobs in time.
+func TestRetryAndResumeWakeAWorkerThatWaitsForItsNextPoll(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{PollEvery: time.Hour})
+	ran := make(chan string, 4)
+	k := c.Kind("k", func(_ context.Context, job jobs.Job[mail]) error {
+		ran <- job.Args.To
+		return jobs.Fail(errors.New("no"))
+	})
+	first := enqueue(t, k, w.pool, mail{To: "retried"})
+	serve(t, c)
+	want := func(what, name string) {
+		t.Helper()
+		select {
+		case got := <-ran:
+			if got != name {
+				t.Fatalf("%s ran %q, want %q", what, got, name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("five seconds after %s the Worker has not claimed: nothing woke it", what)
+		}
+	}
+	// idle returns once the Worker has looked for jobs, found none and waits.
+	idle := func() { time.Sleep(300 * time.Millisecond) }
+
+	want("the start", "retried")
+	waitFor(t, "the first attempt to be recorded", func() bool { return get(t, c, first.ID).State == jobs.StateFailed })
+	idle()
+	if err := c.Retry(ctx, w.pool, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	want("Retry", "retried")
+
+	if _, err := c.Pause(ctx, w.pool, jobs.DefaultQueue, "a test"); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, k, w.pool, mail{To: "paused"})
+	idle()
+	select {
+	case got := <-ran:
+		t.Fatalf("%q ran while its queue was paused", got)
+	default:
+	}
+	if err := c.Resume(ctx, w.pool, jobs.DefaultQueue); err != nil {
+		t.Fatal(err)
+	}
+	want("Resume", "paused")
 }

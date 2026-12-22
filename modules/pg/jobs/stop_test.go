@@ -243,3 +243,37 @@ func TestAWorkerWhoseBrokerIsNotReadySomeSecondsAfterItsStartSaysSo(t *testing.T
 		})
 	}
 }
+
+// Go cannot stop a handler, so a stop leaves one that ignores its ctx and says which job it was.
+func TestAJobThatIgnoresItsContextAtAStopIsLoggedAtWarnWithItsID(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(jobs.Options{StopWait: 50 * time.Millisecond, Queues: map[string]int{jobs.DefaultQueue: 2}})
+	started, finish := make(chan struct{}, 2), make(chan struct{})
+	stuck := c.Kind("stuck", func(context.Context, jobs.Job[mail]) error { started <- struct{}{}; <-finish; return nil })
+	good := c.Kind("good", func(ctx context.Context, _ jobs.Job[mail]) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	s, g := enqueue(t, stuck, w.pool, mail{}), enqueue(t, good, w.pool, mail{})
+	stop := run(t, c)
+	<-started
+	<-started
+	if took := stop(); took > 10*time.Second {
+		t.Errorf("the stop took %v, want StopWait (50ms), a second more and the statements", took)
+	}
+	var lines []string
+	for line := range strings.Lines(w.logs.String()) {
+		if strings.Contains(line, "a job did not return after its ctx was cancelled at shutdown") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "level=WARN") || !strings.Contains(lines[0], s.ID.String()) {
+		t.Errorf("want one line at Warn with the id %s, got %q", s.ID, lines)
+	}
+	if a, b := get(t, c, s.ID).State, get(t, c, g.ID).State; a != jobs.StateRunning || b != jobs.StateAvailable {
+		t.Errorf("the job that ignores its ctx is %s and the other %s, want running (left to its lease) and available", a, b)
+	}
+	close(finish)
+}
