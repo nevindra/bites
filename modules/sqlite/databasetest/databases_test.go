@@ -203,3 +203,40 @@ func TestAStoreOnASecondDatabaseWhoseSecondaryIsNotManagedIsRefusedAtCheck(t *te
 		t.Fatalf("Check = %v; want the store and the Secondary() to give", err)
 	}
 }
+
+func TestADeclarationRunInATransactionOfAnotherDatabaseIsTheErrorItIsOnThePool(t *testing.T) {
+	main, analytics := sqlitetest.Open(t), sqlitetest.OpenDatabase(t, Analytics)
+	migrateBoth(t, main, analytics)
+	ctx := context.Background()
+	// The same table in both files, so only the declaration's database can refuse the row.
+	if _, err := main.ExecContext(ctx, `CREATE TABLE visits (id INTEGER PRIMARY KEY, path TEXT NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	_, onPool := visitsTable.Insert(ctx, main, Visit{ID: 1, Path: "/pool"})
+	if onPool == nil {
+		t.Fatal("the pool of the default database took a row of the analytics table")
+	}
+	observed := sqlite.Observe(main, func(context.Context, sqlite.Event) {})
+	for name, db := range map[string]sqlite.DB{"the pool": main, "an observed pool": observed} {
+		err := sqlite.WithTx(ctx, db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+			if _, err := visitsTable.Insert(ctx, tx, Visit{ID: 2, Path: "/tx"}); err == nil || err.Error() != onPool.Error() {
+				t.Errorf("%s: Table.Insert in a transaction: %v; want %v", name, err, onPool)
+			}
+			// A savepoint keeps the pool of its transaction.
+			return sqlite.WithTx(ctx, tx, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
+				if _, err := findVisits.All(ctx, tx); err == nil || !strings.Contains(err.Error(), `"analytics"`) {
+					t.Errorf("%s: a Query in a savepoint: %v", name, err)
+				}
+				_, err := findAccounts.All(ctx, tx)
+				return err
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	if err := main.QueryRowContext(ctx, `SELECT count(*) FROM visits`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the other database's file has %d visits, %v; want 0", n, err)
+	}
+}

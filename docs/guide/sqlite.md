@@ -53,6 +53,7 @@ CREATE INDEX notes_created ON notes (created_at, id);
 - Every table is `STRICT`. `Check` refuses one that is not, since SQLite would store `'abc'` in an INTEGER column.
 - A time is `TEXT` in UTC to the millisecond: `2026-12-06T03:11:12.123Z`. Default it with the `strftime` above, so the database's times and the app's sort together. `Check` refuses `CURRENT_TIMESTAMP` and any other default of another form, since it writes `2026-12-06 03:11:12`, which sorts before every `T` time of the day.
 - A `uuid.UUID` from `bites.NewID`, a `bites.Date` and any type with a text form are stored as text.
+- JSON is a `json.RawMessage` field on a `TEXT` column.
 
 ## Changing a table
 
@@ -129,6 +130,10 @@ err := sqlite.WithTx(ctx, h.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 
 A `Tx` inside a `Tx` is a savepoint. `TxOptions{ReadOnly: true}` never waits for the writer and refuses a write.
 
+A write cut short by its context ends the whole transaction, as a full disk does. Every later statement in it is an error, so return the error.
+
+See [`WithTx`](../reference/sqlite.md#sqlitewithtx).
+
 ## Sessions and jobs
 
 ```go
@@ -142,7 +147,7 @@ session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store}
 They have the names of [`pg/session`](../reference/pgsession.md) and [`pg/jobs`](./background-jobs.md). `sqlite/jobs` shares the `pg/jobs` API, including `Options.OnFailed`, `Job.Fail`, transactional `Cancel(ctx, db, id)` and `Retry(ctx, db, id)`, `Queue.Rescue`, and package-level `Migrations()`. The differences:
 
 - Their tables are fixed: `bites_sessions` and `bites_jobs`.
-- Linking either package adds its statements to every `Check`, so give the pool its migrations through `app.Manage`.
+- A `New` of either package adds its statements to every `Check`, so give the pool its migrations through `app.Manage`.
 - A job enqueued in a transaction runs at the Worker's next poll, within **1 second**. One enqueued on the pool wakes the Worker at once.
 - `Job.Complete`, `Job.Fail` and `Job.Fence` take a [`sqlite.Tx`](../reference/sqlite.md#sqlitetx): the `tx` of `sqlite.WithTx`, or of `pool.BeginTx(ctx, nil)`. A pool does not compile.
 

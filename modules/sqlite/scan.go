@@ -1,8 +1,10 @@
 package sqlite
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -185,6 +187,7 @@ func putScanner(s *scanner) {
 		if s.readers != nil && s.readers[i] != nil {
 			s.readers[i].t = nil
 			s.readers[i].u = nil
+			s.readers[i].raw = nil
 			s.readers[i].dstPtr = nil
 			s.readers[i].null = false
 		} else if fi >= 0 && s.rt.fields[fi].opt {
@@ -536,7 +539,8 @@ func (s *scanner) scanError(err error) error {
 }
 
 // reader is the sql.Scanner a column is read through when database/sql cannot read it into its
-// field: a time.Time from SQLite's text, or a type from its text form (uuid.UUID, bites.Date).
+// field: a time.Time from SQLite's text, a type from its text form (uuid.UUID, bites.Date), or a
+// json.RawMessage from its text or bytes.
 type reader struct {
 	kind   destKind
 	opt    bool // a NULL is the absent Opt (null is set), not an error
@@ -547,12 +551,17 @@ type reader struct {
 	loose  string // the last text read into a time that is not in the form a time is stored in
 	t      *time.Time
 	u      encoding.TextUnmarshaler
+	raw    *json.RawMessage
 }
 
 // pointPtr aims the reader directly at the field storage p points to.
 func (r *reader) pointPtr(p unsafe.Pointer, typ reflect.Type) {
 	if r.kind == destTime {
 		r.t = (*time.Time)(p)
+		return
+	}
+	if r.kind == destJSON {
+		r.raw = (*json.RawMessage)(p)
 		return
 	}
 	r.u = reflect.NewAt(typ, p).Interface().(encoding.TextUnmarshaler)
@@ -566,6 +575,10 @@ func (r *reader) Scan(src any) error {
 		}
 		if r.opt {
 			r.null = true
+			return nil
+		}
+		if r.kind == destJSON {
+			*r.raw = nil
 			return nil
 		}
 		return errors.New("converting NULL to a value is unsupported")
@@ -602,6 +615,23 @@ func (r *reader) Scan(src any) error {
 			*(**time.Time)(r.dstPtr) = p
 		} else {
 			*r.t = parsed
+		}
+		return nil
+	}
+	if r.kind == destJSON {
+		var raw json.RawMessage
+		switch v := src.(type) {
+		case string:
+			raw = json.RawMessage(v)
+		case []byte:
+			raw = bytes.Clone(v) // the driver's, until the next row
+		default:
+			return fmt.Errorf("the column holds %T, and a json.RawMessage is read from TEXT or a BLOB", src)
+		}
+		if r.ptr {
+			*(**json.RawMessage)(r.dstPtr) = &raw
+		} else {
+			*r.raw = raw
 		}
 		return nil
 	}

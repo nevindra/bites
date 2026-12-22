@@ -33,7 +33,7 @@ func TestAPoolOfAFileThatCannotBeOpenedFailsCheckAndMigrateAndEveryStatementNami
 	path := filepath.Join(t.TempDir(), "no-such-folder", "app.db")
 	p := Open(path, Options{})
 	defer p.Close()
-	mustContain(t, p.Check(ctx), "sqlite: cannot open the database", path)
+	mustContain(t, p.Check(ctx), "sqlite: cannot open the database", path, "does not exist", "SQLite makes the file, not its folder")
 	mustContain(t, p.Migrate(ctx, schema), "sqlite: cannot open the database", path)
 	_, err := countUsers.One(ctx, p)
 	mustContain(t, err, "main_test.go:", "sqlite.NewQuery[int64]", "unable to open database file")

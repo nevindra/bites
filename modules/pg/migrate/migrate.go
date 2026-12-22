@@ -153,7 +153,8 @@ const (
 // recorded, and returns once all are applied. Each version is one transaction: it takes the
 // advisory lock, reads what is recorded, applies the next version's SQL and records it, so an
 // instance that waited for another's lock finds the version applied and goes on; a version that
-// fails rolls back alone, and the ones before it stay applied. Each applied version is logged on
+// fails rolls back alone, and the ones before it stay applied. A version holding a statement that
+// begins or ends a transaction is not run (migrate.Migration.Check). Each applied version is logged on
 // the app's logger (bites.Logger of ctx, slog.Default outside a Service's life) at Info.
 //
 // It returns an error, and applies nothing, for a Set that migrate.Set.Check refuses and two Sets
@@ -231,6 +232,9 @@ func step(ctx context.Context, db DB, s migrate.Set) (done bool, err error) {
 		return true, tx.Commit(ctx)
 	}
 	m := s.Migrations[at]
+	if err := m.Check(); err != nil {
+		return false, fmt.Errorf("pg/migrate: set %q version %d was not run, and the versions before it stay applied: %w", s.Name, m.Version, err)
+	}
 	if isNoTransaction(m.SQL) {
 		if err := tx.Commit(ctx); err != nil {
 			return false, fmt.Errorf("pg/migrate: set %q version %d: %w", s.Name, m.Version, err)

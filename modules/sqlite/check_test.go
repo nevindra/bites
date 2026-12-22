@@ -350,3 +350,25 @@ func TestCheckAcceptsATimeColumnWhoseDefaultIsInTheStoredForm(t *testing.T) {
 		}
 	}
 }
+
+type cased struct {
+	ID        int64     `db:",default"`
+	UpdatedAt time.Time `db:",updated"`
+}
+
+// Not parallel: it narrows the registry of declarations.
+func TestCheckFindsATableWhateverTheCaseOfItsName(t *testing.T) {
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "Cased2" (id INTEGER PRIMARY KEY, updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) STRICT;
+CREATE TRIGGER cased_updated AFTER UPDATE ON "Cased2" FOR EACH ROW WHEN NEW.updated_at IS OLD.updated_at BEGIN UPDATE "Cased2" SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = NEW.id; END`); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	withOnly(t, nil, func() {
+		NewTable[cased]("cased2")
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

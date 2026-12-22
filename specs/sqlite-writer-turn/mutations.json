@@ -68,5 +68,19 @@
         "replace": "\tdefer c.gate.release()\n"
       }
     ]
+  },
+  {
+    "plant": "RefusesAfterCut",
+    "test": {
+      "dir": "specs/sqlite-writer-turn",
+      "run": "TestAStatementAfterSQLiteEndedItsTransactionDoesNotRunAlone"
+    },
+    "edits": [
+      {
+        "file": "modules/sqlite/driver.go",
+        "find": "\tc.dead = &rolledBackError{cause: cause}\n\treturn c.dead\n",
+        "replace": "\t_ = cause\n\treturn nil\n"
+      }
+    ]
   }
 ]

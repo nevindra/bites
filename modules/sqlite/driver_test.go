@@ -184,3 +184,23 @@ func TestADuplicateRowidIsAUniqueViolation(t *testing.T) {
 		t.Fatalf("err = %v; want a unique violation, a 409", err)
 	}
 }
+
+func TestATimeOutsideTheYearsAStoredTimeHoldsIsRefusedAndNothingIsStored(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	u := mustInsertUser(t, db, "never@x", "N")
+	for _, at := range []time.Time{time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC)} {
+		_, err := orders.Insert(ctx, db, OrderRow{UserID: u.ID, CreatedAt: at})
+		mustContain(t, err, "outside the years 0000 to 9999", "9999-12-31T23:59:59.999Z")
+		_, err = db.ExecContext(ctx, `SELECT $1`, &at)
+		mustContain(t, err, "outside the years")
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM orders`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows were stored, %v", n, err)
+	}
+	last := time.Date(9999, 12, 31, 23, 59, 59, 999_999_999, time.UTC)
+	if o, err := orders.Insert(ctx, db, OrderRow{UserID: u.ID, CreatedAt: last}); err != nil || o.CreatedAt != last.Truncate(time.Millisecond) {
+		t.Fatalf("the last time of the year 9999: %v, %v", o.CreatedAt, err)
+	}
+}

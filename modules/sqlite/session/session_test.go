@@ -872,3 +872,18 @@ func TestAnExpiryPastTheYear9999DoesNotReadAsExpired(t *testing.T) {
 		t.Errorf("Sweep = %d, %v; want nothing expired", n, err)
 	}
 }
+
+func TestNewAndOnRefuseANilPointerInTheInterface(t *testing.T) {
+	t.Parallel()
+	refused := func(name string, fn func()) {
+		defer func() {
+			if p := recover(); p == nil || !strings.Contains(fmt.Sprint(p), "nil") || !strings.Contains(fmt.Sprint(p), "sqlite.Open") && !strings.Contains(fmt.Sprint(p), "sqlite.WithTx") {
+				t.Errorf("%s with a nil pointer: panic %v", name, p)
+			}
+		}()
+		fn()
+	}
+	refused("New", func() { session.New((*sqlite.Pool)(nil)) })
+	refused("NewWith", func() { session.NewWith((*sqlite.Pool)(nil), session.Options{}) })
+	refused("On", func() { session.New(sqlitetest.Open(t)).On((*sql.Tx)(nil)) })
+}

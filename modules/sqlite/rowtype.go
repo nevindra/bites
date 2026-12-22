@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -31,6 +32,7 @@ const (
 	destPlain destKind = iota // a pointer to the value, read by database/sql
 	destTime                  // a time.Time, read from its text by readTime
 	destText                  // an encoding.TextUnmarshaler that is not a sql.Scanner (uuid.UUID, bites.Date)
+	destJSON                  // a json.RawMessage, copied from the column's text or bytes
 )
 
 // fastKind identifies concrete field types (or Opt element types) that scan without reflect.NewAt.
@@ -136,6 +138,7 @@ var (
 	boolType      = reflect.TypeFor[bool]()
 	stringType    = reflect.TypeFor[string]()
 	bytesType     = reflect.TypeFor[[]byte]()
+	rawType       = reflect.TypeFor[json.RawMessage]()
 )
 
 // kindOf is how a value of t is read from a column.
@@ -146,6 +149,8 @@ func kindOf(t reflect.Type) destKind {
 		return destPlain
 	case t == timeType:
 		return destTime
+	case t == rawType:
+		return destJSON
 	case pt.Implements(unmarshalType):
 		return destText
 	}

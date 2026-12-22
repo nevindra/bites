@@ -290,3 +290,193 @@ func TestATransactionWhoseContextEndsBeforeTheCommitSaysSoAndNotThatFnEndedIt(t 
 		}
 	}
 }
+
+// cutDB is two accounts of 100 and an empty table a long write fills.
+func cutDB(t *testing.T) *Pool {
+	t.Helper()
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (1, 100), (2, 100); CREATE TABLE sink (n INTEGER) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// longWrite does not end in the life of a test: only its context ends it.
+const longWrite = `INSERT INTO sink WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 1000000000) SELECT count(*) FROM r`
+
+func cutShort(t *testing.T, db DB) {
+	t.Helper()
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := db.ExecContext(short, longWrite); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the long write: %v; want its context's deadline", err)
+	}
+}
+
+func balances(t *testing.T, db DB) string {
+	t.Helper()
+	var s string
+	if err := db.QueryRowContext(ctx, `SELECT group_concat(balance, ' ') || ', sink ' || (SELECT count(*) FROM sink) FROM (SELECT balance FROM accounts ORDER BY id)`).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+const (
+	debit  = `UPDATE accounts SET balance = balance - 100 WHERE id = 1`
+	credit = `UPDATE accounts SET balance = balance + 10 WHERE id = 2`
+)
+
+func TestAStatementAfterACutShortWriteInATransactionIsRefusedAndNothingIsKept(t *testing.T) {
+	t.Parallel()
+	db := cutDB(t)
+	rejected := errors.New("rejected")
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+		if _, err := tx.ExecContext(ctx, debit); err != nil {
+			return err
+		}
+		cutShort(t, tx) // a best-effort step whose failure fn goes on from
+		_, err := tx.ExecContext(ctx, credit)
+		mustContain(t, err, "rolled back", "nothing of it is kept", "deadline")
+		_, err = accounts.Insert(ctx, tx, Account{ID: 3, Balance: 1})
+		mustContain(t, err, "rolled back")
+		_, err = findAccount.One(ctx, tx, 1)
+		mustContain(t, err, "rolled back")
+		return rejected
+	})
+	if err != rejected {
+		t.Fatalf("WithTx = %v; want fn's error", err)
+	}
+	if got := balances(t, db); got != "100 100, sink 0" {
+		t.Fatalf("after the transaction: %s; want 100 100, sink 0", got)
+	}
+}
+
+func TestATransactionWhoseWriteWasCutShortDoesNotCommitAndTheNextOneRuns(t *testing.T) {
+	t.Parallel()
+	db := cutDB(t)
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+		if _, err := tx.ExecContext(ctx, debit); err != nil {
+			return err
+		}
+		cutShort(t, tx)
+		return nil
+	})
+	mustContain(t, err, "rolled back")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Commit's error %v is not the deadline that rolled the transaction back", err)
+	}
+	if got := balances(t, db); got != "100 100, sink 0" {
+		t.Fatalf("after the transaction: %s; want 100 100, sink 0", got)
+	}
+	if err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+		_, err := tx.ExecContext(ctx, debit)
+		return err
+	}); err != nil || balances(t, db) != "0 100, sink 0" {
+		t.Fatalf("the next transaction: %v, %s", err, balances(t, db))
+	}
+}
+
+func TestEveryWaySQLiteRollsATransactionBackRefusesWhatComesAfter(t *testing.T) {
+	t.Parallel()
+	for name, fail := range map[string]func(t *testing.T, tx Tx){
+		"a cut-short query": func(t *testing.T, tx Tx) {
+			short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			if _, err := tx.QueryContext(short, longWrite+` RETURNING n`); err == nil {
+				t.Fatal("the long write ended")
+			}
+		},
+		"ON CONFLICT ROLLBACK": func(t *testing.T, tx Tx) {
+			if _, err := tx.ExecContext(ctx, `INSERT OR ROLLBACK INTO accounts (id, balance) VALUES (2, 0)`); err == nil {
+				t.Fatal("a duplicate key was inserted")
+			}
+		},
+		"a savepoint whose write was cut": func(t *testing.T, tx Tx) {
+			short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			if err := WithTx(short, tx, TxOptions{}, func(tx Tx) error {
+				_, err := tx.ExecContext(short, longWrite)
+				return err
+			}); err == nil {
+				t.Fatal("the long write ended")
+			}
+		},
+		"a prepared statement's cut": func(t *testing.T, tx Tx) {
+			st, err := tx.(interface {
+				PrepareContext(context.Context, string) (*sql.Stmt, error)
+			}).PrepareContext(ctx, longWrite)
+			if err != nil {
+				t.Fatal(err)
+			}
+			short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			if _, err := st.ExecContext(short); err == nil {
+				t.Fatal("the long write ended")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := cutDB(t)
+			err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+				if _, err := tx.ExecContext(ctx, debit); err != nil {
+					return err
+				}
+				st, err := tx.(interface {
+					PrepareContext(context.Context, string) (*sql.Stmt, error)
+				}).PrepareContext(ctx, credit)
+				if err != nil {
+					return err
+				}
+				fail(t, tx)
+				_, err = tx.ExecContext(ctx, credit)
+				mustContain(t, err, "rolled back")
+				_, err = st.ExecContext(ctx)
+				mustContain(t, err, "rolled back")
+				return nil
+			})
+			mustContain(t, err, "rolled back")
+			if got := balances(t, db); got != "100 100, sink 0" {
+				t.Fatalf("after the transaction: %s; want 100 100, sink 0", got)
+			}
+		})
+	}
+}
+
+func TestAnInterruptedReadAndAFailedStatementDoNotEndTheTransaction(t *testing.T) {
+	t.Parallel()
+	db := cutDB(t)
+	err := WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+		if _, err := tx.ExecContext(ctx, debit); err != nil {
+			return err
+		}
+		short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		var n int
+		if err := tx.QueryRowContext(short, `WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 1000000000) SELECT count(*) FROM r`).Scan(&n); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("the long read: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO accounts (id, balance) VALUES (2, 0)`); err == nil {
+			t.Fatal("a duplicate key was inserted")
+		}
+		if _, err := tx.ExecContext(short, debit); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a statement whose context had ended: %v", err)
+		}
+		_, err := tx.ExecContext(ctx, credit)
+		return err
+	})
+	if err != nil || balances(t, db) != "0 110, sink 0" {
+		t.Fatalf("WithTx = %v, %s; want nil and 0 110", err, balances(t, db))
+	}
+}
+
+func TestAWriteInAReadOnlyTransactionSaysItIsReadOnly(t *testing.T) {
+	t.Parallel()
+	db := cutDB(t)
+	err := WithTx(ctx, db, TxOptions{ReadOnly: true}, func(tx Tx) error {
+		_, err := accounts.Insert(ctx, tx, Account{ID: 9})
+		return err
+	})
+	mustContain(t, err, "attempt to write a readonly database", "sqlite.TxOptions{ReadOnly: true}")
+}

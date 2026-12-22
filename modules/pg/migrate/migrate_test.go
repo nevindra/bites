@@ -176,6 +176,29 @@ func TestAFailingVersionRollsBackAloneAndTheOnesBeforeItStay(t *testing.T) {
 	}
 }
 
+// A COMMIT in a version would keep the half before it, and the next start would run it again.
+func TestAVersionThatBeginsOrEndsATransactionIsNotRunAndAnAppliedOneIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	s := w.set()
+	wrapped := migrate.Migration{Version: 3, SQL: "BEGIN;\nINSERT INTO " + w.name + "_b VALUES (1);\nCOMMIT;\nSELECT no_such_column FROM " + w.name + "_b;"}
+	s.Migrations = append(s.Migrations, wrapped)
+	err := pgmigrate.Run(ctx, w.pool, s)
+	if err == nil || !strings.Contains(err.Error(), "version 3 was not run") || !strings.Contains(err.Error(), "line 1: the statement starts with BEGIN") {
+		t.Fatalf("Run returned %v; want version 3 refused", err)
+	}
+	if n := len(w.recorded(s.Name)); n != 2 || w.count(w.name+"_b") != 0 {
+		t.Fatalf("%d versions recorded and %d rows in table b; want 2 and none", n, w.count(w.name+"_b"))
+	}
+	// A database that applied such a version before keeps running: the SQL cannot change any more.
+	if _, err := w.pool.Exec(ctx, `INSERT INTO `+migrate.Table+` (set_name, version, checksum) VALUES ($1, 3, $2)`, s.Name, wrapped.Checksum()); err != nil {
+		t.Fatal(err)
+	}
+	if err := pgmigrate.Run(ctx, w.pool, s); err != nil {
+		t.Fatalf("a version the database records was refused: %v", err)
+	}
+}
+
 func TestRunRefusesSetsThatCannotWorkAndAppliesNothing(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

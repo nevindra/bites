@@ -8,6 +8,8 @@ Read again for the change of 2026-12-13 (issue #37), made on top of that commit.
 
 Verified against the working-tree change of 2026-12-06 that logs through the app's logger. Every `slog.Default()` in `modules/pg/migrate/migrate.go` became `bites.Logger(ctx)`, which is the app's logger on a Service's life context and `slog.Default` elsewhere. It changes where a line is written and nothing about which instance holds the lock, what it reads or what it applies, so the model is unchanged.
 
+Read again for the change of 2026-12-23 (issue #208, pg-7 of issue #207), which makes `step` refuse a pending version that holds `BEGIN`, `COMMIT` or `ROLLBACK` (`Migration.Check`) before it runs any of it. The step holds the lock and its transaction rolls back, as for a version whose SQL fails, which the model leaves out, so the model is unchanged.
+
 Sources: `modules/pg/migrate/migrate.go` (Run, step, applied, upToDate, stepRetrying, outsideTransaction, Migrator), `modules/pg/open.go` (Pool.Migrate)
 
 ## What it models
@@ -20,7 +22,7 @@ The property is `NoRunFails`: an instance whose `Run` fails on what another inst
 
 ## What it leaves out
 
-Several sets (each is applied the same way, one after the other, under the same lock), a version whose own SQL fails (it rolls back alone, which `TestAFailingVersionRollsBackAloneAndTheOnesBeforeItStay` checks), the checksums, the creation of `bites_migrations` (`CREATE TABLE IF NOT EXISTS`, which `step` runs under the lock, so two first runs do not race on it), and an instance that dies (its transaction rolls back and releases the lock).
+Several sets (each is applied the same way, one after the other, under the same lock), a version that is refused before it runs (`Migration.Check`), a version whose own SQL fails (it rolls back alone, which `TestAFailingVersionRollsBackAloneAndTheOnesBeforeItStay` checks), the checksums, the creation of `bites_migrations` (`CREATE TABLE IF NOT EXISTS`, which `step` runs under the lock, so two first runs do not race on it), and an instance that dies (its transaction rolls back and releases the lock).
 
 ## Configurations
 

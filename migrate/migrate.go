@@ -45,6 +45,173 @@ func (m Migration) Checksum() string {
 	return sum(strings.ReplaceAll(m.SQL, "\r\n", "\n"))
 }
 
+// Check returns what in m.SQL a runner must not run, or nil: a statement that begins or ends a
+// transaction (BEGIN, COMMIT, ROLLBACK, ABORT, START TRANSACTION, END TRANSACTION). A version
+// already runs in one transaction with its record, so a COMMIT in it keeps the half before it
+// whatever happens next. ROLLBACK TO SAVEPOINT, and the words in a comment, a quoted string or
+// name, a dollar-quoted body and a trigger's BEGIN ... END, are not that. A runner calls it on
+// each version it is about to apply, never on one the database has recorded, which cannot be
+// changed any more.
+func (m Migration) Check() error {
+	words, line := transactionStatement(m.SQL)
+	if words == "" {
+		return nil
+	}
+	return fmt.Errorf("migrate: version %d, line %d: the statement starts with %s: a version already runs in one transaction with its record, so a COMMIT in it keeps half of the version and a ROLLBACK undoes it: remove the statement", m.Version, line, words)
+}
+
+// transactionStatement is the first words and the line of the first statement of sql that begins
+// or ends a transaction, or "". It reads enough of the SQL of Postgres and of SQLite to tell a
+// statement from a word in a comment, a quoted string or name, or a dollar-quoted body. A
+// trigger's BEGIN is not the first word of its statement, and the statements between it and END
+// are never one of these.
+func transactionStatement(sql string) (words string, line int) {
+	var head [3]string // the first tokens of the statement; "" for one that is not a word
+	n, at := 0, 0
+	token := func(word string, pos int) {
+		if n == 0 {
+			at = pos
+		}
+		if n < len(head) {
+			head[n] = word
+			n++
+		}
+	}
+	for i := 0; i <= len(sql); {
+		if i == len(sql) || sql[i] == ';' {
+			if w := transactionWords(head); w != "" {
+				return w, 1 + strings.Count(sql[:at], "\n")
+			}
+			head, n = [3]string{}, 0
+			i++
+			continue
+		}
+		switch c := sql[i]; {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f':
+			i++
+		case strings.HasPrefix(sql[i:], "--"):
+			if j := strings.IndexByte(sql[i:], '\n'); j >= 0 {
+				i += j
+			} else {
+				i = len(sql)
+			}
+		case strings.HasPrefix(sql[i:], "/*"):
+			i = afterComment(sql, i)
+		case c == '\'' || c == '"' || c == '`':
+			token("", i)
+			i = afterQuoted(sql, i, false)
+		case (c == 'e' || c == 'E') && i+1 < len(sql) && sql[i+1] == '\'': // E'it\'s'
+			token("", i)
+			i = afterQuoted(sql, i+1, true)
+		case c == '[':
+			// SQLite's [name]; in Postgres an array, which may hold quoted strings.
+			token("", i)
+			if j := strings.IndexByte(sql[i:], ']'); j >= 0 && !strings.ContainsAny(sql[i:i+j], `'"`) {
+				i += j + 1
+			} else {
+				i++
+			}
+		case c == '$' && dollarTag(sql[i:]) != "":
+			tag := dollarTag(sql[i:])
+			token("", i)
+			if j := strings.Index(sql[i+len(tag):], tag); j >= 0 {
+				i += len(tag) + j + len(tag)
+			} else {
+				i = len(sql)
+			}
+		case isWordByte(c):
+			j := i + 1
+			for j < len(sql) && (isWordByte(sql[j]) || sql[j] == '$') {
+				j++
+			}
+			token(strings.ToUpper(sql[i:j]), i)
+			i = j
+		default:
+			token("", i)
+			i++
+		}
+	}
+	return "", 0
+}
+
+func transactionWords(head [3]string) string {
+	switch head[0] {
+	case "BEGIN", "COMMIT", "ABORT":
+		return head[0]
+	case "ROLLBACK":
+		to := head[1]
+		if to == "TRANSACTION" || to == "WORK" {
+			to = head[2]
+		}
+		if to != "TO" {
+			return head[0]
+		}
+	case "START", "END":
+		if head[1] == "TRANSACTION" || head[0] == "END" && head[1] == "WORK" {
+			return head[0] + " " + head[1]
+		}
+	}
+	return ""
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || c >= 0x80 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// afterQuoted is where the string or name quoted at sql[i] ends: a doubled quote is one of its
+// characters, and so is what follows a backslash in a Postgres E string.
+func afterQuoted(sql string, i int, backslash bool) int {
+	q := sql[i]
+	for i++; i < len(sql); i++ {
+		switch {
+		case backslash && sql[i] == '\\':
+			i++
+		case sql[i] != q:
+		case i+1 < len(sql) && sql[i+1] == q:
+			i++
+		default:
+			return i + 1
+		}
+	}
+	return len(sql)
+}
+
+// afterComment is where the block comment at sql[i] ends. Postgres nests them and SQLite does not:
+// one that does not close when nested ends at the first */, as SQLite reads it.
+func afterComment(sql string, i int) int {
+	depth := 0
+	for j := i; j+1 < len(sql); j++ {
+		switch sql[j : j+2] {
+		case "/*":
+			depth++
+			j++
+		case "*/":
+			depth--
+			j++
+			if depth == 0 {
+				return j + 1
+			}
+		}
+	}
+	if j := strings.Index(sql[i+2:], "*/"); j >= 0 {
+		return i + 2 + j + 2
+	}
+	return len(sql)
+}
+
+// dollarTag is the $tag$ that opens a dollar-quoted string at the start of s, or "".
+func dollarTag(s string) string {
+	for j := 1; j < len(s); j++ {
+		if s[j] == '$' {
+			return s[:j+1]
+		}
+		if !isWordByte(s[j]) || j == 1 && s[j] >= '0' && s[j] <= '9' {
+			break
+		}
+	}
+	return ""
+}
+
 // Matches reports whether recorded is the checksum a runner recorded for m: Checksum, or the
 // SHA-256 of m.SQL exactly as it is, which is what a runner recorded before line endings were
 // normalised. A runner compares with Matches, never with Checksum, so a set applied by an earlier
@@ -78,7 +245,8 @@ var nameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_./-]{0,99}$`)
 
 // Check returns what is wrong with s, or nil: a Name that is not 1 to 100 letters, digits and
 // _ . / - (starting with a letter or a digit), a version out of order or missing, and
-// a migration with no SQL. A runner checks every Set before it touches the database.
+// a migration with no SQL. A runner checks every Set before it touches the database. It does not
+// look inside the SQL: Migration.Check does, on each version a runner is about to apply.
 func (s Set) Check() error {
 	if !nameRe.MatchString(s.Name) {
 		return fmt.Errorf("migrate: the set name %q is not 1 to 100 letters, digits and _ . / - starting with a letter or a digit; name it as \"app\" or \"pgjobs/bites_jobs\"", s.Name)

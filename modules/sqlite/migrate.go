@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -191,7 +192,7 @@ func applyStep(ctx context.Context, db DB, s migrate.Set, wrap func(Tx) Tx, chec
 			return nil
 		}
 		m := s.Migrations[at]
-		if err := refuseVersion(m.SQL); err != nil {
+		if err := cmp.Or(m.Check(), refuseVersion(m.SQL)); err != nil {
 			return fmt.Errorf("sqlite: migrate: set %q version %d was not run, and the versions before it stay applied: %w", s.Name, m.Version, err)
 		}
 		if _, err := tx.ExecContext(ctx, m.SQL); err != nil {

@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -441,5 +442,100 @@ func TestEmbeddedStructFieldShadowingFollowsGoPromotionRules(t *testing.T) {
 	}
 	if _, err := rowTypeOf(reflect.TypeFor[both]()); err == nil {
 		t.Fatal("same-depth duplicate embedded fields should be refused")
+	}
+}
+
+type document struct {
+	ID    int64 `db:",default"`
+	Meta  json.RawMessage
+	Extra bites.Opt[json.RawMessage]
+	Ref   *json.RawMessage
+}
+
+var (
+	documents    = "documents"
+	documentMeta = `SELECT id, meta, extra, ref FROM documents WHERE id = $1`
+)
+
+func TestARawMessageIsStoredAsTextAndReadFromIt(t *testing.T) {
+	t.Parallel()
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE documents (id INTEGER PRIMARY KEY, meta TEXT, extra TEXT, ref TEXT) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	var tb *Table[document]
+	var find *Query[document]
+	var blob *Query[json.RawMessage]
+	var err error
+	withOnly(t, nil, func() {
+		tb, find = NewTable[document](documents), NewQuery[document](documentMeta)
+		blob = NewQuery[json.RawMessage](`SELECT CAST(meta AS BLOB) FROM documents WHERE id = $1`)
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := json.RawMessage(`[1]`)
+	in := document{Meta: json.RawMessage(`{"a":1}`), Extra: bites.Some(json.RawMessage(`"x"`)), Ref: &ref}
+	stored, err := tb.Insert(ctx, db, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := find.One(ctx, db, stored.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, _ := got.Extra.Get()
+	if string(got.Meta) != `{"a":1}` || string(extra) != `"x"` || got.Ref == nil || string(*got.Ref) != `[1]` {
+		t.Fatalf("read %s, %s, %v", got.Meta, extra, got.Ref)
+	}
+	var kind string
+	var a int
+	if err := db.QueryRowContext(ctx, `SELECT typeof(meta), json_extract(meta, '$.a') FROM documents`).Scan(&kind, &a); err != nil || kind != "text" || a != 1 {
+		t.Fatalf("stored as %s with a = %d, %v; want text", kind, a, err)
+	}
+	if raw, err := blob.One(ctx, db, stored.ID); err != nil || string(raw) != `{"a":1}` {
+		t.Fatalf("a BLOB read into a RawMessage: %s, %v", raw, err)
+	}
+	// Absent, nil and nil are NULL, and NULL reads back as each.
+	empty, err := tb.Insert(ctx, db, document{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Meta != nil || empty.Extra.IsSet() || empty.Ref != nil {
+		t.Fatalf("a row of NULLs read %s, %v, %v", empty.Meta, empty.Extra, empty.Ref)
+	}
+}
+
+type mistyped struct {
+	ID    int64 `db:",default"`
+	Body  []byte
+	Price float64
+	Meta  json.RawMessage
+}
+
+// The refusals of a Table whose field SQLite's STRICT column does not take (the refusal table of
+// ADR 0007 for Pool.Check). Not parallel: it narrows the registry of declarations.
+func TestCheckRefusesATableFieldWhoseColumnWouldRefuseItsWrites(t *testing.T) {
+	db := open(t)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE mistyped (id INTEGER PRIMARY KEY, body TEXT, price INTEGER, meta BLOB) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	withOnly(t, nil, func() {
+		NewTable[mistyped]("mistyped")
+		err = checkDecls(ctx, db)
+	})
+	mustContain(t, err, "table_test.go:",
+		`the column "body" of mistyped is TEXT and mistyped.Body ([]byte) is written as a BLOB`,
+		`the column "price" of mistyped is INTEGER and mistyped.Price (float64) is written as a REAL`,
+		`the column "meta" of mistyped is BLOB and mistyped.Meta (jsontext.Value) is written as TEXT`)
+	// A query only reads, so the same columns are accepted.
+	withOnly(t, nil, func() {
+		NewQuery[mistyped](`SELECT id, body, price, meta FROM mistyped`)
+		err = checkDecls(ctx, db)
+	})
+	if err != nil {
+		t.Fatalf("a query that reads a TEXT column into []byte, an INTEGER one into float64 and a BLOB into JSON: %v", err)
 	}
 }

@@ -179,6 +179,25 @@ func TestAVersionThatSetsForeignKeysOrAsksForNoTransactionIsRefusedSayingWhatToR
 	}
 }
 
+// A COMMIT in a version would keep the half before it, and record nothing.
+func TestAVersionThatBeginsOrEndsATransactionIsRefusedSayingWhatToRemove(t *testing.T) {
+	t.Parallel()
+	for name, sql := range map[string]string{
+		"wrapped":  "BEGIN;\nCREATE TABLE half (id INTEGER PRIMARY KEY) STRICT;\nCOMMIT;",
+		"a COMMIT": "CREATE TABLE half (id INTEGER PRIMARY KEY) STRICT;\nCOMMIT;\nCREATE TABLE more (id nosuchtype) STRICT",
+		"ROLLBACK": "CREATE TABLE half (id INTEGER PRIMARY KEY) STRICT; ROLLBACK",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := familyPool(t)
+			err := p.Migrate(ctx, versionsOf(family, sql))
+			mustContain(t, err, `set "app" version 2 was not run`, "the statement starts with", "remove the statement")
+			if _, err := p.ExecContext(ctx, `SELECT 1 FROM half`); err == nil || recorded(t, p) != 1 {
+				t.Errorf("half of the version was applied or it was recorded")
+			}
+		})
+	}
+}
+
 func TestAVersionThatOnlyMentionsForeignKeysRuns(t *testing.T) {
 	t.Parallel()
 	p := familyPool(t)

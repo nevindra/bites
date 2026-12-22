@@ -679,6 +679,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`migrate.Migration`](./migrate.md#migratemigration)
 - [`migrate.Migration.Checksum`](./migrate.md#migratemigrationchecksum)
 - [`migrate.Migration.Matches`](./migrate.md#migratemigrationmatches)
+- [`migrate.Migration.Check`](./migrate.md#migratemigrationcheck)
 - [`migrate.Set`](./migrate.md#migrateset)
 - [`migrate.Set.ComponentName`](./migrate.md#migratesetcomponentname)
 - [`migrate.Set.Version`](./migrate.md#migratesetversion)

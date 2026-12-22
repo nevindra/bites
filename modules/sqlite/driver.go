@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -71,7 +72,11 @@ type conn struct {
 	// on a connection under its own lock.
 	turn uint64
 	inTx bool
-	wtx  writerTx // reused across write transactions on this conn (one active tx at a time)
+	// failed is what the last statement to fail in the transaction answered, until rolledBack has
+	// asked SQLite whether that failure ended it; dead is the error of everything after it did.
+	failed, dead error
+	wtx          writerTx // reused across write transactions on this conn (one active tx at a time)
+	txr          txRows   // reused by the statements of a transaction that are read one at a time
 }
 
 var (
@@ -110,25 +115,141 @@ func (c *conn) retryBad(err error) {
 	}
 }
 
+// endTx forgets the transaction that ended.
+func (c *conn) endTx() { c.inTx, c.failed, c.dead = false, nil, nil }
+
+// note remembers the failure of a statement in a transaction, which rolledBack looks into.
+func (c *conn) note(err error) {
+	if c.inTx && c.dead == nil && err != nil && err != io.EOF {
+		c.failed = err
+	}
+}
+
+// rolledBack is the error of a statement or a commit on a transaction SQLite has already rolled
+// back, or nil while it is open. SQLite ends the whole transaction, not the statement alone, for a
+// write interrupted by its context, a full disk, an I/O error, no memory, RAISE(ROLLBACK) and ON
+// CONFLICT ROLLBACK: the connection is then in autocommit, and what ran on it next would be
+// committed by itself and survive the Rollback. modernc does not say which it is
+// (sqlite3_get_autocommit is not exported), so after a failure a BEGIN asks: SQLite refuses it
+// inside a transaction, and one that succeeds is rolled back at once.
+func (c *conn) rolledBack() error {
+	if c.failed == nil {
+		return c.dead
+	}
+	cause := c.failed
+	c.failed = nil
+	_, err := c.inner.ExecContext(context.Background(), "BEGIN", nil)
+	if err != nil && strings.Contains(err.Error(), "within a transaction") {
+		return nil
+	}
+	if err == nil {
+		if _, err := c.inner.ExecContext(context.Background(), "ROLLBACK", nil); err != nil {
+			c.bad.Store(true)
+		}
+	}
+	c.dead = &rolledBackError{cause: cause}
+	return c.dead
+}
+
+// rolledBackError is what rolledBack answers. It matches the context error of a statement that was
+// cut short, and nothing else of its cause, which the statement itself answered.
+type rolledBackError struct{ cause error }
+
+func (e *rolledBackError) Error() string {
+	return fmt.Sprintf("the transaction was rolled back by SQLite when a statement in it failed (%v), so nothing of it is kept and no statement runs in it: return the error and run the whole transaction again", e.cause)
+}
+
+func (e *rolledBackError) Is(target error) bool {
+	return (target == context.Canceled || target == context.DeadlineExceeded) && errors.Is(e.cause, target)
+}
+
+// prepared is a prepared statement of a conn, held to rolledBack as the conn's own are.
+type prepared struct {
+	innerStmt
+	c *conn
+}
+
+// innerStmt is what modernc's statement is, as the wrapper forwards it.
+type innerStmt interface {
+	driver.Stmt
+	driver.StmtExecContext
+	driver.StmtQueryContext
+}
+
+func (p *prepared) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if err := p.c.rolledBack(); err != nil {
+		return nil, err
+	}
+	r, err := p.innerStmt.ExecContext(ctx, args)
+	p.c.note(err)
+	return r, err
+}
+
+func (p *prepared) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if err := p.c.rolledBack(); err != nil {
+		return nil, err
+	}
+	rows, err := p.innerStmt.QueryContext(ctx, args)
+	if err != nil {
+		p.c.note(err)
+		return nil, err
+	}
+	return p.c.noting(rows), nil
+}
+
+// noting is rows whose failure is noted, when they are read in a transaction. The conn's own txr
+// serves while it is free, so reading a transaction's rows costs no allocation; rows open beside
+// those get one of their own.
+func (c *conn) noting(rows driver.Rows) driver.Rows {
+	if !c.inTx {
+		return rows
+	}
+	r := &c.txr
+	if r.innerRows != nil {
+		r = &txRows{}
+	}
+	r.innerRows, r.c = rows.(innerRows), c
+	return r
+}
+
+type txRows struct {
+	innerRows
+	c *conn
+}
+
+func (r *txRows) Next(dest []driver.Value) error {
+	err := r.innerRows.Next(dest)
+	r.c.note(err)
+	return err
+}
+
+// Close is called once: database/sql calls nothing of rows it has closed.
+func (r *txRows) Close() error {
+	err := r.innerRows.Close()
+	r.c.note(err)
+	r.innerRows = nil
+	return err
+}
+
 func (c *conn) Prepare(query string) (driver.Stmt, error) {
-	c.bindTurn()
-	st, err := c.inner.Prepare(query)
-	c.retryBad(err)
-	return st, err
+	return c.PrepareContext(context.Background(), query)
 }
 
 func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
 	c.bindTurn()
 	st, err := c.inner.PrepareContext(ctx, query)
 	c.retryBad(err)
-	return st, err
+	if err != nil {
+		return nil, err
+	}
+	return &prepared{innerStmt: st.(innerStmt), c: c}, nil
 }
 
 // Close gives the writer's turn back for a connection database/sql discards without asking IsValid,
 // as it does an active connection (tx, rows, or Raw) that answered driver.ErrBadConn, while leaving
 // the turn intact when closing an idle connection or one failing a retryable call.
 func (c *conn) Close() error {
-	c.inTx = false
+	c.endTx()
 	if c.turn != 0 {
 		defer c.releaseTurn() // after the close, or a panic of it
 	}
@@ -162,7 +283,7 @@ func (c *conn) ResetSession(ctx context.Context) error {
 // IsValid is what database/sql calls as it hands a connection back to its pool, so it is where the
 // writer's turn is given back.
 func (c *conn) IsValid() bool {
-	c.inTx = false
+	c.endTx()
 	c.releaseTurn()
 	return !c.bad.Load() && c.inner.IsValid()
 }
@@ -181,13 +302,10 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 			c.retryBad(err)
 			return nil, err
 		}
-		if c.gate != nil {
-			c.inTx = true
-			c.wtx.inner = tx
-			c.wtx.c = c
-			return &c.wtx, nil
-		}
-		return tx, nil
+		c.inTx = true
+		c.wtx.inner = tx
+		c.wtx.c = c
+		return &c.wtx, nil
 	}
 	if _, err := c.inner.ExecContext(ctx, "PRAGMA query_only = 1", nil); err != nil {
 		c.retryBad(err)
@@ -208,14 +326,29 @@ type writerTx struct {
 	c     *conn
 }
 
-func (t *writerTx) Commit() error {
-	t.c.inTx = false
-	return t.inner.Commit()
+func (t *writerTx) Commit() error   { return t.c.commit(t.inner) }
+func (t *writerTx) Rollback() error { return t.c.rollback(t.inner) }
+
+// commit commits tx, unless SQLite has already rolled it back, which the error says.
+func (c *conn) commit(tx driver.Tx) error {
+	dead := c.rolledBack()
+	c.endTx()
+	if dead != nil {
+		tx.Rollback() // there is none to end, and database/sql's is over either way
+		return dead
+	}
+	return tx.Commit()
 }
 
-func (t *writerTx) Rollback() error {
-	t.c.inTx = false
-	return t.inner.Rollback()
+// rollback rolls tx back, which is done already when SQLite ended it.
+func (c *conn) rollback(tx driver.Tx) error {
+	dead := c.rolledBack()
+	c.endTx()
+	if dead != nil {
+		tx.Rollback()
+		return nil
+	}
+	return tx.Rollback()
 }
 
 // setForeignKeys turns this connection's foreign_keys on or off and reads it back, since SQLite
@@ -302,15 +435,13 @@ type readOnlyTx struct {
 }
 
 func (t *readOnlyTx) Commit() error {
-	t.c.inTx = false
-	err := t.inner.Commit()
+	err := t.c.commit(t.inner)
 	t.c.writable()
 	return err
 }
 
 func (t *readOnlyTx) Rollback() error {
-	t.c.inTx = false
-	err := t.inner.Rollback()
+	err := t.c.rollback(t.inner)
 	t.c.writable()
 	return err
 }
@@ -324,19 +455,38 @@ const describePrefix = "\x00bites-sqlite-describe\x00"
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.bindTurn()
 	if c.obs == nil || ours(query) {
-		r, err := c.inner.ExecContext(ctx, query, args)
-		c.retryBad(err)
-		return r, err
+		return c.exec(ctx, query, args)
 	}
 	start := time.Now()
-	r, err := c.inner.ExecContext(ctx, query, args)
-	c.retryBad(err)
+	r, err := c.exec(ctx, query, args)
 	var n int64
 	if err == nil {
 		n, _ = r.RowsAffected()
 	}
 	c.obs(ctx, eventOf(query, len(args), time.Since(start), n, err))
 	return r, err
+}
+
+// exec is modernc's, on a transaction that is still open.
+func (c *conn) exec(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if err := c.rolledBack(); err != nil {
+		return nil, err
+	}
+	r, err := c.inner.ExecContext(ctx, query, args)
+	c.retryBad(err)
+	c.note(err)
+	return r, err
+}
+
+// query is exec for a statement that answers rows.
+func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := c.rolledBack(); err != nil {
+		return nil, err
+	}
+	rows, err := c.inner.QueryContext(ctx, query, args)
+	c.retryBad(err)
+	c.note(err)
+	return rows, err
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -350,23 +500,24 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		return &infoRows{info: info}, nil
 	}
 	if c.obs == nil || ours(query) {
-		rows, err := c.inner.QueryContext(ctx, query, args)
-		c.retryBad(err)
-		return rows, err
+		rows, err := c.query(ctx, query, args)
+		if err != nil {
+			return nil, err
+		}
+		return c.noting(rows), nil
 	}
 	start := time.Now()
-	rows, err := c.inner.QueryContext(ctx, query, args)
+	rows, err := c.query(ctx, query, args)
 	if err != nil {
-		c.retryBad(err)
 		c.obs(ctx, eventOf(query, len(args), time.Since(start), 0, err))
 		return nil, err
 	}
-	return &obsRows{inner: rows.(innerRows), fn: c.obs, ctx: ctx, sql: query, nargs: len(args), start: start}, nil
+	return &obsRows{inner: c.noting(rows).(innerRows), fn: c.obs, ctx: ctx, sql: query, nargs: len(args), start: start}, nil
 }
 
 // CheckNamedValue binds what SQLite has no form for, and what modernc would bind in a form that
 // neither sorts nor reads back: a time.Time as UTC text to the millisecond (writeTime), a
-// bites.Opt as NULL or its value, and a type with a text form that is not a driver.Valuer
+// json.RawMessage as text, a bites.Opt as NULL or its value, and a type with a text form that is not a driver.Valuer
 // (uuid.UUID, bites.Date) as its text. Everything else goes to database/sql's own conversion.
 func (c *conn) CheckNamedValue(nv *driver.NamedValue) error {
 	v, ok, err := bindValue(nv.Value)
@@ -388,7 +539,17 @@ func bindValue(a any) (v any, ok bool, err error) {
 	case nil, int64, int, float64, bool, []byte, string:
 		return nil, false, nil
 	case time.Time:
+		// A year of more or fewer than four digits would be stored in a text that neither sorts
+		// with the others nor reads back.
+		if y := x.UTC().Year(); y < 0 || y > 9999 {
+			return nil, false, fmt.Errorf("the time %s is outside the years 0000 to 9999 a stored time holds: give a time up to 9999-12-31T23:59:59.999Z, or a bites.Opt that is absent for none", x.UTC().Format(time.RFC3339))
+		}
 		return writeTime(x), true, nil
+	case json.RawMessage: // as TEXT, which SQLite's JSON functions read and a STRICT TEXT column takes
+		if x == nil {
+			return nil, true, nil
+		}
+		return string(x), true, nil
 	case driver.Valuer:
 		return nil, false, nil
 	}
@@ -408,7 +569,7 @@ func bindValue(a any) (v any, ok bool, err error) {
 			return nil, true, nil // MarshalText of a value receiver would panic on it
 		}
 		// A *time.Time is stored as a time.Time is, not in its text form.
-		if t := p.Type().Elem(); t == timeType || t == bytesType || t.Implements(marshalType) {
+		if t := p.Type().Elem(); t == timeType || t == bytesType || t == rawType || t.Implements(marshalType) {
 			if t == bytesType {
 				return p.Elem().Interface(), true, nil
 			}

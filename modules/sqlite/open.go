@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -296,7 +299,8 @@ func (p *Pool) Ready() bool { return p != nil && p.ready.Load() }
 // same file waits for the first and finds the version applied (see migrate.Set): the app calls it
 // with every set the Components of Manage bring, before any Check. A set's version that is
 // recorded with another checksum is refused (a migration changed after it was applied: add a
-// version instead), and a version that fails is rolled back alone, naming its set and version.
+// version instead), and a version that fails is rolled back alone, naming its set and version. A
+// version holding a statement that begins or ends a transaction is not run (migrate.Migration.Check).
 // The pool is the one Migrator of an app: a second is refused by app.Check.
 //
 // The wait for another process's migration is not bounded by BusyTimeout: a BEGIN that gets
@@ -340,6 +344,16 @@ func (p *Pool) unopened() error {
 	return nil
 }
 
+// cannotOpen is the error of a database file no connection could be opened on, which names a
+// folder that is not there: SQLite says only that it could not open the file.
+func (p *Pool) cannotOpen(err error) error {
+	dir := filepath.Dir(p.path)
+	if _, serr := os.Stat(dir); errors.Is(serr, fs.ErrNotExist) {
+		return fmt.Errorf("sqlite: cannot open the database %s: the folder %q does not exist: make it, since SQLite makes the file, not its folder: %w", p.path, dir, err)
+	}
+	return fmt.Errorf("sqlite: cannot open the database %s: %w", p.path, err)
+}
+
 // ping is the error of a pool whose file cannot be opened. Migrate runs before Check, so it says
 // what Check says.
 func (p *Pool) ping(ctx context.Context) error {
@@ -352,12 +366,12 @@ func (p *Pool) ping(ctx context.Context) error {
 		err := p.db.PingContext(ctx)
 		p.gate.done(turn)
 		if err != nil {
-			return fmt.Errorf("sqlite: cannot open the database %s: %w", p.path, err)
+			return p.cannotOpen(err)
 		}
 	}
 	if p.rdb != nil {
 		if err := p.rdb.PingContext(ctx); err != nil {
-			return fmt.Errorf("sqlite: cannot open the database %s: %w", p.path, err)
+			return p.cannotOpen(err)
 		}
 	}
 	return nil

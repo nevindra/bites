@@ -39,6 +39,9 @@ type Table[T any] struct {
 //
 //	var users = sqlite.NewTable[User]("users")
 //
+// A table writes what it reads, so Pool.Check refuses a []byte field on a TEXT column, a float on
+// an INTEGER one and a json.RawMessage on a BLOB one, which a STRICT column does not store.
+//
 // Every exported field of T is a column, named as in a query. The key is the fields tagged
 // db:",key", or else the field whose column is id; Update finds the row by it. A field tagged
 // db:",default" is left out of Insert and Update while it holds its zero value, so the column's
@@ -293,6 +296,9 @@ func (t *Table[T]) Delete(ctx context.Context, db DB, key ...any) error {
 	if len(key) != len(t.keys) {
 		return fmt.Errorf("sqlite: %s: %d key value(s) given and %s has %d key column(s) (%s): give one value for each, in that order", where, len(key), t.rt.t, len(t.keys), strings.Join(t.keyColumns(), ", "))
 	}
+	if rawDB(db) {
+		return rawDBError(t.where)
+	}
 	if got, wrong := wrongPool(t.database, db); wrong {
 		return poolError(t.where, t.database, got)
 	}
@@ -316,6 +322,9 @@ func (t *Table[T]) write(ctx context.Context, db DB, sql string, a []any, verb s
 	upper := strings.ToUpper(verb)
 	if db == nil {
 		return zero, fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.WithTx", where)
+	}
+	if rawDB(db) {
+		return zero, rawDBError(t.where)
 	}
 	if got, wrong := wrongPool(t.database, db); wrong {
 		return zero, poolError(t.where, t.database, got)

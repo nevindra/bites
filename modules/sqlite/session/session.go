@@ -59,6 +59,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -196,7 +197,7 @@ func newStore(fn string, db sqlite.DB, o Options) *Store {
 	fail := func(format string, args ...any) {
 		panic(fmt.Sprintf("sqlite/session.%s: %s\n\tregistered at %s", fn, fmt.Sprintf(format, args...), where))
 	}
-	if db == nil {
+	if isNil(db) {
 		fail("db is nil: give the application's pool, the *sqlite.Pool that sqlite.Open(path, sqlite.Options{}) returns, or any sqlite.DB")
 	}
 	if o.SweepEvery < 0 {
@@ -301,10 +302,16 @@ type Bound struct {
 // transaction, make every session change on the Bound. On panics when db is nil, since a nil would
 // fail only at the first call, far from the line that made it.
 func (s *Store) On(db sqlite.DB) *Bound {
-	if db == nil {
+	if isNil(db) {
 		panic("sqlite/session.Store.On: db is nil: give the application's transaction, the tx that sqlite.WithTx gives its function")
 	}
 	return &Bound{s: s, db: db}
+}
+
+// isNil reports whether db is nil, or a nil pointer held in the interface, which is not == nil.
+func isNil(db sqlite.DB) bool {
+	v := reflect.ValueOf(db)
+	return db == nil || v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 // latest is the last instant the column orders: it holds the time as text, and a year of five

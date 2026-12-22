@@ -51,7 +51,7 @@ func checkDB(db DB, what string) error {
 	}
 	base, _ := unwrap(db)
 	switch base.(type) {
-	case *Pool, *sql.Tx, *sql.Conn:
+	case *Pool, *sql.Tx, *poolTx, *sql.Conn:
 		return nil
 	}
 	return fmt.Errorf("sqlite: %s: %T is not a DB of sqlite.Open: give the pool, or the transaction of sqlitetest.Begin", what, base)
@@ -282,7 +282,7 @@ func fieldClass(t reflect.Type, kind destKind) class {
 		return classAny
 	}
 	switch kind {
-	case destTime, destText:
+	case destTime, destText, destJSON:
 		return classText
 	}
 	switch t.Kind() {
@@ -481,6 +481,7 @@ func fitType(ctx context.Context, db DB, tables tableCache, c column, t reflect.
 	case cc == classAny, cc == fc:
 	case fc == classReal && cc == classInteger:
 	case fc == classBlob && cc == classText:
+	case kind == destJSON && cc == classBlob:
 	default:
 		return fmt.Sprintf("the column %q is %s and cannot be read into %s: change the field's type, or cast the column in the SQL", c.name, strings.ToUpper(c.declType), into), nil
 	}
@@ -594,7 +595,7 @@ func rowidAlias(ctx context.Context, db DB, table string, cols []tableColumn) (s
 		return "", nil
 	}
 	var withoutRowid bool
-	if err := db.QueryRowContext(ctx, `SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = $1`, table).Scan(&withoutRowid); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = $1 COLLATE NOCASE`, table).Scan(&withoutRowid); err != nil {
 		return "", err
 	}
 	if withoutRowid {
@@ -618,6 +619,11 @@ func checkTable(ctx context.Context, db DB, tables tableCache, t *tableFacts) ([
 	var problems []string
 	for _, c := range cols {
 		hasDefault := c.dflt.Valid || c.name == alias || c.hidden >= 2
+		if i, ok := t.rt.byCol[c.name]; ok && !t.rt.fields[i].upd && c.hidden < 2 {
+			if p := writeFit(t.name, c, t.rt.fields[i]); p != "" {
+				problems = append(problems, p)
+			}
+		}
 		i, ok := t.rt.byCol[c.name]
 		switch {
 		case !ok && c.notNull && !hasDefault:
@@ -639,12 +645,42 @@ func checkTable(ctx context.Context, db DB, tables tableCache, t *tableFacts) ([
 	return problems, nil
 }
 
+// writeFit is what a Table's writes add to fitType, which holds a column only to what a row reads
+// it into: "", or why the STRICT column c refuses the value the field f is written as. A
+// driver.Valuer and a type with a text form say their own form, so they are not held.
+func writeFit(table string, c tableColumn, f field) string {
+	t := f.typ
+	if f.opt {
+		t = f.optElem
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if pt := reflect.PointerTo(t); pt.Implements(valuerType) || pt.Implements(marshalType) {
+		return ""
+	}
+	var as, change string
+	switch cc := columnClass(c.declType); {
+	case t == rawType && cc == classBlob:
+		as, change = "TEXT", "make the column TEXT, or the field []byte"
+	case t != rawType && t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && cc == classText:
+		as, change = "a BLOB", "make the field a string or a json.RawMessage, or the column BLOB"
+	case (t.Kind() == reflect.Float32 || t.Kind() == reflect.Float64) && cc == classInteger:
+		as, change = "a REAL", "make the field an int64, or the column REAL"
+	default:
+		return ""
+	}
+	// reflect spells byte as uint8.
+	typ := strings.ReplaceAll(f.typ.String(), "[]uint8", "[]byte")
+	return fmt.Sprintf("the column %q of %s is %s and %s (%s) is written as %s, which a STRICT column of another type refuses: %s", c.name, table, strings.ToUpper(c.declType), f.goName, typ, as, change)
+}
+
 // checkUpdatedTrigger holds a field tagged updated to a trigger that sets its column on an update
 // Table.Update does not make: an UPDATE trigger of the table, on any column (not UPDATE OF), whose
 // body names the column as a word. The body is not run, so a trigger that names the column and
 // does not set it passes.
 func checkUpdatedTrigger(ctx context.Context, db DB, t *tableFacts, f field) (string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = $1`, t.name)
+	rows, err := db.QueryContext(ctx, `SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = $1 COLLATE NOCASE`, t.name)
 	if err != nil {
 		return "", fmt.Errorf("reading the triggers of %s: %w", t.name, err)
 	}

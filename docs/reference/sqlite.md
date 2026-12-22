@@ -59,6 +59,7 @@ CREATE TABLE users (
 |---|---|
 | `time.Time` | text in the stored form, any RFC 3339 time, SQLite's own `YYYY-MM-DD HH:MM:SS[.SSS]` and `YYYY-MM-DD` (what `datetime('now')` and `date('now')` give, read as UTC); always UTC. A column's default, and what orders a Feed, are held to the stored form (below) |
 | a type whose pointer is an `encoding.TextUnmarshaler` and not a `sql.Scanner` (`uuid.UUID`, `bites.Date`) | its text form |
+| `json.RawMessage` (and `jsontext.Value`, the same type) | the column's text or bytes, copied; NULL as nil |
 | `bites.Opt[E]` | NULL as absent, else as `E` is read |
 | `*E` (a single pointer, such as `*string`, `*int64`, `*time.Time`, `*uuid.UUID`, `*bites.Date`) | NULL as nil, else as `E` is read |
 
@@ -78,13 +79,14 @@ Errors that a result does not fit begin with the declaration:
 
 | Argument | Bound as |
 |---|---|
-| `time.Time`, and a `bites.Opt` of one | text, UTC, truncated to the millisecond: `2026-12-06T03:11:12.123Z` |
+| `time.Time`, and a `bites.Opt` of one | text, UTC, truncated to the millisecond: `2026-12-06T03:11:12.123Z`. A year outside **0000 to 9999** is an error, since its text would not sort or read back |
+| `json.RawMessage` (and `jsontext.Value`) | its text, which SQLite's JSON functions read and a `TEXT` column takes; nil as NULL |
 | a `driver.Valuer` (`bites.ULID`) | what its `Value` gives (a `ULID` is a uuid's text) |
 | a type with an `encoding.TextMarshaler` (`uuid.UUID`, `bites.Date`) | its text |
 | `bites.Opt[E]` | NULL when absent, else as `E` is bound |
 | anything else | as `database/sql` binds it (`bool` as 0 or 1) |
 
-The binding is the pool's, so it holds for a raw `pool.QueryContext` and a `*sql.Tx` of the pool too.
+The binding is the pool's, so it holds for a raw `pool.QueryContext` and a `*sql.Tx` of the pool too. A `*sql.DB` you opened yourself has none of it, so every declaration refuses one (`a *sql.DB is not a DB of this module`).
 
 **Errors a handler returns as they are**, through the core's status walk ([ADR 0049](../adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md)):
 
@@ -107,7 +109,7 @@ type DB interface {
 }
 ```
 
-DB is where a statement runs: a [`*sqlite.Pool`](#sqlitepool), a [`sqlite.Tx`](#sqlitetx) (every `*sql.Tx` is one) or a `*sql.Conn` of it, with `database/sql`'s own signatures. A handler's struct holds one, so a test gives it the transaction of [`sqlitetest.Begin`](#sqlitetestbegin). A DB that is a `sqlite.Tx` is a transaction to `sqlite`: [`sqlite.WithTx`](#sqlitewithtx) makes a savepoint in it.
+DB is where a statement runs: a [`*sqlite.Pool`](#sqlitepool) or a [`sqlite.Tx`](#sqlitetx), with `database/sql`'s own signatures. A handler's struct holds one, so a test gives it the transaction of [`sqlitetest.Begin`](#sqlitetestbegin). A DB that is a `sqlite.Tx` is a transaction to `sqlite`: [`sqlite.WithTx`](#sqlitewithtx) makes a savepoint in it.
 
 ### `sqlite.NewQuery`
 
@@ -198,6 +200,16 @@ func NewTable[T any](name string, opts ...DeclOption) *Table[T]
 
 NewTable declares the table `name` (a lower-case name), which rows of `T` are written to, at package level so the pool's `Check` prepares its insert, update and delete and reads its columns. Every exported field of `T` is a column, named as in a query.
 
+A table writes what it reads, so `Check` also refuses a field whose value the `STRICT` column does not take:
+
+| Field | Column refused | Make |
+|---|---|---|
+| `[]byte` | `TEXT` | the field a `string` or a `json.RawMessage`, or the column `BLOB` |
+| `float64`, `float32` | `INTEGER` | the field an integer, or the column `REAL` |
+| `json.RawMessage` | `BLOB` | the column `TEXT`, or the field `[]byte` |
+
+A query only reads, so it may read a `TEXT` column into `[]byte`, an `INTEGER` one into a float and a `BLOB` into a `json.RawMessage`.
+
 - **The key** is the fields tagged `` `db:",key"` ``, or else the field whose column is `id`. `Update` finds the row by it. A non-`id` identity or default primary key may be tagged `` `db:",key,default"` `` so `Insert` leaves it out while zero (letting the column's default apply) while `Update` still uses it to find the row.
 - **A field tagged `` `db:",default"` `` is left out of `Insert` and `Update` while it holds its zero value**, so the column's default applies on an insert (an `INTEGER PRIMARY KEY`'s is the next rowid, a time's `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`) and the stored value stays on an update. `Check` refuses the tag on a column that has no default.
 - **A field tagged `` `db:",updated"` `` is never written from the field.** `Insert` leaves it to the column's default. `Update` sets it to SQLite's clock, `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`, in its `SET`, so the row it returns holds the new time: SQLite's `RETURNING` does not see what a trigger changed, which is why `Update` sets it where `pg` leaves it to the trigger. A declared `Statement` that updates the row is covered by an `AFTER UPDATE` trigger.
@@ -268,7 +280,7 @@ type Tx interface {
 }
 ```
 
-Tx is a transaction in progress: what [`WithTx`](#sqlitewithtx) gives its function, and what `Pool.BeginTx` returns, since a `*sql.Tx` is one, as is one wrapped by [`Observe`](#sqliteobserve). It is a [`DB`](#sqlitedb), so every declaration runs on it. [`jobs.Job.Complete` and `Job.Fence`](./sqlitejobs.md) take it. A `*sqlite.Pool` and a `*sql.Conn` have no `Commit`, so they are not one and do not compile there. Its zero value is nil, which every function that takes a Tx refuses.
+Tx is a transaction in progress: what [`WithTx`](#sqlitewithtx) gives its function, and what `Pool.BeginTx` returns, since a `*sql.Tx` is one, as is one wrapped by [`Observe`](#sqliteobserve). In an app with a [second database](#sqlitenewdatabase), the Tx of `WithTx` is not a `*sql.Tx`: it also holds its pool's database, so do not type-assert it to one. It is a [`DB`](#sqlitedb), so every declaration runs on it. [`jobs.Job.Complete` and `Job.Fence`](./sqlitejobs.md) take it. A `*sqlite.Pool` and a `*sql.Conn` have no `Commit`, so they are not one and do not compile there. Its zero value is nil, which every function that takes a Tx refuses.
 
 Inside `WithTx` do not call `Commit` or `Rollback`: `WithTx` does, and returns an error for a function that did. Call them only on a Tx you began with `Pool.BeginTx`.
 
@@ -283,8 +295,10 @@ WithTx runs fn in a transaction, committed when fn returns nil. When fn returns 
 - **A read-write transaction begins `IMMEDIATE`**: it takes the database's one write lock at `BEGIN`, waiting up to `Options.BusyTimeout` (**5 seconds** by default) for another writer. What fn reads is then not changed by another connection before fn writes, which is what a row lock is for in `pg`, and the transaction never fails halfway for a lock: two deferred transactions that read and then write make the second fail with `SQLITE_BUSY`, measured in the probe.
 - **A lock not had in time** is [`ErrContention`](#sqliteerrcontention), a 503 with `Retry-After: 1`, before fn runs. WithTx never runs fn again.
 - **When db is already a `sqlite.Tx`** (the tx of an outer `WithTx`, the transaction of `sqlitetest.Begin`), WithTx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone. Options other than `TxOptions{}` there are an error.
+- **A transaction SQLite has rolled back takes no more statements.** SQLite ends the whole transaction, not one statement, for a write cut short by its context, a full disk, an I/O error, no memory, `ON CONFLICT ROLLBACK` and `RAISE(ROLLBACK)`. Every later statement of it, a savepoint's too, and the commit are an error (`the transaction was rolled back by SQLite when a statement in it failed (context deadline exceeded), so nothing of it is kept`), so return it and run the whole transaction again. A read cut short does not end the transaction.
+- **A declaration of another database is refused** in the transaction as on the pool. This holds for the Tx of `WithTx`, not for a `*sql.Tx` of `Pool.BeginTx` or `sqlitetest.Begin`, which carries no pool.
 
-`db` is a `*sqlite.Pool`, a `*sql.Conn` of it, a `*sql.Tx`, or one of them wrapped by [`Observe`](#sqliteobserve); another DB is an error saying which to give. A nil DB or fn is an error.
+`db` is a `*sqlite.Pool`, a `sqlite.Tx`, or one of them wrapped by [`Observe`](#sqliteobserve); another DB is an error saying which to give. A nil DB or fn is an error.
 
 ### `sqlite.TxOptions`
 
@@ -294,7 +308,7 @@ type TxOptions struct {
 }
 ```
 
-TxOptions says what the transaction is. `ReadOnly` begins a deferred transaction under `PRAGMA query_only`: it never waits for a writer, reads one snapshot of the database, and a write in it is refused (`attempt to write a readonly database`). It runs on a reading connection, which has the pragma on for good. modernc begins a `ReadOnly` transaction deferred but lets it write, which the module's tests measure, so the pragma is the pool's. The zero TxOptions is a read-write transaction, begun `IMMEDIATE`. There is no isolation level: every SQLite transaction is serializable.
+TxOptions says what the transaction is. `ReadOnly` begins a deferred transaction under `PRAGMA query_only`: it never waits for a writer, reads one snapshot of the database, and a write in it is refused (`attempt to write a readonly database ...; a transaction begun with sqlite.TxOptions{ReadOnly: true} refuses every write`). It runs on a reading connection, which has the pragma on for good. modernc begins a `ReadOnly` transaction deferred but lets it write, which the module's tests measure, so the pragma is the pool's. The zero TxOptions is a read-write transaction, begun `IMMEDIATE`. There is no isolation level: every SQLite transaction is serializable.
 
 ### `sqlite.ErrNotFound`
 
@@ -727,7 +741,7 @@ BeginTx begins a transaction on a connection of the pool: `IMMEDIATE` on the wri
 func (p *Pool) Check(ctx context.Context) error
 ```
 
-Check is the start-up check the app runs once the migrations are applied. It returns the error of a file it cannot open, or one error that lists each declaration that does not fit, every line beginning with where it was declared, and each table that is not `STRICT`:
+Check is the start-up check the app runs once the migrations are applied. It returns the error of a file it cannot open (naming the folder when that does not exist, since SQLite makes the file and not its folder), or one error that lists each declaration that does not fit, every line beginning with where it was declared, and each table that is not `STRICT`:
 
 ```text
 sqlite: 2 of 31 declarations do not fit the database, and 1 table is not STRICT:
@@ -742,6 +756,7 @@ It prepares every declaration (query, statement, table, feed, page, keyed) linke
 - a column `T` has no field for, a field no column fills, and a field of a type no column reads into (a map, a struct);
 - a column of a table whose declared type stores another class than its field reads: an `INTEGER` column into a `string`, a `TEXT` one into an `int`, a `time.Time` or a `uuid.UUID` from anything but `TEXT`. An expression's type is known only when a row is read;
 - a `NewStatement` that answers rows and a `NewQuery` that answers none;
+- for a table, a field written in a form its `STRICT` column refuses (see [`NewTable`](#sqlitenewtable));
 - a Feed's order column that its table allows to be NULL (a primary key column never is);
 - a column read into a `time.Time` whose default gives another form than `2026-12-06T03:11:12.123Z`: `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `datetime(...)`, `date(...)`, a `strftime` of another format or a literal. `Check` runs the default with a `SELECT` and reads what it gives. Such a time sorts elsewhere than its value, so a Feed repeats rows and `created_at >= $1` answers wrongly. The default to write is `DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`;
 - for a table, from `PRAGMA table_xinfo`: a `NOT NULL` column with no default that `T` has no field for, a `default` tag on a column with no default (an `INTEGER PRIMARY KEY` has one, the next rowid), and an `updated` tag on a column with no default or a table with no trigger that sets it (see [`NewTable`](#sqlitenewtable));
@@ -786,6 +801,7 @@ Migrate applies the migration sets in order, each version in one `IMMEDIATE` tra
 - **A version that fails** is rolled back alone, and the versions before it stay applied (`sqlite: migrate: set "app" version 2 failed and was rolled back, and the versions before it stay applied: ...`).
 - **A version recorded with another checksum** is refused (`version 1 was changed after it was applied ...: add the change as version 3`), as are a `Set` that `migrate.Set.Check` refuses and two sets of one name.
 - **A migration's SQL runs inside the transaction**, several statements allowed.
+- **A version that holds a statement beginning with `BEGIN`, `COMMIT` or `ROLLBACK` is refused** before it runs ([`migrate.Migration.Check`](./migrate.md#migratemigrationcheck)). A `COMMIT` would keep the half before it. A version the database already records is not looked at.
 
 A version runs with foreign keys off, so that it can rebuild a table without the `DROP` firing the `ON DELETE` of the rows that refer to it:
 

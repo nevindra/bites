@@ -2,9 +2,11 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nevindra/bites"
 )
@@ -55,6 +57,7 @@ func NewDatabase(name string) *Database {
 	}
 	d := &Database{name: name, where: where}
 	databases.byName[name] = d
+	manyDatabases.Store(true)
 	return d
 }
 
@@ -82,8 +85,8 @@ type DeclOption struct {
 }
 
 // On binds a declaration to a database: Pool.Check prepares it on the pool of that database alone,
-// and a call that runs it on the pool of another is an error naming both. A declaration with no On
-// belongs to the default database. On panics, naming the line, for a nil Database (leave the option
+// and a call that runs it on the pool of another, or in a WithTx of it, is an error naming both. A
+// declaration with no On belongs to the default database. On panics, naming the line, for a nil Database (leave the option
 // out for the default database); a constructor panics for two On.
 //
 //	var visits = sqlite.NewQuery[Visit](`SELECT id, path FROM visits`, sqlite.On(Analytics))
@@ -111,16 +114,37 @@ func databaseOpt(kind string, opts []DeclOption) *Database {
 	return db
 }
 
-// databaseOf is the database db reaches when db says: a Pool, observed or not. A transaction does
-// not say, since a *sql.Tx carries no pool, so a call in one is not held to its pool (SQLite answers
-// no such table when the file is the wrong one) and a check through one is of the default database:
-// give a check the pool. It is false for a DB that does not say.
+// manyDatabases is set by NewDatabase: the app has a database beside the default one, so WithTx
+// gives its function a transaction that says which pool it is of.
+var manyDatabases atomic.Bool
+
+// poolTx is that transaction: a *sql.Tx carries no pool.
+type poolTx struct {
+	*sql.Tx
+	database *Database
+}
+
+// held is tx as WithTx gives it to its function. An app with one database keeps the *sql.Tx.
+func held(tx *sql.Tx, p *Pool) Tx {
+	if p == nil || !manyDatabases.Load() {
+		return tx
+	}
+	return &poolTx{Tx: tx, database: p.database}
+}
+
+// databaseOf is the database db reaches when db says: a Pool, or a transaction WithTx began on one,
+// observed or not. A *sql.Tx of Pool.BeginTx or sqlitetest.Begin carries no pool, so a call in one
+// is not held to its database (SQLite answers no such table when the file is the wrong one) and a
+// check through one is of the default database: give a check the pool. It is false for a DB that
+// does not say.
 func databaseOf(db DB) (*Database, bool) {
 	switch v := db.(type) {
 	case *Pool:
 		if v == nil {
 			return nil, false // its statement answers that the Pool is nil
 		}
+		return v.database, true
+	case *poolTx:
 		return v.database, true
 	case *observed:
 		return databaseOf(v.DB)
@@ -140,6 +164,21 @@ func wrongPool(want *Database, db DB) (got *Database, wrong bool) {
 
 func poolError(where string, want, got *Database) error {
 	return fmt.Errorf("sqlite: %s is declared for %s and was run on a pool of %s: run it on a pool of %s (the one opened with that Options.Database)", where, want.label(), got.label(), want.label())
+}
+
+// rawDB reports whether db is a database/sql pool that Open did not give out, observed or not.
+func rawDB(db DB) bool {
+	if o, ok := db.(*observed); ok {
+		return rawDB(o.DB)
+	}
+	_, raw := db.(*sql.DB)
+	return raw
+}
+
+// rawDBError refuses a raw *sql.DB: its connections have none of what Open sets on one, so a time
+// and a bites.Opt would be bound in other forms and writes would not take the writer's turn.
+func rawDBError(where string) error {
+	return fmt.Errorf("sqlite: %s: a *sql.DB is not a DB of this module (its connections do not bind a time or a bites.Opt as the Pool's do, and do not take turns to write): give the *sqlite.Pool, or the transaction of sqlite.WithTx", where)
 }
 
 // forDatabase is the database the declaration belongs to.

@@ -109,6 +109,9 @@ func (d *decl) before(db DB, n int) error {
 	if db == nil {
 		return fmt.Errorf("sqlite: %s: the DB is nil: give the pool, or the transaction of sqlite.WithTx", d.named())
 	}
+	if rawDB(db) {
+		return rawDBError(d.named())
+	}
 	if got, wrong := wrongPool(d.database, db); wrong {
 		return poolError(d.named(), d.database, got)
 	}

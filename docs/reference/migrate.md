@@ -51,6 +51,20 @@ func (m Migration) Matches(recorded string) bool
 
 Matches reports whether `recorded` is the checksum a runner recorded for the migration: `Checksum`, or the SHA-256 of `SQL` exactly as it is, which a runner recorded before line endings were normalised. A runner compares with `Matches`, so a set applied by an earlier version is not refused for its line endings.
 
+### `migrate.Migration.Check`
+
+```go
+func (m Migration) Check() error
+```
+
+Check returns what in `SQL` a runner must not run, or nil: a statement that begins or ends a transaction. A version already runs in one transaction with its record, so a `COMMIT` in it keeps the half before it whatever happens next.
+
+| Refused as the first words of a statement | Not refused |
+|---|---|
+| `BEGIN`, `COMMIT`, `ROLLBACK`, `ABORT`, `START TRANSACTION`, `END TRANSACTION` | `ROLLBACK TO SAVEPOINT`, a trigger's `BEGIN ... END`, the words in a comment, a quoted string or name and a dollar-quoted body |
+
+The error names the version and the line (`migrate: version 3, line 1: the statement starts with BEGIN ...: remove the statement`). Both runners ([`pg/migrate`](./pgmigrate.md) and [`sqlite.Pool.Migrate`](./sqlite.md#sqlitepoolmigrate)) call it on each version they are about to apply, never on one the database has recorded, which cannot be changed any more.
+
 ### `migrate.Set`
 
 ```go
@@ -84,7 +98,7 @@ Version is the version the set brings its tables to: its last migration's, zero 
 func (s Set) Check() error
 ```
 
-Check returns what is wrong with the set, or nil: a `Name` that is not 1 to 100 letters, digits and `_ . / -` starting with a letter or a digit, a version out of order or missing, a migration with no SQL. A runner checks every set before it touches the database.
+Check returns what is wrong with the set, or nil: a `Name` that is not 1 to 100 letters, digits and `_ . / -` starting with a letter or a digit, a version out of order or missing, a migration with no SQL. A runner checks every set before it touches the database. It does not look inside the SQL; [`Migration.Check`](#migratemigrationcheck) does.
 
 ### `migrate.Set.Behind`
 

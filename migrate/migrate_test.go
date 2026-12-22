@@ -143,3 +143,49 @@ func TestTheMessageOfABehindSetNamesBothDatabasePoolsAndNotOnlyPostgres(t *testi
 		}
 	}
 }
+
+func TestAStatementThatBeginsOrEndsATransactionIsRefusedNamingItsLine(t *testing.T) {
+	for _, c := range []struct{ sql, want string }{
+		{"BEGIN;\nCREATE TABLE a (id int);\nCOMMIT;", "line 1: the statement starts with BEGIN"},
+		{"CREATE TABLE a (id int);\nCOMMIT;\nCREATE TABLE b (id int)", "line 2: the statement starts with COMMIT"},
+		{"CREATE TABLE a (id int);\n  rollback", "line 2: the statement starts with ROLLBACK"},
+		{"ROLLBACK TRANSACTION", "starts with ROLLBACK"},
+		{"-- undo\n/* all of it */ Commit transaction;", "line 2: the statement starts with COMMIT"},
+		{"SELECT 1; BEGIN IMMEDIATE", "starts with BEGIN"},
+		{"START TRANSACTION; SELECT 1", "starts with START TRANSACTION"},
+		{"SELECT 1; END TRANSACTION", "starts with END TRANSACTION"},
+		{"SELECT 1; ABORT", "starts with ABORT"},
+		{"SELECT 'a;b', \"c;d\", `e;f`, [g;h]; COMMIT", "starts with COMMIT"},
+		{"SELECT E'it\\'s'; COMMIT", "starts with COMMIT"},
+		{"SELECT $$;$$; COMMIT", "starts with COMMIT"},
+		{"/* a /* b */ SELECT 1; COMMIT", "starts with COMMIT"}, // not nested, as SQLite reads it
+		{"SELECT ARRAY['a]']; COMMIT", "starts with COMMIT"},
+	} {
+		err := migrate.Migration{Version: 3, SQL: c.sql}.Check()
+		if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "version 3") || !strings.Contains(err.Error(), "remove the statement") {
+			t.Errorf("Check(%q) = %v; want %q", c.sql, err, c.want)
+		}
+	}
+}
+
+func TestAWordInACommentAStringABodyOrATriggerIsNotATransactionStatement(t *testing.T) {
+	for _, sql := range []string{
+		"",
+		"-- COMMIT;\nCREATE TABLE a (id int) -- ; BEGIN",
+		"/* ;COMMIT; */ /* a /* b */ ;ROLLBACK; */ SELECT 1",
+		"INSERT INTO a VALUES ('; COMMIT;', 'it''s; ROLLBACK')",
+		"CREATE TABLE \"x;\" (\"begin\" int, [commit;] int, `rollback;` int)",
+		"CREATE TRIGGER t AFTER INSERT ON a BEGIN\n  UPDATE a SET n = CASE WHEN 1 THEN 2 END;\n  SELECT RAISE(ROLLBACK, 'no');\nEND;",
+		"CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW BEGIN DELETE FROM b; END",
+		"CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $body$\nBEGIN\n  COMMIT;\n  RETURN NEW;\nEND;\n$body$;",
+		"DO $$ BEGIN END $$; SELECT $1",
+		"SAVEPOINT s; ROLLBACK TO s; ROLLBACK TO SAVEPOINT s; ROLLBACK TRANSACTION TO SAVEPOINT s; RELEASE s",
+		"INSERT INTO a (b) VALUES (1) ON CONFLICT ROLLBACK",
+		"SELECT E'a\\';COMMIT'",
+		"SELECT 'unterminated; COMMIT",
+	} {
+		if err := (migrate.Migration{Version: 1, SQL: sql}).Check(); err != nil {
+			t.Errorf("Check(%q) = %v", sql, err)
+		}
+	}
+}

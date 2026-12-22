@@ -2,15 +2,18 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	msqlite "modernc.org/sqlite"
 )
 
 func TestOneReadsTheRowIntoTheStructByTheSnakeCaseOfEachField(t *testing.T) {
@@ -196,5 +199,25 @@ func TestExecOneAnswersNotFoundForNoRowAndRefusesAStatementThatChangedManyRows(t
 	n, err := renameAll.Exec(ctx, db, "Renamed", "Many")
 	if err != nil || n != 2 {
 		t.Fatalf("Exec = %d, %v; want 2", n, err)
+	}
+}
+
+func TestADeclarationRunOnARawSQLDBIsRefused(t *testing.T) {
+	t.Parallel()
+	c, err := msqlite.NewConnector("file:" + filepath.Join(t.TempDir(), "raw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := sql.OpenDB(c)
+	defer raw.Close()
+	const want = "a *sql.DB is not a DB of this module"
+	for name, db := range map[string]DB{"the *sql.DB": raw, "observed": Observe(raw, func(context.Context, Event) {})} {
+		_, err := countUsers.One(ctx, db)
+		mustContain(t, err, want, "give the *sqlite.Pool")
+		_, err = users.Insert(ctx, db, User{Email: name})
+		mustContain(t, err, want)
+		mustContain(t, users.Delete(ctx, db, 1), want)
+		_, err = deleteUser.Exec(ctx, db, 1)
+		mustContain(t, err, want)
 	}
 }

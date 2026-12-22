@@ -28,7 +28,9 @@ type run struct {
 	rec  *spectest.Recorder
 	pc   map[string]any
 	end  map[string]func() // ends the write of a call that holds the writer
-	log  []string
+	// alone is that a statement of a transaction SQLite ended was found committed.
+	alone bool
+	log   []string
 }
 
 func start(t *testing.T) *run {
@@ -59,7 +61,7 @@ func (r *run) refused() bool {
 }
 
 func (r *run) observe(held bool) {
-	r.rec.Observe("", map[string]any{"held": held, "pc": maps.Clone(r.pc)})
+	r.rec.Observe("", map[string]any{"held": held, "pc": maps.Clone(r.pc), "alone": r.alone})
 }
 
 // settle records what the pool answers now that the calls are where r.pc says. A write ended by its
@@ -227,6 +229,29 @@ func TestACallWhoseContextHadEndedLeavesTheWriterFree(t *testing.T) {
 	r.do("c3", "ended row")
 	r.do("c1", "begin")
 	r.finish("c1", 0)
+	r.conform()
+}
+
+// The run of RefusesAfterCut: a write cut short makes SQLite roll the whole transaction back, and
+// the statement the call sends next is refused rather than committed by itself.
+func TestAStatementAfterSQLiteEndedItsTransactionDoesNotRunAlone(t *testing.T) {
+	r := start(t)
+	ctx := context.Background()
+	tx, err := r.pool.BeginTx(ctx, nil)
+	r.must(err)
+	r.hold("c1", func() {}, func(int) { tx.Rollback() }) // nothing is left to roll back
+	r.settle()
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := tx.ExecContext(short, `INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 1000000000) SELECT count(*) FROM n`); err == nil {
+		t.Fatal("the write was not cut short")
+	}
+	tx.ExecContext(ctx, `INSERT INTO t VALUES (99)`) // what it answers is not the point
+	r.finish("c1", 1)
+	var n int
+	r.must(r.pool.QueryRowContext(ctx, `SELECT count(*) FROM t WHERE x = 99`).Scan(&n))
+	r.alone = n > 0
+	r.observe(false)
 	r.conform()
 }
 

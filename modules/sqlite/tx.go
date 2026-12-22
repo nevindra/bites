@@ -20,7 +20,8 @@ type TxOptions struct {
 }
 
 // Tx is a transaction in progress: what WithTx gives its function, and what Pool.BeginTx returns
-// (a *sql.Tx is one, and so is one wrapped by Observe). It is a DB, so every declaration runs on
+// (a *sql.Tx is one, and so is one wrapped by Observe; in an app with a second database the Tx of
+// WithTx is not a *sql.Tx, since it also holds its pool's database). It is a DB, so every declaration runs on
 // it, sqlite/session's Store.On takes it and a job is enqueued on it, and it is what sqlite/jobs'
 // Job.Complete and Job.Fence take. A *Pool and a *sql.Conn have no Commit, so they are not one and
 // do not compile there. Inside WithTx do not call Commit or Rollback: WithTx does, and reports a
@@ -58,9 +59,15 @@ type Tx interface {
 // too (database/sql does), and the error then errors.Is ctx.Err(). A commit that fails returns its error, translated as a statement's: a deferred
 // foreign key is a *ConstraintError. WithTx never runs fn again.
 //
-// db is a *sqlite.Pool, a *sql.Conn of the pool, a *sql.Tx, or one of them wrapped by Observe;
-// another DB is an error saying so. Options other than the zero TxOptions on a db that is already
-// a transaction are an error, since a savepoint takes the transaction's own.
+// SQLite rolls the whole transaction back, not the one statement, for a write cut short by its
+// context, a full disk, an I/O error, no memory, ON CONFLICT ROLLBACK and RAISE(ROLLBACK). Every
+// later statement in it, and the commit, is then an error saying so: return it, and run the whole
+// transaction again. A read cut short does not end the transaction. A declaration bound to another
+// database (On) is refused in tx as it is on the pool.
+//
+// db is a *sqlite.Pool, a Tx, or one of them wrapped by Observe; another DB is an error saying so.
+// Options other than the zero TxOptions on a db that is already a transaction are an error, since
+// a savepoint takes the transaction's own.
 func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (err error) {
 	where := callerWhere() + " sqlite.WithTx"
 	if db == nil {
@@ -71,6 +78,7 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (e
 	}
 	base, wrap := unwrap(db)
 	var begin func(context.Context, *sql.TxOptions) (*sql.Tx, error)
+	var pool *Pool
 	switch b := base.(type) {
 	case Tx:
 		if opts != (TxOptions{}) {
@@ -78,11 +86,11 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (e
 		}
 		return savepoint(ctx, db.(Tx), where, fn)
 	case *Pool:
-		begin = b.BeginTx
+		begin, pool = b.BeginTx, b
 	case *sql.Conn:
 		begin = b.BeginTx
 	default:
-		return fmt.Errorf("sqlite: %s: %T cannot begin a transaction: give the *sqlite.Pool, a *sql.Conn of it, or a *sql.Tx", where, base)
+		return fmt.Errorf("sqlite: %s: %T cannot begin a transaction: give the *sqlite.Pool, or the tx of sqlite.WithTx", where, base)
 	}
 	tx, err := begin(ctx, &sql.TxOptions{ReadOnly: opts.ReadOnly})
 	if err != nil {
@@ -95,7 +103,7 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) (e
 			tx.Rollback()
 		}
 	}()
-	err = fn(wrap(tx))
+	err = fn(wrap(held(tx, pool)))
 	returned = true
 	if err != nil {
 		tx.Rollback()

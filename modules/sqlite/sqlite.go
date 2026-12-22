@@ -56,8 +56,8 @@ import (
 	msqlite "modernc.org/sqlite"
 )
 
-// DB is where a statement runs: a *sqlite.Pool, a *sql.Tx or a *sql.Conn, with database/sql's own
-// signatures, so the module is a layer over the driver the application runs and nothing is
+// DB is where a statement runs: a *sqlite.Pool or a Tx, with database/sql's own
+// signatures (a raw *sql.DB has them too and is refused by every declaration), so the module is a layer over the driver the application runs and nothing is
 // converted back from it. A handler's struct holds a DB (ADR 0014), so a test gives it the
 // transaction of sqlitetest.Begin and production the pool. A DB that is a *sql.Tx is a
 // transaction to sqlite: sqlite.WithTx makes a savepoint in it.
@@ -209,6 +209,7 @@ func (e *ConstraintError) Unwrap() []error {
 const (
 	codeBusy       = 5
 	codeLocked     = 6
+	codeReadOnly   = 8
 	codeCheck      = 275
 	codeForeignKey = 787
 	codeNotNull    = 1299
@@ -240,6 +241,8 @@ func translate(err error, where, verb string) error {
 	switch code & 0xff {
 	case codeBusy, codeLocked:
 		return &contentionError{where: where, err: se, st: busyStatus()}
+	case codeReadOnly:
+		return fmt.Errorf("sqlite: %s: %w; a transaction begun with sqlite.TxOptions{ReadOnly: true} refuses every write, so give the zero sqlite.TxOptions to write (a database file the process cannot write answers the same)", where, err)
 	}
 	msg := sqliteMessage(se)
 	e := &ConstraintError{where: where, err: se}
