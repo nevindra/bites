@@ -162,7 +162,10 @@ func (a *App) drain(ctx context.Context) {
 	a.stopMu.Unlock()
 	gctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.grace)
 	defer cancel()
-	if err := a.shutdown(gctx); err != nil {
+	// The error is written before the app is marked stopped: every Serve waits for the mark and
+	// then reads it.
+	defer a.markStopped()
+	if err := a.stopAll(gctx); err != nil {
 		a.stopMu.Lock()
 		if a.stopErr == nil {
 			a.stopErr = fmt.Errorf("bites: shutting down within the grace period of %v: %w", a.grace, err)
@@ -218,8 +221,14 @@ func (a *App) serveOn(srv *engine.Server, ln net.Listener, cfg *tls.Config, px *
 // the moment it is called; with ShutdownDelay it first keeps serving for the delay, the listener
 // open (ADR 0052). The Components' BeforeShutdown run first, in reverse order, and after the drain
 // their stops in reverse order, with ctx. It returns the errors of all of them joined with the
-// server's. Serve and bitetest call it; nothing else does.
+// server's. bitetest calls it; Serve goes through drain, which keeps the error for every Serve.
 func (a *App) shutdown(ctx context.Context) error {
+	defer a.markStopped()
+	return a.stopAll(ctx)
+}
+
+// stopAll is what shutdown and drain do before the app is marked stopped.
+func (a *App) stopAll(ctx context.Context) error {
 	a.health.draining.Store(true)
 	a.mu.Lock()
 	srv := a.srv
@@ -234,7 +243,6 @@ func (a *App) shutdown(ctx context.Context) error {
 		errs = append(errs, srv.Shutdown(ctx))
 	}
 	errs = append(errs, a.stopServices(ctx))
-	a.markStopped()
 	return joinErrors(errs...)
 }
 
