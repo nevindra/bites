@@ -50,6 +50,8 @@ BITES_PG_URL=... BITES_NATS_URL=... go run ./cmd/mutate broker-lifecycle   # pg/
 go test -run Configuration . -specs.all                  # the configurations of tier full too
 ```
 
+A mutation is caught only when its test passed on the code as it is and then fails with the bug back by an assertion of its own, in the test `mutations.json` names or a subtest of it. A test that skips, panics, times out, fails elsewhere or cannot reach a service is reported as `FAIL`, so set the URLs the folder needs.
+
 A Postgres for the conformance: `docker run -d --name bites-pg -e POSTGRES_PASSWORD=pg -p 127.0.0.1:55433:5432 postgres:18`. Results that matched their header are kept in the user cache (`bites-specs`) under the hash of the spec, the configuration and the checker; `BITES_SPECS_NO_CACHE=1` runs everything. The drift check compares with the merge base of `origin/master`, or `BITES_SPECS_BASE`.
 
 ## Writing one

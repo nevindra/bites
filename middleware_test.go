@@ -1134,9 +1134,12 @@ func TestTwoCallsOfOneNextAtOnceRunTheHandlerOnce(t *testing.T) {
 	var runs atomic.Int32
 	srv, logs := startLogged(t, func(app *bites.App) {
 		app.Public().Get("/x", func(context.Context, struct{}) (bites.Text, error) {
-			runs.Add(1)
-			close(entered)
-			<-release
+			// A second run, which must not happen, returns at once: it fails the test below and
+			// neither panics on entered nor waits for release.
+			if runs.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
 			return bites.Text{Body: "one"}, nil
 		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
 			go func() {
@@ -1215,7 +1218,16 @@ func TestAMiddlewareThatReturnsWhileAGoroutineEntersItsNextNeverLetsItInAfterwar
 			}
 			return bites.NoContent{}, nil
 		}, bites.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
-			wg.Go(func() { next.Call(ctx) })
+			wg.Go(func() {
+				// A Call let in after the request ended finds its state gone and panics here,
+				// which would kill the test binary with no word of what it checks.
+				defer func() {
+					if p := recover(); p != nil {
+						t.Errorf("a Call entered after its middleware had returned and panicked: %v", p)
+					}
+				}()
+				next.Call(ctx)
+			})
 			runtime.Gosched()
 			return bites.Response{}, bites.ServiceUnavailable("too slow")
 		})))
