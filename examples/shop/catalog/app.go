@@ -34,10 +34,11 @@ type Products struct {
 	show  bites.Route[ProductID] // the route of one product, which Create's Location is built from
 }
 
-// ListProducts takes ?page= (from 1), ?per_page= (1 to 100) and ?name=, a part of a name that is
-// matched without regard to case; an absent name keeps every product.
+// ListProducts takes ?page= (1 to 100000), ?per_page= (1 to 100) and ?name=, a part of a name that
+// is matched without regard to case; an absent name keeps every product. Both numbers have a
+// maximum, so the offset computed from them never overflows.
 type ListProducts struct {
-	Page    int               `query:"page" default:"1" validate:"min=1"`
+	Page    int               `query:"page" default:"1" validate:"min=1,max=100000"`
 	PerPage int               `query:"per_page" default:"20" validate:"min=1,max=100"`
 	Name    bites.Opt[string] `query:"name"`
 }

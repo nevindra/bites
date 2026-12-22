@@ -1,5 +1,8 @@
 name: ci
 
+# Every action, image and tool here is at a fixed version, so what runs changes only when this file
+# does. Raise them on purpose: a newer govulncheck, a newer action.
+
 on:
   push:
     branches: [main]
@@ -10,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:18
+        image: postgres:18.7
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -23,8 +26,8 @@ jobs:
     env:
       BITES_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -34,4 +37,4 @@ jobs:
         run: go run [[.Core]]/cmd/bites vet ./...
       - run: go test -race ./...
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

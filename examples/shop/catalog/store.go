@@ -64,7 +64,8 @@ func (m *MemStore) List(_ context.Context, name string, offset, limit int) ([]Pr
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
 	total := len(all)
-	if offset > total {
+	// A negative offset is a computation that overflowed: past the end, like one too large.
+	if offset < 0 || offset > total {
 		offset = total
 	}
 	end := min(offset+limit, total)

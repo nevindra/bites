@@ -107,6 +107,35 @@ func TestListingPagesAndFiltersByName(t *testing.T) {
 	c.Get("/products?per_page=101").ExpectInvalid("query.per_page")
 }
 
+func TestAPagePastTheMaximumIsA400NamingQueryPage(t *testing.T) {
+	c := newWriter(t)
+	c.Post("/products", product("Lamp", "LMP-0001", 10)).Expect(201)
+	// Both pages once overflowed (page-1)*per_page to a negative offset, a panic and a 500.
+	for _, q := range []string{"page=100001", "page=9223372036854775807&per_page=100", "page=4611686018427387905&per_page=2"} {
+		c.Get("/products?" + q).ExpectInvalid("query.page")
+	}
+}
+
+func TestTheLastPageOfTheListIsEmptyAnd200(t *testing.T) {
+	c := newWriter(t)
+	c.Post("/products", product("Lamp", "LMP-0001", 10)).Expect(201)
+	list := c.Get("/products?page=100000&per_page=100").Expect(200).JSON[ProductList]()
+	if list.Total != 1 || len(list.Items) != 0 || list.Page != 100000 {
+		t.Fatalf("%+v", list)
+	}
+}
+
+func TestANegativeOffsetIsPastTheEndOfTheList(t *testing.T) {
+	store := NewMemStore()
+	if _, err := store.Create(t.Context(), Product{Name: "Lamp", SKU: "LMP-0001", Price: 10}); err != nil {
+		t.Fatal(err)
+	}
+	items, total, err := store.List(t.Context(), "", -100, 100)
+	if err != nil || total != 1 || len(items) != 0 {
+		t.Fatalf("List at offset -100 = %v, %d, %v", items, total, err)
+	}
+}
+
 func TestUpdatingAndDeletingAProduct(t *testing.T) {
 	c := newWriter(t)
 	c.Post("/products", product("Lamp", "LMP-0001", 19.5)).Expect(201)

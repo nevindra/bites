@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -320,6 +321,30 @@ func TestRenderedTemplatesPinModulesUseClientCAndRunBitesVetInCI(t *testing.T) {
 	}
 	if !strings.Contains(string(ci), "cmd/bites vet") {
 		t.Errorf("ci.yml.tmpl does not run bites vet:\n%s", ci)
+	}
+}
+
+// The workflow is copied into every application's repository, where a moving version would change
+// what runs with no change there.
+func TestTheGeneratedWorkflowRunsNothingAtAMovingVersion(t *testing.T) {
+	ci, err := render("ci.yml.tmpl", options{Module: "example.com/notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ci), "@latest") {
+		t.Errorf("ci.yml.tmpl names @latest:\n%s", ci)
+	}
+	pinned := map[string]*regexp.Regexp{
+		"uses:":  regexp.MustCompile(`uses: [\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$`),
+		"image:": regexp.MustCompile(`image: [\w./-]+:\d+\.\d+(\.\d+)?$`),
+		"go run": regexp.MustCompile(`go run (\S+@v\d+\.\d+\.\d+|github\.com/nevindra/bites/cmd/bites) `),
+	}
+	for _, line := range strings.Split(string(ci), "\n") {
+		for what, re := range pinned {
+			if strings.Contains(line, what) && !re.MatchString(line) {
+				t.Errorf("ci.yml.tmpl does not pin what this line runs: %s", strings.TrimSpace(line))
+			}
+		}
 	}
 }
 

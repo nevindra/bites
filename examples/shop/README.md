@@ -8,7 +8,7 @@ It began as the application an agent built in the usability test of [ADR 0077](.
 
 **catalog** (`:8081`):
 
-- `GET /products?page=&per_page=&name=` lists products (`page` from 1 and `per_page` 1 to 100, 20 when absent, are `default` and `validate` tags of the Input), `GET /products/{id}` reads one.
+- `GET /products?page=&per_page=&name=` lists products (`page` 1 to 100000 and `per_page` 1 to 100, 20 when absent, are `default` and `validate` tags of the Input), `GET /products/{id}` reads one.
 - `POST /products`, `PUT /products/{id}` and `DELETE /products/{id}` need `Authorization: Bearer <token>`, an HS256 token signed with `JWT_SECRET` whose `scope` holds `write`: the Router that holds them is `app.Require(bites.Allow(canWrite))`, and the reads are a Router of the same prefix made from `app.Public()` ([policies](../../docs/guide/policies.md)). A token without the scope is a 403. A name is 2 to 80 characters, a SKU is `ABC-1234`, a price is 0.01 to 100000; a second product with one SKU is a 409.
 - Request ID, CORS for `http://localhost:5173`, a rate limit, the access log, `/livez` and `/readyz`, `/openapi.json` and the API documentation at `/docs`.
 
