@@ -54,16 +54,22 @@ func registerJobs(q *jobs.Queue) *Jobs {
 }
 [[- if .Auth]]
 
-// ResetMail is the arguments of a send-reset job: who gets the link, and the link.
+// ResetMail is the arguments of a send-reset job: the address a reset was asked for, and the link.
+// Link is empty for an address with no account: the job is queued all the same, so the request for
+// a link takes the same time for both, and it sends nothing.
 type ResetMail struct {
 	Email string
 	Link  string
 }
 
 // sendReset is the function that runs a send-reset job: it hands the link to deliver, which fails
-// the attempt when the mail was not sent, so the queue tries it again after a back-off.
+// the attempt when the mail was not sent, so the queue tries it again after a back-off. A job with
+// no link has no one to send to and succeeds.
 func sendReset(deliver func(ctx context.Context, email, link string) error) func(context.Context, jobs.Job[ResetMail]) error {
 	return func(ctx context.Context, job jobs.Job[ResetMail]) error {
+		if job.Args.Link == "" {
+			return nil
+		}
 		return deliver(ctx, job.Args.Email, job.Args.Link)
 	}
 }

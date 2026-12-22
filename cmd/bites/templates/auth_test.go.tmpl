@@ -224,6 +224,12 @@ func TestAResetIsA202WhetherTheEmailHasAnAccountOrNot(t *testing.T) {
 	if box.count(t, "nobody."+adaEmail) != 0 {
 		t.Fatal("a link was queued for an email with no account")
 	}
+	// Both wrote one job, so the time of the answer does not tell them apart either.
+	for _, email := range []string{adaEmail, "nobody." + adaEmail} {
+		if n := len(box.queued(t, "send-reset", email)); n != 1 {
+			t.Errorf("%d jobs were queued for %s, want 1", n, email)
+		}
+	}
 }
 
 func TestAResetLinkSetsTheNewPasswordAndEndsEverySession(t *testing.T) {

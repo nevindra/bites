@@ -53,14 +53,15 @@ type outbox struct{ db pg.DB }
 // mail is what both kinds of link job carry in their arguments.
 type mail struct{ Email, Link string }
 
-func (o *outbox) links(t *testing.T, kind, email string) []string {
+// queued is the arguments of every job of kind for email, oldest first.
+func (o *outbox) queued(t *testing.T, kind, email string) []mail {
 	t.Helper()
 	rows, err := o.db.Query(context.Background(), `SELECT args FROM bites_jobs WHERE kind = $1 ORDER BY created_at, id`, kind)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
-	var links []string
+	var queued []mail
 	for rows.Next() {
 		var args []byte
 		if err := rows.Scan(&args); err != nil {
@@ -71,11 +72,24 @@ func (o *outbox) links(t *testing.T, kind, email string) []string {
 			t.Fatal(err)
 		}
 		if m.Email == email {
-			links = append(links, m.Link)
+			queued = append(queued, m)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
+	}
+	return queued
+}
+
+// links is the links of those jobs that carry one: a reset asked for an email with no account is
+// queued with none.
+func (o *outbox) links(t *testing.T, kind, email string) []string {
+	t.Helper()
+	var links []string
+	for _, m := range o.queued(t, kind, email) {
+		if m.Link != "" {
+			links = append(links, m.Link)
+		}
 	}
 	return links
 }

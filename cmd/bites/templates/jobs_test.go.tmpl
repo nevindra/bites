@@ -19,6 +19,11 @@ func TestTheSendResetJobHandsTheLinkToDeliverAndFailsTheAttemptWhenItFails(t *te
 	if err := handle(context.Background(), job); err != nil || email != "a@example.com" || link != job.Args.Link {
 		t.Fatalf("delivered %q %q, error %v", email, link, err)
 	}
+	email, link = "", ""
+	nobody := jobs.Job[ResetMail]{Args: ResetMail{Email: "nobody@example.com"}}
+	if err := handle(context.Background(), nobody); err != nil || email != "" || link != "" {
+		t.Fatalf("a job with no link delivered %q %q, error %v: an email with no account is sent nothing", email, link, err)
+	}
 	boom := errors.New("the provider is down")
 	if err := sendReset(func(context.Context, string, string) error { return boom })(context.Background(), job); !errors.Is(err, boom) {
 		t.Fatalf("the error of a failed mail is %v, which would not retry the job", err)

@@ -303,7 +303,7 @@ func (a *Auth) SignUp(ctx context.Context, in SignUp) (bites.Accepted[SignedUp],
 	if err != nil {
 		return bites.Accepted[SignedUp]{}, err
 	}
-	a.queueReset(ctx, acct)
+	a.queueReset(ctx, email, acct)
 	return answer, nil
 }
 
@@ -382,7 +382,9 @@ type ResetRequested struct {
 }
 
 // RequestReset queues a reset link for the owner of the email, when it has an account, and answers
-// the same 202 whether it has one or not. Each email may be asked for 5 times a minute.
+// the same 202 whether it has one or not. It queues a job either way, one with no link for an email
+// with no account, so the time of the answer does not tell them apart either. Each email may be
+// asked for 5 times a minute.
 func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepted[ResetRequested], error) {
 	answer := bites.NewAccepted(ResetRequested{Message: "if an account has this email, a link to reset its password is on its way"})
 	email := string(in.Body.Email)
@@ -390,28 +392,31 @@ func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepte
 		return bites.Accepted[ResetRequested]{}, err
 	}
 	acct, err := accountByEmail.One(ctx, a.db, email)
-	if errors.Is(err, pg.ErrNotFound) {
-		return answer, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, pg.ErrNotFound) {
 		return bites.Accepted[ResetRequested]{}, err
 	}
-	a.queueReset(ctx, acct)
+	a.queueReset(ctx, email, acct)
 	return answer, nil
 }
 
-// queueReset signs a password reset link for acct and queues the job that delivers it. The link
-// names the user and a stamp of the password hash it was made for, so it stops working when the
-// password changes: once it has been used, or after any other change. A failure is logged and
-// not returned: the answer of a request for a link is the 202 whether it was queued or not, since
-// a 500 would tell the client that the address has an account.
-func (a *Auth) queueReset(ctx context.Context, acct Account) {
+// queueReset signs a password reset link for acct and queues the job that delivers it to email. The
+// link names the user and a stamp of the password hash it was made for, so it stops working when the
+// password changes: once it has been used, or after any other change. acct is the zero Account for
+// an email with none: a link is signed and a job is queued all the same, and the job carries no
+// link. Do not return early for it: the time saved says the email has no account. A failure is
+// logged and not returned: the answer of a request for a link is the 202 whether it was queued or
+// not, since a 500 would tell the client that the address has an account.
+func (a *Auth) queueReset(ctx context.Context, email string, acct Account) {
 	signed, err := a.signer.SignURL(a.resetRoute, ConfirmReset{User: acct.ID, Stamp: stamp(acct.PasswordHash)}, bites.Now(ctx).Add(resetLife))
 	if err == nil {
-		_, query, _ := strings.Cut(signed, "?")
+		job := ResetMail{Email: email}
+		if acct.ID != 0 {
+			_, query, _ := strings.Cut(signed, "?")
+			job.Link = a.resetPage + "?" + query
+		}
 		// The link is delivered by a job (deliverReset in jobs.go), so the answer does not wait for
 		// the mail provider and a mail that fails is tried again.
-		_, err = a.jobs.SendReset.Enqueue(ctx, a.db, ResetMail{Email: acct.Email, Link: a.resetPage + "?" + query})
+		_, err = a.jobs.SendReset.Enqueue(ctx, a.db, job)
 	}
 	if err != nil {
 		bites.Logger(ctx).ErrorContext(ctx, "the password reset link was not queued", "user", acct.ID, "error", err)

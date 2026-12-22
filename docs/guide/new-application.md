@@ -161,7 +161,7 @@ Copy the shape of the notes, in four steps. Each is done when its check passes. 
 |---|---|---|
 | `POST /auth/sign-up` | anyone | makes the account and queues the verification link, signs no one in, and answers 202 for a taken email too (its owner is queued a reset link); 5 a minute per email |
 | `POST /auth/sign-in` | anyone | `Accounts.Attempt` of the [auth module](../reference/auth.md): a wrong password and an email with no account are the same 401, in the same time; **5 tries a minute** per email and client address and **50** per email, then a 429 |
-| `POST /auth/password-reset` | anyone | always 202; for an account, queues a job that hands a signed link to `deliverReset` |
+| `POST /auth/password-reset` | anyone | always 202, and always queues a job; for an account it hands a signed link to `deliverReset` |
 | `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session and every API token; a used or older link is a 410 |
 | `POST /auth/verify-email/confirm` | whoever holds the link | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a changed or expired link is a 403, one for an address the account no longer has a 410 |
 | `POST /auth/verify-email` | signed in | always 202; queues a new verification link unless the email is verified; 5 a minute per user |
@@ -203,7 +203,7 @@ An email is verified by a signed link, delivered like the reset link.
 
 ### Password reset
 
-bites sends no mail, so the reset link is logged until you replace `deliverReset` in `jobs.go`. The `send-reset` job runs it, so a mail that fails is tried again.
+bites sends no mail, so the reset link is logged until you replace `deliverReset` in `jobs.go`. The `send-reset` job runs it, so a mail that fails is tried again. An email with no account is queued a job with no link, so the answer takes the same time.
 
 - The link is kept in the job's arguments until the queue deletes the job. `check` reports the placeholder until the line that marks it is deleted.
 - The link opens `APP_RESET_PAGE`, your front end's page, with a [signed query](./security.md#signed-links). That page posts `{"password": "..."}` to `/auth/password-reset/confirm` with the same query.
