@@ -490,7 +490,7 @@ func TestAnAuthRealmOfTheOptionsIsTheRealmOfEveryChallengeAndTheDocumentsTitleIs
 }
 
 func TestAnAuthRealmAQuotedStringCannotCarryIsRefusedInNewNamingTheField(t *testing.T) {
-	got := recoverMessage(func() { bites.New(bites.Options{AuthRealm: `my "api"`}) })
+	got := inThisDir(recoverMessage(func() { bites.New(bites.Options{AuthRealm: `my "api"`}) }))
 	want := `Options.AuthRealm: the realm "my "api"" has a character a quoted realm cannot carry: use printable ASCII without a double quote or a backslash`
 	if !strings.HasPrefix(got, want) || !strings.Contains(got, "registered at auth_test.go:") {
 		t.Fatalf("recovered %q, want %q and the line", got, want)

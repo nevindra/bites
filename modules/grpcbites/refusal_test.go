@@ -171,6 +171,7 @@ func TestEveryMistakeIsRefusedWithTheMessageWrittenForIt(t *testing.T) {
 			a := bites.New()
 			a.Provide(userOf)
 			got := recovered(func() { row.reg(a) })
+			got = strings.ReplaceAll(got, "grpcbites/refusal_test.go:", "refusal_test.go:") // a place is dir/file
 			want := row.want
 			if !strings.Contains(want, "%d") && !strings.Contains(want, "%[1]d") {
 				t.Fatalf("the row's message has no %%d for its line")

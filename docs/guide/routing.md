@@ -52,6 +52,16 @@ r.Handle("PURGE", "/cache", purge) // any other method token
 
 The route methods are [`Router.Get`](../reference/app.md#routerget), [`Post`](../reference/app.md#routerpost), [`Put`](../reference/app.md#routerput), [`Patch`](../reference/app.md#routerpatch), [`Delete`](../reference/app.md#routerdelete), [`Head`](../reference/app.md#routerhead) and [`Options`](../reference/app.md#routeroptions).
 
+A pattern is matched against the path as the client sends it. `app.Check` or the route call refuses one that no client can send:
+
+| Written | Write instead |
+|---|---|
+| `/u/:id` | `/u/{id}` |
+| `/files/*` | `/files/{rest...}` |
+| `/search?q=1` | `/search`, and a `query` tag in the Input |
+| `/café`, `/a b` | `/caf%C3%A9`, `/a%20b` |
+| `Handle("get", ...)` | `Handle("GET", ...)` |
+
 [`Router.Handle`](../reference/app.md#routerhandle) takes any method token as its first argument, such as `PURGE` or `PROPFIND`. It registers a typed handler like the others. An empty method panics, because a typed route always has a method.
 
 A plain `http.Handler` is mounted with [`stdhttp.Handle`](./mounting-net-http.md). It is a slow path that registers the handler once for each method it serves.
@@ -64,7 +74,7 @@ A mismatch in either direction is refused at Registration, naming both:
 
 ```text
 GET /users/{id}: the pattern has {id}, but UserPath has no field tagged path:"id"
-	registered at main.go:21
+	registered at shop/main.go:21
 ```
 
 A path value is decoded by its type. A `path` field that is an `int64` answers a 400 naming `path.id` when the segment is not a number.
@@ -77,16 +87,16 @@ A decoded `..` is only text. Code that turns a parameter into a file path should
 
 The more specific pattern wins, as in `ServeMux`. A literal segment beats a wildcard, so `/users/me` beats `/users/{id}` for the path `/users/me`.
 
-Two patterns that match exactly the same requests are a conflict. `app.Check` refuses a conflict, naming both patterns and where each was registered:
+Two patterns that match exactly the same requests are a conflict. `app.Check` refuses a conflict, naming both patterns and where each was registered, by directory, file and line:
 
 ```text
-pattern "GET /a/{y}" (registered at main.go:18) conflicts with pattern "GET /a/{x}" (registered at main.go:17): they match the same requests
+pattern "GET /a/{y}" (registered at shop/main.go:18) conflicts with pattern "GET /a/{x}" (registered at shop/main.go:17): they match the same requests
 ```
 
 Two patterns that overlap without one being strictly more specific are a conflict too. `/a/{x}/b` and `/a/c/{y}` both match `/a/c/b`, and neither wins at every segment:
 
 ```text
-pattern "GET /a/c/{y}" (registered at main.go:18) conflicts with pattern "GET /a/{x}/b" (registered at main.go:17): both match "GET /a/c/b", and neither is more specific
+pattern "GET /a/c/{y}" (registered at shop/main.go:18) conflicts with pattern "GET /a/{x}/b" (registered at shop/main.go:17): both match "GET /a/c/b", and neither is more specific
 ```
 
 Give one route a distinct literal prefix so the two patterns do not overlap.

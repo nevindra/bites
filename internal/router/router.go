@@ -203,10 +203,22 @@ func cachedParsePattern(pattern string) ([]seg, []string, error) {
 	return segs, names, nil
 }
 
-// CheckPattern validates method and pattern as Add does, without allocating a route table.
-func CheckPattern(method, pattern, where string) error {
+// checkMethod refuses a method that is not a token, and a standard method that is not in upper
+// case: a method is case-sensitive, so "get" is a method no client sends.
+func checkMethod(method, where string) error {
 	if !validMethod(method) {
 		return fmt.Errorf("invalid method %q registered at %s: a method is a token", method, where)
+	}
+	if up := strings.ToUpper(method); up != method && stdMethodIdx([]byte(up)) >= 0 {
+		return fmt.Errorf("invalid method %q registered at %s: a method is case-sensitive and clients send this one as %q, so the route answers nobody: write %q", method, where, up, up)
+	}
+	return nil
+}
+
+// CheckPattern validates method and pattern as Add does, without allocating a route table.
+func CheckPattern(method, pattern, where string) error {
+	if err := checkMethod(method, where); err != nil {
+		return err
 	}
 	if _, _, err := cachedParsePattern(pattern); err != nil {
 		return fmt.Errorf("invalid pattern %q registered at %s: %v", pattern, where, err)
@@ -222,8 +234,8 @@ func (r *Router[H]) Add(method, pattern string, h H, where string) error {
 	if r.frozen {
 		panic(fmt.Sprintf("route %s registered at %s after the app started serving: routes can be added only before it does", display(method, pattern), where))
 	}
-	if !validMethod(method) {
-		return fmt.Errorf("invalid method %q registered at %s: a method is a token", method, where)
+	if err := checkMethod(method, where); err != nil {
+		return err
 	}
 	segs, names, err := cachedParsePattern(pattern)
 	if err != nil {

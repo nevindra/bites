@@ -447,7 +447,7 @@ func TestAppUseAfterCheckPanicsNamingWhereItWasCalled(t *testing.T) {
 	app.Public().Get("/a/{id}", getUser)
 	srv := bitetest.New(t, app)
 	srv.Do(req("GET", "/a/1"))
-	msg := recoverMessage(func() { app.Use(passthru) })
+	msg := inThisDir(recoverMessage(func() { app.Use(passthru) }))
 	if !strings.HasPrefix(msg, "app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at middleware_test.go:") {
 		t.Fatalf("%q", msg)
 	}
@@ -533,6 +533,7 @@ func TestUseEachRefusesARouteTheFunctionRefusesAndNamesTheRouteAndBothLines(t *t
 		app.Public().Get("/orphan", getUserMw())
 		checked(app)
 	})
+	got = inThisDir(got)
 	for _, w := range []string{`GET /orphan: the function given to UseEach (at middleware_test.go:`, `refused the route: operation "getOrphan" has no permission in the table`, "registered at middleware_test.go:"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("message lacks %q:\n%s", w, got)

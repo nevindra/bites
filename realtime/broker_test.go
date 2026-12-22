@@ -888,3 +888,14 @@ func TestLocalBrokerRingPreservesOrderAndPostPanicRespectsBacklogAndDeliversGapB
 		}
 	})
 }
+
+func TestATopicsRefusalNamesTheDirectoryAndFileOfTheCall(t *testing.T) {
+	got := func() (msg string) {
+		defer func() { msg = recover().(error).Error() }()
+		realtime.NewTopics[wsOut]("", realtime.NewLocalBroker(), realtime.TopicsOptions[wsOut]{})
+		return ""
+	}()
+	if !strings.Contains(got, "registered at realtime/broker_test.go:") {
+		t.Errorf("%q, want it to name realtime/broker_test.go", got)
+	}
+}

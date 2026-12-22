@@ -612,3 +612,14 @@ func TestAConcurrencyLimiterOnTheAppGivesEveryOperationTheA503(t *testing.T) {
 		t.Errorf("503: %v", got)
 	}
 }
+
+func TestALimitRefusalNamesTheDirectoryAndFileOfTheCall(t *testing.T) {
+	got := func() (msg string) {
+		defer func() { msg = recover().(error).Error() }()
+		limit.NewConcurrency(limit.ConcurrencyOptions{Name: "n"})
+		return ""
+	}()
+	if !strings.Contains(got, "registered at limit/concurrency_test.go:") {
+		t.Errorf("%q, want it to name limit/concurrency_test.go", got)
+	}
+}

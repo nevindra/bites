@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/nevindra/bites/internal/engine"
+	"github.com/nevindra/bites/internal/place"
 	"github.com/nevindra/bites/internal/router"
 )
 
@@ -751,7 +752,7 @@ func whereForPC(pc uintptr) string {
 	for {
 		f, more := frames.Next()
 		if f.File != "" && !frameworkFile(f.File) {
-			res = fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
+			res = place.Of(f.File, f.Line)
 			break
 		}
 		if !more {
@@ -762,7 +763,7 @@ func whereForPC(pc uintptr) string {
 	return res
 }
 
-// callerWhere is "file.go:line" of the first frame outside this package's own non-test files
+// callerWhere is "dir/file.go:line" of the first frame outside this package's own non-test files
 // and those of the first-party middleware packages: the application's call to Get, Group or
 // idempotency.New, however many generic wrappers sit between.
 func callerWhere() string {

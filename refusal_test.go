@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -114,6 +115,7 @@ func runRefusals(t *testing.T, file string, rows []refusal) {
 			if got == "" {
 				t.Fatal("registered and checked without a refusal")
 			}
+			got = inThisDir(got)
 			want := row.want
 			switch {
 			case !row.full:
@@ -130,6 +132,16 @@ func runRefusals(t *testing.T, file string, rows []refusal) {
 			}
 		})
 	}
+}
+
+// inThisDir drops this package's directory from the places msg names, so a row writes the file
+// and the line alone. A refusal names the directory too, which the tests of routing_test.go hold.
+func inThisDir(msg string) string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return msg
+	}
+	return strings.ReplaceAll(msg, filepath.Base(wd)+"/", "")
 }
 
 // checked runs Check on an app a row made itself, panicking with its error as the harness does.
@@ -720,8 +732,32 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			a.Public().Get("/dup", ok[Empty])
 		},
 			`pattern "GET /dup" (registered at refusal_test.go:%d) conflicts with pattern "GET /dup" (registered at refusal_test.go:%d): they match the same requests`, true},
+		{"a colon segment", func(a *bites.App) { here(); a.Public().Get("/u/:id", ok[Empty]) },
+			`invalid pattern "/u/:id" registered at refusal_test.go:%d: segment ":id" is not a path parameter, it matches only that text: write "{id}", one segment of the path`, true},
+		{"a star segment", func(a *bites.App) { here(); a.Public().Get("/files/*", ok[Empty]) },
+			`invalid pattern "/files/*" registered at refusal_test.go:%d: segment "*" is not a catch-all, it matches only that text: write "{rest...}" for the rest of the path, or {name} for one segment`, true},
+		{"a query in a pattern", func(a *bites.App) { here(); a.Public().Get("/search?q=1", ok[Empty]) },
+			`invalid pattern "/search?q=1" registered at refusal_test.go:%d: segment "search?q=1" holds a "?", so it never matches: a pattern is a path and has no query: write "search", and read the query in the Input with a query tag`, true},
+		{"a fragment in a pattern", func(a *bites.App) { here(); a.Public().Get("/x#y", ok[Empty]) },
+			`invalid pattern "/x#y" registered at refusal_test.go:%d: segment "x#y" holds a "#", so it never matches: a client never sends a fragment: write "x"`, true},
+		{"a space or a byte above 0x7f in a pattern", func(a *bites.App) { here(); a.Public().Get("/a café", ok[Empty]) },
+			`invalid pattern "/a café" registered at refusal_test.go:%d: segment "a café" holds a byte a client sends percent-encoded, so it never matches: write "a%%20caf%%C3%%A9"`, true},
+		{"a percent sign that begins no encoding", func(a *bites.App) { here(); a.Public().Get("/100%", ok[Empty]) },
+			`invalid pattern "/100%%" registered at refusal_test.go:%d: segment "100%%" holds a "%%" that does not begin a percent-encoding, so no client sends it: write "%%25" for a percent sign`, true},
+		{"a standard method in lower case", func(a *bites.App) { here(); a.Public().Handle("get", "/low", ok[Empty]) },
+			`invalid method "get" registered at refusal_test.go:%d: a method is case-sensitive and clients send this one as "GET", so the route answers nobody: write "GET"`, true},
+		{"an empty group prefix", func(a *bites.App) { here(); a.Public().Group("") },
+			"group \"\": the prefix is empty, and a Group is the routes under a prefix: give one, such as \"/api\", or register the routes on this Router itself (routes that share options and no prefix take a []bites.RouteOption with opts...)", false},
+		{"a group prefix that is a slash", func(a *bites.App) { here(); a.Public().Group("/") },
+			"group \"/\": the prefix adds nothing to a route's path: register the routes on this Router itself (routes that share options and no prefix take a []bites.RouteOption with opts...)", false},
+		{"a zero App", func(*bites.App) { here(); new(bites.App).Public() },
+			"app: Public: the App was not made by bites.New: make the App with bites.New(bites.Options{})", false},
+		{"a zero Router", func(*bites.App) { here(); new(bites.Router).Get("/x", ok[Empty]) },
+			"Router.Get: the Router is the zero Router, which belongs to no app: get one from app.Public() or app.Require(policy)", false},
+		{"Serve with no listener", func(a *bites.App) { here(); _ = a.Serve(context.Background(), nil) },
+			"Serve: the listener is nil: give the net.Listener that net.Listen or bites.ListenUnix returned, or use ListenAndServe with an address", false},
 		{"a group prefix without a slash", func(a *bites.App) { here(); a.Public().Group("admin") },
-			"group \"admin\": a group prefix starts with a slash and does not end with one; to give options to routes that share no prefix, keep them in a []bites.RouteOption and pass it to each route with opts...", false},
+			"group \"admin\": a group prefix starts with a slash and does not end with one: write \"/admin\"", false},
 		{"a group prefix that takes the rest of the path", func(a *bites.App) { here(); a.Public().Group("/files/{path...}") },
 			"group \"/files/{path...}\": a group prefix may hold {name}, one segment of the path, and not {name...} or {$}, which end a pattern: a route under the group could not follow them; put the catch-all in the route's own pattern", false},
 		{"a group prefix that repeats a wildcard of the prefix it is made from", func(a *bites.App) { here(); a.Public().Group("/orgs/{org}").Group("/teams/{org}") },

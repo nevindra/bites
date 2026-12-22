@@ -1090,6 +1090,7 @@ func (a *App) unmatched(ex *engine.Exchange, res router.Result, allow string) {
 // and a call after Check.
 func (a *App) Use(mw ...Middleware) {
 	where := callerWhere()
+	a.mustBeMade("Use", where)
 	for i, m := range mw {
 		d, err := checkMiddleware(m, i+1)
 		if err != nil {
@@ -1164,6 +1165,7 @@ func calledFromUseEach() bool {
 // Registration lock held, so it must not register anything.
 func (a *App) UseEach(build func(r RouteInfo) (Middleware, error)) {
 	where := callerWhere()
+	a.mustBeMade("UseEach", where)
 	opt := useEachOption(a.counted(build), where)
 	var scratch routeConfig
 	if err := applyOptions(&scratch, []RouteOption{opt}); err != nil {

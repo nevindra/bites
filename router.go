@@ -79,7 +79,7 @@ func (r *Router) Require(p Policy, more ...Policy) *Router {
 
 // Group returns a Router whose routes start with prefix, under r's own prefix, with r's policies,
 // middleware and Providers (chi's Route, gin's and echo's Group). The prefix starts with a slash
-// and does not end with one. It may hold single wildcards, as "/orgs/{org}": every route under it
+// and does not end with one, and is neither empty nor "/". It may hold single wildcards, as "/orgs/{org}": every route under it
 // has that path parameter, a Provider added to the Router with Provide may read it with a path
 // tag, and an Input may declare it. A wildcard that takes the rest of the path ({rest...}) or
 // {$}, a name an enclosing prefix already has, and anything else that is not a prefix panic.
@@ -87,8 +87,8 @@ func (r *Router) Group(prefix string) *Router {
 	where := callerWhere()
 	a := r.mustApp("Group", where)
 	a.refuseLate("Group", where)
-	if !strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") {
-		panic(&RegistrationError{msg: "group " + `"` + prefix + `"` + ": a group prefix starts with a slash and does not end with one; to give options to routes that share no prefix, keep them in a []bites.RouteOption and pass it to each route with opts...\n\tregistered at " + where})
+	if why := prefixMistake(prefix); why != "" {
+		panic(&RegistrationError{msg: "group " + `"` + prefix + `"` + ": " + why + "\n\tregistered at " + where})
 	}
 	if strings.Contains(prefix, "...") || strings.Contains(prefix, "{$}") {
 		panic(&RegistrationError{msg: "group " + `"` + prefix + `"` + ": a group prefix may hold {name}, one segment of the path, and not {name...} or {$}, which end a pattern: a route under the group could not follow them; put the catch-all in the route's own pattern\n\tregistered at " + where})
@@ -101,6 +101,22 @@ func (r *Router) Group(prefix string) *Router {
 	}
 	checkPattern("GET", full+"/x", where)
 	return &Router{app: a, parent: r, full: full, where: where}
+}
+
+// prefixMistake says what is wrong with a Group's prefix and what to write, "" for one that starts
+// with a slash and does not end with one.
+func prefixMistake(prefix string) string {
+	const noPrefix = "register the routes on this Router itself (routes that share options and no prefix take a []bites.RouteOption with opts...)"
+	trimmed := "/" + strings.Trim(prefix, "/")
+	switch {
+	case prefix == "":
+		return `the prefix is empty, and a Group is the routes under a prefix: give one, such as "/api", or ` + noPrefix
+	case trimmed == "/":
+		return "the prefix adds nothing to a route's path: " + noPrefix
+	case !strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/"):
+		return "a group prefix starts with a slash and does not end with one: write " + `"` + trimmed + `"`
+	}
+	return ""
 }
 
 // Use adds middleware to every route of this Router and of the Routers made from it, inside the
@@ -215,6 +231,9 @@ func (r *Router) label() string {
 func (r *Router) mustApp(method, where string) *App {
 	if r == nil {
 		panic(&RegistrationError{msg: "Router." + method + ": the Router is nil: get one from app.Public() or app.Require(policy)\n\tregistered at " + where})
+	}
+	if r.app == nil {
+		panic(&RegistrationError{msg: "Router." + method + ": the Router is the zero Router, which belongs to no app: get one from app.Public() or app.Require(policy)\n\tregistered at " + where})
 	}
 	return r.app
 }
@@ -337,9 +356,10 @@ func (r *Router) Options[In, Out any](pattern string, h func(context.Context, In
 }
 
 // Handle adds a typed handler for any method token. A typed route always has a method
-// (ADR 0018), so an empty method panics. A method OpenAPI 3.1 has no name for (PURGE, say; its
-// names are GET, PUT, POST, DELETE, OPTIONS, HEAD, PATCH and TRACE) is served and left out of the
-// API document. It is the one route method whose pattern may end in a
+// (ADR 0018), so an empty method panics, and so does a standard one that is not in upper case
+// ("get"), which no client sends. A method OpenAPI 3.1 has no name for (PURGE, say; its names are
+// GET, PUT, POST, DELETE, OPTIONS, HEAD, PATCH and TRACE) is served and left out of the API
+// document. It is the one route method whose pattern may end in a
 // slash, which matches every path below it, as stdhttp.Handle mounts a subtree such as
 // "/debug/pprof/"; Get and the others refuse it and say which spelling to write.
 func (r *Router) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In] {
@@ -472,6 +492,7 @@ func (e RegistrationErrors) Unwrap() []error {
 // start before a port is bound; a test or a build step calls it to see every mistake. Later calls
 // return the first result, and a route, a Router method or Manage called after it panics.
 func (a *App) Check() error {
+	a.mustBeMade("Check", callerWhere())
 	a.checkMu.Lock()
 	defer a.checkMu.Unlock()
 	if a.checkDone {
@@ -603,8 +624,17 @@ func (a *App) outerProvider(r *Router, t reflect.Type) *providerDef {
 	return nil
 }
 
+// mustBeMade panics for a nil App or one New did not make, which has no route table and no
+// Options.
+func (a *App) mustBeMade(verb, where string) {
+	if a == nil || a.router == nil {
+		panic(&RegistrationError{msg: "app: " + verb + ": the App was not made by bites.New: make the App with bites.New(bites.Options{})\n\tregistered at " + where})
+	}
+}
+
 // refuseLate panics for a call that adds to Registration after Check.
 func (a *App) refuseLate(verb, where string) {
+	a.mustBeMade(verb, where)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.checked.Load() {

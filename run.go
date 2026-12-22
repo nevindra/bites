@@ -73,8 +73,13 @@ func (a *App) Serve(ctx context.Context, ln net.Listener, opts ...ListenOption) 
 		panic(&RegistrationError{msg: "Serve: the context is nil: give the context whose end stops the app, the one signal.NotifyContext returns for os.Interrupt and syscall.SIGTERM\n\tregistered at " + where})
 	}
 	if err := a.Check(); err != nil {
-		ln.Close()
+		if ln != nil {
+			ln.Close()
+		}
 		return err
+	}
+	if ln == nil {
+		panic(&RegistrationError{msg: "Serve: the listener is nil: give the net.Listener that net.Listen or bites.ListenUnix returned, or use ListenAndServe with an address\n\tregistered at " + where})
 	}
 	px := a.proxyFor("Serve", isUnix(ln), lc.proxy, where)
 	return a.serveCtx(ctx, ln, lc.tls, px)

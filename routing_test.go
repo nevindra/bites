@@ -8,12 +8,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 	"uuid"
 
@@ -115,7 +118,7 @@ func TestAddingARouteAfterCheckPanicsNamingWhereItWasCalled(t *testing.T) {
 	pub.Get("/a/{id}", getUser)
 	srv := bitetest.New(t, app)
 	srv.Do(req("GET", "/a/1"))
-	msg := recoverMessage(func() { pub.Get("/b", ok[none]) })
+	msg := inThisDir(recoverMessage(func() { pub.Get("/b", ok[none]) }))
 	if !strings.HasPrefix(msg, "route GET /b registered at routing_test.go:") || !strings.HasSuffix(msg, "after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.New") {
 		t.Fatalf("%q", msg)
 	}
@@ -913,4 +916,151 @@ func signedHandler(_ context.Context, in signedFileIn) (string, error) {
 type signedFileIn struct {
 	ID   int64             `path:"id"`
 	Name bites.Opt[string] `query:"name"`
+}
+
+// registrationMessage is what the registration of reg is refused with, at its call or at Check.
+func registrationMessage(t *testing.T, reg func(app *bites.App)) string {
+	t.Helper()
+	app := bites.New(bites.Options{})
+	return recoverMessage(func() {
+		reg(app)
+		if err := app.Check(); err != nil {
+			panic(err)
+		}
+	})
+}
+
+func TestAPatternWithAColonSegmentAStarSegmentAQueryASpaceOrANonASCIIByteIsRefusedWithTheSpellingToWrite(t *testing.T) {
+	for _, tc := range []struct{ pattern, segment, write string }{
+		{"/u/:id", ":id", `write "{id}"`},
+		{"/u/:", ":", `write "{name}"`},
+		{"/u/:user-id", ":user-id", `write "{name}"`},
+		{"/u/*", "*", `write "{rest...}"`},
+		{"/u/*path", "*path", `write "{path...}"`},
+		{"/search?q=1", "search?q=1", `write "search"`},
+		{"/x#y", "x#y", `write "x"`},
+		{"/a b", "a b", `write "a%20b"`},
+		{"/a\tb", "a\tb", `write "a%09b"`},
+		{"/a\x7fb", "a\x7fb", `write "a%7Fb"`},
+		{"/café", "café", `write "caf%C3%A9"`},
+		{"/a%zz", "a%zz", `write "%25"`},
+		{"/100%", "100%", `write "%25"`},
+	} {
+		got := registrationMessage(t, func(app *bites.App) { app.Public().Get(tc.pattern, ok[Empty]) })
+		for _, want := range []string{fmt.Sprintf("%q", tc.pattern), fmt.Sprintf("segment %q", tc.segment), tc.write, "routing_test.go:"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%q is refused with %q, want it to say %s", tc.pattern, got, want)
+			}
+		}
+	}
+	// A group's prefix and a plain handler's mount are patterns too.
+	for name, reg := range map[string]func(app *bites.App){
+		"a group prefix": func(app *bites.App) { app.Public().Group("/orgs/:org") },
+		"a mount":        func(app *bites.App) { stdhttp.Handle(app.Public(), "/debug/*", http.NotFoundHandler()) },
+		"a static":       func(app *bites.App) { app.Public().Static("/my files", bites.Static{FS: fstest.MapFS{}}) },
+	} {
+		if got := registrationMessage(t, reg); !strings.Contains(got, "segment ") {
+			t.Errorf("%s: %q, want the segment refused", name, got)
+		}
+	}
+}
+
+func TestAPatternThatAClientCanSendIsStillAccepted(t *testing.T) {
+	for _, pattern := range []string{
+		"/a%20b", "/caf%C3%A9", "/a%2Fb", "/things:batchGet", "/a*b", "/.well-known/x", "/~me", "/a;v=1", "/@me",
+		"/a,b", "/a=b&c", "/{$}",
+	} {
+		if got := registrationMessage(t, func(app *bites.App) { app.Public().Get(pattern, ok[Empty]) }); got != "" {
+			t.Errorf("%q is refused: %q", pattern, got)
+		}
+	}
+}
+
+func TestAMethodInLowerCaseIsRefused(t *testing.T) {
+	for _, m := range []string{"get", "Get", "post", "Delete", "options", "connect", "trace", "head", "patch", "put"} {
+		got := registrationMessage(t, func(app *bites.App) { app.Public().Handle(m, "/low", ok[Empty]) })
+		if want := fmt.Sprintf("write %q", strings.ToUpper(m)); !strings.Contains(got, want) || !strings.Contains(got, fmt.Sprintf("%q", m)) {
+			t.Errorf("Handle(%q) is refused with %q, want it to say %s", m, got, want)
+		}
+	}
+	// A method of an application's own is its own spelling.
+	if got := registrationMessage(t, func(app *bites.App) { app.Public().Handle("Purge", "/x", ok[Empty]) }); got != "" {
+		t.Errorf("a method that is not a standard one is refused: %q", got)
+	}
+}
+
+func TestARefusalNamesTheDirectoryAndFileOfTheCall(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	place := filepath.Base(wd) + "/routing_test.go:"
+	got := registrationMessage(t, func(app *bites.App) {
+		app.Public().Get("/items", ok[Empty])
+		app.Public().Get("/items", ok[Empty])
+	})
+	if n := strings.Count(got, "(registered at "+place); n != 2 {
+		t.Errorf("%q names the directory and file %q %d times, want both calls", got, place, n)
+	}
+	if got := recoverMessage(func() { bites.Allow[struct{}](nil) }); !strings.Contains(got, "registered at "+place) {
+		t.Errorf("%q, want it to name %q", got, place)
+	}
+}
+
+func TestAGroupPrefixThatIsNotOneIsToldWhatToWrite(t *testing.T) {
+	for _, tc := range []struct{ prefix, want string }{
+		{"", "the prefix is empty"},
+		{"/", "adds nothing"},
+		{"api", `write "/api"`},
+		{"api/", `write "/api"`},
+		{"/api/", `write "/api"`},
+		{"/api//", `write "/api"`},
+	} {
+		got := registrationMessage(t, func(app *bites.App) { app.Public().Group(tc.prefix) })
+		if !strings.Contains(got, fmt.Sprintf("group %q", tc.prefix)) || !strings.Contains(got, tc.want) {
+			t.Errorf("Group(%q) is refused with %q, want it to say %s", tc.prefix, got, tc.want)
+		}
+	}
+}
+
+func TestAnAppOrARouterNotMadeByNewIsToldToMakeItWithNew(t *testing.T) {
+	ctx := context.Background()
+	for name, f := range map[string]func(){
+		"Public":  func() { new(bites.App).Public() },
+		"Require": func() { new(bites.App).Require(bites.Allow(allowAll)) },
+		"Check":   func() { _ = new(bites.App).Check() },
+		"Use":     func() { new(bites.App).Use() },
+		"UseEach": func() {
+			new(bites.App).UseEach(func(bites.RouteInfo) (bites.Middleware, error) { return nil, nil })
+		},
+		"Provide":        func() { new(bites.App).Provide(provA) },
+		"Manage":         func() { new(bites.App).Manage() },
+		"ListenAndServe": func() { _ = new(bites.App).ListenAndServe(ctx, "127.0.0.1:0") },
+		"Serve":          func() { _ = new(bites.App).Serve(ctx, nil) },
+		"nil App":        func() { var a *bites.App; a.Public() },
+	} {
+		if got := recoverMessage(f); !strings.Contains(got, "bites.New") {
+			t.Errorf("%s on an App that New did not make panics with %q, want it to say to make the App with bites.New", name, got)
+		}
+	}
+	if got := recoverMessage(func() { new(bites.Router).Get("/x", ok[Empty]) }); !strings.Contains(got, "app.Public()") {
+		t.Errorf("a route on a zero Router panics with %q, want it to say where a Router comes from", got)
+	}
+}
+
+func TestServeWithNoListenerSaysSoAndReportsTheRegistrationMistakesFirst(t *testing.T) {
+	app := bites.New(bites.Options{})
+	if got := recoverMessage(func() { _ = app.Serve(context.Background(), nil) }); !strings.Contains(got, "the listener is nil") || !strings.Contains(got, "routing_test.go:") {
+		t.Errorf("Serve with a nil listener: %q", got)
+	}
+	app = bites.New(bites.Options{})
+	app.Public().Get("/dup", ok[Empty])
+	app.Public().Get("/dup", ok[Empty])
+	var err error
+	if got := recoverMessage(func() { err = app.Serve(context.Background(), nil) }); got != "" {
+		t.Fatalf("panicked with %q, want the registration mistakes returned", got)
+	}
+	if err == nil || !strings.Contains(err.Error(), "conflicts with") {
+		t.Errorf("Serve returned %v, want the registration mistakes", err)
+	}
 }

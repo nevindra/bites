@@ -346,7 +346,7 @@ func TestEachCallIsOneLogRecordWithItsMethodCodeDurationRequestIDAndTrace(t *tes
 		t.Fatalf("the allowed call's record: %v", ok)
 	}
 	denied := recs[1]
-	if denied["code"] != "PermissionDenied" || !strings.HasPrefix(fmt.Sprint(denied["policy"]), "grpcbites_test.init.func1 (at grpcbites_test.go:") {
+	if denied["code"] != "PermissionDenied" || !strings.HasPrefix(fmt.Sprint(denied["policy"]), "grpcbites_test.init.func1 (at grpcbites/grpcbites_test.go:") {
 		t.Fatalf("the refused call's record: %v", denied)
 	}
 	handlerLogs := log.records(t, "from the handler")

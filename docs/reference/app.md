@@ -52,16 +52,23 @@ if err := app.Check(); err != nil {
 
 ## What Registration refuses
 
-A mistake that depends on nothing but its own call (a nil handler, a pattern that is not a pattern, a zero `Policy`) panics at the call with a `*RegistrationError` whose text is the route, the reason and where it was registered ([`RegistrationError`](#registrationerror)). Every other mistake is returned by [`App.Check`](#appcheck), all of them together, as [`RegistrationErrors`](#registrationerrors). Every row is asserted whole in the refusal table of the tests, one file for each area, named `TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt`. The rows that concern the route methods and Routers are:
+A mistake that depends on nothing but its own call (a nil handler, a pattern that is not a pattern, a zero `Policy`) panics at the call with a `*RegistrationError` whose text is the route, the reason and where it was registered ([`RegistrationError`](#registrationerror)). Every other mistake is returned by [`App.Check`](#appcheck), all of them together, as [`RegistrationErrors`](#registrationerrors). Every row is asserted whole in the refusal table of the tests, one file for each area, named `TestEveryMistakeIsRefusedAtRegistrationWithTheMessageWrittenForIt`. The rows that concern the route methods and Routers are below. In every refusal `file.go` stands for the last directory and the file, such as `users/routes.go`.
 
 | Mistake | Message (after the route label, then the line `registered at file.go:N`) |
 |---|---|
 | a nil handler | `the handler is nil` |
 | a typed route with no method (`Handle("", ...)`) | `a typed route needs a method; a method-less pattern is for mounting a plain http.Handler` |
 | a method that is not a token | `invalid method "GE T" registered at file.go:N: a method is a token` |
+| a standard method that is not in upper case (`Handle("get", ...)`) | `invalid method "get" registered at file.go:N: a method is case-sensitive and clients send this one as "GET", so the route answers nobody: write "GET"` |
 | a pattern without a leading slash | `invalid pattern "x" registered at file.go:N: must start with '/'` |
+| a segment that begins with `:` | `invalid pattern "/u/:id" registered at file.go:N: segment ":id" is not a path parameter, it matches only that text: write "{id}", one segment of the path` |
+| a segment that begins with `*` | `...: segment "*" is not a catch-all, it matches only that text: write "{rest...}" for the rest of the path, or {name} for one segment` |
+| a segment with a `?` or a `#` | `...: segment "search?q=1" holds a "?", so it never matches: a pattern is a path and has no query: write "search", and read the query in the Input with a query tag` |
+| a segment with a space, a control byte or a byte above 0x7F | `...: segment "café" holds a byte a client sends percent-encoded, so it never matches: write "caf%C3%A9"` |
+| a `%` not followed by two hex digits | `...: segment "100%" holds a "%" that does not begin a percent-encoding, so no client sends it: write "%25" for a percent sign` |
 | two patterns that match the same requests | `pattern "GET /dup" (registered at file.go:N) conflicts with pattern "GET /dup" (registered at file.go:M): they match the same requests` |
-| a Router prefix without a slash, or with a trailing one | `group "admin": a group prefix starts with a slash and does not end with one; to give options to routes that share no prefix, keep them in a []bites.RouteOption and pass it to each route with opts...` |
+| a Router prefix without a slash, or with a trailing one | `group "admin": a group prefix starts with a slash and does not end with one: write "/admin"` |
+| a Router prefix that is empty or `/` | `group "": the prefix is empty, and a Group is the routes under a prefix: give one, such as "/api", or register the routes on this Router itself (routes that share options and no prefix take a []bites.RouteOption with opts...)` |
 | a Router prefix that takes the rest of the path (`{rest...}`) or holds `{$}` | `group "/files/{path...}": a group prefix may hold {name}, one segment of the path, and not {name...} or {$}, which end a pattern: a route under the group could not follow them; put the catch-all in the route's own pattern` |
 | a Router prefix that repeats a wildcard of the prefix it is made from | `group "/orgs/{org}/teams/{org}": the prefix repeats {org}, which an enclosing prefix already names: a name is one value of the path, so rename the inner one` |
 | a route pattern that repeats a wildcard of its Router's prefix | `GET /orgs/{org}/members/{org}: the pattern repeats {org}, which the prefix "/orgs/{org}" already names: every route under the group has it, so read it in the Input with a path:"org" field, or rename this wildcard` |
@@ -73,6 +80,8 @@ A mistake that depends on nothing but its own call (a nil handler, a pattern tha
 | a route added after `Check` | `route GET /late registered at file.go:N after Check, which has compiled every route already: add every route before Check, ListenAndServe, Serve or bitetest.New` |
 | `Use`, `UseEach`, `Provide` or `Manage` after `Check` | `app: Use is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New` (`group "/g": Use ...` on a Router) |
 | a zero `Policy`, a nil `Allow` function, a route on a nil `*Router` | see [`Allow`](./policies.md#allow), [`App.Require`](./policies.md#apprequire) and [`Router`](#router) |
+| an `App` or a `Router` that `New` did not make (`&bites.App{}`, `&bites.Router{}`) | `app: Public: the App was not made by bites.New: make the App with bites.New(bites.Options{})`, `Router.Get: the Router is the zero Router, which belongs to no app: get one from app.Public() or app.Require(policy)` |
+| `Serve` with a nil listener, after the mistakes `Check` finds | `Serve: the listener is nil: give the net.Listener that net.Listen or bites.ListenUnix returned, or use ListenAndServe with an address` |
 | `ListenAndServe` or `Serve` with a nil context, `TLS` given twice | see [`App.ListenAndServe`](#applistenandserve); each message starts with the call and says what to give instead |
 
 The mistakes in the Input and Output types are in [input](./input.md) and [responses](./responses.md), those of Providers in [providers](./providers.md), those of middleware in [middleware](./middleware.md), those of WebSocket routes in [websocket](./websocket.md) and those of the API document in [openapi](./openapi.md).
@@ -456,7 +465,7 @@ Options registers a typed handler for OPTIONS. A CORS preflight is answered by t
 func (r *Router) Handle[In, Out any](method, pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
-Handle registers a typed handler for any method token. A typed route always has a method, so an empty method panics, and so does one that is not an HTTP token (`invalid method "GE T" registered at file.go:N: a method is a token`). A method OpenAPI 3.1 has no name for (`PURGE`) is served but left out of the API document.
+Handle registers a typed handler for any method token. A typed route always has a method, so an empty method panics, and so does one that is not an HTTP token (`invalid method "GE T" registered at file.go:N: a method is a token`). A method is case-sensitive, so a standard one written otherwise (`get`) is refused and told its upper-case spelling; a method of your own (`PURGE`) is taken as written. A method OpenAPI 3.1 has no name for (`PURGE`) is served but left out of the API document.
 
 ### `Route`
 

@@ -770,7 +770,7 @@ func TestAComponentGivenToManageFromInsideAStartFailsTheStartWithTheRefusalNamin
 	}
 	got := app.Serve(context.Background(), ln)
 	if got == nil || !strings.Contains(got.Error(), `bites: service "outer": Start: panic: app: Manage is called after Check, which has compiled every route already`) ||
-		!strings.Contains(got.Error(), "registered at service_test.go:") {
+		!strings.Contains(inThisDir(got.Error()), "registered at service_test.go:") {
 		t.Fatalf("Serve = %v", got)
 	}
 }

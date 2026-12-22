@@ -46,6 +46,9 @@ func parsePattern(pattern string) (segs []seg, names []string, err error) {
 			return nil, nil, fmt.Errorf("segment %q never matches: such paths are refused as bad", part)
 		}
 		if !strings.ContainsAny(part, "{}") {
+			if err := checkLiteral(part); err != nil {
+				return nil, nil, err
+			}
 			segs = append(segs, seg{kind: segLit, text: part})
 			continue
 		}
@@ -87,6 +90,68 @@ func parsePattern(pattern string) (segs []seg, names []string, err error) {
 	return segs, names, nil
 }
 
+// checkLiteral refuses a literal segment that no request a client sends can match, or that is a
+// wildcard of another router written as text: matching is on the raw path, so a pattern is written
+// as a client sends it (ADR 0018).
+func checkLiteral(part string) error {
+	switch part[0] {
+	case ':':
+		name := part[1:]
+		if !isName(name) {
+			name = "name"
+		}
+		return fmt.Errorf("segment %q is not a path parameter, it matches only that text: write %q, one segment of the path", part, "{"+name+"}")
+	case '*':
+		name := part[1:]
+		if !isName(name) {
+			name = "rest"
+		}
+		return fmt.Errorf("segment %q is not a catch-all, it matches only that text: write %q for the rest of the path, or {name} for one segment", part, "{"+name+"...}")
+	}
+	for i := 0; i < len(part); i++ {
+		switch c := part[i]; {
+		case c == '?':
+			return fmt.Errorf("segment %q holds a \"?\", so it never matches: a pattern is a path and has no query: write %q, and read the query in the Input with a query tag", part, part[:i])
+		case c == '#':
+			return fmt.Errorf("segment %q holds a \"#\", so it never matches: a client never sends a fragment: write %q", part, part[:i])
+		case c <= ' ' || c >= 0x7f:
+			return fmt.Errorf("segment %q holds a byte a client sends percent-encoded, so it never matches: write %q", part, escapeSegment(part))
+		case c == '%' && (i+2 >= len(part) || !isHex(part[i+1]) || !isHex(part[i+2])):
+			return fmt.Errorf("segment %q holds a \"%%\" that does not begin a percent-encoding, so no client sends it: write %q for a percent sign", part, "%25")
+		}
+	}
+	return nil
+}
+
+// escapeSegment is part with the bytes checkLiteral refuses for being sent encoded, encoded.
+func escapeSegment(part string) string {
+	var b strings.Builder
+	for i := 0; i < len(part); i++ {
+		if c := part[i]; c <= ' ' || c >= 0x7f {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// isName reports whether name can name a wildcard: a Go identifier of ASCII.
+func isName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return name != ""
+}
+
 func balanced(s string) bool {
 	depth := 0
 	for i := 0; i < len(s); i++ {
@@ -110,11 +175,7 @@ func checkName(part, name string, seen []string) error {
 	if name == "" {
 		return fmt.Errorf("empty wildcard name in %q", part)
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9' {
-			continue
-		}
+	if !isName(name) {
 		return fmt.Errorf("invalid wildcard name %q in %q: a name is a Go identifier", name, part)
 	}
 	for _, s := range seen {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/jsoncodec"
+	"github.com/nevindra/bites/internal/place"
 	"github.com/nevindra/bites/internal/realtimehook"
 	"github.com/nevindra/bites/internal/wire"
 )
@@ -127,7 +128,7 @@ var pkgDir = func() string {
 	return filepath.Dir(file)
 }()
 
-// callerWhere is file:line of the first caller outside this package's own code.
+// callerWhere is dir/file:line of the first caller outside this package's own code.
 func callerWhere() string {
 	var pcs [16]uintptr
 	n := runtime.Callers(2, pcs[:])
@@ -135,7 +136,7 @@ func callerWhere() string {
 	for {
 		f, more := frames.Next()
 		if f.File != "" && !(filepath.Dir(f.File) == pkgDir && !strings.HasSuffix(f.File, "_test.go")) {
-			return fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
+			return place.Of(f.File, f.Line)
 		}
 		if !more {
 			return "unknown"

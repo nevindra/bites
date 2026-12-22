@@ -65,6 +65,7 @@ var (
 // credential type and an Opt are refused, as is a second Provider of T in the app.
 func (a *App) Provide[T, D any](fn func(ctx context.Context, d D) (T, error)) {
 	where := callerWhere()
+	a.mustBeMade("Provide", where)
 	def, err := newProvider(fn, where, nil)
 	a.addProvider(def, err, where)
 }

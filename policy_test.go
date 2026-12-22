@@ -309,7 +309,7 @@ func TestAProvideOfWhatThePolicyReadsAfterItsRouterWasMadeIsRefusedAtCheckNaming
 		t.Fatal("Check allowed a Provide that opens a route the policy closed")
 	}
 	for _, want := range []string{"Policy (at policy_test.go:", "reads polUser", "a Provide at policy_test.go:", "call Provide on the Router before Require"} {
-		if !strings.Contains(err.Error(), want) {
+		if !strings.Contains(inThisDir(err.Error()), want) {
 			t.Errorf("the refusal does not say %q:\n%v", want, err)
 		}
 	}
@@ -437,7 +437,7 @@ func TestADenialNamesThePolicyThatSaidNoInTheAccessLogAndNotInTheAnswer(t *testi
 	}
 	srv.WaitEnded()
 	mu.Lock()
-	got := logs.String()
+	got := inThisDir(logs.String())
 	mu.Unlock()
 	if !strings.Contains(got, `policy="bites_test.isAdmin (at policy_test.go:`) {
 		t.Fatalf("the access log does not name the policy:\n%s", got)
@@ -1250,7 +1250,7 @@ func TestAGuardsPolicyThatSaysNoIsA403NamingThePolicy(t *testing.T) {
 	if ge.Status != 403 || ge.Message != "only an admin may cancel an order" || ge.Code != "not_admin" {
 		t.Fatalf("got %d %q %q", ge.Status, ge.Message, ge.Code)
 	}
-	if !strings.HasPrefix(ge.Policy, "bites_test.TestAGuardsPolicyThatSaysNoIsA403NamingThePolicy.func1 (at policy_test.go:") {
+	if !strings.HasPrefix(inThisDir(ge.Policy), "bites_test.TestAGuardsPolicyThatSaysNoIsA403NamingThePolicy.func1 (at policy_test.go:") {
 		t.Fatalf("Policy = %q", ge.Policy)
 	}
 }

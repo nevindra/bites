@@ -30,6 +30,7 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/coreapi"
+	"github.com/nevindra/bites/internal/place"
 )
 
 // The doors bites opened in internal/coreapi, fetched typed once: bites is initialised before this
@@ -59,7 +60,7 @@ var pkgDir = func() string {
 	return filepath.Dir(file)
 }()
 
-// callerWhere is "file.go:line" of the first frame outside this package's own non-test files.
+// callerWhere is "dir/file.go:line" of the first frame outside this package's own non-test files.
 func callerWhere() string {
 	var pcs [16]uintptr
 	n := runtime.Callers(2, pcs[:])
@@ -67,7 +68,7 @@ func callerWhere() string {
 	for {
 		f, more := frames.Next()
 		if f.File != "" && !(filepath.Dir(f.File) == pkgDir && !strings.HasSuffix(f.File, "_test.go")) {
-			return fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
+			return place.Of(f.File, f.Line)
 		}
 		if !more {
 			return "unknown"
