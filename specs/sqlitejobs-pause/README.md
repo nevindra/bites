@@ -2,7 +2,9 @@
 
 **SqlitePause.tla models `Queue.Pause` and `Queue.Resume` of a queue racing the claims of every process on the SQLite file, so that once Pause has returned no claim of the queue commits a job until Resume ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 8f08497 (2026-12-18)
+Last verified against the code: fbadf2d (2026-12-23)
+
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): `Queue.claim` returns the end of its lease with the clock's monotonic reading, and `qRescue` leaves out the jobs its own process holds. `qDue`, `qClaim`'s reading of `paused_at`, `qPause` and `qResume` did not change, so the model is unchanged.
 
 Read again after `gofmt` alignment of `modules/sqlite/jobs/jobs.go` and commit `8f08497`: the pause, resume and claim statements did not change, so the model is unchanged.
 

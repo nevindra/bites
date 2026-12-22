@@ -48,7 +48,7 @@ func TestAClaimTakesNoMoreJobsOfAKeyThanItsKindsLimitLeavesFree(t *testing.T) {
 	var u1 Record
 	for _, r := range recs {
 		if r.LimitKey == "u1" {
-			u1 = r
+			u1 = r.Record
 		}
 	}
 	if _, err := c.st.qComplete.Exec(ctx, pool, u1.ID, mustClaimOf(t, c, u1.ID), c.now()); err != nil {

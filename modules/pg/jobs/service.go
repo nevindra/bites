@@ -518,9 +518,6 @@ func (r *runner) claimOnce(q string) (again bool) {
 	// Not the life's ctx: a claim cut off after Postgres ran it would leave its jobs to the
 	// lease. It is bounded instead.
 	ctx, cancel := context.WithTimeout(r.vals, writeWait)
-	// The lease this instance counts on is measured on its own clock from before the claim was
-	// sent, so it ends no later than the one the database wrote, whatever the clocks' skew.
-	until := r.c.now().Add(r.c.opt.Lease)
 	recs, claim, err := r.c.claim(ctx, q, n, r.kinds, nil)
 	cancel()
 	if err != nil {
@@ -533,7 +530,7 @@ func (r *runner) claimOnce(q string) (again bool) {
 	keyed := false
 	for _, rec := range recs {
 		keyed = keyed || rec.LimitKey != ""
-		r.begin(rec, claim, until)
+		r.begin(rec, claim)
 	}
 	r.mu.Lock()
 	free := r.free[q]
@@ -541,20 +538,25 @@ func (r *runner) claimOnce(q string) (again bool) {
 	return (len(recs) == maxBatch && free > 0) || (keyed && len(recs) < n)
 }
 
-// begin runs one claimed job on its own goroutine; until is when its lease ends on this instance's
-// clock.
-func (r *runner) begin(rec Record, claim [16]byte, until time.Time) {
+// claimed is a job a claim took.
+type claimed struct {
+	Record
+	until time.Time // when its lease ends on this instance's clock, never later than the one written
+}
+
+// begin runs one claimed job on its own goroutine.
+func (r *runner) begin(rec claimed, claim [16]byte) {
 	k := r.c.kindOf(rec.Kind)
 	ctx, cancel := context.WithCancelCause(r.base)
 	h := &held{claim: claim, cancel: cancel}
 	r.mu.Lock()
-	h.armLocked(r.c, until)
+	h.armLocked(r.c, rec.until)
 	r.held[rec.ID] = h
 	r.active++
 	r.free[rec.Queue]--
 	r.mu.Unlock()
 	go func() {
-		r.c.attempt(ctx, r.base, k, rec, claim)
+		r.c.attempt(ctx, r.base, k, rec.Record, claim)
 		cancel(nil)
 		r.mu.Lock()
 		if cur := r.held[rec.ID]; cur != nil {
@@ -600,9 +602,11 @@ func (r *runner) heartbeatLoop() {
 	}
 }
 
-// beat extends the lease of every job this instance runs, in one statement. A job whose row no
-// longer carries its claim (cancelled, or taken after its lease ran out) is cancelled with ErrLost,
-// and so is one whose lease has run out while the statement failed.
+// beat extends the lease of every job this instance runs, in one statement that waits for no row. A
+// job whose row no longer carries its claim (cancelled, or taken after its lease ran out) is
+// cancelled with ErrLost, and so is one whose lease has run out while the statement failed. A job
+// whose row another transaction holds is passed over, neither kept nor lost: its lease is as it
+// was, the next beat tries again, and only that job is cancelled if its lease runs out first.
 func (r *runner) beat() {
 	r.mu.Lock()
 	ids := make([][16]byte, 0, len(r.held))
@@ -622,12 +626,13 @@ func (r *runner) beat() {
 	ctx, cancel := context.WithTimeout(r.vals, r.c.opt.Lease/3)
 	defer cancel()
 	rows, err := r.c.db.Query(ctx, r.c.q.heartbeat, r.c.at(), ids, claims, micros(r.c.opt.Lease))
-	var kept []uuid.UUID
+	ours := map[uuid.UUID]bool{} // the jobs whose row carries their claim, and whether each was extended
 	if err == nil {
-		kept, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (uuid.UUID, error) {
-			var id [16]byte
-			err := row.Scan(&id)
-			return uuid.UUID(id), err
+		var id [16]byte
+		var extended bool
+		_, err = pgx.ForEachRow(rows, []any{&id, &extended}, func() error {
+			ours[id] = extended
+			return nil
 		})
 	}
 	var lost []*held
@@ -648,11 +653,16 @@ func (r *runner) beat() {
 			if h == nil {
 				continue
 			}
-			if slices.Contains(kept, uuid.UUID(id)) {
+			extended, mine := ours[id]
+			switch {
+			case extended:
 				h.armLocked(r.c, until)
-			} else {
+			case !mine:
 				h.stopTimerLocked()
 				lost = append(lost, h)
+			case h.until.Sub(now) < r.c.opt.Lease/2:
+				// Passed over twice in a row: a transaction that ends a job is shorter than that.
+				r.c.log().Warn("pg/jobs: another transaction holds the job's row (a Cancel or a Job.Complete not committed, a psql session), so the heartbeat cannot extend its lease; commit it or roll it back before the lease runs out, or the job's ctx is cancelled", "id", uuid.UUID(id).String(), "left", h.until.Sub(now))
 			}
 		}
 	}
@@ -704,7 +714,7 @@ func (r *runner) houseLoop() {
 
 // claim takes up to n due jobs of queue whose kind is one of kinds and none of skip, for a lease,
 // under one claim token.
-func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, skip [][16]byte) ([]Record, [16]byte, error) {
+func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, skip [][16]byte) ([]claimed, [16]byte, error) {
 	token := [16]byte(newID(c.now()))
 	lease := micros(c.opt.Lease)
 	if len(kinds) == 0 {
@@ -729,28 +739,42 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		}
 	}
 	c.mu.Unlock()
-	scan := func(row pgx.CollectableRow) (Record, error) { return scanRecord(row) }
-	if len(limited) == 0 {
-		rows, err := c.db.Query(ctx, c.q.claim, c.at(), lease, token, queue, kinds, n, skip)
-		if err != nil {
-			return nil, token, err
+	// take runs a claim statement. The lease this instance counts on is what the statement says is
+	// left of it from when it began, counted on this instance's clock from before it was sent: it
+	// ends no later than the one the database wrote, whatever the clocks' skew, and the time the
+	// statement waited for a lock is not taken off it.
+	take := func(q interface {
+		Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	}, sql string, more ...any) ([]claimed, error) {
+		sent, at := c.now(), c.at()
+		if at != nil {
+			sent = *at
 		}
-		recs, err := pgx.CollectRows(rows, scan)
+		rows, err := q.Query(ctx, sql, append([]any{at, lease, token, queue, kinds, n, skip}, more...)...)
+		if err != nil {
+			return nil, err
+		}
+		return pgx.CollectRows(rows, func(row pgx.CollectableRow) (claimed, error) {
+			var left int64
+			rec, err := scanRecord(row, &left)
+			return claimed{Record: rec, until: sent.Add(time.Duration(left) * time.Microsecond)}, err
+		})
+	}
+	if len(limited) == 0 {
+		recs, err := take(c.db, c.q.claim)
 		return recs, token, err
 	}
 	// A kind of this queue is limited per key: the lock first, in its own statement, so the claim's
 	// snapshot is taken after the claim before it has committed (specs/pgjobs-limit).
-	var recs []Record
+	var recs []claimed
 	err := pgx.BeginFunc(ctx, c.db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, c.q.claimLock, "bites/pgjobs/claim/"+c.table+"/"+queue); err != nil {
 			return err
 		}
-		// c.at() is read here, under the lock, so a lease does not count from before the wait for it.
-		rows, err := tx.Query(ctx, c.q.claimLimited, c.at(), lease, token, queue, kinds, n, skip, limited, most)
-		if err != nil {
-			return err
-		}
-		recs, err = pgx.CollectRows(rows, scan)
+		// take reads the clocks here, under the lock, so a lease does not count from before the wait
+		// for it.
+		var err error
+		recs, err = take(tx, c.q.claimLimited, limited, most)
 		return err
 	})
 	return recs, token, err
@@ -1166,7 +1190,7 @@ func (c *Queue) Work(ctx context.Context) (int, error) {
 				return n, fmt.Errorf("pg/jobs: work: %w", schemaBehind(c, err))
 			}
 			for _, rec := range recs {
-				out := c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec, claim)
+				out := c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec.Record, claim)
 				if out.State != StateCompleted && out.State != StateFailed {
 					seen = append(seen, [16]byte(rec.ID))
 				}

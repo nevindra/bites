@@ -2,7 +2,9 @@
 
 **JobLease.tla models one job of `modules/pg/jobs` taken by successive runs under a lease, the handler's own transaction fenced with `Job.Fence` or ended atomically with `Job.Complete` or `Job.Fail`, and the writes that end an attempt guarded by the claim ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: fe014b4 (2026-12-23)
+Last verified against the code: fbadf2d (2026-12-23)
+
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease). `runner.beat` locks the rows it extends `FOR NO KEY UPDATE SKIP LOCKED` where its `UPDATE` waited for them, so a row held by a completion, a failure or a Cancel not yet committed is passed over with its lease as it was; the model's `Heartbeat` gained that condition, where it extended a row whoever held it. The claim counts the lease from when it writes the row (`clock_timestamp()`) and not from when its statement began, since its select may wait for a transaction that holds the queue's row (`Pause`, `PauseOf`, `Resume`) for longer than the lease; the model gained the plant `ClaimLeasesAfterWait` and the property `AWrittenLeaseHolds`.
 
 Read again for the change of 2026-12-23 (issue #204): `Queue.attempt` replaces an error of the handler that panics when it is read with one that can be read, which still holds its `Fail` or `Snooze`, before `Queue.record` sees it, `record` asks for the back-off through a call that recovers a panic, and `Job.Fail` reads its cause the same way. A run that ended the process before (a `Crash(r)`) is now a `RecordError(r)`; the statements, their order and their guards are the same, so the model is unchanged.
 
@@ -35,7 +37,7 @@ One job's row (`state`, `attempt`, `claim`, whether its lease has run out, which
 | Action | Code |
 |---|---|
 | `Claim` | `Queue.claim`: the claim statement counts the attempt and writes a new token and lease |
-| `Heartbeat(r)` | `runner.beat`: extends the lease of a row that still carries the run's claim; FOR KEY SHARE does not make it wait |
+| `Heartbeat(r)` | `runner.beat`: extends the lease of a row that still carries the run's claim; its `FOR NO KEY UPDATE SKIP LOCKED` goes on beside a fence's `FOR KEY SHARE` and passes over a row a completion or a failure not yet committed holds |
 | `Expire` | time passing with no heartbeat: a slow handler, a lost connection, a dead instance |
 | `BeatSend(r)`, `BeatFail` | `runner.beat` whose statement fails: sent, then judged after any other steps, cancelling the runs whose lease ran out |
 | `Rescue` | `Queue.rescue`: an expired running job is available again, or failed on its last attempt; `FOR UPDATE SKIP LOCKED` passes over a held row |
@@ -47,21 +49,21 @@ One job's row (`state`, `attempt`, `claim`, whether its lease has run out, which
 | `RecordDone(r)`, `RecordError(r)`, `RecordSnooze(r)` | `Queue.record` with `queries.complete`, `retry` or `fail`, `snooze`; an error or a snooze also after the handler's transaction committed |
 | `Crash(r)` | the instance dies: its transaction rolls back and nothing is recorded |
 
-The properties are the promises of ADR 0095: `NoStaleWrite` (a fenced write never lands from a run that no longer holds the job), `EndedOnlyByItsRun` (only the run whose claim the row carries ends an attempt), `EffectOnce` (with `Job.Complete` or `Job.Fail` the write lands once), `AttemptsBounded`, `CompletedStaysCompleted`, and `FailedStaysFailed`.
+The properties are the promises of ADR 0095: `NoStaleWrite` (a fenced write never lands from a run that no longer holds the job), `EndedOnlyByItsRun` (only the run whose claim the row carries ends an attempt), `EffectOnce` (with `Job.Complete` or `Job.Fail` the write lands once), `AttemptsBounded`, `CompletedStaysCompleted`, `FailedStaysFailed`, `AWrittenLeaseHolds` (a claim never commits a lease that has already run out) and `AFailedBeatCancelsALapsedRun`.
 
 ## What it leaves out
 
-Several jobs, queues, priorities and the claim's batch (the claim of one job does not depend on another's), and so the claim's `LIMIT`: that a claim of n takes at most n jobs is held by `TestAClaimOfNTakesAtMostNJobsWhateverTheTablesStatisticsSay` and `TestAWorkerRunsNoMoreJobsAtOnceThanItsQueueHasWorkers` in `modules/pg/jobs`, on tables whose statistics say no job is available; `Retry` and the prune of the operator; the run's ctx, which `Cancel` cancels on its own instance and a failed heartbeat cancels for a run it judges lapsed (only whether that judgement was right is modelled) (the run's next `Fence` or `Complete` finds the job gone either way); a transaction that rolls back after `Complete` (the row is as before `Complete`, the same as a `Crash` of the transaction without the run's end); the release at shutdown (a `RecordSnooze` with the attempt given back is the same write); unique keys and periodic jobs; the back-off and the run time (a job is due as soon as it is available); since 2026-12-06 a rescued job waits a back-off of 2^(attempt-1) - 1 seconds, at most an hour, so the first rescue is still due at once and the configurations (at most 2 attempts) are unchanged, but the conformance test has no run past the second attempt and does not exercise the wait; the spec run is not repeated for it. Time is two values, a lease that holds and one that ran out. A crash that kills the database's session in the middle of a statement is not modelled: Postgres makes each statement atomic.
+Several jobs, queues, priorities and the claim's batch (the claim of one job does not depend on another's), and so the claim's `LIMIT`: that a claim of n takes at most n jobs is held by `TestAClaimOfNTakesAtMostNJobsWhateverTheTablesStatisticsSay` and `TestAWorkerRunsNoMoreJobsAtOnceThanItsQueueHasWorkers` in `modules/pg/jobs`, on tables whose statistics say no job is available; that a heartbeat which passes over one held row extends the lease of the instance's other jobs, held by `TestATransactionThatHoldsOneRunningJobsRowDoesNotCostTheInstanceItsOtherJobs`; a claim on an `Options.Clock` that waits for a transaction holding the queue's row, whose lease counts from the clock read before the wait (a test's clock stands still unless the test moves it); `Retry` and the prune of the operator; the run's ctx, which `Cancel` cancels on its own instance and a failed heartbeat cancels for a run it judges lapsed (only whether that judgement was right is modelled) (the run's next `Fence` or `Complete` finds the job gone either way); a transaction that rolls back after `Complete` (the row is as before `Complete`, the same as a `Crash` of the transaction without the run's end); the release at shutdown (a `RecordSnooze` with the attempt given back is the same write); unique keys and periodic jobs; the back-off and the run time (a job is due as soon as it is available); since 2026-12-06 a rescued job waits a back-off of 2^(attempt-1) - 1 seconds, at most an hour, so the first rescue is still due at once and the configurations (at most 2 attempts) are unchanged, but the conformance test has no run past the second attempt and does not exercise the wait; the spec run is not repeated for it. Time is two values, a lease that holds and one that ran out. A crash that kills the database's session in the middle of a statement is not modelled: Postgres makes each statement atomic.
 
 ## Configurations
 
 | File | Expect | Tier | What it checks |
 |---|---|---|---|
-| `JobLease.cfg` | ok | quick | a handler that ends with `Job.Complete` or `Job.Fail`: every property, `EffectOnce` and `FailedStaysFailed` included; plants `GuardClaim`, `CompleteGuardsState`, `BeatReadsClockAfter` |
+| `JobLease.cfg` | ok | quick | a handler that ends with `Job.Complete` or `Job.Fail`: every property, `EffectOnce` and `FailedStaysFailed` included; plants `GuardClaim`, `CompleteGuardsState`, `BeatReadsClockAfter`, `ClaimLeasesAfterWait` |
 | `Fenced.cfg` | ok | quick | a handler that fences with `Job.Fence`; plants `FenceLocks`, `GuardClaim` and `CancelWaits` |
 | `AtLeastOnce.cfg` | violation `EffectOnce` | quick | the race ADR 0095 accepts: a fenced handler whose write committed is run again when its attempt was not recorded in time |
 
-At `MaxRuns = 3`, `MaxAttempts = 2` the model has 2,558 distinct states with `Job.Complete` and 7,164 with `Job.Fence`, checked in under a second.
+At `MaxRuns = 3`, `MaxAttempts = 2` the model has 3,230 distinct states with `Job.Complete` and 7,164 with `Job.Fence`, checked in under a second.
 
 ## Calibration
 
@@ -71,8 +73,9 @@ At `MaxRuns = 3`, `MaxAttempts = 2` the model has 2,558 distinct states with `Jo
 - `GuardClaim = FALSE` (the writes that end an attempt check the state but not the claim) fails `EndedOnlyByItsRun`: the lease runs out, a second run takes the job, and the first run's error ends the second run's attempt.
 - `CompleteGuardsState = FALSE` (`queries.complete` drops `AND state IN ('running', 'completed')`) fails `FailedStaysFailed`: a handler commits `Job.Fail` in its transaction and returns `nil`, and `RecordDone` overwrites `failed` with `completed`.
 - `BeatReadsClockAfter = FALSE` (a failed heartbeat judges each lease on the clock of before the statement) fails `AFailedBeatCancelsALapsedRun`: a claim, a heartbeat sent, the lease runs out while it waits, the statement fails and the run is not cancelled.
+- `ClaimLeasesAfterWait = FALSE` (the claim counts the lease from the start of its statement) fails `AWrittenLeaseHolds` at the first claim: the statement waited longer than the lease.
 
-Each plant has a mutation of the code in `mutations.json`, and the conformance test fails on each, but `BeatReadsClockAfter`, whose test is `TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited` in `modules/pg/jobs/service_internal_test.go`.
+Each plant has a mutation of the code in `mutations.json`, and the conformance test fails on each but two, whose tests are in `modules/pg/jobs/service_internal_test.go`: `BeatReadsClockAfter` (`TestAFailedHeartbeatCancelsAJobWhoseLeaseRanOutWhileTheStatementWaited`) and `ClaimLeasesAfterWait` (`TestAClaimThatWaitedLongerThanTheLeaseRunsItsJobUnderAWholeLease`).
 
 ## Conformance
 

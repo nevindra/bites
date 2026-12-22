@@ -151,14 +151,19 @@ func TestTheClaimReadsNoMoreWhenTheTableKeepsMoreFinishedJobs(t *testing.T) {
 // explainClaim is the plan of a claim of n, run and rolled back, and the buffers it read.
 func explainClaim(t *testing.T, c *Queue, pool *pg.Pool, n int) (plan string, buffers int) {
 	t.Helper()
+	return explain(t, pool, c.q.claim, c.at(), micros(time.Minute), [16]byte{1}, DefaultQueue, []string{"send"}, n, [][16]byte{})
+}
+
+// explain is the plan of a statement, run and rolled back, and the buffers it read.
+func explain(t *testing.T, pool *pg.Pool, sql string, args ...any) (plan string, buffers int) {
+	t.Helper()
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) "+c.q.claim,
-		c.at(), micros(time.Minute), [16]byte{1}, DefaultQueue, []string{"send"}, n, [][16]byte{})
+	rows, err := tx.Query(ctx, "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) "+sql, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +186,27 @@ func explainClaim(t *testing.T, c *Queue, pool *pg.Pool, n int) (plan string, bu
 		}
 	}
 	return strings.Join(lines, "\n"), buffers
+}
+
+// The heartbeat reaches the jobs it extends by their key, whatever the table keeps beside them.
+func TestTheHeartbeatFindsItsJobsByTheirKeyOnATableOfFinishedJobs(t *testing.T) {
+	ctx := context.Background()
+	c, pool := claimWorld(t)
+	storeJobs(t, c, pool, StateCompleted, 50000)
+	mustExec(t, pool, `ANALYZE "`+c.table+`"`)
+	storeJobs(t, c, pool, StateAvailable, 100)
+	recs, claim, err := c.claim(ctx, DefaultQueue, 100, []string{"send"}, nil)
+	if err != nil || len(recs) != 100 {
+		t.Fatalf("the claim took %d jobs, %v", len(recs), err)
+	}
+	var ids, claims [][16]byte
+	for _, rec := range recs {
+		ids, claims = append(ids, [16]byte(rec.ID)), append(claims, claim)
+	}
+	plan, _ := explain(t, pool, c.q.heartbeat, c.at(), ids, claims, micros(time.Minute))
+	if !strings.Contains(plan, "using "+c.table+"_pkey") || strings.Contains(plan, "Seq Scan on "+c.table) {
+		t.Errorf("the heartbeat does not go through the primary key:\n%s", plan)
+	}
 }
 
 // TestTheClaimQueryIsAnIndexScanOnATableOfAMillionCompletedJobs fills a table with 1,000,000

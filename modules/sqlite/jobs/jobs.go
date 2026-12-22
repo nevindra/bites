@@ -484,7 +484,8 @@ RETURNING `+cols, on...)
 	AND kind IN (SELECT value FROM json_each($3)) AND id NOT IN (SELECT value FROM json_each($4))
 	AND (SELECT paused_at FROM bites_jobs_queues WHERE queue = $1) IS NULL
 	LIMIT 1)`, on...)
-		qExpired = sqlite.NewQuery[int64](`SELECT count(*) FROM (SELECT 1 FROM bites_jobs WHERE state = 'running' AND lease_until < $1 LIMIT 1)`, on...)
+		qExpired = sqlite.NewQuery[int64](`SELECT count(*) FROM (SELECT 1 FROM bites_jobs WHERE state = 'running' AND lease_until < $1
+	AND id NOT IN (SELECT value FROM json_each($2)) LIMIT 1)`, on...)
 
 		// The writes that end an attempt are guarded by its claim and state. qComplete also ends an
 		// attempt whose handler completed it in its own transaction (qCompleteIn), and qFail also
@@ -518,12 +519,15 @@ ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(bites_jobs_queues.paused_
 		qHeartbeat = sqlite.NewQuery[uuid.UUID](`UPDATE bites_jobs SET lease_until = CASE WHEN state = 'running' THEN $1 ELSE lease_until END
 WHERE (id, claim) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each($2))
 RETURNING id`, on...)
+		// qRescue takes back the running jobs whose lease ran out, but those of $2, the ones this
+		// process holds (Queue.rescue).
 		qRescue = sqlite.NewQuery[jobRow](`UPDATE bites_jobs SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
 	finished_at = CASE WHEN attempt >= max_attempts THEN $1 END,
 	run_at = strftime('%Y-%m-%dT%H:%M:%fZ', $1, '+' || (min((1 << min(attempt - 1, 12)) - 1, 3600) * (1.0 + abs(random() % 1000) / 5000.0)) || ' seconds'), lease_until = NULL, claim = NULL,
 	last_error = 'the lease ran out during attempt ' || attempt || ': the process that ran it stopped without finishing it (a crash, a kill, or a stop that could not wait)'
-WHERE id IN (SELECT id FROM bites_jobs WHERE state = 'running' AND lease_until < $1 LIMIT 1000)
+WHERE id IN (SELECT id FROM bites_jobs WHERE state = 'running' AND lease_until < $1
+	AND id NOT IN (SELECT value FROM json_each($2)) LIMIT 1000)
 RETURNING `+cols, on...)
 		qPrune = sqlite.NewStatement(`DELETE FROM bites_jobs WHERE id IN (
 	SELECT id FROM bites_jobs WHERE state = $1 AND finished_at IS NOT NULL AND finished_at < $2 LIMIT 1000)`, on...)

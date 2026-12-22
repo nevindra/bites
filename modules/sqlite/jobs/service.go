@@ -457,19 +457,27 @@ func (r *runner) claimOnce(q string) (again bool) {
 	return (len(recs) == maxBatch && free > 0) || (keyed && len(recs) < n)
 }
 
+// claimed is a job a claim took.
+type claimed struct {
+	Record
+	// until is when its lease ends, with the monotonic reading of the clock that LeaseUntil, read from
+	// the row, has not: a clock set forward while the job runs does not end it.
+	until time.Time
+}
+
 // begin runs one claimed job on its own goroutine.
-func (r *runner) begin(rec Record, claim uuid.UUID) {
+func (r *runner) begin(rec claimed, claim uuid.UUID) {
 	k := r.c.kindOf(rec.Kind)
 	ctx, cancel := context.WithCancelCause(r.base)
 	h := &held{claim: claim, cancel: cancel}
 	r.mu.Lock()
-	h.armLocked(r.c, rec.LeaseUntil)
+	h.armLocked(r.c, rec.until)
 	r.held[rec.ID] = h
 	r.active++
 	r.free[rec.Queue]--
 	r.mu.Unlock()
 	go func() {
-		r.c.attempt(ctx, r.base, k, rec, claim)
+		r.c.attempt(ctx, r.base, k, rec.Record, claim)
 		cancel(nil)
 		r.mu.Lock()
 		if cur := r.held[rec.ID]; cur != nil {
@@ -622,7 +630,7 @@ func (r *runner) houseLoop() {
 // claim takes up to n due jobs of queue whose kind is one of kinds and none of skip, for a lease,
 // under one claim token, in one sqlite.WithTx: its BEGIN IMMEDIATE holds the write lock, so no other
 // claim (of this process or another on the file) takes the same job.
-func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, skip []uuid.UUID) ([]Record, uuid.UUID, error) {
+func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, skip []uuid.UUID) ([]claimed, uuid.UUID, error) {
 	now := c.now()
 	token := newID(now)
 	if len(kinds) == 0 {
@@ -646,21 +654,23 @@ func (c *Queue) claim(ctx context.Context, queue string, n int, kinds []string, 
 		return nil, token, err
 	}
 	var rows []jobRow
+	var ends time.Time
 	err = busy(ctx, func() error {
 		return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 			var err error
 			// Read under the write lock: the lease counts from here, not from before the wait for it.
 			at := c.now()
-			rows, err = c.st.qClaim.All(ctx, tx, at, at.Add(c.opt.Lease), token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
+			ends = at.Add(c.opt.Lease)
+			rows, err = c.st.qClaim.All(ctx, tx, at, ends, token, queue, kindsJSON, n, skipJSON, jsonArray(limited))
 			return err
 		})
 	})
 	if err != nil {
 		return nil, token, err
 	}
-	recs := make([]Record, len(rows))
+	recs := make([]claimed, len(rows))
 	for i, row := range rows {
-		recs[i] = row.record()
+		recs[i] = claimed{Record: row.record(), until: ends}
 	}
 	return recs, token, nil
 }
@@ -983,9 +993,9 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 
 // Rescue takes back every job whose lease has run out on the Queue's clock: each becomes available
 // again with back-off, or failed when that was its final attempt (invoking Options.OnFailed if set),
-// and returns how many jobs were rescued. The Worker and Queue.Work call it automatically; call it
-// directly in tests (or via jobstest.Rescue) to rescue expired leases without claiming and running
-// due jobs yet.
+// and returns how many jobs were rescued. It leaves out a job this process's running Worker still
+// runs. The Worker and Queue.Work call it automatically; call it directly in tests (or via
+// jobstest.Rescue) to rescue expired leases without claiming and running due jobs yet.
 func (c *Queue) Rescue(ctx context.Context) (int, error) {
 	return c.rescue(ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) })
 }
@@ -998,12 +1008,31 @@ func schemaBehindRescue(err error) error {
 	return fmt.Errorf("sqlite/jobs: rescue: %w", schemaBehind(err))
 }
 
+// holding is the ids of the jobs this process's running Worker holds, as a JSON array.
+func (c *Queue) holding() string {
+	c.mu.Lock()
+	r := c.run
+	c.mu.Unlock()
+	ids := []string{}
+	if r != nil {
+		r.mu.Lock()
+		for id := range r.held {
+			ids = append(ids, id.String())
+		}
+		r.mu.Unlock()
+	}
+	return jsonArray(ids)
+}
+
 // rescue takes back the jobs whose lease ran out: each is available again, or failed when that was
-// its last attempt, and is logged.
+// its last attempt, and is logged. It leaves out the jobs this process's Worker holds: their lease
+// looks expired when the machine's clock was set forward (the first NTP sync of a board with no
+// battery, a laptop that was resumed) while their handler runs, and the next heartbeat extends it.
+// A job whose handler ended, or whose process died, is not held.
 func (c *Queue) rescue(ctx context.Context, onFailed func(Record, error)) (int, error) {
 	total := 0
 	for {
-		expired, err := c.st.qExpired.One(ctx, c.db, c.now())
+		expired, err := c.st.qExpired.One(ctx, c.db, c.now(), c.holding())
 		if err != nil || expired == 0 {
 			return total, schemaBehindRescue(err)
 		}
@@ -1011,7 +1040,8 @@ func (c *Queue) rescue(ctx context.Context, onFailed func(Record, error)) (int, 
 		err = busy(ctx, func() error {
 			return sqlite.WithTx(ctx, c.db, sqlite.TxOptions{}, func(tx sqlite.Tx) error {
 				var err error
-				rows, err = c.st.qRescue.All(ctx, tx, c.now())
+				// Read under the write lock, so a job claimed during the wait for it is left out too.
+				rows, err = c.st.qRescue.All(ctx, tx, c.now(), c.holding())
 				return err
 			})
 		})
@@ -1104,7 +1134,7 @@ func (c *Queue) Work(ctx context.Context) (int, error) {
 				return n, fmt.Errorf("sqlite/jobs: work: %w", schemaBehind(err))
 			}
 			for _, rec := range recs {
-				c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec, claim)
+				c.attempt(ctx, ctx, c.kindOf(rec.Kind), rec.Record, claim)
 				seen = append(seen, rec.ID)
 				n++
 				ran = true

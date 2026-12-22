@@ -199,7 +199,8 @@ type Options struct {
 	// lease, a back-off, a period, a retention. Give the test's bitetest.Clock (the same one given
 	// to bites.Options.Clock) to move the queue by advancing it. Nil means the database's time
 	// (statement_timestamp()) for every time a statement stores in a job's row or compares with one
-	// (a run time, a lease, the rescue, a retention, a pause), so instances whose clocks differ
+	// (a run time, a lease, the rescue, a retention, a pause; clock_timestamp() for the lease a claim
+	// writes, which may have waited for its row), so instances whose clocks differ
 	// agree on them, and the machine's clock for the timers, a period's start and a job's id. The
 	// timeout of an attempt and the waits of Stop are in real time when it is nil.
 	Clock bites.Clock
@@ -382,6 +383,13 @@ func buildQueries(table string) queries {
 	// parameter n, a count of microseconds (micros), as an interval.
 	at := func(n int) string { return fmt.Sprintf("coalesce($%d::timestamptz, statement_timestamp())", n) }
 	us := func(n int) string { return fmt.Sprintf("$%d::bigint * interval '1 microsecond'", n) }
+	// written(n) is at(n) for the times a claim writes: the time the row is written and not the one
+	// the statement began at, since the claim's select may wait, up to writeWait, for a transaction
+	// that holds the queue's row (a Pause, a PauseOf, a Resume), and a lease counted from before that
+	// wait is short by it, or has run out. left is how long after at(1) that lease ends, in
+	// microseconds, which is how this instance counts it on its own clock (Queue.claim).
+	written := func(n int) string { return fmt.Sprintf("coalesce($%d::timestamptz, clock_timestamp())", n) }
+	left := `(extract(epoch FROM lease_until - ` + at(1) + `) * 1000000)::bigint`
 	runAt := `coalesce($8::timestamptz, ` + at(9) + ` + ` + us(12) + `)`
 	q := queries{
 		insert: `INSERT INTO ` + t + ` (id, kind, queue, state, args, priority, attempt, max_attempts, unique_key, scheduled_at, run_at, created_at, trace, limit_key)
@@ -401,7 +409,7 @@ SELECT id, due FROM ins WHERE CASE WHEN due THEN pg_notify($13, $14) IS NOT NULL
 		// of one takes every due job (issue #202). The outer statement does not repeat the state: the
 		// select has locked the rows and read their state under the lock. rescue and prune have the
 		// same form.
-		claim: `UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + at(1) + `, lease_until = ` + at(1) + ` + ` + us(2) + `, claim = $3
+		claim: `UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + written(1) + `, lease_until = ` + written(1) + ` + ` + us(2) + `, claim = $3
 WHERE id = ANY(ARRAY(
 	SELECT id FROM ` + t + `
 	WHERE state = 'available' AND queue = $4 AND run_at <= ` + at(1) + ` AND kind = ANY($5) AND NOT (id = ANY($7))
@@ -409,7 +417,7 @@ WHERE id = ANY(ARRAY(
 	ORDER BY priority DESC, run_at, id
 	LIMIT $6
 	FOR UPDATE SKIP LOCKED))
-RETURNING ` + cols,
+RETURNING ` + cols + `, ` + left,
 		// The writes that end an attempt are guarded by its claim. complete also ends an attempt whose
 		// handler completed it in its own transaction (completeIn), and fail also ends one whose
 		// handler failed it in its own transaction (failIn); both keep the claim for this, and
@@ -458,14 +466,14 @@ RETURNING ` + cols,
 		row_number() OVER (PARTITION BY kind, limit_key ORDER BY priority DESC, run_at, id) AS rank
 	FROM due
 )
-UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + at(1) + `, lease_until = ` + at(1) + ` + ` + us(2) + `, claim = $3
+UPDATE ` + t + ` SET state = 'running', attempt = attempt + 1, attempted_at = ` + written(1) + `, lease_until = ` + written(1) + ` + ` + us(2) + `, claim = $3
 WHERE state = 'available' AND id IN (
 	SELECT id FROM ` + t + ` WHERE state = 'available' AND id IN (
 		SELECT id FROM ranked WHERE most IS NULL OR n + rank <= most
 		ORDER BY priority DESC, run_at, id
 		LIMIT $6)
 	FOR UPDATE SKIP LOCKED)
-RETURNING ` + cols,
+RETURNING ` + cols + `, ` + left,
 		// A queue's row is made by every claimer before it claims, so a Pause finds it and takes its
 		// lock, which the claim's FOR SHARE waits for: a claim that began before a Pause committed
 		// claims nothing once it has, and the Pause returns after the claims already under way.
@@ -483,8 +491,22 @@ RETURNING ` + cols,
 ON CONFLICT (queue) DO UPDATE SET paused_at = coalesce(q.paused_at, EXCLUDED.paused_at), reason = EXCLUDED.reason`,
 		resume: `UPDATE ` + qs + ` SET paused_at = NULL, reason = NULL WHERE queue = $1 AND paused_at IS NOT NULL RETURNING true`,
 		// pauses is one row of three arrays, so that it runs through a Querier, which has no Query.
-		pauses:    `SELECT coalesce(array_agg(queue ORDER BY queue), '{}'), coalesce(array_agg(paused_at ORDER BY queue), '{}'), coalesce(array_agg(reason ORDER BY queue), '{}') FROM ` + qs + ` WHERE paused_at IS NOT NULL`,
-		heartbeat: `UPDATE ` + t + ` AS t SET lease_until = CASE WHEN t.state = 'running' THEN ` + at(1) + ` + ` + us(4) + ` ELSE t.lease_until END FROM unnest($2::uuid[], $3::uuid[]) AS h(id, claim) WHERE t.id = h.id AND t.claim = h.claim RETURNING t.id`,
+		pauses: `SELECT coalesce(array_agg(queue ORDER BY queue), '{}'), coalesce(array_agg(paused_at ORDER BY queue), '{}'), coalesce(array_agg(reason ORDER BY queue), '{}') FROM ` + qs + ` WHERE paused_at IS NOT NULL`,
+		// The heartbeat is one statement for every job the instance runs, so it never waits for a row:
+		// a transaction that holds one job's (a Cancel or a Job.Complete not yet committed, an
+		// operator's psql) would hold back the lease of all of them. It locks the rows it extends FOR
+		// NO KEY UPDATE, which a Job.Fence's FOR KEY SHARE does not conflict with, and passes over the
+		// ones another transaction holds. It returns each job whose row, as last committed, still
+		// carries its claim, and whether its lease was extended: false is a row passed over, and a job
+		// it does not return is no longer this instance's.
+		heartbeat: `WITH h AS (SELECT * FROM unnest($2::uuid[], $3::uuid[]) AS h(id, claim)
+), free AS (
+	SELECT t.id FROM ` + t + ` AS t JOIN h ON t.id = h.id AND t.claim = h.claim FOR NO KEY UPDATE OF t SKIP LOCKED
+), extended AS (
+	UPDATE ` + t + ` AS t SET lease_until = CASE WHEN t.state = 'running' THEN ` + at(1) + ` + ` + us(4) + ` ELSE t.lease_until END
+	FROM free WHERE t.id = free.id RETURNING t.id
+)
+SELECT t.id, extended.id IS NOT NULL FROM ` + t + ` AS t JOIN h ON t.id = h.id AND t.claim = h.claim LEFT JOIN extended ON extended.id = t.id`,
 		rescue: `UPDATE ` + t + ` SET
 	state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'available' END,
 	finished_at = CASE WHEN attempt >= max_attempts THEN ` + at(1) + ` END,

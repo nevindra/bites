@@ -54,7 +54,7 @@ func TestAClaimThatWaitedForTheWriteLockLeasesFromTheTimeItGotIt(t *testing.T) {
 	c, pool, clk, lock := lockedWorld(t, 2*time.Second, 10*time.Second)
 	kinds := claimable(t, c, pool)
 	unlock := lock()
-	got := make(chan []Record, 1)
+	got := make(chan []claimed, 1)
 	go func() {
 		recs, _, err := c.claim(context.Background(), DefaultQueue, 1, kinds, nil)
 		if err != nil {

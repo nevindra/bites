@@ -2,7 +2,9 @@
 
 **SqliteKeyLimit.tla models the claims of the Workers of every process on a SQLite file taking the jobs of one limit key, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0122](../../docs/adr/0122-sqlite-is-a-module-of-its-own-with-pgs-shape-over-database-sql-and-modernc.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 8f08497 (2026-12-18)
+Last verified against the code: fbadf2d (2026-12-23)
+
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): `Queue.claim` returns the end of its lease with the clock's monotonic reading, and the rescue leaves out the jobs its own process holds, so a running row is freed later or as before, never earlier. `qClaim` did not change, so the model is unchanged.
 
 Read again after `gofmt` alignment of `modules/sqlite/jobs/jobs.go` and commit `8f08497`: the limited-claim statements did not change, so the model is unchanged.
 

@@ -2,7 +2,9 @@
 
 **PauseOf.tla models a transaction of the caller's that reads a queue's pause with `Queue.PauseOf` and then resumes or pauses the queue on what it read, beside an operator's `Queue.Pause` through the pool, so that the caller's write never lands on a pause that is no longer the one it read, and an operator's Pause is never undone or relabelled by a decision taken before it ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: fe014b4 (2026-12-23)
+Last verified against the code: fbadf2d (2026-12-23)
+
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): the claim and the heartbeat changed; `pauseOf`, `makeQueue`, `pause` and `resume` did not, so the model is unchanged.
 
 Read again for the change of 2026-12-23 (issue #202): the claim, the rescue and the prune changed the form of their limited select; `pauseOf`, `makeQueue`, `pause` and `resume` did not change, so the model is unchanged.
 

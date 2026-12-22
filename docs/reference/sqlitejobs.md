@@ -136,7 +136,7 @@ There is no `Table` (the names are fixed, see [`sqlite/jobs.Table`](#sqlitejobst
 | `Log` | the app's logger once the Worker started, else `slog.Default()` | the Queue's own lines |
 | `OnFailed` | none | called after a job transitions to `StateFailed` (final attempt failure, `Fail`, `Job.Fail`, or final-attempt `Rescue`), outside the transaction with the final `Record` and cause; during Worker housekeeping, rescue hooks run asynchronously off `houseLoop` on a dedicated queue drained at shutdown; panics are recovered and logged |
 
-With the Worker running on a test clock, an `Advance` past `Lease` while a job runs takes the job back, so such a test gives a longer `Lease` or runs its jobs with `Work`. SQLite has one writer, so the jobs that run at once write one after another; more workers help jobs that wait on something else.
+With the Worker running on a test clock, an `Advance` past `Lease` while a job runs cancels its `ctx` with `ErrLost`, as a heartbeat that came too late does, so such a test gives a longer `Lease` or runs its jobs with `Work`. SQLite has one writer, so the jobs that run at once write one after another; more workers help jobs that wait on something else.
 
 ### `sqlite/jobs.Queue`
 
@@ -208,7 +208,7 @@ Worker is the Component that runs the jobs of a Queue and the schedules of its k
 - `ComponentName` is `sqlite/jobs worker`.
 - `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`.
 - `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and closes registration. Its start-up line is `sqlite/jobs: working`, with the queues, the kinds, `poll` and `lease`.
-- It claims due jobs at once after an `Enqueue` through the pool and every `PollEvery`, extends the leases of its running jobs, takes back expired ones, enqueues due periods, and prunes once a minute.
+- It claims due jobs at once after an `Enqueue` through the pool and every `PollEvery`, extends the leases of its running jobs, takes back expired ones (never a job it is running itself, so a machine clock set forward does not start a second run beside the first), enqueues due periods, and prunes once a minute.
 - A poll reads whether anything is due first and takes the write lock only when there is work.
 - A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`.
 - When the app ends `Run`'s context, after its drain, `Run` stops claiming and waits for the running jobs up to `StopWait`. It cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so the next start runs it at once.
@@ -228,7 +228,7 @@ Work runs every due job on the caller's goroutine, one at a time, until none is 
 func (c *Queue) Rescue(ctx context.Context) (int, error)
 ```
 
-Rescue takes back every job whose lease has run out on the Queue's clock: each becomes available again with jittered exponential back-off, or failed when that was its final attempt (invoking `Options.OnFailed` if set), and returns how many jobs were rescued. The Worker and `Queue.Work` call it automatically; call it directly in tests (or through [`sqlite/jobs/jobstest.Rescue`](#sqlitejobsjobstestrescue)) to rescue expired leases without claiming due jobs yet.
+Rescue takes back every job whose lease has run out on the Queue's clock: each becomes available again with jittered exponential back-off, or failed when that was its final attempt (invoking `Options.OnFailed` if set), and returns how many jobs were rescued. A job this process's running Worker still runs is left out. The Worker and `Queue.Work` call it automatically; call it directly in tests (or through [`sqlite/jobs/jobstest.Rescue`](#sqlitejobsjobstestrescue)) to rescue expired leases without claiming due jobs yet.
 
 ### `sqlite/jobs.Queue.Prune`
 

@@ -2,7 +2,9 @@
 
 **QueuePause.tla models a `Queue.Pause` of a queue racing the claim statements of every instance, under READ COMMITTED, so that once the Pause has committed (through the pool when it returns, through the caller's transaction when that commits) no claim of the queue commits a job ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: fe014b4 (2026-12-23)
+Last verified against the code: fbadf2d (2026-12-23)
+
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): the claim writes its lease from `clock_timestamp()`, after any wait for the queue's row, where it counted it from before the wait. The sub-select that reads the pause `FOR SHARE` and the order of the statements did not change, so the model, which has no lease, is unchanged.
 
 Read again for the change of 2026-12-23 (issue #202): the claim takes its rows as `id = ANY(ARRAY(SELECT ... LIMIT n FOR UPDATE SKIP LOCKED))` where it took them as `id IN (SELECT ...)`. The select that reads the pause `FOR SHARE` is inside it as before and is run once, before any job is locked, so a claim still waits for a Pause under way and then takes nothing, and the model is unchanged.
 

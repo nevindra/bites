@@ -92,9 +92,9 @@ func (j Job[T]) Fence(ctx context.Context, tx pg.Tx) error {
 // an error wrapping ErrLost means the job is no longer this attempt's, and tx must be rolled back.
 //
 // Call it last, just before the commit (the return of pg.WithTx's function): it holds the job's
-// row until tx ends, and the heartbeat, one statement for every job the instance runs, waits for
-// that row, so while tx stays open after Complete no job of the instance has its lease extended.
-// After a commit the handler returns nil; an error it returns then is logged and not recorded,
+// row until tx ends, and the heartbeat passes over a row another transaction holds, so while tx stays
+// open after Complete this job's lease is not extended, and its ctx is cancelled with ErrLost, tx
+// with it, if the lease runs out first. After a commit the handler returns nil; an error it returns then is logged and not recorded,
 // since the job has completed, and a Snooze returned then does not run it again. A job completed this way is counted, observed and pruned as any
 // completed job.
 //

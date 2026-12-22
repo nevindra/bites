@@ -2,7 +2,9 @@
 
 **KeyLimit.tla models the claims of several instances taking the jobs of one limit key, under READ COMMITTED, so that no more of them run at once than the kind's `MaxRunningPerKey` ([ADR 0095](../../docs/adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: fe014b4 (2026-12-23)
+Last verified against the code: fbadf2d (2026-12-23)
+
+Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): `claimLimited` writes `attempted_at` and `lease_until` from `clock_timestamp()` and returns how much of the lease is left; the lock, what the claim counts and how it ranks did not change, so the model is unchanged.
 
 Read again for the change of 2026-12-23 (issue #202): the claim of a queue with no limited kind, the rescue and the prune changed from `id IN (SELECT ... LIMIT n ...)` to `id = ANY(ARRAY(SELECT ... LIMIT n ...))`. `claimLock` and `claimLimited`, which this model is of, did not change, so the model is unchanged. That a claim of n takes at most n jobs is not modelled here: the limit of this model is a key's, not the batch's.
 

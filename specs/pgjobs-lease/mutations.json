@@ -83,5 +83,19 @@
         "replace": "failed := now"
       }
     ]
+  },
+  {
+    "plant": "ClaimLeasesAfterWait",
+    "test": {
+      "dir": "modules/pg/jobs",
+      "run": "TestAClaimThatWaitedLongerThanTheLeaseRunsItsJobUnderAWholeLease"
+    },
+    "edits": [
+      {
+        "file": "modules/pg/jobs/jobs.go",
+        "find": "coalesce($%d::timestamptz, clock_timestamp())",
+        "replace": "coalesce($%d::timestamptz, statement_timestamp())"
+      }
+    ]
   }
 ]

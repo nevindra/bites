@@ -298,15 +298,16 @@ func (c *Queue) stateOf(ctx context.Context, q Querier, id uuid.UUID) (State, er
 	return State(st), nil
 }
 
-// scanRecord reads the columns of the queries' cols list.
-func scanRecord(row pgx.Row) (Record, error) {
+// scanRecord reads the columns of the queries' cols list, and into more those a query returns after
+// them.
+func scanRecord(row pgx.Row, more ...any) (Record, error) {
 	var r Record
 	var id [16]byte
 	var state string
 	var key, lastErr, trace, ckey *string
 	var attempted, finished, lease *time.Time
-	err := row.Scan(&id, &r.Kind, &r.Queue, &state, &r.Args, &r.Priority, &r.Attempt, &r.MaxAttempts, &key,
-		&r.ScheduledAt, &r.RunAt, &r.CreatedAt, &attempted, &finished, &lease, &lastErr, &trace, &ckey)
+	err := row.Scan(append([]any{&id, &r.Kind, &r.Queue, &state, &r.Args, &r.Priority, &r.Attempt, &r.MaxAttempts, &key,
+		&r.ScheduledAt, &r.RunAt, &r.CreatedAt, &attempted, &finished, &lease, &lastErr, &trace, &ckey}, more...)...)
 	if err != nil {
 		return Record{}, err
 	}
