@@ -2,6 +2,7 @@ package stdhttp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,11 +43,15 @@ import (
 //     body of unknown length (a Stream, an Events) is flushed as each piece arrives. A body cut by
 //     the app (a stream that failed) aborts the response with http.ErrAbortHandler, so the
 //     client sees a cut answer, not a complete one.
-//   - A WebSocket upgrade takes over the connection with Hijack and joins it to the app's, so a
-//     WebSocket route works under an HTTP/1.1 net/http server (httptest.NewServer among them), and
-//     under one that also speaks HTTP/2, since a request over HTTP/2 cannot carry Upgrade and a
-//     client opens its WebSocket on an HTTP/1.1 connection to the same port. A ResponseWriter that
-//     cannot hijack (httptest.ResponseRecorder) gets a 501.
+//   - A WebSocket handshake (a GET over HTTP/1.1 with Upgrade: websocket) the app answers with a 101
+//     takes over the connection with Hijack and joins it to the app's, so a WebSocket route works
+//     under an HTTP/1.1 net/http server (httptest.NewServer among them), and under one that also
+//     speaks HTTP/2, since a request over HTTP/2 cannot carry Upgrade and a client opens its
+//     WebSocket on an HTTP/1.1 connection to the same port. Any other answer to a handshake is
+//     relayed like the answer of every request and the connection stays net/http's, so what the
+//     client sends next passes the mux and middleware in front; an Upgrade to anything else is
+//     ignored. A handshake whose ResponseWriter cannot hijack (httptest.ResponseRecorder) gets a
+//     501, and the app is not asked.
 //   - What it fails at: the app sees no TLS, so Request.Scheme is "http" unless a trusted proxy
 //     says otherwise, even when the net/http server terminated TLS itself; trailers are dropped.
 func Handler(app *bites.App) http.Handler {
@@ -73,8 +78,9 @@ var (
 type bridge struct{ ln *memconn.Listener }
 
 func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if isUpgrade(r) {
-		b.upgrade(w, r)
+	upgrade := isHandshake(r)
+	if upgrade && !canHijack(w) {
+		problem(w, http.StatusNotImplemented, "a WebSocket through stdhttp.Handler needs an HTTP/1.1 connection the ResponseWriter can hijack")
 		return
 	}
 	conn, err := b.ln.Dial(memconn.Addr{Name: r.RemoteAddr})
@@ -86,7 +92,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(r.Context(), func() { conn.Close() })
 	defer stop()
 
-	head, chunked, err := writeHead(r, false)
+	head, chunked, err := writeHead(r, upgrade)
 	if err != nil {
 		problem(w, http.StatusBadRequest, err.Error())
 		return
@@ -113,7 +119,14 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	br := readers.Get().(*bufio.Reader)
 	br.Reset(conn)
-	defer func() { br.Reset(nil); readers.Put(br) }()
+	release := func() {
+		if br != nil {
+			br.Reset(nil)
+			readers.Put(br)
+			br = nil
+		}
+	}
+	defer release()
 	res, err := http.ReadResponse(br, r)
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -123,6 +136,20 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer res.Body.Close()
+	if res.StatusCode < 200 {
+		// The only 1xx an app answers is the 101 of a WebSocket it opened. Any other must not take the
+		// connection away from the server in front, nor be sent as if it were an answer.
+		if !upgrade || carriesBody(r) || res.StatusCode != http.StatusSwitchingProtocols || !hasToken(res.Header.Values("Upgrade"), "websocket") {
+			problem(w, http.StatusInternalServerError, "the app answered "+strconv.Itoa(res.StatusCode)+" to a request that opens no WebSocket")
+			return
+		}
+		first, _ := br.Peek(br.Buffered())
+		first = bytes.Clone(first) // frames the app sent with its 101
+		release()                  // a socket is open for long: it holds no pooled buffer
+		<-sent
+		join(w, conn, res, first, stop)
+		return
+	}
 	h := w.Header()
 	for name, values := range res.Header {
 		if hopByHop(name) {
@@ -142,9 +169,10 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeHead is the request's head as the app is sent it, and whether its body is chunked. A head
-// for an upgrade keeps Connection and Upgrade; any other asks the app to close the connection
-// after its answer, which is how the answer's end is known.
+// writeHead is the request's head as the app is sent it, and whether its body is chunked. The
+// body's length is always stated, so no byte of a body can be read as a request. A head for an
+// upgrade asks for a WebSocket and nothing else a client listed; any other asks the app to close
+// the connection after its answer.
 func writeHead(r *http.Request, upgrade bool) ([]byte, bool, error) {
 	var b strings.Builder
 	b.Grow(512)
@@ -163,7 +191,7 @@ func writeHead(r *http.Request, upgrade bool) ([]byte, bool, error) {
 	b.WriteString(host)
 	b.WriteString("\r\n")
 	for name, values := range r.Header {
-		if hopByHop(name) && !(upgrade && (strings.EqualFold(name, "Connection") || strings.EqualFold(name, "Upgrade"))) {
+		if hopByHop(name) {
 			continue
 		}
 		if strings.EqualFold(name, "Host") || strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Expect") {
@@ -181,16 +209,17 @@ func writeHead(r *http.Request, upgrade bool) ([]byte, bool, error) {
 	}
 	chunked := false
 	switch {
-	case upgrade:
 	case r.ContentLength > 0:
 		b.WriteString("Content-Length: ")
 		b.WriteString(strconv.FormatInt(r.ContentLength, 10))
 		b.WriteString("\r\n")
-	case r.ContentLength < 0 && r.Body != nil && r.Body != http.NoBody:
+	case carriesBody(r):
 		b.WriteString("Transfer-Encoding: chunked\r\n")
 		chunked = true
 	}
-	if !upgrade {
+	if upgrade {
+		b.WriteString("Connection: Upgrade\r\nUpgrade: websocket\r\n")
+	} else {
 		b.WriteString("Connection: close\r\n")
 	}
 	b.WriteString("\r\n")
@@ -199,7 +228,7 @@ func writeHead(r *http.Request, upgrade bool) ([]byte, bool, error) {
 
 // sendBody copies the request's body to the app, chunked when its length is not known.
 func sendBody(conn net.Conn, r *http.Request, chunked bool) {
-	if r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && !chunked) {
+	if !carriesBody(r) {
 		return
 	}
 	if !chunked {
@@ -240,28 +269,24 @@ func copyBody(w http.ResponseWriter, body io.Reader, flush bool) error {
 	}
 }
 
-// upgrade joins a hijacked connection to one of the app's, for a WebSocket: the app answers the
-// upgrade itself and every byte after it is copied both ways until either side closes.
-func (b *bridge) upgrade(w http.ResponseWriter, r *http.Request) {
-	head, _, err := writeHead(r, true)
-	if err != nil {
-		problem(w, http.StatusBadRequest, err.Error())
-		return
-	}
+// join hands the client's connection to the WebSocket the app opened on conn: the app's 101 and
+// the bytes it sent behind it (first) go to the client, and then every byte is copied both ways
+// until either side closes. It is called only after that 101, so what a client sends reaches the
+// app as frames and never as a request. stop ends the watch of the request's context, which is the
+// handshake's: the socket outlives a timeout the server in front put on the request.
+func join(w http.ResponseWriter, conn net.Conn, res *http.Response, first []byte, stop func() bool) {
 	client, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		problem(w, http.StatusNotImplemented, "a WebSocket through stdhttp.Handler needs an HTTP/1.1 connection the ResponseWriter can hijack")
 		return
 	}
 	defer client.Close()
-	conn, err := b.ln.Dial(memconn.Addr{Name: r.RemoteAddr})
-	if err != nil {
-		body := problemBody(http.StatusServiceUnavailable, "the app is not serving")
-		io.WriteString(client, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/problem+json\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\nConnection: close\r\n\r\n"+string(body))
+	stop()
+	res.Body = nil // a 101 has none; the head alone is written
+	if res.Write(client) != nil {
 		return
 	}
-	defer conn.Close()
-	if _, err := conn.Write(head); err != nil {
+	if _, err := client.Write(first); err != nil {
 		return
 	}
 	var wg sync.WaitGroup
@@ -279,18 +304,44 @@ func (b *bridge) upgrade(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 }
 
-func isUpgrade(r *http.Request) bool {
-	if r.Header.Get("Upgrade") == "" {
-		return false
-	}
-	for _, v := range r.Header.Values("Connection") {
+// isHandshake is true for a request that asks for a WebSocket: a GET over HTTP/1.1 whose
+// Connection names Upgrade and whose Upgrade names websocket. An Upgrade to another protocol is
+// not one the app speaks, and RFC 9110 section 7.8 lets a server ignore it.
+func isHandshake(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.ProtoMajor == 1 && r.ProtoMinor == 1 &&
+		hasToken(r.Header.Values("Connection"), "upgrade") && hasToken(r.Header.Values("Upgrade"), "websocket")
+}
+
+// hasToken reports whether one of the comma-separated lists holds token, without regard to case.
+func hasToken(lists []string, token string) bool {
+	for _, v := range lists {
 		for part := range strings.SplitSeq(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), "upgrade") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// canHijack reports whether http.ResponseController would find a Hijacker in w, so a WebSocket
+// handler is not run for a connection that cannot carry its socket.
+func canHijack(w http.ResponseWriter) bool {
+	for {
+		switch t := w.(type) {
+		case http.Hijacker:
+			return true
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return false
+		}
+	}
+}
+
+// carriesBody reports whether r has a body, of a known length or not.
+func carriesBody(r *http.Request) bool {
+	return r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0
 }
 
 // hopByHop names the fields of RFC 9110 section 7.6.1 that belong to one connection and are not

@@ -170,4 +170,5 @@ h.ServeHTTP(rec, httptest.NewRequest("GET", "/users/7", nil))
 - Every request is written to the app as HTTP/1.1 over a connection in memory, and the answer is read back. The app behaves exactly as on its own listener.
 - A request costs about **64 allocations** instead of 2. Serve the app with `app.Listen` when it carries the traffic.
 - The app sees no TLS through `Handler`, so `Request.Scheme` is `"http"` even when the `net/http` server terminated TLS.
+- A client's connection is handed to the app only for a WebSocket the app opened. Every other request passes the mux and middleware in front of `Handler`, whatever its `Upgrade` header says.
 - Tests that need no `net/http` are faster with [`bitetest`](./testing.md).
