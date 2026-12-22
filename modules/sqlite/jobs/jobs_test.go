@@ -244,6 +244,18 @@ func TestEnqueueRefusesWhatCannotWorkAndStoresNothing(t *testing.T) {
 	}
 }
 
+func TestArgumentsWithANULAreStoredAndReachTheHandler(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	var got []string
+	k := c.Kind("send", func(_ context.Context, j jobs.Job[mail]) error { got = append(got, j.Args.To); return nil })
+	enqueue(t, k, w.pool, mail{To: "a\x00b"})
+	work(t, c)
+	if len(got) != 1 || got[0] != "a\x00b" {
+		t.Fatalf("ran with %q, want one run with a NUL in the text", got)
+	}
+}
+
 func TestEveryDeclarationFitsTheTablesOfMigrationsAndEveryTableIsStrict(t *testing.T) {
 	pool := sqlitetest.Open(t)
 	sqlitetest.Migrate(t, pool, jobs.New(pool).Migrations())

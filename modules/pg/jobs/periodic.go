@@ -77,8 +77,8 @@ func scheduleName(k *kind, opts []ScheduleOptions) (string, string) {
 //
 // Every panics, naming the line that called it, when the schedule's name is not a plain name or is
 // the name of another schedule of the Queue (a second schedule of a kind needs its own
-// ScheduleOptions.Name), interval is not positive, args do not encode as JSON, more than one
-// ScheduleOptions is given, or the Queue's Worker has started.
+// ScheduleOptions.Name), interval is not positive, args do not encode as JSON or hold a NUL
+// character, more than one ScheduleOptions is given, or the Queue's Worker has started.
 func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions) {
 	where := callerWhere(2)
 	name, bad := scheduleName(k.k, opts)
@@ -107,8 +107,8 @@ func (k *Kind[T]) Every(interval time.Duration, args T, opts ...ScheduleOptions)
 // Cron panics, naming the line that called it, for what job.Cron refuses (a spec with no time
 // zone, an unknown zone or Local, a spec that is not a schedule), when the schedule's name is not a
 // plain name or is the name of another schedule of the Queue (a second schedule of a kind needs
-// its own ScheduleOptions.Name), args do not encode as JSON, more than one ScheduleOptions is
-// given, or the Queue's Worker has started.
+// its own ScheduleOptions.Name), args do not encode as JSON or hold a NUL character, more than one
+// ScheduleOptions is given, or the Queue's Worker has started.
 func (k *Kind[T]) Cron(spec string, args T, opts ...ScheduleOptions) {
 	where := callerWhere(2)
 	name, bad := scheduleName(k.k, opts)
@@ -145,6 +145,9 @@ func (c *Queue) addSchedule(where, method string, k *kind, name string, opts []S
 	}
 	if len(b) > MaxArgs {
 		fail("the arguments are %d bytes of JSON, over MaxArgs (%d)", len(b), MaxArgs)
+	}
+	if holdsNUL(b) {
+		fail("%s", nulArgs)
 	}
 	s := &schedule{name: name, k: k, args: b, interval: interval, cron: cron, loc: loc, specText: specText}
 	if cron != nil && c.clk != nil {

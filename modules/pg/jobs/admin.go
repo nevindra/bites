@@ -222,15 +222,24 @@ func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error) {
 // available one stops waiting for its time. Its last error is kept until an attempt replaces it.
 // With Options.Notify the wake-up runs through q, so Postgres delivers it when q's transaction
 // commits and never for a rollback; one a closed Broker refused is logged, and a poll finds the job.
-// It returns ErrNotFound, ErrRunning for a running job, a nil q
-// error, and an error naming the key when the job has a unique key that another available or
-// running job of its kind now holds.
+// It returns ErrNotFound, ErrRunning for a running job, a nil q error, and an error when the job has
+// a unique key that another available or running job of its kind now holds. After any of these a
+// transaction can go on: the retry runs in a savepoint of it, as Pause does.
 func (c *Queue) Retry(ctx context.Context, q Querier, id uuid.UUID) error {
 	if q == nil || nilPointer(q) {
 		return fmt.Errorf("pg/jobs: retry %s: q is nil: give the transaction the retry belongs to, or the pool", id)
 	}
 	var queue string
-	err := q.QueryRow(ctx, c.q.retryJob, [16]byte(id), c.at()).Scan(&queue)
+	retry := func(q Querier) error {
+		return q.QueryRow(ctx, c.q.retryJob, [16]byte(id), c.at()).Scan(&queue)
+	}
+	var err error
+	if inTransaction(c.db, q) {
+		// A savepoint, so that the refusal of a held unique key does not abort the transaction.
+		err = atomically(ctx, q, retry)
+	} else {
+		err = retry(q)
+	}
 	var pe *pgconn.PgError
 	switch {
 	case err == nil:

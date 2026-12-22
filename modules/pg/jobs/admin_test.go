@@ -108,6 +108,37 @@ func TestRetryRunsAFailedJobAgainWithFreshAttemptsAndRefusesARunningOne(t *testi
 	}
 }
 
+func TestARetryRefusedForItsUniqueKeyLeavesTheCallersTransactionUsable(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	k := c.Kind("j", func(context.Context, jobs.Job[string]) error { return jobs.Fail(errors.New("down")) })
+	old := enqueue(t, k, w.pool, "old", jobs.EnqueueOptions{UniqueKey: "u"})
+	work(t, c)
+	holder := enqueue(t, k, w.pool, "holder", jobs.EnqueueOptions{UniqueKey: "u"})
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err := c.Retry(ctx, tx, old.ID); err == nil || !strings.Contains(err.Error(), "holds its unique key; cancel that one first") {
+		t.Fatalf("Retry while another job holds the key: %v", err)
+	}
+	// What the refusal says to do, in the same transaction.
+	if err := c.Cancel(ctx, tx, holder.ID); err != nil {
+		t.Fatalf("Cancel in the transaction the refusal was in: %v", err)
+	}
+	if err := c.Retry(ctx, tx, old.ID); err != nil {
+		t.Fatalf("Retry once the key is free: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if o, h := get(t, c, old.ID), get(t, c, holder.ID); o.State != jobs.StateAvailable || h.State != jobs.StateCancelled {
+		t.Fatalf("the retried job is %s and the holder %s, want available and cancelled", o.State, h.State)
+	}
+}
+
 func TestRetryAndCancelInATransactionCommitOrRollBackWithTheCallersWrites(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

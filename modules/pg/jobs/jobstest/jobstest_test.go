@@ -175,6 +175,26 @@ func TestRunDueDoesNotFailForAJobThatSucceedsAfterAnEarlierFailedAttempt(t *test
 	}
 }
 
+func TestEnqueuedDecodesTheArgumentsAsTheQueueDoes(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, bitetest.NewClock())
+	// encoding/json/v2 writes a byte array as base64, which encoding/json does not read back.
+	type file struct {
+		Sum [4]byte `json:"sum"`
+	}
+	var ran file
+	k := w.c.Kind("check-file", func(_ context.Context, j jobs.Job[file]) error { ran = j.Args; return nil })
+	want := file{Sum: [4]byte{1, 2, 3, 4}}
+	if _, err := k.Enqueue(t.Context(), w.pool, want); err != nil {
+		t.Fatal(err)
+	}
+	got := jobstest.Enqueued(t, w.c, k)
+	jobstest.RunDue(t, w.c)
+	if len(got) != 1 || got[0].Args != want || ran != want {
+		t.Fatalf("Enqueued read %+v and the handler %+v, want %+v", got, ran, want)
+	}
+}
+
 func TestEnqueuedFailsTheTestSayingWhatIsWrongWhenTheStoredArgsDoNotDecode(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, bitetest.NewClock())

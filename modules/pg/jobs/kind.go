@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -400,12 +401,13 @@ func (k *Kind[T]) Name() string { return k.k.name }
 //
 // With a UniqueKey that a job of the kind holds (available or running), nothing is stored and the
 // result names that job, with Duplicate set. Enqueue returns an error, and stores nothing, for a
-// nil q, args that do not encode as JSON or are over MaxArgs, both RunAt and Delay, a negative
-// Delay or MaxAttempts, a priority outside -100 to 100, a queue that is not one of Options.Queues,
-// a unique key over MaxUniqueKey or not UTF-8, more than one EnqueueOptions, and an error of the
-// database (which, in a transaction, has aborted it), its wake-up's included; a wake-up that a closed
-// Broker refused, or that failed through the pool, is logged at Warn and the job is kept. One naming a column or table the tables
-// lack says to give the Queue to app.Manage beside the pool.
+// nil q, args that do not encode as JSON, are over MaxArgs or hold a NUL character in a string
+// (Postgres stores none), both RunAt and Delay, a negative Delay or MaxAttempts, a priority outside
+// -100 to 100, a queue that is not one of Options.Queues, a unique key over MaxUniqueKey or not UTF-8,
+// more than one EnqueueOptions, and an error of the database (which, in a transaction, has aborted
+// it), its wake-up's included; a wake-up that a closed Broker refused, or that failed through the
+// pool, is logged at Warn and the job is kept. One naming a column or table the tables lack says to
+// give the Queue to app.Manage beside the pool.
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error) {
 	b, err := json.Marshal(args)
 	if err != nil {
@@ -432,6 +434,8 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 		return bad("q is nil: give the transaction the job belongs to, or the pool")
 	case len(args) > MaxArgs:
 		return bad("the arguments are %d bytes of JSON, over MaxArgs (%d): store the data in a table of the application and give the job its id", len(args), MaxArgs)
+	case holdsNUL(args):
+		return bad("%s", nulArgs)
 	case !o.RunAt.IsZero() && o.Delay != 0:
 		return bad("both RunAt and Delay are given: give one")
 	case o.Delay < 0:
@@ -608,6 +612,27 @@ func (f *failError) Error() string {
 }
 
 func (f *failError) Unwrap() error { return f.err }
+
+// nulArgs is the refusal of arguments with a NUL character, which jsonb does not store (22P05).
+const nulArgs = `the arguments hold a NUL character (\u0000), which Postgres does not store in JSON: remove it (strings.ReplaceAll(s, "\x00", "")), or refuse the request it came in with a 400; give bytes as a []byte, which is stored as base64`
+
+// holdsNUL reports whether the encoded JSON b holds a NUL character, which JSON writes only as the
+// escape \u0000. An escaped backslash before "u0000" is that text and no NUL.
+func holdsNUL(b []byte) bool {
+	for {
+		i := bytes.IndexByte(b, '\\')
+		if i < 0 {
+			return false
+		}
+		b = b[i+1:]
+		if bytes.HasPrefix(b, []byte("u0000")) {
+			return true
+		}
+		if len(b) > 0 {
+			b = b[1:]
+		}
+	}
+}
 
 // inTransaction reports whether a statement through q may belong to a transaction the caller
 // holds, so that its failure aborts it: true for anything that is not the Queue's own DB, a pool

@@ -228,6 +228,7 @@ func TestAScheduleThatCannotWorkIsRefusedNamingTheLine(t *testing.T) {
 	k.Every(time.Hour, mail{})
 	mustPanic(t, "zero", `Kind("report").Every("zero"): the interval 0s is not positive: give a positive duration`, func() { k.Every(0, mail{}, jobs.ScheduleOptions{Name: "zero"}) })
 	mustPanic(t, "negative", `Kind("report").Every("neg"): the interval -1s is not positive: give a positive duration`, func() { k.Every(-time.Second, mail{}, jobs.ScheduleOptions{Name: "neg"}) })
+	mustPanic(t, "nul", `Kind("report").Every("nul"): the arguments hold a NUL character`, func() { k.Every(time.Hour, mail{To: "a\x00b"}, jobs.ScheduleOptions{Name: "nul"}) })
 	// An interval shorter than PollEvery is allowed (the Worker warns at start).
 	k.Every(500*time.Millisecond, mail{}, jobs.ScheduleOptions{Name: "fast"})
 	mustPanic(t, "dup", `Kind("report").Every("report"): a schedule named "report" exists: a schedule is named by its kind, so a second schedule of the kind needs its own name: pass ScheduleOptions{Name: "..."}`, func() { k.Every(time.Hour, mail{}) })
@@ -284,6 +285,39 @@ func TestEnqueueRefusesWhatCannotWorkAndStoresNothing(t *testing.T) {
 	big := c.Kind("big", func(context.Context, jobs.Job[string]) error { return nil })
 	if _, err := big.Enqueue(ctx, pool, strings.Repeat("x", jobs.MaxArgs)); err == nil || !strings.Contains(err.Error(), "over MaxArgs") {
 		t.Errorf("arguments over MaxArgs: %v", err)
+	}
+	for name, args := range map[string]string{"alone": "\x00", "in text": "a\x00b", "after a backslash": "a\\\x00", "last": "abc\x00"} {
+		if _, err := big.Enqueue(ctx, pool, args); err == nil || !strings.HasPrefix(err.Error(), "pg/jobs: enqueue big: the arguments hold a NUL character") {
+			t.Errorf("a NUL %s: %v", name, err)
+		}
+	}
+}
+
+func TestArgumentsWithANULAreRefusedBeforeTheStatementAndTheCallersTransactionGoesOn(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	c := w.client(jobs.Options{})
+	var got []string
+	k := c.Kind("send", func(_ context.Context, j jobs.Job[mail]) error { got = append(got, j.Args.To); return nil })
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := k.Enqueue(ctx, tx, mail{To: "a\x00b"}); err == nil || !strings.Contains(err.Error(), "the arguments hold a NUL character") {
+		t.Fatalf("Enqueue of a NUL: %v", err)
+	}
+	// The text of the escape, a backslash and five characters, is no NUL and is stored.
+	const text = `C:\u0000 \\u0000`
+	if _, err := k.Enqueue(ctx, tx, mail{To: text}); err != nil {
+		t.Fatalf("the transaction did not go on after the refusal: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	work(t, c)
+	if len(got) != 1 || got[0] != text {
+		t.Fatalf("ran with %q, want one run with %q", got, text)
 	}
 }
 
