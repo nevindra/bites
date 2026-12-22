@@ -43,7 +43,7 @@ Writes one TypeScript client from the API document ([ADR 0114](../adr/0114-bites
 
 - `-o path` writes the client to `path`; without it the client goes to standard output. A flag may come before or after the document.
 - The file has no dependency, uses `fetch` and has no timestamp. Each operation is a method named by its operationId, each schema a type, and each answer that is not 2xx a thrown `ProblemError`. A WebSocket route has no method and is named on standard error as `bites ts: left out: <operationId> (...)`.
-- It exits 2, with the usage, for more than one document, an unknown flag or a missing value for `-o`, and 1 for a document it cannot read or map: an operation with no operationId, no 2xx answer, a keyword with no TypeScript type, or a schema named like one of the client's own (`Problem`, `Client`), each named with what to change, all at once.
+- It exits 2, with the usage, for more than one document, an unknown flag or a missing value for `-o`, and 1 for a document it cannot read or map: an operation with no operationId, no 2xx answer, a keyword with no TypeScript type, or a schema named like one of the client's own (`Problem`, `Client`) or a global type the file uses (`Array`, `Blob`, `BodyInit`, `Error`, `FormData`, `Headers`, `HeadersInit`, `Parameters`, `Promise`, `Record`, `RequestCredentials`, `Response`, `ReturnType`, `URLSearchParams`), each named with what to change, all at once.
 
 ### `bites mcp`
 

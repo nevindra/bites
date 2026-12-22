@@ -8,9 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/nevindra/bites"
 )
 
 var update = flag.Bool("update", false, "rewrite the golden TypeScript client in testdata")
@@ -219,16 +223,162 @@ func TestTheTypeScriptClientPassesTscStrict(t *testing.T) {
 	if tsc == nil {
 		t.Skip("no tsc on PATH and none that npx --no-install finds; set TSC to a compiler to run this check")
 	}
+	tscAccepts(t, dir, tsc, sampleTS(t))
+}
+
+// tscAccepts fails t unless tsc --strict takes the generated file.
+func tscAccepts(t *testing.T, dir string, tsc []string, client string) {
+	t.Helper()
 	file := filepath.Join(dir, "client.ts")
-	if err := os.WriteFile(file, []byte(sampleTS(t)), 0o644); err != nil {
+	if err := os.WriteFile(file, []byte(client), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	args := append(tsc[1:], "--strict", "--noEmit", "--target", "es2022", "--lib", "es2022,dom", "--module", "esnext", "--moduleResolution", "bundler", file)
+	args := append(slices.Clone(tsc[1:]), "--strict", "--noEmit", "--target", "es2022", "--lib", "es2022,dom", "--module", "esnext", "--moduleResolution", "bundler", file)
 	cmd := exec.Command(tsc[0], args...)
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Errorf("tsc --strict: %v\n%s", err, out)
 	}
+}
+
+// commentAccepted checks that every /* */ comment of the line that holds want ends where the
+// generator ends it, and, when a compiler is found, that tsc takes the file.
+func commentAccepted(t *testing.T, client string, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(client, w) {
+			t.Errorf("the client lacks %q", w)
+		}
+	}
+	dir := t.TempDir()
+	if tsc := findTSC(dir); tsc != nil {
+		tscAccepts(t, dir, tsc, client)
+	} else {
+		t.Log("no tsc found (set TSC): the file is not compiled")
+	}
+}
+
+func TestAFileStreamOrBytesAnswerWithNoMediaTypeIsWrittenAsATypeThatTscAccepts(t *testing.T) {
+	commentAccepted(t, sampleTS(t),
+		"export type PutBlobsOutput = Blob /* *\\/* */;",
+		"export type GetExportsOutput = Blob /* *\\/* */;",
+		"  | { status: 200; body: Blob /* *\\/* */ }",
+	)
+}
+
+func TestARawRequestBodyWhoseMediaTypeIsAnyIsWrittenAsATypeThatTscAccepts(t *testing.T) {
+	commentAccepted(t, sampleTS(t), "  body: BodyInit /* *\\/* */;")
+}
+
+// shadowing is a document whose one schema is named name.
+func shadowing(name string) []byte {
+	return []byte(`{"openapi":"3.1.0","components":{"schemas":{"` + name + `":{"type":"string"}}},"paths":{}}`)
+}
+
+func TestASchemaNamedRecordResponseHeadersOrBlobIsRefusedNamingInfoSchemaName(t *testing.T) {
+	for _, name := range []string{"Record", "Response", "Headers", "Blob", "FormData", "URLSearchParams", "Promise", "Array", "Error", "BodyInit", "HeadersInit", "RequestCredentials", "Parameters", "ReturnType"} {
+		_, _, err := generateTS(shadowing(name))
+		if err == nil || !strings.Contains(err.Error(), "schema \""+name+"\"") || !strings.Contains(err.Error(), "Info.SchemaName") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Every global type the generated text names must be one a schema cannot take, or a schema of
+// that name shadows it in the whole file.
+func TestASchemaNamedAfterAnyGlobalTheRuntimeUsesIsRefused(t *testing.T) {
+	// The generator writes some globals itself: a document that reaches each of them.
+	doc := `{"openapi":"3.1.0","paths":{
+		"/a":{"post":{"operationId":"a","requestBody":{"content":{"*/*":{}}},"responses":{"200":{"description":"x","content":{"*/*":{}}}}}},
+		"/b":{"post":{"operationId":"b","requestBody":{"content":{"multipart/form-data":{}}},"responses":{"200":{"description":"x","content":{"text/event-stream":{}}}}}},
+		"/c":{"get":{"operationId":"c","responses":{"200":{"description":"x","content":{"application/json":{"schema":{"type":"object","additionalProperties":{"type":"array","items":{"type":["string","null"]}}}}}}}}}}}`
+	text, _, err := generateTS([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := regexp.MustCompile(`(?s)/\*.*?\*/|//[^\n]*|"(?:[^"\\\n]|\\.)*"|/(?:[^/*\\\n ]|\\.)(?:[^/\\\n]|\\.)*/[gimsuy]*`).ReplaceAllString(text, " ")
+	declared := map[string]bool{}
+	for _, m := range regexp.MustCompile(`export type ((?:A|B|C)(?:Input|Output))\b`).FindAllStringSubmatch(code, -1) {
+		declared[m[1]] = true
+	}
+	// These are used as values only, which a type of the same name does not shadow: every
+	// use must stay one.
+	valueOnly := map[string]bool{"JSON": true, "Object": true, "String": true}
+	seen := map[string]bool{}
+	for _, loc := range regexp.MustCompile(`\b_?[A-Z][A-Za-z0-9_]*\b`).FindAllStringIndex(code, -1) {
+		name := code[loc[0]:loc[1]]
+		if valueOnly[name] {
+			if rest := code[loc[1]:]; !strings.HasPrefix(rest, "(") && !strings.HasPrefix(rest, ".") {
+				t.Errorf("%s is used as a type: add it to tsReserved and take it out of valueOnly", name)
+			}
+			continue
+		}
+		if declared[name] || seen[name] {
+			continue
+		}
+		seen[name] = true
+		if _, _, err := generateTS(shadowing(name)); err == nil {
+			t.Errorf("a schema named %s is accepted, and the generated file uses the global %s: add it to tsReserved", name, name)
+		}
+	}
+	for _, want := range []string{"Record", "Array", "Response", "FormData", "BodyInit", "ReturnType", "URLSearchParams"} {
+		if !seen[want] {
+			t.Errorf("the scan did not reach %s", want)
+		}
+	}
+}
+
+func TestAUint64FieldWithNoMaximumWithin2To53IsWarnedAbout(t *testing.T) {
+	doc, err := wideApp().OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, notes, err := generateTS(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "1 64-bit integers are typed number") || !strings.Contains(notes[0], `schema "Wide".big`) {
+		t.Fatalf("notes: %q", notes)
+	}
+}
+
+func TestAUint32AndAnInt32FieldAreNotWarnedAbout(t *testing.T) {
+	doc, err := narrowApp().OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, notes, err := generateTS(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 0 {
+		t.Fatalf("notes: %q", notes)
+	}
+}
+
+// Wide holds a uint64, which the document states with a maximum and no format.
+type Wide struct {
+	Big uint64 `json:"big"`
+}
+
+// Narrow holds the integers a number holds exactly.
+type Narrow struct {
+	U uint32 `json:"u"`
+	I int32  `json:"i"`
+}
+
+func wideApp() *bites.App {
+	app := bites.New()
+	app.Public().Get("/wide", func(ctx context.Context, in struct{}) (Wide, error) { return Wide{}, nil })
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	return app
+}
+
+func narrowApp() *bites.App {
+	app := bites.New()
+	app.Public().Get("/narrow", func(ctx context.Context, in struct{}) (Narrow, error) { return Narrow{}, nil })
+	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	return app
 }
 
 // clientScript calls the sample application through the generated client and checks what comes

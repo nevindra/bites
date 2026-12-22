@@ -69,6 +69,9 @@ type LookUp struct {
 	ID int64 `path:"id"`
 }
 
+// PutBlob takes the body as bytes of any type, which the document states as */*.
+type PutBlob struct{ Body []byte }
+
 // sampleApp registers one route of each shape the generator maps, with handlers a client can
 // call: a user with id 404 is not found, one with id 0 is answered with no content.
 func sampleApp() *bites.App {
@@ -103,6 +106,16 @@ func sampleApp() *bites.App {
 	})
 	app.Public().Get("/feed/{room}", func(ctx context.Context, in Feed) (bites.Events[Tick], error) {
 		return bites.Events[Tick]{Run: func(ctx context.Context, e bites.EventSender[Tick]) error { return nil }}, nil
+	})
+	// Bytes, Stream and File answers and a raw body, none with a MediaType: the document says */*.
+	app.Public().Put("/blobs", func(ctx context.Context, in PutBlob) (bites.Bytes, error) {
+		return bites.Bytes{ContentType: "application/octet-stream", Body: in.Body}, nil
+	})
+	app.Public().Get("/exports", func(ctx context.Context, in struct{}) (bites.Stream, error) {
+		return bites.Stream{ContentType: "text/csv", Write: func(ctx context.Context, w *bites.StreamWriter) error { return nil }}, nil
+	})
+	app.Public().Get("/manual", func(ctx context.Context, in struct{}) (bites.File, error) {
+		return bites.FileBytes("manual.pdf", []byte("x"), time.Time{}), nil
 	})
 	app.Public().WebSocket("/chat/{room}", func(ctx context.Context, in Chat, s *bites.Socket[Line]) (bites.Inbox[Said], error) {
 		return bites.Inbox[Said]{}, nil

@@ -129,6 +129,10 @@ export type User = {
 
 // ---- Operations
 
+export type GetExportsInput = Record<string, never>;
+
+export type GetExportsOutput = Blob /* *\/* */;
+
 export type GetFeedByRoomInput = {
   path: {
     room: string;
@@ -147,6 +151,12 @@ export type GetLookUpByIdInput = {
 export type GetLookUpByIdOutput =
   | { status: 200; body: User }
   | { status: 204; body: undefined };
+
+export type GetManualInput = Record<string, never>;
+
+export type GetManualOutput =
+  | { status: 200; body: Blob /* *\/* */ }
+  | { status: 206; body: Blob /* *\/* */ };
 
 export type GetPetsByIdInput = {
   path: {
@@ -177,16 +187,28 @@ export type PostUsersInput = {
 
 export type PostUsersOutput = User;
 
+export type PutBlobsInput = {
+  body: BodyInit /* *\/* */;
+};
+
+export type PutBlobsOutput = Blob /* *\/* */;
+
 // ---- Client
 
 /** The client: one method for each operation of the document. */
 export function createClient(o: ClientOptions) {
   return {
+    async getExports(): Promise<GetExportsOutput> {
+      return (await _send(o, { method: "GET", path: "/exports", params: [], multi: false }, undefined)) as GetExportsOutput;
+    },
     async getFeedByRoom(input: GetFeedByRoomInput): Promise<GetFeedByRoomOutput> {
       return (await _send(o, { method: "GET", path: "/feed/{room}", params: [{ in: "path", name: "room" }], raw: true, multi: false }, input)) as GetFeedByRoomOutput;
     },
     async getLookUpById(input: GetLookUpByIdInput): Promise<GetLookUpByIdOutput> {
       return (await _send(o, { method: "GET", path: "/look-up/{id}", params: [{ in: "path", name: "id" }], multi: true }, input)) as GetLookUpByIdOutput;
+    },
+    async getManual(): Promise<GetManualOutput> {
+      return (await _send(o, { method: "GET", path: "/manual", params: [], multi: true }, undefined)) as GetManualOutput;
     },
     async getPetsById(input: GetPetsByIdInput): Promise<GetPetsByIdOutput> {
       return (await _send(o, { method: "GET", path: "/pets/{id}", params: [{ in: "path", name: "id" }], multi: false }, input)) as GetPetsByIdOutput;
@@ -196,6 +218,9 @@ export function createClient(o: ClientOptions) {
     },
     async postUsers(input: PostUsersInput): Promise<PostUsersOutput> {
       return (await _send(o, { method: "POST", path: "/users", params: [], body: "json", multi: false }, input)) as PostUsersOutput;
+    },
+    async putBlobs(input: PutBlobsInput): Promise<PutBlobsOutput> {
+      return (await _send(o, { method: "PUT", path: "/blobs", params: [], body: "raw", multi: false }, input)) as PutBlobsOutput;
     },
   };
 }

@@ -98,9 +98,11 @@ func documentFromApp() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// tsReserved are the names the generated file declares itself, so a schema or an operation may
-// not take one.
-var tsReserved = []string{"FieldError", "Problem", "ProblemError", "ClientOptions", "Client", "createClient", "_Param", "_Op", "_Input", "_str", "_problemFrom", "_readBody", "_send"}
+// tsReserved are the names the generated file declares itself and the global types its text
+// names, so a schema or an operation may not take one: a schema called Record or Response would
+// shadow the global in the whole file.
+var tsReserved = []string{"FieldError", "Problem", "ProblemError", "ClientOptions", "Client", "createClient", "_Param", "_Op", "_Input", "_str", "_problemFrom", "_readBody", "_send",
+	"Array", "Blob", "BodyInit", "Error", "FormData", "Headers", "HeadersInit", "Parameters", "Promise", "Record", "RequestCredentials", "Response", "ReturnType", "URLSearchParams"}
 
 // tsGen is one generation: the document, the names given so far, and the mistakes found.
 type tsGen struct {
@@ -274,6 +276,15 @@ func tsKey(n string) string {
 	return strconv.Quote(n)
 }
 
+// escapeComment keeps text of the document from ending the /* */ comment it is written in.
+// Every such text goes through it: a media type of "*/*" would otherwise close the comment early.
+func escapeComment(s string) string { return strings.ReplaceAll(s, "*/", "*\\/") }
+
+// mediaNote is the comment that lists the media types of a body the client does not parse.
+func mediaNote(content jm) string {
+	return "/* " + escapeComment(oneLine(strings.Join(sortedKeys(content), ", "))) + " */"
+}
+
 // docComment is a /** */ block from a schema's or operation's prose, indented by ind.
 func docComment(m jm, ind string) string {
 	var lines []string
@@ -295,12 +306,12 @@ func docComment(m jm, ind string) string {
 		return ""
 	}
 	if len(lines) == 1 {
-		return ind + "/** " + strings.ReplaceAll(lines[0], "*/", "*\\/") + " */\n"
+		return ind + "/** " + escapeComment(lines[0]) + " */\n"
 	}
 	var b strings.Builder
 	b.WriteString(ind + "/**\n")
 	for _, l := range lines {
-		l = strings.ReplaceAll(strings.TrimRight(l, " \t\r"), "*/", "*\\/")
+		l = escapeComment(strings.TrimRight(l, " \t\r"))
 		b.WriteString(strings.TrimRight(ind+" * "+l, " ") + "\n")
 	}
 	b.WriteString(ind + " */\n")
@@ -434,14 +445,16 @@ func (g *tsGen) base(kind string, m jm, ind, where string) string {
 	format, _ := m["format"].(string)
 	note := ""
 	if format != "" {
-		note = " /* " + oneLine(strings.ReplaceAll(format, "*/", "")) + " */"
+		note = " /* " + escapeComment(oneLine(format)) + " */"
 	}
 	switch kind {
 	case "string":
 		return "string" + note
 	case "integer", "number":
-		if kind == "integer" && (format == "int64" || format == "uint64") {
-			if mx, ok := m["maximum"].(float64); !ok || mx > maxSafeInteger {
+		if kind == "integer" {
+			// A uint64 is written with a maximum and no format, so the maximum speaks first.
+			mx, bounded := m["maximum"].(float64)
+			if bounded && mx > maxSafeInteger || !bounded && (format == "int64" || format == "uint64") {
 				g.wide = append(g.wide, where)
 			}
 		}
@@ -770,7 +783,7 @@ func (g *tsGen) requestBody(rb jm, where string) (typ, kind string) {
 	if len(content) == 0 {
 		return "", ""
 	}
-	return "BodyInit /* " + oneLine(strings.Join(sortedKeys(content), ", ")) + " */", "raw"
+	return "BodyInit " + mediaNote(content), "raw"
 }
 
 // responses writes the Output type: the body of the one 2xx answer, or the union of every one.
@@ -843,7 +856,7 @@ func (g *tsGen) answerType(r jm, where string) string {
 	if allText {
 		return "string"
 	}
-	return "Blob /* " + oneLine(strings.Join(sortedKeys(content), ", ")) + " */"
+	return "Blob " + mediaNote(content)
 }
 
 // camelCase writes an operationId as a method name: ids bites makes are already camelCase, and

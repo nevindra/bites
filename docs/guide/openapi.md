@@ -477,7 +477,7 @@ try {
 - **Every non-2xx answer throws a `ProblemError`.** It has the problem+json as `problem`, and `status`, `type`, `title`, `detail` and `errors` (the 400's list, located in wire names) as getters. An answer that is not problem+json is one too, with the status and the text.
 - **`createClient` takes** `baseUrl`; `fetch`, to use another; `headers`, an object or a function called before each request, where a credential goes (the schemes the document states are listed in the file's header); `credentials`, passed to `fetch`; and `query`, for an API key carried in the query.
 - **A format is the plain type with a comment** (`string /* date-time */`, `number /* int64 */`). A schema with no shape is `unknown /* a free-form object */`. The client never types a value `any`.
-- **A 64-bit integer is a `number`, which holds digits only to 2^53.** When no `maximum` below **9007199254740991** bounds it, `bites ts` prints `bites ts: warning: ...` on stderr naming the first places. Bound the field with `max`, or send it as a string.
+- **A 64-bit integer is a `number`, which holds digits only to 2^53.** When no `maximum` below **9007199254740991** bounds it (a `uint64` states one far above it), `bites ts` prints `bites ts: warning: ...` on stderr naming the first places. Bound the field with `max`, or send it as a string.
 
 An event stream and a WebSocket. A route that answers `text/event-stream` has a method with its typed Input that returns the raw `Response`. Read `response.body` as a stream, or open the URL with an `EventSource`.
 
@@ -488,7 +488,7 @@ A [WebSocket route](./websockets.md) cannot be opened by `fetch`, so it has no m
 - an operation with no operationId.
 - an operation with no 2xx answer.
 - a keyword with no TypeScript type.
-- a schema named like one of the client's own (`Problem`, `Client`). Rename it with `Info.SchemaName`.
+- a schema named like one of the client's own (`Problem`, `Client`) or a global type the file uses (`Record`, `Response`, `Headers`, `Blob`). Rename it with `Info.SchemaName`.
 
 ## What is left out
 
