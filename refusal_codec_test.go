@@ -43,6 +43,12 @@ func okFileOut(context.Context, Empty) (bites.OK[bites.File], error) {
 func streamOK(context.Context, struct{}) (bites.Stream, error) { return bites.Stream{}, nil }
 
 type (
+	selfPointer      *selfPointer
+	selfSlicePointer *[]selfSlicePointer
+	SelfPointerOut   struct{ P selfPointer }
+)
+
+type (
 	StampOut  struct{ At stamp }
 	StampsOut struct{ By map[string][]stamp }
 )
@@ -66,6 +72,10 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			`GET /x: the output type cannot be written as JSON: StampsOut.By[key][]: bites_test.stamp encodes itself through its own MarshalJSON, so the API document cannot see its shape and would describe it as {}: register it with JSONSchemaOf[bites_test.stamp](JSONSchema{Type: ..., Format: ...}), or, for a type of your own, give it a method func (bites_test.stamp) JSONSchema() JSONSchema, or state JSONSchema{Type: "any"} if it really is free-form JSON`, false},
 		{"an output that cannot be written as JSON", func(a *bites.App) { here(); a.Public().Get("/x", chanOut) },
 			"GET /x: the output type cannot be written as JSON: chan int: a field of kind chan cannot be encoded", false},
+		{"an output member of a pointer type that holds itself", func(a *bites.App) { here(); a.Public().Get("/x", out[SelfPointerOut]) },
+			"GET /x: the API description cannot describe the response SelfPointerOut: selfPointer: bites_test.selfPointer is a pointer type that holds itself, so the document cannot describe it: use a struct, a slice or a map type", false},
+		{"a pointer type that holds itself through a slice", func(a *bites.App) { here(); a.Public().Get("/x", out[[]selfSlicePointer]) },
+			"GET /x: the API description cannot describe the response []bites_test.selfSlicePointer: selfSlicePointer: bites_test.selfSlicePointer is a pointer type that holds itself, so the document cannot describe it: use a struct, a slice or a map type", false},
 		{"a pointer to a Stream as the output", func(a *bites.App) { here(); a.Public().Get("/x", streamPtrOut) },
 			"GET /x: the handler returns *Stream; a stream is returned by value, because its function and its writer live for one response", false},
 		{"a stream as the Body of a status wrapper", func(a *bites.App) { here(); a.Public().Get("/x", okStreamOut) },

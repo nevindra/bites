@@ -15,6 +15,7 @@ What Registration refuses in an Output:
 | Mistake | Reason in the message |
 |---|---|
 | an output JSON cannot write | `the output type cannot be written as JSON: chan int: a field of kind chan cannot be encoded` |
+| a pointer type that holds itself, as `type P *P` | `the API description cannot describe the response P: P: P is a pointer type that holds itself, so the document cannot describe it: use a struct, a slice or a map type` (a list or a map that holds itself, as `type Tree []Tree`, is read, written and described) |
 | `*Stream`, `*Events[T]` | `the handler returns *Stream; a stream is returned by value, because its function and its writer live for one response` |
 | a Stream or Events as a wrapper's Body | `Events[User] is the Body of OK; a stream is the whole return type, not the body of a wrapper (its status and headers are its own fields)` |
 | a HEAD route that returns a stream | `a HEAD route cannot return a stream: its answer has no body to stream` |

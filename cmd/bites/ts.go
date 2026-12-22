@@ -156,7 +156,13 @@ func generateTS(doc []byte) (string, []string, error) {
 		if m, ok := s.(jm); ok {
 			b.WriteString(docComment(m, ""))
 		}
-		fmt.Fprintf(&b, "export type %s = %s;\n", g.idents[n], g.typ(s, "", "schema "+strconv.Quote(n)))
+		t := g.typ(s, "", "schema "+strconv.Quote(n))
+		// A map that holds itself (type Tree map[string]Tree) is a circular alias as a Record and
+		// not as an index signature, which is the same type.
+		if v, ok := strings.CutPrefix(t, "Record<string, "); ok && strings.HasSuffix(v, ">") {
+			t = "{ [key: string]: " + strings.TrimSuffix(v, ">") + " }"
+		}
+		fmt.Fprintf(&b, "export type %s = %s;\n", g.idents[n], t)
 	}
 
 	ops := g.operations(d)

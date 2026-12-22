@@ -753,6 +753,8 @@ func TestEveryMistakeInAnInputsRuleTagsIsRefusedAtRegistrationWithTheMessageWrit
 			"POST /x: MPSizeBig.Form.Cover: maxsize is 2097152 bytes, above the route's MaxBody(1048576), so a file of that size could never arrive: lower maxsize, or leave MaxBody off the route so it is derived", false},
 		{"pixel bounds on a file whose accept the standard library cannot measure", func(a *bites.App) { here(); a.Public().Post("/x", ok[MPDimsNoAccept], bites.MaxBody(1<<20)) },
 			`POST /x: MPDimsNoAccept.Form.Cover: validate:"maxsize=1MiB,width=1-100,height=1-100": width and height are read from a PNG, a JPEG or a GIF: accept only those (accept=image/png image/jpeg image/gif), since another file's pixels cannot be counted`, false},
+		{"a Form member that is a list of itself", func(a *bites.App) { here(); a.Public().Post("/x", ok[MPCycList]) },
+			"POST /x: MPCycList.Form.Q: bites_test.cycList is a slice; a slice is filled from repeated keys by the section, so its element type is what decodes from text", false},
 		{"a oneof value with a space written in quotes", func(a *bites.App) { here(); a.Public().Get("/x", ok[OneofQuoted]) },
 			`GET /x: OneofQuoted.City: validate:"oneof='New York' Paris": oneof values are separated by spaces and take no quotes, so a value with a space or a quote cannot be listed: name the values in a pattern instead, as pattern:"^(New York|Paris)$"`, false},
 		{"a oneof list written with commas", func(a *bites.App) { here(); a.Public().Get("/x", ok[OneofCommas]) },

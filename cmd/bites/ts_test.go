@@ -90,6 +90,17 @@ func TestTheTypeScriptClientMapsEachShapeOfTheDocument(t *testing.T) {
 	}
 }
 
+func TestAMapThatIsItsOwnValueIsWrittenAsAnIndexSignatureWhichTypeScriptAllows(t *testing.T) {
+	ts, _, err := generateTS([]byte(`{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{},"components":{"schemas":{` +
+		`"Tree":{"type":"object","additionalProperties":{"$ref":"#/components/schemas/Tree"}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "export type Tree = { [key: string]: Tree };"; !strings.Contains(string(ts), want) {
+		t.Errorf("the client lacks %q:\n%s", want, ts)
+	}
+}
+
 // refusals are documents bites does not write, or writes for a route a fetch client cannot
 // call, each with what the error must say.
 func TestBitesTSRefusesWhatItCannotMapNamingWhatToChange(t *testing.T) {

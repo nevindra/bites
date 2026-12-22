@@ -49,6 +49,10 @@ func canFastNode(n *dnode, undescribed bool, seen map[*dnode]bool) bool {
 	case dOpt, dNull:
 		return canFastNode(n.elem, undescribed, seen)
 	case dSlice:
+		if seen[n] { // a list that is its own element (type Tree []Tree)
+			return true
+		}
+		seen[n] = true
 		return canFastNode(n.elem, undescribed, seen)
 	case dStruct:
 		if len(n.fields) == 0 || len(n.fields) > 64 {

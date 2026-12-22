@@ -1742,6 +1742,39 @@ func TestARecursiveBodyWhoseOwnListOrMapHasARulePassesCheckAndDecodesANestedBody
 	}
 }
 
+type (
+	cycList       []cycList
+	cycMap        map[string]cycMap
+	cycListOfMaps []cycMapOfLists
+	cycMapOfLists map[string]cycListOfMaps
+)
+
+func TestABodyTypeThatIsItsOwnListOrMapIsDecodedAndWrittenBack(t *testing.T) {
+	type members struct {
+		Tree cycList           `json:"tree"`
+		Keys bites.Opt[cycMap] `json:"keys"`
+		Many map[string]cycMap `json:"many"`
+		Mix  cycListOfMaps     `json:"mix"`
+	}
+	srv := start(t, func(a *bites.App) {
+		a.Public().Post("/list", func(_ context.Context, in struct{ Body cycList }) (cycList, error) { return in.Body, nil })
+		a.Public().Post("/map", func(_ context.Context, in struct{ Body cycMap }) (cycMap, error) { return in.Body, nil })
+		a.Public().Post("/members", func(_ context.Context, in struct{ Body members }) (members, error) { return in.Body, nil })
+	})
+	for path, body := range map[string]string{
+		"/list":    `[[[]],[]]`,
+		"/map":     `{"a":{"b":{}},"c":{}}`,
+		"/members": `{"tree":[[]],"keys":{"a":{}},"many":{"a":{}},"mix":[{"a":[{}]}]}`,
+	} {
+		if r := srv.Do(jsonReq("POST", path, body)); r.Status != 200 || r.Text() != body {
+			t.Errorf("%s: %d %s", path, r.Status, r.Text())
+		}
+	}
+	deep := strings.Repeat("[", 100) + strings.Repeat("]", 100)
+	wantProblem(t, srv.Do(jsonReq("POST", "/list", deep)), 400,
+		`{"title":"Bad Request","status":400,"errors":[{"location":"body","message":"nested too deeply"}]}`)
+}
+
 // A compressed body is small on the wire and large decoded, so what a list of it costs once the
 // request is already refused is what a client can be made to pay with a few bytes.
 func TestAGzipBodyThatFailsAllocatesNoMoreForTheLengthOfItsList(t *testing.T) {

@@ -192,6 +192,16 @@ func describeUncached(t reflect.Type, o Options, dir Direction) (Shape, error) {
 		}
 		return Shape{Kind: KindString, Constraint: con, Format: format}, nil
 	case reflect.Pointer:
+		// A named pointer type that holds itself (type P *P, type Q *[]Q) passes through no type
+		// that a description can name, so a walk of it never ends.
+		for e, n := t.Elem(), 0; t.Name() != "" && n < 8; e, n = e.Elem(), n+1 {
+			if e == t {
+				return Shape{}, refusal(path, "%s is a pointer type that holds itself, so the document cannot describe it: use a struct, a slice or a map type", t)
+			}
+			if k := e.Kind(); k != reflect.Pointer && k != reflect.Slice && k != reflect.Array && k != reflect.Map {
+				break
+			}
+		}
 		return Shape{Kind: KindPtr, Elem: t.Elem()}, nil // dir is Encoding here
 	case reflect.Struct:
 		if isUnion(t) {

@@ -352,12 +352,14 @@ func (c *compiler) refuseForeignTagsWalk(goPath string, t reflect.Type, seen map
 	if _, ok := cache.Load(t); ok {
 		return nil
 	}
-	for {
+	// A list or a map can be its own element (type Tree []Tree), so each is opened once.
+	for !seen[t] {
 		if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
 			t = elem
 			continue
 		}
 		if k := t.Kind(); k == reflect.Pointer || k == reflect.Slice || k == reflect.Array || k == reflect.Map {
+			seen[t] = true
 			t = t.Elem()
 			continue
 		}
@@ -728,29 +730,32 @@ func comparedType(t reflect.Type) bool {
 // value notes a field's value of type t and the rules r that apply to it, and the elements of a
 // list or a map with r's rules after dive. It does not look into a struct: the codec walks do.
 func (s *ruleSites) value(t reflect.Type, r *wire.FieldRules, goPath, loc string) {
+	var opened []reflect.Type
 	for {
-		k, elem, _, _ := wire.PresenceOf(t)
-		if k == wire.None {
-			break
+		for {
+			k, elem, _, _ := wire.PresenceOf(t)
+			if k == wire.None {
+				break
+			}
+			t = elem
 		}
-		t = elem
-	}
-	if comparedType(t) {
-		if _, ok := s.byType[t]; !ok {
-			s.order = append(s.order, t)
+		if slices.Contains(opened, t) {
+			return // a list or a map that is its own element (type Tree []Tree): noted once
 		}
-		s.byType[t] = append(s.byType[t], ruleSite{route: s.route, where: s.where, goPath: goPath, loc: loc, rules: ruleText(r)})
-	}
-	switch t.Kind() {
-	case reflect.Slice, reflect.Array, reflect.Map:
-		if t == bytesType || implementsText(t) {
+		if comparedType(t) {
+			if _, ok := s.byType[t]; !ok {
+				s.order = append(s.order, t)
+			}
+			s.byType[t] = append(s.byType[t], ruleSite{route: s.route, where: s.where, goPath: goPath, loc: loc, rules: ruleText(r)})
+		}
+		if k := t.Kind(); k != reflect.Slice && k != reflect.Array && k != reflect.Map || t == bytesType || implementsText(t) {
 			return
 		}
-		var er *wire.FieldRules
 		if r != nil {
-			er = r.Elem
+			r = r.Elem
 		}
-		s.value(t.Elem(), er, goPath+"[]", loc+"[]")
+		opened = append(opened, t)
+		t, goPath, loc = t.Elem(), goPath+"[]", loc+"[]"
 	}
 }
 
@@ -845,7 +850,8 @@ func (s *ruleSites) jsonStruct(t reflect.Type, goPath, loc string) {
 	}
 	switch t.Kind() {
 	case reflect.Slice, reflect.Array, reflect.Map:
-		if t != bytesType && !implementsText(t) {
+		if t != bytesType && !implementsText(t) && !s.seen[t] {
+			s.seen[t] = true
 			s.jsonStruct(t.Elem(), goPath+"[]", loc+"[]")
 		}
 		return

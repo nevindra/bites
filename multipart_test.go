@@ -776,6 +776,11 @@ type (
 			Pics []bites.FormFile `validate:"maxsize=512KiB"`
 		}
 	}
+	MPCycList struct {
+		Form struct {
+			Q cycList
+		}
+	}
 	MPListMinNoMax struct {
 		Form struct {
 			Pics []bites.FormFile `validate:"min=1,maxsize=512KiB"`

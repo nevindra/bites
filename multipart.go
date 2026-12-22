@@ -437,7 +437,11 @@ func foreignFileType(t reflect.Type) bool {
 	if t == bytesType {
 		return true
 	}
-	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
+	// A bounded unwrap: type Tree []Tree is its own element however far it is followed.
+	for range 8 {
+		if t.Kind() != reflect.Pointer && t.Kind() != reflect.Slice {
+			break
+		}
 		t = t.Elem()
 	}
 	switch {
