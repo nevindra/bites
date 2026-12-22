@@ -132,7 +132,7 @@ func TestCheckReportsATableThatIsNotStrictWithTheMigrationThatMakesItSo(t *testi
 	}
 	var err error
 	withOnly(t, theTestDeclarations(), func() { err = checkDecls(ctx, db) })
-	mustContain(t, err, "sqlite: 1 table is not STRICT:", `the table "loose" is not STRICT`, "CREATE TABLE loose_new (...) STRICT")
+	mustContain(t, err, "sqlite: 1 table is not STRICT:", `the table "loose" is not STRICT`, `CREATE TABLE "loose_new" (...) STRICT`)
 	if strings.Contains(err.Error(), "bites_migrations") || strings.Contains(err.Error(), "declarations do not fit") {
 		t.Fatalf("Check reported more than the loose table: %v", err)
 	}

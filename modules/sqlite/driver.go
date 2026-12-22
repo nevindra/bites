@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"encoding"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -215,6 +216,77 @@ func (t *writerTx) Commit() error {
 func (t *writerTx) Rollback() error {
 	t.c.inTx = false
 	return t.inner.Rollback()
+}
+
+// setForeignKeys turns this connection's foreign_keys on or off and reads it back, since SQLite
+// ignores the pragma inside a transaction without a word. It and checkForeignKeys are Migrate's,
+// and no Observer is told of them.
+func (c *conn) setForeignKeys(ctx context.Context, on bool) error {
+	q, want := "PRAGMA foreign_keys = OFF", int64(0)
+	if on {
+		q, want = "PRAGMA foreign_keys = ON", 1
+	}
+	if _, err := c.inner.ExecContext(ctx, q, nil); err != nil {
+		return err
+	}
+	rows, err := c.inner.QueryContext(ctx, "PRAGMA foreign_keys", nil)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	got := []driver.Value{nil}
+	if err := rows.Next(got); err != nil {
+		return err
+	}
+	if got[0] != want {
+		return fmt.Errorf("sqlite: %s left foreign_keys at %v, as it does inside a transaction", q, got[0])
+	}
+	return nil
+}
+
+// namedDangling is how many rows the refusal of checkForeignKeys names.
+const namedDangling = 10
+
+// checkForeignKeys is PRAGMA foreign_key_check over the whole database: nil when every row refers
+// to a row that exists, else an error naming the rows.
+func (c *conn) checkForeignKeys(ctx context.Context) error {
+	rows, err := c.inner.QueryContext(ctx, "PRAGMA foreign_key_check", nil)
+	if err != nil {
+		return fmt.Errorf("PRAGMA foreign_key_check: %w", err)
+	}
+	defer rows.Close()
+	var named []string
+	n := 0
+	row := make([]driver.Value, 4) // the table, its rowid, the table referred to, the key's number
+	for {
+		err := rows.Next(row)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("PRAGMA foreign_key_check: %w", err)
+		}
+		if n++; n > namedDangling {
+			continue
+		}
+		which := fmt.Sprintf("rowid %v", row[1])
+		if row[1] == nil {
+			which = "(a row of a WITHOUT ROWID table)"
+		}
+		named = append(named, fmt.Sprintf("table %q %s refers to no row of %q", row[0], which, row[2]))
+	}
+	if n == 0 {
+		return nil
+	}
+	list := strings.Join(named, "; ")
+	if n > namedDangling {
+		list += fmt.Sprintf("; and %d more", n-namedDangling)
+	}
+	what := "rows refer"
+	if n == 1 {
+		what = "row refers"
+	}
+	return fmt.Errorf("PRAGMA foreign_key_check: %d %s to a row that does not exist: %s. Delete or repair them in this version (foreign keys are off while it runs, so no ON DELETE or ON UPDATE fires; a row that was dangling before this version counts too)", n, what, list)
 }
 
 // writable turns query_only off again, or marks the connection to be discarded.

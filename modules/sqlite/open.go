@@ -89,7 +89,7 @@ type Options struct {
 // write's rows hold the writer until they are closed.
 //
 // Each connection is opened with foreign_keys on (SQLite's default is off, which ignores a
-// foreign key), journal_mode WAL (readers go on beside the one writer), synchronous NORMAL (FULL
+// foreign key; Migrate alone turns it off, while a version runs), journal_mode WAL (readers go on beside the one writer), synchronous NORMAL (FULL
 // with Options.Durable: see there for what NORMAL can lose), busy_timeout of Options.BusyTimeout, SQLite's double-quoted string literals off (so a
 // misspelled "column" is an error, not a string), and every read-write transaction begun
 // IMMEDIATE (see Tx).
@@ -300,9 +300,15 @@ func (p *Pool) Ready() bool { return p != nil && p.ready.Load() }
 // The pool is the one Migrator of an app: a second is refused by app.Check.
 //
 // The wait for another process's migration is not bounded by BusyTimeout: a BEGIN that gets
-// SQLITE_BUSY is tried again until ctx ends. A migration's SQL runs inside the transaction, where
-// SQLite ignores PRAGMA foreign_keys; a migration that rebuilds a table uses PRAGMA
-// defer_foreign_keys = ON instead.
+// SQLITE_BUSY is tried again until ctx ends.
+//
+// A version runs with foreign keys off, so that it can rebuild a table (CREATE the new one, INSERT
+// ... SELECT, DROP the old, RENAME) without the DROP firing the ON DELETE of the rows that refer to
+// it. No ON DELETE or ON UPDATE action fires while it runs, a DELETE of a parent row included: a
+// version deletes or updates the children itself. Before the commit, PRAGMA foreign_key_check reads
+// the whole database, and a version that leaves a row referring to nothing is refused and rolled
+// back, naming the rows. Foreign keys are on again afterwards, however the version ended. A version
+// that holds PRAGMA foreign_keys or a -- bites:no-transaction line is refused before it runs.
 func (p *Pool) Migrate(ctx context.Context, sets ...migrate.Set) error {
 	for {
 		err := p.ping(ctx)

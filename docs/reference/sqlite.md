@@ -629,7 +629,7 @@ Every connection is opened with what SQLite leaves off, each measured in [`docs/
 
 | Setting | Value | SQLite's default |
 |---|---|---|
-| `foreign_keys` | on | off: a foreign key is ignored |
+| `foreign_keys` | on; off while [`Migrate`](#sqlitepoolmigrate) runs a version, which it then checks | off: a foreign key is ignored |
 | `journal_mode` | `WAL`: readers go on beside the one writer | `delete`: readers wait for a writer |
 | `busy_timeout` | `Options.BusyTimeout`, **5 s** | 0: a second writer fails at once |
 | `query_only` | on, for the reading connections only | off |
@@ -731,7 +731,7 @@ Check is the start-up check the app runs once the migrations are applied. It ret
 sqlite: 2 of 31 declarations do not fit the database, and 1 table is not STRICT:
 	users.go:12 sqlite.NewQuery[app.User]: no such column: emial
 	users.go:20 sqlite.NewQuery[app.Stats]: the column "total" is TEXT and cannot be read into Stats.Total (int64): change the field's type, or cast the column in the SQL
-	the table "notes" is not STRICT, so SQLite stores a value of any type in any of its columns ('abc' in an INTEGER column) ...: make it STRICT in a migration (CREATE TABLE notes_new (...) STRICT; ...)
+	the table "notes" is not STRICT, so SQLite stores a value of any type in any of its columns ('abc' in an INTEGER column) ...: make it STRICT in a new migration that rebuilds it (CREATE TABLE "notes_new" (...) STRICT; ...)
 ```
 
 It prepares every declaration (query, statement, table, feed, page, keyed) linked into the program with SQLite's own prepare, which runs nothing, and reads the result's columns with their table and declared type. Reported:
@@ -782,7 +782,30 @@ Migrate applies the migration sets in order, each version in one `IMMEDIATE` tra
 - **The wait for another process is not bounded by `BusyTimeout`**: a `BEGIN` that gets `SQLITE_BUSY`, and an open of a new file another process is making a WAL database, are tried again every **50 ms** until `ctx` ends.
 - **A version that fails** is rolled back alone, and the versions before it stay applied (`sqlite: migrate: set "app" version 2 failed and was rolled back, and the versions before it stay applied: ...`).
 - **A version recorded with another checksum** is refused (`version 1 was changed after it was applied ...: add the change as version 3`), as are a `Set` that `migrate.Set.Check` refuses and two sets of one name.
-- **A migration's SQL runs inside the transaction**, several statements allowed, where SQLite ignores `PRAGMA foreign_keys`: a migration that rebuilds a table uses `PRAGMA defer_foreign_keys = ON`.
+- **A migration's SQL runs inside the transaction**, several statements allowed.
+
+A version runs with foreign keys off, so that it can rebuild a table without the `DROP` firing the `ON DELETE` of the rows that refer to it:
+
+- **No `ON DELETE` or `ON UPDATE` action fires while a version runs**, a `DELETE` of a parent row included. Delete or update the children in the version too.
+- **`PRAGMA foreign_key_check` reads the whole database before the commit.** A version that leaves a row referring to nothing is rolled back, naming up to **10** rows and counting the rest (`table "posts" rowid 2 refers to no row of "users"`). A row that was dangling before the version counts too, so repair it in that version.
+- **Foreign keys are on again afterwards**, after a failed version, a `ctx` that ended and a panic too.
+- **A version that holds `PRAGMA foreign_keys` or a `-- bites:no-transaction` line is refused** before it runs, saying to remove it. Both would be ignored. A version the database already records is not looked at.
+
+SQLite cannot change a table's strictness or a column in place, so a version makes a new table, copies the rows, drops the old one and renames:
+
+```sql
+-- migrations/0002_users_strict.sql
+CREATE TABLE users_new (
+	id   INTEGER PRIMARY KEY,
+	name TEXT NOT NULL
+) STRICT;
+INSERT INTO users_new SELECT * FROM users;
+DROP TABLE users;
+ALTER TABLE users_new RENAME TO users;
+-- DROP TABLE removed the indexes and triggers of users: create them again here.
+```
+
+The rows of other tables that refer to `users` stay. A view that reads the table makes the `RENAME` fail, so drop the view before and create it after. A value a `STRICT` column does not take fails the copy, and the version is rolled back.
 
 Each applied version is logged on the app's logger (`bites.Logger` of the ctx, `slog.Default` outside a Service's life) at Info.
 
@@ -1024,7 +1047,7 @@ OpenDatabase is [`sqlitetest.Open`](#sqlitetestopen) for the pool of a database 
 func Migrate(t testing.TB, db sqlite.DB, sets ...migrate.Set)
 ```
 
-Migrate runs the migration sets on db and fails the test with the error of the one that does not apply, naming its set and version (`sqlite: migrate: set "app" version 2 failed and was rolled back ...`). It is what the app does at start for the sets given to `app.Manage`: `sqlitetest.Migrate(t, pool, migrate.FS("app", migrations, "migrations"))`. `db` is the pool of `Open`, or the transaction of `Begin`, in which each version is a savepoint.
+Migrate runs the migration sets on db and fails the test with the error of the one that does not apply, naming its set and version (`sqlite: migrate: set "app" version 2 failed and was rolled back ...`). It is what the app does at start for the sets given to `app.Manage`: `sqlitetest.Migrate(t, pool, migrate.FS("app", migrations, "migrations"))`. `db` is the pool of `Open`, or the transaction of `Begin`, in which each version is a savepoint. Give it the pool for a version that rebuilds a table. Inside a transaction SQLite cannot turn foreign keys off, so they stay on, a `DROP TABLE` fires the `ON DELETE` of the rows that refer to it, and no `PRAGMA foreign_key_check` is made.
 
 ### `sqlitetest.Begin`
 

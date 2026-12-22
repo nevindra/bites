@@ -111,7 +111,8 @@ func checkDecls(ctx context.Context, db DB) error {
 			head = append(head, fmt.Sprintf("%d tables are not STRICT", len(loose)))
 		}
 		for _, t := range loose {
-			problems = append(problems, fmt.Sprintf("the table %q is not STRICT, so SQLite stores a value of any type in any of its columns ('abc' in an INTEGER column) and a field reads it wrong or fails at run time: make it STRICT in a migration (CREATE TABLE %s_new (...) STRICT; INSERT INTO %s_new SELECT * FROM %s; DROP TABLE %s; ALTER TABLE %s_new RENAME TO %s), with each column's type INTEGER, REAL, TEXT, BLOB or ANY, a time TEXT", t, t, t, t, t, t, t))
+			old, next := quoteName(t), quoteName(t+"_new")
+			problems = append(problems, fmt.Sprintf("the table %q is not STRICT, so SQLite stores a value of any type in any of its columns ('abc' in an INTEGER column) and a field reads it wrong or fails at run time: make it STRICT in a new migration that rebuilds it (CREATE TABLE %s (...) STRICT; INSERT INTO %s SELECT * FROM %s; DROP TABLE %s; ALTER TABLE %s RENAME TO %s), with each column's type INTEGER, REAL, TEXT, BLOB or ANY, a time TEXT, and create its indexes and triggers again after it, since DROP TABLE removes them. Pool.Migrate runs a version with foreign keys off, so the rows that refer to the table stay", t, next, next, old, old, next, old))
 		}
 	}
 	return fmt.Errorf("sqlite: %s:\n\t%s", strings.Join(head, ", and "), strings.Join(problems, "\n\t"))

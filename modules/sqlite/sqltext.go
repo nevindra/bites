@@ -253,6 +253,9 @@ func isIdent(s string) bool {
 // quote writes a name SQLite reads exactly as given.
 func quote(name string) string { return `"` + name + `"` }
 
+// quoteName is quote for a name read from the database, which can hold a double quote.
+func quoteName(name string) string { return quote(strings.ReplaceAll(name, `"`, `""`)) }
+
 // short is the first line of a statement, cut to 60 bytes, for an error that names it.
 func short(sql string) string {
 	s := strings.TrimSpace(sql)

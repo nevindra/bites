@@ -63,7 +63,10 @@ func OpenDatabase(t testing.TB, db *sqlite.Database) *sqlite.Pool {
 // Migrate runs the migration sets on db and fails the test with the error of the one that does not
 // apply, naming its set and version. It is what the app does at start for the sets given to
 // app.Manage (the app's own and those of the stores), so a test sees the tables the app has. db is
-// the pool of Open, or the transaction of Begin, in which each version is a savepoint.
+// the pool of Open, or the transaction of Begin, in which each version is a savepoint. Give it the
+// pool for a version that rebuilds a table: inside a transaction SQLite cannot turn foreign keys
+// off, so they stay on, a DROP TABLE fires the ON DELETE of the rows that refer to it, and no
+// PRAGMA foreign_key_check is made, unlike what Pool.Migrate does at the start of the app.
 func Migrate(t testing.TB, db sqlite.DB, sets ...migrate.Set) {
 	t.Helper()
 	if db == nil {

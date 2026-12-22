@@ -54,6 +54,26 @@ CREATE INDEX notes_created ON notes (created_at, id);
 - A time is `TEXT` in UTC to the millisecond: `2026-12-06T03:11:12.123Z`. Default it with the `strftime` above, so the database's times and the app's sort together.
 - A `uuid.UUID` from `bites.NewID`, a `bites.Date` and any type with a text form are stored as text.
 
+## Changing a table
+
+SQLite cannot make a table `STRICT` or change a column in place. A new migration rebuilds it:
+
+```sql
+CREATE TABLE notes_new (
+	id         INTEGER PRIMARY KEY,
+	title      TEXT NOT NULL,
+	created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+INSERT INTO notes_new SELECT * FROM notes;
+DROP TABLE notes;
+ALTER TABLE notes_new RENAME TO notes;
+CREATE INDEX notes_created ON notes (created_at, id);
+```
+
+Rows of other tables that refer to `notes` stay, since a migration runs with foreign keys off. So `ON DELETE` and `ON UPDATE` do not fire while it runs. A version that leaves a row referring to nothing is refused. Create the indexes and triggers again, and remove any `PRAGMA foreign_keys` line.
+
+See [`Pool.Migrate`](../reference/sqlite.md#sqlitepoolmigrate).
+
 ## Declaring and running
 
 ```go

@@ -2,8 +2,12 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/nevindra/bites"
@@ -29,7 +33,7 @@ const (
 // a second process waits at its BEGIN and then finds the version applied; a savepoint when db is
 // a transaction (sqlitetest.Migrate on the transaction of sqlitetest.Begin). A BEGIN that waited
 // past the busy timeout is tried again until ctx ends, since another process's migration can take
-// longer than a statement may wait.
+// longer than a statement may wait. See migrateStep for what a version runs under.
 func runMigrations(ctx context.Context, db DB, sets []migrate.Set) error {
 	seen := map[string]bool{}
 	for _, s := range sets {
@@ -121,9 +125,59 @@ func noteNewer(ctx context.Context, s migrate.Set, at int) {
 }
 
 // migrateStep applies the next version of s in one transaction; done is true when there is none.
+// On a pool the version runs on the writer with foreign keys off (withoutForeignKeys) and is held
+// to them by PRAGMA foreign_key_check before it commits. On a transaction, which only a test
+// gives, SQLite cannot turn them off, so they stay on.
 func migrateStep(ctx context.Context, db DB, s migrate.Set) (done bool, err error) {
+	base, wrap := unwrap(db)
+	p, ok := base.(*Pool)
+	if !ok {
+		return applyStep(ctx, db, s, func(tx Tx) Tx { return tx }, nil)
+	}
+	err = p.withoutForeignKeys(ctx, func(c *sql.Conn) error {
+		done, err = applyStep(ctx, c, s, wrap, func() error {
+			return c.Raw(func(dc any) error { return dc.(*conn).checkForeignKeys(ctx) })
+		})
+		return err
+	})
+	return done, err
+}
+
+// withoutForeignKeys runs fn on the pool's writer connection, whose turn it holds, with foreign
+// keys off, so that dropping a table a version rebuilds does not fire the ON DELETE of the tables
+// that refer to it. SQLite ignores the pragma inside a transaction, so it is set here, before the
+// version's BEGIN. They are turned on again however fn ends: an error, a panic or a ctx that
+// ended. A connection on which that cannot be done is discarded, and the next one is opened with
+// them on.
+func (p *Pool) withoutForeignKeys(ctx context.Context, fn func(c *sql.Conn) error) error {
+	turn, err := p.gate.take(ctx)
+	if err != nil {
+		return translate(err, "migrate", "BEGIN")
+	}
+	defer p.gate.done(turn)
+	c, err := p.db.Conn(ctx)
+	if err != nil {
+		return translate(err, "migrate", "")
+	}
+	defer c.Close()
+	defer c.Raw(func(dc any) error {
+		if dc.(*conn).setForeignKeys(context.WithoutCancel(ctx), true) != nil {
+			return driver.ErrBadConn
+		}
+		return nil
+	})
+	if err := c.Raw(func(dc any) error { return dc.(*conn).setForeignKeys(ctx, false) }); err != nil {
+		return translate(err, "migrate", "")
+	}
+	return fn(c)
+}
+
+// applyStep is migrateStep's transaction on db. check, when it is not nil, runs after the
+// version's SQL and refuses the commit.
+func applyStep(ctx context.Context, db DB, s migrate.Set, wrap func(Tx) Tx, check func() error) (done bool, err error) {
 	var applied int
 	err = WithTx(ctx, db, TxOptions{}, func(tx Tx) error {
+		tx = wrap(tx)
 		if _, err := tx.ExecContext(ctx, qMigrationsTable); err != nil {
 			return fmt.Errorf("sqlite: migrate: creating %s: %w", migrate.Table, err)
 		}
@@ -137,11 +191,19 @@ func migrateStep(ctx context.Context, db DB, s migrate.Set) (done bool, err erro
 			return nil
 		}
 		m := s.Migrations[at]
+		if err := refuseVersion(m.SQL); err != nil {
+			return fmt.Errorf("sqlite: migrate: set %q version %d was not run, and the versions before it stay applied: %w", s.Name, m.Version, err)
+		}
 		if _, err := tx.ExecContext(ctx, m.SQL); err != nil {
 			return fmt.Errorf("sqlite: migrate: set %q version %d failed and was rolled back, and the versions before it stay applied: %w", s.Name, m.Version, translate(err, "migration", ""))
 		}
 		if _, err := tx.ExecContext(ctx, qRecord, s.Name, m.Version, m.Checksum()); err != nil {
 			return fmt.Errorf("sqlite: migrate: set %q version %d: recording it: %w", s.Name, m.Version, err)
+		}
+		if check != nil {
+			if err := check(); err != nil {
+				return fmt.Errorf("sqlite: migrate: set %q version %d failed and was rolled back, and the versions before it stay applied: %w", s.Name, m.Version, err)
+			}
 		}
 		applied = m.Version
 		done = m.Version == s.Version()
@@ -154,6 +216,57 @@ func migrateStep(ctx context.Context, db DB, s migrate.Set) (done bool, err erro
 		bites.Logger(ctx).Info("sqlite: migrate: applied", "set", s.Name, "version", applied)
 	}
 	return done, nil
+}
+
+var foreignKeysPragma = regexp.MustCompile(`(?i)\bpragma\s+(?:[\w"\[\]` + "`" + `]+\s*\.\s*)?["\[` + "`" + `]?foreign_keys\b`)
+
+// refuseVersion refuses the SQL of a version that asks for what the module does itself, which
+// would otherwise be ignored without a word. It is asked of a version that is about to run, never
+// of an applied one, whose SQL cannot change.
+func refuseVersion(text string) error {
+	code, comments := splitComments(text)
+	if foreignKeysPragma.MatchString(code) {
+		return errors.New("it holds PRAGMA foreign_keys, which SQLite ignores inside the version's transaction: remove the PRAGMA foreign_keys statement; Pool.Migrate turns foreign keys off while a version runs, refuses one that leaves a row referring to nothing (PRAGMA foreign_key_check) and turns them on again")
+	}
+	for _, c := range comments {
+		if strings.HasPrefix(strings.TrimSpace(c), "bites:no-transaction") {
+			return errors.New("it holds -- bites:no-transaction, which is a directive of pg/migrate: a version on SQLite always runs in one transaction, so remove the -- bites:no-transaction line")
+		}
+	}
+	return nil
+}
+
+// splitComments is text with its comments and string literals blanked, and the text of its --
+// comments. Quoted names are kept: they are code.
+func splitComments(text string) (code string, comments []string) {
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		switch c := text[i]; {
+		case strings.HasPrefix(text[i:], "--"):
+			n := until(text[i:], "\n")
+			comments = append(comments, text[i+2:i+n])
+			b.WriteByte(' ')
+			i += n
+		case strings.HasPrefix(text[i:], "/*"):
+			b.WriteByte(' ')
+			i += 2 + until(text[i+2:], "*/")
+		case c == '\'':
+			b.WriteByte(' ')
+			i += 1 + until(text[i+1:], "'") // a doubled quote is two literals side by side
+		case c == '"' || c == '`' || c == '[':
+			end := string(c)
+			if c == '[' {
+				end = "]"
+			}
+			n := 1 + until(text[i+1:], end)
+			b.WriteString(text[i : i+n])
+			i += n
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String(), comments
 }
 
 // appliedVersion reads the versions of s the database has recorded, checks their checksums against

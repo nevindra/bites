@@ -6,7 +6,9 @@ Last verified against the code: dbfc352 (2026-12-15)
 
 Verified against the working-tree change of issue #49 that adds the turn (the commit holding it does not exist yet; move the line above to it).
 
-Sources: `modules/sqlite/gate.go` (writeGate.take, writeGate.release, writeGate.done), `modules/sqlite/driver.go` (conn.IsValid, conn.Close), `modules/sqlite/open.go` (Pool.BeginTx, Pool.ExecContext, Pool.QueryContext, Pool.QueryRowContext)
+Read again for the change of 2026-12-23 (issue #203), which makes `Pool.Migrate` a fourth taker of the turn: `withoutForeignKeys` takes it, holds a `*sql.Conn` for one version, and gives it back by closing that (`HandBack`, or `CloseBad` for a connection it discards) and by `done`, the steps the model already has for a transaction. The model is unchanged.
+
+Sources: `modules/sqlite/migrate.go` (Pool.withoutForeignKeys), `modules/sqlite/gate.go` (writeGate.take, writeGate.release, writeGate.done), `modules/sqlite/driver.go` (conn.IsValid, conn.Close), `modules/sqlite/open.go` (Pool.BeginTx, Pool.ExecContext, Pool.QueryContext, Pool.QueryRowContext)
 
 ## What it models
 
