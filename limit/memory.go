@@ -1,6 +1,7 @@
 package limit
 
 import (
+	"encoding/binary"
 	"hash/maphash"
 	"slices"
 	"sync"
@@ -11,13 +12,27 @@ import (
 // key's bucket is next full (its "theoretical arrival time"). A key whose time has passed has a
 // full bucket and carries nothing a fresh key would not, which is what lets eviction drop it
 // exactly. It belongs to one limiter, so it keeps no Name: no other limiter's keys reach it.
+//
+// A key is kept as it is up to maxRawKey bytes and as a 16-byte hash past that (held), so a key a
+// client chose, an email read from a body say, costs no more than a short one.
 type memoryBuckets struct {
-	seed   maphash.Seed
-	shards [memShards]memShard
-	cap    int // keys a shard holds before it evicts
+	seed, seed2 maphash.Seed // two, so that a long key is kept as 128 bits
+	shards      [memShards]memShard
+	used        uint64 // the shards keys are spread over: fewer than memShards for a small MaxKeys
+	cap         int    // keys a shard holds before it evicts; used times cap is at most MaxKeys
 }
 
-const memShards = 64
+const (
+	memShards = 64
+	// shardKeys is the fewest keys a shard is made for: a smaller MaxKeys takes fewer shards, so
+	// that eviction has keys to choose from.
+	shardKeys = 8
+	maxRawKey = 32
+	// hashedKey starts the kept form of a long key. No UTF-8 text starts with it, nor the key of a
+	// client's address (0xfd to 0xff); a short key that does is hashed too, so it never meets the
+	// kept form of another.
+	hashedKey = 0xfc
+)
 
 type memShard struct {
 	mu sync.Mutex
@@ -26,17 +41,35 @@ type memShard struct {
 }
 
 func newMemoryBuckets(maxKeys int) *memoryBuckets {
-	b := &memoryBuckets{seed: maphash.MakeSeed(), cap: max(1, maxKeys/memShards)}
+	used := min(memShards, max(1, maxKeys/shardKeys))
+	b := &memoryBuckets{seed: maphash.MakeSeed(), seed2: maphash.MakeSeed(), used: uint64(used), cap: max(1, maxKeys/used)}
 	for i := range b.shards {
 		b.shards[i].m = make(map[string]*int64)
 	}
 	return b
 }
 
+// held is the form key is kept in: key itself, or its hash written in buf.
+func (b *memoryBuckets) held(buf *[17]byte, key []byte) []byte {
+	if len(key) <= maxRawKey && (len(key) == 0 || key[0] != hashedKey) {
+		return key
+	}
+	buf[0] = hashedKey
+	binary.LittleEndian.PutUint64(buf[1:9], maphash.Bytes(b.seed, key))
+	binary.LittleEndian.PutUint64(buf[9:], maphash.Bytes(b.seed2, key))
+	return buf[:]
+}
+
+func (b *memoryBuckets) shard(key []byte) *memShard {
+	return &b.shards[maphash.Bytes(b.seed, key)%b.used]
+}
+
 // take is GCRA: a request of cost requests is allowed when, after adding cost intervals to the
 // later of now and the key's time, the key's time is at most burst intervals ahead of now.
 func (b *memoryBuckets) take(key []byte, now time.Time, burst int, interval time.Duration, cost int) Decision {
-	sh := &b.shards[maphash.Bytes(b.seed, key)%memShards]
+	var buf [17]byte
+	key = b.held(&buf, key)
+	sh := b.shard(key)
 	t := now.UnixNano()
 	limit := int64(burst) * int64(interval)
 	sh.mu.Lock()
@@ -63,7 +96,9 @@ func (b *memoryBuckets) take(key []byte, now time.Time, burst int, interval time
 
 // reset drops key, which is the same as a full bucket: a key whose time has passed carries nothing.
 func (b *memoryBuckets) reset(key []byte) {
-	sh := &b.shards[maphash.Bytes(b.seed, key)%memShards]
+	var buf [17]byte
+	key = b.held(&buf, key)
+	sh := b.shard(key)
 	sh.mu.Lock()
 	delete(sh.m, string(key))
 	sh.mu.Unlock()

@@ -614,7 +614,9 @@ The API document lists the 429 of a limiter given with `Use` by itself. It canno
 
 ### Several instances
 
-The in-memory store holds at most `MaxKeys` keys (**100,000** by default, about 5 MB), so a client that rotates keys cannot grow it. When full, it drops the keys closest to a full bucket first.
+The in-memory store holds at most `MaxKeys` keys (**100,000** by default), so a client that rotates keys cannot grow it. When full, it drops the keys closest to a full bucket first.
+
+A key costs about 50 B for a client address and at most **80 B** for any other. A long key, such as an email from the body, is kept as a hash. The default is at most about **8 MB**.
 
 Several instances of the app each count on their own. With the in-memory store, N instances allow N times the limit. A sign-in, an emailed code or an invitation limit is a security control that should hold for the application.
 

@@ -51,8 +51,10 @@ type RateOptions struct {
 	// without one, since the in-memory store cannot fail.
 	OnStoreError FailMode
 
-	// MaxKeys bounds the in-memory store: 100,000 keys when zero, about 5 MB (50 B a key). It is
-	// refused together with Store.
+	// MaxKeys is the most keys the in-memory store holds: 100,000 when zero, about 5 MB of client
+	// addresses (50 B each) and at most about 8 MB of other keys (80 B each, however long the key,
+	// since one over 32 bytes is kept as a hash). A new key past it drops the key closest to a full
+	// bucket. It is refused together with Store.
 	MaxKeys int
 
 	// OnLimit returns the error Serve answers when a request exceeds the limit (for example

@@ -5,6 +5,7 @@ import (
 	"hash/maphash"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,9 +107,10 @@ func TestARequestWithNoAddressDoesNotShareTheBucketOfTheLoopbackPrefix(t *testin
 	}
 }
 
-// TestTheMemoryStoreHoldsAKeyInAboutFiftyBytes is the measurement behind MaxKeys's "about 5 MB":
-// the heap after a collection, before and after 100,000 keys (49 B a key for IPv4 and 50 B for
-// IPv6 when it was written; the ceiling leaves room for a runtime's map layout to change).
+// TestTheMemoryStoreHoldsAKeyInAboutFiftyBytes is the measurement behind MaxKeys's "about 5 MB" of
+// client addresses: the heap after a collection, before and after 100,000 keys (49 B a key for
+// IPv4 and 50 B for IPv6 when it was written; the ceiling leaves room for a runtime's map layout to
+// change).
 func TestTheMemoryStoreHoldsAKeyInAboutFiftyBytes(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes the heap")
@@ -128,5 +130,86 @@ func TestTheMemoryStoreHoldsAKeyInAboutFiftyBytes(t *testing.T) {
 	t.Logf("the in-memory store holds an IPv6 key in %d B", per)
 	if per > 64 {
 		t.Fatalf("%d B a key, over the ceiling of 64", per)
+	}
+}
+
+func TestAKeyOfAnySizeIsHeldInAboutAsMuchAsAShortOne(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes the heap")
+	}
+	heap := func() int64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	l := NewRate(RateOptions{Name: "api", Limit: 1, Period: time.Hour})
+	ctx := context.Background()
+	body := strings.Repeat("e", 900<<10)
+	before := heap()
+	for i := range 300 {
+		if err := l.Allow(ctx, strconv.Itoa(i)+body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if grew := heap() - before; grew > 2<<20 {
+		t.Fatalf("300 keys of 900 KiB hold %d B", grew)
+	}
+	before = heap()
+	for i := range 100_000 {
+		l.mem.take([]byte("a-key-of-more-than-thirty-two-bytes:"+strconv.Itoa(i)), time.Unix(1_700_000_000, 0), 1, time.Hour, 1)
+	}
+	per := (heap() - before) / 100_000
+	runtime.KeepAlive(l)
+	t.Logf("the in-memory store holds a long key in %d B", per)
+	if per > 80 {
+		t.Fatalf("%d B a long key, over the ceiling of 80", per)
+	}
+}
+
+func TestLongKeysHaveBucketsOfTheirOwnAndResetAndNoAllocationWhenSeen(t *testing.T) {
+	l := NewRate(RateOptions{Name: "api", Limit: 1, Period: time.Hour})
+	ctx := context.Background()
+	a, b := strings.Repeat("x", 100)+"a", strings.Repeat("x", 100)+"b"
+	if l.Allow(ctx, a) != nil || l.Allow(ctx, b) != nil || l.Allow(ctx, a) == nil || l.Allow(ctx, b) == nil {
+		t.Fatal("two long keys that differ in their last byte share a bucket, or one is not limited")
+	}
+	// The form a long key is kept in, given as a key, is not that key's bucket.
+	var buf [17]byte
+	if err := l.Allow(ctx, string(l.mem.held(&buf, []byte(a)))); err != nil {
+		t.Fatalf("a key that is another key's kept form met its bucket: %v", err)
+	}
+	if err := l.Reset(ctx, a); err != nil || l.Allow(ctx, a) != nil {
+		t.Fatal("Reset did not forget a long key")
+	}
+	now := time.Unix(1_700_000_000, 0)
+	key := []byte(a)
+	if n := testing.AllocsPerRun(100, func() { l.mem.take(key, now, 1000, time.Millisecond, 1) }); n != 0 {
+		t.Fatalf("a long key that was seen costs %v allocations", n)
+	}
+}
+
+func TestTheMemoryStoreNeverHoldsMoreThanMaxKeys(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	held := func(b *memoryBuckets) (n int) {
+		for i := range b.shards {
+			n += len(b.shards[i].m)
+		}
+		return n
+	}
+	for _, maxKeys := range []int{1, 2, 8, 15, 16, 63, 64, 65, 127, 511, 512, 513, 4096, 100_000} {
+		b := newMemoryBuckets(maxKeys)
+		for i := range 3*maxKeys + 200 {
+			b.take([]byte("k"+strconv.Itoa(i)), now, 5, time.Second, 1)
+			if i == maxKeys-1 && maxKeys < 16 && held(b) != maxKeys {
+				t.Fatalf("MaxKeys %d: holds %d of %d keys", maxKeys, held(b), maxKeys)
+			}
+			if i <= maxKeys && held(b) > maxKeys {
+				t.Fatalf("MaxKeys %d: holds %d after %d keys", maxKeys, held(b), i+1)
+			}
+		}
+		if n := held(b); n > maxKeys {
+			t.Fatalf("MaxKeys %d: holds %d keys", maxKeys, n)
+		}
 	}
 }
