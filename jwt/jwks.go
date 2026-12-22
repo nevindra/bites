@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -303,7 +304,13 @@ func (j *jwks) fetch(ctx context.Context) (keys []Key, skipped []string, err err
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, fmt.Errorf("jwt: the key set endpoint answered %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, j.maxSize+1))
+	// One byte more than maxSize tells a document that is exactly maxSize from one over it. A
+	// maxSize of math.MaxInt64 has no byte more: the sum would be negative and read nothing.
+	allow := j.maxSize
+	if allow < math.MaxInt64 {
+		allow++
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, allow))
 	if err != nil {
 		return nil, nil, fmt.Errorf("jwt: reading the key set failed: %w", err)
 	}

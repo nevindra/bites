@@ -131,10 +131,10 @@ func lookup(source jwt.KeySource, kid string) error {
 	return err
 }
 
-// JWKSOptions.MaxSize: "the largest document read, in bytes. 1 MiB when zero." The longest row is
-// 1<<62: the read asks for one byte more than MaxSize, which wraps at MaxInt64.
+// JWKSOptions.MaxSize: "the largest document read, in bytes. 1 MiB when zero." No most is stated,
+// so the longest row is the largest value of its type.
 func TestJWKSOptionsMaxSizeHoldsAtItAndOnePastIt(t *testing.T) {
-	for _, m := range []struct{ set, stated int64 }{{200, 200}, {0, 1 << 20}, {1 << 62, 1 << 62}} {
+	for _, m := range []struct{ set, stated int64 }{{200, 200}, {0, 1 << 20}, {math.MaxInt64, math.MaxInt64}} {
 		t.Run("MaxSize "+strconv.FormatInt(m.stated, 10), func(t *testing.T) {
 			at := int(min(m.stated, 2<<20))
 			err := lookup(jwt.JWKS("https://keys.test/jwks", jwt.JWKSOptions{Client: &keySet{size: at}, MaxSize: m.set}), "k")
