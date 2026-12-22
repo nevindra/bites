@@ -37,11 +37,7 @@ func runTS(args []string, stdout, stderr io.Writer) int {
 	var pos []string
 	for {
 		if err := fs.Parse(args); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 2
-			}
-			fmt.Fprint(stderr, tsUsage)
-			return 2
+			return 2 // the flag set has said what is wrong and printed the usage
 		}
 		args = fs.Args()
 		if len(args) == 0 {

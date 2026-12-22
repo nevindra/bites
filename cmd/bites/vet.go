@@ -21,12 +21,16 @@ mistakes of a bites application the compiler and app.Check do not find before th
 
   path-params               a {name} of a route's pattern and a path:"name" field that do not pair up
   invalid-at                an InvalidAt location the route's Input does not have
-  invalid-outside-validate  bites.Invalid called outside a Validate method (pointer into a copy is a 500)
+  invalid-outside-validate  bites.Invalid in a function no Validate method reaches (pointer into a copy is a 500)
   context-cause             context.Cause called instead of bites.Cause (hides bites.ErrClientGone)
   oneof-zero                a OneOf returned with no variant chosen and no error
   error-status              an error status a handler returns that its route does not state for the API document
   content-type              a File made without a constructor, or a Bytes with no ContentType
   retired-method            a retired pre-v0.1.0 constraint or config method (Length, Range, ServerOnly, Defaults, ...)
+
+Not found, so a run with no finding is not a proof: an error held in a local variable
+(err := bites.Conflict("x"); return v, err), an InvalidAt location built by a helper the handler
+calls, and an error from a helper whose status depends on an argument that is not a constant.
 
 Test files are not read. Exit 0 with no finding, 1 with findings, 2 when the packages cannot be read.
 `

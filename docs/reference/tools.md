@@ -23,7 +23,7 @@ The application it writes is one binary whose first argument names what it runs 
 
 | Command | Reads | Writes on stdout | Exit |
 |---|---|---|---|
-| `serve` | settings | the JSON log; HTTP and the background work in one process | 0 when stopped by SIGTERM |
+| `serve` | settings | the JSON log; HTTP and the background work in one process | 0 when stopped by SIGTERM; a second SIGINT or SIGTERM ends it at once |
 | `web` | settings | the JSON log; HTTP only, no job Service and no schedule | 0 when stopped |
 | `work` | settings | the JSON log; the job Service and the schedules, no route of the application, `/livez` and `/readyz` on `APP_LISTEN` | 0 when stopped |
 | `openapi` | nothing | the API document as JSON, as `App.OpenAPIDocument` returns it | 0 |
@@ -67,8 +67,8 @@ Reads the source of an application and reports the mistakes the compiler and `ap
 | Check | Reports |
 | --- | --- |
 | `path-params` | a `{name}` of a route's pattern and a `path:"name"` field that do not pair up, the Router's prefix included |
-| `invalid-at` | a constant [`InvalidAt`](./errors.md#invalidat) location the route's Input does not have |
-| `invalid-outside-validate` | [`Invalid`](./errors.md#invalid) called outside a `Validate` method |
+| `invalid-at` | a constant [`InvalidAt`](./errors.md#invalidat) location the route's Input does not have; an untagged member is spelled as the app's naming policy spells it |
+| `invalid-outside-validate` | [`Invalid`](./errors.md#invalid) called in a function no `Validate` method reaches: a helper `Validate` gives the Input, or a pointer into it, may call it |
 | `context-cause` | `context.Cause` called instead of `bites.Cause` in an HTTP handler, middleware, provider, policy, or a callee reachable from them in a package importing `bites` (skipping checks against `pg/jobs.ErrStopping` or `sqlite/jobs.ErrStopping`) |
 | `oneof-zero` | a `OneOf` returned with no variant chosen and a nil error |
 | `error-status` | an error status a handler returns that its route does not state with [`ErrorStatuses`](./openapi.md#errorstatuses) or `ErrorStatus[T]`; the statuses the framework states itself are never reported |
@@ -78,6 +78,12 @@ Reads the source of an application and reports the mistakes the compiler and `ap
 - It exits 0 with no finding, 1 with findings and 2 when the packages cannot be read, one that does not compile included.
 - What it cannot read for certain it does not report: a route whose prefix or options are built at run time, a status from an error it cannot trace, a location built from strings.
 - Test files are not read. It is not a `go vet` analyzer; run it beside `go vet`.
+
+**Not found:** a run with no finding is not a proof. These are not reported:
+
+- an error held in a local variable (`err := bites.Conflict("x"); return v, err`);
+- an `InvalidAt` location built by a helper the handler calls;
+- an error from a helper whose status depends on an argument that is not a constant.
 
 ### `bites-doc`
 

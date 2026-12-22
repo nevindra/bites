@@ -322,3 +322,143 @@ func TestRenderedTemplatesPinModulesUseClientCAndRunBitesVetInCI(t *testing.T) {
 		t.Errorf("ci.yml.tmpl does not run bites vet:\n%s", ci)
 	}
 }
+
+func TestBitesTSOWithNoValuePrintsItsUsageOnce(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"ts", "-o"}, &out, &errOut); code != 2 {
+		t.Fatalf("code %d: %s", code, errOut.String())
+	}
+	if n := strings.Count(errOut.String(), "usage: bites ts"); n != 1 {
+		t.Errorf("the usage is printed %d times:\n%s", n, errOut.String())
+	}
+}
+
+// generatedApp is a new plain application with its module tidied, for a test that adds files to
+// it and runs its go test.
+func generatedApp(t *testing.T) string {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("-short: it runs the go command in a generated application")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go command on PATH")
+	}
+	dir := filepath.Join(t.TempDir(), "app")
+	if code, _, errOut := newApp(t, "-local", repoRoot(t), "example.com/genprobe", dir); code != 0 {
+		t.Fatalf("bites new exited %d: %s", code, errOut)
+	}
+	goCmd(t, dir, nil, "mod", "tidy")
+	return dir
+}
+
+// add writes a file of the application.
+func add(t *testing.T, dir, name, source string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAHelperThatValidateCallsPassesTheNewApplicationsSourceRules(t *testing.T) {
+	dir := generatedApp(t)
+	add(t, dir, "probe.go", `package main
+
+import "github.com/nevindra/bites"
+
+type probeInput struct{ Body struct{ Hi int } }
+
+func (p *probeInput) Validate() error { return p.check() }
+
+func (p *probeInput) check() error { return atLeastOne(&p.Body.Hi) }
+
+func atLeastOne(n *int) error {
+	if *n < 1 {
+		return bites.Invalid(n, "must be at least 1")
+	}
+	return nil
+}
+`)
+	const rules = "TestNoSourceCallsWhatTheFrameworkAnswersWrong"
+	goCmd(t, dir, nil, "test", "-count=1", "-run", rules, ".")
+
+	// A function no Validate reaches still fails the test.
+	add(t, dir, "stray.go", `package main
+
+import "github.com/nevindra/bites"
+
+func stray(n *int) error { return bites.Invalid(n, "x") }
+`)
+	cmd := exec.Command("go", "test", "-count=1", "-run", rules, ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "stray.go") || strings.Contains(string(out), "probe.go") {
+		t.Errorf("want a failure naming stray.go alone, got %v:\n%s", err, out)
+	}
+}
+
+func TestASecondSIGINTEndsANewApplicationWhileTheFirstWaitsOutTheShutdownDelay(t *testing.T) {
+	dir := generatedApp(t)
+	// The test binary runs itself as the program: it sets its signals up as main does and then
+	// waits, as a stop does for ShutdownDelay.
+	add(t, dir, "signal_probe_test.go", `package main
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"os/exec"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestSignalProbe(t *testing.T) {
+	if os.Getenv("SIGNAL_PROBE") != "" {
+		ctx, stop := signalContext()
+		defer stop()
+		fmt.Println("ready")
+		<-ctx.Done()
+		fmt.Println("stopping")
+		time.Sleep(time.Minute)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSignalProbe$")
+	cmd.Env = append(os.Environ(), "SIGNAL_PROBE=1")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	lines := bufio.NewScanner(out)
+	for _, want := range []string{"ready", "stopping"} {
+		if !lines.Scan() || lines.Text() != want {
+			t.Fatalf("the program said %q, want %q", lines.Text(), want)
+		}
+		if want == "ready" {
+			cmd.Process.Signal(syscall.SIGINT)
+		}
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+	// Sent again and again: the program stops catching the signal a moment after the first.
+	for deadline := time.After(5 * time.Second); ; {
+		cmd.Process.Signal(syscall.SIGINT)
+		select {
+		case err := <-ended:
+			if err == nil {
+				t.Fatal("the program ran to its end")
+			}
+			return
+		case <-deadline:
+			t.Fatal("a second SIGINT did not end the process")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+`)
+	goCmd(t, dir, nil, "test", "-count=1", "-run", "^TestSignalProbe$", ".")
+}

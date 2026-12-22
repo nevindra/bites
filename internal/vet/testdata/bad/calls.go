@@ -19,7 +19,8 @@ func (v *Validated) Validate() error {
 	if v.Body.Title == "" {
 		return bites.Invalid(&v.Body.Title, "must not be empty")
 	}
-	return nil
+	// A helper that is given nothing of the Input cannot point into it.
+	return unrelated()
 }
 
 func helperFromHandler(ctx context.Context) error {
@@ -70,4 +71,14 @@ func callsRoutes(app *bites.App) {
 	app.Require(bites.Allow(badPolicy)).Use(bites.MiddlewareFunc(badMiddleware))
 	app.Public().Post("/bad-calls", badCalls)
 	_ = nonHTTPWorker
+}
+
+func unrelated() error {
+	var local string
+	return bites.Invalid(&local, "x") // want invalid-outside-validate "InvalidAt"
+}
+
+// stray is reached by no Validate.
+func stray(v *Validated) error {
+	return bites.Invalid(&v.Body.Title, "x") // want invalid-outside-validate "InvalidAt"
 }

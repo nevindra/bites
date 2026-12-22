@@ -15,13 +15,20 @@ import (
 var want = regexp.MustCompile(`// want (\S+) "(.*)"$`)
 
 func TestEveryFindingIsOneTheFixtureAsksForAndEveryOneItAsksForIsFound(t *testing.T) {
-	got, err := Run(context.Background(), "testdata/bad", []string{"."})
+	findsWhatItAsksFor(t, "testdata/bad")
+}
+
+// findsWhatItAsksFor holds the findings of the package in dir to its "// want" comments: each one
+// found, and nothing else.
+func findsWhatItAsksFor(t *testing.T, dir string) {
+	t.Helper()
+	got, err := Run(context.Background(), dir, []string{"."})
 	if err != nil {
 		t.Fatal(err)
 	}
 	type expect struct{ check, part string }
 	expected := map[string][]expect{}
-	files, _ := filepath.Glob("testdata/bad/*.go")
+	files, _ := filepath.Glob(dir + "/*.go")
 	for _, f := range files {
 		in, err := os.Open(f)
 		if err != nil {
@@ -59,6 +66,59 @@ func TestAnIdiomaticAppHasNoFindings(t *testing.T) {
 	}
 	for _, f := range got {
 		t.Errorf("a finding in a clean app: %s", f)
+	}
+}
+
+// messages are the messages of one check's findings in the package in dir.
+func messages(t *testing.T, dir, check string) []string {
+	t.Helper()
+	got, err := Run(context.Background(), dir, []string{"."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, f := range got {
+		if f.Check == check {
+			out = append(out, f.File+": "+f.Message)
+		}
+	}
+	return out
+}
+
+func mentions(ms []string, part string) bool {
+	return slices.ContainsFunc(ms, func(m string) bool { return strings.Contains(m, part) })
+}
+
+func TestInvalidAtWithFirstNameForAFirstNameMemberIsReportedUnderTheDefaultNaming(t *testing.T) {
+	if ms := messages(t, "testdata/bad", CheckInvalidAt); !mentions(ms, `InvalidAt("body.firstName")`) {
+		t.Errorf("no finding for body.firstName under snake_case: %q", ms)
+	}
+}
+
+func TestInvalidAtWithFirstNamePassesUnderTheDefaultNaming(t *testing.T) {
+	if ms := messages(t, "testdata/clean", CheckInvalidAt); len(ms) != 0 {
+		t.Errorf("body.first_name is the wire name under snake_case: %q", ms)
+	}
+}
+
+func TestUnderCamelCaseFirstNamePassesAndFirstNameWithAnUnderscoreIsReported(t *testing.T) {
+	findsWhatItAsksFor(t, "testdata/camel")
+}
+
+func TestWithTwoNamingPoliciesInThePackagesTheLocationIsStillComparedFolded(t *testing.T) {
+	findsWhatItAsksFor(t, "testdata/namings")
+}
+
+func TestInvalidInAHelperThatValidateCallsIsNotReported(t *testing.T) {
+	if ms := messages(t, "testdata/clean", CheckInvalidOutsideValidate); len(ms) != 0 {
+		t.Errorf("a helper Validate calls points into the Input: %q", ms)
+	}
+}
+
+func TestInvalidInAFunctionNoValidateReachesIsReported(t *testing.T) {
+	// stray and unrelated of calls.go, and the handler badCalls.
+	if ms := messages(t, "testdata/bad", CheckInvalidOutsideValidate); len(ms) != 3 {
+		t.Errorf("want 3 findings, got %q", ms)
 	}
 }
 

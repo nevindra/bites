@@ -20,10 +20,11 @@ type Order struct {
 	Tenant string   `header:"X-Tenant"`
 	Tags   []string `query:"tags"`
 	Body   struct {
-		Items  []Line
-		Note   string `json:"note_text"`
-		Meta   map[string]string
-		Nested bites.Opt[struct{ Deep string }]
+		FirstName string
+		Items     []Line
+		Note      string `json:"note_text"`
+		Meta      map[string]string
+		Nested    bites.Opt[struct{ Deep string }]
 	}
 }
 
@@ -62,6 +63,9 @@ func place(ctx context.Context, in Order) (bites.NoContent, error) {
 	case in.Limit == 7:
 		return bites.NoContent{}, bites.InvalidAt("bodyy.items", "x") // want invalid-at "starts with path"
 	}
+	if in.Limit == 8 {
+		return bites.NoContent{}, bites.InvalidAt("body.firstName", "x") // want invalid-at "has no member \"firstName\"; it has first_name"
+	}
 	return bites.NoContent{}, bites.InvalidAt("body.meta.key", "x")
 }
 
@@ -70,6 +74,13 @@ func upload(ctx context.Context, in Upload) (bites.NoContent, error) {
 		return bites.NoContent{}, bites.InvalidAt("form.name", "x")
 	}
 	return bites.NoContent{}, bites.InvalidAt("form.title", "x") // want invalid-at "no member \"title\""
+}
+
+// newApp builds the application with the default naming, snake_case.
+func newApp() *bites.App {
+	app := bites.New()
+	invalids(app)
+	return app
 }
 
 func invalids(app *bites.App) {

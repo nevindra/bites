@@ -65,10 +65,19 @@ var files embed.FS
 var migrations = migrate.FS("[[.DBName]]", files, "migrations")
 
 // main is the whole of the process: the signal that ends ctx, and run (cli.go), whose exit code is
-// 0, 1 for a command that failed and 2 for a name that is no command.
+// 0, 1 for a command that failed and 2 for a name that is no command. The first SIGINT or SIGTERM
+// stops the app in order, after ShutdownDelay; a second one ends the process at once.
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext()
 	code := run(ctx, os.Args[1:], os.Environ(), os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
+}
+
+// signalContext is the context that ends at the first SIGINT or SIGTERM, and then stops catching
+// them, so a second one takes Go's default action and ends the process.
+func signalContext() (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
 }

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/nevindra/bites/internal/wire"
 )
 
 // core is the module path of bites.
@@ -95,7 +97,13 @@ type analysis struct {
 	written     map[types.Object]bool // variables assigned after their declaration, or whose address is taken
 	mwKnown     map[int]bool          // statuses known first-party middleware given to the app or a Router answer
 	unknownMW   bool                  // some unrecognized middleware given to the app or a Router may answer statuses of its own
-	custom      bool                  // an app of the packages has a naming policy that is not SnakeCase or CamelCase
+	custom      bool                  // a Naming of the packages is not readably SnakeCase or CamelCase
+	snake       bool                  // an app of the packages is under SnakeCase, given or by default
+	camel       bool                  // an app of the packages is under CamelCase
+	unseen      bool                  // an app is given Options the source does not show
+	namings     []initExpr            // what is given to Options.Naming
+	appOptions  []initExpr            // what is given to bites.New
+	replaced    map[types.Object]bool // variables assigned as a whole after their declaration, or whose address is taken
 	retiredSeen map[visitedKey]bool   // types already walked for retired methods
 	findings    []Finding
 }
@@ -109,12 +117,13 @@ type initExpr struct {
 func newAnalysis(fset *token.FileSet, dir string, pkgs []*pkg) *analysis {
 	a := &analysis{fset: fset, dir: dir, pkgs: pkgs, funcs: map[string]funcBody{}, calls: map[string][]call{},
 		asValue: map[string]bool{}, inits: map[types.Object]initExpr{}, written: map[types.Object]bool{}, mwKnown: map[int]bool{},
-		retiredSeen: map[visitedKey]bool{}}
+		retiredSeen: map[visitedKey]bool{}, replaced: map[types.Object]bool{}}
 	for _, p := range pkgs {
 		for _, f := range p.files {
 			a.index(p, f)
 		}
 	}
+	a.resolveNaming()
 	a.resolveMiddleware()
 	return a
 }
@@ -134,6 +143,13 @@ func (a *analysis) index(p *pkg, f *ast.File) {
 			}
 		}
 	}
+	replace := func(e ast.Expr) {
+		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+			if o := p.info.Uses[id]; o != nil {
+				a.replaced[o] = true
+			}
+		}
+	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.FuncDecl:
@@ -144,7 +160,13 @@ func (a *analysis) index(p *pkg, f *ast.File) {
 			if fn, id := a.callee(p, n); fn != nil {
 				called[id] = true
 				a.calls[fn.FullName()] = append(a.calls[fn.FullName()], call{p, n})
-				a.useOfBites(p, fn, n)
+				if isBites(fn.Pkg()) && fn.Name() == "New" && fn.Signature().Recv() == nil {
+					if len(n.Args) == 0 {
+						a.snake = true
+					} else {
+						a.appOptions = append(a.appOptions, initExpr{p, n.Args[0]})
+					}
+				}
 			}
 		case *ast.AssignStmt:
 			for i, l := range n.Lhs {
@@ -155,8 +177,9 @@ func (a *analysis) index(p *pkg, f *ast.File) {
 					continue
 				}
 				mark(l)
+				replace(l)
 				if sel, ok := l.(*ast.SelectorExpr); ok && isNamed(p.info.TypeOf(sel.X), "Options") && sel.Sel.Name == "Naming" && len(n.Lhs) == len(n.Rhs) {
-					a.naming(p, n.Rhs[i])
+					a.namings = append(a.namings, initExpr{p, n.Rhs[i]})
 				}
 			}
 		case *ast.ValueSpec:
@@ -170,6 +193,7 @@ func (a *analysis) index(p *pkg, f *ast.File) {
 		case *ast.UnaryExpr:
 			if n.Op == token.AND {
 				mark(n.X)
+				replace(n.X)
 			}
 		case *ast.RangeStmt:
 			if n.Tok == token.ASSIGN {
@@ -191,13 +215,16 @@ func (a *analysis) index(p *pkg, f *ast.File) {
 			}
 		case *ast.CompositeLit:
 			if isNamed(p.info.TypeOf(n), "Options") {
+				named := false
 				for _, el := range n.Elts {
 					if kv, ok := el.(*ast.KeyValueExpr); ok {
 						if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Naming" {
-							a.naming(p, kv.Value)
+							named = true
+							a.namings = append(a.namings, initExpr{p, kv.Value})
 						}
 					}
 				}
+				a.snake = a.snake || !named
 			}
 		case *ast.Ident:
 			if fn, ok := p.info.Uses[n].(*types.Func); ok && !called[n] {
@@ -208,18 +235,72 @@ func (a *analysis) index(p *pkg, f *ast.File) {
 	})
 }
 
-// naming notes a naming policy given to bites.Options.
-func (a *analysis) naming(p *pkg, e ast.Expr) {
-	if sel, ok := ast.Unparen(e).(*ast.SelectorExpr); ok {
-		if fn, ok := p.info.Uses[sel.Sel].(*types.Func); ok && isBites(fn.Pkg()) && (fn.Name() == "SnakeCase" || fn.Name() == "CamelCase") {
+// resolveNaming reads which naming policies the packages' apps are under, once every variable's
+// first value is known.
+func (a *analysis) resolveNaming() {
+	for _, n := range a.namings {
+		a.naming(n.p, n.expr, 0)
+	}
+	for _, o := range a.appOptions {
+		if !a.showsOptions(o.p, o.expr) {
+			a.unseen = true
+		}
+	}
+}
+
+// naming notes the policy e, given to Options.Naming, stands for.
+func (a *analysis) naming(p *pkg, e ast.Expr, depth int) {
+	if id := funcIdent(e); id != nil {
+		switch o := p.info.Uses[id].(type) {
+		case *types.Nil:
+			a.snake = true
 			return
+		case *types.Func:
+			if isBites(o.Pkg()) && o.Name() == "SnakeCase" {
+				a.snake = true
+				return
+			}
+			if isBites(o.Pkg()) && o.Name() == "CamelCase" {
+				a.camel = true
+				return
+			}
+		case *types.Var:
+			if in, ok := a.inits[o]; ok && !a.written[o] && depth < 8 {
+				a.naming(in.p, in.expr, depth+1)
+				return
+			}
 		}
 	}
 	a.custom = true
 }
 
-// useOfBites is resolved after indexing in resolveMiddleware so variable initialisers are ready.
-func (a *analysis) useOfBites(p *pkg, fn *types.Func, n *ast.CallExpr) {}
+// showsOptions reports whether the Options given to bites.New are a literal of the packages, so
+// its Naming, or the lack of one, has been read.
+func (a *analysis) showsOptions(p *pkg, e ast.Expr) bool {
+	e = ast.Unparen(e)
+	if id, ok := e.(*ast.Ident); ok {
+		o := p.info.Uses[id]
+		in, ok := a.inits[o]
+		if !ok || a.replaced[o] {
+			return false
+		}
+		e = ast.Unparen(in.expr)
+	}
+	_, lit := e.(*ast.CompositeLit)
+	return lit
+}
+
+// policy is the naming policy every app of the packages is under, or nil when the source does
+// not say which one a route is under.
+func (a *analysis) policy() func(string) string {
+	switch {
+	case a.unseen || a.snake == a.camel:
+		return nil
+	case a.camel:
+		return wire.CamelCase
+	}
+	return wire.SnakeCase
+}
 
 // resolveMiddleware records statuses declared by middleware given to App.Use, Router.Use and UseEach.
 // Known first-party middleware add only the statuses they actually answer instead of blinding

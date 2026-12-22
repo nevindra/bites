@@ -16,10 +16,11 @@ import (
 //
 //   - context.Cause, which cannot see bites.ErrClientGone and returns context.Canceled for a client that
 //     left; bites.Cause answers like it for every other context.
-//   - bites.Invalid outside a Validate method, where the Input is a copy, so the pointer points into
-//     nothing and the request is a 500; a handler names the field with bites.InvalidAt("body.sku", ...).
+//   - bites.Invalid in a function no Validate method leads to, where the Input is a copy, so the
+//     pointer points into nothing and the request is a 500; a handler names the field with
+//     bites.InvalidAt("body.sku", ...). A helper that Validate calls may use it.
 func TestNoSourceCallsWhatTheFrameworkAnswersWrong(t *testing.T) {
-	var found []string
+	var files []*ast.File
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -35,6 +36,15 @@ func TestNoSourceCallsWhatTheFrameworkAnswersWrong(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		files = append(files, f)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validated := reachedByValidate(files)
+	for _, f := range files {
 		names := map[string]string{} // import path to the name this file gives it
 		for _, im := range f.Imports {
 			p, _ := strconv.Unquote(im.Path.Value)
@@ -49,7 +59,6 @@ func TestNoSourceCallsWhatTheFrameworkAnswersWrong(t *testing.T) {
 			if !ok || fn.Body == nil {
 				continue
 			}
-			inValidate := fn.Recv != nil && fn.Name.Name == "Validate"
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
@@ -70,19 +79,55 @@ func TestNoSourceCallsWhatTheFrameworkAnswersWrong(t *testing.T) {
 				at := fset.Position(call.Pos())
 				switch {
 				case pkg.Name == names["context"] && sel.Sel.Name == "Cause":
-					found = append(found, at.String()+": context.Cause cannot see bites.ErrClientGone and returns context.Canceled for a client that left; call bites.Cause(ctx)")
-				case pkg.Name == names["[[.Core]]"] && sel.Sel.Name == "Invalid" && !inValidate:
-					found = append(found, at.String()+": bites.Invalid is for a Validate method, where the pointer is into the Input; here the Input is a copy and the request is a 500; name the field with bites.InvalidAt(\"body.sku\", ...)")
+					t.Error(at.String() + ": context.Cause cannot see bites.ErrClientGone and returns context.Canceled for a client that left; call bites.Cause(ctx)")
+				case pkg.Name == names["[[.Core]]"] && sel.Sel.Name == "Invalid" && !validated[fn]:
+					t.Error(at.String() + ": bites.Invalid is for a Validate method and its helpers, where the pointer is into the Input; here the Input is a copy and the request is a 500; name the field with bites.InvalidAt(\"body.sku\", ...)")
 				}
 				return true
 			})
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	for _, m := range found {
-		t.Error(m)
+}
+
+// reachedByValidate is each Validate method and every declaration one leads to by name: the
+// helpers it calls and the functions and package variables it uses. It reads names only, so it
+// lets more through than bites vet, which reads types and says which helper is given the Input.
+func reachedByValidate(files []*ast.File) map[ast.Node]bool {
+	declared := map[string][]ast.Node{}
+	var queue []ast.Node
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				declared[d.Name.Name] = append(declared[d.Name.Name], d)
+				if d.Recv != nil && d.Name.Name == "Validate" {
+					queue = append(queue, d)
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					if v, ok := spec.(*ast.ValueSpec); ok {
+						for _, name := range v.Names {
+							declared[name.Name] = append(declared[name.Name], v)
+						}
+					}
+				}
+			}
+		}
 	}
+	reached := map[ast.Node]bool{}
+	for len(queue) > 0 {
+		node := queue[0]
+		queue = queue[1:]
+		if reached[node] {
+			continue
+		}
+		reached[node] = true
+		ast.Inspect(node, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				queue = append(queue, declared[id.Name]...)
+			}
+			return true
+		})
+	}
+	return reached
 }

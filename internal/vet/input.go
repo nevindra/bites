@@ -279,14 +279,18 @@ func members(st *types.Struct, tag string, seen map[*types.Struct]bool) []member
 }
 
 // matches reports whether seg, a segment of a location, is the wire name of m. An untagged member
-// is named by the app's naming policy: snake_case and camelCase differ only in case and
-// underscores, and with a policy of the app's own any name is accepted.
+// is named by the app's naming policy and compared with that name exactly. When the source does
+// not say which of snake_case and camelCase applies, the two differ only in case and underscores,
+// which are ignored; with a policy of the app's own any name is accepted.
 func (a *analysis) matches(m member, seg string) bool {
 	if m.tagged {
 		return strings.EqualFold(m.name, seg)
 	}
 	if a.custom {
 		return true
+	}
+	if policy := a.policy(); policy != nil {
+		return policy(m.name) == seg
 	}
 	return fold(m.name) == fold(seg)
 }
@@ -348,7 +352,7 @@ func (a *analysis) bodyLacks(t types.Type, rest string) string {
 			}
 			i := slices.IndexFunc(ms, func(m member) bool { return a.matches(m, seg) })
 			if i < 0 {
-				return typeName(t) + " has no member " + strconv.Quote(seg) + "; it has " + memberNames(ms)
+				return typeName(t) + " has no member " + strconv.Quote(seg) + "; it has " + a.memberNames(ms)
 			}
 			t, rest = ms[i].typ, tail
 		default:
@@ -373,19 +377,23 @@ func (a *analysis) formLacks(t types.Type, rest string) string {
 	}
 	ms := members(st, "form", map[*types.Struct]bool{})
 	if !slices.ContainsFunc(ms, func(m member) bool { return a.matches(m, seg) }) || (tail != "" && !isIndexes(tail)) {
-		return "the Form has no member " + strconv.Quote(name) + "; it has " + memberNames(ms)
+		return "the Form has no member " + strconv.Quote(name) + "; it has " + a.memberNames(ms)
 	}
 	return ""
 }
 
-func memberNames(ms []member) string {
+func (a *analysis) memberNames(ms []member) string {
 	if len(ms) == 0 {
 		return "none"
 	}
 	names := make([]string, len(ms))
 	for i, m := range ms {
 		names[i] = m.name
-		if !m.tagged {
+		switch policy := a.policy(); {
+		case m.tagged:
+		case policy != nil && !a.custom:
+			names[i] = policy(m.name)
+		default:
 			names[i] = m.name + " (named by the app's naming policy)"
 		}
 	}

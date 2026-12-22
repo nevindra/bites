@@ -4,12 +4,14 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 )
 
 // callsCheck reports calls that compile and then answer wrong at run time:
-//   - bites.Invalid outside a Validate method, where the Input is a value copy so the pointer points into nothing and becomes a 500;
+//   - bites.Invalid in a function no Validate method reaches, where the Input is a value copy so the pointer points into nothing and becomes a 500;
 //   - context.Cause inside HTTP handlers, middleware, providers, policies and their callees, which cannot see bites.ErrClientGone and returns context.Canceled instead of bites.Cause.
 func (a *analysis) callsCheck() {
+	validated := a.validated()
 	for _, p := range a.pkgs {
 		for _, f := range p.files {
 			for _, decl := range f.Decls {
@@ -17,7 +19,6 @@ func (a *analysis) callsCheck() {
 				if !ok || fn.Body == nil {
 					continue
 				}
-				inValidate := fn.Recv != nil && fn.Name.Name == "Validate"
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					c, ok := n.(*ast.CallExpr)
 					if !ok {
@@ -27,8 +28,8 @@ func (a *analysis) callsCheck() {
 					if callee == nil || callee.Pkg() == nil {
 						return true
 					}
-					if isBites(callee.Pkg()) && callee.Name() == "Invalid" && !inValidate {
-						a.report(c.Pos(), CheckInvalidOutsideValidate, "bites.Invalid is for a Validate method, where the pointer is into the Input; here the Input is a copy and the request is a 500: name the field with bites.InvalidAt(\"body.field\", ...) instead")
+					if isBites(callee.Pkg()) && callee.Name() == "Invalid" && !validated[fn] {
+						a.report(c.Pos(), CheckInvalidOutsideValidate, "bites.Invalid is for a Validate method and the functions it gives the Input, where the pointer is into the Input; here the Input is a copy and the request is a 500: name the field with bites.InvalidAt(\"body.field\", ...) instead")
 					}
 					return true
 				})
@@ -36,6 +37,141 @@ func (a *analysis) callsCheck() {
 		}
 	}
 	a.contextCauseCheck()
+}
+
+// validated returns the declarations bites.Invalid may be called in: each Validate method, and
+// each function one reaches by giving it the Input or a pointer into it. What the source does
+// not show is taken to be reached, since a finding must be certain: a call through an interface
+// reaches every method of its name, and a call of a func value every function used as a value.
+func (a *analysis) validated() map[*ast.FuncDecl]bool {
+	reached := map[*ast.FuncDecl]bool{}
+	var queue []funcBody
+	enqueue := func(f funcBody) {
+		if f.decl != nil && !reached[f.decl] {
+			reached[f.decl] = true
+			queue = append(queue, f)
+		}
+	}
+	enqueueFunc := func(fn *types.Func) { enqueue(a.funcs[fn.Origin().FullName()]) }
+	enqueueMethods := func(name string) {
+		for _, f := range a.funcs {
+			if f.decl.Recv != nil && f.decl.Name.Name == name {
+				enqueue(f)
+			}
+		}
+	}
+	for _, f := range a.funcs {
+		if f.decl.Recv != nil && f.decl.Name.Name == "Validate" {
+			enqueue(f)
+		}
+	}
+	dynamic := false
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		p := cur.p
+		// held are the variables that are, or point into, the Input.
+		held := map[types.Object]bool{}
+		for _, fields := range []*ast.FieldList{cur.decl.Recv, cur.decl.Type.Params} {
+			if fields == nil {
+				continue
+			}
+			for _, field := range fields.List {
+				for _, id := range field.Names {
+					held[p.info.Defs[id]] = true
+				}
+			}
+		}
+		mentions := func(e ast.Expr) bool {
+			found := false
+			ast.Inspect(e, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && held[p.info.Uses[id]] {
+					found = true
+				}
+				return !found
+			})
+			return found
+		}
+		hold := func(e ast.Expr) {
+			if id, ok := e.(*ast.Ident); ok {
+				if o := p.info.ObjectOf(id); o != nil {
+					held[o] = true
+				}
+			}
+		}
+		// into reports whether e can carry a pointer into the Input: a number or a string that
+		// came from it is a copy.
+		into := func(e ast.Expr) bool {
+			t := p.info.TypeOf(e)
+			if t == nil || !mentions(e) {
+				return false
+			}
+			_, basic := t.Underlying().(*types.Basic)
+			return !basic
+		}
+		called := map[*ast.Ident]bool{}
+		ast.Inspect(cur.decl.Body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				if slices.ContainsFunc(n.Rhs, mentions) {
+					for _, l := range n.Lhs {
+						hold(l)
+					}
+				}
+			case *ast.ValueSpec:
+				if slices.ContainsFunc(n.Values, mentions) {
+					for _, id := range n.Names {
+						hold(id)
+					}
+				}
+			case *ast.RangeStmt:
+				if mentions(n.X) {
+					hold(n.Key)
+					hold(n.Value)
+				}
+			case *ast.CallExpr:
+				callee, id := a.callee(p, n)
+				given := slices.ContainsFunc(n.Args, into)
+				if callee != nil {
+					called[id] = true
+					recv := callee.Signature().Recv()
+					if sel, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr); ok && recv != nil {
+						_, ptr := recv.Type().(*types.Pointer)
+						given = given || into(sel.X) || ptr && mentions(sel.X)
+					}
+					switch {
+					case !given:
+					case recv != nil && types.IsInterface(recv.Type()):
+						enqueueMethods(callee.Name())
+					default:
+						enqueueFunc(callee)
+					}
+				} else if tv := p.info.Types[n.Fun]; given && !tv.IsType() && !tv.IsBuiltin() {
+					dynamic = true
+					ast.Inspect(n.Fun, func(n ast.Node) bool {
+						if id, ok := n.(*ast.Ident); ok {
+							if fn, ok := p.info.Uses[id].(*types.Func); ok {
+								enqueueFunc(fn)
+							}
+						}
+						return true
+					})
+				}
+			case *ast.Ident:
+				// A function named but not called may be handed the Input by whoever takes it.
+				if fn, ok := p.info.Uses[n].(*types.Func); ok && !called[n] {
+					enqueueFunc(fn)
+				}
+			}
+			return true
+		})
+		if dynamic && len(queue) == 0 {
+			for name := range a.asValue {
+				enqueue(a.funcs[name])
+			}
+		}
+	}
+	return reached
 }
 
 type httpEntry struct {
