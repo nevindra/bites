@@ -3,10 +3,12 @@ package pgtest_test
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nevindra/bites/migrate"
@@ -224,4 +226,32 @@ func TestATableOfTheTestSchemaIsNeverFoundInPublic(t *testing.T) {
 	if err := p.QueryRow(ctx, `SELECT count(*) FROM pgtest_leftover`).Scan(&n); err == nil {
 		t.Fatal("a table left in public was found through the test's search path: a table the test did not make must be an error")
 	}
+}
+
+// The pool connects when it is first used, so a test that opens many holds no connection for each:
+// the server has a fixed number of them.
+func TestOpenHoldsNoConnectionOfItsOwnWhileTheTestRuns(t *testing.T) {
+	needDB(t)
+	base, name := os.Getenv("BITES_PG_URL"), fmt.Sprintf("pgtest_admin_%d", os.Getpid())
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme == "" {
+		t.Skip("BITES_PG_URL is not a URL")
+	}
+	q := u.Query()
+	q.Set("application_name", name)
+	u.RawQuery = q.Encode()
+	t.Setenv("BITES_PG_URL", u.String())
+	pgtest.Open(t)
+	var n int
+	// A closed connection leaves pg_stat_activity once its backend has ended.
+	for range 100 {
+		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_stat_activity WHERE application_name = $1`, name).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%d connections are open after Open", n)
 }

@@ -50,7 +50,7 @@ Migrator returns the Component that runs the migration sets of an application on
 Given a `*pgxpool.Pool`, it runs on one connection of its own, opened for the migrations and closed after them, with `statement_timeout` set to 0 and no tracer, as `pg.Pool.Migrate` does. A statement that takes minutes is not stopped by a timeout the pool sets on every connection, a version marked `NoTransaction` has the one connection it needs, and the waits for another instance's lock hold no connection the app serves requests on. Given any other `DB` (a `*pgx.Conn`) it runs on `db` as it is, and a timeout of `db`'s own applies. What bounds a run is the context the app gives, whose limit is `Options.ComponentTimeout` (**30 seconds** unless set): a migration that outlasts it fails with an error that says to raise the option or to apply the migrations before the deploy with `Run` in a job. A nil `db` panics at the call. Allocations: none per request; it runs once, at start.
 
 ```go
-pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+pool, err := pgxpool.New(ctx, cfg.DatabaseURL.Reveal()) // a bites.Secret
 if err != nil {
 	log.Fatal(err)
 }

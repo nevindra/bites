@@ -64,8 +64,11 @@ An app that runs `pg/migrate.Run` itself still gives `Manage` a `Migrator`. A st
 An app that holds a `*pgxpool.Pool` and not a `pg.Pool` gives `Manage` [`pgmigrate.Migrator(pool)`](../reference/pgmigrate.md#pgmigratemigrator).
 
 ```go
-pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
-app.Manage(pgmigrate.Migrator(pool), migrations, session.New(db))
+pool, err := pgxpool.New(ctx, cfg.DatabaseURL.Reveal()) // a bites.Secret
+if err != nil {
+	log.Fatal(err)
+}
+app.Manage(pgmigrate.Migrator(pool), migrations, session.New(pool))
 ```
 
 It behaves as the `pg.Pool` does.

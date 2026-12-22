@@ -58,7 +58,8 @@ type Tx interface {
 //		return err
 //	})
 //
-// Every statement fn runs goes through tx. When db is already a transaction (the tx of an outer
+// Every statement fn runs goes through tx, from one goroutine: a transaction is one connection,
+// and a statement run while another is running on it fails (conn busy). When db is already a transaction (the tx of an outer
 // WithTx, or the transaction of pgtest.Begin), WithTx makes a savepoint, so a failure of fn rolls
 // back fn's work alone. When fn returns an error or panics, the transaction is rolled back with a
 // context that is not cancelled (a client that left does not leave it open), and the error is

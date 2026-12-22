@@ -74,13 +74,22 @@ func OpenDatabase(t testing.TB, db *pg.Database) *pg.Pool {
 	if err != nil {
 		t.Fatalf("pgtest.Open: cannot reach the database BITES_PG_URL names: %v", err)
 	}
+	// Closed here and opened again to drop the schema: a connection held for each call until the
+	// test ends runs a server out of connections.
+	defer admin.Close(ctx)
 	if _, err := admin.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
-		admin.Close(ctx)
 		t.Fatalf("pgtest.Open: making the schema %s: %v", schema, err)
 	}
 	t.Cleanup(func() {
-		admin.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-		admin.Close(context.Background())
+		ctx := context.Background()
+		admin, err := pgx.Connect(ctx, base)
+		if err == nil {
+			defer admin.Close(ctx)
+			_, err = admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+		}
+		if err != nil {
+			t.Errorf("pgtest.Open: dropping the schema %s: %v", schema, err)
+		}
 	})
 	// A table missing from the test's schema must be an error, not a same-named table another run
 	// left in public: public is on the path only for the types and functions of an extension that

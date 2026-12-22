@@ -90,6 +90,8 @@ var (
 )
 ```
 
+**List the columns** and do not write `SELECT *`. During a rolling deploy, a new column fails every old instance, whose `T` has no field for it. A changed column type can also fail the first statement of each old connection, once.
+
 A column fills the field whose snake_case name it is: `CreatedAt` is `created_at`. A `db` tag names another column (`` `db:"mail"` ``), and `db:"-"` leaves a field out. `NewQuery[int64]` reads a statement of one column.
 
 `bites.Date` and any struct implementing `encoding.TextUnmarshaler` and `encoding.TextMarshaler` (not natively handled by pgx) are read and written through their text methods, including as `bites.Opt` or pointer fields.
@@ -273,6 +275,8 @@ A duplicate is a 409 and a missing referred row is a 422. Each is a problem+json
 ```json
 {"title":"Conflict","status":409,"detail":"a record with these values already exists","constraint":"users_email_key","columns":["email"]}
 ```
+
+A NUL character in a value, or a text longer than its column, is a 400 too. Validate the length in the Input, so the 400 names the field.
 
 State both on the routes that write, so the API document describes them. Keep the options in a variable for a group of routes:
 

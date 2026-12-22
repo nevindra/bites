@@ -49,6 +49,7 @@ func (h *Users) Get(ctx context.Context, in struct {
 | [`pg.ConstraintError`](#pgconstrainterror) of `KindUnique`, `KindExclusion`, `KindReferenced` | 409 with the members `constraint` and `columns` |
 | `pg.ConstraintError` of `KindForeignKey` | 422 with the members `constraint` and `columns` |
 | `pg.ConstraintError` of `KindNotNull`, `KindCheck` | 500, logged with the constraint |
+| a value a column cannot take: a NUL character in `text` or `jsonb`, a text longer than its column (SQLSTATE `22021`, `22P05`, `22001`) | 400, with no field named |
 | [`pg.ErrContention`](#pgerrcontention) | 503 with `Retry-After: 1` |
 | [`pg.ErrStatementTimeout`](#pgerrstatementtimeout) | 503, logged with the declaration |
 | any other error of a statement | 500, logged with the declaration and Postgres's error |
@@ -216,7 +217,7 @@ func WithTx(ctx context.Context, db DB, opts TxOptions, fn func(tx Tx) error) er
 
 WithTx runs fn in a transaction, committed when fn returns nil. When fn returns an error, WithTx rolls back and returns that error as it is; when fn panics, WithTx rolls back and the panic goes on; when fn ends its goroutine with `runtime.Goexit` (a `t.FailNow` in a test), WithTx rolls back. The rollback uses a context that is not cancelled, so a client that left does not leave the transaction open. A commit that fails returns its error, translated as a statement's (a deferred constraint is a `ConstraintError`); a transaction one of whose statements failed while fn returned nil is an error saying to return the statement's error. A fn that called `Commit` or `Rollback` is an error saying to remove the call.
 
-When db is already a transaction (the tx of an outer `WithTx`, the transaction of `pgtest.Begin`), WithTx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone and the outer transaction goes on. Options other than `TxOptions{}` there are an error, since a savepoint keeps the outer transaction's. WithTx never runs fn again: a contention is `ErrContention`. A nil DB or fn is an error.
+When db is already a transaction (the tx of an outer `WithTx`, the transaction of `pgtest.Begin`), WithTx makes a savepoint and gives fn the same transaction, so a failure rolls back fn's work alone and the outer transaction goes on. Options other than `TxOptions{}` there are an error, since a savepoint keeps the outer transaction's. WithTx never runs fn again: a contention is `ErrContention`. A nil DB or fn is an error. **A transaction is for one goroutine**: it is one connection, and a statement run on `tx` while another runs on it fails (`conn busy`).
 
 ### `pg.TxOptions`
 
@@ -1055,7 +1056,7 @@ Insert is `Make` followed by the table's [`Insert`](#pgtableinsert), so a field 
 func Open(t testing.TB) *pg.Pool
 ```
 
-Open, in `github.com/nevindra/bites/modules/pg/pgtest`, makes a pool on a schema of its own in the database `BITES_PG_URL` names, and drops the schema with everything in it when the test ends, so tests that each `Open` run side by side and never meet one another's tables. The pool reaches the schema through its `search_path`, so statements name their tables unqualified as the application's do. The path holds the test's schema alone, so a table the test did not make is an error and never a table of the same name that another run left in `public`; `public` is added only when an extension is installed there, for its types and functions. It has no tables: give it the app's with [`pgtest.Migrate`](#pgtestmigrate). The test is skipped, saying how to run it (`BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://...`), when the variable is not set (a failure when `CI` is set), and fails when the database cannot be reached. It does not run the declaration check, since a fresh schema has no tables yet: `pgtest.Check` does, after `Migrate`.
+Open, in `github.com/nevindra/bites/modules/pg/pgtest`, makes a pool on a schema of its own in the database `BITES_PG_URL` names, and drops the schema with everything in it when the test ends, so tests that each `Open` run side by side and never meet one another's tables. The pool reaches the schema through its `search_path`, so statements name their tables unqualified as the application's do. The path holds the test's schema alone, so a table the test did not make is an error and never a table of the same name that another run left in `public`; `public` is added only when an extension is installed there, for its types and functions. It has no tables: give it the app's with [`pgtest.Migrate`](#pgtestmigrate). The test is skipped, saying how to run it (`BITES_PG_URL names no Postgres, so this test that needs one is skipped; for example BITES_PG_URL=postgres://...`), when the variable is not set (a failure when `CI` is set), and fails when the database cannot be reached. It holds no connection of its own while the test runs, and connects again to drop the schema. It does not run the declaration check, since a fresh schema has no tables yet: `pgtest.Check` does, after `Migrate`.
 
 ### `pgtest.OpenDatabase`
 

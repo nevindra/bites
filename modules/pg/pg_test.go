@@ -716,6 +716,43 @@ func TestASerializationFailureAndALockNotAvailableAreErrContentionAnswering503Wi
 	}
 }
 
+// A NUL or a text longer than its column is what a client sent, not a fault of the server.
+func TestAValueAColumnCannotTakeIsA400(t *testing.T) {
+	db := freshPool(t)
+	execAll(t, db, `CREATE TABLE codes (code varchar(3) NOT NULL, meta jsonb NOT NULL)`)
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	withOnly(t, nil, func() {
+		insert := NewStatement(`INSERT INTO codes (code, meta) VALUES ($1, $2)`)
+		find := NewQuery[int64](`SELECT count(*) FROM codes WHERE code = $1`)
+		app.Public().Post("/codes", func(ctx context.Context, in struct {
+			Body struct {
+				Code string
+				Note string
+			}
+		}) (bites.NoContent, error) {
+			_, err := insert.Exec(ctx, db, in.Body.Code, map[string]string{"note": in.Body.Note})
+			return bites.NoContent{}, err
+		})
+		app.Public().Get("/codes", func(ctx context.Context, in struct {
+			Code string `query:"code"`
+		}) (int64, error) {
+			return find.One(ctx, db, in.Code)
+		})
+		c := bitetest.New(t, app)
+		c.Post("/codes", map[string]string{"code": "abc", "note": "fine"}).Expect(204)
+		for name, r := range map[string]*bitetest.Response{
+			"a NUL in the body":   c.Post("/codes", map[string]string{"code": "a\x00", "note": ""}),
+			"a NUL in the query":  c.Get("/codes?code=a%00b"),
+			"a NUL in jsonb":      c.Post("/codes", map[string]string{"code": "a", "note": "\x00"}),
+			"longer than varchar": c.Post("/codes", map[string]string{"code": "abcd", "note": ""}),
+		} {
+			if r.Status != 400 || r.Get("content-type") != "application/problem+json" || !strings.Contains(r.Text(), "cannot take") {
+				t.Errorf("%s: %d %s %s; want a 400 problem+json", name, r.Status, r.Get("content-type"), r.Text())
+			}
+		}
+	})
+}
+
 // ---- pages
 
 func TestAFeedPagesInKeysetOrderAndItsLastPageHasNoNext(t *testing.T) {

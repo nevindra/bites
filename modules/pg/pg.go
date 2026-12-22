@@ -197,8 +197,20 @@ func (e *ConstraintError) Unwrap() []error {
 	return []error{e.pg, e.st}
 }
 
+// valueError is a value a column cannot take, which the client that sent it can correct: a 400.
+type valueError struct {
+	where string
+	pg    *pgconn.PgError
+	st    *bites.StatusError
+}
+
+func (e *valueError) Error() string { return fmt.Sprintf("pg: %s: %s", e.where, e.pg) }
+
+// Unwrap gives the error of Postgres and the status error the answer is made from.
+func (e *valueError) Unwrap() []error { return []error{e.pg, e.st} }
+
 // translate turns an error of a statement into what pg answers: a ConstraintError, a contention, a
-// statement timeout, or the error wrapped with the declaration that ran it. sql, when given, is the
+// statement timeout, a value the column cannot take, or the error wrapped with the declaration that ran it. sql, when given, is the
 // statement that failed, which tells a foreign key violation of the referring row from one of the
 // referred row.
 func translate(err error, where string, sql ...string) error {
@@ -208,7 +220,8 @@ func translate(err error, where string, sql ...string) error {
 	var ce *ConstraintError
 	var ct *contentionError
 	var te *timeoutError
-	if errors.As(err, &ce) || errors.As(err, &ct) || errors.As(err, &te) {
+	var ve *valueError
+	if errors.As(err, &ce) || errors.As(err, &ct) || errors.As(err, &te) || errors.As(err, &ve) {
 		return err
 	}
 	var pe *pgconn.PgError
@@ -224,6 +237,8 @@ func translate(err error, where string, sql ...string) error {
 			return fmt.Errorf("pg: %s: %w", where, err)
 		}
 		return &timeoutError{where: where, pg: pe, st: bites.ServiceUnavailable("the database took too long to answer and gave up on the request")}
+	case "22021", "22P05", "22001": // a NUL in a text or a jsonb, and a text longer than its column
+		return &valueError{where: where, pg: pe, st: bites.BadRequest("a value sent holds a character, or has a length, that the database cannot take")}
 	case "23505", "23P01", "23503", "23502", "23514":
 	default:
 		return fmt.Errorf("pg: %s: %w", where, err)
