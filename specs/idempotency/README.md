@@ -2,7 +2,7 @@
 
 **Idempotency.tla models the requests that carry one `Idempotency-Key`, the entry the in-memory store keeps for it, the token each claim is taken with, the time that ends an entry and the pressure that drops one, so that a write sent again is answered with the first answer and the handler's work is done once ([ADR 0090](../../docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: 4f57dd6 (2026-12-23)
+Last verified against the code: b6d4ed2 (2026-12-23)
 
 Read again for the sharded in-memory store: `idempotency/memory.go` shards entries across `memShard` buckets with intrusive lists (`memShard.claim`, `memShard.complete`, `memShard.release`, `memShard.makeRoom`, `memShard.sweepClaims`). Each key maps to one shard and holds its mutex for the whole step, so the single-key protocol is unchanged.
 Read again for the change of 2026-12-15 (issue #38): `pg/idempotency` keeps the Content-Type and the headers as bytes (migration version 2), and `Claim` reads the clock again on each of its three tries and rounds a time under a microsecond up to one. The statements and their order are the same, so the model is unchanged.
