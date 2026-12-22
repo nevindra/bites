@@ -134,7 +134,7 @@ There is no `Table` (the names are fixed, see [`sqlite/jobs.Table`](#sqlitejobst
 | `Observers` | none | see each attempt |
 | `StopWait` | **20 seconds** | how long the Worker lets running jobs finish once the app stops it, before it cancels them with `ErrStopping`; it and the second after must stay under the app's `ComponentTimeout` (**30 seconds**) |
 | `Log` | the app's logger once the Worker started, else `slog.Default()` | the Queue's own lines |
-| `OnFailed` | none | called after a job transitions to `StateFailed` (final attempt failure, `Fail`, `Job.Fail`, or final-attempt `Rescue`), outside the transaction with the final `Record` and cause; during Worker housekeeping, rescue hooks run asynchronously off `houseLoop` on a dedicated queue drained at shutdown; panics are recovered and logged |
+| `OnFailed` | none | called after a job transitions to `StateFailed` (final attempt failure, `Fail`, `Job.Fail`, or final-attempt `Rescue`), outside the transaction with the final `Record` and cause; during Worker housekeeping, rescue hooks run asynchronously off `houseLoop` on a dedicated queue, which a stop waits for within `StopWait`, logging at Warn the ids of the jobs whose hook it could not wait for; panics are recovered and logged |
 
 With the Worker running on a test clock, an `Advance` past `Lease` while a job runs cancels its `ctx` with `ErrLost`, as a heartbeat that came too late does, so such a test gives a longer `Lease` or runs its jobs with `Work`. SQLite has one writer, so the jobs that run at once write one after another; more workers help jobs that wait on something else.
 
@@ -212,6 +212,8 @@ Worker is the Component that runs the jobs of a Queue and the schedules of its k
 - A poll reads whether anything is due first and takes the write lock only when there is work.
 - A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`.
 - When the app ends `Run`'s context, after its drain, `Run` stops claiming and waits for the running jobs up to `StopWait`. It cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so the next start runs it at once.
+- The `OnFailed` calls of the jobs it took back are waited for in the same `StopWait`, and the ones it could not wait for are logged by id.
+- A claim that waits for another writer is cut off at the stop and takes nothing.
 - A handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn.
 
 ### `sqlite/jobs.Queue.Work`

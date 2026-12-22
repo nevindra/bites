@@ -220,7 +220,8 @@ type Options struct {
 	// returns, so the next start runs them at once. The app waits ComponentTimeout (30 seconds by
 	// default) for a Component to stop, so StopWait plus the one second the Worker allows after
 	// cancelling must stay under it, or the app abandons the Worker with its jobs still held to
-	// their lease. Zero means 20 seconds; negative is refused.
+	// their lease. The OnFailed calls of the jobs a rescue failed are waited for in the same time.
+	// Zero means 20 seconds; negative is refused.
 	StopWait time.Duration
 	// Log receives the Queue's own lines: a failed attempt (Warn), a job that failed for good, a
 	// panic (Error), a lease that ran out (Warn), what the housekeeping deleted (Info). Nil means

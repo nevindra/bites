@@ -221,7 +221,8 @@ func (c *Queue) Get(ctx context.Context, id uuid.UUID) (Record, error) {
 // and Resume do): a failed or cancelled job runs again, a completed one runs once more, and an
 // available one stops waiting for its time. Its last error is kept until an attempt replaces it.
 // With Options.Notify the wake-up runs through q, so Postgres delivers it when q's transaction
-// commits and never for a rollback. It returns ErrNotFound, ErrRunning for a running job, a nil q
+// commits and never for a rollback; one a closed Broker refused is logged, and a poll finds the job.
+// It returns ErrNotFound, ErrRunning for a running job, a nil q
 // error, and an error naming the key when the job has a unique key that another available or
 // running job of its kind now holds.
 func (c *Queue) Retry(ctx context.Context, q Querier, id uuid.UUID) error {
@@ -479,7 +480,8 @@ func atomically(ctx context.Context, q Querier, fn func(Querier) error) error {
 // transaction.
 //
 // It returns an error for a queue that is not one of Options.Queues, a nil q, an error of the
-// database, and in a transaction a failed wake-up, which aborts it. Through the Queue's own DB, a
+// database, and in a transaction a failed wake-up: roll it back then. A wake-up a closed Broker
+// refused is logged, and the workers claim at their next poll. Through the Queue's own DB, a
 // *pg.Pool or a *pgx.Conn, a resume is logged at Info; through the caller's transaction it is not,
 // as Pause's is not, and the caller logs it once it commits.
 func (c *Queue) Resume(ctx context.Context, q Querier, queue string) error {

@@ -33,7 +33,8 @@ import (
 // Options.StopWait for the running jobs to return, then cancels the jobs still running (cause
 // ErrStopping), waits up to one second more, and puts back each job whose handler returned,
 // without counting the attempt, so the next start runs it at once. A handler that ignores its ctx
-// keeps its job until the lease runs out, and Run logs its id. Unlike a bites.Service, Run keeps
+// keeps its job until the lease runs out, and Run logs its id. The Options.OnFailed calls of the
+// jobs it took back are waited for in the same StopWait. Unlike a bites.Service, Run keeps
 // claiming until the app's drain is over, not until it starts: a job claimed during the drain
 // runs, or is put back, as any other.
 //
@@ -111,6 +112,7 @@ type runner struct {
 	failQueue   []failedEvent
 	failWorkers int
 	failWG      sync.WaitGroup
+	telling     map[uuid.UUID]bool // the jobs whose OnFailed a failWorker is in
 
 	mu      sync.Mutex
 	held    map[uuid.UUID]*held
@@ -163,7 +165,7 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	r := &runner{
 		c: c, life: life, vals: context.WithoutCancel(life), kinds: c.kindNamesLocked(), crons: slices.Clone(c.crons),
 		wake: make(chan struct{}, 1), leaving: make(chan struct{}), hbStop: make(chan struct{}), hbDone: make(chan struct{}),
-		held: map[uuid.UUID]*held{}, free: map[string]int{}, more: map[string]bool{},
+		held: map[uuid.UUID]*held{}, telling: map[uuid.UUID]bool{}, free: map[string]int{}, more: map[string]bool{},
 	}
 	r.base, r.cancel = context.WithCancelCause(r.vals)
 	for q, n := range c.opt.Queues {
@@ -312,8 +314,43 @@ func (r *runner) failWorker() {
 		if len(r.failQueue) == 0 {
 			r.failQueue = nil
 		}
+		r.telling[ev.rec.ID] = true
 		r.failMu.Unlock()
 		r.c.notifyFailed(r.vals, ev.rec, ev.err)
+		r.failMu.Lock()
+		delete(r.telling, ev.rec.ID)
+		r.failMu.Unlock()
+	}
+}
+
+// awaitTold waits until OnFailed has returned for every job a rescue failed, or until deadline: then
+// no further call begins, and the jobs left are logged, since they are failed in the table and no
+// rescue finds them again.
+func (r *runner) awaitTold(deadline time.Time) {
+	told := make(chan struct{})
+	go func() { r.failWG.Wait(); close(told) }()
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case <-told:
+		return
+	case <-t.C:
+	}
+	var untold, telling []string
+	r.failMu.Lock()
+	for _, ev := range r.failQueue {
+		untold = append(untold, ev.rec.ID.String())
+	}
+	r.failQueue = nil
+	for id := range r.telling {
+		telling = append(telling, id.String())
+	}
+	r.failMu.Unlock()
+	if len(untold) > 0 {
+		r.c.log().Warn("sqlite/jobs: stopping: StopWait ended before OnFailed was called for these jobs, which a rescue failed for good, and it will not be: settle what they stand for from Queue.List", "jobs", len(untold), "ids", strings.Join(untold, ","))
+	}
+	if len(telling) > 0 {
+		r.c.log().Warn("sqlite/jobs: stopping: StopWait ended before OnFailed returned for these jobs, which a rescue failed for good; it is not waited for", "jobs", len(telling), "ids", strings.Join(telling, ","))
 	}
 }
 
@@ -321,6 +358,7 @@ func (r *runner) stop(wait time.Duration) error {
 	r.leave()
 	r.cronCancel()
 	r.loops.Wait()
+	deadline := time.Now().Add(wait)
 	r.mu.Lock()
 	var done chan struct{}
 	if r.active > 0 {
@@ -358,6 +396,7 @@ func (r *runner) stop(wait time.Duration) error {
 		}
 		ct.Stop()
 	}
+	r.awaitTold(deadline)
 	close(r.hbStop)
 	<-r.hbDone
 	r.cancel(ErrStopping)
@@ -434,12 +473,15 @@ func (r *runner) claimOnce(q string) (again bool) {
 	if n <= 0 {
 		return false
 	}
-	// Not the life's ctx: a claim cut off after SQLite ran it would leave its jobs to the
-	// lease. It is bounded instead.
-	ctx, cancel := context.WithTimeout(r.vals, writeWait)
+	// The life's ctx, so that a claim that waits for another writer does not hold up a stop: a claim
+	// cut off is a transaction rolled back, which took nothing.
+	ctx, cancel := context.WithTimeout(r.life, writeWait)
 	recs, claim, err := r.c.claim(ctx, q, n, r.kinds, nil)
 	cancel()
 	if err != nil {
+		if r.life.Err() != nil {
+			return false
+		}
 		r.c.log().Warn("sqlite/jobs: claiming jobs failed; trying again at the next poll", "queue", q, "err", err)
 		return false
 	}

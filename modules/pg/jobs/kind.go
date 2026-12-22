@@ -16,6 +16,7 @@ import (
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 	"github.com/nevindra/bites/observe"
+	"github.com/nevindra/bites/realtime"
 )
 
 // Job is one job of a kind as its handler gets it: its arguments decoded into T and where it stands.
@@ -400,7 +401,8 @@ func (k *Kind[T]) Name() string { return k.k.name }
 // nil q, args that do not encode as JSON or are over MaxArgs, both RunAt and Delay, a negative
 // Delay or MaxAttempts, a priority outside -100 to 100, a queue that is not one of Options.Queues,
 // a unique key over MaxUniqueKey or not UTF-8, more than one EnqueueOptions, and an error of the
-// database (which, in a transaction, has aborted it); one naming a column or table the tables
+// database (which, in a transaction, has aborted it), its wake-up's included; a wake-up that a closed
+// Broker refused, or that failed through the pool, is logged at Warn and the job is kept. One naming a column or table the tables
 // lack says to give the Queue to app.Manage beside the pool.
 func (k *Kind[T]) Enqueue(ctx context.Context, q Querier, args T, opts ...EnqueueOptions) (Enqueued, error) {
 	b, err := json.Marshal(args)
@@ -530,8 +532,10 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 }
 
 // wake sends the notification that a job of queue is due, through q, when the Queue has a Broker.
-// Through the pool the job is already stored, so a failed notification is logged and the workers
-// find the job by polling; in a transaction the failure has aborted it and is returned.
+// Through the pool the job is already stored, and a Broker that is closed (it stopped before the
+// Worker, or its Run ended) refuses before it uses q: either way the job is kept, the wake-up that
+// was not sent is logged and the workers find the job by polling. Any other failure in a transaction
+// is returned, since a statement that failed in it has aborted it.
 func (c *Queue) wake(ctx context.Context, q Querier, queue string) error {
 	if c.opt.Notify == nil {
 		return nil
@@ -540,11 +544,11 @@ func (c *Queue) wake(ctx context.Context, q Querier, queue string) error {
 	if err == nil {
 		return nil
 	}
-	if !inTransaction(c.db, q) {
+	if errors.Is(err, realtime.ErrBrokerClosed) || !inTransaction(c.db, q) {
 		c.log().Warn("pg/jobs: the job is stored but the wake-up was not sent; the workers find it by polling", "queue", queue, "err", err)
 		return nil
 	}
-	return fmt.Errorf("pg/jobs: the wake-up in the transaction failed, which aborts it: %w", err)
+	return fmt.Errorf("pg/jobs: the wake-up could not be sent in the transaction, so roll it back: %w", err)
 }
 
 // maxTriedBackoffs is how many attempts Registration tries a kind's Backoff for, so that a kind

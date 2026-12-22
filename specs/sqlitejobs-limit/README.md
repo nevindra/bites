@@ -6,7 +6,7 @@ Last verified against the code: fbadf2d (2026-12-23)
 
 Read again for the change of 2026-12-23 (issue #206, the heartbeat and the lease): `Queue.claim` returns the end of its lease with the clock's monotonic reading, and the rescue leaves out the jobs its own process holds, so a running row is freed later or as before, never earlier. `qClaim` did not change, so the model is unchanged.
 
-Read again for the change of 2026-12-23 (issue #206, limits): `Queue.claim` gives `qClaim` every kind limited per key, where it gave only those whose queue it claims, so the jobs a kind left in the queue it moved from are counted and ranked too. The statement and its transaction did not change, so the model is unchanged; `TestJobsLeftInTheOldQueueOfALimitedKindThatMovedKeepItsLimit` in `modules/sqlite/jobs/limit_test.go` holds the rule.
+Read again for the change of 2026-12-23 (issue #206, limits): `Queue.claim` gives `qClaim` every kind limited per key, where it gave only those whose queue it claims, so the jobs a kind left in the queue it moved from are counted and ranked too. The statement and its transaction did not change, so the model is unchanged; `TestJobsLeftInTheOldQueueOfALimitedKindThatMovedKeepItsLimit` in `modules/sqlite/jobs/limit_test.go` holds the rule. A stop of the Worker now cuts off `runner.claimOnce`'s claim, which then committed or took nothing.
 
 Read again after `gofmt` alignment of `modules/sqlite/jobs/jobs.go` and commit `8f08497`: the limited-claim statements did not change, so the model is unchanged.
 

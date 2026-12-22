@@ -34,7 +34,8 @@ import (
 // claiming, waits up to Options.StopWait for the running jobs to return, then cancels the jobs
 // still running (cause ErrStopping), waits up to one second more, and puts back each job whose
 // handler returned, without counting the attempt, so another instance takes it at once. A handler
-// that ignores its ctx keeps its job until the lease runs out, and Run logs its id. Unlike a
+// that ignores its ctx keeps its job until the lease runs out, and Run logs its id. The
+// Options.OnFailed calls of the jobs it took back are waited for in the same StopWait. Unlike a
 // bites.Service, Run keeps claiming until the app's drain is over, not until it starts: a job
 // claimed during the drain runs, or is put back, as any other.
 type Worker struct {
@@ -80,6 +81,10 @@ func (w *Worker) Run(ctx context.Context) error {
 
 const maxFailWorkers = 8
 
+// readyAfter is how long after its start the Worker gives the Notifier to be Ready before it says
+// that it is not.
+const readyAfter = 5 * time.Second
+
 type failedEvent struct {
 	rec Record
 	err error
@@ -104,11 +109,13 @@ type runner struct {
 	hbStop     chan struct{}
 	hbDone     chan struct{}
 	unsub      func()
+	readyCheck timer // says once that the Notifier is not Ready, nil without one that can tell
 
 	failMu      sync.Mutex
 	failQueue   []failedEvent
 	failWorkers int
 	failWG      sync.WaitGroup
+	telling     map[uuid.UUID]bool // the jobs whose OnFailed a failWorker is in
 
 	mu       sync.Mutex
 	held     map[uuid.UUID]*held
@@ -163,7 +170,7 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 	r := &runner{
 		c: c, life: life, vals: context.WithoutCancel(life), kinds: c.kindNamesLocked(), crons: slices.Clone(c.crons),
 		wake: make(chan struct{}, 1), leaving: make(chan struct{}), hbStop: make(chan struct{}), hbDone: make(chan struct{}),
-		held: map[uuid.UUID]*held{}, free: map[string]int{}, more: map[string]bool{}, dirty: map[string]bool{}, dirtyAll: true,
+		held: map[uuid.UUID]*held{}, telling: map[uuid.UUID]bool{}, free: map[string]int{}, more: map[string]bool{}, dirty: map[string]bool{}, dirtyAll: true,
 	}
 	r.base, r.cancel = context.WithCancelCause(r.vals)
 	for q, n := range c.opt.Queues {
@@ -193,6 +200,13 @@ func (c *Queue) start(life context.Context) (*runner, error) {
 			Gap:     r.poke,
 			Fail:    r.notifyFailed,
 		})
+		if b, ok := c.opt.Notify.(bites.Readier); ok {
+			r.readyCheck = c.afterFunc(readyAfter, func() {
+				if !b.Ready() && !r.isLeaving() {
+					c.log().Warn("pg/jobs: the broker of Options.Notify is not ready, so this instance hears no wake-up and finds new jobs by polling only, within PollEvery; give the broker to app.Manage, before the Worker, or read its own log for why it cannot connect", "broker", b.ComponentName(), "after", readyAfter, "poll", c.opt.PollEvery)
+				}
+			})
+		}
 	}
 	r.loops.Add(2)
 	go r.claimLoop()
@@ -251,6 +265,9 @@ func (r *runner) leave() {
 		close(r.leaving)
 		if r.unsub != nil {
 			r.unsub()
+		}
+		if r.readyCheck != nil {
+			r.readyCheck.Stop()
 		}
 	})
 }
@@ -354,8 +371,43 @@ func (r *runner) failWorker() {
 		if len(r.failQueue) == 0 {
 			r.failQueue = nil
 		}
+		r.telling[ev.rec.ID] = true
 		r.failMu.Unlock()
 		r.c.notifyFailed(r.vals, ev.rec, ev.err)
+		r.failMu.Lock()
+		delete(r.telling, ev.rec.ID)
+		r.failMu.Unlock()
+	}
+}
+
+// awaitTold waits until OnFailed has returned for every job a rescue failed, or until deadline: then
+// no further call begins, and the jobs left are logged, since they are failed in the table and no
+// rescue finds them again.
+func (r *runner) awaitTold(deadline time.Time) {
+	told := make(chan struct{})
+	go func() { r.failWG.Wait(); close(told) }()
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case <-told:
+		return
+	case <-t.C:
+	}
+	var untold, telling []string
+	r.failMu.Lock()
+	for _, ev := range r.failQueue {
+		untold = append(untold, ev.rec.ID.String())
+	}
+	r.failQueue = nil
+	for id := range r.telling {
+		telling = append(telling, id.String())
+	}
+	r.failMu.Unlock()
+	if len(untold) > 0 {
+		r.c.log().Warn("pg/jobs: stopping: StopWait ended before OnFailed was called for these jobs, which a rescue failed for good, and it will not be: settle what they stand for from Queue.List", "jobs", len(untold), "ids", strings.Join(untold, ","))
+	}
+	if len(telling) > 0 {
+		r.c.log().Warn("pg/jobs: stopping: StopWait ended before OnFailed returned for these jobs, which a rescue failed for good; it is not waited for", "jobs", len(telling), "ids", strings.Join(telling, ","))
 	}
 }
 
@@ -363,6 +415,7 @@ func (r *runner) stop(wait time.Duration) error {
 	r.leave()
 	r.cronCancel()
 	r.loops.Wait()
+	deadline := time.Now().Add(wait)
 	r.mu.Lock()
 	var done chan struct{}
 	if r.active > 0 {
@@ -400,6 +453,7 @@ func (r *runner) stop(wait time.Duration) error {
 		}
 		ct.Stop()
 	}
+	r.awaitTold(deadline)
 	close(r.hbStop)
 	<-r.hbDone
 	r.cancel(ErrStopping)
@@ -707,10 +761,15 @@ func (r *runner) houseLoop() {
 		if r.isLeaving() || r.life.Err() != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.life, writeWait)
-		if _, err := r.c.rescue(ctx, r.dispatchFailed); err != nil && r.life.Err() == nil {
+		// Not the life's ctx, as in claimOnce: a rescue cut off after Postgres ran it would leave the
+		// jobs it failed without their OnFailed. It ends after the batch under way instead.
+		ctx, cancel := context.WithTimeout(r.vals, writeWait)
+		_, err := r.c.rescue(ctx, r.life, r.dispatchFailed)
+		cancel()
+		if err != nil && r.life.Err() == nil {
 			r.c.log().Warn("pg/jobs: taking back the jobs whose lease ran out failed; trying again at the next poll", "err", err)
 		}
+		ctx, cancel = context.WithTimeout(r.life, writeWait)
 		if !r.isLeaving() && r.life.Err() == nil {
 			if err := r.c.enqueuePeriodic(ctx); err != nil && r.life.Err() == nil {
 				r.c.log().Warn("pg/jobs: enqueueing a periodic job failed; trying again at the next poll", "err", err)
@@ -1103,12 +1162,12 @@ func (c *Queue) record(stopping context.Context, k *kind, rec Record, own *owned
 // directly in tests (or via jobstest.Rescue) to rescue expired leases without claiming and running
 // due jobs yet.
 func (c *Queue) Rescue(ctx context.Context) (int, error) {
-	return c.rescue(ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) })
+	return c.rescue(ctx, ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) })
 }
 
 // rescue takes back the jobs whose lease ran out: each is available again, or failed when that was
-// its last attempt, and is logged.
-func (c *Queue) rescue(ctx context.Context, onFailed func(Record, error)) (int, error) {
+// its last attempt, and is logged. It takes them in batches, and none more once stopping is done.
+func (c *Queue) rescue(ctx, stopping context.Context, onFailed func(Record, error)) (int, error) {
 	total := 0
 	for {
 		rows, err := c.db.Query(ctx, c.q.rescue, c.at())
@@ -1143,6 +1202,9 @@ func (c *Queue) rescue(ctx context.Context, onFailed func(Record, error)) (int, 
 		total += n
 		if n < pruneBatch {
 			return total, nil
+		}
+		if err := stopping.Err(); err != nil {
+			return total, err
 		}
 	}
 }
@@ -1190,7 +1252,7 @@ func (c *Queue) Prune(ctx context.Context) (int, error) {
 // cancels the running job, which is put back without counting the attempt, and Work returns the
 // count so far with ctx's error.
 func (c *Queue) Work(ctx context.Context) (int, error) {
-	if _, err := c.rescue(ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) }); err != nil {
+	if _, err := c.rescue(ctx, ctx, func(rec Record, err error) { c.notifyFailed(ctx, rec, err) }); err != nil {
 		return 0, err
 	}
 	if err := c.enqueuePeriodic(ctx); err != nil {

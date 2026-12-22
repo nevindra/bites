@@ -26,7 +26,7 @@
 //	welcome := queue.Kind("welcome-mail", func(ctx context.Context, job jobs.Job[Welcome]) error {
 //		return mailer.Send(ctx, job.Args.Email)
 //	})
-//	app.Manage(pool, queue, queue.Worker()) // a process that only enqueues leaves the Worker out
+//	app.Manage(pool, queue, broker, queue.Worker()) // a process that only enqueues leaves the Worker out
 //
 //	// in a handler, in the transaction that creates the user:
 //	_, err = welcome.Enqueue(ctx, tx, Welcome{Email: u.Email})
@@ -170,6 +170,11 @@ type Querier interface {
 // Subscribe's Subscriber is realtime.Subscriber, whose Gap the Worker answers by looking for due
 // jobs and whose Fail it logs (the Worker then polls). The tx parameter is written as the
 // interface it is, with no name, so that a named interface of the broker's own is the same type.
+//
+// An error of PublishTx that wraps realtime.ErrBrokerClosed says the broker refused before it used
+// tx: the job is kept, and a poll finds it. A Notifier that is a bites.Readier too, as the Broker is,
+// is asked once, 5 seconds after the Worker's start, whether it is Ready, and the Worker logs a Warn
+// when it is not.
 type Notifier interface {
 	PublishTx(ctx context.Context, tx interface {
 		Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
@@ -190,7 +195,10 @@ type Options struct {
 	Queues map[string]int
 	// Notify, when set, wakes the workers of every instance as soon as a due job is committed:
 	// Enqueue sends a notification in the caller's transaction (Notifier.PublishTx) and the
-	// Worker subscribes to it. The application runs the Broker, as for its Topics. A broker that
+	// Worker subscribes to it. The application runs the Broker, as for its Topics: give it to
+	// app.Manage before the Worker, app.Manage(pool, queue, broker, queue.Worker()), so that it stops
+	// after it and the jobs still running at a stop can enqueue. One that nobody runs carries nothing,
+	// and the Worker says so 5 seconds after its start. A broker that
 	// cannot send in a transaction (modules/natsbroker has no PublishTx) is not a Notifier: the
 	// compiler refuses it, and the workers poll. Nil means the workers find new jobs by polling
 	// only, within PollEvery.
@@ -226,15 +234,18 @@ type Options struct {
 	// timeout or panic on the final attempt, or rescue taking back a job whose lease ran out on
 	// its final attempt. It runs with a fresh bounded context (detached from the handler's timed-out
 	// or cancelled context) carrying the job's trace when present, so an application can release
-	// domain locks or mark a domain row failed. A panic in OnFailed is recovered and logged. Nil
-	// does nothing.
+	// domain locks or mark a domain row failed. A panic in OnFailed is recovered and logged. It is
+	// called at most once for a job's failure: when the Worker stops, it waits for the calls of the
+	// jobs a rescue failed within StopWait, and logs at Warn the ids of the ones it could not wait
+	// for. Nil does nothing.
 	OnFailed func(ctx context.Context, job Record, err error)
 	// StopWait is how long the Worker lets the running jobs finish once the app stops it, before it
 	// cancels their contexts with the cause ErrStopping and puts back the jobs whose handler then
 	// returns, so another instance takes them at once. The app waits ComponentTimeout (30 seconds by
 	// default) for a Component to stop, so StopWait plus the one second the Worker allows after
 	// cancelling must stay under it, or the app abandons the Worker with its jobs still held to their
-	// lease. Zero means 20 seconds; negative is refused.
+	// lease. The OnFailed calls of the jobs a rescue failed are waited for in the same time. Zero means
+	// 20 seconds; negative is refused.
 	StopWait time.Duration
 	// Log receives the Queue's own lines: a failed attempt (Warn), a job that failed for good, a
 	// panic (Error), a lease that ran out (Warn), what the housekeeping deleted (Info). Nil means

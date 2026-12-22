@@ -32,7 +32,7 @@ func newApp(pool *pg.Pool, broker *notify.Broker, mail Mailer) *bites.App {
 	}, jobs.KindOptions{MaxAttempts: 10, Timeout: 30 * time.Second})
 
 	app := bites.New(bites.Options{})
-	app.Manage(pool, queue, queue.Worker()) // the pool makes the Queue's tables at start; the Worker runs the queue
+	app.Manage(pool, queue, broker, queue.Worker()) // the pool makes the Queue's tables at start; the Worker runs the queue
 	app.Public().Post("/signup", func(ctx context.Context, in SignUp) (bites.Created[User], error) {
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -53,7 +53,7 @@ func newApp(pool *pg.Pool, broker *notify.Broker, mail Mailer) *bites.App {
 ```
 
 - **The job exists if and only if the user does.** A rollback, a failed insert or a crash before the commit leaves no job. A commit leaves both. Enqueued through the pool instead of `tx`, the job is stored at once, on its own.
-- **The job starts as soon as the transaction commits.** This needs `Options.Notify`, a [`pg/jobs.Notifier`](../reference/pgjobs.md#pgjobsnotifier). The [`pg/notify`](../reference/pgnotify.md) Broker the application runs for its Topics is one. `natsbroker` is not, since NATS cannot send in a Postgres transaction.
+- **The job starts as soon as the transaction commits.** This needs `Options.Notify`, a [`pg/jobs.Notifier`](../reference/pgjobs.md#pgjobsnotifier). The [`pg/notify`](../reference/pgnotify.md) Broker the application runs for its Topics is one. `natsbroker` is not, since NATS cannot send in a Postgres transaction. Give the Broker to `Manage` too, before the Worker: one that is not connected **5 seconds** after the Worker's start is logged at Warn, and the workers poll.
 - With a Notifier, the enqueue sends a wake-up in the same transaction, and every instance hears it at the commit. Without one, workers find the job at their next poll, **1 second** by default. If the Notifier's subscription ends for good, the Worker logs it at Error and goes on polling.
 - `pg/jobs.New`'s `db` is the pool, or a [`pg.DB`](../reference/pg.md#pgdb) that wraps it.
 - **Every instance that adds the Worker runs jobs.** Each claims due jobs with `FOR UPDATE SKIP LOCKED`, so two never take the same one, and holds each under a lease its heartbeat extends.
@@ -316,6 +316,8 @@ When the app stops, after it has drained, the Worker stops claiming. It waits fo
 - Keep `StopWait` plus one second under the app's `ComponentTimeout` (**30 seconds**), or the app abandons the Worker with its jobs held to their lease.
 - A handler that ignores its `ctx` keeps its job until the lease runs out (**30 seconds** by default) and is logged by id.
 - Give `Manage` the Worker after the pool, so the pool is still open when the jobs end. The app stops its Components in reverse.
+- Give it the Broker before the Worker too, so jobs that enqueue as they end still send their wake-ups. With the Broker closed the job is stored all the same, the missing wake-up is logged at Warn, and a poll finds it.
+- The `OnFailed` calls of jobs whose lease ran out are waited for in the same `StopWait`. A job whose call could not be waited for is logged by id: it is not called again.
 
 ## In a generated application
 
