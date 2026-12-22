@@ -42,6 +42,11 @@ var ByHand func(app any)
 // CPU profile, a reverse proxy). An explicit Timeout on the route still applies.
 var NoDefaultTimeout func() any
 
+// HeadLength returns stream, a bites.Stream that answers a HEAD request, with the Content-Length n in
+// place of none: what a mounted http.Handler said the body of the GET has (ADR 0019). It is for a
+// HEAD only, where the Stream's Write does not run. n is not negative.
+var HeadLength func(stream any, n int64) any
+
 // Document is the API document of app as bitetest holds answers to it (ADR 0126): the one
 // OpenAPI serves, or, for an app that never calls it, the one that would be served. It returns an
 // error when the set of types has no document. It builds it once per call, so a caller keeps it.

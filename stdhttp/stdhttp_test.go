@@ -156,17 +156,89 @@ func TestABodyOver32KiBIsStreamedAndArrivesWhole(t *testing.T) {
 	}
 }
 
-func TestAHEADRequestGetsTheHeadOfTheGETAnswerAndHandlerFlushesDoNotStreamIt(t *testing.T) {
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Seen", r.Method)
-		w.Write([]byte("hello"))
-		w.(http.Flusher).Flush()
-		w.Write([]byte(" world"))
-	})
-	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/h", h) })
-	r := srv.Do(bitetest.Request{Method: "HEAD", Target: "/h"})
-	if r.Status != 200 || r.Get("x-seen") != "HEAD" || len(r.Body) != 0 || r.Get("content-length") != "11" {
-		t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
+func TestAHEADRequestGetsTheHeadOfTheGETAnswerWithTheLengthTheGETHas(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		serve func(w http.ResponseWriter)
+		want  string // the Content-Length of the HEAD, "" for none
+	}{
+		{"a body the handler finished", func(w http.ResponseWriter) { w.Write([]byte("hello")); w.Write([]byte(" world")) }, "11"},
+		{"a body it flushed has no length yet", func(w http.ResponseWriter) {
+			w.Write([]byte("hello"))
+			w.(http.Flusher).Flush()
+			w.Write([]byte(" world"))
+		}, ""},
+		{"a body of exactly 32 KiB", func(w http.ResponseWriter) { w.Write(make([]byte, 32<<10)) }, "32768"},
+		{"a body one byte over 32 KiB", func(w http.ResponseWriter) { w.Write(make([]byte, 32<<10+1)) }, ""},
+		{"a length it set and nothing written", func(w http.ResponseWriter) { w.Header().Set("Content-Length", "5000") }, "5000"},
+		{"a length of zero it set", func(w http.ResponseWriter) { w.Header().Set("Content-Length", "0") }, "0"},
+		{"a length it set, then a flush", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Length", "5000")
+			w.(http.Flusher).Flush()
+		}, "5000"},
+		{"a length it set on another status", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Length", "12")
+			w.WriteHeader(404)
+		}, "12"},
+		{"a length that is not one", func(w http.ResponseWriter) { w.Header().Set("Content-Length", "-3") }, ""},
+		{"nothing written and no length set", func(w http.ResponseWriter) {}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Seen", r.Method)
+				tc.serve(w)
+			})
+			srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/h", h) })
+			r := srv.Do(bitetest.Request{Method: "HEAD", Target: "/h"})
+			if (r.Status != 200 && r.Status != 404) || r.Get("x-seen") != "HEAD" || len(r.Body) != 0 || r.Get("content-length") != tc.want {
+				t.Fatalf("%d %v %q", r.Status, r.Header, r.Body)
+			}
+		})
+	}
+}
+
+func TestHEADOnAMountedFileServerAnswersTheContentLengthOfTheFile(t *testing.T) {
+	h := http.StripPrefix("/files", http.FileServer(http.Dir("testdata")))
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/files/", h) })
+	get := srv.Do(bitetest.Request{Method: "GET", Target: "/files/hello.txt"})
+	head := srv.Do(bitetest.Request{Method: "HEAD", Target: "/files/hello.txt"})
+	if head.Status != 200 || len(head.Body) != 0 || head.Get("content-length") == "" || head.Get("content-length") != get.Get("content-length") ||
+		head.Get("content-type") != get.Get("content-type") || head.Get("last-modified") != get.Get("last-modified") {
+		t.Fatalf("HEAD %d %v\nGET %v", head.Status, head.Header, get.Header)
+	}
+}
+
+func TestAHEADIsAnsweredAtTheFirstFlushAndHoldsNothingOfAnEndlessBody(t *testing.T) {
+	for _, flush := range []bool{true, false} {
+		ended := make(chan struct{})
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(ended)
+			block := make([]byte, 1<<20)
+			for { // only a failed write ends it
+				if _, err := w.Write(block); err != nil {
+					break
+				}
+				if flush {
+					w.(http.Flusher).Flush()
+				}
+			}
+			<-r.Context().Done() // the answer is over, and so is the request
+		})
+		srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/export", h) })
+		c := srv.Conn("203.0.113.9:4000")
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		c.Write([]byte("HEAD /export HTTP/1.1\r\nHost: t\r\n\r\nHEAD /none HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+		all, _ := io.ReadAll(c)
+		runtime.ReadMemStats(&after)
+		c.Close()
+		if s := string(all); !strings.HasPrefix(s, "HTTP/1.1 200 ") || strings.Count(s, "HTTP/1.1 ") != 2 || !strings.Contains(s, "HTTP/1.1 404 ") {
+			t.Fatalf("flush %v: the HEAD and the request behind it are answered: %q", flush, s)
+		}
+		<-ended
+		if grew := after.TotalAlloc - before.TotalAlloc; grew > 4<<20 {
+			t.Fatalf("flush %v: %d bytes were allocated for a HEAD", flush, grew)
+		}
 	}
 }
 

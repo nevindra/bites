@@ -23,10 +23,15 @@
 //     that panics, which is a 500 before the first flush and a cut connection after it.
 //   - A response the handler finishes before its first Flush and before 32 KiB is written is
 //     buffered and sent with a Content-Length; a longer or flushed one is streamed, chunked
-//     (ADR 0030). HEAD is served by the GET mount with the body dropped.
+//     (ADR 0030).
+//   - HEAD is served by the GET mount with the body dropped, never held: it is answered when the
+//     handler returns, flushes or has written 32 KiB, with the Content-Length the handler set, or
+//     the length of a body it finished. A handler still running then has its context cancelled and
+//     its writes fail, so an endless body ends.
 //   - Not supported: Hijack (the engine owns the connection, ADR 0008), trailers (dropped), 1xx
 //     informational responses (dropped), HTTP/2 push, per-request deadlines through
-//     http.ResponseController, and a Content-Length the handler sets (the engine's own is sent).
+//     http.ResponseController, and a Content-Length the handler sets on any answer but a HEAD's
+//     (the engine's own is sent).
 package stdhttp
 
 import (
@@ -39,6 +44,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"weak"
@@ -211,7 +217,10 @@ func provider(_ context.Context, r bites.Request) (call, error) {
 	return call{req}, nil
 }
 
-const commitSize = 32 << 10
+const (
+	commitSize = 32 << 10
+	sniffSize  = 512 // what http.DetectContentType reads
+)
 
 // chunk is bytes for the stream, or a flush.
 type chunk struct {
@@ -231,7 +240,7 @@ type writer struct {
 	committed bool // the response is a stream: the head and buf go out now, the rest as chunks
 	ended     bool // the handler returned
 	panicked  any
-	head      bool          // a HEAD request: flushes and sizes do not commit
+	head      bool          // a HEAD request: once committed, what is written is dropped
 	decided   chan struct{} // closed by the first of commit and end
 	isDecided bool
 	chunks    chan chunk    // unbuffered: a write returns when the stream took it
@@ -276,8 +285,13 @@ func (w *writer) Write(p []byte) (int, error) {
 		return 0, http.ErrBodyNotAllowed
 	}
 	if !w.committed {
-		w.buf.Write(p)
-		if w.buf.Len() > commitSize && !w.head {
+		full := w.buf.Len()+len(p) > commitSize
+		keep := p
+		if full && w.head { // nothing of it is sent: keep only what the type is sniffed from
+			keep = p[:min(len(p), max(0, sniffSize-w.buf.Len()))]
+		}
+		w.buf.Write(keep)
+		if full {
 			w.committed = true
 			w.decideLocked()
 		}
@@ -286,6 +300,9 @@ func (w *writer) Write(p []byte) (int, error) {
 	}
 	w.mu.Unlock()
 	if w.head {
+		if err := w.over(); err != nil {
+			return 0, err
+		}
 		return len(p), nil
 	}
 	if err := w.send(chunk{data: bytes.Clone(p)}); err != nil {
@@ -303,13 +320,23 @@ func (w *writer) send(c chunk) error {
 	}
 }
 
+// over is the error of a write to an answer that is over, and nil before that.
+func (w *writer) over() error {
+	select {
+	case <-w.gone:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
 // FlushError is what http.NewResponseController(w).Flush calls.
 func (w *writer) FlushError() error {
 	w.mu.Lock()
 	if w.status == 0 {
 		w.writeHeaderLocked(200)
 	}
-	if w.head || w.status == 204 || w.status == 304 {
+	if w.status == 204 || w.status == 304 {
 		w.mu.Unlock()
 		return nil
 	}
@@ -320,6 +347,9 @@ func (w *writer) FlushError() error {
 		return nil
 	}
 	w.mu.Unlock()
+	if w.head {
+		return w.over()
+	}
 	return w.send(chunk{flush: true})
 }
 
@@ -331,6 +361,21 @@ func (w *writer) cut() { w.goneOnce.Do(func() { close(w.gone) }) }
 // run serves one request with h and returns the bites response: Bytes, NoContent, NotModified or
 // a Stream.
 func run(ctx context.Context, h http.Handler, req *http.Request, body []byte) (any, error) {
+	if req.Method != http.MethodHead {
+		return serve(ctx, nil, h, req, body)
+	}
+	// A HEAD is answered before its handler ends when the handler flushes or writes much, and
+	// nothing it does after that can be sent: its context is then cancelled, so an endless body ends.
+	ctx, cancel := context.WithCancel(ctx)
+	out, err := serve(ctx, cancel, h, req, body)
+	if s, ok := out.(bites.Stream); !ok || s.Done == nil {
+		cancel()
+	}
+	return out, err
+}
+
+// serve is run; cancel, which ends ctx, is given for a HEAD request only.
+func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *http.Request, body []byte) (any, error) {
 	r := req.WithContext(ctx)
 	if len(body) > 0 {
 		r.Body = io.NopCloser(bytes.NewReader(body))
@@ -342,7 +387,7 @@ func run(ctx context.Context, h http.Handler, req *http.Request, body []byte) (a
 		r.ContentLength = -1
 	}
 	w := &writer{
-		header: http.Header{}, head: r.Method == "HEAD",
+		header: http.Header{}, head: cancel != nil,
 		decided: make(chan struct{}), chunks: make(chan chunk), fin: make(chan struct{}), gone: make(chan struct{}),
 	}
 	stop := context.AfterFunc(ctx, w.cut)
@@ -381,7 +426,20 @@ func run(ctx context.Context, h http.Handler, req *http.Request, body []byte) (a
 		if panicked != nil {
 			return nil, fmt.Errorf("stdhttp: the handler panicked: %v", panicked)
 		}
+		if w.head && len(prefix) == 0 && status != 204 && status != 304 {
+			return headOnlyOf(status, hdr, nil), nil
+		}
 		return buffered(status, hdr, prefix), nil
+	}
+	if w.head {
+		out := headOnlyOf(status, hdr, prefix)
+		out.Done = func() { // after the head is written, or in place of it
+			stop()
+			cancel()
+			w.cut()
+			<-w.fin // the handler may not use the request after its answer is over
+		}
+		return out, nil
 	}
 	out := streamOf(status, hdr, prefix)
 	out.Write = func(ctx context.Context, sw *bites.StreamWriter) error {
@@ -462,9 +520,17 @@ func sniff(body []byte) string {
 	return http.DetectContentType(body)
 }
 
-// convert copies h without the fields the engine writes itself. keepType keeps Content-Type,
-// which a Bytes carries in its own field; for a stream without one, the type is sniffed from the
-// first bytes as net/http does.
+// headOnlyOf is the answer to a HEAD whose body the handler did not finish or did not write: with
+// the Content-Length the handler set, or none, since the length of the GET's body is not known.
+func headOnlyOf(status int, h http.Header, first []byte) bites.Stream {
+	out := streamOf(status, h, first)
+	out.Write = func(context.Context, *bites.StreamWriter) error { return nil } // not run for a HEAD
+	if n, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); err == nil && n >= 0 {
+		out = servehook.HeadLength(out, n).(bites.Stream)
+	}
+	return out
+}
+
 // streamOf is the Stream that carries a handler's status and headers: the handler's
 // Content-Type (or the one sniffed from first, or application/octet-stream when there is nothing
 // to sniff) goes in ContentType, the one place a Stream takes it, and the rest in Header.
@@ -478,6 +544,9 @@ func streamOf(status int, h http.Header, first []byte) bites.Stream {
 	return bites.Stream{Status: status, ContentType: ct, Header: hdr}
 }
 
+// convert copies h without the fields the engine writes itself. keepType keeps Content-Type,
+// which a Bytes carries in its own field; for a stream without one, the type is sniffed from the
+// first bytes as net/http does.
 func convert(h http.Header, keepType bool, first []byte) bites.Header {
 	out := make(bites.Header, len(h)+1)
 	for k, v := range h {

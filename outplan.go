@@ -61,6 +61,8 @@ type outPlanSpec struct {
 	funcOff  uintptr // a stream's function
 	liveOff  uintptr // a Stream's Live flag
 	doneOff  uintptr // a stream's Done
+	sizedOff uintptr // a Stream's sized flag
+	lenOff   uintptr // a Stream's length, when it is sized
 	srcOff   uintptr // File: where the file is (fileSource)
 	attOff   uintptr // File, Bytes, Stream: the Attachment name
 	hasAtt   bool
@@ -197,6 +199,10 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 				}
 				f, _ = t.FieldByName("ContentType")
 				p.ctOff = f.Offset
+				f, _ = t.FieldByName("sized")
+				p.sizedOff = f.Offset
+				f, _ = t.FieldByName("length")
+				p.lenOff = f.Offset
 			}
 			if f, ok := t.FieldByName("Header"); ok {
 				p.hdrOff = f.Offset

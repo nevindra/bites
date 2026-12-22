@@ -797,6 +797,11 @@ func init() {
 		}
 		return nil, false, nil
 	}
+	servehook.HeadLength = func(stream any, n int64) any {
+		s := stream.(Stream)
+		s.sized, s.length = true, n
+		return s
+	}
 	servehook.NoDefaultTimeout = func() any {
 		return RouteOption(func(c *routeConfig) { c.noDefaultTimeout = true })
 	}

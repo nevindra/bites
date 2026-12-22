@@ -140,6 +140,10 @@ type Stream struct {
 	// recovered and logged. Done runs only once the Stream has been returned: a handler that takes
 	// something and then returns an error alone releases it itself. Nil does nothing.
 	Done func()
+
+	// The Content-Length a HEAD is answered with, set by stdhttp alone (servehook.HeadLength).
+	sized  bool
+	length int64
 }
 
 // Event is the head of one Server-Sent Event that EventSender.SendEvent sends: the fields that come
@@ -430,6 +434,10 @@ func (p *outPlan) writeStream(a *App, ex *engine.Exchange, src unsafe.Pointer, c
 			return
 		}
 		r.Header("Set-Cookie", string(v))
+	}
+	if !sse && *(*bool)(unsafe.Add(src, p.sizedOff)) {
+		ex.StreamSized(*(*int64)(unsafe.Add(src, p.lenOff)), run)
+		return
 	}
 	live := sse || *(*bool)(unsafe.Add(src, p.liveOff))
 	ex.Stream(live, run)

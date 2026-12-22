@@ -18,6 +18,7 @@ import (
 	"net/http/httputil"
 	_ "net/http/pprof"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,29 @@ func TestAReverseProxyMountedWithHandleForwardsMethodPathQueryBodyAndTheClientAd
 	// A body on GET, HEAD and DELETE is not read by a mount, so the upstream gets none.
 	if r := srv.Do(bitetest.Request{Method: "DELETE", Target: "/api/x", Body: []byte("gone")}); r.Status != 201 || r.Text() != "DELETE /api/x? body= xff=203.0.113.9" {
 		t.Fatalf("DELETE: %d %q", r.Status, r.Text())
+	}
+}
+
+func TestHEADOnAMountedReverseProxyKeepsTheUpstreamLength(t *testing.T) {
+	big := strings.Repeat("x", 100_000)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/up/big" {
+			w.Header().Set("Content-Length", strconv.Itoa(len(big)))
+			io.WriteString(w, big)
+			return
+		}
+		io.WriteString(w, "hello world")
+	}))
+	t.Cleanup(upstream.Close)
+	target, _ := url.Parse(upstream.URL)
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/up/", httputil.NewSingleHostReverseProxy(target)) })
+	for path, want := range map[string]string{"/up/small": "11", "/up/big": "100000"} {
+		if r := srv.Do(bitetest.Request{Method: "HEAD", Target: path}); r.Status != 200 || r.Get("content-length") != want || len(r.Body) != 0 {
+			t.Errorf("HEAD %s: %d %v", path, r.Status, r.Header)
+		}
+	}
+	if r := srv.Do(bitetest.Request{Method: "GET", Target: "/up/small"}); r.Get("content-length") != "11" || r.Text() != "hello world" {
+		t.Errorf("GET: %d %v %q", r.Status, r.Header, r.Body)
 	}
 }
 

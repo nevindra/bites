@@ -42,7 +42,7 @@ stdhttp.Handle(app.Public(), "/assets/", files)
 ```
 ### Methods
 
-A pattern with no method registers the handler for GET, POST, PUT, PATCH, DELETE and OPTIONS. A HEAD request is served by the GET route. Any other method is a 405 with an `Allow` header.
+A pattern with no method registers the handler for GET, POST, PUT, PATCH, DELETE and OPTIONS. A HEAD request is served by the GET route, with the `Content-Length` the handler set. Any other method is a 405 with an `Allow` header.
 
 Put the method in the pattern when you want fewer or more, as `http.ServeMux` does. `"GET /version"` is a read-only mount, and `"PROPFIND /dav/"` serves a method outside the standard set for a WebDAV handler.
 
@@ -90,6 +90,8 @@ The handler sees:
 - a context that is cancelled when the client leaves.
 
 It can write, set headers and flush. A handler that flushes streams, so a `pprof` profile of 30 seconds or an event stream reaches the client as it is written. A response the handler finishes before it flushes and before **32 KiB** is sent with a `Content-Length`.
+
+A HEAD is answered at the handler's first flush, or after **32 KiB**. The handler's context is then cancelled and its writes fail, since nothing more can be sent.
 
 It cannot:
 

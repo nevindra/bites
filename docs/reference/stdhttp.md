@@ -12,7 +12,9 @@ The handler sees the method, the decoded path (`RawPath` when it differs), the q
 
 It can `WriteHeader`, set `Header`, `Write` and `Flush` (also through `http.NewResponseController(w).Flush()`). The response is buffered and sent with a `Content-Length` when the handler returns before it flushes and before it has written 32 KiB; otherwise it is streamed, chunked. A 204 and a 304 carry no body and a `Write` on them returns `http.ErrBodyNotAllowed`. A panic is a 500 before the first flush and a cut connection after it.
 
-Not supported: `Hijack` and the deadline setters (the `ResponseController` returns an error), trailers and 1xx responses (dropped), HTTP/2 push, and a `Content-Length` set by the handler (the engine's replaces it). The request is built by a Provider that `Handle` registers on the Router ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). A mounted route shows in the OpenAPI document as operations answering `Bytes`, `Stream`, `NoContent` and `NotModified`.
+A HEAD request is served by the GET mount, and what the handler writes is dropped. It is answered when the handler returns, flushes or has written 32 KiB. Its `Content-Length` is that of a body the handler finished within 32 KiB, or the one the handler set, as `http.FileServer` and `httputil.ReverseProxy` do; with neither there is none. A handler still running once the head is sent has its context cancelled and its writes return an error, so an endless body ends.
+
+Not supported: `Hijack` and the deadline setters (the `ResponseController` returns an error), trailers and 1xx responses (dropped), HTTP/2 push, and a `Content-Length` set by the handler on any answer but a HEAD's (the engine's replaces it). The request is built by a Provider that `Handle` registers on the Router ([ADR 0023](../adr/0023-provided-sections-are-checked-at-registration.md)). A mounted route shows in the OpenAPI document as operations answering `Bytes`, `Stream`, `NoContent` and `NotModified`.
 
 ### `stdhttp.Handle`
 
@@ -28,7 +30,7 @@ Handle serves `h` on `pattern`, an `http.ServeMux` pattern: an optional method, 
 func Methods() []string
 ```
 
-Methods returns the set `Handle` registers for a pattern with no method, GET, POST, PUT, PATCH, DELETE and OPTIONS, in a slice of the caller's own. A HEAD request is served by the GET route, with the handler's body dropped and its `Content-Length` kept.
+Methods returns the set `Handle` registers for a pattern with no method, GET, POST, PUT, PATCH, DELETE and OPTIONS, in a slice of the caller's own. A HEAD request is served by the GET route, with the handler's body dropped and the `Content-Length` it set kept.
 
 ### `stdhttp.Handler`
 
