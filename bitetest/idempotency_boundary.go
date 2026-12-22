@@ -2,6 +2,7 @@ package bitetest
 
 import (
 	"context"
+	"encoding/binary"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -127,9 +128,16 @@ func idempotencyBoundaries(t *testing.T, newStore func(t *testing.T) idempotency
 	}
 }
 
+// claimTokens numbers the claims of claimState.
+var claimTokens atomic.Uint64
+
+// claimState claims "a" as a request of its own: a token no claim before it had, since a Store may
+// answer the token that holds a claim as it did the first time.
 func claimState(t *testing.T, ctx context.Context, s idempotency.Store, inFlight time.Duration) idempotency.State {
 	t.Helper()
-	e, err := s.Claim(ctx, idempotency.Claim{Key: "a", Fingerprint: "f", Token: idempotency.Token{15: 1}, InFlight: inFlight})
+	var token idempotency.Token
+	binary.BigEndian.PutUint64(token[:], claimTokens.Add(1))
+	e, err := s.Claim(ctx, idempotency.Claim{Key: "a", Fingerprint: "f", Token: token, InFlight: inFlight})
 	if err != nil {
 		t.Fatalf("Claim returned the error %v", err)
 	}
