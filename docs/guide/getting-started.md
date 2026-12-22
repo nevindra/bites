@@ -115,6 +115,8 @@ func main() {
 
 **Health checks:** `/livez` and `/readyz` are served by default.
 
+**First run:** the log warns that `Options.Hosts` is nil. List the hosts the app serves there. Behind a proxy that checks `Host`, set `Options.TrustProxyHost` instead ([Security](./security.md#serving-only-your-own-hosts)).
+
 For TLS, multiple listeners and proxies, see [Deploying](./deploying.md).
 
 ---
@@ -158,7 +160,7 @@ Content-Type: application/problem+json
 {"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"},{"location":"query.shout","message":"expected true or false","rule":"type"}]}
 ```
 
-The message never echoes the value the client sent. Bodies are checked the same way: an empty title, an unknown member or a missing `Content-Type` is a 400. See [Requests](./requests.md) and [Errors](./errors.md).
+The message never echoes the value the client sent. Bodies are checked the same way: an empty title or an unknown member is a 400. A body with no `Content-Type` is a **415**. See [Requests](./requests.md) and [Errors](./errors.md).
 
 ---
 
@@ -207,11 +209,10 @@ func TestGettingANote(t *testing.T) {
 
 ## Modules
 
-A feature with no third-party dependency is a package of the core module: `go get github.com/nevindra/bites` brings `cache`, `jwt`, `httpclient`, `storage` and `docsui`. A feature with one is in a module under `modules/`, one for each dependency: `modules/pg` holds `pg/jobs`, `pg/session` and the other Postgres packages. Until the first tag, fetch a module and the core at the same commit:
+A feature with no third-party dependency is a package of the core module: `go get github.com/nevindra/bites` brings `cache`, `jwt`, `httpclient`, `storage` and `docsui`. A feature with one is in a module under `modules/`, one for each dependency: `modules/pg` holds `pg/jobs`, `pg/session` and the other Postgres packages. A module and the core are tagged together. `go get` of a module brings the core it needs:
 
 ```sh
-go get github.com/nevindra/bites/modules/pg@<commit>
-go get github.com/nevindra/bites@<commit>
+go get github.com/nevindra/bites/modules/pg@latest
 ```
 
 Import the package before running `go get`; `go mod tidy` removes a module nothing imports.

@@ -29,6 +29,8 @@ Start an application with the generator:
 go install github.com/nevindra/bites/cmd/bites@latest
 bites new -auth example.com/notes
 cd notes && go mod tidy && docker compose up -d
+export APP_SESSION_KEY=$(openssl rand -hex 32) APP_SIGN_KEY=$(openssl rand -hex 32) # -auth only
+APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/notes go run .
 ```
 
 It writes an application that builds and passes its tests on the first run: typed settings, Postgres with declared statements and migrations, a job queue, one resource with its tests, a Dockerfile, CI, and the `AGENTS.md` and skills an agent reads first. `-auth` adds sign-up, sign-in, password reset and email verification as code the application owns ([A new application](docs/guide/new-application.md)).
@@ -66,6 +68,8 @@ func main() {
 	}
 }
 ```
+
+The first run logs a warning that `Options.Hosts` is nil. List the hosts the app serves there, or behind a proxy that checks `Host`, set `Options.TrustProxyHost`.
 
 A bad request gets a 400 that names the field:
 

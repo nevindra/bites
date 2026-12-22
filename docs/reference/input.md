@@ -39,7 +39,7 @@ A field of an Input says where its value comes from with one source tag, whose v
 | an untagged field of any other name | the Provider of its type | none |
 | an embedded struct | its fields join the Input with their own tags | as its fields |
 
-The retired `Path`, `Query`, `Header` and `Cookie` sections are refused: an Input that still has a field of one of those names whose type is a struct of fields panics at Registration with a message that gives the tags to write, ``Path is a Path section, which bites no longer reads: a field says where it comes from with its own tag, so write the fields on GetUser itself (or on a struct it embeds, to share them): ID int64 `path:"id"`; and read them as in.ID, not in.ID``. (A Provider's dependency struct, the third parameter of a Provider or a Policy function, is a different thing and keeps its `Header`, `Query`, `Path` and `Cookie` sections, [providers](./providers.md).)
+An untagged field has no source, so it is refused. A struct named `Path`, `Query`, `Header` or `Cookie` is no exception: ``GetUser.Path has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type struct { ID int64 } with app.Provide``. A Provider's dependency struct names each value with its own `header`, `cookie`, `query` or `path` tag too ([providers](./providers.md)).
 
 The text sources (`path`, `query`, `header`, `cookie` and a `Form`) decode each field by its type ([ADR 0042](../adr/0042-text-values-are-decoded-by-type.md)). A field may be a string, a bool (`true`, `false`, `1`, `0`), a signed or unsigned integer, a float, a `time.Time` (RFC 3339 with an offset, kept as sent), a `uuid.UUID` (the Go 1.27 standard library package `uuid`), a [`Date`](#date), any `encoding.TextUnmarshaler` (a type from another module is registered with [`TextFormat`](./app.md#textformat)), an enum, or a slice of one of these. A slice is filled from repeated keys (`?tag=a&tag=b`); a comma is not a separator, unless the field is tagged `,comma` (an element that holds a comma and is refused says so: `a list is read from a repeated key (?status=a&status=b); to read one comma-separated value, tag the field query:"status,comma"`). A number too large for its type is told the type's range, in a text source and in JSON alike: `expected an integer between -128 and 127`, or `expected a number between -3.4028235e+38 and 3.4028235e+38`. An enum is a string or an integer field tagged `validate:"oneof=won lost open"` ([rule tags](#rule-tags)); decoding refuses a value not listed.
 
@@ -56,13 +56,12 @@ The text sources (`path`, `query`, `header`, `cookie` and a `Form`) decode each 
 
 **Embedding.** An Input may embed a struct of tagged fields by value, so routes that share fields declare them once: with ``type spaceID struct{ ID uuid.UUID `path:"id"` }``, the Input `struct{ spaceID; Body Rename }` reads `in.ID` as if the field were its own, and a mistake is still located at `path.id`. The embedded type may be unexported and may itself embed such structs, and a struct like `Paging` of `query` fields is embedded the same way. An embedded struct that has no tagged field is a field like any other, the value a Provider gives (`struct{ User; Page Paging }` is filled by the Provider of `User`). An embedded pointer, and a tag on the embedded field itself (it would be read by nothing), are refused. Two fields with one source and one name are refused wherever they sit. Decision: [ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md).
 
-The optional methods of an Input are `Validate() error` on the pointer receiver ([errors](./errors.md#invalid)) and, on a Body or a Form type, the methods that describe it ([openapi](./openapi.md#descriptions-method)). `WireNames` and `Defaults` are retired: a name is written in the tag, and a default is `default:"50"`. A type that still has one on an Input, on a struct it embeds, or on its `Form` is refused, naming the tag to write.
+The optional methods of an Input are `Validate() error` on the pointer receiver ([errors](./errors.md#invalid)) and, on a Body or a Form type, the methods that describe it ([openapi](./openapi.md#descriptions-method)). `WireNames` and `Defaults` methods are not read: a name is written in the tag, and a default is `default:"50"`. `CommaSeparated` does nothing on a query or header list (tag a query field `,comma`), and the rule methods of earlier versions state nothing ([Rule methods are not read](#rule-methods-are-not-read)).
 
 What Registration refuses in an Input, each a row of the refusal table with the route label first and `registered at file.go:N` last. An Input with several mistaken fields lists them all at once. An Input written in the handler's signature is called `Input`.
 
 | Mistake | Reason in the message |
 |---|---|
-| a `Path`, `Query`, `Header` or `Cookie` section | ``GetUser.Path is a Path section, which bites no longer reads: a field says where it comes from with its own tag, ...`` |
 | a `{id}` in the pattern and no field for it | ``the pattern has {id}, but Empty has no field tagged path:"id": add one, as ID string `path:"id"` `` |
 | a `path` field and no wildcard | `ExtraPath.Org is tagged path:"org", but the pattern has no {org}: add the wildcard to the pattern, or read the value from the query` |
 | a `Body` on a GET, HEAD or DELETE route | `BodyOnGet.Body is the request body, but a GET route has no request body` |
@@ -78,7 +77,7 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 | a tag whose value holds a single backslash | ``its tag ... holds a backslash that Go cannot read, so Go reads none of it: in a tag's value a backslash is written twice, as pattern:"^\\d+$"`` |
 | a `Null` in a text field | `is a Null; text has no null, so the type would promise a state no request can produce: use Opt[T] for a value that may be missing` |
 | a struct in a text field | `is a struct; text holds one scalar, give it an UnmarshalText method or use a type of its own` |
-| a map in a `path`, `header` or `cookie` field or a `Form` | `MapPath.ID is a map, which only a query field reads, as ?id[key]=value; ...` |
+| a map in a `path`, `header` or `cookie` field or a `Form` | `MapPath.ID is a map, which only a query value reads, as ?id[key]=value; a path holds one value for each name, so give each key its own field` |
 | a map in a `query` field whose key is not a string | `the key of a map in a query is a string, because it is the text a client writes in the brackets, and int is not: use map[string]string` |
 | a map whose value is an `Opt`, a `Null`, a list or a struct | `a map value cannot be Opt[int], absence means nothing there`, `a map in a query holds one value for each key, and []string is a slice; a key sent twice is a 400, so there is no list under a key` |
 | a map with a `default` tag, or more than 4 maps in one Input | `MapDefault.Filter: default:"a": a map has no default: a map default would be one map shared by every request or a copy made for each`, `an Input can hold at most 4 query maps` |
@@ -96,8 +95,6 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 | a `json` tag or a `form` tag on a field of the Input | ``Q has a json tag, but json names a member of a JSON Body: a JSON body is one field named Body of a struct type, as Body struct{ Title string `json:"title"` }; a field of the Input that is not in the body says where it comes from with path, query, header or cookie, as `query:"limit"` `` |
 | a `,comma` option other than on a `query` slice, or any other option | `Q has path:"id,comma", but ,comma is read on a query value only`, `X has header:"X-Ids,comma", but a header slice is always a comma list, its lines joined as RFC 9110 section 5.3 says: drop ,comma`, `is tagged ,comma, which reads one comma-separated value into a slice, but it is a int: make it a slice, or drop ,comma` |
 | a header name that is not a token, a path name with `{`, `}`, `/` or a space | `has header:"X Token", which is not a header name: a header name is letters, digits and -, as X-Request-Id` |
-| a `WireNames` or `Defaults` method on the Input, an embedded struct or the `Form` | `X has a WireNames method, which bites no longer reads: the name a client sends is written on the field, as query:"page_size", header:"X-Token" or, in a Form, form:"page_size"`, `X has a Defaults method, which bites no longer reads: a default is a tag on the field, as query:"limit" default:"50"` |
-| a `CommaSeparated` or `Dimensions` method on a type | `bites_test.stages has a method CommaSeparated, which bites no longer reads: a list sent as one comma-separated value is a field tagged query:"tags,comma" (or header:"X-Tags,comma")` |
 | a `Validate` of the wrong type, with a value receiver, or on a Body or a Form type | see [`Invalid`](./errors.md#invalid) |
 | a `SignedURL` route whose query parameter is also read by a field | `X: the route is behind SignedURL, whose URL carries a query parameter "signature" of its own, and a query field or a Provider also reads "signature": rename that parameter, since the two would be one` |
 | a tag another framework reads for a rule (`binding`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minItems`, `maxItems`, `uniqueItems`, `minProperties`, `maxProperties`, `format`, `enum`, `required`), on an Input field or in a JSON `Body` | `tagMinLength.Q has a minLength tag, which bites does not read: a length is validate:"min=1,max=200"` |
@@ -106,7 +103,6 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 | a `default` tag on a path field, an `Opt`, a list, a map, a file, an `IfMatch` or a Body member, or one its own type or rules refuse | see [default tag](#default-tag) |
 | an `example` tag its own field refuses | see [example tag](#example-tag) |
 | a rule tag on the `Form` field itself, and `readonly` or `example` on the `Body` field | `X.Form has a validate tag, but a Form is a struct of fields and has no rule of its own: write the rules on its fields` |
-| a type that still declares a rule method (`Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `Pattern`, `Format`, `Values`, `Check`, `Example`, `ServerOnly`) | see [A type that still declares a rule method](#a-type-that-still-declares-a-rule-method) |
 
 Guide: [requests](../guide/requests.md) and [validation](../guide/validation.md). Decisions: [ADR 0010](../adr/0010-one-input-struct-with-sections-by-field-name.md), [ADR 0011](../adr/0011-one-naming-policy-for-wire-names.md), [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
 
@@ -728,7 +724,6 @@ POST /x: TagPatternDot.Body.S: pattern:"^.+$": uses ., which RE2 reads as any ch
 | a map, a file or an `IfMatch` | `MapDefault.Filter: default:"a": a map has no default: a map default would be one map shared by every request or a copy made for each` |
 | a value its type or rules refuse | `DefRangeIn.Limit has default:"500", which its own type or rules refuse: expected an integer between 1 and 100` |
 | a member of a JSON `Body` | a refusal naming the field: use `Opt[T]` and `Or` in the handler, or a `Form`, whose fields are read like a query |
-| a `Defaults` method on the Input, an embedded struct or the `Form` | `X has a Defaults method, which bites no longer reads: a default is a tag on the field, as query:"limit" default:"50"` |
 
 <!-- compiles: decls -->
 
@@ -748,14 +743,9 @@ type PagedQuery struct {
 GET /x: the API description cannot describe TagExampleQuery.H: example:"ab" is refused by the field's own type or rules: must be between 3 and 12 characters: change the example so the field accepts it
 ```
 
-### A type that still declares a rule method
+### Rule methods are not read
 
-Rules were once methods of a named type (`Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `Pattern`, `Format`, `Values`, `Check`, `Example`, `ServerOnly`). They are no longer read, so a type that still declares one, with the rule's signature, is refused wherever it is decoded, encoded or described, with the tag that states the same rule. A method of one of those names with another signature is the domain's own and is left alone. `Check` has no tag: its rule is a tag, the type's own `UnmarshalText`, or the Input's `Validate`. `pg.Sort` keeps its `Values`, the one list of a type that the SQL reads too.
-
-```text
-GET /x: OldLengthIn.Slug: bites_test.oldLength has a Length method, which is no longer read: rules are tags of the field (ADR 0021), so remove the method and write validate:"min=3,max=40" on each field of type bites_test.oldLength
-POST /x: OldCheckIn.Body.S: bites_test.oldCheck has a Check method, which is no longer read: state the rule as a tag of the field (validate:"email", pattern:"..."), parse and check the value in the type's UnmarshalText, or check it in the Input's Validate
-```
+Rules were once methods of a named type (`Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `Pattern`, `Format`, `Values`, `Check`, `Example`, `ServerOnly`). A method of one of those names is now the type's own. Registration does not read it, so the rule it states is not checked: write it as a tag of the field. [`bites vet`](./tools.md#bites-vet) reports such a method (`retired-method`) with the tag to write. `pg.Sort` keeps its `Values`, the one list of a type that the SQL reads too.
 
 ### One set of rules for a named type
 
@@ -809,7 +799,7 @@ A body whose `Content-Type` the route does not accept is a 415, a JSON body sent
 | two members for one element, an attribute and an element or an `a>b` group with one name, a value and an `a>b` group with one name, a recursive type | a sentence of its own naming both fields |
 | a name that is not an XML name, or one with a prefix | `... has the name "a<b", which is not an XML name: ...`, `... has the name "xml:lang": a tag takes no prefix, so give the namespace itself, as xml:"http://www.w3.org/XML/1998/namespace lang,attr"` |
 | the attribute `xmlns`, the namespace `http://www.w3.org/2000/xmlns/`, an element in the `xml` namespace | a sentence of its own for each, saying what to write instead |
-| a `time.Duration`, a rule method that is no longer read | the sentence a query or JSON value of the type gets |
+| a `time.Duration` | the sentence a query or JSON value of the type gets |
 | an XML struct inside JSON (a JSON member, a list Body, an `Events[T]`, a message) | `... xmlEvent is an XML struct (it has XMLName), which is read and written as XML only as a whole Body or the Body of an answer, never inside JSON: make it the Body itself, or give the JSON shape a type of its own without XMLName` |
 
 Allocations: an XML POST with an XML answer is 31 ([ADR 0003](../adr/0003-the-trade-budget.md)).
@@ -843,8 +833,8 @@ Refused at Registration (each a row of the refusal table, after the route label)
 |---|---|
 | a `Form` and a `Body` in one Input | `UploadFile has both UploadFile.Body and UploadFile.Form, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader` |
 | a `Form` on a GET, HEAD or DELETE route | `GET /x: X.Form is the request body, but a GET route has no request body` |
-| a `Form` that is not a struct | `X.Form is int; a Form is a struct whose members are the form fields, and a member that may be missing is an Opt inside it` |
-| a `Form` that is a pointer | `X.Form is a pointer; a Form is a struct taken by value, and a pointer cannot say whether nil meant absent or null` |
+| a `Form` that is not a struct | `X.Form is int; a Form is a struct whose fields are the form fields, and a field that may be missing is an Opt inside it` |
+| a `Form` that is a pointer | `X.Form is a pointer; a section is a struct taken by value, and a pointer cannot say whether nil meant absent or null` |
 | a `Form` and an `Upload` in one Input | `X holds a Form and an Upload; a request body is read one way` |
 | a `Null` or a nested struct member | the text a query field gets |
 | a `form` tag that names nothing, is `-`, or a source tag on a member | `X.Form.Title has a query tag, but a Form member takes its name from form, not query: write form:"q", or move the field out of the Form onto the Input` |

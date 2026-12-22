@@ -247,7 +247,7 @@ Every operation has an `operationId`, which a client generator names its method 
 app.Public().Get("/users/{id}/avatar", getUser, bites.OperationID("getAvatar"))
 ```
 
-Two operations whose ids a generator would make one method of are refused at the second route's line, naming the first. Examples are `listUsers` and `list_users`, or `GET /x` and `GET /x/`, which both make `getX`. Give one of them an `OperationID`.
+Two operations whose ids a generator would make one method of are refused at the second route's line, naming the first. Examples are `listUsers` and `list_users`, or `GET /x` and `GET /x/{$}`, which both make `getX`. Give one of them an `OperationID`.
 
 ### Field descriptions
 
@@ -520,7 +520,7 @@ Routes on a method OpenAPI 3.1 has no name for are not in the document. A route 
 - Two routes whose paths differ only in the names of their wildcards (`/u/{id}` and `/u/{uid}`) are one path to OpenAPI. The second is refused naming the first.
 - A route twice for one method and path template.
 
-Calling `OpenAPI` twice, with a path that is not a plain absolute path, or with no `Title` or `Version`, panics.
+`Check` also refuses a second `OpenAPI` call, a path that is not a plain absolute path, and an `Info` with no `Title` or `Version`.
 
 ```text
 OpenAPI d: the path must start with a slash and have no wildcard, query or fragment

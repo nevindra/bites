@@ -284,6 +284,19 @@ func TestAnAppWithNoHostsWarnsAtStartThatPublicHostAnswersTheClientsHostAndOneWi
 	}
 }
 
+// A first run behind a proxy that checks Host has one line to silence, so the warning names it.
+func TestTheFirstRunWarningNamesTrustProxyHost(t *testing.T) {
+	var b lockedBuilder
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&b, nil))})
+	app.Public().Get("/hello", ok[Empty])
+	bitetest.New(t, app)
+	for _, want := range []string{"Options.Hosts", "set Options.TrustProxyHost"} {
+		if !strings.Contains(b.String(), want) {
+			t.Fatalf("the start-up warning does not name %q:\n%s", want, b.String())
+		}
+	}
+}
+
 func TestTrustProxyHostBesideHostsListPanicsInNew(t *testing.T) {
 	defer func() {
 		v := recover()

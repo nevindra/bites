@@ -6,7 +6,10 @@
 
 `github.com/nevindra/bites/modules/redis/cache` is a package of the `modules/redis` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that depends on `github.com/redis/go-redis/v9` and on [`cache`](./cache.md), and works with Redis 4.0 or later and with Valkey. Its tests run when `BITES_REDIS_URL` names a server (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suite on a cluster. The decision is [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md) and [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md). It passes [`cachetest.TestStore`](./cache.md#cachetestteststore) and [`cachetest.TestLock`](./cache.md#cachetesttestlock).
 
+<!-- compiles: body -->
 ```go
+import rediscache "github.com/nevindra/bites/modules/redis/cache"
+
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true}) // Valkey too
 store := rediscache.New(client)
 app.Manage(store) // optional: Check pings the server before the app accepts connections

@@ -6,7 +6,11 @@
 
 `github.com/nevindra/bites/modules/redis/idempotency` is a package of the `modules/redis` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that depends on `github.com/redis/go-redis/v9` and works with Valkey as it does with Redis, version 7.0 or later (Valkey 7.2 or later), since its scripts declare flags; its tests pass against Redis 7.4 and Valkey 8.1. Its tests run when `BITES_REDIS_URL` names a server (`redis://127.0.0.1:56379`) and are skipped, with a message naming it, otherwise. The decision is [ADR 0118](../adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md), on the pattern of [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md). It passes [`bitetest.TestIdempotencyStore`](./bitetest.md#bitetesttestidempotencystore) and is held to `specs/idempotency` by its conformance and mutations.
 
+<!-- compiles-with: func createPayment(context.Context, struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil } -->
+<!-- compiles: body -->
 ```go
+import redisidempotency "github.com/nevindra/bites/modules/redis/idempotency"
+
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := redisidempotency.New(client)
 app.Manage(store) // Check pings the server and reads its eviction policy before the app serves

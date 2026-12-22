@@ -7,7 +7,7 @@ Issues and pull requests are welcome. For anything larger than a fix, open an is
 ```sh
 go test ./...                         # the core
 go test -race ./...                   # and with the race detector
-cd specs && npm ci && go test ./...   # the TLA+ specs (needs Node.js)
+cd specs && go test ./...             # the TLA+ specs: needs tlz in PATH (or BITES_TLZ) and the variables specs/README.md names
 ```
 
 Each module under `modules/` is its own Go module holding the packages that share a third-party dependency, tested from its folder (`cd modules/pg && go test -p 1 ./...`; `-p 1` because the packages of a module share one database); `go.work` joins them to the core, and `GOWORK=off go test ./...` in a module tests that its pin of the core is enough. A feature with no dependency is a package of the core module.

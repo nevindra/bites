@@ -8,7 +8,7 @@
 go get github.com/nevindra/bites/docsui
 ```
 
-`docsui` is a package of the core module, so an app that does not import it does not link it. See [Getting started](./getting-started.md) for fetching bites before the first release.
+`docsui` is a package of the core module, so an app that does not import it does not link it. See [Getting started](./getting-started.md) for installing bites.
 
 [The OpenAPI document](./openapi.md) says what the API is. This page is the browsable version of it.
 
@@ -38,7 +38,7 @@ docsui.Mount(app.Public(), "/docs", docsui.Config{SpecURL: "openapi.json"})
 
 ## The version and the CDN
 
-The browser loads the interface from `https://cdn.jsdelivr.net/npm` at an exact version, so the page you tested is the page it gets. The defaults are `docsui.SwaggerVersion` and `docsui.ScalarVersion`. They were not fetched when the module was written, so confirm one on the CDN or set your own:
+The browser loads the interface from `https://cdn.jsdelivr.net/npm` at an exact version, so the page you tested is the page it gets. The defaults are `docsui.SwaggerVersion` and `docsui.ScalarVersion`. To move to another version, confirm it on the CDN and set it:
 
 <!-- compiles: body -->
 ```go

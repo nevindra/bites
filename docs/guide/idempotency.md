@@ -112,6 +112,8 @@ Each claims a key in one atomic step across instances, so the handler runs once 
 <!-- compiles-with: var url bites.Secret -->
 <!-- compiles: body -->
 ```go
+import pgidempotency "github.com/nevindra/bites/modules/pg/idempotency"
+
 pool := pg.Open(url, pg.Options{})
 store := pgidempotency.New(pool)
 app.Manage(pool, store) // the pool makes the table at start; the Store checks it and deletes ended rows
@@ -121,6 +123,8 @@ app.Public().Post("/accounts/{account}/charges", charge, bites.Use(pay))
 
 <!-- compiles: body -->
 ```go
+import redisidempotency "github.com/nevindra/bites/modules/redis/idempotency"
+
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := redisidempotency.New(client)
 app.Manage(store) // Check pings the server, and warns when it may evict a key

@@ -70,7 +70,10 @@ An app that holds a `*pgxpool.Pool` and not a `pg.Pool` gives `Manage` [`pgmigra
 
 <!-- compiles: body -->
 ```go
-import pgsession "github.com/nevindra/bites/modules/pg/session"
+import (
+	pgmigrate "github.com/nevindra/bites/modules/pg/migrate"
+	pgsession "github.com/nevindra/bites/modules/pg/session"
+)
 
 pool, err := pgxpool.New(ctx, cfg.DatabaseURL.Reveal()) // a bites.Secret
 if err != nil {

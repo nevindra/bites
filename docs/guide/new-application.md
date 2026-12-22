@@ -17,9 +17,11 @@ cd notes
 go mod tidy
 docker compose up -d
 BITES_PG_URL=postgres://postgres:postgres@localhost:5432/postgres go test ./...
+export APP_SESSION_KEY=$(openssl rand -hex 32) APP_SIGN_KEY=$(openssl rand -hex 32) # -auth only
 APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/notes go run .
 ```
 
+- An `-auth` application requires `APP_SESSION_KEY` and `APP_SIGN_KEY`, 64 hexadecimal characters each. It refuses to start without them.
 - The files go into a directory named after the last element of the path, or the one given after it (`bites new example.com/notes ./api`). A directory that exists and is not empty is refused.
 - The command writes files and runs nothing. It prints what it wrote and the commands above.
 - Its `go.mod` requires bites at the version the command was built from. `go mod tidy` adds each module it imports at its latest.

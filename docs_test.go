@@ -6,7 +6,9 @@ import (
 	"go/ast"
 	"go/format"
 	"go/parser"
+	"go/scanner"
 	"go/token"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -1141,5 +1143,223 @@ func TestEveryGoBlockMarkedCompilesIsGofmtClean(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+var tableRuleRe = regexp.MustCompile(`^\|( *:?-{3,}:? *\|)+$`)
+
+// tableCells counts the cells of one row of a Markdown table: a pipe written \| is a character.
+func tableCells(row string) int {
+	return strings.Count(strings.ReplaceAll(row, `\|`, ""), "|") - 1
+}
+
+func TestEveryRowOfADocsTableHasAsManyCellsAsItsHeader(t *testing.T) {
+	p := readPage(t, "docs/README.md")
+	want := 0
+	for i, l := range p.lines {
+		if !strings.HasPrefix(l, "|") {
+			want = 0
+			continue
+		}
+		if want == 0 {
+			if i+1 >= len(p.lines) || !tableRuleRe.MatchString(p.lines[i+1]) {
+				t.Errorf("%s:%d: a table has no rule under its header", p.path, i+1)
+			}
+			want = tableCells(l)
+			continue
+		}
+		if got := tableCells(l); got != want {
+			t.Errorf("%s:%d: a row of %d cells in a table of %d columns", p.path, i+1, got, want)
+		}
+	}
+}
+
+func TestTheGuideIndexListsEveryGuidePage(t *testing.T) {
+	linked := map[string]bool{}
+	for _, l := range readPage(t, "docs/guide/README.md").lines {
+		for _, m := range linkRe.FindAllStringSubmatch(l, -1) {
+			linked[m[1]] = true
+		}
+	}
+	files, _ := filepath.Glob(filepath.FromSlash("docs/guide/*.md"))
+	for _, f := range files {
+		if name := filepath.Base(f); name != "README.md" && !linked["./"+name] {
+			t.Errorf("docs/guide/README.md does not list %s", name)
+		}
+	}
+}
+
+var (
+	// quotedRouteRe is the route label a refusal opens with.
+	quotedRouteRe = regexp.MustCompile(`^(GET|POST|PUT|PATCH|DELETE|HEAD|WS|WebSocket) /\S*?: `)
+	// quotedGoPathRe is a refusal that opens with a Go path instead of a route.
+	quotedGoPathRe = regexp.MustCompile(`^\w+(\.\w+)+:? [a-z]|^\w+\.\w+\[[\w.]+\]: |^\w+ (is|holds|has) .{30,}`)
+	formatVerbRe   = regexp.MustCompile(`%[-+# 0-9.*\[\]]*[a-zA-Z]`)
+	// variableWordRe marks a word of a quoted message that is the reader's code and not the
+	// framework's: a literal, a Go path, a name with a capital, a route.
+	variableWordRe = regexp.MustCompile(`["\[\]{}()=*<>` + "`" + `0-9/]|\w\.\w|^[A-Z]`)
+	clauseRe       = regexp.MustCompile(`[:;,?] |\.\.\.`)
+)
+
+// quotedMessages calls fn for every refusal a page quotes: a code span, or a line of a text
+// block, that opens with a route label or a Go path.
+func quotedMessages(p mdPage, fn func(n int, message string)) {
+	fence := ""
+	for i, l := range p.lines {
+		trim := strings.TrimSpace(l)
+		if strings.HasPrefix(trim, "```") {
+			if fence == "" {
+				fence = "block " + strings.TrimPrefix(trim, "```")
+			} else {
+				fence = ""
+			}
+			continue
+		}
+		if fence != "" {
+			if fence == "block text" && quotedRouteRe.MatchString(l) {
+				fn(i+1, trim)
+			}
+			continue
+		}
+		for rest := l; ; {
+			open := strings.IndexByte(rest, '`')
+			if open < 0 {
+				break
+			}
+			n := 1
+			for open+n < len(rest) && rest[open+n] == '`' {
+				n++
+			}
+			rest = rest[open+n:]
+			end := strings.Index(rest, strings.Repeat("`", n))
+			if end < 0 {
+				break
+			}
+			if span := strings.TrimSpace(rest[:end]); quotedRouteRe.MatchString(span) || quotedGoPathRe.MatchString(span) {
+				fn(i+1, span)
+			}
+			rest = rest[end+n:]
+		}
+	}
+}
+
+// sourceText is every string literal of the Go files that are not tests, the pieces of a
+// concatenation joined and each format verb written as \x01.
+func sourceText(t *testing.T) string {
+	t.Helper()
+	var out strings.Builder
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if n := d.Name(); n == "testdata" || n == "docs" || (n != "." && strings.HasPrefix(n, ".")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var s scanner.Scanner
+		fset := token.NewFileSet()
+		s.Init(fset.AddFile(path, -1, len(src)), src, nil, 0)
+		joined := false
+		for {
+			_, tok, lit := s.Scan()
+			switch tok {
+			case token.EOF:
+				return nil
+			case token.STRING:
+				v, err := strconv.Unquote(lit)
+				if err != nil {
+					return fmt.Errorf("%s: %w", path, err)
+				}
+				if !joined {
+					out.WriteByte(0)
+				}
+				out.WriteString(v)
+				joined = false
+			case token.ADD:
+				joined = true
+			default:
+				joined = false
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return formatVerbRe.ReplaceAllString(out.String(), "\x01")
+}
+
+// saidBy reports whether source holds the words in a row, where one or two short stretches of
+// them may be what a format verb fills in.
+func saidBy(source string, words []string) bool {
+	type span struct{ from, to int }
+	var spans []span
+	for i := range words {
+		for j := i + 1; j <= min(len(words), i+3); j++ {
+			spans = append(spans, span{i, j})
+		}
+	}
+	try := func(filled ...span) bool {
+		n := 0
+		for _, f := range filled {
+			n += f.to - f.from
+		}
+		if n >= len(words)-1 {
+			return false
+		}
+		w := slices.Clone(words)
+		for _, f := range slices.Backward(filled) {
+			w = slices.Replace(w, f.from, f.to, "\x01")
+		}
+		return strings.Contains(source, strings.Join(w, " "))
+	}
+	if try() {
+		return true
+	}
+	for _, a := range spans {
+		if try(a) {
+			return true
+		}
+		for _, b := range spans {
+			if a.to < b.from && try(a, b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A page that quotes a refusal no code produces teaches a fix for a mistake that is no longer
+// refused. Each message is cut into clauses, and every run of four words or more that is not the
+// reader's own code must be in a string of the source.
+func TestNoDocNamesAMessageNoSourceProduces(t *testing.T) {
+	source := sourceText(t)
+	for _, path := range layerPages(t) {
+		quotedMessages(readPage(t, path), func(n int, message string) {
+			body := quotedRouteRe.ReplaceAllString(message, "")
+			// What follows is the text of the application's own function.
+			body, _, _ = strings.Cut(body, "refused the route: ")
+			for _, clause := range clauseRe.Split(body, -1) {
+				var run []string
+				for _, w := range append(strings.Fields(clause), "=") {
+					if !variableWordRe.MatchString(w) {
+						run = append(run, w)
+						continue
+					}
+					if len(run) >= 4 && !saidBy(source, run) {
+						t.Errorf("%s:%d: no source says %q, quoted as part of a refusal: quote what the code says, or drop the row", path, n, strings.Join(run, " "))
+					}
+					run = nil
+				}
+			}
+		})
 	}
 }

@@ -110,7 +110,7 @@ Return the errors you return from an HTTP handler. The client gets the status an
 | `status.Error(codes.X, ...)` (direct, unwrapped) | as it is (`Internal` redacted to `internal error`) |
 | anything else, a wrapped gRPC status, a panic | `Internal`, `internal error`, the cause logged with the method |
 
-`Options.ErrorMapper` is consulted when a handler returns an unmapped error, so one mapper covers HTTP and gRPC alike. A `StatusError` code (`WithCode`) reaches the client as an `errdetails.ErrorInfo` detail (domain `bites`).
+The app's `Options.ErrorMapper` is consulted when a handler returns an unmapped error, so one mapper covers HTTP and gRPC alike. A `StatusError` code (`WithCode`) reaches the client as an `errdetails.ErrorInfo` detail (domain `bites`).
 
 A wrapped downstream gRPC status (`fmt.Errorf("billing: %w", err)`) does not pass through as its code, so internal details never leak.
 
@@ -132,7 +132,7 @@ The limits are on by default. `New` refuses a negative one.
 
 A handler that must be bounded sets its own with `context.WithTimeout`. An HTTP route's `Limits.HandlerTimeout` does not reach a gRPC method.
 
-Each call is one record, `grpc`, through the app's logger. It has `method`, `code`, `duration` and `peer`. `code` is what the client got, also for a message that could not be received or sent. It has `request_id` when the caller sent `x-request-id`, and `trace_id` and `span_id` when `Options.TraceContext` is enabled.
+Each call is one record, `grpc`, through the app's logger. It has `method`, `code`, `duration` and `peer`. `code` is what the client got, also for a message that could not be received or sent. It has `request_id` when the caller sent `x-request-id`, and `trace_id` and `span_id` when the app's `Options.TraceContext` is enabled.
 
 In the method, `bites.Logger(ctx)`, `bites.Now(ctx)`, `bites.AddLogAttrs(ctx, ...)`, `middleware.RequestIDFrom(ctx)` and `observe.TraceFrom(ctx)` work as in an HTTP handler. An outgoing call with `bites/httpclient` carries the trace on.
 

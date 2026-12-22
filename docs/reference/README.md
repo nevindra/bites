@@ -4,6 +4,8 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 
 **`go doc` reads the same comments.** `go doc github.com/nevindra/bites Form` works from any module that requires bites, and `go doc ./bitetest` from the repository's root. Each module under `modules/` has its own `go.mod` ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the root module does not contain it and `go doc ./modules/otel` from the root fails with `main module ... does not contain package`: run `go doc .` inside `modules/otel` (or `modules/otel/...`), or `go doc github.com/nevindra/bites/modules/otel` from an application whose `go.mod` requires it.
 
+**Package names:** some modules share a package name with the core or with each other, such as `session` and `jobs`. A snippet of a module then imports the module under its path without slashes: `pgsession`, `pgcache`, `pgmigrate`, `pgjobs`, `sqlitejobs`, `sqlitesession`, `redissession`. A page about one of `pg/jobs` or `sqlite/jobs` writes `jobs`.
+
 | Page | Covers |
 |---|---|
 | [App, Routers, options and serving](./app.md) | `New`, `App`, `Options`, `Check` and `RegistrationErrors`, `Router` and its route methods, `Use`, `ListenAndServe` and `Serve`, several listeners, `TLS` and Unix sockets, Components (`Manage`, `Runner`, `Checker`, `Readier`, `Migrator`), TLS certificates (`Certs`), shutdown, `Limits` and `Compression`, `TrustedProxies`, `Clock`, naming policies, `RegistrationError` |
@@ -522,7 +524,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [pattern tag](./input.md#pattern-tag)
 - [default tag](./input.md#default-tag)
 - [example tag](./input.md#example-tag)
-- [A type that still declares a rule method](./input.md#a-type-that-still-declares-a-rule-method)
+- [Rule methods are not read](./input.md#rule-methods-are-not-read)
 - [One set of rules for a named type](./input.md#one-set-of-rules-for-a-named-type)
 - [A key a map allows](./input.md#a-key-a-map-allows)
 - [Body types](./input.md#body-types)

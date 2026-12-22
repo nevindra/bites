@@ -298,8 +298,9 @@ A `Validate` that cannot be called is refused, naming the route, as is a rule ta
 - a `pattern` tag outside the subset RE2 and ECMA-262 read alike, or one that does not compile;
 - an `example` tag the field's own rules refuse;
 - a named type whose fields carry different rules across the app's Inputs, naming each field, its rules and its route's line ([One type, one set of rules](#one-type-one-set-of-rules));
-- a type that still declares a rule method (`Length`, `Range`, `Values`, `Check` and the rest). The methods are no longer read, so the message names the tag to write instead ([the reference](../reference/input.md#a-type-that-still-declares-a-rule-method));
 - a field with a tag another framework reads for a rule or a place (`binding`, `minLength`, `query` and the rest, listed under [Coming from Fiber or Gin](#coming-from-fiber-or-gin)), because bites would ignore it and the rule would not hold.
+
+A rule written as a method (`Length`, `Range`, `Values`, `Check`) is not read, so write the tag. [`bites vet`](../reference/tools.md#bites-vet) reports such a method.
 
 ## What it does not do
 

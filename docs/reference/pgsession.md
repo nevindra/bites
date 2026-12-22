@@ -6,9 +6,13 @@
 
 `github.com/nevindra/bites/modules/pg/session` is a package of the `modules/pg` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pg/session && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0082](../adr/0082-a-postgres-session-store-is-a-module.md); the interfaces it implements are [`SessionStore`](./security.md) and `OwnerSessionStore` ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)).
 
+<!-- compiles-with: var cfg struct{ DatabaseURL bites.Secret; DatabasePath string }; var keys []bites.Key; type Login struct{ UserID string }; func (l Login) SessionOwner() string { return l.UserID } -->
+<!-- compiles: body -->
 ```go
+import pgsession "github.com/nevindra/bites/modules/pg/session"
+
 db := pg.Open(cfg.DatabaseURL, pg.Options{})
-store := session.New(db)
+store := pgsession.New(db)
 app.Manage(db, store) // the pool makes the table at start; the store checks it and sweeps it
 logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```

@@ -6,7 +6,11 @@
 
 `github.com/nevindra/bites/modules/pg/idempotency` is a package of the `modules/pg` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that depends on `github.com/jackc/pgx/v5` and on [`modules/pg`](./pg.md) (the `pg.DB` the Store runs on). Its tests run when `BITES_PG_URL` names a Postgres (`postgres://postgres:pg@127.0.0.1:55433/postgres`) and are skipped, with a message naming it, otherwise. The decision is [ADR 0118](../adr/0118-an-idempotency-store-shared-by-instances-is-a-module-for-postgres-and-one-for-redis-held-to-the-idempotency-spec.md). It passes [`bitetest.TestIdempotencyStore`](./bitetest.md#bitetesttestidempotencystore) and is held to `specs/idempotency` by its conformance and mutations.
 
+<!-- compiles-with: var url bites.Secret; func createPayment(context.Context, struct{}) (bites.NoContent, error) { return bites.NoContent{}, nil } -->
+<!-- compiles: body -->
 ```go
+import pgidempotency "github.com/nevindra/bites/modules/pg/idempotency"
+
 pool := pg.Open(url, pg.Options{})
 store := pgidempotency.New(pool) // pgidempotency.NewWith(pool, pgidempotency.Options{Table: "pay_keys"}) for the knobs
 app.Manage(pool, store)          // the pool makes the table at start, the Store checks it and sweeps

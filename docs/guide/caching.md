@@ -31,6 +31,8 @@ When the cache must be one for the application, use one of two stores:
 
 <!-- compiles: body -->
 ```go
+import pgcache "github.com/nevindra/bites/modules/pg/cache"
+
 pool := pg.Open(url, pg.Options{})
 store := pgcache.New(pool) // pgcache.NewWith(pool, pgcache.Options{...}) for the table and the sweep
 app.Manage(pool, store)    // the pool makes the table at start; the Store checks it and deletes expired rows
@@ -39,6 +41,8 @@ c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 
 <!-- compiles: body -->
 ```go
+import rediscache "github.com/nevindra/bites/modules/redis/cache"
+
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := rediscache.New(client)
 app.Manage(store) // optional: its Check pings the server before the app serves requests

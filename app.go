@@ -1289,7 +1289,7 @@ func (a *App) logSettings() {
 		log("hosts", "any (checked by reverse proxy)", true)
 	} else {
 		log("hosts", "any", false)
-		a.log.Warn("bites: Options.Hosts is nil, so any Host is served and Request.PublicHost answers the Host the client sent: a link built from it (a password-reset mail, a Location) can name a host the client chose; set Options.Hosts to the hosts this app answers on, and do so behind a proxy that checks Host too, since the app is then still the last place a wrong Host can be refused")
+		a.log.Warn("bites: Options.Hosts is nil, so any Host is served and Request.PublicHost answers the Host the client sent: a link built from it (a password-reset mail, a Location) can name a host the client chose; set Options.Hosts to the hosts this app answers on, and do so behind a proxy that checks Host too, since the app is then still the last place a wrong Host can be refused; or, behind a proxy that validates Host, set Options.TrustProxyHost")
 	}
 	a.logGiven(log)
 	parking := "on"

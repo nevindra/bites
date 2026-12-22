@@ -128,7 +128,7 @@ See [Routing](./routing.md#matching-a-wildcard-to-a-field).
 
 ## Reading a query parameter
 
-A field tagged `query:"name"` is read from the query string by that name. A key the Input does not name is ignored unless you ask for it to be refused.
+A field tagged `query:"name"` is read from the query string by that name. A key the Input does not name is a 400, unless you ask for it to be ignored.
 
 - A repeated key fills a list: `?coupon=a&coupon=b` gives `Coupon` two values.
 - A comma is not a separator, because values contain commas.
@@ -189,7 +189,7 @@ For a duration, take an `int` named for its unit (`TimeoutSeconds int`) and conv
 | an enum | a string or an integer with the rule tag `validate:"oneof=won lost open"`; anything not listed is a 400 |
 | `encoding.TextUnmarshaler` | what its `UnmarshalText` accepts; the client never sees its error text |
 | a slice | the repeated key, one element each |
-| a slice tagged `,comma` | one value split at commas, in a query or a header field: `query:"stage,comma"` reads `?stage=won,lost` |
+| a slice tagged `,comma` | one value split at commas, in a query field: `query:"stage,comma"` reads `?stage=won,lost` |
 
 A repeated key for a field that is not a slice is a 400, never first-wins or last-wins. That closes parameter pollution. The rule tags of [Validation](./validation.md) are checked in any of these places.
 
@@ -246,10 +246,10 @@ Each element is decoded by its type with the rules after `dive`.
 
 An element cannot contain a comma, because nothing escapes it. If a value can, keep the repeated-key slice.
 
-- `,comma` is refused in `path` and `cookie` fields, a `Form` and a JSON body (where a list is an array), on a field that is not a slice, and as an option other than the one it is.
-- In a `header` field it reads one line, `X-Ids: 1, 2, 3`, trimming the spaces.
+- `,comma` is refused in `header`, `path` and `cookie` fields, a `Form` and a JSON body (where a list is an array), on a field that is not a slice, and as an option other than the one it is.
+- A header slice reads `X-Ids: 1, 2, 3` as three values with no option, trimming the spaces.
 - To bound the count, put `min` and `max` in the field's `validate` tag.
-- The `CommaSeparated` method of earlier versions is retired. A type that still has it is refused with this tag in the message.
+- A `CommaSeparated` method, as earlier versions wrote it, does nothing on a query or header field. Write the tag.
 
 ## A map in the query
 
@@ -316,7 +316,7 @@ With `Limit int` tagged `query:"limit" default:"50" validate:"min=1,max=100"`:
 - The API document gives the parameter `default: 50`.
 - Registration holds the default to the field's own rules, so `default:"500"` is refused before the first request.
 
-A default works on a query, header or cookie field and a member of a `Form`. A path parameter, an `Opt`, a list, a map, a file and a JSON body member have none (see [Rule tags](../reference/input.md#rule-tags)). The `Defaults` method of earlier versions is retired, and an Input that still has one is refused with the tag to write. Use `Opt` instead when the handler acts on the absence itself.
+A default works on a query, header or cookie field and a member of a `Form`. A path parameter, an `Opt`, a list, a map, a file and a JSON body member have none (see [Rule tags](../reference/input.md#rule-tags)). A `Defaults` method is not read: write the tag. [`bites vet`](../reference/tools.md#bites-vet) reports one. Use `Opt` instead when the handler acts on the absence itself.
 
 ## Wire names
 
@@ -382,7 +382,7 @@ Three more answers:
 - A JSON body whose `charset` is not UTF-8 is a 415.
 - **A body whose `Content-Type` the route does not accept is a 415**, including a JSON body sent with none. It is the one input mistake that is not a 400, because the media type is wrong and not the content.
 - **An empty JSON body is a 400 `required` at `body`.** A `[]byte` body may be empty, and so may a body typed `bites.Opt[T]` (below).
-- **A member the Body type does not have is a 400 `unknown field` at `body.<name>`.** A misspelt field is a lost write if it is dropped silently. Opt out per route or group with [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers). A query field never needs it, since it ignores keys it does not know.
+- **A member the Body type does not have is a 400 `unknown field` at `body.<name>`.** A misspelt field is a lost write if it is dropped silently. Opt out per route or group with [`AcceptUnknownMembers`](../reference/input.md#acceptunknownmembers). Query keys have a rule of their own ([Reading a query parameter](#reading-a-query-parameter)).
 
 <!-- compiles: body -->
 ```go

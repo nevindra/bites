@@ -176,7 +176,7 @@ func (h *Users) Get(ctx context.Context, in struct {
 
 ### Loading the resource a path names
 
-Load it in one call, with the owner in the `WHERE`. There is no route model binding: a Provider cannot read the path, and the line it would save is the one that says whose row it is.
+Load it in one call, with the owner in the `WHERE`. There is no route model binding. A Provider of a route cannot read the path, though [a Router's Provider](./policies.md#an-object-in-the-path) reads the wildcards of its prefix. The line a binding would save is the one that says whose row it is.
 
 A row of another user is the same 404 as a row that does not exist, so the answer does not say that it exists.
 

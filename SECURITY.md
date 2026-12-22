@@ -8,7 +8,7 @@ Say what is affected (the package or module, and the commit), what a client or a
 
 ## Supported versions
 
-bites is pre-1.0 and has no tag yet ([ADR 0034](docs/adr/0034-versioning-before-1-0.md)). Until the first tag, only the head of the default branch is supported: a fix lands there and nowhere else. Once tags exist, this section names the versions that receive fixes.
+bites is pre-1.0 ([ADR 0034](docs/adr/0034-versioning-before-1-0.md)). Its releases so far are [`v0.1.0`](docs/releases/v0.1.0.md) and [`v0.2.0`](docs/releases/v0.2.0.md). Only the head of the default branch is supported: a fix lands there, and no tag is patched.
 
 ## Scope
 

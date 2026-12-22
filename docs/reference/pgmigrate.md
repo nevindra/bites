@@ -8,7 +8,11 @@ An application does not call `Run`: it gives its sets to `app.Manage` and the [`
 
 `github.com/nevindra/bites/modules/pg/migrate` is a package of the `modules/pg` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/jackc/pgx/v5` at v5.10.0. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/pg/migrate && go test ./...`, and the tests that need a database run when `BITES_PG_URL` names one and are skipped, with a message naming it, otherwise. The decision is [ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md); the types are the core's [`migrate`](./migrate.md).
 
+<!-- compiles-with: var pool pgmigrate.DB; var files fs.FS; var sessions interface{ Migrations() migrate.Set } -->
+<!-- compiles: body -->
 ```go
+import pgmigrate "github.com/nevindra/bites/modules/pg/migrate"
+
 err := pgmigrate.Run(ctx, pool, migrate.FS("app", files, "migrations"), jobs.Migrations(), sessions.Migrations())
 if err != nil {
 	log.Fatal(err) // in a migration tool: a failed migration stops the deploy
@@ -49,7 +53,11 @@ Migrator returns the Component that runs the migration sets of an application on
 
 Given a `*pgxpool.Pool`, it runs on one connection of its own, opened for the migrations and closed after them, with `statement_timeout` set to 0 and no tracer, as `pg.Pool.Migrate` does. A statement that takes minutes is not stopped by a timeout the pool sets on every connection, a version marked `NoTransaction` has the one connection it needs, and the waits for another instance's lock hold no connection the app serves requests on. Given any other `DB` (a `*pgx.Conn`) it runs on `db` as it is, and a timeout of `db`'s own applies. What bounds a run is the context the app gives, whose limit is `Options.ComponentTimeout` (**30 seconds** unless set): a migration that outlasts it fails with an error that says to raise the option or to apply the migrations before the deploy with `Run` in a job. A nil `db` panics at the call. Allocations: none per request; it runs once, at start.
 
+<!-- compiles-with: var cfg struct{ DatabaseURL bites.Secret }; var migrations migrate.Set -->
+<!-- compiles: body -->
 ```go
+import pgmigrate "github.com/nevindra/bites/modules/pg/migrate"
+
 pool, err := pgxpool.New(ctx, cfg.DatabaseURL.Reveal()) // a bites.Secret
 if err != nil {
 	log.Fatal(err)

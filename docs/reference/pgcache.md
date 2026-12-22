@@ -6,7 +6,11 @@
 
 `github.com/nevindra/bites/modules/pg/cache` is a package of the `modules/pg` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)) that depends on `github.com/jackc/pgx/v5`, on [`modules/pg`](./pg.md) (the `pg.DB` the Store runs on) and on [`cache`](./cache.md). Its tests run when `BITES_PG_URL` names a Postgres (`postgres://postgres:pg@127.0.0.1:55433/postgres`) and are skipped, with a message naming it, otherwise. The decision is [ADR 0105](../adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md). It passes [`cachetest.TestStore`](./cache.md#cachetestteststore) and [`cachetest.TestLock`](./cache.md#cachetesttestlock).
 
+<!-- compiles-with: var url bites.Secret -->
+<!-- compiles: body -->
 ```go
+import pgcache "github.com/nevindra/bites/modules/pg/cache"
+
 pool := pg.Open(url, pg.Options{})
 store := pgcache.New(pool) // pgcache.NewWith(pool, pgcache.Options{SweepEvery: time.Hour}) for the knobs
 app.Manage(pool, store)    // the pool makes the table at start, the Store checks it and sweeps

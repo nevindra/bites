@@ -6,9 +6,13 @@
 
 `github.com/nevindra/bites/modules/redis/session` is a package of the `modules/redis` module ([ADR 0070](../adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)), so the core carries none of it. It depends on `github.com/redis/go-redis/v9` at v9.23.0 and works with Redis 4.0 or later and with Valkey. Its names are not checked by the documentation tests, which read the root, `bitetest`, `stdhttp` and `migrate`; its own tests are run with `cd modules/redis/session && go test ./...`, and the tests that need a server run when `BITES_REDIS_URL` names one (`redis://127.0.0.1:56379/0`) and are skipped, with a message naming it, otherwise; `BITES_REDIS_CLUSTER_ADDR` names a Redis Cluster node for the test that runs the suites against a cluster. The decision is [ADR 0093](../adr/0093-redis-and-valkey-stores-are-two-modules-and-every-change-is-one-lua-script.md); the interface it implements is [`SessionStore`](./security.md#sessionsessionstore) ([ADR 0056](../adr/0056-a-session-is-sealed-in-a-cookie-and-changed-by-returning-its-cookie.md)), and it passes [`bitetest.TestSessionStore`](./bitetest.md#bitetesttestsessionstore).
 
+<!-- compiles-with: var cfg struct{ DatabaseURL bites.Secret; DatabasePath string }; var keys []bites.Key; type Login struct{ UserID string }; func (l Login) SessionOwner() string { return l.UserID } -->
+<!-- compiles: body -->
 ```go
+import redissession "github.com/nevindra/bites/modules/redis/session"
+
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true}) // Valkey too
-store := session.New(client)
+store := redissession.New(client)
 app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
 logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```

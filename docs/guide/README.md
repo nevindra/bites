@@ -6,6 +6,8 @@ It is one of three layers. A guide page answers "how do I do this?". The [refere
 
 Every page opens with a line linking the same topic in the other two layers. Every Go block marked to compile is built by `go test`. The map of all three layers is [the documentation README](../README.md). The project's words are in [the glossary](../../GLOSSARY.md).
 
+**Package names:** some modules share a package name with the core or with each other, such as `session` and `jobs`. A snippet then imports the module under its path without slashes: `pgsession`, `pgcache`, `pgmigrate`, `pgjobs`, `sqlitejobs`, `sqlitesession`, `redissession`. A page about one of `pg/jobs` or `sqlite/jobs` writes `jobs`.
+
 Read the pages in order the first time. Afterwards each stands alone. `go doc` shows the same doc comments as the reference. For a module under `modules/`, which has its own `go.mod`, run it inside that module's directory or from an application that requires it ([reference](../reference/README.md)).
 
 Two complete programs show the pieces together, each its own Go module with its own tests:
@@ -35,19 +37,21 @@ Two complete programs show the pieces together, each its own Go module with its 
 19. [WebSockets](./websockets.md): typed routes, sending, topics, closing.
 20. [The OpenAPI document](./openapi.md): serving the API description the types carry, and enriching it.
 21. [Limits and timeouts](./limits.md): the limits on by default, and how to change them.
-22. [Deploying](./deploying.md): listening, TLS, graceful shutdown, health, gzip, proxies.
-23. [Observability](./observability.md): Observers, the access log, Prometheus metrics, following a request across services.
-24. [Testing](./testing.md): `bitetest`, a clock you move, a WebSocket client.
-25. [Mounting an http.Handler](./mounting-net-http.md): pprof, a file server or any `net/http` handler on a route.
-26. [The API documentation UI](./api-docs-ui.md): Swagger UI or Scalar from the `docsui` module.
-27. [Writing descriptions as doc comments](./doc-comments.md): doc comments become the API document's descriptions and deprecations.
-28. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
-29. [Background jobs](./background-jobs.md): work a request starts but does not wait for, with `pg/jobs`.
-30. [Calling other services](./http-client.md): outbound calls with the `httpclient` module.
-31. [Migrating the database](./migrations.md): numbered SQL files applied at start, once for all instances.
-32. [Using the database](./database.md): declared statements checked before the first request, rows into structs, transactions, pages, with `pg`.
-33. [Storing files](./storage.md): a directory, S3 or memory behind one interface, ranges, temporary URLs.
-34. [Caching and locks](./caching.md): `Remember`, stale values, counting in a window, locks across instances, with `cache`.
-35. [Working in the repository and releasing it](./releasing.md): `go.work`, `GOWORK=off`, the surface golden files, `cmd/release`.
-36. [Coming from Gin, Echo or Fiber](./coming-from-gin-echo-fiber.md): each task in the three frameworks and in bites, what bites leaves out, what waits on the roadmap.
-37. [Serving gRPC](./grpc.md): gRPC beside the HTTP routes with `grpcbites`, under the app's policies.
+22. [Configuration](./configuration.md): settings from flags, the environment and files, every wrong one listed at once, with the `config` module.
+23. [Using the database](./database.md): declared statements checked before the first request, rows into structs, transactions, pages, with `pg`.
+24. [Migrating the database](./migrations.md): numbered SQL files applied at start, once for all instances.
+25. [SQLite](./sqlite.md): one file and one instance, with the `sqlite` module.
+26. [Deploying](./deploying.md): listening, TLS, graceful shutdown, health, gzip, proxies.
+27. [Observability](./observability.md): Observers, the access log, Prometheus metrics, following a request across services.
+28. [Testing](./testing.md): `bitetest`, a clock you move, a WebSocket client.
+29. [Mounting an http.Handler](./mounting-net-http.md): pprof, a file server or any `net/http` handler on a route.
+30. [The API documentation UI](./api-docs-ui.md): Swagger UI or Scalar from the `docsui` module.
+31. [Writing descriptions as doc comments](./doc-comments.md): doc comments become the API document's descriptions and deprecations.
+32. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.
+33. [Background jobs](./background-jobs.md): work a request starts but does not wait for, with `pg/jobs`.
+34. [Calling other services](./http-client.md): outbound calls with the `httpclient` module.
+35. [Storing files](./storage.md): a directory, S3 or memory behind one interface, ranges, temporary URLs.
+36. [Caching and locks](./caching.md): `Remember`, stale values, counting in a window, locks across instances, with `cache`.
+37. [Working in the repository and releasing it](./releasing.md): `go.work`, `GOWORK=off`, the surface golden files, `cmd/release`.
+38. [Coming from Gin, Echo or Fiber](./coming-from-gin-echo-fiber.md): each task in the three frameworks and in bites, what bites leaves out, what waits on the roadmap.
+39. [Serving gRPC](./grpc.md): gRPC beside the HTTP routes with `grpcbites`, under the app's policies.
