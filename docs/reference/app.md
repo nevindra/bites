@@ -181,7 +181,7 @@ type Options struct {
 
 Options are the settings of an App, given to [`New`](#new). A zero field is the safe default its entry below names, and the start-up log says, line by line, which settings are the defaults and which were given. A value that cannot work panics in `New` with a message that starts `Options.<Field>:` and the line of the call, so an Options value is written once and read in one place. Decision: [ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md).
 
-- **`Logger`** is where the start-up settings (each limit, marked `default` or `custom`), handler errors that are logged and recovered panics go. Nil is `slog.Default()`. `AccessLog` uses it when its own `Logger` is nil.
+- **`Logger`** is where the start-up settings (each limit, marked `default` or `custom`), handler errors that are logged and recovered panics go. So does a handler or a stream function that ends its goroutine with `runtime.Goexit` (`t.Fatal` called in one): an Error, at most one a minute, after which the connection closes with no answer. Nil is `slog.Default()`. `AccessLog` uses it when its own `Logger` is nil.
 - **`Clock`** is what the app measures its timeouts and its [`Task`](#jobtask)s on, and what [`Now`](#now) reads, so a test moves time instead of waiting for it. Nil is the real clock. `bitetest.NewClock` returns one that moves only when told to ([bitetest](./bitetest.md#bitetestnewclock)). Guide: [testing](../guide/testing.md). Decision: [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md).
 - **`Limits`** are the limits of [`Limits`](#limits). A zero field keeps its default. A negative field panics, because no limit can be switched off: `Options.Limits: Limits.MaxHead is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 8 KiB`. Every field has such a row in the refusal table. Guide: [limits and timeouts](../guide/limits.md). Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 - **`TrustedProxies`** names the proxies in front of the app: see [`TrustedProxies`](#trustedproxies). The zero value trusts none.
@@ -1227,7 +1227,7 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `BodyTimeout` | 30 s | 408, connection closed |
 | `IdleTimeout` | 60 s | connection closed |
 | `WriteTimeout` | 30 s | connection closed (applies to every chunk of at most 64 KiB of a stream) |
-| `MaxConns` | 90% of the process's file descriptor limit | not accepted: the engine stops calling accept |
+| `MaxConns` | 90% of the process's file descriptor limit | not accepted: the engine stops calling accept, and says it is full in a Warn at most once a minute, with `connections` and `max_conns` |
 | `MaxDepth` | 64 levels of JSON nesting | 400 |
 | `MaxRefusedDrain` | 256 KiB of unread request body drained after an early response or refusal (time-bounded) | draining stops and the connection closes |
 | `HandshakeTimeout` | 10 s, from accept to the end of a TLS handshake | connection closed |
@@ -1245,6 +1245,8 @@ Limits are the limits of ADR 0024 that the app has. A zero field takes its defau
 | `UploadMemory` | 32 MiB of multipart `Form` file bytes in memory, all requests together (one request keeps at most 256 KiB, fixed in code) | the file goes to a temporary file, with no answer |
 | `UploadDir` | `os.TempDir()`, where those files go, unlinked | `New` panics when it does not exist or is not writable |
 | `UploadRetryAfter` | 5 s, sent as `Retry-After` (rounded up to whole seconds, at least 1) on a 503 with `code: "upload_busy"` when `MaxInFlight` is reached | 503 with `code: "upload_busy"`, `Retry-After`, and connection closed |
+
+A request head over `MaxHead` or `MaxFields`, and one the parser refuses, is answered problem+json whose `detail` is the reason, naming the limit and its number for a 431, and the connection closes. Each is a Warn with `status`, `reason`, `remote` and `suppressed`, at most one a minute for the 431s and one a minute for the others; the line holds nothing the client sent.
 
 At most 20 errors are listed in a 400 and a message echoes at most 64 bytes of the client's value; these are fixed ([ADR 0012](../adr/0012-client-errors-are-400-problem-json.md)). An `Upload` route has no default `MaxBody` ([input](./input.md#upload)), and a multipart `Form` route has one derived from its types ([input](./input.md#a-multipart-form)); the 256 KiB and 32 MiB of `UploadMemory` are judgements, not measurements of a workload, and a spill directory on tmpfs is memory, which the start-up log warns about. The `MaxMessage` option sets the WebSocket limit for a route, and may not exceed `ReassemblyBudget`.
 

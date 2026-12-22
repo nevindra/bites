@@ -179,12 +179,18 @@ func appendStatusLine(b []byte, code int) []byte {
 
 // appendProblem appends the small problem+json body of ADR 0012 for an answer the engine
 // itself gives (a refused head, a panic, a missing response).
-// A request id a middleware gave is added as request_id (ADR 0012).
-func appendProblem(b []byte, code int, id string) []byte {
+// detail, when not "", is the framework's own text and needs no escaping. A request id a
+// middleware gave is added as request_id (ADR 0012).
+func appendProblem(b []byte, code int, detail, id string) []byte {
 	b = append(b, `{"title":"`...)
 	b = append(b, statusText(code)...)
 	b = append(b, `","status":`...)
 	b = strconv.AppendInt(b, int64(code), 10)
+	if detail != "" {
+		b = append(b, `,"detail":"`...)
+		b = append(b, detail...)
+		b = append(b, '"')
+	}
 	if code == 400 {
 		b = append(b, `,"errors":[]`...)
 	}

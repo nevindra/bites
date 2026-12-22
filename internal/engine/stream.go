@@ -649,8 +649,14 @@ func endOf(ok, keep bool) int {
 
 // callStream runs the user's function with the engine's recovery around it (ADR 0028).
 func (c *conn) callStream(run StreamRunner, w *StreamWriter, f *fault) (err error, panicked bool) {
+	returned := false
 	defer func() {
-		if v := recover(); v != nil {
+		v := recover()
+		if v == nil && !returned {
+			w.close(false)
+			c.exited("a stream function ended its goroutine", true)
+		}
+		if v != nil {
 			panicked = true
 			st := debug.Stack()
 			f.val, f.stack = v, st
@@ -659,5 +665,7 @@ func (c *conn) callStream(run StreamRunner, w *StreamWriter, f *fault) (err erro
 				"method", string(req.Method), "target", string(req.Target), "remote", c.nc.RemoteAddr().String())
 		}
 	}()
-	return run.Run(w), false
+	err = run.Run(w)
+	returned = true
+	return err, false
 }

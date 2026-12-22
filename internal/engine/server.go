@@ -60,7 +60,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"log/slog"
+	"math"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -174,14 +176,22 @@ type Server struct {
 	hsSuppressed atomic.Int64 // such failures skipped since that Warn
 	pxWarnAt     atomic.Int64 // when the last PROXY protocol Warn was written, ns; 0: never (ADR 0058)
 	pxSuppressed atomic.Int64 // such Warns skipped since
-	date         atomic.Pointer[dateEntry]
 
-	wOnce         sync.Once
+	headGate      warnGate // the Warn of a refused head that is malformed
+	headLimitGate warnGate // the Warn of a head over Limits.MaxHead or MaxFields
+	fullGate      warnGate // the Warn that MaxConns is reached
+	goexitGate    warnGate // the Error of a handler that ended its goroutine
+
+	date atomic.Pointer[dateEntry]
+
+	watcherMake   remake
+	makeWatcher   func() (*reqctx.Watcher, error) // tests: override for reqctx.NewWatcher
 	watcher       atomic.Pointer[reqctx.Watcher]
 	forceFallback bool // tests: use the reader goroutine even where epoll is available
 
-	pollOnce sync.Once
-	poll     atomic.Pointer[poller] // where idle connections park (park.go), made on the first park
+	pollMake   remake
+	makePoller func() (*poller, error) // tests: override for newPoller
+	poll       atomic.Pointer[poller]  // where idle connections park (park.go), made on the first park
 
 	wheelOnce sync.Once
 	wheel     atomic.Pointer[wheel.Wheel] // the heartbeats and close deadlines of every WebSocket and the idle timeouts of parked connections, made on first use (ADR 0039)
@@ -358,8 +368,13 @@ func (s *Server) serve(l net.Listener, tlsCfg *tls.Config, px *ProxyProtocol) er
 	for {
 		select {
 		case s.sem <- struct{}{}:
-		case <-s.quit:
-			return ErrServerClosed
+		default:
+			s.full()
+			select {
+			case s.sem <- struct{}{}:
+			case <-s.quit:
+				return ErrServerClosed
+			}
 		}
 		nc, err := l.Accept()
 		if err != nil {
@@ -411,12 +426,44 @@ func (s *Server) serve(l net.Listener, tlsCfg *tls.Config, px *ProxyProtocol) er
 	}
 }
 
+// retryable reports whether an Accept that failed with err may succeed later: the process or the
+// kernel is out of something for now, or the one connection being accepted failed on its way in
+// (a reset, a protocol error, a firewall rule, which Linux reports as EPERM).
 func retryable(err error) bool {
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
-	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ECONNABORTED)
+	for _, e := range [...]syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM,
+		syscall.ECONNABORTED, syscall.ECONNRESET, syscall.EPROTO, syscall.EPERM} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// full says that every place under MaxConns is taken, so that clients waiting in the backlog are
+// not a silence in the log.
+func (s *Server) full() {
+	if skipped, ok := s.fullGate.allow(s.now()); ok {
+		s.o.Logger.Warn("bites: the server holds Limits.MaxConns connections: a new one waits in the listener's backlog until one closes",
+			"connections", s.nconns.Load(), "max_conns", s.o.MaxConns, "suppressed", skipped)
+	}
+}
+
+// warnGate lets one line of a kind through each warnEvery and counts the ones it held back, for
+// a log line a client can cause as often as it likes.
+type warnGate struct{ at, skipped atomic.Int64 }
+
+// allow reports whether a line may be written at now, and how many were held back since the last.
+func (g *warnGate) allow(now time.Time) (skipped int64, ok bool) {
+	t, last := now.UnixNano(), g.at.Load()
+	if last != 0 && t-last < int64(warnEvery) || !g.at.CompareAndSwap(last, t) {
+		g.skipped.Add(1)
+		return 0, false
+	}
+	return g.skipped.Swap(0), true
 }
 
 func (s *Server) add(c *conn) bool {
@@ -629,12 +676,57 @@ func (s *Server) closeWatcher() {
 
 // getWatcher creates the engine-wide epoll watcher on first use; nil means use the fallback.
 func (s *Server) getWatcher() *reqctx.Watcher {
-	s.wOnce.Do(func() {
-		if w, err := reqctx.NewWatcher(); err == nil {
-			s.watcher.Store(w)
+	mk := s.makeWatcher
+	if mk == nil {
+		mk = reqctx.NewWatcher
+	}
+	return madeOnUse(s, &s.watcherMake, &s.watcher, mk,
+		"bites: the disconnect watcher could not be made, so a goroutine watches each request instead; it is tried again")
+}
+
+// remakeAfter is the least time between two tries to make the poller or the watcher after one
+// failed.
+const remakeAfter = time.Second
+
+// remake is the state of a thing made on first use and tried again after a failure: a process out
+// of descriptors for a moment gets them back, and must not go without for the rest of its life.
+type remake struct {
+	next   atomic.Int64 // no try before this, ns on the engine's clock
+	mu     sync.Mutex
+	warned bool
+}
+
+// madeOnUse returns what at holds, making it with mk when it holds nothing. nil means it could
+// not be made now; the first such failure is a Warn that says failed. Off Linux neither thing
+// exists, so it is not tried twice and nothing is said.
+func madeOnUse[T any](s *Server, r *remake, at *atomic.Pointer[T], mk func() (*T, error), failed string) *T {
+	if v := at.Load(); v != nil {
+		return v
+	}
+	now := s.now().UnixNano()
+	if now < r.next.Load() {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if v := at.Load(); v != nil || now < r.next.Load() {
+		return v
+	}
+	v, err := mk()
+	switch {
+	case err == nil:
+		at.Store(v)
+		return v
+	case runtime.GOOS != "linux":
+		r.next.Store(math.MaxInt64)
+	default:
+		r.next.Store(now + int64(remakeAfter))
+		if !r.warned {
+			r.warned = true
+			s.o.Logger.Warn(failed, "err", err)
 		}
-	})
-	return s.watcher.Load()
+	}
+	return nil
 }
 
 type dateEntry struct {

@@ -5,10 +5,14 @@ package engine
 import (
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nevindra/bites/internal/clock"
+	"github.com/nevindra/bites/internal/reqctx"
 )
 
 // TestStaleGenerationEpollEventIsDropped checks the CheckGen guard in poller.loop: an epoll
@@ -148,5 +152,58 @@ func TestParkUsesCASWhenWokenDuringRegistration(t *testing.T) {
 		if err := send(400 * time.Millisecond); err != nil {
 			t.Fatalf("request %d after park failed (connection stranded?): %v", i, err)
 		}
+	}
+}
+
+func TestAPollerOrWatcherThatCouldNotBeMadeIsTriedAgainLaterAndTheFailureIsLoggedOnce(t *testing.T) {
+	var buf lockedBuf
+	clk := clock.NewFake(epoch)
+	s := New(okHandler("x"), Options{Clock: clk, Logger: slogTo(&buf)})
+	short := true
+	s.makePoller = func() (*poller, error) {
+		if short {
+			return nil, syscall.EMFILE
+		}
+		return newPoller()
+	}
+	s.makeWatcher = func() (*reqctx.Watcher, error) {
+		if short {
+			return nil, syscall.EMFILE
+		}
+		return reqctx.NewWatcher()
+	}
+	for range 2 {
+		if s.getPoller() != nil || s.getWatcher() != nil {
+			t.Fatal("made with no descriptors left")
+		}
+		clk.Advance(time.Second)
+	}
+	if got := buf.String(); strings.Count(got, "the poller for idle connections") != 1 || strings.Count(got, "the disconnect watcher") != 1 {
+		t.Fatalf("want one Warn for each, got:\n%s", got)
+	}
+	short = false
+	p, w := s.getPoller(), s.getWatcher()
+	if p == nil || w == nil {
+		t.Fatalf("not tried again: poller %v, watcher %v", p, w)
+	}
+	p.close()
+	w.Close()
+}
+
+func TestAPollerThatFailedIsNotTriedAgainWithinASecond(t *testing.T) {
+	clk := clock.NewFake(epoch)
+	s := New(okHandler("x"), Options{Clock: clk, Logger: quietLogger()})
+	tries := 0
+	s.makePoller = func() (*poller, error) { tries++; return nil, syscall.EMFILE }
+	s.getPoller()
+	clk.Advance(time.Second - time.Nanosecond)
+	s.getPoller()
+	if tries != 1 {
+		t.Fatalf("%d tries within a second of a failure, want 1", tries)
+	}
+	clk.Advance(time.Nanosecond)
+	s.getPoller()
+	if tries != 2 {
+		t.Fatalf("%d tries a second after a failure, want 2", tries)
 	}
 }

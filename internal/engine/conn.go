@@ -254,7 +254,7 @@ func (c *conn) handshake() {
 	c.serve()
 }
 
-// warnEvery is the least time between two Warn lines about client-rejected certificates.
+// warnEvery is the least time between two log lines of one kind that a client can cause.
 const warnEvery = time.Minute
 
 // handshakeFailed logs a handshake that did not complete (ADR 0017). A failure caused by a
@@ -762,7 +762,7 @@ func (c *conn) readHead() bool {
 			}
 			if sc.r1 == len(sc.buf) {
 				if len(sc.buf) >= s.o.Limits.MaxHead {
-					c.refuse(431)
+					c.refuse(431, c.headTooLarge())
 					return false
 				}
 				c.growBuf()
@@ -774,30 +774,89 @@ func (c *conn) readHead() bool {
 				return false // timeout, EOF or reset: ADR 0024 says closed, not answered
 			}
 		default:
-			status := 400
+			status, detail := 400, ""
 			var he *h1.Error
 			if errors.As(err, &he) {
-				status = he.Status
+				status, detail = he.Status, c.headDetail(he)
 			}
-			c.refuse(status)
+			c.refuse(status, detail)
 			return false
 		}
 	}
 }
 
-// refuse answers a refused request and ends the connection (ADR 0045).
-func (c *conn) refuse(status int) {
+// refuse answers a refused request, says so in the log and ends the connection (ADR 0045).
+// detail is the framework's own text: nothing the client sent goes into the answer or the log.
+func (c *conn) refuse(status int, detail string) {
+	s := c.srv
+	gate := &s.headGate
+	if status == 431 {
+		gate = &s.headLimitGate // over a limit is the operator's to fix: malformed heads do not hide it
+	}
+	if skipped, ok := gate.allow(s.now()); ok {
+		s.o.Logger.Warn("bites: refused a request head", "status", status, "reason", detail,
+			"remote", c.nc.RemoteAddr().String(), "suppressed", skipped)
+	}
 	r := c.sc.resp.start(status)
 	r.Header("Content-Type", "application/problem+json")
-	r.body = appendProblem(r.body, status, "")
+	r.body = appendProblem(r.body, status, detail, "")
 	c.write(false)
 	c.lingerClose()
 }
 
+// headDetail is what a refused head's answer says: the parser's reason, and for a head over a
+// limit the limit it is over.
+func (c *conn) headDetail(he *h1.Error) string {
+	switch {
+	case he.Status != 431:
+		return he.Reason
+	case he.Reason == "too many header fields":
+		return he.Reason + ": this server reads at most " + strconv.Itoa(c.srv.o.Limits.MaxFields) + " (Limits.MaxFields)"
+	}
+	return c.headTooLarge()
+}
+
+func (c *conn) headTooLarge() string {
+	return "request head too large: this server reads at most " + strconv.Itoa(c.srv.o.Limits.MaxHead) + " bytes of request line and headers (Limits.MaxHead)"
+}
+
+// goexit is what the log says of a handler, or a stream function, that ended its goroutine.
+const goexit = "(runtime.Goexit; t.Fatal in a handler?)"
+
+// exited ends a connection whose goroutine user code is ending with runtime.Goexit. The frames
+// above are unwinding, so nothing after the call into user code runs: this is what ends the
+// request and gives back the connection's socket and its place under MaxConns.
+func (c *conn) exited(what string, streamed bool) {
+	s := c.srv
+	ex := &c.sc.ex
+	req := &c.sc.req
+	if skipped, ok := s.goexitGate.allow(s.now()); ok {
+		s.o.Logger.Error(what+" "+goexit, "method", string(req.Method), "target", string(req.Target),
+			"remote", c.nc.RemoteAddr().String(), "suppressed", skipped)
+	}
+	ex.closeAfter = true // the connection ends: a body still arriving is not drained
+	ex.finishUpload()
+	if w := ex.ws; w != nil {
+		ex.ws, c.sc.resp.upgrade = nil, nil
+		w.Abort()
+	}
+	c.sc.resp.dropStream()
+	ex.ctx.Finish()
+	c.disarm()
+	c.ended(Ended{Status: c.sc.resp.Status(), Streamed: streamed, Abandoned: true})
+	ex.ctx = nil
+	c.finish()
+}
+
 // call runs the handler with the engine's recovery around it (ADR 0028).
 func (c *conn) call(f *fault) (panicked bool) {
+	returned := false
 	defer func() {
-		if v := recover(); v != nil {
+		v := recover()
+		if v == nil && !returned {
+			c.exited("the handler ended its goroutine", false)
+		}
+		if v != nil {
 			panicked = true
 			st := debug.Stack()
 			f.val, f.stack = v, st
@@ -807,6 +866,7 @@ func (c *conn) call(f *fault) (panicked bool) {
 		}
 	}()
 	c.srv.h.Serve(&c.sc.ex)
+	returned = true
 	return false
 }
 
@@ -893,7 +953,7 @@ func (c *conn) handle() bool {
 		r.Header("Content-Type", "application/problem+json")
 		r.head = r.appendFault(r.head) // what the middleware left would have added on the way out
 		r.hdrFlags |= r.faultFlags
-		r.body = appendProblem(r.body, 500, ex.reqID)
+		r.body = appendProblem(r.body, 500, "", ex.reqID)
 	}
 
 	ex.reqID = "" // the answer is built; an idle connection must not pin the id

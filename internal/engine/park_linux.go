@@ -47,15 +47,15 @@ type pollerState struct {
 
 func (ps *parkState) init() { ps.ctl = ps.control }
 
-// getPoller makes the poller on the first park; nil means parking is not available, and the
+// getPoller makes the poller on the first park; nil means parking is not available now, and the
 // connection moves its wait instead (ADR 0005).
 func (s *Server) getPoller() *poller {
-	s.pollOnce.Do(func() {
-		if p, err := newPoller(); err == nil {
-			s.poll.Store(p)
-		}
-	})
-	return s.poll.Load()
+	mk := s.makePoller
+	if mk == nil {
+		mk = newPoller
+	}
+	return madeOnUse(s, &s.pollMake, &s.poll, mk,
+		"bites: the poller for idle connections could not be made, so each keeps a goroutine instead; it is tried again")
 }
 
 func newPoller() (*poller, error) {

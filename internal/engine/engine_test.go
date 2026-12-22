@@ -8,14 +8,18 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/nevindra/bites/internal/clock"
 	"github.com/nevindra/bites/internal/h1"
 	"github.com/nevindra/bites/internal/memconn"
 	"github.com/nevindra/bites/internal/reqctx"
@@ -999,5 +1003,205 @@ func TestLingerCloseDrainIsTimeBoundedForSlowClient(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("slowloris client pinned linger drain past timeout")
+	}
+}
+
+// ---- what a refusal, a full server and an ended goroutine say ----
+
+func TestARefusedHeadAnswersADetailThatNamesTheCause(t *testing.T) {
+	r := newRig(t, okHandler("x"), nil)
+	for _, tc := range []struct{ req, body string }{
+		{"GET / HTTP/1.1\r\n\r\n",
+			`{"title":"Bad Request","status":400,"detail":"missing Host","errors":[]}`},
+		{"GET / HTTP/2.0\r\nHost: x\r\n\r\n",
+			`{"title":"HTTP Version Not Supported","status":505,"detail":"HTTP version not supported"}`},
+		{"GET / HTTP/1.1\r\nHost: x\r\nX: " + strings.Repeat("a", 9000) + "\r\n\r\n",
+			`{"title":"Request Header Fields Too Large","status":431,"detail":"request head too large: this server reads at most 8192 bytes of request line and headers (Limits.MaxHead)"}`},
+		{"GET / HTTP/1.1\r\nHost: x\r\n" + strings.Repeat("X: a\r\n", 100) + "\r\n",
+			`{"title":"Request Header Fields Too Large","status":431,"detail":"too many header fields: this server reads at most 100 (Limits.MaxFields)"}`},
+	} {
+		c := r.dial()
+		go c.c.Write([]byte(tc.req))
+		if rp := c.read(); rp.body != tc.body {
+			t.Errorf("%.40q:\n got %s\nwant %s", tc.req, rp.body, tc.body)
+		}
+		c.expectClosed()
+	}
+}
+
+func TestARefusedHeadIsLoggedAtMostOnceAMinuteAndNeverWithWhatTheClientSent(t *testing.T) {
+	var buf lockedBuf
+	r := newRig(t, okHandler("x"), func(o *Options) { o.Logger = slogTo(&buf) })
+	refuse := func(req string) {
+		t.Helper()
+		c := r.dial()
+		go c.c.Write([]byte(req))
+		c.read()
+		c.expectClosed()
+	}
+	lines := func() int { return strings.Count(buf.String(), "refused a request head") }
+	const malformed = "GET /secret-path HTTP/1.1\r\nCookie: secret-cookie\r\n\r\n" // no Host
+	for range 3 {
+		refuse(malformed)
+	}
+	if lines() != 1 || !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), `reason="missing Host"`) {
+		t.Fatalf("three refused heads want one Warn naming the reason, got:\n%s", buf.String())
+	}
+	// A head over a limit is the operator's to fix, so the noise of malformed ones does not hide it.
+	refuse("GET / HTTP/1.1\r\nHost: x\r\nCookie: " + strings.Repeat("secret", 2000) + "\r\n\r\n")
+	if lines() != 2 || !strings.Contains(buf.String(), "Limits.MaxHead") {
+		t.Fatalf("a head over a limit after a malformed one wants a Warn of its own, got:\n%s", buf.String())
+	}
+	r.clk.Advance(time.Minute)
+	refuse(malformed)
+	if lines() != 3 || !strings.Contains(buf.String(), "suppressed=2") {
+		t.Fatalf("a minute later want a third Warn counting the two skipped, got:\n%s", buf.String())
+	}
+	if strings.Contains(buf.String(), "secret") {
+		t.Fatalf("the log repeats what the client sent:\n%s", buf.String())
+	}
+}
+
+func TestReachingMaxConnsIsAWarnAtMostOnceAMinute(t *testing.T) {
+	var buf lockedBuf
+	r := newRig(t, okHandler("x"), func(o *Options) { o.MaxConns = 1; o.Logger = slogTo(&buf) })
+	lines := func() int { return strings.Count(buf.String(), "Limits.MaxConns") }
+	served := func() *client {
+		t.Helper()
+		c := r.dial()
+		c.send(get)
+		c.read()
+		return c
+	}
+	a := served()
+	waitFor(t, func() bool { return lines() == 1 }, "a Warn that the server is full")
+	if got := buf.String(); !strings.Contains(got, "level=WARN") || !strings.Contains(got, "connections=1") || !strings.Contains(got, "max_conns=1") {
+		t.Fatalf("got:\n%s", got)
+	}
+	a.c.Close()
+	b := served()
+	waitFor(t, func() bool { return r.srv.fullGate.skipped.Load() == 1 }, "the second time the server is full")
+	b.c.Close()
+	r.clk.Advance(time.Minute)
+	served()
+	waitFor(t, func() bool { return lines() == 2 }, "a second Warn a minute later")
+	if !strings.Contains(buf.String(), "suppressed=1") {
+		t.Fatalf("got:\n%s", buf.String())
+	}
+}
+
+type endedRecorder chan Ended
+
+func (e endedRecorder) End(_ *Exchange, got Ended) bool { e <- got; return true }
+
+func TestAHandlerThatEndsItsGoroutineGivesBackItsPlaceUnderMaxConnsAndIsLogged(t *testing.T) {
+	var buf lockedBuf
+	var calls atomic.Int32
+	ended := make(endedRecorder, 8)
+	var exited context.Context
+	r := newRig(t, func(ex *Exchange) {
+		ex.Observe(ended)
+		if calls.Add(1) == 1 {
+			exited = ex.Context()
+			runtime.Goexit()
+		}
+		ex.Respond(204)
+	}, func(o *Options) { o.MaxConns = 1; o.Logger = slogTo(&buf) })
+	a := r.dial()
+	a.send(get)
+	a.expectClosed()
+	b := r.dial()
+	b.send(get)
+	if rp := b.read(); rp.status != 204 {
+		t.Fatalf("got %+v", rp)
+	}
+	select {
+	case e := <-ended:
+		if !e.Abandoned || e.Status != 0 {
+			t.Fatalf("the Observer was told %+v", e)
+		}
+	default:
+		t.Fatal("the Observer was not told the request ended")
+	}
+	if exited.Err() == nil {
+		t.Fatal("the context of the request that ended is still live")
+	}
+	if got := buf.String(); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, "runtime.Goexit") {
+		t.Fatalf("got:\n%s", got)
+	}
+}
+
+func TestAStreamFunctionThatEndsItsGoroutineGivesBackItsPlaceUnderMaxConns(t *testing.T) {
+	var buf lockedBuf
+	var calls atomic.Int32
+	r := newRig(t, func(ex *Exchange) {
+		ex.Respond(200)
+		if calls.Add(1) == 1 {
+			ex.Stream(false, runFunc(func(w *StreamWriter) error { runtime.Goexit(); return nil }))
+		}
+	}, func(o *Options) { o.MaxConns = 1; o.Logger = slogTo(&buf) })
+	a := r.dial()
+	a.send(get)
+	a.expectClosed()
+	b := r.dial()
+	b.send(get)
+	if rp := b.read(); rp.status != 200 {
+		t.Fatalf("got %+v", rp)
+	}
+	if got := buf.String(); !strings.Contains(got, "runtime.Goexit") {
+		t.Fatalf("got:\n%s", got)
+	}
+}
+
+// failingOnce is a listener whose first Accepts fail with errs, in order.
+type failingOnce struct {
+	net.Listener
+	mu   sync.Mutex
+	errs []error
+}
+
+func (l *failingOnce) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if len(l.errs) > 0 {
+		err := l.errs[0]
+		l.errs = l.errs[1:]
+		l.mu.Unlock()
+		return nil, err
+	}
+	l.mu.Unlock()
+	return l.Listener.Accept()
+}
+
+func TestAnAcceptThatFailsForNowIsRetriedAndLogged(t *testing.T) {
+	var buf lockedBuf
+	var errs []error
+	for _, no := range []syscall.Errno{syscall.ENOBUFS, syscall.ENOMEM, syscall.EPROTO, syscall.EPERM, syscall.ECONNRESET} {
+		errs = append(errs, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", no)})
+	}
+	clk := clock.NewFake(epoch)
+	ln := memconn.Listen(clk)
+	srv := New(okHandler("x"), Options{Clock: clk, Logger: slogTo(&buf)})
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(&failingOnce{Listener: ln, errs: errs}) }()
+	t.Cleanup(func() { srv.Close() })
+	nc, err := ln.Dial(memconn.Addr{Name: "203.0.113.9:4000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &client{t: t, c: nc, br: bufio.NewReader(nc)}
+	answered := make(chan reply, 1)
+	go func() { c.c.Write([]byte(get)); answered <- c.readNow() }()
+	select {
+	case rp := <-answered:
+		if rp.status != 200 {
+			t.Fatalf("got %+v", rp)
+		}
+	case err := <-done:
+		t.Fatalf("Serve gave up: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("not served in 5 s")
+	}
+	if n := strings.Count(buf.String(), "accept failed, retrying"); n != len(errs) {
+		t.Fatalf("%d retries logged, want %d:\n%s", n, len(errs), buf.String())
 	}
 }
