@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -1251,5 +1252,31 @@ func TestChainedContentEncodingOverLimitIs400AndEmptyUnsupportedIs415(t *testing
 	fmt.Fprint(c2, "POST /in HTTP/1.1\r\nHost: x\r\nContent-Encoding: bogus\r\nContent-Length: 0\r\n\r\n")
 	if r := srv.ReadResponse(c2, false); r.Status != 415 {
 		t.Fatalf("empty body with unsupported Content-Encoding: %d %q, want 415", r.Status, r.Text())
+	}
+}
+
+func TestTheWorstCaseOfUploadsPastWhatAnInt64HoldsIsLoggedAsAProduct(t *testing.T) {
+	type in struct {
+		Form struct {
+			A    string
+			File bites.FormFile `validate:"maxsize=1KiB"`
+		}
+	}
+	take := func(context.Context, in) (bites.NoContent, error) { return bites.NoContent{}, nil }
+	srv, lb := startLogged(t, func(a *bites.App) {
+		a.Public().Post("/body", take, bites.MaxBody(math.MaxInt64), bites.MaxInFlight(2))
+		a.Public().Post("/many", take, bites.MaxBody(2<<20), bites.MaxInFlight(math.MaxInt))
+		a.Public().Post("/few", take, bites.MaxBody(2<<20), bites.MaxInFlight(2))
+	})
+	srv.Do(bitetest.Request{Method: "GET", Target: "/nothing"}) // the settings are logged when serving starts
+	log := lb.String()
+	for _, want := range []string{
+		`setting="upload POST /body: worst case" value="2 x 9223372036854775807 bytes of disk and 524288 bytes of memory (2 in flight)"`,
+		`setting="upload POST /many: worst case" value="9223372036854775807 x 2097152 bytes of disk and 9223372036854775807 x 262144 bytes of memory (9223372036854775807 in flight)"`,
+		`setting="upload POST /few: worst case" value="4194304 bytes of disk and 524288 bytes of memory (2 in flight)"`,
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the start-up log lacks %s\n%s", want, log)
+		}
 	}
 }

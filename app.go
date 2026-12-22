@@ -1354,7 +1354,7 @@ func (a *App) logSettings() {
 		if u.multipart {
 			worst := fmt.Sprintf("%d bytes of disk and %d bytes of memory for each request in flight", u.maxBody, uploadRequestMemory)
 			if u.maxInFlight > 0 {
-				worst = fmt.Sprintf("%d bytes of disk and %d bytes of memory (%d in flight)", u.maxBody*int64(u.maxInFlight), uploadRequestMemory*int64(u.maxInFlight), u.maxInFlight)
+				worst = fmt.Sprintf("%s of disk and %s of memory (%d in flight)", bytesInFlight(u.maxBody, u.maxInFlight), bytesInFlight(uploadRequestMemory, u.maxInFlight), u.maxInFlight)
 			} else if _, mem := a.uploadDirIsMemory(); mem {
 				worst = "unbounded: the upload directory is on tmpfs, so a file written to it is memory, and the route has no MaxInFlight"
 			}
@@ -1374,6 +1374,15 @@ func (a *App) logSettings() {
 			a.log.Warn("bites: the upload directory is on tmpfs, so a file written there is held in memory and the limit on memory does not bound it; set Limits.UploadDir to a directory on disk", "dir", dir)
 		}
 	}
+}
+
+// bytesInFlight is each bytes for each of n requests, n above zero: their product, or the two
+// numbers when an int64 does not hold it, as with a MaxBody of math.MaxInt64.
+func bytesInFlight(each int64, n int) string {
+	if each > math.MaxInt64/int64(n) {
+		return fmt.Sprintf("%d x %d bytes", n, each)
+	}
+	return fmt.Sprintf("%d bytes", each*int64(n))
 }
 
 // logGiven states the settings that have a value only when Options gave one (ADR 0026), so what
