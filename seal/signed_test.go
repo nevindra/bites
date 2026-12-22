@@ -422,3 +422,13 @@ func TestAnErrorStatusForAStatusTheSignedCheckAnswersIsRefused(t *testing.T) {
 		t.Errorf("Check = %v", err)
 	}
 }
+
+func TestASignatureSpelledAnotherWayIsA403(t *testing.T) {
+	sg := seal.NewSigner(keyOf(1))
+	srv, _, rs := signedApp(t, sg)
+	u := mustSignURL(t, sg, rs.get, signedFileIn{ID: 7}, signedAt)
+	sig := queryValue(u[strings.IndexByte(u, '?')+1:], "signature")
+	if r := doSigned(srv, "GET", strings.Replace(u, sig, respelled(t, sig), 1)); r.Status != 403 {
+		t.Fatalf("a respelled signature: %d %s, want 403", r.Status, r.Text())
+	}
+}

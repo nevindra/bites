@@ -2291,3 +2291,21 @@ func TestARefusalOfATypeThatCannotBeEncodedSaysWhy(t *testing.T) {
 		}
 	}
 }
+
+func TestACookieSpelledAnotherWayIsNoSession(t *testing.T) {
+	var logs logBuf
+	c := visitApp(t, session.SessionOptions{Keys: []bites.Key{key(1)}}, bitetest.NewClock(), &logs, visitV2{Count: 33})
+	cookie := sessionCookie(t, c.Fresh().Do(post2("/set", "")))
+	if got := has(c, cookie); got != "true" {
+		t.Fatalf("has = %s for the cookie as it was sent", got)
+	}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	_, value, _ := strings.Cut(cookie, "=")
+	if len(value)%4 == 0 {
+		t.Fatalf("%q has no unused bit: make the session's value one byte longer or shorter", value)
+	}
+	last := strings.IndexByte(alphabet, cookie[len(cookie)-1])
+	if got := has(c, cookie[:len(cookie)-1]+string(alphabet[last^1])); got != "false" {
+		t.Fatalf("has = %s for the cookie with an unused bit set, want false", got)
+	}
+}

@@ -45,6 +45,10 @@ func refuse(fn, format string, args ...any) {
 // column, a cookie of the application's own. The Sealer encrypts and authenticates it, binds it to
 // one purpose, and carries an optional expiry.
 
+// oneSpelling is base64url that refuses a last character with unused bits set, so bytes have one
+// text: whoever remembers the texts it has used sees each value once.
+var oneSpelling = base64.RawURLEncoding.Strict()
+
 // SealMaxLen is the most JSON a sealed value may encode to: 64 KiB. Seal refuses a larger value
 // and Open refuses, without decoding it, a string longer than such a value seals to, so a client
 // cannot make the application decrypt or decode more than this.
@@ -252,6 +256,9 @@ func (s *Sealer[T]) aad(head []byte) []byte {
 // name no key, purpose or value; the text of the error, for the log, says more (the log is
 // where an agent finds that a key was dropped too soon).
 //
+// Only the text Seal wrote opens: another base64url spelling of the same bytes (an unused bit set,
+// a line ending) is invalid, so a value made single use by remembering its text is one value.
+//
 // It decodes at most the text of a SealMaxLen value, allocates the decoded bytes and the T, and
 // never retains text.
 func (s *Sealer[T]) Open(ctx context.Context, text string) (T, error) {
@@ -262,8 +269,9 @@ func (s *Sealer[T]) Open(ctx context.Context, text string) (T, error) {
 	if len(text) > sealMaxText {
 		return zero, sealFail("%d characters, more than a value of SealMaxLen seals to", len(text))
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(text)
-	if err != nil || len(raw) < sealOverhead {
+	raw, err := oneSpelling.DecodeString(text)
+	// The decoder skips line endings, so the length is checked too.
+	if err != nil || len(raw) < sealOverhead || len(text) != oneSpelling.EncodedLen(len(raw)) {
 		return zero, sealFail("not base64url text of a sealed value")
 	}
 	if raw[0] != sealVersion {

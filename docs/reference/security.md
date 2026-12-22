@@ -439,7 +439,7 @@ Seal returns `v` sealed with the first key. `expires` is the moment the value st
 func (s *Sealer[T]) Open(ctx context.Context, text string) (T, error)
 ```
 
-Open returns the value sealed in `text`, if a key of the `Sealer` made it for this purpose and it has not expired. The expiry is read on the app's clock through `Now(ctx)`, so a test moves it with `bitetest.Clock`. The error is `ErrSealInvalid` for a value that is not good, whatever the reason, and `ErrSealExpired` for one that is good and ran out; the second is returned only after the value opened. Returned from a handler as it is, they are a 403 and a 410 problem+json that name no key, purpose or value; the text of the error, for the log, says what was wrong. It looks at no more text than a value of `SealMaxLen` seals to.
+Open returns the value sealed in `text`, if a key of the `Sealer` made it for this purpose and it has not expired. The expiry is read on the app's clock through `Now(ctx)`, so a test moves it with `bitetest.Clock`. The error is `ErrSealInvalid` for a value that is not good, whatever the reason, and `ErrSealExpired` for one that is good and ran out; the second is returned only after the value opened. Returned from a handler as it is, they are a 403 and a 410 problem+json that name no key, purpose or value; the text of the error, for the log, says what was wrong. Only the text `Seal` wrote opens: another base64url spelling of the same bytes (an unused bit set, a line ending) is invalid, so a value made single use by remembering its text is one value. It looks at no more text than a value of `SealMaxLen` seals to.
 
 ### `seal.ErrSealInvalid`
 

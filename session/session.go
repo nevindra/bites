@@ -66,6 +66,10 @@ func refuse(fn, format string, args ...any) {
 // maxCookieLen is what a browser keeps of one cookie, name, value and attributes together.
 const maxCookieLen = 4096
 
+// oneSpelling is base64url that refuses a last character with unused bits set, so a cookie has one
+// text.
+var oneSpelling = base64.RawURLEncoding.Strict()
+
 // SessionOptions configures NewSessions.
 type SessionOptions struct {
 	// Keys are the keys that seal and open session cookies (bites.Key, 32 random bytes; a Key is
@@ -1062,9 +1066,10 @@ func (s *Sessions[T]) open(value string, now time.Time, buf []byte) ([]byte, boo
 	if n > len(buf) {
 		raw = make([]byte, n)
 	}
-	n, err := base64.RawURLEncoding.Decode(raw, unsafe.Slice(unsafe.StringData(value), len(value)))
+	n, err := oneSpelling.Decode(raw, unsafe.Slice(unsafe.StringData(value), len(value)))
 	raw = raw[:n]
-	if err != nil || len(raw) < epochLen+nonceLen+sealHead {
+	// The decoder skips line endings, so the length is checked too.
+	if err != nil || len(value) != oneSpelling.EncodedLen(n) || len(raw) < epochLen+nonceLen+sealHead {
 		return nil, false
 	}
 	epoch := binary.BigEndian.Uint32(raw)

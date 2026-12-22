@@ -334,3 +334,31 @@ func TestASealedValueHoldingAnOptAndANullOpensAsItWasSealed(t *testing.T) {
 		t.Fatalf("Open = %#v, %v; want %#v", got, err, want)
 	}
 }
+
+// respelled is another string that lenient base64url decodes to the bytes of s: its last character
+// with an unused bit set.
+func respelled(t *testing.T, s string) string {
+	t.Helper()
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	if len(s)%4 == 0 {
+		t.Fatalf("%q has no unused bit: make the value one byte longer or shorter", s)
+	}
+	return s[:len(s)-1] + string(alphabet[strings.IndexByte(alphabet, s[len(s)-1])^1])
+}
+
+func TestASealedValueHasOneSpellingSoAnotherOneIsInvalid(t *testing.T) {
+	s := seal.NewSealer[sealedToken]("once", sealKey(1))
+	text := mustSeal(t, s, sealedToken{UserID: 7, Scope: "ab"}, time.Time{})
+	if _, err := s.Open(context.Background(), text); err != nil {
+		t.Fatal(err)
+	}
+	for name, other := range map[string]string{
+		"an unused bit set": respelled(t, text),
+		"a newline inside":  text[:10] + "\n" + text[10:],
+		"a line ending":     text + "\r\n",
+	} {
+		if v, err := s.Open(context.Background(), other); !errors.Is(err, seal.ErrSealInvalid) {
+			t.Errorf("%s: opened %+v, error %v, want ErrSealInvalid", name, v, err)
+		}
+	}
+}

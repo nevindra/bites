@@ -263,7 +263,7 @@ func (s *Signer) check(ctx context.Context, req bites.Request) error {
 	if nsig != 1 || nexp != 1 || len(sig) != signedMACText {
 		return errSignedInvalid
 	}
-	if n, err := base64.RawURLEncoding.Decode(got[:], []byte(sig)); err != nil || n != signedMACLen {
+	if n, err := oneSpelling.Decode(got[:], []byte(sig)); err != nil || n != signedMACLen {
 		return errSignedInvalid
 	}
 	var pairs [signedPairs]string
