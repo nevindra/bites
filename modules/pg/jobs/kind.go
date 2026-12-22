@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"strings"
@@ -198,7 +199,8 @@ type KindOptions struct {
 	// then be one of Options.Queues (it is when Queues is empty).
 	Queue NamedQueue
 	// MaxAttempts is how many attempts a job of the kind has unless its enqueue says. Zero means
-	// DefaultMaxAttempts (20); 1 means it is never tried again.
+	// DefaultMaxAttempts (20); 1 means it is never tried again. At most math.MaxInt32, what its
+	// column holds: Kind refuses more.
 	MaxAttempts int
 	// Timeout is how long one attempt may run: its ctx is cancelled then, with
 	// context.DeadlineExceeded, and an attempt that returns an error after it is a failed attempt.
@@ -243,7 +245,8 @@ type EnqueueOptions struct {
 	// Priority orders the due jobs of one queue: a higher one is claimed first, and jobs of one
 	// priority by the time they became due, then by id. Between -100 and 100; zero by default.
 	Priority int
-	// MaxAttempts is how many attempts this job has in all. Zero means the kind's.
+	// MaxAttempts is how many attempts this job has in all. Zero means the kind's. At most
+	// math.MaxInt32, what its column holds: Enqueue refuses more.
 	MaxAttempts int
 	// LimitKey, when not empty, limits how many jobs of the kind with this key run at once,
 	// to the kind's MaxRunningPerKey, across every instance: the id of the user, the device, the
@@ -354,6 +357,9 @@ func (c *Queue) Kind[T any](name string, handle func(ctx context.Context, job Jo
 	if o.MaxAttempts < 0 || o.Timeout < 0 {
 		fail("MaxAttempts %d or Timeout %v is negative: give a positive value, or zero for the default", o.MaxAttempts, o.Timeout)
 	}
+	if o.MaxAttempts > math.MaxInt32 {
+		fail("MaxAttempts is %d, more than the integer column of the jobs table holds: give at most %d", o.MaxAttempts, math.MaxInt32)
+	}
 	if o.MaxRunningPerKey < 0 {
 		fail("MaxRunningPerKey is %d: give how many jobs of one key run at once (at least 1), or zero for no limit", o.MaxRunningPerKey)
 	}
@@ -442,6 +448,8 @@ func (c *Queue) enqueue(ctx context.Context, q Querier, k *kind, args []byte, o 
 		return bad("Delay is %v: give a positive delay, or RunAt for a time in the past", o.Delay)
 	case o.MaxAttempts < 0:
 		return bad("MaxAttempts is %d: give at least 1, or zero for the kind's %d", o.MaxAttempts, k.maxAttempts)
+	case o.MaxAttempts > math.MaxInt32:
+		return bad("MaxAttempts is %d, more than the integer column of the jobs table holds: give at most %d", o.MaxAttempts, math.MaxInt32)
 	case o.Priority < -100 || o.Priority > 100:
 		return bad("Priority is %d: give a priority between -100 and 100", o.Priority)
 	case len(o.UniqueKey) > MaxUniqueKey:
