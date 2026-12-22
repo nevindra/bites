@@ -755,7 +755,7 @@ func BenchmarkTopicsPublishParallel(b *testing.B) {
 }
 
 func TestTwoSocketsAndAnEventReaderOfAKeySeeOneOrderUnderFourConcurrentPublishers(t *testing.T) {
-	const publishers, each = 4, 300
+	const publishers, each = 4, 5000 // enough that two of them meet on a busy machine of two cores
 	rooms := local[wsOut]()
 	srv, _, _ := startWS(t, func(app *bites.App) {
 		app.Public().WebSocket("/feed", func(_ context.Context, _ Empty, s *bites.Socket[wsOut]) (bites.Inbox[wsMsg], error) {
