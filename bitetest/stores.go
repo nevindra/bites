@@ -297,6 +297,32 @@ func TestRateLimitStore(t *testing.T, newStore func(t *testing.T) limit.Store) {
 			t.Fatalf("after the refused Costs, the bucket is not full: %+v", d)
 		}
 	})
+	// The rows of the boundary table (issue #215) for RateOptions.Burst and the interval its
+	// Period and Limit make: "a request may make Burst requests at once", up to a bucket that takes
+	// ten years to refill, the most NewRate accepts.
+	t.Run("a store option holds on every implementation of its store", func(t *testing.T) {
+		const tenYears = 10 * 365 * 24 * 60 * 60 // seconds
+		for _, m := range []struct {
+			name     string
+			burst    int
+			interval time.Duration
+		}{
+			{"Burst 1", 1, sec},
+			{"Burst 100000", 100_000, sec},
+			{"a Burst of ten years of one a second", tenYears, sec},
+			{"a Burst of 1 and an Interval of ten years", 1, tenYears * sec},
+		} {
+			t.Run(m.name+" is allowed at once and one request more is not", func(t *testing.T) {
+				s := newStore(t)
+				if d := takeAs(t, s, "suite", "k", base, m.burst, m.interval, m.burst); !d.Allowed || d.Remaining != 0 {
+					t.Fatalf("a Cost of the whole Burst of %d: %+v, want Allowed with Remaining 0", m.burst, d)
+				}
+				if d := takeAs(t, s, "suite", "k", base, m.burst, m.interval, 1); d.Allowed || !near(d.RetryAfter, m.interval) {
+					t.Fatalf("one request past a Burst of %d: %+v, want refused with RetryAfter %v", m.burst, d, m.interval)
+				}
+			})
+		}
+	})
 	run("two callers never both get the last request of a key", func(t *testing.T, s limit.Store) {
 		const rounds, callers = 60, 8
 		clk.set(base)
@@ -616,6 +642,27 @@ func TestSessionStore(t *testing.T, newStore func(t *testing.T) session.SessionS
 			t.Fatal("a Save with an expiry in the past did not replace the earlier expiry")
 		}
 	})
+	// The rows of the boundary table (issue #215) for SessionOptions.MaxAge, which reaches a Store
+	// as the expiry of a Save and of a Touch. No most is stated; the longest row is a century,
+	// because modules/redis refuses a time past the year 2255.
+	for _, m := range []struct {
+		name string
+		age  time.Duration
+	}{{"a second", time.Second}, {"24 hours", 24 * time.Hour}, {"100 years", 100 * 365 * 24 * time.Hour}} {
+		run("a store option holds on every implementation of its store: a MaxAge of "+m.name, func(t *testing.T, s session.SessionStore) {
+			save(t, s, "id-1", []byte("x"), clk.Now().Add(m.age))
+			clk.Advance(min(m.age-100*time.Millisecond, 1000*time.Hour))
+			if d, ok := load(t, s, "id-1"); !ok || string(d) != "x" {
+				t.Fatalf("a MaxAge of %v: the session was gone before its expiry (%q, %v)", m.age, d, ok)
+			}
+			if m.age <= 1000*time.Hour {
+				clk.Advance(300 * time.Millisecond)
+				if d, ok := load(t, s, "id-1"); ok {
+					t.Fatalf("a MaxAge of %v: the session was found after its expiry: %q", m.age, d)
+				}
+			}
+		})
+	}
 	run("a session whose expiry is in the past is not found", func(t *testing.T, s session.SessionStore) {
 		save(t, s, "past", []byte("x"), clk.Now().Add(-time.Second))
 		if d, ok := load(t, s, "past"); ok {

@@ -64,6 +64,10 @@ func TestStore(t *testing.T, newStore func(t *testing.T) cache.Store) {
 		return n
 	}
 
+	t.Run("a store option holds on every implementation of its store", func(t *testing.T) {
+		boundaries(t, newStore)
+	})
+
 	run("a key never set is a miss with no error", func(t *testing.T, ctx context.Context, _ *bitetest.Clock, s cache.Store) {
 		e, ok, err := s.Get(ctx, "nobody")
 		if ok || err != nil || e.Value != nil {

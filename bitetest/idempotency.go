@@ -200,6 +200,9 @@ func TestIdempotencyStore(t *testing.T, newStore func(t *testing.T) idempotency.
 		x.clk.Advance(sec)
 		want(t, claim(t, x, "a", "fa", tok(4), 10*sec), idempotency.Done, "fa")
 	})
+	t.Run("a store option holds on every implementation of its store", func(t *testing.T) {
+		idempotencyBoundaries(t, newStore)
+	})
 	run("of several callers claiming one key at once exactly one is claimed, in every round", func(t *testing.T, x suite) {
 		const rounds, callers = 60, 8
 		for r := range rounds {
