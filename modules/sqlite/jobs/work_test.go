@@ -93,7 +93,9 @@ func TestAWakeUpOfOneQueueDoesNotReadTheOthers(t *testing.T) {
 			reads.Add(1)
 		}
 	})
-	c := w.clientOn(db, jobs.Options{Queues: map[string]int{"mail": 2, "billing": 2, "reports": 2}, PollEvery: time.Hour})
+	// More workers of mail than there are jobs, since a claim that takes the last free one is followed
+	// by another read when a worker is free again.
+	c := w.clientOn(db, jobs.Options{Queues: map[string]int{"mail": 10, "billing": 2, "reports": 2}, PollEvery: time.Hour})
 	done := make(chan struct{}, 1)
 	k := c.Kind("send", func(context.Context, jobs.Job[mail]) error { done <- struct{}{}; return nil }, jobs.KindOptions{Queue: c.Named("mail")})
 	run(t, c)
