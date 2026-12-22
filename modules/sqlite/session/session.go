@@ -136,7 +136,7 @@ func declare(at *sqlite.Database) *statements {
 	ON CONFLICT (id_hash) DO UPDATE SET owner = excluded.owner, data = excluded.data, expires = excluded.expires`, on...),
 		touchStmt:    sqlite.NewStatement(`UPDATE bites_sessions SET expires = $3 WHERE id_hash = $1 AND expires > $2`, on...),
 		deleteStmt:   sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash = $1`, on...),
-		ownerStmt:    sqlite.NewStatement(`DELETE FROM bites_sessions WHERE owner = $1 AND id_hash <> $2`, on...),
+		ownerStmt:    sqlite.NewStatement(`DELETE FROM bites_sessions WHERE owner = $1 AND ($2 IS NULL OR id_hash <> $2)`, on...),
 		sweepStmt:    sqlite.NewStatement(`DELETE FROM bites_sessions WHERE id_hash IN (SELECT id_hash FROM bites_sessions WHERE expires <= $1 LIMIT 1000)`, on...),
 		hasMigrated:  sqlite.NewQuery[int64](`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'bites_migrations'`, on...),
 		versionQuery: sqlite.NewQuery[int64](`SELECT coalesce(max(version), 0) FROM bites_migrations WHERE set_name = $1`, on...),
@@ -437,9 +437,9 @@ func (s *Store) del(ctx context.Context, db sqlite.DB, id string) error {
 }
 
 // DeleteOwner forgets every session of owner but the one whose id is keep, expired rows not yet
-// swept included, and returns how many rows it deleted. An empty keep keeps none: no id hashes to
-// the digest of "". An owner with no session, and the empty owner, which names no one, are (0, nil)
-// without a query.
+// swept included, and returns how many rows it deleted. An empty keep keeps none, a session whose
+// id is "" included. An owner with no session is (0, nil), and so is the empty owner, which names
+// no one and runs no query.
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
 	return s.deleteOwner(ctx, s.db, owner, keep)
 }
@@ -448,9 +448,13 @@ func (s *Store) deleteOwner(ctx context.Context, db sqlite.DB, owner, keep strin
 	if owner == "" {
 		return 0, nil
 	}
+	var kept any // NULL keeps none; hash("") would keep the session whose id is ""
+	if keep != "" {
+		kept = hash(keep)
+	}
 	var n int64
 	err := write(ctx, db, func(tx sqlite.DB) (err error) {
-		n, err = s.q.ownerStmt.Exec(ctx, tx, owner, hash(keep))
+		n, err = s.q.ownerStmt.Exec(ctx, tx, owner, kept)
 		return err
 	})
 	if err != nil {

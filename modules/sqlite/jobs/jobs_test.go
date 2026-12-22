@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -270,6 +271,33 @@ func TestMigrationsIsOneSetNamedSqlitejobs(t *testing.T) {
 	s := jobs.New(sqlitetest.Open(t)).Migrations()
 	if s.Name != "sqlitejobs" || s.Version() != 1 {
 		t.Fatalf("the set is %q at version %d", s.Name, s.Version())
+	}
+}
+
+// The reference page quotes the refusal of missing tables and the errors and names of the module,
+// so all are held to the code.
+func TestTheSqliteJobsPageQuotesTheErrorsAndTheComponentNames(t *testing.T) {
+	c := jobs.New(sqlitetest.Open(t))
+	err := c.Check(ctx)
+	if err == nil {
+		t.Fatal("Check passed with no tables")
+	}
+	b, rerr := os.ReadFile("../../../docs/reference/sqlitejobs.md")
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for _, want := range []string{
+		"`" + err.Error() + "`",
+		"errors.New(" + strconv.Quote(jobs.ErrStopping.Error()) + ")",
+		"errors.New(" + strconv.Quote(jobs.ErrLost.Error()) + ")",
+		"the [`migrate.Set`](./migrate.md#migrateset) named `" + c.Migrations().Name + "`: version 1 makes",
+		"call the Queue: `" + c.ComponentName() + "`",
+		"- `ComponentName` is `" + c.Worker().ComponentName() + "`",
+		"call it (`" + c.Worker().ComponentName() + "`)",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("docs/reference/sqlitejobs.md does not say %s", want)
+		}
 	}
 }
 

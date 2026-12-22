@@ -367,11 +367,13 @@ func (s *Store) save(ctx context.Context, db DB, id, owner string, data []byte, 
 
 // Renew keeps data for id until expires under owner, as Save does (an empty owner is NULL), only
 // when old has a row that has not expired on bites.Now(ctx), and says whether it did; it leaves old
-// as it was. With an owner it is one transaction of four round trips: it takes the advisory lock of
-// owner and of the owner old has, then, in a later statement, reads old FOR SHARE and inserts id.
-// That is the one atomic step session.SessionStore asks for: a DeleteOwner of either owner runs
-// before it, and then old is seen gone and nothing is written, or after it, and then finds id. With
-// no owner, which no DeleteOwner finds, it is the one statement alone, one round trip.
+// as it was. With an owner it is one transaction: it takes the advisory lock of owner and of the
+// owner old has, then, in a later statement, reads old FOR SHARE and inserts id. That is the one
+// atomic step session.SessionStore asks for: a DeleteOwner of either owner runs before it, and then
+// old is seen gone and nothing is written, or after it, and then finds id. With no owner, which no
+// DeleteOwner finds, it is the one statement alone. Either takes one round trip on a *pg.Pool, a
+// *pgxpool.Pool, a *pgx.Conn or a pgx.Tx, whose statements go in one batch. Any other DB, one
+// pg.Observe wraps included, takes four for the transaction with an owner.
 func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, expires time.Time) (bool, error) {
 	return s.renew(ctx, s.db, old, id, owner, data, expires)
 }
@@ -563,9 +565,9 @@ func (s *Store) del(ctx context.Context, db DB, id string) error {
 
 // DeleteOwner forgets every session of owner but the one whose id is keep, expired rows not yet
 // swept included, and returns how many rows it deleted. An empty keep keeps none, a session whose
-// id is "" included. It is one transaction of four round trips that takes owner's advisory lock
-// before it deletes, so a Renew of owner's that was under way has committed and its row is deleted
-// too. The empty owner, which names no one, is (0, nil) without a query.
+// id is "" included. It is one transaction that takes owner's advisory lock before it deletes, so a
+// Renew of owner's that was under way has committed and its row is deleted too, in the round trips
+// Renew says. The empty owner, which names no one, is (0, nil) without a query.
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error) {
 	return s.deleteOwner(ctx, s.db, owner, keep)
 }

@@ -887,3 +887,17 @@ func TestNewAndOnRefuseANilPointerInTheInterface(t *testing.T) {
 	refused("NewWith", func() { session.NewWith((*sqlite.Pool)(nil), session.Options{}) })
 	refused("On", func() { session.New(sqlitetest.Open(t)).On((*sql.Tx)(nil)) })
 }
+
+func TestDeleteOwnerWithAnEmptyKeepDeletesTheSessionWhoseIDIsEmptyToo(t *testing.T) {
+	t.Parallel()
+	st, _ := newStore(t, session.Options{})
+	exp := time.Now().Add(time.Hour)
+	st.Save(ctx, "", "ana", []byte("x"), exp)
+	st.Save(ctx, "a1", "ana", []byte("y"), exp)
+	if n, err := st.DeleteOwner(ctx, "ana", ""); n != 2 || err != nil {
+		t.Fatalf("DeleteOwner keeping none = %d, %v; want 2", n, err)
+	}
+	if _, found, _ := st.Load(ctx, ""); found {
+		t.Fatal(`the session whose id is "" survived`)
+	}
+}

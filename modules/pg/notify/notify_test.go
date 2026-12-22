@@ -98,6 +98,25 @@ func TestAPublishOverThePostgresLimitIsAnErrorNamingTheLimitAndTheSizeAndSendsNo
 	}
 }
 
+// The reference page quotes the refusal of a notification one byte over the limit.
+func TestAPayloadErrorFromPgNotifyHoldsThePayloadSizeAndTheRemainingLimit(t *testing.T) {
+	b := notify.New(notify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
+	defer b.Close()
+	name := "room.1"
+	err := b.Publish(context.Background(), name, bytes.Repeat([]byte{'x'}, notify.MaxNotification-len(name)))
+	var pe *realtime.PayloadError
+	if !errors.As(err, &pe) || pe.Size != 7993 || pe.Limit != 7992 {
+		t.Fatalf("Publish = %v", err)
+	}
+	page, rerr := os.ReadFile("../../../docs/reference/pgnotify.md")
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if !strings.Contains(string(page), "`"+err.Error()+"`") {
+		t.Errorf("docs/reference/pgnotify.md does not quote `%s`", err)
+	}
+}
+
 func TestAPayloadPostgresCannotCarryIsRefusedBeforeItIsSent(t *testing.T) {
 	b := notify.New(notify.Options{URL: bites.NewSecret("postgres://nobody@127.0.0.1:1/none")})
 	defer b.Close()

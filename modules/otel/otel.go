@@ -437,8 +437,8 @@ func errorText(err error) (text string, ok bool) {
 // records the path, the query or a credential of the URL, which may hold an identifier or a
 // secret. Once the response headers arrive it records http.response.status_code and sets the span's
 // status to an error for a 4xx or 5xx; an attempt that failed records the error's type
-// (error.type) and the error, never the URL. The span ends at that point, not when the body has
-// been read. Config.Skip is not used here; Config.TracerProvider is, and with the no-op provider
+// (error.type) and the status "the attempt failed", never the error's text or the URL. The span
+// ends at that point, not when the body has been read. Config.Skip is not used here; Config.TracerProvider is, and with the no-op provider
 // no span is recorded and the trace of the call is left as it was.
 func HTTPClient(cfg Config) func(ctx context.Context, req *http.Request, attempt int) (context.Context, func(resp *http.Response, err error)) {
 	tp := cfg.TracerProvider

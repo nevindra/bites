@@ -160,7 +160,7 @@ Migrations is the schema of the `sqlite/jobs` tables as the [`migrate.Set`](./mi
 func (c *Queue) Migrations() migrate.Set
 ```
 
-Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `sqlite/jobs`: version 1 makes the jobs table, its indexes, the periodic table and the table of queues, all `STRICT`. The app applies it at start when the Queue is given to `Manage` beside the `*sqlite.Pool`; `Enqueue` and `Work` add that advice to an error naming a table or column the database lacks. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `sqlitejobs`: version 1 makes the jobs table, its indexes, the periodic table and the table of queues, all `STRICT`. The app applies it at start when the Queue is given to `Manage` beside the `*sqlite.Pool`; `Enqueue` and `Work` add that advice to an error naming a table or column the database lacks. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
 ### `sqlite/jobs.Queue.MigrationTarget`
 
@@ -176,7 +176,7 @@ MigrationTarget returns the pool of the second database (`sqlite.Options.Databas
 func (c *Queue) Check(ctx context.Context) error
 ```
 
-Check is the Queue's start-up check, which the app runs after the migrations: it refuses tables behind `Migrations` with `sqlite/jobs: the tables of set "sqlitejobs" are at version 0 and this code needs version 1: give the Queue to app.Manage beside the sqlite.Pool, which applies versions 1 to 1 when the app starts (a test runs sqlitetest.Migrate(t, pool, jobs.Migrations()))`, logs tables ahead of this sqlite/jobs at Info (after a rollback to an older binary), and logs each paused queue at Warn with its reason.
+Check is the Queue's start-up check, which the app runs after the migrations: it refuses tables behind `Migrations` with `sqlite/jobs: the tables of set "sqlitejobs" are at version 0 and this code needs version 1: give the Queue to app.Manage beside the sqlite.Pool (the Secondary() of the pool of a second database), which applies versions 1 to 1 when the app starts (a test runs sqlitetest.Migrate(t, pool, jobs.Migrations()))`, logs tables ahead of this sqlite/jobs at Info (after a rollback to an older binary), and logs each paused queue at Warn with its reason.
 
 ### `sqlite/jobs.Queue.ComponentName`
 
@@ -184,7 +184,7 @@ Check is the Queue's start-up check, which the app runs after the migrations: it
 func (c *Queue) ComponentName() string
 ```
 
-ComponentName is how the app's log and errors call the Queue: `sqlite/jobs`.
+ComponentName is how the app's log and errors call the Queue: `sqlitejobs`.
 
 ### `sqlite/jobs.Queue.Worker`
 
@@ -205,7 +205,7 @@ func (w *Worker) Run(ctx context.Context) error
 
 Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#sqlitejobskindevery) and [`Kind.Cron`](#sqlitejobskindcron)) in this process: give it to `app.Manage` after the Queue. A process that only enqueues does not give it.
 
-- `ComponentName` is `sqlite/jobs worker`.
+- `ComponentName` is `sqlitejobs worker`.
 - `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`.
 - `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and closes registration. Its start-up line is `sqlite/jobs: working`, with the queues, the kinds, `poll` and `lease`.
 - It claims due jobs at once after an `Enqueue` through the pool, in the queue the job went on, and in every queue each `PollEvery`, extends the leases of its running jobs, takes back expired ones (never a job it is running itself, so a machine clock set forward does not start a second run beside the first), enqueues due periods, and prunes once a minute.
@@ -724,7 +724,7 @@ Returned by `Cancel` for a job that has finished. A 409.
 ### `sqlite/jobs.ErrStopping`
 
 ```go
-var ErrStopping = errors.New("sqlitejobs: the Worker is stopping and could not wait for this job any longer")
+var ErrStopping = errors.New("sqlite/jobs: the Worker is stopping and could not wait for this job any longer")
 ```
 
 The cause of a running job's `ctx` (`context.Cause`) when the Worker stops and cannot wait for it. A handler that returns after it is put back without counting the attempt.
@@ -732,7 +732,7 @@ The cause of a running job's `ctx` (`context.Cause`) when the Worker stops and c
 ### `sqlite/jobs.ErrLost`
 
 ```go
-var ErrLost = errors.New("sqlitejobs: the job is no longer this worker's: it was cancelled, or its lease ran out")
+var ErrLost = errors.New("sqlite/jobs: the job is no longer this worker's: it was cancelled, or its lease ran out")
 ```
 
 The cause of a running job's `ctx` when it was cancelled, or when its lease could not be extended before it ran out. What the handler returns afterwards is not recorded.
@@ -932,4 +932,4 @@ func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
-The methods that make a [`Worker`](#sqlitejobsworker) a Component. `ComponentName` is how the log and the errors of the app call it (`sqlite/jobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.
+The methods that make a [`Worker`](#sqlitejobsworker) a Component. `ComponentName` is how the log and the errors of the app call it (`sqlitejobs worker`). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.

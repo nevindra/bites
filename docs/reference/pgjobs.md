@@ -68,6 +68,12 @@ ALTER TABLE "bites_jobs" ADD COLUMN IF NOT EXISTS limit_key text;
 CREATE INDEX IF NOT EXISTS "bites_jobs_limit_idx" ON "bites_jobs" (kind, limit_key) WHERE state = 'running' AND limit_key IS NOT NULL;
 ```
 
+Version 4 adds the index that finds an expired lease:
+
+```sql
+CREATE INDEX IF NOT EXISTS "bites_jobs_lease_idx" ON "bites_jobs" (lease_until) WHERE state = 'running';
+```
+
 The indexes are partial on the live states, so the claim stays an index scan however many completed jobs the table keeps: on 1,000,000 completed and 1,000 available jobs a claim of ten read 16 buffers in 0.18 to 0.24 ms ([ADR 0095](../adr/0095-a-job-queue-in-postgres-is-a-module-whose-jobs-are-claimed-under-a-lease-and-delivered-at-least-once.md)). An application may read the table with its own SQL (a page that shows the jobs of a File, by `args->>'file_id'`) and add its own indexes; it changes the rows only through the Queue.
 
 ### `pg/jobs.New`
@@ -147,7 +153,7 @@ Migrations returns the schema of the Queue's tables as the [`migrate.Set`](./mig
 func (c *Queue) Migrations() migrate.Set
 ```
 
-Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the limit key. Versions 2 and 3 run again on tables they already changed. The app applies it at start when the Queue is given to `Manage` beside the pool; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. When `Options.ExternalSchema` is true, it returns the zero `migrate.Set{}` so `app.Manage` does not run bites migrations or create `bites_migrations`; use [`pg/jobs.Migrations`](#pgjobsmigrations) to obtain the DDL for an external tool. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
+Migrations is the schema of the Queue's tables as the [`migrate.Set`](./migrate.md#migrateset) named `pgjobs/<table>`: version 1 the jobs table, its indexes and the periodic table (with `IF NOT EXISTS`, so a table made before versions existed is taken up), version 2 the table of queues (`Pause`), version 3 the limit key, version 4 the index of the leases of running jobs. Versions 2 to 4 run again on tables they already changed. The app applies it at start when the Queue is given to `Manage` beside the pool; `Enqueue` and `Work` add that advice to an error of Postgres naming a column or table the tables lack. When `Options.ExternalSchema` is true, it returns the zero `migrate.Set{}` so `app.Manage` does not run bites migrations or create `bites_migrations`; use [`pg/jobs.Migrations`](#pgjobsmigrations) to obtain the DDL for an external tool. A release adds a version and never changes a released one ([ADR 0098](../adr/0098-a-schema-migration-is-a-numbered-set-the-core-describes-and-a-module-runs.md)).
 
 ### `pg/jobs.Queue.MigrationTarget`
 
@@ -163,7 +169,7 @@ MigrationTarget returns the pool of the second database (`pg.Options.Database`) 
 func (c *Queue) Check(ctx context.Context) error
 ```
 
-Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pg/jobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 3: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 3 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`, logs tables ahead of this pg/jobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait. When `Options.ExternalSchema` is true, it skips `bites_migrations` and verifies via Postgres catalogs (`to_regclass` and `pg_attribute`) that `<table>`, `<table>_queues` and `<table>_periodic` and every required column exist on the current `search_path`, returning an error naming the table and any missing columns if not.
+Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pg/jobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 4: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 4 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`, logs tables ahead of this pg/jobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait. When `Options.ExternalSchema` is true, it skips `bites_migrations` and verifies via Postgres catalogs (`to_regclass` and `pg_attribute`) that `<table>`, `<table>_queues` and `<table>_periodic` and every required column exist on the current `search_path`, returning an error naming the table and any missing columns if not. It checks no index, so a schema made by hand needs the indexes of versions 1 to 4 too.
 
 ### `pg/jobs.Queue.ComponentName`
 
@@ -171,7 +177,7 @@ Check is the Queue's start-up check, which the app runs after it has run the mig
 func (c *Queue) ComponentName() string
 ```
 
-ComponentName is how the app's log and errors call the Queue: `pg/jobs` for the default table, `pgjobs/<table>` for another.
+ComponentName is how the app's log and errors call the Queue: `pgjobs` for the default table, `pgjobs/<table>` for another.
 
 ### `pg/jobs.Queue.Worker`
 
@@ -190,7 +196,7 @@ func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
-Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#pgjobskindevery) and [`Kind.Cron`](#pgjobskindcron)) on this instance: give it to `app.Manage` after the Queue. An instance that only enqueues does not give it, so it runs no job and no schedule. `ComponentName` is `pg/jobs worker` (`pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules and closes registration; from then on it claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs (passing over, with a Warn once less than half the lease is left, a job whose row another transaction holds), takes back expired ones, enqueues due periods, and prunes once a minute. Its start-up line is `pg/jobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`. When the app ends `Run`'s context, after its drain, `Run` stops claiming, waits for the running jobs up to `Options.StopWait`, cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn. The `OnFailed` calls of the jobs it took back are waited for in the same `StopWait`, and the ones it could not wait for are logged by id. Unlike a `bites.Service`'s `BeforeShutdown`, a `Runner` is not told when the drain starts, so the claiming goes on until it is over.
+Worker is the Component that runs the jobs of a Queue and the schedules of its kinds ([`Kind.Every`](#pgjobskindevery) and [`Kind.Cron`](#pgjobskindcron)) on this instance: give it to `app.Manage` after the Queue. An instance that only enqueues does not give it, so it runs no job and no schedule. `ComponentName` is `pgjobs worker` (`pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`, adding `give the Queue to app.Manage, before the Worker`. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules and closes registration; from then on it claims due jobs at a notification and every `PollEvery`, extends the leases of its running jobs (passing over, with a Warn once less than half the lease is left, a job whose row another transaction holds), takes back expired ones, enqueues due periods, and prunes once a minute. Its start-up line is `pg/jobs: working`, with the table, the queues, the kinds, `notify`, `poll` and `lease`. A second `Run` while one goes on returns `the Worker is already running: give Manage one Worker per Queue`. When the app ends `Run`'s context, after its drain, `Run` stops claiming, waits for the running jobs up to `Options.StopWait`, cancels the rest with `ErrStopping`, waits up to one second more, and makes each job whose handler returned available again with its attempt given back, so another instance takes it at once; a handler that ignores its `ctx` keeps its job until the lease runs out, and its id is logged at Warn. The `OnFailed` calls of the jobs it took back are waited for in the same `StopWait`, and the ones it could not wait for are logged by id. Unlike a `bites.Service`'s `BeforeShutdown`, a `Runner` is not told when the drain starts, so the claiming goes on until it is over.
 
 ### `pg/jobs.Queue.Work`
 
@@ -890,4 +896,4 @@ func (w *Worker) Check(ctx context.Context) error
 func (w *Worker) Run(ctx context.Context) error
 ```
 
-The methods that make a [`Worker`](#pgjobsworker) a Component. `ComponentName` is how the log and the errors of the app call it (`pg/jobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.
+The methods that make a [`Worker`](#pgjobsworker) a Component. `ComponentName` is how the log and the errors of the app call it (`pgjobs worker`, and `pgjobs/<table> worker` for another table). `Check` refuses tables behind the Queue's `Migrations`: the Worker cannot claim from tables that were never made, and the error says to give the Queue to `app.Manage` beside the pool and before the Worker. `Run` starts the claiming, the heartbeat, the housekeeping and the schedules, and returns nil once `ctx` has ended and the running jobs have been waited for, put back or abandoned to their lease; it returns an error at once when the Queue already has a running Worker.

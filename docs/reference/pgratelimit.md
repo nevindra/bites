@@ -89,7 +89,7 @@ DB is the two methods of pgx the Store calls, so the `*pg.Pool` of `pg.Open`, a 
 type Store struct { /* unexported */ }
 ```
 
-Store implements `limit.Store` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, any number of limiters may share it, and any number of instances may share a table. A Postgres error is returned wrapped, `pg/ratelimit: <operation>: <pgx error>`, with `errors.Is` and `errors.As` working through it; a limiter answers a store error with a 500 and so fails closed.
+Store implements `limit.Store` over Postgres. Make one with `New`; the zero value is not usable. It is safe for concurrent use, any number of limiters may share it, and any number of instances may share a table. A Postgres error is returned wrapped, `pg/ratelimit: <operation>: <pgx error>`, with `errors.Is` and `errors.As` working through it. The limiter's [`OnStoreError`](./limit.md#limitfailmode) decides what a store error does: `limit.FailClosed` answers the request with a 500, `limit.FailOpen` lets it through and logs a Warn.
 
 ### `pg/ratelimit.Migrations`
 

@@ -346,7 +346,7 @@ func must[T any](v T, err error) T {
 	return v
 }
 
-// ADR 0095 and ADR 0098: Migrations is the Set "pgjobs/<table>", versions 1 to 3, whose first
+// ADR 0095 and ADR 0098: Migrations is the Set "pgjobs/<table>", versions 1 to 4, whose first
 // creates the table, its indexes and the periodic table; the later ones run again on tables they
 // already changed (as pg/jobs' own Migrate of before the runner left them, with no record).
 func TestMigrationsIsTheSetOfTheTableAndItsLaterVersionsRunAgain(t *testing.T) {
@@ -429,6 +429,33 @@ func TestCheckRefusesTablesBehindTheCodeSayingToGiveTheQueueToManage(t *testing.
 	err := c.Worker().Check(ctx)
 	if !strings.Contains(err.Error(), "give the Queue to app.Manage, before the Worker") {
 		t.Errorf("the Worker's refusal %q does not say to give Manage the Queue before it", err)
+	}
+}
+
+// The reference page quotes the refusal of a table at version 1 and names the two Components, so
+// both are held to the code.
+func TestThePgJobsPageQuotesTheCheckMessageAndTheComponentNames(t *testing.T) {
+	w := newWorld(t)
+	c := jobs.New(w.pool)
+	set := c.Migrations()
+	set.Migrations = set.Migrations[:1]
+	pgtest.Migrate(t, w.pool, set)
+	err := c.Check(ctx)
+	if err == nil {
+		t.Fatal("Check passed on tables at version 1")
+	}
+	b, rerr := os.ReadFile("../../../docs/reference/pgjobs.md")
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for _, want := range []string{
+		"`" + err.Error() + "`",
+		"call the Queue: `" + c.ComponentName() + "`",
+		"call it (`" + c.Worker().ComponentName() + "`",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("docs/reference/pgjobs.md does not say %s", want)
+		}
 	}
 }
 

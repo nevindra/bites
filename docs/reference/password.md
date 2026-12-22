@@ -55,7 +55,7 @@ type Result struct {
 }
 ```
 
-Result is what `Check` found out. The zero `Result` is a wrong password. `OK` is true when the password matches, and is never true for an empty hash. `NewHash` is not empty only when `OK` is true and the stored hash should be replaced: it is weaker than the current parameters (less memory, fewer passes, a shorter salt or a shorter key; more lanes or more of anything is not weaker) or it came from `Legacy`. It is the argon2id hash of the same password with the current parameters, to store where the old one was. It is empty when `OK` is false, and when the context ended while the new hash waited for a slot: the sign-in succeeded, and the next one tries again.
+Result is what `Check` found out. The zero `Result` is a wrong password. `OK` is true when the password matches, and is never true for an empty hash. `NewHash` is not empty only when `OK` is true and the stored hash should be replaced: it is weaker than the current parameters (less memory, fewer passes, a shorter salt or a shorter key; more lanes or more of anything is not weaker) or it came from `Legacy`. It is the argon2id hash of the same password with the current parameters, to store where the old one was. It is empty when `OK` is false, and when the new hash got no slot (the context ended while it waited, or the queue was full): the sign-in succeeded, and the next one tries again.
 
 ### `password.Verifier`
 
@@ -71,7 +71,7 @@ Verifier checks a password against a stored hash of an algorithm this module doe
 Legacy func(hash string) (Verifier, bool)
 ```
 
-Legacy, when not nil, is asked about every stored hash that does not begin `$argon2id$`: it returns the `Verifier` for that hash and true, or false for a hash it does not know, which is then `ErrUnsupported` as without it. It is how users imported from another system sign in and are moved to argon2id: a matching legacy hash is `OK` with a `NewHash`, always. The `Verifier` runs inside a hashing slot, so the bound on concurrent hashes holds for it; its error is returned wrapped, and a panic of it gives the slot back. The module ships no bcrypt `Verifier`: it is a few lines over `golang.org/x/crypto/bcrypt` in the application. Set `Legacy` before the first call.
+Legacy, when not nil, is asked about every stored hash that does not begin `$argon2id$`: it returns the `Verifier` for that hash and true, or false for a hash it does not know, which is then `ErrUnsupported` as without it. It is how users imported from another system sign in and are moved to argon2id: a matching legacy hash is `OK` with a `NewHash`, unless the new hash got no slot ([`Result`](#passwordresult)). The `Verifier` runs inside a hashing slot, so the bound on concurrent hashes holds for it; its error is returned wrapped, and a panic of it gives the slot back. The module ships no bcrypt `Verifier`: it is a few lines over `golang.org/x/crypto/bcrypt` in the application. Set `Legacy` before the first call.
 
 ```go
 passwords := password.Hasher{Legacy: func(hash string) (password.Verifier, bool) {

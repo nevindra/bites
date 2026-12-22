@@ -148,8 +148,9 @@ func (s *Store) Renew(ctx context.Context, old, id, owner string, data []byte, e
 
 Renew keeps `data` for `id` until `expires` under `owner`, as `Save` does, only when `old` has a row that has not expired on `bites.Now(ctx)`, and says whether it did; it leaves `old` as it was. A `Delete` or `DeleteOwner` of `old` that committed first is seen and nothing is written; one that starts after it finds `id` under the owner. It is the `Renew` of [`session.SessionStore`](./security.md#sessionsessionstore), so the framework's `Set` from a loaded session is the `Renew` and the `Delete` of the old id, with no `Load` of it after the save.
 
-- **With an owner** it is one transaction of **4 round trips**: it takes the advisory lock of `owner` and of the owner `old` has, then reads `old` `FOR SHARE` and inserts `id`.
+- **With an owner** it is one transaction: it takes the advisory lock of `owner` and of the owner `old` has, then reads `old` `FOR SHARE` and inserts `id`.
 - **With no owner**, which no `DeleteOwner` finds, it is the one statement alone, **1 round trip**.
+- **The transaction takes 1 round trip** on a `*pg.Pool`, a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx`, as its statements go in one batch. Any other `DB`, one [`pg.Observe`](./pg.md#pgobserve) wraps included, takes **4**.
 - **On a transaction that is not `READ COMMITTED`** it returns `pg/session: renew: the transaction is <level>, which cannot see a session saved after it began, ...` and changes nothing. A pool or a connection is asked for `READ COMMITTED` whatever the database's default is.
 
 ### `pg/session.Store.Touch`
@@ -176,7 +177,7 @@ func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error
 
 DeleteOwner forgets every session of `owner` but the one whose id is `keep` and returns how many rows it deleted, rows that expired and were not yet swept included. An empty `keep` keeps none (`Sessions.RevokeOwner`), a session whose id is `""` included; a `keep` that is a session of `owner` is the one `Session.RevokeOthers` leaves. An owner with no session is `(0, nil)`. The empty owner names no one: it is `(0, nil)` with no query, and `Sessions.RevokeOwner` refuses it before it gets here.
 
-It is one transaction of **4 round trips** that takes `owner`'s advisory lock before it deletes, so a `Renew` of that owner that was under way has committed and its row is deleted too. On a transaction that is not `READ COMMITTED` it returns `pg/session: delete owner: the transaction is <level>, ...` and deletes nothing.
+It is one transaction that takes `owner`'s advisory lock before it deletes, so a `Renew` of that owner that was under way has committed and its row is deleted too. It takes the round trips `Renew` does. On a transaction that is not `READ COMMITTED` it returns `pg/session: delete owner: the transaction is <level>, ...` and deletes nothing.
 
 ### `pg/session.DB`
 

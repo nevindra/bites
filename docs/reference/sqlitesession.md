@@ -167,7 +167,7 @@ Delete forgets `id`, so a copy of the cookie taken before `Session.Clear` opens 
 func (s *Store) DeleteOwner(ctx context.Context, owner, keep string) (int, error)
 ```
 
-DeleteOwner forgets every session of `owner` but the one whose id is `keep` and returns how many rows it deleted, rows that expired and were not yet swept included. It is one `DELETE ... WHERE owner = $1`, served by the partial index on `owner`. An empty `keep` keeps none (`Sessions.RevokeOwner`); a `keep` that is a session of `owner` is the one `Session.RevokeOthers` leaves. An owner with no session is `(0, nil)`. The empty owner names no one: it is `(0, nil)` with no query, and `Sessions.RevokeOwner` refuses it before it gets here.
+DeleteOwner forgets every session of `owner` but the one whose id is `keep` and returns how many rows it deleted, rows that expired and were not yet swept included. It is one `DELETE ... WHERE owner = $1`, served by the partial index on `owner`. An empty `keep` keeps none (`Sessions.RevokeOwner`), a session whose id is `""` included; a `keep` that is a session of `owner` is the one `Session.RevokeOthers` leaves. An owner with no session is `(0, nil)`. The empty owner names no one: it is `(0, nil)` with no query, and `Sessions.RevokeOwner` refuses it before it gets here.
 
 ### `sqlite/session.Store.On`
 

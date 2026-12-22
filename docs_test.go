@@ -1116,6 +1116,151 @@ func TestEveryTestFileTheDocsNameExists(t *testing.T) {
 	}
 }
 
+// quotedMessageRe is a code span of a module's page that quotes a message: "pg/jobs: ...",
+// "config.Load[Config]: ...".
+var quotedMessageRe = regexp.MustCompile(`^[a-z][a-z0-9/.]*(\.[A-Z]\w*)?(\[\w+\])?: `)
+
+var (
+	verbRe = regexp.MustCompile(`%[-+# 0-9.*\[\]]*[a-zA-Z]`)
+	holeRe = regexp.MustCompile(`<[^<>]*>|\.\.\.`)
+)
+
+// A message a module's page quotes is one the module can say. A quote holds values of its example,
+// so it is matched against the string literals of the module and of the core with their verbs as
+// holes, and it fails when they hold under 35% of its text: a message that was removed or reworded
+// is far under that. A wording this is too coarse for is held by a test in the module itself.
+func TestEveryMessageTheModulePagesQuoteIsInTheModuleSource(t *testing.T) {
+	goFiles := func(root string, skip ...string) (out []string) {
+		filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				t.Fatal(err)
+			}
+			p = filepath.ToSlash(p)
+			if d.IsDir() && slices.Contains(skip, p) {
+				return filepath.SkipDir
+			}
+			if !d.IsDir() && strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+				out = append(out, p)
+			}
+			return nil
+		})
+		return out
+	}
+	// internal/vet names the rules that are no longer read, which no module says.
+	core := templates(t, goFiles(".", "modules", "cmd", "examples", "specs", "bench", "docs", "testdata", "internal/vet", "internal/site"))
+	where, _ := referenceHeadings(t)
+	pages := map[string]string{} // page to the module that documents it
+	for _, dir := range surfacePackages(t) {
+		if !strings.HasPrefix(dir, "modules/") {
+			continue
+		}
+		p, err := surfaceContext().ImportDir(dir, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := p.Name
+		family, rest, nested := strings.Cut(strings.TrimPrefix(dir, "modules/"), "/")
+		if nested && rest != "" && family != "auth" && !strings.HasPrefix(p.Name, family) {
+			prefix = family + "/" + rest
+		}
+		for _, n := range exported(t, dir) {
+			if page := where[prefix+"."+n]; page != "" {
+				pages[page] = "modules/" + family
+				break
+			}
+		}
+	}
+	checked := 0
+	for page, module := range pages {
+		said := append(templates(t, goFiles(module)), core...)
+		eachProseLine(readPage(t, "docs/reference/"+page), func(n int, l string) {
+			for _, m := range codeSpans.FindAllStringSubmatch(l, -1) {
+				if s := m[1]; quotedMessageRe.MatchString(s) && len(strings.Fields(s)) >= 7 {
+					checked++
+					if c := coverage(s, said); c < 0.35 {
+						t.Errorf("docs/reference/%s:%d: %s says no such message (%.0f%% of it is in a string literal): copy it from the code\n%s", page, n, module, 100*c, s)
+					}
+				}
+			}
+		})
+	}
+	if checked < 50 {
+		t.Errorf("checked %d quoted messages: the walk is wrong", checked)
+	}
+}
+
+// templates is the literal parts of each string literal of the files, split at its verbs and lines.
+func templates(t *testing.T, files []string) (out [][]string) {
+	t.Helper()
+	fset := token.NewFileSet()
+	for _, f := range files {
+		file, err := parser.ParseFile(fset, f, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			if l, ok := n.(*ast.BasicLit); ok && l.Kind == token.STRING {
+				s, _ := strconv.Unquote(l.Value)
+				out = append(out, verbRe.Split(strings.ReplaceAll(s, "\n", "%s"), -1))
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// coverage is the share of s, its holes left out, that the templates hold: the parts of a template
+// found in s in their order count when they are 16 bytes or more together.
+func coverage(s string, templates [][]string) float64 {
+	held := make([]bool, len(s))
+	for _, parts := range templates {
+		at, total := 0, 0
+		var spans [][2]int
+		for _, p := range parts {
+			p = strings.Trim(strings.ReplaceAll(p, "%%", "%"), " :;,.()")
+			if p == "" {
+				continue
+			}
+			i := strings.Index(s[at:], p)
+			if i < 0 {
+				// A quote cut off with "..." holds only the start of a part.
+				for k := len(p); k >= 8; k-- {
+					if j := strings.Index(s[at:], p[:k]+" ..."); j >= 0 {
+						spans, total = append(spans, [2]int{at + j, at + j + k}), total+k
+						break
+					}
+				}
+				break
+			}
+			spans, total = append(spans, [2]int{at + i, at + i + len(p)}), total+len(p)
+			at += i + len(p)
+		}
+		if total >= 16 {
+			for _, sp := range spans {
+				for i := sp[0]; i < sp[1]; i++ {
+					held[i] = true
+				}
+			}
+		}
+	}
+	for _, h := range holeRe.FindAllStringIndex(s, -1) {
+		for i := h[0]; i < h[1]; i++ {
+			held[i] = false
+		}
+		s = s[:h[0]] + strings.Repeat("\x00", h[1]-h[0]) + s[h[1]:]
+	}
+	n, m := 0, 0
+	for i := range len(s) {
+		if s[i] != 0 {
+			m++
+			if held[i] {
+				n++
+			}
+		}
+	}
+	return float64(n) / float64(max(m, 1))
+}
+
 // ADR 0006 and ADR 0019: the core never imports net/http, and nothing outside the standard library.
 func TestTheCoreNeverImportsNetHTTPOrAnythingOutsideTheStandardLibrary(t *testing.T) {
 	out, err := exec.Command("go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", ".").Output()

@@ -106,8 +106,8 @@ type Result struct {
 	// weaker than the current parameters (less memory, fewer passes, a shorter salt or key) or it
 	// came from Hasher.Legacy. It is the argon2id hash of the same password with the current
 	// parameters, to store where the old one was. It is empty when OK is false, since a wrong
-	// password says nothing about the hash, and when the context ended while the new hash waited
-	// for a slot: the sign-in succeeded and the next one tries again.
+	// password says nothing about the hash, and when the new hash got no slot (the context ended
+	// while it waited, or the queue was full): the sign-in succeeded and the next one tries again.
 	NewHash string
 }
 
@@ -118,16 +118,17 @@ type Result struct {
 type Verifier func(ctx context.Context, plain, hash string) (bool, error)
 
 // Hasher hashes and checks passwords, and holds the bound on how many run at once. The zero value
-// is ready to use and has no settings: at most min(4, GOMAXPROCS) hashes run at once, so the peak is
-// 64 MiB for each, 256 MiB at most. Make one Hasher when the program starts and share it, since
+// is ready to use, and Legacy is its one setting: at most min(4, GOMAXPROCS) hashes run at once, so
+// the peak is 64 MiB for each, 256 MiB at most. Make one Hasher when the program starts and share it, since
 // the bound is the Hasher's: two Hashers each allow their own hashes. A Hasher must not be copied
 // after first use; go vet reports a copy.
 type Hasher struct {
 	// Legacy, when not nil, is asked about every stored hash that does not begin with $argon2id$:
 	// it returns the Verifier for that hash and true, or false for a hash it does not know, which
 	// is then ErrUnsupported as without it. It is how users imported from another system sign in
-	// and are moved to argon2id: a matching legacy hash is OK with NewHash set, always. The
-	// Verifier runs inside a hashing slot, so the bound on concurrent hashes holds for it too.
+	// and are moved to argon2id: a matching legacy hash is OK with NewHash set, unless the new
+	// hash got no slot (Result.NewHash). The Verifier runs inside a hashing slot, so the bound on
+	// concurrent hashes holds for it too.
 	// Nil refuses every hash that is not argon2id. Set it before the first call; it is read without
 	// a lock.
 	//
