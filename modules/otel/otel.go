@@ -63,6 +63,15 @@ type Config struct {
 	// of Options.Health are never observed, so they need no Skip. It runs on every request: keep it a
 	// comparison, not a lookup.
 	Skip func(bites.Request) bool
+	// Path replaces the span's url.path with what it returns, for a route whose path holds a
+	// secret, such as a capability URL (a calendar feed, a download link, a password-reset link):
+	// it is given the raw path, without the query, and returns what is exported in its place,
+	// usually that path with the secret segment swapped for a placeholder. Give it the function
+	// observe.AccessLogOptions.Path has, which changes the log alone. Nil exports the raw path.
+	// It is called once for each request whose span records, at Start, so it must be quick and
+	// must not block. A panic in it is recovered and logged, and the span carries the path
+	// "[path function panicked]", never the raw one.
+	Path func(path string) string
 }
 
 // Tracing returns the Observer that records a server span for each request. Give it to
@@ -74,7 +83,7 @@ func Tracing(cfg Config) bites.Observer {
 	if tp == nil {
 		tp = gotel.GetTracerProvider()
 	}
-	return &tracing{tracer: tp.Tracer(ScopeName), skip: cfg.Skip}
+	return &tracing{tracer: tp.Tracer(ScopeName), skip: cfg.Skip, path: cfg.Path}
 }
 
 type spanNameKey struct {
@@ -85,6 +94,7 @@ type spanNameKey struct {
 type tracing struct {
 	tracer trace.Tracer
 	skip   func(bites.Request) bool
+	path   func(string) string
 	mu     sync.Mutex
 	names  atomic.Pointer[map[spanNameKey]string] // copy-on-write cache of "METHOD /route"
 }
@@ -190,7 +200,7 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 		} else {
 			attrs = append(attrs, attribute.String(keyMethod, "_OTHER"), attribute.String(keyMethodOriginal, method))
 		}
-		attrs = append(attrs, attribute.String(keyPath, req.Path()), attribute.String(keyScheme, req.Scheme()))
+		attrs = append(attrs, attribute.String(keyPath, o.spanPath(ctx, req.Path())), attribute.String(keyScheme, req.Scheme()))
 		if a := req.ClientAddr(); a.IsValid() {
 			attrs = append(attrs, attribute.String(keyClient, a.String()))
 		}
@@ -216,6 +226,20 @@ func (o *tracing) Start(ctx context.Context, req bites.Request) context.Context 
 	}
 	observe.SetTrace(req, t)
 	return ctx
+}
+
+// spanPath is the path to export: the raw one, or what Config.Path makes of it.
+func (o *tracing) spanPath(ctx context.Context, raw string) (out string) {
+	if o.path == nil {
+		return raw
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			out = "[path function panicked]"
+			bites.Logger(ctx).ErrorContext(ctx, "bites: otelbites.Config.Path panicked, so the span carries no path", "panic", r)
+		}
+	}()
+	return o.path(raw)
 }
 
 // oneTraceparent is the request's traceparent header, and false unless it has exactly one.
@@ -288,9 +312,16 @@ func (o *tracing) End(ctx context.Context, req bites.Request, out bites.Outcome)
 		span.SetStatus(codes.Error, "panic")
 		// The exception event of the semantic conventions, with the stack of the goroutine that
 		// panicked, which RecordError cannot give: it would take the stack of this End.
+		var message string
+		if code, ok := panicSQLState(out.Panic); ok {
+			message = databaseText(code)
+			attrs = append(attrs, attribute.String(keyDBStatus, code))
+		} else {
+			message = fmt.Sprint(out.Panic)
+		}
 		span.AddEvent("exception", trace.WithAttributes(
 			attribute.String("exception.type", fmt.Sprintf("%T", out.Panic)),
-			attribute.String("exception.message", fmt.Sprint(out.Panic)),
+			attribute.String("exception.message", message),
 			attribute.String("exception.stacktrace", string(out.Stack)),
 		))
 	case out.Status >= 500:
@@ -328,6 +359,34 @@ func (o *tracing) End(ctx context.Context, req bites.Request, out bites.Outcome)
 // module names no driver, so it imports none.
 type sqlStater interface{ SQLState() string }
 
+// sqlState is the SQLSTATE of the database's error in err's chain, and whether there is one.
+func sqlState(err error) (code string, ok bool) {
+	defer func() {
+		if recover() != nil { // a nil pointer of a database's error type
+			code, ok = "", false
+		}
+	}()
+	var db sqlStater
+	if errors.As(err, &db) {
+		return db.SQLState(), true
+	}
+	return "", false
+}
+
+// panicSQLState is sqlState of a panic's value that is an error.
+func panicSQLState(v any) (string, bool) {
+	err, ok := v.(error)
+	if !ok {
+		return "", false
+	}
+	return sqlState(err)
+}
+
+// databaseText is what the span says instead of a database error's text.
+func databaseText(code string) string {
+	return "the database answered SQLSTATE " + code + "; the error's text is in the log and not on the span, since it can quote a value"
+}
+
 // recordError puts the application's error on the span: its text as the status and the exception
 // event, unless a database's error is in its chain, whose text can quote a value of the row or an
 // argument ("invalid input syntax for type integer: \"...\""): then only its SQLSTATE is on the
@@ -343,10 +402,8 @@ func recordError(span trace.Span, err error, attrs []attribute.KeyValue) []attri
 		span.SetStatus(codes.Error, text)
 		return attrs
 	}
-	var db sqlStater
-	if errors.As(err, &db) {
-		code := db.SQLState()
-		span.SetStatus(codes.Error, "the database answered SQLSTATE "+code+"; the error's text is in the log and not on the span, since it can quote a value")
+	if code, ok := sqlState(err); ok {
+		span.SetStatus(codes.Error, databaseText(code))
 		return append(attrs, attribute.String(keyDBStatus, code))
 	}
 	span.RecordError(err)

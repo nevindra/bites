@@ -42,7 +42,8 @@ type AccessLogOptions struct {
 	// and must not block; it is not called when the logger is not enabled at Level. A panic in it
 	// is recovered and logged, and the record carries the path "[path function panicked]", never the
 	// raw path, since a function that fails must not let a secret through. It does not change the
-	// path the API document, a trace's span or the Observer of another module sees.
+	// path the API document, a trace's span or the Observer of another module sees: modules/otel
+	// has a Path of its own for the span.
 	Path func(path string) string
 
 	// Skip is the routes whose requests are not logged when they succeed, each the route's

@@ -659,3 +659,76 @@ func TestTwoTraceparentHeadersStartANewTraceAsTheCoreDoes(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigPathReplacesTheSpansPathAndAPanicInItLeavesNone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path func(string) string
+		want string
+	}{
+		{"replaced", func(p string) string { return "/feed/[token]" }, "/feed/[token]"},
+		{"panics", func(string) string { panic("no") }, "[path function panicked]"},
+	} {
+		rec, tp := recorder()
+		var log bytes.Buffer
+		var mu sync.Mutex
+		app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(lockedWriter{&mu, &log}, nil)), Observers: []bites.Observer{
+			otelbites.Tracing(otelbites.Config{TracerProvider: tp, Path: tc.path}),
+		}})
+		app.Public().Get("/feed/{token}", func(context.Context, struct {
+			Token string `path:"token"`
+		}) (user, error) {
+			return user{}, nil
+		})
+		srv := bitetest.New(t, app)
+		if r := srv.Do(bitetest.Request{Method: "GET", Target: "/feed/SECRETTOKEN"}); r.Status != 200 {
+			t.Fatalf("%d %s", r.Status, r.Text())
+		}
+		s := serverSpan(t, rec)
+		a := attrs(s)
+		if a["url.path"].AsString() != tc.want {
+			t.Errorf("%s: url.path %q, want %q", tc.name, a["url.path"].AsString(), tc.want)
+		}
+		for k, v := range a {
+			if strings.Contains(v.Emit(), "SECRET") {
+				t.Errorf("%s: %s holds the path: %s", tc.name, k, v.Emit())
+			}
+		}
+		mu.Lock()
+		if logged := strings.Contains(log.String(), "otelbites.Config.Path panicked"); logged != (tc.name == "panics") {
+			t.Errorf("%s: logged %v", tc.name, logged)
+		}
+		mu.Unlock()
+	}
+}
+
+func TestAPanicWithADatabasesErrorPutsItsSQLStateOnTheSpanAndNotItsText(t *testing.T) {
+	for name, v := range map[string]any{"the error": dbError{}, "wrapped": fmt.Errorf("must: %w", dbError{})} {
+		rec, tp := recorder()
+		app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Observers: []bites.Observer{
+			otelbites.Tracing(otelbites.Config{TracerProvider: tp}),
+		}})
+		app.Public().Get("/must", func(context.Context, struct{}) (user, error) { panic(v) })
+		srv := bitetest.New(t, app)
+		srv.Do(bitetest.Request{Method: "GET", Target: "/must"})
+		s := serverSpan(t, rec)
+		a := attrs(s)
+		if s.Status().Code != codes.Error || a["error.type"].AsString() != "panic" || a["db.response.status_code"].AsString() != "22P02" {
+			t.Errorf("%s: status %v attrs %v", name, s.Status(), a)
+		}
+		all := s.Status().Description
+		var stack bool
+		for _, e := range s.Events() {
+			for _, kv := range e.Attributes {
+				all += " " + kv.Value.Emit()
+				stack = stack || kv.Key == "exception.stacktrace"
+			}
+		}
+		if strings.Contains(all, "secret") || strings.Contains(all, "invalid input") {
+			t.Errorf("%s: the span holds the database error's text: %s", name, all)
+		}
+		if !strings.Contains(all, "22P02") || !stack {
+			t.Errorf("%s: the event has no SQLSTATE or no stack: %s", name, all)
+		}
+	}
+}

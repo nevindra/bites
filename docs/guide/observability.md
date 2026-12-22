@@ -144,6 +144,8 @@ A request on a skipped route that fails is still logged: a status of 500 or more
 
 An entry in `Skip` is the route's pattern with its Router's prefix, as `Outcome.Route` has it. `app.Check()` refuses one that is no route's pattern, naming the nearest.
 
+**A secret in a path**, such as the token of a download link, is kept out of the log by `Path`, which returns what is logged instead. A span has its own, [`otelbites.Config.Path`](../reference/otel.md#otelbitesconfig): give both the same function.
+
 `Headers: []string{"User-Agent"}` adds `header.user-agent=curl/8.5` to each line of a request that sent it. A header that carries a credential, such as `Authorization` or `Cookie`, is refused.
 
 ## Counting requests for Prometheus
@@ -342,6 +344,7 @@ app := bites.New(bites.Options{TraceContext: bites.TraceContext{On: true}, Obser
 
 - **The span is the caller's child.** The `traceparent` the caller sent is its remote parent. Without one the span begins a trace and your sampler decides. `Options.TraceContext` is optional: without it the module reads the header itself.
 - **A noisy route can be left out.** `Config.Skip` takes the request and returns true for the ones that get no span, by path: `Skip: func(r bites.Request) bool { return r.Path() == "/metrics" }`.
+- **A secret in a path stays out.** `Config.Path` returns the `url.path` to export, as `AccessLogOptions.Path` does for the log.
 - **A sampler sees no attribute.** A head sampler decides on the span's name (the method) and kind. To drop a route by its path, use `Config.Skip`.
 - **Your spans are its children.** The context the handler gets holds the span, so the statements and jobs below, and any span you start with `ctx`, are its children.
 - **One id everywhere.** The module gives the request the span's ids. [`TraceFrom`](../reference/observability.md#observetracefrom), an outgoing call's `TraceFrom(ctx).Child().Traceparent()` and the access log's `trace_id` and `span_id` name the span it records.
