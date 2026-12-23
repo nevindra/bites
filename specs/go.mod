@@ -10,7 +10,7 @@ replace github.com/nevindra/bites/modules/pg => ../modules/pg
 
 require (
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/nevindra/bites v0.2.1-0.20261223032119-20b9b00df22d
+	github.com/nevindra/bites v0.2.1-0.20261223133908-aa675bdb5f5b
 	github.com/nevindra/bites/modules/pg v0.0.0-20261203113421-b7f574aaf6e6
 	github.com/nevindra/bites/modules/redis v0.0.0-00010101000000-000000000000
 	github.com/nevindra/bites/modules/sqlite v0.0.0-00010101000000-000000000000
