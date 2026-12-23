@@ -11,9 +11,12 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/idempotency"
+	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/middleware"
 	"github.com/nevindra/bites/migrate"
 	"github.com/nevindra/bites/observe"
+	"github.com/nevindra/bites/realtime"
 	"github.com/nevindra/bites/seal"
 	"github.com/nevindra/bites/session"
 )
@@ -956,7 +959,23 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 		{"a session store that brings migrations and was never given to Manage is refused at Check", func(a *bites.App) {
 			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Store: migratingStore{newMemStore()}}))
 		},
-			"app: NewSessions[Cart]: Store: fake/sessions brings migrations (the set \"fake/sessions\") but was never given to app.Manage, so its table is not created and the first request that uses it fails with relation does not exist: give it to Manage beside the database pool, as app.Manage(db, store)\n\tregistered at refusal_policy_test.go:%d", true},
+			"app: NewSessions[Cart]: Store: fake/sessions was never given to app.Manage: its table is not created (the set \"fake/sessions\"), and the first request that uses it fails with relation does not exist. Give it to Manage beside the database pool, as app.Manage(db, store)\n\tregistered at refusal_policy_test.go:%d", true},
+		{"a session store with a Check and no migrations that was never given to Manage is refused at Check", func(a *bites.App) {
+			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Store: checkedSessions{newMemStore()}}))
+		},
+			"app: NewSessions[Cart]: Store: fake/checked-sessions was never given to app.Manage: its Check is not made at start, and a wrong address or a missing table shows at the first request. Give it to Manage as app.Manage(store)\n\tregistered at refusal_policy_test.go:%d", true},
+		{"the store of a Rate that was never given to Manage is refused at Check", func(a *bites.App) {
+			a.Use(at(limit.NewRate(limit.RateOptions{Name: "api", Limit: 1, Period: time.Minute, Store: checkedBuckets{"a"}, OnStoreError: limit.FailClosed})))
+		},
+			"app: limit.NewRate \"api\": Store: fake/buckets was never given to app.Manage: its Check is not made at start, and a wrong address or a missing table shows at the first request. Give it to Manage as app.Manage(store)\n\tregistered at refusal_policy_test.go:%d", true},
+		{"the store of idempotency.New that was never given to Manage is refused at Check", func(a *bites.App) {
+			a.Public().Post("/x", takeNothing, bites.Use(at(idempotency.New(idempotency.Options{Store: checkedKeys{"a"}}))))
+		},
+			"app: idempotency.New: Store: fake/keys was never given to app.Manage: its Check is not made at start, and a wrong address or a missing table shows at the first request. Give it to Manage as app.Manage(store)\n\tregistered at refusal_policy_test.go:%d", true},
+		{"the broker of the SocketOwners of the sessions that was never given to Manage is refused at Check", func(a *bites.App) {
+			session.NewSessions[Login](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, Store: newMemStore(), Sockets: realtime.NewSocketOwners("signout", runningBroker{realtime.NewLocalBroker()}, realtime.SocketOwnersOptions{})}))
+		},
+			"app: NewSessions[Login]: Sockets: Broker: fake/broker was never given to app.Manage: it never runs, and nothing published by another instance arrives; /readyz does not ask its Ready. Give it to Manage as app.Manage(broker)\n\tregistered at refusal_policy_test.go:%d", true},
 		{"a second NewSessions with the same default cookie name is refused at construction", func(a *bites.App) {
 			session.NewSessions[Cart](a, atFirst(session.SessionOptions{Keys: []bites.Key{key(1)}}))
 			session.NewSessions[Login](a, at(session.SessionOptions{Keys: []bites.Key{key(2)}, Store: newMemStore()}))

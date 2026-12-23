@@ -41,7 +41,8 @@ type RateOptions struct {
 
 	// Store is a shared store, for limits that hold across several instances of the app; the
 	// in-memory store of this limiter when nil. One Store may serve any number of limiters: it
-	// keeps each one's buckets under its Name.
+	// keeps each one's buckets under its Name. A Store with a lifetime is given to app.Manage too:
+	// Check refuses the app otherwise, and a Rate used only by Allow logs it at Warn once.
 	Store Store
 
 	// OnStoreError says what the limit does when Store returns an error: FailClosed answers the
@@ -137,6 +138,10 @@ type Rate struct {
 	key      func(bites.Request) string
 	onLimit  func(bites.Request) error
 	store    Store
+	// where is the line of the NewRate that was given store, and used looks once, at the first
+	// Allow or Reset with a context of an app, for a store app.Manage was not given.
+	where    string
+	used     coreapi.FirstUse
 	failOpen bool
 	mem      *memoryBuckets
 	name     string
@@ -203,6 +208,9 @@ func NewRate(o RateOptions) *Rate {
 	if int64(l.burst) > int64(maxBucketSpan/l.interval) {
 		refuse(fn, "a Burst of %d at one request every %v takes more than ten years to refill: give a shorter Period or a smaller Burst", l.burst, l.interval)
 	}
+	if l.store != nil {
+		l.where = callerWhere()
+	}
 	if l.store == nil {
 		n := o.MaxKeys
 		if n == 0 {
@@ -259,8 +267,19 @@ func (l *Rate) Describe() bites.MiddlewareInfo {
 	return describe(coreapi.LimitDecl{
 		Name: "limit.Rate", Answers: answers, Room: rateRoom,
 		Kind: "limit.Rate", Limiter: l.name, Same: l,
+		Store: l.store, StoreWhat: l.storeWhat(), StoreWhere: l.where,
 		Why: "a Store keeps a limit's buckets under its Name and the RateLimit headers name it, so the two would share buckets and headers",
 	})
+}
+
+// storeWhat is how a message names the call that was given the store.
+func (l *Rate) storeWhat() string { return `limit.NewRate "` + l.name + `": Store` }
+
+// looked holds the store to app.Manage for a Rate that no route or app holds (ADR 0079).
+func (l *Rate) looked(ctx context.Context) {
+	if l.store != nil {
+		l.used.Check(ctx, l.store, l.storeWhat())
+	}
 }
 
 // Allow spends one request of key's bucket. It returns nil when the request may go on; a 429
@@ -274,6 +293,7 @@ func (l *Rate) Describe() bites.MiddlewareInfo {
 // bites.ErrorStatuses(429) to list the 429. Registration cannot see it either, so a Rate used only
 // here is not checked against the Names of the others.
 func (l *Rate) Allow(ctx context.Context, key string) error {
+	l.looked(ctx)
 	d, err := l.take(ctx, bites.Now(ctx), key)
 	if err != nil {
 		if l.failOpen {
@@ -300,6 +320,7 @@ func (l *Rate) Reset(ctx context.Context, key string) error {
 		l.mem.reset(unsafe.Slice(unsafe.StringData(key), len(key)))
 		return nil
 	}
+	l.looked(ctx)
 	if err := l.store.Reset(ctx, l.name, storeKey(key)); err != nil {
 		if l.failOpen {
 			l.warnOpen(ctx, err)

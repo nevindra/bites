@@ -69,6 +69,7 @@ func (ts *Topics[Out]) feed(ctx context.Context, key string, e bites.EventSender
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ts.looked(ctx)
 	q := engine.NewEventQueue(ev.W, ev.Queue)
 	if q == nil {
 		return bites.ErrStreamClosed

@@ -513,6 +513,13 @@ A broker is a Component with a `Run`, a `Ready` and a `Close`, so `Manage` is al
 
 A `realtime.NewLocalBroker()` is a Component too, ready at once, so the same line serves a program of one instance.
 
+A broker with a connection that the app uses and `Manage` was not given is said:
+
+- `Check` refuses the broker of the `SocketOwners` given to the sessions.
+- A `Topics`, or another `SocketOwners`, logs one Warn at its first Socket or event reader.
+
+A `LocalBroker` has nothing to run, check or close, so neither is said of it.
+
 ### A broker that fails
 
 A broker that is closed or loses its credential ends its subscriptions, and the family says so. A connection that drops and returns is a gap (the third point below). A failure that will not mend, such as `Close` or a revoked credential, is reported once to the topic. The topic:
@@ -736,9 +743,10 @@ func (f *Feed) Disable(ctx context.Context, in struct {
 
 Give the `SocketOwners` to the sessions, and `RevokeOwner` closes the owner's sockets with [`CloseUnauthorized`](../reference/websocket.md#closeunauthorized) (4401) after it ends the sessions:
 
-<!-- compiles-with(signout): var broker realtime.Broker; var store session.SessionStore; var keys []bites.Key -->
+<!-- compiles-with(signout): var broker *notify.Broker; var store *pgsession.Store; var keys []bites.Key -->
 <!-- compiles: body(signout) -->
 ```go
+app.Manage(db, broker, store) // Check refuses a store or a broker the sessions use and Manage was not given
 sockets := realtime.NewSocketOwners("signout", broker, realtime.SocketOwnersOptions{})
 logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store, Sockets: sockets})
 ```

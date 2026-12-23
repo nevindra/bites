@@ -47,6 +47,8 @@ func init() {
 		}).link(in)
 	}
 
+	coreapi.Unmanaged = unmanaged
+
 	coreapi.SetApp(&coreapi.AppHooks[App]{
 		Log:     func(a *App) *slog.Logger { return a.log },
 		Clock:   func(a *App) clock.Clock { return a.clk },
@@ -256,6 +258,12 @@ func init() {
 			info := MiddlewareInfo{Name: d.Name, Answers: d.Answers, room: d.Room, shed: d.Shed}
 			if d.Limiter != "" {
 				info.limit = &limitDecl{kind: d.Kind, name: d.Limiter, same: d.Same, why: d.Why}
+			}
+			if d.Store != nil {
+				info.bind = func(a *App) error {
+					a.uses(d.Store, d.StoreWhat, d.StoreWhere)
+					return nil
+				}
 			}
 			return info
 		},

@@ -28,6 +28,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/internal/contract"
 	"github.com/nevindra/bites/internal/coreapi"
+	"github.com/nevindra/bites/internal/realtimehook"
 	"github.com/nevindra/bites/internal/roundtrip"
 )
 
@@ -106,7 +107,8 @@ type SessionOptions struct {
 
 	// Store keeps sessions on the server; the cookie then holds a sealed random id. When nil the
 	// value itself is sealed in the cookie, which needs no storage and cannot be revoked before it
-	// expires.
+	// expires. A Store with a lifetime (a table, a sweep, a check at start) is given to app.Manage
+	// too, or Check refuses the app.
 	Store SessionStore
 
 	// RefreshAfter makes a session slide: a request whose session was saved more than RefreshAfter
@@ -135,7 +137,8 @@ type SessionOptions struct {
 	// "sign out everywhere" and a disabled User end the sockets a session opened, which are
 	// authenticated once, at the handshake. Nil closes none: a socket then lives until its client
 	// or the server ends it. It needs a T with a SessionOwner method, as RevokeOwner does, and is
-	// refused without one.
+	// refused without one. The broker of the SocketOwners is given to app.Manage, or Check refuses
+	// the app.
 	Sockets SocketCloser
 }
 
@@ -612,6 +615,12 @@ func NewSessions[T any](app *bites.App, o SessionOptions) *Sessions[T] {
 	}
 	if o.Store != nil {
 		uses(app, o.Store, fn+": Store", where)
+	}
+	if o.Sockets != nil {
+		uses(app, o.Sockets, fn+": Sockets", where)
+		if of := realtimehook.BrokerOf; of != nil { // nil when bites/realtime is not linked
+			uses(app, of(o.Sockets), fn+": Sockets: Broker", where)
+		}
 	}
 	isCrossSite := o.SameSite == bites.NoSameSite
 	s.name = name

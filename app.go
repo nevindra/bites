@@ -643,7 +643,7 @@ func New(opts ...Options) *App {
 	if a.clk == nil {
 		a.clk = clock.Real()
 	}
-	a.info = reqctx.App{Log: a.log, Clock: a.clk, IDs: new(idgen.Gen), Observed: len(a.obs) > 0}
+	a.info = reqctx.App{Log: a.log, Clock: a.clk, IDs: new(idgen.Gen), Observed: len(a.obs) > 0, Owner: a}
 	a.runs.New = newRun(a)
 	a.limits.check(where)
 	a.given = a.limits

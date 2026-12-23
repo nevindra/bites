@@ -9,11 +9,11 @@
 ```go
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true}) // Valkey too
 store := ratelimit.New(client)
-app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
+app.Manage(store) // an unreachable Redis stops the start, naming the Store
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 ```
 
-There is no table to create and nothing to sweep: a bucket is one key, and Redis deletes it when its TTL ends. A Store is a [Component](./app.md#appmanage) with one facet, [`Check`](#redisratelimitstorecheck), so giving it to `app.Manage` makes a Redis that does not answer a refusal of the start instead of a 500 on the first limited request; a Store that is not given to `Manage` works the same without the check.
+There is no table to create and nothing to sweep: a bucket is one key, and Redis deletes it when its TTL ends. A Store is a [Component](./app.md#appmanage) with one facet, [`Check`](#redisratelimitstorecheck), and it is given to `app.Manage`: a Redis that does not answer is then a refusal of the start instead of a 500 on the first limited request. `Check` refuses an app with a `Rate` on a route whose Store `Manage` was not given; a `Rate` used only by `Allow` logs it at Warn once.
 
 What to know before using it:
 

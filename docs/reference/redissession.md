@@ -13,11 +13,11 @@ import redissession "github.com/nevindra/bites/modules/redis/session"
 
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true}) // Valkey too
 store := redissession.New(client)
-app.Manage(store) // optional: an unreachable Redis stops the start, naming the Store
+app.Manage(store) // an unreachable Redis stops the start, naming the Store
 logins := session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store})
 ```
 
-There is no table to create and nothing to sweep: Redis deletes a session when its TTL ends. A Store is a [Component](./app.md#appmanage) with one facet, [`Check`](#redissessionstorecheck), so giving it to `app.Manage` makes a Redis that does not answer a refusal of the start instead of a 500 on the first request that asks for a session; a Store that is not given to `Manage` works the same without the check. What a Store keeps, for the default prefix:
+There is no table to create and nothing to sweep: Redis deletes a session when its TTL ends. A Store is a [Component](./app.md#appmanage) with one facet, [`Check`](#redissessionstorecheck), and it is given to `app.Manage`: a Redis that does not answer is then a refusal of the start instead of a 500 on the first request that asks for a session. `Check` refuses an app whose `NewSessions` was given a Store that `Manage` was not. What a Store keeps, for the default prefix:
 
 | Key | Type | Holds |
 |---|---|---|

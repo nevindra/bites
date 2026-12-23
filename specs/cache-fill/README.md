@@ -6,6 +6,8 @@ Last verified against the code: fe014b4 (2026-12-23)
 
 Written for [issue 199](https://github.com/nevindra/bites/issues/199), which replaced a note holding the writer's time, compared with the run's start, by a note holding a random token, and gave `Set` the note too. The commit that holds the code is the one that adds this folder.
 
+Read again for the look at an unmanaged Store ([ADR 0079](../../docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)): `Cache.Set` and `Cache.Forget` first ask, once in the life of the Cache, whether `app.Manage` was given the Store. The look reads and writes nothing in the Store and comes before `Cache.write`, so the model is unchanged.
+
 Sources: `cache/cache.go` (Cache.Set, Cache.Forget, Cache.write, Cache.fill, Cache.keptAfterStore)
 
 ## What it models

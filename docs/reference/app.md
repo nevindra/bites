@@ -744,6 +744,21 @@ func (a *App) Manage(components ...Component)
 
 Manage gives the app what has a lifetime: each [Component](#component) is migrated, checked and run before the app serves requests, in the order given across every call, and stopped after the drain in the reverse order, so register the pool before the worker that uses it. When a start ends early (a failed `Migrate`, `Check` or start, or a context that ends), every `io.Closer` and every `Service` of a `Stop` alone that it never reached is closed or stopped too. A value that is not a Component does not compile. It panics, naming the argument and the line, for a nil value or nil pointer, a Component with none of the methods of a lifetime, an empty `ComponentName`, a zero `Task`, a `Service` with no name or no function (`Start`, `BeforeShutdown`, `Drain` or `Stop`), two Services or Tasks with one name (`app: Manage: "queue" is given twice, first at file.go:N: a name is one Component; give the second its own name`), and a call after `Check`. A second [`Migrator`](#migrator), and a [`MigrationSource`](#migrationsource) with no Migrator, are refused by `Check`.
 
+**A Component the app uses is given to `Manage`.** A value with a method of a lifetime (`Run`, `Check`, `Ready`, `Close`, or a set of migrations) that is handed to the app and not to `Manage` loses what that method does, so the app says so:
+
+| Handed to | Said |
+|---|---|
+| [`session.NewSessions`](./security.md#sessionnewsessions) (`Store`, `Sockets` and the Broker of a [`realtime.SocketOwners`](./realtime.md#realtimesocketowners)) | `Check` refuses the app |
+| [`limit.NewRate`](./limit.md#limitnewrate) (`Store`), on the app, a Router or a route | `Check` refuses the app |
+| [`idempotency.New`](./idempotency.md#idempotencynew) (`Store`) | `Check` refuses the app |
+| [`cache.New`](./cache.md#cachenew) (`Store`), a `Rate` used only by [`Allow`](./limit.md#limitrateallow) or `Reset` | one Warn at the first call with a context of the app |
+| [`realtime.NewTopics`](./realtime.md#realtimenewtopics) and `NewSocketOwners` (the Broker) | one Warn at the first Socket or event reader, none for a [`LocalBroker`](./realtime.md#realtimelocalbroker) |
+
+- The refusal is one for each value, names what is lost and the line that took it: `app: idempotency.New: Store: redisidempotency/bites:idem was never given to app.Manage: its Check is not made at start, and a wrong address or a missing table shows at the first request. Give it to Manage as app.Manage(store)`.
+- [`bitetest.New`](./bitetest.md#bitetestnew) says neither: a test makes its tables and stores by hand.
+- A value that another app of the same process manages is handed over in a type of your own that embeds the interface, `struct{ limit.Store }{store}`. It has no method of a lifetime, so this app is not asked to manage it.
+- Not looked at: a value a handler uses directly (a [`storage`](./storage.md) disk) and a value a module takes with no app, such as `jobs.Options.Notify`. Give them to `Manage` too.
+
 A `Run` that returns before its context ends, with an error or nil, stops the app, and `ListenAndServe` returns the error naming the Component. A function that has not returned within `Options.ComponentTimeout` (or when its context is already done) is abandoned, logged by name, and the next one goes on (a `Migrate` or `Check` has 1 second more to return its own error); Go cannot kill its goroutine, so it leaks until the process ends. A panic in one is recovered, logged with its stack and treated as an error. `bites.Now(ctx)` and `bites.Logger(ctx)` work on the `ctx` of `Run`: the app's clock and logger.
 
 Allocations: none on the request path; a typed POST beside a Component is still 2 ([ADR 0003](../adr/0003-the-trade-budget.md)).

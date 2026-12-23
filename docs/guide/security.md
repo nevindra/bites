@@ -663,7 +663,7 @@ import redisratelimit "github.com/nevindra/bites/modules/redis/ratelimit"
 
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := redisratelimit.New(client)
-app.Manage(store) // optional: a Redis that does not answer PING stops the start
+app.Manage(store) // a Redis that does not answer PING stops the start
 perEmail := limit.NewRate(limit.RateOptions{Name: "login", Limit: 5, Period: time.Minute, Store: store, OnStoreError: limit.FailClosed})
 ```
 
@@ -815,7 +815,7 @@ session.NewSessions[Login](app, session.SessionOptions{Keys: keys, Store: store}
 
 With Redis or Valkey, the store is the module [`redis/session`](../reference/redissession.md). It is a `session.SessionStore` over the application's `redis.UniversalClient` that keeps only the SHA-256 of each id and of each owner. It gives each session a TTL, so Redis deletes it when it ends and nothing is created or swept.
 
-`app.Manage(store)` is optional. It makes a Redis that does not answer stop the start.
+Give the store to `Manage`, or `Check` refuses the app. A Redis that does not answer then stops the start.
 
 <!-- compiles: body -->
 ```go

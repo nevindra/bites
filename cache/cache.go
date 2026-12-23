@@ -40,6 +40,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/internal/place"
 	"github.com/nevindra/bites/internal/wire"
 )
@@ -81,7 +82,9 @@ var ErrLockLost = errors.New("cache: the lock was no longer held by this holder"
 
 // Options are the settings of New.
 type Options struct {
-	// Store is where the bytes are kept. Required. It is never closed by the Cache.
+	// Store is where the bytes are kept. Required. It is never closed by the Cache: one with a
+	// lifetime (pg/cache, redis/cache) is given to app.Manage, and the first use with a context of
+	// an app logs at Warn, once, when it was not.
 	Store Store
 	// Prefix starts every key the Cache writes, before a colon, so applications and caches that
 	// share a Redis or a table do not meet. Empty means "bites:cache". At most 100 bytes, without
@@ -105,9 +108,12 @@ type Options struct {
 // zero value is not usable. It is safe for concurrent use, and any number of instances may share a
 // Store and a Prefix.
 type Cache struct {
-	o  Options
-	mu sync.Mutex
-	in map[string]*flight
+	o Options
+	// used looks once, at the first call with a context of an app, for a Store app.Manage was not
+	// given (ADR 0079).
+	used coreapi.FirstUse
+	mu   sync.Mutex
+	in   map[string]*flight
 	// ran counts the runs of this Cache that have ended, any key: a caller that saw it unchanged
 	// from before its read to the start of its run knows no run of this process filled the key in
 	// between, so the run does not read the Store again. Written under mu.
@@ -166,6 +172,9 @@ func New(o Options) *Cache {
 	return &Cache{o: o, in: map[string]*flight{}, writes: watches{}, failed: map[string]failedRefresh{}}
 }
 
+// looked holds the Store to app.Manage: New has no app to do it at Registration.
+func (c *Cache) looked(ctx context.Context) { c.used.Check(ctx, c.o.Store, "cache.New: Store") }
+
 // key checks a caller's key and returns the key the Store holds it under: values and locks live in
 // namespaces of their own, so a lock never reads as a value.
 func (c *Cache) key(kind, key string) (string, error) {
@@ -206,6 +215,7 @@ func encode[T any](c *Cache, key string, v T) ([]byte, error) {
 // and overwrites it. A stored value that does not decode as T (the key holds a counter or another
 // type) is an error naming the key and T, and the entry is left as it is. A Store failure is an error.
 func (c *Cache) Get[T any](ctx context.Context, key string) (T, bool, error) {
+	c.looked(ctx)
 	var zero T
 	k, err := c.key("v", key)
 	if err != nil {
@@ -238,6 +248,7 @@ func (c *Cache) Get[T any](ctx context.Context, key string) (T, bool, error) {
 // between, nothing. Call it after the write has committed. A Set of a Store other than Memory is
 // two round trips, the first one a note that Remember reads.
 func (c *Cache) Set[T any](ctx context.Context, key string, v T, ttl time.Duration) error {
+	c.looked(ctx)
 	k, err := c.key("v", key)
 	if err != nil {
 		return err
@@ -262,6 +273,7 @@ func (c *Cache) Set[T any](ctx context.Context, key string, v T, ttl time.Durati
 // write has committed. A Forget of a Store other than Memory is two round trips, the first one a
 // note that Remember reads, kept for twice ComputeTimeout plus a second.
 func (c *Cache) Forget(ctx context.Context, key string) (bool, error) {
+	c.looked(ctx)
 	k, err := c.key("v", key)
 	if err != nil {
 		return false, err
@@ -321,6 +333,7 @@ func (c *Cache) noteKey(key string) string { return c.o.Prefix + ":t:" + key }
 // that opens at the first increment and is not pushed away by the next ones. Read a counter with
 // Get[int64]; a key that holds a value that is not an integer is an error.
 func (c *Cache) Increment(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error) {
+	c.looked(ctx)
 	k, err := c.key("v", key)
 	if err != nil {
 		return 0, err
@@ -397,6 +410,7 @@ func Exclusive() RememberOption {
 // source that is down is not asked at the rate of the hits. A ttl and a StaleFor whose sum is over
 // the longest time.Duration are an error.
 func (c *Cache) Remember[T any](ctx context.Context, key string, ttl time.Duration, fn func(ctx context.Context) (T, error), opts ...RememberOption) (T, error) {
+	c.looked(ctx)
 	var zero T
 	k, err := c.key("v", key)
 	if err != nil {

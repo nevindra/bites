@@ -30,6 +30,8 @@ func NewRate(o RateOptions) *Rate
 
 NewRate returns a token-bucket limiter. It panics when `Name` is empty or not up to 16 letters, digits, `-` or `_`; when `Limit` or `Period` is not positive, `Period` is not whole seconds, or the limit is more than one request a nanosecond; when `Burst` or `MaxKeys` is negative or the bucket takes more than ten years to refill; when `MaxKeys` is given with a `Store`; when a `Store` is given without `OnStoreError`; and when `OnStoreError` is given without a `Store`.
 
+A `Store` with a lifetime (`pg/ratelimit`, `redis/ratelimit`) is given to [`app.Manage`](./app.md#appmanage) too. For a `Rate` on the app, a Router or a route, `Check` refuses the app otherwise: `app: limit.NewRate "login": Store: redisratelimit/bites:rl was never given to app.Manage: its Check is not made at start, ...`. A `Rate` used only by `Allow` or `Reset` has no route to check, so its first call with a context of the app logs that at Warn.
+
 ### `limit.Rate`
 
 ```go

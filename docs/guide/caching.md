@@ -45,7 +45,7 @@ import rediscache "github.com/nevindra/bites/modules/redis/cache"
 
 client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 store := rediscache.New(client)
-app.Manage(store) // optional: its Check pings the server before the app serves requests
+app.Manage(store) // its Check pings the server before the app serves requests
 c := cache.New(cache.Options{Store: store, Prefix: "myapp"})
 ```
 

@@ -18,6 +18,8 @@ Read again for the redesign that made the lock extendable (I97) and added `cache
 
 Read again for [issue 199](https://github.com/nevindra/bites/issues/199): `Memory` keeps the entries `Add` made apart from the values, never drops one and refuses a new one past `MaxEntries`, so `Add`, `DeleteIf` and `ExtendIf` are the same single steps under its mutex with the same guards. `pg/cache` and `redis/cache` changed only what `Get` answers as `Entry.Expires`. The model is unchanged.
 
+Read again for the look at an unmanaged Store ([ADR 0079](../../docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)): `Cache.acquire` first asks, once in the life of the Cache, whether `app.Manage` was given the Store. The look reads and writes nothing in the Store and comes before the first `Add`, so the model is unchanged.
+
 Sources: `cache/lock.go` (Cache.Lock, Cache.TryLock, Cache.acquire, Lock.Extend, Lock.Release), `cache/cache.go` (Cache.runExclusive, Cache.holding), `modules/pg/cache/cache.go` (Store.Add, Store.DeleteIf, Store.ExtendIf), `modules/redis/cache/cache.go` (Store.Add, Store.DeleteIf, Store.ExtendIf), `cache/memory.go` (Memory.Add, Memory.DeleteIf, Memory.ExtendIf)
 
 ## What it models

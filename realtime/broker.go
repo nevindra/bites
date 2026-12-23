@@ -157,6 +157,10 @@ type PrefixRegistry interface {
 //
 // NewLocalBroker's is ready from the start and has nothing to run, so the same Manage line serves
 // it in a test and in a program that runs as one instance.
+//
+// A Broker the app uses is given to Manage. Check refuses one of the SocketOwners of the sessions
+// that was not, and a Topics or a SocketOwners logs one Warn at its first Socket or event reader.
+// A LocalBroker is not looked at: it has nothing to run, check or close.
 
 // ErrBrokerDown is what a Publish through a Broker wraps when the Broker cannot reach its server
 // (Postgres is down, the NATS connection is being re-made, Run has not connected yet). Find it

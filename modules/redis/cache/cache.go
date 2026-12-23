@@ -24,7 +24,7 @@
 //
 //	client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true})
 //	store := rediscache.New(client)
-//	app.Manage(store) // optional: Check pings the server before the app serves its first request
+//	app.Manage(store) // Check pings the server before the app serves its first request
 //	c := cache.New(cache.Options{Store: store})
 package cache
 

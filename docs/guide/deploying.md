@@ -353,6 +353,7 @@ func newOrdersApp(pool *Pool, queue *Consumer) *bites.App {
 - **`Close` runs after the drain, in the reverse of the order you gave the Components**, so give the pool before the worker that uses it. Requests in flight can still use every Component. The `Run`s are cancelled and waited for first.
 - **`ListenAndServe` returns only after the stops have finished**, so `main` returning does not cut them. A function that ignores its context is abandoned and logged when the grace ends.
 - **[`Options.ComponentTimeout`](../reference/app.md#options)** (**30 seconds** by default) bounds `Migrate`, `Check` and a start, and a stop called with a context already done.
+- **A store or broker left out of `Manage` is refused** by `app.Check`, with what it loses and the line to add. A cache or a Topic broker has no route to check, so it logs one Warn at first use. `bitetest.New` does neither.
 
 A Component's `Run` or `Close` must not wait for the drain it is part of. For what has no type of its own, give a [`bites.Service`](../reference/app.md#service): a name with `Start`, `BeforeShutdown`, `Drain` and `Stop` functions.
 
@@ -382,7 +383,7 @@ func adminServer(srv *http.Server, ln net.Listener) bites.Service {
 
 ### Periodic work and a background worker
 
-[`job.Every`](../reference/app.md#jobevery) calls a function once per interval for the life of the app. [`job.Worker`](../reference/app.md#jobworker) runs a function on its own goroutine until the app stops. Both return a [`Task`](../reference/app.md#jobtask) for `app.Manage`.
+[`job.Every`](../reference/app.md#jobevery) calls a function once per interval for the life of the app. [`job.Worker`](../reference/app.md#jobworker) runs a function on its own goroutine until the app stops. Both return a [`Task`](../reference/app.md#jobtask) for `app.Manage`. A `Task` that is not given to it never runs, and [`bites vet`](../reference/tools.md#bites-vet) reports one made and dropped.
 
 <!-- compiles: decls -->
 ```go

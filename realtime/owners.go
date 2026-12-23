@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/internal/engine"
 	"github.com/nevindra/bites/internal/realtimehook"
 	"github.com/nevindra/bites/internal/ws"
@@ -48,11 +49,23 @@ type SocketOwners struct {
 	failed *atomic.Bool // set by the Fail of the subscription stop ends
 
 	ownLog *slog.Logger // Options.Log as given, nil when it was not
+
+	// used looks once, at the first Socket, for a broker app.Manage was not given (ADR 0079).
+	used coreapi.FirstUse
 }
 
 // SocketOwners is a session.SocketCloser: given as SessionOptions.Sockets, Sessions.RevokeOwner closes
 // the owner's sockets with it.
 var _ session.SocketCloser = (*SocketOwners)(nil)
+
+func init() {
+	realtimehook.BrokerOf = func(s any) any {
+		if x, ok := s.(*SocketOwners); ok && x != nil && !x.local {
+			return x.broker
+		}
+		return nil
+	}
+}
 
 // SocketOwnersOptions are the settings of a SocketOwners. The zero value is valid.
 type SocketOwnersOptions struct {
@@ -238,6 +251,9 @@ func (x *SocketOwners) Add[Out any](owner string, s *bites.Socket[Out]) error {
 	c := realtimehook.SocketOf(s)
 	if c == nil {
 		return bites.ErrSocketClosed
+	}
+	if !x.local { // a LocalBroker has nothing to run, check or close (ADR 0079)
+		x.used.Check(s.Context(), x.broker, "realtime.NewSocketOwners: Broker")
 	}
 	x.mu.Lock()
 	if had, ok := x.ownerOf[c.W]; ok {

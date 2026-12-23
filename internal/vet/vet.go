@@ -28,6 +28,7 @@ const (
 	CheckErrorStatus            = "error-status"             // an error status the route's API document does not list
 	CheckContentType            = "content-type"             // a File or Bytes built without what the answer needs
 	CheckRetiredMethod          = "retired-method"           // a retired pre-v0.1.0 constraint or config method
+	CheckDroppedTask            = "dropped-task"             // a job.Task made and dropped, which never runs
 )
 
 // Finding is one mistake, at the file, line and column of the code to change.
@@ -67,6 +68,7 @@ func Run(ctx context.Context, dir string, patterns []string) ([]Finding, error) 
 	a.returns()
 	a.callsCheck()
 	a.retiredMethods()
+	a.droppedTasks()
 	slices.SortFunc(a.findings, func(x, y Finding) int {
 		return cmp.Or(cmp.Compare(x.File, y.File), cmp.Compare(x.Line, y.Line), cmp.Compare(x.Column, y.Column), cmp.Compare(x.Message, y.Message))
 	})

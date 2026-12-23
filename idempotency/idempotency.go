@@ -94,6 +94,7 @@ type Options struct {
 	// shared by every route and scope of this middleware, so one caller sending enough new keys
 	// drops the answers kept for the others, whose retries then run again. Where callers must not
 	// affect each other, limit each with a limit.Rate in front or give a shared Store with room.
+	// A Store with a lifetime is given to app.Manage too, or Check refuses the app.
 	Store Store
 
 	// MaxKeys is the most keys the in-memory store holds, running and answered together: 10,000
@@ -265,6 +266,7 @@ type middleware struct {
 	inFlight  time.Duration
 	maxAnswer int
 	store     Store
+	where     string // the line of the New that was given Options.Store, "" for the in-memory store
 	mem       *memory
 	lastWarn  atomic.Int64 // unix nanoseconds of the last eviction warning
 }
@@ -356,6 +358,8 @@ func New(o Options) bites.Middleware {
 		}
 		m.mem = newMemory(keys, size)
 		m.store = m.mem
+	} else {
+		m.where = coreapi.Where()
 	}
 	return m
 }
@@ -378,6 +382,12 @@ func (m *middleware) FirstParty() coreapi.Declaration {
 		Why:     "it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either",
 		Methods: []string{"POST", "PATCH"},
 		OnRoute: m.checkRoute,
+		Bind: func(app any) error { // the app holds a Store to app.Manage (ADR 0079)
+			if m.where != "" {
+				coreapi.GetApp[bites.App]().Uses(app.(*bites.App), m.store, "idempotency.New: Store", m.where)
+			}
+			return nil
+		},
 		Headers: []coreapi.HeaderParam{{
 			Name:        m.header,
 			Required:    m.required,

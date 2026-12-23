@@ -1,6 +1,7 @@
 package realtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -12,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/internal/coreapi"
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/realtimehook"
 )
@@ -41,6 +43,9 @@ type Topics[Out any] struct {
 	local  bool   // broker is a *LocalBroker: Publish reaches the topic directly, with no encoding
 	o      TopicsOptions[Out]
 	codec  *payloadCodec
+	// used looks once, at the first Socket or event reader, for a broker app.Manage was not given
+	// (ADR 0079): NewTopics has no app to do it at Registration.
+	used   coreapi.FirstUse
 	gapLog atomic.Int64 // when a gap was last logged, in Unix nanoseconds, for a family with no GapNotice
 	// failLog is when a subscription ended again after a retry was last logged, as gapLog.
 	failLog atomic.Int64
@@ -204,6 +209,14 @@ func NewTopics[Out any](prefix string, broker Broker, o TopicsOptions[Out]) *Top
 // errZeroTopics is the error of every method of a Topics that NewTopics did not make.
 var errZeroTopics = errors.New("realtime: this Topics was not made by NewTopics: make it with realtime.NewTopics(prefix, broker, options), with realtime.NewLocalBroker() for an application of one process")
 
+// looked holds the broker to app.Manage, at a use that has a context of an app. A LocalBroker has
+// nothing to run, check or close, so it is not looked at (ADR 0079).
+func (ts *Topics[Out]) looked(ctx context.Context) {
+	if !ts.local {
+		ts.used.Check(ctx, ts.broker, "realtime.NewTopics: Broker")
+	}
+}
+
 // check returns why key cannot name a topic of the family, or nil.
 func (ts *Topics[Out]) check(key string) error {
 	if ts == nil || ts.broker == nil {
@@ -334,6 +347,7 @@ func (ts *Topics[Out]) subscribe(key string, s *bites.Socket[Out], skip func(Out
 	if c == nil {
 		return nil // a Socket that never opened has nothing to deliver to
 	}
+	ts.looked(s.Context())
 	if n := c.W.Joined(); n >= ts.o.MaxKeysPerSocket {
 		if t := ts.lookup(key); t == nil || !t.has(c) {
 			return fmt.Errorf("%w: this Socket is in %d topics, which is TopicsOptions.MaxKeysPerSocket of Topics %q: a key made from what a client sends lets one Socket subscribe without end, so bound what the keys can be, or raise MaxKeysPerSocket", ErrTooManyKeys, n, ts.prefix)

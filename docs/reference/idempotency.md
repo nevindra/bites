@@ -22,6 +22,8 @@ New returns the middleware. Give it to a route, a group or `UseEach` with `bites
 
 It panics when `Header` is not an HTTP token, `MaxKeyLength` is negative or over 1024, `TTL` or `InFlight` is under a second, `InFlight` is over `TTL`, `MaxAnswer`, `MaxKeys` or `MaxBytes` is negative, `MaxBytes` is under twice `MaxAnswer` or under `MaxAnswer` and the 304 bytes a key costs beside it, or `MaxKeys` or `MaxBytes` is given with a `Store`.
 
+A `Store` with a lifetime (`pg/idempotency`, `redis/idempotency`) is given to [`app.Manage`](./app.md#appmanage) too, or `Check` refuses the app: `app: idempotency.New: Store: pgidempotency/bites_idempotency was never given to app.Manage: its table is not created ...`.
+
 ### `idempotency.Options`
 
 ```go

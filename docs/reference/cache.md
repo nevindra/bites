@@ -41,6 +41,8 @@ New returns a Cache and connects nothing. It panics, `cache.New: <reason>` and `
 
 Not refused, because nothing can see it before a call: two Caches on one Store and one Prefix (they are one cache), and a Redis that evicts keys.
 
+New has no app, so it cannot refuse a `Store` with a lifetime (`pg/cache`, `redis/cache`) that [`app.Manage`](./app.md#appmanage) was not given. The first call of `Get`, `Set`, `Forget`, `Increment`, `Remember`, `Lock` or `TryLock` with a context of an app logs that once, at Warn, with the line to add. A call after it costs one atomic load. An app of `bitetest` logs nothing.
+
 ### `cache.Options`
 
 ```go

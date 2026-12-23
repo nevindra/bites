@@ -40,6 +40,12 @@ var EventsOf func(e any) *Events
 // package realtime panics with.
 var Refusal func(msg string) error
 
+// BrokerOf returns the Broker of s, a *realtime.SocketOwners, or nil when s is not one or the
+// Broker is a *realtime.LocalBroker, which nothing is lost by not managing. Package
+// realtime sets it, and package session calls it to hold the broker of SessionOptions.Sockets to
+// app.Manage (ADR 0079).
+var BrokerOf func(s any) any
+
 // Socket is a WebSocket's connection and the encoder of the type it sends.
 type Socket struct {
 	// W is the connection; nil for a Socket that never opened.

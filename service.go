@@ -182,6 +182,14 @@ func withComponentTimeout(d time.Duration, where string) option {
 // decided by its methods (see Component). A nil value or nil pointer, a Component with no method
 // of a lifetime, an empty ComponentName, the zero Task, a Service with no name or no function, two
 // Services or Tasks with one name, and a call after Check panic, naming the argument.
+//
+// A value with a method of a lifetime that the app uses is given to Manage, since what the method
+// does is lost otherwise: Check refuses the Store or broker of NewSessions, limit.NewRate and
+// idempotency.New that was not, and cache.New, a Rate used only by Allow, a Topics and a
+// SocketOwners, which have no app at Registration, log it once at Warn at their first use.
+// bitetest.New does neither, and a realtime.LocalBroker, with nothing to run, check or close, is
+// not looked at. A value another app of the process manages is given to the other
+// taker in a type that embeds only the interface, struct{ limit.Store }.
 func (a *App) Manage(components ...Component) {
 	where := callerWhere()
 	a.refuseLate("Manage", where)
@@ -191,7 +199,7 @@ func (a *App) Manage(components ...Component) {
 		if err != nil {
 			panic(&RegistrationError{msg: fmt.Sprintf("app: Manage: argument %d %s\n\tregistered at %s", i+1, err, where)})
 		}
-		e.where = where
+		e.where, e.value = where, c
 		entries = append(entries, e)
 	}
 	a.mu.Lock()
@@ -339,40 +347,136 @@ func (a *App) runnerService(e serviceEntry) Service {
 	}
 }
 
-// usedValue is a value an App function (NewSessions) was handed and that brings migrations: it
-// must be given to Manage, or its table does not exist when the first request reaches it.
+// usedValue is a value the app was seen to use: it has a lifetime, so it must be given to Manage.
 type usedValue struct {
-	v          any
-	what       string // the call that took it: NewSessions[Login]: Store
-	where      string
-	migrations migrate.Set
+	v     any
+	what  string // the call that took it: NewSessions[Login]: Store
+	where string
 }
 
-// uses records that fn, called at where, was given v, so that Check refuses it when it brings
-// migrations (it is a MigrationSource) and was never given to Manage: a store whose table is made
-// by its migrations fails its first request with "relation does not exist" otherwise. The cost is
-// one assertion at Registration and none on a request (ADR 0079). The refusal is Check's, and so
-// is the start of a real server's and a deployment's check; bitetest.New does not make it, since a
-// test makes the tables by hand with pgtest.Migrate and has no database pool to give Manage.
+// uses records that what, called at where, gave the app v to use, so that Check refuses it when v
+// has a lifetime (lostUnmanaged) and was never given to Manage: a store whose table is never made,
+// a broker that never runs. One value is recorded once. The cost is a few assertions at
+// Registration and nothing on a request (ADR 0079). bitetest.New does not make the refusal, since
+// a test makes the tables by hand with pgtest.Migrate and has no database pool to give Manage.
 func (a *App) uses(v any, what, where string) {
-	src, ok := v.(interface{ Migrations() migrate.Set })
-	if !ok || v == nil {
+	if lostUnmanaged(v, what) == "" {
 		return
 	}
-	m := src.Migrations()
-	if m.Name == "" && len(m.Migrations) == 0 {
-		return
+	lc := &a.life
+	lc.usedMu.Lock() // not a.mu, which a Registration holds while it binds a route's middleware
+	defer lc.usedMu.Unlock()
+	if !slices.ContainsFunc(lc.used, func(u usedValue) bool { return sameValue(u.v, v) }) {
+		lc.used = append(lc.used, usedValue{v: v, what: what, where: where})
+	}
+}
+
+// lostUnmanaged says what is lost when v is used and app.Manage was never given it, "" when
+// nothing is: v is no Component with a method of a lifetime and brings no migrations. what names
+// the call that took v, and ends with "Broker" for a broker.
+func lostUnmanaged(v any, what string) string {
+	if p := reflect.ValueOf(v); v == nil || p.Kind() == reflect.Pointer && p.IsNil() {
+		return ""
+	}
+	var lost []string
+	if s, ok := v.(interface{ Migrations() migrate.Set }); ok {
+		if m := s.Migrations(); m.Name != "" || len(m.Migrations) > 0 {
+			lost = append(lost, fmt.Sprintf("its table is not created (the set %q), and the first request that uses it fails with relation does not exist", m.Name))
+		}
+	}
+	if _, ok := v.(Component); ok {
+		if _, ok := v.(Runner); ok {
+			if strings.HasSuffix(what, "Broker") {
+				lost = append(lost, "it never runs, and nothing published by another instance arrives")
+			} else {
+				lost = append(lost, "its Run is never called, and what it does beside the requests, such as deleting expired rows, never happens")
+			}
+		}
+		if _, ok := v.(Checker); ok {
+			lost = append(lost, "its Check is not made at start, and a wrong address or a missing table shows at the first request")
+		}
+		if _, ok := v.(Readier); ok {
+			lost = append(lost, "/readyz does not ask its Ready")
+		}
+		if _, ok := v.(io.Closer); ok {
+			lost = append(lost, "it is not closed at shutdown")
+		}
+	}
+	return strings.Join(lost, "; ")
+}
+
+// manageLine is the line of code that gives a value taken by what to Manage.
+func manageLine(v any, what string) string {
+	if s, ok := v.(interface{ Migrations() migrate.Set }); ok {
+		if m := s.Migrations(); m.Name != "" || len(m.Migrations) > 0 {
+			return "beside the database pool, as app.Manage(db, store)"
+		}
+	}
+	if strings.HasSuffix(what, "Broker") {
+		return "as app.Manage(broker)"
+	}
+	return "as app.Manage(store)"
+}
+
+// managed says whether v is a Component the app was given. The caller holds a.mu.
+func (a *App) managed(v any) bool {
+	return slices.ContainsFunc(a.life.services, func(e serviceEntry) bool { return sameValue(e.value, v) })
+}
+
+// unmanaged is coreapi.Unmanaged: the first use, with a context of an app, of a value that had no
+// app at Registration.
+func unmanaged(ctx context.Context, v any, what string) (warn func(), decided bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	var info *reqctx.App
+	if c := reqctx.Of(ctx); c != nil {
+		info = c.App()
+	} else {
+		info = serviceApp(ctx)
+	}
+	if info == nil {
+		return nil, false
+	}
+	a, _ := info.Owner.(*App)
+	if a == nil || !a.checked.Load() {
+		return nil, false
 	}
 	a.mu.Lock()
-	a.life.used = append(a.life.used, usedValue{v: v, what: what, where: where, migrations: m})
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	if a.life.hand || a.managed(v) {
+		return nil, true
+	}
+	lost := lostUnmanaged(v, what)
+	if lost == "" {
+		return nil, true
+	}
+	return func() {
+		a.log.Warn("bites: a Component is in use that was never given to app.Manage: "+lost+". Give it to Manage where the app is built, "+manageLine(v, what),
+			"component", componentName(v), "taken_by", what)
+	}, true
 }
 
-// sameComponent says whether two values are the same Component: equal, when their type can be
-// compared (a pointer to a store), never a panic for one that cannot.
+// sameComponent says whether two values are the same Component: equal, when they can be
+// compared (a pointer to a store), never a panic for ones that cannot.
 func sameComponent(a, b any) bool {
-	ta := reflect.TypeOf(a)
-	return ta != nil && ta == reflect.TypeOf(b) && ta.Comparable() && a == b
+	va := reflect.ValueOf(a)
+	return va.IsValid() && va.Type() == reflect.TypeOf(b) && va.Comparable() && a == b
+}
+
+// sameValue is sameComponent that takes two values of one type that cannot be compared, a store
+// that is a struct with a map, as the same when their ComponentName is: a taker and Manage were
+// each given a copy of it.
+func sameValue(a, b any) bool {
+	if sameComponent(a, b) {
+		return true
+	}
+	va := reflect.ValueOf(a)
+	if !va.IsValid() || va.Type() != reflect.TypeOf(b) || va.Comparable() {
+		return false
+	}
+	ca, ok := a.(Component)
+	return ok && ca.ComponentName() == b.(Component).ComponentName()
 }
 
 // checkComponents is Check's part for the Components: one Migrator, and one at all when a set is
@@ -395,19 +499,14 @@ func (a *App) checkComponents() []*RegistrationError {
 			migrator = e
 		}
 	}
+	a.life.usedMu.Lock()
+	defer a.life.usedMu.Unlock()
 	for _, u := range a.life.used {
 		if a.life.hand {
 			break
 		}
-		managed := false
-		for i := range a.life.services {
-			if e := &a.life.services[i]; e.source != nil && sameComponent(e.source, u.v) {
-				managed = true
-				break
-			}
-		}
-		if !managed {
-			errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: %s: %s brings migrations (the set %q) but was never given to app.Manage, so its table is not created and the first request that uses it fails with relation does not exist: give it to Manage beside the database pool, as app.Manage(db, store)\n\tregistered at %s", u.what, componentName(u.v), u.migrations.Name, u.where)})
+		if !a.managed(u.v) {
+			errs = append(errs, &RegistrationError{msg: fmt.Sprintf("app: %s: %s was never given to app.Manage: %s. Give it to Manage %s\n\tregistered at %s", u.what, componentName(u.v), lostUnmanaged(u.v, u.what), manageLine(u.v, u.what), u.where)})
 		}
 	}
 	_, targets := migrationRuns(a.life.services)
@@ -486,6 +585,7 @@ type serviceEntry struct {
 	Service
 	where string
 	named bool // a Service or a Task: its name is unique in the app
+	value any  // the Component Manage was given
 
 	runner    Runner
 	checker   Checker
@@ -508,7 +608,8 @@ type liveService struct {
 // lifecycle is the app's services and the one start and one stop they go through (ADR 0079).
 type lifecycle struct {
 	services []serviceEntry // App.Manage, in order; guarded by App.mu, frozen by Check
-	used     []usedValue    // what an App function was given that has migrations, to be Managed; guarded by App.mu
+	used     []usedValue    // what the app was seen to use that has a lifetime, to be Managed; guarded by usedMu
+	usedMu   sync.Mutex     // taken under App.mu, never the other way
 	hand     bool           // bitetest.New starts the app: its tables may be made by hand (pgtest.Migrate), so used is not held to Manage; guarded by App.mu
 	timeout  time.Duration  // Options.ComponentTimeout; 0 is the default
 

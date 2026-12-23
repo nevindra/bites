@@ -58,6 +58,7 @@ func (c *Cache) TryLock(ctx context.Context, key string, ttl time.Duration) (*Lo
 // Remember takes with Exclusive, so a caller's Lock("k") and a Remember of "k" never wait on each
 // other.
 func (c *Cache) acquire(ctx context.Context, kind, key string, ttl time.Duration, wait bool) (*Lock, error) {
+	c.looked(ctx)
 	k, err := c.key(kind, key)
 	if err != nil {
 		return nil, err

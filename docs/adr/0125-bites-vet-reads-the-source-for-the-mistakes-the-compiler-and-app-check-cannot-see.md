@@ -6,7 +6,7 @@
 
 - **`bites vet [-json] [-dir path] [packages...]`** checks the packages, `./...` by default, and prints `file:line:col: check: message`, one a line, or a JSON array. It exits 0 with no finding, 1 with findings and 2 when the packages cannot be read. `bites mcp` gives it to an agent as the `vet` tool ([ADR 0115](0115-bites-mcp-gives-a-coding-agent-the-routes-the-schema-the-readiness-and-the-docs-of-the-version-an-application-uses.md)).
 - **It is standard library only** ([ADR 0006](0006-no-third-party-dependency-in-the-core.md)). `go list -export` names the files and the export data of every dependency, `go/parser` reads the application's files and `go/types` checks them against that data.
-- **Eight checks.**
+- **Nine checks.**
 
 | Check | Reports |
 | --- | --- |
@@ -18,6 +18,7 @@
 | `error-status` | an error status a handler returns, by constructor, `WithCode` chain, `%w` wrap, package variable or a single-status helper in the checked packages, that its route does not state (once per route and status) |
 | `content-type` | a `bites.File` literal, which names no file, and a `bites.Bytes` literal with no `ContentType` |
 | `retired-method` | a retired pre-v0.1.0 constraint or config method (`Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `Pattern`, `Format`, `Values`, `Check`, `Example`, `ServerOnly`, `Defaults`, `WireNames`) with its retired signature on a type reachable from a route Input or Output, WebSocket `Inbox`/`Socket`, `realtime.Topics`, or `config.Load`, naming the struct tag to write instead |
+| `dropped-task` | a `job.Every`, `job.Cron` or `job.Worker` that is a statement of its own or assigned to `_`, a Task no `app.Manage` is given, which never runs ([ADR 0079](0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)) |
 
 - **A finding must be certain, so what cannot be read is skipped.** A Router from a function parameter with several callers, a prefix that is not a constant, options built at run time, a middleware that may answer a status, a custom `Naming` and a type that decodes itself each turn the affected check off for that route, without a finding. A false finding teaches an agent to ignore the tool.
 - **An untagged member is compared with the name the app's policy gives it, exactly.** The packages are read for what they give `bites.Options.Naming`, with `bites.SnakeCase` for an app given none. When exactly one of `SnakeCase` and `CamelCase` is in use, `body.firstName` is reported for a `first_name` member ([ADR 0011](0011-one-naming-policy-for-wire-names.md)). The comparison ignores case, `_` and `-` when both are in use, when no `bites.New` is in the packages, or when the Options of one are not a literal there; a policy of the app's own, or a `Naming` that cannot be read, accepts any name. A tagged member is compared by its tag.

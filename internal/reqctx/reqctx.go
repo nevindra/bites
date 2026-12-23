@@ -120,6 +120,9 @@ type App struct {
 	// Observed is true when the app has an Observer, the only reader of the attributes AddLogAttrs
 	// keeps: without one a request has no line to carry them and AddLogAttrs keeps nothing.
 	Observed bool
+	// Owner is the *bites.App these are of, which only package bites reads (ADR 0079): what a
+	// store used with a context of the app is checked against.
+	Owner any
 }
 
 // Origin is the method a request came with and the pattern of the route it matched ("" before
@@ -154,6 +157,9 @@ func (c *Ctx) Request() (log *slog.Logger, method, route string) {
 	}
 	return log, "", ""
 }
+
+// App is what SetRequest recorded of the request's app, or nil.
+func (c *Ctx) App() *App { return c.app }
 
 // Clock is the clock of the request's app, or nil when SetRequest recorded none.
 func (c *Ctx) Clock() clock.Clock {

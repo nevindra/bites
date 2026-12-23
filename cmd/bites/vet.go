@@ -27,6 +27,7 @@ mistakes of a bites application the compiler and app.Check do not find before th
   error-status              an error status a handler returns that its route does not state for the API document
   content-type              a File made without a constructor, or a Bytes with no ContentType
   retired-method            a retired pre-v0.1.0 constraint or config method (Length, Range, ServerOnly, Defaults, ...)
+  dropped-task              a job.Every, job.Cron or job.Worker made and dropped, so it never runs
 
 Not found, so a run with no finding is not a proof: an error held in a local variable
 (err := bites.Conflict("x"); return v, err), an InvalidAt location built by a helper the handler

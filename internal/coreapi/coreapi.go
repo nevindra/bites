@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/url"
 	"reflect"
+	"sync/atomic"
 	"time"
 
 	"github.com/nevindra/bites/internal/clock"
@@ -63,10 +64,34 @@ var (
 	// RouteParts reads a bites.Route[In] (route) for the values of *In (in).
 	RouteParts func(route, in any) (Link, error)
 
+	// Unmanaged looks at v, a value that what names, used with ctx (ADR 0079). decided is false
+	// while ctx belongs to no app, or to one whose Components are not fixed yet. warn is then nil,
+	// and otherwise logs that v was never given to app.Manage, when that loses something.
+	Unmanaged func(ctx context.Context, v any, what string) (warn func(), decided bool)
+
 	// HoldClock marks one run of a job that a timer of clk started, and returns the function that
 	// marks it ended. Nil when bitetest is not linked.
 	HoldClock func(clk any) (release func())
 )
+
+// FirstUse looks once, at the first use with a context of an app, for a value that was given to
+// a taker with no app at Registration (cache.New, a Topics, Rate.Allow) and never to app.Manage.
+// Once it has looked, Check is one atomic load, and it never allocates for a value that was.
+type FirstUse struct{ done atomic.Bool }
+
+// Check is the look: v is what the value's maker named what was given.
+func (f *FirstUse) Check(ctx context.Context, v any, what string) {
+	if !f.done.Load() {
+		f.look(ctx, v, what)
+	}
+}
+
+func (f *FirstUse) look(ctx context.Context, v any, what string) {
+	warn, decided := Unmanaged(ctx, v, what)
+	if decided && f.done.CompareAndSwap(false, true) && warn != nil {
+		warn()
+	}
+}
 
 // RunClock is HoldClock that never returns nil: a no-op when clk is not a test clock.
 func RunClock(clk any) func() {
@@ -244,6 +269,11 @@ type LimitDecl struct {
 	Answers []int  // MiddlewareInfo.Answers
 	Room    int    // bytes it writes in the request's slab, reserved at Registration
 	Shed    bool   // its 503 is the ServiceUnavailable answer, with Retry-After
+
+	// Store is the store the limiter was given, nil for none, which the app it is bound to holds
+	// to Manage (ADR 0079); StoreWhat and StoreWhere name the call that took it.
+	Store                 any
+	StoreWhat, StoreWhere string
 
 	// Kind and Limiter name the limiter for the check that two limiters the app can see do not
 	// share one name ("rate limiter", "login"); Same is the limiter itself, so the same limiter

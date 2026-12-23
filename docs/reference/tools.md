@@ -74,6 +74,7 @@ Reads the source of an application and reports the mistakes the compiler and `ap
 | `error-status` | an error status a handler returns that its route does not state with [`ErrorStatuses`](./openapi.md#errorstatuses) or `ErrorStatus[T]`; the statuses the framework states itself are never reported |
 | `content-type` | a `File` literal, which names no file, and a `Bytes` literal with no `ContentType` |
 | `retired-method` | a retired pre-v0.1.0 constraint or config method (`Length`, `Range`, `Items`, `Members`, `MultipleOf`, `ExclusiveMin`, `ExclusiveMax`, `Unique`, `Pattern`, `Format`, `Values`, `Check`, `Example`, `ServerOnly`, `Defaults`, `WireNames`) on a route Input or Output, WebSocket `Inbox`/`Socket`, `realtime.Topics`, or `config.Load` settings type, naming the replacement struct tag |
+| `dropped-task` | a [`job.Every`](./app.md#jobevery), `job.Cron` or `job.Worker` made as a statement or into `_`: the Task is never given to [`Manage`](./app.md#appmanage), so it never runs |
 
 - It exits 0 with no finding, 1 with findings and 2 when the packages cannot be read, one that does not compile included.
 - What it cannot read for certain it does not report: a route whose prefix or options are built at run time, a status from an error it cannot trace, a location built from strings.

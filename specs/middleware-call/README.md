@@ -6,6 +6,8 @@ Last verified against the code: fe014b4 (2026-12-18)
 
 Written with the change that made the rule hold, which comes after the commit above: the code before it had none of the five guards but a look at the request's generation when a Call began.
 
+Read again for the idempotency middleware that asks whether the route lets a duplicate in ([ADR 0090](../../docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md)): `chainRun.release` also clears the `probe` of the run, under the same lock and after the same new generation as the other fields, and `chainRun.serveRoute` runs the Providers alone while it is set. Who may call and when the request ends are the same, so the model is unchanged.
+
 Sources: `middleware.go` (Next.Call, layer.leave, chainRun.makeLayers, chainRun.serveLayer, chainRun.release)
 
 ## What it models

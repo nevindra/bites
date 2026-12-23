@@ -204,6 +204,8 @@ func NewSocketOwners(name string, broker Broker, o SocketOwnersOptions) *SocketO
 
 NewSocketOwners returns a SocketOwners whose [`Close`](#realtimesocketownersclose) reaches every instance of the application through `broker` under `name`: the order `{owner, status, reason}` is published and each instance closes its own Sockets of that owner. Every instance must use the same name, and one name belongs to one SocketOwners. `broker` is `NewLocalBroker()` for an application of one process, where `Close` publishes nothing. It listens to the broker while it holds a Socket and stops when the last one leaves, as a Topics does, so one nobody is in costs the broker nothing and needs no `Close`. When the broker ends its subscription for good, it closes every Socket it holds with [`CloseInternalError`](./websocket.md#closeinternalerror) (1011), and the next `Add` subscribes again. It panics with a `*bites.RegistrationError`, naming the line, for the mistakes in the rows above.
 
+A broker other than the `LocalBroker` is given to [`app.Manage`](./app.md#appmanage). Where the SocketOwners is `SessionOptions.Sockets`, `Check` refuses a broker that was not. Otherwise the first `Add` logs it once, at Warn. A [`Topics`](#realtimetopics) does the same at its first Socket or event reader, since `NewTopics` has no app.
+
 ### `realtime.SocketOwnersOptions`
 
 ```go
