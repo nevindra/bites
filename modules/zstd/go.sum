@@ -1,4 +1,4 @@
 github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
 github.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
-github.com/nevindra/bites v0.2.1-0.20261223020914-24e64b41fe45 h1:rCv6qZ+K5ufuUJChrZveOuti5wdRFeUbU3BZQQVXaQk=
-github.com/nevindra/bites v0.2.1-0.20261223020914-24e64b41fe45/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
+github.com/nevindra/bites v0.2.1-0.20261223032119-20b9b00df22d h1:801cFJBMCdZiOmBZiZFHnEu0EC4KZ90VO+YKKGexHRI=
+github.com/nevindra/bites v0.2.1-0.20261223032119-20b9b00df22d/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=

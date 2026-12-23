@@ -1,4 +1,4 @@
-github.com/nevindra/bites v0.2.1-0.20261223020914-24e64b41fe45 h1:rCv6qZ+K5ufuUJChrZveOuti5wdRFeUbU3BZQQVXaQk=
-github.com/nevindra/bites v0.2.1-0.20261223020914-24e64b41fe45/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
+github.com/nevindra/bites v0.2.1-0.20261223032119-20b9b00df22d h1:801cFJBMCdZiOmBZiZFHnEu0EC4KZ90VO+YKKGexHRI=
+github.com/nevindra/bites v0.2.1-0.20261223032119-20b9b00df22d/go.mod h1:BjscC/y+88qZ08G6C+FAeQal/+5KFFOHJMHzE7YhmZw=
 go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
 go.yaml.in/yaml/v3 v3.0.6/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
