@@ -2,8 +2,8 @@ package stdhttp_test
 
 // The recipes the guide gives for what this package serves: pprof and expvar behind a policy, a
 // reverse proxy, and an existing net/http application mounted at "/" while its routes are moved.
-// Each test proves what docs/guide/observability.md and docs/guide/mounting-net-http.md say about
-// it, caveats included.
+// Each test proves what docs/guide/observability.md, docs/guide/mounting-net-http.md and
+// docs/guide/coming-from-huma.md say about it, caveats included.
 
 import (
 	"context"

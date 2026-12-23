@@ -119,7 +119,7 @@ GET /users/{id}: the pattern has {id}, but GetUser has no field tagged path:"id"
 | A `net/http` handler mounted, or an application moved over | [mounting net/http](docs/guide/mounting-net-http.md) | `stdhttp` |
 | The whole app tested in memory, on the same engine | [testing](docs/guide/testing.md) | `bitetest` |
 
-Coming from Gin, Echo or Fiber? [This guide](docs/guide/coming-from-gin-echo-fiber.md) maps what you write there to bites, task by task.
+Coming from Gin, Echo or Fiber? [This guide](docs/guide/coming-from-gin-echo-fiber.md) maps what you write there to bites, task by task. Coming from Huma? [This one](docs/guide/coming-from-huma.md) does the same.
 
 ## Built for coding agents
 

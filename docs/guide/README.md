@@ -55,3 +55,4 @@ Two complete programs show the pieces together, each its own Go module with its 
 37. [Working in the repository and releasing it](./releasing.md): `go.work`, `GOWORK=off`, the surface golden files, `cmd/release`.
 38. [Coming from Gin, Echo or Fiber](./coming-from-gin-echo-fiber.md): each task in the three frameworks and in bites, what bites leaves out, what waits on the roadmap.
 39. [Serving gRPC](./grpc.md): gRPC beside the HTTP routes with `grpcbites`, under the app's policies.
+40. [Coming from Huma](./coming-from-huma.md): moving one group of routes at a time, each Huma spelling in bites, what behaves differently.

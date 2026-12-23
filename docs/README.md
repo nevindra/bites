@@ -49,6 +49,7 @@ In the order the guide teaches them. Each row is one guide page and the referenc
 | [Handlers](./guide/handlers.md) | [`App`](./reference/app.md) | [Typed handlers](./design/typed-handlers.md) |
 | [Routing](./guide/routing.md) | [`App`, `Group`](./reference/app.md) | [Routing](./design/routing.md) |
 | [Coming from Gin, Echo or Fiber](./guide/coming-from-gin-echo-fiber.md) | [the reference](./reference/README.md), [`stdhttp`](./reference/stdhttp.md) | [Principles](./design/principles.md) |
+| [Coming from Huma](./guide/coming-from-huma.md) | [the reference](./reference/README.md), [`stdhttp`](./reference/stdhttp.md) | [Principles](./design/principles.md) |
 
 ### Reading a request
 

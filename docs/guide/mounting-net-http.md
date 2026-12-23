@@ -235,3 +235,5 @@ Move a group of routes at a time: register them as typed routes, delete them fro
 A mount of the whole old application is meant to be deleted. It is the slow path, and it has no types to check or to document.
 
 **Testing:** test a moved route with [`bitetest`](./testing.md). There is no way to hand the app to a `net/http` server or to `httptest`.
+
+[Coming from Huma](./coming-from-huma.md) maps a Huma API the same way.

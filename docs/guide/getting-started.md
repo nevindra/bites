@@ -220,6 +220,7 @@ Import the package before running `go get`; `go mod tidy` removes a module nothi
 ## Next
 
 - [Coming from Gin, Echo or Fiber](./coming-from-gin-echo-fiber.md)
+- [Coming from Huma](./coming-from-huma.md)
 - [Handlers](./handlers.md)
 - [Requests](./requests.md)
 - [Errors](./errors.md)
