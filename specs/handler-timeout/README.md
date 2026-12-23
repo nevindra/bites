@@ -2,7 +2,7 @@
 
 **HandlerTimeout.tla models bites.Timeout (pooled deadline timers and late-success handling) and the engine's default Limits.HandlerTimeout watchdog (SetDue, EndDue, Expire, and dueWake), so that a stale timer callback never cancels a reused request, late successes are kept, the watchdog ignores external Timeout deadlines, Expire and EndDue agree on cancellation, and no active deadline is stranded ([ADR 0032](../../docs/adr/0032-four-first-party-middleware.md), [ADR 0049](../../docs/adr/0049-errors-are-found-with-errors-as-and-timeouts-wait.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: b743752 (2026-12-17)
+Last verified against the code: 1671535 (2026-12-23)
 
 Changed when the conformance test failed in CI: `Ctx.Expire` read `stExternalDue` before `c.due`, so a deadline `SetExternalDue` stored between the two reads was taken for the engine's own. The model had the two reads as one step and could not show it. They are now steps of their own (`T_ExpireRead1`, `T_ExpireRead2`, `T_ExpireCommit`), with the plant `ExpireReadsDueFirst`. The effect was small: `Expire` fires only a due time that has passed, so the watchdog could end a `Timeout` that was over already and not one with time left.
 
