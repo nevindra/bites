@@ -1,4 +1,5 @@
 field EveryOptions.AtStart bool
+func CheckArgs[T any]() error
 func Cron(name, spec string, fn func(ctx context.Context) error) Task
 func Every(name string, interval time.Duration, fn func(ctx context.Context) error, opts ...EveryOptions) Task
 func ScheduledAt(ctx context.Context) time.Time

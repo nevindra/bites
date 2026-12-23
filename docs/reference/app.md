@@ -1081,6 +1081,23 @@ func registerReport(app *bites.App) {
 
 Guide: [deploying](../guide/deploying.md#a-schedule-at-a-time-of-day). Decision: [ADR 0092](../adr/0092-a-cron-schedule-is-a-service-read-in-a-given-zone-and-one-that-must-run-once-across-instances-is-a-pgjobs-kind-cron.md).
 
+### `job.CheckArgs`
+
+```go
+func CheckArgs[T any]() error
+```
+
+CheckArgs says why a job queue cannot keep arguments of type `T` as JSON, and is nil when it can. It is for a module that stores jobs: [`pg/jobs`](./pgjobs.md) and [`sqlite/jobs`](./sqlitejobs.md) call it for each `Kind`, so an application does not. A field tagged `json:"-"` is left out on purpose and is not looked at. It is the rule a [session](./security.md) and a sealed value are held to.
+
+| Refused | What the error says to write |
+|---|---|
+| an unexported field | export it, or tag it `json:"-"` |
+| an interface, in a map or a list too | a concrete type, or `json.RawMessage` |
+| `bites.Secret`, `bites.Key` | a string |
+| `time.Duration` | an `int64` of seconds |
+| `omitempty` on a pointer, an `Opt` or a `Null` | `omitzero` |
+| a type `encoding/json/v2` cannot write | a type of JSON values |
+
 ### `job.ScheduledAt`
 
 ```go

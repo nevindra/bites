@@ -122,6 +122,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`job.Every`](./app.md#jobevery)
 - [`job.EveryOptions`](./app.md#jobeveryoptions)
 - [`job.Cron`](./app.md#jobcron)
+- [`job.CheckArgs`](./app.md#jobcheckargs)
 - [`job.ScheduledAt`](./app.md#jobscheduledat)
 - [`Now`](./app.md#now)
 - [`NewID`](./app.md#newid)

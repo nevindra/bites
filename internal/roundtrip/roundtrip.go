@@ -1,5 +1,6 @@
 // Package roundtrip says whether encoding/json/v2 reads back what it writes of a type, for the
-// values bites keeps as JSON and reads again later: a session and a sealed value.
+// values bites keeps as JSON and reads again later: a session, a sealed value and the
+// arguments of a job.
 package roundtrip
 
 import (
