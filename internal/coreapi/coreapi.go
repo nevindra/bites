@@ -120,6 +120,14 @@ type ReqHooks[A, R any] struct {
 	SetTrace       func(R, string)
 	Route          func(R) (pattern string, live bool)
 	ReadBody       func(R) (body []byte, status int, reason string)
+	// SetProbe turns a probe of the request on or off (ADR 0090). While it is on, the rest of the
+	// chain runs as for any request, the inner middleware and the route's Providers and policies
+	// included, but the Input is not decoded and the handler is not called: a 204 stands in its
+	// place, no Provider's After step runs, and the caller drops it.
+	SetProbe func(R, bool)
+	// Probe reports whether a probe is on, and whether the last run of the route in it got past
+	// the Providers and policies to where the handler would have run.
+	Probe func(R) (on, reached bool)
 }
 
 var reqHooks any

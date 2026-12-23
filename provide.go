@@ -1176,7 +1176,7 @@ func (p *provider[T, D]) evalLazy(f *provFrame, k int, lc *lazyCont) {
 // a 500 that names the Provider's owner. An answer that is an error is left as it is, and the
 // value is not kept.
 func (f *provFrame) runAfter(st *provStep, slot unsafe.Pointer) {
-	if f.ex.Pending().Status() >= 400 {
+	if _, probed := f.tail.(probeTail); probed || f.ex.Pending().Status() >= 400 {
 		return
 	}
 	ctx := f.ctx

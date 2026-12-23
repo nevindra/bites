@@ -16,6 +16,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/idempotency"
 	"github.com/nevindra/bites/observe"
+	"github.com/nevindra/bites/session"
 )
 
 type payIn struct {
@@ -1046,4 +1047,460 @@ func TestTheSameKeyOnAnotherHostIsAnotherKey(t *testing.T) {
 	if again := send("ACME.example.com"); again.Get("idempotent-replayed") != "true" || again.Text() != a.Text() {
 		t.Fatalf("the first host's retry: %d %s", again.Status, again.Text())
 	}
+}
+
+// A replay is answered only to a caller the route still lets in (ADR 0090): the middleware runs
+// the rest of the chain, the Providers and the policies included, before a duplicate is answered,
+// and only the Input and the handler are left out.
+
+type member struct{ token string }
+
+// guest is what the tests below revoke and count.
+type guest struct {
+	revoked  atomic.Bool
+	provided atomic.Int64
+}
+
+func (g *guest) provide(_ context.Context, b bites.BearerCredential) (member, error) {
+	g.provided.Add(1)
+	if g.revoked.Load() {
+		return member{}, bites.Unauthorized("the token was revoked")
+	}
+	return member{string(b)}, nil
+}
+
+func (g *guest) allow(_ context.Context, _ member) error {
+	if g.revoked.Load() {
+		return bites.Unauthorized("the token was revoked")
+	}
+	return nil
+}
+
+func bearer(token string) []string { return []string{"Authorization", "Bearer " + token} }
+
+func wantStatus(t *testing.T, r *bitetest.Response, status int, what string) {
+	t.Helper()
+	if r.Status != status {
+		t.Fatalf("%s: got %d %s, want %d", what, r.Status, r.Text(), status)
+	}
+}
+
+func wantReplay(t *testing.T, r, first *bitetest.Response) {
+	t.Helper()
+	if r.Status != first.Status || r.Get("idempotent-replayed") != "true" || r.Text() != first.Text() {
+		t.Fatalf("got %d replayed=%q %s, want the replay of %d %s", r.Status, r.Get("idempotent-replayed"), r.Text(), first.Status, first.Text())
+	}
+}
+
+func TestAReplayIsRefusedToACallerTheRouteNoLongerLetsIn(t *testing.T) {
+	p, g := &payments{}, &guest{}
+	srv, logs := startLogged(t, func(app *bites.App) {
+		app.Provide(func(_ context.Context, b bites.BearerCredential) (member, error) { return member{string(b)}, nil })
+		app.Require(bites.Allow(g.allow)).Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
+	}, func(o *bites.Options) { o.Observers = []bites.Observer{observe.AccessLog()} })
+	send := func() *bitetest.Response { return srv.Do(pay("k", `{"amount":1}`, bearer("t1")...)) }
+	first := send()
+	wantStatus(t, first, 201, "the first request")
+
+	g.revoked.Store(true)
+	before := strings.Count(logs.String(), "idempotency=replayed")
+	refused := send()
+	wantStatus(t, refused, 401, "the same key and body after the token was revoked")
+	if refused.Get("idempotent-replayed") != "" || strings.Contains(refused.Text(), "amount") {
+		t.Fatalf("the refusal carries the kept answer: %v %s", refused.Header, refused.Text())
+	}
+	out := logs.String()
+	if strings.Count(out, "idempotency=replayed") != before || !strings.Contains(out, "policy=") {
+		t.Fatalf("the log of a refused replay says it was replayed, or names no policy:\n%s", out)
+	}
+
+	g.revoked.Store(false)
+	wantReplay(t, send(), first)
+	if p.calls.Load() != 1 {
+		t.Fatalf("the handler ran %d times, want once", p.calls.Load())
+	}
+}
+
+func TestADuplicateFromACallerTheRouteNoLongerLetsInIsNotToldAboutTheKey(t *testing.T) {
+	g := &guest{}
+	p := &payments{enter: make(chan struct{}), hold: make(chan struct{})}
+	srv := start(t, func(app *bites.App) {
+		app.Provide(g.provide)
+		app.Require(bites.Authenticated[member]()).Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
+	})
+	release := sync.OnceFunc(func() { close(p.hold) })
+	defer release()
+	running := doAsync(srv, pay("k", `{"amount":1}`, bearer("t1")...))
+	<-p.enter
+	g.revoked.Store(true)
+	wantStatus(t, srv.Do(pay("k", `{"amount":1}`, bearer("t1")...)), 401, "while the first runs, the same request: not a 409")
+	wantStatus(t, srv.Do(pay("k", `{"amount":2}`, bearer("t1")...)), 401, "while the first runs, another body: not a 422")
+	g.revoked.Store(false)
+	wantStatus(t, srv.Do(pay("k", `{"amount":1}`, bearer("t1")...)), 409, "let in again while the first runs")
+	wantStatus(t, srv.Do(pay("k", `{"amount":2}`, bearer("t1")...)), 422, "let in again with another body")
+	release()
+	wantStatus(t, wait(t, running), 201, "the first request")
+	g.revoked.Store(true)
+	wantStatus(t, srv.Do(pay("k", `{"amount":2}`, bearer("t1")...)), 401, "after the first finished, another body: not a 422")
+}
+
+type traceKey struct{}
+
+// TestAReplayRunsTheInnerMiddlewareAndProvidersAndNotTheHandlerOrItsInput: what the chain added to
+// the answer on a replay is dropped, the kept answer is sent, and neither Validate nor the handler
+// runs.
+func TestAReplayRunsTheInnerMiddlewareAndProvidersAndNotTheHandlerOrItsInput(t *testing.T) {
+	validated.Store(0)
+	var handled, inner, seenStatus atomic.Int64
+	var seenTrace atomic.Value
+	mark := bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+		n := inner.Add(1)
+		res := next.Call(context.WithValue(ctx, traceKey{}, n))
+		seenStatus.Store(int64(res.Status()))
+		res.AddHeader("X-Inner", strconv.FormatInt(n, 10))
+		res.AddHeader("Set-Cookie", "inner="+strconv.FormatInt(n, 10))
+		return res, nil
+	})
+	srv := start(t, func(app *bites.App) {
+		app.Provide(func(ctx context.Context, _ struct{}) (member, error) {
+			seenTrace.Store(ctx.Value(traceKey{}).(int64))
+			return member{}, nil
+		})
+		app.Public().Post("/payments", func(_ context.Context, in checkedIn) (bites.Created[payOut], error) {
+			handled.Add(1)
+			return bites.Created[payOut]{Body: payOut{N: 1}, Location: "/payments/1"}, nil
+		}, bites.Use(idempotency.New(idempotency.Options{}), mark))
+	})
+	send := func() *bitetest.Response {
+		r := jsonReq("POST", "/payments", `{"amount":1}`)
+		r.Header["Idempotency-Key"] = []string{"k"}
+		return srv.Fresh().Do(r) // a jar would send the inner middleware's cookie back, another scope
+	}
+	first, again := send(), send()
+	wantReplay(t, again, first)
+	if inner.Load() != 2 || seenTrace.Load() != int64(2) || handled.Load() != 1 || validated.Load() != 1 {
+		t.Fatalf("inner ran %d times, the Provider saw %v, the handler ran %d times, Validate %d times", inner.Load(), seenTrace.Load(), handled.Load(), validated.Load())
+	}
+	if seenStatus.Load() != 204 {
+		t.Fatalf("the inner middleware saw %d for a replay, want 204, the place of the handler that does not run", seenStatus.Load())
+	}
+	// The kept answer is the first one's; what the second run of the chain added is not on it.
+	if x := values(again, "X-Inner"); len(x) != 1 || x[0] != "1" {
+		t.Fatalf("X-Inner of the replay is %v, want only the kept 1", x)
+	}
+	if c := values(again, "Set-Cookie"); len(c) != 1 || c[0] != "inner=1" {
+		t.Fatalf("Set-Cookie of the replay is %v, want only the kept inner=1", c)
+	}
+}
+
+// values is every value of the header name in r, whatever case it was written in.
+func values(r *bitetest.Response, name string) []string {
+	var out []string
+	for k, v := range r.Header {
+		if strings.EqualFold(k, name) {
+			out = append(out, v...)
+		}
+	}
+	return out
+}
+
+var validated atomic.Int64
+
+type checkedIn struct {
+	User member
+	Body struct{ Amount int }
+}
+
+func (*checkedIn) Validate() error { validated.Add(1); return nil }
+
+func TestAnInnerMiddlewareThatAnswersOnAReplayIsTheAnswer(t *testing.T) {
+	var closed atomic.Bool
+	p := &payments{}
+	gate := bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+		if closed.Load() {
+			return bites.Response{}, bites.TooManyRequests("slow down")
+		}
+		return next.Call(ctx), nil
+	})
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{}), gate))
+	})
+	first := srv.Do(pay("k", `{"amount":1}`))
+	closed.Store(true)
+	wantStatus(t, srv.Do(pay("k", `{"amount":1}`)), 429, "an inner middleware that answers itself on a replay")
+	closed.Store(false)
+	wantReplay(t, srv.Do(pay("k", `{"amount":1}`)), first)
+}
+
+type adminUser struct{}
+
+type partnerUser struct{}
+
+func TestAPolicyThatAsksALazyAnyOfDecidesAReplay(t *testing.T) {
+	var adminOK, partnerOK atomic.Bool
+	var admins, partners atomic.Int64
+	adminOK.Store(true)
+	p := &payments{}
+	srv := start(t, func(app *bites.App) {
+		app.Provide(func(_ context.Context, b struct {
+			K bites.Opt[string] `header:"X-Admin"`
+		}) (adminUser, error) {
+			admins.Add(1)
+			if _, ok := b.K.Get(); !ok {
+				return adminUser{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("no admin"))
+			}
+			if !adminOK.Load() {
+				return adminUser{}, bites.Forbidden("not an admin")
+			}
+			return adminUser{}, nil
+		})
+		app.Provide(func(_ context.Context, b struct {
+			K bites.Opt[string] `header:"X-Partner"`
+		}) (partnerUser, error) {
+			partners.Add(1)
+			if !partnerOK.Load() {
+				return partnerUser{}, bites.Forbidden("not a partner")
+			}
+			return partnerUser{}, nil
+		})
+		app.Require(bites.AnyOf(bites.Authenticated[adminUser](), bites.Authenticated[partnerUser]())).
+			Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
+	})
+	send := func() *bitetest.Response { return srv.Do(pay("k", `{"amount":1}`, "X-Admin", "a")) }
+	first := send()
+	wantStatus(t, first, 201, "the first request")
+	wantReplay(t, send(), first)
+	if partners.Load() != 0 {
+		t.Fatalf("the second policy ran %d times when the first allowed", partners.Load())
+	}
+	adminOK.Store(false)
+	wantStatus(t, send(), 403, "an admin who is one no longer")
+	if p.calls.Load() != 1 {
+		t.Fatalf("the handler ran %d times", p.calls.Load())
+	}
+}
+
+type account struct{}
+
+func TestAProviderThatReadsThePathAndAHeaderDecidesAReplay(t *testing.T) {
+	var frozen atomic.Bool
+	p := &payments{}
+	srv := start(t, func(app *bites.App) {
+		accounts := app.Public().Group("/accounts/{id}")
+		accounts.Provide(func(_ context.Context, in struct {
+			Account int    `path:"id"`
+			Tenant  string `header:"X-Tenant"`
+		}) (account, error) {
+			if frozen.Load() && in.Account == 7 && in.Tenant == "acme" {
+				return account{}, bites.Forbidden("account %d is frozen", in.Account)
+			}
+			return account{}, nil
+		})
+		accounts.Require(bites.Authenticated[account]()).Post("/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
+	})
+	send := func() *bitetest.Response { return srv.Do(pay("k", `{"amount":1}`, "X-Tenant", "acme")) }
+	first := send()
+	wantStatus(t, first, 201, "the first request")
+	wantReplay(t, send(), first)
+	frozen.Store(true)
+	refused := send()
+	wantStatus(t, refused, 403, "the account was frozen")
+	if !strings.Contains(refused.Text(), "account 7 is frozen") {
+		t.Fatalf("not the Provider's own answer: %s", refused.Text())
+	}
+}
+
+func TestAPanicInAProviderOnAReplayIsA500AndLeavesNothingBehind(t *testing.T) {
+	var panics atomic.Bool
+	p := &payments{}
+	var retried atomic.Int64
+	// An outer middleware that recovers and calls the chain again: what it runs the second time
+	// must not be left in the replay's mode, where the handler does not run.
+	again := bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (res bites.Response, err error) {
+		defer func() {
+			if recover() != nil {
+				panics.Store(false)
+				retried.Add(1)
+				res, err = next.Call(ctx), nil
+			}
+		}()
+		return next.Call(ctx), nil
+	})
+	srv := start(t, func(app *bites.App) {
+		app.Provide(func(context.Context, struct{}) (member, error) {
+			if panics.Load() {
+				panic("the Provider broke")
+			}
+			return member{}, nil
+		})
+		app.Require(bites.Authenticated[member]()).Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
+		app.Require(bites.Authenticated[member]()).Post("/again/{id}", p.handler, bites.Use(again, idempotency.New(idempotency.Options{})))
+	})
+	first := srv.Do(pay("k", `{"amount":1}`))
+	panics.Store(true)
+	wantStatus(t, srv.Do(pay("k", `{"amount":1}`)), 500, "a Provider that panics on a replay")
+	panics.Store(false)
+	wantReplay(t, srv.Do(pay("k", `{"amount":1}`)), first)
+
+	send := func(key string) *bitetest.Response {
+		r := jsonReq("POST", "/again/1", `{"amount":1}`)
+		r.Header["Idempotency-Key"] = []string{key}
+		return srv.Do(r)
+	}
+	wantStatus(t, send("x"), 201, "the first request of the retrying route")
+	panics.Store(true)
+	before := p.calls.Load()
+	res := send("x")
+	if retried.Load() != 1 || res.Get("idempotent-replayed") != "true" || p.calls.Load() != before {
+		t.Fatalf("retried %d times: %d %v %s, handler calls %d want %d", retried.Load(), res.Status, res.Header, res.Text(), p.calls.Load(), before)
+	}
+}
+
+func TestATimeoutThatEndsAProviderOnAReplayIsThe503NotTheKeptAnswer(t *testing.T) {
+	var slow atomic.Bool
+	entered := make(chan struct{}, 1)
+	clk := bitetest.NewClock()
+	p := &payments{}
+	srv := func() *bitetest.Client {
+		c, _ := startLogged(t, func(app *bites.App) {
+			app.Provide(func(ctx context.Context, _ struct{}) (member, error) {
+				if slow.Load() {
+					entered <- struct{}{}
+					<-ctx.Done()
+					return member{}, ctx.Err()
+				}
+				return member{}, nil
+			})
+			app.Require(bites.Authenticated[member]()).Post("/accounts/{id}/payments", p.handler,
+				bites.Use(idempotency.New(idempotency.Options{})), bites.Timeout(time.Second))
+		}, func(o *bites.Options) { o.Clock = clk })
+		return c
+	}()
+	first := srv.Do(pay("k", `{"amount":1}`))
+	wantStatus(t, first, 201, "the first request")
+	slow.Store(true)
+	done := doAsync(srv, pay("k", `{"amount":1}`))
+	<-entered
+	clk.Advance(2 * time.Second)
+	res := wait(t, done)
+	wantStatus(t, res, 503, "a Provider still running at the deadline")
+	if res.Get("idempotent-replayed") != "" {
+		t.Fatalf("the refusal says it is a replay: %v", res.Header)
+	}
+}
+
+type cart struct{ User string }
+
+func (c cart) SessionOwner() string { return c.User }
+
+// sessionMap is a SessionStore that counts the times a session slid.
+type sessionMap struct {
+	mu      sync.Mutex
+	data    map[string][]byte
+	touched atomic.Int64
+}
+
+func (s *sessionMap) Load(_ context.Context, id string) ([]byte, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.data[id]
+	return d, ok, nil
+}
+
+func (s *sessionMap) Save(_ context.Context, id, _ string, d []byte, _ time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data[id] = d
+	return nil
+}
+
+func (s *sessionMap) Renew(ctx context.Context, old, id, owner string, d []byte, exp time.Time) (bool, error) {
+	if _, ok, _ := s.Load(ctx, old); !ok {
+		return false, nil
+	}
+	return true, s.Save(ctx, id, owner, d, exp)
+}
+
+func (s *sessionMap) Touch(ctx context.Context, id string, _ time.Time) (bool, error) {
+	s.touched.Add(1)
+	_, ok, _ := s.Load(ctx, id)
+	return ok, nil
+}
+
+func (s *sessionMap) Delete(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, id)
+	return nil
+}
+
+func (s *sessionMap) DeleteOwner(context.Context, string, string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.data)
+	clear(s.data)
+	return n, nil
+}
+
+func TestASessionRouteReplaysOnlyWhileTheSessionLivesAndAReplayDoesNotSlideIt(t *testing.T) {
+	st := &sessionMap{data: map[string][]byte{}}
+	clk := bitetest.NewClock()
+	p := &payments{}
+	var logins *session.Sessions[cart]
+	srv, _ := startLogged(t, func(app *bites.App) {
+		logins = session.NewSessions[cart](app, session.SessionOptions{Keys: []bites.Key{{1}}, Store: st, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour})
+		app.Public().Post("/login", func(_ context.Context, in struct{ S session.Session[cart] }) (bites.NoContent, error) {
+			in.S.Set(cart{User: "u1"})
+			return bites.NoContent{}, nil
+		})
+		app.Require(bites.Authenticated[cart]()).Post("/accounts/{id}/payments", p.handler, bites.Use(idempotency.New(idempotency.Options{})))
+	}, func(o *bites.Options) { o.Clock = clk })
+	wantStatus(t, srv.Do(req("POST", "/login")), 204, "the sign in")
+	first := srv.Do(pay("k", `{"amount":1}`))
+	wantStatus(t, first, 201, "the first request")
+
+	clk.Advance(90 * time.Minute) // due for a refresh, which a request that runs would make
+	again := srv.Do(pay("k", `{"amount":1}`))
+	wantReplay(t, again, first)
+	if st.touched.Load() != 0 || again.Get("set-cookie") != "" {
+		t.Fatalf("a replay slid the session: Touch %d, Set-Cookie %q", st.touched.Load(), again.Get("set-cookie"))
+	}
+
+	if _, err := logins.RevokeOwner(context.Background(), "u1"); err != nil {
+		t.Fatal(err)
+	}
+	refused := srv.Do(pay("k", `{"amount":1}`))
+	wantStatus(t, refused, 401, "the same key after every session of the User was revoked")
+	if p.calls.Load() != 1 {
+		t.Fatalf("the handler ran %d times", p.calls.Load())
+	}
+}
+
+func TestAnIdempotencyInsideIdempotencyDoesNotKeepThePlaceholderOfAReplay(t *testing.T) {
+	p := &payments{}
+	// The inner store claims every key and keeps what it is given, so it would keep whatever the
+	// outer's replay ran past it.
+	inner := &keeping{}
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/accounts/{id}/payments", p.handler,
+			bites.Use(idempotency.New(idempotency.Options{}), idempotency.New(idempotency.Options{Store: inner})))
+	})
+	first := srv.Do(pay("k", `{"amount":1}`))
+	wantStatus(t, first, 201, "the first request")
+	claims := inner.claims.Load()
+	wantReplay(t, srv.Do(pay("k", `{"amount":1}`)), first)
+	if inner.claims.Load() != claims {
+		t.Fatalf("the inner middleware claimed %d more keys during a replay", inner.claims.Load()-claims)
+	}
+}
+
+type keeping struct{ claims atomic.Int64 }
+
+func (k *keeping) Claim(context.Context, idempotency.Claim) (idempotency.Entry, error) {
+	k.claims.Add(1)
+	return idempotency.Entry{State: idempotency.Claimed}, nil
+}
+func (*keeping) Complete(context.Context, idempotency.Completion) error { return nil }
+func (*keeping) Release(context.Context, string, idempotency.Token) error {
+	return nil
 }

@@ -6,9 +6,9 @@
 //	app.Public().Post("/payments", createPayment, bites.Use(pay))
 //
 // The middleware claims the key in a Store before the handler runs, keeps the answer when the
-// handler succeeded, and replays it for the same request sent again. The default Store is in the
-// memory of the process; a Store shared by instances behind one balancer is held to the contract
-// of Store by bitetest.TestIdempotencyStore (ADR 0086).
+// handler succeeded, and replays it for the same request sent again, to a caller the route still
+// lets in. The default Store is in the memory of the process; a Store shared by instances behind
+// one balancer is held to the contract of Store by bitetest.TestIdempotencyStore (ADR 0086).
 package idempotency
 
 import (
@@ -55,12 +55,13 @@ type Options struct {
 	// different keys. When nil the scope is what the request presents as credentials: every line of
 	// its Authorization header and of its Cookie header, so two clients with different tokens or
 	// sessions never share a key and the key is never visible to a client that does not hold the
-	// same credentials. A replay is answered before any Provider or policy runs, so what Scope
-	// returns must be a value only the key's owner can send, such as the credential itself, and
-	// never a tenant or user id the client writes freely. The default does not cover a credential
-	// carried anywhere else, so a POST or PATCH route whose policy or Provider reads an API key
-	// from another header or from the query (bites.APIKey, bites.APIKeyCredential) is refused at
-	// Registration until Scope is set, for example
+	// same credentials. The route's policies run before a replay is answered, but any caller they
+	// let in may send a key, so what Scope returns must be a value only the key's owner can send,
+	// such as the credential itself, and never a tenant or user id the client writes freely.
+	// The default does not cover a credential carried anywhere else, so a POST or PATCH route
+	// whose policy or Provider reads an API key from another header or from the query
+	// (bites.APIKey, bites.APIKeyCredential) is refused at Registration until Scope is set, for
+	// example
 	// func(req bites.Request) string { return req.Header("X-API-Key") }; what Scope returns is
 	// hashed and never stored. A check that reads such a header by hand declares nothing, so give
 	// it a Scope too. A middleware runs before the Providers of ADR 0048, so it cannot know the
@@ -282,6 +283,13 @@ type middleware struct {
 // malformed key), 409 (a request with the key still running, or an answer too large to keep), 422
 // (the key sent with another request) and 503 (the store is full).
 //
+// A request whose key is held or was answered already is answered only to a caller the route still
+// lets in: first the rest of the chain runs, the middleware inside this one, the Providers and the
+// policies included, with the Input not decoded and the handler not called. What they refuse is the
+// answer; what they let through is dropped, and the replay, the 409 or the 422 is sent. A check
+// inside the handler therefore does not run again, and a Provider or a policy, which does, must
+// not spend a one-time value.
+//
 // It panics when Header is not an HTTP token, MaxKeyLength is negative or over 1024, TTL or
 // InFlight is under a second, InFlight is over TTL, MaxAnswer, MaxKeys or MaxBytes is negative,
 // MaxBytes is under twice MaxAnswer or too small to hold one answer of MaxAnswer beside its key,
@@ -399,6 +407,11 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 	if !live {
 		return next.Call(ctx), nil // a Request kept past its request: nothing to claim
 	}
+	if on, _ := reqAPI.Probe(req); on {
+		// Inside another idempotency middleware's look at a duplicate, where no handler runs:
+		// a claim here would keep what stands in the handler's place.
+		return next.Call(ctx), nil
+	}
 	log := reqAPI.Logger(req)
 	if route == "" {
 		log.Error("bites: idempotency ran outside a route; give it to a route with Use")
@@ -429,7 +442,7 @@ func (m *middleware) Serve(ctx context.Context, req bites.Request, next bites.Ne
 	switch e.State {
 	case Claimed:
 	case Running, Done:
-		return m.duplicate(req, e, fp)
+		return m.again(ctx, req, next, e, fp)
 	default:
 		log.Error("bites: an idempotency.Store returned no State from Claim; it must return Claimed, Running or Done", "store", fmt.Sprintf("%T", m.store))
 		return bites.Response{}, errors.New("idempotency: the store returned no state")
@@ -525,6 +538,20 @@ func (m *middleware) readKey(req bites.Request, n int) (key, why string) {
 		}
 	}
 	return v, ""
+}
+
+// again answers a request whose key is held or was answered already, once the route has let this
+// caller in (ADR 0090): it runs the rest of the chain as for any request, the inner middleware,
+// the Providers and the policies, with the Input and the handler left out. What they refused is
+// the answer. What they let through is dropped whole, and duplicate answers.
+func (m *middleware) again(ctx context.Context, req bites.Request, next bites.Next, e Entry, fp string) (bites.Response, error) {
+	reqAPI.SetProbe(req, true)
+	defer reqAPI.SetProbe(req, false) // also when the chain panics and an outer middleware recovers
+	res := next.Call(ctx)
+	if _, reached := reqAPI.Probe(req); !reached {
+		return res, nil
+	}
+	return m.duplicate(req, e, fp)
 }
 
 // duplicate answers a request whose key is held or was answered already: 422 when it is not the

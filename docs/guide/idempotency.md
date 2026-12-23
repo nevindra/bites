@@ -66,13 +66,32 @@ The same request sent again gets the first answer, whole, with `Idempotent-Repla
 
 A kept 4xx would turn away the corrected request that has the same key, so only a request that did its work is kept. A handler that does part of its work and then answers a 4xx or a 5xx runs again on the retry. Making that safe is the handler's own job.
 
+## A retry is checked again
+
+A retry is answered only to a caller the route still lets in. A token revoked since the first request gets a 401, not the first answer.
+
+| On a retry whose key is held or answered | What happens |
+|---|---|
+| the middleware inside this one, the Providers and the policies | run, as for any request |
+| one of them refuses (a 401, a 403, an inner limit's 429, a 500) | that is the answer |
+| the Input, `Validate` and the handler | do not run |
+| headers and cookies this run added | are dropped: the kept answer is sent |
+| a [session](./security.md#keeping-a-session) that is due for a refresh | is not refreshed |
+
+The 409 and the 422 of the table above are also given only to a caller the route lets in.
+
+- **Checks in the handler** do not run again. Put who may call the route in a policy.
+- **A one-time value,** such as an invite, is spent in the handler, never in a Provider or a policy.
+- **A middleware inside** runs on every retry and sees a 204 where the handler's answer would be.
+- **A middleware that refuses** does it before `next.Call`. A refusal after it does not stop a replay.
+
 ## Whose key it is
 
 A key belongs to the credentials that sent it, to one route and to one host, so one client cannot read another's answer by guessing a key. By default that is the request's `Authorization` and `Cookie` headers.
 
 A route that reads a credential anywhere else, such as [`bites.APIKey`](../reference/policies.md#apikey) in `X-API-Key`, needs a `Scope`. `app.Check` refuses its `POST` and `PATCH` without one. A header a Provider reads by hand is not seen, so give that route a `Scope` too.
 
-A replay is answered before any Provider or policy runs, so `Scope` alone decides who reads a kept answer. Return a value only its owner can send: the credential itself. It is hashed and never stored.
+Among the callers the route lets in, `Scope` alone decides who reads a kept answer. Return a value only its owner can send: the credential itself. It is hashed and never stored.
 
 <!-- compiles-with: var key bites.Secret -->
 <!-- compiles: body -->

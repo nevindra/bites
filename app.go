@@ -908,6 +908,10 @@ type route struct {
 	due  uint32
 	dueD time.Duration
 	doc  *routeDoc // the route's OpenAPI record for per-route bitetest contract checks; nil if undocumented
+
+	// steps are the Providers and policies of serve, nil for none, which a probe of the route runs
+	// without the rest of serve (probeRoute).
+	steps []provStep
 }
 
 // newRoute returns a route of pattern with its origins made.

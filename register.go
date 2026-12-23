@@ -530,7 +530,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	a.defaultHandlerTimeout(rt, &cfg, in)
 	tr := &typedRoute[In, Out]{h: h, in: in, out: out, cfg: cfg, wire: wr, stated: stated}
 	tr.validate = validatorOf[In](in)
-	rt.serve = tr.serve
+	rt.serve, rt.steps = tr.serve, in.provs
 	rt.maxBody, rt.bodyTimeout = cfg.maxBody, cfg.bodyTimeout
 	if err := checkOnRoute(&cfg, a.deadlineOf(&cfg, in), method, in, out, c.provDefs); err != nil {
 		return fail(err)

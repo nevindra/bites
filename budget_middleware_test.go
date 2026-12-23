@@ -465,6 +465,8 @@ func (forgetful) Release(context.Context, string, idempotency.Token) error {
 	return nil
 }
 
+type replayCaller struct{ token string }
+
 // The budget of a typed POST behind bites/idempotency (ADR 0003, ADR 0090). It lives in the root
 // because it measures with the root's in-memory rig; the middleware is the package's own.
 func TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says(t *testing.T) {
@@ -472,17 +474,32 @@ func TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says(t *testin
 		t.Skip("the race detector changes allocation counts")
 	}
 	const key = "Idempotency-Key: 9f1c2a3b-4d5e-4f60-8a7b-0c1d2e3f4a5b\r\n"
+	// A replay runs the route's Providers and policies before it is answered (ADR 0090).
+	guarded := func(mw bites.Middleware) net.Conn {
+		return memRigWith(t, nil, func(a *bites.App) {
+			a.Provide(func(_ context.Context, b bites.BearerCredential) (replayCaller, error) {
+				return replayCaller{string(b)}, nil
+			})
+			a.Require(bites.Authenticated[replayCaller]()).Post("/users/{id}", budgetHandler, bites.Use(mw))
+		})
+	}
 	for _, tc := range []struct {
 		name, extra string
 		mw          bites.Middleware
 		want        float64
+		route       func(bites.Middleware) net.Conn // nil for the public route
 	}{
-		{"no middleware, the route of ADR 0003", "", nil, 2},
-		{"idempotency, a request with no key", "", idempotency.New(idempotency.Options{}), 2},
-		{"idempotency, a key whose answer is kept: the request sent again, which is a replay", key, idempotency.New(idempotency.Options{}), 6},
-		{"idempotency, a key claimed and kept every time (the first request of each key)", key, idempotency.New(idempotency.Options{Store: forgetful{}}), 7},
+		{"no middleware, the route of ADR 0003", "", nil, 2, nil},
+		{"idempotency, a request with no key", "", idempotency.New(idempotency.Options{}), 2, nil},
+		{"idempotency, a key whose answer is kept: the request sent again, which is a replay", key, idempotency.New(idempotency.Options{}), 6, nil},
+		{"idempotency, a replay on a route behind a policy and a Provider that reads a Bearer token", key + "Authorization: Bearer t\r\n", idempotency.New(idempotency.Options{}), 6, guarded},
+		{"idempotency, a key claimed and kept every time (the first request of each key)", key, idempotency.New(idempotency.Options{Store: forgetful{}}), 7, nil},
 	} {
-		c := bites.BudgetRoute(t, tc.mw)
+		route := tc.route
+		if route == nil {
+			route = func(mw bites.Middleware) net.Conn { return bites.BudgetRoute(t, mw) }
+		}
+		c := route(tc.mw)
 		got := bites.KeepAlive(t, c, bites.PostWith("/users/42?expand=true&page=3", tc.extra, bites.TypedBody), "HTTP/1.1 200 OK")
 		t.Logf("%s: %v allocations per request", tc.name, got)
 		if got > tc.want || (tc.want == 2 && got != 2) {

@@ -162,6 +162,21 @@ func init() {
 			}
 			return req.run.rt.pattern, true
 		},
+		SetProbe: func(req Request, on bool) {
+			if !req.live() {
+				return
+			}
+			req.run.probe = probeOff
+			if on {
+				req.run.probe = probeOn
+			}
+		},
+		Probe: func(req Request) (on, reached bool) {
+			if !req.live() {
+				return false, false
+			}
+			return req.run.probe != probeOff, req.run.probe == probeReached
+		},
 		ReadBody: func(req Request) ([]byte, int, string) {
 			run := req.run
 			body, err := run.ex.ReadBody(run.rt.maxBody, run.rt.bodyTimeout)

@@ -17,7 +17,9 @@ Read again for [#44](https://github.com/nevindra/bites/issues/44): the scope has
 
 Read again for [#200](https://github.com/nevindra/bites/issues/200): the in-memory store counts keys and bytes for the whole store and drops the oldest answer wherever it is, and `memory.Claim` is still one critical section of the key's shard when it writes (a caller that found no room lets go of the lock and looks the key up again); `middleware.Serve` releases after a `Claim` that returned an error (`ClaimError`), and `middleware.keep` tries `Complete` again and then leaves the claim (`FinishUnkept`).
 
-Sources: `idempotency/idempotency.go` (middleware.Serve, middleware.keep, middleware.duplicate, middleware.answerOf, middleware.noteEvictions, newToken), `idempotency/memory.go` (memory.Claim, memory.Complete, memory.Release, memory.reserve, memory.evict, memory.sweep, memory.forget, memShard.unlink), `modules/pg/idempotency/idempotency.go` (Store.Claim, Store.Complete, Store.Release), `modules/redis/idempotency/idempotency.go` (Store.Claim, Store.Complete, Store.Release)
+Read again for the change that answers a duplicate only to a caller the route still lets in (ADR 0090): after `store.Claim` found the key held or answered, `middleware.again` runs the rest of the chain, the route's Providers and policies included and the handler left out, and then `middleware.duplicate` answers as before, or what refused is the answer. A duplicate changes no entry either way, and the handler runs for no duplicate, so no step of the model changes; who the route lets in is not modelled and is held by the tests of `bites/idempotency`.
+
+Sources: `idempotency/idempotency.go` (middleware.Serve, middleware.keep, middleware.again, middleware.duplicate, middleware.answerOf, middleware.noteEvictions, newToken), `idempotency/memory.go` (memory.Claim, memory.Complete, memory.Release, memory.reserve, memory.evict, memory.sweep, memory.forget, memShard.unlink), `modules/pg/idempotency/idempotency.go` (Store.Claim, Store.Complete, Store.Release), `modules/redis/idempotency/idempotency.go` (Store.Claim, Store.Complete, Store.Release)
 
 ## What it models
 
@@ -26,7 +28,7 @@ One key in one scope on one route and host (other keys, routes, hosts or scopes 
 | Action | Code |
 |---|---|
 | `Claim(r)` | `middleware.Serve` up to `store.Claim`, one step: `memory.Claim` looks the key up and writes the claim, with `r`'s token, under the lock of the key's shard. A free key (no entry, or past its time) is claimed; a held key goes to `middleware.duplicate` |
-| duplicate's answer | `middleware.duplicate`, in order: another fingerprint is a 422 (`mismatch`); a running claim is a 409 with `Retry-After` (`running`); an answer too large to keep is a 409 (`large`); else the replay (`replay`) |
+| duplicate's answer | `middleware.duplicate`, once `middleware.again` found that the route lets the request in, in order: another fingerprint is a 422 (`mismatch`); a running claim is a 409 with `Retry-After` (`running`); an answer too large to keep is a 409 (`large`); else the replay (`replay`) |
 | `Look(r)`, `Write(r)` | only with `ClaimAtomic` FALSE: `Claim` as two steps, so a request that found the key free overwrites whatever was written since |
 | `Finish(r, o)` | `Serve` settles the claim when the handler returns or panics. `ok` and `large` did the work: `store.Complete` replaces whatever the key holds with the answer (or the `TooLarge` marker) and a new `TTL`. `fail` (a status outside 200 to 399, a stream, an answer the chain did not produce, a panic): the deferred `store.Release(key, token)` removes the key's claim when it holds `r`'s token, and nothing else |
 | `ClaimError(r)` | only with `ClaimFails`: `store.Claim` takes the claim of a free key and returns an error; `Serve` calls `store.Release` with its token and answers 500 |

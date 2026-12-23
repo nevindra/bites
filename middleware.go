@@ -590,10 +590,21 @@ type chainRun struct {
 	// carries the count of its own: a middleware that called next twice holds two, and only the
 	// last is still in the buffer.
 	answer uint16
+	// probe is probeOn while the chain is run to ask whether the route would let the request in,
+	// with the Input and the handler left out (ADR 0090, coreapi.ReqHooks.SetProbe).
+	probe probeState
 
 	mu  sync.Mutex // guards live Request reads/writes against release() and pool reuse
 	gen atomic.Uint64
 }
+
+type probeState uint8
+
+const (
+	probeOff     probeState = iota
+	probeOn                 // the route is run with the Input and the handler left out
+	probeReached            // and got past its Providers and policies
+)
 
 // runSeq gives each chainRun its own range of generations: a run the pool dropped and a new one
 // must never hold the same number, or a Response kept from the dropped one would pass for the
@@ -613,6 +624,7 @@ func (r *chainRun) release() {
 	r.mu.Lock()
 	r.gen.Add(1)
 	r.ex, r.rt, r.req, r.reqID, r.err, r.rc, r.guard = nil, nil, Request{}, "", nil, nil, nil
+	r.probe = probeOff
 	clear(r.ctxs)
 	r.ctxs = r.ctxs[:0]
 	clear(r.ps.Values[:r.ps.N])
@@ -741,9 +753,38 @@ func (r *chainRun) step(ctx context.Context, i int) Response {
 // serveRoute runs the route, whose answer replaces any before it.
 func (r *chainRun) serveRoute(ctx context.Context) Response {
 	r.answer++ // before it runs: a panic a middleware recovers leaves the buffer in any state
-	r.rt.serve(r.a, r.ex, &r.ps, ctx, &r.req)
+	if r.probe != probeOff {
+		r.probeRoute(ctx)
+	} else {
+		r.rt.serve(r.a, r.ex, &r.ps, ctx, &r.req)
+	}
 	return r.capture()
 }
+
+// probeRoute answers the route as serveRoute would up to where the handler would run: it runs the
+// route's Providers and policies, which answer a refusal themselves, and then stops.
+func (r *chainRun) probeRoute(ctx context.Context) {
+	r.probe = probeOn // a second Call is judged by its own run
+	if r.rt.steps == nil {
+		r.letThrough()
+		return
+	}
+	f := provFrame{a: r.a, ex: r.ex, ps: &r.ps, ctx: ctx, req: &r.req, steps: r.rt.steps, tail: probeTail{}}
+	noescape(&f).runFrom(0)
+}
+
+// letThrough notes that a probed request got past the route's Providers and policies, and leaves a
+// 204 where the handler's answer would be, which the middleware that asked drops.
+func (r *chainRun) letThrough() {
+	r.probe = probeReached
+	r.ex.Respond(204)
+}
+
+// probeTail is the rest of a probed route with Providers or policies. No handler runs after it, so
+// runAfter runs no Provider's After for a frame with this tail.
+type probeTail struct{}
+
+func (probeTail) afterProviders(f *provFrame) { f.req.run.letThrough() }
 
 // call runs one middleware. Its error becomes the answer here, and so does a Response that is no
 // longer what the engine's buffer holds, so the caller above sees the final status.

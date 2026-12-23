@@ -609,7 +609,7 @@ func (a *App) guard(rt *route, cfg *routeConfig, label string, browserOpened boo
 		f := provFrame{a: a, ex: ex, ps: ps, ctx: ctx, req: req, steps: steps, tail: tail}
 		noescape(&f).runFrom(0)
 	}
-	rt.chain = true
+	rt.chain, rt.steps = true, steps
 	return nil
 }
 
