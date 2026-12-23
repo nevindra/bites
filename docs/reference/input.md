@@ -108,7 +108,7 @@ Guide: [requests](../guide/requests.md) and [validation](../guide/validation.md)
 
 ## How a value is made
 
-The value types are made by one rule of names, so the name says whether a call can fail. `Some` and `NonNull` wrap a value in a presence type and cannot fail. `XOf` converts from another Go value and cannot fail: [`OptOf`](#optof) from a `*T`, [`DateOf`](#dateof) from a `time.Time`, [`ULIDOf`](#ulidof) from a `uuid.UUID`. `ParseX` reads text and returns an error naming what was expected: [`ParseDate`](#parsedate), [`ParseULID`](#parseulid). `NewX` builds from parts and returns an error when they make no value, [`NewDate`](#newdate), or makes a new one on the app's clock, [`NewULID`](./app.md#newulid) and [`NewID`](./app.md#newid). The zero value of each type is its empty state (absent, null, 0001-01-01, the unset ULID), so there is no constructor for it.
+The value types are made by one rule of names, so the name says whether a call can fail. `Some` and `NonNull` wrap a value in a presence type and cannot fail. `XOf` converts from another Go value and cannot fail: [`OptOf`](#optof) and [`NullOf`](#nullof) from a `*T`, [`DateOf`](#dateof) from a `time.Time`, [`ULIDOf`](#ulidof) from a `uuid.UUID`. `ParseX` reads text and returns an error naming what was expected: [`ParseDate`](#parsedate), [`ParseULID`](#parseulid). `NewX` builds from parts and returns an error when they make no value, [`NewDate`](#newdate), or makes a new one on the app's clock, [`NewULID`](./app.md#newulid) and [`NewID`](./app.md#newid). The zero value of each type is its empty state (absent, null, 0001-01-01, the unset ULID), so there is no constructor for it.
 
 ## Presence
 
@@ -137,7 +137,7 @@ Its methods are [`Get`](#optget), [`IsSet`](#optisset), [`Or`](#optor), [`Ptr`](
 
 Tag every `Opt[Null[T]]` with `json:",omitzero"`, or absent and null are one. Do not embed an `Opt` or a `Null` in a struct: its JSON methods would become the struct's.
 
-`Ptr` and `OptOf` exist for the boundary with a service that speaks `*T`. A pointer in an Input is still refused at Registration, because it cannot say whether `nil` meant absent or null; the Input's field stays an `Opt`, and the handler converts when it calls the service. `Ptr` copies, so writing through the pointer changes nothing in the Input.
+`Opt.Ptr`, [`OptOf`](#optof), [`Null.Ptr`](#nullptr) and [`NullOf`](#nullof) exist for the boundary with a service that speaks `*T`. A pointer in an Input is still refused at Registration, because it cannot say whether `nil` meant absent or null; the Input's field stays an `Opt` or a `Null`, and the handler converts when it calls the service. `Ptr` copies, so writing through the pointer changes nothing in the Input.
 
 Decision: [ADR 0041](../adr/0041-presence-is-a-type.md).
 
@@ -247,7 +247,7 @@ type Null[T any] struct {
 
 Null is a value that may be sent as `null`. The zero Null is null, which is also what the decoder leaves for a JSON `null`. A required field sent as `null` is a 400 unless its type is `Null`. A `Null` in a `path`, `query`, `header` or `cookie` field is refused, because text has no null. It is comparable when `T` is.
 
-Its methods are [`Get`](#nullget), [`IsNull`](#nullisnull), [`MarshalJSON`](#nullmarshaljson), [`UnmarshalJSON`](#nullunmarshaljson), [`IsZero`](#nulliszero), [`String`](#nullstring) and [`GoString`](#nullgostring).
+Its methods are [`Get`](#nullget), [`IsNull`](#nullisnull), [`Ptr`](#nullptr), [`MarshalJSON`](#nullmarshaljson), [`UnmarshalJSON`](#nullunmarshaljson), [`IsZero`](#nulliszero), [`String`](#nullstring) and [`GoString`](#nullgostring).
 
 ### `Null.Get`
 
@@ -264,6 +264,16 @@ func (n Null[T]) IsNull() bool
 ```
 
 IsNull reports whether the value is null.
+
+### `Null.Ptr`
+
+```go
+func (n Null[T]) Ptr() *T
+```
+
+Ptr returns nil when the value is null, and a pointer to a copy of it otherwise. The copy is the caller's: writing through it changes nothing in the Null. [`NullOf`](#nullof) is the way back.
+
+In an `Opt[Null[T]]`, `Opt.Ptr` gives a `*Null[T]` that is nil when the field was not sent. A nil from `Null.Ptr` is a null that was sent, so ask the `Opt` first where the two differ.
 
 ### `Null.MarshalJSON`
 
@@ -335,6 +345,16 @@ func patchUser(ctx context.Context, in PatchUser) (bites.NoContent, error) {
 	return bites.NoContent{}, nil
 }
 ```
+
+### `NullOf`
+
+```go
+func NullOf[T any](p *T) Null[T]
+```
+
+NullOf returns the null when `p` is nil and a Null holding a copy of `*p` otherwise. A pointer to the zero value is not null: `NullOf(&"")` is the empty string. It is the way back from [`Null.Ptr`](#nullptr).
+
+It makes a null or a value, never an absent `Opt`. For an `Opt[Null[T]]`, `Some(NullOf(p))` says a nil `p` clears the value. Where a nil `p` means leave it alone, leave the `Opt` zero.
 
 ## Dates
 

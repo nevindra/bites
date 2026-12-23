@@ -461,6 +461,34 @@ func TestManyReadersAreAnswered(t *testing.T) {
 
 A failure calls `Fatalf`, which ends only the goroutine that made the call. `wg.Go` marks that goroutine done however it ends. One started with `go` must `defer wg.Done()`, or `Wait` hangs.
 
+## Serving a real URL
+
+A browser, a generated client or a webhook sender needs a URL. [`bitetest.Listen`](../reference/bitetest.md#bitetestlisten) serves the app on a loopback port.
+
+<!-- compiles: decls -->
+```go
+func TestAStandardClientReadsAUser(t *testing.T) {
+	url := bitetest.Listen(t, newApp())
+
+	resp, err := http.Get(url + "/users/7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+}
+```
+
+It checks the app, starts its Components, logs into the test and stops when the test ends, as `New` does. Stopping is immediate, with open connections closed.
+
+Use `New` by default. `Listen` does not hold answers to the API document.
+
+- An app with `Options.Clock` is refused, since a real socket cannot use a fake clock.
+- An app with `Options.Hosts` must list `127.0.0.1`.
+- An app `New` already serves can be listened to as well. Both see one app.
+
 ## Writing the bytes yourself
 
 [`Client.Conn`](../reference/bitetest.md#bitetestclientconn) opens a connection as a client at an address. [`Client.ReadResponse`](../reference/bitetest.md#bitetestclientreadresponse) reads one response from it. Use them for what `Do` cannot say: two pipelined requests, a body that stops half way, a client that leaves.

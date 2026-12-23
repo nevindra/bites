@@ -300,9 +300,18 @@ A map costs **4** allocations a request, **6** from the ninth member. A route wi
 
 A plain field is required. `Opt[T]` may be absent. `Null[T]` may be `null`. A pointer in an Input is refused at Registration, because it cannot say whether `nil` meant absent or null.
 
-- [`Opt[T]`](../reference/input.md#opt): `in.Express.Or(false)` reads it with a default, `Get()` says whether it was sent, and the zero value is absent. A service that speaks `*T` takes `in.Express.Ptr()` (nil when absent, a copy otherwise) and hands one back with [`OptOf`](../reference/input.md#optof). The Input field is still an `Opt`. [`Some`](../reference/input.md#some) makes a present one.
+- [`Opt[T]`](../reference/input.md#opt): `in.Express.Or(false)` reads it with a default, `Get()` says whether it was sent, and the zero value is absent. [`Some`](../reference/input.md#some) makes a present one.
 - [`Null[T]`](../reference/input.md#null): a body field sent as `null`. The zero value is null. [`NonNull`](../reference/input.md#nonnull) makes one with a value. In a text field `Null` is refused, because text has no null.
 - `Opt[Null[T]]` is the PATCH field: absent leaves the stored value, `null` clears it, a value sets it.
+
+**A service that speaks `*T`:** the Input field stays an `Opt` or a `Null`. Convert at the call.
+
+| Type | To `*T` | From `*T` |
+|---|---|---|
+| `Opt[T]` | `in.Express.Ptr()`, nil when absent | [`bites.OptOf(p)`](../reference/input.md#optof) |
+| `Null[T]` | `in.Nickname.Ptr()`, nil when null | [`bites.NullOf(p)`](../reference/input.md#nullof) |
+
+Both directions copy. For an `Opt[Null[T]]`, `bites.Some(bites.NullOf(p))` makes a nil `p` clear the value. Leave the `Opt` zero when a nil means leave it alone.
 
 A list is required too, so a request without `?coupon=` is a 400 unless the field is `Opt[[]string]`. A `json:",omitempty"` tag does not make a request field optional. Only `Opt` does.
 

@@ -766,11 +766,23 @@ func init() {
 		if err := a.Check(); err != nil {
 			return nil, err
 		}
+		select {
+		case <-a.stopped:
+			ln.Close()
+			return nil, ErrServerClosed
+		default:
+		}
 		srv, err := a.bind(ln, false, false)
 		if err != nil {
 			return nil, err
 		}
 		return func() error { return a.serveOn(srv, ln, nil, nil) }, nil
+	}
+	servehook.Started = func(app any) bool {
+		a := app.(*App)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.srv != nil
 	}
 	servehook.Shutdown = func(app any, ctx context.Context) error { return app.(*App).shutdown(ctx) }
 	servehook.Close = func(app any) error { return app.(*App).close() }
@@ -855,7 +867,7 @@ func init() {
 		a := app.(*App)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.custom["logger"] {
+		if a.custom["logger"] || a.srv != nil {
 			return false
 		}
 		a.log = l

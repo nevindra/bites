@@ -1504,3 +1504,32 @@ func (*keeping) Complete(context.Context, idempotency.Completion) error { return
 func (*keeping) Release(context.Context, string, idempotency.Token) error {
 	return nil
 }
+
+func TestABytesWithAStatusIsKeptOrLetGoByThatStatusAsAnyOtherAnswerIs(t *testing.T) {
+	var calls atomic.Int64
+	idem := idempotency.New(idempotency.Options{})
+	srv, _ := startLogged(t, func(app *bites.App) {
+		app.Public().Post("/b/{status}", func(_ context.Context, in struct {
+			Status int `path:"status"`
+		}) (bites.Bytes, error) {
+			calls.Add(1)
+			return bites.Bytes{Status: in.Status, ContentType: "text/plain", Body: []byte("x")}, nil
+		}, bites.Use(idem))
+	})
+	srv = srv.WithoutContractCheck()
+	for _, c := range []struct {
+		status int
+		kept   bool
+	}{{201, true}, {303, true}, {400, false}, {500, false}} {
+		calls.Store(0)
+		r := bitetest.Request{Method: "POST", Target: "/b/" + strconv.Itoa(c.status), Header: map[string][]string{"Idempotency-Key": {"k" + strconv.Itoa(c.status)}}}
+		first, again := srv.Do(r), srv.Do(r)
+		wantCalls := int64(2)
+		if c.kept {
+			wantCalls = 1
+		}
+		if first.Status != c.status || again.Status != c.status || again.Text() != "x" || calls.Load() != wantCalls || (again.Get("idempotent-replayed") != "") != c.kept {
+			t.Errorf("%d: %d then %d %v, ran %d times", c.status, first.Status, again.Status, again.Header, calls.Load())
+		}
+	}
+}

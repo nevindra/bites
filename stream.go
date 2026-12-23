@@ -399,11 +399,9 @@ func (p *outPlan) writeStream(a *App, ex *engine.Exchange, src unsafe.Pointer, c
 			fail(refusalf("a Stream has no Write"))
 			return
 		}
-		if st := *(*int)(unsafe.Add(src, p.statOff)); st != 0 {
-			status = st
-		}
-		if status < 200 || status > 599 || status == 204 || status == 304 {
-			fail(refusalf("a Stream has status %d; it must be a status that has a body, 200 to 599 except 204 and 304", status))
+		var err error
+		if status, err = p.ownStatus(src); err != nil {
+			fail(err)
 			return
 		}
 		ctype = *(*string)(unsafe.Add(src, p.ctOff))

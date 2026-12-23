@@ -44,6 +44,8 @@ func New(t testing.TB, app *bites.App) *Client
 
 New runs the app's `Check` and fails `t` with every mistake it returns, starts the app's Components, serves `app` on an in-memory listener and stops it when the test ends (it registers with `t.Cleanup` a function that does what `Client.Close` does and then lets go of the App, since `testing` keeps a finished parallel test's cleanups until its parent test ends). Before it returns it waits, on real time, until every Component with a `Ready` answers true, which is when `/readyz` answers 200 and a deployment starts to send traffic ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)): a socket that joins right after `New` meets a broker that is listening, and a test of a cache does not read it cold. A Component still not ready when the wait ends (`BITETEST_WAIT`, or two seconds when that is longer) is named in the test's log and the test goes on, as the app does: it serves while its `Ready` returns false and `/readyz` answers 503, which a test of that answer relies on (`bitetest.New: *notify.Broker not ready after 2s: the test goes on, ...`). It returns the [`Client`](#bitetestclient) a test sends requests with, bound to `t`. The app's clock is the one its connections measure their deadlines on, so give the App a Clock with `bites.Options.Clock` to control them. The app's server is built before `New` returns, so a Registration mistake fails the test there, and a `Shutdown` called right after `New` stops a server that is serving rather than finding none. An App that was not given a logger with `bites.Options.Logger` logs into `t.Log`, as text with no time stamp, instead of to the process's default logger: a handler's error and a recovered panic then show only when the test fails or runs with `-v`, and the start-up records (`bites: settings`, `bites: listening`, the warning that `Options.Hosts` is nil) only with `-v`. An App given a logger keeps it, and a line logged after `Close` is dropped, so nothing reaches `t` once the test is over. When it installed that log, the test also fails at its end for each framework mistake the app logged, unless [`ExpectMistake`](#bitetestclientexpectmistake) covers it. A Component whose start fails fails the test with its error; the cleanup stops the Components with a context already done and waits for them ([ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)). A failure to dial fails the test, and once the app was shut down the message says so and names `Options.ShutdownDelay`.
 
+An App that is already served, by `New` or [`Listen`](#bitetestlisten), is served beside the first: one app, one state and one log, the first one's, and the end of the first one's test stops it. So the second `Client` cannot [`ExpectMistake`](#bitetestclientexpectmistake). An App that has stopped is not served again: the test fails and says to build one for each test.
+
 **The contract check:** every answer a Client reads from a route the API document describes is held to that document, and one that is not fails the test, naming the route, the status, the JSON path, what was expected and what came ([ADR 0126](../adr/0126-bitetest-holds-every-answer-to-the-api-document.md)). There is nothing to turn on; [`WithoutContractCheck`](#bitetestclientwithoutcontractcheck) turns it off.
 
 | Held | Rule |
@@ -54,6 +56,28 @@ New runs the app's `Check` and fails `t` with every mistake it returns, starts t
 | Events | the `data` of each event of an `Events[T]`, when every variant states a schema |
 
 Not checked: a route the document does not list (an `Undocumented`, static or mounted route, an unmatched path), a `HEAD` body, WebSocket frames, and answers read with `ReadResponse` or over `Conn`. It runs in the test only, so the app pays nothing for it. An app whose document cannot be built logs why once and is not checked.
+
+### `bitetest.Listen`
+
+```go
+func Listen(t testing.TB, app *bites.App) string
+```
+
+Listen serves `app` on a TCP port of `127.0.0.1` and returns its URL, such as `http://127.0.0.1:54321`, with no trailing slash. It is for what a `Client` cannot be: a browser, a generated client, an `http.Client` with a cookie jar, a webhook sender, a WebSocket library (with `ws` for `http`). [`New`](#bitetestnew) is the default: its `Client` holds every answer to the API document and can move a fake `Clock`, and `Listen` does neither.
+
+As `New` does, it runs `app.Check` and fails `t` with every mistake, starts the Components and waits until they are ready, writes the log of an app with no `Options.Logger` into `t.Log`, fails `t` at its end for a framework mistake the app logged, and stops the app when the test ends.
+
+| Rule | |
+| --- | --- |
+| Stopping | at once, with no drain: keep-alive connections, event streams and WebSockets are closed |
+| Ports | each call has its own, so parallel tests do not meet |
+| `Options.Clock` | refused: a connection's deadlines are instants of the app's clock, which a real socket reads on the machine's, so no request would be answered |
+| `Options.Hosts` | when set, it must list `127.0.0.1`, or the answer is a 421 |
+| An app already served | served beside the first, as under `New` |
+| An app that has stopped | the test fails: build one for each test |
+| A port that cannot be listened on | the test fails with the error |
+
+A `Secure` cookie reaches Go's `http.Client` with a cookie jar over this URL, since a jar treats the loopback address as secure.
 
 ### `bitetest.Key`
 

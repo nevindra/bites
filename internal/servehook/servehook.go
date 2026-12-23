@@ -13,8 +13,13 @@ import (
 // freezes the routes and builds the server. It returns the function that serves ln until Shutdown
 // or Close, which the caller runs on a goroutine of its own. It also runs the app's Components'
 // start (ADR 0079) and returns the error of a failed one, with the listener closed and no serve
-// function. app is a *bites.App; the type is hidden here because this package cannot import it.
+// function. An app that has stopped is bites.ErrServerClosed, with the listener closed. app is a
+// *bites.App; the type is hidden here because this package cannot import it.
 var Start func(app any, ln net.Listener) (serve func() error, err error)
+
+// Started reports whether app already has its server: a second Start serves another listener of
+// the same server, and closing the app closes both.
+var Started func(app any) bool
 
 // Shutdown drains app within ctx and stops its Components, as the end of the context given to
 // Serve does (ADR 0029). It returns once the drain and the stops are over.

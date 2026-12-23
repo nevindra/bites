@@ -338,3 +338,40 @@ func TestContractCheckValidatesCustomJSONSchemaTypesAndOneOf(t *testing.T) {
 		t.Fatalf("invalid string for OneOf should fail on body.when, got %q", tb.msgs)
 	}
 }
+
+// A Bytes states its status at run time, as a Stream does, so the document lists neither's 400: the
+// two are reported alike, and a test that means to send one says so.
+func TestABytesAndAStreamWithAnErrorStatusAreBothContractDriftUntilTheTestSaysItMeansThem(t *testing.T) {
+	body := []byte(`{"error":"invalid_grant"}`)
+	app := bites.New()
+	app.Public().Get("/bytes", func(context.Context, struct{}) (bites.Bytes, error) {
+		return bites.Bytes{Status: 400, ContentType: "application/json", Body: body}, nil
+	}, bites.ErrorStatuses(400), bites.MediaType("application/json"))
+	app.Public().Get("/stream", func(context.Context, struct{}) (bites.Stream, error) {
+		return bites.Stream{Status: 400, ContentType: "application/json", Write: func(_ context.Context, w *bites.StreamWriter) error {
+			_, err := w.Write(body)
+			return err
+		}}, nil
+	}, bites.ErrorStatuses(400), bites.MediaType("application/json"))
+
+	tb := &errorTB{TB: t}
+	c := bitetest.New(t, app).For(tb)
+	c.Get("/bytes").Expect(400)
+	c.Get("/stream").Expect(400)
+	if len(tb.msgs) != 2 {
+		t.Fatalf("want one report each, got %q", tb.msgs)
+	}
+	for _, m := range tb.msgs {
+		if !strings.Contains(m, "header.Content-Type: the document states application/problem+json for this status, and the answer is application/json") {
+			t.Errorf("%s", m)
+		}
+		if !strings.Contains(m, "No route option states an error whose body is not problem+json") || strings.Contains(m, "ErrorStatuses") {
+			t.Errorf("the advice is one that does not fix it: %s", m)
+		}
+	}
+	tb.msgs = nil
+	c.WithoutContractCheck().Get("/bytes").Expect(400)
+	if len(tb.msgs) != 0 {
+		t.Errorf("%q", tb.msgs)
+	}
+}

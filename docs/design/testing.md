@@ -51,6 +51,8 @@ Because nothing is skipped between the bytes and the handler, a disconnect, a ti
 
 13. **Every answer is held to the API document.** The status, the headers, the media type, the JSON body and the data of each event of a documented route are validated, on by default, and `c.WithoutContractCheck()` is the opt-out at the request that needs it. [ADR 0126](../adr/0126-bitetest-holds-every-answer-to-the-api-document.md)
 
+14. **`bitetest.Listen(t, app)` serves a test a real URL, and `New` is the default.** It returns a loopback URL for a browser, a generated client or a webhook sender, does what `New` does for the app (Check, Components, log, stop), and checks no answer against the API document. It refuses an app with an `Options.Clock`, whose deadlines a socket cannot read. An app served twice by either is one app, stopped by the first call's test, and a stopped app is refused. [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md)
+
 ## Decisions
 
 | ADR | What it decides |

@@ -275,6 +275,7 @@ Text is a 200 with a plain text body, `Content-Type: text/plain; charset=utf-8`.
 ```go
 type Bytes struct {
 	ContentType string
+	Status      int
 	Body        []byte
 	Attachment  string
 	Header      Header
@@ -282,7 +283,11 @@ type Bytes struct {
 }
 ```
 
-Bytes is a 200 with a body of any content type. The content type is a value the handler computes, and Registration sees only the type `Bytes`, never a value, so an empty `ContentType` cannot be refused there; it is checked per response, and an empty one, or one that is not `type/subtype` or holds a control character, is a 500 and logged (`a Bytes has the content type "", which is not type/subtype`). A route whose type is the same on every answer states it with [`MediaType`](./openapi.md#mediatype), which puts it in the API document. The bytes are copied into the response before the handler's return value is gone. In the API document its content is `*/*` with no schema.
+Bytes is a body of any content type, a 200 unless `Status` says otherwise. The content type is a value the handler computes, and Registration sees only the type `Bytes`, never a value, so an empty `ContentType` cannot be refused there; it is checked per response, and an empty one, or one that is not `type/subtype` or holds a control character, is a 500 and logged (`a Bytes has the content type "", which is not type/subtype`). A route whose type is the same on every answer states it with [`MediaType`](./openapi.md#mediatype), which puts it in the API document. The bytes are copied into the response before the handler's return value is gone. In the API document its content is `*/*` with no schema.
+
+`Status` is the response status; zero means 200. It must have a body, so 1xx, 204, 304 and anything outside 200 to 599 are a logged 500 (`a Bytes has status 204; it must be a status that has a body, 200 to 599 except 204 and 304`), checked per response. An error status is for a protocol that fixes the body of its error, such as OAuth's `{"error": ...}`. An application's own error is returned as an [error](./errors.md), which is problem+json.
+
+The API document states a 200 for a `Bytes` and cannot state an error body that is not problem+json, so [`bitetest`](./bitetest.md) reports an error status as contract drift, as for a [`Stream`](#stream). A test that means to send one reads it from [`Client.WithoutContractCheck`](./bitetest.md#bitetestclientwithoutcontractcheck).
 
 `Attachment`, when it is not empty, makes the answer a download saved under that name, as on a [`File`](#file).
 

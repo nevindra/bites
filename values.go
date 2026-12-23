@@ -378,6 +378,18 @@ type Null[T any] struct {
 // NonNull returns a Null that holds v. There is no constructor for the null: the zero Null is it.
 func NonNull[T any](v T) Null[T] { return Null[T]{value: v, valid: true} }
 
+// NullOf returns the null when p is nil and a Null holding a copy of *p otherwise; a pointer to
+// the zero value is not null. It is for the boundary with a service that speaks *T, and Null.Ptr
+// is the way back; an Input still cannot hold a pointer (ADR 0041). It makes a null or a value,
+// never an absent Opt: for a PATCH's Opt[Null[T]], Some(NullOf(p)) says a nil p clears the value,
+// and where a nil p means leave it alone, leave the Opt zero.
+func NullOf[T any](p *T) Null[T] {
+	if p == nil {
+		return Null[T]{}
+	}
+	return Null[T]{value: *p, valid: true}
+}
+
 // Get returns the value, and false when it is null. When null, the value is T's zero.
 func (n Null[T]) Get() (T, bool) {
 	if !n.valid {
@@ -389,6 +401,18 @@ func (n Null[T]) Get() (T, bool) {
 
 // IsNull reports whether the value is null.
 func (n Null[T]) IsNull() bool { return !n.valid }
+
+// Ptr returns nil when the value is null, and a pointer to a copy of it otherwise. The copy is
+// the caller's: writing through it changes nothing in the Null. NullOf is the way back. In an
+// Opt[Null[T]], Opt.Ptr gives a *Null[T] that is nil when the field was not sent; a nil from this
+// Ptr is a null that was sent, so ask the Opt first where the two differ.
+func (n Null[T]) Ptr() *T {
+	if !n.valid {
+		return nil
+	}
+	v := n.value
+	return &v
+}
 
 // MarshalJSON writes the value's JSON, or null when the Null is null. A nil slice is written [] and
 // a nil map {}, as the app's codec writes them. A value whose JSON is null anyway (a nil pointer

@@ -52,7 +52,7 @@ type outPlanSpec struct {
 	hdrOff   uintptr
 	cookOff  uintptr
 	locOff   uintptr
-	statOff  uintptr // Stream: where the Status is
+	statOff  uintptr // Bytes, Stream: where the Status is
 	etagOff  uintptr // OK, Created, Accepted: where the ETag is
 	ctOff    uintptr // Bytes, File, Stream: where the content type is
 	hasLoc   bool
@@ -458,6 +458,11 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 	raw := p.wk == wrapText || p.wk == wrapBytes
 	ctype := "text/plain; charset=utf-8"
 	if p.wk == wrapBytes {
+		var err error
+		if status, err = p.ownStatus(src); err != nil {
+			a.internalError(ex, err)
+			return
+		}
 		ctype = *(*string)(unsafe.Add(src, p.ctOff))
 		if !validContentType(ctype) {
 			a.internalError(ex, refusalf("a Bytes has the content type %q, which is not type/subtype", ctype))
@@ -525,6 +530,19 @@ func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx con
 	}
 	*body = nb
 	p.noteSize(len(nb) - start)
+}
+
+// ownStatus is the status a Bytes or a Stream states for itself in its Status field: 200 for
+// zero, and otherwise one that has a body.
+func (p *outPlan) ownStatus(src unsafe.Pointer) (int, error) {
+	st := *(*int)(unsafe.Add(src, p.statOff))
+	if st == 0 {
+		return 200, nil
+	}
+	if st < 200 || st > 599 || st == 204 || st == 304 {
+		return 0, refusalf("%s has status %d; it must be a status that has a body, 200 to 599 except 204 and 304", aWrap(p.wk), st)
+	}
+	return st, nil
 }
 
 // mediaXML is the Content-Type of an XML answer (ADR 0120).

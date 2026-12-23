@@ -233,6 +233,22 @@ func TestATypedGETWhoseInputHoldsNoTextAllocatesOnce(t *testing.T) {
 	}
 }
 
+func TestAGETThatAnswersABytesAllocatesOnce(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	body := []byte("a,b\n1,2\n") // made once: what a handler builds is its own to pay for
+	c := memRig(t, func(a *App) {
+		a.Public().Get("/export", func(context.Context, struct{}) (Bytes, error) {
+			return Bytes{ContentType: "text/csv", Body: body}, nil
+		})
+	})
+	got := keepAlive(t, c, []byte("GET /export HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK")
+	if got != 1 {
+		t.Fatalf("allocs/request = %v, want exactly 1 (ADR 0003: the context; the body is copied into the pooled response)", got)
+	}
+}
+
 func TestATypedGETWithAStringPathParamStillAllocatesTwice(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector changes allocation counts")

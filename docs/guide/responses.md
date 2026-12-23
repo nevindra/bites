@@ -209,7 +209,7 @@ Set-Cookie: flash=welcome; Path=/; Max-Age=5; Secure; SameSite=Lax
 
 ## Answering with text or bytes
 
-[`Text`](../reference/responses.md#text) is a 200 with a plain text body. [`Bytes`](../reference/responses.md#bytes) is a 200 with any content type. The body is copied as it is, never encoded as JSON.
+[`Text`](../reference/responses.md#text) is a 200 with a plain text body. [`Bytes`](../reference/responses.md#bytes) is any content type, a 200 unless it says otherwise. The body is copied as it is, never encoded as JSON.
 
 <!-- compiles: decls -->
 ```go
@@ -225,6 +225,21 @@ func exportCSV(ctx context.Context, in struct{}) (bites.Bytes, error) {
 A `Bytes` content type is the handler's value, so Registration cannot see it. An empty one, one that is not `type/subtype`, or one with a control character is a logged 500, per response.
 
 `Attachment` makes the answer a download saved under that name, quoted and encoded for a name outside ASCII ([Files](./files.md#sending-a-file-as-a-download)).
+
+### An error body a protocol fixes
+
+A protocol such as OAuth fixes what its error looks like. Return a `Bytes` with its `Status`.
+
+<!-- compiles: decls -->
+```go
+func invalidGrant() bites.Bytes {
+	return bites.Bytes{Status: 400, ContentType: "application/json", Body: []byte(`{"error":"invalid_grant"}`)}
+}
+```
+
+`Status` is **200** when zero. 1xx, 204, 304 and anything outside 200 to 599 are a logged 500.
+
+For your own errors, return an error, which is problem+json ([Errors](./errors.md)). The API document lists no such status, so a test reads it from [`WithoutContractCheck`](../reference/bitetest.md#bitetestclientwithoutcontractcheck).
 
 A body written over time is a [`Stream`](../reference/responses.md#stream) ([Streaming and SSE](./streaming.md)). A file on disk is a [`File`](../reference/responses.md#file) ([Files](./files.md)).
 

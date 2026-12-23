@@ -136,7 +136,7 @@ func (c *Client) For(t testing.TB) *Client {
 func (c *Client) ExpectMistake(contains string) {
 	c.tb.Helper()
 	if !c.srv.watched {
-		c.tb.Fatalf("bitetest: ExpectMistake(%q): the app has a logger of its own (Options.Logger), so bitetest cannot read its log; assert on that logger's output instead", contains)
+		c.tb.Fatalf("bitetest: ExpectMistake(%q): bitetest cannot read the log, because the app has a logger of its own (Options.Logger) or was already being served when this New was called, so its log goes to the first: assert on that logger's output, or call ExpectMistake on the first Client", contains)
 		return
 	}
 	if logs := c.srv.getLogs(); logs != nil {

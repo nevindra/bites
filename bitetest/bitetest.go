@@ -126,7 +126,6 @@ type server struct {
 	app  *bites.App
 	clk  bites.Clock
 	ln   *memconn.Listener
-	done chan error
 	logs *testLog
 	stop *stopper
 
@@ -167,13 +166,17 @@ func (s *server) getLogs() *testLog {
 // held every one of them until its last test ended.
 type stopper struct {
 	mu   sync.Mutex
-	srv  *server
+	srv  *server // nil for Listen, which has no Client
 	app  *bites.App
-	ln   *memconn.Listener
+	ln   net.Listener
 	logs *testLog
+	// second is that the app already had its server when this New or Listen served it: the end
+	// of its test closes its listener and leaves the app to the first one's.
+	second bool
 }
 
-func (st *stopper) close() {
+// close stops serving, once: the whole app when stopApp says so, else this listener only.
+func (st *stopper) close(stopApp bool) {
 	st.mu.Lock()
 	app, ln, logs := st.app, st.ln, st.logs
 	st.app, st.ln, st.logs = nil, nil, nil
@@ -181,7 +184,9 @@ func (st *stopper) close() {
 	if app == nil {
 		return
 	}
-	servehook.Close(app)
+	if stopApp {
+		servehook.Close(app)
+	}
 	ln.Close()
 	logs.s.report()
 	logs.stop()
@@ -191,7 +196,7 @@ func (st *stopper) close() {
 // App and parsed API document, so even a user cleanup that accidentally retains a Client does not
 // pin the App in memory until the package's last parallel test finishes.
 func (st *stopper) cleanup() {
-	st.close()
+	st.close(!st.second)
 	st.mu.Lock()
 	srv := st.srv
 	st.srv = nil
@@ -202,7 +207,6 @@ func (st *stopper) cleanup() {
 		srv.doc = nil
 		srv.ln = nil
 		srv.logs = nil
-		srv.done = nil
 		srv.mu.Unlock()
 	}
 }
@@ -237,6 +241,10 @@ func (st *stopper) cleanup() {
 // document's default, problem+json. A test that means to send one says so with
 // Client.WithoutContractCheck. A connection read with Client.Conn and ReadResponse is not checked.
 //
+// An App that is already served, by New or Listen, is served beside the first: one app, one state
+// and one log, the first one's, and the end of the first one's test stops it. An App that has
+// stopped is not served again: build one for each test.
+//
 // When bitetest installed that log, the test also fails at its end for each framework mistake the
 // app logged, a line with mistake=true: a OneOf with no variant chosen, a Bytes with a content type
 // that is not type/subtype, or a handler that panicked on a
@@ -247,21 +255,34 @@ func (st *stopper) cleanup() {
 func New(t testing.TB, app *bites.App) *Client {
 	t.Helper()
 	clk := clockOf(app)
-	s := &server{app: app, clk: clk, ln: memconn.Listen(clk), done: make(chan error, 1)}
-	s.logs = newTestLog(t)
-	s.watched = testlog.Set(app, slog.New(s.logs))
-	s.stop = &stopper{srv: s, app: app, ln: s.ln, logs: s.logs}
-	// Not Client.Close: the cleanup releases the App and document once the test ends (see stopper).
-	t.Cleanup(s.stop.cleanup)
-	servehook.ByHand(app)
-	serve, err := servehook.Start(app, s.ln) // the server is built now, so a Shutdown right after New stops it
-	if err != nil {
-		t.Fatalf("bitetest.New: the app did not start: %v", err)
-	}
-	done := s.done
-	go func() { done <- serve() }()
-	waitReady(t, app)
+	s := &server{app: app, clk: clk, ln: memconn.Listen(clk)}
+	s.stop, s.watched = serveTest(t, "bitetest.New", app, s.ln)
+	s.stop.srv, s.logs = s, s.stop.logs
+	waitReady(t, "bitetest.New", app)
 	return &Client{tb: t, srv: s, jar: &jar{}, hdr: defaultHeader()}
+}
+
+// serveTest is what New and Listen share: it gives the app the test's log, registers the cleanup
+// that stops it, runs its Check and its Components' start and serves ln on a goroutine of its own.
+// by names the caller in a failure. It reports the stopper and whether the log is the one
+// bitetest reads.
+func serveTest(t testing.TB, by string, app *bites.App, ln net.Listener) (*stopper, bool) {
+	t.Helper()
+	logs := newTestLog(t)
+	st := &stopper{app: app, ln: ln, logs: logs, second: servehook.Started(app)}
+	watched := testlog.Set(app, slog.New(logs))
+	// Not Client.Close: the cleanup releases the App and document once the test ends (see stopper).
+	t.Cleanup(st.cleanup)
+	servehook.ByHand(app)
+	serve, err := servehook.Start(app, ln) // the server is built now, so a Shutdown right after New stops it
+	if errors.Is(err, bites.ErrServerClosed) {
+		t.Fatalf("%s: the app has already stopped (a Shutdown, a Close, or the end of the test that served it first), and an App is served once: build a new App for each test", by)
+	}
+	if err != nil {
+		t.Fatalf("%s: the app did not start: %v", by, err)
+	}
+	go serve() // it returns once the listener or the app is closed, which the cleanup does
+	return st, watched
 }
 
 // readyWait is the most New waits for the Components to be ready, however long BITETEST_WAIT is: a
@@ -274,7 +295,7 @@ const readyWait = 2 * time.Second
 // the Components work on their own goroutines. A Component still not ready when the wait ends
 // (BITETEST_WAIT, or two seconds when that is longer) is named in the test's log and the test goes
 // on, as the app does: it serves while /readyz answers 503, which a test of that answer relies on.
-func waitReady(t testing.TB, app *bites.App) {
+func waitReady(t testing.TB, by string, app *bites.App) {
 	t.Helper()
 	d := min(wait(t), readyWait)
 	deadline := time.Now().Add(d)
@@ -284,7 +305,7 @@ func waitReady(t testing.TB, app *bites.App) {
 			return
 		}
 		if !time.Now().Before(deadline) {
-			t.Logf("bitetest.New: %s not ready after %s: the test goes on, as the app serves while its Ready returns false and /readyz answers 503; a Component that should be ready here has failed to start, so read the app's log above", strings.Join(names, ", "), d)
+			t.Logf("%s: %s not ready after %s: the test goes on, as the app serves while its Ready returns false and /readyz answers 503; a Component that should be ready here has failed to start, so read the app's log above", by, strings.Join(names, ", "), d)
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -293,7 +314,7 @@ func waitReady(t testing.TB, app *bites.App) {
 
 // Close stops the server and closes every connection at once, without the drain Shutdown runs.
 // A second call, such as the cleanup's after the test called it, does nothing.
-func (c *Client) Close() { c.srv.stop.close() }
+func (c *Client) Close() { c.srv.stop.close(true) }
 
 // Shutdown drains the app as a SIGTERM does: it fails readiness, waits Options.ShutdownDelay on
 // the app's clock, stops accepting, waits for the requests in flight and stops the Components in

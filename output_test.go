@@ -7,8 +7,10 @@ import (
 	"math"
 	"mime"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -850,5 +852,97 @@ func TestAValueJSONCannotHoldIsLoggedWithTheFieldItCameFrom(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// oauthError is a protocol's own error body, the shape RFC 6749 fixes.
+const oauthError = `{"error":"invalid_grant"}`
+
+type statusSeen struct {
+	mu     sync.Mutex
+	status []int
+}
+
+func (s *statusSeen) Start(ctx context.Context, _ bites.Request) context.Context { return ctx }
+
+func (s *statusSeen) End(_ context.Context, _ bites.Request, out bites.Outcome) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status = append(s.status, out.Status)
+}
+
+func TestABytesWithAStatusIsSentWithItItsLengthItsHeadersItsCookiesAndItsAttachment(t *testing.T) {
+	seen := &statusSeen{}
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/token", func(context.Context, none) (bites.Bytes, error) {
+			return bites.Bytes{Status: 400, ContentType: "application/json", Body: []byte(oauthError), Attachment: "e.json",
+				Header: bites.Header{"Cache-Control": {"no-store"}}, Cookies: []bites.SetCookie{{Name: "s", Value: "1"}}}, nil
+		})
+		app.Public().Get("/zero", func(context.Context, none) (bites.Bytes, error) {
+			return bites.Bytes{ContentType: "text/plain", Body: []byte("x")}, nil
+		})
+		app.Public().Get("/one", func(context.Context, none) (bites.OneOf2[bites.Bytes, bites.NoContent], error) {
+			return bites.OneOf2[bites.Bytes, bites.NoContent]{}.A(bites.Bytes{Status: 503, ContentType: "text/plain", Body: []byte("later")}), nil
+		})
+	}, func(o *bites.Options) { o.Observers = []bites.Observer{seen} }).WithoutContractCheck()
+
+	for _, method := range []string{"GET", "HEAD"} {
+		r := srv.Do(req(method, "/token"))
+		body := oauthError
+		if method == "HEAD" {
+			body = ""
+		}
+		if r.Status != 400 || r.Text() != body || r.Get("content-length") != strconv.Itoa(len(oauthError)) || r.Get("content-type") != "application/json" ||
+			r.Get("cache-control") != "no-store" || r.Get("set-cookie") == "" || r.Get("content-disposition") != `attachment; filename=e.json` {
+			t.Errorf("%s: %d %v %q", method, r.Status, r.Header, r.Text())
+		}
+	}
+	if r := srv.Do(req("GET", "/zero")); r.Status != 200 || r.Text() != "x" {
+		t.Errorf("a zero Status: %d %q", r.Status, r.Text())
+	}
+	if r := srv.Do(req("GET", "/one")); r.Status != 503 || r.Text() != "later" {
+		t.Errorf("a Bytes in a OneOf: %d %q", r.Status, r.Text())
+	}
+	seen.mu.Lock()
+	defer seen.mu.Unlock()
+	if !slices.Equal(seen.status, []int{400, 400, 200, 503}) {
+		t.Errorf("an Observer, which the access log and a span are, saw %v", seen.status)
+	}
+}
+
+func TestABytesWithAStatusIsCompressedAsAnyBodyIs(t *testing.T) {
+	body := []byte(strings.Repeat(oauthError, 100))
+	srv := startWith(t, func(app *bites.App) {
+		app.Public().Get("/b", func(context.Context, none) (bites.Bytes, error) {
+			return bites.Bytes{Status: 400, ContentType: "application/json", Body: body}, nil
+		})
+	}, func(o *bites.Options) { o.Compression = &bites.Compression{} }).WithoutContractCheck()
+	r := srv.Do(bitetest.Request{Method: "GET", Target: "/b", Header: map[string][]string{"Accept-Encoding": {"gzip"}}})
+	if r.Status != 400 || r.Get("content-encoding") != "gzip" || r.Get("content-length") != strconv.Itoa(len(r.Body)) || len(r.Body) >= len(body) {
+		t.Errorf("%d %v, %d bytes", r.Status, r.Header, len(r.Body))
+	}
+}
+
+func TestABytesWithAStatusThatHasNoBodyIsALogged500(t *testing.T) {
+	for _, status := range []int{-1, 99, 100, 101, 199, 204, 304, 600} {
+		srv, logs := startLogged(t, func(app *bites.App) {
+			app.Public().Get("/b", func(context.Context, none) (bites.Bytes, error) {
+				return bites.Bytes{Status: status, ContentType: "text/plain", Body: []byte("never sent")}, nil
+			})
+		})
+		wantProblem(t, srv.Do(req("GET", "/b")), 500, `{"title":"Internal Server Error","status":500}`)
+		if want := fmt.Sprintf("a Bytes has status %d; it must be a status that has a body, 200 to 599 except 204 and 304", status); !strings.Contains(logs.String(), want) {
+			t.Errorf("%d: log: %s", status, logs)
+		}
+	}
+	for _, status := range []int{200, 206, 599} {
+		srv := start(t, func(app *bites.App) {
+			app.Public().Get("/b", func(context.Context, none) (bites.Bytes, error) {
+				return bites.Bytes{Status: status, ContentType: "text/plain", Body: []byte("x")}, nil
+			})
+		}).WithoutContractCheck()
+		if r := srv.Do(req("GET", "/b")); r.Status != status || r.Text() != "x" {
+			t.Errorf("%d: %d %q", status, r.Status, r.Text())
+		}
 	}
 }

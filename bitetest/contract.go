@@ -95,9 +95,12 @@ func (c *Client) checkContract(r Request, resp *Response) {
 		if len(body) > 2000 {
 			body = append(slices.Clone(body[:2000]), "..."...)
 		}
+		change := "Make the handler answer what its output type and options say, or change them (ErrorStatuses, MediaType, a field's validate tag). "
+		if resp.Status >= 400 && !strings.HasPrefix(resp.Get("Content-Type"), "application/problem+json") {
+			change = "No route option states an error whose body is not problem+json: return an error (bites.NotFound, bites.Conflict), or, for a protocol that fixes the body, keep the Bytes or Stream. "
+		}
 		c.tb.Errorf("bitetest: %s answered %d, which the app's API document does not describe (contract drift):\n  %s\nbody: %s\n"+
-			"Make the handler answer what its output type and options say, or change them (ErrorStatuses, MediaType, a field's validate tag). "+
-			"A test that provokes this on purpose sends it from c.WithoutContractCheck().",
+			change+"A test that provokes this on purpose sends it from c.WithoutContractCheck().",
 			resp.req, resp.Status, strings.Join(found, "\n  "), body)
 	}
 }

@@ -53,6 +53,7 @@ func DiffDocuments(before, after []byte) ([]string, error)
 func Document(tb testing.TB, app *bites.App, path string)
 func File(name string, data []byte) FileField
 func Key() bites.Key
+func Listen(t testing.TB, app *bites.App) string
 func New(t testing.TB, app *bites.App) *Client
 func NewBroker() *Broker
 func NewClock() *Clock

@@ -48,6 +48,7 @@ field Bytes.Body []byte
 field Bytes.ContentType string
 field Bytes.Cookies []SetCookie
 field Bytes.Header Header
+field Bytes.Status int
 field CloseError.Reason string
 field CloseError.Status uint16
 field CloseInfo.Cause CloseCause
@@ -318,6 +319,7 @@ func NonNull[T any](v T) Null[T]
 func NotFound(format string, args ...any) *StatusError
 func NotImplemented(format string, args ...any) *StatusError
 func Now(ctx context.Context) time.Time
+func NullOf[T any](p *T) Null[T]
 func OperationID(id string) RouteOption
 func OptOf[T any](p *T) Opt[T]
 func ParseDate(s string) (Date, error)
@@ -437,6 +439,7 @@ method Null.GoString func() string
 method Null.IsNull func() bool
 method Null.IsZero func() bool
 method Null.MarshalJSON func() ([]byte, error)
+method Null.Ptr func() *T
 method Null.String func() string
 method Null.UnmarshalJSON func(b []byte) error
 method Observer.End func(ctx context.Context, req Request, out Outcome)

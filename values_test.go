@@ -398,6 +398,41 @@ func TestOptOfAndPtrCrossTheBoundaryOfAPointerWithACopy(t *testing.T) {
 	}
 }
 
+func TestNullOfAndPtrCrossTheBoundaryOfAPointerWithACopy(t *testing.T) {
+	if !bites.NullOf[int](nil).IsNull() || (bites.Null[int]{}).Ptr() != nil {
+		t.Error("NullOf(nil) is the null and the null's Ptr is nil")
+	}
+	zero := 0
+	if n := bites.NullOf(&zero); n.IsNull() || n != bites.NonNull(0) || *n.Ptr() != 0 {
+		t.Errorf("a pointer to the zero value is not null: %#v", n)
+	}
+	x := 4
+	n := bites.NullOf(&x)
+	x = 5
+	if v, _ := n.Get(); v != 4 {
+		t.Errorf("NullOf kept the pointer: %d", v)
+	}
+	p := n.Ptr()
+	*p = 9
+	if v, _ := n.Get(); v != 4 {
+		t.Errorf("writing through Ptr changed the Null: %d", v)
+	}
+}
+
+func TestAnOptOfANullAtThePointerBoundarySaysWhatNilMeans(t *testing.T) {
+	var none *int
+	if o := bites.Some(bites.NullOf(none)); !o.IsSet() || !o.Or(bites.NonNull(1)).IsNull() {
+		t.Errorf("Some(NullOf(nil)) is a present null: %#v", o)
+	}
+	var absent bites.Opt[bites.Null[int]]
+	if absent.Ptr() != nil {
+		t.Error("an absent Opt[Null[T]] has a nil Ptr")
+	}
+	if p := bites.Some(bites.Null[int]{}).Ptr(); p == nil || p.Ptr() != nil {
+		t.Errorf("a present null is a pointer to a Null whose Ptr is nil: %v", p)
+	}
+}
+
 func TestSetThroughReflectionMakesAnOptPresentEvenWithTheZeroValue(t *testing.T) {
 	var o bites.Opt[int]
 	reflect.ValueOf(&o).MethodByName("Set").Call([]reflect.Value{reflect.ValueOf(0)})

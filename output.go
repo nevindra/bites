@@ -334,7 +334,8 @@ type Text struct {
 	Cookies []SetCookie
 }
 
-// Bytes is a 200 with a body of any content type (ADR 0043): ContentType and the bytes. The
+// Bytes is a body of any content type (ADR 0043): ContentType and the bytes, a 200 unless Status
+// says otherwise. The
 // content type is a value the handler computes, and Registration sees only the type Bytes, never
 // a value, so it cannot be checked there; it is checked per response, and an empty one, or one
 // that is not type/subtype or holds a control character, is a 500 and logged, because it can
@@ -344,6 +345,12 @@ type Text struct {
 type Bytes struct {
 	// ContentType is the media type of Body, checked per response; an empty one is a 500.
 	ContentType string
+	// Status is the response status; zero means 200. It must have a body, so 1xx, 204 and 304 are a 500.
+	// An error status is for a protocol that fixes the body of its error (RFC 6749's
+	// {"error": ...}); an application's own error is returned as an error, which is problem+json.
+	// The API document states no status set here, so bitetest reports an error status as drift:
+	// a test that means to send one says so with Client.WithoutContractCheck.
+	Status int
 	// Body is the bytes sent, copied before the handler returns.
 	Body []byte
 	// Attachment, when it is not empty, makes the answer a download saved under this name: the
