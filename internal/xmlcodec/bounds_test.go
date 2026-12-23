@@ -189,10 +189,11 @@ func TestDecodingTakesTimeInProportionToTheNamespaceDeclarations(t *testing.T) {
 		}
 		return best
 	}
-	// Ten times the body is ten times the time when linear and a hundred when quadratic.
-	small, large := fastest(namespaces(2000)), fastest(namespaces(20000))
-	if large > 40*small {
-		t.Errorf("2000 declarations take %v and 20000 take %v", small, large)
+	// Eighty times the body took 160 times the time with the index and 6,100 times without it. The
+	// limit is far from both, since a slow or busy machine is up to three times worse on the large one.
+	small, large := fastest(namespaces(500)), fastest(namespaces(40000))
+	if large > 1500*small {
+		t.Errorf("500 declarations take %v and 40000 take %v", small, large)
 	}
 }
 
