@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -163,7 +164,12 @@ func TestARangedServeFromS3IsOneHEADAndOneRangedGETOnOneConnection(t *testing.T)
 	if got := f.requests(); !slices.Equal(got, want) {
 		t.Fatalf("the store was asked %q, want %q", got, want)
 	}
-	if n, sent := f.conns.Load(), f.written.Load(); n != 1 || sent != int64(100+100+100+1+len(data)-500) {
+	// The store counts a write once it has returned, and the client may have read it by then.
+	ranges := int64(100 + 100 + 100 + 1 + len(data) - 500)
+	for end := time.Now().Add(5 * time.Second); f.written.Load() < ranges && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	if n, sent := f.conns.Load(), f.written.Load(); n != 1 || sent != ranges {
 		t.Fatalf("%d connections and %d bytes sent, want one connection and only the ranges", n, sent)
 	}
 }
