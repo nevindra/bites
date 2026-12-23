@@ -237,6 +237,57 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			a.Public().Get("/x", ok[Empty], bites.ErrorStatus[staleBlocks](409), bites.Undocumented())
 		},
 			"GET /x: ErrorStatus states answers in the API document, which Undocumented leaves this route out of: give one or the other", false},
+		{"ErrorBody given a status that is not an error", func(a *bites.App) { here(); a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[oauthBody](302)) },
+			"GET /x: ErrorBody[oauthBody] is given 302, which is not an error status: give a status from 400 to 599 the handler answers with that body, as ErrorBody[oauthBody](400)", false},
+		{"ErrorBody given one status twice", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[oauthBody](400), bites.ErrorBody[staleBlocks](400))
+		}, "GET /x: ErrorBody is given 400 twice: a status has one stated body, so give one ErrorBody for it", false},
+		{"ErrorBody given twice in one Defaults", func(a *bites.App) {
+			here()
+			a.Public().Defaults(bites.ErrorBody[oauthBody](400), bites.ErrorBody[oauthBody](400))
+		}, "router (made at refusal_codec_test.go:248): ErrorBody is given 400 twice: a status has one stated body, so give one ErrorBody for it", false},
+		{"ErrorBody given a type that cannot be written as JSON", func(a *bites.App) { here(); a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[chan int](400)) },
+			"GET /x: ErrorBody[chan int](400): the type cannot be written as JSON: chan int: a field of kind chan cannot be encoded", false},
+		{"ErrorBody given a type with a foreign tag", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[foreignBody](400))
+		},
+			"GET /x: ErrorBody[foreignBody](400): foreignBody.Error has a binding tag, which bites does not read: an answer's bounds are not checked, and the API document does not state them: drop the tag, or write it as a validate tag if the type is a Body too", false},
+		{"ErrorBody given an XML type that cannot be written as XML", func(a *bites.App) { here(); a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[badXMLBody](400)) },
+			`GET /x: ErrorBody[badXMLBody](400): the type cannot be written as XML: badXMLBody.Code has no xml tag; an XML element is named by its integration, not by a naming policy, so write xml:"Code" (or xml:"code,attr" for an attribute)`, false},
+		{"ErrorBody given the answer type", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[bites.Bytes](400))
+		},
+			"GET /x: ErrorBody[Bytes](400): T is the type the body is written from, and Bytes is the answer a handler returns: give the struct you marshal into the Bytes, as ErrorBody[OAuthError](400)", false},
+		{"ErrorBody given a wrapper", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[bites.OK[oauthBody]](400))
+		},
+			"GET /x: ErrorBody[OK[github.com/nevindra/bites_test.oauthBody]](400): T is the type the body is written from, and OK[github.com/nevindra/bites_test.oauthBody] is the answer a handler returns: give the struct you marshal into the Bytes, as ErrorBody[OAuthError](400)", false},
+		{"ErrorBody given an interface", func(a *bites.App) { here(); a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[any](400)) },
+			"GET /x: ErrorBody[interface {}](400): interface {} is an interface, which states no shape: give the concrete type the body is written from", false},
+		{"ErrorBody given a type that holds a OneOf", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[[]bites.OneOf2[bites.Text, bites.Bytes]](400))
+		}, "GET /x: ErrorBody[[]bites.OneOf2[github.com/nevindra/bites.Text,github.com/nevindra/bites.Bytes]](400): T holds a OneOf2; a OneOf is a handler's return type, not a value written in a body", false},
+		{"ErrorBody on a route that returns no Bytes or Stream", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.ErrorBody[oauthBody](400)) },
+			"GET /x: ErrorBody[oauthBody](400): the handler returns struct {}, which cannot send that body, since only a Bytes or a Stream sets its own status: send it as a bites.Bytes (bites.OneOf2[User, bites.Bytes] keeps a typed success answer), or return an error and state its status with ErrorStatuses or ErrorStatus", false},
+		{"ErrorBody on a File route", func(a *bites.App) { here(); a.Public().Get("/x", outOf[bites.File], bites.ErrorBody[oauthBody](400)) },
+			"GET /x: ErrorBody[oauthBody](400): the handler returns File, which cannot send that body, since only a Bytes or a Stream sets its own status: send it as a bites.Bytes (bites.OneOf2[User, bites.Bytes] keeps a typed success answer), or return an error and state its status with ErrorStatuses or ErrorStatus", false},
+		{"ErrorBody on a WebSocket route", func(a *bites.App) { here(); a.Public().WebSocket("/ws", wsOK, bites.ErrorBody[oauthBody](400)) },
+			"WebSocket /ws: ErrorBody[oauthBody](400): a WebSocket route returns no Bytes or Stream, and refuses a handshake with problem+json: give the option to the route that sends that body", false},
+		{"ErrorBody on an Undocumented route", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", outOf[bites.Bytes], bites.ErrorBody[oauthBody](400), bites.Undocumented())
+		}, "GET /x: ErrorBody states answers in the API document, which Undocumented leaves this route out of: give one or the other", false},
+		{"ErrorBody on a Static route", func(a *bites.App) {
+			a.Public().Static("/s", at(bites.Static{FS: fstest.MapFS{}}), bites.ErrorBody[oauthBody](400))
+		}, "Static /s: ErrorBody states answers in the API document, which leaves static files out: give it to the typed routes instead", false},
+		{"ErrorBody on the route that serves the document", func(a *bites.App) {
+			a.Public().OpenAPI(at("/openapi.json"), bites.Info{Title: "t", Version: "1"}, bites.ErrorBody[oauthBody](400))
+		}, "OpenAPI /openapi.json: an option that states answers (ErrorBody) is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Use and UseEach", false},
 		{"MediaType that is not a media type", func(a *bites.App) { here(); a.Public().Get("/x", streamOK, bites.MediaType("ndjson")) },
 			`GET /x: MediaType "ndjson" is not a media type: give type/subtype, with no wildcard, as "application/x-ndjson" or "text/csv; charset=utf-8"`, false},
 		{"MediaType with a wildcard", func(a *bites.App) { here(); a.Public().Get("/x", streamOK, bites.MediaType("text/*")) },
@@ -282,6 +333,18 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 
 // clashingMembers has a field written as "title", which the problem body already has.
 type clashingMembers struct{ Title string }
+
+// The bodies of the ErrorBody rows: one that can be stated, and two that cannot.
+type (
+	oauthBody   struct{ Error string }
+	foreignBody struct {
+		Error string `binding:"required"`
+	}
+	badXMLBody struct {
+		XMLName xml.Name `xml:"Error"`
+		Code    chan int
+	}
+)
 
 type closedObject struct{ raw []byte }
 

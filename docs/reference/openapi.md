@@ -72,6 +72,15 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 | `ErrorStatus` given one status twice | `GET /x: ErrorStatus is given 409 twice: state the members of a status once, on the route` |
 | `ErrorStatus` with a field written as a member of the problem | `GET /x: ErrorStatus[Clashing](409): a field of Clashing is written as "title", a member the problem body already has (type, title, status, detail, instance, errors, truncated, request_id): give the field another wire name with a json tag` |
 | `ErrorStatus` on an `Undocumented` route | `GET /x: ErrorStatus states answers in the API document, which Undocumented leaves this route out of: give one or the other` |
+| `ErrorBody` given a status outside 400 to 599 | `GET /x: ErrorBody[OAuthError] is given 302, which is not an error status: give a status from 400 to 599 the handler answers with that body, as ErrorBody[OAuthError](400)` |
+| `ErrorBody` given one status twice | `GET /x: ErrorBody is given 400 twice: a status has one stated body, so give one ErrorBody for it` |
+| `ErrorBody` given a type that cannot be written as JSON, or as XML for one with an `XMLName` | `GET /x: ErrorBody[chan int](400): the type cannot be written as JSON: chan int: a field of kind chan cannot be encoded` |
+| `ErrorBody` given a type with a tag bites does not read in an answer | `GET /x: ErrorBody[OAuthError](400): OAuthError.Error has a binding tag, which bites does not read: ...` |
+| `ErrorBody` given an answer type (`Bytes`, `OK[T]`, a `OneOf`) | `GET /x: ErrorBody[Bytes](400): T is the type the body is written from, and Bytes is the answer a handler returns: give the struct you marshal into the Bytes, as ErrorBody[OAuthError](400)` |
+| `ErrorBody` given an interface, or a type that holds a `OneOf` | `GET /x: ErrorBody[interface {}](400): interface {} is an interface, which states no shape: give the concrete type the body is written from`, `GET /x: ErrorBody[[]Answer](400): T holds a OneOf2; a OneOf is a handler's return type, not a value written in a body` |
+| `ErrorBody` on a route that returns no `Bytes` or `Stream` | `GET /x: ErrorBody[OAuthError](400): the handler returns User, which cannot send that body, since only a Bytes or a Stream sets its own status: send it as a bites.Bytes (bites.OneOf2[User, bites.Bytes] keeps a typed success answer), or return an error and state its status with ErrorStatuses or ErrorStatus` |
+| `ErrorBody` on a WebSocket route | `WebSocket /ws: ErrorBody[OAuthError](400): a WebSocket route returns no Bytes or Stream, and refuses a handshake with problem+json: give the option to the route that sends that body` |
+| `ErrorBody` on an `Undocumented` or static route | `GET /x: ErrorBody states answers in the API document, which Undocumented leaves this route out of: give one or the other`, `Static /s: ErrorBody states answers in the API document, which leaves static files out: give it to the typed routes instead` |
 | a `MediaType` that is not a media type, or has a wildcard | `GET /x: MediaType "ndjson" is not a media type: give type/subtype, with no wildcard, as "application/x-ndjson" or "text/csv; charset=utf-8"` |
 | `MediaType` on a route with no `Bytes`, `File` or `Stream` answer | `GET /x: MediaType is given, but every answer of the handler has a media type the API document already states (JSON, text or an event stream): MediaType is for a Bytes, File or Stream answer` |
 | `SendsHeader` with a name that is not a header name | `GET /x: SendsHeader is given "E Tag", which is not a header name` |
@@ -253,6 +262,43 @@ func registerOps(app *bites.App) {
 	}) (bites.NoContent, error) {
 		return bites.NoContent{}, bites.Conflict("stale batch").WithMembers(StaleBlocks{Conflicts: []string{"b1"}})
 	}, bites.ErrorStatus[StaleBlocks](409))
+}
+```
+
+### `ErrorBody`
+
+```go
+func ErrorBody[T any](status int) RouteOption
+```
+
+ErrorBody is for a protocol that fixes the body of its error, such as OAuth's `{"error": "invalid_grant"}`. It is not a way to restyle errors: an application's own error is returned as an [error](./errors.md), which is problem+json. It states that the route's answer with `status` may be a `T` written as JSON, `application/json`, instead of a problem. A `T` with an `XMLName` is stated as `application/xml`.
+
+The handler sends the answer itself, as a [`Bytes`](./responses.md#bytes) or a [`Stream`](./responses.md#stream) with that `Status`. ErrorBody writes nothing and checks nothing at run time. [`bitetest`](./bitetest.md) holds the body to `T`, so write it under `T`'s wire names (`json` tags, with `encoding/json`).
+
+| At `status` | The document holds |
+|---|---|
+| the framework answers a problem (an Input's 400, a credential's 401, a rate limit's 429) | both media types; the headers of the problem stay |
+| `ErrorStatuses` or `ErrorStatus[U]` names it too | both media types |
+| 500, 503, and 408 on a route with a body | both media types, since the framework answers these on its own |
+| anything else | `T` alone; an error returned with that status needs `ErrorStatuses` |
+
+`T` is described as a response. It is refused, as the table above says: a status outside 400 to 599 or given twice by one scope; a `T` that cannot be written, has a foreign tag, is an interface or is an answer type; a route that returns neither a `Bytes` nor a `Stream` (alone, in a `OneOf` or among `Returns`); and an `Undocumented` or static route. A route skips one from [`Router.Defaults`](./app.md#routerdefaults) that it cannot use, and a route's own for the same status replaces it. Allocations: none per request; it is read once, at Registration. Decision: [ADR 0012](../adr/0012-client-errors-are-400-problem-json.md).
+
+<!-- compiles: decls -->
+
+```go
+type OAuthError struct {
+	Error string `json:"error"`
+}
+
+func registerRevoke(app *bites.App) {
+	app.Public().Post("/oauth/revoke", func(ctx context.Context, in struct {
+		Form struct {
+			Token string `form:"token"`
+		}
+	}) (bites.Bytes, error) {
+		return bites.Bytes{Status: 400, ContentType: "application/json", Body: []byte(`{"error":"unsupported_token_type"}`)}, nil
+	}, bites.ErrorBody[OAuthError](400))
 }
 ```
 

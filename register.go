@@ -61,6 +61,7 @@ type routeConfig struct {
 	deprecated     bool          // Deprecated: the operation is marked deprecated, and RouteInfo says so
 	errorStatuses  []int         // ErrorStatuses: the error statuses the handler returns, for the API document
 	typedErrors    []typedError  // ErrorStatus: the error statuses with the type of their members, for the API document
+	errorBodies    []errorBody   // ErrorBody: the error bodies a protocol fixes, for the API document
 	mediaType      string        // MediaType: the media type of a Bytes, File or Stream answer, for the API document
 	sendsHeaders   []sentHeader  // SendsHeader: the headers a success answer carries, for the API document
 	signer         any           // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
@@ -120,15 +121,18 @@ func (c *routeConfig) checkUndocumented() error {
 }
 
 // answerOption names the first option that states answers in the API document (ErrorStatuses,
-// ErrorStatus, MediaType, SendsHeader) given by a scope at depth floor or inside it, or "" when
-// none was. floor is the scope that gave Undocumented, or the route's own for a route that is
-// never in the document: what a Router's Defaults gave from further out is skipped, as its Tags are.
+// ErrorStatus, ErrorBody, MediaType, SendsHeader) given by a scope at depth floor or inside it, or
+// "" when none was. floor is the scope that gave Undocumented, or the route's own for a route that
+// is never in the document: what a Router's Defaults gave from further out is skipped, as its Tags
+// are.
 func (c *routeConfig) answerOption(floor int) string {
 	switch {
 	case len(c.errorStatuses) > 0 && c.givenAt[optErrorStatuses] >= floor:
 		return "ErrorStatuses"
 	case slices.ContainsFunc(c.typedErrors, func(te typedError) bool { return te.depth >= floor }):
 		return "ErrorStatus"
+	case slices.ContainsFunc(c.errorBodies, func(eb errorBody) bool { return eb.depth >= floor }):
+		return "ErrorBody"
 	case c.mediaType != "" && c.givenAt[optMediaType] >= floor:
 		return "MediaType"
 	case len(c.sendsHeaders) > 0 && c.givenAt[optSendsHeader] >= floor:
@@ -568,6 +572,11 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 		return refused(label, err, where)
 	}
 	out.nameRoute(label)
+	if !cfg.undocumented {
+		if err := cfg.keepErrorBodies(outT, out); err != nil {
+			return fail(err)
+		}
+	}
 	if out.wk >= wrapStream && method == "HEAD" {
 		return fail(refusalf("a HEAD route cannot return a stream: its answer has no body to stream"))
 	}

@@ -289,7 +289,7 @@ Bytes is a body of any content type, a 200 unless `Status` says otherwise. The c
 
 `Status` is the response status; zero means 200. It must have a body, so 1xx, 204, 304 and anything outside 200 to 599 are a logged 500 (`a Bytes has status 204; it must be a status that has a body, 200 to 599 except 204 and 304`), checked per response. An error status is for a protocol that fixes the body of its error, such as OAuth's `{"error": ...}`. An application's own error is returned as an [error](./errors.md), which is problem+json.
 
-The API document states a 200 for a `Bytes` and cannot state an error body that is not problem+json, so [`bitetest`](./bitetest.md) reports an error status as contract drift, as for a [`Stream`](#stream). A test that means to send one reads it from [`Client.WithoutContractCheck`](./bitetest.md#bitetestclientwithoutcontractcheck).
+The API document states a 200 for a `Bytes`. State the error body with [`ErrorBody[T](status)`](./openapi.md#errorbody), for a `Bytes` or a [`Stream`](#stream). Without it, [`bitetest`](./bitetest.md) reports the error status as contract drift.
 
 `Attachment`, when it is not empty, makes the answer a download saved under that name, as on a [`File`](#file).
 
@@ -775,7 +775,7 @@ Stream is a response whose body is written over time: a large download, NDJSON, 
 - It ends the response by returning: nil ends it cleanly (the terminating chunk). An error returned after the first byte, or a panic, closes the connection with no terminating chunk, so a client cannot mistake a cut stream for a complete one. An error or a panic before the first byte is the ordinary answer to an error or a panic.
 - The body is chunked on HTTP/1.1; an HTTP/1.0 client gets the body until the connection closes. A HEAD request gets the head and no body, and `Write` does not run.
 - `Done`, when it is not nil, is called exactly once when the response is over, so a limit the handler took before it returned (a per-user turn, a semaphore slot) is given back whichever way the response ends. See [Giving back what the handler took](../guide/streaming.md#giving-back-what-the-handler-took).
-- `Status` is 200 when zero and must be a status that has a body: 1xx, 204 and 304 are a 500. A nil `Write` is a 500, logged.
+- `Status` is 200 when zero and must be a status that has a body: 1xx, 204 and 304 are a 500. An error status is for a body a protocol fixes, stated with [`ErrorBody`](./openapi.md#errorbody). A nil `Write` is a 500, logged.
 - `ContentType` is the media type of the body (`application/x-ndjson`, `text/csv; charset=utf-8`) and is required, as a [`Bytes`](#bytes)' is: it is checked per response, and an empty one, or one that is not `type/subtype` or holds a control character, is a 500, logged (`GET /export: a Stream has the content type "", which is not type/subtype: set ContentType, as ContentType: "application/x-ndjson"`). A `Content-Type` in `Header` is a logged 500 too: `ContentType` is the one place for it. A route whose type is the same on every answer also states it with [`MediaType`](./openapi.md#mediatype), which puts it in the API document.
 - `Attachment`, when it is not empty, makes the answer a download saved under that name, as on a [`File`](#file).
 - Middleware sees a Stream as a `Response` with `Streaming()` true and `Size()` 0, and a `Timeout` bounds only the time to produce it ([middleware](./middleware.md#timeout)).

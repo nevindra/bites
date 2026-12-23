@@ -765,6 +765,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`OperationID`](./openapi.md#operationid)
 - [`ErrorStatuses`](./openapi.md#errorstatuses)
 - [`ErrorStatus`](./openapi.md#errorstatus)
+- [`ErrorBody`](./openapi.md#errorbody)
 - [`MediaType`](./openapi.md#mediatype)
 - [`SendsHeader`](./openapi.md#sendsheader)
 - [`Undocumented`](./openapi.md#undocumented)

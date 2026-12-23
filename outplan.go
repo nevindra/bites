@@ -423,6 +423,14 @@ func (p *outPlan) nameRoute(label string) {
 	}
 }
 
+// setsStatus reports whether the handler can answer with a status of its own choosing: it returns
+// a Bytes or a Stream, alone, in a OneOf or among the types of its Returns.
+func (p *outPlan) setsStatus() bool {
+	return p.wk == wrapBytes || p.wk == wrapStream ||
+		slices.ContainsFunc(p.alts, func(al alt) bool { return al.plan.setsStatus() }) ||
+		slices.ContainsFunc(p.variants, func(v variant) bool { return v.plan.setsStatus() })
+}
+
 // write answers with the value at src, a *T of the type the plan was compiled for. ctx is the
 // context the handler received, which a stream's function receives too.
 func (p *outPlan) write(a *App, ex *engine.Exchange, src unsafe.Pointer, ctx context.Context) {

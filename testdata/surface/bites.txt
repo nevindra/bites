@@ -281,6 +281,7 @@ func Deprecated() RouteOption
 func Description(s string) RouteOption
 func ETagOf(version string) ETag
 func ETagOfBody() ETag
+func ErrorBody[T any](status int) RouteOption
 func ErrorStatus[T any](status int) RouteOption
 func ErrorStatuses(statuses ...int) RouteOption
 func FileBytes(name string, content []byte, modTime time.Time) File

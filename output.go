@@ -348,8 +348,8 @@ type Bytes struct {
 	// Status is the response status; zero means 200. It must have a body, so 1xx, 204 and 304 are a 500.
 	// An error status is for a protocol that fixes the body of its error (RFC 6749's
 	// {"error": ...}); an application's own error is returned as an error, which is problem+json.
-	// The API document states no status set here, so bitetest reports an error status as drift:
-	// a test that means to send one says so with Client.WithoutContractCheck.
+	// The API document cannot read a status set here: state the protocol's body on the route with
+	// ErrorBody[T](status), or bitetest reports the answer as drift.
 	Status int
 	// Body is the bytes sent, copied before the handler returns.
 	Body []byte

@@ -23,6 +23,7 @@ import (
 	"github.com/nevindra/bites/internal/openapi"
 	"github.com/nevindra/bites/internal/router"
 	"github.com/nevindra/bites/internal/wire"
+	"github.com/nevindra/bites/internal/xmlcodec"
 )
 
 // The OpenAPI 3.1 document (ADR 0020). Each typed route leaves a record at Registration: its
@@ -246,6 +247,173 @@ func ErrorStatus[T any](status int) RouteOption {
 			}
 			c.typedErrors = append(c.typedErrors, typedError{status: status, typ: t, depth: c.depth})
 		}
+	}
+}
+
+// ErrorBody is for a protocol that fixes the body of its error, and is not a way to restyle
+// errors: an application's own error is still returned as an error, which is problem+json
+// (ADR 0012). It states that this route's answer with status may be a T written as JSON, media
+// type application/json, instead of a problem, so the API document says so and bitetest holds the
+// answer to T:
+//
+//	bites.ErrorBody[OAuthError](400)
+//
+// The handler sends such an answer itself, as a Bytes or a Stream with that Status, writing the
+// bytes under T's wire names (json tags on T, with encoding/json); ErrorBody writes and checks
+// nothing at run time. A T with an XMLName is stated as application/xml, as it is for an Output.
+// T is described as a response, and may be any type the framework can write.
+//
+// The entry is added beside what else answers the status: the framework's own problem+json (the
+// 400 of an Input, the 401 of a credential, a rate limit's 429 with its headers, which stay
+// documented) and an ErrorStatuses or ErrorStatus of the same status. A status that nothing else
+// answers problem+json on holds T alone, so an error returned with it needs ErrorStatuses too. The
+// exceptions are 500, 503 and, on a route with a body, 408, which the framework can answer on its
+// own, so the problem stays beside T.
+//
+// Check refuses it for a status outside 400 to 599, for one status given twice by one scope, for a
+// T that cannot be written as JSON (or XML), has a foreign tag or is itself an answer type such as
+// Bytes, on a route that returns neither a Bytes nor a Stream (alone, in a OneOf or among Returns),
+// and on an Undocumented or Static route. Given to Router.Defaults it is skipped by the routes
+// that cannot use it, and a route's own for the same status replaces it.
+func ErrorBody[T any](status int) RouteOption {
+	t := reflect.TypeFor[T]()
+	return func(c *routeConfig) {
+		if status < 400 || status > 599 {
+			c.refuse("ErrorBody[%s] is given %d, which is not an error status: give a status from 400 to 599 the handler answers with that body, as ErrorBody[%s](400)", typeLabel(t), status, typeLabel(t))
+			return
+		}
+		eb := errorBody{status: status, typ: t, depth: c.depth}
+		if idx := slices.IndexFunc(c.errorBodies, func(o errorBody) bool { return o.status == status }); idx >= 0 {
+			if c.errorBodies[idx].depth == c.depth {
+				c.refuse("ErrorBody is given %d twice: a status has one stated body, so give one ErrorBody for it", status)
+				return
+			}
+			c.errorBodies[idx] = eb
+			return
+		}
+		c.errorBodies = append(c.errorBodies, eb)
+	}
+}
+
+// errorBody is one ErrorBody: an error status, the type of the body the route may answer it with
+// and the scope that stated it.
+type errorBody struct {
+	status int
+	typ    reflect.Type
+	depth  int
+}
+
+// keepErrorBodies settles the ErrorBody options of a route once its answer types are read: out is
+// nil for a WebSocket route. Only a handler that sets a status of its own can send such a body, so
+// on any other the route's own is refused and what a Router's Defaults gave is dropped.
+func (c *routeConfig) keepErrorBodies(outT reflect.Type, out *outPlan) error {
+	if len(c.errorBodies) == 0 || out != nil && out.setsStatus() {
+		return nil
+	}
+	for _, eb := range c.errorBodies {
+		if eb.depth != c.depth {
+			continue
+		}
+		if out == nil {
+			return refusalf("ErrorBody[%s](%d): a WebSocket route returns no Bytes or Stream, and refuses a handshake with problem+json: give the option to the route that sends that body", typeLabel(eb.typ), eb.status)
+		}
+		return refusalf("ErrorBody[%s](%d): the handler returns %s, which cannot send that body, since only a Bytes or a Stream sets its own status: send it as a bites.Bytes (bites.OneOf2[User, bites.Bytes] keeps a typed success answer), or return an error and state its status with ErrorStatuses or ErrorStatus", typeLabel(eb.typ), eb.status, typeLabel(outT))
+	}
+	c.errorBodies = nil
+	return nil
+}
+
+// docBody is an ErrorBody as the document states it: the content entry it adds to a status.
+type docBody struct {
+	status int
+	media  string
+	name   string // the Go type, for the description
+	schema map[string]any
+}
+
+// errorBodySchema is the content entry of one ErrorBody, refusing a T that no handler could write
+// as the body of an answer.
+func (a *App) errorBodySchema(reg *openapi.Registry, eb errorBody) (docBody, error) {
+	t := eb.typ
+	if _, declared := a.jsonSchemas[t]; !declared && t.Kind() == reflect.Pointer {
+		t = t.Elem() // the body is never the null a nil pointer would be
+	}
+	at := fmt.Sprintf("ErrorBody[%s](%d)", typeLabel(eb.typ), eb.status)
+	fail := func(format string, args ...any) (docBody, error) {
+		return docBody{}, refusalf("%s: "+format, append([]any{at}, args...)...)
+	}
+	if isAnswerType(t) {
+		return fail("T is the type the body is written from, and %s is the answer a handler returns: give the struct you marshal into the Bytes, as ErrorBody[OAuthError](%d)", typeLabel(t), eb.status)
+	}
+	if t.Kind() == reflect.Interface {
+		return fail("%s is an interface, which states no shape: give the concrete type the body is written from", typeLabel(t))
+	}
+	if o := findOneOf(t); o != nil {
+		return fail("T holds a %s; a OneOf is a handler's return type, not a value written in a body", oneOfName(o))
+	}
+	form := "JSON"
+	tags, said := refuseForeignTagsIn(typeLabel(t), t, inOtherAnswer) // the handler writes it, so omitempty is its encoder's
+	var err error
+	if xmlcodec.IsXML(t) {
+		form = "XML"
+		_, err = xmlcodec.CompileEncoder(t)
+	} else {
+		_, err = jsoncodec.CompileEncoder(t, jsoncodec.Options{Names: a.naming, Formats: a.formats, FormatsKey: a.formatsKey(), JSONSchemas: a.jsonSchemas, SchemasKey: a.schemasKey()})
+	}
+	if err = withTagMistakes(tags, said, err, func(msg string) string { return "the type cannot be written as " + form + ": " + msg }); err != nil {
+		return fail("%v", err)
+	}
+	b := docBody{status: eb.status, media: openapi.MediaJSON, name: typeLabel(t)}
+	if form == "XML" {
+		b.media = openapi.MediaXML
+		b.schema, err = reg.XMLSchema(t, openapi.Response)
+	} else {
+		b.schema, err = reg.Schema(t, openapi.Response)
+	}
+	if err != nil {
+		return fail("the API description cannot describe the type: %v", err)
+	}
+	return b, nil
+}
+
+// isAnswerType reports whether t is one of the framework's answer types, a OneOf included.
+func isAnswerType(t reflect.Type) bool {
+	if t.Kind() != reflect.Struct || t.PkgPath() != ownPkg {
+		return false
+	}
+	for _, w := range wrapperNames {
+		if t.Name() == w.prefix || strings.HasSuffix(w.prefix, "[") && strings.HasPrefix(t.Name(), w.prefix) {
+			return true
+		}
+	}
+	return isOneOf(t)
+}
+
+// addErrorBodies puts the bodies ErrorBody states into the responses of d, beside what answers
+// each status. It runs after addAnswers, which replaces the entry of a status a middleware
+// answers. The framework can answer 500, 503 and, for a body, 408 without the document listing
+// them, so those keep the problem beside the body.
+func addErrorBodies(rs map[string]any, d *routeDoc) {
+	for _, b := range d.errorBodies {
+		key := strconv.Itoa(b.status)
+		r, stated := rs[key].(map[string]any)
+		if !stated && (b.status == 500 || b.status == 503 || b.status == 408 && d.readsBody) {
+			r, stated = refRespError, true
+		}
+		out := map[string]any{"description": "An error answer whose body a protocol fixes: " + b.name + " (" + b.media + ")."}
+		content := map[string]any{}
+		if stated {
+			if ref, ok := r["$ref"].(string); ok {
+				r = sharedErrorResponses[strings.TrimPrefix(ref, "#/components/responses/")].(map[string]any)
+			}
+			out = maps.Clone(r)
+			have, _ := r["content"].(map[string]any)
+			maps.Copy(content, have)
+			out["description"] = fmt.Sprintf("%s An %s answer is %s, a body a protocol fixes.", r["description"], b.media, b.name)
+		}
+		content[b.media] = map[string]any{"schema": b.schema}
+		out["content"] = content
+		rs[key] = out
 	}
 }
 
@@ -473,6 +641,8 @@ type routeDoc struct {
 	// shedConflict is the type ErrorStatus gave this route's 503, nil when none: a
 	// limit.Concurrency given to App.Use, which may come after the route, would replace it.
 	shedConflict reflect.Type
+	errorBodies  []docBody // ErrorBody: added to the responses once the middleware's answers are
+	readsBody    bool      // the route has a body, so the framework may answer it 408
 
 	resolveOnce sync.Once
 	resolved    map[string]any // op with middleware answers and $refs resolved, built lazily for bitetest
@@ -1363,7 +1533,14 @@ func (a *App) describeRoute(method, full, where string, inT reflect.Type, in *in
 	}
 	responses["default"] = refRespError
 	op["responses"] = responses
-	rd := &routeDoc{method: method, path: template, op: op, tags: cfg.tags}
+	rd := &routeDoc{method: method, path: template, op: op, tags: cfg.tags, readsBody: in.body != nil}
+	for _, eb := range cfg.errorBodies {
+		b, err := a.errorBodySchema(reg, eb)
+		if err != nil {
+			return nil, err
+		}
+		rd.errorBodies = append(rd.errorBodies, b)
+	}
 	for _, te := range cfg.typedErrors {
 		if te.status == 503 {
 			rd.shedConflict = te.typ
@@ -2163,6 +2340,7 @@ func (a *App) contractOp(method, path string) (map[string]any, map[string]any, b
 		op["responses"] = rs
 		addAnswers(rs, d.method, d.answers)
 		addAnswers(rs, d.method, a.contractApp)
+		addErrorBodies(rs, d)
 		d.resolved, d.resolveErr = a.registry().Resolve(op)
 	})
 	if d.resolveErr != nil {
@@ -2192,6 +2370,7 @@ func (a *App) marshalDocument() ([]byte, error) {
 		op["responses"] = rs
 		addAnswers(rs, d.method, d.answers)
 		addAnswers(rs, d.method, appAnswers)
+		addErrorBodies(rs, d)
 		for _, r := range rs {
 			if ref, ok := r.(map[string]any)["$ref"].(string); ok {
 				used[strings.TrimPrefix(ref, "#/components/responses/")] = true

@@ -557,16 +557,17 @@ UseEach builds a middleware from the identity of each route of this Router and o
 func (r *Router) Defaults(opts ...RouteOption)
 ```
 
-Defaults adds [`RouteOption`](#routeoption)s that apply to every route of this Router and of the Routers made from it, whether added before or after the call (such as `ErrorStatuses`, `ErrorStatus`, `Tag`, `Deprecated`, `MaxBody`, or `Timeout`). An option given to an inner Router or to a route itself overrides a default set here. Per-route options that cannot be shared (`Summary`, `Description`, `OperationID`, `Returns`), a nil option, an empty call, or a call after `Check` panic.
+Defaults adds [`RouteOption`](#routeoption)s that apply to every route of this Router and of the Routers made from it, whether added before or after the call (such as `ErrorStatuses`, `ErrorStatus`, `ErrorBody`, `Tag`, `Deprecated`, `MaxBody`, or `Timeout`). An option given to an inner Router or to a route itself overrides a default set here. Per-route options that cannot be shared (`Summary`, `Description`, `OperationID`, `Returns`), a nil option, an empty call, or a call after `Check` panic.
 
 A route that cannot use a default skips it, where the same option given to that route itself is refused by `Check`:
 
 | Route | Defaults it skips |
 |---|---|
 | [`Router.OpenAPI`](./openapi.md#routeropenapi) and [`observe.ServeMetrics`](./observability.md#observeservemetrics) | every option but `Use` and `UseEach`; a skipped `Timeout` sets no deadline there |
-| [`Router.Static`](./responses.md#routerstatic) | `ErrorStatuses`, `ErrorStatus`, `MediaType`, `SendsHeader` |
-| [`Router.WebSocket`](./websocket.md#routerwebsocket) | `MediaType`, `SendsHeader` |
-| [`Undocumented`](./openapi.md#undocumented), a [`stdhttp.Handle`](./stdhttp.md) route among them | `ErrorStatuses`, `ErrorStatus`, `MediaType`, `SendsHeader` |
+| [`Router.Static`](./responses.md#routerstatic) | `ErrorStatuses`, `ErrorStatus`, `ErrorBody`, `MediaType`, `SendsHeader` |
+| [`Router.WebSocket`](./websocket.md#routerwebsocket) | `ErrorBody`, `MediaType`, `SendsHeader` |
+| a route that returns no `Bytes` or `Stream` | [`ErrorBody`](./openapi.md#errorbody) |
+| [`Undocumented`](./openapi.md#undocumented), a [`stdhttp.Handle`](./stdhttp.md) route among them | `ErrorStatuses`, `ErrorStatus`, `ErrorBody`, `MediaType`, `SendsHeader` |
 
 Two defaults are refused where they cannot work: `Timeout` on a route that returns a `Stream` or `Events`, and `MediaType` on a route whose answers all have a media type already. Give those to the routes. A policy is not a default: `SignedURL` on the Router of an API document or metrics route is refused.
 

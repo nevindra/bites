@@ -230,18 +230,40 @@ A `Bytes` content type is the handler's value, so Registration cannot see it. An
 
 ### An error body a protocol fixes
 
-A protocol such as OAuth fixes what its error looks like. Return a `Bytes` with its `Status`.
+For a protocol such as OAuth, which fixes its error body, return a `Bytes` with its `Status` and state the body with [`ErrorBody`](../reference/openapi.md#errorbody).
 
 <!-- compiles: decls -->
 ```go
-func invalidGrant() bites.Bytes {
-	return bites.Bytes{Status: 400, ContentType: "application/json", Body: []byte(`{"error":"invalid_grant"}`)}
+type OAuthError struct {
+	Error string `json:"error"`
+}
+
+type Token struct {
+	AccessToken string `json:"access_token"`
+}
+
+type TokenAnswer = bites.OneOf2[Token, bites.Bytes]
+
+func issueToken(ctx context.Context, in struct {
+	Form struct {
+		GrantType string `form:"grant_type"`
+	}
+}) (TokenAnswer, error) {
+	if in.Form.GrantType != "client_credentials" {
+		body, err := json.Marshal(OAuthError{Error: "unsupported_grant_type"})
+		return TokenAnswer{}.B(bites.Bytes{Status: 400, ContentType: "application/json", Body: body}), err
+	}
+	return TokenAnswer{}.A(Token{AccessToken: "t"}), nil
+}
+
+func registerToken(app *bites.App) {
+	app.Public().Post("/oauth/token", issueToken, bites.ErrorBody[OAuthError](400))
 }
 ```
 
-`Status` is **200** when zero. 1xx, 204, 304 and anything outside 200 to 599 are a logged 500.
-
-For your own errors, return an error, which is problem+json ([Errors](./errors.md)). The API document lists no such status, so a test reads it from [`WithoutContractCheck`](../reference/bitetest.md#bitetestclientwithoutcontractcheck).
+- The API document lists `application/json` beside the framework's own problem at 400, and `bitetest` holds the answer to `OAuthError`.
+- `Status` is **200** when zero. 1xx, 204, 304 and anything outside 200 to 599 are a logged 500.
+- For your own errors, return an error, which is problem+json ([Errors](./errors.md)).
 
 A body written over time is a [`Stream`](../reference/responses.md#stream) ([Streaming and SSE](./streaming.md)). A file on disk is a [`File`](../reference/responses.md#file) ([Files](./files.md)).
 

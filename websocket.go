@@ -923,6 +923,9 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	}
 	plan.spec = engine.WSSpec{Limits: plan.lim, AcceptsBinary: plan.msgKind == bodyBytes}
 	if !cfg.undocumented {
+		if err := cfg.keepErrorBodies(nil, nil); err != nil {
+			return fail(err)
+		}
 		op, err := a.describeRoute("GET", full, where, reflect.TypeFor[In](), in, nil, nil, &cfg, c.provDefs, c.provSecs)
 		if err != nil {
 			return fail(err)

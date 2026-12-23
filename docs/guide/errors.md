@@ -222,6 +222,7 @@ Content-Type: application/problem+json
 
 - A field written as `type`, `title`, `status`, `detail`, `instance`, `errors`, `truncated` or `request_id` is refused at Registration. Give it another wire name with a `json` tag.
 - The option states and does not check. Members of a type the route does not state are still sent, and logged at `WARN` naming the option to add.
+- A protocol that fixes the whole body, such as OAuth, is not a problem with members: see [An error body a protocol fixes](./responses.md#an-error-body-a-protocol-fixes).
 - `401` and `429` carry framework headers of their own and cannot take a type. `400` can: on a route with an Input, the API document describes both the framework's validation 400 and your typed 400.
 
 ## Wrapping errors and finding the status

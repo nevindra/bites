@@ -144,7 +144,7 @@ The message goes on to name each difference, with its place in the body. These a
 | Body | the media type or a JSON value does not match the schema, an `enum` or a `format` included |
 | Events | the data of an event does not match the event type |
 
-Fix the handler, its types or its options. To provoke an undescribed answer on purpose, send that request from [`c.WithoutContractCheck()`](../reference/bitetest.md#bitetestclientwithoutcontractcheck):
+Fix the handler, its types or its options. An error body a protocol fixes is stated with [`ErrorBody`](../reference/openapi.md#errorbody). To provoke an undescribed answer on purpose, send that request from [`c.WithoutContractCheck()`](../reference/bitetest.md#bitetestclientwithoutcontractcheck):
 
 <!-- compiles: decls -->
 ```go

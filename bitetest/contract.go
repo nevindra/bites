@@ -23,7 +23,8 @@ import (
 // WithoutContractCheck returns a Client that does not hold answers to the app's API document
 // (see New), and shares this Client's cookies, header fields and test. It is for a test that
 // provokes an answer the document does not describe on purpose, such as a middleware that
-// rewrites a body or a status the route does not state. The Clients made from it (WithHeader,
+// rewrites a body or a status the route does not state. An error body a protocol fixes needs no
+// opt-out: state it on the route with bites.ErrorBody. The Clients made from it (WithHeader,
 // Fresh, For, ActingAs) do not check either.
 //
 //	c.WithoutContractCheck().Get("/legacy").Expect(299)
@@ -97,12 +98,33 @@ func (c *Client) checkContract(r Request, resp *Response) {
 		}
 		change := "Make the handler answer what its output type and options say, or change them (ErrorStatuses, MediaType, a field's validate tag). "
 		if resp.Status >= 400 && !strings.HasPrefix(resp.Get("Content-Type"), "application/problem+json") {
-			change = "No route option states an error whose body is not problem+json: return an error (bites.NotFound, bites.Conflict), or, for a protocol that fixes the body, keep the Bytes or Stream. "
+			if statesBody(doc, op, resp) {
+				change = fmt.Sprintf("Make the handler write the body as the T of ErrorBody[T](%d) says, under the same wire names (its json tags), or change T. ", resp.Status)
+			} else {
+				change = fmt.Sprintf("An error body a protocol fixes is stated on the route with bites.ErrorBody[T](%d), T being the type the body is written from (JSON, or XML for a T with an XMLName); an application's own error is returned as an error (bites.NotFound, bites.Conflict), which is problem+json. ", resp.Status)
+			}
 		}
 		c.tb.Errorf("bitetest: %s answered %d, which the app's API document does not describe (contract drift):\n  %s\nbody: %s\n"+
 			change+"A test that provokes this on purpose sends it from c.WithoutContractCheck().",
 			resp.req, resp.Status, strings.Join(found, "\n  "), body)
 	}
+}
+
+// statesBody reports whether the document states the media type of resp for its status: on an
+// error that is not problem+json, only ErrorBody does.
+func statesBody(doc *schemacheck.Document, op map[string]any, resp *Response) bool {
+	responses, _ := op["responses"].(map[string]any)
+	described, ok := responses[strconv.Itoa(resp.Status)].(map[string]any)
+	if !ok {
+		return false
+	}
+	content, _ := doc.Deref(described)["content"].(map[string]any)
+	media, _, err := mime.ParseMediaType(resp.Get("Content-Type"))
+	if err != nil {
+		return false
+	}
+	_, ok = mediaTypeOf(content, media)
+	return ok
 }
 
 // contractViolations is how resp differs from the responses of op, one line each.
@@ -232,7 +254,8 @@ func runtimeStatus(doc *schemacheck.Document, responses map[string]any) (map[str
 }
 
 // mediaTypeOf is the entry of content for media: its own, then its type/*, then */*. A type with
-// the +json suffix is JSON, so it is held to the application/json entry.
+// the +json suffix is JSON, so it is held to the application/json entry, a problem excepted: an
+// application/json entry beside no problem one is the body ErrorBody states, which no problem is.
 func mediaTypeOf(content map[string]any, media string) (map[string]any, bool) {
 	kind, _, _ := strings.Cut(media, "/")
 	for _, key := range []string{media, kind + "/*", "*/*"} {
@@ -240,7 +263,7 @@ func mediaTypeOf(content map[string]any, media string) (map[string]any, bool) {
 			return m, true
 		}
 	}
-	if m, ok := content["application/json"].(map[string]any); ok && strings.HasSuffix(media, "+json") {
+	if m, ok := content["application/json"].(map[string]any); ok && strings.HasSuffix(media, "+json") && media != "application/problem+json" {
 		return m, true
 	}
 	return nil, false

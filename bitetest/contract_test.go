@@ -7,11 +7,14 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
+	"github.com/nevindra/bites/limit"
 )
 
 // errorTB records the failures the contract check reports instead of failing the test.
@@ -365,13 +368,170 @@ func TestABytesAndAStreamWithAnErrorStatusAreBothContractDriftUntilTheTestSaysIt
 		if !strings.Contains(m, "header.Content-Type: the document states application/problem+json for this status, and the answer is application/json") {
 			t.Errorf("%s", m)
 		}
-		if !strings.Contains(m, "No route option states an error whose body is not problem+json") || strings.Contains(m, "ErrorStatuses") {
+		if !strings.Contains(m, "is stated on the route with bites.ErrorBody[T](400)") || strings.Contains(m, "ErrorStatuses") {
 			t.Errorf("the advice is one that does not fix it: %s", m)
 		}
 	}
 	tb.msgs = nil
 	c.WithoutContractCheck().Get("/bytes").Expect(400)
 	if len(tb.msgs) != 0 {
+		t.Errorf("%q", tb.msgs)
+	}
+}
+
+type idIn struct {
+	ID string `path:"id"`
+}
+
+// oauthError is the body RFC 6749 fixes for the error of a token endpoint.
+type oauthError struct {
+	Error            string            `json:"error"`
+	ErrorDescription bites.Opt[string] `json:"error_description"`
+}
+
+type accessToken struct {
+	AccessToken string `json:"access_token"`
+}
+
+type tokenIn struct {
+	Form struct {
+		GrantType string `form:"grant_type"`
+	}
+}
+
+type tokenOut = bites.OneOf2[accessToken, bites.Bytes]
+
+func oauthAnswer(status int, body string) (tokenOut, error) {
+	return tokenOut{}.B(bites.Bytes{Status: status, ContentType: "application/json; charset=utf-8", Body: []byte(body)}), nil
+}
+
+func oauthApp(opts ...bites.RouteOption) *bites.App {
+	app := bites.New()
+	app.Public().Post("/token", func(_ context.Context, in tokenIn) (tokenOut, error) {
+		switch in.Form.GrantType {
+		case "password":
+			return oauthAnswer(400, `{"error":"invalid_grant"}`)
+		case "client_credentials":
+			return oauthAnswer(401, `{"error":"invalid_client","error_description":"no such client"}`)
+		case "wrong-shape":
+			return oauthAnswer(400, `{"error":7}`)
+		case "misspelled":
+			return oauthAnswer(400, `{"Error":"invalid_grant"}`)
+		case "unstated":
+			return oauthAnswer(403, `{"error":"access_denied"}`)
+		case "html":
+			return tokenOut{}.B(bites.Bytes{Status: 400, ContentType: "text/html", Body: []byte("no")}), nil
+		}
+		return tokenOut{}.A(accessToken{AccessToken: "t"}), nil
+	}, opts...)
+	return app
+}
+
+var oauthBodies = []bites.RouteOption{bites.ErrorBody[oauthError](400), bites.ErrorBody[oauthError](401)}
+
+func TestAStatedErrorBodyPassesBesideTheFrameworksOwnProblem(t *testing.T) {
+	c := bitetest.New(t, oauthApp(oauthBodies...))
+	grant := func(g string) *bitetest.Response {
+		return c.PostForm("/token", bitetest.Form{"grant_type": g})
+	}
+	grant("password").Expect(400)
+	grant("client_credentials").Expect(401)
+	grant("refresh_token").Expect(200)
+	c.PostForm("/token", bitetest.Form{"nope": "1"}).Expect(400)
+}
+
+func TestAnErrorBodyThatIsNotTheStatedOneFailsTheTestNamingTheMember(t *testing.T) {
+	for grant, c := range map[string]struct {
+		status int
+		want   []string
+	}{
+		"wrong-shape": {400, []string{"body.error", "ErrorBody[T](400) says"}},
+		"misspelled":  {400, []string{`the required member "error" is missing`, "ErrorBody[T](400) says"}},
+		"unstated":    {403, []string{"the document states application/problem+json", "bites.ErrorBody[T](403)"}},
+		"html":        {400, []string{"application/json or application/problem+json", "text/html", "bites.ErrorBody[T](400)"}},
+	} {
+		t.Run(grant, func(t *testing.T) {
+			tb := &errorTB{TB: t}
+			bitetest.New(t, oauthApp(oauthBodies...)).For(tb).PostForm("/token", bitetest.Form{"grant_type": grant}).Expect(c.status)
+			if len(tb.msgs) != 1 {
+				t.Fatalf("want one report, got %q", tb.msgs)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(tb.msgs[0], w) {
+					t.Errorf("the report does not say %q: %s", w, tb.msgs[0])
+				}
+			}
+		})
+	}
+}
+
+// The status holds the protocol's body alone, so a problem returned with it is not one of them,
+// although +json answers are otherwise held to an application/json entry.
+func TestAProblemIsNotHeldToTheStatedBodyOfAStatus(t *testing.T) {
+	type loose struct {
+		Title bites.Opt[string] `json:"title"`
+	}
+	app := bites.New()
+	app.Public().Get("/x", func(context.Context, struct{}) (bites.Bytes, error) {
+		return bites.Bytes{}, bites.Conflict("spent")
+	}, bites.ErrorBody[loose](409))
+	tb := &errorTB{TB: t}
+	bitetest.New(t, app).For(tb).Get("/x").Expect(409)
+	if len(tb.msgs) != 1 || !strings.Contains(tb.msgs[0], "the document states application/json for this status, and the answer is application/problem+json") {
+		t.Errorf("%q", tb.msgs)
+	}
+}
+
+// A rate limit's 429, a status the handler also states with ErrorStatus, and the 500 and 503 the
+// framework answers on any route all keep the problem beside the body.
+func TestAnErrorBodySharesItsStatusWithEveryProblemThatCanAnswerIt(t *testing.T) {
+	type stale struct {
+		Version int `json:"version"`
+	}
+	rate := limit.NewRate(limit.RateOptions{Name: "token", Limit: 1, Period: time.Minute})
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	app.Public().Get("/limited", func(context.Context, struct{}) (bites.Bytes, error) {
+		return bites.Bytes{Status: 429, ContentType: "application/json", Body: []byte(`{"error":"slow_down"}`)}, nil
+	}, bites.Use(rate), bites.ErrorBody[oauthError](429))
+	app.Public().Get("/stale/{id}", func(_ context.Context, in idIn) (bites.Stream, error) {
+		switch in.ID {
+		case "panic":
+			panic("boom")
+		case "typed":
+			return bites.Stream{}, bites.BadRequest("stale").WithMembers(stale{Version: 2})
+		}
+		return bites.Stream{Status: 400, ContentType: "application/json", Write: func(_ context.Context, w *bites.StreamWriter) error {
+			_, err := w.Write([]byte(`{"error":"invalid_request"}`))
+			return err
+		}}, nil
+	}, bites.ErrorStatus[stale](400), bites.ErrorBody[oauthError](400), bites.ErrorBody[oauthError](500), bites.ErrorBody[oauthError](503))
+	c := bitetest.New(t, app)
+	c.Get("/limited").Expect(429)
+	c.Get("/limited").Expect(429)
+	c.Get("/stale/1").Expect(400)
+	c.Get("/stale/typed").Expect(400)
+	c.Get("/stale/panic").Expect(500)
+}
+
+type oauthXML struct {
+	XMLName xml.Name `xml:"Error"`
+	Code    string   `xml:"Code"`
+}
+
+func TestAnErrorBodyWithAnXMLNameIsStatedAndCheckedAsXML(t *testing.T) {
+	app := bites.New()
+	app.Public().Get("/object/{id}", func(_ context.Context, in idIn) (bites.Bytes, error) {
+		body := "<Error><Code>NoSuchKey</Code></Error>"
+		if in.ID == "bad" {
+			body = "<Fault/>"
+		}
+		return bites.Bytes{Status: 404, ContentType: "application/xml", Body: []byte(body)}, nil
+	}, bites.ErrorBody[oauthXML](404))
+	c := bitetest.New(t, app)
+	c.Get("/object/1").Expect(404)
+	tb := &errorTB{TB: t}
+	c.For(tb).Get("/object/bad").Expect(404)
+	if len(tb.msgs) != 1 || !strings.Contains(tb.msgs[0], "root element is <Fault>, want <Error>") {
 		t.Errorf("%q", tb.msgs)
 	}
 }

@@ -24,7 +24,7 @@ var errorType = types.Universe.Lookup("error").Type()
 // retiredMethods inspects WebSocket/realtime message types (Socket[T], Inbox[T],
 // realtime.NewTopics[T], realtime.Topics[T], realtime.Topic[T]), Provider Inputs, and
 // config.Load[T] settings structs for retired pre-v0.1.0 constraint and config methods.
-// Route Inputs, Outputs and ErrorStatus types are walked from routes.go.
+// Route Inputs, Outputs, ErrorStatus and ErrorBody types are walked from routes.go.
 func (a *analysis) retiredMethods() {
 	for _, p := range a.pkgs {
 		for _, f := range p.files {

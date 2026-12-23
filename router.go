@@ -138,17 +138,18 @@ func (r *Router) UseEach(build func(r RouteInfo) (Middleware, error)) {
 }
 
 // Defaults adds route options that apply to every route of this Router and of the Routers made
-// from it (such as ErrorStatuses, ErrorStatus, Tag, Deprecated, MaxBody or Timeout). An option
-// passed to an inner Router or to a route itself overrides a default set here. Per-route options
-// that cannot be shared across routes (Summary, Description, OperationID, Returns), a nil option
-// or an empty call panic at the call.
+// from it (such as ErrorStatuses, ErrorStatus, ErrorBody, Tag, Deprecated, MaxBody or Timeout). An
+// option passed to an inner Router or to a route itself overrides a default set here. Per-route
+// options that cannot be shared across routes (Summary, Description, OperationID, Returns), a nil
+// option or an empty call panic at the call.
 //
 // A route that cannot use a default skips it, where the same option given to that route itself
 // is refused by Check: the routes OpenAPI and observe.ServeMetrics add take no default but Use
 // and UseEach; a Static route takes none that states answers (ErrorStatuses, ErrorStatus,
-// MediaType, SendsHeader); a WebSocket route takes no MediaType or SendsHeader; an Undocumented
-// route, a stdhttp.Handle one among them, lists nothing in the API document. Two are not skipped:
-// Timeout on a route that returns a Stream or Events, and MediaType on a route whose answers all
+// ErrorBody, MediaType, SendsHeader); a route that returns no Bytes or Stream, a WebSocket route
+// among them, takes no ErrorBody; a WebSocket route takes no MediaType or SendsHeader; an
+// Undocumented route, a stdhttp.Handle one among them, lists nothing in the API document. Two are
+// not skipped: Timeout on a route that returns a Stream or Events, and MediaType on a route whose answers all
 // have a media type already, are refused from Defaults too, so give those to the routes.
 func (r *Router) Defaults(opts ...RouteOption) {
 	where := callerWhere()

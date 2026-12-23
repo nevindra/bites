@@ -52,7 +52,7 @@ An App that is already served, by `New` or [`Listen`](#bitetestlisten), is serve
 | --- | --- |
 | Status | a status the operation lists. A status of **400 or more** that it does not list is held to its `default` response. An unlisted **2xx** passes when the listed success body is not JSON, since a `Stream`, `Bytes` or `File` states its own status. A **304** to a conditional request passes. |
 | Headers | a header the response requires (`Location` of a `Created`, say) is there, and each listed header matches its schema |
-| Body | a media type the response lists; a `+json` type is held to the `application/json` entry. A JSON body is validated against its schema: required members, types, `enum`, `format`, bounds, lengths, `pattern`, `oneOf`, `anyOf`, `allOf`, `additionalProperties`. A `gzip` body is decoded first; another coding is logged and not checked. |
+| Body | a media type the response lists; a `+json` type is held to the `application/json` entry, `application/problem+json` excepted. An error body a protocol fixes passes once [`ErrorBody`](./openapi.md#errorbody) states it. A JSON body is validated against its schema: required members, types, `enum`, `format`, bounds, lengths, `pattern`, `oneOf`, `anyOf`, `allOf`, `additionalProperties`. A `gzip` body is decoded first; another coding is logged and not checked. |
 | Events | the `data` of each event of an `Events[T]`, when every variant states a schema |
 
 Not checked: a route the document does not list (an `Undocumented`, static or mounted route, an unmatched path), a `HEAD` body, WebSocket frames, and answers read with `ReadResponse` or over `Conn`. It runs in the test only, so the app pays nothing for it. An app whose document cannot be built logs why once and is not checked.
@@ -231,7 +231,7 @@ t.Run("a note is created", func(t *testing.T) {
 func (c *Client) WithoutContractCheck() *Client
 ```
 
-WithoutContractCheck returns a Client that does not hold answers to the app's API document (see [`New`](#bitetestnew)), and shares this Client's cookies, header fields and test. The Clients made from it (`WithHeader`, `Fresh`, `For`, `ActingAs`) do not check either. Use it where a test provokes an answer the document does not describe on purpose, such as a middleware that rewrites a body or a status the route does not state. The Client it was called on still checks.
+WithoutContractCheck returns a Client that does not hold answers to the app's API document (see [`New`](#bitetestnew)), and shares this Client's cookies, header fields and test. The Clients made from it (`WithHeader`, `Fresh`, `For`, `ActingAs`) do not check either. Use it where a test provokes an answer the document does not describe on purpose, such as a middleware that rewrites a body or a status the route does not state. An error body a protocol fixes needs no opt-out: state it on the route with [`ErrorBody`](./openapi.md#errorbody). The Client it was called on still checks.
 
 ```go
 c.WithoutContractCheck().Get("/legacy").Expect(299)

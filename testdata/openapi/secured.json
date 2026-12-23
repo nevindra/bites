@@ -397,6 +397,20 @@
           "kind"
         ],
         "type": "object"
+      },
+      "docOAuthError": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "error_description": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -549,6 +563,259 @@
           }
         ],
         "summary": "The signed-in caller"
+      }
+    },
+    "/oauth/token": {
+      "post": {
+        "operationId": "postOauthToken",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "grant_type": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "grant_type"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {},
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/docEvent.Response"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/docOAuthError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "The stable code the application gave the answer with WithCode. Absent when it gave none.",
+                      "type": "string"
+                    },
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "description": "The located errors of an input, empty for a 400 a handler wrote.",
+                      "items": {
+                        "properties": {
+                          "exclusive_max": {
+                            "description": "The exclusive upper bound of a float range rule, in place of max.",
+                            "type": "number"
+                          },
+                          "exclusive_min": {
+                            "description": "The exclusive lower bound of a float range rule, in place of min.",
+                            "type": "number"
+                          },
+                          "format": {
+                            "description": "The checked format of a format rule: email, uri, hostname, ipv4, ipv6, ip, date, date-time or uuid.",
+                            "type": "string"
+                          },
+                          "location": {
+                            "type": "string"
+                          },
+                          "max": {
+                            "description": "The inclusive upper bound of a length, range, items or members rule. Absent when the rule has no upper bound.",
+                            "type": "number"
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "min": {
+                            "description": "The inclusive lower bound of a length, range, items or members rule. Absent when the rule has no lower bound.",
+                            "type": "number"
+                          },
+                          "multiple": {
+                            "description": "The step of a multiple rule.",
+                            "type": "number"
+                          },
+                          "rule": {
+                            "description": "The machine-readable code of the message: type, required, length, range, items, nonempty, positive, values, readonly, pattern, multiple, members, unique, format, or a code the application gave a located error of its own. Absent when the message has none.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "location",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "truncated": {
+                      "description": "True when errors lists fewer errors than were found.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "title",
+                    "status",
+                    "errors"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The request does not fit the route's input: every error found is listed with its location. An application/json answer is docOAuthError, a body a protocol fixes."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/docOAuthError"
+                }
+              }
+            },
+            "description": "An error answer whose body a protocol fixes: docOAuthError (application/json)."
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/docOAuthError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "properties": {
+                    "code": {
+                      "description": "The stable code the application gave the answer with WithCode. Absent when it gave none.",
+                      "type": "string"
+                    },
+                    "detail": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "description": "The located errors of an input, empty for a 400 a handler wrote.",
+                      "items": {
+                        "properties": {
+                          "exclusive_max": {
+                            "description": "The exclusive upper bound of a float range rule, in place of max.",
+                            "type": "number"
+                          },
+                          "exclusive_min": {
+                            "description": "The exclusive lower bound of a float range rule, in place of min.",
+                            "type": "number"
+                          },
+                          "format": {
+                            "description": "The checked format of a format rule: email, uri, hostname, ipv4, ipv6, ip, date, date-time or uuid.",
+                            "type": "string"
+                          },
+                          "location": {
+                            "type": "string"
+                          },
+                          "max": {
+                            "description": "The inclusive upper bound of a length, range, items or members rule. Absent when the rule has no upper bound.",
+                            "type": "number"
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "min": {
+                            "description": "The inclusive lower bound of a length, range, items or members rule. Absent when the rule has no lower bound.",
+                            "type": "number"
+                          },
+                          "multiple": {
+                            "description": "The step of a multiple rule.",
+                            "type": "number"
+                          },
+                          "rule": {
+                            "description": "The machine-readable code of the message: type, required, length, range, items, nonempty, positive, values, readonly, pattern, multiple, members, unique, format, or a code the application gave a located error of its own. Absent when the message has none.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "location",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "truncated": {
+                      "description": "True when errors lists fewer errors than were found.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "title",
+                    "status"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The client has made more requests than its rate limit allows. An application/json answer is docOAuthError, a body a protocol fixes.",
+            "headers": {
+              "RateLimit": {
+                "description": "What is left of the limit, and when it resets.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "RateLimit-Policy": {
+                "description": "The limit's policy: its name, quota and window.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Seconds until a request will be allowed.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
       }
     },
     "/products": {

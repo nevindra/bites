@@ -370,6 +370,8 @@ The option states and does not check. A status the handler returns and the optio
 
 A status whose answer carries data is stated with [`ErrorStatus[T]`](../reference/openapi.md#errorstatus) instead. The document then lists the fields of `T` beside the problem's own members. See [Errors](./errors.md#data-the-client-reads).
 
+A body a protocol fixes in place of the problem is stated with [`ErrorBody[T]`](../reference/openapi.md#errorbody). See [An error body a protocol fixes](./responses.md#an-error-body-a-protocol-fixes).
+
 ## Examples and deprecated fields
 
 A field gives its own example with an `example` tag. The document states it in the `examples` of the field's schema, beside its rules.

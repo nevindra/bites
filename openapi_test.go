@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -635,6 +636,19 @@ func securedApp(app *bites.App) {
 	partners.Get("/orders", docEcho[struct{ Partner docPartner }, []docEvent])
 	either := app.Require(bites.AnyOf(bites.BearerToken(bites.NewSecret("partner")), bites.APIKey("X-Partner-Key", bites.NewSecret("partner")))).Group("/v3")
 	either.Get("/reports", docEcho[struct{}, []docEvent])
+	// A token endpoint, whose errors RFC 6749 fixes: each body stands beside the problem the
+	// framework answers at the same status.
+	app.Public().Post("/oauth/token", docEcho[struct {
+		Form struct {
+			GrantType string `form:"grant_type"`
+		}
+	}, bites.OneOf2[docEvent, bites.Bytes]], bites.Use(rate),
+		bites.ErrorBody[docOAuthError](400), bites.ErrorBody[docOAuthError](401), bites.ErrorBody[docOAuthError](429))
+}
+
+type docOAuthError struct {
+	Error            string            `json:"error"`
+	ErrorDescription bites.Opt[string] `json:"error_description"`
 }
 
 type docPartner struct{ ID string }
@@ -3038,5 +3052,107 @@ func TestTheTypesAPointerRuleRefusalSaysToDeclareKeepTheEnumOfTheAnswer(t *testi
 		if got := jsonOf(dig(schema, "properties", name)); !strings.Contains(got, `"a","b"`) {
 			t.Errorf("%s has no enum: %s", name, got)
 		}
+	}
+}
+
+// errorResponsesOf is the content types of each status an operation of the document of app lists.
+func errorResponsesOf(t *testing.T, app func(*bites.App), method, path string) map[string][]string {
+	t.Helper()
+	_, b := docBytes(t, app)
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][]string{}
+	for status, r := range dig(doc, "paths", path, method, "responses").(map[string]any) {
+		if status[0] < '4' || status == "default" {
+			continue
+		}
+		rm := r.(map[string]any)
+		if ref, ok := rm["$ref"].(string); ok {
+			rm = dig(doc, "components", "responses", strings.TrimPrefix(ref, "#/components/responses/")).(map[string]any)
+		}
+		content, _ := rm["content"].(map[string]any)
+		out[status] = slices.Sorted(maps.Keys(content))
+	}
+	return out
+}
+
+func TestARoutersErrorBodyIsSkippedByTheRoutesThatCannotSendItAndReplacedByARoutesOwn(t *testing.T) {
+	type invalid struct {
+		Error string `json:"error"`
+	}
+	type device struct {
+		Interval int `json:"interval"`
+	}
+	app := func(a *bites.App) {
+		root := a.Public()
+		root.Defaults(bites.ErrorBody[invalid](409))
+		root.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"}) // skips it too
+		g := root.Group("/oauth")
+		g.Get("/bytes", docEcho[struct{}, bites.Bytes])
+		g.Get("/own", docEcho[struct{}, bites.Stream], bites.ErrorBody[device](409))
+		g.Get("/plain", docEcho[struct{}, docEvent])
+		g.Get("/hidden", docEcho[struct{}, bites.Bytes], bites.Undocumented())
+		g.Get("/any", docEcho[struct{}, any], bites.Returns[docEvent](), bites.Returns[bites.Bytes]())
+		g.WebSocket("/ws", wsHandler[struct{}, wsOut, wsMsg])
+		g.Static("/assets", bites.Static{FS: fstest.MapFS{}})
+	}
+	for _, path := range []string{"/oauth/bytes", "/oauth/any"} {
+		if got := errorResponsesOf(t, app, "get", path)["409"]; !slices.Equal(got, []string{"application/json"}) {
+			t.Errorf("%s: a status nothing else answers holds %q", path, got)
+		}
+	}
+	_, b := docBytes(t, app)
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	own := dig(doc, "paths", "/oauth/own", "get", "responses", "409", "content", "application/json", "schema", "$ref")
+	if own != "#/components/schemas/device" {
+		t.Errorf("the route's own body is %v", own)
+	}
+	if _, ok := errorResponsesOf(t, app, "get", "/oauth/plain")["409"]; ok {
+		t.Error("a route that returns no Bytes or Stream states the body")
+	}
+}
+
+func TestAnErrorBodyStandsBesideTheProblemOfItsStatusAndKeepsItsHeaders(t *testing.T) {
+	for status, want := range map[string][]string{
+		"400": {"application/json", "application/problem+json"},
+		"401": {"application/json"},
+		"429": {"application/json", "application/problem+json"},
+	} {
+		if got := errorResponsesOf(t, securedApp, "post", "/oauth/token")[status]; !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", status, got, want)
+		}
+	}
+	_, b := docBytes(t, securedApp)
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if dig(doc, "paths", "/oauth/token", "post", "responses", "429", "headers", "Retry-After") == nil {
+		t.Error("the rate limit's 429 lost its headers")
+	}
+}
+
+// The handler writes the body of an ErrorBody with an encoder of its own, and encoding/json leaves
+// out only a nil under omitempty, so the refusal of that tag in an answer does not hold for it.
+func TestATypeGivenToErrorBodyKeepsAnOmitemptyPointerWhichAnAnswerMayNotHave(t *testing.T) {
+	type body struct {
+		Error string  `json:"error"`
+		URI   *string `json:"error_uri,omitempty"`
+	}
+	returnsBytes := func(context.Context, struct{}) (bites.Bytes, error) { return bites.Bytes{}, nil }
+	doc := documented(t, func(app *bites.App) { app.Public().Get("/x", returnsBytes, bites.ErrorBody[body](400)) })
+	schema := component(doc, dig(doc, "paths", "/x", "get", "responses", "400", "content", "application/json", "schema"))
+	if got := jsonOf(dig(schema, "required")); got != `["error"]` {
+		t.Errorf("required: %s", got)
+	}
+	app := newQuietApp()
+	app.Public().Get("/x", docEcho[struct{}, body])
+	if err := app.Check(); err == nil || !strings.Contains(err.Error(), "URI is tagged ,omitempty on a *string") {
+		t.Errorf("the same type as an answer: %v", err)
 	}
 }

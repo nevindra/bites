@@ -105,6 +105,8 @@ type Stream struct {
 	// document. A Content-Type in Header is a 500 as well: this field is the one place for it.
 	ContentType string
 	// Status is the response status; zero means 200. It must have a body, so 1xx, 204 and 304 are a 500.
+	// An error status is for a protocol that fixes the body of its error, stated on the route with
+	// ErrorBody[T](status); an application's own error is returned as an error.
 	Status int
 	// Attachment, when it is not empty, makes the answer a download saved under this name: the
 	// answer carries Content-Disposition: attachment, with the name written by the standard

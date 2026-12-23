@@ -102,7 +102,7 @@ func (a *analysis) route(p *pkg, c *ast.CallExpr) {
 		}
 		for _, opt := range args[2:] {
 			if oc, ok := ast.Unparen(opt).(*ast.CallExpr); ok {
-				if ofn, oid := a.callee(p, oc); ofn != nil && isBites(ofn.Pkg()) && ofn.Name() == "ErrorStatus" {
+				if ofn, oid := a.callee(p, oc); ofn != nil && isBites(ofn.Pkg()) && (ofn.Name() == "ErrorStatus" || ofn.Name() == "ErrorBody") {
 					if oid != nil {
 						if inst, ok := p.info.Instances[oid]; ok && inst.TypeArgs != nil && inst.TypeArgs.Len() >= 1 {
 							a.checkRetiredType(inst.TypeArgs.At(0), opt.Pos(), false)
