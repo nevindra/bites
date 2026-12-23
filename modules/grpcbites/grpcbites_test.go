@@ -31,6 +31,7 @@ import (
 	reflectionpb "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -1044,4 +1045,362 @@ func TestAStreamWithNeitherDirectionRunsThePoliciesAndIsLogged(t *testing.T) {
 		t.Fatal("the handler ran for a caller the policy refuses")
 	}
 	oneRecord(t, s.log, codes.PermissionDenied)
+}
+
+// closeSignal is a listener that says when it was closed: the gRPC server has stopped accepting.
+type closeSignal struct {
+	*bufconn.Listener
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newCloseSignal() *closeSignal {
+	return &closeSignal{Listener: bufconn.Listen(1 << 20), closed: make(chan struct{})}
+}
+
+func (l *closeSignal) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return l.Listener.Close()
+}
+
+func dial(t *testing.T, lis interface {
+	DialContext(context.Context) (net.Conn, error)
+}) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func await[T any](t *testing.T, what string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s did not happen in 3 seconds", what)
+		panic("unreachable")
+	}
+}
+
+// shutDown drains s on its own goroutine; Shutdown fails the test when the drain ends with an
+// error.
+func shutDown(c *bitetest.Client) <-chan struct{} {
+	done := make(chan struct{})
+	go func() { defer close(done); c.Shutdown() }()
+	return done
+}
+
+func TestANewCallDuringTheShutdownDelayIsAnswered(t *testing.T) {
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk, ShutdownDelay: 5 * time.Second, Logger: slog.New(slog.DiscardHandler)})
+	lis := newCloseSignal()
+	srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+	healthgrpc.RegisterHealthServer(srv.Public(), health.NewServer())
+	c := bitetest.New(t, app)
+	armed := clk.Pending()
+	done := shutDown(c)
+	for deadline := time.Now().Add(3 * time.Second); clk.Pending() <= armed; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the shutdown delay never started")
+		}
+	}
+	// A new connection, so the listener is what answers.
+	if _, err := healthgrpc.NewHealthClient(dial(t, lis)).Check(context.Background(), &healthgrpc.HealthCheckRequest{}); err != nil {
+		t.Fatalf("a call during the shutdown delay: %v", err)
+	}
+	select {
+	case <-lis.closed:
+		t.Fatal("the gRPC listener closed during the shutdown delay")
+	default:
+	}
+	clk.Advance(5 * time.Second)
+	await(t, "the gRPC listener closing", lis.closed)
+	await(t, "the shutdown", done)
+}
+
+// heldEcho is test.Echo whose unary call ends when the test says.
+type heldEcho struct {
+	echo
+	entered, release chan struct{}
+}
+
+func (e *heldEcho) Echo(ctx context.Context, in *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	close(e.entered)
+	select {
+	case <-e.release:
+		return in, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// The gRPC drain runs beside the HTTP drain: were it to begin once the requests were over, one slow
+// request would spend the grace and every gRPC call would then be cut with no GOAWAY. A live
+// Registrar changes nothing for a unary call.
+func TestTheGRPCDrainRunsWhileAnHTTPRequestHoldsTheDrain(t *testing.T) {
+	app := bites.New(bites.Options{Logger: slog.New(slog.DiscardHandler)})
+	entered, release := make(chan struct{}), make(chan struct{})
+	app.Public().Get("/slow", func(context.Context, struct{}) (bites.NoContent, error) {
+		close(entered)
+		<-release
+		return bites.NoContent{}, nil
+	})
+	lis := newCloseSignal()
+	srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+	e := &heldEcho{entered: make(chan struct{}), release: make(chan struct{})}
+	srv.Public().Live().Live().RegisterService(&echoDesc, e)
+	c := bitetest.New(t, app)
+
+	answered := make(chan struct{})
+	go func() { defer close(answered); c.Get("/slow").Expect(204) }()
+	await(t, "the HTTP request", entered)
+	called := make(chan error, 1)
+	go func() {
+		_, err := echoClient{dial(t, lis)}.Echo(context.Background(), "hi")
+		called <- err
+	}()
+	await(t, "the gRPC call", e.entered)
+
+	done := shutDown(c)
+	await(t, "the gRPC server refusing new connections while the HTTP request is in flight", lis.closed)
+	close(e.release)
+	if err := await(t, "the gRPC call's answer", called); err != nil {
+		t.Fatalf("the call in flight: %v", err)
+	}
+	close(release)
+	await(t, "the HTTP request's answer", answered)
+	await(t, "the shutdown", done)
+}
+
+// wantCut reads st until it ends and requires the status of a live stream the drain cut.
+func wantCut(t *testing.T, st grpc.ClientStream) {
+	t.Helper()
+	ended := make(chan error, 1)
+	go func() {
+		for {
+			if err := st.RecvMsg(new(wrapperspb.StringValue)); err != nil {
+				ended <- err
+				return
+			}
+		}
+	}()
+	if err := await(t, "the end of the stream", ended); status.Code(err) != codes.Unavailable {
+		t.Fatalf("a cut live stream: %v, want Unavailable", err)
+	}
+}
+
+func TestAClientWatchingHealthDoesNotHoldTheShutdown(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, nil)
+	w, err := healthgrpc.NewHealthClient(s.conn).Watch(context.Background(), &healthgrpc.HealthCheckRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	// The default grace is 25 s and Shutdown waits 5 s: a Watch that held the drain fails here.
+	await(t, "the shutdown", shutDown(s.http))
+	if _, err := w.Recv(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Watch ended with %v, want Unavailable", err)
+	}
+	rec := oneRecord(t, s.log, codes.Unavailable)
+	if rec["level"] != "INFO" {
+		t.Fatalf("the record of a cut live stream is at %v: %v", rec["level"], rec)
+	}
+}
+
+func TestAClientWithAnOpenReflectionStreamDoesNotHoldTheShutdown(t *testing.T) {
+	s := serve(t, grpcbites.Options{}, func(srv *grpcbites.Server, _ *echo) { reflection.Register(srv.Public()) })
+	for _, name := range []string{"grpc.reflection.v1.ServerReflection", "grpc.reflection.v1alpha.ServerReflection"} {
+		desc := &grpc.StreamDesc{StreamName: "ServerReflectionInfo", ServerStreams: true, ClientStreams: true}
+		st, err := s.conn.NewStream(context.Background(), desc, "/"+name+"/ServerReflectionInfo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The two versions have one wire format.
+		if err := st.SendMsg(&reflectionpb.ServerReflectionRequest{MessageRequest: &reflectionpb.ServerReflectionRequest_ListServices{}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecvMsg(new(reflectionpb.ServerReflectionResponse)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := st.RecvMsg(new(reflectionpb.ServerReflectionResponse)); status.Code(err) != codes.Unavailable {
+				t.Errorf("%s ended with %v, want Unavailable", name, err)
+			}
+		})
+	}
+	await(t, "the shutdown", shutDown(s.http))
+}
+
+// follower is test.Streams. saw receives what a handler saw as its stream ended.
+type follower struct {
+	saw     chan error
+	release chan struct{}
+}
+
+func (f *follower) Follow(in *wrapperspb.StringValue, st grpc.ServerStreamingServer[wrapperspb.StringValue]) error {
+	if err := st.Send(wrapperspb.String("following")); err != nil {
+		return err
+	}
+	ctx := st.Context()
+	select {
+	case <-ctx.Done():
+	case <-f.release:
+		f.saw <- ctx.Err()
+		return st.Send(wrapperspb.String("released"))
+	}
+	f.saw <- context.Cause(ctx)
+	switch in.GetValue() {
+	case "nil":
+		return nil
+	case "cause":
+		return fmt.Errorf("following: %w", context.Cause(ctx))
+	case "canceled":
+		return status.Error(codes.Canceled, "the stream has ended")
+	case "notfound":
+		return bites.NotFound("the order is gone")
+	}
+	return ctx.Err()
+}
+
+func (f *follower) Talk(st grpc.BidiStreamingServer[wrapperspb.StringValue, wrapperspb.StringValue]) error {
+	for {
+		in, err := st.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			f.saw <- err
+			return fmt.Errorf("talking: %w", err)
+		}
+		if err := st.Send(in); err != nil {
+			return err
+		}
+		if in.GetValue() == "dynamic" {
+			// A service built from descriptors, a proxy, receives into a dynamicpb message.
+			m := dynamicpb.NewMessage((&wrapperspb.StringValue{}).ProtoReflect().Descriptor())
+			if err := st.RecvMsg(m); err != nil {
+				return err
+			}
+			if err := st.Send(wrapperspb.String("got " + m.Get(m.Descriptor().Fields().ByName("value")).String())); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func streamsServed(t *testing.T, live bool) (*served, *follower, *closeSignal) {
+	t.Helper()
+	lis := newCloseSignal()
+	log := &syncBuffer{}
+	app := bites.New(bites.Options{Logger: slog.New(slog.NewJSONHandler(log, nil))})
+	srv := grpcbites.New(app, grpcbites.Options{Listener: lis})
+	f := &follower{saw: make(chan error, 1), release: make(chan struct{})}
+	r := srv.Public()
+	if live {
+		r = r.Live()
+	}
+	r.RegisterService(&streamsDesc, f)
+	c := bitetest.New(t, app)
+	return &served{conn: dial(t, lis), log: log, http: c}, f, lis
+}
+
+func TestALiveStreamIsCancelledWhenTheDrainStartsAndItsClientGetsUnavailable(t *testing.T) {
+	for _, returns := range []string{"ctx.Err()", "cause", "nil", "canceled"} {
+		t.Run("the handler returns "+returns, func(t *testing.T) {
+			s, f, _ := streamsServed(t, true)
+			st, err := openStream(context.Background(), s.conn, "Follow", returns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := shutDown(s.http)
+			if cause := await(t, "the cancel of the stream", f.saw); !errors.Is(cause, bites.ErrServerClosed) {
+				t.Fatalf("the cause is %v, want ErrServerClosed", cause)
+			}
+			wantCut(t, st)
+			await(t, "the shutdown", done)
+			if rec := oneRecord(t, s.log, codes.Unavailable); rec["level"] != "INFO" {
+				t.Fatalf("the record of a cut live stream: %v", rec)
+			}
+		})
+	}
+	t.Run("a status of the handler's own is kept", func(t *testing.T) {
+		s, f, _ := streamsServed(t, true)
+		st, err := openStream(context.Background(), s.conn, "Follow", "notfound")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := shutDown(s.http)
+		await(t, "the cancel of the stream", f.saw)
+		if err := st.RecvMsg(new(wrapperspb.StringValue)); status.Code(err) != codes.NotFound {
+			t.Fatalf("got %v, want NotFound", err)
+		}
+		await(t, "the shutdown", done)
+	})
+}
+
+// A cancelled context alone does not end a Recv, which grpc-go ends only with the stream.
+func TestALiveStreamWaitingForItsClientsNextMessageEndsWhenTheDrainStarts(t *testing.T) {
+	s, f, _ := streamsServed(t, true)
+	st, err := openStream(context.Background(), s.conn, "Talk", "hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := shutDown(s.http)
+	if err := await(t, "the end of the handler's Recv", f.saw); !errors.Is(err, bites.ErrServerClosed) || status.Code(err) != codes.Unavailable {
+		t.Fatalf("Recv returned %v, want Unavailable wrapping ErrServerClosed", err)
+	}
+	wantCut(t, st)
+	await(t, "the shutdown", done)
+}
+
+func TestALiveStreamReceivesEachMessageWholeIntoWhatTheHandlerGave(t *testing.T) {
+	s, _, _ := streamsServed(t, true)
+	st, err := openStream(context.Background(), s.conn, "Talk", "dynamic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The third message is shorter than the first, so what a reused message kept would show.
+	for _, m := range []struct{ send, want string }{{"a longer one", "got a longer one"}, {"x", "x"}} {
+		if err := st.SendMsg(wrapperspb.String(m.send)); err != nil {
+			t.Fatal(err)
+		}
+		out := new(wrapperspb.StringValue)
+		if err := st.RecvMsg(out); err != nil || out.GetValue() != m.want {
+			t.Fatalf("got %q, %v, want %q", out.GetValue(), err, m.want)
+		}
+	}
+	if err := st.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecvMsg(new(wrapperspb.StringValue)); !errors.Is(err, io.EOF) {
+		t.Fatalf("the stream ended with %v, want OK", err)
+	}
+}
+
+func TestAStreamThatIsNotLiveDrainsWithinTheGrace(t *testing.T) {
+	s, f, lis := streamsServed(t, false)
+	st, err := openStream(context.Background(), s.conn, "Follow", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := shutDown(s.http)
+	await(t, "the gRPC drain", lis.closed)
+	close(f.release)
+	out := new(wrapperspb.StringValue)
+	if err := st.RecvMsg(out); err != nil || out.GetValue() != "released" {
+		t.Fatalf("a stream in flight: %q, %v", out.GetValue(), err)
+	}
+	if err := await(t, "the handler", f.saw); err != nil {
+		t.Fatalf("its context was cancelled: %v", err)
+	}
+	if err := st.RecvMsg(out); !errors.Is(err, io.EOF) {
+		t.Fatalf("the stream ended with %v, want OK", err)
+	}
+	await(t, "the shutdown", done)
 }

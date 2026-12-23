@@ -41,8 +41,8 @@
       },
       {
         "file": "service.go",
-        "find": "\t\tlc.stopTaken = true\n\t\tlive := append([]*liveService(nil), lc.live...)\n\t\tlc.mu.Unlock()\n",
-        "replace": "\t\tlc.stopTaken = true\n\t\tlive := append([]*liveService(nil), lc.live...)\n\t\tlc.mu.Unlock()\n\t\ttime.Sleep(10 * time.Millisecond)\n"
+        "find": "\t\tlc.stopTaken = true\n\t\tlive := append([]*liveService(nil), lc.live...)\n\t\tdrained := lc.drained\n\t\tlc.mu.Unlock()\n",
+        "replace": "\t\tlc.stopTaken = true\n\t\tlive := append([]*liveService(nil), lc.live...)\n\t\tdrained := lc.drained\n\t\tlc.mu.Unlock()\n\t\ttime.Sleep(10 * time.Millisecond)\n"
       }
     ]
   },
@@ -85,6 +85,48 @@
         "file": "service.go",
         "find": "\t\tunreached := a.stopUnreached(ctx, len(live))\n",
         "replace": "\t\tunreached := a.stopUnreached(ctx, len(lc.services))\n"
+      }
+    ]
+  },
+  {
+    "plant": "NoDrainOnceStopping",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestAStartThatFailsDuringAShutdownIsNotDrained"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\tif lc.drained != nil || lc.closing || lc.stopTaken {\n",
+        "replace": "\tif lc.drained != nil || lc.closing {\n"
+      }
+    ]
+  },
+  {
+    "plant": "DrainOnlyStarted",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestAStartStillRunningIsNotDrained"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\t\tif ls := lc.live[i]; ls.started && ls.Drain != nil {\n",
+        "replace": "\t\tif ls := lc.live[i]; ls.Drain != nil {\n"
+      }
+    ]
+  },
+  {
+    "plant": "StopWaitsForDrains",
+    "test": {
+      "dir": "specs/app-shutdown",
+      "run": "TestNoStopRunsBesideADrain"
+    },
+    "edits": [
+      {
+        "file": "service.go",
+        "find": "\t\tif drained != nil {\n\t\t\t<-drained\n\t\t\tdrainErr = lc.drainErr\n\t\t}\n",
+        "replace": "\t\tif drained != nil && false {\n\t\t\t<-drained\n\t\t\tdrainErr = lc.drainErr\n\t\t}\n"
       }
     ]
   }

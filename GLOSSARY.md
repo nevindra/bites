@@ -142,7 +142,7 @@ The Close 1001 that Shutdown sends every WebSocket, each after its own random sh
 _Avoid_: shutdown close, kick
 
 **Live stream**:
-A Stream with no end of its own (every Events stream, and a Stream declared `Live`), whose context is cancelled with `ErrServerClosed` when Shutdown starts; a plain Stream is drained instead.
+A Stream with no end of its own (every Events stream, a Stream declared `Live`, and a gRPC stream of a `Live` Registrar, of the health service or of reflection), whose context is cancelled with `ErrServerClosed` when the drain starts; a plain Stream is drained instead.
 _Avoid_: infinite stream, long-poll
 
 **Upload**:
@@ -422,7 +422,7 @@ A value that lives as long as the app and is given to `app.Manage`: a `bites.Com
 _Avoid_: service (for this; a `Service` is the function form of one), lifecycle hook, plugin, dependency, bean
 
 **Service**:
-The Component made of functions, for what has no type of its own: a name and up to three functions (`Start`, `BeforeShutdown`, `Stop`), started in `Manage` order after the listener is bound and stopped in reverse after the drain. Until 2026-12-04 it was the only shape, given to `app.Service`, which is gone ([ADR 0079](docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
+The Component made of functions, for what has no type of its own: a name and up to four functions (`Start`, `BeforeShutdown`, `Drain`, `Stop`), started in `Manage` order after the listener is bound and stopped in reverse after the drain; `Drain` empties a listener of the Component's own beside the drain of the requests. Until 2026-12-04 it was the only shape, given to `app.Service`, which is gone ([ADR 0079](docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)).
 _Avoid_: lifecycle hook, plugin, daemon
 
 **Worker**:

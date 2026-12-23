@@ -52,6 +52,7 @@ type tracker struct {
 	stopCount [2]int
 	stopOrder []int
 	released  [2]int
+	drained   [2]bool
 	closed    bool
 }
 
@@ -61,6 +62,7 @@ func (tr *tracker) snapLocked(extra map[string]any) {
 		"stopCount": []int{tr.stopCount[0], tr.stopCount[1]},
 		"closed":    tr.closed,
 		"released":  []int{tr.released[0], tr.released[1]},
+		"drained":   []bool{tr.drained[0], tr.drained[1]},
 	}
 	for k, v := range extra {
 		m[k] = v
@@ -96,6 +98,13 @@ func (tr *tracker) markClosed() {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	tr.closed = true
+	tr.snapLocked(nil)
+}
+
+func (tr *tracker) markDrained(idx int) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.drained[idx-1] = true
 	tr.snapLocked(nil)
 }
 
@@ -433,4 +442,147 @@ func TestLateStartRacingStopServicesIsNeverStoppedTwice(t *testing.T) {
 			t.Fatalf("iter %d: c2 Stop called %d times, want 1", iter, got)
 		}
 	}
+}
+
+// TestNoStopRunsBesideADrain checks the StopWaitsForDrains plant: the Drain of component 1 is
+// held, and neither component is stopped until it has returned.
+func TestNoStopRunsBesideADrain(t *testing.T) {
+	var tr tracker
+	tr.snapLocked(map[string]any{"startPC": "init", "stopPC": "idle"})
+
+	bothStarted := make(chan struct{})
+	held, release := make(chan struct{}), make(chan struct{})
+	app := bites.New(discardOpts(2*time.Second, 2*time.Second))
+	app.Manage(bites.Service{
+		Name:  "c1",
+		Start: func(context.Context) error { tr.markStarted(1); return nil },
+		Drain: func(context.Context) error {
+			close(held)
+			<-release
+			tr.markDrained(1)
+			return nil
+		},
+		Stop: func(context.Context) error { tr.markStopped(1, true); return nil },
+	})
+	app.Manage(bites.Service{
+		Name:  "c2",
+		Start: func(context.Context) error { tr.markStarted(2); close(bothStarted); return nil },
+		Stop:  func(context.Context) error { tr.markStopped(2, true); return nil },
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- app.Serve(ctx, listenLoopback(t)) }()
+
+	<-bothStarted
+	tr.markClosed()
+	cancel()
+	<-held
+	time.Sleep(20 * time.Millisecond) // long enough for a Stop that did not wait to have run
+	tr.mu.Lock()
+	early := tr.stopCount
+	tr.mu.Unlock()
+	close(release)
+	if err := <-served; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	tr.finish(true)
+
+	if early != [2]int{0, 0} {
+		t.Fatalf("stopCount = %v while a Drain was running, want [0 0]", early)
+	}
+	conform(t, folder(t), &tr.rec)
+}
+
+// TestAStartThatFailsDuringAShutdownIsNotDrained checks the NoDrainOnceStopping plant: component
+// 2's Start fails while a Shutdown waits for it, the failed start stops component 1, and the
+// Shutdown then calls no Drain.
+func TestAStartThatFailsDuringAShutdownIsNotDrained(t *testing.T) {
+	var tr tracker
+	tr.snapLocked(map[string]any{"startPC": "init", "stopPC": "idle"})
+
+	entered := make(chan struct{})
+	var drains atomic.Int32
+	app := bites.New(discardOpts(5*time.Second, 5*time.Second))
+	app.Manage(bites.Service{
+		Name:  "c1",
+		Start: func(context.Context) error { tr.markStarted(1); return nil },
+		Drain: func(context.Context) error { drains.Add(1); tr.markDrained(1); return nil },
+		Stop:  func(context.Context) error { tr.markStopped(1, true); return nil },
+	})
+	app.Manage(bites.Service{
+		Name: "c2",
+		Start: func(ctx context.Context) error {
+			close(entered)
+			<-ctx.Done()
+			// Small yield so beforeShutdown enters waitStart before Start returns the error.
+			time.Sleep(15 * time.Millisecond)
+			return errors.New("start failed during shutdown")
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- app.Serve(ctx, listenLoopback(t)) }()
+
+	<-entered
+	tr.markClosed()
+	cancel()
+	<-served
+	// Serve returns for the failed start before the Shutdown that the context's end began is over.
+	time.Sleep(50 * time.Millisecond)
+
+	if n := drains.Load(); n != 0 {
+		t.Fatalf("Drain was called %d times after the failed start had stopped its component", n)
+	}
+	tr.finish(true)
+	conform(t, folder(t), &tr.rec)
+}
+
+// TestAStartStillRunningIsNotDrained checks the DrainOnlyStarted plant: the Shutdown's grace ends
+// while Start(2) is running, and component 2, which never started, is not drained.
+func TestAStartStillRunningIsNotDrained(t *testing.T) {
+	var tr tracker
+	tr.snapLocked(map[string]any{"startPC": "init", "stopPC": "idle"})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	c1Stopped := make(chan struct{})
+	c2Stopped := make(chan struct{})
+	var drains2 atomic.Int32
+	app := bites.New(discardOpts(25*time.Millisecond, 2*time.Second))
+	app.Manage(bites.Service{
+		Name:  "c1",
+		Start: func(context.Context) error { tr.markStarted(1); return nil },
+		Stop:  func(context.Context) error { tr.markStopped(1, true); close(c1Stopped); return nil },
+	})
+	app.Manage(bites.Service{
+		Name: "c2",
+		Start: func(context.Context) error {
+			close(entered)
+			<-release
+			tr.markStarted(2)
+			return nil
+		},
+		Drain: func(context.Context) error { drains2.Add(1); tr.markDrained(2); return nil },
+		Stop:  func(context.Context) error { tr.markStopped(2, false); close(c2Stopped); return nil },
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- app.Serve(ctx, listenLoopback(t)) }()
+
+	<-entered
+	tr.markClosed()
+	cancel()
+	<-c1Stopped // the stop phase has run, so whatever was drained has been
+	close(release)
+	<-c2Stopped
+	<-served
+
+	if n := drains2.Load(); n != 0 {
+		t.Fatalf("Drain of a component whose Start was still running was called %d times", n)
+	}
+	tr.finish(false)
+	conform(t, folder(t), &tr.rec)
 }

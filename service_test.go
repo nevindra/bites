@@ -475,6 +475,211 @@ func TestBeforeShutdownIsSkippedByCloseAndStopStillRuns(t *testing.T) {
 	}
 }
 
+func TestEveryDrainRunsAtOnceAfterEveryBeforeShutdownAndBeforeTheFirstStop(t *testing.T) {
+	var e svcEvents
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+
+	// Each Drain waits for the other to have begun, so two that ran one after the other would not
+	// end before the grace did.
+	aIn, bIn := make(chan struct{}), make(chan struct{})
+	drain := func(name string, mine, other chan struct{}) func(context.Context) error {
+		return func(ctx context.Context) error {
+			close(mine)
+			select {
+			case <-other:
+				e.add(name + " drain")
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	a, b := e.recording("a"), e.recording("b")
+	a.Drain, b.Drain = drain("a", aIn, bIn), drain("b", bIn, aIn)
+	app.Manage(a, b)
+	bitetest.New(t, app)
+	if err := bites.ShutdownForTest(app, shutdownCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	got := e.list()
+	if want := []string{"a start", "b start", "b before", "a before"}; !slices.Equal(got[:4], want) {
+		t.Fatalf("got %v", got)
+	}
+	drains := slices.Sorted(slices.Values(got[4:6]))
+	if want := []string{"a drain", "b drain"}; !slices.Equal(drains, want) || !slices.Equal(got[6:], []string{"b stop", "a stop"}) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestDrainRunsOnceTheShutdownDelayIsOverBesideTheDrainOfTheRequestsInFlight(t *testing.T) {
+	var e svcEvents
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk, ShutdownDelay: 5 * time.Second})
+	entered, release, draining := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	app.Public().Get("/slow", func(context.Context, Empty) (struct{}, error) {
+		close(entered)
+		<-release
+		e.add("request done")
+		return struct{}{}, nil
+	})
+	app.Manage(bites.Service{
+		Name:  "listener",
+		Drain: func(context.Context) error { close(draining); return nil },
+		Stop:  func(context.Context) error { e.add("stop"); return nil },
+	})
+	c := bitetest.New(t, app)
+	answered := make(chan struct{})
+	go func() { defer close(answered); c.Do(req("GET", "/slow")) }()
+	svcWithin(t, "the request", func() { <-entered })
+
+	armed := clk.Pending() // the request's own deadline is among them
+	done := make(chan error, 1)
+	go func() { done <- bites.ShutdownForTest(app, shutdownCtx(t)) }()
+	svcEventually(t, "the delay's timer", func() bool { return clk.Pending() > armed })
+	select {
+	case <-draining:
+		t.Fatal("Drain ran during the shutdown delay")
+	default:
+	}
+	clk.Advance(5 * time.Second)
+	svcWithin(t, "Drain while a request is still in flight", func() { <-draining })
+	if e.has("stop") {
+		t.Fatalf("a Stop ran before the requests were drained: %v", e.list())
+	}
+	close(release)
+	svcWithin(t, "the request's answer", func() { <-answered })
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got, want := e.list(), []string{"request done", "stop"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestDrainIsNotCalledByCloseNorByAStartThatFailed(t *testing.T) {
+	t.Run("close", func(t *testing.T) {
+		var e svcEvents
+		app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+		s := e.recording("a")
+		s.Drain = func(context.Context) error { e.add("a drain"); return nil }
+		app.Manage(s)
+		bitetest.New(t, app)
+		if err := bites.CloseForTest(app); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := e.list(), []string{"a start", "a stop"}; !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+	t.Run("a failed start", func(t *testing.T) {
+		var e svcEvents
+		app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+		s := e.recording("a")
+		s.Drain = func(context.Context) error { e.add("a drain"); return nil }
+		app.Manage(s, bites.Service{Name: "broken", Start: func(context.Context) error { return errors.New("no") }})
+		_, served := svcServeTCP(t, app)
+		if err := <-served; err == nil {
+			t.Fatal("Serve returned nil for a start that failed")
+		}
+		if got, want := e.list(), []string{"a start", "a stop"}; !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+}
+
+func TestADrainThatIgnoresItsContextIsAbandonedLoggedAndTheStopsStillRun(t *testing.T) {
+	var e svcEvents
+	log, logger := newSvcLogBuf()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: logger})
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	app.Manage(bites.Service{
+		Name:  "stuck",
+		Drain: func(context.Context) error { <-block; return nil },
+		Stop:  func(context.Context) error { e.add("stop"); return nil },
+	})
+	bitetest.New(t, app)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	var err error
+	svcWithin(t, "Shutdown", func() { err = bites.ShutdownForTest(app, ctx) })
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), `service "stuck": Drain`) {
+		t.Fatalf("Shutdown returned %v", err)
+	}
+	if !e.has("stop") {
+		t.Fatal("Stop did not run after an abandoned Drain")
+	}
+	if want := "Drain did not return before the shutdown context ended; it is abandoned"; !strings.Contains(log.String(), want) {
+		t.Fatalf("the log does not say %q:\n%s", want, log.String())
+	}
+}
+
+func TestTheErrorsAndPanicsOfTheDrainsAreReturnedByTheShutdown(t *testing.T) {
+	var e svcEvents
+	log, logger := newSvcLogBuf()
+	app := bites.New(bites.Options{Clock: bitetest.NewClock(), Logger: logger})
+	failed := errors.New("flush failed")
+	app.Manage(
+		bites.Service{Name: "fails", Drain: func(context.Context) error { return failed }, Stop: func(context.Context) error { e.add("fails stop"); return nil }},
+		bites.Service{Name: "panics", Drain: func(context.Context) error { panic("boom") }, Stop: func(context.Context) error { e.add("panics stop"); return nil }},
+	)
+	bitetest.New(t, app)
+	err := bites.ShutdownForTest(app, shutdownCtx(t))
+	if !errors.Is(err, failed) || !strings.Contains(err.Error(), `service "panics": Drain: panic: boom`) {
+		t.Fatalf("Shutdown returned %v", err)
+	}
+	if got, want := e.list(), []string{"panics stop", "fails stop"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for _, want := range []string{"bites: service drain failed", "bites: panic in a service function"} {
+		if !strings.Contains(log.String(), want) {
+			t.Fatalf("the log does not say %q:\n%s", want, log.String())
+		}
+	}
+}
+
+func TestCloseDuringADrainCancelsItsContextAndStopsOnlyOnceItHasReturned(t *testing.T) {
+	var e svcEvents
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	running, cancelled, finish := make(chan struct{}), make(chan error, 1), make(chan struct{})
+	app.Manage(bites.Service{
+		Name: "listener",
+		Drain: func(ctx context.Context) error {
+			close(running)
+			<-ctx.Done()
+			cancelled <- context.Cause(ctx)
+			<-finish
+			e.add("drain returned")
+			return nil
+		},
+		Stop: func(context.Context) error { e.add("stop"); return nil },
+	})
+	bitetest.New(t, app)
+	shut, closed := make(chan error, 1), make(chan error, 1)
+	go func() { shut <- bites.ShutdownForTest(app, shutdownCtx(t)) }()
+	svcWithin(t, "Drain", func() { <-running })
+	go func() { closed <- bites.CloseForTest(app) }()
+	var cause error
+	svcWithin(t, "the cancel of the Drain's context", func() { cause = <-cancelled })
+	if !errors.Is(cause, bites.ErrServerClosed) {
+		t.Fatalf("the cause is %v, want ErrServerClosed", cause)
+	}
+	time.Sleep(20 * time.Millisecond) // long enough for a Stop that did not wait to have run
+	if e.has("stop") {
+		t.Fatalf("Stop ran beside the Drain: %v", e.list())
+	}
+	close(finish)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-shut; err != nil {
+		t.Fatal(err)
+	}
+	if got, want := e.list(), []string{"drain returned", "stop"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 func TestEveryStopRunsEvenWhenAnEarlierOneReturnedAnError(t *testing.T) {
 	var e svcEvents
 	app := bites.New(bites.Options{Clock: bitetest.NewClock()})

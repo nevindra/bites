@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/protoadapt"
 )
 
@@ -95,7 +97,17 @@ func (s *Server) unary(ctx context.Context, req any, _ *grpc.UnaryServerInfo, ha
 // stream is the interceptor of every streaming call, as method is of a unary one.
 func (s *Server) stream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 	c := s.begin(ss.Context(), info.FullMethod)
-	ctx := s.callContext(ss.Context(), c)
+	parent := ss.Context()
+	// A stream with neither direction is a unary method a hand-written desc states as a stream.
+	svc := s.services[serviceOf(info.FullMethod)]
+	live := svc != nil && svc.live && (info.IsClientStream || info.IsServerStream)
+	if live {
+		cctx, cancel := context.WithCancelCause(parent)
+		defer cancel(nil)
+		defer context.AfterFunc(s.leaving, func() { cancel(bites.ErrServerClosed) })()
+		parent = cctx
+	}
+	ctx := s.callContext(parent, c)
 	defer func() {
 		if v := recover(); v != nil {
 			err = s.panicked(c, v)
@@ -105,10 +117,92 @@ func (s *Server) stream(srv any, ss grpc.ServerStream, info *grpc.StreamServerIn
 	if err := s.check(ctx, c); err != nil {
 		return err
 	}
-	if err := handler(srv, &callStream{ServerStream: ss, ctx: ctx, call: c}); err != nil {
+	stream := &callStream{ServerStream: ss, ctx: ctx, call: c}
+	if live {
+		err = handler(srv, liveStream{stream})
+	} else {
+		err = handler(srv, stream)
+	}
+	cut := live && context.Cause(parent) == bites.ErrServerClosed
+	if cut && cutShort(err) {
+		return errLeaving
+	}
+	if err != nil {
 		return s.toStatus(c, err)
 	}
 	return nil
+}
+
+// cutShort is whether err, from a live stream the drain cancelled, says no more than that: nil, a
+// cancelled or unknown result, or the cause itself. Its client is told to call again.
+func cutShort(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, bites.ErrServerClosed) {
+		return true
+	}
+	st, ok := status.FromError(err)
+	return ok && (st.Code() == codes.Canceled || st.Code() == codes.Unknown)
+}
+
+// errLeaving is what a live stream the drain cut ends with: codes.Unavailable to the client, and
+// bites.ErrServerClosed to errors.Is in a handler whose RecvMsg returned it.
+var errLeaving error = leavingError{}
+
+type leavingError struct{}
+
+func (leavingError) Error() string { return "grpcbites: the server is shutting down" }
+
+func (leavingError) Unwrap() error { return bites.ErrServerClosed }
+
+func (leavingError) GRPCStatus() *status.Status {
+	return status.New(codes.Unavailable, "the server is shutting down")
+}
+
+// liveStream is the ServerStream of a live method: its RecvMsg returns when the drain starts.
+// grpc-go ends a RecvMsg only with its stream, and the context of the call does not reach it, so
+// the message is received on a goroutine of its own into a value of its own; the goroutine ends
+// once the handler has returned and grpc-go has closed the stream.
+type liveStream struct{ *callStream }
+
+func (l liveStream) RecvMsg(m any) error {
+	left := func() bool { return context.Cause(l.ctx) == bites.ErrServerClosed }
+	if left() {
+		return errLeaving // and a receive left behind is never joined by a second one
+	}
+	into, move := emptyLike(m)
+	if into == nil {
+		return l.callStream.RecvMsg(m)
+	}
+	got := make(chan error, 1)
+	go func() { got <- l.ServerStream.RecvMsg(into) }()
+	var err error
+	select {
+	case err = <-got:
+	case <-l.ctx.Done():
+		if left() {
+			return errLeaving
+		}
+		err = <-got // the call is over for another reason: grpc-go's own answer
+	}
+	if err == nil {
+		move()
+	}
+	l.call.lose(err)
+	return err
+}
+
+// emptyLike is a new empty message of m's type, and what moves it into m without copying what it
+// holds. It is nil when m is not a pointer, which no codec can decode into.
+func emptyLike(m any) (into any, move func()) {
+	v := reflect.ValueOf(m)
+	if v.Kind() != reflect.Pointer || v.IsNil() {
+		return nil, nil
+	}
+	if pm, ok := m.(proto.Message); ok {
+		into = pm.ProtoReflect().New().Interface() // the only way an empty dynamicpb message is usable
+	} else {
+		into = reflect.New(v.Type().Elem()).Interface()
+	}
+	return into, func() { v.Elem().Set(reflect.ValueOf(into).Elem()) }
 }
 
 // lose records a failure to receive or send a message. grpc-go has written it to the client as the

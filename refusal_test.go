@@ -1019,7 +1019,7 @@ func TestEveryMistakeInAServiceOrATaskIsRefusedAtRegistrationWithTheMessageWritt
 		{"a Service whose name has a quote is refused", func(a *bites.App) { here(); a.Manage(bites.Service{Name: `a"b`, Stop: svcNoop}) },
 			"app: Manage: argument 1 is a Service with no usable name: set Name, the word the log and the errors call it by, with no space, quote or control character", false},
 		{"a Service with no function is refused", func(a *bites.App) { here(); a.Manage(bites.Service{Name: "queue"}) },
-			`app: Manage: argument 1 is a Service "queue" with no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them`, false},
+			`app: Manage: argument 1 is a Service "queue" with no Start, BeforeShutdown, Drain or Stop: a service with nothing to run is a mistake; set at least one of them`, false},
 		{"a Service registered twice is refused naming both places", func(a *bites.App) {
 			a.Manage(atFirst(bites.Service{Name: "queue", Stop: svcNoop}))
 			a.Manage(at(bites.Service{Name: "queue", Stop: svcNoop}))

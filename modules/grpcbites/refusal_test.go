@@ -123,6 +123,8 @@ func TestEveryMistakeIsRefusedWithTheMessageWrittenForIt(t *testing.T) {
 			"Guard: policy 1 is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey or bites.BearerToken\n\tregistered at refusal_test.go:%d"},
 		{"a nil Server", func(*bites.App) { var s *grpcbites.Server; here(); s.Public() },
 			"grpcbites: Public: the Server is nil: make one with grpcbites.New(app, options)\n\tregistered at refusal_test.go:%d"},
+		{"a nil Registrar Live", func(*bites.App) { var r *grpcbites.Registrar; here(); r.Live() },
+			"grpcbites: Live: the Registrar is nil: get one from srv.Public() or srv.Require(policy)\n\tregistered at refusal_test.go:%d"},
 		{"a nil Registrar GetServiceInfo", func(*bites.App) { var r *grpcbites.Registrar; here(); r.GetServiceInfo() },
 			"grpcbites: GetServiceInfo: the Registrar is nil: get one from srv.Public() or srv.Require(policy)\n\tregistered at refusal_test.go:%d"},
 		{"an invalid Options.Addr", func(a *bites.App) { here(); grpcbites.New(a, grpcbites.Options{Addr: "bad addr"}) },

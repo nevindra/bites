@@ -277,6 +277,8 @@ When the context ends the app:
 3. Closes idle connections at once.
 4. Lets requests in flight finish, marking their connections `Connection: close`.
 
+Each [`Service`](../reference/app.md#service)'s `Drain` runs beside steps 2 to 4, in the same grace. [gRPC](./grpc.md#deploying) drains this way.
+
 Then:
 
 - A [live stream](./streaming.md#ending-streams-when-the-client-leaves-or-the-server-stops) (an `Events`, or a `Stream` with `Live` set) has its context cancelled with the cause `ErrServerClosed`, so a deploy does not wait the full grace for it. A plain `Stream`, a large download, drains.
@@ -352,7 +354,31 @@ func newOrdersApp(pool *Pool, queue *Consumer) *bites.App {
 - **`ListenAndServe` returns only after the stops have finished**, so `main` returning does not cut them. A function that ignores its context is abandoned and logged when the grace ends.
 - **[`Options.ComponentTimeout`](../reference/app.md#options)** (**30 seconds** by default) bounds `Migrate`, `Check` and a start, and a stop called with a context already done.
 
-A Component's `Run` or `Close` must not wait for the drain it is part of. For what has no type of its own, give a [`bites.Service`](../reference/app.md#service): a name with `Start`, `BeforeShutdown` and `Stop` functions.
+A Component's `Run` or `Close` must not wait for the drain it is part of. For what has no type of its own, give a [`bites.Service`](../reference/app.md#service): a name with `Start`, `BeforeShutdown`, `Drain` and `Stop` functions.
+
+### A listener of your own
+
+Give a server the app does not run a `Drain`, so it stops accepting when the app does.
+
+<!-- compiles: decls -->
+```go
+// adminServer is a second server, on a listener of its own.
+func adminServer(srv *http.Server, ln net.Listener) bites.Service {
+	return bites.Service{
+		Name: "admin",
+		Start: func(context.Context) error {
+			go srv.Serve(ln)
+			return nil
+		},
+		Drain: srv.Shutdown,
+		Stop:  func(context.Context) error { return srv.Close() },
+	}
+}
+```
+
+- It serves through `Options.ShutdownDelay`, as the app does.
+- Every `Drain` and the app's own drain run at once, and the first `Stop` waits for them all.
+- `Stop` also runs without a `Drain` before it: a failed start, the end of a test.
 
 ### Periodic work and a background worker
 

@@ -74,3 +74,53 @@ func (c echoClient) Count(ctx context.Context, s string) ([]string, error) {
 		got = append(got, out.GetValue())
 	}
 }
+
+// streams is the test.Streams service: Follow sends one message and then waits, for the context or
+// for release; Talk echoes what it is sent until the client closes.
+type StreamsServer interface {
+	Follow(*wrapperspb.StringValue, grpc.ServerStreamingServer[wrapperspb.StringValue]) error
+	Talk(grpc.BidiStreamingServer[wrapperspb.StringValue, wrapperspb.StringValue]) error
+}
+
+var streamsDesc = grpc.ServiceDesc{
+	ServiceName: "test.Streams",
+	HandlerType: (*StreamsServer)(nil),
+	Streams: []grpc.StreamDesc{
+		{StreamName: "Follow", Handler: followHandler, ServerStreams: true},
+		{StreamName: "Talk", Handler: talkHandler, ServerStreams: true, ClientStreams: true},
+	},
+}
+
+func followHandler(srv any, stream grpc.ServerStream) error {
+	in := new(wrapperspb.StringValue)
+	if err := stream.RecvMsg(in); err != nil {
+		return err
+	}
+	return srv.(StreamsServer).Follow(in, &grpc.GenericServerStream[wrapperspb.StringValue, wrapperspb.StringValue]{ServerStream: stream})
+}
+
+func talkHandler(srv any, stream grpc.ServerStream) error {
+	return srv.(StreamsServer).Talk(&grpc.GenericServerStream[wrapperspb.StringValue, wrapperspb.StringValue]{ServerStream: stream})
+}
+
+// stream opens method of test.Streams on cc, sends s and returns the stream once one message has
+// come back, so that the handler is running.
+func openStream(ctx context.Context, cc grpc.ClientConnInterface, method, s string) (grpc.ClientStream, error) {
+	desc := &streamsDesc.Streams[0]
+	if method == "Talk" {
+		desc = &streamsDesc.Streams[1]
+	}
+	st, err := cc.NewStream(ctx, desc, "/test.Streams/"+method)
+	if err != nil {
+		return nil, err
+	}
+	if err := st.SendMsg(wrapperspb.String(s)); err != nil {
+		return nil, err
+	}
+	if method == "Follow" {
+		if err := st.CloseSend(); err != nil {
+			return nil, err
+		}
+	}
+	return st, st.RecvMsg(new(wrapperspb.StringValue))
+}

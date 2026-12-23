@@ -28,7 +28,7 @@ app.ListenAndServe(ctx, ":8080") // HTTP on 8080, gRPC on 9090
 `grpcbites.New` makes the server and hands it to the app as a Component. You do not give it to `app.Manage` yourself.
 
 - It starts listening after `app.Check` and after the HTTP listener is bound.
-- It stops after the app's drain, letting the calls in flight finish within the shutdown grace.
+- It [drains with the app](#deploying), letting the calls in flight finish within the shutdown grace.
 - `reflection.Register(srv.Public())` (or `srv.Require(...)`) works as usual because [`Registrar.GetServiceInfo`](../reference/grpcbites.md#grpcbitesregistrargetserviceinfo) implements `reflection.GRPCServer`.
 
 ## Who may call a service
@@ -140,6 +140,56 @@ For metrics and spans, give otelgrpc's handler:
 
 ```go
 grpcbites.Options{StatsHandlers: []stats.Handler{otelgrpc.NewServerHandler()}}
+```
+
+## Deploying
+
+gRPC drains with the app's HTTP side, on the same context.
+
+- During `Options.ShutdownDelay`, new calls are still answered.
+- Then both stop accepting at once. gRPC sends GOAWAY.
+- Calls in flight have the rest of `Options.ShutdownGrace`. What is left is cut, and `ListenAndServe` returns an error.
+
+See [shutting down](./deploying.md#shutting-down-without-dropping-requests).
+
+### Live streams
+
+Register a service whose streams end only when the client leaves on [`Live`](../reference/grpcbites.md#grpcbitesregistrarlive):
+
+```go
+feedpb.RegisterFeedServer(srv.Require(bites.Authenticated[User]()).Live(), feed)
+```
+
+```go
+func (f *feed) Follow(in *feedpb.FollowRequest, st grpc.ServerStreamingServer[feedpb.Event]) error {
+	for {
+		select {
+		case <-st.Context().Done():
+			return st.Context().Err() // the client gets Unavailable when a deploy cut it
+		case e := <-f.events:
+			if err := st.Send(e); err != nil {
+				return err
+			}
+		}
+	}
+}
+```
+
+Without it, such a stream holds every deploy for the whole grace.
+
+- When the drain starts, the stream's context is cancelled with the cause `bites.ErrServerClosed`.
+- A `Recv` that is waiting returns an error that `errors.Is` reports as `bites.ErrServerClosed`.
+- The client gets `Unavailable`, so it calls another instance. A status of another code is kept.
+- The health `Watch` and the reflection services are live without `Live`.
+- A stream of any other service finishes within the grace. Unary calls are never live.
+
+The health service says `SERVING` until then. To tell its clients during the delay:
+
+```go
+app.Manage(bites.Service{Name: "grpc-health", BeforeShutdown: func(context.Context) error {
+	healthServer.Shutdown() // NOT_SERVING for every service
+	return nil
+}})
 ```
 
 ## Testing

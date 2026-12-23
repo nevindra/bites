@@ -1,14 +1,15 @@
 ---------------------------- MODULE AppShutdown ----------------------------
 \* Models the Component start and shutdown protocol of bites (ADR 0079):
 \*   service.go: App.beginComponents, App.runStarts, lifecycle.markClosed,
-\*               App.beforeShutdown, App.stopServices.
+\*               App.beforeShutdown, App.startDrains, App.stopServices.
 \*
 \* Actors:
 \*   - Starter: runs Start for components 1..N in order; on Start failure marks
 \*     beforeOnce done, runs stopServices, then closes startDone.
 \*   - Stopper: calls markClosed, waits for startDone (bounded by shutdown ctx),
-\*     runs beforeOnce, then runs stopServices in reverse order (stopping only
-\*     started components).
+\*     runs beforeOnce, starts the Drain of every started component, then runs
+\*     stopServices in reverse order (stopping only started components).
+\*   - Drains: each runs on a goroutine of its own and returns at any time.
 \*
 \* Plants (TRUE in the code; FALSE brings back a bug):
 \*   - WaitOutsideBeforeOnce: beforeShutdown calls waitStart before entering
@@ -24,6 +25,10 @@
 \*   - CloseUnreached: stopServices releases every component past lc.live (an
 \*     io.Closer is closed, a Service of a Stop alone is stopped), however the
 \*     start ended: a failure before the first Start included.
+\*   - NoDrainOnceStopping: startDrains calls no Drain once stopTaken is set.
+\*   - DrainOnlyStarted: startDrains checks ls.started before calling Drain.
+\*   - StopWaitsForDrains: stopServices waits for every Drain before its first
+\*     Stop.
 
 EXTENDS Naturals, Sequences
 
@@ -34,11 +39,14 @@ CONSTANTS
     NoDoubleStop,
     ReverseStopOrder,
     OnlyStopStarted,
-    CloseUnreached
+    CloseUnreached,
+    NoDrainOnceStopping,
+    DrainOnlyStarted,
+    StopWaitsForDrains
 
 VARIABLES
     startPC,        \* "init" | "starting" | "late_stop" | "fail_before" | "fail_stop" | "done"
-    stopPC,         \* "idle" | "wait_start" | "before" | "stopping" | "done"
+    stopPC,         \* "idle" | "wait_start" | "before" | "drain" | "stopping" | "done"
     nextIdx,        \* next component index for Starter (1..N+1)
     liveCount,      \* len(lc.live) (0..N)
     started,        \* [1..N -> BOOLEAN] ground truth: Start(i) returned nil
@@ -52,11 +60,14 @@ VARIABLES
     beforeOwner,    \* "none" | "stopper" | "done"
     stopTaken,      \* lc.stopTaken
     stopDone,       \* close(lc.stopDone)
-    released        \* [1..N -> 0..2] releases of a component as one never reached
+    released,       \* [1..N -> 0..2] releases of a component as one never reached
+    draining,       \* [1..N -> BOOLEAN] Drain(i) is running
+    drained,        \* [1..N -> BOOLEAN] Drain(i) has returned
+    hasDrain        \* [1..N -> BOOLEAN] component i has a Drain function
 
 vars == <<startPC, stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
           stopOrder, stopSnap, stopIdx, closed, startDone, beforeOwner,
-          stopTaken, stopDone, released>>
+          stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 Comps == 1..N
 
@@ -77,6 +88,11 @@ Init ==
     /\ stopTaken = FALSE
     /\ stopDone = FALSE
     /\ released = [i \in Comps |-> 0]
+    /\ draining = [i \in Comps |-> FALSE]
+    /\ drained = [i \in Comps |-> FALSE]
+    /\ hasDrain \in [Comps -> BOOLEAN]
+
+NoDrainRuns == \A j \in Comps : ~draining[j]
 
 \* stopServices' release of what lc.live does not hold when it takes it.
 ReleaseUnreached ==
@@ -98,7 +114,7 @@ StartBegin ==
            /\ UNCHANGED startDone
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, beforeOwner,
-                   stopTaken, stopDone, released>>
+                   stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* Starter appends nextIdx to lc.live and begins Start(nextIdx), or aborts if closed.
 StartEnter ==
@@ -113,7 +129,7 @@ StartEnter ==
            /\ liveCount' = nextIdx
            /\ UNCHANGED <<startPC, startDone>>
     /\ UNCHANGED <<stopPC, nextIdx, started, lsStarted, stopCount, stopOrder,
-                   stopSnap, stopIdx, closed, beforeOwner, stopTaken, stopDone, released>>
+                   stopSnap, stopIdx, closed, beforeOwner, stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* Start(nextIdx) succeeds; if stopTaken is already true, runStarts enters late_stop
 \* (and with NoDoubleStop leaves ls.started FALSE so stopServices does not also stop it).
@@ -132,7 +148,7 @@ StartSucceed ==
            /\ nextIdx' = nextIdx + 1
            /\ UNCHANGED <<startDone, startPC>>
     /\ UNCHANGED <<stopPC, liveCount, stopCount, stopOrder, stopSnap, stopIdx,
-                   closed, beforeOwner, stopTaken, stopDone, released>>
+                   closed, beforeOwner, stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* runStarts stops a late-finishing component itself after observing stopTaken = TRUE.
 StartLateStop ==
@@ -142,7 +158,7 @@ StartLateStop ==
     /\ startDone' = TRUE
     /\ startPC' = "done"
     /\ UNCHANGED <<stopPC, liveCount, started, lsStarted, stopOrder, stopSnap,
-                   stopIdx, closed, beforeOwner, stopTaken, stopDone, released>>
+                   stopIdx, closed, beforeOwner, stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* All N components started.
 StartAllDone ==
@@ -152,7 +168,7 @@ StartAllDone ==
     /\ startPC' = "done"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, beforeOwner,
-                   stopTaken, stopDone, released>>
+                   stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* A Migrate or a Check fails, before the first Start: lc.live is empty.
 FailBeforeStarts ==
@@ -161,7 +177,7 @@ FailBeforeStarts ==
     /\ startPC' = "fail_before"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   beforeOwner, stopTaken, stopDone, released>>
+                   beforeOwner, stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* Start(nextIdx) fails: must skip beforeOnce, stop already-started components, then close startDone.
 StartFail ==
@@ -171,7 +187,7 @@ StartFail ==
     /\ startPC' = "fail_before"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   beforeOwner, stopTaken, stopDone, released>>
+                   beforeOwner, stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* Starter executes lc.beforeOnce.Do(func(){}) on failure.
 StarterTakeBeforeOnce ==
@@ -181,7 +197,7 @@ StarterTakeBeforeOnce ==
     /\ startPC' = "fail_stop"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   stopTaken, stopDone, released>>
+                   stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* Starter acquires stopOnce on failure (if stopper has not taken it yet).
 StarterStopBegin ==
@@ -192,9 +208,10 @@ StarterStopBegin ==
     /\ stopIdx' = IF ReverseStopOrder THEN liveCount ELSE 1
     /\ ReleaseUnreached
     /\ UNCHANGED <<startPC, stopPC, nextIdx, liveCount, started, lsStarted,
-                   stopCount, stopOrder, closed, startDone, beforeOwner, stopDone>>
+                   stopCount, stopOrder, closed, startDone, beforeOwner, stopDone, draining, drained, hasDrain>>
 
 StarterStopStep ==
+    /\ StopWaitsForDrains => NoDrainRuns
     /\ startPC = "fail_stop"
     /\ stopTaken
     /\ ~stopDone
@@ -210,7 +227,7 @@ StarterStopStep ==
               /\ UNCHANGED <<stopCount, stopOrder>>
        /\ stopIdx' = IF ReverseStopOrder THEN stopIdx - 1 ELSE stopIdx + 1
     /\ UNCHANGED <<startPC, stopPC, nextIdx, liveCount, started, lsStarted,
-                   stopSnap, closed, startDone, beforeOwner, stopTaken, stopDone, released>>
+                   stopSnap, closed, startDone, beforeOwner, stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 StarterStopFinish ==
     /\ startPC = "fail_stop"
@@ -220,7 +237,7 @@ StarterStopFinish ==
     /\ startDone' = TRUE
     /\ startPC' = "done"
     /\ UNCHANGED <<stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
-                   stopOrder, stopSnap, stopIdx, closed, beforeOwner, stopTaken, released>>
+                   stopOrder, stopSnap, stopIdx, closed, beforeOwner, stopTaken, released, draining, drained, hasDrain>>
 
 \* --- Stopper actions (Shutdown: beforeShutdown + stopServices) ---
 
@@ -236,7 +253,7 @@ StopCall ==
            /\ beforeOwner' = IF beforeOwner = "none" THEN "stopper" ELSE "done"
            /\ stopPC' = "wait_start"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
-                   stopOrder, stopSnap, stopIdx, startDone, stopTaken, stopDone, released>>
+                   stopOrder, stopSnap, stopIdx, startDone, stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* Stopper waits for startDone (or proceeds if start has not begun yet).
 StopWaitDone ==
@@ -250,7 +267,7 @@ StopWaitDone ==
     /\ stopPC' = "before"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   stopTaken, stopDone, released>>
+                   stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 \* Stopper's waitStart(ctx) returns early while Start(nextIdx) is still in flight.
 StopWaitEarly ==
@@ -263,10 +280,31 @@ StopWaitEarly ==
     /\ stopPC' = "before"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   stopTaken, stopDone, released>>
+                   stopTaken, stopDone, released, draining, drained, hasDrain>>
+
+\* stopAll: every started component's Drain is called on a goroutine of its own,
+\* unless the stop phase has begun.
+StopperStartDrains ==
+    /\ stopPC = "before"
+    /\ draining' = [i \in Comps |->
+           /\ hasDrain[i]
+           /\ ~(NoDrainOnceStopping /\ stopTaken)
+           /\ IF DrainOnlyStarted THEN lsStarted[i] ELSE i <= liveCount]
+    /\ stopPC' = "drain"
+    /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
+                   stopOrder, stopSnap, stopIdx, closed, startDone, beforeOwner,
+                   stopTaken, stopDone, released, drained, hasDrain>>
+
+DrainReturn(i) ==
+    /\ draining[i]
+    /\ draining' = [draining EXCEPT ![i] = FALSE]
+    /\ drained' = [drained EXCEPT ![i] = TRUE]
+    /\ UNCHANGED <<startPC, stopPC, nextIdx, liveCount, started, lsStarted, stopCount,
+                   stopOrder, stopSnap, stopIdx, closed, startDone, beforeOwner,
+                   stopTaken, stopDone, released, hasDrain>>
 
 StopEnterStopServices ==
-    /\ stopPC = "before"
+    /\ stopPC = "drain"
     /\ IF stopTaken THEN
            /\ stopDone
            /\ stopPC' = "done"
@@ -278,9 +316,10 @@ StopEnterStopServices ==
            /\ ReleaseUnreached
            /\ stopPC' = "stopping"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
-                   stopOrder, closed, startDone, beforeOwner, stopDone>>
+                   stopOrder, closed, startDone, beforeOwner, stopDone, draining, drained, hasDrain>>
 
 StopperStopStep ==
+    /\ StopWaitsForDrains => NoDrainRuns
     /\ stopPC = "stopping"
     /\ ~stopDone
     /\ stopIdx >= 1 /\ stopIdx <= stopSnap
@@ -294,7 +333,7 @@ StopperStopStep ==
               /\ UNCHANGED <<stopCount, stopOrder>>
        /\ stopIdx' = IF ReverseStopOrder THEN stopIdx - 1 ELSE stopIdx + 1
     /\ UNCHANGED <<startPC, stopPC, nextIdx, liveCount, started, lsStarted,
-                   stopSnap, closed, startDone, beforeOwner, stopTaken, stopDone, released>>
+                   stopSnap, closed, startDone, beforeOwner, stopTaken, stopDone, released, draining, drained, hasDrain>>
 
 StopperStopFinish ==
     /\ stopPC = "stopping"
@@ -303,7 +342,7 @@ StopperStopFinish ==
     /\ stopPC' = "done"
     /\ UNCHANGED <<startPC, nextIdx, liveCount, started, lsStarted, stopCount,
                    stopOrder, stopSnap, stopIdx, closed, startDone,
-                   beforeOwner, stopTaken, released>>
+                   beforeOwner, stopTaken, released, draining, drained, hasDrain>>
 
 Done ==
     /\ startPC = "done"
@@ -325,6 +364,8 @@ Next ==
     \/ StopCall
     \/ StopWaitDone
     \/ StopWaitEarly
+    \/ StopperStartDrains
+    \/ \E i \in Comps : DrainReturn(i)
     \/ StopEnterStopServices
     \/ StopperStopStep
     \/ StopperStopFinish
@@ -361,5 +402,13 @@ UnreachedIsReleased ==
 \* What was reached is never also released as unreached.
 ReachedIsNotReleasedAsUnreached ==
     \A i \in Comps : released[i] > 0 => i > liveCount
+
+\* No Stop of the stop phase runs while a Drain does.
+NoStopBesideADrain ==
+    Len(stopOrder) > 0 => NoDrainRuns
+
+\* Only a component whose Start returned nil is drained.
+DrainedWereStarted ==
+    \A i \in Comps : (draining[i] \/ drained[i]) => started[i]
 
 =============================================================================

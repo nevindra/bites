@@ -216,6 +216,7 @@ field SeeOther.Location string
 field Server.Description string
 field Server.URL string
 field Service.BeforeShutdown func(ctx context.Context) error
+field Service.Drain func(ctx context.Context) error
 field Service.Name string
 field Service.Start func(ctx context.Context) error
 field Service.Stop func(ctx context.Context) error

@@ -24,7 +24,8 @@ import (
 // the Migrator's Migrate with every set of every MigrationSource (the sets of a MigrationTarget on
 // its own database), every Check, then every Run in
 // its own goroutine; then it serves requests. /readyz is the AND of every Ready. At stop it
-// drains, cancels the Run contexts in reverse, waits for them, then calls every Close in reverse.
+// drains (every Drain beside the drain of the requests), cancels the Run contexts in reverse, waits
+// for them, then calls every Close in reverse.
 
 // Component is a value whose lifetime the app manages, given to App.Manage. A Service, a job.Task,
 // a migrate.Set, a database pool, a store and a broker are Components. A type of your own is one by
@@ -104,7 +105,7 @@ type SecondaryDatabase interface {
 }
 
 // Service is the Component made of functions, for what has no type of its own: a name and up to
-// three functions, given to Manage. Every function is optional but at least one must be set.
+// four functions, given to Manage. Every function is optional but at least one must be set.
 //
 // Start runs before the app serves its first request, one Component at a time in Manage order: the
 // listener is already bound, and answers only the health paths and a 503 until the last has started.
@@ -117,9 +118,20 @@ type SecondaryDatabase interface {
 // BeforeShutdown runs when the drain starts, in reverse order, after readiness has failed and
 // before the shutdown delay and before the listener closes, while the app still serves.
 //
+// Drain runs once the shutdown delay is over, at the moment the app stops accepting and beside the
+// drain of its requests: every Drain and that drain at once, each on its own goroutine, with the
+// drain's context. The app waits for all of them before the first Stop. It is for a listener the
+// Component serves itself (another server, a consumer): stop accepting, let what is in flight end,
+// and return before ctx ends. It is called for a service whose Start had returned nil by then (or
+// that has none), never for one whose Start failed, and never after a failed start or by a close
+// that does not drain (a test's cleanup), as BeforeShutdown is not. An app that never started its
+// Components calls none. A close during a Drain cancels its ctx with
+// the cause ErrServerClosed and waits for it.
+//
 // Stop runs once the drain is over, in reverse order, with the drain's context. It is called for a
 // service whose Start returned nil (or that has none), never for one whose Start failed, and it
-// must work when BeforeShutdown never ran. Every Stop runs even when an earlier one failed.
+// must work when BeforeShutdown and Drain never ran. Every Stop runs even when an earlier one
+// failed.
 //
 // When a start ends early (a failed Migrate, Check or Start, or a context that ends), a Service
 // of a Stop alone that was never reached is stopped too, as an io.Closer is closed.
@@ -135,6 +147,9 @@ type Service struct {
 	Start func(ctx context.Context) error
 	// BeforeShutdown runs first when the drain starts; nil means nothing to do then.
 	BeforeShutdown func(ctx context.Context) error
+	// Drain empties a listener the service serves itself, beside the drain of the app's requests;
+	// nil means there is none.
+	Drain func(ctx context.Context) error
 	// Stop releases the service once the drain is over; nil means nothing to release.
 	Stop func(ctx context.Context) error
 }
@@ -274,8 +289,8 @@ func serviceOf(s Service, what string) (serviceEntry, error) {
 	if badServiceName(s.Name) {
 		return serviceEntry{}, errors.New("is " + what + " with no usable name: set Name, the word the log and the errors call it by, with no space, quote or control character")
 	}
-	if s.Start == nil && s.BeforeShutdown == nil && s.Stop == nil {
-		return serviceEntry{}, fmt.Errorf("is %s %q with no Start, BeforeShutdown or Stop: a service with nothing to run is a mistake; set at least one of them", what, s.Name)
+	if s.Start == nil && s.BeforeShutdown == nil && s.Drain == nil && s.Stop == nil {
+		return serviceEntry{}, fmt.Errorf("is %s %q with no Start, BeforeShutdown, Drain or Stop: a service with nothing to run is a mistake; set at least one of them", what, s.Name)
 	}
 	return serviceEntry{Service: s, named: true}, nil
 }
@@ -509,9 +524,15 @@ type lifecycle struct {
 
 	beforeOnce sync.Once
 	beforeErr  error
-	stopOnce   sync.Once
-	stopDone   chan struct{} // closed when the Stop phase has ended
-	stopErr    error
+
+	closing     bool                    // close was called: no Drain starts; guarded by mu
+	drained     chan struct{}           // closed when every Drain has ended; nil while none was started; guarded by mu
+	drainCancel context.CancelCauseFunc // ends the context of the Drains, for close; guarded by mu
+	drainErr    error                   // written before drained is closed
+
+	stopOnce sync.Once
+	stopDone chan struct{} // closed when the Stop phase has ended
+	stopErr  error
 }
 
 func (lc *lifecycle) wait() time.Duration {
@@ -756,10 +777,54 @@ func (a *App) beforeShutdown(ctx context.Context) error {
 	return lc.beforeErr
 }
 
-// stopServices runs the Stop functions once, in reverse order, and ends the stop phase. It is the
-// one cleanup of every way a start ends (a failed Migrate, Check or Start, a context that ends
-// during any of them): what was never reached is released first, then what was started. Every
-// caller gets the joined errors.
+// startDrains calls the Drain of every started service, each on its own goroutine, and returns at
+// once: stopServices waits for them. After a close, or once the stop phase has begun, it calls none.
+func (a *App) startDrains(ctx context.Context) {
+	lc := &a.life
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if lc.drained != nil || lc.closing || lc.stopTaken {
+		return
+	}
+	var drains []*liveService
+	for i := len(lc.live) - 1; i >= 0; i-- {
+		if ls := lc.live[i]; ls.started && ls.Drain != nil {
+			drains = append(drains, ls)
+		}
+	}
+	if len(drains) == 0 {
+		return
+	}
+	dctx, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	lc.drained, lc.drainCancel = done, cancel
+	errs := make([]error, len(drains))
+	var wg sync.WaitGroup
+	for i, ls := range drains {
+		wg.Go(func() { errs[i] = a.invoke(ls.Name, "Drain", ls.Drain, dctx, false) })
+	}
+	go func() {
+		wg.Wait()
+		cancel(nil)
+		lc.drainErr = joinErrors(errs...)
+		close(done)
+	}()
+}
+
+// endDrains is close's part: no Drain starts from now on, and the context of those running ends.
+func (lc *lifecycle) endDrains() {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	lc.closing = true
+	if lc.drainCancel != nil {
+		lc.drainCancel(ErrServerClosed)
+	}
+}
+
+// stopServices runs the Stop functions once, in reverse order, after every Drain has ended, and
+// ends the stop phase. It is the one cleanup of every way a start ends (a failed Migrate, Check or
+// Start, a context that ends during any of them): what was never reached is released first, then
+// what was started. Every caller gets the joined errors, those of the Drains among them.
 func (a *App) stopServices(ctx context.Context) error {
 	lc := &a.life
 	if len(lc.services) == 0 {
@@ -769,7 +834,13 @@ func (a *App) stopServices(ctx context.Context) error {
 		lc.mu.Lock()
 		lc.stopTaken = true
 		live := append([]*liveService(nil), lc.live...)
+		drained := lc.drained
 		lc.mu.Unlock()
+		var drainErr error
+		if drained != nil {
+			<-drained
+			drainErr = lc.drainErr
+		}
 		unreached := a.stopUnreached(ctx, len(live))
 		var errs []error
 		for i := len(live) - 1; i >= 0; i-- {
@@ -784,7 +855,7 @@ func (a *App) stopServices(ctx context.Context) error {
 				}
 			}
 		}
-		lc.stopErr = joinErrors(append([]error{unreached}, errs...)...)
+		lc.stopErr = joinErrors(append([]error{drainErr, unreached}, errs...)...)
 		close(lc.stopDone)
 	})
 	return lc.stopErr
@@ -875,13 +946,17 @@ func (a *App) invoke(name, phase string, fn func(context.Context) error, ctx con
 		abandoned = overTimeout()
 		what = abandoned
 	case <-done:
-		if late = (phase == "Migrate" || phase == "Check") && errors.Is(ctx.Err(), context.DeadlineExceeded); late {
+		late = (phase == "Migrate" || phase == "Check") && errors.Is(ctx.Err(), context.DeadlineExceeded)
+		// A Drain that close cancelled is waited for too, so that no Stop runs beside it.
+		if cut := phase == "Drain" && errors.Is(context.Cause(ctx), ErrServerClosed); late || cut {
 			t := time.NewTimer(abandonSlack)
 			defer t.Stop()
 			select {
 			case err = <-res:
 			case <-t.C:
-				abandoned = overTimeout()
+				if abandoned = overTimeout(); cut {
+					abandoned = "Drain did not return after the app was closed"
+				}
 				what = abandoned
 			}
 			break
@@ -904,6 +979,8 @@ func (a *App) invoke(name, phase string, fn func(context.Context) error, ctx con
 		msg, failed = "bites: service started", "bites: service start failed"
 	case "BeforeShutdown":
 		msg, failed = "bites: service left", "bites: service leave failed"
+	case "Drain":
+		msg, failed = "bites: service drained", "bites: service drain failed"
 	case "Migrate":
 		msg, failed = "bites: migrations ran", "bites: migrations failed"
 	case "Check":

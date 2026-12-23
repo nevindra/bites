@@ -21,6 +21,11 @@
 // text logged. A panic is recovered, logged with its stack and answered codes.Internal. Each call is
 // one log record, "grpc", through the app's logger.
 //
+// The server drains with the app (ADR 0079): it goes on answering during the ShutdownDelay, then
+// stops accepting, sends GOAWAY and lets the calls in flight end beside the drain of the HTTP
+// requests, within the same grace. A live stream (Registrar.Live, the health service's Watch, the
+// reflection services) is cancelled as that drain starts.
+//
 // Metrics and spans are not built here: give otelgrpc's stats handler in Options.StatsHandlers.
 package grpcbites
 
@@ -119,7 +124,7 @@ type Options struct {
 }
 
 // Server is a gRPC server of an app (ADR 0121): New makes it and gives it to app.Manage, so it
-// starts after the app has checked its registration and bound its HTTP listener, and stops after
+// starts after the app has checked its registration and bound its HTTP listener, and drains beside
 // the app's drain. Services are registered on the Registrar of Public or Require; the Server has
 // no RegisterService of its own.
 type Server struct {
@@ -138,7 +143,12 @@ type Server struct {
 	life     context.Context // the Component's life: it carries the app's logger and clock
 	log      *slog.Logger
 
+	// leaving ends when the drain starts: the context of every live stream is cancelled with it.
+	leaving context.Context
+	leave   context.CancelFunc
+
 	stopping     atomic.Bool
+	drained      atomic.Bool // the Component's Drain ran, so its Stop has nothing left to drain
 	gracefulOnce sync.Once
 	gracefulDone chan struct{}
 	hardStopOnce sync.Once
@@ -151,6 +161,7 @@ var listenerSeq atomic.Uint64
 type service struct {
 	guard  bites.Guard
 	public bool
+	live   bool // its streams are cancelled when the drain starts
 	where  string
 }
 
@@ -167,6 +178,7 @@ func New(app *bites.App, o Options) *Server {
 	}
 	s := &Server{app: app, o: o, ln: o.Listener, services: map[string]*service{}, gracefulDone: make(chan struct{})}
 	s.unaryInt = s.unary
+	s.leaving, s.leave = context.WithCancel(context.Background())
 	if o.Addr != "" {
 		s.name = "grpc" + o.Addr
 	} else {
@@ -204,7 +216,7 @@ func New(app *bites.App, o Options) *Server {
 		defer rewhere(where)
 		app.Manage(
 			grpcRunner{s: s},
-			bites.Service{Name: s.name + ":drain", BeforeShutdown: s.beforeShutdown, Stop: s.stop},
+			bites.Service{Name: s.name + ":drain", Drain: s.drain, Stop: s.stop},
 		)
 	}()
 	return s
@@ -294,6 +306,7 @@ type Registrar struct {
 	s      *Server
 	guard  bites.Guard
 	public bool
+	live   bool
 }
 
 var _ grpc.ServiceRegistrar = (*Registrar)(nil)
@@ -316,6 +329,36 @@ func (s *Server) Require(p bites.Policy, more ...bites.Policy) *Registrar {
 	s.mustServer("Require", where)
 	defer rewhere(where)
 	return &Registrar{s: s, guard: s.app.Guard(p, more...)}
+}
+
+// Live returns a Registrar with r's policies whose streaming methods are live, for a stream that
+// ends only when its client leaves: a subscription, a chat. When the drain starts, the context of
+// each is cancelled with the cause bites.ErrServerClosed, and a RecvMsg waiting on it returns an
+// error that is that cause too, so a deploy does not wait the grace for them. Their clients get
+// codes.Unavailable, so they call again elsewhere, whatever cancelled or nil result the handler
+// returns; a status of another code is answered as it is. A stream of a Registrar that is not live
+// drains within the grace, as a plain bites.Stream does. Live changes nothing for a unary method,
+// and twice is once. The health service's Watch and the reflection services are live on any
+// Registrar. It panics for a nil Registrar.
+//
+//	feedpb.RegisterFeedServer(srv.Require(bites.Authenticated[User]()).Live(), feed)
+func (r *Registrar) Live() *Registrar {
+	if r == nil || r.s == nil {
+		panic(refusal("Live", callerWhere(1), "the Registrar is nil: get one from srv.Public() or srv.Require(policy)"))
+	}
+	live := *r
+	live.live = true
+	return &live
+}
+
+// alwaysLive is true for the services whose streams end only when their client leaves and whose
+// code the application does not write, so they are live on any Registrar.
+func alwaysLive(service string) bool {
+	switch service {
+	case "grpc.health.v1.Health", "grpc.reflection.v1.ServerReflection", "grpc.reflection.v1alpha.ServerReflection":
+		return true
+	}
+	return false
 }
 
 // GetServiceInfo returns the metadata of every service registered on the Server, implementing
@@ -382,7 +425,7 @@ func (r *Registrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
 	if prev, ok := s.services[desc.ServiceName]; ok {
 		panic(refusal(label, where, "the service is already registered (at %s): a service is registered once, under one Registrar", prev.where))
 	}
-	s.services[desc.ServiceName] = &service{guard: r.guard, public: r.public, where: where}
+	s.services[desc.ServiceName] = &service{guard: r.guard, public: r.public, live: r.live || alwaysLive(desc.ServiceName), where: where}
 	// Every unary method is registered as a stream with neither direction, so that the call is seen
 	// whole (see method). grpc-go runs no stream interceptor for such a stream, so one the desc
 	// states itself is given it here.
@@ -498,6 +541,8 @@ func (s *Server) run(life context.Context) error {
 	}
 }
 
+// beginGracefulStop stops accepting and sends GOAWAY, without waiting for the calls in flight,
+// and cancels the live streams.
 func (s *Server) beginGracefulStop() {
 	s.stopping.Store(true)
 	s.gracefulOnce.Do(func() {
@@ -506,21 +551,16 @@ func (s *Server) beginGracefulStop() {
 			s.g.GracefulStop()
 		}()
 	})
+	s.leave()
 }
 
 func (s *Server) hardStop() {
 	s.stopping.Store(true)
+	s.leave()
 	s.hardStopOnce.Do(func() {
 		s.g.Stop()
 		s.closeListener()
 	})
-}
-
-// beforeShutdown starts GracefulStop as soon as readiness fails so gRPC sends GOAWAY and drains
-// in-flight calls in parallel with the HTTP drain.
-func (s *Server) beforeShutdown(context.Context) error {
-	s.beginGracefulStop()
-	return nil
 }
 
 func (s *Server) closeListener() {
@@ -545,9 +585,26 @@ func appChecked(app *bites.App) (checked bool) {
 	return false
 }
 
-// stop is the Component's Stop, after the app's drain: GracefulStop lets the calls in flight end
-// within ctx, the drain's grace, and Stop cuts what is left without deadlocking on wedged handlers.
+// drain is the Component's Drain, once the shutdown delay is over and beside the drain of the
+// HTTP requests.
+func (s *Server) drain(ctx context.Context) error {
+	s.drained.Store(true)
+	return s.shut(ctx)
+}
+
+// stop is the Component's Stop. After a drain there is nothing left to do; without one (a failed
+// start, a close) it ends the server itself.
 func (s *Server) stop(ctx context.Context) error {
+	if s.drained.Load() {
+		s.closeListener()
+		return nil
+	}
+	return s.shut(ctx)
+}
+
+// shut stops the server: GracefulStop lets the calls in flight end within ctx, the drain's grace,
+// and Stop cuts what is left without deadlocking on wedged handlers.
+func (s *Server) shut(ctx context.Context) error {
 	defer s.closeListener()
 	if ctx.Err() != nil {
 		s.hardStop()
@@ -597,6 +654,9 @@ func (s *Server) stop(ctx context.Context) error {
 		}
 	}
 	cause := context.Cause(ctx)
+	if errors.Is(cause, bites.ErrServerClosed) { // app.Close during the drain: no grace to report
+		return nil
+	}
 	if cause == nil {
 		cause = context.DeadlineExceeded
 	}

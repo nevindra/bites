@@ -28,8 +28,8 @@ var ErrServerClosed = engine.ErrServerClosed
 // ListenAndServe runs the app on the TCP address addr until ctx is done (ADR 0029, ADR 0079):
 // Check, then it binds addr, then the Components given to Manage are migrated, checked and run,
 // in the order given, while the listener answers only the health paths and a 503 with Retry-After until the last has started (ADR 0079). Once ctx is done it fails readiness, waits Options.ShutdownDelay,
-// stops accepting, drains the requests in flight within Options.ShutdownGrace, and stops the
-// Components in reverse. It installs no signal handler: main passes the context of
+// stops accepting, drains the requests in flight within Options.ShutdownGrace (each Service's
+// Drain beside them), and stops the Components in reverse. It installs no signal handler: main passes the context of
 // signal.NotifyContext.
 //
 //	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -245,8 +245,8 @@ func (a *App) serveOn(srv *engine.Server, ln net.Listener, cfg *tls.Config, px *
 // shutdown stops accepting, closes idle connections and waits for requests in flight; when ctx
 // ends first the rest are closed and their contexts cancelled (ADR 0029). Readiness fails from
 // the moment it is called; with ShutdownDelay it first keeps serving for the delay, the listener
-// open (ADR 0052). The Components' BeforeShutdown run first, in reverse order, and after the drain
-// their stops in reverse order, with ctx. It returns the errors of all of them joined with the
+// open (ADR 0052). The Components' BeforeShutdown run first, in reverse order, their Drains beside
+// the drain, and after both their stops in reverse order, with ctx. It returns the errors of all of them joined with the
 // server's. bitetest calls it; Serve goes through drain, which keeps the error for every Serve.
 func (a *App) shutdown(ctx context.Context) error {
 	defer a.markStopped()
@@ -266,6 +266,9 @@ func (a *App) stopAll(ctx context.Context) error {
 			a.waitDelay(ctx)
 		}
 		a.drains.drain() // the requests still waiting for a slot are sent away to retry elsewhere, after the delay that serves them
+	}
+	a.startDrains(ctx) // beside the drain of the requests, so that neither spends the other's grace
+	if srv != nil {
 		errs = append(errs, srv.Shutdown(ctx))
 	}
 	errs = append(errs, a.stopServices(ctx))
@@ -273,9 +276,11 @@ func (a *App) stopAll(ctx context.Context) error {
 }
 
 // close stops accepting and closes every connection at once. A shutdown delay in progress ends.
-// The Components are stopped with a context that is already done and no BeforeShutdown is called
-// (ADR 0079); close returns after their stops have returned or been abandoned.
+// The Components are stopped with a context that is already done and no BeforeShutdown or Drain is
+// called (ADR 0079); a Drain already running has its context cancelled and is waited for. close
+// returns after their stops have returned or been abandoned.
 func (a *App) close() error {
+	a.life.endDrains() // before the delay ends, so that the drain it releases calls none
 	a.health.closeDelay()
 	a.mu.Lock()
 	srv := a.srv
