@@ -2,7 +2,7 @@
 
 **MiddlewareCall.tla models a middleware that runs `next.Call` on goroutines of its own, so that a Call runs the rest of the chain only for the request its Next was made for and only until that request's pooled state is given back, one Call at a time, and a middleware that waits for a Call is always woken ([ADR 0022](../../docs/adr/0022-middleware-sees-a-request-view-and-returns-a-response-value.md), [ADR 0008](../../docs/adr/0008-no-pooled-object-reaches-the-user.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: fe014b4 (2026-12-18)
+Last verified against the code: 478fd5c (2026-12-23)
 
 Written with the change that made the rule hold, which comes after the commit above: the code before it had none of the five guards but a look at the request's generation when a Call began.
 

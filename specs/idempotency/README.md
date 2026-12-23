@@ -2,7 +2,7 @@
 
 **Idempotency.tla models the requests that carry one `Idempotency-Key`, the entry the in-memory store keeps for it, the token each claim is taken with, the time that ends an entry and the pressure that drops one, so that a write sent again is answered with the first answer and the handler's work is done once ([ADR 0090](../../docs/adr/0090-a-write-sent-again-with-the-same-idempotency-key-is-answered-with-the-first-answer.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: c68b828 (2026-12-23)
+Last verified against the code: 478fd5c (2026-12-23)
 
 Changed for [issue 201](https://github.com/nevindra/bites/issues/201): go-redis sends a script again when its reply is lost, so the model has `ClaimLost` and `ClaimAgain` behind `ClaimsResend`, the plant `ClaimKnowsToken` and `Resend.cfg`, and `redis/idempotency`'s claim answers `claimed` to the token that holds it.
 

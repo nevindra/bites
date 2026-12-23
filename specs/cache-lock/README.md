@@ -2,7 +2,7 @@
 
 **CacheLock.tla models the instances of an application that take one `cache.Cache` lock in a Store they share, each with a token and a ttl on the app's clock, a holder that outlives its ttl, an Extend and a Release by token only ([ADR 0105](../../docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: c68b828 (2026-12-23)
+Last verified against the code: 478fd5c (2026-12-23)
 
 Changed for [issue 201](https://github.com/nevindra/bites/issues/201): a client sends a command again when its reply is lost, so the model has `AddLost` and `AddAgain`, `ReleaseLost` and `ReleaseAgain`, with the plants `AddKnowsItsCall` and `DeleteKnowsItsCall`, the properties `NoOrphan` and `ReleaseIsAnswered`, and the accepted race `ForgottenRelease`. `redis/cache` keeps the number of the call that changed the key (`n`, `x`), and its `DeleteIf` ends the entry where it used to delete the key.
 

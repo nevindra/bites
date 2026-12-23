@@ -2,7 +2,7 @@
 
 **AppShutdown.tla models Component start and shutdown in bites.App, so that Shutdown never deadlocks with a failing Start, every started component is stopped once, no unstarted component is stopped, what the start never reached is released once, stopServices runs in reverse registration order, and no Stop runs beside a Drain ([ADR 0079](../../docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: b743752 (2026-12-17)
+Last verified against the code: 478fd5c (2026-12-23)
 
 Verified against the working-tree change of [issue 194](https://github.com/nevindra/bites/issues/194) (the commit holding it does not exist yet; move the line above to it). `stopServices` now releases what the start never reached, for every way the start ends, where `beginComponents` did it after a failure alone.
 

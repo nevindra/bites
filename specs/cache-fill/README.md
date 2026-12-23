@@ -2,7 +2,7 @@
 
 **CacheFill.tla models writers that commit and then `Set` or `Forget` a key, and runs of `Remember` on other instances computing that key through a Store they all share ([ADR 0105](../../docs/adr/0105-an-application-cache-and-atomic-locks-are-a-module-over-a-store-memory-postgres-or-redis.md), [ADR 0096](../../docs/adr/0096-a-rule-kept-by-several-actors-has-a-tla-spec-the-code-is-held-to.md)).**
 
-Last verified against the code: fe014b4 (2026-12-23)
+Last verified against the code: 478fd5c (2026-12-23)
 
 Written for [issue 199](https://github.com/nevindra/bites/issues/199), which replaced a note holding the writer's time, compared with the run's start, by a note holding a random token, and gave `Set` the note too. The commit that holds the code is the one that adds this folder.
 
