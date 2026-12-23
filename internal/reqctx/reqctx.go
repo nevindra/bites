@@ -642,12 +642,13 @@ func (c *Ctx) EndDue() uint32 { return c.due.Swap(0) }
 // pass, 0 when there is none. The mark is a CAS, so it either comes before EndDue, which then sees
 // it, or loses to it and nothing is cancelled.
 func (c *Ctx) Expire(now uint32) (due uint32) {
-	if c.state.Load()&stExternalDue != 0 {
-		return 0
-	}
+	// due is read before the flag: SetExternalDue sets the flag first, so a due of its own is never
+	// seen without it. The other way round, one set between the two reads was taken for the engine's.
 	w := c.due.Load()
 	switch {
 	case w == 0 || w&DueFired != 0:
+		return 0
+	case c.state.Load()&stExternalDue != 0:
 		return 0
 	case (now-w)&DueMask >= 1<<30: // not yet: a due time ahead reads as a large difference
 		return w

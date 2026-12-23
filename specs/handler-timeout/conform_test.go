@@ -220,8 +220,9 @@ func TestLateSuccessIsKeptAndLateErrorBecomes503(t *testing.T) {
 	conform(t, folder(t), &recErr)
 }
 
-// TestWatchdogIgnoresExternalTimeoutDeadline checks the ExternalFlagFirst plant: Ctx.SetExternalDue
-// sets stExternalDue before storing c.due so a concurrent Ctx.Expire never expires an external Timeout.
+// TestWatchdogIgnoresExternalTimeoutDeadline checks the ExternalFlagFirst and ExpireReadsDueFirst
+// plants: Ctx.SetExternalDue sets stExternalDue before storing c.due and Ctx.Expire reads them in the
+// other order, so a concurrent Expire never expires an external Timeout.
 func TestWatchdogIgnoresExternalTimeoutDeadline(t *testing.T) {
 	var rec spectest.Recorder
 	rec.Observe("", map[string]any{"mode": "timeout", "tPC": "req1_init", "watchdogHitExt": false})
@@ -230,8 +231,11 @@ func TestWatchdogIgnoresExternalTimeoutDeadline(t *testing.T) {
 		c := reqctx.New(context.Background(), nil)
 		stop := make(chan struct{})
 		done := make(chan struct{})
+		running := make(chan struct{})
 		go func() {
 			defer close(done)
+			c.Expire(100)
+			close(running)
 			for {
 				select {
 				case <-stop:
@@ -241,6 +245,7 @@ func TestWatchdogIgnoresExternalTimeoutDeadline(t *testing.T) {
 				}
 			}
 		}()
+		<-running
 		c.SetExternalDue(10)
 		close(stop)
 		<-done

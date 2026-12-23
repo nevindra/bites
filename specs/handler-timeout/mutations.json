@@ -42,6 +42,20 @@
     ]
   },
   {
+    "plant": "ExpireReadsDueFirst",
+    "test": {
+      "dir": "specs/handler-timeout",
+      "run": "TestWatchdogIgnoresExternalTimeoutDeadline"
+    },
+    "edits": [
+      {
+        "file": "internal/reqctx/reqctx.go",
+        "find": "\t// due is read before the flag: SetExternalDue sets the flag first, so a due of its own is never\n\t// seen without it. The other way round, one set between the two reads was taken for the engine's.\n\tw := c.due.Load()\n\tswitch {\n\tcase w == 0 || w&DueFired != 0:\n\t\treturn 0\n\tcase c.state.Load()&stExternalDue != 0:\n\t\treturn 0\n",
+        "replace": "\texternal := c.state.Load()&stExternalDue != 0\n\ttime.Sleep(time.Millisecond)\n\tw := c.due.Load()\n\tswitch {\n\tcase w == 0 || w&DueFired != 0:\n\t\treturn 0\n\tcase external:\n\t\treturn 0\n"
+      }
+    ]
+  },
+  {
     "plant": "ExpireUsesCAS",
     "test": {
       "dir": "specs/handler-timeout",

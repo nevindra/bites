@@ -14,6 +14,9 @@
 \*     after Timeout fired instead of replacing it with 503.
 \*   - ExternalFlagFirst: Ctx.SetExternalDue sets stExternalDue before storing
 \*     c.due so the engine watchdog's Expire never expires an external Timeout.
+\*   - ExpireReadsDueFirst: Ctx.Expire reads c.due before stExternalDue, so a due
+\*     that SetExternalDue stored between the two reads is never taken for the
+\*     engine's own.
 \*   - ExpireUsesCAS: Ctx.Expire uses CompareAndSwap on c.due so Expire and
 \*     EndDue agree on whether the request timed out.
 \*   - WatchdogStoreBeforeLoad: Exchange.SetDue stores c.due before checking
@@ -25,6 +28,7 @@ CONSTANTS
     StopBeforePool,
     KeepLateSuccess,
     ExternalFlagFirst,
+    ExpireReadsDueFirst,
     ExpireUsesCAS,
     WatchdogStoreBeforeLoad
 
@@ -41,7 +45,8 @@ VARIABLES
     req1HandlerRes, \* "none" | "ok" | "err"
     req1Outcome,    \* "none" | "ok" | "err" | "503"
     ctxCancelled,   \* [1..2 -> BOOLEAN]
-    watchdogHitExt, \* BOOLEAN
+    watchdogHitExt, \* BOOLEAN (Expire fired the due of an external Timeout)
+    prPC,           \* "idle" | "read" | "commit" (one Ctx.Expire of request 1)
     \* --- watchdog mode ---
     wPC,            \* "init" | "step1" | "armed" | "ended"
     dueVal,         \* "zero" | "due" | "fired"
@@ -55,11 +60,11 @@ VARIABLES
     wCtxCancelled   \* BOOLEAN
 
 timeoutVars == <<tPC, dlSt, dlCtx, timer1, pooled, extFlag, extDue,
-                 req1HandlerRes, req1Outcome, ctxCancelled, watchdogHitExt>>
+                 req1HandlerRes, req1Outcome, ctxCancelled, watchdogHitExt, prPC>>
 watchdogVars == <<wPC, dueVal, wdArmed, sawArmed, wdPC, wdSawDue, wdReadDue,
                   dueReached, endSawLate, wCtxCancelled>>
 vars == <<mode, tPC, dlSt, dlCtx, timer1, pooled, extFlag, extDue,
-          req1HandlerRes, req1Outcome, ctxCancelled, watchdogHitExt,
+          req1HandlerRes, req1Outcome, ctxCancelled, watchdogHitExt, prPC,
           wPC, dueVal, wdArmed, sawArmed, wdPC, wdSawDue, wdReadDue,
           dueReached, endSawLate, wCtxCancelled>>
 
@@ -76,6 +81,7 @@ Init ==
     /\ req1Outcome = "none"
     /\ ctxCancelled = [i \in 1..2 |-> FALSE]
     /\ watchdogHitExt = FALSE
+    /\ prPC = "idle"
     /\ wPC = "init"
     /\ dueVal = "zero"
     /\ wdArmed \in IF mode = "watchdog" THEN {FALSE, TRUE} ELSE {FALSE}
@@ -101,7 +107,7 @@ T_ExtStep1 ==
            /\ UNCHANGED extFlag
     /\ tPC' = "req1_ext1"
     /\ UNCHANGED <<mode, dlSt, dlCtx, timer1, pooled, req1HandlerRes,
-                   req1Outcome, ctxCancelled, watchdogHitExt, watchdogVars>>
+                   req1Outcome, ctxCancelled, watchdogHitExt, prPC, watchdogVars>>
 
 \* SetExternalDue step 2 + arm deadline timer for request 1.
 T_ExtStep2 ==
@@ -114,15 +120,36 @@ T_ExtStep2 ==
     /\ timer1' = "armed"
     /\ tPC' = "req1_armed"
     /\ UNCHANGED <<mode, pooled, req1HandlerRes, req1Outcome, ctxCancelled,
-                   watchdogHitExt, watchdogVars>>
+                   watchdogHitExt, prPC, watchdogVars>>
 
-\* Engine watchdog's Ctx.Expire checks stExternalDue and c.due while req 1 is setting its deadline.
-T_WatchdogProbe ==
+\* Engine watchdog's Ctx.Expire of request 1, in the three steps the code makes: it reads one of
+\* c.due and stExternalDue, then the other, then claims c.due with a CAS. A read that ends the
+\* call changes nothing.
+T_ExpireRead1 ==
     /\ mode = "timeout"
-    /\ extDue
-    /\ ~extFlag
+    /\ prPC = "idle"
     /\ ~watchdogHitExt
-    /\ watchdogHitExt' = TRUE
+    /\ IF ExpireReadsDueFirst THEN extDue ELSE ~extFlag
+    /\ prPC' = "read"
+    /\ UNCHANGED <<mode, tPC, dlSt, dlCtx, timer1, pooled, extFlag, extDue,
+                   req1HandlerRes, req1Outcome, ctxCancelled, watchdogHitExt,
+                   watchdogVars>>
+
+T_ExpireRead2 ==
+    /\ mode = "timeout"
+    /\ prPC = "read"
+    /\ prPC' = IF (IF ExpireReadsDueFirst THEN ~extFlag ELSE extDue)
+               THEN "commit" ELSE "idle"
+    /\ UNCHANGED <<mode, tPC, dlSt, dlCtx, timer1, pooled, extFlag, extDue,
+                   req1HandlerRes, req1Outcome, ctxCancelled, watchdogHitExt,
+                   watchdogVars>>
+
+\* The CAS wins only while c.due still holds what was read.
+T_ExpireCommit ==
+    /\ mode = "timeout"
+    /\ prPC = "commit"
+    /\ prPC' = "idle"
+    /\ watchdogHitExt' = extDue
     /\ UNCHANGED <<mode, tPC, dlSt, dlCtx, timer1, pooled, extFlag, extDue,
                    req1HandlerRes, req1Outcome, ctxCancelled, watchdogVars>>
 
@@ -133,7 +160,7 @@ T_TimerTrigger ==
     /\ timer1' = "running"
     /\ UNCHANGED <<mode, tPC, dlSt, dlCtx, pooled, extFlag, extDue,
                    req1HandlerRes, req1Outcome, ctxCancelled, watchdogHitExt,
-                   watchdogVars>>
+                   prPC, watchdogVars>>
 
 \* dl.expire executes its CAS and cancels dl.ctx if it wins.
 T_TimerExpire ==
@@ -146,7 +173,7 @@ T_TimerExpire ==
            /\ UNCHANGED <<dlSt, ctxCancelled>>
     /\ timer1' = "done"
     /\ UNCHANGED <<mode, tPC, dlCtx, pooled, extFlag, extDue, req1HandlerRes,
-                   req1Outcome, watchdogHitExt, watchdogVars>>
+                   req1Outcome, watchdogHitExt, prPC, watchdogVars>>
 
 \* Request 1's handler finishes with hRes ("ok" = 2xx/3xx non-stream, "err" = error/4xx/stream).
 T_Req1Return(hRes) ==
@@ -166,7 +193,7 @@ T_Req1Return(hRes) ==
            /\ req1Outcome' = IF hRes = "ok" /\ KeepLateSuccess THEN "ok" ELSE "503"
            /\ pooled' = FALSE
     /\ tPC' = "req1_done"
-    /\ UNCHANGED <<mode, dlCtx, ctxCancelled, watchdogHitExt, watchdogVars>>
+    /\ UNCHANGED <<mode, dlCtx, ctxCancelled, watchdogHitExt, prPC, watchdogVars>>
 
 \* Request 2 pulls the same deadline struct from sync.Pool and arms it for req 2.
 T_Req2Reuse ==
@@ -177,7 +204,7 @@ T_Req2Reuse ==
     /\ dlCtx' = 2
     /\ tPC' = "req2_armed"
     /\ UNCHANGED <<mode, timer1, pooled, extFlag, extDue, req1HandlerRes,
-                   req1Outcome, ctxCancelled, watchdogHitExt, watchdogVars>>
+                   req1Outcome, ctxCancelled, watchdogHitExt, prPC, watchdogVars>>
 
 T_Done ==
     /\ mode = "timeout"
@@ -300,7 +327,9 @@ W_Done ==
 Next ==
     \/ T_ExtStep1
     \/ T_ExtStep2
-    \/ T_WatchdogProbe
+    \/ T_ExpireRead1
+    \/ T_ExpireRead2
+    \/ T_ExpireCommit
     \/ T_TimerTrigger
     \/ T_TimerExpire
     \/ T_Req1Return("ok")
@@ -329,7 +358,7 @@ LateSuccessKept ==
     (mode = "timeout" /\ tPC = "req1_done" /\ dlSt = "fired" /\ req1HandlerRes = "ok") =>
         req1Outcome = "ok"
 
-\* ExternalFlagFirst: the engine watchdog never observes c.due != 0 without stExternalDue set.
+\* ExternalFlagFirst, ExpireReadsDueFirst: the engine watchdog never fires the due of an external Timeout.
 WatchdogIgnoresExternal ==
     ~watchdogHitExt
 
