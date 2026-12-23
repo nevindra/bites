@@ -1,12 +1,16 @@
 package stdhttp_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -755,5 +759,229 @@ func TestAMountedHandlerIsNotCutByLimitsHandlerTimeoutButAnExplicitTimeoutStillB
 	a, b := <-got, <-got
 	if a+b != 200+503 {
 		t.Fatalf("statuses %d and %d: want 200 for the mount with no Timeout and 503 for the one with a Timeout of 1 s", a, b)
+	}
+}
+
+// sawBody answers, in a header so that a HEAD carries it too, with what a mounted handler sees of
+// the request's body.
+var sawBody = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	noBody := r.Body == http.NoBody
+	b, err := io.ReadAll(r.Body)
+	w.Header().Set("X-Saw", fmt.Sprintf("len=%d nobody=%v body=%q err=%v", r.ContentLength, noBody, b, err))
+})
+
+var everyMethod = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+
+// send writes request on c and reads its answer; head says it is answered with a head alone.
+func send(t *testing.T, srv *bitetest.Client, c net.Conn, request string, head bool) *bitetest.Response {
+	t.Helper()
+	if _, err := c.Write([]byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	return srv.ReadResponse(c, head)
+}
+
+func TestAMountedHandlerGetsTheBodyTheClientSentWhateverTheMethod(t *testing.T) {
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/x", sawBody) })
+	for _, m := range everyMethod {
+		sized := srv.Do(bitetest.Request{Method: m, Target: "/x", Body: []byte("hello world")})
+		if want := `len=11 nobody=false body="hello world" err=<nil>`; sized.Status != 200 || sized.Get("x-saw") != want {
+			t.Errorf("%s with a body: %d %q, want %q", m, sized.Status, sized.Get("x-saw"), want)
+		}
+		// A chunked body, and the next request on the connection is read from where it ends.
+		c := srv.Conn("203.0.113.9:4000")
+		got := []*bitetest.Response{
+			send(t, srv, c, m+" /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", m == "HEAD"),
+			send(t, srv, c, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", false),
+		}
+		c.Close()
+		if want := `len=-1 nobody=false body="hello world" err=<nil>`; got[0].Status != 200 || got[0].Get("x-saw") != want {
+			t.Errorf("%s chunked: %d %q, want %q", m, got[0].Status, got[0].Get("x-saw"), want)
+		}
+		if want := `len=0 nobody=true body="" err=<nil>`; got[1].Status != 200 || got[1].Get("x-saw") != want {
+			t.Errorf("the request after a chunked %s: %d %q, want %q", m, got[1].Status, got[1].Get("x-saw"), want)
+		}
+		bare := srv.Do(bitetest.Request{Method: m, Target: "/x"})
+		if want := `len=0 nobody=true body="" err=<nil>`; bare.Status != 200 || bare.Get("x-saw") != want {
+			t.Errorf("%s with no body: %d %q, want %q", m, bare.Status, bare.Get("x-saw"), want)
+		}
+	}
+}
+
+func TestABodyOverAMountsMaxBodyIsA413WhateverTheMethod(t *testing.T) {
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/x", sawBody, bites.MaxBody(8)) })
+	for _, m := range everyMethod {
+		if r := srv.Do(bitetest.Request{Method: m, Target: "/x", Body: []byte("12345678")}); r.Status != 200 {
+			t.Errorf("%s at MaxBody: %d", m, r.Status)
+		}
+		head := m == "HEAD"
+		c := srv.Conn("203.0.113.9:4000")
+		if r := send(t, srv, c, m+" /x HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\n123456789", head); r.Status != 413 {
+			t.Errorf("%s one past MaxBody: %d %q", m, r.Status, r.Text())
+		}
+		c.Close()
+		c = srv.Conn("203.0.113.9:4000")
+		if r := send(t, srv, c, m+" /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n", head); r.Status != 413 {
+			t.Errorf("%s chunked, one past MaxBody: %d %q", m, r.Status, r.Text())
+		}
+		c.Close()
+	}
+}
+
+func TestAClientThatTricklesADeleteBodyToAMountIsA408WhenTheBodyTimeoutPasses(t *testing.T) {
+	clk := bitetest.NewClock()
+	app := bites.New(bites.Options{Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	stdhttp.Handle(app.Public(), "/x", sawBody, bites.BodyTimeout(10*time.Second))
+	srv := bitetest.New(t, app)
+	c := srv.Conn("203.0.113.9:4000")
+	defer c.Close()
+	c.Write([]byte("DELETE /x HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nonly a little"))
+	deadline := clk.Now().Add(10 * time.Second)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if n, ok := clk.Next(); ok && n.Equal(deadline) {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the request never armed its body deadline")
+		}
+	}
+	clk.Advance(11 * time.Second)
+	if r := srv.ReadResponse(c, false); r.Status != 408 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+}
+
+func TestAMountedRequestWithNoBodyIsNotHeldToItsContentEncoding(t *testing.T) {
+	srv := start(t, func(app *bites.App) { stdhttp.Handle(app.Public(), "/x", sawBody) })
+	for _, m := range everyMethod {
+		r := srv.Do(bitetest.Request{Method: m, Target: "/x", Header: map[string][]string{"Content-Encoding": {"gzip"}}})
+		if r.Status != 200 {
+			t.Errorf("%s with no body and a Content-Encoding: %d %q", m, r.Status, r.Text())
+		}
+	}
+}
+
+func TestAMountsRoutesAreMarkedMountedInRouteInfoAndNoOtherRouteIs(t *testing.T) {
+	var option []bites.RouteInfo
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Get("/typed", func(context.Context, struct{}) ([]string, error) { return nil, nil }, bites.Undocumented())
+	stdhttp.Handle(app.Public(), "/old/", sawBody, bites.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) {
+		option = append(option, r)
+		return nil, nil
+	}))
+	got := app.Routes()
+	want := []bites.RouteInfo{{Method: "GET", Pattern: "/typed"}}
+	for _, m := range stdhttp.Methods() {
+		want = append(want, bites.RouteInfo{Method: m, Pattern: "/old/", Mounted: true})
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("Routes:\n got  %+v\n want %+v", got, want)
+	}
+	if fmt.Sprint(option) != fmt.Sprint(want[1:]) {
+		t.Fatalf("a UseEach given to Handle:\n got  %+v\n want %+v", option, want[1:])
+	}
+}
+
+func TestAGuardThatRefusesWhatItDoesNotKnowExemptsAMountByMountedAndStillRefusesAnUndocumentedRoute(t *testing.T) {
+	guard := func(r bites.RouteInfo) (bites.Middleware, error) {
+		if r.Mounted || r.OperationID == "getTyped" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s %s has no permission in the table", r.Method, r.Pattern)
+	}
+	typed := func(context.Context, struct{}) ([]string, error) { return nil, nil }
+
+	srv := start(t, func(app *bites.App) {
+		app.UseEach(guard)
+		app.Public().Get("/typed", typed)
+		stdhttp.Handle(app.Public(), "/", sawBody)
+	})
+	if r := srv.Do(bitetest.Request{Method: "DELETE", Target: "/anything", Body: []byte("x")}); r.Status != 200 {
+		t.Fatalf("the mounted mux: %d %q", r.Status, r.Text())
+	}
+
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.UseEach(guard)
+	app.Public().Get("/typed", typed)
+	app.Public().Get("/hidden", typed, bites.Undocumented())
+	stdhttp.Handle(app.Public(), "/", sawBody)
+	err := app.Check()
+	if err == nil {
+		t.Fatal("an Undocumented typed route passed the guard")
+	}
+	if s := err.Error(); !strings.Contains(s, "GET /hidden has no permission in the table") || strings.Contains(s, "GET / has") {
+		t.Fatalf("Check:\n%s", s)
+	}
+}
+
+// A body the app decoded is handed over as a plain one: with its Content-Encoding still on it, a
+// handler that decodes by that header would decode it twice, and a proxy would send its upstream
+// plain bytes called gzip.
+func TestABodyTheAppDecodedReachesTheMountedHandlerWithNoContentEncodingAndItsOwnLength(t *testing.T) {
+	gz := func(s string) []byte {
+		var b bytes.Buffer
+		w := gzip.NewWriter(&b)
+		io.WriteString(w, s)
+		w.Close()
+		return b.Bytes()
+	}
+	for _, tc := range []struct {
+		name    string
+		options bites.Options
+		opts    []bites.RouteOption
+	}{
+		{"Options.Decompression", bites.Options{Decompression: []bites.Decoder{bites.GzipDecoder()}}, nil},
+		{"Decompress on the mount", bites.Options{}, []bites.RouteOption{bites.Decompress()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := bites.New(tc.options)
+			stdhttp.Handle(app.Public(), "/x", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				fmt.Fprintf(w, "%q err=%v len=%d Content-Length=%q Content-Encoding=%q", b, err, r.ContentLength, r.Header["Content-Length"], r.Header["Content-Encoding"])
+			}), tc.opts...)
+			srv := bitetest.New(t, app)
+			encoded := map[string][]string{"Content-Encoding": {"gzip"}}
+			for _, m := range []string{"POST", "DELETE"} {
+				for _, c := range []struct {
+					name   string
+					body   []byte
+					header map[string][]string
+					want   string
+				}{
+					{"gzip", gz("hello world"), encoded, `"hello world" err=<nil> len=11 Content-Length=["11"] Content-Encoding=[]`},
+					{"gzip of nothing", gz(""), encoded, `"" err=<nil> len=0 Content-Length=["0"] Content-Encoding=[]`},
+					{"plain", []byte("hello"), nil, `"hello" err=<nil> len=5 Content-Length=["5"] Content-Encoding=[]`},
+				} {
+					if got := srv.Do(bitetest.Request{Method: m, Target: "/x", Body: c.body, Header: c.header}).Expect(200).Text(); got != c.want {
+						t.Errorf("%s %s:\n got %s\nwant %s", m, c.name, got, c.want)
+					}
+				}
+			}
+			chunked := send(t, srv, srv.Conn("203.0.113.9:4000"), fmt.Sprintf("POST /x HTTP/1.1\r\nHost: t\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(gz("hello world")), gz("hello world")), false)
+			if got, want := chunked.Text(), `"hello world" err=<nil> len=-1 Content-Length=[] Content-Encoding=[]`; got != want {
+				t.Errorf("chunked:\n got %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
+func TestAShortAnswerOfAnyStatusHasAContentLength(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		stdhttp.Handle(app.Public(), "/x", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			status, _ := strconv.Atoi(r.URL.RawQuery)
+			w.WriteHeader(status)
+			if r.Header.Get("Empty") == "" {
+				io.WriteString(w, "<p>hello")
+			}
+		}))
+	})
+	for _, status := range []int{200, 201, 206, 302, 400, 404, 500, 503} {
+		r := srv.Get(fmt.Sprintf("/x?%d", status))
+		if r.Status != status || r.Get("content-length") != "8" || r.Get("transfer-encoding") != "" || r.Text() != "<p>hello" || r.Get("content-type") != "text/html; charset=utf-8" {
+			t.Errorf("%d: %d %v %q", status, r.Status, r.Header, r.Text())
+		}
+		if r := srv.WithHeader("Empty", "1").Get(fmt.Sprintf("/x?%d", status)); r.Status != status || r.Get("content-length") != "0" || r.Get("transfer-encoding") != "" {
+			t.Errorf("%d with no body: %d %v", status, r.Status, r.Header)
+		}
 	}
 }

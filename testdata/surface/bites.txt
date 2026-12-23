@@ -206,6 +206,7 @@ field RedirectPermanent.Location string
 field RouteInfo.Builtin string
 field RouteInfo.Deprecated bool
 field RouteInfo.Method string
+field RouteInfo.Mounted bool
 field RouteInfo.OperationID string
 field RouteInfo.Pattern string
 field RouteInfo.Static bool

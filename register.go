@@ -26,49 +26,49 @@ import (
 type RouteOption func(*routeConfig)
 
 type routeConfig struct {
-	maxBody          int64
-	bodyTimeout      time.Duration
-	unknown          bool
-	unknownQuery     uint8 // queryInherit, queryReject or queryAccept
-	maxBodySet       bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
-	maxBodyDerived   bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
-	bodyTimeoutSet   bool
-	maxParts         int           // MaxParts; zero is the default
-	decoders         []Decoder     // Decompress or Options.Decompression: the codings a request body may arrive in
-	decodersSet      bool          // Decompress was given by an option, not seeded from the app
-	maxInFlight      int           // MaxInFlight; zero is unlimited
-	inflight         *atomic.Int64 // the route's counter, made at Registration when maxInFlight is set
-	mw               []Middleware  // Use, in the order the options apply: outermost first
-	ownFrom, ownTo   int           // mw[ownFrom:ownTo] is what the route's own options gave
-	each             []eachHook    // UseEach, in the order the options apply: outermost first (ADR 0048)
-	provs            []provEntry   // the Provider in force for each type, nearest scope last applied (ADR 0023)
-	maxMessage       int           // MaxMessage; the WebSocket message limit (ADR 0046)
-	origin           *originPolicy // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
-	originKind       uint8         // originInherited, originListed or originAny
-	depth            int           // the scope the options now applying belong to: the app's is 0
-	givenAt          [optKinds]int // the depth of the innermost scope that gave each option, 0 for none
-	routerDefaults   bool          // true only on the scratch routeConfig inside Router.Defaults
-	timeoutSet       bool          // Timeout was given: its middleware is in mw
-	timeout          time.Duration // the duration of that Timeout
-	timeoutMWIdx     int           // index of Timeout's middleware in mw
-	noDefaultTimeout bool          // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
-	summary          string        // Summary, for the API document (ADR 0020)
-	description      string        // Description
-	operationID      string        // OperationID; empty to make one from the method and path
-	tags             []string      // Tag, outermost group first, without repeats
-	returns          []returnType  // Returns: what an interface-typed return may hold (ADR 0013)
-	undocumented     bool          // Undocumented: the route is left out of the API document (ADR 0069)
-	deprecated       bool          // Deprecated: the operation is marked deprecated, and RouteInfo says so
-	errorStatuses    []int         // ErrorStatuses: the error statuses the handler returns, for the API document
-	typedErrors      []typedError  // ErrorStatus: the error statuses with the type of their members, for the API document
-	mediaType        string        // MediaType: the media type of a Bytes, File or Stream answer, for the API document
-	sendsHeaders     []sentHeader  // SendsHeader: the headers a success answer carries, for the API document
-	signer           any           // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
-	signerOptional   bool          // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
-	policies         []policyEntry // Policy, outermost scope first: each must allow (ADR 0102)
-	public           string        // where the innermost Public was given; "" when none was (ADR 0102)
-	publicDepth      int           // the scope that gave that Public
-	bad              string        // the first option whose value cannot work, as a sentence; empty when none
+	maxBody        int64
+	bodyTimeout    time.Duration
+	unknown        bool
+	unknownQuery   uint8 // queryInherit, queryReject or queryAccept
+	maxBodySet     bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
+	maxBodyDerived bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
+	bodyTimeoutSet bool
+	maxParts       int           // MaxParts; zero is the default
+	decoders       []Decoder     // Decompress or Options.Decompression: the codings a request body may arrive in
+	decodersSet    bool          // Decompress was given by an option, not seeded from the app
+	maxInFlight    int           // MaxInFlight; zero is unlimited
+	inflight       *atomic.Int64 // the route's counter, made at Registration when maxInFlight is set
+	mw             []Middleware  // Use, in the order the options apply: outermost first
+	ownFrom, ownTo int           // mw[ownFrom:ownTo] is what the route's own options gave
+	each           []eachHook    // UseEach, in the order the options apply: outermost first (ADR 0048)
+	provs          []provEntry   // the Provider in force for each type, nearest scope last applied (ADR 0023)
+	maxMessage     int           // MaxMessage; the WebSocket message limit (ADR 0046)
+	origin         *originPolicy // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
+	originKind     uint8         // originInherited, originListed or originAny
+	depth          int           // the scope the options now applying belong to: the app's is 0
+	givenAt        [optKinds]int // the depth of the innermost scope that gave each option, 0 for none
+	routerDefaults bool          // true only on the scratch routeConfig inside Router.Defaults
+	timeoutSet     bool          // Timeout was given: its middleware is in mw
+	timeout        time.Duration // the duration of that Timeout
+	timeoutMWIdx   int           // index of Timeout's middleware in mw
+	mounted        bool          // stdhttp.Handle: no Limits.HandlerTimeout (a Timeout still applies), a Body on any method, RouteInfo.Mounted
+	summary        string        // Summary, for the API document (ADR 0020)
+	description    string        // Description
+	operationID    string        // OperationID; empty to make one from the method and path
+	tags           []string      // Tag, outermost group first, without repeats
+	returns        []returnType  // Returns: what an interface-typed return may hold (ADR 0013)
+	undocumented   bool          // Undocumented: the route is left out of the API document (ADR 0069)
+	deprecated     bool          // Deprecated: the operation is marked deprecated, and RouteInfo says so
+	errorStatuses  []int         // ErrorStatuses: the error statuses the handler returns, for the API document
+	typedErrors    []typedError  // ErrorStatus: the error statuses with the type of their members, for the API document
+	mediaType      string        // MediaType: the media type of a Bytes, File or Stream answer, for the API document
+	sendsHeaders   []sentHeader  // SendsHeader: the headers a success answer carries, for the API document
+	signer         any           // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
+	signerOptional bool          // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
+	policies       []policyEntry // Policy, outermost scope first: each must allow (ADR 0102)
+	public         string        // where the innermost Public was given; "" when none was (ADR 0102)
+	publicDepth    int           // the scope that gave that Public
+	bad            string        // the first option whose value cannot work, as a sentence; empty when none
 }
 
 // optKind names an option of which a route keeps the scope that gave it, to tell what its own
@@ -273,7 +273,7 @@ type RouteInfo struct {
 	Pattern string
 	// OperationID is the operationId the API document gives the route: the one given with
 	// OperationID, or the one made from the method and path (ADR 0020). It is empty for a route
-	// the document leaves out: a Static route, an Undocumented one (every stdhttp.Mount route),
+	// the document leaves out: a Static route, an Undocumented one (every stdhttp.Handle route),
 	// and one whose method the document has no name for. A WebSocket route has the id of its
 	// handshake's get.
 	OperationID string
@@ -287,6 +287,11 @@ type RouteInfo struct {
 	WebSocket bool
 	// Static is true for a route made with Static.
 	Static bool
+	// Mounted is true for a route made with stdhttp.Handle, a plain net/http handler: one route
+	// for each method it serves, each with no OperationID. A function that refuses what it does
+	// not know exempts these by this field, or the app does not start. False is the zero value:
+	// the route was not made with stdhttp.Handle.
+	Mounted bool
 	// Builtin names the route when the app registered it for itself: BuiltinOpenAPI for the API
 	// document OpenAPI serves and observe.BuiltinMetrics for the page observe.ServeMetrics serves; it is "" for every
 	// route the application wrote. Method is "GET" and Pattern the path given, and there is no
@@ -364,7 +369,7 @@ func (a *App) noteRoute(info RouteInfo) {
 }
 
 // Routes returns every route of the app, in the order it was added, each as UseEach is told about
-// it (ADR 0048): the typed routes (those mounted with stdhttp.Mount among them), WebSocket and
+// it (ADR 0048): the typed routes (those mounted with stdhttp.Handle among them), WebSocket and
 // Static routes, and the routes OpenAPI and ServeMetrics add, with Builtin set. The paths of
 // Options.Health are answered before routing and are not routes, so they are not listed. An app
 // with no route returns an empty slice. It runs Check first when nothing has, and panics with its
@@ -516,7 +521,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err := cfg.checkUndocumented(); err != nil {
 		return fail(err)
 	}
-	info := RouteInfo{Method: method, Pattern: full, OperationID: routeOperationID(&cfg, method, full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated}
+	info := RouteInfo{Method: method, Pattern: full, OperationID: routeOperationID(&cfg, method, full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, Mounted: cfg.mounted}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
 		if err := cfg.addEach(info, label, where); err != nil {

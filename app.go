@@ -825,8 +825,8 @@ func init() {
 		s.sized, s.length = true, n
 		return s
 	}
-	servehook.NoDefaultTimeout = func() any {
-		return RouteOption(func(c *routeConfig) { c.noDefaultTimeout = true })
+	servehook.Mounted = func() any {
+		return RouteOption(func(c *routeConfig) { c.mounted = true })
 	}
 	testcodec.Encode = func(app any, v any) ([]byte, error) {
 		a := app.(*App)

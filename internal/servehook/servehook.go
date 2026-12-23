@@ -42,11 +42,17 @@ var NotReady func(app any) []string
 // bitetest.New calls it before Start. A deployment's start and `check` still do.
 var ByHand func(app any)
 
-// NoDefaultTimeout is a route option (a bites.RouteOption) that exempts the route from the app's
-// Limits.HandlerTimeout, which a typed route gets when it states no Timeout. stdhttp.Handle puts it
-// on a mounted http.Handler, whose work is not bounded by a typed handler's 30 s (pprof's default
-// CPU profile, a reverse proxy). An explicit Timeout on the route still applies.
-var NoDefaultTimeout func() any
+// Mounted is a route option (a bites.RouteOption) that marks a route as a mounted http.Handler,
+// which stdhttp.Handle puts on every route it registers (ADR 0019). Three things follow, none of
+// which a typed route may have:
+//
+//   - The route is exempt from the app's Limits.HandlerTimeout, which a typed route gets when it
+//     states no Timeout: a typed handler's 30 s would cut pprof's default CPU profile and a long
+//     reverse-proxy call. An explicit Timeout on the route still applies.
+//   - Its Body is read on every method, GET, HEAD and DELETE included, where Registration refuses
+//     a Body on those: an application's old handler gets what its client sent.
+//   - Its RouteInfo has Mounted set.
+var Mounted func() any
 
 // HeadLength returns stream, a bites.Stream that answers a HEAD request, with the Content-Length n in
 // place of none: what a mounted http.Handler said the body of the GET has (ADR 0019). It is for a

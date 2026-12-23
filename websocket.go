@@ -903,7 +903,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	if int64(cfg.maxMessage) > a.limits.ReassemblyBudget {
 		return fail(refusalf("MaxMessage is %d bytes, above the app's reassembly budget of %d bytes (Limits.ReassemblyBudget), so a message of that size could never be assembled: lower MaxMessage or raise the budget", cfg.maxMessage, a.limits.ReassemblyBudget))
 	}
-	c := &compiler{a: a, method: "GET", params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: true}
+	c := &compiler{a: a, method: "GET", params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: true, socket: true}
 	in, inErr := c.compileInput(reflect.TypeFor[In]())
 	plan := &wsPlan{origin: cfg.origin, pattern: full, addrs: &a.wsAddrs, app: &a.info, watch: a.socketWatch(full)}
 	lim := ws.DefaultLimits()

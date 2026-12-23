@@ -938,7 +938,7 @@ func (a *App) lateKept(method, path, reqID string, d, ran time.Duration, status 
 // the engine counts (engine.DueMaxMillis, about six days) is the exact middleware of Timeout
 // instead.
 func (a *App) defaultHandlerTimeout(rt *route, cfg *routeConfig, in *inputPlan) {
-	if cfg.timeoutSet || cfg.noDefaultTimeout {
+	if cfg.timeoutSet || cfg.mounted {
 		return
 	}
 	d := a.deadlineOf(cfg, in)
@@ -959,7 +959,7 @@ func (a *App) deadlineOf(cfg *routeConfig, in *inputPlan) time.Duration {
 	switch {
 	case cfg.timeoutSet:
 		return cfg.timeout
-	case cfg.noDefaultTimeout:
+	case cfg.mounted:
 		return 0
 	case in.body != nil:
 		// Held at the largest duration: two limits of math.MaxInt64 ("no limit") would sum to

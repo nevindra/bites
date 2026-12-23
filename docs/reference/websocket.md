@@ -20,7 +20,7 @@ What Registration refuses (rows of the refusal table, after the label `WebSocket
 |---|---|
 | a nil handler | `the handler is nil` |
 | a wildcard and no `path` field | ``the pattern has {id}, but Empty has no field tagged path:"id": add one, as ID string `path:"id"` `` |
-| an Input with a `Body` | `BodyOnGet.Body is the request body, but a GET route has no request body` |
+| an Input with a `Body` | `BodyOnGet.Body is the request body, but a GET route has no request body: put the values in the query (a field tagged query:"name"); what a client sends after the handshake is a message of the Socket` |
 | an untagged Input field no Provider covers | `WithAuth.Auth has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type string with app.Provide` |
 | a Socket that sends a status wrapper | `the handler's Socket sends OK[...], one of the framework's response types; a WebSocket message is a plain value, written as JSON (or []byte, written as a binary frame), and has no status or headers` |
 | an `Out` that cannot be written as JSON | `the Socket's message type cannot be written as JSON: chan int: a field of kind chan cannot be encoded` |

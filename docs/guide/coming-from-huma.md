@@ -140,6 +140,8 @@ The comma row is the one that fails without an error: `?tags=a,b` read by `query
 | `null` for an optional member | 400 `must not be null` | `Opt[Null[T]]` |
 | An empty value for a number, an id or an enum, `?dealId=` | 400 | Leave the key out |
 | A body with no `Content-Type` | 415 | Send `Content-Type: application/json` |
+| A request line and headers over **8 KiB** | 431, where `net/http` allows **1 MiB**. A long list of ids in the URL, cookies and CDN headers add up | Raise [`MaxHead`](./limits.md) in `Options.Limits` |
+| A GET, HEAD or DELETE with a body | `Check` refuses a `Body` there. The mount passes it on until the route moves | Put the ids in the query, or make it a POST |
 | Invalid input | 400, never 422 | Change a client that switches on 422 |
 | `Use` and `UseEach` | They cover every route, registered before or after | A route that was open because of its order in Huma is now covered |
 | A 302 answering a GET | There is no 301 or 302 | Return [`bites.SeeOther`](../reference/responses.md#seeother) |
@@ -153,6 +155,7 @@ The comma row is the one that fails without an error: `?tags=a,b` read by `query
 | `/openapi.yaml` | JSON only; convert it |
 | `/docs` | [`docsui.Mount`](./api-docs-ui.md) |
 | `api.OpenAPI()` | [`app.OpenAPIDocument()`](./openapi.md#getting-the-document-without-serving-it) |
+| `api.OpenAPI()` with no route that serves it | [`app.OpenAPIInfo(info)`](../reference/openapi.md#appopenapiinfo), then `app.OpenAPIDocument()` |
 
 While routes are being moved there are two documents. The mount keeps serving Huma's, so give bites' another path until the end.
 

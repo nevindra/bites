@@ -409,7 +409,7 @@ Guide: [routing](../guide/routing.md) and [handlers](../guide/handlers.md). Deci
 func (r *Router) Get[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 ```
 
-Get registers a typed handler for GET and, unless a `Head` route says otherwise, for HEAD ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)). A HEAD request to a GET route gets the head of the answer, with the same `Content-Length`, and no body. The Input of a GET route may not have a `Body` field: `GET /x: BodyOnGet.Body is the request body, but a GET route has no request body`.
+Get registers a typed handler for GET and, unless a `Head` route says otherwise, for HEAD ([ADR 0018](../adr/0018-the-router-follows-servemux-rules.md)). A HEAD request to a GET route gets the head of the answer, with the same `Content-Length`, and no body. The Input of a GET route may not have a `Body` field: `GET /x: BodyOnGet.Body is the request body, but a GET route has no request body: put the values in the query (a field tagged query:"name"), or make the route a POST`.
 
 ### `Router.Head`
 

@@ -175,6 +175,7 @@ The function is called once for each route with a [`RouteInfo`](../reference/mid
 - the method, and the pattern with its groups' prefixes.
 - the operation ID the API document gives the route, and the tags.
 - whether it is a WebSocket or a Static route.
+- `Mounted`: true for a [mounted `net/http` handler](./mounting-net-http.md), which has no operation ID.
 - `Builtin`: `"openapi"` or `"metrics"` for the two routes the app registers for itself, empty for every route you wrote.
 
 It returns a middleware for that route, `nil` for none (the exempt list), or an error, which refuses the route.
@@ -191,8 +192,8 @@ var exempt = map[string]bool{"health.check": true}
 // auditFor is the function given to UseEach.
 func auditFor(record func(action string, status int)) func(bites.RouteInfo) (bites.Middleware, error) {
 	return func(r bites.RouteInfo) (bites.Middleware, error) {
-		if exempt[r.OperationID] {
-			return nil, nil // no record for this route
+		if r.Mounted || exempt[r.OperationID] {
+			return nil, nil // a net/http mount, or an exempt route: no record
 		}
 		action, ok := actions[r.OperationID]
 		if !ok {
@@ -232,7 +233,7 @@ GET /deals/{id}: the function given to UseEach (at main.go:21) refused the route
 
 Every route is passed to the function:
 
-- A typed route. A [mounted `net/http` handler](./mounting-net-http.md) is one, with an empty operation ID because it is not documented, so key those on `Method` and `Pattern`.
+- A typed route. A [mounted `net/http` handler](./mounting-net-http.md) is one for each method it serves, with `Mounted` set and no operation ID. Exempt or guard it by `Mounted`.
 - A WebSocket route and a Static route.
 - The two routes the app registers for itself: the API document from `OpenAPI` and the page from `observe.ServeMetrics`, with `Builtin` set.
 

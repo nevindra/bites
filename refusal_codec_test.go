@@ -321,7 +321,7 @@ func TestEveryMistakeInAWebSocketRouteIsRefusedAtRegistrationWithTheMessageWritt
 		{"a variant field with a tag other than readonly", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, ruledVariantFrame, wsMsg]) },
 			"WebSocket /x: the Socket's message type cannot be written as JSON: ruledVariantFrame.Ref: a variant of a union takes only validate:\"readonly\": the rules and examples of its values are tags of the variant struct's own fields", false},
 		{"a WebSocket route whose Input has a Body", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[BodyOnGet, wsOut, wsMsg]) },
-			"WebSocket /x: BodyOnGet.Body is the request body, but a GET route has no request body", false},
+			"WebSocket /x: BodyOnGet.Body is the request body, but a GET route has no request body: put the values in the query (a field tagged query:\"name\"); what a client sends after the handshake is a message of the Socket", false},
 		{"a WebSocket route whose Input asks for a type no Provider covers", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[WithAuth, wsOut, wsMsg]) },
 			"WebSocket /x: WithAuth.Auth has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type string with app.Provide", false},
 		{"a Socket that sends a status wrapper", func(a *bites.App) { here(); a.Public().WebSocket("/x", wsHandler[Empty, bites.OK[wsOut], wsMsg]) },

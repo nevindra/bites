@@ -218,7 +218,7 @@ func printRoutes(app *bites.App) {
 
 It is the same value [`UseEach`](./middleware.md#default-deny-a-middleware-built-for-each-route) is given for each route. A startup check, a route table for the logs or a test that every route has a permission reads what the guard read.
 
-- It includes routes mounted with `stdhttp.Handle`, WebSocket and Static routes, and the API document and the metrics page (marked `Builtin`).
+- It includes routes mounted with `stdhttp.Handle` (marked `Mounted`), WebSocket and Static routes, and the API document and the metrics page (marked `Builtin`).
 - The paths of `Options.Health` are answered before routing and are not listed.
 - The slice and each `Tags` are copies, so changing them changes nothing in the app.
 - Call it after the last route is registered. It runs `Check` when nothing has, so a route added after it panics.

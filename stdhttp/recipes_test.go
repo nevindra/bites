@@ -104,9 +104,12 @@ func TestAReverseProxyMountedWithHandleForwardsMethodPathQueryBodyAndTheClientAd
 	if r := srv.Do(bitetest.Request{Method: "POST", Target: "/small/x", Body: []byte("123456789")}); r.Status != 413 {
 		t.Fatalf("a body over MaxBody: %d %q", r.Status, r.Text())
 	}
-	// A body on GET, HEAD and DELETE is not read by a mount, so the upstream gets none.
-	if r := srv.Do(bitetest.Request{Method: "DELETE", Target: "/api/x", Body: []byte("gone")}); r.Status != 201 || r.Text() != "DELETE /api/x? body= xff=203.0.113.9" {
-		t.Fatalf("DELETE: %d %q", r.Status, r.Text())
+	// The upstream gets the body of every method that was sent one (ADR 0019).
+	for _, m := range []string{"GET", "DELETE", "PUT"} {
+		want := m + " /api/x? body=kept xff=203.0.113.9"
+		if r := srv.Do(bitetest.Request{Method: m, Target: "/api/x", Body: []byte("kept")}); r.Status != 201 || r.Text() != want {
+			t.Fatalf("%s: %d %q\nwant %q", m, r.Status, r.Text(), want)
+		}
 	}
 }
 
@@ -252,8 +255,8 @@ func TestTypedRoutesWinOverAnOldMuxMountedAtTheRootAndTheRestFallsThroughToIt(t 
 	}{
 		{"GET", "/users/7", "", 200, `{"id":7,"name":"Ada"}`},
 		{"GET", "/orders/3", "", 200, `old order id=3 body=""`},
-		// Another method on the path of a typed route is the old mux's, and a body on DELETE is not passed on.
-		{"DELETE", "/users/7", "gone", 200, `old delete user id=7 body=""`},
+		// Another method on the path of a typed route is the old mux's, and it gets the body sent with it.
+		{"DELETE", "/users/7", "gone", 200, `old delete user id=7 body="gone"`},
 		{"GET", "/nothing", "", 404, "404 page not found\n"},
 	} {
 		r := c.Do(bitetest.Request{Method: tc.method, Target: tc.target, Body: []byte(tc.body)})

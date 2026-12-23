@@ -101,7 +101,7 @@ A request the policy denies never reaches the handler.
 The handler sees:
 
 - the method, the decoded path, the query, every header, `Host` and `RemoteAddr`;
-- the body for POST, PUT, PATCH and OPTIONS;
+- the body the client sent, on any method, a GET or DELETE with one included;
 - a context that is cancelled when the client leaves.
 
 It can write, set headers and flush. A handler that flushes streams, so a `pprof` profile of 30 seconds or an event stream reaches the client as it is written. A response the handler finishes before it flushes and before **32 KiB** is sent with a `Content-Length`.
@@ -147,7 +147,8 @@ func main() {
 ```
 The upstream gets:
 
-- the method, the query, the headers and the body;
+- the method, the query and the headers;
+- the body, on any method, a DELETE with one included;
 - the full path (`/legacy/orders`, the prefix included). Wrap the proxy in `http.StripPrefix` to drop it;
 - an `X-Forwarded-For` naming the peer's address. That is `RemoteAddr`, the address of the proxy in front when there is one.
 
@@ -156,7 +157,6 @@ The client gets the upstream's status, headers and body. An upstream that flushe
 What a mount cannot do limits the proxy. Each limit is held by a test:
 
 - **The request body is read whole before the proxy runs**, up to the route's [`MaxBody`](../reference/input.md#maxbody) (**1 MiB** by default). A large upload is refused with a 413 rather than streamed. Raise `MaxBody` on the mount for the largest body you forward.
-- **A body on GET, HEAD and DELETE is not read**, so the upstream gets none.
 - **No WebSocket goes through it.** The proxy cannot hijack the connection, so an upgrade is its 502 (`can't switch protocols using non-Hijacker ResponseWriter`). Serve the socket from the upstream's own address, or move the route into the app as a [WebSocket route](./websockets.md).
 - **The upstream's trailers are dropped**, and its `Trailer` header with them. gRPC, which ends every answer with trailers, cannot be proxied this way.
 - **It is the slow path:** about **32 allocations** a GET and **35** a POST of 1 KiB, before the proxy's own.
@@ -223,7 +223,10 @@ Move a group of routes at a time: register them as typed routes, delete them fro
 | A moved route | It no longer passes the old mux's middleware: no sign-in check, no log | Give it a [policy](./policies.md), and add app [middleware](./middleware.md) first |
 | `app.Use` and `UseEach` | They run for the mount too, so an auth check in both places runs twice | Keep the check in one place for each route |
 | The body limit | It applies to the mount: **1 MiB** by default, then a 413 | Raise it with [`MaxBody`](../reference/input.md#maxbody) on the `Handle` call |
-| A body on DELETE | It is not passed to the mounted handler | Move that route first |
+| The head limit | A request line and headers over **8 KiB** are a 431, where `net/http` allows **1 MiB** | Raise [`MaxHead`](./limits.md): `bites.Options{Limits: bites.Limits{MaxHead: 32 << 10}}` |
+| A GET or DELETE with a body | The mount passes it on. A typed route there may have no `Body` | When you move it, put the ids in the query, or make it a POST |
+| A compressed request body | A 415, even if the old handler decodes gzip itself | Set [`Options.Decompression`](./requests.md): the handler gets the decoded body with no `Content-Encoding` |
+| A `UseEach` that refuses unknown routes | It is given each mount, with no operation ID | Exempt them by [`r.Mounted`](./middleware.md#default-deny-a-middleware-built-for-each-route) |
 | The [API document](./openapi.md) | Mounted routes are not in it | Keep publishing the old document until the routes are moved |
 | An answer over **32 KiB** | It is chunked, with no `Content-Length` | Nothing, unless a client needs the length |
 | A typed wildcard | `/users/{id}` also takes `/users/me` from the old mux, and answers 400 | Move the literal path in the same step |

@@ -18,8 +18,11 @@
 //
 //   - Method, path (decoded, with RawPath when it differs), query, every header, Host, RemoteAddr
 //     and the request's context, which is cancelled when the client leaves (ADR 0016).
-//   - The request body is read whole before the handler runs, up to the route's MaxBody, for POST,
-//     PUT, PATCH and OPTIONS; GET, HEAD and DELETE routes read none (ADR 0044). Request.TLS is nil.
+//   - The request body, on any method (a GET, HEAD or DELETE that sends one too), is read whole
+//     before the handler runs, up to the route's MaxBody (over it is a 413) and within its
+//     BodyTimeout; chunked too. A request with none has http.NoBody. A body sent with a
+//     Content-Encoding is a 415 unless the app decodes it (Options.Decompression, or Decompress on
+//     the mount); decoded, it comes with no Content-Encoding and its own length. Request.TLS is nil.
 //   - Write, WriteHeader, Header and Flush (also http.NewResponseController(w).Flush). A write or a
 //     flush after the handler returned is an error.
 //   - A handler that panics: a 500 before the first flush and a cut connection after it, logged with
@@ -63,8 +66,9 @@ import (
 // Provider (ADR 0023) that Handle registers for each Router it mounts on.
 type call struct{ req *http.Request }
 
-type headOnly struct{ Call call }
-type withBody struct {
+// input is the Input of every mounted route, whatever its method: a route of a mount reads a body
+// on GET, HEAD and DELETE too (servehook.Mounted).
+type input struct {
 	Call call
 	Body []byte
 }
@@ -82,6 +86,11 @@ func Methods() []string { return []string{"GET", "POST", "PUT", "PATCH", "DELETE
 // HEAD only, and any other method is a 405 with an Allow header. A method outside Methods is
 // allowed (a WebDAV handler: "PROPFIND /dav/"), written in upper case. The request the handler sees
 // has the full path, the Router's prefix included; wrap h in http.StripPrefix to hand it the rest.
+//
+// A mounted handler gets the body its client sent on every method, a GET, HEAD or DELETE with one
+// included, up to the route's MaxBody (over it is a 413), where a typed route on those methods may
+// have no Body. Each route has RouteInfo.Mounted set, which is what a UseEach function that refuses
+// what it does not know exempts it by, since it has no OperationID.
 //
 // A mounted handler is not bounded by Limits.HandlerTimeout, the 30 s a typed route gets by
 // default: pprof's CPU profile and a reverse proxy take longer. Give a Timeout in opts to bound
@@ -126,13 +135,9 @@ func Handle(r *bites.Router, pattern string, h http.Handler, opts ...bites.Route
 	}
 	provideCall(r)
 	opts = withAnswers(opts)
-	opts = append([]bites.RouteOption{servehook.NoDefaultTimeout().(bites.RouteOption)}, opts...)
+	opts = append([]bites.RouteOption{servehook.Mounted().(bites.RouteOption)}, opts...)
 	for _, m := range methods {
-		if hasBody(m) {
-			r.Handle(m, path, serveBody(h), opts...)
-		} else {
-			r.Handle(m, path, serveHead(h), opts...)
-		}
+		r.Handle(m, path, serve(h), opts...)
 	}
 }
 
@@ -170,8 +175,6 @@ func provideCall(r *bites.Router) {
 	}
 }
 
-func hasBody(m string) bool { return m != "GET" && m != "HEAD" && m != "DELETE" }
-
 // withAnswers adds the types a mounted handler's answer may be, and leaves the routes out of the
 // API document: a net/http handler's types say nothing about what it reads or answers
 // (ADR 0019, ADR 0069).
@@ -183,12 +186,9 @@ func withAnswers(opts []bites.RouteOption) []bites.RouteOption {
 		bites.Returns[bites.NoContent](), bites.Returns[bites.NotModified]())...)
 }
 
-func serveHead(h http.Handler) func(context.Context, headOnly) (any, error) {
-	return func(ctx context.Context, in headOnly) (any, error) { return run(ctx, h, in.Call.req, nil) }
-}
-
-func serveBody(h http.Handler) func(context.Context, withBody) (any, error) {
-	return func(ctx context.Context, in withBody) (any, error) { return run(ctx, h, in.Call.req, in.Body) }
+// serve is the handler of one mounted route.
+func serve(h http.Handler) func(context.Context, input) (any, error) {
+	return func(ctx context.Context, in input) (any, error) { return run(ctx, h, in.Call.req, in.Body) }
 }
 
 // provider builds the *http.Request from the engine's view of the head.
@@ -405,20 +405,40 @@ func (w *writer) cut() { w.goneOnce.Do(func() { close(w.gone) }) }
 // a Stream.
 func run(ctx context.Context, h http.Handler, req *http.Request, body []byte) (any, error) {
 	if req.Method != http.MethodHead {
-		return serve(ctx, nil, h, req, body)
+		return answer(ctx, nil, h, req, body)
 	}
 	// A HEAD is answered before its handler ends when the handler flushes or writes much, and
 	// nothing it does after that can be sent: its context is then cancelled, so an endless body ends.
 	ctx, cancel := context.WithCancel(ctx)
-	out, err := serve(ctx, cancel, h, req, body)
+	out, err := answer(ctx, cancel, h, req, body)
 	if s, ok := out.(bites.Stream); !ok || s.Done == nil {
 		cancel()
 	}
 	return out, err
 }
 
-// serve is run; cancel, which ends ctx, is given for a HEAD request only.
-func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *http.Request, body []byte) (any, error) {
+// dropDecoded makes the head of r, whose body is n bytes long, say what that body is once the app
+// has decoded it: no Content-Encoding, which a handler would decode by a second time and a proxy
+// would send on with plain bytes, and the length of what the handler reads. A body that was sent
+// in a coding reached this route decoded, or it was answered 415, so the header with a body is
+// enough to know. A request that was sent no body keeps its head as it was. The map is the
+// request's own (provider), never the engine's.
+func dropDecoded(r *http.Request, n int) {
+	if r.Header["Content-Encoding"] == nil {
+		return
+	}
+	sent := r.Header.Get("Content-Length")
+	if len(r.TransferEncoding) == 0 && (sent == "" || sent == "0") {
+		return
+	}
+	delete(r.Header, "Content-Encoding")
+	if sent != "" {
+		r.Header.Set("Content-Length", strconv.Itoa(n))
+	}
+}
+
+// answer is run; cancel, which ends ctx, is given for a HEAD request only.
+func answer(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *http.Request, body []byte) (any, error) {
 	r := req.WithContext(ctx)
 	if len(body) > 0 {
 		r.Body = io.NopCloser(bytes.NewReader(body))
@@ -429,6 +449,7 @@ func serve(ctx context.Context, cancel context.CancelFunc, h http.Handler, req *
 	if len(r.TransferEncoding) > 0 {
 		r.ContentLength = -1
 	}
+	dropDecoded(r, len(body))
 	w := &writer{
 		header: http.Header{}, head: cancel != nil,
 		decided: make(chan struct{}), chunks: make(chan chunk), fin: make(chan struct{}), gone: make(chan struct{}),
@@ -576,20 +597,12 @@ func buffered(status int, h http.Header, body []byte) any {
 		return bites.NoContent{Header: convert(h, true, nil)}
 	case status == 304:
 		return bites.NotModified{Header: convert(h, true, nil)}
-	case status == 200:
-		ct := h.Get("Content-Type")
-		if ct == "" {
-			ct = sniff(body)
-		}
-		return bites.Bytes{ContentType: ct, Body: bytes.Clone(body), Header: convert(h, false, nil)}
 	}
-	data := bytes.Clone(body)
-	out := streamOf(status, h, data)
-	out.Write = func(_ context.Context, sw *bites.StreamWriter) error {
-		_, err := sw.Write(data)
-		return err
+	ct := h.Get("Content-Type")
+	if ct == "" {
+		ct = sniff(body)
 	}
-	return out
+	return bites.Bytes{Status: status, ContentType: ct, Body: bytes.Clone(body), Header: convert(h, false, nil)}
 }
 
 func sniff(body []byte) string {

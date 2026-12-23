@@ -168,6 +168,7 @@ type compiler struct {
 	// strict Input query lets through.
 	browserOpened bool
 	provQueryKeys []string
+	socket        bool // the route is a WebSocket one, which cannot be made a POST
 }
 
 // eventStream reports whether t is an answer a browser reads with EventSource: an Events[T].
@@ -205,6 +206,20 @@ func patternParams(p string) []string {
 }
 
 var bodyless = map[string]bool{"GET": true, "HEAD": true, "DELETE": true}
+
+// refuseBody is the refusal of the Body or Form at where on a route whose method has no request
+// body, and nil on any other route. A mounted http.Handler is given what its client sent on every
+// method (ADR 0019).
+func (c *compiler) refuseBody(where string) error {
+	if !bodyless[c.method] || c.cfg.mounted {
+		return nil
+	}
+	after := ", or make the route a POST"
+	if c.socket {
+		after = "; what a client sends after the handshake is a message of the Socket"
+	}
+	return refusalf("%s is the request body, but a %s route has no request body: put the values in the query (a field tagged query:\"name\")%s", where, c.method, after)
+}
 
 // compileInput builds the plan for the Input type t of a route (ADR 0010). An Input is a flat
 // struct: a field tagged path, query, header or cookie is a text value of that source, a field
@@ -339,8 +354,8 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 				if holdsRequest(f.Type) {
 					return refusalf("%s holds a bites.Request, which is the request view and is no part of a body: put Request bites.Request on the Input itself, beside %s", where, f.Name)
 				}
-				if bodyless[c.method] {
-					return refusalf("%s is the request body, but a %s route has no request body", where, c.method)
+				if err := c.refuseBody(where); err != nil {
+					return err
 				}
 				var bodyRules wire.FieldRules
 				if f.Name != "Form" {
@@ -419,8 +434,8 @@ func (c *compiler) compileInput(t reflect.Type) (*inputPlan, error) {
 		return nil, all.err()
 	}
 	if pi.body != nil {
-		if bodyless[c.method] {
-			return nil, refusalf("%s is the request body, but a %s route has no request body", pi.bodyAt, c.method)
+		if err := c.refuseBody(pi.bodyAt); err != nil {
+			return nil, err
 		}
 		if pi.body.kind == bodyReader && !c.cfg.maxBodySet {
 			return nil, refusalf("%s is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)", pi.bodyAt)

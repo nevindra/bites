@@ -64,7 +64,7 @@ What Registration refuses in an Input, each a row of the refusal table with the 
 |---|---|
 | a `{id}` in the pattern and no field for it | ``the pattern has {id}, but Empty has no field tagged path:"id": add one, as ID string `path:"id"` `` |
 | a `path` field and no wildcard | `ExtraPath.Org is tagged path:"org", but the pattern has no {org}: add the wildcard to the pattern, or read the value from the query` |
-| a `Body` on a GET, HEAD or DELETE route | `BodyOnGet.Body is the request body, but a GET route has no request body` |
+| a `Body` on a GET, HEAD or DELETE route | `BodyOnGet.Body is the request body, but a GET route has no request body: put the values in the query (a field tagged query:"name"), or make the route a POST` |
 | a field with no source that no Provider covers | `WithAuth.Auth has no source: give it a path, query, header or cookie tag, name it Body or Form, or provide its type string with app.Provide` |
 | an Input that is not a struct | `the handler's input must be a struct whose fields say where each value comes from (a path, query, header or cookie tag, a field named Body or Form, or a provided type), not int` |
 | an Input taken by pointer | `the handler takes *bites_test.GetUser, a pointer; an Input is taken by value, because a pointer cannot say whether nil meant absent or null (use Opt[T] or Null[T] for a field)` |
@@ -852,7 +852,7 @@ Refused at Registration (each a row of the refusal table, after the route label)
 | Mistake | Message |
 |---|---|
 | a `Form` and a `Body` in one Input | `UploadFile has both UploadFile.Body and UploadFile.Form, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader` |
-| a `Form` on a GET, HEAD or DELETE route | `GET /x: X.Form is the request body, but a GET route has no request body` |
+| a `Form` on a GET, HEAD or DELETE route | `GET /x: X.Form is the request body, but a GET route has no request body: put the values in the query (a field tagged query:"name"), or make the route a POST` |
 | a `Form` that is not a struct | `X.Form is int; a Form is a struct whose fields are the form fields, and a field that may be missing is an Opt inside it` |
 | a `Form` that is a pointer | `X.Form is a pointer; a section is a struct taken by value, and a pointer cannot say whether nil meant absent or null` |
 | a `Form` and an `Upload` in one Input | `X holds a Form and an Upload; a request body is read one way` |
@@ -1029,7 +1029,7 @@ Refused at Registration:
 | Mistake | Reason in the message |
 |---|---|
 | no `MaxBody` on the route | `UploadIn.Body is an Upload, but the route has no MaxBody: how much a route may receive is the application's decision (an avatar wants 2 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)` |
-| an Upload on a GET, HEAD or DELETE route | `UploadIn.Body is the request body, but a GET route has no request body` |
+| an Upload on a GET, HEAD or DELETE route | `UploadIn.Body is the request body, but a GET route has no request body: put the values in the query (a field tagged query:"name"), or make the route a POST` |
 | an Upload as a field of a JSON body, or a list of them | `UploadInJSON.Body holds an Upload; an Upload is the whole Body, read part by part, not a field of a JSON body` |
 | an Upload in a text field | `UploadInQuery.File: bites.Upload is a struct; text holds one scalar, ...` |
 
@@ -1115,7 +1115,7 @@ Refused at Registration:
 | Mistake | Reason in the message |
 |---|---|
 | no `MaxBody` on the route | `BodyReaderIn.Body is a BodyReader, but the route has no MaxBody: how much a route may receive is the application's decision (a part wants 8 MiB, a video 2 GiB), so there is no default; give the route MaxBody(n)` |
-| a BodyReader on a GET, HEAD or DELETE route | `BodyReaderIn.Body is the request body, but a GET route has no request body` |
+| a BodyReader on a GET, HEAD or DELETE route | `BodyReaderIn.Body is the request body, but a GET route has no request body: put the values in the query (a field tagged query:"name"), or make the route a POST` |
 | a BodyReader as a field of a JSON body, or a list of them | `BodyReaderInJSON.Body holds a BodyReader; a BodyReader is the whole Body, read as it arrives, not a field of a JSON body` |
 
 Allocations: 3 a request, as an Upload with no part; no window ([ADR 0003](../adr/0003-the-trade-budget.md)).

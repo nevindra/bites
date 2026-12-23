@@ -226,7 +226,7 @@ What a Middleware states about itself through its `Describe` method: a `Name` fo
 _Avoid_: declaration, middleware metadata, annotation
 
 **RouteInfo**:
-The copy of a route's identity (method, pattern with its groups' prefixes, operation ID, tags, whether it is a WebSocket or a Static route, and which built-in route it is, if one) that Registration gives the function of `UseEach`, which returns the Middleware for that route, none, or a refusal. It is how a middleware learns its route, since app middleware runs before the match ([ADR 0048](docs/adr/0048-groups-and-the-order-things-run-in.md)).
+The copy of a route's identity (method, pattern with its groups' prefixes, operation ID, tags, whether it is a WebSocket, a Static or a mounted route, and which built-in route it is, if one) that Registration gives the function of `UseEach`, which returns the Middleware for that route, none, or a refusal. It is how a middleware learns its route, since app middleware runs before the match ([ADR 0048](docs/adr/0048-groups-and-the-order-things-run-in.md)).
 _Avoid_: route object, route handle
 
 **Request view**:

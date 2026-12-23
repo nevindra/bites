@@ -674,6 +674,10 @@ func (b *bodyPlan) read(a *App, ex *engine.Exchange, in unsafe.Pointer, st *reqS
 			problem(ex, 415, msg)
 			return false, st
 		}
+	} else if !hasBody && cfg.mounted {
+		// A mounted handler that was sent no body gets the request as it was: a Content-Encoding
+		// on it has nothing to decode, and net/http would not refuse it (ADR 0019).
+		return true, st
 	}
 	body, err := ex.ReadBody(cfg.maxBody, cfg.bodyTimeout)
 	if err != nil {
