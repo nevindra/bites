@@ -28,7 +28,20 @@ func openAssets(dir string) (*Assets, error) {
 	return &Assets{root: root}, nil
 }
 
+// hidden reports whether a part of name starts with a dot, as in .env and .git/config.
+func hidden(name string) bool {
+	for part := range strings.SplitSeq(name, "/") {
+		if strings.HasPrefix(part, ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Assets) Get(ctx context.Context, in Download) (bites.File, error) {
+	if hidden(in.Name) {
+		return bites.File{}, bites.NotFound("no such file")
+	}
 	return bites.FileRoot(a.root, in.Name), nil
 }
 ```
@@ -43,6 +56,8 @@ app.Public().Get("/assets/{name...}", assets.Get)
 ```
 
 An `os.Root` refuses, in the operating system call itself, any name that leaves its directory: a `..`, an absolute name and a symbolic link that points out (Go 1.24). A name from the client cannot name a file outside the directory, even when the handler passes it straight through.
+
+It can name a hidden file inside it. `FileRoot` and `FileFS` serve the name they are given, so a handler refuses hidden names from the client itself.
 
 The answer carries `Content-Length`, `Last-Modified`, an `ETag` and `Accept-Ranges`. The body is read in **64 KiB** chunks as it is written, so a file is never held whole in memory, however large.
 
@@ -65,6 +80,9 @@ Return [`FileFS`](../reference/responses.md#filefs) for an embedded or in-memory
 ```go
 func fromFS(fsys fs.FS) func(context.Context, Download) (bites.File, error) {
 	return func(ctx context.Context, in Download) (bites.File, error) {
+		if hidden(in.Name) {
+			return bites.File{}, bites.NotFound("no such file")
+		}
 		return bites.FileFS(fsys, in.Name), nil
 	}
 }
@@ -172,6 +190,9 @@ Set `Attachment` to the name the browser saves the file under.
 <!-- compiles: decls -->
 ```go
 func (a *Assets) Download(ctx context.Context, in Download) (bites.File, error) {
+	if hidden(in.Name) {
+		return bites.File{}, bites.NotFound("no such file")
+	}
 	f := bites.FileRoot(a.root, in.Name)
 	f.Attachment = in.Name // reports/q3.pdf is saved as q3.pdf
 	return f, nil
@@ -281,7 +302,15 @@ It is one route, `GET prefix/{path...}`. A more specific route wins over it, it 
 - Any other source, an `os.Root` above all, is looked at on each request and sees files as they are now.
 - A missing or unusable name is a 404. A file that cannot be read (too many open files, an I/O error) is a 500, logged.
 
-**What is served:** every regular file under the directory, hidden files included. Over a project directory that publishes `.env` and `.git/config`. Serve the directory the build writes, and keep other files outside it:
+**What is served:** every regular file under the directory, except hidden ones.
+
+| Path | Answer |
+|---|---|
+| a part starts with `.` (`/.env`, `/.git/config`) | as a missing file: a 404, or the fallback; the access log says `static=hidden` |
+| under `.well-known` (`/.well-known/security.txt`) | served |
+| any path, with `Dotfiles: true` | served |
+
+An `Index` or `Fallback` that names a hidden file without `Dotfiles` is refused at Registration. Everything else is published, so serve the directory the build writes:
 
 <!-- compiles: body -->
 ```go
@@ -292,7 +321,7 @@ if err != nil {
 app.Public().Static("/", bites.Static{Root: root})
 ```
 
-A `//go:embed dist` leaves out names that start with `.` or `_`.
+A `//go:embed dist` also leaves out names that start with `.` or `_`.
 
 **Precompressed twins:** put `app.js.br`, `app.js.zst` or `app.js.gz` beside `app.js` (Vite, esbuild or a build step make them). A browser gets the one its `Accept-Encoding` weighs highest, with `Content-Encoding` and the type of `app.js`. Every answer of a compressible type says `Vary: Accept-Encoding`. Nothing is compressed on the fly. A twin older than its file is not served, and the log says to compress it again.
 

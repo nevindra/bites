@@ -178,7 +178,7 @@ An output type: a file sent with its length, its validators (ETag, Last-Modified
 _Avoid_: static file handler, ServeFile
 
 **Static**:
-A directory of files served under a path prefix by one route, every file answered as a File is, with precompressed twins, a cache rule by name and an optional single-page-app fallback.
+A directory of files served under a path prefix by one route, every file but a hidden one (a part of its path starts with a dot, `.well-known` aside) answered as a File is, with precompressed twins, a cache rule by name and an optional single-page-app fallback.
 _Avoid_: file server, asset handler, static middleware
 
 **Twin**:

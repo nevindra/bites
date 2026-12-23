@@ -325,7 +325,7 @@ Guide: [files](../guide/files.md).
 func FileRoot(root *os.Root, name string) File
 ```
 
-FileRoot is the file `name` inside `root`, slash separated, and may come from the client. An `os.Root` cannot leave its directory: a `name` with `..`, a symbolic link that points out and an absolute `name` are refused by the operating system call. A `name` that is not valid (a NUL byte, a name too long, a file used as a directory, a loop of symbolic links), a file that does not exist, or one that is not a regular file is the same 404 problem+json for each, so an answer does not say which files exist. Any other failure to read the file is a 500, logged. A nil `root` is a 500 logged as `FileRoot was given a nil *os.Root: open the directory with os.OpenRoot when the app starts`.
+FileRoot is the file `name` inside `root`, slash separated, and may come from the client. An `os.Root` cannot leave its directory: a `name` with `..`, a symbolic link that points out and an absolute `name` are refused by the operating system call. A `name` that is not valid (a NUL byte, a name too long, a file used as a directory, a loop of symbolic links), a file that does not exist, or one that is not a regular file is the same 404 problem+json for each, so an answer does not say which files exist. Any other failure to read the file is a 500, logged. A nil `root` is a 500 logged as `FileRoot was given a nil *os.Root: open the directory with os.OpenRoot when the app starts`. A hidden name inside `root` (`.env`, `.git/config`) is served, unlike by [`Static`](#static): a handler whose name comes from the client refuses a part that starts with a dot itself.
 
 ### `FileFS`
 
@@ -333,7 +333,7 @@ FileRoot is the file `name` inside `root`, slash separated, and may come from th
 func FileFS(fsys fs.FS, name string) File
 ```
 
-FileFS is the file `name` inside `fsys`, an `embed.FS` or any `fs.FS`; `name` is checked with `fs.ValidPath` before it reaches `fsys`, and is answered as `FileRoot`'s is. What a symbolic link does is `fsys`'s own rule: `os.DirFS` follows one that points out of its directory, so use `FileRoot`, or `root.FS()`, where that matters. A nil `fsys` is a logged 500.
+FileFS is the file `name` inside `fsys`, an `embed.FS` or any `fs.FS`; `name` is checked with `fs.ValidPath` before it reaches `fsys`, and is answered as `FileRoot`'s is. What a symbolic link does is `fsys`'s own rule: `os.DirFS` follows one that points out of its directory, so use `FileRoot`, or `root.FS()`, where that matters. A nil `fsys` is a logged 500. A hidden name inside `fsys` is served, unlike by [`Static`](#static): a handler whose name comes from the client refuses a part that starts with a dot itself.
 
 ### `FileOpen`
 
@@ -365,16 +365,18 @@ type Static struct {
 	Fallback  string
 	MaxAge    time.Duration
 	Immutable func(name string) bool
+	Dotfiles  bool
 }
 ```
 
-Static is the directory and its rules. Every regular file under the directory is served, one whose name starts with a dot included: a `Root` or an `os.DirFS` over a project directory publishes its `.env` and `.git/config`, so give the directory the build writes and keep other files outside it. A `//go:embed` of a directory leaves out the names that start with `.` or `_`.
+Static is the directory and its rules. Every regular file under the directory is served except a hidden one: a path with a part that starts with a dot (`.env`, `.git/config`, `docs/.cache/x`) is answered as a file that does not exist, from any source, and its access log line says `static=hidden`. `.well-known` is not hidden. Everything else in the directory is published, so give the directory the build writes and keep other files outside it. A `//go:embed` of a directory leaves out the names that start with `.` or `_` unless it says `all:`.
 
 - `Root` and `FS`: exactly one says where the files are; an `embed.FS`, and any `fs.FS` whose files have no modification time (`fs.Sub` of an `embed.FS`), is read once at Registration, each file hashed into a strong `ETag` and its twins known, so a request makes no stat. Any other source is looked at on each request.
 - `Index` is the file answered for a path that ends in a slash, the bare prefix included; `index.html` when empty. A directory named without its slash is a 404, never a redirect, and no directory is listed.
 - `Fallback` is the file a single-page application answers for a path that names no file. It is answered only for a GET or HEAD whose `Accept` lists `text/html`, whose last segment has no extension, and whose first segment under the prefix is not one another route of the app uses, so an API's unknown path keeps its 404. Empty is no fallback.
 - `MaxAge` is the `max-age` of a name with no content hash; zero sends `no-cache`. It is written in whole seconds, so a fraction is dropped (1500 ms is `max-age=1`), and a value under a second is refused. A name with a content hash is always `max-age=31536000, immutable`, and the index and fallback always `no-cache`.
 - `Immutable` reports whether a name holds a content hash; nil is the default rule: one part of the base name, between dots or dashes, of 8 to 64 characters that is lower-case hex with a digit and a letter, or letters and digits with an upper-case letter and a digit (`app-3f2a1b9c.js`, `index-BxR3k9aQ.js`, `chunk-ABCD1234.js`).
+- `Dotfiles` serves hidden files too. False, the zero value, answers a hidden path as a missing file, so `Fallback` applies to it as to any other: a browser loading `/.git/config` gets the fallback page, and `/.env`, which has an extension, is a 404.
 
 Precompressed twins: `app.js.br`, `app.js.zst` and `app.js.gz` beside `app.js` are answered by the weights of `Accept-Encoding` (br, then zstd, then gzip on a tie), with `Content-Encoding` and the type of `app.js`; every answer of a type that may have one (not an image, a video, a font or an archive) says `Vary: Accept-Encoding`. Where files can change, every request looks at the file, so one replaced or removed is never answered with an earlier twin. A twin whose modification time is before the file's (to the second) is not served and is logged once. Which twins a file has is looked for once per version of the file (its size and time), so a twin added later beside an unchanged file is found after a restart. Every missing, invalid or forbidden name is the same 404 problem+json as `File`'s; any other failure to read a file, its twins included, is a 500, logged.
 
@@ -395,6 +397,8 @@ Static adds `GET prefix/{path...}` (and HEAD) serving `s`, below the Router's ow
 | a `Fallback` that is not a regular file in the directory | `Fallback "index.html" is not a regular file in the directory: a fallback that does not exist would answer every navigation with a 404` |
 | a `Fallback` that the file system fails to read | `Fallback "index.html" could not be read: <the error>` |
 | a negative `MaxAge`, or one under a second | `MaxAge(500ms) is not a cache lifetime: give whole seconds, or zero for no-cache` |
+| an `Index` that is hidden, without `Dotfiles` | `Index ".index.html" is a hidden file, which Static does not serve: name a file that does not start with a dot, or set Dotfiles to serve hidden files` |
+| a `Fallback` with a hidden part, without `Dotfiles` | `Fallback ".app/index.html" is a hidden file, which Static does not serve: name a file with no part that starts with a dot, or set Dotfiles to serve hidden files` |
 | `Summary`, `Description`, `OperationID` or `Returns` | `Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored` |
 
 A static route that conflicts with another route is refused by the router, as any route is.

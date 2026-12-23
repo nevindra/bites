@@ -27,6 +27,7 @@ import (
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/internal/engine"
+	"github.com/nevindra/bites/observe"
 	"github.com/nevindra/bites/storage"
 )
 
@@ -1150,6 +1151,168 @@ func TestTheFallbackAnswersANavigationWithTheIndexAndNeverHidesAnAPI404(t *testi
 	}
 	if r := doStatic(t, srv, "/assets/app-3f2a1b9c.js", nil); r.Get("cache-control") != "max-age=31536000, immutable" {
 		t.Fatalf("%v", r.Header)
+	}
+}
+
+// dotFiles is a directory with hidden files beside visible ones, the hidden directory of RFC 8615
+// among them.
+var dotFiles = map[string]string{
+	"index.html":                "<div id=app></div>",
+	"app.css":                   "a{}",
+	"app.css.gz":                "GZ",
+	".env":                      "SECRET",
+	".env.br":                   "SECRET",
+	".git/config":               "SECRET",
+	".git/index.html":           "SECRET",
+	"sub/.secret":               "SECRET",
+	".well-known/security.txt":  "Contact: mailto:a@example.com",
+	".well-known/.secret":       "SECRET",
+	"a/.well-known/acme/token":  "tok",
+	".well-knownx/security.txt": "SECRET",
+}
+
+// dotSources is dotFiles from each kind of source a Static takes: an os.Root and an os.DirFS,
+// which are looked at on each request, an fs.FS with modification times, and one without, which is
+// indexed at Registration as an embed.FS is.
+func dotSources(t *testing.T) map[string]bites.Static {
+	t.Helper()
+	dir := t.TempDir()
+	timed, timeless := fstest.MapFS{}, fstest.MapFS{}
+	for name, data := range dotFiles {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		timed[name] = &fstest.MapFile{Data: []byte(data), ModTime: time.Unix(1700000000, 0)}
+		timeless[name] = &fstest.MapFile{Data: []byte(data)}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return map[string]bites.Static{
+		"os.Root":             {Root: root},
+		"os.DirFS":            {FS: os.DirFS(dir)},
+		"fs.FS with times":    {FS: timed},
+		"fs.FS without times": {FS: timeless},
+	}
+}
+
+func TestAStaticAnswersAHiddenFileAsOneThatDoesNotExist(t *testing.T) {
+	for source, st := range dotSources(t) {
+		t.Run(source, func(t *testing.T) {
+			srv := start(t, func(a *bites.App) { a.Public().Static("/s", st) })
+			missing := doStatic(t, srv, "/s/nope", nil)
+			for _, target := range []string{
+				"/s/.env", "/s/%2eenv", "/s/.env.br", "/s/.git/config", "/s/.git/", "/s/%2egit%2fconfig",
+				"/s/sub/.secret", "/s/sub%2f.secret", "/s/.well-known/.secret", "/s/.well-knownx/security.txt",
+			} {
+				for _, h := range []map[string]string{nil, {"Accept-Encoding": "br, gzip"}, {"Range": "bytes=0-1"}, {"If-None-Match": "*"}} {
+					r := doStatic(t, srv, target, h)
+					if r.Status != 404 || r.Text() != missing.Text() {
+						t.Errorf("%s %v: %d %q", target, h, r.Status, r.Text())
+					}
+				}
+				if r := srv.Do(bitetest.Request{Method: "HEAD", Target: target}); r.Status != 404 {
+					t.Errorf("HEAD %s: %d", target, r.Status)
+				}
+			}
+			for target, want := range map[string]string{
+				"/s/app.css":                  "a{}",
+				"/s/":                         "<div id=app></div>",
+				"/s/.well-known/security.txt": "Contact: mailto:a@example.com",
+				"/s/a/.well-known/acme/token": "tok",
+			} {
+				if r := doStatic(t, srv, target, nil); r.Status != 200 || r.Text() != want {
+					t.Errorf("%s: %d %q", target, r.Status, r.Text())
+				}
+			}
+			if r := doStatic(t, srv, "/s/app.css", map[string]string{"Accept-Encoding": "gzip"}); r.Text() != "GZ" {
+				t.Errorf("the twin of a visible file: %d %q", r.Status, r.Text())
+			}
+		})
+	}
+}
+
+func TestAStaticWithDotfilesServesHiddenFiles(t *testing.T) {
+	for source, st := range dotSources(t) {
+		t.Run(source, func(t *testing.T) {
+			st.Dotfiles = true
+			srv := start(t, func(a *bites.App) { a.Public().Static("/s", st) })
+			for _, target := range []string{"/s/.env", "/s/.git/config", "/s/.git/", "/s/sub/.secret"} {
+				if r := doStatic(t, srv, target, nil); r.Status != 200 || r.Text() != "SECRET" {
+					t.Errorf("%s: %d %q", target, r.Status, r.Text())
+				}
+			}
+		})
+	}
+}
+
+// An embed.FS has hidden files only with //go:embed all:, and they are hidden all the same.
+//
+//go:embed all:testdata/dotfiles
+var dotEmbed embed.FS
+
+func TestAStaticEmbedFSWithAllEmbeddedDoesNotServeItsHiddenFiles(t *testing.T) {
+	srv := start(t, func(a *bites.App) {
+		a.Public().Static("/h", bites.Static{FS: dotEmbed})
+		a.Public().Static("/s", bites.Static{FS: dotEmbed, Dotfiles: true})
+	})
+	if r := doStatic(t, srv, "/h/testdata/dotfiles/.hidden", nil); r.Status != 404 {
+		t.Errorf("hidden: %d %q", r.Status, r.Text())
+	}
+	if r := doStatic(t, srv, "/s/testdata/dotfiles/.hidden", nil); r.Status != 200 || r.Text() != "KEY=value\n" {
+		t.Errorf("with Dotfiles: %d %q", r.Status, r.Text())
+	}
+}
+
+// A hidden file takes the Fallback exactly as a missing one does: for a navigation, and not for a
+// name with an extension.
+func TestAStaticHiddenFileTakesTheFallbackAsAMissingFileDoes(t *testing.T) {
+	html := map[string]string{"Accept": "text/html"}
+	for source, st := range dotSources(t) {
+		t.Run(source, func(t *testing.T) {
+			st.Fallback = "index.html"
+			srv := start(t, func(a *bites.App) { a.Public().Static("/", st) })
+			for target, status := range map[string]int{"/.git/config": 200, "/nope/config": 200, "/.env": 404, "/nope.env": 404} {
+				r := doStatic(t, srv, target, html)
+				if r.Status != status || strings.Contains(r.Text(), "SECRET") {
+					t.Errorf("%s: %d %q", target, r.Status, r.Text())
+				}
+				if status == 200 && (r.Text() != "<div id=app></div>" || r.Get("cache-control") != "no-cache") {
+					t.Errorf("%s: not the fallback: %v %q", target, r.Header, r.Text())
+				}
+			}
+			if r := doStatic(t, srv, "/.git/config", nil); r.Status != 404 {
+				t.Errorf("a fetch: %d", r.Status)
+			}
+		})
+	}
+}
+
+// The access log line says why the file was not found, and the file is not looked for at all.
+func TestAStaticSaysInTheAccessLogThatAFileWasHiddenAndDoesNotLookForIt(t *testing.T) {
+	sys := failingFS{
+		MapFS: fstest.MapFS{"a.txt": {Data: []byte("a"), ModTime: time.Unix(1700000000, 0)}},
+		fail:  map[string]error{".env": syscall.EMFILE},
+	}
+	srv, lb := startLogged(t, func(a *bites.App) { a.Public().Static("/", bites.Static{FS: sys}) },
+		func(o *bites.Options) { o.Observers = []bites.Observer{observe.AccessLog()} })
+	for _, method := range []string{"GET", "HEAD"} {
+		if r := srv.Do(bitetest.Request{Method: method, Target: "/.env"}); r.Status != 404 {
+			t.Fatalf("%s: %d, so the file was looked for\n%s", method, r.Status, lb)
+		}
+	}
+	if got := strings.Count(lb.String(), "static=hidden"); got != 2 {
+		t.Errorf("static=hidden is on %d lines, want 2\n%s", got, lb)
+	}
+	doStatic(t, srv, "/a.txt", nil)
+	doStatic(t, srv, "/nope", nil)
+	if got := strings.Count(lb.String(), "static=hidden"); got != 2 {
+		t.Errorf("a file that is not hidden says it is\n%s", lb)
 	}
 }
 

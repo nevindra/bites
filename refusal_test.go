@@ -843,6 +843,14 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			a.Public().Static("/", at(bites.Static{FS: fstest.MapFS{}, Fallback: "../index.html"}))
 		},
 			`Static /: Fallback "../index.html" is not a file name inside the directory`, false},
+		{"Static with a hidden Index and no Dotfiles", func(a *bites.App) {
+			a.Public().Static("/s", at(bites.Static{FS: fstest.MapFS{}, Index: ".index.html"}))
+		},
+			`Static /s: Index ".index.html" is a hidden file, which Static does not serve: name a file that does not start with a dot, or set Dotfiles to serve hidden files`, false},
+		{"Static with a hidden Fallback and no Dotfiles", func(a *bites.App) {
+			a.Public().Static("/", at(bites.Static{FS: fstest.MapFS{".app/index.html": {}}, Fallback: ".app/index.html"}))
+		},
+			`Static /: Fallback ".app/index.html" is a hidden file, which Static does not serve: name a file with no part that starts with a dot, or set Dotfiles to serve hidden files`, false},
 		{"Static with a negative MaxAge", func(a *bites.App) {
 			here()
 			a.Public().Static("/s", bites.Static{FS: fstest.MapFS{}, MaxAge: -time.Second})

@@ -14,6 +14,7 @@ import (
 	"mime"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
@@ -133,15 +134,17 @@ type fileSource struct {
 }
 
 // FileRoot is the file name inside root, read with the os.Root's own calls, which cannot leave
-// its directory (see File). name is slash separated and may come from the client. A nil root is a
-// logged 500.
+// its directory (see File). name is slash separated and may come from the client. A hidden name
+// (.env, .git/config) inside root is served, unlike by Static: a handler whose name comes from the
+// client refuses a part that starts with a dot itself. A nil root is a logged 500.
 func FileRoot(root *os.Root, name string) File {
 	return File{src: fileSource{kind: srcRoot, root: root, name: name}}
 }
 
 // FileFS is the file name inside fsys, an embed.FS or any fs.FS; name is checked with
-// fs.ValidPath before it reaches fsys, and may come from the client (see File). A nil fsys is a
-// logged 500.
+// fs.ValidPath before it reaches fsys, and may come from the client (see File). A hidden name
+// (.env, .git/config) inside fsys is served, unlike by Static: a handler whose name comes from the
+// client refuses a part that starts with a dot itself. A nil fsys is a logged 500.
 func FileFS(fsys fs.FS, name string) File {
 	return File{src: fileSource{kind: srcFS, fsys: fsys, name: name}}
 }
@@ -800,10 +803,12 @@ func contentDisposition(name string) string {
 // Static is a directory of files served under a path prefix (ADR 0065): the assets of a web
 // application, from an os.Root, an fs.FS or an embed.FS. Router.Static registers it.
 //
-// What is served is every regular file under the directory, one whose name starts with a dot
-// included: a Root or an os.DirFS over a project directory publishes its .env and .git/config, so
-// give the directory the build writes and keep other files outside it. A //go:embed of a directory
-// leaves out the names that start with "." or "_".
+// What is served is every regular file under the directory, except a hidden one: a path with a
+// part that starts with a dot (.env, .git/config, docs/.cache/x) is answered as a file that does
+// not exist, whatever the source, unless Dotfiles is set. .well-known (RFC 8615) is not hidden.
+// The access log line of such a request says static=hidden. Everything else under the directory is
+// published, so give the directory the build writes and keep other files outside it. A //go:embed
+// of a directory leaves out the names that start with "." or "_" unless it says all:.
 //
 // Every file is answered as a File is (ADR 0043, ADR 0064): Content-Length, the validators, 304,
 // 412, a single Range, and the same 404 problem+json for a name that is missing, that is not a
@@ -864,6 +869,11 @@ type Static struct {
 	// chunk-ABCD1234.js, main.3f2a1b9c.chunk.css. It is asked once for each name of a file that
 	// exists, and the answer is kept, so it must depend on the name alone.
 	Immutable func(name string) bool
+	// Dotfiles serves hidden files too: a path with a part that starts with a dot. False, the
+	// zero value, answers such a path as a file that does not exist, so the Fallback applies to it
+	// as to any missing file; a part that is .well-known is served either way. An Index or a
+	// Fallback that names a hidden file while Dotfiles is false is refused at Registration.
+	Dotfiles bool
 }
 
 // staticRoute is a Static after Registration.
@@ -875,6 +885,7 @@ type staticRoute struct {
 	fallback  string
 	cache     string // the Cache-Control of a name with no content hash
 	immutable func(string) bool
+	dotfiles  bool
 	embedded  map[string]embedEntry // every file of an embed.FS or a source without times; nil for any other source
 	rt        *route
 	log       *slog.Logger
@@ -932,12 +943,15 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	if (s.Root == nil) == (s.FS == nil) {
 		return fail("give exactly one of Root and FS")
 	}
-	st := &staticRoute{root: s.Root, fsys: s.FS, index: s.Index, fallback: s.Fallback, immutable: s.Immutable, log: a.log}
+	st := &staticRoute{root: s.Root, fsys: s.FS, index: s.Index, fallback: s.Fallback, immutable: s.Immutable, dotfiles: s.Dotfiles, log: a.log}
 	if st.index == "" {
 		st.index = "index.html"
 	}
 	if !fs.ValidPath(st.index) || st.index == "." || strings.Contains(st.index, "/") {
 		return fail("Index %q is not a plain file name: give a name with no slash, such as index.html", s.Index)
+	}
+	if !st.dotfiles && hidden(st.index) {
+		return fail("Index %q is a hidden file, which Static does not serve: name a file that does not start with a dot, or set Dotfiles to serve hidden files", s.Index)
 	}
 	switch {
 	case s.MaxAge < 0 || (s.MaxAge > 0 && s.MaxAge < time.Second):
@@ -963,6 +977,9 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	if s.Fallback != "" {
 		if !fs.ValidPath(s.Fallback) || s.Fallback == "." {
 			return fail("Fallback %q is not a file name inside the directory", s.Fallback)
+		}
+		if !st.dotfiles && hidden(s.Fallback) {
+			return fail("Fallback %q is a hidden file, which Static does not serve: name a file with no part that starts with a dot, or set Dotfiles to serve hidden files", s.Fallback)
 		}
 		if _, err := st.lookup(s.Fallback); err != nil {
 			if !noSuchName(err) {
@@ -1168,8 +1185,20 @@ func (st *staticRoute) find(name string, open bool) (fs.File, meta, error) {
 	return file, meta{size: size, mod: mod}, nil
 }
 
+// hidden reports whether a part of name starts with a dot, .well-known aside (RFC 8615): a file or
+// a directory a Static does not serve. The parts are those of the file system: on Windows a
+// backslash separates them too.
+func hidden(name string) bool {
+	for part := range strings.SplitSeq(filepath.ToSlash(name), "/") {
+		if strings.HasPrefix(part, ".") && part != ".well-known" {
+			return true
+		}
+	}
+	return false
+}
+
 // serve answers one request for a static file.
-func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ context.Context, _ *Request) {
+func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, ctx context.Context, _ *Request) {
 	raw := ps.Values[0]
 	ex.AddSlab(len(raw))
 	rel, err := ex.Slab().Unescape(raw, false)
@@ -1186,6 +1215,15 @@ func (st *staticRoute) serve(a *App, ex *engine.Exchange, ps *router.Params, _ c
 		return
 	}
 	head := ex.Head()
+	if !st.dotfiles && hidden(rel) {
+		// Answered as a file that does not exist, without looking at it: the Fallback or a 404.
+		AddLogAttrs(ctx, slog.String("static", "hidden"))
+		if st.fallback == "" || !st.navigation(head.Headers, rel) {
+			problem(ex, 404, "")
+			return
+		}
+		name, entry = st.fallback, true
+	}
 	canOpen := st.embedded == nil && string(head.Method) == "GET" && !hasConditional(head.Headers)
 	// Fast path for a file on os.Root or fs.FS whose precompressed twins are already known: stat
 	// the file and open (or stat) the preferred twin, without opening a file that is not sent.

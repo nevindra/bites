@@ -228,6 +228,7 @@ field SetCookie.NotSecure bool
 field SetCookie.Path string
 field SetCookie.SameSite SameSite
 field SetCookie.Value string
+field Static.Dotfiles bool
 field Static.FS fs.FS
 field Static.Fallback string
 field Static.Immutable func(name string) bool
