@@ -151,7 +151,7 @@ func TestAKeyAddedToTheSetLaterVerifiesAfterARefetch(t *testing.T) {
 	if srv.hits.Load() != 1 {
 		t.Fatal("refetched inside MinRefresh")
 	}
-	c.t = c.t.Add(2 * time.Minute)
+	c.advance(2 * time.Minute)
 	if _, err := v.Verify(ctx, tokB); err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestRandomKidsWithinMinRefreshCauseNoExtraFetch(t *testing.T) {
 	if n := srv.hits.Load(); n != 1 {
 		t.Fatalf("%d fetches, want 1", n)
 	}
-	c.t = c.t.Add(time.Minute)
+	c.advance(time.Minute)
 	src.Key(context.Background(), "again")
 	if n := srv.hits.Load(); n != 2 {
 		t.Fatalf("%d fetches after MinRefresh, want 2", n)
@@ -196,7 +196,7 @@ func TestAFailingServerWithNoCachedSetIsNotAnAnswerOf401(t *testing.T) {
 	if n := srv.hits.Load(); n != 1 {
 		t.Fatalf("%d fetches inside MinRefresh, want 1", n)
 	}
-	c.t = c.t.Add(time.Minute)
+	c.advance(time.Minute)
 	a := rsKey(t)
 	srv.set(200, "", rsJWK("a", &a.PublicKey, nil))
 	_, err := v.Verify(context.Background(), tok)
@@ -443,7 +443,7 @@ func TestMinRefreshIsCountedFromTheEndOfTheLastFetch(t *testing.T) {
 	c := clockAt(base)
 	other := rsKey(t)
 	d := &doer{do: func(int32, *http.Request) (*http.Response, error) {
-		c.t = c.t.Add(2 * time.Minute) // the fetch takes longer than MinRefresh
+		c.advance(2 * time.Minute) // the fetch takes longer than MinRefresh
 		return setOf(rsJWK("other", &other.PublicKey, nil)), nil
 	}}
 	src := jwt.JWKS("https://id.example.com/jwks", jwt.JWKSOptions{Client: d, Clock: c, MinRefresh: time.Minute})
@@ -517,7 +517,7 @@ func TestAKeySetThatLosesEveryKeyKeepsTheCachedOne(t *testing.T) {
 	meAs(srv, tok).Expect(200)
 	for _, body := range []string{`{"keys":[]}`, `{"keys":[{"kty":"oct","kid":"a"}]}`} {
 		ks.set(200, body)
-		clock.t = clock.t.Add(2 * time.Minute)
+		clock.advance(2 * time.Minute)
 		// A kid the set does not hold makes the source fetch, and what it fetches has no key.
 		if r := meAs(srv, rsSign(t, a, map[string]any{"alg": "RS256", "kid": "new"}, good(nil))); r.Status != 500 {
 			t.Fatalf("%s: a fetch with no usable key answered %d %s", body, r.Status, r.Text())
@@ -535,7 +535,7 @@ func TestSkippedKeysOfAUsableSetAreWarnedOncePerSet(t *testing.T) {
 	warns := func() int { return strings.Count(logs.String(), "some keys of the key set are skipped") }
 	unknown := rsSign(t, a, map[string]any{"alg": "RS256", "kid": "nope"}, good(nil))
 	refetch := func() {
-		clock.t = clock.t.Add(2 * time.Minute)
+		clock.advance(2 * time.Minute)
 		meAs(srv, unknown).Expect(401)
 	}
 	meAs(srv, rsSign(t, a, map[string]any{"alg": "RS256", "kid": "a"}, good(nil))).Expect(200)

@@ -888,6 +888,7 @@ func TestABytesWithAStatusIsSentWithItItsLengthItsHeadersItsCookiesAndItsAttachm
 
 	for _, method := range []string{"GET", "HEAD"} {
 		r := srv.Do(req(method, "/token"))
+		srv.WaitEnded() // the Observer sees a request end after its client has the answer
 		body := oauthError
 		if method == "HEAD" {
 			body = ""
@@ -900,9 +901,11 @@ func TestABytesWithAStatusIsSentWithItItsLengthItsHeadersItsCookiesAndItsAttachm
 	if r := srv.Do(req("GET", "/zero")); r.Status != 200 || r.Text() != "x" {
 		t.Errorf("a zero Status: %d %q", r.Status, r.Text())
 	}
+	srv.WaitEnded()
 	if r := srv.Do(req("GET", "/one")); r.Status != 503 || r.Text() != "later" {
 		t.Errorf("a Bytes in a OneOf: %d %q", r.Status, r.Text())
 	}
+	srv.WaitEnded()
 	seen.mu.Lock()
 	defer seen.mu.Unlock()
 	if !slices.Equal(seen.status, []int{400, 400, 200, 503}) {

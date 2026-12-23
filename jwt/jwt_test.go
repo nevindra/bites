@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,13 +31,24 @@ import (
 
 var enc = base64.RawURLEncoding
 
-// clk is a clock whose time a test sets.
+// clk is a clock whose time a test moves, while the connections of its server read it.
 type clk struct {
 	bites.Clock
-	t time.Time
+	mu sync.Mutex
+	t  time.Time
 }
 
-func (c *clk) Now() time.Time { return c.t }
+func (c *clk) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clk) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
 
 var base = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 

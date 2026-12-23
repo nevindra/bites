@@ -51,7 +51,7 @@ func TestAStaleSetWithTheKidAnswersAtOnceAndRefreshesOnceInTheBackground(t *test
 	if _, err := src.Key(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
-	c.t = c.t.Add(2 * time.Hour)
+	c.advance(2 * time.Hour)
 
 	done := make(chan error, 50)
 	var wg sync.WaitGroup
@@ -102,7 +102,7 @@ func TestAFailedBackgroundRefreshIsLoggedAndTheOldSetStaysInUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv.set(500, "")
-	c.t = c.t.Add(2 * time.Hour)
+	c.advance(2 * time.Hour)
 	if _, err := src.Key(context.Background(), "a"); err != nil {
 		t.Fatalf("stale set, refresh fails: %v", err)
 	}
