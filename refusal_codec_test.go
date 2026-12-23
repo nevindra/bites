@@ -276,6 +276,10 @@ func TestEveryMistakeInAnOutputIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			"GET /x: ErrorBody[oauthBody](400): the handler returns struct {}, which cannot send that body, since only a Bytes or a Stream sets its own status: send it as a bites.Bytes (bites.OneOf2[User, bites.Bytes] keeps a typed success answer), or return an error and state its status with ErrorStatuses or ErrorStatus", false},
 		{"ErrorBody on a File route", func(a *bites.App) { here(); a.Public().Get("/x", outOf[bites.File], bites.ErrorBody[oauthBody](400)) },
 			"GET /x: ErrorBody[oauthBody](400): the handler returns File, which cannot send that body, since only a Bytes or a Stream sets its own status: send it as a bites.Bytes (bites.OneOf2[User, bites.Bytes] keeps a typed success answer), or return an error and state its status with ErrorStatuses or ErrorStatus", false},
+		{"ErrorBody on a method the API document has no name for", func(a *bites.App) {
+			here()
+			a.Public().Handle("PURGE", "/x", outOf[bites.Bytes], bites.ErrorBody[oauthBody](400))
+		}, "PURGE /x: ErrorBody states answers in the API document, which has no PURGE operation and leaves this route out. Drop ErrorBody, or use a method it has: GET, PUT, POST, DELETE, OPTIONS, HEAD, PATCH or TRACE", false},
 		{"ErrorBody on a WebSocket route", func(a *bites.App) { here(); a.Public().WebSocket("/ws", wsOK, bites.ErrorBody[oauthBody](400)) },
 			"WebSocket /ws: ErrorBody[oauthBody](400): a WebSocket route returns no Bytes or Stream, and refuses a handshake with problem+json: give the option to the route that sends that body", false},
 		{"ErrorBody on an Undocumented route", func(a *bites.App) {

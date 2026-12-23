@@ -74,6 +74,7 @@ A mistake that depends on nothing but its own call (a nil handler, a pattern tha
 | a route pattern that repeats a wildcard of its Router's prefix | `GET /orgs/{org}/members/{org}: the pattern repeats {org}, which the prefix "/orgs/{org}" already names: every route under the group has it, so read it in the Input with a path:"org" field, or rename this wildcard` |
 | a `Get`, `Post`, `Put`, `Patch`, `Delete`, `Head`, `Options` or `WebSocket` pattern that ends in a slash | `GET /users/: the pattern "/" ends in a slash, which matches every path below it, not only this one: write "/{$}" for the path itself (under a group, "" is the group's own path), or "/{rest...}" for the path and everything under it` |
 | a limit option that cannot work | `MaxBody(0) is not a limit: it must be a positive number of bytes` (and the same for `BodyTimeout`, `MaxInFlight`, `MaxParts`, `MaxMessage`) |
+| an option that changes nothing on its route | names the option and what to do, one for each; see [`Router.Defaults`](#routerdefaults) |
 | a nil option | `an option is nil` |
 | a setting of `Options` that cannot work | the message starts with `Options.<Field>:` and says what to give instead; see [`Options`](#options) |
 | a Component with no method of a lifetime or no name, a nil one, a zero `Task`, a name given twice, or `Manage` after `Check` | see [`App.Manage`](#appmanage) |
@@ -513,7 +514,7 @@ It does not run `Validate` or any constraint on the values, so a value the route
 func (r Route[In]) Info() RouteInfo
 ```
 
-Info is the route's method, its full pattern and, once `Check` has run, its operation id: what [`UseEach`](./middleware.md#useeach) is told about it, without its tags. It is for code that holds a Route and needs its identity (a log line, a test that names the route it calls); a [`RouteInfo`](./middleware.md#routeinfo) of every route is [`App.Routes`](#approutes).
+Info is the route's method, its full pattern, the policies it [`Requires`](./middleware.md#routeinforequires) and, once `Check` has run, its operation id: what [`UseEach`](./middleware.md#useeach) is told about it, without its tags. It is for code that holds a Route and needs its identity (a log line, a test that names the route it calls); a [`RouteInfo`](./middleware.md#routeinfo) of every route is [`App.Routes`](#approutes).
 
 ### `LinkError`
 
@@ -559,17 +560,37 @@ func (r *Router) Defaults(opts ...RouteOption)
 
 Defaults adds [`RouteOption`](#routeoption)s that apply to every route of this Router and of the Routers made from it, whether added before or after the call (such as `ErrorStatuses`, `ErrorStatus`, `ErrorBody`, `Tag`, `Deprecated`, `MaxBody`, or `Timeout`). An option given to an inner Router or to a route itself overrides a default set here. Per-route options that cannot be shared (`Summary`, `Description`, `OperationID`, `Returns`), a nil option, an empty call, or a call after `Check` panic.
 
-A route that cannot use a default skips it, where the same option given to that route itself is refused by `Check`:
+A route that cannot use a default skips it. The same option given to that route itself is refused by `Check`, since it would change nothing. Every such option of a route is listed at once.
 
-| Route | Defaults it skips |
+| Route | Options it cannot use |
 |---|---|
 | [`Router.OpenAPI`](./openapi.md#routeropenapi) and [`observe.ServeMetrics`](./observability.md#observeservemetrics) | every option but `Use` and `UseEach`; a skipped `Timeout` sets no deadline there |
-| [`Router.Static`](./responses.md#routerstatic) | `ErrorStatuses`, `ErrorStatus`, `ErrorBody`, `MediaType`, `SendsHeader` |
-| [`Router.WebSocket`](./websocket.md#routerwebsocket) | `ErrorBody`, `MediaType`, `SendsHeader` |
+| [`Router.Static`](./responses.md#routerstatic) | the body, query, WebSocket and answer options, and `Undocumented` |
+| [`Router.WebSocket`](./websocket.md#routerwebsocket) | `MaxBody`, `BodyTimeout`, `Decompress`, `MaxParts`, `MaxInFlight`, `MediaType`, `SendsHeader`, `ErrorBody`; `AcceptUnknownMembers` when its messages are `[]byte` |
+| a typed route | `MaxMessage`, `AllowOrigins`, `AllowAnyOrigin`, and the body options below that it has nothing for |
 | a route that returns no `Bytes` or `Stream` | [`ErrorBody`](./openapi.md#errorbody) |
 | [`Undocumented`](./openapi.md#undocumented), a [`stdhttp.Handle`](./stdhttp.md) route among them | `ErrorStatuses`, `ErrorStatus`, `ErrorBody`, `MediaType`, `SendsHeader` |
+| a method the API document has no name for (`PURGE`) | `Summary`, `Description`, `OperationID`, `ErrorStatuses`, `ErrorStatus`, `ErrorBody`, `MediaType`, `SendsHeader` |
 
-Two defaults are refused where they cannot work: `Timeout` on a route that returns a `Stream` or `Events`, and `MediaType` on a route whose answers all have a media type already. Give those to the routes. A policy is not a default: `SignedURL` on the Router of an API document or metrics route is refused.
+The body options need something to bound:
+
+| Option | A route can use it when |
+|---|---|
+| `MaxBody`, `BodyTimeout` | the Input has a `Body` or a `Form`, or [`idempotency`](./idempotency.md) reads the body of its `POST` or `PATCH` |
+| `Decompress` | the Input has a `Body` or a `Form` |
+| `MaxParts` | the Body is an `Upload`, or a `Form` with a file |
+| `MaxInFlight` | those two, or a `BodyReader` |
+| `AcceptUnknownMembers` | it decodes members: a JSON or XML Body, a `Raw[T]`, a `Form`, or a WebSocket message that is not `[]byte` |
+
+A `stdhttp.Handle` route has a `[]byte` Body on every method, so `MaxBody`, `BodyTimeout` and `Decompress` apply to it. `Tag` and `Deprecated` reach [`RouteInfo`](./middleware.md#routeinfo) on every route, so none refuses them.
+
+Three defaults are refused where they cannot work:
+
+- `Timeout` on a route that returns a `Stream` or `Events`.
+- `MediaType` on a route whose answers all have a media type already.
+- `Decompress` on a route that reads its body as a stream: an `Upload`, a `BodyReader` or a multipart `Form`.
+
+Give those to the routes. A policy is not a default: `SignedURL` on the Router of an API document or metrics route is refused.
 
 ### `App.UseEach`
 

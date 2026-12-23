@@ -1001,12 +1001,15 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 		return registrationFailure(label, err, where)
 	}
 	if cfg.summary != "" || cfg.description != "" || cfg.operationID != "" || len(cfg.returns) > 0 {
-		return fail("Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored")
+		return fail("Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out: drop them, or give them to a typed route")
 	}
 	if name := cfg.answerOption(cfg.depth); name != "" {
 		return fail("%s states answers in the API document, which leaves static files out: give it to the typed routes instead", name)
 	}
-	info := RouteInfo{Method: "GET", Pattern: full + "/{path...}", Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, Static: true}
+	if err := cfg.unused(routeUse{static: true, method: "GET"}); err != nil {
+		return refused(label, err, where)
+	}
+	info := RouteInfo{Method: "GET", Pattern: full + "/{path...}", Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, Static: true, requires: cfg.requires()}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
 		if err := cfg.addEach(info, label, where); err != nil {

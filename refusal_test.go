@@ -863,7 +863,57 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 		{"Static with a Summary", func(a *bites.App) {
 			a.Public().Static("/s", at(bites.Static{FS: fstest.MapFS{}}), bites.Summary("files"))
 		},
-			"Static /s: Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored", false},
+			"Static /s: Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out: drop them, or give them to a typed route", false},
+		{"Static with a MaxBody", func(a *bites.App) {
+			a.Public().Static("/s", at(bites.Static{FS: fstest.MapFS{}}), bites.MaxBody(10))
+		},
+			"Static /s: MaxBody bounds a request body, but a Static route reads none: it serves files. Drop MaxBody, or give it to a route whose Input has a Body or Form field", false},
+		{"Static with a query option", func(a *bites.App) {
+			a.Public().Static("/s", at(bites.Static{FS: fstest.MapFS{}}), bites.RejectUnknownQueryKeys())
+		},
+			"Static /s: RejectUnknownQueryKeys is about the query keys an Input names, but a Static route has no Input and reads no query. Drop RejectUnknownQueryKeys, or give it to a typed or WebSocket route", false},
+		{"Static with Undocumented", func(a *bites.App) {
+			a.Public().Static("/s", at(bites.Static{FS: fstest.MapFS{}}), bites.Undocumented())
+		},
+			"Static /s: Undocumented leaves a route out of the API document, which never holds a Static route. Drop Undocumented", false},
+		{"MaxBody on a route with no body", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.MaxBody(10)) },
+			"GET /x: MaxBody bounds a request body, but this route reads none: its Input has no Body or Form field. Drop MaxBody, or give it to a route whose Input has a Body or Form field", false},
+		{"BodyTimeout on a route with no body", func(a *bites.App) { here(); a.Public().Post("/x", ok[Empty], bites.BodyTimeout(time.Second)) },
+			"POST /x: BodyTimeout bounds the wait for a request body, but this route reads none: its Input has no Body or Form field. Drop BodyTimeout, or give it to a route whose Input has a Body or Form field", false},
+		{"Decompress on a route with no body", func(a *bites.App) { here(); a.Public().Post("/x", ok[Empty], bites.Decompress()) },
+			"POST /x: Decompress decodes the request body the Input reads, but this route reads none: its Input has no Body or Form field. Drop Decompress, or give it to a route whose Input has a Body or Form field", false},
+		{"Decompress where only a middleware reads the body", func(a *bites.App) {
+			here()
+			a.Public().Post("/x", ok[Empty], bites.Use(idempotency.New(idempotency.Options{})), bites.Decompress())
+		},
+			"POST /x: Decompress decodes the request body the Input reads, but this route's Input has no Body or Form field, and a middleware reads the body as it was sent. Drop Decompress, or give it to a route whose Input has a Body or Form field", false},
+		{"MaxParts on a route that is not multipart", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyPtrFree], bites.MaxParts(2)) },
+			"POST /x: MaxParts bounds the parts of a multipart body, but this route receives none: only an Upload Body and a Form with a file are multipart. Drop MaxParts, or give it to such a route", false},
+		{"MaxInFlight on a route that takes no upload", func(a *bites.App) { here(); a.Public().Post("/x", ok[BodyPtrFree], bites.MaxInFlight(2)) },
+			"POST /x: MaxInFlight bounds the uploads running at once, but this route receives none: only an Upload Body, a BodyReader Body and a Form with a file are uploads. Drop MaxInFlight, or give it to such a route (limit.NewConcurrency bounds the requests of any route)", false},
+		{"AcceptUnknownMembers on a route that decodes no members", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.AcceptUnknownMembers()) },
+			"GET /x: AcceptUnknownMembers lets a body or a message carry members its type does not have, but nothing this route decodes has members: a JSON or XML Body, a Raw[T], a Form and a WebSocket message that is not []byte do. Drop AcceptUnknownMembers, or give it to such a route", false},
+		{"MaxMessage on a route that is not a WebSocket", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.MaxMessage(10)) },
+			"GET /x: MaxMessage bounds a message of a WebSocket, but this route is not one. Drop MaxMessage, or give it to a route made with WebSocket", false},
+		{"AllowOrigins on a route that is not a WebSocket", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", ok[Empty], bites.AllowOrigins("https://a.example"))
+		},
+			"GET /x: AllowOrigins says which sites may open a WebSocket, but this route is not one. Drop AllowOrigins, or give it to a route made with WebSocket; to let another site call an HTTP route, give the app middleware.CORS", false},
+		{"AllowAnyOrigin on a route that is not a WebSocket", func(a *bites.App) { here(); a.Public().Get("/x", ok[Empty], bites.AllowAnyOrigin()) },
+			"GET /x: AllowAnyOrigin says which sites may open a WebSocket, but this route is not one. Drop AllowAnyOrigin, or give it to a route made with WebSocket; to let another site call an HTTP route, give the app middleware.CORS", false},
+		{"MaxBody on a WebSocket", func(a *bites.App) {
+			here()
+			a.Public().WebSocket("/ws", wsHandler[Empty, wsOut, wsMsg], bites.MaxBody(10))
+		},
+			"WebSocket /ws: MaxBody bounds a request body, but a WebSocket handshake has none. Drop MaxBody, or give it to a route whose Input has a Body or Form field (MaxMessage bounds a message of the Socket)", false},
+		{"a Summary on a method the document has no name for", func(a *bites.App) { here(); a.Public().Handle("PURGE", "/x", ok[Empty], bites.Summary("s")) },
+			"PURGE /x: Summary describes an operation of the API document, which has no PURGE operation and leaves this route out. Drop Summary, or use a method it has: GET, PUT, POST, DELETE, OPTIONS, HEAD, PATCH or TRACE", false},
+		{"ErrorStatuses on a method the document has no name for", func(a *bites.App) {
+			here()
+			a.Public().Handle("PURGE", "/x", ok[Empty], bites.ErrorStatuses(404))
+		},
+			"PURGE /x: ErrorStatuses states answers in the API document, which has no PURGE operation and leaves this route out. Drop ErrorStatuses, or use a method it has: GET, PUT, POST, DELETE, OPTIONS, HEAD, PATCH or TRACE", false},
 		{"Static whose route conflicts with another", func(a *bites.App) {
 			func() { hereFirst(); a.Public().Static("/s", bites.Static{FS: fstest.MapFS{}}) }()
 			func() { here(); a.Public().Static("/s", bites.Static{FS: fstest.MapFS{}}) }()

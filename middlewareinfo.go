@@ -68,6 +68,7 @@ type MiddlewareInfo struct {
 	// reads.
 	room       int                         // bytes it writes in the request's slab, reserved at Registration so they cost no allocation
 	writesOnly bool                        // Answers are only for methods other than GET, HEAD, OPTIONS and TRACE (CSRF)
+	readsBody  bool                        // it reads the request body on its methods (idempotency)
 	methods    []string                    // Answers are only for these methods; nil is every method (idempotency: POST and PATCH)
 	shed       bool                        // its 503 is the ServiceUnavailable answer, with Retry-After (limit.Concurrency)
 	why        string                      // why Place, said in the refusal
@@ -175,6 +176,7 @@ func infoOf(m Middleware) MiddlewareInfo {
 		fp := x.FirstParty()
 		d.why, d.methods, d.onRoute, d.fix, d.headers = fp.Why, fp.Methods, fp.OnRoute, fp.Fix, fp.Headers
 		d.writesOnly = d.writesOnly || fp.WritesOnly
+		d.readsBody = fp.ReadsBody
 		if fp.Room != 0 {
 			d.room = fp.Room
 		}

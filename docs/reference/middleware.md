@@ -541,12 +541,33 @@ type RouteInfo struct {
 	Static      bool
 	Mounted     bool
 	Builtin     string
+	// unexported: what Requires reads
 }
 ```
 
-RouteInfo is what the function given to [`UseEach`](#useeach) is told about one route at Registration: a value of copies, with nothing of the framework's inside it. `Method` is the route's method (`GET` for a WebSocket and a Static route). `Pattern` is the pattern with its groups' prefixes as it was registered (`/orders/{id}`); a Static route's ends in `/{path...}`. `OperationID` is the operationId the API document gives the route, given with `OperationID` or made from the method and path; it is empty for a route the document leaves out (Static, `Undocumented`, so every `stdhttp.Handle` route) and for a method the document has no name for; a WebSocket route has the id of its handshake's `get`. `Tags` are the route's tags. `Deprecated` is true for a route given [`Deprecated`](./openapi.md#deprecated), including a route the document leaves out; it is the zero value, false, otherwise. `WebSocket` and `Static` say which kind of route it is. `Mounted` is true for a route made with [`stdhttp.Handle`](./stdhttp.md#stdhttphandle), one for each method it serves; false, its zero value, is every other route. A mount has no `OperationID`, so a function that refuses what it does not know exempts it by `Mounted`, not by its `Pattern`. `Builtin` is [`BuiltinOpenAPI`](#builtinopenapi) for the document [`OpenAPI`](./openapi.md) serves and [`BuiltinMetrics`](#observebuiltinmetrics) for the page [`observe.ServeMetrics`](./observability.md) serves, and empty for every route the application wrote; for these two `Method` is `GET`, `Pattern` is the path given and `OperationID` is empty. A function that refuses what it does not know refuses them too, so a guard that serves them openly returns nil for their `Builtin`. Only the app-level `UseEach` reaches them. The paths of `Options.Health` are not passed.
+RouteInfo is what the function given to [`UseEach`](#useeach) is told about one route at Registration: a value of copies, and what [`Requires`](#routeinforequires) reads. `Method` is the route's method (`GET` for a WebSocket and a Static route). `Pattern` is the pattern with its groups' prefixes as it was registered (`/orders/{id}`); a Static route's ends in `/{path...}`. `OperationID` is the operationId the API document gives the route, given with `OperationID` or made from the method and path; it is empty for a route the document leaves out (Static, `Undocumented`, so every `stdhttp.Handle` route) and for a method the document has no name for; a WebSocket route has the id of its handshake's `get`. `Tags` are the route's tags. `Deprecated` is true for a route given [`Deprecated`](./openapi.md#deprecated), including a route the document leaves out; it is the zero value, false, otherwise. `WebSocket` and `Static` say which kind of route it is. `Mounted` is true for a route made with [`stdhttp.Handle`](./stdhttp.md#stdhttphandle), one for each method it serves; false, its zero value, is every other route. A mount has no `OperationID`, so a function that refuses what it does not know exempts it by `Mounted`, not by its `Pattern`. `Builtin` is [`BuiltinOpenAPI`](#builtinopenapi) for the document [`OpenAPI`](./openapi.md) serves and [`BuiltinMetrics`](#observebuiltinmetrics) for the page [`observe.ServeMetrics`](./observability.md) serves, and empty for every route the application wrote; for these two `Method` is `GET`, `Pattern` is the path given and `OperationID` is empty. A function that refuses what it does not know refuses them too, so a guard that serves them openly returns nil for their `Builtin`. Only the app-level `UseEach` reaches them. The paths of `Options.Health` are not passed.
 
 Guide: [middleware](../guide/middleware.md#default-deny-a-middleware-built-for-each-route). Decision: [ADR 0048](../adr/0048-groups-and-the-order-things-run-in.md).
+
+### `RouteInfo.Requires`
+
+```go
+func (r RouteInfo) Requires(p Policy) bool
+```
+
+Requires is true when `p` itself is in force on the route: given to [`Require`](./policies.md#apprequire) by its Router, by a Router that one was made from, or by the app. It compares the [`Policy`](./policies.md#policy) value, not a name or the function it was made from. Keep the Policy in a variable and give that variable both to `Require` and to the guard.
+
+| The route | `Requires(p)` |
+|---|---|
+| is on a Router from `Require(p)`, or one made from it by `Group` or `Require` | true |
+| is on a Router given another Policy made from the same function | false: each call of `Allow`, `Authenticated`, `APIKey`, `BearerToken`, `SignedURL` or `AnyOf` makes a new Policy |
+| requires `AnyOf(a, b)`, asked for that `AnyOf` value | true |
+| requires `AnyOf(a, b)`, asked for `a` or for `b` | false: neither is required by itself |
+| is on `app.Public()` with no `Require` under it | false for every Policy |
+
+It answers on every RouteInfo: those of `UseEach`, of [`App.Routes`](./app.md#approutes) and of [`Route.Info`](./app.md#routeinfo), built-in, `Static`, WebSocket and mounted routes included. It reads what Registration stored, so a request pays nothing. A zero `RouteInfo` answers false. A zero Policy panics: `RouteInfo.Requires: the policy is the zero Policy, which no route requires: keep the Policy that bites.Allow or another constructor made in a variable, and give that one to Require and to Requires`.
+
+Guide: [a row that needs a policy](../guide/middleware.md#a-row-that-needs-a-policy). Decision: [ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md).
 
 ### `BuiltinOpenAPI`
 

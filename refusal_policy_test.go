@@ -381,6 +381,8 @@ func cartPolicy(context.Context, session.Session[Cart]) error { return nil }
 
 func TestEveryMistakeInAGuardIsRefusedAtRegistrationWithTheMessageWrittenForIt(t *testing.T) {
 	runRefusals(t, "refusal_policy_test.go", []refusal{
+		{"RouteInfo.Requires given the zero Policy", func(*bites.App) { here(); bites.RouteInfo{}.Requires(bites.Policy{}) },
+			"RouteInfo.Requires: the policy is the zero Policy, which no route requires: keep the Policy that bites.Allow or another constructor made in a variable, and give that one to Require and to Requires", false},
 		{"a Guard given the zero Policy", func(a *bites.App) { here(); a.Guard(bites.Policy{}) },
 			"Guard: policy 1 is the zero Policy, which checks nothing: make one with bites.Allow, bites.Authenticated, bites.APIKey or bites.BearerToken", false},
 		{"a Guard made after Check", func(a *bites.App) { checked(a); here(); a.Guard(bites.BearerToken(bites.NewSecret("t"))) },

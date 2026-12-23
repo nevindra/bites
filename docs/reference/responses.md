@@ -408,7 +408,9 @@ Static adds `GET prefix/{path...}` (and HEAD) serving `s`, below the Router's ow
 | a negative `MaxAge`, or one under a second | `MaxAge(500ms) is not a cache lifetime: give whole seconds, or zero for no-cache` |
 | an `Index` that is hidden, without `Dotfiles` | `Index ".index.html" is a hidden file, which Static does not serve: name a file that does not start with a dot, or set Dotfiles to serve hidden files` |
 | a `Fallback` with a hidden part, without `Dotfiles` | `Fallback ".app/index.html" is a hidden file, which Static does not serve: name a file with no part that starts with a dot, or set Dotfiles to serve hidden files` |
-| `Summary`, `Description`, `OperationID` or `Returns` | `Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored` |
+| `Summary`, `Description`, `OperationID` or `Returns` | `Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out: drop them, or give them to a typed route` |
+| `ErrorStatuses`, `ErrorStatus`, `ErrorBody`, `MediaType` or `SendsHeader` | `ErrorStatuses states answers in the API document, which leaves static files out: give it to the typed routes instead` |
+| a body, query or WebSocket option, or `Undocumented` | `MaxBody bounds a request body, but a Static route reads none: it serves files. Drop MaxBody, or give it to a route whose Input has a Body or Form field` (one for each option, [the list](./app.md#routerdefaults)) |
 
 A static route that conflicts with another route is refused by the router, as any route is.
 

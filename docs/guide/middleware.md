@@ -227,6 +227,51 @@ GET /deals/{id}: the function given to UseEach (at main.go:21) refused the route
 	registered at main.go:27
 ```
 
+### A row that needs a policy
+
+Some rows say the route's own policy must be a superadmin's. [`r.Requires`](../reference/middleware.md#routeinforequires) asks.
+
+<!-- compiles-with: type Admin struct{ Super bool } -->
+<!-- compiles: decls -->
+```go
+func isSuperadmin(ctx context.Context, u Admin) error {
+	if !u.Super {
+		return bites.Forbidden("superadmins only")
+	}
+	return nil
+}
+
+// One variable: Require and the guard are given the same Policy.
+var superadmin = bites.Allow(isSuperadmin)
+
+var superadminOnly = map[string]bool{"users.delete": true}
+
+func guardSuperadmin(r bites.RouteInfo) (bites.Middleware, error) {
+	if superadminOnly[r.OperationID] && !r.Requires(superadmin) {
+		return nil, errors.New("operation " + strconv.Quote(r.OperationID) + " is a superadmin's: add it to app.Require(superadmin)")
+	}
+	return nil, nil
+}
+```
+
+<!-- compiles: body -->
+```go
+app.UseEach(guardSuperadmin)
+
+app.Require(superadmin).Delete("/users", ping, bites.OperationID("users.delete"))
+```
+
+On a Router that only asks for sign-in, the same route stops the program at start.
+
+```text
+DELETE /users: the function given to UseEach (at main.go:21) refused the route: operation "users.delete" is a superadmin's: add it to app.Require(superadmin)
+	registered at main.go:23
+```
+
+- `Requires` compares the `Policy` value. A second `bites.Allow(isSuperadmin)` is another Policy, so no route requires it.
+- An `AnyOf(superadmin, token)` does not require `superadmin`: the token gets in too.
+- A public route requires no Policy.
+
 **Order.** The built middleware runs inside every `Use` middleware of the route, next to the handler. It runs before the route's Providers and policies, so `next.Call` answers their 401 or 403 too. It does not see what an outer middleware refused, so an audit of every refusal belongs to an [Observer](./observability.md). Several `UseEach` calls apply outermost scope first: the app's, a group's, then the route's own.
 
 **Scope.** `UseEach` reaches every route of its scope, added before or after the call, like `Use`. `App.Check` calls the function once for each route, so no route is skipped, which is what default-deny must not do. It exists on the app (`app.UseEach`), on a Router (`g.UseEach`) and as a route option (`bites.UseEach`).

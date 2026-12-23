@@ -171,7 +171,7 @@ Guide: [the OpenAPI document](../guide/openapi.md#serving-the-document). Decisio
 
 ## Describing an operation
 
-These are `RouteOption` values for a route. Routes that share some are given them once, on their Router, with [`Router.Defaults`](./app.md#routerdefaults); `Summary`, `Description`, `OperationID` and `Returns` go on each route. On a WebSocket route `Summary`, `Description`, `OperationID`, `Tag`, `Deprecated`, `ErrorStatuses` and `Undocumented` apply as on any route, and `MediaType`, `SendsHeader` and `Returns` are refused, as the table above says (a `MediaType` or `SendsHeader` from `Router.Defaults` is skipped).
+These are `RouteOption` values for a route. Routes that share some are given them once, on their Router, with [`Router.Defaults`](./app.md#routerdefaults); `Summary`, `Description`, `OperationID` and `Returns` go on each route. On a method the document has no name for, such as `PURGE`, an option that describes an operation or states an answer is [refused](./app.md#routerdefaults). On a WebSocket route `Summary`, `Description`, `OperationID`, `Tag`, `Deprecated`, `ErrorStatuses` and `Undocumented` apply as on any route, and `MediaType`, `SendsHeader` and `Returns` are refused, as the table above says (a `MediaType` or `SendsHeader` from `Router.Defaults` is skipped).
 
 ### `Summary`
 
@@ -342,7 +342,7 @@ app.Public().Get("/notes/{id}", func(ctx context.Context, in struct {
 func Undocumented() RouteOption
 ```
 
-Undocumented leaves the route out of the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a mounted `http.Handler`, the documentation page, an internal or debugging route. The route is served as any other; it is not in `paths`, its types are not described (so a type the document could not describe is not refused there), and the check that the document can hold its path is not made. A `Tag` on it is ignored; a `Summary` or `Description` on the same route is refused. [`stdhttp.Handle`](./stdhttp.md#stdhttphandle) and [`docsui.Mount`](./docsui.md#docsuimount) give it to their routes. It hides the route from the document, not from a client.
+Undocumented leaves the route out of the API document ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)): a mounted `http.Handler`, the documentation page, an internal or debugging route. The route is served as any other; it is not in `paths`, its types are not described (so a type the document could not describe is not refused there), and the check that the document can hold its path is not made. A `Tag` or `Deprecated` on it reaches [`RouteInfo`](./middleware.md#routeinfo) only; a `Summary` or `Description` on the same route is refused, and so is `Undocumented` on a Static route, which the document never holds. [`stdhttp.Handle`](./stdhttp.md#stdhttphandle) and [`docsui.Mount`](./docsui.md#docsuimount) give it to their routes. It hides the route from the document, not from a client.
 
 <!-- compiles: body -->
 

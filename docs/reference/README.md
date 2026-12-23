@@ -677,6 +677,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [Adding middleware](./middleware.md#adding-middleware)
 - [`Use`](./middleware.md#use)
 - [`RouteInfo`](./middleware.md#routeinfo)
+- [`RouteInfo.Requires`](./middleware.md#routeinforequires)
 - [`BuiltinOpenAPI`](./middleware.md#builtinopenapi)
 - [`observe.BuiltinMetrics`](./middleware.md#observebuiltinmetrics)
 - [`UseEach`](./middleware.md#useeach)

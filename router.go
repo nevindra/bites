@@ -39,6 +39,8 @@ type Router struct {
 	opts   []RouteOption // its own scope: its policies or Public first, then Use, UseEach and Provide in call order
 	provs  []*providerDef
 	where  string // the call that made it
+
+	required []*policyDef // the policies given to the Require that made it, nil for every other
 }
 
 // Policy is a check a route runs before its Input is decoded (ADR 0102): a nil error allows the
@@ -64,7 +66,7 @@ func (a *App) Public() *Router {
 func (a *App) Require(p Policy, more ...Policy) *Router {
 	where := callerWhere()
 	a.refuseLate("Require", where)
-	return &Router{app: a, opts: policyOptions("Require", where, a.nextSeq(), p, more), where: where}
+	return &Router{app: a, opts: policyOptions("Require", where, a.nextSeq(), p, more), where: where, required: defsOf(p, more)}
 }
 
 // Require returns a Router whose routes run the policies of r and then p and every policy in more
@@ -74,7 +76,7 @@ func (r *Router) Require(p Policy, more ...Policy) *Router {
 	where := callerWhere()
 	a := r.mustApp("Require", where)
 	a.refuseLate("Require", where)
-	return &Router{app: a, parent: r, full: r.full, opts: policyOptions("Require", where, a.nextSeq(), p, more), where: where}
+	return &Router{app: a, parent: r, full: r.full, opts: policyOptions("Require", where, a.nextSeq(), p, more), where: where, required: defsOf(p, more)}
 }
 
 // Group returns a Router whose routes start with prefix, under r's own prefix, with r's policies,
@@ -144,13 +146,15 @@ func (r *Router) UseEach(build func(r RouteInfo) (Middleware, error)) {
 // option or an empty call panic at the call.
 //
 // A route that cannot use a default skips it, where the same option given to that route itself
-// is refused by Check: the routes OpenAPI and observe.ServeMetrics add take no default but Use
-// and UseEach; a Static route takes none that states answers (ErrorStatuses, ErrorStatus,
-// ErrorBody, MediaType, SendsHeader); a route that returns no Bytes or Stream, a WebSocket route
-// among them, takes no ErrorBody; a WebSocket route takes no MediaType or SendsHeader; an
-// Undocumented route, a stdhttp.Handle one among them, lists nothing in the API document. Two are
-// not skipped: Timeout on a route that returns a Stream or Events, and MediaType on a route whose answers all
-// have a media type already, are refused from Defaults too, so give those to the routes.
+// is refused by Check, which names it and says what to do: an option that would change nothing is
+// not taken in silence. The routes OpenAPI and observe.ServeMetrics add take no default but Use
+// and UseEach. Elsewhere a route skips what it has nothing for: a body option where no body is
+// read, MaxMessage or AllowOrigins where there is no WebSocket, a query option on a Static route,
+// an answer option where the API document states no answers, ErrorBody where the handler returns no
+// Bytes or Stream. Each option's comment says where it is refused. Three are not skipped: Timeout on a route that returns a Stream or Events,
+// MediaType on a route whose answers all have a media type already, and Decompress on a route
+// that reads its body as a stream (an Upload, a BodyReader, a multipart Form) are refused from
+// Defaults too, so give those to the routes.
 func (r *Router) Defaults(opts ...RouteOption) {
 	where := callerWhere()
 	a := r.mustApp("Defaults", where)
@@ -260,6 +264,25 @@ func policyOptions(verb, where string, seq int64, p Policy, more []Policy) []Rou
 		opts[i] = policyOption(q.def, seq)
 	}
 	return opts
+}
+
+// defsOf is the definitions of p and of more.
+func defsOf(p Policy, more []Policy) []*policyDef {
+	defs := []*policyDef{p.def}
+	for _, q := range more {
+		defs = append(defs, q.def)
+	}
+	return defs
+}
+
+// requires is the policies in force on a route of r, those of r and of the Routers it was made
+// from. A Router's are fixed when it is made, so it is known at the route's call.
+func (r *Router) requires() []*policyDef {
+	var out []*policyDef
+	for p := r; p != nil; p = p.parent {
+		out = append(out, p.required...)
+	}
+	return out
 }
 
 // scoped is the options of a route of r: the app's own scope, then each Router's from the one
@@ -388,7 +411,7 @@ func addTyped[In, Out any](r *Router, method, pattern string, h func(context.Con
 	}
 	r.checkRoutePattern(method, pattern, where, subtree)
 	checkPattern(method, full, where)
-	plan := &routePlan{method: method, pattern: full, where: where, inT: reflect.TypeFor[In]()}
+	plan := &routePlan{method: method, pattern: full, where: where, inT: reflect.TypeFor[In](), requires: r.requires()}
 	r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindTyped, Method: method, Pattern: pattern, Where: where, Options: opts,
 		Compile: func(a *App, prefix string, scoped []RouteOption) error {
 			return register(a, prefix, method, pattern, h, scoped, where, plan)
@@ -429,7 +452,7 @@ func (r *Router) WebSocket[In, Out, Msg any](pattern string, h func(context.Cont
 	}
 	r.checkRoutePattern("GET", pattern, where, false)
 	checkPattern("GET", full, where)
-	plan := &routePlan{method: "GET", pattern: full, where: where, inT: reflect.TypeFor[In]()}
+	plan := &routePlan{method: "GET", pattern: full, where: where, inT: reflect.TypeFor[In](), requires: r.requires()}
 	r.record(contract.Pending[*App, RouteOption]{Kind: contract.KindWebSocket, Method: "GET", Pattern: pattern, Where: where, Options: opts,
 		Compile: func(a *App, prefix string, scoped []RouteOption) error {
 			return registerWS(a, prefix, pattern, h, scoped, where, plan)
@@ -712,13 +735,13 @@ func (r Route[In]) tryURL(in In) (string, error) {
 	return path + "?" + q.Encode(), nil
 }
 
-// Info is the route's method, its full pattern and, once Check has run, its operation id: what
-// UseEach is told about it, without its tags.
+// Info is the route's method, its full pattern, the policies it Requires and, once Check has
+// run, its operation id: what UseEach is told about it, without its tags.
 func (r Route[In]) Info() RouteInfo {
 	if r.p == nil {
 		return RouteInfo{}
 	}
-	return RouteInfo{Method: r.p.method, Pattern: r.p.pattern, OperationID: r.p.opID}
+	return RouteInfo{Method: r.p.method, Pattern: r.p.pattern, OperationID: r.p.opID, requires: r.p.requires}
 }
 
 // parts is the path and the query of the URL of in.
@@ -772,9 +795,10 @@ type routePlan struct {
 	queryTypes      []reflect.Type
 	parts           []patternPart
 	inT             reflect.Type
-	signer          any    // the signer a seal.SignedURL gave, nil when none
-	signerOptional  bool   // the SignedURL is one alternative of an AnyOf: a URL without a signature may be allowed by another
-	opID            string // the operation id, for Route.Info
+	signer          any          // the signer a seal.SignedURL gave, nil when none
+	signerOptional  bool         // the SignedURL is one alternative of an AnyOf: a URL without a signature may be allowed by another
+	opID            string       // the operation id, for Route.Info
+	requires        []*policyDef // the policies in force on the route, for Route.Info
 }
 
 // patternPart is a literal stretch of a pattern, or the wildcard that follows it.

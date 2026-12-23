@@ -401,7 +401,7 @@ DefaultWebSocketCompressionMinSize is the `MinSize` of a `WebSocketCompression` 
 func MaxMessage(n int) RouteOption
 ```
 
-MaxMessage sets the most bytes of one message, reassembled, this WebSocket route accepts; over it the socket is closed with `CloseMessageTooBig`. It must be positive and not above the app's `Limits.ReassemblyBudget`. The default is `Limits.MaxMessage`, 64 KiB. It has no effect on a route that is not a WebSocket.
+MaxMessage sets the most bytes of one message, reassembled, this WebSocket route accepts; over it the socket is closed with `CloseMessageTooBig`. It must be positive and not above the app's `Limits.ReassemblyBudget`. The default is `Limits.MaxMessage`, 64 KiB. It is [refused](./app.md#routerdefaults) on a route that is not a WebSocket.
 
 ### `AllowOrigins`
 
@@ -409,7 +409,7 @@ MaxMessage sets the most bytes of one message, reassembled, this WebSocket route
 func AllowOrigins(origins ...string) RouteOption
 ```
 
-AllowOrigins lets the listed origins open a WebSocket on this route besides the request's own host. A browser attaches cookies to a WebSocket handshake from any site and CORS does not apply to WebSockets, so every WebSocket route checks `Origin` before its Providers run, and a refused one is a 403 problem+json. By default the Origin's authority must equal the request's `Host`, or the `X-Forwarded-Host` a trusted proxy wrote when [`TrustedProxies.ForwardedHost`](./app.md#trustedproxies) is set (what [`Request.PublicHost`](./middleware.md#requestpublichost) reads), compared without case, dropping a port only when it is the default of the Origin's own scheme; the Origin's scheme must also equal the connection's when the app knows it (`https` over its own TLS, or the rightmost `X-Forwarded-Proto` a trusted proxy wrote), and is not compared when it knows neither, because behind a TLS-terminating proxy the engine sees plain HTTP and the scheme is never guessed. Each origin listed is a full origin, `scheme://host[:port]`, compared exactly after lower-casing, so a host with a trailing dot is another origin. A nearer scope's list replaces an enclosing one's.
+AllowOrigins lets the listed origins open a WebSocket on this route besides the request's own host. A browser attaches cookies to a WebSocket handshake from any site and CORS does not apply to WebSockets, so every WebSocket route checks `Origin` before its Providers run, and a refused one is a 403 problem+json. By default the Origin's authority must equal the request's `Host`, or the `X-Forwarded-Host` a trusted proxy wrote when [`TrustedProxies.ForwardedHost`](./app.md#trustedproxies) is set (what [`Request.PublicHost`](./middleware.md#requestpublichost) reads), compared without case, dropping a port only when it is the default of the Origin's own scheme; the Origin's scheme must also equal the connection's when the app knows it (`https` over its own TLS, or the rightmost `X-Forwarded-Proto` a trusted proxy wrote), and is not compared when it knows neither, because behind a TLS-terminating proxy the engine sees plain HTTP and the scheme is never guessed. Each origin listed is a full origin, `scheme://host[:port]`, compared exactly after lower-casing, so a host with a trailing dot is another origin. A nearer scope's list replaces an enclosing one's. On a route that is not a WebSocket it is [refused](./app.md#routerdefaults); [`middleware.CORS`](./middleware.md#middlewarecors) is what lets another site call an HTTP route.
 
 Refused at Registration (after the label `WebSocket /x:`):
 
@@ -432,7 +432,7 @@ Decision: [ADR 0046](../adr/0046-websocket-origins-and-inbound-limits.md).
 func AllowAnyOrigin() RouteOption
 ```
 
-AllowAnyOrigin lets a page on any site open a WebSocket on this route. It is its own name, not `AllowOrigins("*")`, so the choice shows in review and in a search: a browser attaches cookies to a WebSocket handshake from any site, so a route that authenticates by cookie is then open to cross-site hijacking. Given with `AllowOrigins` in one scope it is refused (above).
+AllowAnyOrigin lets a page on any site open a WebSocket on this route. It is its own name, not `AllowOrigins("*")`, so the choice shows in review and in a search: a browser attaches cookies to a WebSocket handshake from any site, so a route that authenticates by cookie is then open to cross-site hijacking. Given with `AllowOrigins` in one scope it is refused (above). On a route that is not a WebSocket it is [refused](./app.md#routerdefaults) too.
 
 ### `Options.Origins`
 

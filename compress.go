@@ -199,7 +199,8 @@ func (gzipDec) Decode(dst, src []byte, max int64) ([]byte, error) {
 // and a urlencoded Form; a multipart Form, an Upload or a BodyReader body is a stream the framework does not decode, and
 // Decompress on its route is refused at Registration (app.Check returns it). The innermost option
 // wins, so a route can list other codings than its group. A nil Decoder, a Coding that is not a
-// lowercase token (or is "identity" or "*") and one listed twice are refused the same way.
+// lowercase token (or is "identity" or "*") and one listed twice are refused the same way, and so
+// is Decompress given to a route whose Input has no Body or Form.
 func Decompress(decoders ...Decoder) RouteOption {
 	return func(c *routeConfig) {
 		list, err := checkDecoders(decoders)

@@ -508,6 +508,7 @@ method Response.Status func() int
 method Response.Streaming func() bool
 method Route.Info func() RouteInfo
 method Route.URL func(in In) string
+method RouteInfo.Requires func(p Policy) bool
 method Router.Defaults func(opts ...RouteOption)
 method Router.Delete func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]
 method Router.Get func[In, Out any](pattern string, h func(context.Context, In) (Out, error), opts ...RouteOption) Route[In]

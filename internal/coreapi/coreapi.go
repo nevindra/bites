@@ -361,6 +361,9 @@ type Declaration struct {
 	Fix string
 	// WritesOnly: the Answers are only for methods other than GET, HEAD, OPTIONS and TRACE.
 	WritesOnly bool
+	// ReadsBody: it reads the request body on routes of its Methods, so MaxBody and BodyTimeout
+	// bound it on a route whose Input has no Body.
+	ReadsBody bool
 	// Bind checks the middleware against the app's own settings; app is a *bites.App.
 	Bind func(app any) error
 	// OnRoute checks a typed route the middleware is on, at Registration.

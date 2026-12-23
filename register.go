@@ -149,7 +149,8 @@ func (c *routeConfig) refuse(format string, args ...any) {
 }
 
 // MaxBody sets the most bytes of request body this route reads;
-// over it is a 413. It must be positive.
+// over it is a 413. It must be positive. Given to a route that reads no body (its Input has no
+// Body or Form, and no idempotency middleware reads one) it is refused by Check.
 func MaxBody(n int64) RouteOption {
 	return func(c *routeConfig) {
 		if n <= 0 {
@@ -162,7 +163,7 @@ func MaxBody(n int64) RouteOption {
 }
 
 // BodyTimeout sets how long this route waits for its body; over
-// it is a 408. It must be positive.
+// it is a 408. It must be positive. Given to a route that reads no body it is refused by Check.
 func BodyTimeout(d time.Duration) RouteOption {
 	return func(c *routeConfig) {
 		if d <= 0 {
@@ -179,8 +180,8 @@ func BodyTimeout(d time.Duration) RouteOption {
 // and a request over it is answered 503 with Retry-After and the connection closed, so the client
 // never sends the body. n must be positive. There is no default, because one would turn away
 // legitimate traffic; the start-up log says "unlimited" for an Upload route without it. The same
-// option given to several routes is a limit for each. It has no effect on a route with no Upload,
-// no BodyReader and no multipart Form.
+// option given to several routes is a limit for each. Given to a route with no Upload, no
+// BodyReader and no multipart Form it is refused by Check; one from Router.Defaults is skipped.
 func MaxInFlight(n int) RouteOption {
 	return func(c *routeConfig) {
 		if n <= 0 {
@@ -193,8 +194,8 @@ func MaxInFlight(n int) RouteOption {
 }
 
 // MaxParts sets the most parts one upload on this route may have; more is a 413 (ADR 0044). The
-// default is 128. n must be positive. It has no effect on a route with no Upload and no multipart
-// Form.
+// default is 128. n must be positive. Given to a route with no Upload and no multipart Form it is
+// refused by Check; one from Router.Defaults is skipped.
 func MaxParts(n int) RouteOption {
 	return func(c *routeConfig) {
 		if n <= 0 {
@@ -207,7 +208,8 @@ func MaxParts(n int) RouteOption {
 }
 
 // AcceptUnknownMembers lets a JSON body carry members the Body type does not have; by default
-// each is a 400 naming it (ADR 0015).
+// each is a 400 naming it (ADR 0015). It does the same for an XML Body, a Form and the messages
+// of a WebSocket. Given to a route that decodes none of these it is refused by Check.
 func AcceptUnknownMembers() RouteOption {
 	return func(c *routeConfig) {
 		c.unknown = true
@@ -228,7 +230,8 @@ const (
 // query.<key> (ADR 0042). That is what every route does unless Options.AcceptUnknownQueryKeys says
 // otherwise, so this option is for a route or a Group inside an app that accepts them. A route whose
 // Input has no query field is held to it too: it takes no query at all. The last of it and
-// AcceptUnknownQueryKeys given to a route wins.
+// AcceptUnknownQueryKeys given to a route wins. A Static route reads no query, so either one given
+// to it is refused by Check.
 func RejectUnknownQueryKeys() RouteOption {
 	return func(c *routeConfig) {
 		c.unknownQuery = queryReject
@@ -268,7 +271,8 @@ func Use(mw ...Middleware) RouteOption {
 }
 
 // RouteInfo is what the function given to UseEach is told about one route at Registration
-// (ADR 0048): the route's identity, copied, with nothing of the framework's inside it.
+// (ADR 0048): the route's identity, copied, and what Requires reads, with nothing of the
+// framework's that a function could change.
 type RouteInfo struct {
 	// Method is the route's method: "GET" for a WebSocket route and for a Static one.
 	Method string
@@ -302,6 +306,156 @@ type RouteInfo struct {
 	// OperationID. A function that refuses what it does not know refuses these too, so a guard
 	// exempts them by name or the app does not start.
 	Builtin string
+	// requires is the policies in force on the route, which Requires reads.
+	requires []*policyDef
+}
+
+// Requires reports whether p itself is in force on the route: given to Require by its Router, by a
+// Router that one was made from, or by the app (App.Require). It compares the Policy value, not a
+// name or the function it was made from, so the application keeps the Policy in a variable and
+// gives that variable both to Require and to whatever asks:
+//
+//	var superadmin = bites.Allow(isSuperadmin)
+//
+//	admin := app.Require(superadmin).Group("/admin")
+//	app.UseEach(func(r bites.RouteInfo) (bites.Middleware, error) {
+//		if superadminOnly[r.OperationID] && !r.Requires(superadmin) {
+//			return nil, errors.New("add the route to a Router from app.Require(superadmin)")
+//		}
+//		return nil, nil
+//	})
+//
+// Each call of Allow, Authenticated, APIKey, BearerToken, seal.SignedURL or AnyOf makes another
+// Policy. A second bites.Allow(isSuperadmin) is required by no route, so a guard that asks for it
+// refuses every route it asks about, and the app does not start. An AnyOf in force answers true
+// for that AnyOf value and false for each policy it was given, since none of them is required by
+// itself. A public route answers false for every Policy, as a zero RouteInfo does. It panics for
+// the zero Policy.
+func (r RouteInfo) Requires(p Policy) bool {
+	if p.def == nil {
+		where := callerWhere()
+		panic(refusePolicy("RouteInfo.Requires", where, "the policy is the zero Policy, which no route requires: keep the Policy that bites.Allow or another constructor made in a variable, and give that one to Require and to Requires"))
+	}
+	return slices.Contains(r.requires, p.def)
+}
+
+// requires is the Policy of each policy in force on the route, for RouteInfo.Requires.
+func (c *routeConfig) requires() []*policyDef {
+	var out []*policyDef
+	for _, p := range c.policies {
+		out = append(out, p.def)
+	}
+	return out
+}
+
+// routeUse is what Registration knows a route does with what an option bounds or states. An
+// option the route's own call gave that changes none of it is refused (ADR 0048).
+type routeUse struct {
+	static, socket bool
+	method         string
+	input          bool // the Input has a Body or a Form
+	body           bool // the request body is read: by the Input, or by a middleware
+	parts          bool // the body is multipart: an Upload, or a Form with a file
+	uploads        bool // the body is an upload: parts, or a BodyReader
+	members        bool // something decoded has members: a Body, a Form or a Socket message
+}
+
+// typedUse is the routeUse of a typed route of method whose Input is in and whose middleware is mw.
+func typedUse(method string, in *inputPlan, mw []Middleware) routeUse {
+	u := routeUse{method: method}
+	if b := in.body; b != nil {
+		u.input = true
+		u.parts = b.kind == bodyUpload || b.kind == bodyMultipart
+		u.uploads = u.parts || b.kind == bodyReader
+		u.members = b.kind != bodyBytes && b.kind != bodyUpload && b.kind != bodyReader
+	}
+	u.body = u.input || readsBody(mw, method)
+	return u
+}
+
+// readsBody reports whether a middleware in mw reads the request body of a method request, as
+// bites/idempotency reads that of a POST or PATCH to fingerprint it.
+func readsBody(mw []Middleware, method string) bool {
+	return slices.ContainsFunc(mw, func(m Middleware) bool {
+		d := infoOf(m)
+		return d.readsBody && (d.methods == nil || slices.Contains(d.methods, method))
+	})
+}
+
+// unused refuses each option the route's own call gave that changes nothing on this route, nil when
+// there is none. What a Router's Defaults gave is skipped, not refused. A route the app registers
+// for itself has builtinRefuses, and a route the API document leaves out by Undocumented has
+// checkUndocumented.
+func (c *routeConfig) unused(u routeUse) error {
+	var bad mistakes
+	refuse := func(given bool, format string, args ...any) {
+		if given {
+			bad.add(refusalf(format, args...))
+		}
+	}
+	noBody := "this route reads none: its Input has no Body or Form field"
+	switch {
+	case u.static:
+		noBody = "a Static route reads none: it serves files"
+	case u.socket:
+		noBody = "a WebSocket handshake has none"
+	}
+	const toABody = "or give it to a route whose Input has a Body or Form field"
+	if !u.body {
+		hint := ""
+		if u.socket {
+			hint = " (MaxMessage bounds a message of the Socket)"
+		}
+		refuse(c.own(optMaxBody), "MaxBody bounds a request body, but %s. Drop MaxBody, %s%s", noBody, toABody, hint)
+		refuse(c.own(optBodyTimeout), "BodyTimeout bounds the wait for a request body, but %s. Drop BodyTimeout, %s", noBody, toABody)
+	}
+	if !u.input {
+		why := noBody
+		if u.body {
+			why = "this route's Input has no Body or Form field, and a middleware reads the body as it was sent"
+		}
+		refuse(c.own(optDecompress), "Decompress decodes the request body the Input reads, but %s. Drop Decompress, %s", why, toABody)
+	}
+	if !u.parts {
+		refuse(c.own(optMaxParts), "MaxParts bounds the parts of a multipart body, but this route receives none: only an Upload Body and a Form with a file are multipart. Drop MaxParts, or give it to such a route")
+	}
+	if !u.uploads {
+		refuse(c.own(optMaxInFlight), "MaxInFlight bounds the uploads running at once, but this route receives none: only an Upload Body, a BodyReader Body and a Form with a file are uploads. Drop MaxInFlight, or give it to such a route (limit.NewConcurrency bounds the requests of any route)")
+	}
+	if !u.members {
+		refuse(c.own(optAcceptUnknownMembers), "AcceptUnknownMembers lets a body or a message carry members its type does not have, but nothing this route decodes has members: a JSON or XML Body, a Raw[T], a Form and a WebSocket message that is not []byte do. Drop AcceptUnknownMembers, or give it to such a route")
+	}
+	if u.static {
+		name := "AcceptUnknownQueryKeys"
+		if c.unknownQuery == queryReject {
+			name = "RejectUnknownQueryKeys"
+		}
+		refuse(c.own(optUnknownQuery), "%s is about the query keys an Input names, but a Static route has no Input and reads no query. Drop %s, or give it to a typed or WebSocket route", name, name)
+		refuse(c.own(optUndocumented), "Undocumented leaves a route out of the API document, which never holds a Static route. Drop Undocumented")
+	}
+	if !u.socket {
+		refuse(c.own(optMaxMessage), "MaxMessage bounds a message of a WebSocket, but this route is not one. Drop MaxMessage, or give it to a route made with WebSocket")
+		name := "AllowOrigins"
+		if c.originKind == originAny {
+			name = "AllowAnyOrigin"
+		}
+		refuse(c.own(optOrigins), "%s says which sites may open a WebSocket, but this route is not one. Drop %s, or give it to a route made with WebSocket; to let another site call an HTTP route, give the app middleware.CORS", name, name)
+	}
+	if !docMethods[u.method] {
+		// Undocumented has refused these already on a route that has it.
+		why := fmt.Sprintf("the API document, which has no %s operation and leaves this route out", u.method)
+		fix := "or use a method it has: GET, PUT, POST, DELETE, OPTIONS, HEAD, PATCH or TRACE"
+		for _, o := range []struct {
+			name  string
+			given bool
+		}{{"Summary", c.summary != ""}, {"Description", c.description != ""}, {"OperationID", c.operationID != ""}} {
+			refuse(o.given, "%s describes an operation of %s. Drop %s, %s", o.name, why, o.name, fix)
+		}
+		if name := c.answerOption(c.depth); name != "" {
+			refuse(true, "%s states answers in %s. Drop %s, %s", name, why, name, fix)
+		}
+	}
+	return bad.err()
 }
 
 // The values of RouteInfo.Builtin. A guard compares with these rather than with the literal, so a
@@ -415,7 +569,7 @@ func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []
 	if cfg.timeoutSet {
 		cfg.mw = slices.Delete(cfg.mw, cfg.timeoutMWIdx, cfg.timeoutMWIdx+1)
 	}
-	info := RouteInfo{Method: "GET", Pattern: path, Builtin: builtin}
+	info := RouteInfo{Method: "GET", Pattern: path, Builtin: builtin, requires: cfg.requires()}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
 		if err := cfg.addEach(info, label, where); err != nil {
@@ -525,7 +679,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if err := cfg.checkUndocumented(); err != nil {
 		return fail(err)
 	}
-	info := RouteInfo{Method: method, Pattern: full, OperationID: routeOperationID(&cfg, method, full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, Mounted: cfg.mounted}
+	info := RouteInfo{Method: method, Pattern: full, OperationID: routeOperationID(&cfg, method, full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, Mounted: cfg.mounted, requires: cfg.requires()}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
 		if err := cfg.addEach(info, label, where); err != nil {
@@ -583,6 +737,9 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	if out.wk >= wrapStream && cfg.timeoutSet {
 		return fail(refusalf("Timeout bounds how long the handler takes to return, and a Stream or Events runs after the handler has returned, outside the deadline, so the option would bound only the time to start the stream: end the stream on its context or a timer of its own, and set Limits.HandlerTimeout to bound producing it; a Timeout given to a Group goes on each route that is not a stream"))
 	}
+	if err := cfg.unused(typedUse(method, in, cfg.mw)); err != nil {
+		return refused(label, err, where)
+	}
 	var stated map[int]struct{}
 	wr := &wireRoute{method: method, pattern: full, where: where, inT: reflect.TypeFor[In](), outT: outT, in: in, out: out, unknown: cfg.unknown}
 	a.wires = append(a.wires, wr)
@@ -625,7 +782,7 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0 || in.reqOffs != nil
 	*plan = *newRoutePlan(method, full, where, in, reflect.TypeFor[In](), cfg.signer)
 	plan.signerOptional = cfg.signerOptional
-	plan.opID = info.OperationID
+	plan.opID, plan.requires = info.OperationID, info.requires
 	return nil
 }
 

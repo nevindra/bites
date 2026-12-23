@@ -730,7 +730,8 @@ const (
 // scheme://host[:port], compared exactly after lower-casing, so a host with a trailing dot is
 // another origin. "*", "null", an entry with no scheme, a path, a wildcard or the scheme's default
 // port, which a browser leaves out, are refused at Registration, and so is AllowAnyOrigin in the same scope.
-// A nearer scope's list replaces an enclosing one's.
+// A nearer scope's list replaces an enclosing one's. Given to a route that is not a WebSocket it is
+// refused by Check; middleware.CORS is what lets another site call an HTTP route.
 func AllowOrigins(origins ...string) RouteOption {
 	return func(c *routeConfig) {
 		if len(origins) == 0 {
@@ -760,7 +761,8 @@ func AllowOrigins(origins ...string) RouteOption {
 // AllowAnyOrigin lets a page on any site open a WebSocket on this route, or on every WebSocket
 // route of this group. It is its own name, not AllowOrigins("*"), so the choice shows in review
 // and in a search: a browser attaches cookies to a WebSocket handshake from any site, so a route
-// that authenticates by cookie is then open to cross-site hijacking (ADR 0046).
+// that authenticates by cookie is then open to cross-site hijacking (ADR 0046). Given to a route
+// that is not a WebSocket it is refused by Check.
 func AllowAnyOrigin() RouteOption {
 	return func(c *routeConfig) {
 		if c.originKind == originListed && c.givenAt[optOrigins] == c.depth {
@@ -820,7 +822,8 @@ func withWebSocketCloseSpread(d time.Duration, where string) option {
 // MaxMessage sets the most bytes of one message, reassembled, this WebSocket route (or every
 // WebSocket route of this group) accepts; over it the socket is closed with 1009 (ADR 0046). It
 // must be positive and not above the app's Limits.ReassemblyBudget, since a larger message could
-// never be assembled. It has no effect on a route that is not a WebSocket.
+// never be assembled. Given to a route that is not a WebSocket it is refused by Check; one from
+// Router.Defaults is skipped.
 func MaxMessage(n int) RouteOption {
 	return func(c *routeConfig) {
 		if n <= 0 {
@@ -893,7 +896,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	if err := cfg.checkUndocumented(); err != nil {
 		return fail(err)
 	}
-	info := RouteInfo{Method: "GET", Pattern: full, OperationID: routeOperationID(&cfg, "GET", full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, WebSocket: true}
+	info := RouteInfo{Method: "GET", Pattern: full, OperationID: routeOperationID(&cfg, "GET", full), Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, WebSocket: true, requires: cfg.requires()}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
 		if err := cfg.addEach(info, label, where); err != nil {
@@ -917,6 +920,9 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	bad.addNew(a.compileMessage(plan, reflect.TypeFor[Msg](), cfg.unknown))
 	if len(bad) > 0 {
 		return refused(label, bad.err(), where)
+	}
+	if err := cfg.unused(routeUse{socket: true, method: "GET", members: plan.msgKind != bodyBytes}); err != nil {
+		return refused(label, err, where)
 	}
 	if err := a.checkNarrowed(&cfg); err != nil {
 		return fail(err)
@@ -954,6 +960,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	rt.chain = len(cfg.mw) > 0 || len(in.provs) > 0 || in.reqOffs != nil
 	a.wsRoutes++
 	*dst = *newRoutePlan("GET", full, where, in, reflect.TypeFor[In](), cfg.signer)
+	dst.requires = info.requires
 	return nil
 }
 

@@ -165,7 +165,8 @@ func Returns[T any]() RouteOption {
 // a mounted net/http handler, the documentation page itself, an internal or debugging route. The
 // route is served as any other; it is not in paths, its types are not in components, and the
 // check that the document can hold its path is not made. A Summary or Description on the same
-// route is refused, since the document would drop it; a Tag on it is ignored.
+// route is refused, since the document would drop it; a Tag or Deprecated on it reaches RouteInfo.
+// Given to a Static route, which the document never holds, it is refused by Check.
 func Undocumented() RouteOption {
 	return func(c *routeConfig) {
 		c.undocumented = true

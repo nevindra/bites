@@ -1383,7 +1383,7 @@ Decision: [ADR 0083](../adr/0083-a-json-value-of-several-kinds-is-a-tagged-union
 func AcceptUnknownMembers() RouteOption
 ```
 
-AcceptUnknownMembers lets a JSON body (or a `Form` body) carry members the Body type does not have; by default each is a 400 naming it. The unknown member is ignored.
+AcceptUnknownMembers lets a JSON or XML body, a `Form` body or a WebSocket message carry members its type does not have. By default each is a 400 naming it, or a malformed message. The unknown member is ignored. It is [refused](./app.md#routerdefaults) on a route that decodes no members.
 
 Decision: [ADR 0015](../adr/0015-json-is-our-own-codec-on-jsontext.md).
 
@@ -1403,7 +1403,7 @@ Decision: [ADR 0042](../adr/0042-text-values-are-decoded-by-type.md).
 func AcceptUnknownQueryKeys() RouteOption
 ```
 
-AcceptUnknownQueryKeys lets this route ignore query keys no query field names, where every route otherwise answers a 400 for one. It is for the route that must tolerate tracking or cache-busting parameters it did not ask for; [`Options.AcceptUnknownQueryKeys`](./app.md#options) does the same for every route.
+AcceptUnknownQueryKeys lets this route ignore query keys no query field names, where every route otherwise answers a 400 for one. It is for the route that must tolerate tracking or cache-busting parameters it did not ask for; [`Options.AcceptUnknownQueryKeys`](./app.md#options) does the same for every route. Either of the two given to a Static route is [refused](./app.md#routerdefaults), since it reads no query.
 
 ### `MaxBody`
 
@@ -1411,7 +1411,7 @@ AcceptUnknownQueryKeys lets this route ignore query keys no query field names, w
 func MaxBody(n int64) RouteOption
 ```
 
-MaxBody sets the most bytes of request body this route reads; over it is a 413, before `100 Continue` when the `Content-Length` says so, and when the `n+1`th byte arrives for a chunked body. It must be positive. The default is `Limits.MaxBody`, 1 MiB. It is required for an Upload or a BodyReader route, and for a multipart Form whose most cannot be derived from its types ([`Form`](#a-multipart-form)); a multipart Form that can be derived from is given the sum of its files' `maxsize`, its text and its parts' framing when no `MaxBody` is given, and a smaller one is refused.
+MaxBody sets the most bytes of request body this route reads; over it is a 413, before `100 Continue` when the `Content-Length` says so, and when the `n+1`th byte arrives for a chunked body. It must be positive. The default is `Limits.MaxBody`, 1 MiB. It is required for an Upload or a BodyReader route, and for a multipart Form whose most cannot be derived from its types ([`Form`](#a-multipart-form)); a multipart Form that can be derived from is given the sum of its files' `maxsize`, its text and its parts' framing when no `MaxBody` is given, and a smaller one is refused. It is [refused](./app.md#routerdefaults) on a route that reads no body.
 
 Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 
@@ -1421,7 +1421,7 @@ Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 func BodyTimeout(d time.Duration) RouteOption
 ```
 
-BodyTimeout sets how long this route waits for its whole body; over it is a 408 and the connection is closed. It must be positive. The default is `Limits.BodyTimeout`, 30 s, unless `MaxBody` makes `max(30 s, MaxBody / 128 KiB/s)` longer: that is the default of every route with a request body, an Upload and a BodyReader included, so a route with `MaxBody(8 MiB)` waits 64 s. The start-up log names a route whose timeout was derived.
+BodyTimeout sets how long this route waits for its whole body; over it is a 408 and the connection is closed. It must be positive. The default is `Limits.BodyTimeout`, 30 s, unless `MaxBody` makes `max(30 s, MaxBody / 128 KiB/s)` longer: that is the default of every route with a request body, an Upload and a BodyReader included, so a route with `MaxBody(8 MiB)` waits 64 s. The start-up log names a route whose timeout was derived. It is [refused](./app.md#routerdefaults) on a route that reads no body.
 
 ### `Decompress`
 
@@ -1433,7 +1433,7 @@ Decompress makes this route decode a request body that arrives with `Content-Enc
 
 A body sent in a coding the route does not list is a 415 that names the codings it accepts, with them in `Accept-Encoding` (`this route does not decode Content-Encoding: br; it accepts gzip, or an uncompressed body`), and a body that is not valid in its coding is a 400 (`the body is not valid gzip`). Without `Decompress`, [`Options.Decompression`](./app.md#options), a request with a `Content-Encoding` other than `identity` is a 415 that says so (`this route does not decode a body sent with Content-Encoding: gzip; send it uncompressed`): compressed bytes are never handed to a JSON decoder. The innermost option wins.
 
-It covers a JSON, `Raw` and `[]byte` Body and a urlencoded `Form`. A multipart `Form`, `Upload` or `BodyReader` is a stream the framework does not decode, and `Decompress` on its route is refused at Registration (`a compressed multipart Form, Upload or BodyReader body is not supported`) (an app-wide `Options.Decompression` leaves such a route alone). A nil Decoder, a `Coding` that is not a lowercase token (or is `identity` or `*`) and a coding listed twice are refused naming the option. It costs nothing for a request without `Content-Encoding`: one scan of the head's headers for the name; a compressed request allocates its decoded body, which is the heap's and not pooled.
+It covers a JSON, `Raw` and `[]byte` Body and a urlencoded `Form`, and is [refused](./app.md#routerdefaults) on a route with no `Body` or `Form`. A multipart `Form`, `Upload` or `BodyReader` is a stream the framework does not decode, and `Decompress` on its route is refused at Registration (`a compressed multipart Form, Upload or BodyReader body is not supported`) (an app-wide `Options.Decompression` leaves such a route alone). A nil Decoder, a `Coding` that is not a lowercase token (or is `identity` or `*`) and a coding listed twice are refused naming the option. It costs nothing for a request without `Content-Encoding`: one scan of the head's headers for the name; a compressed request allocates its decoded body, which is the heap's and not pooled.
 
 Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 
@@ -1443,7 +1443,7 @@ Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 func MaxParts(n int) RouteOption
 ```
 
-MaxParts sets the most parts one upload on this route may have; more is a 413. The default is 128. `n` must be positive. It has no effect on a route with no `Upload` and no multipart `Form`.
+MaxParts sets the most parts one upload on this route may have; more is a 413. The default is 128. `n` must be positive. It is [refused](./app.md#routerdefaults) on a route with no `Upload` and no multipart `Form`.
 
 ### `MaxInFlight`
 
@@ -1451,4 +1451,4 @@ MaxParts sets the most parts one upload on this route may have; more is a 413. T
 func MaxInFlight(n int) RouteOption
 ```
 
-MaxInFlight bounds the uploads of this route running at once. The counter is checked after the head and before `100 Continue`, and a request over it is answered 503 with `code: "upload_busy"`, `Retry-After` from `Limits.UploadRetryAfter` (5 s by default, rounded up to whole seconds), and the connection closed, so the client never sends the body. `n` must be positive. There is no default, because one would turn away legitimate traffic; the start-up log says `unlimited` for an Upload or BodyReader route without it. It has no effect on a route whose Body is not an Upload or a BodyReader (or a multipart Form).
+MaxInFlight bounds the uploads of this route running at once. The counter is checked after the head and before `100 Continue`, and a request over it is answered 503 with `code: "upload_busy"`, `Retry-After` from `Limits.UploadRetryAfter` (5 s by default, rounded up to whole seconds), and the connection closed, so the client never sends the body. `n` must be positive. There is no default, because one would turn away legitimate traffic; the start-up log says `unlimited` for an Upload or BodyReader route without it. It is [refused](./app.md#routerdefaults) on a route whose Body is not an `Upload`, a `BodyReader` or a multipart `Form`.

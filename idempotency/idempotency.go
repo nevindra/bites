@@ -379,9 +379,10 @@ func (m *middleware) FirstParty() coreapi.Declaration {
 		desc = "Required client-generated key that makes retries of this request safe: sending the same key again returns the original answer."
 	}
 	return coreapi.Declaration{
-		Why:     "it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either",
-		Methods: []string{"POST", "PATCH"},
-		OnRoute: m.checkRoute,
+		Why:       "it keeps an answer for each route and reads the body with the route's limits, so on the app it has no route to do either",
+		Methods:   []string{"POST", "PATCH"},
+		ReadsBody: true,
+		OnRoute:   m.checkRoute,
 		Bind: func(app any) error { // the app holds a Store to app.Manage (ADR 0079)
 			if m.where != "" {
 				coreapi.GetApp[bites.App]().Uses(app.(*bites.App), m.store, "idempotency.New: Store", m.where)

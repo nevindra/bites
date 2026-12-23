@@ -182,7 +182,13 @@ func pages(app *bites.App) {
 
 An option on an inner Router or on the route itself overrides the default. Per-route options that cannot be shared (`Summary`, `Description`, `OperationID`, `Returns`), an empty call or a nil option panic at the call.
 
-The API document and metrics routes take no such default, only `Use` and `UseEach`. A `Static` or WebSocket route skips the defaults about answers it does not give. See [`Router.Defaults`](../reference/app.md#routerdefaults).
+A route skips a default it cannot use. The same option given to that route is refused at start:
+
+- `MaxBody` or `BodyTimeout` where no body is read.
+- `MaxMessage` or `AllowOrigins` on a route that is not a WebSocket.
+- Any option but `Use` and `UseEach` on the API document or metrics route.
+
+See [`Router.Defaults`](../reference/app.md#routerdefaults).
 
 A route pattern that ends in `/` is refused, since it matches every path below it. Write `""` for the group's own path, `/{$}` for the path with its slash, and `/{rest...}` with a `path` field for a path and everything under it:
 
