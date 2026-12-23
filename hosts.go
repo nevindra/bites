@@ -465,7 +465,7 @@ func (a *App) checkCrossSiteSession(method string, mw []Middleware, provs []*pro
 // the app's list does not (ADR 0046): a nearer list narrows the app's, never widens it.
 // AllowAnyOrigin is not a list and stays what it says.
 func (a *App) checkNarrowed(cfg *routeConfig) error {
-	if a.origin == nil || a.origin.any || cfg.originKind != originListed || cfg.originDepth < 0 {
+	if a.origin == nil || a.origin.any || cfg.originKind != originListed || cfg.givenAt[optOrigins] == 0 {
 		return nil
 	}
 	for _, org := range cfg.origin.list {

@@ -785,7 +785,7 @@ The document is the contract your clients are built from. A change to a handler'
 ```go
 func TestTheAPIDocumentIsTheOneInTestdata(t *testing.T) {
 	app := newApp()
-	app.Public().OpenAPI("/openapi.json", bites.Info{Title: "Users", Version: "1"})
+	app.OpenAPIInfo(bites.Info{Title: "Users", Version: "1"}) // leave out when newApp serves the document
 	bitetest.Document(t, app, "testdata/openapi.json")
 }
 ```
@@ -810,7 +810,7 @@ bitetest.Document: the API document differs from testdata/openapi.json (2 change
 	+ /paths/~1teams: {"get":{"operationId":"getTeams","responses":{"200":{"content":{"application/jso...
 ```
 
-The document comes from [`App.OpenAPIDocument`](../reference/openapi.md#appopenapidocument), so register the routes and call `OpenAPI` first. It does not go through the server and cannot record a 401 from a middleware.
+The document comes from [`App.OpenAPIDocument`](../reference/openapi.md#appopenapidocument), so the app needs an `Info`: from [`OpenAPI`](../reference/openapi.md#routeropenapi) where it serves the document, or from [`app.OpenAPIInfo`](../reference/openapi.md#appopenapiinfo) where it does not. It does not go through the server and cannot record a 401 from a middleware.
 
 To compare two builds of an app (before and after a refactor) without a file, [`bitetest.DiffDocuments`](../reference/bitetest.md#bitetestdiffdocuments) takes the two sets of bytes and returns the same lines. See `examples/users/main_test.go` for the test in a program.
 

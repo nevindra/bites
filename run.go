@@ -847,14 +847,15 @@ func Timeout(d time.Duration) RouteOption {
 		switch {
 		case d <= 0:
 			c.refuse("Timeout(%v) is not a deadline: give a positive duration such as 2*time.Second", d)
-		case c.timeoutSet && c.timeoutDepth == c.depth:
+		case c.timeoutSet && c.givenAt[optTimeout] == c.depth:
 			c.refuse("Timeout is given twice: a route has one deadline, so keep the one you want")
 		case c.timeoutSet:
 			c.mw[c.timeoutMWIdx] = newTimeout(d)
-			c.timeout, c.timeoutDepth = d, c.depth
+			c.timeout = d
+			c.gave(optTimeout)
 		default:
 			c.timeoutSet, c.timeout = true, d
-			c.timeoutDepth = c.depth
+			c.gave(optTimeout)
 			c.timeoutMWIdx = len(c.mw)
 			c.mw = append(c.mw, newTimeout(d))
 		}

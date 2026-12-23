@@ -743,16 +743,17 @@ func AllowOrigins(origins ...string) RouteOption {
 				return
 			}
 		}
-		if c.originKind == originAny && c.originDepth == c.depth {
+		if c.originKind == originAny && c.givenAt[optOrigins] == c.depth {
 			c.refuse("AllowOrigins and AllowAnyOrigin() are both given in this scope: AllowAnyOrigin lets every site in, so the list would mean nothing; keep one")
 			return
 		}
 		p := &originPolicy{}
-		if c.originKind == originListed && c.originDepth == c.depth {
+		if c.originKind == originListed && c.givenAt[optOrigins] == c.depth {
 			p.list = slices.Clone(c.origin.list)
 		}
 		p.list = append(p.list, lowerAll(origins)...)
-		c.origin, c.originKind, c.originDepth = p, originListed, c.depth
+		c.origin, c.originKind = p, originListed
+		c.gave(optOrigins)
 	}
 }
 
@@ -762,11 +763,12 @@ func AllowOrigins(origins ...string) RouteOption {
 // that authenticates by cookie is then open to cross-site hijacking (ADR 0046).
 func AllowAnyOrigin() RouteOption {
 	return func(c *routeConfig) {
-		if c.originKind == originListed && c.originDepth == c.depth {
+		if c.originKind == originListed && c.givenAt[optOrigins] == c.depth {
 			c.refuse("AllowAnyOrigin() and AllowOrigins are both given in this scope: AllowAnyOrigin lets every site in, so the list would mean nothing; keep one")
 			return
 		}
-		c.origin, c.originKind, c.originDepth = &originPolicy{any: true}, originAny, c.depth
+		c.origin, c.originKind = &originPolicy{any: true}, originAny
+		c.gave(optOrigins)
 	}
 }
 
@@ -826,6 +828,7 @@ func MaxMessage(n int) RouteOption {
 			return
 		}
 		c.maxMessage = n
+		c.gave(optMaxMessage)
 	}
 }
 
@@ -866,7 +869,7 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	if rerr != nil {
 		return rerr
 	}
-	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout, maxMessage: a.limits.MaxMessage, origin: a.origin, originDepth: -1}
+	cfg := routeConfig{maxBody: a.limits.MaxBody, bodyTimeout: a.limits.BodyTimeout, maxMessage: a.limits.MaxMessage, origin: a.origin}
 	if a.origin != nil {
 		cfg.originKind = originListed
 		if a.origin.any {
@@ -879,13 +882,14 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 	if len(cfg.returns) > 0 {
 		return fail(refusalf("Returns lists the answers of a handler that returns an interface, but a WebSocket handler returns an Inbox and answers 101: its messages are the Socket's and the Inbox's types"))
 	}
-	if cfg.mediaType != "" || len(cfg.sendsHeaders) > 0 {
+	if cfg.own(optMediaType, optSendsHeader) {
 		name := "MediaType"
-		if cfg.mediaType == "" {
+		if !cfg.own(optMediaType) {
 			name = "SendsHeader"
 		}
 		return fail(refusalf("%s states what a handler's answer sends, but a WebSocket route answers 101 with no body, and its messages are the Socket's type", name))
 	}
+	cfg.mediaType, cfg.sendsHeaders = "", nil // a Router's Defaults, skipped: a 101 states neither
 	if err := cfg.checkUndocumented(); err != nil {
 		return fail(err)
 	}

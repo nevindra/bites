@@ -101,10 +101,13 @@ The servers are configuration, read from your environment at start, never from a
 
 ## Getting the document without serving it
 
-[`app.OpenAPIDocument()`](../reference/openapi.md#appopenapidocument) returns the bytes without serving them. A project that checks its document into git, or generates a client in a build step, builds the app, registers its routes and asks for the JSON, with no listener and no request. The bytes are what the route serves.
+[`app.OpenAPIDocument()`](../reference/openapi.md#appopenapidocument) returns the bytes without serving them, for a file checked into git or a client generated in a build step. There is no listener and no request. The bytes are what a document route serves.
+
+An app that serves no document gives it its `Info` with [`app.OpenAPIInfo`](../reference/openapi.md#appopenapiinfo):
 
 <!-- compiles: body -->
 ```go
+app.OpenAPIInfo(bites.Info{Title: "Shop", Version: "1.0.0"})
 doc, err := app.OpenAPIDocument()
 if err != nil {
 	log.Fatal(err)
@@ -112,7 +115,7 @@ if err != nil {
 os.WriteFile("openapi.json", doc, 0o644)
 ```
 
-It is JSON. The core has no YAML encoder, so a project that keeps `openapi.yaml` converts it.
+An app that already calls `OpenAPI` drops the first line: both together are refused. It is JSON. The core has no YAML encoder, so a project that keeps `openapi.yaml` converts it.
 
 ## What the document contains
 

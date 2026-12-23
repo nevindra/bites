@@ -360,6 +360,7 @@ method App.ListenAndServe func(ctx context.Context, addr string, opts ...ListenO
 method App.Manage func(components ...Component)
 method App.MapError func(err error) *StatusError
 method App.OpenAPIDocument func() ([]byte, error)
+method App.OpenAPIInfo func(info Info)
 method App.Provide func[T, D any](fn func(ctx context.Context, d D) (T, error))
 method App.Public func() *Router
 method App.Require func(p Policy, more ...Policy) *Router

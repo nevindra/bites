@@ -132,7 +132,7 @@ func TestDocumentOfAFileInAnotherLayoutSaysSo(t *testing.T) {
 func TestDocumentOfAnAppWithoutOpenAPIFailsTheTest(t *testing.T) {
 	f := &fakeTB{}
 	f.run(func(tb testing.TB) { bitetest.Document(tb, bites.New(), filepath.Join(t.TempDir(), "d.json")) })
-	if !f.failed || !strings.Contains(f.msg, "OpenAPI was never called") {
+	if !f.failed || !strings.Contains(f.msg, "the document has no Info") {
 		t.Fatalf("got failed=%v %q", f.failed, f.msg)
 	}
 }

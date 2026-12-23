@@ -199,7 +199,7 @@ Options are the settings of an App, given to [`New`](#new). A zero field is the 
 - **`Types`** say how a type of another package is read and described: [`TextFormat`](#textformat) and [`JSONSchemaOf`](#jsonschemaof).
 - **`ShutdownGrace`** is how long the drain may take once the context given to `ListenAndServe` or `Serve` is done, the delay and the Components' stops included. Zero is 25 seconds, under the 30 Kubernetes waits before it kills; it must be at least twice `ShutdownDelay`. **`ShutdownDelay`** is how long readiness fails and serving goes on, the listener open, before it closes: a balancer learns of a deploy late. Zero is no delay ([observability](./observability.md#health-readiness-and-the-shutdown-delay)). Decision: [ADR 0029](../adr/0029-shutdown-drains-and-then-closes.md).
 - **`ComponentTimeout`** is how long the app waits for one [Component](#appmanage)'s `Migrate`, `Check` or start to return, and for one stop called with a context already done (every one when the drain ran out of grace). Zero is 30 seconds. A function that has not returned by then is abandoned: logged, and the next one goes on. A `Migrate` or a `Check` is given 1 second past it to return its own error, which `ListenAndServe` returns after `did not return within Options.ComponentTimeout (30s)`. The start-up log says `component timeout` is `default` or `custom` when the app has Components. It panics for a negative value (`Options.ComponentTimeout: -1s is not a time to wait: give a positive duration, or zero for 30s`). Guide: [deploying](../guide/deploying.md#services-that-live-as-long-as-the-app). Decision: [ADR 0079](../adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md).
-- **`AuthRealm`** is the realm of the `WWW-Authenticate` challenge a 401 carries for a [`BearerCredential`](./providers.md#bearercredential), a `BasicCredential`, an `APIKeyCredential`, [`APIKey`](./policies.md#apikey) or [`BearerToken`](./policies.md#bearertoken). Empty is the title of the app's API document ([`Router.OpenAPI`](./openapi.md#routeropenapi)), and `api` for an app with none. It is a quoted string, so it panics in `New` when it holds a double quote, a backslash or a character outside printable ASCII (`Options.AuthRealm: the realm "my "api"" has a character a quoted realm cannot carry: use printable ASCII without a double quote or a backslash`). Decision: [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md).
+- **`AuthRealm`** is the realm of the `WWW-Authenticate` challenge a 401 carries for a [`BearerCredential`](./providers.md#bearercredential), a `BasicCredential`, an `APIKeyCredential`, [`APIKey`](./policies.md#apikey) or [`BearerToken`](./policies.md#bearertoken). Empty is the title of the app's API document ([`Router.OpenAPI`](./openapi.md#routeropenapi) or [`App.OpenAPIInfo`](./openapi.md#appopenapiinfo)), and `api` for an app with none. It is a quoted string, so it panics in `New` when it holds a double quote, a backslash or a character outside printable ASCII (`Options.AuthRealm: the realm "my "api"" has a character a quoted realm cannot carry: use printable ASCII without a double quote or a backslash`). Decision: [ADR 0054](../adr/0054-auth-providers-parse-the-credential-and-the-application-verifies-it.md).
 - **`NoParking`** keeps every idle connection on a goroutine of its own. By default a connection idle for 100 ms is parked on the engine's epoll and its goroutine ends, which takes about 2 KB off every idle connection ([ADR 0005](../adr/0005-our-own-http1-engine-with-a-goroutine-per-connection.md)); one that is woken pays a goroutine start and an epoll registration. Parking is used only where it can be (Linux, TCP). This setting is the way to compare against it, or to go back should it misbehave.
 
 <!-- compiles: body -->
@@ -558,6 +558,17 @@ func (r *Router) Defaults(opts ...RouteOption)
 ```
 
 Defaults adds [`RouteOption`](#routeoption)s that apply to every route of this Router and of the Routers made from it, whether added before or after the call (such as `ErrorStatuses`, `ErrorStatus`, `Tag`, `Deprecated`, `MaxBody`, or `Timeout`). An option given to an inner Router or to a route itself overrides a default set here. Per-route options that cannot be shared (`Summary`, `Description`, `OperationID`, `Returns`), a nil option, an empty call, or a call after `Check` panic.
+
+A route that cannot use a default skips it, where the same option given to that route itself is refused by `Check`:
+
+| Route | Defaults it skips |
+|---|---|
+| [`Router.OpenAPI`](./openapi.md#routeropenapi) and [`observe.ServeMetrics`](./observability.md#observeservemetrics) | every option but `Use` and `UseEach`; a skipped `Timeout` sets no deadline there |
+| [`Router.Static`](./responses.md#routerstatic) | `ErrorStatuses`, `ErrorStatus`, `MediaType`, `SendsHeader` |
+| [`Router.WebSocket`](./websocket.md#routerwebsocket) | `MediaType`, `SendsHeader` |
+| [`Undocumented`](./openapi.md#undocumented), a [`stdhttp.Handle`](./stdhttp.md) route among them | `ErrorStatuses`, `ErrorStatus`, `MediaType`, `SendsHeader` |
+
+Two defaults are refused where they cannot work: `Timeout` on a route that returns a `Stream` or `Events`, and `MediaType` on a route whose answers all have a media type already. Give those to the routes. A policy is not a default: `SignedURL` on the Router of an API document or metrics route is refused.
 
 ### `App.UseEach`
 
@@ -1181,7 +1192,7 @@ ErrNoCertFiles is what `Reload` returns on a `Certs` that was not made by `LoadC
 type RouteOption func(*routeConfig)
 ```
 
-A RouteOption changes one route: it is given after the handler in a route method. So is middleware (`Use`). A Provider is not an option: it is given to the app or to a Router, with [`App.Provide`](./providers.md#appprovide) or [`Router.Provide`](./providers.md#routerprovide). A setting several routes share is one of the Router they are on ([`Router.Use`](#routeruse), [`Router.Provide`](./providers.md#routerprovide), [`Router.Require`](./policies.md#routerrequire)), or a `[]RouteOption` kept in a variable and given to each route with `opts...`; the limits of the app are [`Options.Limits`](#options). Options apply in order, the route's own last, so the last one wins. A nil option panics (`an option is nil`).
+A RouteOption changes one route: it is given after the handler in a route method. So is middleware (`Use`). A Provider is not an option: it is given to the app or to a Router, with [`App.Provide`](./providers.md#appprovide) or [`Router.Provide`](./providers.md#routerprovide). A setting several routes share is one of the Router they are on ([`Router.Use`](#routeruse), [`Router.Provide`](./providers.md#routerprovide), [`Router.Require`](./policies.md#routerrequire), and [`Router.Defaults`](#routerdefaults) for a `RouteOption`); the limits of the app are [`Options.Limits`](#options). Options apply in order, the route's own last, so the last one wins. A nil option panics (`an option is nil`).
 
 The options by page:
 

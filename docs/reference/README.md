@@ -753,6 +753,7 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [`Options.ShutdownDelay`](./observability.md#optionsshutdowndelay)
 - [Serving the document](./openapi.md#serving-the-document)
 - [`Router.OpenAPI`](./openapi.md#routeropenapi)
+- [`App.OpenAPIInfo`](./openapi.md#appopenapiinfo)
 - [`App.OpenAPIDocument`](./openapi.md#appopenapidocument)
 - [`Info`](./openapi.md#info)
 - [`Server`](./openapi.md#server)

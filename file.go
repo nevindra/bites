@@ -1003,7 +1003,7 @@ func registerStatic(a *App, outer, prefix string, s Static, opts []RouteOption, 
 	if cfg.summary != "" || cfg.description != "" || cfg.operationID != "" || len(cfg.returns) > 0 {
 		return fail("Summary, Description, OperationID and Returns describe an operation of the API document, which leaves static files out; Tag is accepted and ignored")
 	}
-	if name := cfg.answerOption(); name != "" {
+	if name := cfg.answerOption(cfg.depth); name != "" {
 		return fail("%s states answers in the API document, which leaves static files out: give it to the typed routes instead", name)
 	}
 	info := RouteInfo{Method: "GET", Pattern: full + "/{path...}", Tags: slices.Clone(cfg.tags), Deprecated: cfg.deprecated, Static: true}

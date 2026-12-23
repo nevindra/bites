@@ -142,6 +142,14 @@ func (r *Router) UseEach(build func(r RouteInfo) (Middleware, error)) {
 // passed to an inner Router or to a route itself overrides a default set here. Per-route options
 // that cannot be shared across routes (Summary, Description, OperationID, Returns), a nil option
 // or an empty call panic at the call.
+//
+// A route that cannot use a default skips it, where the same option given to that route itself
+// is refused by Check: the routes OpenAPI and observe.ServeMetrics add take no default but Use
+// and UseEach; a Static route takes none that states answers (ErrorStatuses, ErrorStatus,
+// MediaType, SendsHeader); a WebSocket route takes no MediaType or SendsHeader; an Undocumented
+// route, a stdhttp.Handle one among them, lists nothing in the API document. Two are not skipped:
+// Timeout on a route that returns a Stream or Events, and MediaType on a route whose answers all
+// have a media type already, are refused from Defaults too, so give those to the routes.
 func (r *Router) Defaults(opts ...RouteOption) {
 	where := callerWhere()
 	a := r.mustApp("Defaults", where)
@@ -443,8 +451,10 @@ func (r *Router) Static(prefix string, s Static, opts ...RouteOption) {
 // OpenAPI serves the API document of the app's typed routes as application/json at path, below
 // the Router's prefix, for GET and HEAD, with the Router's policies (see App.OpenAPIDocument). The
 // document is built once, when the app starts serving. A route given Undocumented and routes on a
-// method OpenAPI 3.1 has no name for are left out of it. opts takes Use and UseEach. Calling it
-// twice, with a path that is not a plain absolute path, or with no Title or Version is refused.
+// method OpenAPI 3.1 has no name for are left out of it. opts takes Use and UseEach; what else a
+// Router's Defaults gives is skipped. Calling it twice, with a path that is not a plain absolute
+// path, with no Title or Version, or in an app that calls App.OpenAPIInfo, which gives a document
+// its Info and serves none, is refused.
 func (r *Router) OpenAPI(path string, info Info, opts ...RouteOption) {
 	where := callerWhere()
 	r.mustApp("OpenAPI", where)

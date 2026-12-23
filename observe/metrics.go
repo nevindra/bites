@@ -535,7 +535,7 @@ const BuiltinMetrics = "metrics"
 // ServeMetrics answers GET path, below r's prefix, with what m counted in the Prometheus text
 // exposition format (ADR 0060), with r's policies. It is not in the API document. To keep it off
 // the public listener, serve it from a second App on an internal one. opts takes bites.Use and
-// bites.UseEach. A nil r panics here; a nil m, or a path that does not start with a slash or has
+// bites.UseEach; what else a Router's Defaults gives is skipped. A nil r panics here; a nil m, or a path that does not start with a slash or has
 // a wildcard, query or fragment, is refused by Check.
 func ServeMetrics(r *bites.Router, path string, m *Metrics, opts ...bites.RouteOption) {
 	if r == nil {

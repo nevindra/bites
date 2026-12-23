@@ -925,6 +925,43 @@ func TestEveryMistakeInARouteOrItsScopeIsRefusedAtRegistrationWithTheMessageWrit
 			"OpenAPI /d: Info.Title is empty: OpenAPI requires a title", false},
 		{"OpenAPI with no version", func(a *bites.App) { here(); a.Public().OpenAPI("/d", bites.Info{Title: "t"}) },
 			"OpenAPI /d: Info.Version is empty: OpenAPI requires the version of the API (not of OpenAPI)", false},
+		{"OpenAPIInfo with no title", func(a *bites.App) { here(); a.OpenAPIInfo(bites.Info{Version: "1"}) },
+			"app: OpenAPIInfo: Info.Title is empty: OpenAPI requires a title", false},
+		{"OpenAPIInfo with no version", func(a *bites.App) { here(); a.OpenAPIInfo(bites.Info{Title: "t"}) },
+			"app: OpenAPIInfo: Info.Version is empty: OpenAPI requires the version of the API (not of OpenAPI)", false},
+		{"OpenAPIInfo with a server URL that ends with a slash", func(a *bites.App) {
+			a.OpenAPIInfo(at(bites.Info{Title: "t", Version: "1", Servers: []bites.Server{{URL: "/api/"}}}))
+		},
+			`app: OpenAPIInfo: Info.Servers[0].URL "/api/" ends with a slash, and every path of the document begins with one, so a client would ask for //...: drop the trailing slash`, false},
+		{"OpenAPIInfo called twice", func(a *bites.App) {
+			a.OpenAPIInfo(atFirst(bites.Info{Title: "t", Version: "1"}))
+			a.OpenAPIInfo(at(bites.Info{Title: "t", Version: "1"}))
+		},
+			"app: OpenAPIInfo: the document has its Info already (given at refusal_test.go:%[2]d): call app.OpenAPIInfo once\n\tregistered at refusal_test.go:%[1]d", true},
+		{"OpenAPIInfo and then OpenAPI", func(a *bites.App) {
+			a.OpenAPIInfo(atFirst(bites.Info{Title: "t", Version: "1"}))
+			a.Public().OpenAPI(at("/d"), bites.Info{Title: "t", Version: "1"})
+		},
+			"OpenAPI /d: the document has its Info from app.OpenAPIInfo (at refusal_test.go:%[2]d) already, and r.OpenAPI gives it one too: keep one. Delete the OpenAPIInfo call to serve the document here, or delete this call if no route should serve it\n\tregistered at refusal_test.go:%[1]d", true},
+		{"OpenAPI and then OpenAPIInfo", func(a *bites.App) {
+			a.Public().OpenAPI(at("/d"), bites.Info{Title: "t", Version: "1"})
+			a.OpenAPIInfo(atFirst(bites.Info{Title: "t", Version: "1"}))
+		},
+			"OpenAPI /d: the document has its Info from app.OpenAPIInfo (at refusal_test.go:%[2]d) already, and r.OpenAPI gives it one too: keep one. Delete the OpenAPIInfo call to serve the document here, or delete this call if no route should serve it\n\tregistered at refusal_test.go:%[1]d", true},
+		{"OpenAPIInfo after Check", func(a *bites.App) {
+			_ = a.Check()
+			here()
+			a.OpenAPIInfo(bites.Info{Title: "t", Version: "1"})
+		},
+			"app: OpenAPIInfo is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New", false},
+		{"OpenAPIInfo on a zero App", func(*bites.App) { here(); new(bites.App).OpenAPIInfo(bites.Info{Title: "t", Version: "1"}) },
+			"app: OpenAPIInfo: the App was not made by bites.New: make the App with bites.New(bites.Options{})", false},
+		{"a schema namer of OpenAPIInfo that gives two types one name", func(a *bites.App) {
+			a.OpenAPIInfo(at(bites.Info{Title: "t", Version: "1", SchemaName: func(_, _ string) string { return "Same" }}))
+			a.Public().Get("/a", outOf[docAdmin])
+			a.Public().Get("/b", outOf[docMsg])
+		},
+			`app: OpenAPIInfo: the API document cannot be built: openapi: the schema namer gave github.com/nevindra/bites_test.docAdmin and github.com/nevindra/bites_test.docMsg the same name "Same", but each component needs its own`, false},
 		{"OpenAPI with a server of no URL", func(a *bites.App) {
 			a.Public().OpenAPI(at("/d"), bites.Info{Title: "t", Version: "1", Servers: []bites.Server{{Description: "production"}}})
 		},

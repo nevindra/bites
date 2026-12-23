@@ -11,9 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 	"uuid"
 
@@ -21,6 +24,7 @@ import (
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/limit"
 	"github.com/nevindra/bites/middleware"
+	"github.com/nevindra/bites/observe"
 )
 
 var update = flag.Bool("update", false, "rewrite the golden API documents in testdata/openapi")
@@ -1306,10 +1310,49 @@ func TestOpenAPIDocumentReturnsTheBytesTheAppServes(t *testing.T) {
 	}
 }
 
-func TestOpenAPIDocumentWithoutOpenAPIIsAnError(t *testing.T) {
-	if _, err := bites.New().OpenAPIDocument(); err == nil || !strings.Contains(err.Error(), "OpenAPI was never called") {
+func TestOpenAPIDocumentWithNoInfoIsAnErrorNamingBothWaysToGiveIt(t *testing.T) {
+	_, err := bites.New().OpenAPIDocument()
+	if err == nil || !strings.Contains(err.Error(), "app.OpenAPIInfo(bites.Info{Title, Version})") || !strings.Contains(err.Error(), "r.OpenAPI(path, info)") {
 		t.Fatalf("got %v", err)
 	}
+}
+
+func TestOpenAPIInfoGivesTheDocumentItsInfoAndServesNoRoute(t *testing.T) {
+	info := bites.Info{Title: "Shop", Version: "2", Servers: []bites.Server{{URL: "/api"}},
+		SchemaName: func(_, name string) string { return "V2" + name }}
+	served := bites.New()
+	served.Public().OpenAPI("/openapi.json", info)
+	served.Public().Post("/things", ok[CreateThing])
+	want, err := served.OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := bites.New()
+	app.Public().Post("/things", ok[CreateThing]) // before the Info: the order of calls never matters
+	app.OpenAPIInfo(info)
+	info.Servers[0].URL = "/changed" // the app keeps its own
+	got, err := app.OpenAPIDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("the document differs from the one r.OpenAPI serves:\n%s\n%s", got, want)
+	}
+	for _, r := range app.Routes() {
+		if r.Builtin != "" || r.Pattern != "/things" {
+			t.Errorf("a route was added: %+v", r)
+		}
+	}
+	bitetest.New(t, app).Get("/openapi.json").Expect(404)
+}
+
+// The challenge's realm is the document's title, however the Info was given.
+func TestTheTitleOfOpenAPIInfoIsTheRealmOfA401(t *testing.T) {
+	app := bites.New()
+	app.OpenAPIInfo(bites.Info{Title: "Shop", Version: "1"})
+	app.Require(bites.BearerToken(bites.NewSecret("0123456789abcdef0123456789abcdef"))).Get("/x", ok[Empty])
+	bitetest.New(t, app).Get("/x").Expect(401).ExpectHeader("WWW-Authenticate", `Bearer realm="Shop"`)
 }
 
 // ---- Created's Location is stated on every route that may answer one (ADR 0013) ----
@@ -2839,3 +2882,147 @@ func TestTwoAppsInOneProcessBuiltInEitherOrderEachGiveADocumentWhoseEveryRefName
 }
 
 func noContent[In any](context.Context, In) (bites.NoContent, error) { return bites.NoContent{}, nil }
+
+// defaultsOfNoUse are the options a route with no Input, outside the API document, cannot use.
+// Router.Defaults takes each of them.
+func defaultsOfNoUse() map[string]bites.RouteOption {
+	return map[string]bites.RouteOption{
+		"Tag":                    bites.Tag("x"),
+		"Deprecated":             bites.Deprecated(),
+		"Undocumented":           bites.Undocumented(),
+		"ErrorStatuses":          bites.ErrorStatuses(404),
+		"ErrorStatus":            bites.ErrorStatus[routerDefaultConflictA](409),
+		"MediaType":              bites.MediaType("text/csv"),
+		"SendsHeader":            bites.SendsHeader[string]("X-A", "a"),
+		"MaxBody":                bites.MaxBody(10),
+		"BodyTimeout":            bites.BodyTimeout(time.Second),
+		"MaxParts":               bites.MaxParts(1),
+		"MaxInFlight":            bites.MaxInFlight(1),
+		"Decompress":             bites.Decompress(bites.GzipDecoder()),
+		"AcceptUnknownMembers":   bites.AcceptUnknownMembers(),
+		"RejectUnknownQueryKeys": bites.RejectUnknownQueryKeys(),
+		"AcceptUnknownQueryKeys": bites.AcceptUnknownQueryKeys(),
+		"Timeout":                bites.Timeout(time.Second),
+		"MaxMessage":             bites.MaxMessage(100),
+		"AllowOrigins":           bites.AllowOrigins("https://a.example"),
+		"AllowAnyOrigin":         bites.AllowAnyOrigin(),
+	}
+}
+
+func TestARouterDefaultABuiltInRouteCannotUseIsSkippedThereAndRefusedOnTheRouteItself(t *testing.T) {
+	info := bites.Info{Title: "t", Version: "1"}
+	builtins := map[string]func(*bites.Router, ...bites.RouteOption){
+		"OpenAPI /openapi.json": func(r *bites.Router, o ...bites.RouteOption) { r.OpenAPI("/openapi.json", info, o...) },
+		"ServeMetrics /metrics": func(r *bites.Router, o ...bites.RouteOption) {
+			observe.ServeMetrics(r, "/metrics", observe.NewMetrics(), o...)
+		},
+	}
+	for label, add := range builtins {
+		for name, opt := range defaultsOfNoUse() {
+			t.Run(label+" "+name, func(t *testing.T) {
+				inherited := bites.New(bites.Options{})
+				outer := inherited.Public()
+				outer.Defaults(opt)
+				add(outer.Group("/g")) // from a Router above the route's own
+				if err := inherited.Check(); err != nil {
+					t.Errorf("inherited: %v", err)
+				}
+
+				own := bites.New(bites.Options{})
+				r := own.Public()
+				if name != "SendsHeader" { // a header stated by both is refused as given twice, first
+					r.Defaults(opt) // the default does not excuse the option the route is given
+				}
+				add(r, opt)
+				err := own.Check()
+				if err == nil || !strings.HasPrefix(err.Error(), label+": ") || !strings.Contains(err.Error(), "is not an option of a route the app registers for itself") {
+					t.Errorf("given to the route: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// What a default does do to a built-in route (middleware and UseEach) still happens beside the
+// options it skips, and a skipped Timeout sets no deadline there.
+func TestARouterDefaultStillReachesABuiltInRouteWhereItDoesSomething(t *testing.T) {
+	var mu sync.Mutex
+	deadlines := map[string]bool{}
+	var each []string
+	app := bites.New(bites.Options{})
+	r := app.Public()
+	r.Defaults(
+		bites.Timeout(time.Hour),
+		bites.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+			_, ok := ctx.Deadline()
+			mu.Lock()
+			deadlines[req.Path()] = ok
+			mu.Unlock()
+			return next.Call(ctx), nil
+		})),
+		bites.UseEach(func(info bites.RouteInfo) (bites.Middleware, error) {
+			each = append(each, info.Pattern)
+			return nil, nil
+		}),
+	)
+	r.OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+	r.Get("/typed", docEcho[struct{}, bites.NoContent])
+	c := bitetest.New(t, app)
+	c.Get("/openapi.json").Expect(200)
+	c.Get("/typed").Expect(204)
+	if want := map[string]bool{"/openapi.json": false, "/typed": true}; !reflect.DeepEqual(deadlines, want) {
+		t.Errorf("a deadline on the request's context: %v, want %v", deadlines, want)
+	}
+	if want := []string{"/openapi.json", "/typed"}; !slices.Equal(each, want) {
+		t.Errorf("UseEach reached %v, want %v", each, want)
+	}
+}
+
+func TestARouterDefaultThatStatesAnswersIsSkippedOnAStaticRouteAndRefusedOnTheRouteItself(t *testing.T) {
+	static := bites.Static{FS: fstest.MapFS{"a.txt": {Data: []byte("a")}}}
+	for _, name := range []string{"ErrorStatuses", "ErrorStatus", "MediaType", "SendsHeader"} {
+		t.Run(name, func(t *testing.T) {
+			opt := defaultsOfNoUse()[name]
+			inherited := bites.New(bites.Options{})
+			r := inherited.Public()
+			r.Defaults(opt)
+			r.Static("/s", static)
+			bitetest.New(t, inherited).Get("/s/a.txt").Expect(200)
+
+			own := bites.New(bites.Options{})
+			own.Public().Static("/s", static, opt)
+			err := own.Check()
+			if err == nil || !strings.Contains(err.Error(), "Static /s: "+name+" states answers in the API document, which leaves static files out") {
+				t.Errorf("given to the route: %v", err)
+			}
+		})
+	}
+}
+
+func TestARouterDefaultThatStatesASuccessAnswerIsSkippedOnAWebSocketRouteAndRefusedOnTheRouteItself(t *testing.T) {
+	for _, name := range []string{"MediaType", "SendsHeader"} {
+		t.Run(name, func(t *testing.T) {
+			opt := defaultsOfNoUse()[name]
+			doc := docOf(t, func(app *bites.App) {
+				app.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+				r := app.Public()
+				r.Defaults(opt, bites.ErrorStatuses(409))
+				r.WebSocket("/ws/{id}", newRoom().join)
+			})
+			responses := dig(doc, "paths", "/ws/{id}", "get", "responses")
+			if got := jsonOf(responses); strings.Contains(got, "X-A") || strings.Contains(got, "text/csv") {
+				t.Errorf("the handshake's answers hold the skipped default: %s", got)
+			}
+			if dig(responses, "409") == nil {
+				t.Errorf("the handshake lost the ErrorStatuses default: %s", jsonOf(responses))
+			}
+
+			own := bites.New(bites.Options{})
+			own.Public().WebSocket("/ws/{id}", newRoom().join, opt)
+			err := own.Check()
+			if err == nil || !strings.Contains(err.Error(), "WebSocket /ws/{id}: "+name+" states what a handler's answer sends") {
+				t.Errorf("given to the route: %v", err)
+			}
+		})
+	}
+}

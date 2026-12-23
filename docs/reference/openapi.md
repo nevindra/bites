@@ -95,7 +95,7 @@ What Registration refuses, as rows of the refusal table (after the route label, 
 func (r *Router) OpenAPI(path string, info Info, opts ...RouteOption)
 ```
 
-OpenAPI serves the API document of the app's typed routes as `application/json` at `path`, below the Router's prefix, for GET and HEAD, with the Router's policies. It is opt-in: nothing is served at a default path, because an API description is a decision about what to publish. The document is built once, when the app starts serving, and served as the same bytes every time. Like every route it states who may read it by the Router it is on ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): `app.Public().OpenAPI(...)` for anyone, or a Router from `app.Require(...)`. `opts` takes `Use` and `UseEach`; an option that describes an operation, states an answer or bounds a body is refused, since the route is not in the document and has no Input (`OpenAPI /openapi.json: an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented) is not an option of a route the app registers for itself, ...`).
+OpenAPI serves the API document of the app's typed routes as `application/json` at `path`, below the Router's prefix, for GET and HEAD, with the Router's policies. It is opt-in: nothing is served at a default path, because an API description is a decision about what to publish. The document is built once, when the app starts serving, and served as the same bytes every time. Like every route it states who may read it by the Router it is on ([ADR 0102](../adr/0102-every-route-states-its-policy-or-that-it-is-public-and-a-route-that-states-neither-is-refused.md)): `app.Public().OpenAPI(...)` for anyone, or a Router from `app.Require(...)`. `opts` takes `Use` and `UseEach`; an option that describes an operation, states an answer or bounds a body is refused, since the route is not in the document and has no Input (`OpenAPI /openapi.json: an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented) is not an option of a route the app registers for itself, ...`). The same option from [`Router.Defaults`](./app.md#routerdefaults) of the Router, or of one it was made from, is skipped.
 
 It is refused when called twice, when `path` does not start with a slash or has a wildcard, a query or a fragment, when `Info.Title` or `Info.Version` is empty, or when a [`Server`](#server) URL is refused (the table above), and a conflict with a route of the application is raised in order, at the line that registered the second. A mistake only the whole set of types shows is returned by `Check`, naming the line that asked for the document.
 
@@ -103,13 +103,30 @@ The route is passed to the function of an app-level [`UseEach`](./middleware.md#
 
 Guide: [the OpenAPI document](../guide/openapi.md).
 
+### `App.OpenAPIInfo`
+
+```go
+func (a *App) OpenAPIInfo(info Info)
+```
+
+OpenAPIInfo gives the API document its [`Info`](#info) and serves nothing, for a program that writes the document and has no route that should answer it. After it, [`App.OpenAPIDocument`](#appopenapidocument), [`bitetest.Document`](./bitetest.md#bitetestdocument), the `openapi` command of a generated application and [`bites ts`](./tools.md#bites-ts) work as they do after [`Router.OpenAPI`](#routeropenapi), and the document is the same bytes. To serve the document, call `Router.OpenAPI` instead. The `Title` is also the realm of a 401's challenge when [`Options.AuthRealm`](./app.md#options) is empty. It may be called before or after the routes are added.
+
+| Mistake | Refusal |
+|---|---|
+| an empty `Title` or `Version`, or a [`Server`](#server) URL that is refused | panics: `app: OpenAPIInfo: Info.Title is empty: OpenAPI requires a title`, and the other sentences of the table above under the same prefix |
+| a second call | panics: `app: OpenAPIInfo: the document has its Info already (given at file.go:N): call app.OpenAPIInfo once` |
+| a call after `Check` | panics: `app: OpenAPIInfo is called after Check, which has compiled every route already: ...` |
+| `OpenAPIInfo` and `Router.OpenAPI` in one app, in either order | `Check`: `OpenAPI /openapi.json: the document has its Info from app.OpenAPIInfo (at file.go:N) already, and r.OpenAPI gives it one too: keep one. Delete the OpenAPIInfo call to serve the document here, or delete this call if no route should serve it` |
+
+Decision: [ADR 0020](../adr/0020-descriptions-come-from-registration-and-later-from-doc-comments.md).
+
 ### `App.OpenAPIDocument`
 
 ```go
 func (a *App) OpenAPIDocument() ([]byte, error)
 ```
 
-OpenAPIDocument returns the bytes of the API document, the JSON that [`OpenAPI`](#routeropenapi) serves, without serving it: a test that compares the document with a file checked into the repository, or a `go generate` program that writes it, calls it once the routes are registered. It builds the document of the routes registered so far, so call it after the last one; it does not start the app or freeze the routes, and a route registered afterwards is not in bytes already returned. The slice is the caller's copy and equals what the document route answers. It returns an error when `OpenAPI` was never called, and when the document cannot be built (two types given one component name), where serving the same app would panic. It allocates and is for a build step or a test, never for a request. The document is JSON only: the core has no YAML encoder ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)), so a project that keeps `openapi.yaml` converts these bytes.
+OpenAPIDocument returns the bytes of the API document, the JSON that [`OpenAPI`](#routeropenapi) serves, without serving it: a test that compares the document with a file checked into the repository, or a `go generate` program that writes it, calls it once the routes are registered. It builds the document of the routes registered so far, so call it after the last one; it does not start the app or freeze the routes, and a route registered afterwards is not in bytes already returned. The slice is the caller's copy and equals what the document route answers. The document takes its [`Info`](#info) from [`Router.OpenAPI`](#routeropenapi), or from [`App.OpenAPIInfo`](#appopenapiinfo) for an app that serves no document. It returns an error when neither was called (`bites: OpenAPIDocument is called, but the document has no Info: give it one with app.OpenAPIInfo(bites.Info{Title, Version}), which serves nothing, or serve the document with r.OpenAPI(path, info) on a Router`), and when the document cannot be built (two types given one component name), where serving the same app would panic. It allocates and is for a build step or a test, never for a request. The document is JSON only: the core has no YAML encoder ([ADR 0006](../adr/0006-no-third-party-dependency-in-the-core.md)), so a project that keeps `openapi.yaml` converts these bytes.
 
 Guide: [the OpenAPI document](../guide/openapi.md#getting-the-document-without-serving-it).
 
@@ -144,7 +161,7 @@ Guide: [the OpenAPI document](../guide/openapi.md#serving-the-document). Decisio
 
 ## Describing an operation
 
-These are `RouteOption` values for a route: a group has no route options, so routes that share some keep them in a `[]bites.RouteOption` and pass it to each. On a WebSocket route `Summary`, `Description`, `OperationID`, `Tag`, `Deprecated`, `ErrorStatuses` and `Undocumented` apply as on any route, and `MediaType`, `SendsHeader` and `Returns` are refused, as the table above says.
+These are `RouteOption` values for a route. Routes that share some are given them once, on their Router, with [`Router.Defaults`](./app.md#routerdefaults); `Summary`, `Description`, `OperationID` and `Returns` go on each route. On a WebSocket route `Summary`, `Description`, `OperationID`, `Tag`, `Deprecated`, `ErrorStatuses` and `Undocumented` apply as on any route, and `MediaType`, `SendsHeader` and `Returns` are refused, as the table above says (a `MediaType` or `SendsHeader` from `Router.Defaults` is skipped).
 
 ### `Summary`
 
@@ -168,7 +185,7 @@ Description sets the longer description of the route's operation in the API docu
 func Tag(names ...string) RouteOption
 ```
 
-Tag adds tags to the route's operation in the API document, A setting every route of an area shares is a `[]RouteOption` kept in a variable and given to each route with `opts...`. A tag given twice is listed once, in the order given.
+Tag adds tags to the route's operation in the API document. A tag every route of an area shares is given to their Router with [`Router.Defaults`](./app.md#routerdefaults). A tag given twice is listed once, in the order given.
 
 ### `Deprecated`
 
@@ -176,7 +193,7 @@ Tag adds tags to the route's operation in the API document, A setting every rout
 func Deprecated() RouteOption
 ```
 
-Deprecated marks the route's operation deprecated in the API document: the operation gets `"deprecated": true`, which a client generator and a documentation page show as a warning. Several routes that are deprecated together share a `[]RouteOption` given to each with `opts...`. A route that is not deprecated has no `deprecated` member. It also sets [`RouteInfo.Deprecated`](./middleware.md#routeinfo), which a `UseEach` function reads to add the `Deprecation` and `Sunset` headers itself; the framework sends no header. On a Static or `Undocumented` route, which the document has no operation for, it is accepted and still reaches `RouteInfo`. Only the operation is marked: a deprecated field or parameter is not part of it.
+Deprecated marks the route's operation deprecated in the API document: the operation gets `"deprecated": true`, which a client generator and a documentation page show as a warning. Routes that are deprecated together are on a Router that is given it with [`Router.Defaults`](./app.md#routerdefaults). A route that is not deprecated has no `deprecated` member. It also sets [`RouteInfo.Deprecated`](./middleware.md#routeinfo), which a `UseEach` function reads to add the `Deprecation` and `Sunset` headers itself; the framework sends no header. On a Static or `Undocumented` route, which the document has no operation for, it is accepted and still reaches `RouteInfo`. Only the operation is marked: a deprecated field or parameter is not part of it.
 
 ### `OperationID`
 
@@ -202,7 +219,7 @@ app.Public().Get("/users/{id}", func(ctx context.Context, in struct {
 func ErrorStatuses(statuses ...int) RouteOption
 ```
 
-ErrorStatuses states the error statuses the route's handler, or its Providers, may return, so the document lists each as a problem+json response (a reference to `components.responses.Error`) beside the ones the framework states itself: the 400 of the Input, the 401 of a credential, the 413 and 415 of a body, the 429 and 403 of the first-party middleware. A status the framework already states keeps its own response: `ErrorStatuses(400)` on a route with an Input leaves its 400 as `InvalidInput`. A 429 is a reference to `components.responses.TooManyRequests`, the rate limit's answer with `Retry-After`, `RateLimit-Policy` and `RateLimit`: that is how a Provider that calls [`limit.Rate.Allow`](./limit.md#limitrateallow) states its limit, since the document cannot see a call inside a Provider. It does not limit what the handler may return: an error status not named is still sent, and the operation's `default` response covers it. Refused, as the table above says: no status, a status outside 400 to 599, a status named twice in one call, and the option on an `Undocumented` or static route. Allocations: none per request; it is read once, when the document is built. Decision: [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md). A handler whose error is answered with a status the document does not list, carried by the error or given by [`Options.ErrorMapper`](./errors.md#optionserrormapper), is answered as before, and a Warn is logged once for each route and status saying to state it here. [`bites vet`](./tools.md#bites-vet) reports one before the app runs.
+ErrorStatuses states the error statuses the route's handler, or its Providers, may return, so the document lists each as a problem+json response (a reference to `components.responses.Error`) beside the ones the framework states itself: the 400 of the Input, the 401 of a credential, the 413 and 415 of a body, the 429 and 403 of the first-party middleware. A status the framework already states keeps its own response: `ErrorStatuses(400)` on a route with an Input leaves its 400 as `InvalidInput`. A 429 is a reference to `components.responses.TooManyRequests`, the rate limit's answer with `Retry-After`, `RateLimit-Policy` and `RateLimit`: that is how a Provider that calls [`limit.Rate.Allow`](./limit.md#limitrateallow) states its limit, since the document cannot see a call inside a Provider. It does not limit what the handler may return: an error status not named is still sent, and the operation's `default` response covers it. For statuses the handlers of several routes share, give it to their Router with [`Router.Defaults`](./app.md#routerdefaults). Refused, as the table above says: no status, a status outside 400 to 599, a status named twice in one call, and the option given to an `Undocumented` or static route. Allocations: none per request; it is read once, when the document is built. Decision: [ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md). A handler whose error is answered with a status the document does not list, carried by the error or given by [`Options.ErrorMapper`](./errors.md#optionserrormapper), is answered as before, and a Warn is logged once for each route and status saying to state it here. [`bites vet`](./tools.md#bites-vet) reports one before the app runs.
 
 <!-- compiles: body -->
 

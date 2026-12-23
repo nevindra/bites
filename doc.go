@@ -166,7 +166,7 @@
 // and Observers (observe.AccessLog, observe.NewMetrics, or your own) watch each request from its
 // start to its real end; Timeout, MaxInFlight and BodyTimeout are route options. Router.WebSocket registers a route whose Socket and Inbox carry typed messages,
 // which package realtime fans out to every instance. Router.OpenAPI serves the API document
-// (App.OpenAPIDocument returns it as bytes), Options.Limits bounds what a client may send, and the
+// (App.OpenAPIDocument returns it as bytes, and App.OpenAPIInfo serves nothing), Options.Limits bounds what a client may send, and the
 // route options Summary, Description, Tag, Deprecated and ErrorStatus describe a route in it. The
 // engine, the router and the JSON codec are in this repository and the core imports the standard
 // library only.

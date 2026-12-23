@@ -26,54 +26,83 @@ import (
 type RouteOption func(*routeConfig)
 
 type routeConfig struct {
-	maxBody           int64
-	bodyTimeout       time.Duration
-	unknown           bool
-	unknownQuery      uint8 // queryInherit, queryReject or queryAccept
-	maxBodySet        bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
-	maxBodyDerived    bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
-	bodyTimeoutSet    bool
-	maxParts          int           // MaxParts; zero is the default
-	decoders          []Decoder     // Decompress or Options.Decompression: the codings a request body may arrive in
-	decodersSet       bool          // Decompress was given by an option, not seeded from the app
-	maxInFlight       int           // MaxInFlight; zero is unlimited
-	inflight          *atomic.Int64 // the route's counter, made at Registration when maxInFlight is set
-	mw                []Middleware  // Use, in the order the options apply: outermost first
-	ownFrom, ownTo    int           // mw[ownFrom:ownTo] is what the route's own options gave
-	each              []eachHook    // UseEach, in the order the options apply: outermost first (ADR 0048)
-	provs             []provEntry   // the Provider in force for each type, nearest scope last applied (ADR 0023)
-	maxMessage        int           // MaxMessage; the WebSocket message limit (ADR 0046)
-	origin            *originPolicy // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
-	originKind        uint8         // originInherited, originListed or originAny
-	originDepth       int           // the scope that set origin, -1 for the app's
-	depth             int           // the scope the options now applying belong to: the app's is 0
-	routerDefaults    bool          // true only on the scratch routeConfig inside Router.Defaults
-	timeoutSet        bool          // Timeout was given: its middleware is in mw
-	timeout           time.Duration // the duration of that Timeout
-	timeoutDepth      int           // the scope that set Timeout
-	timeoutMWIdx      int           // index of Timeout's middleware in mw
-	noDefaultTimeout  bool          // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
-	summary           string        // Summary, for the API document (ADR 0020)
-	description       string        // Description
-	operationID       string        // OperationID; empty to make one from the method and path
-	tags              []string      // Tag, outermost group first, without repeats
-	returns           []returnType  // Returns: what an interface-typed return may hold (ADR 0013)
-	undocumented      bool          // Undocumented: the route is left out of the API document (ADR 0069)
-	undocumentedDepth int           // the scope that set Undocumented
-	deprecated        bool          // Deprecated: the operation is marked deprecated, and RouteInfo says so
-	errorStatuses     []int         // ErrorStatuses: the error statuses the handler returns, for the API document
-	errorStatusDepth  int           // highest scope depth that set ErrorStatuses
-	typedErrors       []typedError  // ErrorStatus: the error statuses with the type of their members, for the API document
-	mediaType         string        // MediaType: the media type of a Bytes, File or Stream answer, for the API document
-	mediaTypeDepth    int           // scope depth that set MediaType
-	sendsHeaders      []sentHeader  // SendsHeader: the headers a success answer carries, for the API document
-	sendsHeaderDepth  int           // highest scope depth that set SendsHeader
-	signer            any           // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
-	signerOptional    bool          // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
-	policies          []policyEntry // Policy, outermost scope first: each must allow (ADR 0102)
-	public            string        // where the innermost Public was given; "" when none was (ADR 0102)
-	publicDepth       int           // the scope that gave that Public
-	bad               string        // the first option whose value cannot work, as a sentence; empty when none
+	maxBody          int64
+	bodyTimeout      time.Duration
+	unknown          bool
+	unknownQuery     uint8 // queryInherit, queryReject or queryAccept
+	maxBodySet       bool  // MaxBody was given by an option: an Upload route requires it (ADR 0044)
+	maxBodyDerived   bool  // MaxBody was derived from the route's multipart Form (ADR 0044)
+	bodyTimeoutSet   bool
+	maxParts         int           // MaxParts; zero is the default
+	decoders         []Decoder     // Decompress or Options.Decompression: the codings a request body may arrive in
+	decodersSet      bool          // Decompress was given by an option, not seeded from the app
+	maxInFlight      int           // MaxInFlight; zero is unlimited
+	inflight         *atomic.Int64 // the route's counter, made at Registration when maxInFlight is set
+	mw               []Middleware  // Use, in the order the options apply: outermost first
+	ownFrom, ownTo   int           // mw[ownFrom:ownTo] is what the route's own options gave
+	each             []eachHook    // UseEach, in the order the options apply: outermost first (ADR 0048)
+	provs            []provEntry   // the Provider in force for each type, nearest scope last applied (ADR 0023)
+	maxMessage       int           // MaxMessage; the WebSocket message limit (ADR 0046)
+	origin           *originPolicy // AllowOrigins and AllowAnyOrigin, or the app's; nil allows the route's own host only
+	originKind       uint8         // originInherited, originListed or originAny
+	depth            int           // the scope the options now applying belong to: the app's is 0
+	givenAt          [optKinds]int // the depth of the innermost scope that gave each option, 0 for none
+	routerDefaults   bool          // true only on the scratch routeConfig inside Router.Defaults
+	timeoutSet       bool          // Timeout was given: its middleware is in mw
+	timeout          time.Duration // the duration of that Timeout
+	timeoutMWIdx     int           // index of Timeout's middleware in mw
+	noDefaultTimeout bool          // stdhttp.Handle: the route does not get Limits.HandlerTimeout; a Timeout still applies
+	summary          string        // Summary, for the API document (ADR 0020)
+	description      string        // Description
+	operationID      string        // OperationID; empty to make one from the method and path
+	tags             []string      // Tag, outermost group first, without repeats
+	returns          []returnType  // Returns: what an interface-typed return may hold (ADR 0013)
+	undocumented     bool          // Undocumented: the route is left out of the API document (ADR 0069)
+	deprecated       bool          // Deprecated: the operation is marked deprecated, and RouteInfo says so
+	errorStatuses    []int         // ErrorStatuses: the error statuses the handler returns, for the API document
+	typedErrors      []typedError  // ErrorStatus: the error statuses with the type of their members, for the API document
+	mediaType        string        // MediaType: the media type of a Bytes, File or Stream answer, for the API document
+	sendsHeaders     []sentHeader  // SendsHeader: the headers a success answer carries, for the API document
+	signer           any           // seal.SignedURL: the signer that checks the route's URL (ADR 0101)
+	signerOptional   bool          // the SignedURL is one alternative of an AnyOf: a request may pass without a signature
+	policies         []policyEntry // Policy, outermost scope first: each must allow (ADR 0102)
+	public           string        // where the innermost Public was given; "" when none was (ADR 0102)
+	publicDepth      int           // the scope that gave that Public
+	bad              string        // the first option whose value cannot work, as a sentence; empty when none
+}
+
+// optKind names an option of which a route keeps the scope that gave it, to tell what its own
+// call gave from what a Router's Defaults gave it. An option that Defaults refuses (Summary,
+// Description, OperationID, Returns) has none: a route that has it gave it itself.
+type optKind uint8
+
+const (
+	optTag optKind = iota
+	optDeprecated
+	optUndocumented
+	optErrorStatuses
+	optMediaType
+	optSendsHeader
+	optMaxBody
+	optBodyTimeout
+	optMaxParts
+	optMaxInFlight
+	optDecompress
+	optAcceptUnknownMembers
+	optUnknownQuery
+	optTimeout
+	optMaxMessage
+	optOrigins // AllowOrigins and AllowAnyOrigin
+	optKinds   // how many there are
+)
+
+// gave records that the scope now applying its options gave k.
+func (c *routeConfig) gave(k optKind) { c.givenAt[k] = c.depth }
+
+// own reports whether the route's own call gave one of kinds. It is asked once every option is
+// applied: the route's own are the last, so their scope is the innermost.
+func (c *routeConfig) own(kinds ...optKind) bool {
+	return slices.ContainsFunc(kinds, func(k optKind) bool { return c.givenAt[k] == c.depth })
 }
 
 // checkUndocumented refuses operation-documenting options given alongside Undocumented (ADR 0069).
@@ -84,25 +113,25 @@ func (c *routeConfig) checkUndocumented() error {
 	if c.summary != "" || c.description != "" || c.operationID != "" {
 		return refusalf("Summary, Description and OperationID describe an operation of the API document, which Undocumented leaves this route out of: give one or the other")
 	}
-	if name := c.answerOption(); name != "" {
+	if name := c.answerOption(c.givenAt[optUndocumented]); name != "" {
 		return refusalf("%s states answers in the API document, which Undocumented leaves this route out of: give one or the other", name)
 	}
 	return nil
 }
 
-// answerOption names the first option given in the same scope as Undocumented (or an inner scope)
-// that states answers in the API document (ErrorStatuses, ErrorStatus, MediaType, SendsHeader), or
-// "" when none is. Options inherited from an outer Router's Defaults are ignored on an Undocumented
-// route, just as outer Tags are.
-func (c *routeConfig) answerOption() string {
+// answerOption names the first option that states answers in the API document (ErrorStatuses,
+// ErrorStatus, MediaType, SendsHeader) given by a scope at depth floor or inside it, or "" when
+// none was. floor is the scope that gave Undocumented, or the route's own for a route that is
+// never in the document: what a Router's Defaults gave from further out is skipped, as its Tags are.
+func (c *routeConfig) answerOption(floor int) string {
 	switch {
-	case len(c.errorStatuses) > 0 && c.errorStatusDepth >= c.undocumentedDepth:
+	case len(c.errorStatuses) > 0 && c.givenAt[optErrorStatuses] >= floor:
 		return "ErrorStatuses"
-	case slices.ContainsFunc(c.typedErrors, func(te typedError) bool { return te.depth >= c.undocumentedDepth }):
+	case slices.ContainsFunc(c.typedErrors, func(te typedError) bool { return te.depth >= floor }):
 		return "ErrorStatus"
-	case c.mediaType != "" && c.mediaTypeDepth >= c.undocumentedDepth:
+	case c.mediaType != "" && c.givenAt[optMediaType] >= floor:
 		return "MediaType"
-	case len(c.sendsHeaders) > 0 && c.sendsHeaderDepth >= c.undocumentedDepth:
+	case len(c.sendsHeaders) > 0 && c.givenAt[optSendsHeader] >= floor:
 		return "SendsHeader"
 	}
 	return ""
@@ -124,6 +153,7 @@ func MaxBody(n int64) RouteOption {
 			return
 		}
 		c.maxBody, c.maxBodySet = n, true
+		c.gave(optMaxBody)
 	}
 }
 
@@ -136,6 +166,7 @@ func BodyTimeout(d time.Duration) RouteOption {
 			return
 		}
 		c.bodyTimeout, c.bodyTimeoutSet = d, true
+		c.gave(optBodyTimeout)
 	}
 }
 
@@ -153,6 +184,7 @@ func MaxInFlight(n int) RouteOption {
 			return
 		}
 		c.maxInFlight = n
+		c.gave(optMaxInFlight)
 	}
 }
 
@@ -166,12 +198,18 @@ func MaxParts(n int) RouteOption {
 			return
 		}
 		c.maxParts = n
+		c.gave(optMaxParts)
 	}
 }
 
 // AcceptUnknownMembers lets a JSON body carry members the Body type does not have; by default
 // each is a 400 naming it (ADR 0015).
-func AcceptUnknownMembers() RouteOption { return func(c *routeConfig) { c.unknown = true } }
+func AcceptUnknownMembers() RouteOption {
+	return func(c *routeConfig) {
+		c.unknown = true
+		c.gave(optAcceptUnknownMembers)
+	}
+}
 
 // The three states of routeConfig.unknownQuery: the app's Options.AcceptUnknownQueryKeys decides
 // unless the route says otherwise.
@@ -188,7 +226,10 @@ const (
 // Input has no query field is held to it too: it takes no query at all. The last of it and
 // AcceptUnknownQueryKeys given to a route wins.
 func RejectUnknownQueryKeys() RouteOption {
-	return func(c *routeConfig) { c.unknownQuery = queryReject }
+	return func(c *routeConfig) {
+		c.unknownQuery = queryReject
+		c.gave(optUnknownQuery)
+	}
 }
 
 // AcceptUnknownQueryKeys lets this route ignore query keys that no field of its Input names with a
@@ -196,7 +237,10 @@ func RejectUnknownQueryKeys() RouteOption {
 // must tolerate parameters it did not ask for, such as a tracking parameter or a cache-busting one;
 // Options.AcceptUnknownQueryKeys does the same for every route.
 func AcceptUnknownQueryKeys() RouteOption {
-	return func(c *routeConfig) { c.unknownQuery = queryAccept }
+	return func(c *routeConfig) {
+		c.unknownQuery = queryAccept
+		c.gave(optUnknownQuery)
+	}
 }
 
 // Use adds middleware to one route (ADR 0048); Router.Use adds it to every route of a Router. The
@@ -357,6 +401,11 @@ func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []
 	if name := cfg.builtinRefuses(); name != "" {
 		return registrationFailure(label, refusalf("%s is not an option of a route the app registers for itself, which is not in the API document and has no Input: it takes Use and UseEach", name), where)
 	}
+	// What is left of those options came from a Router's Defaults and is skipped. A Timeout is a
+	// middleware of its own, so it is taken back out.
+	if cfg.timeoutSet {
+		cfg.mw = slices.Delete(cfg.mw, cfg.timeoutMWIdx, cfg.timeoutMWIdx+1)
+	}
 	info := RouteInfo{Method: "GET", Pattern: path, Builtin: builtin}
 	a.noteRoute(info)
 	if len(cfg.each) > 0 {
@@ -378,21 +427,23 @@ func (a *App) eachBuiltin(rt *route, builtin, path, label, where string, opts []
 	return nil
 }
 
-// builtinRefuses names the first option given to a built-in route that has no effect there, or
-// "" when every one has.
+// builtinRefuses names the first option the route's own call gave a built-in route that has no
+// effect there, or "" when there is none. What a Router's Defaults gave it is skipped, not
+// refused: the application did not give it to this route. A SignedURL is a policy, so it is no
+// default and is refused from any scope.
 func (c *routeConfig) builtinRefuses() string {
 	switch {
-	case c.summary != "" || c.description != "" || c.operationID != "" || len(c.tags) > 0 || c.deprecated || c.undocumented:
+	case c.summary != "" || c.description != "" || c.operationID != "" || c.own(optTag, optDeprecated, optUndocumented):
 		return "an option that describes an operation (Summary, Description, OperationID, Tag, Deprecated, Undocumented)"
 	case len(c.returns) > 0:
 		return "an option that states answers (Returns)"
-	case c.answerOption() != "":
-		return "an option that states answers (" + c.answerOption() + ")"
-	case c.maxBodySet || c.bodyTimeoutSet || c.maxParts != 0 || c.maxInFlight != 0 || c.decodersSet || c.unknown || c.unknownQuery != queryInherit:
+	case c.answerOption(c.depth) != "":
+		return "an option that states answers (" + c.answerOption(c.depth) + ")"
+	case c.own(optMaxBody, optBodyTimeout, optMaxParts, optMaxInFlight, optDecompress, optAcceptUnknownMembers, optUnknownQuery):
 		return "an option about the request's body or query"
-	case c.timeoutSet:
+	case c.own(optTimeout):
 		return "Timeout"
-	case c.maxMessage != 0 || c.originKind != originInherited:
+	case c.own(optMaxMessage, optOrigins):
 		return "a WebSocket option (MaxMessage, AllowOrigins, AllowAnyOrigin)"
 	case c.signer != nil:
 		return "SignedURL"

@@ -208,6 +208,7 @@ func Decompress(decoders ...Decoder) RouteOption {
 			return
 		}
 		c.decoders, c.decodersSet = list, true
+		c.gave(optDecompress)
 	}
 }
 

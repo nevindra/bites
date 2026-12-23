@@ -99,9 +99,9 @@ func Description(s string) RouteOption {
 	}
 }
 
-// Tag adds tags to the route's operation in the API document, or to every operation of a group
-// when it is given to Group. A tag a group and its route both give is listed once, the group's
-// first.
+// Tag adds tags to the route's operation in the API document, or to the operation of every route
+// of a Router when it is given to Router.Defaults. A tag a Router and its route both give is
+// listed once, the Router's first.
 func Tag(names ...string) RouteOption {
 	return func(c *routeConfig) {
 		if len(names) == 0 {
@@ -117,19 +117,25 @@ func Tag(names ...string) RouteOption {
 				c.tags = append(c.tags, n)
 			}
 		}
+		c.gave(optTag)
 	}
 }
 
 // Deprecated marks the route's operation deprecated in the API document: the operation gets
 // "deprecated": true, which a client generator and a documentation page show as a warning. Given
-// to Group (or inside Options) it deprecates every route of the group and its nested groups, as
-// Tag does. Giving it to a route and to its group as well is harmless. It is for the API document
+// to Router.Defaults it deprecates every route of the Router and of the Routers made from it, as
+// Tag does. Giving it to a route and to its Router as well is harmless. It is for the API document
 // and for RouteInfo.Deprecated, which a UseEach function reads to add the Deprecation (RFC 9745)
 // and Sunset (RFC 8594) headers itself: the framework sends no header. A route the document
-// leaves out (WebSocket, Static, Undocumented) accepts it and still reports it in RouteInfo.
-// There is no way to take it back inside a group, and no argument: a route that is deprecated is
+// leaves out (Static, Undocumented) accepts it and still reports it in RouteInfo.
+// There is no way to take it back inside a Router, and no argument: a route that is deprecated is
 // not deprecated "unless".
-func Deprecated() RouteOption { return func(c *routeConfig) { c.deprecated = true } }
+func Deprecated() RouteOption {
+	return func(c *routeConfig) {
+		c.deprecated = true
+		c.gave(optDeprecated)
+	}
+}
 
 // Returns declares a type that a handler returning an interface may return (ADR 0013). A route
 // whose output is an interface needs one Returns for each type it may hold: the answer of each is
@@ -162,7 +168,7 @@ func Returns[T any]() RouteOption {
 func Undocumented() RouteOption {
 	return func(c *routeConfig) {
 		c.undocumented = true
-		c.undocumentedDepth = c.depth
+		c.gave(optUndocumented)
 	}
 }
 
@@ -174,9 +180,10 @@ func Undocumented() RouteOption {
 // what the handler and its Providers decide; a 429 is documented as the rate limit's answer, with
 // Retry-After and RateLimit, so a route whose Provider calls limit.Rate.Allow names 429 here. A
 // status that a middleware answers on every route it is on is stated by that middleware instead,
-// in MiddlewareInfo.Answers, since no Router method takes a RouteOption. A status outside 400 to
-// 599, or named twice in one call, is refused. It does not limit what the handler
-// may return: an error status not named is still sent, and documented only by the default.
+// in MiddlewareInfo.Answers, so it is listed wherever the middleware runs. For statuses that
+// the handlers of several routes share, give the option to their Router with Router.Defaults. A
+// status outside 400 to 599, or named twice in one call, is refused. It does not limit what the
+// handler may return: an error status not named is still sent, and documented only by the default.
 func ErrorStatuses(statuses ...int) RouteOption {
 	return func(c *routeConfig) {
 		if len(statuses) == 0 {
@@ -195,7 +202,7 @@ func ErrorStatuses(statuses ...int) RouteOption {
 				c.errorStatuses = append(c.errorStatuses, s)
 			}
 		}
-		c.errorStatusDepth = c.depth
+		c.gave(optErrorStatuses)
 	}
 }
 
@@ -354,7 +361,7 @@ func MediaType(media string) RouteOption {
 			c.refuse("MediaType %q is not a media type: give type/subtype, with no wildcard, as \"application/x-ndjson\" or \"text/csv; charset=utf-8\"", media)
 		default:
 			c.mediaType = media
-			c.mediaTypeDepth = c.depth
+			c.gave(optMediaType)
 		}
 	}
 }
@@ -392,7 +399,7 @@ func SendsHeader[T any](name, description string) RouteOption {
 			c.refuse("SendsHeader is given %s twice: state a header once, on the route", name)
 		default:
 			c.sendsHeaders = append(c.sendsHeaders, sentHeader{name: name, desc: description, typ: t})
-			c.sendsHeaderDepth = c.depth
+			c.gave(optSendsHeader)
 		}
 	}
 }
@@ -723,28 +730,19 @@ func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where s
 	fail := func(format string, args ...any) *RegistrationError {
 		return &RegistrationError{msg: label + ": " + fmt.Sprintf(format, args...) + "\n\tregistered at " + where}
 	}
-	switch {
-	case !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "{}?#"):
+	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "{}?#") {
 		return fail("the path must start with a slash and have no wildcard, query or fragment")
-	case strings.TrimSpace(info.Title) == "":
-		return fail("Info.Title is empty: OpenAPI requires a title")
-	case strings.TrimSpace(info.Version) == "":
-		return fail("Info.Version is empty: OpenAPI requires the version of the API (not of OpenAPI)")
 	}
-	for i, sv := range info.Servers {
-		if msg := checkServerURL(sv.URL); msg != "" {
-			return fail("Info.Servers[%d].URL %q %s", i, sv.URL, msg)
-		}
-		for j := range i {
-			if info.Servers[j].URL == sv.URL {
-				return fail("Info.Servers[%d].URL %q is given twice (also Servers[%d])", i, sv.URL, j)
-			}
-		}
+	if msg := checkInfo(info); msg != "" {
+		return fail("%s", msg)
 	}
 	info.Servers = slices.Clone(info.Servers)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.docInfo != nil {
+	switch {
+	case a.docInfo != nil && a.docPath == "":
+		return fail("the document has its Info from app.OpenAPIInfo (at %s) already, and r.OpenAPI gives it one too: keep one. Delete the OpenAPIInfo call to serve the document here, or delete this call if no route should serve it", a.docWhere)
+	case a.docInfo != nil:
 		return fail("the document is already served at %s (registered at %s)", a.docPath, a.docWhere)
 	}
 	rt, rerr := a.addRoute("GET", path, label, where)
@@ -770,26 +768,84 @@ func registerOpenAPI(a *App, path string, info Info, opts []RouteOption, where s
 	return nil
 }
 
+// checkInfo says why info cannot head the API document, or "" (ADR 0020, ADR 0025). The path of
+// r.OpenAPI and app.OpenAPIInfo both go through it.
+func checkInfo(info Info) string {
+	switch {
+	case strings.TrimSpace(info.Title) == "":
+		return "Info.Title is empty: OpenAPI requires a title"
+	case strings.TrimSpace(info.Version) == "":
+		return "Info.Version is empty: OpenAPI requires the version of the API (not of OpenAPI)"
+	}
+	for i, sv := range info.Servers {
+		if msg := checkServerURL(sv.URL); msg != "" {
+			return fmt.Sprintf("Info.Servers[%d].URL %q %s", i, sv.URL, msg)
+		}
+		for j := range i {
+			if info.Servers[j].URL == sv.URL {
+				return fmt.Sprintf("Info.Servers[%d].URL %q is given twice (also Servers[%d])", i, sv.URL, j)
+			}
+		}
+	}
+	return ""
+}
+
+// OpenAPIInfo gives the API document its Info and serves nothing: for a program that writes the
+// document (OpenAPIDocument, bitetest.Document, `bites ts`) and has no route that should answer
+// it. To serve the document, call Router.OpenAPI instead, which takes the Info itself; giving
+// both is refused by Check. The Title is also the realm of a 401's challenge when
+// Options.AuthRealm is empty. Info is checked at this call: an empty Title or Version, a Server
+// URL that Info does not take, a second call and a call after Check panic.
+func (a *App) OpenAPIInfo(info Info) {
+	where := callerWhere()
+	a.mustBeMade("OpenAPIInfo", where)
+	fail := func(msg string) *RegistrationError {
+		return &RegistrationError{msg: "app: OpenAPIInfo: " + msg + "\n\tregistered at " + where}
+	}
+	if msg := checkInfo(info); msg != "" {
+		panic(fail(msg))
+	}
+	info.Servers = slices.Clone(info.Servers)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case a.checked.Load():
+		panic(&RegistrationError{msg: "app: OpenAPIInfo is called after Check, which has compiled every route already: call it before Check, ListenAndServe, Serve or bitetest.New\n\tregistered at " + where})
+	case a.docInfo != nil:
+		panic(fail("the document has its Info already (given at " + a.docWhere + "): call app.OpenAPIInfo once"))
+	}
+	a.docInfo, a.docWhere = &info, where
+}
+
+// documentLabel names, in a refusal about the whole document, the call that gave its Info.
+func (a *App) documentLabel() string {
+	if a.docPath == "" {
+		return "app: OpenAPIInfo"
+	}
+	return "OpenAPI " + a.docPath
+}
+
 // OpenAPIDocument returns the bytes of the API document, the JSON that OpenAPI serves, without
 // serving it: a test that compares the document with a file checked into the repository, or a
-// program that writes it, calls this once the routes are added. It runs Check first and returns
-// its RegistrationErrors, so no route is added after it. The returned slice is the caller's. It
-// is an error when OpenAPI was never called, and a mistake that only the whole set of types shows
-// (two types given one component name) is returned as an error here, where serving panics. It
-// allocates, and is for a build step and a test, never a request.
+// program that writes it, calls this once the routes are added. The document takes its Info from
+// Router.OpenAPI, or from OpenAPIInfo for an app that serves no document; with neither it is an
+// error. It runs Check first and returns its RegistrationErrors, so no route is added after it.
+// The returned slice is the caller's. A mistake that only the whole set of types shows (two types
+// given one component name) is returned as an error here, where serving panics. It allocates, and
+// is for a build step and a test, never a request.
 func (a *App) OpenAPIDocument() ([]byte, error) {
 	if err := a.Check(); err != nil {
 		return nil, err
 	}
 	a.mu.Lock()
-	hasInfo, path, where := a.docInfo != nil, a.docPath, a.docWhere
+	hasInfo, label, where := a.docInfo != nil, a.documentLabel(), a.docWhere
 	a.mu.Unlock()
 	if !hasInfo {
-		return nil, fmt.Errorf("bites: OpenAPIDocument is called, but OpenAPI was never called: there is no document to return")
+		return nil, fmt.Errorf("bites: OpenAPIDocument is called, but the document has no Info: give it one with app.OpenAPIInfo(bites.Info{Title, Version}), which serves nothing, or serve the document with r.OpenAPI(path, info) on a Router")
 	}
 	doc, err := a.renderedDocument()
 	if err != nil {
-		return nil, fmt.Errorf("OpenAPI %s: the API document cannot be built: %w\n\tregistered at %s", path, err, where)
+		return nil, fmt.Errorf("%s: the API document cannot be built: %w\n\tregistered at %s", label, err, where)
 	}
 	return slices.Clone(doc), nil
 }
@@ -2020,7 +2076,7 @@ func (a *App) buildDocument() {
 		return
 	}
 	if err := a.validateDocument(); err != nil {
-		panic(&RegistrationError{msg: "OpenAPI " + a.docPath + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere})
+		panic(&RegistrationError{msg: a.documentLabel() + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere})
 	}
 	a.docChecked = true
 }
@@ -2035,7 +2091,7 @@ func (a *App) checkDocument() []*RegistrationError {
 		return nil
 	}
 	if err := a.validateDocument(); err != nil {
-		return []*RegistrationError{{msg: "OpenAPI " + a.docPath + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere}}
+		return []*RegistrationError{{msg: a.documentLabel() + ": the API document cannot be built: " + err.Error() + "\n\tregistered at " + a.docWhere}}
 	}
 	a.docChecked = true
 	return nil

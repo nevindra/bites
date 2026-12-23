@@ -1322,7 +1322,7 @@ Decision: [ADR 0044](../adr/0044-the-body-type-decides-how-a-body-is-read.md).
 
 ## Body and upload options
 
-These are `RouteOption` values, given to a route: a group has no route options, so routes that share some keep them in a `[]bites.RouteOption` and pass it to each. A value that cannot work panics where it is written: `POST /x: MaxBody(0) is not a limit: it must be a positive number of bytes`, `GET /y: BodyTimeout(0s) is not a limit: it must be a positive duration`.
+These are `RouteOption` values, given to a route, or to a Router with [`Router.Defaults`](./app.md#routerdefaults) for all its routes. A value that cannot work panics where it is written: `POST /x: MaxBody(0) is not a limit: it must be a positive number of bytes`, `GET /y: BodyTimeout(0s) is not a limit: it must be a positive duration`.
 
 ### Discriminator method
 

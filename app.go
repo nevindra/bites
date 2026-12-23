@@ -362,9 +362,9 @@ type Options struct {
 
 	// AuthRealm is the realm of the WWW-Authenticate challenge a 401 carries for a BearerCredential,
 	// a BasicCredential, an APIKeyCredential, APIKey or BearerToken. Empty is the title of the
-	// app's API document (Router.OpenAPI), and "api" for an app with none. It is a quoted string,
-	// so it may not hold a double quote, a backslash or a control character: New panics when it
-	// does.
+	// app's API document (Router.OpenAPI or App.OpenAPIInfo), and "api" for an app with none. It is
+	// a quoted string, so it may not hold a double quote, a backslash or a control character: New
+	// panics when it does.
 	AuthRealm string
 
 	// WebSocketCloseSpread is the longest window over which the drain spreads the Close 1001 it sends
@@ -548,8 +548,8 @@ type App struct {
 	docRoutes    map[docRouteKey]string
 	docAuth      []docScheme      // the security schemes the routes' Providers use, named in order (ADR 0069)
 	docOps       map[string]docOp // the operationIds, by what a client generator keeps of them (ADR 0020)
-	docInfo      *Info            // set by OpenAPI
-	docPath      string
+	docInfo      *Info            // set by Router.OpenAPI or OpenAPIInfo
+	docPath      string           // where the document is served; empty when OpenAPIInfo gave the Info
 	docWhere     string
 	docChecked   bool           // document-wide rules (naming, shedding) validated by Check or start
 	docOnce      sync.Once      // guards lazy rendering of doc and docErr
