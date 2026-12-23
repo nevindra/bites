@@ -324,33 +324,45 @@ var (
 	cleanNearRulesWalk   sync.Map // reflect.Type -> struct{} (section/body/value types walked by walk)
 )
 
-// refuseForeignTagsIn walks a JSON Body's type and refuses the first member, at any depth, whose
+// refuseForeignTagsIn walks a JSON Body's type and refuses each member, at any depth, whose
 // tag a JSON Body does not read and that would otherwise state something in silence: a source tag
 // (a Body member takes its name from json), a default (a member that may be missing is an
 // Opt[T]), a key of foreignTags, or one an edit or two from a key the Body reads. A type that
-// decodes itself is not walked: its fields are its own.
-func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, xmlBody bool) error {
+// decodes itself is not walked: its fields are its own. said holds the fields whose refusal here
+// is all the codec would say about their tags, so that it is not said twice.
+func (c *compiler) refuseForeignTagsIn(goPath string, t reflect.Type, xmlBody bool) (bad mistakes, said map[fieldKey]bool) {
 	cache := &cleanForeignTagsJSON
 	if xmlBody {
 		cache = &cleanForeignTagsXML
 	}
 	if _, ok := cache.Load(t); ok {
-		return nil
+		return nil, nil
 	}
-	seen := map[reflect.Type]bool{}
-	if err := c.refuseForeignTagsWalk(goPath, t, seen, xmlBody, cache); err != nil {
-		return err
+	w := foreignTagWalk{seen: map[reflect.Type]bool{}, xmlBody: xmlBody, cache: cache, said: map[fieldKey]bool{}}
+	w.walk(goPath, t)
+	if len(w.bad) > 0 {
+		return w.bad, w.said
 	}
 	cache.Store(t, struct{}{})
-	for u := range seen {
+	for u := range w.seen {
 		cache.Store(u, struct{}{})
 	}
-	return nil
+	return nil, nil
 }
 
-func (c *compiler) refuseForeignTagsWalk(goPath string, t reflect.Type, seen map[reflect.Type]bool, xmlBody bool, cache *sync.Map) error {
+// foreignTagWalk is one walk of refuseForeignTagsIn.
+type foreignTagWalk struct {
+	seen    map[reflect.Type]bool
+	xmlBody bool
+	cache   *sync.Map
+	bad     mistakes
+	said    map[fieldKey]bool
+}
+
+func (w *foreignTagWalk) walk(goPath string, t reflect.Type) {
+	seen, cache := w.seen, w.cache
 	if _, ok := cache.Load(t); ok {
-		return nil
+		return
 	}
 	// A list or a map can be its own element (type Tree []Tree), so each is opened once.
 	for !seen[t] {
@@ -366,10 +378,10 @@ func (c *compiler) refuseForeignTagsWalk(goPath string, t reflect.Type, seen map
 		break
 	}
 	if t.Kind() != reflect.Struct || seen[t] || implementsText(t) || reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
-		return nil
+		return
 	}
 	if _, ok := cache.Load(t); ok {
-		return nil
+		return
 	}
 	seen[t] = true
 	for i := range t.NumField() {
@@ -378,14 +390,14 @@ func (c *compiler) refuseForeignTagsWalk(goPath string, t reflect.Type, seen map
 			continue
 		}
 		fpath := goPath + "." + f.Name
-		if err := refuseBodyTag(fpath, f.Name, f.Tag, xmlBody); err != nil {
-			return err
+		if err := refuseBodyTag(fpath, f.Name, f.Tag, w.xmlBody); err != nil {
+			w.bad.add(keyed(err, t, f.Name))
+			if _, ok := f.Tag.Lookup(wire.TagDefault); ok || slices.ContainsFunc(sourceKeys, func(k string) bool { _, ok := f.Tag.Lookup(k); return ok }) {
+				w.said[fieldKey{t, f.Name}] = true
+			}
 		}
-		if err := c.refuseForeignTagsWalk(fpath, f.Type, seen, xmlBody, cache); err != nil {
-			return err
-		}
+		w.walk(fpath, f.Type)
 	}
-	return nil
 }
 
 // refuseBodyTag refuses the tag of one member of a JSON Body, or of an XML Body when xmlBody is
@@ -501,36 +513,35 @@ func refuseNearRuleNames(t reflect.Type, label string) error {
 	}
 	seen := map[reflect.Type]bool{}
 	walked := map[reflect.Type]bool{}
-	var walk func(t reflect.Type, goPath string) error
-	walk = func(t reflect.Type, goPath string) error {
+	var bad mistakes
+	var walk func(t reflect.Type, goPath string)
+	walk = func(t reflect.Type, goPath string) {
 		if seen[t] {
-			return nil
+			return
 		}
 		if _, ok := cleanNearRulesWalk.Load(t); ok {
-			return nil
+			return
 		}
 		seen[t] = true
 		walked[t] = true
 		own := t.PkgPath() == wire.PublicPath || strings.HasPrefix(t.PkgPath(), wire.PublicPath+"/internal/")
 		if t.Name() != "" && !own {
-			if err := nearRuleOf(t, goPath); err != nil {
-				return err
-			}
+			bad.add(nearRuleOf(t, goPath))
 		}
 		if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
-			return walk(elem, goPath)
+			walk(elem, goPath)
+			return
 		}
 		if elem, ok := wire.RawJSONOf(t); ok {
-			return walk(elem, goPath)
+			walk(elem, goPath)
+			return
 		}
 		switch t.Kind() {
 		case reflect.Pointer, reflect.Slice, reflect.Array:
-			return walk(t.Elem(), goPath)
+			walk(t.Elem(), goPath)
 		case reflect.Map:
-			if err := walk(t.Key(), goPath); err != nil {
-				return err
-			}
-			return walk(t.Elem(), goPath)
+			walk(t.Key(), goPath)
+			walk(t.Elem(), goPath)
 		case reflect.Struct:
 			for i := range t.NumField() {
 				f := t.Field(i)
@@ -544,30 +555,21 @@ func refuseNearRuleNames(t reflect.Type, label string) error {
 				if f.Anonymous || own {
 					path = goPath
 				}
-				if err := walk(f.Type, path); err != nil {
-					return err
-				}
+				walk(f.Type, path)
 			}
 		}
-		return nil
 	}
-	if err := nearRuleOf(t, label); err != nil {
-		return err
-	}
+	bad.add(nearRuleOf(t, label))
 	seen[t] = true
-	var fields func(t reflect.Type, goPath string) error
-	fields = func(t reflect.Type, goPath string) error {
+	var fields func(t reflect.Type, goPath string)
+	fields = func(t reflect.Type, goPath string) {
 		for i := range t.NumField() {
 			f := t.Field(i)
 			path := goPath + "." + f.Name
 			if f.Anonymous && f.Type.Kind() == reflect.Struct && holdsSources(f.Type) {
-				if err := nearRuleOf(f.Type, path); err != nil {
-					return err
-				}
+				bad.add(nearRuleOf(f.Type, path))
 				seen[f.Type] = true
-				if err := fields(f.Type, path); err != nil {
-					return err
-				}
+				fields(f.Type, path)
 				continue
 			}
 			if !f.IsExported() {
@@ -582,14 +584,12 @@ func refuseNearRuleNames(t reflect.Type, label string) error {
 			if !read {
 				continue
 			}
-			if err := walk(f.Type, path); err != nil {
-				return err
-			}
+			walk(f.Type, path)
 		}
-		return nil
 	}
-	if err := fields(t, label); err != nil {
-		return err
+	fields(t, label)
+	if len(bad) > 0 {
+		return bad.err()
 	}
 	cleanNearRulesInput.Store(t, struct{}{})
 	for u := range walked {

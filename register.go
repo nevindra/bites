@@ -478,9 +478,22 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 		}
 	}
 	c := &compiler{a: a, method: method, params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: eventStream(reflect.TypeFor[Out]())}
-	in, err := c.compileInput(reflect.TypeFor[In]())
-	if err != nil {
-		return refused(label, err, where)
+	in, inErr := c.compileInput(reflect.TypeFor[In]())
+	// The answer is read whether or not the Input is refused, so that one Check lists the mistakes
+	// of both (ADR 0007).
+	outT := reflect.TypeFor[Out]()
+	var out *outPlan
+	var err error
+	if isOneOf(outT) {
+		out, err = a.compileOneOf(outT, method)
+	} else {
+		out, err = a.compileOutput(outT)
+	}
+	if inErr != nil {
+		var bad mistakes
+		bad.add(inErr)
+		bad.addNew(err)
+		return refused(label, bad.err(), where)
 	}
 	// A multipart Form derives the route's MaxBody from its files and fields (ADR 0044).
 	cfg.maxBody, cfg.maxBodyDerived = c.cfg.maxBody, c.cfg.maxBodyDerived
@@ -492,18 +505,11 @@ func register[In, Out any](a *App, prefix, method, pattern string, h func(contex
 			a.planBody(label, &cfg)
 		}
 	}
-	outT := reflect.TypeFor[Out]()
-	var out *outPlan
-	if isOneOf(outT) {
-		out, err = a.compileOneOf(outT, method)
-	} else {
-		out, err = a.compileOutput(outT)
-	}
 	if err != nil {
-		return fail(err)
+		return refused(label, err, where)
 	}
 	if err := a.compileReturns(out, outT, cfg.returns, method); err != nil {
-		return fail(err)
+		return refused(label, err, where)
 	}
 	out.nameRoute(label)
 	if out.wk >= wrapStream && method == "HEAD" {
@@ -710,7 +716,10 @@ func NewRegistrationError(msg string) *RegistrationError { return &RegistrationE
 
 // refusal is a reason a route was refused, before the route and where are known. Building it
 // with refusalf keeps the compile functions free of the label.
-type refusal struct{ reason string }
+type refusal struct {
+	reason string
+	at     fieldKey // the field it is a mistake of, when it is one
+}
 
 func (r *refusal) Error() string { return r.reason }
 

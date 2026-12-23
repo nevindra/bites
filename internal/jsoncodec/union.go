@@ -68,7 +68,8 @@ func isUnion(t reflect.Type) bool {
 }
 
 // unionOf reads the union t: the discriminator member's name and the variants, or the reason t
-// cannot be one.
+// cannot be one. When only some variants are refused, the error holds each of them and the others
+// are returned, so that their types are read in the same run; vs is nil when t is no union at all.
 func unionOf(t reflect.Type, o Options, path string) (string, []unionVariant, error) {
 	if !t.Implements(discriminatorType) {
 		return "", nil, refusal(path, "%s declares Discriminator on *%s, but the codec holds a %s: declare it on the value receiver, func (%s) Discriminator() string", typeName(t), t.Name(), t.Name(), t.Name())
@@ -81,43 +82,46 @@ func unionOf(t reflect.Type, o Options, path string) (string, []unionVariant, er
 		return "", nil, refusal(path, "%s.Discriminator returns \"\": return the name of the member that says which variant a value is, such as \"type\"", typeName(t))
 	}
 	specs, err := collectFields(t, o, typeName(t), true)
-	if err != nil {
-		return "", nil, err
-	}
-	if len(specs) < 2 {
+	var bad wire.Mistakes
+	bad.Add(err)
+	if len(specs) < 2 && len(bad) == 0 {
 		return "", nil, refusal(path, "%s is a union of %d variants: a union has at least two, each an Opt field of a struct", typeName(t), len(specs))
 	}
 	vs := make([]unionVariant, 0, len(specs))
-	for _, sp := range specs {
+	variant := func(sp fieldSpec) error {
 		k, elem, vOff, fOff := wire.PresenceOf(sp.typ)
 		if k != wire.Optional || elem.Kind() != reflect.Struct {
-			return "", nil, refusal(sp.goPath, "a field of the union %s is %s, but each is an Opt of a struct, the variant whose tag is %q", typeName(t), sp.typ, sp.name)
+			return refusal(sp.goPath, "a field of the union %s is %s, but each is an Opt of a struct, the variant whose tag is %q", typeName(t), sp.typ, sp.name)
 		}
 		if pk, _, _, _ := wire.PresenceOf(elem); pk != wire.None {
-			return "", nil, refusal(sp.goPath, "the variant %s is an Opt or a Null, but a variant is a struct of fields the union writes with its discriminator, and a variant is absent by not being set: make it Opt[S] of a plain struct S", wire.PublicName(elem))
+			return refusal(sp.goPath, "the variant %s is an Opt or a Null, but a variant is a struct of fields the union writes with its discriminator, and a variant is absent by not being set: make it Opt[S] of a plain struct S", wire.PublicName(elem))
 		}
 		if OwnJSON(elem) || hasUnmarshaler(elem) || hasMarshaler(elem) {
-			return "", nil, refusal(sp.goPath, "the variant %s writes or reads itself, but a variant is an object the union writes with its discriminator: drop the JSON or text methods, or wrap the value in a field", typeName(elem))
+			return refusal(sp.goPath, "the variant %s writes or reads itself, but a variant is an object the union writes with its discriminator: drop the JSON or text methods, or wrap the value in a field", typeName(elem))
 		}
 		if isUnion(elem) {
-			return "", nil, refusal(sp.goPath, "the variant %s is a union itself: a variant is a struct of fields, so flatten its variants into %s", typeName(elem), typeName(t))
+			return refusal(sp.goPath, "the variant %s is a union itself: a variant is a struct of fields, so flatten its variants into %s", typeName(elem), typeName(t))
 		}
 		if sp.omitEmpty || sp.omitZero {
-			return "", nil, refusal(sp.goPath, "a variant of a union takes no omitempty or omitzero: the one that is set is written, and the others never are")
+			return refusal(sp.goPath, "a variant of a union takes no omitempty or omitzero: the one that is set is written, and the others never are")
 		}
 		if r := sp.rules; !r.IsZero() && !(r.ReadOnly && r.Con.Kind == wire.ConNone && r.Items == nil && r.Members == nil && r.Enum == nil && r.Elem == nil && !r.HasDefault && !r.HasExample) {
-			return "", nil, refusal(sp.goPath, "a variant of a union takes only validate:\"readonly\": the rules and examples of its values are tags of the variant struct's own fields")
+			return refusal(sp.goPath, "a variant of a union takes only validate:\"readonly\": the rules and examples of its values are tags of the variant struct's own fields")
 		}
 		inner, err := collectFields(elem, o, typeName(elem), false)
-		if err != nil {
-			return "", nil, err
-		}
+		bad.Add(err)
 		for _, f := range inner {
 			if f.name == tag {
-				return "", nil, refusal(f.goPath, "the variant %s has a member %q, which is the discriminator of %s: rename the member, or return another name from Discriminator", typeName(elem), tag, typeName(t))
+				return refusal(f.goPath, "the variant %s has a member %q, which is the discriminator of %s: rename the member, or return another name from Discriminator", typeName(elem), tag, typeName(t))
 			}
 		}
 		vs = append(vs, unionVariant{tag: sp.name, goPath: sp.goPath, opt: sp.typ, typ: elem, off: sp.offset, valOff: sp.offset + vOff, flagOff: sp.offset + fOff, serverOnly: sp.rules.ReadOnly})
+		return nil
+	}
+	for _, sp := range specs {
+		if err := variant(sp); err != nil && !sp.ruleError {
+			bad.Add(sp.mistake(err))
+		}
 	}
 	n := 0
 	for _, v := range vs {
@@ -125,14 +129,14 @@ func unionOf(t reflect.Type, o Options, path string) (string, []unionVariant, er
 			n++
 		}
 	}
-	if n == len(vs) {
+	if n == len(vs) && len(bad) == 0 {
 		fields := make([]string, len(vs))
 		for i, v := range vs {
 			fields[i] = goFieldName(v.goPath)
 		}
 		return "", nil, refusal(path, "%s marks every variant readonly (%s), so no client could be sent or send any: leave at least one without it", typeName(t), strings.Join(fields, ", "))
 	}
-	return tag, vs, nil
+	return tag, vs, bad.Err()
 }
 
 // unionTags is the tags of vs, for the sentence of an unknown one.

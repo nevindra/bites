@@ -170,6 +170,8 @@ They are shared components, so a page that reads the document sees one `Error` a
 - A named type whose `JSONSchema` sets `Enum` (such as a domain string enum with `UnmarshalText`) is emitted once under `components.schemas` so every property, parameter and response references it.
 - A field of such a type with no schema is refused at Registration, so the document never says `{}` by accident.
 - `json.RawMessage` is `{}` on purpose.
+- In an answer, a member tagged `,omitempty` or `,omitzero` is not required.
+- It is not nullable either, when no `null` can be written for it. See [how a value becomes JSON](./responses.md#how-a-value-becomes-json).
 - A member whose shape is known but whose JSON the app does not decode is a [`RawJSON[T]`](../reference/input.md#rawjson), described as `T` and allowing `null`.
 
 ## Describing operations and fields

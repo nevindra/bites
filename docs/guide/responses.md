@@ -63,6 +63,15 @@ The returned struct is written field by field:
 | `json.RawMessage` | the JSON it holds, compacted |
 | `time.Duration` | refused at Registration: use an `int` named for its unit |
 
+The API document follows the same rules. A member one of the two tags may leave out is not required. It allows `null` only if a `null` can be written:
+
+| Field | In the answer's schema |
+|---|---|
+| `*string` or `Null[string]` | required, `string` or `null` |
+| the same, tagged `,omitempty` or `,omitzero` | optional, `string` |
+| `Opt[Null[string]]` tagged `,omitzero` | optional, `string` or `null`: a set null is written |
+| `Opt[Null[string]]` tagged `,omitempty` | optional, `string` |
+
 A struct embedded in the returned type is flattened into the parent object. Two fields that end with one wire name after flattening are refused at Registration.
 
 A type that writes its own JSON states its shape first: see [a type that writes its own JSON](./requests.md#a-type-that-writes-its-own-json).

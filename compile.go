@@ -323,11 +323,14 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 			case f.Name == "Body" || f.Name == "Form":
 				// A Body that decodes itself may have a Validate of its own, for its own use; an XML
 				// struct is read by the plan whatever methods it has.
+				// Kept with what follows, so the mistakes of the body's members are listed too.
+				var rest mistakes
 				if hasValidate(f.Type) && !(f.Name == "Body" && selfDecodes(f.Type) && !xmlcodec.IsXML(f.Type)) {
-					return refusalf("%s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", where, c.inName)
-				}
-				if at, vt := nestedValidate(f.Type, where); vt != nil {
-					return refusalf("%s: %s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", at, typeLabel(vt), c.inName)
+					rest.add(refusalf("%s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", where, c.inName))
+				} else {
+					for _, n := range nestedValidate(f.Type, where) {
+						rest.add(refusalf("%s: %s has a Validate method, but only the Input's Validate runs: move the checks to (*%s).Validate", n.path, typeLabel(n.t), c.inName))
+					}
 				}
 				if pi.bodyAt != "" {
 					return refusalf("%s has both %s and %s, and a request has one body: keep Form for a form (urlencoded, or multipart when it holds a file), or Body for JSON, Raw[T], []byte, Upload or BodyReader", c.inName, pi.bodyAt, where)
@@ -360,8 +363,9 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 				} else {
 					b, err = c.body(where, f.Type, off, &bodyRules)
 				}
-				if err != nil {
-					return err
+				rest.add(err)
+				if len(rest) > 0 {
+					return rest.err()
 				}
 				b.rules = bodyRules
 				pi.body = b
@@ -371,7 +375,7 @@ func (c *compiler) parseInput(t reflect.Type) (*parsedInput, error) {
 			return nil
 		}
 		for i := range st.NumField() {
-			bad.add(field(st.Field(i)))
+			bad.add(keyed(field(st.Field(i)), st, st.Field(i).Name))
 		}
 	}
 	walk(t, 0, c.inName)
@@ -538,15 +542,103 @@ func (m mistakes) Error() string {
 	return b.String()
 }
 
-// add appends err, or the mistakes it holds; a nil err adds nothing.
+// add appends err, or the mistakes it holds; a nil err adds nothing, and nor does a mistake m
+// already has word for word.
 func (m *mistakes) add(err error) {
 	switch e := err.(type) {
 	case nil:
 	case mistakes:
-		*m = append(*m, e...)
+		for _, one := range e {
+			m.add(one)
+		}
 	default:
-		*m = append(*m, e)
+		text := e.Error()
+		if !slices.ContainsFunc(*m, func(have error) bool { return have.Error() == text }) {
+			*m = append(*m, e)
+		}
 	}
+}
+
+// addNew is add for the mistakes of another plan of the same route (the answer after the Input, a
+// Socket's messages): one of a field m already has a mistake of is not said again.
+func (m *mistakes) addNew(err error) {
+	have := map[fieldKey]bool{}
+	for _, e := range *m {
+		if r, ok := e.(*refusal); ok && r.at != (fieldKey{}) {
+			have[r.at] = true
+		}
+	}
+	var more mistakes
+	more.add(err)
+	for _, e := range more {
+		if r, ok := e.(*refusal); !ok || !have[r.at] {
+			m.add(e)
+		}
+	}
+}
+
+// fieldKey names a field of a struct type, by its Go name.
+type fieldKey struct {
+	t    reflect.Type
+	name string
+}
+
+// keyed marks err, or each mistake it holds, as a mistake of the field name of t, unless it
+// already names the field it is about.
+func keyed(err error, t reflect.Type, name string) error {
+	switch e := err.(type) {
+	case mistakes:
+		for _, one := range e {
+			keyed(one, t, name)
+		}
+	case *refusal:
+		if e.at == (fieldKey{}) {
+			e.at = fieldKey{t, name}
+		}
+	}
+	return err
+}
+
+// reworded is err with text applied to the reason of each mistake it holds, those of a codec's
+// plan included, so that each is a mistake of its own to Check.
+func reworded(err error, text func(string) string) error {
+	var out mistakes
+	switch e := err.(type) {
+	case nil:
+	case mistakes:
+		for _, one := range e {
+			out.add(reworded(one, text))
+		}
+	case wire.Mistakes:
+		for _, one := range e {
+			out.add(reworded(one, text))
+		}
+	case *wire.FieldMistake:
+		out.add(&refusal{reason: text(e.Error()), at: fieldKey{e.Type, e.Field}})
+	case *refusal:
+		out.add(&refusal{reason: text(e.reason), at: e.at})
+	default:
+		out.add(&refusal{reason: text(e.Error())})
+	}
+	return out.err()
+}
+
+// bodyMistakes joins what the tag walk found in a Body's type (tags, with the fields whose tags it
+// has said all about) with the codec's error, each worded by text.
+func bodyMistakes(tags mistakes, said map[fieldKey]bool, err error, text func(string) string) error {
+	var all mistakes
+	all.add(tags.err())
+	codec, ok := err.(wire.Mistakes)
+	if !ok && err != nil {
+		codec = wire.Mistakes{err}
+	}
+	for _, e := range codec {
+		if f, ok := e.(*wire.FieldMistake); ok && f.Tag && said[fieldKey{f.Type, f.Field}] {
+			continue
+		}
+		all.add(reworded(e, text))
+	}
+	return all.err()
 }
 
 // err is m as an error: nil when it is empty, and the one mistake itself when there is one.
@@ -987,7 +1079,7 @@ func (c *compiler) section(kind secKind, goPath string, t reflect.Type, off uint
 			return s.add(tf, fpath)
 		}
 		for i := range t.NumField() {
-			bad.add(member(t.Field(i)))
+			bad.add(keyed(member(t.Field(i)), t, t.Field(i).Name))
 		}
 	}
 	walk(t, 0, goPath, override)
@@ -1465,16 +1557,16 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		opts.Rules = rules
 	}
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
-		if err := c.refuseForeignTagsIn(goPath, dt, false); err != nil {
-			return nil, err
-		}
+		tags, said := c.refuseForeignTagsIn(goPath, dt, false)
 		d, err := jsoncodec.CompileDecoder(dt, opts)
-		if err != nil {
-			msg := err.Error()
+		err = bodyMistakes(tags, said, err, func(msg string) string {
 			if rest, ok := strings.CutPrefix(msg, typeLabel(dt)); ok && dt == t {
-				msg = goPath + rest
+				return goPath + rest
 			}
-			return nil, refusalf("%s", msg)
+			return msg
+		})
+		if err != nil {
+			return nil, err
 		}
 		return d, nil
 	}
@@ -1482,18 +1574,18 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		if rules.Checks() {
 			return nil, refusalf("%s is an XML struct, whose Body field takes no rule of its own: put the rules on its members", goPath)
 		}
-		if err := c.refuseForeignTagsIn(goPath, dt, true); err != nil {
-			return nil, err
-		}
+		tags, said := c.refuseForeignTagsIn(goPath, dt, true)
 		d, err := xmlcodec.CompileDecoder(dt, xmlcodec.Options{Formats: c.a.formats, AllowUnknown: c.cfg.unknown, MaxDepth: c.a.limits.MaxDepth, MaxErrors: maxErrors})
-		if err != nil {
-			msg := err.Error()
+		err = bodyMistakes(tags, said, err, func(msg string) string {
 			if dt == t {
 				// The plan names a field from its type; the Input names it from the Body field,
 				// in every place the message names one.
-				msg = replacePath(msg, typeLabel(dt)+".", goPath+".")
+				return replacePath(msg, typeLabel(dt)+".", goPath+".")
 			}
-			return nil, refusalf("%s", msg)
+			return msg
+		})
+		if err != nil {
+			return nil, err
 		}
 		return d, nil
 	}

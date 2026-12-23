@@ -111,6 +111,7 @@ type dcompiler struct {
 	memo      map[reflect.Type]*dnode
 	baseKey   decKey
 	cacheable bool
+	bad       wire.Mistakes // of the fields met so far; a plan with any is never used or cached
 }
 
 func decNodeCacheable(t reflect.Type) bool {
@@ -126,7 +127,7 @@ func decNodeCacheable(t reflect.Type) bool {
 }
 
 // CompileDecoder builds the plan for t. The error is a Registration refusal reason naming the
-// offending field path in Go terms.
+// offending field path in Go terms, a wire.Mistakes when there is more than one.
 func CompileDecoder(t reflect.Type, o Options) (*Decoder, error) {
 	o = o.withDefaults()
 	bk, cacheable := decBaseKey(o)
@@ -140,18 +141,15 @@ func CompileDecoder(t reflect.Type, o Options) (*Decoder, error) {
 	}
 	c := &dcompiler{opt: o, memo: map[reflect.Type]*dnode{}, baseKey: bk, cacheable: cacheable}
 	n, err := c.compile(t, typeName(t), false)
-	if err != nil {
-		return nil, err
+	c.bad.Add(err)
+	if err == nil && o.Rules.Checks() {
+		n, err = c.ruled(t, o.Rules, typeName(t), false)
+		c.bad.Add(err)
 	}
-	var rootFast bool
-	if o.Rules.Checks() {
-		if n, err = c.ruled(t, o.Rules, typeName(t), false); err != nil {
-			return nil, err
-		}
-		rootFast = prepareFast(n, o.Undescribed)
-	} else {
-		rootFast = prepareFast(n, o.Undescribed)
+	if len(c.bad) > 0 {
+		return nil, c.bad.Err()
 	}
+	rootFast := prepareFast(n, o.Undescribed)
 	if cacheable {
 		for kt, kn := range c.memo {
 			if !decNodeCacheable(kt) {
@@ -345,9 +343,10 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 	}
 	if isUnion(t) {
 		tag, vs, err := unionOf(t, c.opt, path)
-		if err != nil {
+		if err != nil && vs == nil {
 			return nil, err
 		}
+		c.bad.Add(err)
 		n := &dnode{kind: dUnion, typ: t, tagName: tag}
 		c.memo[t] = n
 		kept := vs[:0:0]
@@ -357,8 +356,8 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 			}
 			vn, err := c.compile(v.typ, joinPath(path, goFieldName(v.goPath)), false)
 			if err != nil {
-				delete(c.memo, t)
-				return nil, err
+				c.bad.Add(fieldMistake(t, goFieldName(v.goPath), err))
+				continue
 			}
 			kept = append(kept, v)
 			n.variants = append(n.variants, dvariant{tag: v.tag, node: vn, valOff: v.valOff, flagOff: v.flagOff})
@@ -399,16 +398,15 @@ func (c *dcompiler) compileValue(t reflect.Type, path string, inField bool) (*dn
 		c.memo[t] = n // before the fields, so a recursive type finds itself
 		n.kind = dStruct
 		specs, err := collectFields(t, c.opt, typeName(t), true)
-		if err != nil {
-			delete(c.memo, t)
-			return nil, err
-		}
+		c.bad.Add(err)
 		var fastReq uint64
 		for i, sp := range specs {
 			fn, err := c.ruled(sp.typ, &sp.rules, joinPath(path, goFieldName(sp.goPath)), true)
 			if err != nil {
-				delete(c.memo, t)
-				return nil, err
+				if !sp.ruleError {
+					c.bad.Add(sp.mistake(err))
+				}
+				continue
 			}
 			ro := sp.rules.ReadOnly && !c.opt.ServerVariants && !c.opt.Undescribed
 			n.fields = append(n.fields, dfield{name: sp.name, off: sp.offset, node: fn, readOnly: ro})

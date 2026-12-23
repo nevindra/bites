@@ -2,6 +2,7 @@ package bites
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -177,7 +178,7 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 		}
 		e, err := jsoncodec.CompileEncoder(et, opts)
 		if err != nil {
-			return nil, refusalf("the output type cannot be written as JSON: %v", err)
+			return nil, reworded(err, func(msg string) string { return "the output type cannot be written as JSON: " + msg })
 		}
 		return e, nil
 	}
@@ -259,7 +260,7 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 				if xmlcodec.IsXML(f.Type) {
 					x, err := xmlcodec.CompileEncoder(f.Type)
 					if err != nil {
-						return nil, refusalf("the output type cannot be written as XML: %v", err)
+						return nil, reworded(err, func(msg string) string { return "the output type cannot be written as XML: " + msg })
 					}
 					p.xenc = x
 					return p, nil
@@ -276,7 +277,7 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 	if xmlcodec.IsXML(t) {
 		x, err := xmlcodec.CompileEncoder(t)
 		if err != nil {
-			return nil, refusalf("the output type cannot be written as XML: %v", err)
+			return nil, reworded(err, func(msg string) string { return "the output type cannot be written as XML: " + msg })
 		}
 		p.xenc = x
 		return p, nil
@@ -373,6 +374,7 @@ func (a *App) compileReturns(out *outPlan, t reflect.Type, returns []returnType,
 	if len(returns) == 0 {
 		return refusalf("the handler returns %s, an interface, and the route has no Returns: declare each type it may return with Returns[T](), so the API description has its statuses and a wrong type is refused now and not answered with a 500", t)
 	}
+	var bad mistakes // of the declared types, each read though an earlier one is refused
 	for _, r := range returns {
 		rt := r.t
 		switch {
@@ -387,14 +389,15 @@ func (a *App) compileReturns(out *outPlan, t reflect.Type, returns []returnType,
 		}
 		p, err := a.compileOutput(rt)
 		if err != nil {
-			return refusalf("Returns[%s]: %v", rt, err)
+			bad.addNew(reworded(err, func(msg string) string { return fmt.Sprintf("Returns[%s]: %s", rt, msg) }))
+			continue
 		}
 		if p.wk >= wrapStream && method == "HEAD" {
 			return refusalf("Returns[%s]: a HEAD route cannot return a stream: its answer has no body to stream", rt)
 		}
 		out.variants = append(out.variants, r.make(p))
 	}
-	return nil
+	return bad.err()
 }
 
 // nameRoute gives every plan of the output, the variants of a OneOf and the types declared with

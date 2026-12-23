@@ -529,6 +529,7 @@ func oneOfName(t reflect.Type) string { return strings.SplitN(t.Name(), "[", 2)[
 func (a *App) compileOneOf(t reflect.Type, method string) (*outPlan, error) {
 	name := oneOfName(t)
 	p := &outPlan{outPlanSpec: outPlanSpec{oneOf: name}}
+	var bad mistakes // of the variants' types, each read though an earlier one is refused
 	for i := 1; i < t.NumField(); i++ {
 		f := t.Field(i)
 		vt := f.Type
@@ -549,12 +550,16 @@ func (a *App) compileOneOf(t reflect.Type, method string) (*outPlan, error) {
 		}
 		vp, err := a.compileOutput(vt)
 		if err != nil {
-			return nil, refusalf("%s, %s: %v", label, vt, err)
+			bad.addNew(reworded(err, func(msg string) string { return fmt.Sprintf("%s, %s: %s", label, vt, msg) }))
+			continue
 		}
 		if vp.wk >= wrapStream && method == "HEAD" {
 			return nil, refusalf("%s, %s: a HEAD route cannot return a stream: its answer has no body to stream", label, vt)
 		}
 		p.alts = append(p.alts, alt{t: vt, off: f.Offset, plan: vp})
+	}
+	if len(bad) > 0 {
+		return nil, bad.err()
 	}
 	return p, nil
 }

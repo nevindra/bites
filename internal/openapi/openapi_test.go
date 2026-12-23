@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 	"uuid"
 
 	"github.com/nevindra/bites/internal/jsoncodec"
@@ -855,5 +856,112 @@ func TestCheckRefusesADocumentWhoseRefNamesNothing(t *testing.T) {
 	err := r.Check()
 	if err == nil || !strings.Contains(err.Error(), "Node") || !strings.Contains(err.Error(), "Leaf") {
 		t.Fatalf("Check: %v, want it to name Node and the Leaf it refers to", err)
+	}
+}
+
+type leftOutOwn struct{ v string }
+
+func (o leftOutOwn) MarshalJSON() ([]byte, error) {
+	if o.v == "" {
+		return []byte("null"), nil
+	}
+	return json.Marshal(o.v)
+}
+
+// One member for each kind of value the encoder can write as null.
+type leftOut struct {
+	PtrE    *string                     `json:"ptr_e,omitempty"`
+	PtrZ    *string                     `json:"ptr_z,omitzero"`
+	Both    *string                     `json:"both,omitempty,omitzero"`
+	NullE   wire.Null[string]           `json:"null_e,omitempty"`
+	NullZ   wire.Null[string]           `json:"null_z,omitzero"`
+	PatchE  wire.Opt[wire.Null[string]] `json:"patch_e,omitempty"`
+	PatchZ  wire.Opt[wire.Null[string]] `json:"patch_z,omitzero"`
+	LineE   *orderLine                  `json:"line_e,omitempty"`
+	LineZ   *orderLine                  `json:"line_z,omitzero"`
+	NLineZ  wire.Null[orderLine]        `json:"n_line_z,omitzero"`
+	OptPtrZ wire.Opt[*string]           `json:"opt_ptr_z,omitzero"`
+	TwiceZ  **string                    `json:"twice_z,omitzero"`
+	EnumE   wire.Null[Level]            `json:"enum_e,omitempty" validate:"oneof=low high"`
+	OwnE    *leftOutOwn                 `json:"own_e,omitempty"`
+	OwnZ    *leftOutOwn                 `json:"own_z,omitzero"`
+	RawE    wire.RawJSON[orderLine]     `json:"raw_e,omitempty"`
+	RawZ    wire.RawJSON[orderLine]     `json:"raw_z,omitzero"`
+	SliceE  []string                    `json:"slice_e,omitempty"`
+	MapZ    map[string]int              `json:"map_z,omitzero"`
+	Kept    *string
+}
+
+func TestAMemberTheEncoderNeverWritesAsNullIsNotNullableInAnAnswer(t *testing.T) {
+	own := wire.JSONSchemas{reflect.TypeFor[leftOutOwn](): {Type: "string", Nullable: true}}
+	r := New(Options{JSONSchemas: own})
+	if _, err := r.Schema(reflect.TypeFor[leftOut](), Response); err != nil {
+		t.Fatal(err)
+	}
+	comps, err := r.Components()
+	if err != nil {
+		t.Fatal(err)
+	}
+	props := comps["leftOut"]["properties"].(Schema)
+	nullableWant := map[string]bool{
+		"patch_z": true, "opt_ptr_z": true, "twice_z": true, "own_z": true, "raw_z": true, "kept": true,
+	}
+	for name, p := range props {
+		if got := strings.Contains(asJSON(p), `"null"`) || strings.Contains(asJSON(p), `,null]`); got != nullableWant[name] {
+			t.Errorf("%s: nullable is %v, want %v: %s", name, got, nullableWant[name], asJSON(p))
+		}
+	}
+	if got := asJSON(comps["leftOut"]["required"]); got != `["kept"]` {
+		t.Errorf("required: %s", got)
+	}
+
+	// The rule is what the encoder can write: each member set to what would be null.
+	enc, err := jsoncodec.CompileEncoder(reflect.TypeFor[leftOut](), jsoncodec.Options{JSONSchemas: own})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nilString *string
+	var v leftOut
+	v.PatchE = wire.Some(wire.Null[string]{})
+	v.PatchZ = wire.Some(wire.Null[string]{})
+	v.OptPtrZ = wire.Some(nilString)
+	v.TwiceZ = &nilString
+	v.OwnE, v.OwnZ = &leftOutOwn{}, &leftOutOwn{}
+	v.RawE.JSON, v.RawZ.JSON = json.RawMessage("null"), json.RawMessage("null")
+	out, err := enc.Append(nil, unsafe.Pointer(&v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(out, &sent); err != nil {
+		t.Fatal(err)
+	}
+	for name := range props {
+		if _, is := sent[name]; is != nullableWant[name] {
+			t.Errorf("%s: sent as null is %v, want %v: %s", name, is, nullableWant[name], out)
+		}
+	}
+}
+
+type bothWays struct {
+	Note wire.Null[string] `json:"note,omitempty"`
+}
+
+func TestAMemberThatIsNullableOnlyInARequestGivesItsTypeOneComponentAMode(t *testing.T) {
+	r := New(Options{})
+	for _, m := range []Mode{Request, Response} {
+		if _, err := r.Schema(reflect.TypeFor[bothWays](), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	comps, err := r.Components()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := asJSON(comps["bothWays.Request"]["properties"]); got != `{"note":{"type":["string","null"]}}` {
+		t.Errorf("request: %s", got)
+	}
+	if got := asJSON(comps["bothWays.Response"]["properties"]); got != `{"note":{"type":"string"}}` {
+		t.Errorf("response: %s", got)
 	}
 }

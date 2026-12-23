@@ -773,10 +773,27 @@ func (g *gen) object(t reflect.Type, sh jsoncodec.Shape) (Schema, error) {
 			}
 			g.path = dotted + "."
 		}
-		fs, err := g.schema(f.Type)
+		// omitzero leaves out a nil pointer and a null Null, so an answer that holds the member
+		// holds what is inside, which keeps a null of its own when it can write one (a set
+		// Opt[Null[T]] does).
+		written := f.Type
+		if g.m == Response && f.OmitZero && !f.OmitEmpty {
+			outer, err := g.describe(f.Type)
+			if err != nil {
+				return nil, err
+			}
+			if outer.Kind == jsoncodec.KindPtr || outer.Kind == jsoncodec.KindNull {
+				written = outer.Elem
+			}
+		}
+		fs, err := g.schema(written)
 		g.path = path
 		if err != nil {
 			return nil, err
+		}
+		// omitempty leaves out whatever would be written as null, whoever writes it (ADR 0041).
+		if g.m == Response && f.OmitEmpty {
+			fs = nonNull(fs)
 		}
 		if fs, err = g.r.WithRules(fs, f.GoPath, f.Type, &f.Rules, g.m, g.o.Form); err != nil {
 			return nil, err
@@ -1009,6 +1026,40 @@ func nullable(s Schema) Schema {
 	out["type"] = []any{typ, "null"}
 	if enum, ok := s["enum"].([]any); ok && !slices.Contains(enum, any(nil)) {
 		out["enum"] = append(append([]any{}, enum...), nil)
+	}
+	return out
+}
+
+// nonNull is s without the null it admits, the reverse of nullable. A null stated inside a
+// component s refers to stays.
+func nonNull(s Schema) Schema {
+	isNull := func(v any) bool {
+		alt, ok := v.(Schema)
+		return ok && len(alt) == 1 && alt["type"] == "null"
+	}
+	if alts, ok := s["anyOf"].([]any); ok && len(alts) == 2 && isNull(alts[1]) {
+		if inner, ok := alts[0].(Schema); ok {
+			return nonNull(inner)
+		}
+	}
+	if alts, ok := s["oneOf"].([]any); ok && slices.ContainsFunc(alts, isNull) {
+		out := maps.Clone(s)
+		out["oneOf"] = slices.DeleteFunc(slices.Clone(alts), isNull)
+		return out
+	}
+	ts, ok := s["type"].([]any)
+	if !ok || !slices.Contains(ts, any("null")) {
+		return s
+	}
+	out := maps.Clone(s)
+	rest := slices.DeleteFunc(slices.Clone(ts), func(v any) bool { return v == "null" })
+	if len(rest) == 1 {
+		out["type"] = rest[0]
+	} else {
+		out["type"] = rest
+	}
+	if enum, ok := s["enum"].([]any); ok {
+		out["enum"] = slices.DeleteFunc(slices.Clone(enum), func(v any) bool { return v == nil })
 	}
 	return out
 }

@@ -900,21 +900,21 @@ func registerWS[In, Out, Msg any](a *App, prefix, pattern string, h func(context
 		return fail(refusalf("MaxMessage is %d bytes, above the app's reassembly budget of %d bytes (Limits.ReassemblyBudget), so a message of that size could never be assembled: lower MaxMessage or raise the budget", cfg.maxMessage, a.limits.ReassemblyBudget))
 	}
 	c := &compiler{a: a, method: "GET", params: patternParams(full), nPrefix: len(patternParams(prefix)), cfg: cfg, browserOpened: true}
-	in, err := c.compileInput(reflect.TypeFor[In]())
-	if err != nil {
-		return refused(label, err, where)
-	}
-	if err := a.checkNarrowed(&cfg); err != nil {
-		return fail(err)
-	}
+	in, inErr := c.compileInput(reflect.TypeFor[In]())
 	plan := &wsPlan{origin: cfg.origin, pattern: full, addrs: &a.wsAddrs, app: &a.info, watch: a.socketWatch(full)}
 	lim := ws.DefaultLimits()
 	lim.MaxMessage = cfg.maxMessage
 	plan.lim = &lim
-	if err := a.compileSocket(plan, reflect.TypeFor[Out]()); err != nil {
-		return fail(err)
+	// The messages are read whether or not the Input is refused, so that one Check lists the
+	// mistakes of all three (ADR 0007).
+	var bad mistakes
+	bad.add(inErr)
+	bad.addNew(a.compileSocket(plan, reflect.TypeFor[Out]()))
+	bad.addNew(a.compileMessage(plan, reflect.TypeFor[Msg](), cfg.unknown))
+	if len(bad) > 0 {
+		return refused(label, bad.err(), where)
 	}
-	if err := a.compileMessage(plan, reflect.TypeFor[Msg](), cfg.unknown); err != nil {
+	if err := a.checkNarrowed(&cfg); err != nil {
 		return fail(err)
 	}
 	plan.spec = engine.WSSpec{Limits: plan.lim, AcceptsBinary: plan.msgKind == bodyBytes}
@@ -996,7 +996,7 @@ func (a *App) compileSocket(p *wsPlan, t reflect.Type) error {
 	}
 	e, err := jsoncodec.CompileEncoder(t, jsoncodec.Options{Names: a.naming, Formats: a.formats, FormatsKey: a.formatsKey(), JSONSchemas: a.jsonSchemas, SchemasKey: a.schemasKey()})
 	if err != nil {
-		return refusalf("the Socket's message type cannot be written as JSON: %v", err)
+		return reworded(err, func(msg string) string { return "the Socket's message type cannot be written as JSON: " + msg })
 	}
 	p.enc = e
 	return nil
@@ -1016,7 +1016,7 @@ func (a *App) compileMessage(p *wsPlan, t reflect.Type, unknown bool) error {
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
 		d, err := jsoncodec.CompileDecoder(dt, opts)
 		if err != nil {
-			return nil, refusalf("the Inbox's message type cannot be read from JSON: %v", err)
+			return nil, reworded(err, func(msg string) string { return "the Inbox's message type cannot be read from JSON: " + msg })
 		}
 		return d, nil
 	}

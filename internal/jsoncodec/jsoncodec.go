@@ -233,6 +233,21 @@ type fieldSpec struct {
 	omitEmpty bool
 	omitZero  bool
 	rules     wire.FieldRules // the field's rule tags (ADR 0021), zero when it has none
+
+	owner     reflect.Type // the struct that declares the field, which inlining may hide
+	field     string       // its Go name
+	ruleError bool         // its rule tags were refused, so what its type is refused for is not said
+}
+
+// mistake is err as a mistake of the field, or err itself when it already is a list of them.
+func (sp *fieldSpec) mistake(err error) error { return fieldMistake(sp.owner, sp.field, err) }
+
+func fieldMistake(owner reflect.Type, field string, err error) error {
+	switch err.(type) {
+	case nil, wire.Mistakes, *wire.FieldMistake:
+		return err
+	}
+	return &wire.FieldMistake{Type: owner, Field: field, Cause: err}
 }
 
 // collectFields lists the wire fields of struct t in Go order, inlining embedded structs and
@@ -240,13 +255,18 @@ type fieldSpec struct {
 // wins over the policy, "-" skips, omitempty and omitzero are the only options, and two
 // fields with one wire name are refused (v2 and v1 both resolve this silently by depth, which
 // hides a real mistake).
+//
+// Every field's mistake is in the error, a wire.Mistakes. A field whose options, name or rules are
+// refused is still listed, so that what is wrong inside its type is found in the same run.
 func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fieldSpec, error) {
 	var out []fieldSpec
+	var bad wire.Mistakes
 	byName := map[string]string{}
-	var walk func(t reflect.Type, base uintptr, path string) error
-	walk = func(t reflect.Type, base uintptr, path string) error {
+	var walk func(t reflect.Type, base uintptr, path string)
+	walk = func(t reflect.Type, base uintptr, path string) {
 		for i := range t.NumField() {
 			f := t.Field(i)
+			report := func(err error) { bad.Add(&wire.FieldMistake{Type: t, Field: f.Name, Cause: err}) }
 			fpath := joinPath(path, f.Name)
 			tag := f.Tag.Get("json")
 			if o.Form {
@@ -267,40 +287,38 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 					case "omitzero":
 						omitZero = true
 					default:
-						return refusal(fpath, "json tag option %q is not supported (only omitempty and omitzero)", opt)
+						report(refusal(fpath, "json tag option %q is not supported (only omitempty and omitzero)", opt))
 					}
 				}
 			}
 			if o.Form && f.Anonymous && f.Type.Kind() == reflect.Struct && !o.holdsBinary(f.Type) {
 				// A Form inlines every embedded struct, whatever its tag (compile.go section).
 				if k, _, _, _ := wire.PresenceOf(f.Type); k == wire.None {
-					if err := walk(f.Type, base+f.Offset, fpath); err != nil {
-						return err
-					}
+					walk(f.Type, base+f.Offset, fpath)
 					continue
 				}
 			}
 			if f.Anonymous && name == "" {
 				ft := f.Type
 				if ft.Kind() == reflect.Pointer && ft.Elem().Kind() == reflect.Struct {
-					return refusal(fpath, "an embedded pointer to a struct cannot be inlined, embed %s by value", ft.Elem().Name())
+					report(refusal(fpath, "an embedded pointer to a struct cannot be inlined, embed %s by value", ft.Elem().Name()))
+					continue
 				}
 				if k, _, _, _ := wire.PresenceOf(ft); k != wire.None {
-					return refusal(fpath, "an embedded %s is not supported, give the field a name", ft.Name())
+					report(refusal(fpath, "an embedded %s is not supported, give the field a name", ft.Name()))
+					continue
 				}
 				if Inlined(f) {
 					if opts != "" {
-						return refusal(fpath, "json:%q: an embedded struct is inlined, so it takes no omitempty or omitzero: drop them and tag the fields of %s, or give the embedded struct a name", tag, ft.Name())
+						report(refusal(fpath, "json:%q: an embedded struct is inlined, so it takes no omitempty or omitzero: drop them and tag the fields of %s, or give the embedded struct a name", tag, ft.Name()))
 					}
-					if err := walk(ft, base+f.Offset, fpath); err != nil {
-						return err
-					}
+					walk(ft, base+f.Offset, fpath)
 					continue
 				}
 			}
 			if !f.IsExported() {
 				if decoding {
-					return refusal(fpath, "it is unexported, so nothing can fill it: give it an exported name, or tag it json:\"-\" to leave it out on purpose")
+					report(refusal(fpath, "it is unexported, so nothing can fill it: give it an exported name, or tag it json:\"-\" to leave it out on purpose"))
 				}
 				continue
 			}
@@ -308,10 +326,10 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 				name = o.Names(f.Name)
 			}
 			if !utf8.ValidString(name) {
-				return refusal(fpath, "wire name %q is not valid UTF-8, which JSON cannot carry: rename it", name)
+				report(refusal(fpath, "wire name %q is not valid UTF-8, which JSON cannot carry: rename it", name))
 			}
 			if prev, dup := byName[name]; dup {
-				return refusal(fpath, "wire name %q is also the wire name of %s", name, prev)
+				report(refusal(fpath, "wire name %q is also the wire name of %s", name, prev))
 			}
 			byName[name] = fpath
 			place := wire.PlaceBody
@@ -328,19 +346,18 @@ func collectFields(t reflect.Type, o Options, path string, decoding bool) ([]fie
 			}
 			rules, err := wire.ParseFieldRules(f, place)
 			if err != nil {
-				return refusal(fpath, "%v", err)
+				bad.Add(&wire.FieldMistake{Type: t, Field: f.Name, Tag: true, Cause: refusal(fpath, "%v", err)})
+				rules = wire.FieldRules{}
 			}
 			out = append(out, fieldSpec{
 				goPath: fpath, name: name, offset: base + f.Offset, typ: f.Type,
 				omitEmpty: omitEmpty, omitZero: omitZero, rules: rules,
+				owner: t, field: f.Name, ruleError: err != nil,
 			})
 		}
-		return nil
 	}
-	if err := walk(t, 0, path); err != nil {
-		return nil, err
-	}
-	return out, nil
+	walk(t, 0, path)
+	return out, bad.Err()
 }
 
 // refuseXML refuses a struct with an XMLName field of type xml.Name, which the core reads and

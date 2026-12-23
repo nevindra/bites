@@ -3,6 +3,7 @@ package bites
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"runtime/debug"
@@ -339,7 +340,9 @@ func (a *App) compileEvents(p *outPlan, t reflect.Type) error {
 	}
 	e, err := jsoncodec.CompileEncoder(vt, jsoncodec.Options{Names: a.naming, Formats: a.formats, JSONSchemas: a.jsonSchemas})
 	if err != nil {
-		return refusalf("the handler returns Events[%s], whose event type cannot be written as JSON: %v", eventLabel(vt), err)
+		return reworded(err, func(msg string) string {
+			return fmt.Sprintf("the handler returns Events[%s], whose event type cannot be written as JSON: %s", eventLabel(vt), msg)
+		})
 	}
 	p.events, p.enc = et, e
 	return nil

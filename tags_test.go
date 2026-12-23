@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql/driver"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -411,4 +413,248 @@ func TestCheckListsEveryMistakeOfTheMembersOfAForm(t *testing.T) {
 	if err := app.Check(); !errors.As(err, &errs) || len(errs) != 2 {
 		t.Fatalf("%v", err)
 	}
+}
+
+// mistakesOf is the message of each mistake Check finds in the app reg makes, without the route's
+// line.
+func mistakesOf(t *testing.T, reg func(a *bites.App)) []string {
+	t.Helper()
+	err := sameRulesApp(reg)
+	var all bites.RegistrationErrors
+	if !errors.As(err, &all) {
+		var one *bites.RegistrationError
+		if !errors.As(err, &one) {
+			t.Fatalf("Check returned %v", err)
+		}
+		all = bites.RegistrationErrors{one}
+	}
+	out := make([]string, len(all))
+	for i, e := range all {
+		out[i], _, _ = strings.Cut(e.Error(), "\n\tregistered at ")
+	}
+	return out
+}
+
+// wantMistakes fails t unless got has as many messages as want and one holding each of them.
+func wantMistakes(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%d mistakes, want %d:\n%s", len(got), len(want), strings.Join(got, "\n"))
+	}
+	for _, w := range want {
+		if !slices.ContainsFunc(got, func(m string) bool { return strings.Contains(m, w) }) {
+			t.Errorf("no mistake holds %q:\n%s", w, strings.Join(got, "\n"))
+		}
+	}
+}
+
+type everyBody struct {
+	Body struct {
+		Name *string
+		Kind string `enum:"a,b"`
+		Age  int    `validate:"gte=1"`
+	}
+}
+
+func TestEveryMistakeOfTheMembersOfABodyIsListedByOneCheck(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Post("/b", ok[everyBody]) })
+	wantMistakes(t, got,
+		"everyBody.Body.Kind has a enum tag",
+		"everyBody.Body.Name: a pointer cannot say",
+		`everyBody.Body.Age: validate:"gte=1"`)
+}
+
+type (
+	deepLeaf struct {
+		A int `validate:"gte=1"`
+		B chan int
+	}
+	deepNode struct {
+		Kids []deepNode
+		C    string `validate:"mx=1"`
+	}
+	deepBody struct {
+		Body struct {
+			List  []deepLeaf
+			Table map[string]deepLeaf
+			Again deepLeaf
+			Tree  deepNode
+			Named struct {
+				D string `validate:"lte=1"`
+			}
+			Bad []int `validate:"gte=1"`
+		}
+	}
+)
+
+func TestEveryMistakeInsideABodyIsListedOnceAtAnyDepth(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Post("/d", ok[deepBody]) })
+	wantMistakes(t, got,
+		`deepLeaf.A: validate:"gte=1"`,
+		"a field of kind chan cannot be decoded",
+		`deepNode.C: validate:"mx=1"`,
+		`D: validate:"lte=1"`,
+		`Body.Bad: validate:"gte=1"`)
+}
+
+type echoedItem struct {
+	A int `validate:"gte=1"`
+	B *string
+}
+
+type echoedBody struct{ Body echoedItem }
+
+func TestAMistakeOfATypeThatIsTheBodyAndTheAnswerIsListedOnce(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) {
+		a.Public().Post("/e", func(context.Context, echoedBody) (echoedItem, error) { return echoedItem{}, nil })
+	})
+	wantMistakes(t, got, `A: validate:"gte=1"`, "B: a pointer cannot say")
+}
+
+type answerItem struct {
+	A int `validate:"gte=1"`
+	B chan int
+	C func()
+}
+
+func TestEveryMistakeOfTheMembersOfAnAnswerIsListedByOneCheck(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) {
+		a.Public().Get("/o", func(context.Context, struct{}) (answerItem, error) { return answerItem{}, nil })
+	})
+	wantMistakes(t, got,
+		`the output type cannot be written as JSON: answerItem.A: validate:"gte=1"`,
+		"answerItem.B: a field of kind chan",
+		"answerItem.C: a field of kind func")
+}
+
+type everyInputAndAnswer struct {
+	Query string `query:"q" validate:"gte=1"`
+	Body  struct {
+		A int `validate:"gte=1"`
+	}
+}
+
+func TestTheMistakesOfTheInputAndOfTheAnswerAreListedByOneCheck(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) {
+		a.Public().Post("/io", func(context.Context, everyInputAndAnswer) (answerItem, error) { return answerItem{}, nil })
+	})
+	wantMistakes(t, got, "everyInputAndAnswer.Query", "everyInputAndAnswer.Body.A", "answerItem.A", "answerItem.B", "answerItem.C")
+}
+
+type everyForm struct {
+	Form struct {
+		A string `validate:"gte=1"`
+		B int    `validate:"mx=1"`
+		C *int
+	}
+}
+
+type everyMultipart struct {
+	Form struct {
+		File bites.FormFile `validate:"maxsize=1MB"`
+		A    string         `validate:"gte=1"`
+		B    int            `validate:"mx=1"`
+	}
+}
+
+func TestEveryMistakeOfTheMembersOfAFormIsListedByOneCheck(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Post("/f", ok[everyForm]) })
+	wantMistakes(t, got, "everyForm.Form.A", "everyForm.Form.B", "everyForm.Form.C")
+	got = mistakesOf(t, func(a *bites.App) { a.Public().Post("/m", ok[everyMultipart]) })
+	wantMistakes(t, got, "everyMultipart.Form.File", "everyMultipart.Form.A", "everyMultipart.Form.B")
+}
+
+type everyXMLInner struct {
+	A int  `xml:"a" validate:"gte=1"`
+	B *int `xml:"b"`
+}
+
+type everyXMLBody struct {
+	XMLName xml.Name      `xml:"doc"`
+	One     everyXMLInner `xml:"one"`
+	Two     everyXMLInner `xml:"two"`
+	C       string        `json:"c"`
+}
+
+func TestEveryMistakeInsideAnXMLBodyIsListedOnce(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) {
+		a.Public().Post("/x", func(context.Context, struct{ Body everyXMLBody }) (struct{}, error) { return struct{}{}, nil })
+	})
+	wantMistakes(t, got, "One.A", "One.B", "Body.C")
+}
+
+type (
+	ruledInner  struct{ N int }
+	validatorsA struct{ N int }
+	validatorsB struct{ N int }
+	twoNested   struct {
+		Body struct {
+			A validatorsA
+			B validatorsB
+			C int `validate:"gte=1"`
+		}
+	}
+)
+
+func (validatorsA) Validate() error { return nil }
+func (validatorsB) Validate() error { return nil }
+
+func TestEveryValidateNestedInABodyIsListedWithTheMistakesOfItsMembers(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Post("/v", ok[twoNested]) })
+	wantMistakes(t, got, "twoNested.Body.A: validatorsA has a Validate", "twoNested.Body.B: validatorsB has a Validate", `Body.C: validate:"gte=1"`)
+}
+
+type (
+	socketIn struct {
+		A int `validate:"gte=1"`
+		B chan int
+	}
+	socketOut struct {
+		C chan int
+		D func()
+	}
+)
+
+func TestEveryMistakeOfASocketsMessagesIsListedByOneCheck(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) {
+		a.Public().WebSocket("/w", func(context.Context, struct{}, *bites.Socket[socketOut]) (bites.Inbox[socketIn], error) {
+			return bites.Inbox[socketIn]{}, nil
+		})
+	})
+	wantMistakes(t, got, "socketOut.C", "socketOut.D", "socketIn.A", "socketIn.B")
+}
+
+type (
+	brokenJoin struct {
+		Room int `validate:"gte=1"`
+	}
+	brokenSay   struct{ Text *string }
+	brokenFrame struct {
+		Join  bites.Opt[brokenJoin]
+		Say   bites.Opt[brokenSay]
+		Leave int
+	}
+	brokenUnionBody struct {
+		Body struct {
+			Frame brokenFrame
+		}
+	}
+	followsFromATag struct {
+		Body struct {
+			Page int `default:"1"`
+			ID   int `query:"id" default:"1"`
+		}
+	}
+)
+
+func (brokenFrame) Discriminator() string { return "type" }
+
+func TestEveryMistakeOfTheVariantsOfAUnionIsListedByOneCheck(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Post("/u", ok[brokenUnionBody]) })
+	wantMistakes(t, got, "brokenFrame.Leave: a field of the union", `brokenJoin.Room: validate:"gte=1"`, "Text: a pointer cannot say")
+}
+
+func TestAMemberRefusedForItsTagInTheBodyIsNotRefusedASecondTimeByTheCodec(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Post("/t", ok[followsFromATag]) })
+	wantMistakes(t, got, "followsFromATag.Body.Page has a default tag", "followsFromATag.Body.ID has a query tag")
 }

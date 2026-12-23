@@ -289,6 +289,9 @@ type compiler struct {
 	// and cannot be read as a struct of members is a scalar, so an answer holding one is
 	// described. Describe is not told whether the type is read or written.
 	describing bool
+
+	bad    wire.Mistakes // of the members met so far; a plan with any is never used
+	walked map[reflect.Type]bool
 }
 
 // leaf reports whether a value of t is text in this plan's direction: an encoder also takes a
@@ -306,8 +309,10 @@ func (c *compiler) leaf(t reflect.Type) bool {
 	}
 	switch t.Kind() {
 	case reflect.Struct:
-		sub, err := c.compileStruct(t, typeName(t))
-		return err != nil || len(sub.all) == 0
+		// A probe: what is wrong inside the type makes it a scalar and is no mistake of the plan.
+		probe := &compiler{o: c.o, building: c.building, describing: true}
+		sub, err := probe.compileStruct(t, typeName(t))
+		return err != nil || len(probe.bad) > 0 || len(sub.all) == 0
 	case reflect.Slice:
 		return t.Elem().Kind() == reflect.Uint8 // bytes that write themselves are no list of numbers
 	case reflect.Array, reflect.Map, reflect.Interface:
@@ -390,26 +395,33 @@ func (c *compiler) compileStruct(t reflect.Type, goPath string) (*node, error) {
 		}
 		n.space, n.local, n.nameOff, n.hasName = sp, l, off, true
 	}
-	if err := c.fields(n, t, 0, goPath); err != nil {
-		return nil, err
-	}
+	c.fields(n, t, 0, goPath)
 	return n, nil
 }
 
-// fields adds the fields of the struct t at base to n, inlining embedded structs.
-func (c *compiler) fields(n *node, t reflect.Type, base uintptr, goPath string) error {
-	for i := range t.NumField() {
-		f := t.Field(i)
+// fields adds the fields of the struct t at base to n, inlining embedded structs. A field's
+// mistake is kept in c.bad and the next field is read; a type read a second time has had its
+// mistakes said.
+func (c *compiler) fields(n *node, t reflect.Type, base uintptr, goPath string) {
+	said := c.walked[t]
+	if c.walked == nil {
+		c.walked = map[reflect.Type]bool{}
+	}
+	c.walked[t] = true
+	field := func(f reflect.StructField, report func(tag bool, err error)) error {
 		fpath := goPath + "." + f.Name
 		if f.Name == "XMLName" {
-			continue // the element's name, read by rootName
+			return nil // the element's name, read by rootName
 		}
+		named := false // the field is refused for a tag that is not xml's, so it has said its name
 		if _, ok := f.Tag.Lookup("json"); ok {
-			return refusal(fpath, "has a json tag inside an XML struct, which reads xml tags only: drop the json tag, or give the JSON shape a type of its own")
+			named = true
+			report(true, refusal(fpath, "has a json tag inside an XML struct, which reads xml tags only: drop the json tag, or give the JSON shape a type of its own"))
 		}
 		for _, src := range [...]string{"path", "query", "header", "cookie", "form"} {
 			if _, ok := f.Tag.Lookup(src); ok {
-				return refusal(fpath, "has a %s tag, but a member of an XML struct takes its name from xml, not %s: write xml:%q, or move the field out of the Body onto the Input", src, src, f.Name)
+				named = true
+				report(true, refusal(fpath, "has a %s tag, but a member of an XML struct takes its name from xml, not %s: write xml:%q, or move the field out of the Body onto the Input", src, src, f.Name))
 			}
 		}
 		if f.Anonymous && f.Tag == "" {
@@ -423,10 +435,8 @@ func (c *compiler) fields(n *node, t reflect.Type, base uintptr, goPath string) 
 						return refusal(fpath, "is an embedded struct with an XMLName, which would be ignored: the outer struct names the element, so drop XMLName from %s, or make it a named field tagged with its element", typeName(ft))
 					}
 					// The embedded struct stays in the path, which tells two of its fields apart.
-					if err := c.fields(n, ft, base+f.Offset, fpath); err != nil {
-						return err
-					}
-					continue
+					c.fields(n, ft, base+f.Offset, fpath)
+					return nil
 				}
 			}
 		}
@@ -434,25 +444,42 @@ func (c *compiler) fields(n *node, t reflect.Type, base uintptr, goPath string) 
 			return refusal(fpath, "is unexported, so nothing can fill it: export it, or tag it xml:\"-\" to leave it off the wire")
 		}
 		tg, err := parseTag(fpath, f)
+		if _, ok := f.Tag.Lookup("xml"); named && !ok {
+			// That it has no xml tag follows from the other; its type is still read.
+			tg, err = tag{local: f.Name}, nil
+		}
 		if err != nil {
 			return err
 		}
 		if tg.skip {
-			continue
+			return nil
 		}
-		if err := c.member(n, tg, f, base, fpath); err != nil {
-			return err
+		rules, err := wire.ParseFieldRules(f, wire.PlaceBody)
+		if err != nil {
+			// The type is still read, for what is wrong inside it; what it is itself refused
+			// for may only be that the rules do not fit it.
+			report(true, refusal(fpath+":", "%v", err))
+			c.member(n, tg, f, base, fpath, wire.FieldRules{})
+			return nil
+		}
+		return c.member(n, tg, f, base, fpath, rules)
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		report := func(tag bool, err error) {
+			if !said {
+				c.bad.Add(&wire.FieldMistake{Type: t, Field: f.Name, Tag: tag, Cause: err})
+			}
+		}
+		if err := field(f, report); err != nil {
+			report(false, err)
 		}
 	}
-	return nil
 }
 
 // member compiles one field and adds it to n, or to the group of its a>b path.
-func (c *compiler) member(n *node, tg tag, f reflect.StructField, base uintptr, fpath string) error {
-	rules, err := wire.ParseFieldRules(f, wire.PlaceBody)
-	if err != nil {
-		return refusal(fpath+":", "%v", err)
-	}
+func (c *compiler) member(n *node, tg tag, f reflect.StructField, base uintptr, fpath string, rules wire.FieldRules) error {
+	var err error
 	m := &member{goPath: fpath, space: tg.space, local: tg.local, loc: tg.local, attr: tg.attr, text: tg.text, off: base + f.Offset, ft: f.Type, rules: rules, required: true}
 	if tg.attr {
 		m.loc = "@" + tg.local
@@ -701,7 +728,12 @@ func (c *compiler) root(t reflect.Type) (*node, error) {
 	if !IsXML(t) {
 		return nil, refusal(typeName(t), "has no XMLName field: an XML struct names its element with XMLName xml.Name `xml:\"Name\"`")
 	}
-	return c.compileStruct(t, typeName(t))
+	root, err := c.compileStruct(t, typeName(t))
+	c.bad.Add(err)
+	if len(c.bad) > 0 {
+		return nil, c.bad.Err()
+	}
+	return root, nil
 }
 
 // Decoder is a compiled plan for reading one XML type. It is safe for concurrent use.

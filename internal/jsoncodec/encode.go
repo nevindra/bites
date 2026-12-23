@@ -105,10 +105,11 @@ type ecompiler struct {
 	memo      map[reflect.Type]*enode
 	baseKey   encKey
 	cacheable bool
+	bad       wire.Mistakes // of the fields met so far; a plan with any is never used or cached
 }
 
 // CompileEncoder builds the plan for t. The error is a Registration refusal reason naming
-// the offending field path in Go terms.
+// the offending field path in Go terms, a wire.Mistakes when there is more than one.
 func CompileEncoder(t reflect.Type, o Options) (*Encoder, error) {
 	o = o.withDefaults()
 	bk, cacheable := encBaseKey(o)
@@ -123,8 +124,9 @@ func CompileEncoder(t reflect.Type, o Options) (*Encoder, error) {
 	}
 	c := &ecompiler{opt: o, memo: map[reflect.Type]*enode{}, baseKey: bk, cacheable: cacheable}
 	n, err := c.compile(t, typeName(t), false)
-	if err != nil {
-		return nil, err
+	c.bad.Add(err)
+	if len(c.bad) > 0 {
+		return nil, c.bad.Err()
 	}
 	if cacheable {
 		for kt, kn := range c.memo {
@@ -206,16 +208,17 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 	}
 	if isUnion(t) {
 		tag, vs, err := unionOf(t, c.opt, path)
-		if err != nil {
+		if err != nil && vs == nil {
 			return nil, err
 		}
+		c.bad.Add(err)
 		n := &enode{kind: eUnion, typ: t}
 		c.memo[t] = n
 		for _, v := range vs {
 			vn, err := c.compile(v.typ, joinPath(path, goFieldName(v.goPath)), false)
 			if err != nil {
-				delete(c.memo, t)
-				return nil, err
+				c.bad.Add(fieldMistake(t, goFieldName(v.goPath), err))
+				continue
 			}
 			head, _ := jsontext.AppendQuote([]byte{'{'}, tag)
 			head = append(head, ':')
@@ -257,15 +260,14 @@ func (c *ecompiler) compile(t reflect.Type, path string, inField bool) (*enode, 
 		n.kind = eStruct
 		c.memo[t] = n
 		specs, err := collectFields(t, c.opt, typeName(t), false)
-		if err != nil {
-			delete(c.memo, t)
-			return nil, err
-		}
+		c.bad.Add(err)
 		for _, sp := range specs {
 			fn, err := c.compile(sp.typ, joinPath(path, goFieldName(sp.goPath)), true)
 			if err != nil {
-				delete(c.memo, t)
-				return nil, err
+				if !sp.ruleError {
+					c.bad.Add(sp.mistake(err))
+				}
+				continue
 			}
 			name, _ := jsontext.AppendQuote(nil, sp.name)
 			name = append(name, ':')

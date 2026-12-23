@@ -659,60 +659,66 @@ func trimRecv(mt reflect.Type) string {
 
 var cleanNestedValidate sync.Map // reflect.Type -> struct{}
 
-// nestedValidate returns the Go path of the first type below t that has a Validate method, and
-// that type, or "" when none does. Only the Input's Validate runs, so one on a type nested in a
-// Body or a Form would be skipped in silence (design review 2026-12-06 item 18). A type that
-// decodes itself is not looked into: it reads its own value, Validate included if it wants.
-func nestedValidate(t reflect.Type, path string) (string, reflect.Type) {
-	if _, ok := cleanNestedValidate.Load(t); ok {
-		return "", nil
-	}
-	seen := map[reflect.Type]bool{}
-	if p, vt := nestedValidateWalk(t, path, seen); vt != nil {
-		return p, vt
-	}
-	for u := range seen {
-		cleanNestedValidate.Store(u, struct{}{})
-	}
-	return "", nil
+// nestedRule is a type below a Body or a Form that has a Validate method, and where it is.
+type nestedRule struct {
+	path string
+	t    reflect.Type
 }
 
-func nestedValidateWalk(t reflect.Type, path string, seen map[reflect.Type]bool) (string, reflect.Type) {
+// nestedValidate returns each type below t that has a Validate method, with the Go path of the
+// first place it is met. Only the Input's Validate runs, so one on a type nested in a Body or a
+// Form would be skipped in silence (design review 2026-12-06 item 18). A type that decodes itself
+// is not looked into: it reads its own value, Validate included if it wants.
+func nestedValidate(t reflect.Type, path string) []nestedRule {
+	if _, ok := cleanNestedValidate.Load(t); ok {
+		return nil
+	}
+	seen := map[reflect.Type]bool{}
+	var found []nestedRule
+	nestedValidateWalk(t, path, seen, &found)
+	if len(found) == 0 {
+		for u := range seen {
+			cleanNestedValidate.Store(u, struct{}{})
+		}
+	}
+	return found
+}
+
+func nestedValidateWalk(t reflect.Type, path string, seen map[reflect.Type]bool, found *[]nestedRule) {
 	if seen[t] {
-		return "", nil
+		return
 	}
 	if _, ok := cleanNestedValidate.Load(t); ok {
-		return "", nil
+		return
 	}
 	seen[t] = true
 	if k, elem, _, _ := wire.PresenceOf(t); k != wire.None {
-		return nestedValidateWalk(elem, path, seen)
+		nestedValidateWalk(elem, path, seen, found)
+		return
 	}
 	if selfDecodes(t) {
-		return "", nil
+		return
 	}
 	if t.Kind() != reflect.Pointer && hasValidate(t) {
-		return path, t
+		*found = append(*found, nestedRule{path, t})
+		return
 	}
 	switch t.Kind() {
 	case reflect.Pointer:
-		return nestedValidateWalk(t.Elem(), path, seen)
+		nestedValidateWalk(t.Elem(), path, seen, found)
 	case reflect.Slice, reflect.Array:
-		return nestedValidateWalk(t.Elem(), path+"[]", seen)
+		nestedValidateWalk(t.Elem(), path+"[]", seen, found)
 	case reflect.Map:
-		return nestedValidateWalk(t.Elem(), path+"[key]", seen)
+		nestedValidateWalk(t.Elem(), path+"[key]", seen, found)
 	case reflect.Struct:
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
 			if !f.IsExported() && !f.Anonymous {
 				continue
 			}
-			if p, vt := nestedValidateWalk(f.Type, path+"."+f.Name, seen); vt != nil {
-				return p, vt
-			}
+			nestedValidateWalk(f.Type, path+"."+f.Name, seen, found)
 		}
 	}
-	return "", nil
 }
 
 // selfDecodes reports whether a JSON Body of type t is read by a method of t's own.
