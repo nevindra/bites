@@ -47,7 +47,7 @@ name=Bob&tags=a&tags=b&age=x&zip=1
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"form.age","message":"expected an integer","rule":"type"},{"location":"form.zip","message":"unknown field"}]}
+{"title":"Bad Request","status":400,"detail":"form.age: expected an integer (and 1 more)","errors":[{"location":"form.age","message":"expected an integer","rule":"type"},{"location":"form.zip","message":"unknown field"}]}
 ```
 
 Rules of a form without a file field:
@@ -205,7 +205,7 @@ Route it with no `MaxBody` at all: `app.Public().Post("/listings", create(save))
 
 A browser writes about 200 bytes of framing for a part. 1 KiB covers a boundary line, a `Content-Disposition` with a 255-byte file name and a `Content-Type`.
 
-The start-up log says so, as `upload POST /listings: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`. The body timeout is derived from it as for any upload.
+The start-up log says so: `routes.POST /listings.max_body_bytes`, with `max_body_bytes_derived_from`, and not in `custom`. The body timeout is derived from it as for any upload.
 
 - A `MaxBody` you give the route is kept when it is at least the derived number, and refused, naming that number, when it is smaller. A number written by hand drifts from the types, which is why none is needed.
 - A list of files with no `max` cannot be derived from, so the route is refused until it is given `MaxBody`.

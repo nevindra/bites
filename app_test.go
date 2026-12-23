@@ -53,6 +53,68 @@ func start(t *testing.T, register func(app *bites.App)) *bitetest.Client {
 	return startWith(t, register)
 }
 
+// wantSettings fails t unless log holds one "bites: settings" record with each of want, written
+// key=value ("routes.POST /d.body_timeout=30s" for a member of a group), and lists a key in custom
+// exactly when its want ends in " custom".
+func wantSettings(t *testing.T, log string, want ...string) {
+	t.Helper()
+	var records []string
+	for l := range strings.Lines(log) {
+		if strings.Contains(l, `msg="bites: settings"`) {
+			records = append(records, strings.TrimSuffix(l, "\n"))
+		}
+	}
+	if len(records) != 1 {
+		t.Fatalf("%d \"bites: settings\" records, want 1:\n%s", len(records), log)
+	}
+	attrs, custom, ok := strings.Cut(records[0], " custom=")
+	if !ok {
+		t.Fatalf("the settings record has no custom attribute:\n%s", records[0])
+	}
+	attrs += " "
+	custom = " " + strings.Trim(custom, `"[]`) + " "
+	for _, w := range want {
+		kv, isCustom := strings.CutSuffix(w, " custom")
+		key, value, _ := strings.Cut(kv, "=")
+		written := key
+		if strings.Contains(key, " ") {
+			written = `"` + key + `"`
+		}
+		if !strings.Contains(attrs, " "+written+"="+value+" ") {
+			t.Errorf("the settings lack %s:\n%s", kv, records[0])
+		}
+		if strings.Contains(custom, " "+key+" ") != isCustom {
+			t.Errorf("custom lists %s: %v, want %v:\n%s", key, !isCustom, isCustom, records[0])
+		}
+	}
+}
+
+func TestAnAppSaysItsSettingsAtStartInOneRecordWithOneAttributeEach(t *testing.T) {
+	lb := &logBuf{}
+	bites.StartForTest(bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil))}))
+	log := lb.String()
+	wantSettings(t, log,
+		"naming=snake_case", "max_head_bytes=8192", "max_header_fields=100", "max_body_bytes=1048576",
+		"head_timeout=10s", "body_timeout=30s", "idle_timeout=1m0s", "write_timeout=30s",
+		"tls_handshake_timeout=10s", "handler_timeout=30s", "json_depth=64", "max_refused_drain_bytes=262144",
+		"errors_listed_in_a_400=20", "shutdown_grace=25s", `health_paths="/livez, /readyz (public)"`,
+		"hosts=any", "idle_connections_park=on", "unknown_query_keys=rejected", "trusted_proxies=none",
+	)
+	if !strings.Contains(log, " max_connections=") || !strings.HasSuffix(strings.TrimSpace(strings.Split(log[strings.Index(log, `msg="bites: settings"`):], "\n")[0]), " custom=[]") {
+		t.Errorf("want max_connections, and custom=[] for an app that set nothing:\n%s", log)
+	}
+}
+
+func TestASettingTheApplicationSetIsListedAsCustom(t *testing.T) {
+	lb := &logBuf{}
+	bites.StartForTest(bites.New(bites.Options{
+		Logger: slog.New(slog.NewTextHandler(lb, nil)),
+		Naming: bites.SnakeCase,
+		Limits: bites.Limits{MaxBody: 2048, HandlerTimeout: time.Second},
+	}))
+	wantSettings(t, lb.String(), "naming=given custom", "max_body_bytes=2048 custom", "handler_timeout=1s custom", "idle_timeout=1m0s")
+}
+
 type logBuf struct {
 	mu sync.Mutex
 	b  strings.Builder
@@ -113,7 +175,7 @@ func TestAPlainValueIsA200WithItsJSON(t *testing.T) {
 func TestAPathParamThatIsNotANumberIsA400NamingPathID(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Get("/users/{id}", getUser) })
 	r := srv.Do(bitetest.Request{Method: "GET", Target: "/users/abc"})
-	want := `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
+	want := `{"title":"Bad Request","status":400,"detail":"path.id: expected an integer","errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
 	if r.Status != 400 || r.Get("content-type") != "application/problem+json" || r.Text() != want {
 		t.Fatalf("%d %s\n%s", r.Status, r.Get("content-type"), r.Text())
 	}
@@ -619,7 +681,5 @@ func TestEarly413OverTCPDrains150KiBAndLogsMaxRefusedDrain(t *testing.T) {
 		!strings.Contains(resp, `request body too large: this route reads at most 1024 bytes`) {
 		t.Fatalf("got response:\n%s", resp)
 	}
-	if !strings.Contains(lb.String(), `setting="max refused drain bytes" value=262144 source=default`) {
-		t.Fatalf("start-up log missing default max refused drain:\n%s", lb.String())
-	}
+	wantSettings(t, lb.String(), "max_refused_drain_bytes=262144")
 }

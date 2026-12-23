@@ -251,41 +251,29 @@ func TestTheStartUpLogNamesEveryLimitAndMarksTheOnesTheUserSet(t *testing.T) {
 			o.Limits = bites.Limits{MaxBody: 2048, IdleTimeout: 5 * time.Second, MaxConns: 77, HandshakeTimeout: 3 * time.Second}
 		})
 	srv.Do(req("GET", "/a/1")) // Serve runs in a goroutine; an answered request means it has started
-	log := lb.String()
-	for _, want := range []string{
-		`setting="max head bytes" value=8192 source=default`,
-		`setting="max header fields" value=100 source=default`,
-		`setting="max body bytes" value=2048 source=custom`,
-		`setting="head timeout" value=10s source=default`,
-		`setting="body timeout" value=30s source=default`,
-		`setting="idle timeout" value=5s source=custom`,
-		`setting="write timeout" value=30s source=default`,
-		`setting="tls handshake timeout" value=3s source=custom`,
-		`setting="max connections" value=77 source=custom`,
-		`setting="json depth" value=64 source=default`,
-		`setting="errors listed in a 400" value=20 source=default`,
-	} {
-		if !strings.Contains(log, want) {
-			t.Errorf("the log lacks %s:\n%s", want, log)
-		}
-	}
+	wantSettings(t, lb.String(),
+		"max_head_bytes=8192", "max_header_fields=100", "max_body_bytes=2048 custom", "head_timeout=10s",
+		"body_timeout=30s", "idle_timeout=5s custom", "write_timeout=30s", "tls_handshake_timeout=3s custom",
+		"max_connections=77 custom", "json_depth=64", "errors_listed_in_a_400=20",
+	)
 }
 
 func TestTheStartUpLogShowsTheConnectionLimitComputedFromTheFileDescriptorLimit(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) { app.Public().Get("/a/{id}", getUser) })
 	srv.Do(req("GET", "/a/1"))
-	if log := lb.String(); !strings.Contains(log, `setting="max connections" value=`) || !strings.Contains(log, "source=default") ||
-		strings.Contains(log, `setting="max connections" value=0 `) {
+	log := lb.String()
+	_, limit, _ := strings.Cut(log, " max_connections=")
+	limit, _, _ = strings.Cut(limit, " ")
+	if n, err := strconv.Atoi(limit); err != nil || n <= 0 {
 		t.Errorf("no effective connection limit in the log:\n%s", log)
 	}
+	wantSettings(t, log, "max_connections="+limit)
 }
 
 func TestTheStartUpLogShowsTheTLSHandshakeTimeoutAsADefaultOf10s(t *testing.T) {
 	srv, lb := startLogged(t, func(app *bites.App) { app.Public().Get("/a/{id}", getUser) })
 	srv.Do(req("GET", "/a/1"))
-	if log := lb.String(); !strings.Contains(log, `setting="tls handshake timeout" value=10s source=default`) {
-		t.Errorf("no handshake timeout in the log:\n%s", log)
-	}
+	wantSettings(t, lb.String(), "tls_handshake_timeout=10s")
 }
 
 func TestAZeroLimitTakesItsDefault(t *testing.T) {
@@ -295,16 +283,8 @@ func TestAZeroLimitTakesItsDefault(t *testing.T) {
 		})
 	srv.Do(req("GET", "/a/1"))
 	log := lb.String()
-	for _, want := range []string{
-		`setting="max body bytes" value=1048576 source=default`,
-		`setting="idle timeout" value=1m0s source=default`,
-		`setting="tls handshake timeout" value=10s source=default`,
-	} {
-		if !strings.Contains(log, want) {
-			t.Errorf("the log lacks %s:\n%s", want, log)
-		}
-	}
-	if strings.Contains(log, `setting="max connections" value=0 `) {
+	wantSettings(t, log, "max_body_bytes=1048576", "idle_timeout=1m0s", "tls_handshake_timeout=10s")
+	if strings.Contains(log, " max_connections=0 ") {
 		t.Errorf("a zero MaxConns stayed zero:\n%s", log)
 	}
 }

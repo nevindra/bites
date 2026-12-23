@@ -407,9 +407,9 @@ func TestAProvidersHeaderFieldIsDecodedAndCheckedAsTheInputsWouldBe(t *testing.T
 		app.Public().Get("/t", func(_ context.Context, in InTenant) (Tenant, error) { ran = true; return in.T, nil })
 	})
 	wantProblem(t, srv.Do(req("GET", "/t")), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"header.X-Tenant","message":"required","rule":"required"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"header.X-Tenant: required","errors":[{"location":"header.X-Tenant","message":"required","rule":"required"}]}`)
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/t", Header: map[string][]string{"X-Tenant": {"a"}}}), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"header.X-Tenant","message":"must be between 2 and 20 characters","rule":"length","min":2,"max":20}]}`)
+		`{"title":"Bad Request","status":400,"detail":"header.X-Tenant: must be between 2 and 20 characters","errors":[{"location":"header.X-Tenant","message":"must be between 2 and 20 characters","rule":"length","min":2,"max":20}]}`)
 	if ran {
 		t.Fatal("the handler ran after its Provider's header failed")
 	}

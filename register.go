@@ -614,8 +614,8 @@ func (rt *typedRoute[In, Out]) call(a *App, ex *engine.Exchange, ctx context.Con
 			rt.out.discardStream(a, noescapeP(unsafe.Pointer(&out)))
 		}
 		rt.wire.checkLocations(a, err)
-		rt.warnUndeclared(a, ex, err)
 		a.answerError(ex, err)
+		rt.warnUndeclared(a, ex)
 		return
 	}
 	if rt.out.dynamic {
@@ -655,29 +655,31 @@ func statedStatuses(rd *routeDoc) map[int]struct{} {
 	return set
 }
 
-// warnUndeclared logs, once for each status of the route, that a handler returned an error status
-// the route's API document does not list, so the document says less than the server does: a
-// client generated from it has no type for the answer (design review 2026-12-06 item 59). The
-// answer itself is unchanged. A 500 is the answer to a bug and is never listed; a route left out of
-// the document has nothing to drift from.
-func (rt *typedRoute[In, Out]) warnUndeclared(a *App, ex *engine.Exchange, err error) {
+// warnUndeclared logs, once for each status of the route, that a handler's error was answered with
+// a status the route's API document does not list, so the document says less than the server
+// does: a client generated from it has no type for the answer (design review 2026-12-06 item 59).
+// It reads the status off the answer answerError wrote, so it is the one the client gets whether
+// the error carried it or Options.ErrorMapper gave it, and neither is asked a second time. A
+// client that left has no answer. A 500 is the answer to a bug and is never listed; a route left
+// out of the document has nothing to drift from.
+func (rt *typedRoute[In, Out]) warnUndeclared(a *App, ex *engine.Exchange) {
 	if rt.stated == nil {
 		return
 	}
-	se := findStatus(err)
-	if se == nil || se.Status < 400 || se.Status > 599 || se.Status == 500 {
+	status := ex.Pending().Status()
+	if status < 400 || status > 599 || status == 500 {
 		return
 	}
-	if _, ok := rt.stated[se.Status]; ok {
+	if _, ok := rt.stated[status]; ok {
 		return
 	}
 	rt.warnedMu.Lock()
-	_, seen := rt.warned[se.Status]
+	_, seen := rt.warned[status]
 	if !seen {
 		if rt.warned == nil {
 			rt.warned = map[int]struct{}{}
 		}
-		rt.warned[se.Status] = struct{}{}
+		rt.warned[status] = struct{}{}
 	}
 	rt.warnedMu.Unlock()
 	if seen {
@@ -685,7 +687,7 @@ func (rt *typedRoute[In, Out]) warnUndeclared(a *App, ex *engine.Exchange, err e
 	}
 	h := ex.Head()
 	a.log.Warn("bites: a handler returned an error status the route's API document does not list: state it with ErrorStatuses, or ErrorStatus[T] when it has members",
-		"status", se.Status, "method", string(h.Method), "route", rt.wire.pattern)
+		"status", status, "method", string(h.Method), "route", rt.wire.pattern)
 }
 
 // RegistrationError is the panic value of a route that cannot work (ADR 0007). Its text is the

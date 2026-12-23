@@ -190,7 +190,7 @@ Content-Type: application/json
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"body.end","message":"must be after body.start"},{"location":"body.cap","message":"must be at least query.guests"}]}
+{"title":"Bad Request","status":400,"detail":"body.end: must be after body.start (and 1 more)","errors":[{"location":"body.end","message":"must be after body.start"},{"location":"body.cap","message":"must be at least query.guests"}]}
 ```
 
 A located error wrapped with `%w` is found too.
@@ -258,7 +258,7 @@ Content-Type: application/json
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"query.guests","message":"expected an integer between 1 and 6","rule":"range","min":1,"max":6},{"location":"body.room","message":"must be between 3 and 40 characters","rule":"length","min":3,"max":40}]}
+{"title":"Bad Request","status":400,"detail":"query.guests: expected an integer between 1 and 6 (and 1 more)","errors":[{"location":"query.guests","message":"expected an integer between 1 and 6","rule":"range","min":1,"max":6},{"location":"body.room","message":"must be between 3 and 40 characters","rule":"length","min":3,"max":40}]}
 ```
 
 Each rule is named in its entry by a `rule` code, so a client can show the bounds in its own language:

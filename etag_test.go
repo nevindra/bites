@@ -297,7 +297,7 @@ func TestAnIfMatchThatIsNotStarOrEntityTagsIsA400AtHeaderIfMatchAndNeverIgnored(
 	} {
 		srv, st, _ := startDocs(t)
 		r := srv.Do(putReq("7", c.im, "x"))
-		want := `{"title":"Bad Request","status":400,"errors":[{"location":"header.If-Match","message":"` + c.msg + `","rule":"type"}]}`
+		want := `{"title":"Bad Request","status":400,"detail":"header.If-Match: ` + c.msg + `","errors":[{"location":"header.If-Match","message":"` + c.msg + `","rule":"type"}]}`
 		if r.Status != 400 || r.Text() != want || st.doc.Title != "first" {
 			t.Errorf("If-Match %.20q: %d %s", c.im, r.Status, r.Text())
 		}

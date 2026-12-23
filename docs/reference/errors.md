@@ -10,6 +10,7 @@ Every error answer the framework writes is `application/problem+json` with wire 
 {
   "title": "Bad Request",
   "status": 400,
+  "detail": "path.id: expected an integer (and more)",
   "errors": [
     {"location": "path.id", "message": "expected an integer", "rule": "type"},
     {"location": "body.room", "message": "must be between 3 and 40 characters", "rule": "length", "min": 3, "max": 40},
@@ -19,6 +20,8 @@ Every error answer the framework writes is `application/problem+json` with wire 
   "request_id": "9f3a..."
 }
 ```
+
+`detail` is made from the first entry: its `location`, a colon and its `message`, followed by ` (and 1 more)` with two entries (and so on), or ` (and more)` when the list was truncated. An entry with no location gives the message alone.
 
 An entry has `location` and `message`, and may have `rule`, a machine-readable code, with `min` and `max` for the three rules that have bounds (a side the field does not bound, such as the top of `validate:"min=0"`, is left out; a `range` on a float type carries them as JSON numbers, `"min":0.01`), and a `format` member naming the format for the rule `format`. `type` is a value of the wrong type (a text value of a path, a query or a form that is not UTF-8 is one, with `expected valid UTF-8 text`), `required` a missing member, `length` a string outside its `min`, `max` or `len`, `range` an integer or a float outside its bounds, `items` a list outside its count, `members` a map outside its count (with `min` and `max`), `unique` an item that repeats an earlier one of a `unique` list (located at that item, no members), `multiple` a number that is not a multiple of its `multipleof` step (the step is the member `multiple`; a float `range` with `gt` or `lt` names that side `exclusive_min` or `exclusive_max` instead of `min` or `max`), `format` a string that is not of its checked format (`email`, `uri`, `hostname`, `ipv4`, `ipv6`, `ip`, `date`, `date-time` or `uuid`, `url` named `uri`; the entry names it in `format`), `pattern` a string that does not match its `pattern` tag (no bounds), `values` a value outside its `oneof`, and `readonly` a `Body` member only the server sends ([rule tags](./input.md#rule-tags)). A mistake with no code has no `rule` member, and an `Invalid` from `Validate` has none. A rule and its bounds never contain the client's value. Decision: [ADR 0012](../adr/0012-client-errors-are-400-problem-json.md).
 

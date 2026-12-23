@@ -416,19 +416,14 @@ func TestTheDefaultBodyTimeoutOfAnUploadRouteIsDerivedFromMaxBodyAndLogged(t *te
 		a.Public().Post("/set", collect, bites.MaxBody(32<<20), bites.BodyTimeout(90*time.Second), bites.MaxInFlight(3))
 	})
 	srv.Do(bitetest.Request{Method: "GET", Target: "/nothing"}) // the settings are logged when serving starts
-	log := lb.String()
-	for _, want := range []string{
-		`setting="upload POST /big: body timeout" value=4m16s source=default`,
-		`setting="upload POST /small: body timeout" value=30s source=default`,
-		`setting="upload POST /set: body timeout" value=1m30s source=custom`,
-		`setting="upload POST /big: in flight" value=unlimited source=default`,
-		`setting="upload POST /set: in flight" value=3 source=custom`,
-		`setting="upload POST /big: max body bytes" value=33554432 source=custom`,
-	} {
-		if !strings.Contains(log, want) {
-			t.Errorf("the start-up log lacks %s\n%s", want, log)
-		}
-	}
+	wantSettings(t, lb.String(),
+		"routes.POST /big.body_timeout=4m16s",
+		"routes.POST /small.body_timeout=30s",
+		"routes.POST /set.body_timeout=1m30s custom",
+		"routes.POST /big.in_flight=unlimited",
+		"routes.POST /set.in_flight=3 custom",
+		"routes.POST /big.max_body_bytes=33554432 custom",
+	)
 }
 
 func TestADeclaredLengthOverMaxBodyIsA413BeforeContinueAndAChunkedBodyOverItIsA413AsItArrives(t *testing.T) {
@@ -1168,14 +1163,7 @@ func TestABodyReaderRouteGetsTheSameDerivedBodyTimeoutAsAnUpload(t *testing.T) {
 		a.Public().Put("/big/{name}", sumBody, bites.MaxBody(32<<20), bites.MaxInFlight(2))
 	})
 	srv.Do(bitetest.Request{Method: "GET", Target: "/nothing"})
-	for _, want := range []string{
-		`setting="upload PUT /big/{name}: body timeout" value=4m16s source=default`,
-		`setting="upload PUT /big/{name}: in flight" value=2 source=custom`,
-	} {
-		if !strings.Contains(lb.String(), want) {
-			t.Errorf("the start-up log lacks %s\n%s", want, lb.String())
-		}
-	}
+	wantSettings(t, lb.String(), "routes.PUT /big/{name}.body_timeout=4m16s", "routes.PUT /big/{name}.in_flight=2 custom")
 }
 
 // The body timeout of a route whose body is read whole (ADR 0044, ADR 0024).
@@ -1202,15 +1190,12 @@ func TestAByteSliceRouteWithAnEightMiBMaxBodyGetsADerivedBodyTimeoutThatIsLogged
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	log := lb.String()
-	for _, want := range []string{
-		`setting="route PUT /parts: body timeout, derived from max body bytes" value=1m4s source=default`,
-		`setting="route PUT /parts: max body bytes" value=8388608 source=custom`,
-	} {
-		if !strings.Contains(log, want) {
-			t.Errorf("the start-up log lacks %s\n%s", want, log)
-		}
-	}
-	for _, not := range []string{"PUT /small: body timeout", "PUT /set: body timeout"} {
+	wantSettings(t, log,
+		"routes.PUT /parts.body_timeout=1m4s",
+		"routes.PUT /parts.body_timeout_derived_from=max_body_bytes",
+		"routes.PUT /parts.max_body_bytes=8388608 custom",
+	)
+	for _, not := range []string{"PUT /small.body_timeout", "PUT /set.body_timeout"} {
 		if strings.Contains(log, not) {
 			t.Errorf("the start-up log says %q for a route whose timeout was not derived\n%s", not, log)
 		}
@@ -1269,14 +1254,9 @@ func TestTheWorstCaseOfUploadsPastWhatAnInt64HoldsIsLoggedAsAProduct(t *testing.
 		a.Public().Post("/few", take, bites.MaxBody(2<<20), bites.MaxInFlight(2))
 	})
 	srv.Do(bitetest.Request{Method: "GET", Target: "/nothing"}) // the settings are logged when serving starts
-	log := lb.String()
-	for _, want := range []string{
-		`setting="upload POST /body: worst case" value="2 x 9223372036854775807 bytes of disk and 524288 bytes of memory (2 in flight)"`,
-		`setting="upload POST /many: worst case" value="9223372036854775807 x 2097152 bytes of disk and 9223372036854775807 x 262144 bytes of memory (9223372036854775807 in flight)"`,
-		`setting="upload POST /few: worst case" value="4194304 bytes of disk and 524288 bytes of memory (2 in flight)"`,
-	} {
-		if !strings.Contains(log, want) {
-			t.Errorf("the start-up log lacks %s\n%s", want, log)
-		}
-	}
+	wantSettings(t, lb.String(),
+		`routes.POST /body.worst_case="2 x 9223372036854775807 bytes of disk and 524288 bytes of memory (2 in flight)"`,
+		`routes.POST /many.worst_case="9223372036854775807 x 2097152 bytes of disk and 9223372036854775807 x 262144 bytes of memory (9223372036854775807 in flight)"`,
+		`routes.POST /few.worst_case="4194304 bytes of disk and 524288 bytes of memory (2 in flight)"`,
+	)
 }

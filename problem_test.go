@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
@@ -518,6 +520,111 @@ func TestAnErrorStatusTheDocumentDoesNotListIsWarnedOfOncePerRouteAndStatus(t *t
 	log := lb.String()
 	if n := strings.Count(log, "does not list"); n != 1 || !strings.Contains(log, "route=/a") || !strings.Contains(log, "status=404") {
 		t.Fatalf("want one warning for /a, got %d:\n%s", n, log)
+	}
+}
+
+func TestAStatusTheErrorMapperGivesThatTheDocumentDoesNotListIsWarnedOfAndTheMapperRunsOncePerRequest(t *testing.T) {
+	errNoDeal, errOdd, errBroken, errPlain := errors.New("no such deal"), errors.New("odd"), errors.New("broken"), errors.New("plain")
+	var calls atomic.Int32
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/mapped", failWith(fmt.Errorf("load: %w", errNoDeal)))
+		app.Public().Get("/listed", failWith(errNoDeal), bites.ErrorStatuses(404))
+		app.Public().Get("/hidden", failWith(errNoDeal), bites.Undocumented())
+		app.Public().Get("/odd", failWith(errOdd))
+		app.Public().Get("/broken", failWith(errBroken))
+		app.Public().Get("/plain", failWith(errPlain))
+	}, func(o *bites.Options) {
+		o.ErrorMapper = func(err error) *bites.StatusError {
+			calls.Add(1)
+			switch {
+			case errors.Is(err, errNoDeal):
+				return bites.NotFound("no such deal")
+			case errors.Is(err, errOdd):
+				return bites.NewError(200, "not an error status")
+			case errors.Is(err, errBroken):
+				return bites.InternalServerError("broken")
+			}
+			return nil
+		}
+	})
+	paths := []string{"/mapped", "/listed", "/hidden", "/odd", "/broken", "/plain"}
+	for range 3 {
+		for _, p := range paths {
+			srv.Do(req("GET", p))
+		}
+	}
+	if n := calls.Load(); n != int32(3*len(paths)) {
+		t.Errorf("the mapper ran %d times for %d failed requests", n, 3*len(paths))
+	}
+	log := lb.String()
+	if n := strings.Count(log, "does not list"); n != 1 || !strings.Contains(log, "status=404 method=GET route=/mapped") {
+		t.Fatalf("want one warning, for /mapped, got %d:\n%s", n, log)
+	}
+}
+
+type countedStatus struct{ calls *atomic.Int32 }
+
+func (countedStatus) Error() string { return "counted" }
+
+func (c countedStatus) HTTPError() *bites.StatusError {
+	c.calls.Add(1)
+	return bites.NotFound("no such deal")
+}
+
+func TestHTTPErrorIsCalledOncePerAnswerOnADocumentedRoute(t *testing.T) {
+	var calls atomic.Int32
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/a", failWith(countedStatus{&calls}))
+	})
+	srv.Do(req("GET", "/a"))
+	if n := calls.Load(); n != 1 {
+		t.Errorf("HTTPError ran %d times for one answer", n)
+	}
+	if !strings.Contains(lb.String(), "status=404 method=GET route=/a") {
+		t.Errorf("no warning:\n%s", lb.String())
+	}
+}
+
+func TestAnAnswerThatListsLocatedErrorsIsNotWarnedOfAsAnotherErrorInTheChain(t *testing.T) {
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Public().Get("/a", func(context.Context, struct {
+			Q string `query:"q"`
+		}) (struct{}, error) {
+			return struct{}{}, errors.Join(bites.InvalidAt("query.q", "names no thing"), bites.NotFound("no such deal"))
+		})
+	})
+	if r := srv.Do(req("GET", "/a?q=x")); r.Status != 400 {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+	if strings.Contains(lb.String(), "does not list") {
+		t.Fatalf("warned of a status that was not answered:\n%s", lb.String())
+	}
+}
+
+func TestAnErrorReturnedToAClientThatLeftIsNotWarnedOf(t *testing.T) {
+	started, done := make(chan struct{}), make(chan struct{})
+	srv, lb := startLogged(t, func(app *bites.App) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+			defer close(done)
+			return next.Call(ctx), nil
+		}))
+		app.Public().Get("/a", func(ctx context.Context, _ Empty) (Empty, error) {
+			close(started)
+			<-ctx.Done()
+			return Empty{}, bites.NotFound("no such deal")
+		})
+	})
+	conn := srv.Conn("203.0.113.9:1")
+	fmt.Fprint(conn, "GET /a HTTP/1.1\r\nHost: x\r\n\r\n")
+	<-started
+	conn.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request did not end")
+	}
+	if strings.Contains(lb.String(), "does not list") {
+		t.Fatalf("warned of an answer nobody was sent:\n%s", lb.String())
 	}
 }
 

@@ -4,7 +4,7 @@
 
 **Reference:** [`Limits`, route options](../reference/app.md#limits) · **Design:** [Limits](../design/limits.md)
 
-A server with no limit has one anyway: its memory. bites sets every limit, and none can be switched off. The start-up log marks each one `default` or `custom`.
+A server with no limit has one anyway: its memory. bites sets every limit, and none can be switched off. The start-up log states each one and lists those you set.
 
 A zero field of [`Limits`](../reference/app.md#limits) takes its default. A negative one makes `New` panic: a `-1` read from a config as "unlimited" is a mistake to stop at boot, not to replace silently.
 
@@ -53,12 +53,10 @@ Give [`Limits`](../reference/app.md#limits) to [`Options.Limits`](../reference/a
 
 The values are in `Limits.withDefaults`. The errors listed in one 400 are capped at **20**, not configurable.
 
-The start-up log marks each limit on its own line, so a limit you set is `custom` even when its neighbours are `default`:
+The start-up record lists in `custom` what you set, so a limit left at its default is not there:
 
 ```text
-level=INFO msg="bites: settings" setting="max body bytes" value=4194304 source=custom
-level=INFO msg="bites: settings" setting="idle timeout" value=2m0s source=custom
-level=INFO msg="bites: settings" setting="write timeout" value=10s source=custom
+level=INFO msg="bites: settings" naming=snake_case max_head_bytes=8192 max_header_fields=100 max_body_bytes=4194304 head_timeout=10s body_timeout=30s idle_timeout=2m0s write_timeout=10s tls_handshake_timeout=10s handler_timeout=30s max_connections=471852 json_depth=64 max_refused_drain_bytes=262144 errors_listed_in_a_400=20 shutdown_grace=25s health_paths="/livez, /readyz (public)" hosts="api.example.com (any other is a 421)" idle_connections_park=on unknown_query_keys=rejected trusted_proxies=none custom="[max_body_bytes idle_timeout write_timeout hosts]"
 ```
 
 ## Raising the body limit for one route
@@ -104,7 +102,7 @@ A route with `MaxBody(8<<20)` waits **64 s**, because 30 s would need 2.2 Mbit/s
 - `Limits.MaxFormBytes`, when the form has a text field;
 - 1 KiB of framing for each of `MaxParts` parts (128 KiB by default).
 
-The start-up log shows it as `upload POST /x: max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts` with `source=default`.
+The start-up log shows it as the route's `max_body_bytes`, with `max_body_bytes_derived_from`, and not in `custom`.
 
 A `MaxBody` you give is kept when it is at least that sum, and refused, naming the number, when it is smaller. A file field with no `maxsize`, or a list with no `max`, cannot be summed, so the route needs a `MaxBody` as an `Upload` does.
 

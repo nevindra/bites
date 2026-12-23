@@ -880,11 +880,10 @@ func TestEachServiceFunctionLogsWhenItEndsAndAFailureLogsTheError(t *testing.T) 
 func TestTheStartUpSettingsListTheComponentsAndTheComponentTimeoutAsDefaultOrCustom(t *testing.T) {
 	for _, tc := range []struct {
 		timeout time.Duration
-		source  string
-		value   string
+		want    string
 	}{
-		{0, "default", "30s"},
-		{time.Minute, "custom", "1m0s"},
+		{0, "component_timeout=30s"},
+		{time.Minute, "component_timeout=1m0s custom"},
 	} {
 		lb, log := newSvcLogBuf()
 		app := bites.New(bites.Options{Logger: log, ComponentTimeout: tc.timeout})
@@ -892,15 +891,7 @@ func TestTheStartUpSettingsListTheComponentsAndTheComponentTimeoutAsDefaultOrCus
 		app.Manage(bites.Service{Name: "db", Stop: func(context.Context) error { return nil }})
 		app.Manage(bites.Service{Name: "queue", Stop: func(context.Context) error { return nil }})
 		bites.StartForTest(app)
-		s := lb.String()
-		for _, want := range []string{
-			`setting=components value="db, queue" source=custom`,
-			"setting=\"component timeout\" value=" + tc.value + " source=" + tc.source,
-		} {
-			if !strings.Contains(s, want) {
-				t.Errorf("the settings lack %s:\n%s", want, s)
-			}
-		}
+		wantSettings(t, lb.String(), `components="db, queue" custom`, tc.want)
 	}
 }
 
@@ -1767,22 +1758,21 @@ func TestTheStartUpSettingsStateEverySettingThatWasGiven(t *testing.T) {
 		Types: []bites.TypeInfo{bites.TextFormat[testuuid.UUID]("uuid")},
 	})
 	bites.StartForTest(app)
-	s := lb.String()
-	for _, want := range []string{
-		`setting="shutdown delay" value=5s source=custom`, `setting=origins value=any source=custom`,
-		`setting=decompression value=gzip source=custom`, `setting="websocket compression min size bytes" value=256 source=custom`,
-		`setting="trace context" value=on source=custom`, `setting=observers value=*observe.`,
-		`setting="error mapper" value=given source=custom`, `setting="auth realm" value=shop source=custom`,
-		`setting=clock value=*bitetest.Clock source=custom`, `setting=types`,
-	} {
-		if !strings.Contains(s, want) {
-			t.Errorf("the settings lack %s:\n%s", want, s)
+	wantSettings(t, lb.String(),
+		"shutdown_delay=5s custom", "origins=any custom", "decompression=gzip custom",
+		"websocket_compression_min_size_bytes=256 custom", "trace_context=on custom",
+		`error_mapper=given custom`, "auth_realm=shop custom", "clock=*bitetest.Clock custom",
+	)
+	for _, want := range []string{" observers=*observe.", " types="} {
+		if !strings.Contains(lb.String(), want) {
+			t.Errorf("the settings lack %s:\n%s", want, lb.String())
 		}
 	}
 	lb, log = newSvcLogBuf()
 	app = bites.New(bites.Options{Logger: log, Origins: []string{"https://shop.example"}})
 	bites.StartForTest(app)
-	if s := lb.String(); !strings.Contains(s, `setting=origins value=https://shop.example source=custom`) || strings.Contains(s, `setting="shutdown delay"`) || strings.Contains(s, "setting=observers") {
+	wantSettings(t, lb.String(), "origins=https://shop.example custom")
+	if s := lb.String(); strings.Contains(s, " shutdown_delay=") || strings.Contains(s, " observers=") {
 		t.Errorf("the settings:\n%s", s)
 	}
 }

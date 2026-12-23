@@ -18,7 +18,7 @@ set by:  bites.New(bites.Options{Limits: Limits{...}})   zero field = default, n
          MaxBody, BodyTimeout, MaxParts, MaxInFlight     as options on a route (a []RouteOption shares them)
 ```
 
-The start-up log prints every limit, each marked `default` or `custom` on its own line, and the effective connection limit is the computed number, not the word "default".
+The start-up record holds every limit under its own key, lists in `custom` the ones the application set, and the effective connection limit is the computed number, not the word "default".
 
 ## Rules
 

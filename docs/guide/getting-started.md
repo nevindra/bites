@@ -157,7 +157,7 @@ GET /notes/abc?shout=maybe HTTP/1.1
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"},{"location":"query.shout","message":"expected true or false","rule":"type"}]}
+{"title":"Bad Request","status":400,"detail":"path.id: expected an integer (and 1 more)","errors":[{"location":"path.id","message":"expected an integer","rule":"type"},{"location":"query.shout","message":"expected true or false","rule":"type"}]}
 ```
 
 The message never echoes the value the client sent. Bodies are checked the same way: an empty title or an unknown member is a 400. A body with no `Content-Type` is a **415**. See [Requests](./requests.md) and [Errors](./errors.md).

@@ -462,7 +462,7 @@ func TestAnUnsignedQueryValueIsHeldToItsRulesAndTheDocumentStatesThem(t *testing
 		t.Fatalf("%d %s", r.Status, r.Body)
 	}
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/u?port=1001&pick=3&big=1&step=6"}), 400,
-		`{"title":"Bad Request","status":400,"errors":[`+
+		`{"title":"Bad Request","status":400,"detail":"query.port: expected an integer between 1 and 1000 (and 3 more)","errors":[`+
 			`{"location":"query.port","message":"expected an integer between 1 and 1000","rule":"range","min":1,"max":1000},`+
 			`{"location":"query.pick[0]","message":"expected one of: 1, 2","rule":"values"},`+
 			`{"location":"query.big","message":"expected an integer of at least 2","rule":"range","min":2},`+

@@ -69,7 +69,7 @@ type Limits struct {
 	// needs longer gives Timeout(d); one with a Body of any kind gets HandlerTimeout plus its
 	// BodyTimeout, because the body is read inside the deadline. A Stream or Events is
 	// bounded only until it is returned. A WebSocket and the routes the app registers for
-	// itself are not under it. The start-up log marks it default or custom. The deadline never
+	// itself are not under it. The start-up log states it as handler_timeout. The deadline never
 	// fires early and fires on time, so bitetest.Clock.Advance(d) reaches it; when several pass
 	// close together, one fires at most an eighth of HandlerTimeout late (1 s at the default).
 	HandlerTimeout time.Duration
@@ -247,7 +247,8 @@ func (l Limits) withDefaults() Limits {
 
 // Options are the settings of an App (ADR 0026), given to New: everything is set on the
 // instance, nothing is global. A zero field is the safe default its comment names, and the
-// start-up log says, line by line, which settings are the defaults and which were given. A value
+// start-up log states every setting in one "bites: settings" record, whose "custom" attribute
+// lists the keys that were given. A value
 // that cannot work panics in New with the line of the call.
 type Options struct {
 	// Logger is where the start-up settings, handler errors and recovered panics go. Nil is
@@ -1242,34 +1243,39 @@ func (a *App) start() *engine.Server {
 	return a.srv
 }
 
-// logSettings is the start-up line per setting, marked default or custom (ADR 0026). Every limit
-// of ADR 0024 that the app has is listed, each marked on its own: a limit is custom when the
-// user gave it a value, even if another limit was left at its default.
+// logSettings writes the settings in force as one record, "bites: settings", with an attribute for
+// each and "custom" listing the keys the application set (ADR 0026). Every limit of ADR 0024 that
+// the app has is in it, each judged on its own: a limit is custom when the user gave it a value,
+// even if another limit was left at its default. An application that builds an App in each test
+// reads its own failure under one such record, not one for every setting.
 func (a *App) logSettings() {
-	mark := func(custom bool) string {
-		if custom {
-			return "custom"
-		}
-		return "default"
-	}
 	l, g := a.limits, a.given
-	log := func(setting string, value any, custom bool) {
-		a.log.Info("bites: settings", "setting", setting, "value", value, "source", mark(custom))
+	attrs := make([]slog.Attr, 0, 48)
+	custom := []string{} // not nil, so a JSON log says [] and not null
+	log := func(key string, value any, isCustom bool) {
+		attrs = append(attrs, slog.Any(key, value))
+		if isCustom {
+			custom = append(custom, key)
+		}
 	}
-	a.log.Info("bites: settings", "setting", "naming", "source", mark(a.custom["naming"]))
-	log("max head bytes", l.MaxHead, g.MaxHead > 0)
-	log("max header fields", l.MaxFields, g.MaxFields > 0)
-	log("max body bytes", l.MaxBody, g.MaxBody > 0)
-	log("head timeout", l.HeadTimeout, g.HeadTimeout > 0)
-	log("body timeout", l.BodyTimeout, g.BodyTimeout > 0)
-	log("idle timeout", l.IdleTimeout, g.IdleTimeout > 0)
-	log("write timeout", l.WriteTimeout, g.WriteTimeout > 0)
-	log("tls handshake timeout", l.HandshakeTimeout, g.HandshakeTimeout > 0)
-	log("handler timeout", l.HandlerTimeout, g.HandlerTimeout > 0)
-	log("max connections", l.MaxConns, g.MaxConns > 0)
-	log("json depth", l.MaxDepth, g.MaxDepth > 0)
-	log("max refused drain bytes", l.MaxRefusedDrain, g.MaxRefusedDrain > 0)
-	log("errors listed in a 400", maxErrors, false)
+	naming := "snake_case"
+	if a.custom["naming"] {
+		naming = "given"
+	}
+	log("naming", naming, a.custom["naming"])
+	log("max_head_bytes", l.MaxHead, g.MaxHead > 0)
+	log("max_header_fields", l.MaxFields, g.MaxFields > 0)
+	log("max_body_bytes", l.MaxBody, g.MaxBody > 0)
+	log("head_timeout", l.HeadTimeout, g.HeadTimeout > 0)
+	log("body_timeout", l.BodyTimeout, g.BodyTimeout > 0)
+	log("idle_timeout", l.IdleTimeout, g.IdleTimeout > 0)
+	log("write_timeout", l.WriteTimeout, g.WriteTimeout > 0)
+	log("tls_handshake_timeout", l.HandshakeTimeout, g.HandshakeTimeout > 0)
+	log("handler_timeout", l.HandlerTimeout, g.HandlerTimeout > 0)
+	log("max_connections", l.MaxConns, g.MaxConns > 0)
+	log("json_depth", l.MaxDepth, g.MaxDepth > 0)
+	log("max_refused_drain_bytes", l.MaxRefusedDrain, g.MaxRefusedDrain > 0)
+	log("errors_listed_in_a_400", maxErrors, false)
 	a.formatless.Range(func(k, v any) bool {
 		t := k.(reflect.Type)
 		if t.Name() == "ULID" {
@@ -1285,13 +1291,13 @@ func (a *App) logSettings() {
 			names[i] = e.Name
 		}
 		log("components", strings.Join(names, ", "), true)
-		log("component timeout", a.life.wait(), a.custom["component timeout"])
+		log("component_timeout", a.life.wait(), a.custom["component timeout"])
 	}
-	log("shutdown grace", a.grace, a.custom["shutdown grace"])
+	log("shutdown_grace", a.grace, a.custom["shutdown grace"])
 	if h := &a.health; h.on {
-		log("health paths", h.live+", "+h.ready+" (public)", a.custom["health"])
+		log("health_paths", h.live+", "+h.ready+" (public)", a.custom["health"])
 	} else {
-		log("health paths", "off", true)
+		log("health_paths", "off", true)
 	}
 	if a.hosts != nil {
 		log("hosts", a.hosts.list+" (any other is a 421)", true)
@@ -1306,77 +1312,93 @@ func (a *App) logSettings() {
 	if a.noPark {
 		parking = "off"
 	}
-	log("idle connections park", parking, a.noPark)
+	log("idle_connections_park", parking, a.noPark)
 	unknownQuery := "rejected"
 	if a.acceptUnknownQuery {
 		unknownQuery = "ignored"
 	}
-	log("unknown query keys", unknownQuery, a.acceptUnknownQuery)
+	log("unknown_query_keys", unknownQuery, a.acceptUnknownQuery)
 	if p := a.proxies; p != nil {
-		log("trusted proxies", fmt.Sprintf("%v, unix sockets %v, header %s, forwarded host %v, forwarded prefix %v", p.prefixes, p.unix, p.header, p.host, p.prefix), true)
+		log("trusted_proxies", fmt.Sprintf("%v, unix sockets %v, header %s, forwarded host %v, forwarded prefix %v", p.prefixes, p.unix, p.header, p.host, p.prefix), true)
 	} else {
-		log("trusted proxies", "none", false)
+		log("trusted_proxies", "none", false)
 	}
 	if a.compressBy != "" {
 		log("compression", a.codings(), true)
-		log("compression min size bytes", max(a.compress.MinSize, engine.CompressDefaultMinSize), a.compress.MinSize > 0)
+		log("compression_min_size_bytes", max(a.compress.MinSize, engine.CompressDefaultMinSize), a.compress.MinSize > 0)
 	}
 	if a.wsRoutes > 0 {
-		log("websocket max message bytes", l.MaxMessage, g.MaxMessage > 0)
-		log("websocket message timeout", l.MessageTimeout, g.MessageTimeout > 0)
-		log("websocket reassembly budget bytes", l.ReassemblyBudget, g.ReassemblyBudget > 0)
-		log("websocket send queue bytes", l.SendQueue, g.SendQueue > 0)
-		log("websocket send budget bytes", l.SendBudget, g.SendBudget > 0)
-		log("websocket sockets per client address", l.MaxSocketsPerAddr, g.MaxSocketsPerAddr > 0)
-		log("websocket heartbeat interval", l.HeartbeatInterval, g.HeartbeatInterval > 0)
-		log("websocket missed pongs before close", l.MissedPongs, g.MissedPongs > 0)
+		log("websocket_max_message_bytes", l.MaxMessage, g.MaxMessage > 0)
+		log("websocket_message_timeout", l.MessageTimeout, g.MessageTimeout > 0)
+		log("websocket_reassembly_budget_bytes", l.ReassemblyBudget, g.ReassemblyBudget > 0)
+		log("websocket_send_queue_bytes", l.SendQueue, g.SendQueue > 0)
+		log("websocket_send_budget_bytes", l.SendBudget, g.SendBudget > 0)
+		log("websocket_sockets_per_client_address", l.MaxSocketsPerAddr, g.MaxSocketsPerAddr > 0)
+		log("websocket_heartbeat_interval", l.HeartbeatInterval, g.HeartbeatInterval > 0)
+		log("websocket_missed_pongs_before_close", l.MissedPongs, g.MissedPongs > 0)
 		spread := 3 * time.Second
 		if a.webSocketCloseSpread > 0 {
 			spread = a.webSocketCloseSpread
 		}
-		log("websocket shutdown close spread, at most", spread, a.webSocketCloseSpread > 0)
+		log("websocket_shutdown_close_spread_at_most", spread, a.webSocketCloseSpread > 0)
 	}
 	hasInFlight := g.UploadRetryAfter > 0
+	var tmpfs bool
+	var uploadDir string
+	var routes []slog.Attr
 	for _, u := range a.uploads {
-		if u.plain {
-			log("route "+u.label+": max body bytes", u.maxBody, true)
-			log("route "+u.label+": body timeout, derived from max body bytes", u.timeout, false)
-			continue
-		}
-		if u.derived {
-			log("upload "+u.label+": max body bytes, derived from the Form's MaxSize, MaxFormBytes and MaxParts", u.maxBody, false)
-		} else {
-			log("upload "+u.label+": max body bytes", u.maxBody, true)
-		}
-		log("upload "+u.label+": body timeout", u.timeout, u.timeoutExplicit)
-		if u.maxInFlight > 0 {
-			hasInFlight = true
-			log("upload "+u.label+": in flight", u.maxInFlight, true)
-		} else {
-			log("upload "+u.label+": in flight", "unlimited", false)
-		}
-		if u.multipart {
-			worst := fmt.Sprintf("%d bytes of disk and %d bytes of memory for each request in flight", u.maxBody, uploadRequestMemory)
-			if u.maxInFlight > 0 {
-				worst = fmt.Sprintf("%s of disk and %s of memory (%d in flight)", bytesInFlight(u.maxBody, u.maxInFlight), bytesInFlight(uploadRequestMemory, u.maxInFlight), u.maxInFlight)
-			} else if _, mem := a.uploadDirIsMemory(); mem {
-				worst = "unbounded: the upload directory is on tmpfs, so a file written to it is memory, and the route has no MaxInFlight"
+		var route []slog.Attr
+		set := func(key string, value any, isCustom bool) {
+			route = append(route, slog.Any(key, value))
+			if isCustom {
+				custom = append(custom, "routes."+u.label+"."+key)
 			}
-			log("upload "+u.label+": worst case", worst, false)
 		}
+		if u.plain {
+			set("max_body_bytes", u.maxBody, true)
+			set("body_timeout", u.timeout, false)
+			set("body_timeout_derived_from", "max_body_bytes", false)
+		} else {
+			set("max_body_bytes", u.maxBody, !u.derived)
+			if u.derived {
+				set("max_body_bytes_derived_from", "the Form's MaxSize, MaxFormBytes and MaxParts", false)
+			}
+			set("body_timeout", u.timeout, u.timeoutExplicit)
+			if u.maxInFlight > 0 {
+				hasInFlight = true
+				set("in_flight", u.maxInFlight, true)
+			} else {
+				set("in_flight", "unlimited", false)
+			}
+			if u.multipart {
+				worst := fmt.Sprintf("%d bytes of disk and %d bytes of memory for each request in flight", u.maxBody, uploadRequestMemory)
+				if u.maxInFlight > 0 {
+					worst = fmt.Sprintf("%s of disk and %s of memory (%d in flight)", bytesInFlight(u.maxBody, u.maxInFlight), bytesInFlight(uploadRequestMemory, u.maxInFlight), u.maxInFlight)
+				} else if _, mem := a.uploadDirIsMemory(); mem {
+					worst = "unbounded: the upload directory is on tmpfs, so a file written to it is memory, and the route has no MaxInFlight"
+				}
+				set("worst_case", worst, false)
+			}
+		}
+		routes = append(routes, slog.Attr{Key: u.label, Value: slog.GroupValue(route...)})
+	}
+	if len(routes) > 0 {
+		attrs = append(attrs, slog.Attr{Key: "routes", Value: slog.GroupValue(routes...)})
 	}
 	if hasInFlight {
-		log("upload retry after", l.UploadRetryAfter, g.UploadRetryAfter > 0)
+		log("upload_retry_after", l.UploadRetryAfter, g.UploadRetryAfter > 0)
 	}
 	if a.multiparts() {
-		log("upload files in memory, bytes", l.UploadMemory, g.UploadMemory > 0)
-		log("upload field bytes", l.MaxFieldBytes, g.MaxFieldBytes > 0)
-		log("upload text bytes", l.MaxFormBytes, g.MaxFormBytes > 0)
+		log("upload_files_in_memory_bytes", l.UploadMemory, g.UploadMemory > 0)
+		log("upload_field_bytes", l.MaxFieldBytes, g.MaxFieldBytes > 0)
+		log("upload_text_bytes", l.MaxFormBytes, g.MaxFormBytes > 0)
 		dir, mem := a.uploadDirIsMemory()
-		log("upload directory", dir, g.UploadDir != "")
-		if mem {
-			a.log.Warn("bites: the upload directory is on tmpfs, so a file written there is held in memory and the limit on memory does not bound it; set Limits.UploadDir to a directory on disk", "dir", dir)
-		}
+		log("upload_directory", dir, g.UploadDir != "")
+		tmpfs, uploadDir = mem, dir
+	}
+	a.log.LogAttrs(context.Background(), slog.LevelInfo, "bites: settings", append(attrs, slog.Any("custom", custom))...)
+	if tmpfs {
+		a.log.Warn("bites: the upload directory is on tmpfs, so a file written there is held in memory and the limit on memory does not bound it; set Limits.UploadDir to a directory on disk", "dir", uploadDir)
 	}
 }
 
@@ -1391,9 +1413,9 @@ func bytesInFlight(each int64, n int) string {
 
 // logGiven states the settings that have a value only when Options gave one (ADR 0026), so what
 // changes how the app answers, AnyOrigin above all, is in the log of the process that runs it.
-func (a *App) logGiven(log func(setting string, value any, custom bool)) {
+func (a *App) logGiven(log func(key string, value any, isCustom bool)) {
 	if a.health.delay > 0 {
-		log("shutdown delay", a.health.delay, true)
+		log("shutdown_delay", a.health.delay, true)
 	}
 	if p := a.origin; p != nil {
 		if p.any {
@@ -1410,14 +1432,14 @@ func (a *App) logGiven(log func(setting string, value any, custom bool)) {
 		log("decompression", strings.Join(codings, ", "), true)
 	}
 	if a.wsDeflate.On {
-		log("websocket compression min size bytes", a.wsDeflate.MinSize, true)
+		log("websocket_compression_min_size_bytes", a.wsDeflate.MinSize, true)
 	}
 	if a.traceOn {
 		value := "on"
 		if a.traceBegin {
 			value = "on, and begins a trace for a request with none"
 		}
-		log("trace context", value, true)
+		log("trace_context", value, true)
 	}
 	if len(a.obs) > 0 {
 		names := make([]string, len(a.obs))
@@ -1427,10 +1449,10 @@ func (a *App) logGiven(log func(setting string, value any, custom bool)) {
 		log("observers", strings.Join(names, ", "), true)
 	}
 	if a.errMapper != nil {
-		log("error mapper", "given", true)
+		log("error_mapper", "given", true)
 	}
 	if a.authRealm != "" {
-		log("auth realm", a.authRealm, true)
+		log("auth_realm", a.authRealm, true)
 	}
 	if a.custom["clock"] {
 		log("clock", fmt.Sprintf("%T", a.clk), true)

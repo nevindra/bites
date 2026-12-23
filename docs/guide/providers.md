@@ -188,7 +188,7 @@ A route whose Input asks for `Tenant`, with no `X-Tenant` sent, is answered befo
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"header.X-Tenant","message":"required","rule":"required"}]}
+{"title":"Bad Request","status":400,"detail":"header.X-Tenant: required","errors":[{"location":"header.X-Tenant","message":"required","rule":"required"}]}
 ```
 
 The body belongs to the Input. A `Body` or `Form` field in a Provider's dependencies is refused, since a Provider runs on routes whose bodies differ. A `path` tag is allowed only on a Router's Provider, for a wildcard of the Router's prefix: see [An object in the path](./policies.md#an-object-in-the-path). Elsewhere, ask for the value in the Input, or send it in a header.

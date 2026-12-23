@@ -24,7 +24,7 @@ type tagWithRules struct {
 func TestAValidateTagIsReadByBitesAndItsRuleIsA400NamingTheField(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/u", echo[tagWithRules]) })
 	wantProblem(t, srv.Do(jsonReq("POST", "/u", `{"name":"ab"}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"must be at least 3 characters","rule":"length","min":3}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body.name: must be at least 3 characters","errors":[{"location":"body.name","message":"must be at least 3 characters","rule":"length","min":3}]}`)
 	if r := srv.Do(jsonReq("POST", "/u", `{"name":"abc"}`)); r.Status != 200 {
 		t.Fatalf("status %d, want 200: %s", r.Status, r.Body)
 	}

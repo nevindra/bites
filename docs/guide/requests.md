@@ -145,7 +145,7 @@ Each such key is a 400 located `query.knid`, with the sentence `unknown query pa
 | the whole app | [`Options.AcceptUnknownQueryKeys`](../reference/app.md#options) |
 | refuse again on one route | [`RejectUnknownQueryKeys()`](../reference/input.md#rejectunknownquerykeys) |
 
-An API that clients reach through a link shortener or an analytics tag may need `AcceptUnknownQueryKeys`, because those add parameters to URLs the API did not ask for. The start-up log shows `unknown query keys` as `ignored` when the app accepts them.
+An API that clients reach through a link shortener or an analytics tag may need `AcceptUnknownQueryKeys`, because those add parameters to URLs the API did not ask for. The start-up log shows `unknown_query_keys` as `ignored` when the app accepts them.
 
 ## Reading a header or a cookie
 
@@ -374,7 +374,7 @@ Content-Type: application/json
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"path.shop_id","message":"expected an integer","rule":"type"},{"location":"query.express","message":"expected true or false","rule":"type"},{"location":"header.Idempotency-Key","message":"required","rule":"required"},{"location":"body.lines[1].qty","message":"expected an integer","rule":"type"},{"location":"body.note","message":"expected a string","rule":"type"}]}
+{"title":"Bad Request","status":400,"detail":"path.shop_id: expected an integer (and 4 more)","errors":[{"location":"path.shop_id","message":"expected an integer","rule":"type"},{"location":"query.express","message":"expected true or false","rule":"type"},{"location":"header.Idempotency-Key","message":"required","rule":"required"},{"location":"body.lines[1].qty","message":"expected an integer","rule":"type"},{"location":"body.note","message":"expected a string","rule":"type"}]}
 ```
 
 Three more answers:

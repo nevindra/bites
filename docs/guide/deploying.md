@@ -624,7 +624,7 @@ app = bites.New(bites.Options{Hosts: []string{
 }})
 ```
 - **What a 421 means**: the request reached the app with a host the list does not hold. Its problem+json names the host (`the host "10.4.0.17:9090" is not one this app serves: Options.Hosts does not list it`).
-- **The Observers see it**, so the access log and the metrics show the 421s of a name you forgot. The start-up log has a `hosts` line with the list as it was read.
+- **The Observers see it**, so the access log and the metrics show the 421s of a name you forgot. The start-up record has `hosts`, the list as it was read.
 - **Callers that use the address, not the name**: a Prometheus scrape of `/metrics` sends `Host: <pod IP>:<port>`. List the cluster's pod network as a prefix (`10.0.0.0/8`, or the CIDR your cluster gives pods).
 - **A prefix matches an address only, never a name.** `kubectl port-forward` sends `Host: localhost:<port>`, so it needs `localhost`.
 - **The kubelet's probes** of `/livez` and `/readyz` are answered whatever the host.
@@ -681,19 +681,15 @@ The serving call panics, since no peer could send the header, in three cases:
 
 ## The start-up log
 
-When the app starts serving, it logs each setting on its own line, marked `default` or `custom`. Read it once after a deploy to see what the process is really running with.
+When the app starts serving, it logs its settings as one `bites: settings` record. Each setting is an attribute. `custom` lists the ones you set. Read it once after a deploy to see what the process is really running with.
 
 ```text
-level=INFO msg="bites: settings" setting=naming source=default
-level=INFO msg="bites: settings" setting="max body bytes" value=1048576 source=default
-level=INFO msg="bites: settings" setting="write timeout" value=30s source=default
-level=INFO msg="bites: settings" setting="max connections" value=471852 source=default
-level=INFO msg="bites: settings" setting="idle connections park" value=on source=default
+level=INFO msg="bites: settings" naming=snake_case max_head_bytes=8192 max_header_fields=100 max_body_bytes=1048576 head_timeout=10s body_timeout=30s idle_timeout=1m0s write_timeout=30s tls_handshake_timeout=10s handler_timeout=30s max_connections=471852 json_depth=64 max_refused_drain_bytes=262144 errors_listed_in_a_400=20 shutdown_grace=25s health_paths="/livez, /readyz (public)" hosts="api.example.com (any other is a 421)" idle_connections_park=on unknown_query_keys=rejected trusted_proxies=none custom=[hosts]
 ```
 
 Each listener adds its own `bites: listening` line with its network, address, whether it is TLS and whether it reads the PROXY protocol.
 
-The settings lines cover:
+The record covers:
 
 - the head, fields, body, timeouts and the TLS handshake;
 - the effective connection limit, computed from the process's file descriptor limit, not the word "default";
@@ -702,20 +698,20 @@ The settings lines cover:
 - parking and the trusted proxies;
 - the codings and their minimum size, when compression is on;
 - the WebSocket limits, when the app has a WebSocket route;
-- each upload route's limits.
+- each upload route's limits, under `routes` and the route (`routes.POST /avatar.body_timeout`).
 
-A setting that exists only when given has a line only then, marked `custom`:
+A setting that exists only when given is there only then, and is listed in `custom`:
 
-| `Options` field | Line (`setting=`) |
+| `Options` field | Attribute |
 |---|---|
-| `ShutdownDelay` | `shutdown delay` |
+| `ShutdownDelay` | `shutdown_delay` |
 | `AnyOrigin`, `Origins` | `origins`: `any`, or the list |
 | `Decompression` | `decompression`: the codings |
-| `WebSocketCompression` | `websocket compression min size bytes` |
-| `TraceContext` | `trace context` |
+| `WebSocketCompression` | `websocket_compression_min_size_bytes` |
+| `TraceContext` | `trace_context` |
 | `Observers` | `observers`: their types |
-| `ErrorMapper` | `error mapper` |
-| `AuthRealm` | `auth realm` |
+| `ErrorMapper` | `error_mapper` |
+| `AuthRealm` | `auth_realm` |
 | `Clock` | `clock`: its type |
 | `Types` | `types`: each registration |
 

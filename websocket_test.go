@@ -195,7 +195,7 @@ func TestAPathParamThatIsNotANumberRefusesTheHandshakeWithA400NamingPathIDAndNoU
 	e := newRoom()
 	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
 	w := handshake(t, srv.Conn("203.0.113.9:4000"), "/rooms/abc")
-	want := `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
+	want := `{"title":"Bad Request","status":400,"detail":"path.id: expected an integer","errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
 	if w.status != 400 || w.body != want {
 		t.Fatalf("%d %s", w.status, w.body)
 	}
@@ -1457,21 +1457,18 @@ func TestShutdownSaysWhenHalfOfItsContextCutTheGoAwayWindowShorterThanAskedFor(t
 
 func TestTheStartUpSettingsMarkTheWebSocketCloseSpreadDefaultOrCustom(t *testing.T) {
 	for _, tc := range []struct {
-		spread        time.Duration
-		value, source string
+		spread time.Duration
+		want   string
 	}{
-		{0, "3s", "default"},
-		{10 * time.Second, "10s", "custom"},
+		{0, "websocket_shutdown_close_spread_at_most=3s"},
+		{10 * time.Second, "websocket_shutdown_close_spread_at_most=10s custom"},
 	} {
 		lb := &logBuf{}
 		app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(lb, nil)), WebSocketCloseSpread: tc.spread})
 
 		app.Public().WebSocket("/rooms/{id}", newRoom().join)
 		bites.StartForTest(app)
-		want := `setting="websocket shutdown close spread, at most" value=` + tc.value + " source=" + tc.source
-		if !strings.Contains(lb.String(), want) {
-			t.Errorf("the settings lack %s:\n%s", want, lb.String())
-		}
+		wantSettings(t, lb.String(), tc.want)
 	}
 }
 
@@ -1805,17 +1802,8 @@ func TestTheStartUpLogListsTheSocketsPerAddressLimitAndSaysWhetherItIsTheDefault
 	}
 	_, _, lb := startWS(t, route)
 	_, _, lb2 := startWS(t, route, func(o *bites.Options) { o.Limits = bites.Limits{MaxSocketsPerAddr: 8} })
-	for _, tc := range []struct{ log, want string }{
-		{lb.String(), "websocket sockets per client address"},
-		{lb2.String(), "websocket sockets per client address"},
-	} {
-		if !strings.Contains(tc.log, tc.want) {
-			t.Fatalf("the start-up log has no %q line:\n%s", tc.want, tc.log)
-		}
-	}
-	if !strings.Contains(lb.String(), "value=64") || !strings.Contains(lb2.String(), "value=8") {
-		t.Fatalf("the values are not 64 and 8:\n%s\n%s", lb.String(), lb2.String())
-	}
+	wantSettings(t, lb.String(), "websocket_sockets_per_client_address=64")
+	wantSettings(t, lb2.String(), "websocket_sockets_per_client_address=8 custom")
 }
 
 func TestACloseAtOfASocketThatIsClosingIsErrSocketClosedWhateverTheTime(t *testing.T) {

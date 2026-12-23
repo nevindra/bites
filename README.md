@@ -79,7 +79,7 @@ GET /users/abc
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}
+{"title":"Bad Request","status":400,"detail":"path.id: expected an integer","errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}
 ```
 
 A route that cannot work never starts. `app.Check()`, which `ListenAndServe` and `bitetest.New` call first, returns every such mistake at once, each naming the route, the field, the line, and what to change:

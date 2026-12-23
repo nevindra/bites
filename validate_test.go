@@ -40,7 +40,7 @@ func (in *Booking) Validate() error {
 func TestValidateRunsAfterDecodingAndItsErrorsAreTheSame400WithWireNames(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[Booking]) })
 	r := srv.Do(jsonReq("POST", "/b", `{"start":"2026-01-02T00:00:00Z","end":"2026-01-01T00:00:00Z","name":"root"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.end: must be after body.start (and 1 more)","errors":[`+
 		`{"location":"body.end","message":"must be after body.start"},`+
 		`{"location":"body.name","message":"is reserved"}]}`)
 	r = srv.Do(jsonReq("POST", "/b", `{"start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z","name":"ada"}`))
@@ -56,7 +56,7 @@ func TestValidateDoesNotRunWhenDecodingFailedSoItNeverSeesAHalfFilledInput(t *te
 	})
 	spyRan = &ran
 	r := srv.Do(jsonReq("POST", "/b", `{"n":"x"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.n","message":"expected an integer","rule":"type"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.n: expected an integer","errors":[{"location":"body.n","message":"expected an integer","rule":"type"}]}`)
 	if ran {
 		t.Fatal("Validate ran on an Input whose decoding failed")
 	}
@@ -86,12 +86,12 @@ func (in *CheckQuery) Validate() error {
 func TestValidateReportsALocationInAnySectionAndAWrappedFieldErrorIsFoundToo(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Get("/q", echo[CheckQuery]) })
 	wantProblem(t, srv.Do(req("GET", "/q?from=5&to=1")), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.to","message":"must not be before query.from"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"query.to: must not be before query.from","errors":[{"location":"query.to","message":"must not be before query.from"}]}`)
 	srv = start(t, func(app *bites.App) {
 		app.Public().Get("/w", func(_ context.Context, in wrapsInvalid) (struct{}, error) { return struct{}{}, nil })
 	})
 	wantProblem(t, srv.Do(req("GET", "/w")), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.x","message":"bad"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"query.x: bad","errors":[{"location":"query.x","message":"bad"}]}`)
 }
 
 type wrapsInvalid struct {
@@ -161,7 +161,7 @@ func TestAHandlerThatReturnsInvalidAnswersThe400ThatNamesTheFieldNotA500(t *test
 		})
 	})
 	wantProblem(t, srv.Do(jsonReq("POST", "/orders", `{"items":[{"product_id":1},{"product_id":42}]}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.items[1].product_id","message":"names no product"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body.items[1].product_id: names no product","errors":[{"location":"body.items[1].product_id","message":"names no product"}]}`)
 }
 
 func TestALocatedErrorJoinedToAStatusErrorIsStillThe400(t *testing.T) {
@@ -171,7 +171,49 @@ func TestALocatedErrorJoinedToAStatusErrorIsStillThe400(t *testing.T) {
 		})
 	})
 	wantProblem(t, srv.Do(req("GET", "/j")), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.slot","message":"is taken"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"query.slot: is taken","errors":[{"location":"query.slot","message":"is taken"}]}`)
+}
+
+type countOrder struct {
+	Body struct {
+		N int `validate:"min=1"`
+		M int `validate:"min=1"`
+	}
+}
+
+func TestA400ThatListsLocatedErrorsHasADetailMadeFromTheFirstOfThem(t *testing.T) {
+	srv := start(t, func(app *bites.App) {
+		app.Public().Post("/n", func(context.Context, countOrder) (struct{}, error) { return struct{}{}, nil })
+		app.Public().Get("/said", func(_ context.Context, in struct {
+			Q string `query:"q"`
+		}) (struct{}, error) {
+			return struct{}{}, errors.Join(bites.InvalidAt("query.q", "names no %q", in.Q), bites.BadRequest("never sent"))
+		})
+		app.Public().Get("/nowhere", func(context.Context, struct{}) (struct{}, error) {
+			return struct{}{}, bites.InvalidAt("", "the whole order is wrong")
+		})
+		app.Public().Get("/many", func(context.Context, struct{}) (struct{}, error) {
+			var errs []error
+			for range 25 {
+				errs = append(errs, bites.InvalidAt("body.n", "is wrong"))
+			}
+			return struct{}{}, errors.Join(errs...)
+		})
+	})
+	one := `{"location":"body.n","message":"expected an integer of at least 1","rule":"range","min":1}`
+	two := `{"location":"body.m","message":"expected an integer of at least 1","rule":"range","min":1}`
+	wantProblem(t, srv.Do(jsonReq("POST", "/n", `{"n":0,"m":1}`)), 400,
+		`{"title":"Bad Request","status":400,"detail":"body.n: expected an integer of at least 1","errors":[`+one+`]}`)
+	wantProblem(t, srv.Do(jsonReq("POST", "/n", `{"n":0,"m":0}`)), 400,
+		`{"title":"Bad Request","status":400,"detail":"body.n: expected an integer of at least 1 (and 1 more)","errors":[`+one+`,`+two+`]}`)
+	wantProblem(t, srv.Do(req("GET", "/said?q=%22x%22%0A")), 400,
+		`{"title":"Bad Request","status":400,"detail":"query.q: names no \"\\\"x\\\"\\n\"","errors":[{"location":"query.q","message":"names no \"\\\"x\\\"\\n\""}]}`)
+	wantProblem(t, srv.Do(req("GET", "/nowhere")), 400,
+		`{"title":"Bad Request","status":400,"detail":"the whole order is wrong","errors":[{"location":"","message":"the whole order is wrong"}]}`)
+	r := srv.Do(req("GET", "/many"))
+	if want := `{"title":"Bad Request","status":400,"detail":"body.n: is wrong (and more)","errors":[`; r.Status != 400 || !strings.HasPrefix(r.Text(), want) || !strings.HasSuffix(r.Text(), `],"truncated":true}`) {
+		t.Fatalf("%d %s\nwant the prefix %s", r.Status, r.Text(), want)
+	}
 }
 
 type tenant struct{ ID string }
@@ -188,7 +230,7 @@ func TestAProviderThatReturnsInvalidAnswersThe400BeforeTheHandlerRuns(t *testing
 		})
 	})
 	wantProblem(t, srv.Do(req("GET", "/t")), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"header.X-Tenant","message":"names no tenant"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"header.X-Tenant: names no tenant","errors":[{"location":"header.X-Tenant","message":"names no tenant"}]}`)
 	if ran {
 		t.Fatal("the handler ran after its Provider failed")
 	}
@@ -218,7 +260,7 @@ func TestValidateTagsAreCheckedInPathQueryHeaderAndCookieWithWireNames(t *testin
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	r := srv.Do(bitesReq("/c/0?q=&limit=0&tags=x&tags=&tags=z", "a", ""))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"path.id: expected an integer of at least 1 (and 5 more)","errors":[`+
 		`{"location":"path.id","message":"expected an integer of at least 1","rule":"range","min":1},`+
 		`{"location":"query.q","message":"must be at least 1 character","rule":"length","min":1},`+
 		`{"location":"query.limit","message":"expected an integer of at least 1","rule":"range","min":1},`+
@@ -255,7 +297,7 @@ func TestValidateTagsAreCheckedInAJSONBodyAndReportedWithTheOtherErrors(t *testi
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	r = srv.Do(jsonReq("POST", "/s", `{"name":"","nick":"abcd","code":"123","seats":-1,"opt":"a"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.name: must be at least 1 character (and 4 more)","errors":[`+
 		`{"location":"body.name","message":"must be at least 1 character","rule":"length","min":1},`+
 		`{"location":"body.nick","message":"must be at most 3 characters","rule":"length","min":0,"max":3},`+
 		`{"location":"body.code","message":"must be exactly 4 characters","rule":"length","min":4,"max":4},`+
@@ -272,7 +314,7 @@ func TestALengthIsCountedInCharactersNotBytes(t *testing.T) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	r = srv.Do(jsonReq("POST", "/s", `{"name":"x","nick":"日本語字","code":"日本語字"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.nick","message":"must be at most 3 characters","rule":"length","min":0,"max":3}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.nick: must be at most 3 characters","errors":[{"location":"body.nick","message":"must be at most 3 characters","rule":"length","min":0,"max":3}]}`)
 }
 
 func TestARuleFailureNeverEchoesTheClientsValue(t *testing.T) {
@@ -296,7 +338,7 @@ func TestADiveRuleOnAListNamesTheElementThatFails(t *testing.T) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	wantProblem(t, srv.Do(jsonReq("POST", "/p", `{"pals":["x",""]}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.pals[1]","message":"must be at least 1 character","rule":"length","min":1}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body.pals[1]: must be at least 1 character","errors":[{"location":"body.pals[1]","message":"must be at least 1 character","rule":"length","min":1}]}`)
 }
 
 type mixedValidated struct {
@@ -312,9 +354,9 @@ func TestARuleFailureStopsTheRequestBeforeValidateRuns(t *testing.T) {
 		app.Public().Post("/m", func(_ context.Context, in mixedValidated) (struct{}, error) { return struct{}{}, nil })
 	})
 	wantProblem(t, srv.Do(jsonReq("POST", "/m", `{"name":""}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"must be at least 1 character","rule":"length","min":1}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body.name: must be at least 1 character","errors":[{"location":"body.name","message":"must be at least 1 character","rule":"length","min":1}]}`)
 	wantProblem(t, srv.Do(jsonReq("POST", "/m", `{"name":"x"}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.name","message":"taken"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body.name: taken","errors":[{"location":"body.name","message":"taken"}]}`)
 }
 
 // ---- Rules carried by an application's own named types ----
@@ -338,7 +380,7 @@ type OwnRules struct {
 func TestAFieldsLengthRangeAndFormatTagsAreDecodingRulesAt400WithTheirLocations(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[OwnRules]) })
 	r := srv.Do(jsonReq("POST", "/b?guests=9&cc=nobody", `{"room":"ab","contact":"x","others":["a@b.co","c"]}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"query.guests: expected an integer between 1 and 6 (and 4 more)","errors":[`+
 		`{"location":"query.guests","message":"expected an integer between 1 and 6","rule":"range","min":1,"max":6},`+
 		`{"location":"query.cc","message":"must be an email address","rule":"format","format":"email"},`+
 		`{"location":"body.room","message":"must be between 3 and 8 characters","rule":"length","min":3,"max":8},`+
@@ -360,7 +402,7 @@ func TestAFormatThatFailsInABodyTheFastPathWouldTakeIsStillA400(t *testing.T) {
 	}
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[flat]) })
 	wantProblem(t, srv.Do(jsonReq("POST", "/b", `{"contact":"x"}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.contact","message":"must be an email address","rule":"format","format":"email"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body.contact: must be an email address","errors":[{"location":"body.contact","message":"must be an email address","rule":"format","format":"email"}]}`)
 	if r := srv.Do(jsonReq("POST", "/b", `{"contact":"a@b.co"}`)); r.Status != 200 || r.Text() != `{"body":{"contact":"a@b.co"}}` {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -404,7 +446,7 @@ type ListRules struct {
 func TestAListWhoseItemsBoundFailsIsA400AtTheListWithTheItemsRuleAndBounds(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[ListRules]) })
 	r := srv.Do(jsonReq("POST", "/b?tags=a&tags=b&tags=c&tags=d&ids=1", `{"labels":[],"cap":[1,2,3,4,5],"pair":[1,2],"mail":"a@b.co","ref":"x"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"query.tags: must have between 1 and 3 items (and 4 more)","errors":[`+
 		`{"location":"query.tags","message":"must have between 1 and 3 items","rule":"items","min":1,"max":3},`+
 		`{"location":"query.ids","message":"must have exactly 2 items","rule":"items","min":2,"max":2},`+
 		`{"location":"body.labels","message":"must have between 1 and 3 items","rule":"items","min":1,"max":3},`+
@@ -424,7 +466,7 @@ func TestAListLongerThanItsItemsBoundIsStoppedWithoutStoringTheRest(t *testing.T
 		app.Public().Post("/b", func(_ context.Context, in in) (struct{ N int }, error) { return struct{ N int }{len(in.Body)}, nil })
 	})
 	wantProblem(t, srv.Do(jsonReq("POST", "/b", `[1,2,3,`+strings.Repeat("4,", 1000)+`5]`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body","message":"must have at most 2 items","rule":"items","min":0,"max":2}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body: must have at most 2 items","errors":[{"location":"body","message":"must have at most 2 items","rule":"items","min":0,"max":2}]}`)
 }
 
 func TestTheAPIDocumentStatesItemsFormatAndAUUIDAsMinItemsMaxItemsAndFormat(t *testing.T) {
@@ -462,7 +504,7 @@ type PatternRules struct {
 func TestAValueThatDoesNotMatchItsPatternIsA400AtItsLocationWithTheRulePatternAndNoBounds(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[PatternRules]) })
 	r := srv.Do(jsonReq("POST", "/b?slug=Bad%20Slug&tags=ok&tags=NOT", `{"slug":"No Way","sku":"AB1","digit":"x","maybe":"UP"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"query.slug: must match the pattern (and 5 more)","errors":[`+
 		`{"location":"query.slug","message":"must match the pattern","rule":"pattern"},`+
 		`{"location":"query.tags[1]","message":"must match the pattern","rule":"pattern"},`+
 		`{"location":"body.slug","message":"must match the pattern","rule":"pattern"},`+
@@ -478,7 +520,7 @@ func TestAValueThatMatchesItsPatternAndLengthPassesAndAPatternWithoutAnchorsMatc
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	r = srv.Do(jsonReq("POST", "/b?slug=a-b&tags=x", `{"slug":"ok","sku":"abcd","digit":"abc"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.sku: must match the pattern (and 1 more)","errors":[`+
 		`{"location":"body.sku","message":"must match the pattern","rule":"pattern"},`+
 		`{"location":"body.digit","message":"must match the pattern","rule":"pattern"}]}`)
 }
@@ -560,24 +602,24 @@ func TestAnEmptyCSVValueIsAnEmptyListAndAMissingKeyIsRequired(t *testing.T) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/c?name=a"}), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.stage","message":"required","rule":"required"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"query.stage: required","errors":[{"location":"query.stage","message":"required","rule":"required"}]}`)
 }
 
 func TestACSVElementThatIsWrongNamesItsIndexAndAnEmptyElementIsDecodedNotDropped(t *testing.T) {
 	srv := csvSrv(t)
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/c?stage=won,bogus&name=a,,b&ids=1,x"}), 400,
-		`{"title":"Bad Request","status":400,"errors":[`+
+		`{"title":"Bad Request","status":400,"detail":"query.stage[1]: expected one of: won, lost, open (and 2 more)","errors":[`+
 			`{"location":"query.stage[1]","message":"expected one of: won, lost, open","rule":"values"},`+
 			`{"location":"query.name[1]","message":"must be at least 1 character","rule":"length","min":1},`+
 			`{"location":"query.ids[1]","message":"expected an integer","rule":"type"}]}`)
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/c?stage=won,&name=a"}), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.stage[1]","message":"expected one of: won, lost, open","rule":"values"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"query.stage[1]: expected one of: won, lost, open","errors":[{"location":"query.stage[1]","message":"expected one of: won, lost, open","rule":"values"}]}`)
 }
 
 func TestACSVKeySentTwiceIsA400SentMoreThanOnce(t *testing.T) {
 	srv := csvSrv(t)
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/c?stage=won&stage=lost&name=a"}), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.stage","message":"sent more than once"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"query.stage: sent more than once","errors":[{"location":"query.stage","message":"sent more than once"}]}`)
 }
 
 type CSVHeaderIn struct {
@@ -596,7 +638,7 @@ func TestACSVHeaderTrimsSpacesAroundCommasAndAnItemsBoundOnANamedCSVIsA400(t *te
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/h?stage=won,lost,open", Header: map[string][]string{"X-Ids": {"1"}}}), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.stage","message":"must have between 1 and 2 items","rule":"items","min":1,"max":2}]}`)
+		`{"title":"Bad Request","status":400,"detail":"query.stage: must have between 1 and 2 items","errors":[{"location":"query.stage","message":"must have between 1 and 2 items","rule":"items","min":1,"max":2}]}`)
 }
 
 func TestTheAPIDocumentDescribesACSVQueryAsAnArrayInFormStyleWithoutExplode(t *testing.T) {
@@ -669,7 +711,7 @@ func TestABoundEqualToTheBaseTypesLimitIsLeftOutOfTheDocument(t *testing.T) {
 func TestAOneSidedBoundIsAOneSidedSentenceAndAOneSidedMinMax(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Get("/o", echo[OneSidedIn]) })
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/o?a=-1&b=-1&c=-1&d=11&e=short"}), 400,
-		`{"title":"Bad Request","status":400,"errors":[`+
+		`{"title":"Bad Request","status":400,"detail":"query.a: expected an integer of at least 0 (and 4 more)","errors":[`+
 			`{"location":"query.a","message":"expected an integer of at least 0","rule":"range","min":0},`+
 			`{"location":"query.b","message":"expected an integer of at least 0","rule":"range","min":0},`+
 			`{"location":"query.c","message":"expected an integer between 0 and 2147483647","rule":"range","min":0,"max":2147483647},`+
@@ -774,7 +816,7 @@ type BoundsIn struct {
 func TestAFloatRangeIsA400WithTheRangeRuleAndNumericBoundsInEverySection(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[BoundsIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=0&floor=-1", `{"amount":2000000,"lines":[1,0],"extra":0.75,"mail":"a@b.co","site":"a:b","host":"h","v4":"1.2.3.4","v6":"::1","day":"2026-01-01","at":"2026-01-01T00:00:00Z","id":"123e4567-e89b-12d3-a456-426614174000","memo":"m"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"query.price: expected a number between 0.01 and 1000000 (and 4 more)","errors":[`+
 		`{"location":"query.price","message":"expected a number between 0.01 and 1000000","rule":"range","min":0.01,"max":1000000},`+
 		`{"location":"query.floor","message":"expected a number of at least 0","rule":"range","min":0},`+
 		`{"location":"body.amount","message":"expected a number between 0.01 and 1000000","rule":"range","min":0.01,"max":1000000},`+
@@ -788,7 +830,7 @@ func TestAFloatRangeIsA400WithTheRangeRuleAndNumericBoundsInEverySection(t *test
 func TestAValueOfACheckedFormatThatIsNotOfIt400sWithTheFormatRuleAndNeverEchoesTheValue(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[BoundsIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=1&floor=0", `{"amount":1,"lines":[],"mail":"SECRET","site":"/relative","host":"a_b","v4":"::1","v6":"1.2.3.4","day":"2026-02-30","at":"yesterday","id":"123","memo":"anything"}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.mail: must be an email address (and 7 more)","errors":[`+
 		`{"location":"body.mail","message":"must be an email address","rule":"format","format":"email"},`+
 		`{"location":"body.site","message":"must be an absolute URI","rule":"format","format":"uri"},`+
 		`{"location":"body.host","message":"must be a host name","rule":"format","format":"hostname"},`+
@@ -812,7 +854,7 @@ func TestACheckedFormatInTheQueryIsA400AtTheQueryLocation(t *testing.T) {
 	}
 	srv := start(t, func(app *bites.App) { app.Public().Get("/q", echo[in]) })
 	wantProblem(t, srv.Do(bitetest.Request{Method: "GET", Target: "/q?email=nope"}), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"query.email","message":"must be an email address","rule":"format","format":"email"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"query.email: must be an email address","errors":[{"location":"query.email","message":"must be an email address","rule":"format","format":"email"}]}`)
 }
 
 func TestTheAPIDocumentStatesAFloatRangeAsMinimumAndMaximumAndTheFormatsAsTheyWere(t *testing.T) {
@@ -876,7 +918,7 @@ const strictOK = `{"ratio":0.5,"capped":1000,"cents":19.99,"step":15,"wide":8,"o
 func TestAFloatEqualToAnExclusiveBoundIs400NamingTheBoundAsExclusive(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=0", `{"ratio":1,"capped":0,"cents":1,"step":10,"wide":2,"opts":{"a":"1"},"picks":[1],"scores":[],"refs":[]}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"query.price: expected a number greater than 0 (and 2 more)","errors":[`+
 		`{"location":"query.price","message":"expected a number greater than 0","rule":"range","exclusive_min":0},`+
 		`{"location":"body.ratio","message":"expected a number greater than 0 and less than 1","rule":"range","exclusive_min":0,"exclusive_max":1},`+
 		`{"location":"body.capped","message":"expected a number greater than 0 and at most 1000","rule":"range","exclusive_min":0,"max":1000}]}`)
@@ -891,12 +933,12 @@ func TestAFloatEqualToAnExclusiveBoundIs400NamingTheBoundAsExclusive(t *testing.
 func TestAValueThatIsNotAMultipleIs400WithTheMultipleRuleAndTheStepAfterItsRangeIsChecked(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=1", `{"ratio":0.5,"capped":1,"cents":19.995,"step":17,"wide":7,"opts":{"a":"1"},"picks":[1],"scores":[],"refs":[]}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.cents: expected a multiple of 0.01 (and 2 more)","errors":[`+
 		`{"location":"body.cents","message":"expected a multiple of 0.01","rule":"multiple","multiple":0.01},`+
 		`{"location":"body.step","message":"expected a multiple of 5","rule":"multiple","multiple":5},`+
 		`{"location":"body.wide","message":"expected a multiple of 2","rule":"multiple","multiple":2}]}`)
 	r = srv.Do(jsonReq("POST", "/b?price=1", `{"ratio":0.5,"capped":1,"cents":1,"step":105,"wide":2,"opts":{"a":"1"},"picks":[1],"scores":[],"refs":[]}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.step","message":"expected an integer between 10 and 100","rule":"range","min":10,"max":100}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.step: expected an integer between 10 and 100","errors":[{"location":"body.step","message":"expected an integer between 10 and 100","rule":"range","min":10,"max":100}]}`)
 	if r := srv.Do(jsonReq("POST", "/b?price=1", strictOK)); r.Status != 200 {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -923,7 +965,7 @@ func TestAMultipleOfAFloatToleratesTheErrorOfDecimalDigitsAndNothingBigger(t *te
 func TestAListThatRepeatsAnItemIs400AtTheFirstRepeatWithTheUniqueRuleAndNoEcho(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=1&tags=a&tags=SECRET&tags=b&tags=SECRET", strings.Replace(strictOK, `"picks":[3,1,2]`, `"picks":[3,1,3,3]`, 1)))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"query.tags[3]: repeats an earlier item (and 1 more)","errors":[`+
 		`{"location":"query.tags[3]","message":"repeats an earlier item","rule":"unique"},`+
 		`{"location":"body.picks[2]","message":"repeats an earlier item","rule":"unique"}]}`)
 	if strings.Contains(r.Text(), "SECRET") {
@@ -931,9 +973,9 @@ func TestAListThatRepeatsAnItemIs400AtTheFirstRepeatWithTheUniqueRuleAndNoEcho(t
 	}
 	// 1 and 1.0 are one number, as in JSON Schema.
 	r = srv.Do(jsonReq("POST", "/b?price=1", strings.Replace(strictOK, `"scores":[1,2.5]`, `"scores":[2.5,1,1.0]`, 1)))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.scores[2]","message":"repeats an earlier item","rule":"unique"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.scores[2]: repeats an earlier item","errors":[{"location":"body.scores[2]","message":"repeats an earlier item","rule":"unique"}]}`)
 	r = srv.Do(jsonReq("POST", "/b?price=1", strings.Replace(strictOK, `"refs":["123e4567-e89b-12d3-a456-426614174000"]`, `"refs":["123e4567-e89b-12d3-a456-426614174000","123E4567-E89B-12D3-A456-426614174000"]`, 1)))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.refs[1]","message":"repeats an earlier item","rule":"unique"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.refs[1]: repeats an earlier item","errors":[{"location":"body.refs[1]","message":"repeats an earlier item","rule":"unique"}]}`)
 	if r := srv.Do(jsonReq("POST", "/b?price=1&tags=a&tags=A&tags=b", strictOK)); r.Status != 200 {
 		t.Fatalf("strings differing in case are different: %d %s", r.Status, r.Text())
 	}
@@ -953,13 +995,13 @@ func TestAUniqueListLongerThanSixteenItemsIsComparedThroughASetAndFindsTheSameRe
 		t.Fatalf("39 distinct numbers: %d %s", r.Status, r.Text())
 	}
 	r := srv.Do(body(`[` + strings.Join(long, ",") + `,17]`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.picks[39]","message":"repeats an earlier item","rule":"unique"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.picks[39]: repeats an earlier item","errors":[{"location":"body.picks[39]","message":"repeats an earlier item","rule":"unique"}]}`)
 }
 
 func TestAnItemThatDidNotDecodeIsNotComparedSoAZeroIsNotAFalseRepeat(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/b", echo[StrictIn]) })
 	r := srv.Do(jsonReq("POST", "/b?price=1", strings.Replace(strictOK, `"picks":[3,1,2]`, `"picks":["x","y"]`, 1)))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.picks[0]: expected an integer (and 1 more)","errors":[`+
 		`{"location":"body.picks[0]","message":"expected an integer","rule":"type"},`+
 		`{"location":"body.picks[1]","message":"expected an integer","rule":"type"}]}`)
 }
@@ -972,7 +1014,7 @@ func TestAMapOutsideItsMembersBoundIs400AndTheMembersPastTheMaxAreNotStored(t *t
 		app.Public().Post("/b", func(_ context.Context, in in) (struct{ N int }, error) { return struct{ N int }{len(in.Body)}, nil })
 	})
 	wantProblem(t, srv.Do(jsonReq("POST", "/b", `{}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body","message":"must have between 1 and 2 members","rule":"members","min":1,"max":2}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body: must have between 1 and 2 members","errors":[{"location":"body","message":"must have between 1 and 2 members","rule":"members","min":1,"max":2}]}`)
 	big := new(strings.Builder)
 	big.WriteString(`{`)
 	for i := 0; i < 1000; i++ {
@@ -980,7 +1022,7 @@ func TestAMapOutsideItsMembersBoundIs400AndTheMembersPastTheMaxAreNotStored(t *t
 	}
 	big.WriteString(`"z":"v"}`)
 	wantProblem(t, srv.Do(jsonReq("POST", "/b", big.String())), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body","message":"must have between 1 and 2 members","rule":"members","min":1,"max":2}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body: must have between 1 and 2 members","errors":[{"location":"body","message":"must have between 1 and 2 members","rule":"members","min":1,"max":2}]}`)
 	if r := srv.Do(jsonReq("POST", "/b", `{"a":"1","b":"2"}`)); r.Status != 200 || !strings.Contains(r.Text(), `"N":2`) && !strings.Contains(r.Text(), `"n":2`) {
 		t.Fatalf("%d %s", r.Status, r.Text())
 	}
@@ -1073,17 +1115,17 @@ func invReq(which string) bitetest.Request {
 
 func TestInvalidGivenAFieldsAddressIsA400AtThatFieldsWireLocation(t *testing.T) {
 	srv, _ := invServer(t)
-	for which, loc := range map[string]string{
-		"id":    `{"location":"path.id","message":"is taken"}`,
-		"limit": `{"location":"query.limit","message":"too many"}`,
-		"token": `{"location":"header.X-Token","message":"expired"}`,
-		"end":   `{"location":"body.end","message":"must be after body.start"}`,
-		"city":  `{"location":"body.ship.city","message":"unserved"}`,
-		"body":  `{"location":"body","message":"is incoherent"}`,
-		"qty":   `{"location":"body.lines[1].qty","message":"is 7"}`,
-		"two":   `{"location":"body.start","message":"a"},{"location":"body.end","message":"b"}`,
+	for which, want := range map[string]struct{ loc, detail string }{
+		"id":    {`{"location":"path.id","message":"is taken"}`, "path.id: is taken"},
+		"limit": {`{"location":"query.limit","message":"too many"}`, "query.limit: too many"},
+		"token": {`{"location":"header.X-Token","message":"expired"}`, "header.X-Token: expired"},
+		"end":   {`{"location":"body.end","message":"must be after body.start"}`, "body.end: must be after body.start"},
+		"city":  {`{"location":"body.ship.city","message":"unserved"}`, "body.ship.city: unserved"},
+		"body":  {`{"location":"body","message":"is incoherent"}`, "body: is incoherent"},
+		"qty":   {`{"location":"body.lines[1].qty","message":"is 7"}`, "body.lines[1].qty: is 7"},
+		"two":   {`{"location":"body.start","message":"a"},{"location":"body.end","message":"b"}`, "body.start: a (and 1 more)"},
 	} {
-		wantProblem(t, srv.Do(invReq(which)), 400, `{"title":"Bad Request","status":400,"errors":[`+loc+`]}`)
+		wantProblem(t, srv.Do(invReq(which)), 400, `{"title":"Bad Request","status":400,"detail":"`+want.detail+`","errors":[`+want.loc+`]}`)
 	}
 }
 
@@ -1109,7 +1151,7 @@ func TestInvalidFromAHandlerHoldingACopyIsA500AndInvalidAtFromItIsA400(t *testin
 			return bites.NoContent{}, bites.Invalid(&in.Q, "names nothing")
 		})
 	})
-	wantProblem(t, srv.Do(req("GET", "/h?q=at")), 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query.q","message":"names no thing"}]}`)
+	wantProblem(t, srv.Do(req("GET", "/h?q=at")), 400, `{"title":"Bad Request","status":400,"detail":"query.q: names no thing","errors":[{"location":"query.q","message":"names no thing"}]}`)
 	if r := srv.Do(req("GET", "/h?q=x")); r.Status != 500 {
 		t.Fatalf("an Invalid a handler gives is not located: %d %s", r.Status, r.Text())
 	}
@@ -1124,7 +1166,7 @@ func TestAnInvalidAtLocationTheRouteLacksIsStillThe400ButLogsAMistakeThatFailsTh
 	})
 	c := bitetest.New(t, app)
 	c.ExpectMistake("InvalidAt was given a location the route's Input does not have")
-	wantProblem(t, c.Do(req("GET", "/h?q=a")), 400, `{"title":"Bad Request","status":400,"errors":[{"location":"query.qq","message":"names no thing"}]}`)
+	wantProblem(t, c.Do(req("GET", "/h?q=a")), 400, `{"title":"Bad Request","status":400,"detail":"query.qq: names no thing","errors":[{"location":"query.qq","message":"names no thing"}]}`)
 }
 
 func TestInvalidAtLocationsThatTheInputHasAreNeverAMistake(t *testing.T) {
@@ -1191,7 +1233,7 @@ func TestAnInvalidAtWithARuleCarriesItAsTheRuleMemberOfItsEntry(t *testing.T) {
 				bites.InvalidAt("query.q", "is bad"))
 		})
 	})
-	wantProblem(t, srv.Do(req("GET", "/sku")), 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, srv.Do(req("GET", "/sku")), 400, `{"title":"Bad Request","status":400,"detail":"query.sku: no such product (and 1 more)","errors":[`+
 		`{"location":"query.sku","message":"no such product","rule":"unknown_sku"},`+
 		`{"location":"query.q","message":"is bad"}]}`)
 }
@@ -1199,7 +1241,7 @@ func TestAnInvalidAtWithARuleCarriesItAsTheRuleMemberOfItsEntry(t *testing.T) {
 func TestAnInvalidWithARuleFromValidateIsLocatedByItsFieldAndKeepsTheRule(t *testing.T) {
 	srv := start(t, func(app *bites.App) { app.Public().Post("/o", echo[skuOrder]) })
 	wantProblem(t, srv.Do(jsonReq("POST", "/o", `{"sku":"a","qty":13}`)), 400,
-		`{"title":"Bad Request","status":400,"errors":[{"location":"body.qty","message":"is unlucky","rule":"unlucky_qty"}]}`)
+		`{"title":"Bad Request","status":400,"detail":"body.qty: is unlucky","errors":[{"location":"body.qty","message":"is unlucky","rule":"unlucky_qty"}]}`)
 }
 
 func TestWithRuleReturnsACopyAndTheOriginalKeepsItsRule(t *testing.T) {
@@ -1257,7 +1299,7 @@ func TestAnInvalidAcrossMultipleStackGrowthsInValidateIsStillLocatedAs400(t *tes
 	// Run each request on a fresh connection/goroutine so its stack starts small and grows twice
 	// during Validate().
 	r := srv.Do(jsonReq("POST", "/grow", `{"a":1,"b":2,"c":3}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.a: bad a (and 2 more)","errors":[`+
 		`{"location":"body.a","message":"bad a"},`+
 		`{"location":"body.b","message":"bad b"},`+
 		`{"location":"body.c","message":"bad c"}]}`)
@@ -1287,7 +1329,7 @@ func TestInvalidLocatesOptBodyAndQuerySliceElementsAndRefusesOptOptBody(t *testi
 		app.Public().Post("/opt", echo[optBodyAndSliceIn])
 	})
 	r := srv.Do(jsonReq("POST", "/opt?tags=ok&tags=bad", `{"pair":["a","b"]}`))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[`+
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"query.tags[1]: bad tag (and 1 more)","errors":[`+
 		`{"location":"query.tags[1]","message":"bad tag"},`+
 		`{"location":"body","message":"bad whole body"}]}`)
 	// Zero-byte chunked body leaves Opt[Body] unset instead of failing JSON syntax.
@@ -1334,7 +1376,7 @@ func TestRecursiveValidatedInputRegistersFastAndLocatesDeepNestedFields(t *testi
 	})
 	body := `{"field":"root","and":[{"field":"a","and":[],"or":[{"field":"ok","and":[],"or":[],"not":[],"else":[]},{"field":"","and":[],"or":[],"not":[],"else":[]}],"not":[],"else":[]}],"or":[],"not":[],"else":[]}`
 	r := srv.Do(jsonReq("POST", "/filter", body))
-	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"errors":[{"location":"body.and[0].or[1].field","message":"field is required"}]}`)
+	wantProblem(t, r, 400, `{"title":"Bad Request","status":400,"detail":"body.and[0].or[1].field: field is required","errors":[{"location":"body.and[0].or[1].field","message":"field is required"}]}`)
 }
 
 func BenchmarkCheckRecursiveValidatedInput(b *testing.B) {

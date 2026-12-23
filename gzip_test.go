@@ -411,11 +411,7 @@ func TestTheStartUpLogNamesTheCodingsInTheAppsOrder(t *testing.T) {
 		o.Compression = &bites.Compression{MinSize: 2048, Encoders: []bites.Encoder{reverse{}, bites.GzipEncoder()}}
 	})
 	srv.Do(ae("rev")) // the settings are logged before the first connection is accepted
-	for _, want := range []string{`setting=compression value="rev, gzip" source=custom`, `setting="compression min size bytes" value=2048 source=custom`} {
-		if !strings.Contains(lb.String(), want) {
-			t.Errorf("no %q in\n%s", want, lb.String())
-		}
-	}
+	wantSettings(t, lb.String(), `compression="rev, gzip" custom`, "compression_min_size_bytes=2048 custom")
 }
 
 func TestAHEADHasTheContentEncodingLengthAndWeakETagOfItsGETAndNoBody(t *testing.T) {

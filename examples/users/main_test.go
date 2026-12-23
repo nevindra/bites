@@ -32,7 +32,7 @@ func TestAPathIdThatIsNotANumberIsA400NamingPathId(t *testing.T) {
 	c := bitetest.New(t, newApp())
 
 	r := c.Get("/users/abc").Expect(400).ExpectHeader("Content-Type", "application/problem+json").ExpectInvalid("path.id")
-	want := `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
+	want := `{"title":"Bad Request","status":400,"detail":"path.id: expected an integer","errors":[{"location":"path.id","message":"expected an integer","rule":"type"}]}`
 	if r.Text() != want {
 		t.Fatalf("got %s, want %s", r.Text(), want)
 	}

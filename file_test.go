@@ -827,7 +827,7 @@ func TestAFileOpenCallbackHonorsStatusErrorHasStatusErrorMapperLocatedErrorsAndN
 
 	// Located *FieldError.
 	r = get(t, srv, "/located")
-	if r.Status != 400 || r.Text() != `{"title":"Bad Request","status":400,"errors":[{"location":"query.page","message":"must be positive"}]}` {
+	if r.Status != 400 || r.Text() != `{"title":"Bad Request","status":400,"detail":"query.page: must be positive","errors":[{"location":"query.page","message":"must be positive"}]}` {
 		t.Fatalf("/located: %d %s", r.Status, r.Text())
 	}
 

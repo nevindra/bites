@@ -214,7 +214,7 @@ func TestTheRequestIDIsInEveryProblemJSONAnswer(t *testing.T) {
 	}{
 		{"404", req("GET", "/nope"), `{"title":"Not Found","status":404,"request_id":"req-1"}`},
 		{"405", req("POST", "/users/1"), `{"title":"Method Not Allowed","status":405,"request_id":"req-1"}`},
-		{"the 400 listing errors", req("GET", "/users/x"), `{"title":"Bad Request","status":400,"errors":[{"location":"path.id","message":"expected an integer","rule":"type"}],"request_id":"req-1"}`},
+		{"the 400 listing errors", req("GET", "/users/x"), `{"title":"Bad Request","status":400,"detail":"path.id: expected an integer","errors":[{"location":"path.id","message":"expected an integer","rule":"type"}],"request_id":"req-1"}`},
 		{"a 400 for a path that is not normalised", req("GET", "//x"), `{"title":"Bad Request","status":400,"detail":"the path is not normalised","errors":[],"request_id":"req-1"}`},
 		{"a handler's plain error", req("GET", "/boom/1"), `{"title":"Internal Server Error","status":500,"request_id":"req-1"}`},
 		{"a StatusError with a member", req("GET", "/gone/1"), `{"title":"Not Found","status":404,"detail":"no such user","code":"u1","request_id":"req-1"}`},

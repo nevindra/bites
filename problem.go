@@ -437,6 +437,7 @@ func invalidInputAs(ex *engine.Exchange, status int, errs *jsoncodec.Errors) {
 	r.Header("Content-Type", problemType)
 	b := r.Body()
 	*b = appendProblemHead(*b, status, "")
+	*b = appendLocatedDetail(*b, errs)
 	*b = append(*b, `,"errors":[`...)
 	for i, e := range errs.List {
 		if i > 0 {
@@ -498,6 +499,42 @@ func invalidInputAs(ex *engine.Exchange, status int, errs *jsoncodec.Errors) {
 	}
 	*b = appendRequestID(*b, ex.RequestID())
 	*b = append(*b, '}')
+}
+
+// appendLocatedDetail adds the detail of an answer that lists located errors, made from the first
+// of them as listed, so a client that shows detail or else title does not show a person "Bad
+// Request" (ADR 0012): "body.n: expected ...", with " (and 1 more)" for the others, and "(and
+// more)" when the list was cut and their number is not known. It quotes into b in place, so it
+// allocates no string of its own.
+func appendLocatedDetail(b []byte, errs *jsoncodec.Errors) []byte {
+	if len(errs.List) == 0 {
+		return b
+	}
+	first := errs.List[0]
+	b = append(b, `,"detail":"`...)
+	if first.Location != "" {
+		b = appendEscaped(b, first.Location)
+		b = append(b, ": "...)
+	}
+	b = appendEscaped(b, first.Message)
+	switch {
+	case errs.Truncated:
+		b = append(b, " (and more)"...)
+	case len(errs.List) > 1:
+		b = append(b, " (and "...)
+		b = strconv.AppendInt(b, int64(len(errs.List)-1), 10)
+		b = append(b, " more)"...)
+	}
+	return append(b, '"')
+}
+
+// appendEscaped appends s as appendQuoted writes it, without the quotes, to build one JSON string
+// of several parts.
+func appendEscaped(b []byte, s string) []byte {
+	n := len(b)
+	b = appendQuoted(b, s)
+	copy(b[n:], b[n+1:])
+	return b[:len(b)-2]
 }
 
 // statusAnswer writes a StatusError, with its extra members in name order so the answer is the

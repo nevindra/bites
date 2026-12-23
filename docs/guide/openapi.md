@@ -361,7 +361,7 @@ rooms.Put("/{id}", func(ctx context.Context, in struct {
 }, bites.ErrorStatuses(404, 409, 412)) // this route may answer 404, 409 and 412
 ```
 
-The option states and does not check. A status the handler returns and the option does not name is still sent, and still covered by `default`. The first time it is returned on a route, a Warn in the log says the document does not list it.
+The option states and does not check. A status the handler returns and the option does not name is still sent, and still covered by `default`. The first time it is answered on a route, a Warn in the log says the document does not list it. A status your [`ErrorMapper`](../reference/errors.md#optionserrormapper) gives counts the same.
 
 A status whose answer carries data is stated with [`ErrorStatus[T]`](../reference/openapi.md#errorstatus) instead. The document then lists the fields of `T` beside the problem's own members. See [Errors](./errors.md#data-the-client-reads).
 

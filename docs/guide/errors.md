@@ -35,8 +35,10 @@ GET /search?page=0&color=blue HTTP/1.1
 HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 
-{"title":"Bad Request","status":400,"errors":[{"location":"query.page","message":"expected an integer of at least 1","rule":"range","min":1},{"location":"query.color","message":"expected one of: red, green","rule":"values"}]}
+{"title":"Bad Request","status":400,"detail":"query.page: expected an integer of at least 1 (and 1 more)","errors":[{"location":"query.page","message":"expected an integer of at least 1","rule":"range","min":1},{"location":"query.color","message":"expected one of: red, green","rule":"values"}]}
 ```
+
+`detail` is the first entry and the count of the others, so a client that shows `detail` has something to say. A cut list ends it with ` (and more)`.
 
 The `rule` is one of `type`, `required`, `length`, `range`, `items`, `members`, `unique`, `multiple`, `pattern`, `format`, `values` and `readonly`. Some carry more members:
 
@@ -342,7 +344,7 @@ HTTP/1.1 400 Bad Request
 Content-Type: application/problem+json
 X-Request-ID: 4256382ac0011b6f
 
-{"title":"Bad Request","status":400,"errors":[{"location":"query.page","message":"expected an integer of at least 1","rule":"range","min":1}],"request_id":"4256382ac0011b6f"}
+{"title":"Bad Request","status":400,"detail":"query.page: expected an integer of at least 1","errors":[{"location":"query.page","message":"expected an integer of at least 1","rule":"range","min":1}],"request_id":"4256382ac0011b6f"}
 ```
 
 A refusal of the request head (431) is answered before any middleware has run, so it has no ID. After a panic the `request_id` is in the body and in the `RequestID` header, and the CORS headers are there for an allowed origin, so a browser shows the 500.

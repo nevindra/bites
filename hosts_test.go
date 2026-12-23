@@ -249,9 +249,7 @@ func TestTheStartUpLogListsTheHostsAsNormalised(t *testing.T) {
 	app := bites.New(bites.Options{Logger: slog.New(slog.NewTextHandler(&b, nil)), Hosts: []string{"API.example.com.", "*.Example.org", "10.0.0.0/8", "[::1]:8080"}})
 	app.Public().Get("/hello", ok[Empty])
 	bitetest.New(t, app)
-	if want := `setting=hosts value="api.example.com, *.example.org, 10.0.0.0/8, [::1]:8080 (any other is a 421)" source=custom`; !strings.Contains(b.String(), want) {
-		t.Fatalf("the start-up log has no %s:\n%s", want, b.String())
-	}
+	wantSettings(t, b.String(), `hosts="api.example.com, *.example.org, 10.0.0.0/8, [::1]:8080 (any other is a 421)" custom`)
 }
 
 func TestAnAppWithNoHostsWarnsAtStartThatPublicHostAnswersTheClientsHostAndOneWithHostsDoesNot(t *testing.T) {
@@ -277,9 +275,7 @@ func TestAnAppWithNoHostsWarnsAtStartThatPublicHostAnswersTheClientsHostAndOneWi
 			t.Fatalf("Hosts %v TrustProxyHost %v: warning is %v, want %v:\n%s", tc.hosts, tc.trustProxyHost, got, tc.warns, b.String())
 		}
 		if tc.trustProxyHost {
-			if want := `setting=hosts value="any (checked by reverse proxy)" source=custom`; !strings.Contains(b.String(), want) {
-				t.Fatalf("TrustProxyHost start-up log missing %s:\n%s", want, b.String())
-			}
+			wantSettings(t, b.String(), `hosts="any (checked by reverse proxy)" custom`)
 		}
 	}
 }

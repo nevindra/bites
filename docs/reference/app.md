@@ -179,9 +179,9 @@ type Options struct {
 }
 ```
 
-Options are the settings of an App, given to [`New`](#new). A zero field is the safe default its entry below names, and the start-up log says, line by line, which settings are the defaults and which were given. A value that cannot work panics in `New` with a message that starts `Options.<Field>:` and the line of the call, so an Options value is written once and read in one place. Decision: [ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md).
+Options are the settings of an App, given to [`New`](#new). A zero field is the safe default its entry below names, and the start-up log states every setting in one `bites: settings` record, whose `custom` attribute lists the ones that were given. A value that cannot work panics in `New` with a message that starts `Options.<Field>:` and the line of the call, so an Options value is written once and read in one place. Decision: [ADR 0026](../adr/0026-no-global-state-and-one-behaviour.md).
 
-- **`Logger`** is where the start-up settings (each limit, marked `default` or `custom`), handler errors that are logged and recovered panics go. So does a handler or a stream function that ends its goroutine with `runtime.Goexit` (`t.Fatal` called in one): an Error, at most one a minute, after which the connection closes with no answer. Nil is `slog.Default()`. `AccessLog` uses it when its own `Logger` is nil.
+- **`Logger`** is where the start-up settings (one record, with every limit and the list of the ones given), handler errors that are logged and recovered panics go. So does a handler or a stream function that ends its goroutine with `runtime.Goexit` (`t.Fatal` called in one): an Error, at most one a minute, after which the connection closes with no answer. Nil is `slog.Default()`. `AccessLog` uses it when its own `Logger` is nil.
 - **`Clock`** is what the app measures its timeouts and its [`Task`](#jobtask)s on, and what [`Now`](#now) reads, so a test moves time instead of waiting for it. Nil is the real clock. `bitetest.NewClock` returns one that moves only when told to ([bitetest](./bitetest.md#bitetestnewclock)). Guide: [testing](../guide/testing.md). Decision: [ADR 0027](../adr/0027-an-in-memory-entry-point-runs-the-engine-path.md).
 - **`Limits`** are the limits of [`Limits`](#limits). A zero field keeps its default. A negative field panics, because no limit can be switched off: `Options.Limits: Limits.MaxHead is -1, which is not a limit: a limit cannot be switched off, so give a positive number of bytes, or zero for the default of 8 KiB`. Every field has such a row in the refusal table. Guide: [limits and timeouts](../guide/limits.md). Decision: [ADR 0024](../adr/0024-limits-are-on-by-default.md).
 - **`TrustedProxies`** names the proxies in front of the app: see [`TrustedProxies`](#trustedproxies). The zero value trusts none.
@@ -1232,7 +1232,7 @@ type Limits struct {
 }
 ```
 
-Limits are the limits of ADR 0024 that the app has. A zero field takes its default, a negative field makes `New` panic, and no limit can be switched off. The start-up log lists every limit, marked `default` or `custom`. The per-route ones (`MaxBody`, `BodyTimeout`) are also options of a route.
+Limits are the limits of ADR 0024 that the app has. A zero field takes its default, a negative field makes `New` panic, and no limit can be switched off. The start-up log's `bites: settings` record has every limit, and lists in `custom` the ones that were given. The per-route ones (`MaxBody`, `BodyTimeout`) are also options of a route.
 
 | Field | Default | When exceeded |
 |---|---|---|
