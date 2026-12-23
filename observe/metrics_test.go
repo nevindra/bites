@@ -79,6 +79,9 @@ func TestA404AnyPathAndAnUnknownMethodLandInOneSeriesWhateverAHostileClientSends
 		srv.Do(req("GET", fmt.Sprintf("/probe/%d/wp-login.php", i)))
 		srv.Do(req(fmt.Sprintf("X%d", i), "/users/1"))
 	}
+	// A request is counted after its client has the answer, so each kind is waited for: the last 404
+	// may be counted after the last 405.
+	scrape(t, srv, `http_server_request_duration_seconds_count{method="GET",route="",code="404"} 200`)
 	text := scrape(t, srv, `http_server_request_duration_seconds_count{method="OTHER",route="",code="405"} 200`)
 	if !strings.Contains(text, `http_server_request_duration_seconds_count{method="GET",route="",code="404"} 200`) {
 		t.Fatalf("%s", text)
