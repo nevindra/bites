@@ -1,6 +1,6 @@
 # password-reset
 
-The rule of the application that `bites new -auth` writes: once a password reset committed, nothing made with the old password lets a request in ([ADR 0104](../../docs/adr/0104-the-application-writes-sign-in-and-the-auth-module-checks-it.md)). It is kept by three transactions of one account: a sign-in, the making of an API token, and the reset.
+The rule of the application that `bites new -auth` writes: once a password reset committed, nothing made with the old password lets a request in ([ADR 0104](../../docs/adr/0104-bites-new-auth-writes-sign-in-and-a-password-reset-as-the-applications-own-code.md)). It is kept by three transactions of one account: a sign-in, the making of an API token, and the reset.
 
 - `SessionChecksEpoch`: the `SessionLogin` Provider refuses a session whose epoch is not the account's.
 - `ResetBumpsEpoch`: the reset adds one to `auth_epoch` in the statement that writes the password.

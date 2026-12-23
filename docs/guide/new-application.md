@@ -131,7 +131,7 @@ The middleware are `RequestID`, `SecurityHeaders` and a limit of **600** request
 Every route states who may call it ([Policies](./policies.md)).
 
 - Without `-auth` there is no user. The notes routes are added to `app.Public()`, with a comment where a policy would go.
-- With `-auth`, they are added to `app.Require(signedIn(), can(NotesRead))` and `app.Require(signedIn(), can(NotesWrite))`: a session or an API token, and the ability a token needs.
+- With `-auth`, they are added to `app.Require(signedInWith(NotesRead))` and `app.Require(signedInWith(NotesWrite))`: a session, or an API token with that ability.
 
 ## The database and the tests
 
@@ -164,10 +164,10 @@ Copy the shape of the notes, in four steps. Each is done when its check passes. 
 | `POST /auth/sign-up` | anyone | makes the account and queues the verification link, signs no one in, and answers 202 for a taken email too (its owner is queued a reset link); 5 a minute per email |
 | `POST /auth/sign-in` | anyone | `Accounts.Attempt` of the [auth module](../reference/auth.md): a wrong password and an email with no account are the same 401, in the same time; **5 tries a minute** per email and client address and **50** per email, then a 429 |
 | `POST /auth/password-reset` | anyone | always 202, and always queues a job; for an account it hands a signed link to `deliverReset` |
-| `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password and ends every session and every API token; a used or older link is a 410 |
-| `POST /auth/verify-email/confirm` | whoever holds the link | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a changed or expired link is a 403, one for an address the account no longer has a 410 |
-| `POST /auth/verify-email` | signed in | always 202; queues a new verification link unless the email is verified; 5 a minute per user |
-| `GET /auth/me` | signed in | the user, with `email_verified` |
+| `POST /auth/password-reset/confirm` | whoever holds the link | sets the new password, verifies the address, and ends every session and every API token; a used or older link is a 410 |
+| `POST /auth/verify-email/confirm` | whoever holds the link and the password | sets `email_verified_at` if it is NULL and answers 204, the same 204 when used again; a wrong password is a 401, under the limits of sign-in; a changed or expired link is a 403, one for an address the account no longer has a 410 |
+| `POST /auth/verify-email` | signed in by the session | always 202; queues a new verification link unless the email is verified; 5 a minute per user |
+| `GET /auth/me` | signed in by the session | the user, with `email_verified` |
 | `POST /auth/sign-out` | signed in by the session | ends this session |
 | `POST /auth/sign-out-everywhere` | signed in by the session | ends every session of the user, and says how many |
 | `POST /auth/tokens` | signed in by the session | makes an API token with a name, its abilities and an optional expiry of 1 to 365 days, and answers the token this once (201); an unknown ability is a 400 naming `body.abilities[i]`; a user with 100 tokens gets a 409 |
@@ -182,10 +182,12 @@ Copy the shape of the notes, in four steps. Each is done when its check passes. 
 
 A client that is not a browser signs in with a personal API token. A user signed in by the session makes one with `POST /auth/tokens`. The answer holds the token, `bt_` and 43 characters of base64url. The app keeps only its SHA-256 in `api_tokens`, so a lost token is revoked and made again. The client sends it as `Authorization: Bearer <token>`.
 
-- "Signed in" is the policy `signedIn()` in `tokens.go`, an `AnyOf` of the session and the token. The API document offers each on the routes that take them, and never a call with neither.
+- A route takes a token only on `app.Require(signedInWith(NotesWrite))`. It takes the session too. The API document offers each, and never a call with neither.
+- `app.Require(signedIn())` takes the session alone. A token there is a 403 that names `signedInWith`, with a cookie or without. So a route that states no ability is closed to tokens.
 - The `User` Provider reads the token when one is sent and the session otherwise, so a handler asks for `User` either way. A token that is unknown, revoked or expired is the one 401, even beside a cookie.
-- A token carries the abilities it was made with (`notes:read`, `notes:write`). A route states the one it needs with `can(NotesWrite)` after `signedIn()`. A token without it is a 403 that names it. A session has every ability.
-- Making, listing and revoking tokens, and signing out, take the session alone (`app.Require(bites.Authenticated[SessionLogin](), bites.Allow(bySession))`, whose Router provides `SessionUser` as the User). A token there is the session's 401, or a 403 beside a cookie, so a leaked token cannot make another.
+- A token carries the abilities it was made with (`notes:read`, `notes:write`). A token without the ability of a route is a 403 that names it. A session has every ability.
+- The routes of `/auth` for a signed-in user are on `signedIn()`, so a leaked token cannot make another token or sign its owner out.
+- On a Router of `signedIn()` routes, `r.Provide(auth.SessionUser)` keeps the token out of the API document.
 - The time a token was last used is written at most once a minute.
 - A password reset ends every session and token, those of a request in flight too. It adds one to `users.auth_epoch`, which `SessionLogin` compares with the session's on each request.
 - In a policy or a Provider of your own, ask for `SessionLogin`, not `Login`. A new statement that changes a password adds one to `auth_epoch`.
@@ -198,10 +200,12 @@ An email is verified by a signed link, delivered like the reset link.
 
 - Sign-up is always a 202, so it does not tell which emails exist; sign in next with `POST /auth/sign-in`.
 - Sign-up queues a `send-verification` job in the transaction of the insert. Its function calls `deliverVerification` in `jobs.go`, a placeholder that logs the link. `check` reports it until the line that marks it is deleted.
-- The link opens `APP_VERIFY_PAGE`. That page posts the query it was opened with, and no body, to `/auth/verify-email/confirm`.
+- The link opens `APP_VERIFY_PAGE`. That page asks for the account's password. It posts `{"password": "..."}` to `/auth/verify-email/confirm` with the query it was opened with.
+- The link alone proves who reads the mailbox, not who made the account. So a stranger who signed up with your address stays unverified.
+- Say in the mail that whoever did not sign up should reset the password. A reset ends the stranger's sessions and tokens, and verifies the address.
 - The link works for **48 hours** and is signed for that route alone, so a reset link verifies nothing and a verification link resets nothing.
-- `User.EmailVerified` is for a banner. `bites.Allow(verified)`, stated beside `signedIn()` on a route, answers 403 with what to do to a user whose email is not verified. No route of the skeleton states it.
-- Changing a user's email is not written. When you add it, set `email_verified_at` to NULL and queue a new link.
+- `User.EmailVerified` is for a banner. `bites.Allow(verified)`, stated beside `signedIn()` or `signedInWith` on a route, answers 403 with what to do to a user whose email is not verified. No route of the skeleton states it.
+- Changing a user's email is not written. When you add it, set `email_verified_at` to NULL and queue a new link. The old links stop working.
 
 ### Password reset
 
@@ -209,7 +213,8 @@ bites sends no mail, so the reset link is logged until you replace `deliverReset
 
 - The link is kept in the job's arguments until the queue deletes the job. `check` reports the placeholder until the line that marks it is deleted.
 - The link opens `APP_RESET_PAGE`, your front end's page, with a [signed query](./security.md#signed-links). That page posts `{"password": "..."}` to `/auth/password-reset/confirm` with the same query.
-- The query carries a stamp of the password hash, so the link works once, for **30 minutes**, and dies with any other password change.
+- The query carries a stamp of the address and password hash, so the link works once, for **30 minutes**, and dies with any other change of either.
+- A completed reset also verifies the address, since the link was read in its mailbox.
 
 Send the mail from a job ([Background jobs](./background-jobs.md)), not in the request. A request that takes longer for an address with an account tells a watcher so.
 

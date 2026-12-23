@@ -10,7 +10,7 @@ APP_DATABASE_URL=postgres://postgres:postgres@localhost:5432/[[.DBName]] [[if .A
 curl -i localhost:8080/[[if .Auth]]auth/me[[else]]notes[[end]]
 ```
 
-[[if .Auth]]Sign-up queues an email verification link and a password reset queues a reset link, both logged until `deliverVerification` and `deliverReset` in `jobs.go` send mail (bites sends none); `APP_VERIFY_PAGE` and `APP_RESET_PAGE` are the pages of your front end the links open.
+[[if .Auth]]Sign-up queues an email verification link and a password reset queues a reset link, both logged until `deliverVerification` and `deliverReset` in `jobs.go` send mail (bites sends none); `APP_VERIFY_PAGE` and `APP_RESET_PAGE` are the pages of your front end the links open. The verification page asks for the account's password, and its mail says that whoever did not sign up should reset the password.
 
 [[end]]The API document is served at `/openapi.json`, and `/livez` and `/readyz` answer the load balancer. Every setting is a field of `Settings` in `main.go`, set as `APP_<NAME>` in the environment; `go run . -help` lists them. AGENTS.md is the guide to the code, for people and agents alike.
 

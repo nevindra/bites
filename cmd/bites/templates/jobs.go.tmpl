@@ -87,7 +87,7 @@ var resetDeliveryIsPlaceholder atomic.Bool
 // the account. Send it with your mail provider's client, and delete the line that sets
 // resetDeliveryIsPlaceholder, so the check command stops reporting it. The link is kept in the
 // job's arguments until the queue deletes the job (a day after it completes): it works for 30
-// minutes and dies when the password changes.
+// minutes and dies when the password or the address changes.
 func deliverReset(logger *slog.Logger) func(ctx context.Context, email, link string) error {
 	resetDeliveryIsPlaceholder.Store(true)
 	return func(ctx context.Context, email, link string) error {
@@ -120,9 +120,16 @@ var verificationDeliveryIsPlaceholder atomic.Bool
 // REPLACE THIS: bites sends no mail. This one only logs the link, which is what a development
 // machine needs and what production must not do: a log is read by more people than the owner of
 // the address. Send it with your mail provider's client, and delete the line that sets
-// verificationDeliveryIsPlaceholder, so the check command stops reporting it. The link is kept in
-// the job's arguments until the queue deletes the job (a day after it completes): it works for 48
-// hours, and all it can do is mark the address as verified.
+// verificationDeliveryIsPlaceholder, so the check command stops reporting it.
+//
+// Say in the mail that the page asks for the password of the account, and that whoever did not sign
+// up should reset the password instead, with the "forgot password" page of your front end, which
+// posts the address to POST /auth/password-reset: that ends the sessions and tokens of the account
+// a stranger made with the address, and verifies it for its owner.
+//
+// The link is kept in the job's arguments until the queue deletes the job (a day after it
+// completes): it works for 48 hours, and with the password of the account it marks the address as
+// verified.
 func deliverVerification(logger *slog.Logger) func(ctx context.Context, email, link string) error {
 	verificationDeliveryIsPlaceholder.Store(true)
 	return func(ctx context.Context, email, link string) error {

@@ -49,8 +49,9 @@ type Settings struct {
 	// ResetPage is the page of your front end that a reset link opens: it shows a form for the new
 	// password and posts it to /auth/password-reset/confirm with the query it was opened with.
 	ResetPage string `env:"APP_RESET_PAGE" flag:"reset-page" default:"http://localhost:3000/reset-password"`
-	// VerifyPage is the page of your front end that an email verification link opens: it posts the
-	// query it was opened with to /auth/verify-email/confirm, and shows that the email is verified.
+	// VerifyPage is the page of your front end that an email verification link opens: it asks for the
+	// account's password, posts it as {"password": ...} to /auth/verify-email/confirm with the query
+	// it was opened with, and shows that the email is verified.
 	VerifyPage string `env:"APP_VERIFY_PAGE" flag:"verify-page" default:"http://localhost:3000/verify-email"`
 [[- end]]
 }

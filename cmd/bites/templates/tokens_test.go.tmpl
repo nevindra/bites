@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"[[.Core]]"
 	"[[.Core]]/bitetest"
 )
 
@@ -41,9 +42,6 @@ func TestATokenIsAnsweredOnceAndOpensTheRoutesOfItsAbilities(t *testing.T) {
 	}
 
 	script := bearer(c, issued.Token)
-	if got := script.Get("/auth/me").Expect(200).JSON[User](); got.Email != adaEmail {
-		t.Fatalf("me with the token: %+v", got)
-	}
 	n := script.Post("/notes", NoteBody{Title: "from the script"}).Expect(201).JSON[Note]()
 	// The session reads what the token wrote: they are the same user.
 	c.Get("/notes/" + strconv.FormatInt(n.ID, 10)).Expect(200)
@@ -111,8 +109,42 @@ func TestATokenWithoutTheAbilityOfARouteIsA403NamingIt(t *testing.T) {
 	if !strings.Contains(r.Text(), string(NotesWrite)) {
 		t.Fatalf("the 403 does not name the ability: %s", r.Text())
 	}
+	// A token sent beside the session's cookie is still what the request is.
+	c.WithHeader("Authorization", "Bearer "+issued.Token).Post("/notes", NoteBody{Title: "not allowed"}).Expect(403)
 	// The session has every ability.
 	c.Post("/notes", NoteBody{Title: "allowed"}).Expect(201)
+}
+
+func TestARequestWithNoCredentialIsTheSessions401ThatAlsoChallengesForAToken(t *testing.T) {
+	t.Parallel()
+	c, _, _ := startTokens(t)
+	r := c.Fresh().Get("/notes").Expect(401)
+	if !strings.Contains(r.Text(), "no session") || !strings.Contains(r.Get("WWW-Authenticate"), "Bearer") {
+		t.Fatalf("%s %s", r.Get("WWW-Authenticate"), r.Text())
+	}
+}
+
+// A route that states no ability is closed to tokens: forgetting one must not open it.
+func TestARouteBehindSignedInAloneRefusesATokenAndSaysToUseSignedInWith(t *testing.T) {
+	t.Parallel()
+	d := testDepsAt(t, bitetest.NewClock())
+	app := newApp(d)
+	app.Require(signedIn()).Delete("/projects/{id}", func(context.Context, struct {
+		ID int64 `path:"id"`
+	}) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	})
+	c := actingAs(t, bitetest.New(t, app), d, adaEmail)
+	issued := makeToken(t, c, map[string]any{"name": "read only", "abilities": []Ability{NotesRead}})
+	for name, r := range map[string]*bitetest.Response{
+		"the token":                  bearer(c, issued.Token).Delete("/projects/1"),
+		"the token beside a session": c.WithHeader("Authorization", "Bearer "+issued.Token).Delete("/projects/1"),
+	} {
+		if (r.Status != 401 && r.Status != 403) || !strings.Contains(r.Text(), "signedInWith") {
+			t.Errorf("%s: %d %s", name, r.Status, r.Text())
+		}
+	}
+	c.Delete("/projects/1").Expect(204)
 }
 
 func TestAUserWithTheMostTokensGetsA409UntilOneIsRevoked(t *testing.T) {
@@ -156,7 +188,7 @@ func TestEveryAbilityCanBeGivenToAToken(t *testing.T) {
 	makeToken(t, c, map[string]any{"name": "all", "abilities": abilities})
 }
 
-func TestATokenCannotManageTokensOrSessions(t *testing.T) {
+func TestATokenCannotManageTokensOrSessionsOrTheAccount(t *testing.T) {
 	t.Parallel()
 	c, _, _ := startTokens(t)
 	issued := makeToken(t, c, map[string]any{"name": "ci", "abilities": []Ability{NotesRead, NotesWrite}})
@@ -165,15 +197,16 @@ func TestATokenCannotManageTokensOrSessions(t *testing.T) {
 		script.Post("/auth/tokens", map[string]any{"name": "more", "abilities": []Ability{NotesRead}}),
 		script.Get("/auth/tokens"),
 		script.Delete("/auth/tokens/" + strconv.FormatInt(issued.Details.ID, 10)),
+		script.Post("/auth/sign-out", nil),
 		script.Post("/auth/sign-out-everywhere", nil),
+		script.Get("/auth/me"),
+		script.Post("/auth/verify-email", nil),
+		c.WithHeader("Authorization", "Bearer "+issued.Token).Get("/auth/tokens"),
 	} {
-		// The token alone is the session's 401, which says the request carries no session.
-		if r.Status != 401 || !strings.Contains(r.Text(), "no session") {
+		if r.Status != 403 || !strings.Contains(r.Text(), "session cookie") {
 			t.Errorf("%d %s", r.Status, r.Text())
 		}
 	}
-	// Beside the session's cookie, the token is bySession's 403: it never acts as its owner there.
-	c.WithHeader("Authorization", "Bearer "+issued.Token).Get("/auth/tokens").Expect(403)
 	c.Get("/auth/me").Expect(200) // the session was not signed out
 }
 
@@ -255,7 +288,7 @@ func TestTheAPIDocumentOffersTheSessionOrATokenOnTheNotesAndNeverNeither(t *test
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	for _, op := range []struct{ path, method string }{{"/notes", "post"}, {"/notes", "get"}, {"/auth/me", "get"}} {
+	for _, op := range []struct{ path, method string }{{"/notes", "post"}, {"/notes", "get"}} {
 		security := doc.Paths[op.path][op.method].Security
 		var bearer, cookie bool
 		for _, alt := range security {
@@ -270,8 +303,8 @@ func TestTheAPIDocumentOffersTheSessionOrATokenOnTheNotesAndNeverNeither(t *test
 			t.Errorf("%s %s does not offer the token and the session each alone: %v", op.method, op.path, security)
 		}
 	}
-	// The routes that manage tokens and sessions take the session alone, and say so.
-	for _, op := range []struct{ path, method string }{{"/auth/tokens", "post"}, {"/auth/tokens", "get"}, {"/auth/tokens/{id}", "delete"}, {"/auth/sign-out", "post"}, {"/auth/sign-out-everywhere", "post"}} {
+	// The routes of the account take the session alone, and say so.
+	for _, op := range []struct{ path, method string }{{"/auth/me", "get"}, {"/auth/verify-email", "post"}, {"/auth/tokens", "post"}, {"/auth/tokens", "get"}, {"/auth/tokens/{id}", "delete"}, {"/auth/sign-out", "post"}, {"/auth/sign-out-everywhere", "post"}} {
 		security := doc.Paths[op.path][op.method].Security
 		if len(security) != 1 || len(security[0]) != 1 {
 			t.Errorf("%s %s offers %v; want the session cookie alone", op.method, op.path, security)

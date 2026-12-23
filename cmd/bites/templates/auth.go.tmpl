@@ -149,26 +149,25 @@ func (a *Auth) routes(app *bites.App, public *bites.Router) {
 	open.Post("/sign-up", a.SignUp, bites.ErrorStatuses(429))
 	open.Post("/sign-in", a.SignIn, bites.ErrorStatuses(401, 429))
 	open.Post("/password-reset", a.RequestReset, bites.ErrorStatuses(429))
-	// The signature is the check of these routes: whoever holds a link the app signed may use it.
-	// Each link is signed for its own route, so a reset link does not open the verification one.
+	// The signature is the check of these routes: whoever holds a link the app signed may use it,
+	// and the verification asks for the password too. Each link is signed for its own route, so a
+	// reset link does not open the verification one.
 	confirm := app.Require(seal.SignedURL(a.signer)).Group("/auth")
 	confirm.Use(perAddress)
 	a.resetRoute = confirm.Post("/password-reset/confirm", a.ConfirmReset)
-	a.verifyRoute = confirm.Post("/verify-email/confirm", a.ConfirmVerification, bites.ErrorStatuses(410))
+	a.verifyRoute = confirm.Post("/verify-email/confirm", a.ConfirmVerification, bites.ErrorStatuses(401, 410, 429))
 
-	// A signed-in user, by the session or by an API token (tokens.go).
+	// The account and its tokens take the session alone: an API token is a 403 here, so one that
+	// leaks can not make another, nor sign its owner out.
 	account := app.Require(signedIn()).Group("/auth")
+	account.Provide(a.SessionUser)
 	account.Get("/me", a.Me)
 	account.Post("/verify-email", a.ResendVerification, bites.ErrorStatuses(429))
-	// Managing the sessions and the tokens takes the session: an API token is a 403 here.
-	// A token alone is the session's 401 (it carries no session); beside a cookie, bySession's 403.
-	owner := app.Require(bites.Authenticated[SessionLogin](), bites.Allow(bySession)).Group("/auth")
-	owner.Provide(a.SessionUser)
-	owner.Post("/sign-out", a.SignOut)
-	owner.Post("/sign-out-everywhere", a.SignOutEverywhere)
-	owner.Post("/tokens", a.CreateToken, bites.ErrorStatuses(409))
-	owner.Get("/tokens", a.ListTokens)
-	owner.Delete("/tokens/{id}", a.RevokeToken)
+	account.Post("/sign-out", a.SignOut)
+	account.Post("/sign-out-everywhere", a.SignOutEverywhere)
+	account.Post("/tokens", a.CreateToken, bites.ErrorStatuses(409))
+	account.Get("/tokens", a.ListTokens)
+	account.Delete("/tokens/{id}", a.RevokeToken)
 }
 
 // newSessions is the sessions of the app: one lives 30 days from its last use and 90 days from the
@@ -190,8 +189,8 @@ func newSessions(app *bites.App, d Deps) *session.Sessions[Login] {
 }
 
 // SessionLogin is a request whose session is good: its user is there, and the password has not
-// changed since the session signed in. It is what signedIn and the Providers ask for, and what a
-// policy of your own asks for in place of Login.
+// changed since the session signed in. It is what signedIn, signedInWith and the Providers ask
+// for, and what a policy of your own asks for in place of Login.
 type SessionLogin struct {
 	User User
 }
@@ -229,16 +228,16 @@ func (a *Auth) User(ctx context.Context, in struct {
 	return User{}, fmt.Errorf("%w: %w", bites.ErrNoCredential, bites.Unauthorized("sign in, or send an API token as Authorization: Bearer <token>"))
 }
 
-// SessionUser is the Provider of the User on the routes that manage sessions and tokens, which the
-// session's Router gives in place of User: it reads the session alone, so a token beside a cookie
-// can never act as its owner there, and the API document offers those routes the cookie only.
+// SessionUser is the Provider of the User on a Router of signedIn routes, which gives it in place
+// of User: it reads the session alone, so the API document offers those routes the cookie only.
+// signedIn refuses a token with or without it.
 func (a *Auth) SessionUser(_ context.Context, s SessionLogin) (User, error) {
 	return s.User, nil
 }
 
 // verified is the policy of the routes for a user whose email address is verified: any other
 // signed-in user is a 403 that says what to do, and a request with no session is the 401 of the
-// User Provider. Require it after signedIn, app.Require(signedIn(), bites.Allow(verified)),
+// session. Require it after signedIn or signedInWith, app.Require(signedIn(), bites.Allow(verified)),
 // on the routes that need a reachable owner (one that sends mail to the address, or shares something).
 func verified(_ context.Context, user User) error {
 	if !user.EmailVerified {
@@ -400,14 +399,14 @@ func (a *Auth) RequestReset(ctx context.Context, in RequestReset) (bites.Accepte
 }
 
 // queueReset signs a password reset link for acct and queues the job that delivers it to email. The
-// link names the user and a stamp of the password hash it was made for, so it stops working when the
-// password changes: once it has been used, or after any other change. acct is the zero Account for
+// link names the user and a stamp of the address and password hash it was made for, so it stops
+// working when either changes: once it has been used, or after any other change. acct is the zero Account for
 // an email with none: a link is signed and a job is queued all the same, and the job carries no
 // link. Do not return early for it: the time saved says the email has no account. A failure is
 // logged and not returned: the answer of a request for a link is the 202 whether it was queued or
 // not, since a 500 would tell the client that the address has an account.
 func (a *Auth) queueReset(ctx context.Context, email string, acct Account) {
-	signed, err := a.signer.SignURL(a.resetRoute, ConfirmReset{User: acct.ID, Stamp: stamp(acct.PasswordHash)}, bites.Now(ctx).Add(resetLife))
+	signed, err := a.signer.SignURL(a.resetRoute, ConfirmReset{User: acct.ID, Stamp: resetStamp(acct)}, bites.Now(ctx).Add(resetLife))
 	if err == nil {
 		job := ResetMail{Email: email}
 		if acct.ID != 0 {
@@ -423,9 +422,12 @@ func (a *Auth) queueReset(ctx context.Context, email string, acct Account) {
 	}
 }
 
-// stamp is a short fingerprint of a password hash: it changes whenever the hash does.
-func stamp(hash string) string {
-	sum := sha256.Sum256([]byte(hash))
+// resetStamp ties a reset link to the address it is mailed to and to the password it replaces.
+func resetStamp(a Account) string { return stamp(a.Email + "\n" + a.PasswordHash) }
+
+// stamp is a short fingerprint of s: it changes whenever s does.
+func stamp(s string) string {
+	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:12])
 }
 
@@ -433,7 +435,7 @@ func stamp(hash string) string {
 type ConfirmReset struct {
 	// User is the number of the account the link was made for; seal.SignedURL checked the signature that covers it.
 	User int64 `query:"user"`
-	// Stamp is a fingerprint of the password the link was made for: it stops matching once the password changes.
+	// Stamp is a fingerprint of the address and password the link was made for: it stops matching once either changes.
 	Stamp string `query:"stamp"`
 	Body  struct {
 		// Password is the new password, 8 to 256 characters.
@@ -442,9 +444,11 @@ type ConfirmReset struct {
 }
 
 // ConfirmReset sets the new password of a reset link and ends every session and every API token of
-// the user, since whoever knew the old password could have made one. A link whose password has
-// changed since it was made, by this link or otherwise, is a 410; one past its expiry never gets
-// here, since seal.SignedURL answers it with a 403.
+// the user, since whoever knew the old password could have made one. The link was read in the
+// mailbox of the address, so it verifies the address too: an owner whose address a stranger signed
+// up with takes the account this way. A link whose password or address has changed since it was
+// made, by this link or otherwise, is a 410; one past its expiry never gets here, since
+// seal.SignedURL answers it with a 403.
 func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoContent, error) {
 	hash, err := a.accounts.Hash(ctx, in.Body.Password)
 	if err != nil {
@@ -454,13 +458,16 @@ func (a *Auth) ConfirmReset(ctx context.Context, in ConfirmReset) (bites.NoConte
 	// at once change the password once and the other gets the 410.
 	err = pg.WithTx(ctx, a.db, pg.TxOptions{}, func(tx pg.Tx) error {
 		acct, err := lockAccount.One(ctx, tx, in.User)
-		if errors.Is(err, pg.ErrNotFound) || (err == nil && stamp(acct.PasswordHash) != in.Stamp) {
-			return bites.Gone("this link was used, or the password changed after it was sent: ask for a new one")
+		if errors.Is(err, pg.ErrNotFound) || (err == nil && resetStamp(acct) != in.Stamp) {
+			return bites.Gone("this link was used, or the password or the address changed after it was sent: ask for a new one")
 		}
 		if err != nil {
 			return err
 		}
 		if _, err := setPassword.Exec(ctx, tx, acct.ID, hash); err != nil {
+			return err
+		}
+		if _, err := setVerified.Exec(ctx, tx, acct.ID, bites.Now(ctx)); err != nil {
 			return err
 		}
 		if _, err := revokeTokensOf.Exec(ctx, tx, acct.ID); err != nil {
@@ -507,17 +514,28 @@ func (a *Auth) ResendVerification(ctx context.Context, in struct{ User User }) (
 	return bites.NewAccepted(VerificationRequested{Message: "if the email is not verified yet, a link to verify it is on its way"}), nil
 }
 
-// ConfirmVerification is the Input of POST /auth/verify-email/confirm: the query of the link.
+// ConfirmVerification is the Input of POST /auth/verify-email/confirm: the query of the link, and
+// the password of the account.
 type ConfirmVerification struct {
 	// User is the number of the account the link was made for; seal.SignedURL checked the signature that covers it.
 	User int64 `query:"user"`
 	// Stamp is a fingerprint of the address the link was made for: it stops matching if the address changes.
 	Stamp string `query:"stamp"`
+	// Request gives the address the request came from, which the limits of sign-in count.
+	Request bites.Request
+	Body    struct {
+		// Password is the account's password, as at sign-in.
+		Password string `validate:"min=8,max=256"`
+	}
 }
 
-// ConfirmVerification marks the email of a verification link as verified. It is idempotent: the
-// link used again, or after the email was verified some other way, is the same 204. A link whose
-// account is gone, or whose address changed since it was sent, is a 410.
+// ConfirmVerification marks the email of a verification link as verified, when the password of the
+// account comes with it. The link alone proves only who reads the mailbox, and the account may be a
+// stranger's who signed up with the address: its owner does not know the password, and takes the
+// account with a password reset instead. The password is checked by Attempt, under the limits of
+// sign-in (a 429), and a wrong one is a 401. It is idempotent: the link used again, or after the
+// email was verified some other way, is the same 204. A link whose account is gone, or whose
+// address changed since it was sent, is a 410.
 func (a *Auth) ConfirmVerification(ctx context.Context, in ConfirmVerification) (bites.NoContent, error) {
 	u, err := userByID.One(ctx, a.db, in.User)
 	if errors.Is(err, pg.ErrNotFound) || (err == nil && stamp(u.Email) != in.Stamp) {
@@ -526,7 +544,14 @@ func (a *Auth) ConfirmVerification(ctx context.Context, in ConfirmVerification) 
 	if err != nil {
 		return bites.NoContent{}, err
 	}
-	if _, err := setVerified.Exec(ctx, a.db, u.ID, bites.Now(ctx)); err != nil {
+	acct, err := a.accounts.Attempt(ctx, in.Request.ClientAddr(), auth.Email(u.Email), in.Body.Password)
+	if errors.Is(err, auth.ErrInvalidCredentials) {
+		return bites.NoContent{}, bites.Unauthorized("this is not the password of the account: send the one you sign in with, or, if you did not sign up, reset it with POST /auth/password-reset")
+	}
+	if err != nil {
+		return bites.NoContent{}, err
+	}
+	if _, err := setVerified.Exec(ctx, a.db, acct.ID, bites.Now(ctx)); err != nil {
 		return bites.NoContent{}, err
 	}
 	return bites.NoContent{}, nil

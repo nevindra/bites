@@ -49,7 +49,8 @@ type Deps struct {
 	Hosts []string
 	// ResetPage is the page of your front end that a reset link opens.
 	ResetPage string
-	// VerifyPage is the page of your front end that a verification link opens.
+	// VerifyPage is the page of your front end that a verification link opens, which asks for the
+	// account's password.
 	VerifyPage string
 [[- end]]
 }
@@ -143,6 +144,7 @@ func newApp(d Deps) *bites.App {
 	app.Provide(auth.SessionLogin)
 	app.Provide(auth.User)
 	app.Provide(auth.TokenLogin)
+	app.Provide(noAPITokenOf)
 [[- end]]
 
 	// Every route is added to a Router that says who may call it: app.Public() or
@@ -158,8 +160,9 @@ func newApp(d Deps) *bites.App {
 [[- if .Auth]]
 	// Every route is for a signed-in user, by the session or an API token, and a note is its
 	// author's: another user's is a 404. A token needs the ability of the route; a session has all.
-	read := app.Require(signedIn(), can(NotesRead))
-	write := app.Require(signedIn(), can(NotesWrite))
+	// A route that names no ability goes on app.Require(signedIn()), which no token may call.
+	read := app.Require(signedInWith(NotesRead))
+	write := app.Require(signedInWith(NotesWrite))
 [[- else]]
 	// There is no sign-in, so anyone may read and write. Routes for some callers go on
 	// app.Require(bites.Allow(fn)) instead, with fn the function that decides (bites new -auth writes one).

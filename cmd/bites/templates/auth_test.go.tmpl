@@ -419,6 +419,66 @@ func TestAResetLinkIsRefusedWhenChangedOrExpired(t *testing.T) {
 	}
 }
 
+// A stranger signs up with someone else's address. The owner of the address opens the link and has
+// no password of the account, so nothing is verified; the owner resets the password, which ends what
+// the stranger holds and proves the mailbox.
+func TestAStrangersAccountIsNotVerifiedByTheLinkAloneAndTheOwnersResetTakesItBack(t *testing.T) {
+	t.Parallel()
+	d := testDepsAt(t, bitetest.NewClock())
+	app := newApp(d)
+	app.Require(signedIn(), bites.Allow(verified)).Get("/needs-verified", func(context.Context, struct{ User User }) (bites.NoContent, error) {
+		return bites.NoContent{}, nil
+	})
+	srv, box := bitetest.New(t, app), &outbox{db: d.DB}
+	stranger := signUp(t, srv, adaEmail, "the stranger's password")
+
+	owner := srv.Fresh()
+	link := "/auth/verify-email/confirm?" + box.lastVerification(t, adaEmail)
+	owner.Post(link, nil).Expect(400)
+	if r := owner.Post(link, map[string]string{"password": "a guess of the owner"}); r.Status != 401 || !strings.Contains(r.Text(), "reset") {
+		t.Fatalf("the link with a password that is not the account's: %d %s", r.Status, r.Text())
+	}
+	stranger.Get("/needs-verified").Expect(403)
+
+	owner.Post("/auth/password-reset", map[string]string{"email": adaEmail}).Expect(202)
+	owner.Post("/auth/password-reset/confirm?"+box.last(t, adaEmail), map[string]string{"password": "the owner's password"}).Expect(204)
+	stranger.Get("/auth/me").Expect(401)
+	owner.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "the owner's password"}).Expect(200)
+	owner.Get("/needs-verified").Expect(204)
+}
+
+// The link asks for the password as sign-in does, under the same limits, so it is no way to guess
+// more.
+func TestTheVerificationLinkSpendsTheTriesOfSignIn(t *testing.T) {
+	t.Parallel()
+	srv, box, _ := startAuth(t)
+	signUp(t, srv, adaEmail, "a long password")
+	b := srv.Fresh()
+	link := "/auth/verify-email/confirm?" + box.lastVerification(t, adaEmail)
+	for range 5 {
+		b.Post(link, map[string]string{"password": "guessed password"}).Expect(401)
+	}
+	if r := b.Post(link, map[string]string{"password": "guessed password"}); r.Status != 429 || r.Get("Retry-After") == "" {
+		t.Fatalf("the sixth try in a minute: %d %s", r.Status, r.Text())
+	}
+	b.Post("/auth/sign-in", Credentials{Email: auth.Email(adaEmail), Password: "a long password"}).Expect(429)
+}
+
+// The link of a reset names the address it was made for: when the application adds a change of
+// address, a link sent to the old one does not verify the new one.
+func TestAResetLinkMadeForAnEarlierAddressIsA410(t *testing.T) {
+	t.Parallel()
+	d := testDepsAt(t, bitetest.NewClock())
+	srv, box := bitetest.New(t, newApp(d)), &outbox{db: d.DB}
+	signUp(t, srv, adaEmail, "the old password")
+	srv.Fresh().Post("/auth/password-reset", map[string]string{"email": adaEmail}).Expect(202)
+	query := box.last(t, adaEmail)
+	if _, err := d.DB.Exec(context.Background(), `UPDATE users SET email = 'new@example.com'`); err != nil {
+		t.Fatal(err)
+	}
+	srv.Fresh().Post("/auth/password-reset/confirm?"+query, map[string]string{"password": "the new password"}).Expect(410)
+}
+
 func TestSigningUpQueuesAVerificationLinkAndTheUserIsNotVerifiedYet(t *testing.T) {
 	t.Parallel()
 	srv, box, _ := startAuth(t)
@@ -464,7 +524,7 @@ func TestAVerificationLinkVerifiesTheEmailAndUsingItAgainIsTheSame204(t *testing
 	query := box.lastVerification(t, adaEmail)
 	// The page of the front end posts the query with no session, as a link opened on a phone does.
 	for i := range 2 {
-		if r := srv.Fresh().Post("/auth/verify-email/confirm?"+query, nil); r.Status != 204 {
+		if r := srv.Fresh().Post("/auth/verify-email/confirm?"+query, map[string]string{"password": "a long password"}); r.Status != 204 {
 			t.Fatalf("confirm number %d: %d %s", i+1, r.Status, r.Text())
 		}
 	}
@@ -525,7 +585,7 @@ func TestAskingAgainQueuesANewLinkUntilTheEmailIsVerifiedAndThenNone(t *testing.
 		t.Fatalf("%d links after asking again, want 2", n)
 	}
 	second = box.lastVerification(t, adaEmail)
-	if r := srv.Fresh().Post("/auth/verify-email/confirm?"+second, nil); r.Status != 204 {
+	if r := srv.Fresh().Post("/auth/verify-email/confirm?"+second, map[string]string{"password": "a long password"}); r.Status != 204 {
 		t.Fatalf("confirm: %d %s (the first link was %s)", r.Status, r.Text(), first)
 	}
 

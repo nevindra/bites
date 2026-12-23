@@ -20,11 +20,11 @@ import (
 )
 
 // Ability is one thing an API token may do, chosen when the token is made. A session may do
-// everything; a token only what it was given. A route states the one it needs with can.
+// everything; a token only what it was given, and only on a route that states it with signedInWith.
 type Ability string
 
 // The abilities a token may be given. A new one is a constant here, a word in the oneof of
-// CreateToken.Body.Abilities, an entry of abilities, and can(...) on its routes in newApp;
+// CreateToken.Body.Abilities, an entry of abilities, and signedInWith(...) on its routes in newApp;
 // TestEveryAbilityCanBeGivenToAToken fails while the oneof does not list one of abilities.
 const (
 	NotesRead  Ability = "notes:read"
@@ -97,37 +97,62 @@ var (
 	touchToken = pg.NewStatement(`UPDATE api_tokens SET last_used_at = $2 WHERE id = $1 AND (last_used_at IS NULL OR last_used_at <= $3)`)
 )
 
-// signedIn is the policy of the routes for a signed-in user: the session cookie, or an API token as
-// Authorization: Bearer. Every Router of such routes requires it, app.Require(signedIn()), and adds
-// can(...) for what a token needs. It states the two as alternatives, so the API document offers
-// each and not a call with neither; Authenticated[User]() alone lets the same requests in, but the
-// document would also offer the route to a caller with no credential.
+// signedIn is the policy of the routes that a signed-in user calls with the session cookie alone:
+// app.Require(signedIn()). An API token is a 403 there, beside a cookie or not, so a route that
+// states no Ability is closed to tokens. A route a token may call states signedInWith instead. A
+// Router of signedIn routes also provides SessionUser, r.Provide(auth.SessionUser), so the API
+// document offers them the cookie only.
 func signedIn() bites.Policy {
-	return bites.AnyOf(bites.Authenticated[SessionLogin](), bites.Authenticated[TokenLogin]())
-}
-
-// can is the policy of a route that a token needs ability for, given after signedIn, as
-// app.Require(signedIn(), can(NotesWrite)). A session may do everything; a token without the ability
-// is a 403 that names it.
-func can(ability Ability) bites.Policy {
-	return bites.Allow(func(_ context.Context, in struct{ Token bites.Opt[TokenLogin] }) error {
-		if tok, ok := in.Token.Get(); ok && !slices.Contains(tok.Abilities, ability) {
-			return bites.Forbidden("this API token does not have the ability %s: make a token that has it", ability)
-		}
+	return bites.Allow(func(context.Context, struct {
+		Token   noAPIToken // before Session: its refusal says what to change, the session's would not
+		Session SessionLogin
+	}) error {
 		return nil
 	})
 }
 
-// bySession is the policy of the routes that manage tokens and sessions, after
-// Authenticated[SessionLogin](), which answers a token with no cookie with the session's 401: a request
-// that sends an API token beside a session cookie is a 403, so a token that leaks can not make another token (one with more abilities, or one that outlives
-// its own revocation), nor sign its owner out. It reads the header and not the token, so the API
-// document offers these routes the session cookie only.
-func bySession(_ context.Context, req bites.Request) error {
-	if scheme, _, _ := strings.Cut(req.Header("Authorization"), " "); strings.EqualFold(scheme, "Bearer") {
-		return bites.Forbidden("an API token cannot manage tokens or sessions: sign in with the password and send the session cookie")
+// signedInWith is the policy of the routes that a signed-in user calls with the session cookie, or
+// with an API token that has ability, as Authorization: Bearer: app.Require(signedInWith(NotesWrite)).
+// A session may do everything; a token without the ability is a 403 that names it, beside a cookie
+// too. The two are alternatives, so the API document offers each and never a call with neither.
+func signedInWith(ability Ability) bites.Policy {
+	return bites.AnyOf(
+		// The session comes first so that a request with no credential is answered its 401. A
+		// request that sends a token is the token's, whatever cookie it carries, so this steps aside.
+		bites.Allow(func(_ context.Context, in struct {
+			Req     bites.Request
+			Session SessionLogin
+		}) error {
+			if sendsToken(in.Req) {
+				return bites.ErrNoCredential
+			}
+			return nil
+		}),
+		bites.Allow(func(_ context.Context, in struct{ Token TokenLogin }) error {
+			if !slices.Contains(in.Token.Abilities, ability) {
+				return bites.Forbidden("this API token does not have the ability %s: make a token that has it", ability)
+			}
+			return nil
+		}),
+	)
+}
+
+// sendsToken reports whether req carries an Authorization: Bearer header, good or not.
+func sendsToken(req bites.Request) bool {
+	scheme, _, _ := strings.Cut(req.Header("Authorization"), " ")
+	return strings.EqualFold(scheme, "Bearer")
+}
+
+// noAPIToken is a request that sends no API token, which signedIn asks for.
+type noAPIToken struct{}
+
+// noAPITokenOf is the Provider of noAPIToken. It reads the header and not the token, so the API
+// document offers a signedIn route no bearer credential.
+func noAPITokenOf(_ context.Context, req bites.Request) (noAPIToken, error) {
+	if sendsToken(req) {
+		return noAPIToken{}, bites.Forbidden("this route takes the session cookie, not an API token: sign in with the password and send the cookie. A route of this app that a token may call is on app.Require(signedInWith(ability)) in newApp")
 	}
-	return nil
+	return noAPIToken{}, nil
 }
 
 // TokenLogin is the Provider of the request's API token. A request with no Bearer token is the 401
