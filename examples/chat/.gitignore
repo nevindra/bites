@@ -1,0 +1,2 @@
+# go build in an example writes its binary here
+/chat
