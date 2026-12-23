@@ -1306,11 +1306,17 @@ func TestAStaticSaysInTheAccessLogThatAFileWasHiddenAndDoesNotLookForIt(t *testi
 			t.Fatalf("%s: %d, so the file was looked for\n%s", method, r.Status, lb)
 		}
 	}
+	// The line of a request is written once its answer was sent, so the test waits for it.
+	lines := func(n int) func() bool {
+		return func() bool { return strings.Count(lb.String(), "msg=request") >= n }
+	}
+	waitFor(t, "the lines of the hidden file", lines(2))
 	if got := strings.Count(lb.String(), "static=hidden"); got != 2 {
 		t.Errorf("static=hidden is on %d lines, want 2\n%s", got, lb)
 	}
 	doStatic(t, srv, "/a.txt", nil)
 	doStatic(t, srv, "/nope", nil)
+	waitFor(t, "the lines of the other files", lines(4))
 	if got := strings.Count(lb.String(), "static=hidden"); got != 2 {
 		t.Errorf("a file that is not hidden says it is\n%s", lb)
 	}
