@@ -169,6 +169,17 @@ type stallReader struct {
 	p *proxy
 }
 
+// smallSends dials a connection whose send buffer the kernel does not grow.
+type smallSends struct{}
+
+func (smallSends) Dial(network, address string) (net.Conn, error) {
+	c, err := net.DialTimeout(network, address, 2*time.Second)
+	if err == nil {
+		_ = c.(*net.TCPConn).SetWriteBuffer(64 << 10)
+	}
+	return c, err
+}
+
 func (r stallReader) Read(b []byte) (int, error) {
 	r.p.mu.Lock()
 	held := r.p.held
@@ -755,7 +766,9 @@ func TestAPublishToAServerThatStopsReadingReturnsAtPublishTimeoutForEveryCaller(
 	url := natsURL(t)
 	px := newProxy(t, url)
 	p := prefixFor(t)
-	b := newBroker(t, px.URL(), p, natsbroker.Options{PublishTimeout: time.Second})
+	// One message must not fit in the sockets' buffers, or a round of one is written whole and no
+	// write is ever stuck.
+	b := newBroker(t, px.URL(), p, natsbroker.Options{PublishTimeout: time.Second, ConnectOptions: []nats.Option{nats.SetCustomDialer(smallSends{})}})
 	peer := newBroker(t, url, p, natsbroker.Options{})
 	const size = 900 << 10
 	var odd, gaps atomic.Int64
