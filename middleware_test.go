@@ -1044,7 +1044,15 @@ func TestAMiddlewareThatReturnsBeforeItsNextCallWaitsForItAndTheNextRequestGetsI
 			if req.Path() != "/who/alice" {
 				return next.Call(ctx), nil
 			}
-			go func() { next.Call(ctx); close(aliceDone) }()
+			go func() {
+				defer close(aliceDone)
+				defer func() { // of a request whose state was reused; it would end the process and name no test
+					if v := recover(); v != nil {
+						t.Errorf("alice's next.Call panicked after her request ended: %v", v)
+					}
+				}()
+				next.Call(ctx)
+			}()
 			<-entered
 			return bites.Response{}, bites.ServiceUnavailable("too slow")
 		})))

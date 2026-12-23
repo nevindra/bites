@@ -1908,10 +1908,8 @@ func TestAOneFieldMessageAndInputReachTheSocketWithTheirValues(t *testing.T) {
 			return bites.Inbox[bites.Raw[oneText]]{OnMessage: func(_ context.Context, m bites.Raw[oneText]) error { got <- m.Value.Text; return nil }}, nil
 		})
 	})
-	w := memWS(t, srv, "/one/7")
-	w.text(`{"text":"a"}`)
-	memWS(t, srv, "/raw/8").text(`{"text":"b"}`)
-	for _, want := range []string{"7", "a", "b"} {
+	expect := func(want string) {
+		t.Helper()
 		select {
 		case v := <-got:
 			if v != want {
@@ -1921,6 +1919,12 @@ func TestAOneFieldMessageAndInputReachTheSocketWithTheirValues(t *testing.T) {
 			t.Fatalf("%q never arrived", want)
 		}
 	}
+	// Two sockets have no order between them, so the second sends after the first was read.
+	memWS(t, srv, "/one/7").text(`{"text":"a"}`)
+	expect("7")
+	expect("a")
+	memWS(t, srv, "/raw/8").text(`{"text":"b"}`)
+	expect("b")
 }
 
 // joinOnTCP serves the route on a loopback listener and opens one socket.
