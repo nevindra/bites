@@ -34,7 +34,7 @@ func TestAValidateTagIsReadByBitesAndItsRuleIsA400NamingTheField(t *testing.T) {
 
 type tagOtherReaders struct {
 	Body struct {
-		Name  string `json:"name" db:"name" gorm:"column:name" doc:"the name" example:"Ada"`
+		Name  string `json:"name" db:"name" gorm:"column:name" yaml:"name" example:"Ada"`
 		Owner tagSelfDecoding
 	}
 }
@@ -658,3 +658,139 @@ func TestAMemberRefusedForItsTagInTheBodyIsNotRefusedASecondTimeByTheCodec(t *te
 	got := mistakesOf(t, func(a *bites.App) { a.Public().Post("/t", ok[followsFromATag]) })
 	wantMistakes(t, got, "followsFromATag.Body.Page has a default tag", "followsFromATag.Body.ID has a query tag")
 }
+
+// The shapes a type moved from Huma has: its tags on a Body, on an answer, on what a socket carries
+// and on an error's members, and its output struct of headers beside a Body.
+type (
+	movedLine struct {
+		Qty int `json:"qty" minimum:"1" maximum:"9" doc:"How many."`
+	}
+	movedBody struct {
+		Body struct {
+			_     struct{}    `json:"-" additionalProperties:"true"`
+			ID    string      `json:"id" readOnly:"true"`
+			Lines []movedLine `json:"lines"`
+		}
+	}
+	movedAnswer struct {
+		State string                 `json:"state" enum:"open,closed" doc:"Where it stands."`
+		Name  string                 `json:"name" maxLength:"40"`
+		Note  bites.Null[string]     `json:"note" nullable:"true"`
+		Raw   bites.RawJSON[movedIn] `json:"raw"`
+		Gone  string                 `json:"-" doc:"Never written."`
+		At    movedStamp             `json:"at"`
+	}
+	movedIn struct {
+		Kind string `json:"kind" format:"email"`
+	}
+	movedOutput struct {
+		ETag string `header:"ETag"`
+		Body movedLine
+	}
+	movedFrame struct {
+		Room string `json:"room" query:"room"`
+		Text string `json:"text" minLength:"1"`
+	}
+	movedDetail struct {
+		Left int `json:"left" deprecated:"true"`
+	}
+	movedXMLAnswer struct {
+		XMLName xml.Name `xml:"Order"`
+		Qty     int      `xml:"Qty" doc:"How many."`
+	}
+	// movedStamp writes itself, so its fields and their tags are its own.
+	movedStamp struct {
+		Unix int64 `doc:"Seconds."`
+	}
+	echoedInput struct {
+		Page  int    `query:"page"`
+		Agent string `header:"User-Agent"`
+	}
+)
+
+func (s movedStamp) MarshalText() ([]byte, error) { return []byte("now"), nil }
+
+func answers[T any](context.Context, struct{}) (T, error) { var v T; return v, nil }
+
+func TestEveryTagAnotherFrameworkReadsInABodyIsRefusedByOneCheck(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Post("/t", ok[movedBody]) })
+	wantMistakes(t, got,
+		"movedBody.Body._ has a additionalProperties tag",
+		`movedBody.Body.ID has a readOnly tag, which bites does not read: a Body member only the server sends is validate:"readonly"`,
+		`movedBody.Body.Lines.Qty has minimum and maximum tags, which bites does not read: a bound is validate:"min=1,max=100"`,
+		"movedBody.Body.Lines.Qty has a doc tag, which bites does not read: a field's description is its doc comment, read by bites-doc")
+}
+
+func TestATagAnotherFrameworkReadsIsRefusedOnAnAnswerWhereItWouldBeLeftOutOfTheDocument(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Get("/t", answers[bites.OK[[]movedAnswer]]) })
+	wantMistakes(t, got,
+		`State has a enum tag, which bites does not read: the values a field may hold are validate:"oneof=draft published"`,
+		"State has a doc tag",
+		"Name has a maxLength tag, which bites does not read: an answer's bounds are not checked, and the API document does not state them",
+		"Note has a nullable tag",
+		"Raw.Kind has a format tag")
+}
+
+func TestWhatASocketAnEventAnXMLAnswerAndAnErrorCarryRefuseTheTagsOfAnotherFramework(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) {
+		a.Public().WebSocket("/ws", func(context.Context, struct{}, *bites.Socket[movedLine]) (bites.Inbox[movedFrame], error) {
+			return bites.Inbox[movedFrame]{}, nil
+		})
+	})
+	wantMistakes(t, got, "movedLine.Qty has minimum and maximum tags", "movedLine.Qty has a doc tag",
+		"movedFrame.Room has a query tag, but a member of a message takes its name from json",
+		`movedFrame.Text has a minLength tag, which bites does not read: a length is validate:"min=1,max=200"`)
+	got = mistakesOf(t, func(a *bites.App) { a.Public().Get("/events", answers[bites.Events[movedDetail]]) })
+	wantMistakes(t, got, "movedDetail.Left has a deprecated tag")
+	got = mistakesOf(t, func(a *bites.App) { a.Public().Get("/xml", answers[movedXMLAnswer]) })
+	wantMistakes(t, got, "movedXMLAnswer.Qty has a doc tag")
+	got = mistakesOf(t, func(a *bites.App) {
+		a.Public().OpenAPI("/openapi.json", bites.Info{Title: "t", Version: "1"})
+		a.Public().Get("/err", answers[string], bites.ErrorStatus[movedDetail](409))
+	})
+	wantMistakes(t, got, "ErrorStatus[movedDetail](409): movedDetail.Left has a deprecated tag")
+}
+
+func TestAnOutputStructWithAHeaderFieldBesideItsBodyIsRefusedSinceBothWouldBeJSONMembers(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Get("/t", answers[*movedOutput]) })
+	wantMistakes(t, got, `movedOutput.ETag has header:"ETag" beside a Body, but an answer is written whole as JSON`,
+		"movedOutput.Body.Qty has", "movedOutput.Body.Qty has a doc tag")
+}
+
+func TestAnInputAnsweredAsItCameKeepsItsSourceTags(t *testing.T) {
+	c := start(t, func(app *bites.App) { app.Public().Get("/echo", echo[echoedInput]) })
+	r := c.Do(bitetest.Request{Method: "GET", Target: "/echo?page=2", Header: bites.Header{"User-Agent": {"x"}}})
+	if r.Status != 200 || r.Text() != `{"page":2,"agent":"x"}` {
+		t.Fatalf("%d %s", r.Status, r.Text())
+	}
+}
+
+// The rows of the refusal table for a tag another framework reads, where bites reads no such tag.
+type (
+	tagReadOnly struct {
+		Body struct {
+			ID string `json:"id" readOnly:"true"`
+		}
+	}
+	tagDoc struct {
+		Body struct {
+			ID string `json:"id" doc:"The id."`
+		}
+	}
+	tagEnumAnswer struct {
+		State string `json:"state" enum:"open,closed"`
+	}
+	tagLengthAnswer struct {
+		Name string `json:"name" maxLength:"40"`
+	}
+	tagNearAnswer struct {
+		State string `json:"state" validat:"oneof=open closed"`
+	}
+	tagHeaderAnswer struct {
+		ETag string `header:"ETag"`
+		Body struct{ Name string }
+	}
+	tagQueryMessage struct {
+		Room string `query:"room"`
+	}
+)

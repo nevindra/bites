@@ -176,11 +176,22 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 		if o := findOneOf(et); o != nil {
 			return nil, refusalf("the output type %s holds a %s; a OneOf is the handler's whole return type, not a value written as JSON", typeLabel(et), oneOfName(o))
 		}
+		tags, said := refuseForeignTagsIn(typeLabel(et), et, inAnswer)
 		e, err := jsoncodec.CompileEncoder(et, opts)
+		err = withTagMistakes(tags, said, err, func(msg string) string { return "the output type cannot be written as JSON: " + msg })
 		if err != nil {
-			return nil, reworded(err, func(msg string) string { return "the output type cannot be written as JSON: " + msg })
+			return nil, err
 		}
 		return e, nil
+	}
+	encodeXML := func(et reflect.Type) (*xmlcodec.Encoder, error) {
+		tags, said := refuseForeignTagsIn(typeLabel(et), et, inAnswer)
+		x, err := xmlcodec.CompileEncoder(et)
+		err = withTagMistakes(tags, said, err, func(msg string) string { return "the output type cannot be written as XML: " + msg })
+		if err != nil {
+			return nil, err
+		}
+		return x, nil
 	}
 	if t.Kind() == reflect.Struct && t.PkgPath() == ownPkg {
 		for _, w := range wrapperNames {
@@ -258,9 +269,9 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 				}
 				p.bodyOff = f.Offset
 				if xmlcodec.IsXML(f.Type) {
-					x, err := xmlcodec.CompileEncoder(f.Type)
+					x, err := encodeXML(f.Type)
 					if err != nil {
-						return nil, reworded(err, func(msg string) string { return "the output type cannot be written as XML: " + msg })
+						return nil, err
 					}
 					p.xenc = x
 					return p, nil
@@ -275,9 +286,9 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 		}
 	}
 	if xmlcodec.IsXML(t) {
-		x, err := xmlcodec.CompileEncoder(t)
+		x, err := encodeXML(t)
 		if err != nil {
-			return nil, reworded(err, func(msg string) string { return "the output type cannot be written as XML: " + msg })
+			return nil, err
 		}
 		p.xenc = x
 		return p, nil

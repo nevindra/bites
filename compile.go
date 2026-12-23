@@ -623,9 +623,9 @@ func reworded(err error, text func(string) string) error {
 	return out.err()
 }
 
-// bodyMistakes joins what the tag walk found in a Body's type (tags, with the fields whose tags it
-// has said all about) with the codec's error, each worded by text.
-func bodyMistakes(tags mistakes, said map[fieldKey]bool, err error, text func(string) string) error {
+// withTagMistakes joins what the tag walk found in a type (tags, with the fields whose tags it has
+// said all about) with the codec's error, which text words.
+func withTagMistakes(tags mistakes, said map[fieldKey]bool, err error, text func(string) string) error {
 	var all mistakes
 	all.add(tags.err())
 	codec, ok := err.(wire.Mistakes)
@@ -1557,9 +1557,9 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		opts.Rules = rules
 	}
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
-		tags, said := c.refuseForeignTagsIn(goPath, dt, false)
+		tags, said := refuseForeignTagsIn(goPath, dt, inBody)
 		d, err := jsoncodec.CompileDecoder(dt, opts)
-		err = bodyMistakes(tags, said, err, func(msg string) string {
+		err = withTagMistakes(tags, said, err, func(msg string) string {
 			if rest, ok := strings.CutPrefix(msg, typeLabel(dt)); ok && dt == t {
 				return goPath + rest
 			}
@@ -1574,9 +1574,9 @@ func (c *compiler) body(goPath string, t reflect.Type, off uintptr, rules *wire.
 		if rules.Checks() {
 			return nil, refusalf("%s is an XML struct, whose Body field takes no rule of its own: put the rules on its members", goPath)
 		}
-		tags, said := c.refuseForeignTagsIn(goPath, dt, true)
+		tags, said := refuseForeignTagsIn(goPath, dt, inXMLBody)
 		d, err := xmlcodec.CompileDecoder(dt, xmlcodec.Options{Formats: c.a.formats, AllowUnknown: c.cfg.unknown, MaxDepth: c.a.limits.MaxDepth, MaxErrors: maxErrors})
-		err = bodyMistakes(tags, said, err, func(msg string) string {
+		err = withTagMistakes(tags, said, err, func(msg string) string {
 			if dt == t {
 				// The plan names a field from its type; the Input names it from the Body field,
 				// in every place the message names one.

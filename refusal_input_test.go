@@ -455,6 +455,25 @@ func TestEveryMistakeInAnInputIsRefusedAtRegistrationWithTheMessageWrittenForIt(
 			`GET /x: tagMinLength.Q has a minLength tag, which bites does not read: a length is validate:"min=1,max=200"`, false},
 		{"a required tag on a Body field", func(a *bites.App) { here(); a.Public().Post("/x", ok[tagRequired]) },
 			"POST /x: tagRequired.Body.Note has a required tag, which bites does not read: a plain field is required and an Opt[T] may be absent", false},
+		{"a readOnly tag on a Body field", func(a *bites.App) { here(); a.Public().Post("/x", ok[tagReadOnly]) },
+			`POST /x: tagReadOnly.Body.ID has a readOnly tag, which bites does not read: a Body member only the server sends is validate:"readonly"`, false},
+		{"a doc tag on a Body field", func(a *bites.App) { here(); a.Public().Post("/x", ok[tagDoc]) },
+			"POST /x: tagDoc.Body.ID has a doc tag, which bites does not read: a field's description is its doc comment, read by bites-doc", false},
+		{"an enum tag on an answer", func(a *bites.App) { here(); a.Public().Get("/x", answers[tagEnumAnswer]) },
+			`GET /x: tagEnumAnswer.State has a enum tag, which bites does not read: the values a field may hold are validate:"oneof=draft published"`, false},
+		{"a maxLength tag on an answer", func(a *bites.App) { here(); a.Public().Get("/x", answers[tagLengthAnswer]) },
+			"GET /x: tagLengthAnswer.Name has a maxLength tag, which bites does not read: an answer's bounds are not checked, and the API document does not state them: drop the tag, or write it as a validate tag if the type is a Body too", false},
+		{"a misspelled tag on an answer", func(a *bites.App) { here(); a.Public().Get("/x", answers[tagNearAnswer]) },
+			"GET /x: tagNearAnswer.State has a validat tag, which bites does not read; did you mean validate? A member of an answer takes json, validate, pattern or example", false},
+		{"a header field beside the Body of an answer", func(a *bites.App) { here(); a.Public().Get("/x", answers[tagHeaderAnswer]) },
+			`GET /x: tagHeaderAnswer.ETag has header:"ETag" beside a Body, but an answer is written whole as JSON, both members in it: return bites.OK[T] with the value of Body as its Body and the header in its Header`, false},
+		{"a query tag on a WebSocket message", func(a *bites.App) {
+			here()
+			a.Public().WebSocket("/x", func(context.Context, struct{}, *bites.Socket[string]) (bites.Inbox[tagQueryMessage], error) {
+				return bites.Inbox[tagQueryMessage]{}, nil
+			})
+		},
+			`WebSocket /x: tagQueryMessage.Room has a query tag, but a member of a message takes its name from json, not query: write json:"room", or move the field onto the Input, which is read from the handshake`, false},
 		{"a json tag that renames a Query field", func(a *bites.App) { here(); a.Public().Get("/x", ok[tagJSONQuery]) },
 			"GET /x: tagJSONQuery.PageSize has a json tag, but json names a member of a JSON Body: a JSON body is one field named Body of a struct type, as Body struct{ Title string `json:\"title\"` }; a field of the Input that is not in the body says where it comes from with path, query, header or cookie, as `query:\"limit\"`", false},
 		{"a field named Query that is not a struct", func(a *bites.App) { here(); a.Public().Get("/x", ok[BadSection]) },

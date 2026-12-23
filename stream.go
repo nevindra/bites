@@ -338,11 +338,13 @@ func (a *App) compileEvents(p *outPlan, t reflect.Type) error {
 	case isResponseType(vt):
 		return refusalf("the handler returns Events[%s]; %s is one of the framework's response types, and an event's data is a plain value, written as JSON, with no status or headers", eventLabel(vt), eventLabel(vt))
 	}
+	tags, said := refuseForeignTagsIn(typeLabel(vt), vt, inAnswer)
 	e, err := jsoncodec.CompileEncoder(vt, jsoncodec.Options{Names: a.naming, Formats: a.formats, JSONSchemas: a.jsonSchemas})
+	err = withTagMistakes(tags, said, err, func(msg string) string {
+		return fmt.Sprintf("the handler returns Events[%s], whose event type cannot be written as JSON: %s", eventLabel(vt), msg)
+	})
 	if err != nil {
-		return reworded(err, func(msg string) string {
-			return fmt.Sprintf("the handler returns Events[%s], whose event type cannot be written as JSON: %s", eventLabel(vt), msg)
-		})
+		return err
 	}
 	p.events, p.enc = et, e
 	return nil

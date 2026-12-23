@@ -268,6 +268,9 @@ var problemMembers = []string{"type", "title", "status", "detail", "instance", "
 // of T that is a member of the problem is refused here, at Registration, with the wire name that
 // clashes.
 func (a *App) typedErrorResponse(reg *openapi.Registry, method, pattern string, te typedError, withInvalidInput bool) (map[string]any, error) {
+	if tags, _ := refuseForeignTagsIn(typeLabel(te.typ), te.typ, inAnswer); len(tags) > 0 {
+		return nil, refusalf("ErrorStatus[%s](%d): %v", typeLabel(te.typ), te.status, tags.err())
+	}
 	mp, err := a.memberPlanOf(te.typ)
 	if err != nil {
 		return nil, refusalf("ErrorStatus[%s](%d): the type cannot be written as JSON: %v", typeLabel(te.typ), te.status, err)

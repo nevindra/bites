@@ -994,9 +994,11 @@ func (a *App) compileSocket(p *wsPlan, t reflect.Type) error {
 	if o := findOneOf(t); o != nil {
 		return refusalf("the handler's Socket sends %s, which holds a %s; a OneOf is a handler's return type, not a WebSocket message", typeLabel(t), oneOfName(o))
 	}
+	tags, said := refuseForeignTagsIn(typeLabel(t), t, inAnswer)
 	e, err := jsoncodec.CompileEncoder(t, jsoncodec.Options{Names: a.naming, Formats: a.formats, FormatsKey: a.formatsKey(), JSONSchemas: a.jsonSchemas, SchemasKey: a.schemasKey()})
+	err = withTagMistakes(tags, said, err, func(msg string) string { return "the Socket's message type cannot be written as JSON: " + msg })
 	if err != nil {
-		return reworded(err, func(msg string) string { return "the Socket's message type cannot be written as JSON: " + msg })
+		return err
 	}
 	p.enc = e
 	return nil
@@ -1014,9 +1016,11 @@ func (a *App) compileMessage(p *wsPlan, t reflect.Type, unknown bool) error {
 	}
 	opts := jsoncodec.Options{Names: a.naming, Formats: a.formats, FormatsKey: a.formatsKey(), JSONSchemas: a.jsonSchemas, SchemasKey: a.schemasKey(), AllowUnknown: unknown, MaxDepth: a.limits.MaxDepth}
 	compile := func(dt reflect.Type) (*jsoncodec.Decoder, error) {
+		tags, said := refuseForeignTagsIn(typeLabel(dt), dt, inMessage)
 		d, err := jsoncodec.CompileDecoder(dt, opts)
+		err = withTagMistakes(tags, said, err, func(msg string) string { return "the Inbox's message type cannot be read from JSON: " + msg })
 		if err != nil {
-			return nil, reworded(err, func(msg string) string { return "the Inbox's message type cannot be read from JSON: " + msg })
+			return nil, err
 		}
 		return d, nil
 	}

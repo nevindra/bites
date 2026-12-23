@@ -99,11 +99,17 @@ A rule is a `validate` tag, and a description is a doc comment.
 | `readOnly:"true"` | `validate:"readonly"` |
 | `doc:"..."` | the field's doc comment, read by [`bites-doc`](./doc-comments.md) |
 | `deprecated:"true"` | a `Deprecated:` paragraph in the doc comment |
+| `nullable:"true"` | the type `bites.Null[T]` |
+| `writeOnly:"true"` | a type of its own for the answer, without the member |
+| `const:"a"` | `validate:"oneof=a"` |
+| `timeFormat:"..."` | a type of your own with `MarshalText` and `UnmarshalText` |
+| `additionalProperties:"true"` | [`AcceptUnknownMembers()`](../reference/input.md#acceptunknownmembers) on the route, or a map |
 
-On a field of the Input, and for most rules inside a `Body`, a Huma tag is refused at Registration with the bites spelling. Search your types for the rest, which nothing reports:
+A Huma tag bites does not read is refused at Registration with the bites spelling, in an Input, a `Body` and an answer. `app.Check()` lists all of them in one run.
 
-- Inside a `Body`, `doc`, `readOnly`, `writeOnly`, `hidden`, `deprecated` and `nullable` are ignored.
-- In an answer type every Huma tag is ignored, so `enum` or `format` drops out of the document. Write the `validate` form.
+- An answer's bounds (`minLength`, `maximum`) are not checked or documented. Drop those tags.
+- An output struct with a `header` field beside its `Body` is refused. Return [`bites.OK[T]`](../reference/responses.md#ok).
+- A type used by a Huma route and a bites route cannot keep its Huma tags. Give the moved route a type of its own.
 
 See [validation](./validation.md).
 

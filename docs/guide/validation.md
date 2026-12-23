@@ -298,7 +298,7 @@ A `Validate` that cannot be called is refused, naming the route, as is a rule ta
 - a `pattern` tag outside the subset RE2 and ECMA-262 read alike, or one that does not compile;
 - an `example` tag the field's own rules refuse;
 - a named type whose fields carry different rules across the app's Inputs, naming each field, its rules and its route's line ([One type, one set of rules](#one-type-one-set-of-rules));
-- a field with a tag another framework reads for a rule or a place (`binding`, `minLength`, `query` and the rest, listed under [Coming from Fiber or Gin](#coming-from-fiber-or-gin)), because bites would ignore it and the rule would not hold.
+- a field with a tag another framework reads for a rule or a place (`binding`, `minLength`, `query` and the rest, listed under [Coming from Fiber or Gin](#coming-from-fiber-or-gin)), because bites would ignore it and the rule would not hold. The same goes for a tag that describes, such as `doc`.
 
 A rule written as a method (`Length`, `Range`, `Values`, `Check`) is not read, so write the tag. [`bites vet`](../reference/tools.md#bites-vet) reports such a method.
 
@@ -327,9 +327,9 @@ A field whose tag has another framework's key is refused too, with what to write
 - `uri`, `param`, `params` and `reqHeader`
 - `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `format` and `enum`
 - `required`
-- `doc` and `description` on an Input field
+- `doc`, `description`, `deprecated`, `readOnly`, `nullable` and the rest of [Huma's](./coming-from-huma.md#validation-tags)
 
-A type that decodes itself is not looked into. `json`, `db`, `gorm` and `doc` are left alone.
+An answer and a WebSocket message are held to the same list. A type that decodes itself is not looked into. `json`, `db`, `gorm` and `yaml` are left alone.
 
 ```text
 POST /users: CreateUser.Body.Name: validate:"required,min=3": required is not a rule bites reads: a plain field must be present and an Opt[T] may be absent, so drop required, and write min=1 to refuse an empty string or list
