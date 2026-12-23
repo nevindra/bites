@@ -1,14 +1,15 @@
-// Package stdhttp mounts a plain net/http handler on a bites route, and serves a whole app as an
-// http.Handler: the slow paths of ADR 0019, for pprof, expvar, a third-party handler or an
-// http.FileServer one way, and for a net/http server or an httptest test the other. It is the
-// only package of the module that imports net/http, so an application that uses neither links
-// nothing of it.
+// Package stdhttp mounts a plain net/http handler on a bites route: the slow path of ADR 0019,
+// for pprof, expvar, a third-party handler or an http.FileServer, and for an existing net/http
+// application while its routes are being moved. It is the only package of the module that imports
+// net/http, so an application that does not use it links nothing of it.
 //
 //	stdhttp.Handle(app.Require(bites.Allow(operators)), "/debug/pprof/", http.DefaultServeMux)
 //	stdhttp.Handle(app.Public(), "GET /healthz", health)
-//	mux.Handle("/v2/", http.StripPrefix("/v2", stdhttp.Handler(app)))
+//	stdhttp.Handle(app.Public(), "/", oldMux) // everything not moved yet
 //
-// What follows is about Handle; Handler says what it does in its own comment.
+// There is no way to serve an App as an http.Handler: the App owns the listener
+// (app.ListenAndServe), so mount the old application's mux in it at "/" as above, and test it
+// with bitetest rather than httptest.
 //
 // Each request builds an *http.Request and an http.ResponseWriter over the engine's exchange and
 // runs the handler on a goroutine of its own, which is what lets a handler stream and flush while

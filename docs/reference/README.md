@@ -39,7 +39,7 @@ Every exported name of `bites`, `bitetest` and `stdhttp`, one heading each, with
 | [cache](./cache.md) | the module that keeps typed values with a lifetime, counters and atomic locks a holder can extend in a Store, with `Remember`, `StaleFor`, `Exclusive`, the memory store and the suite a Store is tested with |
 | [pg/cache](./pgcache.md) | the module that keeps a Cache in Postgres as a `cache.Store`, with its table from `Migrations()` and a Component whose `Run` deletes expired rows |
 | [redis/cache](./rediscache.md) | the module that keeps a Cache in Redis or Valkey as a `cache.Store`, every change one Lua script |
-| [stdhttp](./stdhttp.md) | `Handle`, `Methods` and `Handler`, for serving a plain `http.Handler` and serving an app as one |
+| [stdhttp](./stdhttp.md) | `Handle` and `Methods`, for serving a plain `http.Handler` |
 | [docsui](./docsui.md) | the module that serves Swagger UI or Scalar for the OpenAPI document |
 | [jwt](./jwt.md) | the module that verifies HS256, RS256 and ES256 tokens for a Provider that asks for a `BearerCredential`, with fixed keys or a JWKS |
 | [password](./password.md) | the module that hashes passwords with argon2id into a PHC string, checks them in constant time, says when a stored hash is weaker than the current parameters, and bounds how many hashes run at once |
@@ -1519,7 +1519,6 @@ A heading is the exported name itself, so the anchor of `Router.Get` is `app.md#
 - [What a mounted handler sees and can do](./stdhttp.md#what-a-mounted-handler-sees-and-can-do)
 - [`stdhttp.Handle`](./stdhttp.md#stdhttphandle)
 - [`stdhttp.Methods`](./stdhttp.md#stdhttpmethods)
-- [`stdhttp.Handler`](./stdhttp.md#stdhttphandler)
 - [`storage.Store`](./storage.md#storagestore)
 - [`storage.Store.Put`](./storage.md#storagestoreput)
 - [`storage.Store.PutFile`](./storage.md#storagestoreputfile)

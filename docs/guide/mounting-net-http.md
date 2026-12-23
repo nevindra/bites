@@ -1,12 +1,12 @@
 # Mounting an http.Handler
 
-**Serve an existing `net/http` handler (pprof, expvar, a file server) on a route with `stdhttp.Handle`, or serve the whole app from a `net/http` server with `stdhttp.Handler`; both are slow paths outside the allocation budget.**
+**Serve an existing `net/http` handler (pprof, expvar, a file server) on a route with `stdhttp.Handle`, a slow path outside the allocation budget, and move a `net/http` application over by mounting its mux in the app.**
 
 **Reference:** [`stdhttp`](../reference/stdhttp.md) · **Design:** [Routing](../design/routing.md)
 
 The engine is not `net/http`, and the core never imports it. The `stdhttp` package is where the two meet. It builds an `*http.Request` and an `http.ResponseWriter` over the request and runs the handler.
 
-Use it for what already exists as an `http.Handler`. A route of your own belongs in a typed handler, which costs **2 allocations** where a mounted GET costs **32**.
+Use it for a handler that is not yours, such as pprof or a library, or for [the time of a migration](#moving-an-existing-nethttp-application). A route of your own is a typed handler, which costs **2 allocations** where a mounted GET costs **32**.
 
 ## Mounting a handler
 
@@ -163,32 +163,75 @@ What a mount cannot do limits the proxy. Each limit is held by a test:
 
 A proxy with several upstreams, retries or health checks is a `Director`/`Rewrite` and a `Transport` of your own around `httputil.ReverseProxy`, mounted the same way. One built into bites waits on the [roadmap](../roadmap.md) (item 13).
 
-## Serving the app from a net/http server
+## Moving an existing net/http application
 
-[`stdhttp.Handler(app)`](../reference/stdhttp.md#stdhttphandler) is the other way round: it returns the whole app as an `http.Handler`. Use it to move an existing `net/http` service to bites one route at a time, and to keep tests written with `httptest`.
+bites owns the listener, and your old mux is mounted inside it at `"/"`.
 
-Call it after the last route, since it starts serving the app.
-
-The app has no `Shutdown` method. It stops when the context given to its `ListenAndServe` ends, so an app served only through `Handler` is drained by giving it a listener of its own as well. See [deploying](./deploying.md#http2-today-from-a-nethttp-server).
-
-<!-- compiles: body -->
+<!-- compiles -->
 ```go
-mux := http.NewServeMux()
-mux.Handle("/v2/", http.StripPrefix("/v2", stdhttp.Handler(app))) // the routes moved so far
-mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-	// everything not moved yet, as before
-})
-```
-A test drives it as it would any handler, through a `ResponseRecorder` or an `httptest.Server`. A WebSocket route needs the server, since a recorder cannot hand the connection over.
+package main
 
-<!-- compiles: body -->
-```go
-h := stdhttp.Handler(app)
-rec := httptest.NewRecorder()
-h.ServeHTTP(rec, httptest.NewRequest("GET", "/users/7", nil))
+import (
+	"context"
+	"io"
+	"log"
+	"net/http"
+
+	"github.com/nevindra/bites"
+	"github.com/nevindra/bites/stdhttp"
+)
+
+type GetUser struct {
+	ID int64 `path:"id"`
+}
+
+type User struct{ ID int64 }
+
+func getUser(_ context.Context, in GetUser) (User, error) {
+	return User{ID: in.ID}, nil
+}
+
+// oldMux stands for the mux the application serves today.
+func oldMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /orders/{id}", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "order "+r.PathValue("id"))
+	})
+	return mux
+}
+
+func main() {
+	app := bites.New()
+	app.Public().Get("/users/{id}", getUser)    // moved
+	stdhttp.Handle(app.Public(), "/", oldMux()) // everything not moved yet
+	if err := app.ListenAndServe(context.Background(), ":8080"); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
-- Every request is written to the app as HTTP/1.1 over a connection in memory, and the answer is read back. The app behaves exactly as on its own listener.
-- A request costs about **64 allocations** instead of 2. Serve the app with `app.ListenAndServe` when it carries the traffic.
-- The app sees no TLS through `Handler`, so `Request.Scheme` is `"http"` even when the `net/http` server terminated TLS.
-- A client's connection is handed to the app only for a WebSocket the app opened. Every other request passes the mux and middleware in front of `Handler`, whatever its `Upgrade` header says.
-- Tests that need no `net/http` are faster with [`bitetest`](./testing.md).
+- A typed route wins over the mount. Everything else falls through to the old mux.
+- That includes another method on the path of a typed route: `DELETE /users/7` is still the old mux's.
+- `Request.PathValue` and the old mux's own 404 and 405 work as before.
+- A moved route is on the fast path from the first day.
+
+Move a group of routes at a time: register them as typed routes, delete them from the old mux, and deploy. Delete the mount when the old mux is empty.
+
+**What to watch for:**
+
+| What | What happens | What to do |
+|---|---|---|
+| A moved route | It no longer passes the old mux's middleware: no sign-in check, no log | Give it a [policy](./policies.md), and add app [middleware](./middleware.md) first |
+| `app.Use` and `UseEach` | They run for the mount too, so an auth check in both places runs twice | Keep the check in one place for each route |
+| The body limit | It applies to the mount: **1 MiB** by default, then a 413 | Raise it with [`MaxBody`](../reference/input.md#maxbody) on the `Handle` call |
+| A body on DELETE | It is not passed to the mounted handler | Move that route first |
+| The [API document](./openapi.md) | Mounted routes are not in it | Keep publishing the old document until the routes are moved |
+| An answer over **32 KiB** | It is chunked, with no `Content-Length` | Nothing, unless a client needs the length |
+| A typed wildcard | `/users/{id}` also takes `/users/me` from the old mux, and answers 400 | Move the literal path in the same step |
+| A WebSocket in the old mux | The handler cannot hijack, so the upgrade fails | Move it first, as a [WebSocket route](./websockets.md) |
+| A path such as `//orders/3` | A 400, where `ServeMux` would redirect | Fix the client that sends it |
+| `/livez` and `/readyz` | bites answers them, not the old mux | Set [`Options.Health`](./deploying.md#health-readiness-and-the-shutdown-delay) to move them |
+| `r.TLS` | It is nil, even over TLS | Stop deciding from it |
+
+A mount of the whole old application is meant to be deleted. It is the slow path, and it has no types to check or to document.
+
+**Testing:** test a moved route with [`bitetest`](./testing.md). There is no way to hand the app to a `net/http` server or to `httptest`.

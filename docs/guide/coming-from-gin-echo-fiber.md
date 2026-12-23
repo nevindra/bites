@@ -274,7 +274,7 @@ func TestOrders(t *testing.T) {
 
 [`bitetest.New`](../reference/bitetest.md#bitetestnew) runs the whole engine over an in-memory connection. A test sees what a client sees: middleware, limits and problem+json included, with a clock you move and a WebSocket client ([testing](./testing.md)).
 
-A test written with `httptest` keeps working through [`stdhttp.Handler(app)`](./mounting-net-http.md#serving-the-app-from-a-nethttp-server).
+A test written with `httptest` is rewritten with `bitetest`: the app is never an `http.Handler`.
 
 ## The API document
 
@@ -312,7 +312,7 @@ When the context ends, the app:
 3. sends every WebSocket a 1001;
 4. stops the [Components](./deploying.md#services-that-live-as-long-as-the-app) given to `app.Manage`, in reverse order ([deploying](./deploying.md#shutting-down-without-dropping-requests)).
 
-The engine is bites' own HTTP/1.1, with TLS. HTTP/2 is served today only from a `net/http` server in front, through `stdhttp.Handler`, with [its costs and caveats](./deploying.md#http2-today-from-a-nethttp-server).
+The engine is bites' own HTTP/1.1, with TLS. HTTP/2 is served today by [a proxy in front](./deploying.md#http2-from-a-proxy-in-front).
 
 ## What bites does not have, on purpose
 
@@ -331,7 +331,7 @@ Each was weighed and refused.
 On the [roadmap](../roadmap.md), each with the trigger that brings it forward:
 
 - **XML, YAML, MessagePack, Protocol Buffers and an answer chosen by `Accept`** (Gin's `Negotiate`, Fiber's `AutoFormat`): item 29.
-- **HTTP/2 in the engine**, h2 and h2c: item 15. Until then a `net/http` server in front [serves it](./deploying.md#http2-today-from-a-nethttp-server).
+- **HTTP/2 in the engine**, h2 and h2c: item 15. Until then a proxy in front [serves it](./deploying.md#http2-from-a-proxy-in-front).
 - **Routing by host** (Echo's `NewVirtualHostHandler`, Fiber's `Domain`): item 13. [`Options.Hosts`](./deploying.md#serving-only-your-own-hosts) refuses a host the app does not serve, which is a different job.
 - **A response cache and request coalescing** (Fiber's `cache`, gin-contrib's `cache`): item 9. A computed value is cached today with the `cache` module's `Remember` ([caching](./caching.md)).
 - **A database other than Postgres** (MySQL, SQLite): item 2. None of the three has a database layer; bites' is `modules/pg` ([using the database](./database.md)).

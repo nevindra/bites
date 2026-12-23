@@ -361,7 +361,7 @@ Kept from wave 3, with the brokers as Components.
 - `func migrate.FS(name string, fsys fs.FS, dir string) Set`: the numbered `.sql` files of `dir` in `fsys`; a missing or empty directory panics with the caller's line. Shape: goose `SetBaseFS` with a directory, golang-migrate `iofs.New(fs, dir)`. Changed from `FS(name, fsys)` after a hand-written `fs.Sub`.
 - `type Set struct` (`Behind`, `Check`, `Version`, `Migrations`), `type Migration struct`, `Checksum`: kept; `Set.Migrations() Set` makes a set a Component. Changed (the method is new).
 - `func stdhttp.Handle(r *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption)`: mounts a `net/http` handler with a `ServeMux` pattern, method included ("GET /metrics"); a pattern with no method mounts every method. Changed from `Mount`, `MountGroup`, `MountMethods` (S41).
-- `func stdhttp.Handler(app *bites.App) http.Handler`, `func stdhttp.Methods() []string`: kept.
+- `func stdhttp.Methods() []string`: kept. `func stdhttp.Handler(app *bites.App) http.Handler`: removed on 2026-12-23, after this overhaul ([ADR 0019](../../../adr/0019-plain-http-handlers-are-a-slow-path.md)).
 
 ## 6. modules/auth (new)
 

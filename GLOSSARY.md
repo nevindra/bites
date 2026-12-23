@@ -371,7 +371,7 @@ _Avoid_: compatibility mode, adapter, legacy handler
 
 **Mount**:
 Serving a plain `http.Handler` on a Router with `stdhttp.Handle(router, pattern, h)`, one typed route a method, as the slow path; the routes are undocumented and state the policy of the Router they are added to.
-_Avoid_: bridge, adapter, wrap, `stdhttp.Mount`, `MountGroup` and `MountMethods` (gone, `Handle` takes a Router and a pattern with an optional method)
+_Avoid_: bridge, adapter, wrap, `stdhttp.Handler` (gone, the App is never an `http.Handler`), `stdhttp.Mount`, `MountGroup` and `MountMethods` (gone, `Handle` takes a Router and a pattern with an optional method)
 
 **Module**:
 A Go module under `modules/` holding every package that shares one third-party dependency (`modules/pg`, `modules/redis`, `modules/sqlite`), so the core never imports it; a feature with no dependency is a package of the core module, not a Module ([ADR 0070](docs/adr/0070-optional-features-are-modules-under-modules-each-with-its-own-go-mod.md)).

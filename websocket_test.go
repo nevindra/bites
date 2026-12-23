@@ -208,6 +208,20 @@ func TestAPathParamThatIsNotANumberRefusesTheHandshakeWithA400NamingPathIDAndNoU
 
 // ---- the handshake ----
 
+func TestFramesSentInTheSameWriteAsTheHandshakeReachTheSocket(t *testing.T) {
+	e := newRoom()
+	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })
+	req := "GET /rooms/7 HTTP/1.1\r\nHost: test\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: " + wsKey + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	early := ws.AppendClientFrame([]byte(req), true, ws.OpText, []byte(`{"text":"one"}`), [4]byte{9, 8, 7, 6})
+	early = ws.AppendClientFrame(early, true, ws.OpText, []byte(`{"text":"two"}`), [4]byte{9, 8, 7, 6})
+	w := rawHandshake(t, srv.Conn("203.0.113.9:4000"), string(early))
+	if w.status != 101 {
+		t.Fatalf("handshake answered %d %v %s", w.status, w.hdr, w.body)
+	}
+	w.expectText(`{"text":"one"}`)
+	w.expectText(`{"text":"two"}`)
+}
+
 func TestAHandshakeThatIsNotAValidWebSocketOpeningIsRefusedWithTheStatusADR0046Gives(t *testing.T) {
 	e := newRoom()
 	srv, _, _ := startWS(t, func(app *bites.App) { app.Public().WebSocket("/rooms/{id}", e.join) })

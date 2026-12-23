@@ -140,89 +140,23 @@ app.ListenAndServe(ctx, ":443", bites.TLS(&tls.Config{GetCertificate: m.GetCerti
 
 The CA's tls-alpn-01 validation is answered by the handshake itself, and its connection is closed at once. Every other client still gets HTTP/1.1. Listing `acme-tls/1` with only static `Certificates` panics, since nothing could answer the challenge.
 
-## HTTP/2 today, from a net/http server
+## HTTP/2, from a proxy in front
 
-The engine speaks HTTP/1.1. Its own HTTP/2 waits on the [roadmap](../roadmap.md) (item 15). To serve HTTP/2 now, put the app behind a `net/http` server with [`stdhttp.Handler`](../reference/stdhttp.md#stdhttphandler).
+The engine speaks HTTP/1.1. Its own HTTP/2 waits on the [roadmap](../roadmap.md) (item 15). To serve HTTP/2 now, put a proxy in front of the app.
 
-`net/http` terminates TLS and speaks h2 to the client. It hands each request to the app as HTTP/1.1 over a connection in memory. The app's limits, middleware, refusals and problem+json are the ones it has on its own listener. See [mounting an http.Handler](./mounting-net-http.md#serving-the-app-from-a-nethttp-server).
+A load balancer or [Caddy](https://caddyserver.com) speaks HTTP/2 to browsers and HTTP/1.1 to the app. This is a whole Caddyfile:
 
-It is a slow path: about **64 allocations** a request instead of 2, and about **5 µs** a typed GET on a Ryzen 7 9700X ([the reference](../reference/stdhttp.md#stdhttphandler)). Most deployments do not need it. A load balancer that speaks HTTP/2 to browsers and HTTP/1.1 to the app gives the same result at no cost.
-
-<!-- compiles -->
-```go
-package main
-
-import (
-	"context"
-	"errors"
-	"log"
-	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
-	"time"
-
-	"github.com/nevindra/bites"
-	"github.com/nevindra/bites/middleware"
-	"github.com/nevindra/bites/stdhttp"
-)
-
-func main() {
-	app := bites.New()
-	app.Use(middleware.SecurityHeaders())
-	app.Public().Get("/ping", func(ctx context.Context, _ struct{}) (bites.Text, error) {
-		return bites.Text{Body: "pong"}, nil
-	})
-
-	h := stdhttp.Handler(app) // after the last route: it starts serving the app
-	srv := &http.Server{
-		Addr:              ":443",
-		ReadHeaderTimeout: 10 * time.Second, // net/http's own limits are yours to set
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// The app sees "http" as its scheme here, so SecurityHeaders sends no HSTS: send it.
-			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
-			h.ServeHTTP(w, r)
-		}),
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	appCtx, stopApp := context.WithCancel(context.Background())
-	go func() {
-		<-ctx.Done()
-		grace, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		srv.Shutdown(grace) // net/http stops accepting and waits for its requests, which the app answers
-		stopApp()           // then the app drains and stops its Components
-	}()
-	go func() {
-		if err := srv.ListenAndServeTLS("cert.pem", "key.pem"); !errors.Is(err, http.ErrServerClosed) {
-			log.Fatal(err)
-		}
-	}()
-	// The app's own listener, on an internal port: the health probes, the metrics, and the drain.
-	if err := app.ListenAndServe(appCtx, "127.0.0.1:8081"); err != nil {
-		log.Fatal(err)
-	}
+```text
+api.example.com {
+	reverse_proxy 127.0.0.1:8080
 }
 ```
-The app has no `Shutdown` of its own, so an app served only through `Handler` is never drained. Give it a listener with `ListenAndServe` and end that context after `net/http` has finished. Here that listener is on an internal port, where the orchestrator's probes and a metrics scraper also go. From then on `Handler` answers 503 problem+json (`TestAnAppServedThroughHandlerStopsWhenTheContextOfItsOwnListenerEnds`).
 
-What changes behind `net/http`, each found by a test in `stdhttp/recipes_test.go` unless it says otherwise:
-
-- **A client gets HTTP/2 and the app's answer** (`TestAnAppServedByANetHTTPServerWithTLSAndHTTP2AnswersOverHTTP2ButSeesSchemeHTTP`).
-- **The app sees no TLS, so [`Request.Scheme`](../reference/middleware.md#requestscheme) is `"http"`.** `SecurityHeaders` sends no `Strict-Transport-Security` (its other headers are sent). [`Request.PublicURL`](../reference/middleware.md#requestpublicurl) builds `http://` links. The wrapper above sends HSTS itself, and the app's headers reach the client beside it (`TestHSTSSetByTheNetHTTPWrapperReachesTheClientBesideTheAppsHeaders`).
-- **The CSRF cookie is unchanged.** Its `Secure` attribute and `__Host-` prefix come from its options, not from the scheme (the test reads the CSRF cookie; the session cookie is set the same way, read from the code).
-- **The `otel` module's span records the scheme `http`** (read from the code).
-- **[`Request.VerifiedChains`](../reference/middleware.md#requestverifiedchains) is always empty**, read from the code rather than a test. A client certificate `net/http` verified does not reach the app, so serve [mTLS](#client-certificates-mtls) from the app's own `bites.TLS` listener.
-- **A WebSocket route still works.** A request over HTTP/2 cannot carry `Upgrade`, and Go's server leaves the extended CONNECT of RFC 8441 off. A WebSocket client opens an HTTP/1.1 connection to the same TLS port, where `Handler` takes the connection over and the upgrade is a 101 (Go's client does it by itself). A `ResponseWriter` that cannot hijack gets a 501 problem+json.
-- **Trailers are dropped**, so this is no way to serve gRPC (roadmap item 16).
-
-A certificate from ACME is `net/http`'s to get here. The TLS is `net/http`'s, so the server's `TLSConfig` can be [autocert](https://pkg.go.dev/golang.org/x/crypto/acme/autocert)'s: `srv.TLSConfig = m.TLSConfig()` with `srv.ListenAndServeTLS("", "")`. It offers h2 and answers the tls-alpn-01 challenge.
-
-- That is proved only by the static certificate of the test, not run against a certificate authority.
-- It adds `golang.org/x` to your application, never to bites.
-- Without HTTP/2, the app's own listener takes autocert's `GetCertificate` directly, [above](#certificates-from-an-acme-ca).
+- Caddy gets and renews the certificate itself, and the app serves plain HTTP on the loopback address.
+- Name the proxy in `Options.TrustedProxies`, so the app sees the client's address and `https` ([behind a load balancer](#behind-a-load-balancer)).
+- Without that, `Request.Scheme` is `"http"` and `SecurityHeaders` sends no HSTS.
+- A WebSocket route works through it.
+- gRPC has a listener of its own ([gRPC](./grpc.md)).
 
 ## Client certificates (mTLS)
 

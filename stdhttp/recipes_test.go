@@ -1,9 +1,9 @@
 package stdhttp_test
 
-// The recipes the guide gives for what a Gin, Echo or Fiber user looks for and bites serves
-// through this package: pprof and expvar behind a policy, a reverse proxy, and HTTP/2 with TLS
-// from a net/http server. Each test proves what docs/guide/observability.md,
-// docs/guide/mounting-net-http.md and docs/guide/deploying.md say about it, caveats included.
+// The recipes the guide gives for what this package serves: pprof and expvar behind a policy, a
+// reverse proxy, and an existing net/http application mounted at "/" while its routes are moved.
+// Each test proves what docs/guide/observability.md and docs/guide/mounting-net-http.md say about
+// it, caveats included.
 
 import (
 	"context"
@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -25,10 +24,21 @@ import (
 
 	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
-	"github.com/nevindra/bites/internal/servehook"
-	"github.com/nevindra/bites/middleware"
 	"github.com/nevindra/bites/stdhttp"
 )
+
+type userIn struct {
+	ID int64 `path:"id"`
+}
+
+type user struct {
+	ID   int64
+	Name string
+}
+
+func getUser(_ context.Context, in userIn) (user, error) {
+	return user{ID: in.ID, Name: "Ada"}, nil
+}
 
 // operatorsOnly is the policy of the recipes: a header stands in for a signed-in operator.
 func operatorsOnly(_ context.Context, d struct {
@@ -198,126 +208,117 @@ func TestAReverseProxyDropsTheUpstreamsTrailersAndCannotCarryAWebSocket(t *testi
 	}
 }
 
-func TestAnAppServedByANetHTTPServerWithTLSAndHTTP2AnswersOverHTTP2ButSeesSchemeHTTP(t *testing.T) {
-	app := quietApp()
-	var scheme, link string
-	app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
-		scheme, link = req.Scheme(), req.PublicURL("/users/8")
-		return next.Call(ctx), nil
+// oldMux is a net/http application that has not been moved: it is mounted at "/" behind the typed
+// routes that have.
+func oldMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	say := func(who string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			fmt.Fprintf(w, "old %s id=%s body=%q", who, r.PathValue("id"), b)
+		}
+	}
+	mux.Handle("GET /users/{id}", say("get user"))
+	mux.Handle("DELETE /users/{id}", say("delete user"))
+	mux.Handle("GET /users/me", say("me"))
+	mux.Handle("GET /orders/{id}", say("order"))
+	mux.Handle("POST /upload", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		fmt.Fprint(w, n)
 	}))
-	app.Use(middleware.SecurityHeaders())
-	app.Use(middleware.CSRF(middleware.CSRFOptions{Origins: []string{"https://app.example.com"}}))
-	app.Public().Get("/users/{id}", getUser)
-	type msg struct{ Text string }
-	app.Public().WebSocket("/ws", func(_ context.Context, _ struct{}, s *bites.Socket[msg]) (bites.Inbox[msg], error) {
-		return bites.Inbox[msg]{}, nil
+	mux.HandleFunc("GET /export", func(w http.ResponseWriter, _ *http.Request) { w.Write(make([]byte, 40<<10)) })
+	mux.HandleFunc("GET /ws", func(w http.ResponseWriter, _ *http.Request) {
+		_, ok := w.(http.Hijacker)
+		fmt.Fprint(w, "hijacker=", ok)
 	})
-	srv := httptest.NewUnstartedServer(stdhttp.Handler(app))
-	srv.EnableHTTP2 = true
-	srv.StartTLS()
-	t.Cleanup(func() { srv.Close(); servehook.Close(app) })
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "old livez") })
+	return mux
+}
 
-	res, err := srv.Client().Get(srv.URL + "/users/7")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := io.ReadAll(res.Body)
-	res.Body.Close()
-	if res.Proto != "HTTP/2.0" || res.TLS == nil || res.StatusCode != 200 || string(b) != `{"id":7,"name":"Ada"}` {
-		t.Fatalf("%s tls=%v %d %q", res.Proto, res.TLS != nil, res.StatusCode, b)
-	}
-	if scheme != "http" || link != "http://"+strings.TrimPrefix(srv.URL, "https://")+"/users/8" {
-		t.Fatalf("the app saw Scheme %q and built the link %q", scheme, link)
-	}
-	if sc := res.Header.Get("Set-Cookie"); !strings.HasPrefix(sc, "__Host-csrf=") || !strings.Contains(sc, "; Secure") {
-		t.Fatalf("a cookie's Secure does not depend on the scheme: %q", sc)
-	}
-	if res.Header.Get("Strict-Transport-Security") != "" || res.Header.Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("SecurityHeaders sends its headers but no HSTS, since the scheme is http: %v", res.Header)
-	}
+func moving(t *testing.T, opts ...bites.RouteOption) *bitetest.Client {
+	t.Helper()
+	return start(t, func(app *bites.App) {
+		app.Public().Get("/users/{id}", getUser)
+		stdhttp.Handle(app.Public(), "/", oldMux(), opts...)
+	})
+}
 
-	// A request over HTTP/2 cannot carry Upgrade, and Go's server leaves extended CONNECT
-	// (RFC 8441) off, so a WebSocket client opens an HTTP/1.1 connection to the same server (Go's
-	// client does it by itself for a request with Connection: Upgrade), whose ResponseWriter
-	// hijacks: the upgrade works there.
-	req, _ := http.NewRequest("GET", srv.URL+"/ws", nil)
-	req.Header.Set("Upgrade", "websocket")
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-	req.Header.Set("Sec-WebSocket-Version", "13")
-	ws, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ws.Body.Close()
-	if ws.Proto != "HTTP/1.1" || ws.StatusCode != 101 || ws.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
-		t.Fatalf("a WebSocket upgrade to the same TLS server: %s %d %v", ws.Proto, ws.StatusCode, ws.Header)
+func TestTypedRoutesWinOverAnOldMuxMountedAtTheRootAndTheRestFallsThroughToIt(t *testing.T) {
+	c := moving(t)
+	for _, tc := range []struct {
+		method, target, body string
+		status               int
+		want                 string
+	}{
+		{"GET", "/users/7", "", 200, `{"id":7,"name":"Ada"}`},
+		{"GET", "/orders/3", "", 200, `old order id=3 body=""`},
+		// Another method on the path of a typed route is the old mux's, and a body on DELETE is not passed on.
+		{"DELETE", "/users/7", "gone", 200, `old delete user id=7 body=""`},
+		{"GET", "/nothing", "", 404, "404 page not found\n"},
+	} {
+		r := c.Do(bitetest.Request{Method: tc.method, Target: tc.target, Body: []byte(tc.body)})
+		if r.Status != tc.status || r.Text() != tc.want {
+			t.Errorf("%s %s: %d %q, want %d %q", tc.method, tc.target, r.Status, r.Text(), tc.status, tc.want)
+		}
 	}
 }
 
-func TestHSTSSetByTheNetHTTPWrapperReachesTheClientBesideTheAppsHeaders(t *testing.T) {
-	app := quietApp()
-	app.Use(middleware.SecurityHeaders())
-	app.Public().Get("/users/{id}", getUser)
-	h := stdhttp.Handler(app)
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS != nil {
-			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-		}
-		h.ServeHTTP(w, r)
-	}))
-	srv.EnableHTTP2 = true
-	srv.StartTLS()
-	t.Cleanup(func() { srv.Close(); servehook.Close(app) })
-
-	res, err := srv.Client().Get(srv.URL + "/users/7")
-	if err != nil {
-		t.Fatal(err)
+func TestWhatChangesForARouteStillInTheOldMuxOnceBitesOwnsTheListener(t *testing.T) {
+	c := moving(t)
+	// A typed pattern with a wildcard takes the literal paths the old mux has beside it.
+	c.Get("/users/me").ExpectInvalid("path.id")
+	// A path that is not in its normal form never reaches the old mux, which would have redirected it.
+	if r := c.Do(bitetest.Request{Method: "GET", Target: "//orders/3"}); r.Status != 400 {
+		t.Errorf("//orders/3: %d %q", r.Status, r.Text())
 	}
-	res.Body.Close()
-	if res.StatusCode != 200 || res.Header.Get("Strict-Transport-Security") != "max-age=31536000; includeSubDomains" || res.Header.Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("%d %v", res.StatusCode, res.Header)
+	// The health paths are bites' own, whatever the old mux registered.
+	if r := c.Do(bitetest.Request{Method: "GET", Target: "/livez"}); r.Status != 200 || strings.Contains(r.Text(), "old") {
+		t.Errorf("/livez: %d %q", r.Status, r.Text())
+	}
+	// A handler cannot take the connection over, so a WebSocket in the old mux stops working.
+	if r := c.Get("/ws").Expect(200); r.Text() != "hijacker=false" {
+		t.Errorf("/ws: %q", r.Text())
+	}
+	// An answer over 32 KiB has no Content-Length.
+	if r := c.Get("/export").Expect(200); r.Get("content-length") != "" || r.Get("transfer-encoding") != "chunked" || len(r.Body) != 40<<10 {
+		t.Errorf("/export: %d bytes, %v", len(r.Body), r.Header)
+	}
+	// A method outside Methods is a 405 from bites.
+	if r := c.Do(bitetest.Request{Method: "PROPFIND", Target: "/orders/3"}); r.Status != 405 {
+		t.Errorf("PROPFIND: %d %q", r.Status, r.Text())
 	}
 }
 
-func TestAnAppServedThroughHandlerStopsWhenTheContextOfItsOwnListenerEnds(t *testing.T) {
-	app := quietApp()
-	app.Public().Get("/users/{id}", getUser)
-	h := stdhttp.Handler(app)
-	ctx, cancel := context.WithCancel(context.Background())
-	ln, err := net.Listen("tcp", "127.0.0.1:0") // the internal port: probes, metrics
-	if err != nil {
-		t.Fatal(err)
+func TestTheBodyLimitAppliesToAnOldMuxMountedAtTheRootAndMaxBodyRaisesIt(t *testing.T) {
+	big := make([]byte, 1<<20+1)
+	if r := moving(t).Do(bitetest.Request{Method: "POST", Target: "/upload", Body: big}); r.Status != 413 {
+		t.Errorf("over the default 1 MiB: %d %q", r.Status, r.Text())
 	}
-	done := make(chan error, 1)
-	go func() { done <- app.Serve(ctx, ln) }()
-	for i := 0; ; i++ { // the app's own listener is serving before its context ends
-		if res, err := http.Get("http://" + ln.Addr().String() + "/livez"); err == nil {
-			res.Body.Close()
-			break
-		}
-		if i == 100 {
-			t.Fatal("the app's listener never answered /livez")
-		}
-		time.Sleep(10 * time.Millisecond)
+	if r := moving(t, bites.MaxBody(2<<20)).Do(bitetest.Request{Method: "POST", Target: "/upload", Body: big}); r.Status != 200 || r.Text() != "1048577" {
+		t.Errorf("under MaxBody: %d %q", r.Status, r.Text())
 	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/users/7", nil))
-	if rec.Code != 200 {
-		t.Fatalf("before: %d %q", rec.Code, rec.Body.String())
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("ListenAndServe did not return")
-	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/users/7", nil))
-	if rec.Code != 503 || rec.Header().Get("Content-Type") != "application/problem+json" {
-		t.Fatalf("after the drain, the Handler: %d %q", rec.Code, rec.Body.String())
+}
+
+func TestTheAppsMiddlewareRunsForAnOldMuxMountedAtTheRootToo(t *testing.T) {
+	c := start(t, func(app *bites.App) {
+		app.Use(bites.MiddlewareFunc(func(ctx context.Context, req bites.Request, next bites.Next) (bites.Response, error) {
+			if req.Header("Authorization") == "" {
+				return bites.Response{}, bites.Unauthorized("sign in first")
+			}
+			return next.Call(ctx), nil
+		}))
+		app.UseEach(func(bites.RouteInfo) (bites.Middleware, error) {
+			return bites.MiddlewareFunc(func(ctx context.Context, _ bites.Request, next bites.Next) (bites.Response, error) {
+				res := next.Call(ctx)
+				res.SetHeader("X-Each", "yes")
+				return res, nil
+			}), nil
+		})
+		stdhttp.Handle(app.Public(), "/", oldMux())
+	})
+	c.Get("/orders/3").Expect(401)
+	r := c.Do(bitetest.Request{Method: "GET", Target: "/orders/3", Header: map[string][]string{"Authorization": {"x"}}})
+	if r.Status != 200 || r.Get("x-each") != "yes" {
+		t.Fatalf("%d %v %q", r.Status, r.Header, r.Text())
 	}
 }

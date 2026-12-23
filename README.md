@@ -116,7 +116,7 @@ GET /users/{id}: the pattern has {id}, but GetUser has no field tagged path:"id"
 | Outbound HTTP that says whether a request was sent | [HTTP client](docs/guide/http-client.md) | `httpclient` |
 | gRPC services beside the routes, under the same policies | [gRPC](docs/guide/grpc.md) | `modules/grpcbites` |
 | Access log, metrics, traces, health and readiness | [observability](docs/guide/observability.md) | core, `modules/otel`, `modules/otelpg` |
-| A `net/http` handler mounted, or the app served as one | [mounting net/http](docs/guide/mounting-net-http.md) | `stdhttp` |
+| A `net/http` handler mounted, or an application moved over | [mounting net/http](docs/guide/mounting-net-http.md) | `stdhttp` |
 | The whole app tested in memory, on the same engine | [testing](docs/guide/testing.md) | `bitetest` |
 
 Coming from Gin, Echo or Fiber? [This guide](docs/guide/coming-from-gin-echo-fiber.md) maps what you write there to bites, task by task.
@@ -132,8 +132,9 @@ bites is designed so an agent that sees only the signatures, the doc comments an
 ## When not to use bites
 
 - **You serve HTML pages.** bites answers APIs: no templates, no views, no flash messages ([ADR 0078](docs/adr/0078-a-page-for-a-browser-is-a-page-and-a-form-it-shows-again-is-a-submitted-body.md)).
-- **You need HTTP/2 from the app itself.** The engine is HTTP/1.1 with TLS; HTTP/2 comes from a proxy in front or a `net/http` server through `stdhttp`, a slower path ([deploying](docs/guide/deploying.md#http2-today-from-a-nethttp-server)). gRPC is served by `modules/grpcbites` on a listener of its own.
-- **Your middleware is built on `net/http`.** It runs through `stdhttp`, on a slower path ([ADR 0019](docs/adr/0019-plain-http-handlers-are-a-slow-path.md)).
+- **You need HTTP/2 from the app itself.** The engine is HTTP/1.1 with TLS; HTTP/2 comes from a proxy in front ([deploying](docs/guide/deploying.md#http2-from-a-proxy-in-front)). gRPC is served by `modules/grpcbites` on a listener of its own.
+- **Your middleware is built on `net/http`.** It wraps only a handler mounted with `stdhttp`, on a slower path; a typed route needs a bites middleware ([ADR 0019](docs/adr/0019-plain-http-handlers-are-a-slow-path.md)).
+- **You can only give your platform an `http.Handler`** (some serverless adapters). The app owns its listener.
 - **You cannot move to Go 1.27.** Route methods are generic methods, which 1.27 brought.
 
 ## Performance

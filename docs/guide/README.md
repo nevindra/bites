@@ -44,7 +44,7 @@ Two complete programs show the pieces together, each its own Go module with its 
 26. [Deploying](./deploying.md): listening, TLS, graceful shutdown, health, gzip, proxies.
 27. [Observability](./observability.md): Observers, the access log, Prometheus metrics, following a request across services.
 28. [Testing](./testing.md): `bitetest`, a clock you move, a WebSocket client.
-29. [Mounting an http.Handler](./mounting-net-http.md): pprof, a file server or any `net/http` handler on a route.
+29. [Mounting an http.Handler](./mounting-net-http.md): pprof, a file server or any `net/http` handler on a route, and moving a `net/http` application over.
 30. [The API documentation UI](./api-docs-ui.md): Swagger UI or Scalar from the `docsui` module.
 31. [Writing descriptions as doc comments](./doc-comments.md): doc comments become the API document's descriptions and deprecations.
 32. [Building the documentation site](./documentation-site.md): rendering these pages to static HTML.

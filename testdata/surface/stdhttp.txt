@@ -1,3 +1,2 @@
 func Handle(r *bites.Router, pattern string, h http.Handler, opts ...bites.RouteOption)
-func Handler(app *bites.App) http.Handler
 func Methods() []string

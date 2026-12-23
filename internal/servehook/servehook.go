@@ -1,6 +1,7 @@
-// Package servehook is the one door stdhttp.Handler and bitetest use to start and stop an App
-// (ADR 0019, ADR 0027). bites sets the functions when it is imported. It is internal so that no
-// application can start an App by a way other than ListenAndServe, Serve and stdhttp.Handler.
+// Package servehook is the one door the framework's own packages and tests have into an App:
+// bitetest starts one through it (ADR 0027) and stdhttp takes what a mount needs (ADR 0019).
+// bites sets the functions when it is imported. It is internal so that no application can start
+// an App by a way other than ListenAndServe, Serve and bitetest.New.
 package servehook
 
 import (

@@ -1,10 +1,12 @@
 # stdhttp
 
-**The package that mounts a plain `net/http` handler on a route and serves an app as an `http.Handler`, both as slow paths outside the allocation budget, and the only package of the module that imports `net/http`.**
+**The package that mounts a plain `net/http` handler on a route, as a slow path outside the allocation budget, and the only package of the module that imports `net/http`.**
 
 **Guide:** [mounting an http.Handler](../guide/mounting-net-http.md) · **Design:** [Routing](../design/routing.md)
 
 `github.com/nevindra/bites/stdhttp` serves an `http.Handler` (pprof, expvar, `http.FileServer`, a third-party handler) on a bites route ([ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md)). It is separate so the core never imports `net/http` and an application that mounts nothing links none of it. Each request builds an `*http.Request` and a `ResponseWriter` and runs the handler on a goroutine of its own; a mounted GET allocates 32 times, a POST with a 1 KiB body 35 and a GET whose handler flushes three times 31 to 39, against 2 for a typed JSON request. The names here carry the `stdhttp.` prefix in their headings because they live in another package.
+
+There is no way to hand an App to a `net/http` server: the App owns the listener. To move a `net/http` application over, [mount its mux in the app](../guide/mounting-net-http.md#moving-an-existing-nethttp-application) with `Handle(app.Public(), "/", oldMux)`.
 
 ## What a mounted handler sees and can do
 
@@ -33,19 +35,3 @@ func Methods() []string
 ```
 
 Methods returns the set `Handle` registers for a pattern with no method, GET, POST, PUT, PATCH, DELETE and OPTIONS, in a slice of the caller's own. A HEAD request is served by the GET route, with the handler's body dropped and the `Content-Length` it set kept.
-
-### `stdhttp.Handler`
-
-```go
-func Handler(app *bites.App) http.Handler
-```
-
-Handler returns `app` as an `http.Handler`, for a `net/http` server that serves it beside other handlers (routes moved to bites one at a time behind an existing mux, with `http.StripPrefix` in front when it sits under a prefix) and for a test that drives it with `httptest` ([ADR 0019](../adr/0019-plain-http-handlers-are-a-slow-path.md)). The app is served on an in-memory listener as `bitetest` serves it, and each request is written to it as HTTP/1.1 and its answer read back, so every behaviour of the app is the one it has on its own listener: limits, middleware, refusals, gzip, problem+json, streams and SSE, which are flushed as they arrive.
-
-- It starts serving the app, as `Listen` does: a route registered after it panics, so call it after the last route. It stops with the app's other listeners when the context given to `ListenAndServe` or `Serve` ends, and the app has no other way to stop, so an app served only through `Handler` is never drained: give it a listener as well (`TestAnAppServedThroughHandlerStopsWhenTheContextOfItsOwnListenerEnds`). A request after that is a 503 problem+json. It panics for a nil app, and with the error of a Service whose Start failed (ADR 0079).
-- The app sees the method, the path and query of the request's URL, its `Host`, every header but the hop-by-hop ones, the body (streamed, chunked when its length is unknown) and `RemoteAddr` as the peer, so `TrustedProxies` decide on the real client. When the client leaves, the app's context is cancelled with `ErrClientGone`.
-- The answer's status, headers and body reach the `ResponseWriter` as the app wrote them. A body the app cut (a stream that failed) aborts the response with `http.ErrAbortHandler`, so the client sees a cut answer.
-- A WebSocket handshake (a GET over HTTP/1.1 with `Upgrade: websocket`) that the app answers with a 101 takes the connection over with `Hijack` and joins it to the app's, so a WebSocket route works under an HTTP/1.1 server (`httptest.NewServer` among them), and under a server that also speaks HTTP/2, since a request over HTTP/2 cannot carry `Upgrade` and a client opens its WebSocket on an HTTP/1.1 connection to the same port; a `ResponseWriter` that cannot hijack (`httptest.ResponseRecorder`) gets a 501 problem+json, and the app is not asked. The app's refusal of a handshake (a 400, a 403 for its Origin) is relayed like any answer and the connection stays the `net/http` server's, so the client's next request passes the mux and middleware in front. An `Upgrade` to any other protocol is ignored.
-- A header whose name or value would split the head (a test can build one) is a 400 problem+json, and the app never sees it.
-- The app sees no TLS: `Request.Scheme` is `"http"` unless a trusted proxy says otherwise, even when the `net/http` server terminated TLS itself, so `SecurityHeaders` sends no HSTS and `Request.PublicURL` builds `http://` links, and `Request.VerifiedChains` is empty. Trailers are dropped.
-- A typed JSON GET through it allocates 64 times (with the `ResponseRecorder`'s own) and takes about 5 µs on a Ryzen 7 9700X, against 2 allocations for the same request on the app's own listener.
