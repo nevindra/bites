@@ -33,6 +33,7 @@ TestAPeriodMissedWhileStoppedRunsOnceAtTheRestartAndTheOnesBeforeItDoNot = TestA
 TestAPeriodRecordedBeforeARestartIsNotEnqueuedAgainAfterIt = TestAPeriodicJobIsEnqueuedOncePerPeriodBetweenTwoInstances
 TestAPeriodWhoseUniqueKeyIsHeldSaysNoJobWasEnqueued
 TestAProgramThatLinksThePackageButMakesNoQueuePassesCheckOnADatabaseWithoutTheTables - pg/jobs declares no statement with pg.NewQuery, so Pool.Check prepares nothing of it, with a Queue made or not
+TestAQueueManagedWithoutItsWorkerSaysOnceThatThisProcessRunsNoJob
 TestAQueueRunsItsStatementsThroughAnObservedPoolAndNotOnlyAPool = TestAQueueRunsItsStatementsThroughAnyPgDBAndNotOnlyAPool
 TestARescueBesideTheWorkerLeavesTheJobsItsProcessRuns - pg/jobs takes leases from the database's clock, which no instance's clock moves, so its rescue leaves out no job of its own (ADR 0095)
 TestARolledBackPauseInATransactionWritesNoLogLine

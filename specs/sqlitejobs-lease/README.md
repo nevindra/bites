@@ -22,6 +22,8 @@ Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` a
 
 Verified against the working-tree change of 2026-12-06: in `jobs.go` only `qPause` (it returns whether it paused) and `qCounts` (the due jobs) changed, neither of which the model reads, so the model is unchanged. The times stay on the Queue's clock: sqlite/jobs runs on one file of one machine, whose processes share its clock.
 
+Read again for `Queue.Run` ([ADR 0079](../../docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)): it logs once that a Queue was given to `app.Manage` without its Worker and then waits for its context. It reads and writes no row and claims nothing, so the model is unchanged.
+
 Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.claim, Queue.record, Queue.rescue, runner.beat), `modules/sqlite/jobs/kind.go` (Job.Fence, Job.Complete), `modules/sqlite/jobs/admin.go` (Queue.Cancel)
 
 `jobs.go` is named whole: its statements (`qClaim`, `qComplete`, `qRetry`, `qFail`, `qRelease`, `qFence`, `qCompleteIn`, `qHeartbeat`, `qRescue`, `qCancel`) are package-level declarations, not a function.

@@ -130,6 +130,7 @@ method Queue.Prune func(ctx context.Context) (int, error)
 method Queue.Rescue func(ctx context.Context) (int, error)
 method Queue.Resume func(ctx context.Context, q Querier, queue string) error
 method Queue.Retry func(ctx context.Context, q Querier, id uuid.UUID) error
+method Queue.Run func(ctx context.Context) error
 method Queue.Work func(ctx context.Context) (int, error)
 method Queue.Worker func() *Worker
 method Worker.Check func(ctx context.Context) error

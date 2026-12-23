@@ -16,6 +16,8 @@ Verified against the working-tree change of 2026-12-06 that adds `Queue.PauseOf`
 
 Verified against the working-tree change of 2026-12-06. `Queue.Pause` and `Queue.Resume` take a `sqlite.DB`, the pool or the caller's transaction, and `Pause` reports whether the queue was paused already, keeping that pause's time and reason (`qPause` gained `WHERE paused_at IS NULL RETURNING 1`); `qCounts` counts the due jobs. The model's `Pause` and `Resume` are each one step, which is the commit of the statement's transaction: a transaction of the caller's holds the write lock from the statement to its end, so the claims are serialized with its commit as with the pool's. The conformance test now pauses and resumes in a transaction of the operator's and commits it. The model is unchanged.
 
+Read again for `Queue.Run` ([ADR 0079](../../docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)): it logs once that a Queue was given to `app.Manage` without its Worker and then waits for its context. It reads and writes no row and claims nothing, so the model is unchanged.
+
 Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.claim), `modules/sqlite/jobs/admin.go` (Queue.Pause, Queue.PauseOf, Queue.Resume)
 
 `jobs.go` is named whole: its statements (`qDue`, `qClaim`, `qPause`, `qResume`) are package-level declarations, not a function.

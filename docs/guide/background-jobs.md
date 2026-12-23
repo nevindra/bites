@@ -60,7 +60,7 @@ func newApp(pool *pg.Pool, broker *notify.Broker, mail Mailer) *bites.App {
 - A Notifier caps the commits a second. Postgres flushes the transactions that notify one at a time, so they reach about **1,000 a second** on a fast disk, however many clients enqueue. Leave `Notify` nil above that rate, and the workers poll.
 - `pg/jobs.New`'s `db` is the pool, or a [`pg.DB`](../reference/pg.md#pgdb) that wraps it.
 - **Every instance that adds the Worker runs jobs.** Each claims due jobs with `FOR UPDATE SKIP LOCKED`, so two never take the same one, and holds each under a lease its heartbeat extends.
-- An instance that only enqueues (the web role, a migration tool, a CLI) registers the kinds, which it needs to enqueue them, and does not add the Worker. A schedule on a kind runs only where the Worker does.
+- An instance that only enqueues (the web role, a migration tool, a CLI) registers the kinds, which it needs to enqueue them, and does not add the Worker. A schedule on a kind runs only where the Worker does. Such an instance logs `enqueueing only` at start, with its kinds. Look for that line when jobs wait and never run.
 - **Register every kind before the app starts.** A `Kind` after the Worker started, a kind registered twice, or a queue not in `Options.Queues` is a panic naming the line.
 - **External migration tools:** set `Options.ExternalSchema: true` when goose, Atlas or sqlc owns the tables. `app.Manage` skips `bites_migrations`, and `Check` verifies all three tables and their required columns via Postgres catalogs. See [Migrating the database](./migrations.md#external-migration-tools).
 

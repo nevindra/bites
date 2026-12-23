@@ -15,6 +15,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/nevindra/bites"
 	"github.com/nevindra/bites/bitetest"
 	"github.com/nevindra/bites/modules/sqlite/jobs"
 )
@@ -344,4 +345,63 @@ func TestEveryTimeAJobsOptionStatesHoldsAtItsLongest(t *testing.T) {
 			t.Fatalf("the job is %s, due %v", r.State, r.RunAt)
 		}
 	})
+}
+
+// Queue.Run: "logs once, at Info, that this process runs none of its jobs when app.Manage was given
+// the Queue and not its Worker." A process that only enqueues is a correct one, so nothing is
+// refused, and the line is not a warning.
+func TestAQueueManagedWithoutItsWorkerSaysOnceThatThisProcessRunsNoJob(t *testing.T) {
+	const line = "enqueueing only"
+	for _, m := range []struct {
+		name   string
+		kinds  bool
+		manage func(c *jobs.Queue) []bites.Component
+		want   int
+	}{
+		{"the Queue alone", true, func(c *jobs.Queue) []bites.Component { return []bites.Component{c} }, 1},
+		{"the Queue and then its Worker", true, func(c *jobs.Queue) []bites.Component { return []bites.Component{c, c.Worker()} }, 0},
+		{"the Worker and then its Queue", true, func(c *jobs.Queue) []bites.Component { return []bites.Component{c.Worker(), c} }, 0},
+		{"a Queue with no kind", false, func(c *jobs.Queue) []bites.Component { return []bites.Component{c} }, 0},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newWorld(t)
+			c := w.client(jobs.Options{PollEvery: 20 * time.Millisecond})
+			ran := make(chan struct{}, 1)
+			if m.kinds {
+				k := c.Kind("send", func(context.Context, jobs.Job[mail]) error { ran <- struct{}{}; return nil })
+				c.Kind("report", func(context.Context, jobs.Job[mail]) error { return nil }).Every(time.Hour, mail{})
+				enqueue(t, k, w.pool, mail{})
+			}
+			app := bites.New(bites.Options{})
+			app.Manage(append([]bites.Component{w.pool}, m.manage(c)...)...)
+			srv := bitetest.New(t, app)
+			if m.kinds && m.want == 0 {
+				select {
+				case <-ran:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the Worker did not run the job")
+				}
+			}
+			if m.want > 0 {
+				waitFor(t, "the line", func() bool { return strings.Contains(w.logs.String(), line) })
+			}
+			time.Sleep(50 * time.Millisecond) // a Run that ended would have stopped the app by now
+			srv.Get("/readyz").Expect(200)
+			logs := w.logs.String()
+			if n := strings.Count(logs, line); n != m.want {
+				t.Fatalf("%d lines say it, want %d:\n%s", n, m.want, logs)
+			}
+			if m.want == 0 {
+				return
+			}
+			for _, s := range []string{"level=INFO", "app.Manage(queue.Worker())", "kinds=report,send", "schedules=1"} {
+				if !strings.Contains(logs, s) {
+					t.Errorf("the line does not say %q:\n%s", s, logs)
+				}
+			}
+			if len(ran) > 0 {
+				t.Error("a job ran in a process with no Worker")
+			}
+		})
+	}
 }

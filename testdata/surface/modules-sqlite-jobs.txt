@@ -123,6 +123,7 @@ method Queue.Prune func(ctx context.Context) (int, error)
 method Queue.Rescue func(ctx context.Context) (int, error)
 method Queue.Resume func(ctx context.Context, db sqlite.DB, queue string) error
 method Queue.Retry func(ctx context.Context, db sqlite.DB, id uuid.UUID) error
+method Queue.Run func(ctx context.Context) error
 method Queue.Work func(ctx context.Context) (int, error)
 method Queue.Worker func() *Worker
 method Worker.Check func(ctx context.Context) error

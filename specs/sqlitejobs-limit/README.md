@@ -18,6 +18,8 @@ Read again for the working-tree change of 2026-12-06 that adds `Queue.PauseOf` a
 
 Verified against the working-tree change of 2026-12-06: in `jobs.go` only `qPause` and `qCounts` changed, neither of which the claim reads, so the model is unchanged.
 
+Read again for `Queue.Run` ([ADR 0079](../../docs/adr/0079-services-start-after-the-app-binds-and-stop-in-reverse-around-shutdown.md)): it logs once that a Queue was given to `app.Manage` without its Worker and then waits for its context. It reads and writes no row and claims nothing, so the model is unchanged.
+
 Sources: `modules/sqlite/jobs/jobs.go`, `modules/sqlite/jobs/service.go` (Queue.claim, runner.claimAll, runner.claimOnce)
 
 `jobs.go` is named whole: its statements (`qDue`, `qClaim`) are package-level declarations, not a function.

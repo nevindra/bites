@@ -144,7 +144,7 @@ With the Worker running on a test clock, an `Advance` past `Lease` while a job r
 type Queue struct { /* unexported */ }
 ```
 
-Queue is the job queue of one application on its SQLite file: its kinds, Enqueue, its Worker, `Work`, and what an operator page reads and changes. It is a Component with `Migrations`, `Check` and `Name`: give it to `app.Manage` beside the pool. Make one with `New` or `NewWith`; the zero value is not usable. Safe for concurrent use.
+Queue is the job queue of one application on its SQLite file: its kinds, Enqueue, its Worker, `Work`, and what an operator page reads and changes. It is a Component with `Migrations`, `Check`, `Run` and `ComponentName`: give it to `app.Manage` beside the pool. Make one with `New` or `NewWith`; the zero value is not usable. Safe for concurrent use.
 
 ### `sqlite/jobs.Migrations`
 
@@ -178,6 +178,14 @@ func (c *Queue) Check(ctx context.Context) error
 
 Check is the Queue's start-up check, which the app runs after the migrations: it refuses tables behind `Migrations` with `sqlite/jobs: the tables of set "sqlitejobs" are at version 0 and this code needs version 1: give the Queue to app.Manage beside the sqlite.Pool (the Secondary() of the pool of a second database), which applies versions 1 to 1 when the app starts (a test runs sqlitetest.Migrate(t, pool, jobs.Migrations()))`, logs tables ahead of this sqlite/jobs at Info (after a rollback to an older binary), and logs each paused queue at Warn with its reason.
 
+### `sqlite/jobs.Queue.Run`
+
+```go
+func (c *Queue) Run(ctx context.Context) error
+```
+
+Run runs no job: that is the [`sqlite/jobs.Worker`](#sqlitejobsworker). The app calls it for a Queue given to `Manage`. When `Manage` was not given the Queue's Worker too, in any order, and the Queue has a kind, it logs one line at Info, `sqlite/jobs: enqueueing only: app.Manage was given the Queue and not its Worker, so this process runs none of its jobs and schedules, which wait for a process that does: give the Worker as app.Manage(queue.Worker()) to run them here`, with `kinds` and `schedules` (how many). It is not a warning, because a process that only enqueues is a correct one. It returns nil once `ctx` has ended.
+
 ### `sqlite/jobs.Queue.ComponentName`
 
 ```go
@@ -192,7 +200,7 @@ ComponentName is how the app's log and errors call the Queue: `sqlitejobs`.
 func (c *Queue) Worker() *Worker
 ```
 
-Worker returns the [`sqlite/jobs.Worker`](#sqlitejobsworker) of the Queue, the Component that claims and runs its jobs. Managing the Queue alone runs nothing. The Queue serves one running Worker at a time.
+Worker returns the [`sqlite/jobs.Worker`](#sqlitejobsworker) of the Queue, the Component that claims and runs its jobs. Managing the Queue alone runs nothing, and [`Queue.Run`](#sqlitejobsqueuerun) says so in the log. The Queue serves one running Worker at a time.
 
 ### `sqlite/jobs.Worker`
 

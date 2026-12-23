@@ -137,7 +137,7 @@ Notifier is what `Options.Notify` needs of a broker: send a notification in the 
 type Queue struct { /* unexported */ }
 ```
 
-Queue is the job queue of one application on one table: its kinds, Enqueue, its Worker, `Work`, and what an operator page reads and changes. It is a Component with `Migrations`, `Check` and `Name`: give it to `app.Manage` beside the pool. Make one with `New` or `NewWith`; the zero value is not usable. Safe for concurrent use; any number of instances may share a table.
+Queue is the job queue of one application on one table: its kinds, Enqueue, its Worker, `Work`, and what an operator page reads and changes. It is a Component with `Migrations`, `Check`, `Run` and `ComponentName`: give it to `app.Manage` beside the pool. Make one with `New` or `NewWith`; the zero value is not usable. Safe for concurrent use; any number of instances may share a table.
 
 ### `pg/jobs.Migrations`
 
@@ -171,6 +171,14 @@ func (c *Queue) Check(ctx context.Context) error
 
 Check is the Queue's start-up check, which the app runs after it has run the migrations: it refuses tables behind `Migrations` with `pg/jobs: the tables of set "pgjobs/bites_jobs" are at version 1 and this code needs version 4: give the set to app.Manage beside the database pool (the pg.Pool or the sqlite.Pool), which applies versions 2 to 4 when the app starts (on Postgres, a tool runs pg/migrate.Run with it)`, logs tables ahead of this pg/jobs at Info (a rolling deploy), and logs each paused queue at Warn with its reason, so the start-up log says why jobs wait. When `Options.ExternalSchema` is true, it skips `bites_migrations` and verifies via Postgres catalogs (`to_regclass` and `pg_attribute`) that `<table>`, `<table>_queues` and `<table>_periodic` and every required column exist on the current `search_path`, returning an error naming the table and any missing columns if not. It checks no index, so a schema made by hand needs the indexes of versions 1 to 4 too.
 
+### `pg/jobs.Queue.Run`
+
+```go
+func (c *Queue) Run(ctx context.Context) error
+```
+
+Run runs no job: that is the [`pg/jobs.Worker`](#pgjobsworker). The app calls it for a Queue given to `Manage`. When `Manage` was not given the Queue's Worker too, in any order, and the Queue has a kind, it logs one line at Info, `pg/jobs: enqueueing only: app.Manage was given the Queue and not its Worker, so this process runs none of its jobs and schedules, which wait for a process that does: give the Worker as app.Manage(queue.Worker()) to run them here`, with `table`, `kinds` and `schedules` (how many). It is not a warning, because a process that only enqueues is a correct one. It returns nil once `ctx` has ended.
+
 ### `pg/jobs.Queue.ComponentName`
 
 ```go
@@ -185,7 +193,7 @@ ComponentName is how the app's log and errors call the Queue: `pgjobs` for the d
 func (c *Queue) Worker() *Worker
 ```
 
-Worker returns the [`pg/jobs.Worker`](#pgjobsworker) of the Queue, the Component that claims and runs its jobs. Managing the Queue alone runs nothing. The Queue serves one running Worker at a time.
+Worker returns the [`pg/jobs.Worker`](#pgjobsworker) of the Queue, the Component that claims and runs its jobs. Managing the Queue alone runs nothing, and [`Queue.Run`](#pgjobsqueuerun) says so in the log. The Queue serves one running Worker at a time.
 
 ### `pg/jobs.Worker`
 

@@ -289,6 +289,9 @@ type Queue struct {
 	crons     []*schedule
 	started   bool    // the Worker has started: registration is closed
 	run       *runner // the running Worker, or nil
+	// worked is set by the Check of a Worker of this Queue, which the app calls for every Component
+	// before the first Run: whether Manage was given one.
+	worked atomic.Bool
 
 	appLog     atomic.Pointer[slog.Logger]
 	queuesMade atomic.Bool // the rows of Options.Queues exist in the table of queues
@@ -704,6 +707,24 @@ var (
 	queueTableColumns    = []string{"queue", "paused_at", "reason"}
 	periodicTableColumns = []string{"name", "period"}
 )
+
+// Run says once, at Info, when app.Manage was given the Queue and not its Worker, that this process
+// runs none of its jobs and schedules, with the kinds that wait for another process: a program that
+// forgot queue.Worker() reads why its jobs do not run, and one that only enqueues (the web role of an
+// application) is as it should be. It runs no job itself, which Worker does, and says nothing for a
+// Queue with a Worker or with no kind. It returns nil once ctx has ended. The app calls it; an
+// application does not.
+func (c *Queue) Run(ctx context.Context) error {
+	c.mu.Lock()
+	kinds, schedules, working := c.kindNamesLocked(), len(c.schedules), c.run != nil
+	c.mu.Unlock()
+	if len(kinds) > 0 && !working && !c.worked.Load() {
+		c.log().Info("pg/jobs: enqueueing only: app.Manage was given the Queue and not its Worker, so this process runs none of its jobs and schedules, which wait for a process that does: give the Worker as app.Manage(queue.Worker()) to run them here",
+			"table", c.table, "kinds", strings.Join(kinds, ","), "schedules", schedules)
+	}
+	<-ctx.Done()
+	return nil
+}
 
 // checkVersion refuses tables behind the code, naming what to run, and logs tables ahead of it.
 // When Options.ExternalSchema is true, it verifies the three tables and every required column

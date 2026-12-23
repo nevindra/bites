@@ -60,6 +60,7 @@ func (w *Worker) ComponentName() string { return w.c.ComponentName() + " worker"
 // Check refuses tables behind the Queue's Migrations: the Worker cannot claim from tables that were
 // never made. The error says to give the Queue to app.Manage beside the pool and before the Worker.
 func (w *Worker) Check(ctx context.Context) error {
+	w.c.worked.Store(true)
 	if err := w.c.checkVersion(ctx); err != nil {
 		return fmt.Errorf("%w; the Worker works on the tables of its Queue: give the Queue to app.Manage, before the Worker", err)
 	}
