@@ -491,8 +491,8 @@ func TestATypedJSONPOSTBehindIdempotencyCostsWhatTheTableOfADR0003Says(t *testin
 	}{
 		{"no middleware, the route of ADR 0003", "", nil, 2, nil},
 		{"idempotency, a request with no key", "", idempotency.New(idempotency.Options{}), 2, nil},
-		{"idempotency, a key whose answer is kept: the request sent again, which is a replay", key, idempotency.New(idempotency.Options{}), 6, nil},
-		{"idempotency, a replay on a route behind a policy and a Provider that reads a Bearer token", key + "Authorization: Bearer t\r\n", idempotency.New(idempotency.Options{}), 6, guarded},
+		{"idempotency, a key whose answer is kept: the request sent again, which is a replay", key, idempotency.New(idempotency.Options{}), 7, nil},
+		{"idempotency, a replay on a route behind a policy and a Provider that reads a Bearer token", key + "Authorization: Bearer t\r\n", idempotency.New(idempotency.Options{}), 7, guarded},
 		{"idempotency, a key claimed and kept every time (the first request of each key)", key, idempotency.New(idempotency.Options{Store: forgetful{}}), 7, nil},
 	} {
 		route := tc.route

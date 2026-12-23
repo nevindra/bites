@@ -152,10 +152,24 @@ func keepAlive(t *testing.T, c net.Conn, request []byte, wantStatus string) floa
 	if got := string(buf[:len(wantStatus)]); got != wantStatus {
 		t.Fatalf("the first response is %q, want it to start with %q\n%s", got, wantStatus, buf[:want])
 	}
-	for range 100 {
+	// The answer to a request sent again may be longer than the first (a replay has a header more).
+	// Read short, the client gets ahead of the server and requests fall outside the count, so the
+	// length is the second answer's, and every answer must start where the one before it ended.
+	want = 0
+	do()
+	drifted := false
+	checked := func() {
 		do()
+		drifted = drifted || string(buf[:len(wantStatus)]) != wantStatus
 	}
-	return testing.AllocsPerRun(2000, do)
+	for range 100 {
+		checked()
+	}
+	n := testing.AllocsPerRun(2000, checked)
+	if drifted {
+		t.Fatalf("the answers are not all %d bytes that start with %q, so the count is not one of whole requests\n%s", want, wantStatus, buf[:want])
+	}
+	return n
 }
 
 func memRig(t *testing.T, register func(*App)) net.Conn {

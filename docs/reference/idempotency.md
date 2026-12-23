@@ -10,7 +10,7 @@ A `POST` or `PATCH` that carries the key is claimed in a store before its handle
 
 The API document lists, on every `POST` and `PATCH` route the middleware is on, the statuses it may answer instead of the route: 400, 409, 422 and 503, each a problem+json, unless the route states that status already ([ADR 0069](../adr/0069-the-api-document-states-what-a-routes-providers-and-middleware-ask-and-answer-and-a-route-can-be-left-out.md)). A `GET`, `PUT` or `DELETE` route behind it lists none of them, since it passes those through.
 
-Allocations: a route without the middleware is unchanged, and a request with no key through it is 2, the same as without; a request that carries a key is 6 for a replay (the same when a policy and a Provider run for it) and 7 for the first request of a key. The claim's token costs about 12 ns and no allocation ([ADR 0003](../adr/0003-the-trade-budget.md)).
+Allocations: a route without the middleware is unchanged, and a request with no key through it is 2, the same as without; a request that carries a key is 7, for the first request of a key and for a replay alike (the same when a policy and a Provider run for the replay). The claim's token costs about 12 ns and no allocation ([ADR 0003](../adr/0003-the-trade-budget.md)).
 
 ### `idempotency.New`
 
