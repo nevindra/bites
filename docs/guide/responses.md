@@ -51,8 +51,8 @@ The returned struct is written field by field:
 | a field tagged `json:"displayName"` | `"displayName"`: the tag wins over the policy |
 | a field tagged `json:"-"` | not written, so a password hash stays in the app |
 | an unexported field | not written |
-| a field tagged `json:",omitempty"` | left out when it would be `""`, `[]`, `{}` or `null`; `0` and `false` are written |
-| a field tagged `json:",omitzero"` | left out when it is the zero value |
+| a string, list or map tagged `json:",omitempty"` | left out when it would be `""`, `[]` or `{}`; `0` and `false` are written |
+| a field tagged `json:",omitzero"` | left out when it is the zero value, or its `IsZero` method says so |
 | an absent [`Opt[T]`](../reference/input.md#opt) | left out |
 | a null [`Null[T]`](../reference/input.md#null), a nil pointer | `null` |
 | a nil slice, a nil map | `[]`, `{}`, never `null` |
@@ -63,14 +63,16 @@ The returned struct is written field by field:
 | `json.RawMessage` | the JSON it holds, compacted |
 | `time.Duration` | refused at Registration: use an `int` named for its unit |
 
+A pointer, an interface, an `Opt` and a `Null` take no `omitempty`: Registration refuses it. It would also leave out a value that is there, such as `""`. To leave out a nil pointer, write `omitzero`. An unset `Opt` needs no tag.
+
 The API document follows the same rules. A member one of the two tags may leave out is not required. It allows `null` only if a `null` can be written:
 
 | Field | In the answer's schema |
 |---|---|
 | `*string` or `Null[string]` | required, `string` or `null` |
-| the same, tagged `,omitempty` or `,omitzero` | optional, `string` |
-| `Opt[Null[string]]` tagged `,omitzero` | optional, `string` or `null`: a set null is written |
-| `Opt[Null[string]]` tagged `,omitempty` | optional, `string` |
+| the same, tagged `,omitzero` | optional, `string` |
+| `string` tagged `,omitempty` | optional, `string` |
+| `Opt[Null[string]]` | optional, `string` or `null`: a set null is written |
 
 A struct embedded in the returned type is flattened into the parent object. Two fields that end with one wire name after flattening are refused at Registration.
 

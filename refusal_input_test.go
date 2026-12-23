@@ -1795,3 +1795,86 @@ func TestJSONSchemaOfAnOptOrANullIsRefusedSinceTheSchemaIsTheValueTypes(t *testi
 		}()
 	}
 }
+
+// The rows of a rule on a pointer (ADR 0021, ADR 0041): the refusal says the type that takes the tag.
+type (
+	ptrOneof struct {
+		Status *string `validate:"oneof=a b"`
+	}
+	ptrMin struct {
+		Page *int `validate:"min=1"`
+	}
+	ptrInBody  struct{ Body ptrOneof }
+	ptrInQuery struct {
+		Status *string `query:"status" validate:"oneof=a b"`
+	}
+	ptrInPath struct {
+		ID *string `path:"id" validate:"min=1"`
+	}
+	ptrInForm  struct{ Form ptrMin }
+	ptrPattern struct {
+		Code *string `pattern:"^[a-z]+$"`
+	}
+	ptrFormat struct {
+		Mail *string `validate:"email"`
+	}
+	ptrList struct {
+		Tags *[]string `validate:"max=3,dive,min=1"`
+	}
+	ptrElements struct {
+		Tags []*string `validate:"dive,min=1"`
+	}
+	ptrValues struct {
+		Seats map[string]*int `validate:"dive,min=1"`
+	}
+	ptrInOpt struct {
+		Page bites.Opt[*int] `validate:"min=1"`
+	}
+	ptrAndGt struct {
+		Page *int `validate:"gt=0"`
+	}
+	ptrToBool struct {
+		On *bool `validate:"min=1"`
+	}
+	ptrEnumTag struct {
+		Status *string `enum:"a,b"`
+	}
+)
+
+func TestARuleOnAPointerIsRefusedWithTheTypeThatTakesTheTag(t *testing.T) {
+	const out = "GET /x: the output type cannot be written as JSON: "
+	const either = "write bites.Opt[%s] (left out when unset) or bites.Null[%s] (written as null), and keep the tag"
+	both := func(s string) string { return strings.ReplaceAll(either, "%s", s) }
+	runRefusals(t, "refusal_input_test.go", []refusal{
+		{"oneof on a pointer of an answer", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrOneof]) },
+			out + `ptrOneof.Status: validate:"oneof=a b": a rule is not read on *string, which holds a pointer: ` + both("string"), false},
+		{"min on a pointer of an answer", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrMin]) },
+			out + `ptrMin.Page: validate:"min=1": a rule is not read on *int, which holds a pointer: ` + both("int"), false},
+		{"a pattern on a pointer of an answer", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrPattern]) },
+			out + `ptrPattern.Code: pattern:"^[a-z]+$": a rule is not read on *string, which holds a pointer: ` + both("string"), false},
+		{"a format on a pointer of an answer", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrFormat]) },
+			out + `ptrFormat.Mail: validate:"email": a rule is not read on *string, which holds a pointer: ` + both("string"), false},
+		{"a count and dive on a pointer to a list", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrList]) },
+			out + `ptrList.Tags: validate:"max=3,dive,min=1": a rule is not read on *[]string, which holds a pointer: ` + both("[]string"), false},
+		{"a rule on the elements of a list of pointers", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrElements]) },
+			out + `ptrElements.Tags: validate:"dive,min=1": a rule is not read on []*string, which holds a pointer: write []string, and keep the tag`, false},
+		{"a rule on the values of a map of pointers", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrValues]) },
+			out + `ptrValues.Seats: validate:"dive,min=1": a rule is not read on map[string]*int, which holds a pointer: write map[string]int, and keep the tag`, false},
+		{"a rule on a pointer inside an Opt", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrInOpt]) },
+			out + `ptrInOpt.Page: validate:"min=1": a rule is not read on bites.Opt[*int], which holds a pointer: write bites.Opt[int], and keep the tag`, false},
+		{"a rule that needs rewriting too", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrAndGt]) },
+			out + `ptrAndGt.Page: validate:"gt=0": gt is an exclusive bound, and an integer's bound is stated once, both included: write min=1; and a rule is not read on *int, which holds a pointer: write bites.Opt[int] (left out when unset) or bites.Null[int] (written as null)`, false},
+		{"a rule the pointee does not take either", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrToBool]) },
+			out + `ptrToBool.On: validate:"min=1": min does not fit *bool: min bounds a string's length, a number, or a list's or a map's count: drop it`, false},
+		{"a rule on a pointer of a Body", func(a *bites.App) { here(); a.Public().Post("/x", ok[ptrInBody]) },
+			`POST /x: ptrInBody.Body.Status: validate:"oneof=a b": a rule is not read on *string, which holds a pointer: ` + both("string"), false},
+		{"a rule on a pointer of a query field", func(a *bites.App) { here(); a.Public().Get("/x", ok[ptrInQuery]) },
+			`GET /x: ptrInQuery.Status: validate:"oneof=a b": a rule is not read on *string, which holds a pointer: write bites.Opt[string] (may be left out), and keep the tag`, false},
+		{"a rule on a pointer of a path field", func(a *bites.App) { here(); a.Public().Get("/x/{id}", ok[ptrInPath]) },
+			`GET /x/{id}: ptrInPath.ID: validate:"min=1": a rule is not read on *string, which holds a pointer: write string, since a path parameter is always present, and keep the tag`, false},
+		{"a rule on a pointer of a Form member", func(a *bites.App) { here(); a.Public().Post("/x", ok[ptrInForm]) },
+			`POST /x: ptrInForm.Form.Page: validate:"min=1": a rule is not read on *int, which holds a pointer: write bites.Opt[int] (may be left out), and keep the tag`, false},
+		{"another framework's enum on a pointer of an answer", func(a *bites.App) { here(); a.Public().Get("/x", outOf[ptrEnumTag]) },
+			`GET /x: ptrEnumTag.Status has a enum tag, which bites does not read: the values a field may hold are validate:"oneof=draft published", on a field declared bites.Opt[string] (left out when unset) or bites.Null[string] (written as null), since a rule is not read on *string`, false},
+	})
+}

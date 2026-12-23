@@ -722,7 +722,7 @@ Set-Cookie: __Host-session=5Xq...; Path=/; Max-Age=86400; HttpOnly; Secure; Same
   1. Add the new key after the old one, and deploy.
   2. Move the new key first, and deploy.
   3. Drop the old key once the longest session has expired.
-- **The session is JSON.** `NewSessions` refuses a type that would not read back what it writes, such as an unexported field or an interface, and names the field. A session saved before a deploy changed the type is no session, and a Warn says where.
+- **The session is JSON.** `NewSessions` refuses a type that would not read back what it writes, such as an unexported field, an interface or `omitempty` on a pointer, and names the field. A session saved before a deploy changed the type is no session, and a Warn says where.
 - **A cookie holds 4096 bytes.** A `Set` that would make a bigger cookie is a 500 that names the sessions and logs the cause, rather than a cookie the browser would drop. Keep less, or give a [`SessionStore`](../reference/security.md#sessionsessionstore). A store that fails to save or delete is the same 500, and nothing is sent.
 - **`Set` is the call at sign-in as well as every other change.** It gives the session a new id each time and deletes the old one, so an id planted before the sign-in cannot follow the session up.
 - **At sign-out call `Clear`.** With a store, `Set` moves the session to a new id and `Clear` deletes it at once. Without one, a cookie copied before `Clear` still opens until it expires, so a session that must be revocable needs a store.

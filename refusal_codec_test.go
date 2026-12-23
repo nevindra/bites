@@ -993,3 +993,59 @@ func TestEveryMistakeInAnXMLAnswerIsRefusedAtRegistrationWithTheMessageWrittenFo
 			`GET /x: the handler returns Events[xmlEvent], whose event type cannot be written as JSON: xmlEvent: xmlEvent is an XML struct (it has XMLName), which is read and written as XML only as a whole Body or the Body of an answer, never inside JSON: make it the Body itself, or give the JSON shape a type of its own without XMLName`, false},
 	})
 }
+
+// The omitempty rows (ADR 0041): on a type that says by itself that a value is absent.
+type (
+	omitPointer struct {
+		Note *string `json:",omitempty"`
+	}
+	omitNamedTime struct {
+		At *time.Time `json:"createdAt,omitempty"`
+	}
+	omitInterface struct {
+		Meta any `json:",omitempty"`
+	}
+	omitOpt struct {
+		Nick bites.Opt[string] `json:",omitempty"`
+	}
+	omitNull struct {
+		Due bites.Null[string] `json:"due,omitempty"`
+	}
+	omitNested struct {
+		Items []struct {
+			N *int `json:"n,omitempty"`
+		}
+	}
+)
+
+func TestEveryOmitEmptyThatWouldDropAValueIsRefusedWhereItIsWritten(t *testing.T) {
+	const what = `is tagged ,omitempty on a *string, so a value written as "", [], {} or null is left out, not only a nil: write json:",omitzero", which leaves out only a nil`
+	runRefusals(t, "refusal_codec_test.go", []refusal{
+		{"omitempty on a pointer of an answer", func(a *bites.App) { here(); a.Public().Get("/x", outOf[omitPointer]) },
+			"GET /x: omitPointer.Note " + what, false},
+		{"omitempty on a pointer to a type with IsZero", func(a *bites.App) { here(); a.Public().Get("/x", outOf[omitNamedTime]) },
+			`GET /x: omitNamedTime.At is tagged ,omitempty on a *time.Time, so a value written as "", [], {} or null is left out, not only a nil: write json:"createdAt,omitzero", which leaves out a nil and, since *time.Time has an IsZero method, a value that method calls zero`, false},
+		{"omitempty on an interface", func(a *bites.App) { here(); a.Public().Get("/x", outOf[omitInterface]) },
+			`GET /x: omitInterface.Meta is tagged ,omitempty on an interface, so a value written as "", [], {} or null is left out, not only a nil: write json:",omitzero", which leaves out only a nil`, false},
+		{"omitempty on an Opt", func(a *bites.App) { here(); a.Public().Get("/x", outOf[omitOpt]) },
+			`GET /x: omitOpt.Nick is tagged ,omitempty on a bites.Opt[string], so one set to a value written as "", [], {} or null is left out like an unset one: drop ,omitempty, since an unset Opt is left out without it`, false},
+		{"omitempty on a Null", func(a *bites.App) { here(); a.Public().Get("/x", outOf[omitNull]) },
+			`GET /x: omitNull.Due is tagged ,omitempty on a bites.Null[string], so a null is left out, and so is a value written as "", [], {} or null: drop ,omitempty to write the null, or write json:"due,omitzero" to leave out only the null`, false},
+		{"omitempty deep inside an answer", func(a *bites.App) { here(); a.Public().Get("/x", outOf[omitNested]) },
+			`GET /x: omitNested.Items.N is tagged ,omitempty on a *int, so a value written as "", [], {} or null is left out, not only a nil: write json:"n,omitzero", which leaves out only a nil`, false},
+		{"omitempty on a pointer of an event", func(a *bites.App) { here(); a.Public().Get("/x", eventsOut[omitPointer]) },
+			"GET /x: omitPointer.Note " + what, false},
+		{"omitempty on a pointer of a Socket's message", func(a *bites.App) {
+			here()
+			a.Public().WebSocket("/x", wsHandler[Empty, omitPointer, wsMsg])
+		}, "WebSocket /x: omitPointer.Note " + what, false},
+		{"omitempty on a pointer of an ErrorStatus's members", func(a *bites.App) {
+			here()
+			a.Public().Get("/x", outOf[User], bites.ErrorStatus[omitPointer](409))
+		}, "GET /x: ErrorStatus[omitPointer](409): omitPointer.Note " + what, false},
+		{"omitempty on a pointer of the message of a Topics", func(*bites.App) {
+			here()
+			realtime.NewTopics[omitPointer]("room.", refusalBroker{}, realtime.TopicsOptions[omitPointer]{})
+		}, `realtime.NewTopics "room.": the message type omitPointer does not read back from a broker what it writes: omitPointer.Note is tagged ,omitempty on a *string, so a value written as "", [], {} or null is not written and reads back as nil: write json:",omitzero", which leaves out only a nil`, false},
+	})
+}

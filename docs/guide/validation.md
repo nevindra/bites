@@ -295,6 +295,7 @@ A `Validate` that cannot be called is refused, naming the route, as is a rule ta
 - a `Validate` with a value receiver, because it would run on a copy and `Invalid(&in.Field, ...)` would point into the copy: write `func (in *Booking) Validate() error`;
 - a `Validate` on a `Body` or a `Form` type, or on any type nested in one, which would never be called: only the Input's runs;
 - a `validate` tag with a word that is not a rule (`mx` says `did you mean max?`), a rule that does not fit the field's type (`email` on an `int`), a malformed argument, or bounds that leave no value (`min=5,max=2`). The message names the field, the tag and what to write ([validate tag](../reference/input.md#validate-tag));
+- a rule or a `pattern` on a pointer. The message names the type that takes the tag, such as `bites.Opt[string]` or `bites.Null[string]`;
 - a `pattern` tag outside the subset RE2 and ECMA-262 read alike, or one that does not compile;
 - an `example` tag the field's own rules refuse;
 - a named type whose fields carry different rules across the app's Inputs, naming each field, its rules and its route's line ([One type, one set of rules](#one-type-one-set-of-rules));

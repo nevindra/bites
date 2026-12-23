@@ -185,7 +185,7 @@ func (a *App) compileOutputUncached(t reflect.Type) (*outPlan, error) {
 		return e, nil
 	}
 	encodeXML := func(et reflect.Type) (*xmlcodec.Encoder, error) {
-		tags, said := refuseForeignTagsIn(typeLabel(et), et, inAnswer)
+		tags, said := refuseForeignTagsIn(typeLabel(et), et, inOtherAnswer)
 		x, err := xmlcodec.CompileEncoder(et)
 		err = withTagMistakes(tags, said, err, func(msg string) string { return "the output type cannot be written as XML: " + msg })
 		if err != nil {

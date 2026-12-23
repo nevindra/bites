@@ -3026,3 +3026,17 @@ func TestARouterDefaultThatStatesASuccessAnswerIsSkippedOnAWebSocketRouteAndRefu
 		})
 	}
 }
+
+func TestTheTypesAPointerRuleRefusalSaysToDeclareKeepTheEnumOfTheAnswer(t *testing.T) {
+	type row struct {
+		Opt  bites.Opt[string]  `json:"opt" validate:"oneof=a b"`
+		Null bites.Null[string] `json:"null" validate:"oneof=a b"`
+	}
+	doc := documented(t, func(app *bites.App) { app.Public().Get("/x", docEcho[struct{}, row]) })
+	schema := component(doc, dig(doc, "paths", "/x", "get", "responses", "200", "content", "application/json", "schema"))
+	for _, name := range []string{"opt", "null"} {
+		if got := jsonOf(dig(schema, "properties", name)); !strings.Contains(got, `"a","b"`) {
+			t.Errorf("%s has no enum: %s", name, got)
+		}
+	}
+}

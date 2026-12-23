@@ -327,7 +327,7 @@ func TestResolveRunsOnAPublishThroughALocalBrokerAndNotOnPublishLocal(t *testing
 
 type framed struct {
 	Kind  string `json:"kind"`
-	Note  *note  `json:"note,omitempty"`
+	Note  *note  `json:"note,omitzero"`
 	Error string `json:"error,omitempty"`
 }
 

@@ -61,39 +61,41 @@ type foreignTag struct {
 	// is a key that says nothing of a value that is written, and is let through there.
 	answer   string
 	noAnswer bool
+	// rule says instead is a validate tag, which a pointer does not take.
+	rule bool
 }
 
 // answerBound is what is said of a bound on a member of an answer, which bites does not check.
 const answerBound = "an answer's bounds are not checked, and the API document does not state them: drop the tag, or write it as a validate tag if the type is a Body too"
 
 var foreignTags = []foreignTag{
-	{[]string{"binding"}, `bites reads rules from a validate tag, in the same words: validate:"min=1,max=200"`, answerBound, false},
-	{[]string{"uri", "param", "params"}, `a path value is a field tagged path:"id"`, "", true},
-	{[]string{"reqHeader"}, `a header is a field tagged header:"X-Token"`, "", true},
-	{[]string{"minLength", "maxLength"}, `a length is validate:"min=1,max=200"`, answerBound, false},
-	{[]string{"minimum", "maximum"}, `a bound is validate:"min=1,max=100"`, answerBound, false},
-	{[]string{"exclusiveMinimum", "exclusiveMaximum"}, `an exclusive bound of a float is validate:"gt=0,lt=1" (an integer's is min or max with the next integer)`, answerBound, false},
-	{[]string{"multipleOf"}, `a step is validate:"multipleof=0.01"`, answerBound, false},
-	{[]string{"minItems", "maxItems"}, `a list's count is validate:"min=1,max=10"`, answerBound, false},
-	{[]string{"uniqueItems"}, `a list that holds no value twice is validate:"unique"`, answerBound, false},
-	{[]string{"minProperties", "maxProperties"}, `a map's count is validate:"min=1,max=10"`, answerBound, false},
-	{[]string{"format"}, `a checked format is validate:"email" (or url, uri, uuid, hostname, ipv4, ipv6, ip), a day is a bites.Date and an instant a time.Time`, "", false},
-	{[]string{"timeFormat"}, "a time.Time is RFC 3339 and a day is a bites.Date; another text is a type of your own with MarshalText and UnmarshalText", "", false},
-	{[]string{"enum"}, `the values a field may hold are validate:"oneof=draft published"`, "", false},
-	{[]string{"const"}, `the one value a field may hold is validate:"oneof=draft"`, "", false},
-	{[]string{"required"}, "a plain field is required and an Opt[T] may be absent", "a member of an answer is always written, unless it is an Opt[T] or its json tag has omitempty or omitzero: drop the tag", false},
-	{[]string{"dependentRequired"}, "a rule across fields is the Validate method of the Input", answerBound, false},
-	{[]string{"doc", "description"}, "a field's description is its doc comment, read by bites-doc", "", false},
-	{[]string{"patternDescription"}, "what a pattern means is said in the field's doc comment, read by bites-doc", "", false},
-	{[]string{"deprecated"}, `a deprecated field has a paragraph that starts with "Deprecated:" in its doc comment, read by bites-doc`, "", false},
-	{[]string{"readOnly"}, `a Body member only the server sends is validate:"readonly"`, "", false},
-	{[]string{"writeOnly"}, "a member a client only sends is left out of the answer: give the answer a type of its own without it", "", false},
-	{[]string{"hidden"}, "the API document states every member that is read or written: drop the tag, or take the member out of the type", "", false},
-	{[]string{"nullable"}, "a value that may be null is a Null[T]", "", false},
-	{[]string{"additionalProperties"}, "a member the type does not name is a 400, or ignored on a route with AcceptUnknownMembers(); members with any name are a map", "an answer has the members of its type and no other: drop the tag, or write members with any name as a map", false},
-	{[]string{"encoding"}, "a []byte is written as base64, and any other encoding is a type of your own with MarshalText and UnmarshalText", "", false},
-	{[]string{"contentType"}, `the media types of a file are validate:"accept=image/png image/jpeg,maxsize=5MiB" on a FormFile`, "", false},
-	{[]string{"nameHint"}, "a schema is named after its Go type, or by Info.SchemaName: give the struct a named type", "", false},
+	{[]string{"binding"}, `bites reads rules from a validate tag, in the same words: validate:"min=1,max=200"`, answerBound, false, true},
+	{[]string{"uri", "param", "params"}, `a path value is a field tagged path:"id"`, "", true, false},
+	{[]string{"reqHeader"}, `a header is a field tagged header:"X-Token"`, "", true, false},
+	{[]string{"minLength", "maxLength"}, `a length is validate:"min=1,max=200"`, answerBound, false, true},
+	{[]string{"minimum", "maximum"}, `a bound is validate:"min=1,max=100"`, answerBound, false, true},
+	{[]string{"exclusiveMinimum", "exclusiveMaximum"}, `an exclusive bound of a float is validate:"gt=0,lt=1" (an integer's is min or max with the next integer)`, answerBound, false, true},
+	{[]string{"multipleOf"}, `a step is validate:"multipleof=0.01"`, answerBound, false, true},
+	{[]string{"minItems", "maxItems"}, `a list's count is validate:"min=1,max=10"`, answerBound, false, true},
+	{[]string{"uniqueItems"}, `a list that holds no value twice is validate:"unique"`, answerBound, false, true},
+	{[]string{"minProperties", "maxProperties"}, `a map's count is validate:"min=1,max=10"`, answerBound, false, true},
+	{[]string{"format"}, `a checked format is validate:"email" (or url, uri, uuid, hostname, ipv4, ipv6, ip), a day is a bites.Date and an instant a time.Time`, "", false, true},
+	{[]string{"timeFormat"}, "a time.Time is RFC 3339 and a day is a bites.Date; another text is a type of your own with MarshalText and UnmarshalText", "", false, false},
+	{[]string{"enum"}, `the values a field may hold are validate:"oneof=draft published"`, "", false, true},
+	{[]string{"const"}, `the one value a field may hold is validate:"oneof=draft"`, "", false, true},
+	{[]string{"required"}, "a plain field is required and an Opt[T] may be absent", "a member of an answer is always written, unless it is an Opt[T] or its json tag has omitempty or omitzero: drop the tag", false, false},
+	{[]string{"dependentRequired"}, "a rule across fields is the Validate method of the Input", answerBound, false, false},
+	{[]string{"doc", "description"}, "a field's description is its doc comment, read by bites-doc", "", false, false},
+	{[]string{"patternDescription"}, "what a pattern means is said in the field's doc comment, read by bites-doc", "", false, false},
+	{[]string{"deprecated"}, `a deprecated field has a paragraph that starts with "Deprecated:" in its doc comment, read by bites-doc`, "", false, false},
+	{[]string{"readOnly"}, `a Body member only the server sends is validate:"readonly"`, "", false, false},
+	{[]string{"writeOnly"}, "a member a client only sends is left out of the answer: give the answer a type of its own without it", "", false, false},
+	{[]string{"hidden"}, "the API document states every member that is read or written: drop the tag, or take the member out of the type", "", false, false},
+	{[]string{"nullable"}, "a value that may be null is a Null[T]", "", false, false},
+	{[]string{"additionalProperties"}, "a member the type does not name is a 400, or ignored on a route with AcceptUnknownMembers(); members with any name are a map", "an answer has the members of its type and no other: drop the tag, or write members with any name as a map", false, false},
+	{[]string{"encoding"}, "a []byte is written as base64, and any other encoding is a type of your own with MarshalText and UnmarshalText", "", false, false},
+	{[]string{"contentType"}, `the media types of a file are validate:"accept=image/png image/jpeg,maxsize=5MiB" on a FormFile`, "", false, false},
+	{[]string{"nameHint"}, "a schema is named after its Go type, or by Info.SchemaName: give the struct a named type", "", false, false},
 }
 
 // foreignKey reports whether k is a key of foreignTags.
@@ -103,17 +105,18 @@ func foreignKey(k string) bool {
 
 // foreignMistakes refuses each key of keys that is one of foreignTags, on the field at where. Keys
 // that are said the same way in bites (minLength and maxLength) are one mistake, so a field moved
-// from another framework says all it needs in one run.
-func foreignMistakes(where string, keys []string, place tagPlace) (bad mistakes) {
+// from another framework says all it needs in one run. t is the field's type and reads where a rule
+// tag of the field would be read, which decide what is said of a rule on a pointer.
+func foreignMistakes(where string, t reflect.Type, keys []string, place tagPlace, reads wire.FieldPlace) (bad mistakes) {
 	for _, g := range foreignTags {
 		instead := g.instead
-		if place == inAnswer {
-			if g.noAnswer {
-				continue
-			}
-			if g.answer != "" {
-				instead = g.answer
-			}
+		if place.written() && g.noAnswer {
+			continue
+		}
+		if place.written() && g.answer != "" {
+			instead = g.answer
+		} else if g.rule {
+			instead += onPointerType(t, reads)
 		}
 		var on []string
 		for _, k := range keys {
@@ -130,6 +133,21 @@ func foreignMistakes(where string, keys []string, place tagPlace) (bad mistakes)
 		}
 	}
 	return bad
+}
+
+// onPointerType is what the advice to write a rule tag adds on a field of type t that holds a
+// pointer, on which the rule would be refused next: the type to declare with it. It is "" for any
+// other field, and for a pointer to what takes no rule.
+func onPointerType(t reflect.Type, reads wire.FieldPlace) string {
+	bare, held := wire.Pointerless(t)
+	if !held {
+		return ""
+	}
+	switch k := bare.Kind(); {
+	case k == reflect.Bool, k == reflect.Struct, k == reflect.Interface:
+		return ""
+	}
+	return ", on a field declared " + wire.PointerAdvice(t, reads) + ", since a rule is not read on " + wire.PublicName(t)
 }
 
 // tagKeys lists the keys of a struct tag in order, by the convention reflect.StructTag.Get reads:
@@ -196,7 +214,14 @@ func inputTag(where string, f reflect.StructField) (sourceTag, error) {
 	if err != nil {
 		return none, refusalf("%s: %v", where, err)
 	}
-	if bad := foreignMistakes(where, keys, inBody); len(bad) > 0 {
+	reads := wire.PlaceBody
+	switch {
+	case slices.Contains(keys, "path"):
+		reads = wire.PlacePath
+	case slices.ContainsFunc(sourceKeys, func(k string) bool { return slices.Contains(keys, k) }):
+		reads = wire.PlaceQuery
+	}
+	if bad := foreignMistakes(where, f.Type, keys, inBody, reads); len(bad) > 0 {
 		return none, bad.err()
 	}
 	var sources, rules []string
@@ -294,7 +319,7 @@ func (c *compiler) formMemberName(fpath string, f reflect.StructField) (string, 
 	if err != nil {
 		return "", refusalf("%s: %v", fpath, err)
 	}
-	if bad := foreignMistakes(fpath, keys, inBody); len(bad) > 0 {
+	if bad := foreignMistakes(fpath, f.Type, keys, inBody, wire.PlaceForm); len(bad) > 0 {
 		return "", bad.err()
 	}
 	for _, k := range keys {
@@ -373,12 +398,16 @@ var (
 type tagPlace uint8
 
 const (
-	inBody    tagPlace = iota // a JSON Body
-	inXMLBody                 // an XML Body
-	inMessage                 // what a client sends on a WebSocket
-	inAnswer                  // what the server writes: an answer, an event, a Socket's message, an ErrorStatus
+	inBody        tagPlace = iota // a JSON Body
+	inXMLBody                     // an XML Body
+	inMessage                     // what a client sends on a WebSocket
+	inAnswer                      // what the server writes as JSON: an answer, an event, a Socket's message, an ErrorStatus
+	inOtherAnswer                 // what is written and not by the JSON codec's reading of its tags: an XML answer, what a RawJSON holds in an answer
 	tagPlaces
 )
+
+// written reports a place whose members the server writes and never reads.
+func (p tagPlace) written() bool { return p >= inAnswer }
 
 var (
 	cleanForeignTags    [tagPlaces]sync.Map // reflect.Type -> struct{}
@@ -398,7 +427,7 @@ func refuseForeignTagsIn(goPath string, t reflect.Type, place tagPlace) (bad mis
 		return nil, nil
 	}
 	w := foreignTagWalk{seen: map[reflect.Type]bool{}, place: place, cache: cache, said: map[fieldKey]bool{}}
-	if place == inAnswer {
+	if place.written() {
 		w.bad.add(refuseHeaderBesideBody(goPath, t))
 	}
 	w.walk(goPath, t)
@@ -433,6 +462,10 @@ func (w *foreignTagWalk) walk(goPath string, t reflect.Type) {
 			continue
 		}
 		if elem, ok := wire.RawJSONOf(t); ok { // documented as its T
+			if w.place == inAnswer {
+				w.verbatim(goPath, elem)
+				return
+			}
 			t = elem
 			continue
 		}
@@ -459,19 +492,27 @@ func (w *foreignTagWalk) walk(goPath string, t reflect.Type) {
 		if !f.IsExported() && !f.Anonymous && f.Name != "_" {
 			continue
 		}
-		if w.place == inAnswer && f.Name != "_" && f.Tag.Get("json") == "-" {
+		if w.place.written() && f.Name != "_" && f.Tag.Get("json") == "-" {
 			continue // not written, so its tags state nothing
 		}
 		fpath := goPath + "." + f.Name
-		if err := refuseMemberTag(fpath, f.Name, f.Tag, w.place); err != nil {
+		if err := refuseMemberTag(fpath, f, w.place); err != nil {
 			w.bad.add(keyed(err, t, f.Name))
 			// In an answer the codec alone speaks of a default.
-			if _, ok := f.Tag.Lookup(wire.TagDefault); w.place != inAnswer && (ok || slices.ContainsFunc(sourceKeys, func(k string) bool { _, ok := f.Tag.Lookup(k); return ok })) {
+			if _, ok := f.Tag.Lookup(wire.TagDefault); !w.place.written() && (ok || slices.ContainsFunc(sourceKeys, func(k string) bool { _, ok := f.Tag.Lookup(k); return ok })) {
 				w.said[fieldKey{t, f.Name}] = true
 			}
 		}
 		w.walk(fpath, f.Type)
 	}
+}
+
+// verbatim walks what a RawJSON holds in an answer: its bytes are written as they are, so what
+// the JSON codec would leave out of a T says nothing of them.
+func (w *foreignTagWalk) verbatim(goPath string, t reflect.Type) {
+	sub := foreignTagWalk{seen: map[reflect.Type]bool{}, place: inOtherAnswer, cache: &cleanForeignTags[inOtherAnswer], said: w.said}
+	sub.walk(goPath, t)
+	w.bad = append(w.bad, sub.bad...)
 }
 
 // refuseHeaderBesideBody refuses an answer that is a struct with a Body field and a field tagged
@@ -502,15 +543,16 @@ func (w *foreignTagWalk) ownText(t reflect.Type) bool {
 		return false
 	}
 	p := reflect.PointerTo(t)
-	if w.place == inAnswer {
+	if w.place.written() {
 		return p.Implements(jsonMarshalerType) || p.Implements(textMarshalerType)
 	}
 	return p.Implements(jsonUnmarshalerType) || p.Implements(textUnmarshalerType)
 }
 
 // refuseMemberTag refuses the tag of one member of a type used at place, as refuseForeignTagsIn
-// says. name is the Go name of the member, which an XML Body's advice offers as its element name.
-func refuseMemberTag(fpath, name string, tag reflect.StructTag, place tagPlace) error {
+// says, and in a JSON answer an omitempty that would drop a value that is there.
+func refuseMemberTag(fpath string, f reflect.StructField, place tagPlace) error {
+	name, tag := f.Name, f.Tag // an XML Body's advice offers the Go name as its element name
 	if tag == "" {
 		return nil
 	}
@@ -518,14 +560,19 @@ func refuseMemberTag(fpath, name string, tag reflect.StructTag, place tagPlace) 
 	if err != nil {
 		return refusalf("%s: %v", fpath, err)
 	}
-	bad := foreignMistakes(fpath, keys, place)
+	bad := foreignMistakes(fpath, f.Type, keys, place, wire.PlaceBody)
+	if place == inAnswer {
+		if msg := wire.OmitEmptyMistake(fpath, f, false); msg != "" {
+			bad.add(refusalf("%s", msg))
+		}
+	}
 	for _, k := range keys {
 		if foreignKey(k) {
 			continue
 		}
 		switch {
 		case slices.Contains(bodyKeys, k), slices.Contains(otherReaders, k):
-		case place == inAnswer && (slices.Contains(sourceKeys, k) || k == wire.TagDefault):
+		case place.written() && (slices.Contains(sourceKeys, k) || k == wire.TagDefault):
 			// A source says nothing of a value that is written, as on an Input echoed in its answer.
 			// The codec refuses a default.
 		case slices.Contains(sourceKeys, k) && place == inXMLBody:
@@ -544,7 +591,7 @@ func refuseMemberTag(fpath, name string, tag reflect.StructTag, place tagPlace) 
 				switch place {
 				case inMessage:
 					what = "A member of a message"
-				case inAnswer:
+				case inAnswer, inOtherAnswer:
 					what = "A member of an answer"
 				}
 				bad.add(refusalf("%s has a %s tag, which bites does not read; did you mean %s? %s takes %s", fpath, k, n, what, keyList(bodyKeys)))

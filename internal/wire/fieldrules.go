@@ -187,14 +187,23 @@ type PixelRange struct{ Min, Max int }
 // unfit for the type, an unknown word, a malformed argument or a default the place does not
 // allow is the error, whose text names the tag and what to change.
 func ParseFieldRules(f reflect.StructField, place FieldPlace) (FieldRules, error) {
+	if !slices.ContainsFunc([]string{TagValidate, TagPattern, TagDefault, TagExample}, func(k string) bool { _, ok := f.Tag.Lookup(k); return ok }) {
+		return FieldRules{}, nil
+	}
+	t, opt := ruleTarget(f.Type)
+	r, err := parseFieldRules(f, t, opt, place)
+	if err != nil {
+		return FieldRules{}, onPointer(f, t, opt, place, err)
+	}
+	return r, nil
+}
+
+// parseFieldRules reads the rule tags of f against t, the type they are about.
+func parseFieldRules(f reflect.StructField, t reflect.Type, opt bool, place FieldPlace) (FieldRules, error) {
 	vtag, hasV := f.Tag.Lookup(TagValidate)
 	ptag, hasP := f.Tag.Lookup(TagPattern)
 	dtag, hasD := f.Tag.Lookup(TagDefault)
 	etag, hasE := f.Tag.Lookup(TagExample)
-	if !hasV && !hasP && !hasD && !hasE {
-		return FieldRules{}, nil
-	}
-	t, opt := ruleTarget(f.Type)
 	var levels []*level
 	if hasV {
 		var err error
@@ -449,7 +458,8 @@ func parseValidate(tag string, t reflect.Type, place FieldPlace) ([]*level, erro
 			case classMap:
 				lt = prev.t.Elem()
 			default:
-				return fail("dive applies the rules after it to each element of a list or each value of a map, and %s is neither", describeClass(prev.t, prev.cls))
+				_, err := fail("dive applies the rules after it to each element of a list or each value of a map, and %s is neither", describeClass(prev.t, prev.cls))
+				return nil, unfitError{err}
 			}
 			if len(g) == 0 {
 				return fail("dive is followed by no rule: write the rules of each element after it, or drop dive")
@@ -555,11 +565,11 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 			return fail("%s is about one value, and %s: write it after dive to apply it to each element (validate:\"dive,%s\")", n, what, wordText(seen[n]))
 		case classSelf:
 			if lv.cls == classSelf && Canonical(lv.t) == uuidType && n == "uuid" {
-				return fail("%s is already a UUID: drop uuid", what)
+				return unfitError{fail("%s is already a UUID: drop uuid", what)}
 			}
-			return fail("%s does not fit %s: its text is its own to check, in its UnmarshalText or UnmarshalJSON", n, what)
+			return unfitError{fail("%s does not fit %s: its text is its own to check, in its UnmarshalText or UnmarshalJSON", n, what)}
 		}
-		return fail("%s does not fit %s: %s", n, what, wordFits(n))
+		return unfitError{fail("%s does not fit %s: %s", n, what, wordFits(n))}
 	}
 	switch lv.cls {
 	case classString:
@@ -676,7 +686,7 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 		for _, n := range []string{"gt", "lt", "multipleof", "oneof", "unique"} {
 			if has(n) {
 				if n == "unique" {
-					return fail("unique says a list holds no item twice, and %s, whose keys are distinct already", what)
+					return unfitError{fail("unique says a list holds no item twice, and %s, whose keys are distinct already", what)}
 				}
 				return unfit(n)
 			}
@@ -693,7 +703,7 @@ func parseLevel(tag string, lv *level, ws []word, place FieldPlace, depth int) e
 				continue
 			}
 			if lv.cls == classArray && (w.name == "min" || w.name == "max" || w.name == "len") {
-				return fail("%s counts a list, and %s: its length is its type's", w.name, what)
+				return unfitError{fail("%s counts a list, and %s: its length is its type's", w.name, what)}
 			}
 			return unfit(w.name)
 		}
@@ -1249,9 +1259,11 @@ func attachPattern(levels []*level, src string, place FieldPlace) ([]*level, err
 		case classList, classArray, classMap:
 			continue
 		}
-		return fail("a pattern is checked on a string, and the field is %s", describeClass(lv.t, lv.cls))
+		_, err := fail("a pattern is checked on a string, and the field is %s", describeClass(lv.t, lv.cls))
+		return nil, unfitError{err}
 	}
-	return fail("a pattern is checked on a string, and the field holds no string")
+	_, err := fail("a pattern is checked on a string, and the field holds no string")
+	return nil, unfitError{err}
 }
 
 // build turns the parsed levels, from index i, into FieldRules.

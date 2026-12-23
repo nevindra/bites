@@ -794,3 +794,59 @@ type (
 		Room string `query:"room"`
 	}
 )
+
+type (
+	droppedRow struct {
+		Note  *string           `json:",omitempty"`
+		Count bites.Opt[int]    `json:",omitempty"`
+		Tags  *[]string         `json:",omitempty"`
+		Kind  string            `json:",omitempty"`
+		Seen  []string          `json:",omitempty"`
+		Meta  map[string]string `json:",omitempty"`
+	}
+	droppedList struct{ Rows []droppedRow }
+	keptRow     struct {
+		Note  *string `json:",omitzero"`
+		Gone  *string `json:",omitzero"`
+		Count bites.Opt[string]
+		Due   bites.Null[string]
+		Kind  string `json:",omitempty"`
+	}
+	readRow struct {
+		Body struct {
+			Nick bites.Opt[string] `json:",omitempty"`
+		}
+	}
+	verbatimRow struct {
+		Detail bites.RawJSON[droppedRow] `json:"detail"`
+	}
+)
+
+func TestEveryOmitEmptyOfAnAnswerIsListedByOneCheck(t *testing.T) {
+	got := mistakesOf(t, func(a *bites.App) { a.Public().Get("/a", outOf[droppedList]) })
+	wantMistakes(t, got,
+		"droppedList.Rows.Note is tagged ,omitempty",
+		"droppedList.Rows.Count is tagged ,omitempty",
+		"droppedList.Rows.Tags is tagged ,omitempty")
+}
+
+func TestOmitEmptyIsLetThroughWhereTheServerWritesNoMemberByIt(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Post("/read", ok[readRow])
+	app.Public().Get("/raw", outOf[verbatimRow])
+	if err := app.Check(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnAnswerTaggedAsTheOmitEmptyRefusalSaysKeepsItsEmptyValues(t *testing.T) {
+	app := bites.New(bites.Options{Clock: bitetest.NewClock()})
+	app.Public().Get("/x", func(context.Context, struct{}) (keptRow, error) {
+		empty := ""
+		return keptRow{Note: &empty, Count: bites.Some(""), Due: bites.NonNull("")}, nil
+	})
+	got := bitetest.New(t, app).Get("/x").Expect(200).Body
+	if want := `{"note":"","count":"","due":""}`; string(got) != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}

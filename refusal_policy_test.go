@@ -1075,6 +1075,22 @@ func TestEveryMistakeInSessionsIsRefusedAtRegistrationWithTheMessageWrittenForIt
 			session.NewSessions[Cart](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}, MaxAge: 2 * time.Hour, RefreshAfter: time.Hour, MaxLifetime: time.Hour}))
 		},
 			"NewSessions[Cart]: MaxLifetime is 1h0m0s, under MaxAge (2h0m0s), so the absolute end would come before the sliding one: give at least MaxAge, or zero for the default", false},
+		{"NewSessions of a type whose omitempty would change a value is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionOmitPointer](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			`NewSessions[sessionOmitPointer]: the session's type does not read back what it writes: sessionOmitPointer.Org is tagged ,omitempty on a *string, so a value written as "", [], {} or null is not written and reads back as nil: write json:",omitzero", which leaves out only a nil`, false},
+		{"NewSessions of a type with omitempty on an Opt is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionOmitOpt](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			`NewSessions[sessionOmitOpt]: the session's type does not read back what it writes: sessionOmitOpt.Org is tagged ,omitempty on a bites.Opt[string], so one set to a value written as "", [], {} or null is not written and reads back unset: write json:",omitzero", which leaves out only an unset one`, false},
+		{"NewSessions of a type with omitempty on a Null is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionOmitNull](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			`NewSessions[sessionOmitNull]: the session's type does not read back what it writes: sessionOmitNull.Org is tagged ,omitempty on a bites.Null[string], so a value written as "", [], {} or null is not written and reads back as null: write json:",omitzero", which leaves out only a null`, false},
+		{"NewSessions of a type with omitempty on a pointer whose pointee has IsZero is refused at construction", func(a *bites.App) {
+			session.NewSessions[sessionOmitTime](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
+		},
+			`NewSessions[sessionOmitTime]: the session's type does not read back what it writes: sessionOmitTime.At is tagged ,omitempty on a *time.Time, so a value written as "", [], {} or null is not written and reads back as nil: drop ,omitempty, so every value is written`, false},
 		{"NewSessions of a type JSON cannot encode is refused at construction", func(a *bites.App) {
 			session.NewSessions[sessionChan](a, at(session.SessionOptions{Keys: []bites.Key{key(1)}}))
 		},
@@ -1311,3 +1327,18 @@ func (*ptrOwner) SessionOwner() string { return "x" }
 type intOwner struct{ ID int }
 
 func (intOwner) SessionOwner() int { return 1 }
+
+type (
+	sessionOmitPointer struct {
+		Org *string `json:",omitempty"`
+	}
+	sessionOmitOpt struct {
+		Org bites.Opt[string] `json:",omitempty"`
+	}
+	sessionOmitNull struct {
+		Org bites.Null[string] `json:",omitempty"`
+	}
+	sessionOmitTime struct {
+		At *time.Time `json:",omitempty"`
+	}
+)

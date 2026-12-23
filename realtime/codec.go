@@ -15,6 +15,7 @@ import (
 	"github.com/nevindra/bites/internal/jsoncodec"
 	"github.com/nevindra/bites/internal/place"
 	"github.com/nevindra/bites/internal/realtimehook"
+	"github.com/nevindra/bites/internal/roundtrip"
 	"github.com/nevindra/bites/internal/wire"
 )
 
@@ -46,6 +47,9 @@ func payloadCodecOf(t reflect.Type) (*payloadCodec, error) {
 	dec, err := jsoncodec.CompileDecoder(t, copts)
 	if err != nil {
 		return nil, fmt.Errorf("the message type %s cannot be read back from a broker: %v", typeLabel(t), err)
+	}
+	if lost := roundtrip.Omitted(t, typeLabel(t)); len(lost) > 0 {
+		return nil, fmt.Errorf("the message type %s does not read back from a broker what it writes: %s", typeLabel(t), strings.Join(lost, "; "))
 	}
 	pc, _ := payloadCodecs.LoadOrStore(t, &payloadCodec{enc: enc, dec: dec})
 	return pc.(*payloadCodec), nil

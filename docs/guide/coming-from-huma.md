@@ -121,6 +121,8 @@ Huma makes a query, header or cookie field optional unless it says `required:"tr
 |---|---|
 | an optional query, header or cookie field | [`bites.Opt[T]`](../reference/input.md#opt), or a `default` tag |
 | `json:",omitempty"` or `required:"false"` in a Body | `bites.Opt[T]`; `omitempty` does not make a request member optional |
+| `json:",omitempty"` on a `*T` of an output | `json:",omitzero"`, which leaves out only nil; `omitempty` is [refused](./responses.md#how-a-value-becomes-json) |
+| `json:",omitempty"` on a number or a `bool` of an output | `json:",omitzero"`; under `omitempty` bites writes `0` and `false` |
 | `default:"20"` on a body member | `bites.Opt[T]`, read with `in.Body.Size.Or(20)` |
 | a pointer a client may send as `null` | `bites.Null[T]`, or `Opt[Null[T]]` for a PATCH |
 | `Body *T` | `Body bites.Opt[T]` |
@@ -159,7 +161,7 @@ The comma row is the one that fails without an error: `?tags=a,b` read by `query
 
 While routes are being moved there are two documents. The mount keeps serving Huma's, so give bites' another path until the end.
 
-- A `*T` member with `omitempty` in an answer is documented as optional, and not nullable.
+- A `*T` member with `omitempty` in an answer is refused, because it would also leave out `""`. Write `omitzero`.
 - A doc comment paragraph that starts with `Internal:` is not published.
 
 ## Running and testing

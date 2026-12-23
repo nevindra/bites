@@ -23,6 +23,8 @@ What Registration refuses in an Output:
 | an interface output with no `Returns` | see [`Returns`](#returns) |
 | a `OneOf` variant that cannot be a return type, or a `OneOf` anywhere but the whole return type | see [`OneOf2`](#oneof2) |
 | a tag another framework reads, at any depth of the type: a description (`doc`, `deprecated`, `nullable`), the values or the form of a member (`enum`, `format`), a bound (`minLength`, `maximum`) | `Order.State has a enum tag, which bites does not read: the values a field may hold are validate:"oneof=draft published"` |
+| `json:",omitempty"` on a pointer, an interface, an `Opt` or a `Null`, at any depth of an answer, an event, a Socket's message or an [`ErrorStatus`](./openapi.md#errorstatus) type | `Order.Note is tagged ,omitempty on a *string, so a value written as "", [], {} or null is left out, not only a nil: write json:",omitzero", which leaves out only a nil` |
+| a `validate` or `pattern` tag on a pointer | `Order.State: validate:"oneof=a b": a rule is not read on *string, which holds a pointer: write bites.Opt[string] (left out when unset) or bites.Null[string] (written as null), and keep the tag` |
 | a struct with a `Body` and a field tagged `header` | `Output.ETag has header:"ETag" beside a Body, but an answer is written whole as JSON, both members in it: return bites.OK[T] with the value of Body as its Body and the header in its Header` |
 | an XML struct an encoder cannot write | `the output type cannot be written as XML: Order.Qty has no xml tag; ...`, the refusals of an XML Body ([input](./input.md#body-types)) |
 

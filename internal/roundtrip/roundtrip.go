@@ -87,6 +87,9 @@ func fields(t reflect.Type, at string, seen map[reflect.Type]bool) string {
 		if m := walk(f.Type, here, seen); m != "" {
 			return m
 		}
+		if m := wire.OmitEmptyMistake(here, f, true); m != "" {
+			return m
+		}
 	}
 	return ""
 }
