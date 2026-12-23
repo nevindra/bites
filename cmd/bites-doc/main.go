@@ -1,6 +1,8 @@
 // Command bites-doc writes the Descriptions and DeprecatedFields methods of a package from its doc
 // comments (ADR 0020, ADR 0072): a comment above a field, or after it, is its description in the
-// API document, and a "Deprecated:" paragraph in it marks the field deprecated.
+// API document, and a "Deprecated:" paragraph in it marks the field deprecated. The comment is
+// public: a paragraph that starts with "Internal:" is left out, with everything after it but a
+// "Deprecated:" paragraph.
 //
 //	//go:generate go run github.com/nevindra/bites/cmd/bites-doc
 //

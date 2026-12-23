@@ -3,6 +3,7 @@ package docgen_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -636,6 +637,112 @@ type (
 	for _, bad := range []string{"Same:", "P:"} {
 		if strings.Contains(notes, bad) {
 			t.Errorf("a note %q in:\n%s", bad, notes)
+		}
+	}
+}
+
+func TestAnInternalParagraphAndEverythingAfterItIsLeftOutOfTheGeneratedFile(t *testing.T) {
+	dir := pkg(t, map[string]string{"a.go": `package a
+
+type T struct {
+	// Total is the sum in cents.
+	//
+	// Internal: the ledger rounds it, see secretone.
+	//
+	// And secrettwo, a second paragraph of the note:
+	//
+	//   - secretthree
+	Total int
+	// Internal: secretfour.
+	Only int
+	Trailing int // Internal: secretfive.
+	// Nick is the old name.
+	//
+	// Internal: secretsix.
+	//
+	// Deprecated: use Name.
+	//
+	// And secretseven after it.
+	Nick string
+	Body struct {
+		// Title is the headline.
+		//
+		// Internal: secreteight.
+		Title string
+		// Internal: secretnine.
+		Hidden string
+	}
+}
+`})
+	res, err := docgen.Generate(dir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(res.Source)
+	for _, want := range []string{
+		`"Total":      "Total is the sum in cents.",`,
+		`"Nick":       "Nick is the old name.\n\nDeprecated: use Name.",`,
+		`"Body.Title": "Title is the headline.",`,
+		`return []string{"Nick"}`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("missing %s in\n%s", want, src)
+		}
+	}
+	for _, unwanted := range []string{"secret", "Internal", `"Only"`, `"Trailing"`, `"Body.Hidden"`} {
+		if strings.Contains(src, unwanted) {
+			t.Errorf("%s is in the generated file:\n%s", unwanted, src)
+		}
+	}
+	if len(res.Notes) != 0 {
+		t.Errorf("notes: %q", res.Notes)
+	}
+}
+
+func TestAMisspelledInternalParagraphIsSaidSinceItIsPublished(t *testing.T) {
+	dir := pkg(t, map[string]string{"a.go": `package a
+
+type Audit struct {
+	// internal: lower.
+	By string
+}
+
+type T struct {
+	Audit
+	// INTERNAL: upper.
+	A int
+	// B counts.
+	//
+	// Internal note: the note.
+	B int
+	// C counts.
+	// Internal: in the middle.
+	C int
+	// D is internal: a word of the sentence, which says nothing.
+	D int
+	Body struct {
+		// internal note: deeper.
+		E int
+	}
+}
+`})
+	res, err := docgen.Generate(dir, docgen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`Audit.By: has a paragraph that starts "internal:", which is published`,
+		`T.A: has a paragraph that starts "INTERNAL:", which is published`,
+		`T.B: has a paragraph that starts "Internal note:", which is published`,
+		`T.C: has a line that starts "Internal:" inside a paragraph, which is published`,
+		`T.Body.E: has a paragraph that starts "internal note:", which is published`,
+	}
+	if len(res.Notes) != len(want) {
+		t.Errorf("%d notes, want %d:\n%s", len(res.Notes), len(want), strings.Join(res.Notes, "\n"))
+	}
+	for _, w := range want {
+		if !slices.ContainsFunc(res.Notes, func(n string) bool { return strings.HasPrefix(n, w) }) {
+			t.Errorf("no note %q in\n%s", w, strings.Join(res.Notes, "\n"))
 		}
 	}
 }

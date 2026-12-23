@@ -1,9 +1,10 @@
 // Package docgen reads the Go doc comments of the struct types of one package and writes the
 // Descriptions and DeprecatedFields methods that bites reads (ADR 0020, ADR 0072). A comment above
 // a field, or after it on the same line, becomes that field's description in the API document, and
-// a paragraph of it that starts with "Deprecated:" marks the field deprecated, so a project writes
-// its prose once, where Go programmers already write it. The package uses the standard library
-// only and is driven by cmd/bites-doc.
+// a paragraph of it that starts with "Deprecated:" marks the field deprecated, and one that starts
+// with "Internal:" is left out with everything after it, so a project writes its prose once, where
+// Go programmers already write it. The package uses the standard library only and is driven by
+// cmd/bites-doc.
 package docgen
 
 import (
@@ -49,7 +50,8 @@ type Result struct {
 	// Notes say, one a line, what was skipped and why: a documented field the generator could not
 	// attach, because it is not on the wire, sits in an anonymous struct or in a generic type, or
 	// is an embedded field whose type the generator cannot read; a documented type that only a file
-	// left out of the build declares; and a type defined from a documented struct.
+	// left out of the build declares; and a type defined from a documented struct. One line is about
+	// what was written: a comment that looks meant to be withheld with "Internal:" and is published.
 	Notes []string
 }
 
@@ -566,7 +568,7 @@ func collect(loader *pkgLoader, structs map[string]*structInfo, root, name strin
 	}
 	seen[key] = true
 	for _, f := range info.st.Fields.List {
-		text, deprecated := commentText(f)
+		text, deprecated, miss := commentText(f)
 		tag := jsonTag(f)
 		if len(f.Names) == 0 { // embedded
 			emb := embeddedName(f.Type)
@@ -578,6 +580,7 @@ func collect(loader *pkgLoader, structs map[string]*structInfo, root, name strin
 			}
 			if jsonName(tag) != "" { // a field of its own, named like its type
 				if text != "" && emb != "" {
+					noteNotInternal(res, name+"."+emb, miss)
 					out.text[emb] = text
 					if deprecated {
 						out.deprecated[emb] = true
@@ -635,6 +638,7 @@ func collect(loader *pkgLoader, structs map[string]*structInfo, root, name strin
 				}
 			}
 			if text != "" {
+				noteNotInternal(res, name+"."+id.Name, miss)
 				out.text[id.Name] = text
 				if deprecated {
 					out.deprecated[id.Name] = true
@@ -652,7 +656,7 @@ func collect(loader *pkgLoader, structs map[string]*structInfo, root, name strin
 // in a note, as in a named struct.
 func collectAnonymous(st *ast.StructType, label, prefix string, out *described, res *Result) {
 	for _, f := range st.Fields.List {
-		text, deprecated := commentText(f)
+		text, deprecated, miss := commentText(f)
 		tag := jsonTag(f)
 		if len(f.Names) == 0 {
 			if text != "" {
@@ -671,6 +675,7 @@ func collectAnonymous(st *ast.StructType, label, prefix string, out *described, 
 				continue
 			}
 			if text != "" {
+				noteNotInternal(res, label+"."+id.Name, miss)
 				out.text[prefix+id.Name] = text
 				if deprecated {
 					out.deprecated[prefix+id.Name] = true
@@ -705,7 +710,7 @@ func unnamedStruct(e ast.Expr) *ast.StructType {
 func commentedFields(st *ast.StructType, prefix string) []string {
 	var out []string
 	for _, f := range st.Fields.List {
-		text, _ := commentText(f)
+		text, _, _ := commentText(f)
 		for _, id := range f.Names {
 			if text != "" {
 				out = append(out, prefix+id.Name)
@@ -737,26 +742,44 @@ func jsonName(tag string) string {
 // commentText is the doc comment above a field, or the comment after it, as Markdown prose: the
 // lines of a paragraph joined with one space, a list kept as a list and a code block as a fenced
 // one, the blocks apart by a blank line. deprecated is whether a paragraph starts with
-// "Deprecated:", the convention of Go and of go doc.
-func commentText(f *ast.Field) (text string, deprecated bool) {
+// "Deprecated:", the convention of Go and of go doc. A paragraph that starts with "Internal:" is
+// left out, and every block after it but a "Deprecated:" paragraph: to the end, so that a second
+// paragraph of a note does not leak. miss says what in the published text looks like a misspelled
+// "Internal:", and is "" when nothing does.
+func commentText(f *ast.Field) (text string, deprecated bool, miss string) {
 	cg := f.Doc
 	if cg == nil {
 		cg = f.Comment
 	}
 	if cg == nil {
-		return "", false
+		return "", false, ""
 	}
 	var p comment.Parser
 	doc := p.Parse(cg.Text())
 	var blocks []string
+	internal := false
 	for _, b := range doc.Content {
-		switch b := b.(type) {
-		case *comment.Paragraph:
-			s := flatten(b.Text)
-			if strings.HasPrefix(s, "Deprecated:") {
+		if para, ok := b.(*comment.Paragraph); ok {
+			s := flatten(para.Text)
+			switch {
+			case strings.HasPrefix(s, "Deprecated:"):
 				deprecated = true
+				blocks = append(blocks, s)
+			case internal || strings.HasPrefix(s, "Internal:"):
+				internal = true
+				continue
+			default:
+				blocks = append(blocks, s)
 			}
-			blocks = append(blocks, s)
+			if miss == "" {
+				miss = nearInternal(para.Text)
+			}
+			continue
+		}
+		if internal {
+			continue
+		}
+		switch b := b.(type) {
 		case *comment.Heading:
 			blocks = append(blocks, flatten(b.Text))
 		case *comment.List:
@@ -782,7 +805,48 @@ func commentText(f *ast.Field) (text string, deprecated bool) {
 			blocks = append(blocks, "```\n"+strings.TrimRight(b.Text, "\n")+"\n```")
 		}
 	}
-	return strings.Join(blocks, "\n\n"), deprecated
+	return strings.Join(blocks, "\n\n"), deprecated, miss
+}
+
+var internalLike = regexp.MustCompile(`(?i)^internal( notes?)?:`)
+
+// nearInternal says what in a published paragraph looks meant to withhold it: a start that is not
+// spelled "Internal:", or a later line that starts so, which go/doc joins to the lines before.
+func nearInternal(ts []comment.Text) string {
+	var raw strings.Builder
+	for _, t := range ts {
+		switch t := t.(type) {
+		case comment.Plain:
+			raw.WriteString(string(t))
+		case comment.Italic:
+			raw.WriteString(string(t))
+		default: // a link ends no line
+			raw.WriteByte(' ')
+		}
+	}
+	for i, line := range strings.Split(raw.String(), "\n") {
+		m := internalLike.FindString(strings.TrimSpace(line))
+		switch {
+		case m == "":
+		case i == 0:
+			return fmt.Sprintf("a paragraph that starts %q", m)
+		default:
+			return fmt.Sprintf("a line that starts %q inside a paragraph", m)
+		}
+	}
+	return ""
+}
+
+// noteNotInternal says, once, that the comment of field is published although miss looks meant to
+// keep it out.
+func noteNotInternal(res *Result, field, miss string) {
+	if miss == "" {
+		return
+	}
+	n := fmt.Sprintf("%s: has %s, which is published in the API document as written: to leave it out, start a paragraph of its own with \"Internal:\", after an empty comment line (//)", field, miss)
+	if !slices.Contains(res.Notes, n) {
+		res.Notes = append(res.Notes, n)
+	}
 }
 
 // flatten is the text of a paragraph on one line, a link as Markdown.

@@ -6,6 +6,8 @@
 
 [The OpenAPI document](./openapi.md) takes a field's description from its doc comment. Go does not keep comments in the binary, so a generator turns them into methods. Registration reads them and checks them against the fields the codec reads.
 
+**Public:** a comment on a field is read by whoever reads the API document. Write for the client. [Keep a note about the code under `Internal:`](#keep-a-note-out-of-the-document).
+
 The comment is the one spelling. You do not write those methods yourself, and `bites-doc` refuses a package that does.
 
 An application made by [`bites new`](./new-application.md) already has the `go:generate` line, the generated file and the test that keeps it current.
@@ -41,7 +43,8 @@ func (ListPosts) Descriptions() map[string]string {
 
 The document then has those sentences on the `page` and `tag` parameters.
 
-- A comment after the field on the same line counts too.
+- A comment after the field on the same line counts too, when there is none above it.
+- A blank line between a comment and its field cuts them apart. That comment is not read.
 - The text is kept as Go style writes it, so the field's name stays in front.
 - The lines of a paragraph are joined into one string.
 - The structure of a comment is kept as Markdown, which the tools that show the document render: a blank line between paragraphs, a list (`- item`, `1. item`) and an indented code block.
@@ -56,6 +59,29 @@ type Order struct {
 	Status string
 }
 ```
+
+## Keep a note out of the document
+
+Start a paragraph with `Internal:`. It and everything after it, to the end of the comment, stay in the source:
+
+<!-- compiles: decls -->
+```go
+type Invoice struct {
+	// Total is the amount due, in cents.
+	//
+	// Internal: the ledger rounds half up, so never add the lines here.
+	//
+	// This paragraph is left out too.
+	Total int
+}
+```
+
+- A `Deprecated:` paragraph after it still marks the field and is still published.
+- A field whose whole comment is internal has no description.
+- An empty comment line (`//`) must come before `Internal:`. Without it, the line joins the paragraph above and is published.
+- [`config.Load`](./configuration.md) follows the same rule for its usage text.
+
+`bites-doc` names on standard error what looks meant to stay in and does not: `internal:`, `INTERNAL:`, `Internal note:`, or `Internal:` inside a paragraph.
 
 ## Mark a field deprecated
 
@@ -99,7 +125,7 @@ The Input's `Descriptions` then has `"Body.Title"` and `"Body.Meta.Pinned"`. A `
 
 ## What it describes, and what it tells you
 
-Every named struct type in the package with a documented, exported field gets a method, unexported types included.
+Every named struct type in the package with a documented, exported field gets a method. Unexported and domain types are included.
 
 - The fields of a same-package struct it embeds by value get one too, as the codec reads them.
 - An embedded struct that has a `json` name is a field of its own, and its fields stay with it.
@@ -114,6 +140,19 @@ Every named struct type in the package with a documented, exported field gets a 
 A struct that declares `Descriptions` or `DeprecatedFields` by hand makes `bites-doc` fail, naming the type and the file. Delete the method and write the comments.
 
 Registration still checks the result against the wire. If you rename a field and forget to regenerate, the stale key names a field that no longer exists. The app refuses to start, naming the route and the line.
+
+## Describe only some types
+
+To leave domain types alone, name the types to describe:
+
+```go
+//go:generate go run github.com/nevindra/bites/cmd/bites-doc -types ListPosts,CreateNote
+```
+
+- Only the named types get a method. The fields of a same-package struct that one embeds by value are still described in it.
+- The hand-written method check applies to the named types only.
+- A name that matches no struct of the package is ignored without a note. Check the spelling.
+- Give `-check` the same `-types`, or it reports the file as out of date.
 
 ## Keep the generated file current
 
