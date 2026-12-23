@@ -177,6 +177,11 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 	}
 }
 
+// lostNote loses a Note of "" between Enqueue and the handler.
+type lostNote struct {
+	Note *string `json:"note,omitempty"`
+}
+
 func TestKindRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 	c := jobs.NewWith(sqlitetest.Open(t), jobs.Options{Queues: map[string]int{"mail": 2}})
 	ok := func(context.Context, jobs.Job[mail]) error { return nil }
@@ -188,7 +193,10 @@ func TestKindRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 	mustPanic(t, "undeclared", `sqlite/jobs.Queue.Named("smtp"): the queue is not one of Options.Queues (mail)`, func() { c.Named("smtp") })
 	other := jobs.NewWith(sqlitetest.Open(t), jobs.Options{Queues: map[string]int{"mail": 2}})
 	mustPanic(t, "another queue's", `KindOptions.Queue "mail" was made by another Queue`, func() { c.Kind("elsewhere", ok, jobs.KindOptions{Queue: other.Named("mail")}) })
-	mustPanic(t, "json", "cannot be encoded as JSON", func() {
+	mustPanic(t, "a value left out", `sqlite/jobs.Queue.Kind("lost"): the arguments type lostNote does not read back what it writes: lostNote.Note is tagged ,omitempty on a *string`, func() {
+		c.Kind("lost", func(context.Context, jobs.Job[lostNote]) error { return nil }, jobs.KindOptions{Queue: c.Named("mail")})
+	})
+	mustPanic(t, "json", "the arguments type chan int does not read back what it writes: chan int is a chan, which has no JSON form", func() {
 		c.Kind("chan", func(context.Context, jobs.Job[chan int]) error { return nil }, jobs.KindOptions{Queue: c.Named("mail")})
 	})
 	mustPanic(t, "per key", "MaxRunningPerKey is -1", func() {

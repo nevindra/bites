@@ -15,6 +15,7 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nevindra/bites/job"
 	"github.com/nevindra/bites/modules/pg"
 	"github.com/nevindra/bites/modules/pg/internal/checkhook"
 	"github.com/nevindra/bites/observe"
@@ -317,7 +318,8 @@ type kind struct {
 //
 // Kind panics, naming the line that called it, when name is not a plain name (letters,
 // digits, ".", "_", ":", "-", at most 100 bytes), a kind of that name is registered, handle is
-// nil, the zero T cannot be encoded as JSON, the queue is not one of Options.Queues, MaxAttempts
+// nil, T cannot be kept as JSON (job.CheckArgs: a field that would reach handle changed, such as an
+// unexported one, is one reason), the queue is not one of Options.Queues, MaxAttempts
 // or Timeout is negative, Backoff panics for one of the kind's attempts, more than one KindOptions
 // is given, or the Queue's Worker has started.
 func (c *Queue) Kind[T any](name string, handle func(ctx context.Context, job Job[T]) error, opts ...KindOptions) *Kind[T] {
@@ -339,9 +341,8 @@ func (c *Queue) Kind[T any](name string, handle func(ctx context.Context, job Jo
 	default:
 		fail("%d options values were given; give one KindOptions", len(opts))
 	}
-	var zero T
-	if _, err := json.Marshal(zero); err != nil {
-		fail("the arguments type %T cannot be encoded as JSON: %v; give a type of JSON values, such as a struct of strings and numbers", zero, err)
+	if err := job.CheckArgs[T](); err != nil {
+		fail("%v", err)
 	}
 	queue := DefaultQueue
 	switch {

@@ -16,6 +16,8 @@ go get github.com/nevindra/bites/modules/pg/jobs
 
 Register each kind of job with the type of its arguments and the function that runs one. Enqueue it through the transaction of the write it belongs to. Give the pool, the Queue and the Queue's Worker to the app, in that order. The arguments are JSON, so a job carries the ids of what it works on, not the data.
 
+`Kind` refuses a type that does not come back as it was written, such as one with an unexported field.
+
 <!-- compiles-with: type Mailer interface { SendWelcome(context.Context, int64, string) error }; type User struct { ID int64; Email string; MailboxFull bool }; func insertUser(context.Context, pg.Tx, string) (User, error) { return User{}, nil } -->
 <!-- compiles: decls -->
 ```go

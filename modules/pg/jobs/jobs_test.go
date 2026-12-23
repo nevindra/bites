@@ -197,6 +197,11 @@ func TestNewRefusesAnOptionThatCannotWorkNamingTheLine(t *testing.T) {
 	}
 }
 
+// lostNote loses a Note of "" between Enqueue and the handler.
+type lostNote struct {
+	Note *string `json:"note,omitempty"`
+}
+
 func TestRegisterRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 	c := jobs.NewWith(lazyPool(t), jobs.Options{Queues: map[string]int{"mail": 2}})
 	ok := func(context.Context, jobs.Job[mail]) error { return nil }
@@ -207,7 +212,10 @@ func TestRegisterRefusesAKindThatCannotWorkNamingTheLine(t *testing.T) {
 	mustPanic(t, "queue", `KindOptions.Queue is not given and the queue "default" is not one of Options.Queues (mail)`, func() { c.Kind("y", ok) })
 	mustPanic(t, "negative", "MaxAttempts -1 or Timeout 0s is negative", func() { c.Kind("z", ok, jobs.KindOptions{Queue: c.Named("mail"), MaxAttempts: -1}) })
 	mustPanic(t, "two", "2 options values were given; give one KindOptions", func() { c.Kind("w", ok, jobs.KindOptions{}, jobs.KindOptions{}) })
-	mustPanic(t, "json", "the arguments type chan int cannot be encoded as JSON", func() {
+	mustPanic(t, "a value left out", `pg/jobs.Queue.Kind("lost"): the arguments type lostNote does not read back what it writes: lostNote.Note is tagged ,omitempty on a *string`, func() {
+		c.Kind("lost", func(context.Context, jobs.Job[lostNote]) error { return nil }, jobs.KindOptions{Queue: c.Named("mail")})
+	})
+	mustPanic(t, "json", "the arguments type chan int does not read back what it writes: chan int is a chan, which has no JSON form", func() {
 		c.Kind("v", func(context.Context, jobs.Job[chan int]) error { return nil }, jobs.KindOptions{Queue: c.Named("mail")})
 	})
 	table := []time.Duration{time.Second, time.Minute}
