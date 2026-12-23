@@ -3,7 +3,7 @@ module github.com/nevindra/bites/modules/sqlite
 go 1.27
 
 require (
-	github.com/nevindra/bites v0.2.0
+	github.com/nevindra/bites v0.2.1-0.20261223020914-24e64b41fe45
 	modernc.org/sqlite v1.63.0
 )
 
